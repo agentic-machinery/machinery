@@ -8,8 +8,93 @@
 <script src="/machinery.js"></script>
 <link rel="stylesheet" href="/machinery.css">
 <style>
+  :root {
+    --bg: #f8f7f1;
+    --card: #fffefa;
+    --fg: #152f2b;
+    --muted: #506461;
+    --line: #d6d3c7;
+    --link: #006754;
+    --ok: #006754;
+    --ok-fill: #dceee6;
+    --warn: #963c0b;
+    --bad: #963c0b;
+    --attn-fill: #fce7d1;
+    --unk: #634a86;
+    --unk-fill: #efeaf7;
+    --focus: #a31566;
+    --soft: #dceee6;
+  }
+
+  :root[data-theme="light"] {
+    --bg: #f8f7f1;
+    --card: #fffefa;
+    --fg: #152f2b;
+    --muted: #506461;
+    --line: #d6d3c7;
+    --link: #006754;
+    --ok: #006754;
+    --ok-fill: #dceee6;
+    --warn: #963c0b;
+    --bad: #963c0b;
+    --attn-fill: #fce7d1;
+    --unk: #634a86;
+    --unk-fill: #efeaf7;
+    --focus: #a31566;
+    --soft: #dceee6;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #101d20;
+      --card: #18292c;
+      --fg: #f2f4eb;
+      --muted: #b3c9c8;
+      --line: #2b4146;
+      --link: #82e1c4;
+      --ok: #82e1c4;
+      --ok-fill: #1d443e;
+      --warn: #ffc18b;
+      --bad: #ffc18b;
+      --attn-fill: #493025;
+      --unk: #dbc5ff;
+      --unk-fill: #39314c;
+      --focus: #ffe663;
+      --soft: #1d443e;
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #101d20;
+    --card: #18292c;
+    --fg: #f2f4eb;
+    --muted: #b3c9c8;
+    --line: #2b4146;
+    --link: #82e1c4;
+    --ok: #82e1c4;
+    --ok-fill: #1d443e;
+    --warn: #ffc18b;
+    --bad: #ffc18b;
+    --attn-fill: #493025;
+    --unk: #dbc5ff;
+    --unk-fill: #39314c;
+    --focus: #ffe663;
+    --soft: #1d443e;
+  }
+
+  :is(a, button, input, select, summary):focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+
+  main {
+    width: min(100%, 1140px);
+    margin-inline: auto;
+    padding: 14px clamp(12px, 3vw, 24px) 28px;
+  }
+
   .controls { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: end; margin: 6px 0 10px; }
-  .controls label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
+  .controls label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); min-width: 0; max-width: 100%; }
   .controls input[type="text"],
   .controls input[type="search"],
   .controls select {
@@ -19,24 +104,25 @@
     background: var(--bg);
     border: 1px solid var(--line);
     border-radius: 6px;
-    padding: 4px 8px;
-    min-width: 11rem;
+    padding: 5px 8px;
+    min-width: 9rem;
+    max-width: 100%;
   }
-  .controls input[type="text"].task-input { min-width: 18rem; }
-  .controls input[type="text"].sha-input { min-width: 22rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .controls input[type="text"].task-input { min-width: min(100%, 16rem); }
+  .controls input[type="text"].sha-input { min-width: min(100%, 18rem); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
   .btn-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   button.primary {
     font: inherit;
     font-size: 12px;
     font-weight: 600;
-    color: #fff;
+    color: var(--bg);
     background: var(--link);
     border: 1px solid var(--link);
     border-radius: 6px;
-    padding: 4px 12px;
+    padding: 5px 12px;
     cursor: pointer;
   }
-  button.primary:hover { opacity: 0.92; }
+  button.primary:hover { opacity: 0.9; }
   button.link-btn {
     font: inherit;
     color: var(--link);
@@ -49,6 +135,189 @@
     overflow-wrap: anywhere;
   }
   button.link-btn:hover { opacity: 0.82; }
+
+  /* Morning Edition double-ruled health lead */
+  .health-lead {
+    border-block: 4px double var(--fg);
+    padding: 12px 0;
+    margin: 4px 0 14px;
+  }
+  .health-headline {
+    margin: 0 0 6px;
+    font: 500 clamp(1.25rem, 2.5vw, 1.75rem)/1.22 Georgia, serif;
+    color: var(--fg);
+    overflow-wrap: anywhere;
+  }
+  .health-sub {
+    margin: 0;
+    font-size: 13px;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+  .lead-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    margin: 8px 0 0;
+    font-size: 13px;
+    font-weight: 500;
+  }
+
+  .kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+    gap: 10px;
+    margin: 10px 0 14px;
+  }
+  .kpi-card {
+    border: 1px solid var(--line);
+    border-left: 4px solid var(--line);
+    border-radius: 8px;
+    padding: 9px 12px;
+    background: var(--bg);
+    min-width: 0;
+  }
+  .kpi-card.bad { border-left-color: var(--bad); background: var(--attn-fill); }
+  .kpi-card.warn { border-left-color: var(--warn); background: var(--attn-fill); }
+  .kpi-card.unk { border-left-color: var(--unk); background: var(--unk-fill); }
+  .kpi-card.ok { border-left-color: var(--ok); background: var(--ok-fill); }
+  .kpi-label { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .kpi-val { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.25; margin: 2px 0; color: var(--fg); }
+  .kpi-sub { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+
+  .health-group {
+    margin: 16px 0 0;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+  .health-group:first-of-type { margin-top: 8px; padding-top: 0; border-top: 0; }
+  .health-group-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 6px 12px;
+    margin: 0 0 8px;
+  }
+  .health-group-head h3 {
+    margin: 0;
+    font-size: 15px;
+    color: var(--fg);
+  }
+
+  .work-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 8px;
+  }
+  .work-row {
+    border: 1px solid var(--line);
+    border-left: 4px solid var(--line);
+    border-radius: 8px;
+    padding: 10px 12px;
+    background: var(--bg);
+    display: grid;
+    gap: 5px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .work-row.attn { border-left-color: var(--warn); }
+  .work-row.unk { border-left-color: var(--unk); }
+  .work-row.ok { border-left-color: var(--ok); }
+  .work-row.muted-row { opacity: 0.9; }
+  .work-row-top {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 4px 10px;
+  }
+  .work-title-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px 8px;
+    min-width: 0;
+  }
+  .work-project {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--fg);
+    padding-left: 7px;
+    border-left: 3px solid var(--muted);
+  }
+  .work-summary {
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .work-time {
+    font-size: 12px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .work-facts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    font-size: 13px;
+    color: var(--fg);
+  }
+  .work-fact-label {
+    color: var(--muted);
+    font-size: 12px;
+    margin-right: 4px;
+  }
+  .work-row-foot {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px 12px;
+    font-size: 12px;
+    color: var(--muted);
+    padding-top: 4px;
+    border-top: 1px dashed var(--line);
+  }
+
+  .fault-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+    gap: 10px;
+    margin: 8px 0 12px;
+  }
+  .fault-card {
+    border: 1px solid var(--line);
+    border-left: 4px solid var(--unk);
+    border-radius: 8px;
+    padding: 10px 12px;
+    background: var(--bg);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .fault-card.ok { border-left-color: var(--ok); }
+  .fault-card.warn { border-left-color: var(--warn); }
+  .fault-card h4 { margin: 0 0 6px; font-size: 14px; color: var(--fg); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .fault-card p { margin: 4px 0; font-size: 13px; }
+
+  .stage-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
+    gap: 8px;
+    margin: 8px 0 10px;
+  }
+  .stage-tile {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 8px 10px;
+    background: var(--bg);
+    min-width: 0;
+  }
+  .stage-tile-name { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .stage-tile-val { font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; margin: 2px 0; color: var(--fg); }
+  .stage-tile-sub { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+
   .pipeline {
     display: grid;
     grid-template-columns: repeat(6, minmax(0, 1fr));
@@ -78,21 +347,24 @@
   .pstage.idle { border-style: dashed; background: transparent; }
   .pstage .stage-name { font-size: 12px; color: var(--muted); }
   .pstage .stage-state { font-size: 15px; font-weight: 600; margin-top: 2px; }
+
   .badge {
     display: inline-block;
     border: 1px solid var(--line);
     border-radius: 999px;
-    padding: 0 8px;
+    padding: 1px 8px;
     font-size: 12px;
-    font-weight: 500;
-    line-height: 1.5;
+    font-weight: 600;
+    line-height: 1.45;
     white-space: nowrap;
   }
-  .badge.ok { border-color: var(--ok); color: var(--ok); }
-  .badge.bad { border-color: var(--bad); color: var(--bad); }
-  .badge.warn { border-color: var(--warn); color: var(--warn); }
+  .badge.ok { border-color: var(--ok); color: var(--ok); background: var(--ok-fill); }
+  .badge.bad { border-color: var(--bad); color: var(--bad); background: var(--attn-fill); }
+  .badge.warn { border-color: var(--warn); color: var(--warn); background: var(--attn-fill); }
+  .badge.unk { border-color: var(--unk); color: var(--unk); background: var(--unk-fill); }
   .badge.info { border-color: var(--link); color: var(--link); background: var(--soft); }
   .badge.muted { color: var(--muted); }
+
   .meta-strip { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; margin: 4px 0 8px; font-size: 13px; }
   .links-box {
     border: 1px solid var(--line);
@@ -117,7 +389,7 @@
   }
   .summary-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
     gap: 10px;
     margin: 8px 0 12px;
   }
@@ -134,30 +406,11 @@
   .kv-list .val { font-variant-numeric: tabular-nums; font-weight: 600; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; overflow-wrap: anywhere; }
   .subpanel { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
-  .callout { border-left: 3px solid var(--line); padding: 4px 0 4px 10px; margin: 8px 0; font-size: 13px; }
-  .callout.warn { border-color: var(--warn); }
-  .callout.bad { border-color: var(--bad); }
-  .callout.ok { border-color: var(--ok); }
-  .kpi-strip {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
-    gap: 10px;
-    margin: 8px 0 12px;
-  }
-  .kpi-card {
-    border: 1px solid var(--line);
-    border-left-width: 3px;
-    border-radius: 8px;
-    padding: 8px 11px;
-    background: var(--bg);
-    min-width: 0;
-  }
-  .kpi-card.bad { border-left-color: var(--bad); }
-  .kpi-card.warn { border-left-color: var(--warn); }
-  .kpi-card.ok { border-left-color: var(--ok); }
-  .kpi-label { font-size: 12px; color: var(--muted); }
-  .kpi-val { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.25; margin: 2px 0; }
-  .kpi-sub { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+  .callout { border-left: 4px solid var(--line); padding: 6px 10px; margin: 8px 0; font-size: 13px; background: var(--bg); border-radius: 0 6px 6px 0; overflow-wrap: anywhere; }
+  .callout.warn { border-color: var(--warn); background: var(--attn-fill); }
+  .callout.bad { border-color: var(--bad); background: var(--attn-fill); }
+  .callout.unk { border-color: var(--unk); background: var(--unk-fill); }
+  .callout.ok { border-color: var(--ok); background: var(--ok-fill); }
   .source-meta { font-size: 12px; color: var(--muted); margin: 0 0 8px; overflow-wrap: anywhere; }
   .kv-list button.kv-btn {
     display: flex;
@@ -182,7 +435,7 @@
   .filter-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0 8px; font-size: 13px; }
   .server-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
     gap: 10px;
     margin: 8px 0 12px;
   }
@@ -194,9 +447,9 @@
     min-width: 0;
   }
   .server-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
-  .server-head h3 { margin: 0; font-size: 15px; }
+  .server-head h3 { margin: 0; font-size: 15px; color: var(--fg); }
   .meter-row { display: grid; gap: 3px; margin: 7px 0; font-size: 13px; }
-  .meter-top { display: flex; justify-content: space-between; gap: 8px; }
+  .meter-top { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
   .meter-bar { display: block; height: 6px; width: 100%; background: var(--line); border-radius: 3px; overflow: hidden; }
   .meter-bar > span { display: block; height: 100%; background: var(--ok); border-radius: 3px; }
   .meter-bar > span.warn { background: var(--warn); }
@@ -214,6 +467,17 @@
     gap: 6px;
     font-size: 12px;
   }
+  tr.attempt-highlight { background: var(--soft); }
+  .fold-section summary {
+    font-weight: 600;
+    color: var(--link);
+    padding: 4px 0;
+    list-style-position: inside;
+  }
+  .table-scroll {
+    overflow-x: auto;
+    max-width: 100%;
+  }
   @media (max-width: 960px) {
     .pipeline {
       grid-template-columns: repeat(6, minmax(115px, 1fr));
@@ -221,6 +485,17 @@
       overflow-x: auto;
       padding-bottom: 4px;
     }
+  }
+  @media (max-width: 790px) {
+    .controls label { flex: 1 1 100%; }
+    .controls input[type="text"],
+    .controls input[type="search"],
+    .controls select { width: 100%; min-width: 0; }
+  }
+  @media (max-width: 370px) {
+    .work-row-top { flex-direction: column; align-items: flex-start; }
+    .work-time { display: block; width: 100%; }
+    .health-group-head { flex-direction: column; align-items: flex-start; }
   }
 </style>
 </head>
@@ -230,7 +505,7 @@
   <div class="header-top">
     <div class="title">
       <h1>Telemetry</h1>
-      <p class="purpose">What failed, where, and why across the selected window, with drill-down to any task timeline, CI test failures, deploy regression checks, and weekly process health.</p>
+      <p class="purpose">Which work really failed, what went wrong, who looks at it, and what happens next — with refused starts, reporting faults, and stage time kept apart.</p>
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
@@ -258,14 +533,19 @@
           <option value="336">Last 14 d</option>
         </select>
       </label>
+      <label><span id="telemetry-project-label">Project</span>
+        <select id="telemetry-project" name="project" aria-labelledby="telemetry-project-label" autocomplete="off">
+          <option value="">All projects</option>
+        </select>
+      </label>
       <label><span id="telemetry-host-label">Server</span>
         <select id="telemetry-host" name="host_id" aria-labelledby="telemetry-host-label" autocomplete="off">
           <option value="">All servers</option>
           <option value="unknown">unknown</option>
         </select>
       </label>
-      <label>Task ID
-        <input id="task-id-input" class="task-input" type="text" name="task_id" autocomplete="off" placeholder="Click any task below or enter a task id">
+      <label>Task ID (drill-down)
+        <input id="task-id-input" class="task-input" type="text" name="task_id" autocomplete="off" placeholder="Select a line or enter ID">
       </label>
       <div class="btn-row">
         <button type="submit" class="primary">Inspect task</button>
@@ -275,61 +555,70 @@
   </section>
 
   <section class="wide stacked" id="errors">
-    <h2>What failed, where, and why <span class="age" id="errors-age">Loading…</span></h2>
+    <h2>Work health &amp; failures <span class="age" id="errors-age">Loading…</span></h2>
     <div id="errors-content">Loading…</div>
   </section>
 
-  <section class="wide stacked" id="servers">
-    <h2>Servers: load, memory, disk &amp; task attribution <span class="age" id="servers-age">Loading…</span></h2>
-    <div id="servers-content">Loading…</div>
+  <section class="wide" id="picker">
+    <h2>Attempt drill-down <span class="age" id="telemetry-age">Select a line above</span></h2>
+    <div id="trace-content">Select any failed work line, refused start, or task to open its exact attempt timeline and technical IDs.</div>
   </section>
 
-  <section class="wide" id="picker">
-    <h2>Task trace drill-down <span class="age" id="telemetry-age">Select a task</span></h2>
-    <div id="trace-content">Select a task above or below, or enter a task ID to inspect its timeline.</div>
+  <section class="wide stacked" id="servers">
+    <h2>Servers: load, memory &amp; disk <span class="age" id="servers-age">Loading…</span></h2>
+    <div id="servers-content">Loading…</div>
   </section>
 
   <section class="wide stacked" id="tasks">
     <h2>Recent tasks <span class="age" id="tasks-age">Loading…</span></h2>
-    <div class="controls">
-      <label>Filter tasks
-        <input id="task-search" type="search" autocomplete="off" placeholder="Search task, repo, agent, model…">
-      </label>
-      <label>Show
-        <select id="task-filter" autocomplete="off">
-          <option value="all">All tasks</option>
-          <option value="failed">Failed stage</option>
-          <option value="refused">Admission refusals</option>
-          <option value="reviewed">Has review rounds</option>
-        </select>
-      </label>
-    </div>
-    <div id="tasks-content">Loading…</div>
+    <details class="fold-section" data-details-key="recent-tasks">
+      <summary>Show all recent tasks in window</summary>
+      <div class="controls">
+        <label>Filter tasks
+          <input id="task-search" type="search" autocomplete="off" placeholder="Search task, repo, agent, model…">
+        </label>
+        <label>Show
+          <select id="task-filter" autocomplete="off">
+            <option value="all">All tasks</option>
+            <option value="failed">Failed stage</option>
+            <option value="refused">Admission refusals</option>
+            <option value="reviewed">Has review rounds</option>
+          </select>
+        </label>
+      </div>
+      <div id="tasks-content">Loading…</div>
+    </details>
   </section>
 
   <section class="wide" id="deploy">
     <h2>Deploy regression check <span class="age" id="deploy-age">On demand</span></h2>
-    <form id="deploy-form" class="controls" onsubmit="return false">
-      <label>Deployed at (UTC ISO 8601)
-        <input id="deploy-at-input" class="task-input" type="text" autocomplete="off" placeholder="YYYY-MM-DDTHH:MM:SS+00:00">
-      </label>
-      <label>Expected SHA (optional)
-        <input id="deploy-sha-input" class="sha-input" type="text" autocomplete="off" placeholder="40-hex commit sha">
-      </label>
-      <div class="btn-row">
-        <button type="submit" class="primary">Check deploy</button>
-        <button type="button" class="retry" data-deploy-preset="2">2h ago</button>
-        <button type="button" class="retry" data-deploy-preset="6">6h ago</button>
-        <button type="button" class="retry" data-deploy-preset="24">24h ago</button>
-      </div>
-    </form>
-    <div id="deploy-content"><p class="muted">Window-wide check (not task-bound): enter a deploy timestamp or pick a preset to compare post-deploy failures against the equal-length pre-deploy baseline.</p></div>
+    <details class="fold-section" data-details-key="deploy-check">
+      <summary>Compare failure rate before and after a deploy</summary>
+      <form id="deploy-form" class="controls" onsubmit="return false">
+        <label>Deployed at (UTC ISO 8601)
+          <input id="deploy-at-input" class="task-input" type="text" autocomplete="off" placeholder="YYYY-MM-DDTHH:MM:SS+00:00">
+        </label>
+        <label>Expected SHA (optional)
+          <input id="deploy-sha-input" class="sha-input" type="text" autocomplete="off" placeholder="40-hex commit sha">
+        </label>
+        <div class="btn-row">
+          <button type="submit" class="primary">Check deploy</button>
+          <button type="button" class="retry" data-deploy-preset="2">2h ago</button>
+          <button type="button" class="retry" data-deploy-preset="6">6h ago</button>
+          <button type="button" class="retry" data-deploy-preset="24">24h ago</button>
+        </div>
+      </form>
+      <div id="deploy-content"><p class="muted">Window-wide check (not task-bound): enter a deploy timestamp or pick a preset to compare post-deploy failures against the equal-length pre-deploy baseline.</p></div>
+    </details>
   </section>
 
   <section class="wide" id="process">
-    <h2>Process health: this week against last week <span class="age" id="process-age">On demand</span></h2>
-    <div class="btn-row"><button type="button" class="primary" id="process-load">Build weekly report</button></div>
-    <div id="process-content"><p class="muted">The weekly process report (#1880): flow metrics for the 7 days ending now against the 7 days before, each with its denominator and unknown share, and the top bottleneck. Building it reads the ledgers and takes a few seconds.</p></div>
+    <h2>Weekly process health <span class="age" id="process-age">On demand</span></h2>
+    <details class="fold-section" data-details-key="process-report">
+      <summary>Build weekly process report (this week against last week)</summary>
+      <div class="btn-row"><button type="button" class="primary" id="process-load">Build weekly report</button></div>
+      <div id="process-content"><p class="muted">Flow metrics for the 7 days ending now against the 7 days before, each with its denominator and unknown share, and the top bottleneck.</p></div>
+    </details>
   </section>
 </main>
 <script>
@@ -347,6 +636,7 @@ const API_SERVERS = "/api/telemetry/v1/servers";
 const API_PROCESS_REPORT = "/api/telemetry/v1/process-report";
 const PROCESS_TIMEOUT_MS = 60000;
 const PROCESS_SERIES_MS = 90 * 24 * 3600 * 1000;
+const LIVE_AGE_TICK_MS = 15000;
 
 const VALID_HOURS = new Set([6, 24, 168, 336]);
 const DEFAULT_HOURS = 24;
@@ -360,12 +650,13 @@ const PIPELINE_STAGES = [
 ];
 const STAGE_LABELS = Object.fromEntries(PIPELINE_STAGES.map(stage => [stage.key, stage.label]));
 const OUTCOME_TONE = {
-  ok: "ok", failed: "bad", pending: "warn", unknown: "warn",
-  approved: "ok", changes_requested: "warn", unrecorded: "warn", delegated: "info",
+  ok: "ok", failed: "bad", pending: "warn", unknown: "unk",
+  approved: "ok", changes_requested: "warn", unrecorded: "unk", delegated: "info",
 };
 const BUSY_RETRY_LIMIT = 2;
 const TIME_PAD_MS = 5 * 60 * 1000;
 const DEFAULT_LOKI_SELECTOR = '{job=~".+"}';
+const HEX_ACCENT_RE = /^#[0-9a-fA-F]{6}$/;
 
 const AGENT_DISPLAY = {
   agy: "Gemini",
@@ -380,6 +671,24 @@ function displayAgent(agent) {
   if (typeof agent !== "string" || !agent) return null;
   const key = agent.trim().toLowerCase();
   return Object.hasOwn(AGENT_DISPLAY, key) ? AGENT_DISPLAY[key] : agent;
+}
+
+function formatDurationShort(seconds) {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return "unknown";
+  if (seconds === 0) return "0s";
+  if (seconds < 60) return `${seconds < 10 ? seconds.toFixed(1).replace(/\.0$/, "") : Math.round(seconds)}s`;
+  const totalMin = Math.floor(seconds / 60);
+  const remSec = Math.round(seconds % 60);
+  if (totalMin < 60) return remSec ? `${totalMin}m ${remSec}s` : `${totalMin}m`;
+  const hours = Math.floor(totalMin / 60);
+  const remMin = totalMin % 60;
+  return remMin ? `${hours}h ${remMin}m` : `${hours}h`;
+}
+
+function formatWindowLabel(hours) {
+  if (hours === 168) return "7 days";
+  if (hours === 336) return "14 days";
+  return `${hours} hours`;
 }
 
 function formatSourceList(docs) {
@@ -400,6 +709,12 @@ function ageFromTimestamp(ts, nowMs = Date.now()) {
   if (!dt) return null;
   const ageS = Math.max(0, (nowMs - dt.getTime()) / 1000);
   return plainAge(ageS);
+}
+
+function liveTimeHtml(ts, nowMs = Date.now()) {
+  if (!ts) return '<span class="muted">time unknown</span>';
+  const age = ageFromTimestamp(ts, nowMs);
+  return `<time datetime="${escapeHtml(ts)}" data-live-age="${escapeHtml(ts)}">${escapeHtml(utc(ts))}${age ? ` (${escapeHtml(age)})` : ""}</time>`;
 }
 
 function datasetLatestTs(doc) {
@@ -474,7 +789,9 @@ function datasetAgeSummary(label, doc, err, nowMs = Date.now()) {
 const state = {
   hours: DEFAULT_HOURS,
   taskId: "",
+  highlightNonce: "",
   hostId: "",
+  projectFilter: "",
   failureStage: "",
   failureCode: "",
   requestedFailureStage: "",
@@ -902,11 +1219,18 @@ function describeApiError(err, subject) {
 
 function renderTrace(traceDoc, traceError, options = {}) {
   const taskId = options.taskId ?? state.taskId;
+  const highlightNonce = options.highlightNonce ?? state.highlightNonce;
   const obs = options.observability ?? state.tasksDoc?.result?.observability ?? null;
   const windowDoc = options.windowDoc ?? state.tasksDoc?.window ?? null;
+  const testsPanel = renderTestsResult(
+    options.testsDoc ?? state.testsDoc,
+    options.testsError ?? state.testsError,
+    options.testsTarget ?? state.testsTarget,
+  );
 
   if (!taskId) {
-    return '<p class="muted">Click any task in <b>What failed, where, and why</b> or <b>Recent tasks</b>, or enter a task ID above to inspect its full 6-stage timeline.</p>'
+    return testsPanel
+      + '<p class="muted">Select any line in <b>Work health &amp; failures</b> or <b>Recent tasks</b>, or enter a task ID above to inspect its full 6-stage timeline, run nonces, and raw codes.</p>'
       + renderObservabilityBox(obs, {...timeRangeForTimeline([], windowDoc), tasksError: options.tasksError ?? state.tasksError});
   }
   if (traceError) {
@@ -917,10 +1241,10 @@ function renderTrace(traceDoc, traceError, options = {}) {
     const retryBtn = traceError.status === 503
       ? ' <button type="button" class="retry" data-retry-trace>Retry</button>'
       : "";
-    return `<div class="callout ${cls}" data-trace-error="${escapeHtml(traceError.status || "error")}">${escapeHtml(msg)}${retryBtn}</div>`;
+    return testsPanel + `<div class="callout ${cls}" data-trace-error="${escapeHtml(traceError.status || "error")}">${escapeHtml(msg)}${retryBtn}</div>`;
   }
   if (!traceDoc || !traceDoc.result) {
-    return '<p class="muted">Loading trace…</p>';
+    return testsPanel + '<p class="muted">Loading trace…</p>';
   }
   const r = traceDoc.result;
   const timeline = Array.isArray(r.timeline) ? r.timeline : [];
@@ -930,7 +1254,6 @@ function renderTrace(traceDoc, traceError, options = {}) {
   const prEntry = [...timeline].reverse().find(item => item.repo && item.pr !== undefined && item.pr !== null) || null;
   const firstRepo = r.prs?.[0]?.repo || prEntry?.repo || [...timeline].reverse().find(item => item.repo)?.repo || null;
   const firstPr = r.prs?.[0]?.number ?? prEntry?.pr ?? null;
-  // Bind traceId strictly to events owned by the selected task (never a joined reviewer/CI trace).
   const ownSettlementTrace = [...timeline].reverse().find(
     item => item.task_id === r.task_id && item.event_type === "task.settled" && item.trace_id,
   )?.trace_id || null;
@@ -941,7 +1264,7 @@ function renderTrace(traceDoc, traceError, options = {}) {
   const summaryBadge = r.failed_stage
     ? `<span class="badge bad">Failed stage: ${escapeHtml(STAGE_LABELS[r.failed_stage] || r.failed_stage)}</span>`
     : unknownStages.length
-      ? `<span class="badge warn">Unknown stages: ${escapeHtml(unknownStages.join(", "))}</span>`
+      ? `<span class="badge unk">Unknown stages: ${escapeHtml(unknownStages.join(", "))}</span>`
       : '<span class="badge ok">No failed stage observed</span>';
 
   const meta = `<div class="meta-strip">`
@@ -949,6 +1272,7 @@ function renderTrace(traceDoc, traceError, options = {}) {
     + `<span class="badge ${isPrivate ? "info" : "muted"}">${isPrivate ? "private" : "public"}</span>`
     + `<span class="badge muted">caller: ${escapeHtml(traceDoc.caller_scope || "unknown")}</span>`
     + summaryBadge
+    + (highlightNonce ? `<span class="badge info">selected attempt: ${escapeHtml(shortSha(highlightNonce))}</span>` : "")
     + (firstRepo ? `<span>Repo: <b>${escapeHtml(firstRepo)}${firstPr !== null ? `#${escapeHtml(firstPr)}` : ""}</b></span>` : "")
     + (traceId ? `<span>Trace: <span class="mono">${escapeHtml(traceId)}</span></span>` : "")
     + `</div>`;
@@ -970,13 +1294,15 @@ function renderTrace(traceDoc, traceError, options = {}) {
     const spanText = entry.trace_id
       ? `${entry.trace_id.slice(0, 12)}…${entry.span_id ? ` / ${entry.span_id}` : ""}`
       : "—";
+    const isSelectedAttempt = Boolean(highlightNonce && entry.run_nonce === highlightNonce);
+    const detailsHtml = (isSelectedAttempt ? '<span class="badge info">selected attempt</span> ' : "") + renderEntryDetails(entry);
     return [
       text(tsText),
       text(entry.host_id || "unknown"),
       text(STAGE_LABELS[entry.stage] || entry.stage),
       td(`<span class="mono">${escapeHtml(entry.event_type)}</span>`),
       td(outcomeBadge(entry.outcome)),
-      td(renderEntryDetails(entry)),
+      td(detailsHtml),
       td(`<span class="mono" title="${escapeHtml([entry.trace_id, entry.span_id].filter(Boolean).join(" / "))}">${escapeHtml(spanText)}</span>`),
     ];
   });
@@ -999,7 +1325,7 @@ function renderTrace(traceDoc, traceError, options = {}) {
     + pipelineHtml
     + obsHtml
     + timelineHtml
-    + renderTestsResult(options.testsDoc ?? state.testsDoc, options.testsError ?? state.testsError, options.testsTarget ?? state.testsTarget)
+    + testsPanel
     + renderTriggersSubpanel(options.triggersDoc ?? state.triggersDoc, options.triggersError ?? state.triggersError, firstRepo, firstPr)
     + renderTaskCapacitySubpanel(options.taskCapacityDoc ?? state.taskCapacityDoc, options.taskCapacityError ?? state.taskCapacityError);
 }
@@ -1171,94 +1497,344 @@ function failureCodeOf(item) {
   return stage ? `${stage}:${raw}` : String(raw);
 }
 
-function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter = {}) {
-  if (errorsError) {
-    return `<div class="callout bad">${escapeHtml(describeApiError(errorsError, "Errors"))}</div>`;
+// ---- Morning Edition health view helpers (A–F) ----
+
+function liveTokenState(tf, nowMs = Date.now()) {
+  if (!tf || typeof tf !== "object") {
+    return {
+      state: "unknown",
+      costState: "unknown",
+      ageS: null,
+      boundS: null,
+      observedAt: null,
+      reason: "token_freshness_unavailable",
+      copy: {
+        title: "Token usage readings are stale",
+        meaning: "Token usage data has not been updated in time.",
+        next_step: "The infrastructure lane checks the usage collector and restores reporting.",
+        owner: "Infrastructure lane",
+      },
+    };
   }
-  if (!errorsDoc || !errorsDoc.result) return '<p class="muted">Loading…</p>';
+  const boundS = typeof tf.stale_after_s === "number" && Number.isFinite(tf.stale_after_s) ? tf.stale_after_s : 420;
+  const copy = tf.alert_copy || {
+    title: "Token usage readings are stale",
+    meaning: "Token usage data has not been updated in time.",
+    next_step: "The infrastructure lane checks the usage collector and restores reporting.",
+    owner: "Infrastructure lane",
+  };
+  const dt = toDate(tf.observed_at);
+  const liveAgeS = dt ? Math.max(0, (nowMs - dt.getTime()) / 1000) : (typeof tf.age_s === "number" ? tf.age_s : null);
+  let effState = tf.state || "unknown";
+  let reason = tf.reason || null;
+  if (tf.alert_firing === true) {
+    effState = "stale";
+    reason = "token_data_stale_alert";
+  } else if (liveAgeS === null) {
+    effState = effState === "stale" ? "stale" : "unknown";
+    reason = reason || "snapshot_not_recorded";
+  } else if (liveAgeS > boundS) {
+    effState = "stale";
+    reason = "snapshot_stale";
+  }
+  const costState = effState === "fresh" ? "available" : "unknown";
+  return {state: effState, costState, ageS: liveAgeS, boundS, observedAt: tf.observed_at || null, reason, copy};
+}
+
+function liveAlertsState(al, nowMs = Date.now()) {
+  if (!al || typeof al !== "object") {
+    return {status: "unknown", reason: "alerts_unavailable", ageS: null, boundS: 60, observedAt: null, alerts: []};
+  }
+  const boundS = typeof al.stale_after_s === "number" && Number.isFinite(al.stale_after_s) ? al.stale_after_s : 60;
+  const dt = toDate(al.observed_at);
+  const ageS = dt ? Math.max(0, (nowMs - dt.getTime()) / 1000) : null;
+  let status = al.status || "unknown";
+  let reason = al.reason || null;
+  if (status === "ok" && (ageS === null || ageS > boundS)) {
+    status = "stale";
+    reason = "alerts_stale";
+  }
+  const alerts = Array.isArray(al.alerts) ? al.alerts : [];
+  return {status, reason, ageS, boundS, observedAt: al.observed_at || null, alerts};
+}
+
+function projectKeyForRow(row) {
+  const proj = row?.project;
+  if (!proj || typeof proj !== "object") return "__unknown";
+  if (proj.key) return proj.key;
+  if (proj.status === "private") return "__private";
+  if (proj.status === "withheld") return "__withheld";
+  return "__unknown";
+}
+
+function matchesProjectFilter(row, projectFilter) {
+  if (!projectFilter) return true;
+  return projectKeyForRow(row) === projectFilter;
+}
+
+function renderDrillButton(row, label = "Open attempt timeline") {
+  const drill = row?.drill || {};
+  if (drill.task_id) {
+    const nonceAttr = drill.run_nonce ? ` data-select-nonce="${escapeHtml(drill.run_nonce)}"` : "";
+    return `<button type="button" class="retry" data-select-task="${escapeHtml(drill.task_id)}"${nonceAttr}>${escapeHtml(label)}</button>`;
+  }
+  if ((drill.event_type === "ci.result" || drill.event_type === "merge_group.result") && drill.repo && drill.run_id != null && validPositiveInt(drill.run_attempt)) {
+    return `<button type="button" class="retry" data-inspect-tests data-repo="${escapeHtml(drill.repo)}" data-run-id="${escapeHtml(drill.run_id)}" data-run-attempt="${escapeHtml(drill.run_attempt)}">Inspect failing tests</button>`;
+  }
+  return '<span class="muted">No direct task link recorded</span>';
+}
+
+function renderProjectLabel(project) {
+  const name = project?.name || "Project unknown";
+  const accent = typeof project?.accent === "string" && HEX_ACCENT_RE.test(project.accent) ? project.accent : null;
+  const style = accent ? ` style="border-left-color:${escapeHtml(accent)}"` : "";
+  const note = project?.note ? ` <span class="badge unk">${escapeHtml(project.note)}</span>` : "";
+  return `<span class="work-project"${style}>${escapeHtml(name)}</span>${note}`;
+}
+
+function renderWorkRow(row, options = {}, nowMs = Date.now()) {
+  const {variant = "failed"} = options;
+  const tone = variant === "failed" ? "attn" : variant === "recovered" ? "ok" : variant === "unknown" ? "unk" : "muted-row";
+  const statusBadge = variant === "failed"
+    ? `<span class="badge bad">${escapeHtml(row.stage_label || "Run")} failed</span>`
+    : variant === "recovered"
+      ? '<span class="badge ok">Recovered</span>'
+      : variant === "cancelled"
+        ? '<span class="badge muted">Cancelled on purpose</span>'
+        : '<span class="badge unk">Outcome unknown</span>';
+  const attemptsBadge = typeof row.attempts === "number" && row.attempts > 1
+    ? `<span class="badge muted">${escapeHtml(row.attempts)} attempts</span>`
+    : "";
+  const ownerText = row.owner ? row.owner : "Owner not recorded";
+  const causeClass = row.cause_known ? "" : "muted";
+  const recoveryLine = variant === "recovered" && row.recovery_plain
+    ? `<div><span class="work-fact-label">Recovery:</span><span class="ok">${escapeHtml(row.recovery_plain)}</span>${row.recovered_at ? ` (${liveTimeHtml(row.recovered_at, nowMs)})` : ""}</div>`
+    : "";
+  return `<li class="work-row ${tone}">`
+    + `<div class="work-row-top">`
+    + `<div class="work-title-wrap">${renderProjectLabel(row.project)}<span class="work-summary">${escapeHtml(row.work_summary || "Recorded work item")}</span>${statusBadge}${attemptsBadge}</div>`
+    + `<span class="work-time">${liveTimeHtml(row.ts, nowMs)}</span>`
+    + `</div>`
+    + `<div class="work-facts">`
+    + `<div><span class="work-fact-label">Seen:</span><span>${escapeHtml(row.symptom || "Outcome unavailable")}</span></div>`
+    + `<div><span class="work-fact-label">Cause:</span><span class="${causeClass}">${escapeHtml(row.cause_plain || "Cause unknown")}</span></div>`
+    + `<div><span class="work-fact-label">Who looks at it:</span><span>${escapeHtml(ownerText)}</span></div>`
+    + recoveryLine
+    + `</div>`
+    + `<div class="work-row-foot">`
+    + `<span><b>Next check:</b> ${escapeHtml(row.next_check || "Open the attempt timeline.")}</span>`
+    + renderDrillButton(row)
+    + `</div>`
+    + `</li>`;
+}
+
+function renderRefusedRow(row, nowMs = Date.now()) {
+  const startedBadge = row.started_later
+    ? '<span class="badge ok">Started later</span>'
+    : '<span class="badge warn">Not started</span>';
+  const triesBadge = `<span class="badge muted">${escapeHtml(row.tries)} ${row.tries === 1 ? "try" : "tries"}</span>`;
+  const reasonsSummary = Array.isArray(row.reasons_plain) && row.reasons_plain.length
+    ? row.reasons_plain.map(r => (r.count > 1 ? `${r.label} (${r.count})` : r.label)).join("; ")
+    : (row.cause_plain || "Start check refused the task");
+  const ownerText = row.owner ? row.owner : "Owner not recorded";
+  return `<li class="work-row ${row.started_later ? "muted-row" : "attn"}">`
+    + `<div class="work-row-top">`
+    + `<div class="work-title-wrap">${renderProjectLabel(row.project)}<span class="work-summary">${escapeHtml(row.work_summary || "Recorded task")}</span>${startedBadge}${triesBadge}</div>`
+    + `<span class="work-time">${liveTimeHtml(row.ts, nowMs)}</span>`
+    + `</div>`
+    + `<div class="work-facts">`
+    + `<div><span class="work-fact-label">Why not started:</span><span>${escapeHtml(reasonsSummary)}</span></div>`
+    + `<div><span class="work-fact-label">Who looks at it:</span><span>${escapeHtml(ownerText)}</span></div>`
+    + (row.started_later && row.started_later_at ? `<div><span class="work-fact-label">Started later:</span><span>${liveTimeHtml(row.started_later_at, nowMs)}</span></div>` : "")
+    + `</div>`
+    + `<div class="work-row-foot">`
+    + `<span><b>Next check:</b> ${escapeHtml(row.next_check || "Check host room before retrying.")}</span>`
+    + renderDrillButton(row, "Open timeline")
+    + `</div>`
+    + `</li>`;
+}
+
+function renderReportingFaultsSection(mon, errorsDoc, nowMs = Date.now()) {
+  const token = liveTokenState(mon.token_freshness, nowMs);
+  const alerts = liveAlertsState(mon.reporting_alerts, nowMs);
+  const missingTraces = mon.missing_traces || {};
+  const unknownRows = (Array.isArray(mon.unknown_outcomes) ? mon.unknown_outcomes : [])
+    .filter(r => matchesProjectFilter(r, state.projectFilter));
+  const logIncomplete = errorsDoc?.denominators?.log_complete === false;
+
+  // Token & cost freshness card (C: never infer freshness from absence of alert!)
+  const tokenBadge = token.state === "fresh"
+    ? '<span class="badge ok">Fresh</span>'
+    : token.state === "stale"
+      ? '<span class="badge warn">Stale</span>'
+      : '<span class="badge unk">Unknown</span>';
+  const tokenAgeLine = token.observedAt
+    ? `Source: model_stats:token_snapshot · Observed ${liveTimeHtml(token.observedAt, nowMs)} (freshness bound ${Math.round(token.boundS / 60)}m)`
+    : `Source: model_stats:token_snapshot · Observation time unknown (freshness bound ${Math.round(token.boundS / 60)}m)`;
+  let tokenBody;
+  if (token.state === "fresh") {
+    tokenBody = `<p>Token readings are fresh; cost figures are available.</p>`
+      + `<p class="muted">Verified from snapshot age, not from the absence of an alert.</p>`;
+  } else if (token.state === "stale") {
+    tokenBody = `<p><b>${escapeHtml(token.copy.title)}</b> — ${escapeHtml(token.copy.meaning)}</p>`
+      + `<p><b>Cost:</b> unknown (token data is stale).</p>`
+      + `<p><b>Who looks at it:</b> ${escapeHtml(token.copy.owner || "Infrastructure lane")}. ${escapeHtml(token.copy.next_step || "")}</p>`;
+  } else {
+    tokenBody = `<p><b>Cost:</b> unknown — token snapshot age is not recorded.</p>`
+      + `<p>The absence of an alert is never read as proof that data is fresh.</p>`
+      + `<p><b>Who looks at it:</b> ${escapeHtml(token.copy.owner || "Infrastructure lane")}. ${escapeHtml(token.copy.next_step || "")}</p>`;
+  }
+  const tokenCard = `<div class="fault-card ${token.state === "fresh" ? "ok" : token.state === "stale" ? "warn" : ""}" data-token-state="${escapeHtml(token.state)}">`
+    + `<h4>Token &amp; cost reporting ${tokenBadge}</h4>`
+    + `<p class="source-meta">${tokenAgeLine}</p>`
+    + tokenBody
+    + `</div>`;
+
+  // Trace & telemetry completeness card
+  const mCount = typeof missingTraces.missing === "number" ? missingTraces.missing : null;
+  const tRuns = typeof missingTraces.total_started_runs === "number" ? missingTraces.total_started_runs : null;
+  const uTotal = typeof mon.unknown_outcomes_total === "number" ? mon.unknown_outcomes_total : unknownRows.length;
+  const traceTone = logIncomplete ? "warn" : (uTotal > 0 || (mCount !== null && mCount > 0)) ? "" : "ok";
+  const traceBadge = logIncomplete
+    ? '<span class="badge warn">Log incomplete</span>'
+    : (uTotal > 0 || (mCount !== null && mCount > 0))
+      ? '<span class="badge unk">Gaps recorded</span>'
+      : '<span class="badge ok">Complete</span>';
+  const traceCard = `<div class="fault-card ${traceTone}">`
+    + `<h4>Telemetry log &amp; trace coverage ${traceBadge}</h4>`
+    + `<p><b>Missing traces:</b> ${mCount !== null && tRuns !== null ? `${escapeHtml(mCount.toLocaleString())} of ${escapeHtml(tRuns.toLocaleString())} started runs have no trace ID recorded.` : "Unknown."}</p>`
+    + `<p><b>Unclassified outcomes:</b> ${escapeHtml(String(uTotal))} event${uTotal === 1 ? "" : "s"} could not be classified.</p>`
+    + (logIncomplete ? '<p class="warn">The event log dropped records in this window; counts are observed only.</p>' : "")
+    + `<p class="muted">Measuring faults stay separate from failed work.</p>`
+    + `</div>`;
+
+  // Unrelated infrastructure, disk & reporting alerts card
+  const alertTone = alerts.status === "ok" ? (alerts.alerts.length ? "warn" : "ok") : "";
+  const alertBadge = alerts.status === "ok"
+    ? (alerts.alerts.length ? `<span class="badge warn">${escapeHtml(alerts.alerts.length)} active</span>` : '<span class="badge ok">None firing</span>')
+    : `<span class="badge unk">${escapeHtml(alerts.status === "stale" ? "Stale" : "Unknown")}</span>`;
+  const alertsAgeLine = alerts.observedAt
+    ? `Source: alertmanager:v2 · Checked ${liveTimeHtml(alerts.observedAt, nowMs)} (bound ${Math.round(alerts.boundS)}s)`
+    : "Source: alertmanager:v2 · Observation time unknown";
+  let alertsBody;
+  if (alerts.status !== "ok") {
+    alertsBody = `<p>Active alerts are <b>unknown</b> (${escapeHtml(String(alerts.reason || "unavailable").replaceAll("_", " "))}). Never read as no alerts firing.</p>`;
+  } else if (!alerts.alerts.length) {
+    alertsBody = '<p>No unrelated reporting or infrastructure alerts are firing.</p>';
+  } else {
+    alertsBody = `<ul class="work-list">${alerts.alerts.map(a =>
+      `<li class="work-row muted-row">`
+      + `<div class="work-row-top"><div class="work-title-wrap"><span class="work-summary">${escapeHtml(a.title || "Unrecognized alert")}</span>`
+      + (a.subject ? `<span class="badge info">${escapeHtml(a.subject)}</span>` : "")
+      + `<span class="badge ${a.severity === "critical" ? "bad" : a.severity === "warning" ? "warn" : "muted"}">${escapeHtml(a.severity || "unknown")}</span></div>`
+      + `<span class="work-time">${a.starts_at ? `Since ${liveTimeHtml(a.starts_at, nowMs)}` : "Start time unknown"}</span></div>`
+      + `<div class="work-facts"><div><span>${escapeHtml(a.meaning || "No public description recorded.")}</span></div>`
+      + `<div><span class="work-fact-label">Who looks at it:</span><span>${escapeHtml(a.owner || "Owner not recorded")}</span></div></div>`
+      + `<div class="work-row-foot"><span><b>Next check:</b> ${escapeHtml(a.next_step || "Check alert status.")}</span></div>`
+      + `</li>`,
+    ).join("")}</ul>`;
+  }
+  const alertsBlock = `<div class="fault-card ${alertTone}" data-alerts-state="${escapeHtml(alerts.status)}">`
+    + `<h4>Unrelated reporting &amp; infrastructure alerts ${alertBadge}</h4>`
+    + `<p class="source-meta">${alertsAgeLine} · Concurrent alerts do not establish cause of work failures.</p>`
+    + alertsBody
+    + `</div>`;
+
+  const unknownListHtml = unknownRows.length
+    ? `<details class="fold-section" data-details-key="unknown-outcomes" open><summary>Unclassified outcomes (${escapeHtml(unknownRows.length)})</summary>`
+      + `<ul class="work-list">${unknownRows.map(row => renderWorkRow(row, {variant: "unknown"}, nowMs)).join("")}</ul></details>`
+    : "";
+
+  return `<div class="health-group" id="reporting-faults">`
+    + `<div class="health-group-head"><h3>Faults in measuring and reporting</h3><span class="muted">Kept separate from failed work</span></div>`
+    + `<div class="fault-grid">${tokenCard}${traceCard}</div>`
+    + alertsBlock
+    + unknownListHtml
+    + `</div>`;
+}
+
+function renderStageTimingSection(st, nowMs = Date.now()) {
+  if (!st || typeof st !== "object") {
+    return '<div class="health-group" id="stage-timing"><div class="health-group-head"><h3>Time per stage for delivered work</h3></div><p class="muted">Stage timing unavailable.</p></div>';
+  }
+  const delivered = typeof st.delivered_tasks === "number" ? st.delivered_tasks : null;
+  const complete = typeof st.complete_splits === "number" ? st.complete_splits : null;
+  const unknownSplits = typeof st.unknown_splits === "number"
+    ? st.unknown_splits
+    : (delivered !== null && complete !== null ? delivered - complete : null);
+  const landed = typeof st.landed_prs === "number" ? st.landed_prs : null;
+  const unmatched = typeof st.unmatched_landed_prs === "number" ? st.unmatched_landed_prs : null;
+  const legacy = typeof st.legacy_unclassified_runs === "number" ? st.legacy_unclassified_runs : 0;
+
+  const src = formatSourceList([st]);
+  const latestTs = datasetLatestTs(st);
+  const metaParts = [`Source: ${src}`];
+  if (typeof st.considered === "number") metaParts.push(`Settlements considered: ${st.considered.toLocaleString()}`);
+  metaParts.push(latestTs ? `Latest event: ${utc(latestTs)} (${ageFromTimestamp(latestTs, nowMs) || ""})` : "Event age unknown");
+  const metaHtml = `<p class="source-meta">${escapeHtml(metaParts.join(" · "))}</p>`;
+
+  if (delivered === 0) {
+    return `<div class="health-group" id="stage-timing">`
+      + `<div class="health-group-head"><h3>Time per stage for delivered work</h3><span class="badge muted">0 delivered tasks</span></div>`
+      + metaHtml
+      + `<p class="muted">No delivered tasks in this window (0 complete stage splits; ${escapeHtml(landed ?? "unknown")} landed PRs${unmatched ? `, ${escapeHtml(unmatched)} unmatched` : ""}).</p>`
+      + `</div>`;
+  }
+
+  const tiles = [
+    {label: "Queue", block: st.stages?.queue, hint: "Merge-queue wait inside execution"},
+    {label: "Writing & other execution", block: st.stages?.authoring_other, hint: "Time not spent in queue, review or CI"},
+    {label: "Review", block: st.stages?.review, hint: "Independent review rounds"},
+    {label: "CI (non-overlapping)", block: st.stages?.ci, hint: "CI time after excluding review/queue overlap"},
+    {label: "Concurrent overlap avoided", block: st.overlap, hint: "Review and CI running together, counted once"},
+    {label: "Outside execution", block: st.outside_execution, hint: "Admission, setup and closeout not covered by execution"},
+  ];
+  const tileHtml = tiles.map(item => {
+    const b = item.block || {};
+    const p50 = formatDurationShort(b.p50_s);
+    const p95 = formatDurationShort(b.p95_s);
+    const denomNote = typeof b.known === "number"
+      ? `n=${b.known}${b.unknown ? ` · ${b.unknown} unknown` : ""}`
+      : "denominator unknown";
+    return `<div class="stage-tile">`
+      + `<div class="stage-tile-name">${escapeHtml(item.label)}</div>`
+      + `<div class="stage-tile-val">${escapeHtml(p50)} <small class="muted" style="font-size:12px;font-weight:400">median</small></div>`
+      + `<div class="stage-tile-sub">p95 ${escapeHtml(p95)} · ${escapeHtml(denomNote)}</div>`
+      + `<div class="stage-tile-sub">${escapeHtml(item.hint)}</div>`
+      + `</div>`;
+  }).join("");
+
+  const denomParts = [];
+  if (complete !== null && delivered !== null) {
+    denomParts.push(`Based on ${complete.toLocaleString()} of ${delivered.toLocaleString()} delivered tasks with complete stage splits`);
+  }
+  if (unknownSplits && unknownSplits > 0) denomParts.push(`${unknownSplits.toLocaleString()} tasks have incomplete or unknown spans`);
+  if (landed !== null) denomParts.push(`${landed.toLocaleString()} landed PRs${unmatched ? ` (${unmatched.toLocaleString()} unmatched)` : ""}`);
+  if (legacy > 0) denomParts.push(`${legacy.toLocaleString()} legacy unclassified runs`);
+
+  return `<div class="health-group" id="stage-timing">`
+    + `<div class="health-group-head"><h3>Time per stage for delivered work</h3><span class="badge info">${escapeHtml(complete ?? "unknown")} of ${escapeHtml(delivered ?? "unknown")} complete</span></div>`
+    + metaHtml
+    + `<p class="muted">${escapeHtml(denomParts.join(" · "))}. Concurrent review and CI are never counted twice.</p>`
+    + `<div class="stage-grid">${tileHtml}</div>`
+    + `</div>`;
+}
+
+function renderRawBreakdownDetails(errorsDoc, capacityDoc, capacityError, filter = {}) {
   const errRes = errorsDoc.result;
   const capRes = capacityDoc?.result || null;
   const serverFilter = errRes.filter && typeof errRes.filter === "object" ? errRes.filter : null;
   const filterError = filter.error !== undefined ? filter.error : state.errorsFilterError;
-  const appliedStage = filter.stage !== undefined
+  const filterStage = filter.stage !== undefined
     ? filter.stage
     : (serverFilter ? (serverFilter.stage || "") : (state.failureStage || ""));
-  const appliedCode = filter.code !== undefined
+  const filterCode = filter.code !== undefined
     ? filter.code
     : (serverFilter ? (serverFilter.failure_code || "") : (state.failureCode || ""));
-  const filterStage = appliedStage;
-  const filterCode = appliedCode;
-
-  const totalFailures = totalFailureCount(errRes);
-  const stageEntries = Object.entries(errRes.failures_by_stage || {})
-    .filter(([, v]) => typeof v === "number" && Number.isFinite(v))
-    .sort((a, b) => b[1] - a[1]);
-  const topStage = stageEntries[0];
-  const codeEntries = Object.entries(errRes.failures_by_code || {})
-    .filter(([, v]) => typeof v === "number" && Number.isFinite(v))
-    .sort((a, b) => b[1] - a[1]);
-  const topCode = codeEntries[0];
-
-  const unknownTotal = sumNumericValues(errRes.unknown_by_stage);
-  const topUnknownReason = Object.entries(errRes.unknown_by_reason || {})
-    .filter(([, v]) => typeof v === "number" && Number.isFinite(v))
-    .sort((a, b) => b[1] - a[1])[0];
-
-  const capKnown = Boolean(capRes && capRes.state !== "unknown" && typeof capRes.constraint_recorded === "number");
-  const tasksTotal = state.tasksDoc?.result?.total_tasks;
-  const delegatedVal = typeof errRes.delegated === "number" && Number.isFinite(errRes.delegated) ? errRes.delegated : null;
   const coverage = errorsWindowCoverage(errorsDoc);
   const coverageMissing = coverage.missing;
-
-  const failCardTone = (totalFailures === null || coverageMissing)
-    ? "warn"
-    : totalFailures > 0 ? "bad" : (coverage.partial ? "warn" : "ok");
-  const failCardVal = formatWindowCount(totalFailures, coverage);
-  const failCardSub = coverageMissing
-    ? "Telemetry coverage unknown (no events in window, log incomplete)"
-    : topStage
-      ? `Top stage: ${escapeHtml(STAGE_LABELS[topStage[0]] || topStage[0])} (${escapeHtml(topStage[1])})${coverage.partial ? " · log incomplete" : ""}`
-      : (totalFailures === 0 ? (coverage.partial ? "Observed only — telemetry log incomplete" : "No failures observed") : "Stage breakdown unavailable");
-
-  const unknownCardTone = (unknownTotal === null || coverageMissing || coverage.partial || unknownTotal > 0) ? "warn" : "ok";
-  const unknownCardVal = formatWindowCount(unknownTotal, coverage);
-  const unknownCardSub = coverageMissing
-    ? "Telemetry coverage unknown (no events in window, log incomplete)"
-    : topUnknownReason
-      ? `Top reason: ${escapeHtml(topUnknownReason[0])} (${escapeHtml(topUnknownReason[1])})${coverage.partial ? " · log incomplete" : ""}`
-      : (unknownTotal === 0 ? (coverage.partial ? "Observed only — telemetry log incomplete" : "All outcomes classified") : "Reason unavailable");
-
-  const topCauseVal = topCode
-    ? escapeHtml(topCode[0])
-    : (coverageMissing ? "unknown" : coverage.partial ? "unknown (log incomplete)" : (totalFailures === 0 ? "None" : "unknown"));
-  const topCauseSub = topCode
-    ? `${escapeHtml(topCode[1])} occurrence${topCode[1] === 1 ? "" : "s"}${coverage.partial ? " (observed)" : ""}`
-    : (coverageMissing
-      ? "Telemetry coverage unknown"
-      : (typeof tasksTotal === "number" ? `${escapeHtml(tasksTotal.toLocaleString())} tasks in window` : "Task total unknown"));
-
-  const kpiStrip = `<div class="kpi-strip">`
-    + `<div class="kpi-card ${failCardTone}">`
-    + `<div class="kpi-label">Failures in window</div>`
-    + `<div class="kpi-val">${escapeHtml(failCardVal)}</div>`
-    + `<div class="kpi-sub">${failCardSub}</div>`
-    + `</div>`
-    + `<div class="kpi-card ${!capKnown ? "warn" : capRes.constraint_recorded > 0 ? "warn" : "ok"}">`
-    + `<div class="kpi-label">Admission refusals</div>`
-    + `<div class="kpi-val">${escapeHtml(capKnown ? capRes.constraint_recorded.toLocaleString() : "unknown")}</div>`
-    + `<div class="kpi-sub">${capKnown && typeof capRes.settlements === "number" ? `of ${escapeHtml(capRes.settlements.toLocaleString())} settlements` : (capacityError ? "Capacity endpoint unavailable" : "No settlements observed")}</div>`
-    + `</div>`
-    + `<div class="kpi-card ${unknownCardTone}">`
-    + `<div class="kpi-label">Unknown outcomes</div>`
-    + `<div class="kpi-val">${escapeHtml(unknownCardVal)}</div>`
-    + `<div class="kpi-sub">${unknownCardSub}</div>`
-    + `</div>`
-    + `<div class="kpi-card">`
-    + `<div class="kpi-label">Top failure cause</div>`
-    + `<div class="kpi-val" style="font-size:15px">${topCauseVal}</div>`
-    + `<div class="kpi-sub">${topCauseSub}</div>`
-    + `</div>`
-    + `</div>`;
+  const totalFailures = totalFailureCount(errRes);
+  const delegatedVal = typeof errRes.delegated === "number" && Number.isFinite(errRes.delegated) ? errRes.delegated : null;
 
   let capCard;
   const capMeta = capacityDoc ? renderSourceMeta(capacityDoc) : "";
@@ -1383,7 +1959,7 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter
     : `Recent ${serverFiltered ? "matching " : ""}failures (${headingCountText})`;
   const rows = visibleFailures.map(item => {
     const taskCell = item.task_id
-      ? td(`<button type="button" class="link-btn mono" data-select-task="${escapeHtml(item.task_id)}">${escapeHtml(item.task_id)}</button>`)
+      ? td(`<button type="button" class="link-btn mono" data-select-task="${escapeHtml(item.task_id)}"${item.run_nonce ? ` data-select-nonce="${escapeHtml(item.run_nonce)}"` : ""}>${escapeHtml(item.task_id)}</button>`)
       : text(null, "muted");
     return [
       text(utc(item.ts)),
@@ -1394,15 +1970,229 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter
       td(renderEntryDetails(item)),
     ];
   });
-  return renderSourceMeta(errorsDoc, [], Date.now(), "Failures")
-    + renderLogCompletenessNote(errorsDoc)
-    + kpiStrip
+
+  const keepOpen = Boolean(hasFilter || filterError);
+  return `<div class="health-group">`
+    + `<details class="fold-section" data-details-key="raw-breakdown"${keepOpen ? " open" : ""}>`
+    + `<summary>Technical event breakdown, raw codes &amp; filters (drill-down)</summary>`
     + cards
     + `<h3>${escapeHtml(heading)}</h3>`
     + truncatedNote
     + filterBar
     + filterErrorBanner
-    + table(["Time (UTC)", "Server", "Stage", "Event", "Task", "Details"], rows, true);
+    + `<div class="table-scroll">${table(["Time (UTC)", "Server", "Stage", "Event", "Task", "Details"], rows, true)}</div>`
+    + `</details></div>`;
+}
+
+function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter = {}, nowMs = Date.now()) {
+  if (errorsError) {
+    return `<div class="callout bad">${escapeHtml(describeApiError(errorsError, "Work health"))}</div>`;
+  }
+  if (!errorsDoc || !errorsDoc.result) return '<p class="muted">Loading…</p>';
+  const errRes = errorsDoc.result;
+  const mon = errRes.monitor && typeof errRes.monitor === "object" ? errRes.monitor : null;
+  const coverage = errorsWindowCoverage(errorsDoc);
+  const coverageMissing = coverage.missing;
+
+  // Fallback for callers/tests passing a raw legacy errorsDoc without view=monitor projection.
+  if (!mon) {
+    const totalFailures = totalFailureCount(errRes);
+    const unknownTotal = sumNumericValues(errRes.unknown_by_stage);
+    const failCardTone = (totalFailures === null || coverageMissing)
+      ? "warn"
+      : totalFailures > 0 ? "bad" : (coverage.partial ? "warn" : "ok");
+    const unknownCardTone = (unknownTotal === null || coverageMissing || coverage.partial || unknownTotal > 0) ? "warn" : "ok";
+    const failCardSub = coverageMissing
+      ? "Telemetry coverage unknown (no events in window, log incomplete)"
+      : (totalFailures === 0 ? (coverage.partial ? "Observed only — telemetry log incomplete" : "No failures observed") : "Raw failure events");
+    const unknownCardSub = coverageMissing
+      ? "Telemetry coverage unknown (no events in window, log incomplete)"
+      : (unknownTotal === 0 ? (coverage.partial ? "Observed only — telemetry log incomplete" : "All outcomes classified") : "Unclassified outcomes");
+    const kpi = `<div class="kpi-strip">`
+      + `<div class="kpi-card ${failCardTone}"><div class="kpi-label">Failures in window</div><div class="kpi-val">${escapeHtml(formatWindowCount(totalFailures, coverage))}</div><div class="kpi-sub">${escapeHtml(failCardSub)}</div></div>`
+      + `<div class="kpi-card ${unknownCardTone}"><div class="kpi-label">Unknown outcomes</div><div class="kpi-val">${escapeHtml(formatWindowCount(unknownTotal, coverage))}</div><div class="kpi-sub">${escapeHtml(unknownCardSub)}</div></div>`
+      + `</div>`;
+    return renderSourceMeta(errorsDoc, [], nowMs, "Failures")
+      + renderLogCompletenessNote(errorsDoc)
+      + kpi
+      + renderRawBreakdownDetails(errorsDoc, capacityDoc, capacityError, filter);
+  }
+
+  const projFilter = state.projectFilter || "";
+  const allFailed = Array.isArray(mon.failed_work) ? mon.failed_work : [];
+  const allRecovered = Array.isArray(mon.recovered_work) ? mon.recovered_work : [];
+  const allRefused = Array.isArray(mon.refused_starts) ? mon.refused_starts : [];
+  const allCancelled = Array.isArray(mon.cancelled_work) ? mon.cancelled_work : [];
+
+  const failedRows = allFailed.filter(r => matchesProjectFilter(r, projFilter));
+  const recoveredRows = allRecovered.filter(r => matchesProjectFilter(r, projFilter));
+  const refusedRows = allRefused.filter(r => matchesProjectFilter(r, projFilter));
+  const cancelledRows = allCancelled.filter(r => matchesProjectFilter(r, projFilter));
+
+  const failedCount = projFilter ? failedRows.length : (mon.failed_work_total ?? failedRows.length);
+  const recoveredCount = projFilter ? recoveredRows.length : (mon.recovered_work_total ?? recoveredRows.length);
+  const refusedTasksCount = projFilter ? refusedRows.length : (mon.refused_tasks_total ?? refusedRows.length);
+  const refusedTriesCount = projFilter
+    ? refusedRows.reduce((acc, r) => acc + (r.tries || 0), 0)
+    : (mon.refused_tries_total ?? refusedRows.reduce((acc, r) => acc + (r.tries || 0), 0));
+  const refusedStartedCount = projFilter
+    ? refusedRows.filter(r => r.started_later).length
+    : (mon.refused_started_later_total ?? refusedRows.filter(r => r.started_later).length);
+  const cancelledCount = projFilter ? cancelledRows.length : (mon.cancelled_work_total ?? cancelledRows.length);
+
+  const token = liveTokenState(mon.token_freshness, nowMs);
+  const alerts = liveAlertsState(mon.reporting_alerts, nowMs);
+  const unknownOutcomesCount = mon.unknown_outcomes_total ?? 0;
+  const missingTracesCount = mon.missing_traces?.missing ?? 0;
+  const reportingFaultSignals = (unknownOutcomesCount > 0 ? 1 : 0)
+    + (missingTracesCount > 0 ? 1 : 0)
+    + (token.state !== "fresh" ? 1 : 0)
+    + (coverage.incomplete ? 1 : 0)
+    + (alerts.status !== "ok" || alerts.alerts.length > 0 ? 1 : 0);
+
+  const windowText = formatWindowLabel(state.hours);
+  let headline;
+  if (coverageMissing) {
+    headline = `Work failure count is unknown for the last ${windowText} (telemetry log incomplete).`;
+  } else if (failedCount === 0) {
+    headline = coverage.partial
+      ? `No started work failures observed in the last ${windowText} (log incomplete).`
+      : `No started work failed in the last ${windowText}.`;
+  } else {
+    headline = `${failedCount.toLocaleString()} ${failedCount === 1 ? "piece" : "pieces"} of work failed in the last ${windowText}${coverage.partial ? " (observed)" : ""}.`;
+  }
+
+  const subParts = [];
+  if (recoveredCount > 0) subParts.push(`${recoveredCount.toLocaleString()} recovered on a later attempt`);
+  if (refusedTasksCount > 0) {
+    subParts.push(`${refusedTasksCount.toLocaleString()} ${refusedTasksCount === 1 ? "task" : "tasks"} not started (${refusedTriesCount.toLocaleString()} tries, ${refusedStartedCount.toLocaleString()} started later)`);
+  }
+  if (cancelledCount > 0) subParts.push(`${cancelledCount.toLocaleString()} cancelled on purpose`);
+  if (unknownOutcomesCount > 0) subParts.push(`${unknownOutcomesCount.toLocaleString()} unclassified outcome${unknownOutcomesCount === 1 ? "" : "s"}`);
+  if (token.state !== "fresh") subParts.push(`token cost reporting ${token.state}`);
+  const subLine = subParts.length ? subParts.join(" · ") + "." : "Refused starts, cancellations, and reporting faults are tracked apart below.";
+
+  const projConfigWarn = mon.projects?.status === "configuration_error"
+    ? `<div class="callout unk">Project configuration error (${escapeHtml(mon.projects.reason || "invalid")}); project attribution is unknown until fixed.</div>`
+    : "";
+
+  const leadLinks = `<nav class="lead-links" aria-label="Health sections">`
+    + `<a href="#failed-work">Failed work (${escapeHtml(formatWindowCount(failedCount, coverage))})</a>`
+    + `<a href="#refused-starts">Work not started (${escapeHtml(formatWindowCount(refusedTasksCount, coverage))})</a>`
+    + `<a href="#reporting-faults">Reporting faults</a>`
+    + `<a href="#stage-timing">Time per stage</a>`
+    + `</nav>`;
+
+  const leadHtml = `<div class="health-lead">`
+    + `<p class="health-headline">${escapeHtml(headline)}</p>`
+    + `<p class="health-sub">${escapeHtml(subLine)}</p>`
+    + leadLinks
+    + `</div>`;
+
+  const deliveredTasks = mon.stage_timing?.delivered_tasks;
+  const completeSplits = mon.stage_timing?.complete_splits;
+  const failTone = coverageMissing ? "unk" : failedCount > 0 ? "bad" : (coverage.partial ? "warn" : "ok");
+  const refTone = coverageMissing ? "unk" : (refusedTasksCount - refusedStartedCount) > 0 ? "warn" : "ok";
+  const faultTone = (token.state === "stale" || coverage.incomplete) ? "warn" : reportingFaultSignals > 0 ? "unk" : "ok";
+  const delivTone = typeof deliveredTasks === "number" ? "ok" : "unk";
+  const alertSub = alerts.status !== "ok"
+    ? `alerts ${alerts.status}`
+    : (alerts.alerts.length ? `${alerts.alerts.length} unrelated alert${alerts.alerts.length === 1 ? "" : "s"}` : "0 alerts");
+
+  const kpiStrip = `<div class="kpi-strip">`
+    + `<div class="kpi-card ${failTone}">`
+    + `<div class="kpi-label">Failed work</div>`
+    + `<div class="kpi-val">${escapeHtml(formatWindowCount(failedCount, coverage))}</div>`
+    + `<div class="kpi-sub">${escapeHtml(coverageMissing ? "Coverage unknown" : (recoveredCount ? `${recoveredCount} more recovered later` : "Started and did not deliver"))}</div>`
+    + `</div>`
+    + `<div class="kpi-card ${refTone}">`
+    + `<div class="kpi-label">Work not started</div>`
+    + `<div class="kpi-val">${escapeHtml(formatWindowCount(refusedTasksCount, coverage))}</div>`
+    + `<div class="kpi-sub">${escapeHtml(coverageMissing ? "Coverage unknown" : `${refusedTriesCount} tries · ${refusedStartedCount} started later`)}</div>`
+    + `</div>`
+    + `<div class="kpi-card ${faultTone}">`
+    + `<div class="kpi-label">Reporting faults</div>`
+    + `<div class="kpi-val">${escapeHtml(token.state === "fresh" ? String(unknownOutcomesCount) : `${unknownOutcomesCount} + token ${token.state}`)}</div>`
+    + `<div class="kpi-sub">${escapeHtml(`${missingTracesCount} missing traces · ${alertSub} · cost ${token.costState}`)}</div>`
+    + `</div>`
+    + `<div class="kpi-card ${delivTone}">`
+    + `<div class="kpi-label">Delivered work</div>`
+    + `<div class="kpi-val">${escapeHtml(typeof deliveredTasks === "number" ? deliveredTasks.toLocaleString() : "unknown")}</div>`
+    + `<div class="kpi-sub">${escapeHtml(typeof completeSplits === "number" && typeof deliveredTasks === "number" ? `${completeSplits} of ${deliveredTasks} stage splits complete` : "Stage split unknown")}</div>`
+    + `</div>`
+    + `</div>`;
+
+  // A. Failed work first
+  const failedTruncNote = !projFilter && failedCount > failedRows.length
+    ? `<div class="callout warn">Showing newest ${escapeHtml(failedRows.length)} of ${escapeHtml(failedCount)} failed work items.</div>`
+    : "";
+  const failedListHtml = failedRows.length
+    ? `${failedTruncNote}<ul class="work-list">${failedRows.map(row => renderWorkRow(row, {variant: "failed"}, nowMs)).join("")}</ul>`
+    : `<p class="${coverageMissing ? "warn" : "ok"}">${escapeHtml(coverageMissing ? "Failed work is unknown because the telemetry log is incomplete." : "No active failed work in this selection.")}</p>`;
+
+  const recoveredHtml = recoveredRows.length
+    ? `<details class="fold-section" data-details-key="recovered-work"><summary>Recovered on a later attempt (${escapeHtml(recoveredRows.length)})</summary>`
+      + `<ul class="work-list">${recoveredRows.map(row => renderWorkRow(row, {variant: "recovered"}, nowMs)).join("")}</ul></details>`
+    : "";
+
+  const cancelledHtml = cancelledRows.length
+    ? `<details class="fold-section" data-details-key="cancelled-work"><summary>Cancelled on purpose (${escapeHtml(cancelledRows.length)}) — not counted as failures</summary>`
+      + `<ul class="work-list">${cancelledRows.map(row => renderWorkRow(row, {variant: "cancelled"}, nowMs)).join("")}</ul></details>`
+    : "";
+
+  const failedSection = `<div class="health-group" id="failed-work">`
+    + `<div class="health-group-head"><h3>Failed work</h3><span class="muted">One line per piece of work that started and did not deliver</span></div>`
+    + failedListHtml
+    + recoveredHtml
+    + cancelledHtml
+    + `</div>`;
+
+  // B. Refused starts apart
+  const notYetStarted = refusedRows.filter(r => !r.started_later);
+  const startedLater = refusedRows.filter(r => r.started_later);
+  let refusedBody;
+  if (!refusedRows.length) {
+    refusedBody = `<p class="muted">${escapeHtml(coverageMissing ? "Refused starts are unknown because the telemetry log is incomplete." : "No tasks were refused before starting in this selection.")}</p>`;
+  } else {
+    const waitingHtml = notYetStarted.length
+      ? `<ul class="work-list">${notYetStarted.map(row => renderRefusedRow(row, nowMs)).join("")}</ul>`
+      : '<p class="ok">Every refused task started on a later try.</p>';
+    const laterHtml = startedLater.length
+      ? `<details class="fold-section" data-details-key="refused-started-later"><summary>Tasks that started on a later try (${escapeHtml(startedLater.length)})</summary>`
+        + `<ul class="work-list">${startedLater.map(row => renderRefusedRow(row, nowMs)).join("")}</ul></details>`
+      : "";
+    refusedBody = waitingHtml + laterHtml;
+  }
+  const refusedSection = `<div class="health-group" id="refused-starts">`
+    + `<div class="health-group-head"><h3>Work not started (refused before running)</h3>`
+    + `<span class="muted">${escapeHtml(`${refusedTasksCount} ${refusedTasksCount === 1 ? "task" : "tasks"} · ${refusedTriesCount} tries · ${refusedStartedCount} started later`)}</span></div>`
+    + refusedBody
+    + `</div>`;
+
+  // C. Reporting faults apart
+  const reportingSection = renderReportingFaultsSection(mon, errorsDoc, nowMs);
+
+  // E. Time per stage for delivered work
+  const stageSection = renderStageTimingSection(mon.stage_timing, nowMs);
+
+  // Event accounting line (proves every event in the window is accounted for)
+  const acc = mon.accounting || errRes.accounting || null;
+  const b = acc?.by_bucket || {};
+  const accountingLine = acc
+    ? `<p class="source-meta">Window accounting (${escapeHtml(acc.events_total)} events): ${escapeHtml(acc.normal_or_delivered_events)} normal/delivered + ${escapeHtml(acc.non_ok_events_total)} non-ok (${escapeHtml(b.failed_work ?? 0)} failed work + ${escapeHtml(b.recovered ?? 0)} recovered + ${escapeHtml(b.refused ?? 0)} refused + ${escapeHtml(b.cancelled ?? 0)} cancelled + ${escapeHtml(b.reporting_faults ?? 0)} unknown outcomes; ${escapeHtml(acc.unaccounted ?? 0)} unaccounted).</p>`
+    : "";
+
+  return renderSourceMeta(errorsDoc, [], nowMs, "Failures")
+    + renderLogCompletenessNote(errorsDoc)
+    + projConfigWarn
+    + leadHtml
+    + kpiStrip
+    + failedSection
+    + refusedSection
+    + reportingSection
+    + stageSection
+    + accountingLine
+    + renderRawBreakdownDetails(errorsDoc, capacityDoc, capacityError, filter);
 }
 
 const GIB = 1024 ** 3;
@@ -1427,7 +2217,7 @@ function renderCapacityMeter(label, block) {
 }
 
 function renderServerCard(srv, attribution = null, nowMs = Date.now()) {
-  const scrapeTone = srv.scrape_state === "up" ? "ok" : srv.scrape_state === "down" ? "bad" : "warn";
+  const scrapeTone = srv.scrape_state === "up" ? "ok" : srv.scrape_state === "down" ? "bad" : "unk";
   const ageText = srv.observed_at ? ageFromTimestamp(srv.observed_at, nowMs) : null;
   const obsLine = srv.observed_at
     ? `Observed ${utc(srv.observed_at)}${ageText ? ` (${ageText})` : ""}`
@@ -1473,7 +2263,7 @@ function renderServerCard(srv, attribution = null, nowMs = Date.now()) {
     + `</div>`;
 }
 
-function renderServers(serversDoc, serversError, tasksDoc, capacityDoc, errorsDoc) {
+function renderServers(serversDoc, serversError, tasksDoc, capacityDoc, errorsDoc, nowMs = Date.now()) {
   const hostSet = new Set();
   for (const id of Array.isArray(tasksDoc?.result?.host_ids) ? tasksDoc.result.host_ids : []) {
     if (typeof id === "string" && id) hostSet.add(id);
@@ -1513,7 +2303,7 @@ function renderServers(serversDoc, serversError, tasksDoc, capacityDoc, errorsDo
   } else {
     const promSrc = formatSourceList([serversDoc]);
     const latestObs = serverList.map(s => s?.observed_at).filter(Boolean).sort().pop() || null;
-    const obsAge = latestObs ? ageFromTimestamp(latestObs) : null;
+    const obsAge = latestObs ? ageFromTimestamp(latestObs, nowMs) : null;
     const promMeta = `<p class="source-meta">${escapeHtml(
       `Server health — Source: ${promSrc} · ${latestObs ? `Latest scrape: ${utc(latestObs)}${obsAge ? ` (${obsAge})` : ""}` : "Scrape age: unknown"}`,
     )}</p>`;
@@ -1535,16 +2325,16 @@ function renderServers(serversDoc, serversError, tasksDoc, capacityDoc, errorsDo
           events: eventsByHost && Object.hasOwn(eventsByHost, hid) ? eventsByHost[hid] : null,
           truncated: Boolean(tasksDoc?.result?.tasks_truncated),
         } : null;
-        return renderServerCard(srv, attr);
+        return renderServerCard(srv, attr, nowMs);
       }).join("")}</div>`
       : '<p class="muted">No server metrics available.</p>');
   }
 
   const hosts = [...hostSet].sort((a, b) => (a === "unknown") - (b === "unknown") || a.localeCompare(b));
   const attrMetaParts = [
-    datasetAgeSummary("Tasks", tasksDoc, state.tasksError),
-    datasetAgeSummary("Settlements", capacityDoc, state.capacityError),
-    datasetAgeSummary("Events", errorsDoc, state.errorsError),
+    datasetAgeSummary("Tasks", tasksDoc, state.tasksError, nowMs),
+    datasetAgeSummary("Settlements", capacityDoc, state.capacityError, nowMs),
+    datasetAgeSummary("Events", errorsDoc, state.errorsError, nowMs),
   ];
   const attrMeta = `<p class="source-meta">${escapeHtml(attrMetaParts.join(" · "))}</p>`;
   let attrHtml;
@@ -1559,29 +2349,31 @@ function renderServers(serversDoc, serversError, tasksDoc, capacityDoc, errorsDo
         ? "unknown (unattributed)"
         : matchedLabel ? `${hid} (${matchedLabel})` : `${hid} (unmapped server)`;
       const tCount = !loadedTaskCounts || (tasksScopeHost && tasksScopeHost !== hid) ? null : (loadedTaskCounts.get(hid) || 0);
-      const sCount = settlementsByHost && Object.hasOwn(settlementsByHost, hid) ? settlementsByHost[hid] : null;
-      const eCount = eventsByHost && Object.hasOwn(eventsByHost, hid) ? eventsByHost[hid] : null;
+      const sCount = settlementsByHost && Object.hasOwn(settlementsByHost, hid)
+        ? settlementsByHost[hid]
+        : (settlementsByHost && capacityDoc?.host_id !== hid && !capacityDoc?.host_id ? 0 : null);
+      const eCount = eventsByHost && Object.hasOwn(eventsByHost, hid)
+        ? eventsByHost[hid]
+        : (eventsByHost && errorsDoc?.host_id !== hid && !errorsDoc?.host_id ? 0 : null);
       const active = state.hostId === hid;
-      const btn = `<button type="button" class="retry" data-filter-host="${escapeHtml(active ? "" : hid)}">${active ? "Show all servers" : "Filter to server"}</button>`;
       return [
-        text(display, hid === "unknown" ? "muted" : ""),
-        typeof tCount === "number" ? text(tCount, "num") : text("unknown", "muted"),
-        typeof sCount === "number" ? text(sCount, "num") : text("unknown", "muted"),
-        typeof eCount === "number" ? text(eCount, "num") : text("unknown", "muted"),
-        td(btn),
+        td(`<span class="mono">${escapeHtml(display)}</span>`),
+        typeof tCount === "number" ? text(tCount.toLocaleString(), "num") : text("unknown", "muted"),
+        typeof sCount === "number" ? text(sCount.toLocaleString(), "num") : text("unknown", "muted"),
+        typeof eCount === "number" ? text(eCount.toLocaleString(), "num") : text("unknown", "muted"),
+        td(`<button type="button" class="retry" data-filter-host="${escapeHtml(active ? "" : hid)}">${active ? "Show all" : "Filter"}</button>`),
       ];
     });
-    attrHtml = `<h3>Tasks &amp; settlements by server</h3>`
+    attrHtml = `<details class="fold-section" data-details-key="server-attribution"><summary>Tasks &amp; settlements by server (${escapeHtml(hosts.length)})</summary>`
       + attrMeta
-      + table(["Server", taskColLabel, "Settlements", "Events", "Action"], rows, true);
+      + table(["Server / host_id", taskColLabel, "Settlements", "Events", "Action"], rows, true)
+      + `</details>`;
   }
   return cardsHtml + attrHtml;
 }
 
 function renderDeployCheck(doc, err) {
-  if (err) {
-    return `<div class="callout bad">${escapeHtml(describeApiError(err, "Deploy check"))}</div>`;
-  }
+  if (err) return `<div class="callout bad">${escapeHtml(describeApiError(err, "Deploy check"))}</div>`;
   if (!doc || !doc.result) {
     return '<p class="muted">Window-wide check (not task-bound): enter a deploy timestamp or pick a preset to compare post-deploy failures against the equal-length pre-deploy baseline.</p>';
   }
@@ -1589,15 +2381,17 @@ function renderDeployCheck(doc, err) {
   const verdictTone = r.verdict === "no_regression" ? "ok" : r.verdict === "regression" ? "bad" : "warn";
   const fmtRate = block => {
     if (!block || block.failure_rate === null || block.failure_rate === undefined) return "unknown";
-    return `${(block.failure_rate * 100).toFixed(1)}% (${block.failed}/${block.judged})`;
+    return `${(block.failure_rate * 100).toFixed(1)}%`;
   };
+  const countCell = value => (typeof value === "number" && Number.isFinite(value)
+    ? text(value, "num")
+    : text("unknown", "muted"));
   const expectedNote = r.expected_sha
     ? ` · expected ${shortSha(r.expected_sha)} (${r.live_matches_expected === true ? "matches" : r.live_matches_expected === false ? "MISMATCH" : "unknown"})`
     : "";
   const newCodes = Array.isArray(r.new_failure_codes) && r.new_failure_codes.length
-    ? `<p class="warn">New failure codes after deploy: <span class="mono">${escapeHtml(r.new_failure_codes.join(", "))}</span></p>`
+    ? `<p>New failure codes after deploy: <span class="mono bad">${escapeHtml(r.new_failure_codes.join(", "))}</span></p>`
     : '<p class="muted">No new failure codes observed after deploy.</p>';
-  const countCell = value => (typeof value === "number" && Number.isFinite(value) ? text(value, "num") : text("unknown", "muted"));
   return renderSourceMeta(doc)
     + renderLogCompletenessNote(doc)
     + `<div class="meta-strip">`
@@ -1662,7 +2456,7 @@ function renderProcessReport(doc, err, observability = null) {
     return `<div class="callout bad">${escapeHtml(describeApiError(err, "Process report"))}</div>`;
   }
   if (!doc || !doc.result) {
-    return '<p class="muted">The weekly process report (#1880): flow metrics for the 7 days ending now against the 7 days before, each with its denominator and unknown share, and the top bottleneck. Building it reads the ledgers and takes a few seconds.</p>';
+    return '<p class="muted">Flow metrics for the 7 days ending now against the 7 days before, each with its denominator and unknown share, and the top bottleneck.</p>';
   }
   const nowMs = Date.now();
   const r = doc.result;
@@ -1675,7 +2469,7 @@ function renderProcessReport(doc, err, observability = null) {
   const bottleneck = b.metric
     ? `<div class="callout warn">Top bottleneck: <b>${escapeHtml(b.title)}</b> ${escapeHtml(formatProcessValue(b.last_week, units[b.metric]))} → ${escapeHtml(formatProcessValue(b.this_week, units[b.metric]))} (adverse change ${escapeHtml(Number(b.adverse_score).toFixed(2))}${b.basis === "matched_retained_window" ? ", on matched retained windows" : ""})${escapeHtml(bProv)}</div>`
     : `<div class="callout">Top bottleneck: none (${escapeHtml(b.reason || "unknown")})</div>`;
-  const tone = {worse: "bad", better: "ok", same: "info", unknown: "warn"};
+  const tone = {worse: "bad", better: "ok", same: "info", unknown: "unk"};
   const rows = metrics.map(metric => {
     const change = metric.change || {};
     let moved = change.adverse_score === null || change.adverse_score === undefined
@@ -1717,39 +2511,57 @@ function renderProcessReport(doc, err, observability = null) {
     + `<p class="muted">Unknown is never zero or success. Gaps (no denominator or no recorded source): ${escapeHtml(Object.keys(r.gaps || {}).join(", ") || "none")}. Hover a metric for its definition.</p>`;
 }
 
-function renderChips() {
+function renderChips(nowMs = Date.now()) {
   const chips = [];
   const scope = state.tasksDoc?.caller_scope || state.errorsDoc?.caller_scope || state.traceDoc?.caller_scope || null;
   if (scope) {
     chips.push(chip("#picker", scope, "scope", scope === "trusted" ? "info" : ""));
   }
-  const totalTasks = state.tasksDoc?.result?.total_tasks;
-  if (typeof totalTasks === "number") {
-    chips.push(chip("#tasks", totalTasks, `task${totalTasks === 1 ? "" : "s"}`));
-  }
+  const mon = state.errorsDoc?.result?.monitor || null;
   const errCov = errorsWindowCoverage(state.errorsDoc);
-  const totalFailures = totalFailureCount(state.errorsDoc?.result);
-  if (errCov.missing) {
-    chips.push(chip("#errors", "unknown", "failures", "warn"));
-  } else if (typeof totalFailures === "number") {
-    chips.push(chip(
-      "#errors",
-      formatWindowCount(totalFailures, errCov),
-      `failure${totalFailures === 1 ? "" : "s"}`,
-      totalFailures ? "bad" : (errCov.partial ? "warn" : ""),
-    ));
-  }
-  const capRes = state.capacityDoc?.result;
-  if (capRes) {
-    if (capRes.state === "unknown") {
-      chips.push(chip("#errors", "unknown", "constraints", "warn"));
-    } else if (typeof capRes.constraint_recorded === "number") {
-      chips.push(chip("#errors", capRes.constraint_recorded, "refusals", capRes.constraint_recorded ? "warn" : ""));
+  if (mon) {
+    const failedWork = mon.failed_work_total;
+    if (errCov.missing) {
+      chips.push(chip("#failed-work", "unknown", "failed work", "warn"));
+    } else if (typeof failedWork === "number") {
+      chips.push(chip("#failed-work", formatWindowCount(failedWork, errCov), "failed work", failedWork ? "bad" : (errCov.partial ? "warn" : "")));
+    }
+    const refusedTasks = mon.refused_tasks_total;
+    if (typeof refusedTasks === "number" && !errCov.missing) {
+      chips.push(chip("#refused-starts", formatWindowCount(refusedTasks, errCov), "not started", refusedTasks ? "warn" : ""));
+    }
+    const token = liveTokenState(mon.token_freshness, nowMs);
+    if (token.state !== "fresh") {
+      chips.push(chip("#reporting-faults", token.state, "token data", "warn"));
+    }
+  } else {
+    const totalTasks = state.tasksDoc?.result?.total_tasks;
+    if (typeof totalTasks === "number") {
+      chips.push(chip("#tasks", totalTasks, `task${totalTasks === 1 ? "" : "s"}`));
+    }
+    const totalFailures = totalFailureCount(state.errorsDoc?.result);
+    if (errCov.missing) {
+      chips.push(chip("#errors", "unknown", "failures", "warn"));
+    } else if (typeof totalFailures === "number") {
+      chips.push(chip(
+        "#errors",
+        formatWindowCount(totalFailures, errCov),
+        `failure${totalFailures === 1 ? "" : "s"}`,
+        totalFailures ? "bad" : (errCov.partial ? "warn" : ""),
+      ));
+    }
+    const capRes = state.capacityDoc?.result;
+    if (capRes) {
+      if (capRes.state === "unknown") {
+        chips.push(chip("#errors", "unknown", "constraints", "warn"));
+      } else if (typeof capRes.constraint_recorded === "number") {
+        chips.push(chip("#errors", capRes.constraint_recorded, "refusals", capRes.constraint_recorded ? "warn" : ""));
+      }
     }
   }
   const incomplete = [state.tasksDoc, state.errorsDoc, state.traceDoc].some(d => d?.denominators?.log_complete === false);
   if (incomplete) {
-    chips.push(chip("#errors", "!", "log incomplete", "warn"));
+    chips.push(chip("#reporting-faults", "!", "log incomplete", "warn"));
   }
   return chips.join("");
 }
@@ -1763,6 +2575,7 @@ let traceController = null;
 let testsController = null;
 let deployController = null;
 let processController = null;
+let ageTickerId = null;
 
 function enqueueTelemetry(taskFn) {
   const next = requestChain.then(taskFn, taskFn);
@@ -1855,47 +2668,73 @@ function setStatusText(message) {
   if (el) el.textContent = message;
 }
 
-function paintAll() {
-  const traceEl = document.getElementById("trace-content");
-  if (traceEl) traceEl.innerHTML = renderTrace(state.traceDoc, state.traceError);
-
-  const tasksEl = document.getElementById("tasks-content");
-  if (state.tasksDoc) syncServerOptions();
-  const searchEl = document.getElementById("task-search");
-  const filterEl = document.getElementById("task-filter");
-  if (tasksEl) {
-    tasksEl.innerHTML = renderTasks(state.tasksDoc, state.tasksError, {
-      search: searchEl?.value || "",
-      mode: filterEl?.value || "all",
-    });
+function snapshotOpenDetails(container) {
+  const open = new Set();
+  if (!container || typeof container.querySelectorAll !== "function") return open;
+  for (const el of container.querySelectorAll("details[data-details-key]")) {
+    if (el.open) open.add(el.dataset.detailsKey);
   }
+  return open;
+}
 
-  const errorsEl = document.getElementById("errors-content");
-  if (errorsEl) errorsEl.innerHTML = renderErrors(state.errorsDoc, state.errorsError, state.capacityDoc, state.capacityError);
-
-  const serversEl = document.getElementById("servers-content");
-  if (serversEl) serversEl.innerHTML = renderServers(state.serversDoc, state.serversError, state.tasksDoc, state.capacityDoc, state.errorsDoc);
-
-  const deployEl = document.getElementById("deploy-content");
-  if (deployEl) deployEl.innerHTML = renderDeployCheck(state.deployDoc, state.deployError);
-
-  const processEl = document.getElementById("process-content");
-  if (processEl) {
-    processEl.innerHTML = renderProcessReport(state.processDoc, state.processError, state.tasksDoc?.result?.observability ?? null);
+function restoreOpenDetails(container, openKeys) {
+  if (!container || !openKeys?.size || typeof container.querySelectorAll !== "function") return;
+  for (const el of container.querySelectorAll("details[data-details-key]")) {
+    if (openKeys.has(el.dataset.detailsKey)) el.open = true;
   }
+}
 
-  const chipsEl = document.getElementById("chips");
-  if (chipsEl) chipsEl.innerHTML = renderChips();
+function syncProjectOptions() {
+  const select = document.getElementById("telemetry-project");
+  if (!select) return;
+  const mon = state.errorsDoc?.result?.monitor;
+  const opts = [["", "All projects"]];
+  const seen = new Set([""]);
+  for (const p of Array.isArray(mon?.projects?.projects) ? mon.projects.projects : []) {
+    if (p?.key && !seen.has(p.key)) {
+      seen.add(p.key);
+      opts.push([p.key, p.name || p.key]);
+    }
+  }
+  const allItems = [
+    ...(mon?.failed_work || []),
+    ...(mon?.recovered_work || []),
+    ...(mon?.refused_starts || []),
+    ...(mon?.cancelled_work || []),
+    ...(mon?.unknown_outcomes || []),
+  ];
+  for (const row of allItems) {
+    const key = projectKeyForRow(row);
+    if (!seen.has(key)) {
+      seen.add(key);
+      const label = key === "__private" ? "Private" : key === "__withheld" ? "Details withheld" : key === "__unknown" ? "Project unknown" : (row.project?.name || key);
+      opts.push([key, label]);
+    }
+  }
+  if (state.projectFilter && !seen.has(state.projectFilter)) {
+    opts.push([state.projectFilter, state.projectFilter]);
+  }
+  const sig = opts.map(([v, l]) => `${v}:${l}`).join("|");
+  if (select.dataset?.optSig !== sig) {
+    if (typeof select.replaceChildren === "function") {
+      select.replaceChildren(...opts.map(([v, l]) => new Option(l, v)));
+    }
+    if (select.dataset) select.dataset.optSig = sig;
+  }
+  select.value = state.projectFilter;
+}
 
+function updateLiveAges(nowMs = Date.now()) {
+  if (typeof document !== "object" || !document) return;
   const errorsAgeEl = document.getElementById("errors-age");
   if (errorsAgeEl) {
-    errorsAgeEl.textContent = state.errorsError ? "Unavailable" : sectionAgeLabel(state.errorsDoc, "Loading…");
+    errorsAgeEl.textContent = state.errorsError ? "Unavailable" : sectionAgeLabel(state.errorsDoc, "Loading…", nowMs);
   }
   const serversAgeEl = document.getElementById("servers-age");
   if (serversAgeEl) {
     const srvList = Array.isArray(state.serversDoc?.result?.servers) ? state.serversDoc.result.servers : [];
     const latestSrvTs = srvList.map(s => s?.observed_at).filter(Boolean).sort().pop() || null;
-    const srvAgeText = latestSrvTs ? ageFromTimestamp(latestSrvTs) : null;
+    const srvAgeText = latestSrvTs ? ageFromTimestamp(latestSrvTs, nowMs) : null;
     serversAgeEl.textContent = state.serversError
       ? "Unavailable"
       : !state.serversDoc
@@ -1909,13 +2748,78 @@ function paintAll() {
   const traceAgeEl = document.getElementById("telemetry-age");
   if (traceAgeEl) {
     traceAgeEl.textContent = !state.taskId
-      ? "Select a task"
-      : state.traceError ? "Unavailable" : sectionAgeLabel(state.traceDoc, "Loading…");
+      ? "Select a line above"
+      : state.traceError ? "Unavailable" : sectionAgeLabel(state.traceDoc, "Loading…", nowMs);
   }
   const tasksAgeEl = document.getElementById("tasks-age");
   if (tasksAgeEl) {
-    tasksAgeEl.textContent = state.tasksError ? "Unavailable" : sectionAgeLabel(state.tasksDoc, "Loading…");
+    tasksAgeEl.textContent = state.tasksError ? "Unavailable" : sectionAgeLabel(state.tasksDoc, "Loading…", nowMs);
   }
+  if (typeof document.querySelectorAll === "function") {
+    for (const el of document.querySelectorAll("time[data-live-age]")) {
+      const ts = el.dataset.liveAge;
+      if (!ts) continue;
+      const age = ageFromTimestamp(ts, nowMs);
+      const nextText = `${utc(ts)}${age ? ` (${age})` : ""}`;
+      if (el.textContent !== nextText) el.textContent = nextText;
+    }
+  }
+  // If token freshness or alerts crossed their staleness bound while the tab stayed open, repaint #errors & chips.
+  const mon = state.errorsDoc?.result?.monitor;
+  if (mon && typeof document.querySelector === "function") {
+    const tokenCard = document.querySelector("[data-token-state]");
+    const alertsCard = document.querySelector("[data-alerts-state]");
+    const liveToken = liveTokenState(mon.token_freshness, nowMs);
+    const liveAlerts = liveAlertsState(mon.reporting_alerts, nowMs);
+    if ((tokenCard && tokenCard.dataset.tokenState !== liveToken.state)
+      || (alertsCard && alertsCard.dataset.alertsState !== liveAlerts.status)) {
+      paintAll(nowMs);
+    }
+  }
+}
+
+function paintAll(nowMs = Date.now()) {
+  const traceEl = document.getElementById("trace-content");
+  if (traceEl) traceEl.innerHTML = renderTrace(state.traceDoc, state.traceError);
+
+  const tasksEl = document.getElementById("tasks-content");
+  if (state.tasksDoc) syncServerOptions();
+  if (state.errorsDoc) syncProjectOptions();
+  const searchEl = document.getElementById("task-search");
+  const filterEl = document.getElementById("task-filter");
+  if (tasksEl) {
+    tasksEl.innerHTML = renderTasks(state.tasksDoc, state.tasksError, {
+      search: searchEl?.value || "",
+      mode: filterEl?.value || "all",
+    });
+  }
+
+  const errorsEl = document.getElementById("errors-content");
+  if (errorsEl) {
+    const openDetails = snapshotOpenDetails(errorsEl);
+    errorsEl.innerHTML = renderErrors(state.errorsDoc, state.errorsError, state.capacityDoc, state.capacityError, {}, nowMs);
+    restoreOpenDetails(errorsEl, openDetails);
+  }
+
+  const serversEl = document.getElementById("servers-content");
+  if (serversEl) {
+    const openDetails = snapshotOpenDetails(serversEl);
+    serversEl.innerHTML = renderServers(state.serversDoc, state.serversError, state.tasksDoc, state.capacityDoc, state.errorsDoc, nowMs);
+    restoreOpenDetails(serversEl, openDetails);
+  }
+
+  const deployEl = document.getElementById("deploy-content");
+  if (deployEl) deployEl.innerHTML = renderDeployCheck(state.deployDoc, state.deployError);
+
+  const processEl = document.getElementById("process-content");
+  if (processEl) {
+    processEl.innerHTML = renderProcessReport(state.processDoc, state.processError, state.tasksDoc?.result?.observability ?? null);
+  }
+
+  const chipsEl = document.getElementById("chips");
+  if (chipsEl) chipsEl.innerHTML = renderChips(nowMs);
+
+  updateLiveAges(nowMs);
   const refreshEl = document.getElementById("last-refresh");
   if (refreshEl && state.lastRefreshAt) {
     refreshEl.textContent = `Updated ${clockUtc(state.lastRefreshAt)}`;
@@ -1953,7 +2857,7 @@ async function loadFilteredErrors(nextStage = state.requestedFailureStage, nextC
   const reqCode = nextCode || "";
   state.requestedFailureStage = reqStage;
   state.requestedFailureCode = reqCode;
-  const params = {hours: state.hours};
+  const params = {hours: state.hours, view: "monitor"};
   if (reqStage) params.stage = reqStage;
   if (reqCode) params.failure_code = reqCode;
   state.errorsFilterLoading = true;
@@ -2004,7 +2908,7 @@ async function loadWindow() {
   setStatusText(`Loading telemetry for the last ${hours} hours.`);
 
   try {
-    state.errorsDoc = await fetchTelemetry(serverFilteredUrl(API_ERRORS, {hours}), signal);
+    state.errorsDoc = await fetchTelemetry(serverFilteredUrl(API_ERRORS, {hours, view: "monitor"}), signal);
     if (signal.aborted) return;
     state.errorsError = null;
   } catch (err) {
@@ -2050,10 +2954,11 @@ async function loadWindow() {
   setStatusText(`Telemetry loaded for the last ${hours} hours.`);
 }
 
-async function loadSelectedTask(taskId) {
+async function loadSelectedTask(taskId, highlightNonce = state.highlightNonce) {
   if (traceController) traceController.abort();
   if (testsController) testsController.abort();
   state.taskId = taskId;
+  state.highlightNonce = highlightNonce || "";
   state.traceDoc = null;
   state.traceError = null;
   state.taskCapacityDoc = null;
@@ -2124,6 +3029,7 @@ async function inspectTests(repo, runId, runAttempt) {
   state.testsDoc = null;
   state.testsError = null;
   paintAll();
+  document.getElementById("picker")?.scrollIntoView?.({behavior: "smooth", block: "start"});
   const params = new URLSearchParams({repo, run_id: String(runId), run_attempt: String(runAttempt)});
   try {
     state.testsDoc = await fetchTelemetry(`${API_TESTS}?${params.toString()}`, signal);
@@ -2165,6 +3071,8 @@ function readUrlState() {
     hours: parseHours(params.get("hours")),
     taskId: (params.get("task_id") || "").trim(),
     hostId: params.get("host_id") || "",
+    projectFilter: params.get("project") || "",
+    highlightNonce: (params.get("nonce") || "").trim(),
   };
 }
 
@@ -2191,18 +3099,21 @@ function syncFormInputs() {
   const taskEl = document.getElementById("task-id-input");
   if (taskEl) taskEl.value = state.taskId;
   syncServerOptions();
+  syncProjectOptions();
 }
 
-function applySelection({hours, taskId, hostId}) {
+function applySelection({hours, taskId, hostId, projectFilter = state.projectFilter, highlightNonce = ""}) {
   const hostChanged = hostId !== state.hostId;
   const windowChanged = hours !== state.hours || hostChanged;
-  const taskChanged = taskId !== state.taskId || hostChanged;
+  const taskChanged = taskId !== state.taskId || hostChanged || highlightNonce !== state.highlightNonce;
   state.hours = hours;
   state.taskId = taskId;
+  state.highlightNonce = highlightNonce || "";
   state.hostId = hostId;
+  state.projectFilter = projectFilter || "";
   syncFormInputs();
   if (windowChanged) loadWindow();
-  if (taskChanged || !windowChanged) loadSelectedTask(taskId);
+  if (taskChanged || !windowChanged) loadSelectedTask(taskId, highlightNonce);
   if (hostChanged && processController) {
     state.processDoc = null;
     state.processError = null;
@@ -2210,18 +3121,22 @@ function applySelection({hours, taskId, hostId}) {
   }
 }
 
-function navigateTo(hours, taskId, hostId = state.hostId) {
+function navigateTo(hours, taskId, hostId = state.hostId, options = {}) {
+  const projectFilter = options.projectFilter !== undefined ? options.projectFilter : state.projectFilter;
+  const highlightNonce = options.highlightNonce !== undefined ? options.highlightNonce : "";
   const params = new URLSearchParams();
   if (hours !== DEFAULT_HOURS) params.set("hours", String(hours));
   if (taskId) params.set("task_id", taskId);
+  if (highlightNonce) params.set("nonce", highlightNonce);
   if (hostId) params.set("host_id", hostId);
+  if (projectFilter) params.set("project", projectFilter);
   const qs = params.toString();
   const path = (typeof location === "object" && location && location.pathname) ? location.pathname : "/telemetry";
   const target = qs ? `${path}?${qs}` : path;
   if (typeof history === "object" && history && typeof history.pushState === "function") {
     history.pushState(null, "", target);
   }
-  applySelection({hours, taskId, hostId});
+  applySelection({hours, taskId, hostId, projectFilter, highlightNonce});
 }
 
 async function loadProcessReport() {
@@ -2250,7 +3165,9 @@ function bindTelemetryPage() {
   const initial = readUrlState();
   state.hours = initial.hours;
   state.taskId = initial.taskId;
+  state.highlightNonce = initial.highlightNonce;
   state.hostId = initial.hostId;
+  state.projectFilter = initial.projectFilter;
   syncFormInputs();
 
   const form = document.getElementById("trace-form");
@@ -2260,7 +3177,9 @@ function bindTelemetryPage() {
       event.preventDefault();
       const hours = parseHours(document.getElementById("window-hours")?.value);
       const taskId = String(document.getElementById("task-id-input")?.value || "").trim();
-      navigateTo(hours, taskId, document.getElementById("telemetry-host")?.value || "");
+      const hostId = document.getElementById("telemetry-host")?.value || "";
+      const projectFilter = document.getElementById("telemetry-project")?.value || "";
+      navigateTo(hours, taskId, hostId, {projectFilter});
     });
     const hoursEl = document.getElementById("window-hours");
     if (hoursEl) {
@@ -2272,13 +3191,27 @@ function bindTelemetryPage() {
     }
     const serverEl = document.getElementById("telemetry-host");
     if (serverEl) serverEl.addEventListener("change", () => navigateTo(state.hours, state.taskId, serverEl.value));
+    const projectEl = document.getElementById("telemetry-project");
+    if (projectEl) {
+      projectEl.addEventListener("change", () => {
+        state.projectFilter = projectEl.value || "";
+        const params = new URLSearchParams(location.search);
+        if (state.projectFilter) params.set("project", state.projectFilter);
+        else params.delete("project");
+        const qs = params.toString();
+        if (typeof history === "object" && history && typeof history.replaceState === "function") {
+          history.replaceState(null, "", qs ? `${location.pathname}?${qs}` : location.pathname);
+        }
+        paintAll();
+      });
+    }
   }
 
   const clearBtn = document.getElementById("clear-task");
   if (clearBtn && !clearBtn.dataset.bound) {
     clearBtn.dataset.bound = "1";
     clearBtn.addEventListener("click", () => {
-      navigateTo(state.hours, "");
+      navigateTo(state.hours, "", state.hostId, {highlightNonce: ""});
     });
   }
 
@@ -2287,7 +3220,7 @@ function bindTelemetryPage() {
     refreshBtn.dataset.bound = "1";
     refreshBtn.addEventListener("click", () => {
       loadWindow();
-      if (state.taskId) loadSelectedTask(state.taskId);
+      if (state.taskId) loadSelectedTask(state.taskId, state.highlightNonce);
     });
   }
 
@@ -2373,12 +3306,13 @@ function bindTelemetryPage() {
       const taskBtn = target.closest("button[data-select-task]");
       if (taskBtn) {
         const picked = taskBtn.dataset.selectTask || "";
-        navigateTo(state.hours, picked);
+        const nonce = taskBtn.dataset.selectNonce || "";
+        navigateTo(state.hours, picked, state.hostId, {highlightNonce: nonce});
         document.getElementById("picker")?.scrollIntoView?.({behavior: "smooth", block: "start"});
         return;
       }
       if (target.closest("button[data-retry-trace]")) {
-        if (state.taskId) loadSelectedTask(state.taskId);
+        if (state.taskId) loadSelectedTask(state.taskId, state.highlightNonce);
         return;
       }
       const testBtn = target.closest("button[data-inspect-tests]");
@@ -2404,8 +3338,12 @@ function bindTelemetryPage() {
     window.addEventListener("popstate", () => applySelection(readUrlState()));
   }
 
+  if (ageTickerId === null && typeof setInterval === "function") {
+    ageTickerId = setInterval(() => updateLiveAges(), LIVE_AGE_TICK_MS);
+  }
+
   loadWindow();
-  if (state.taskId) loadSelectedTask(state.taskId);
+  if (state.taskId) loadSelectedTask(state.taskId, state.highlightNonce);
   else paintAll();
 }
 

@@ -1082,3 +1082,190 @@ def test_query_reports_missing_record_types(batch_state: Path, tmp_path: Path,
     for answer in (trusted, public, records, oversize):
         for found in answer.values() if "state" not in answer else (answer,):
             assert found["state"] in {"present", "missing", "unknown", "withheld"} and found["sources"]
+
+
+def test_errors_accounting_separates_work_failures_refused_recovered_cancelled_and_reporting_faults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: refused starts, intentionally cancelled runs/CI, recovered attempts, or unknown outcomes
+    inflate the failed-work count, duplicate rows per event, or leave events unaccounted."""
+    bs = tmp_path / "batch_state"
+    bs.mkdir()
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    monkeypatch.setattr(query, "_now", lambda: NOW)
+    t0 = NOW - timedelta(hours=3)
+
+    # 1. Active failed run (2 failed attempts of same logical task -> 1 work item, 2 failed_work events).
+    for idx, mins in enumerate((10, 20), start=1):
+        fixtures._settle(
+            bs, t0 + timedelta(minutes=mins),
+            task_id="work-failed-1", run_nonce=f"f{idx}" * 16, repo="pub",
+            status="no_deliverable", no_deliverable_reason="no_commits_or_unknown",
+            finished_at=(t0 + timedelta(minutes=mins)).isoformat(),
+        )
+    # 2. Failed run that later succeeded -> recovered.
+    fixtures._settle(
+        bs, t0 + timedelta(minutes=15),
+        task_id="work-recovered-1", run_nonce="r1" * 16, repo="pub", status="failed",
+        finished_at=(t0 + timedelta(minutes=15)).isoformat(),
+    )
+    fixtures._settle(
+        bs, t0 + timedelta(minutes=25),
+        task_id="work-recovered-1", run_nonce="r2" * 16, repo="pub", status="done",
+        trace_id="1" * 32, span_id="2" * 16,
+        finished_at=(t0 + timedelta(minutes=25)).isoformat(),
+    )
+    # 3. Failed -> succeeded -> failed again: latest state is still failed (must NOT mark recovered!).
+    fixtures._settle(
+        bs, t0 + timedelta(minutes=30),
+        task_id="work-relapsed", run_nonce="p1" * 16, repo="pub", status="failed",
+        finished_at=(t0 + timedelta(minutes=30)).isoformat(),
+    )
+    fixtures._settle(
+        bs, t0 + timedelta(minutes=35),
+        task_id="work-relapsed", run_nonce="p2" * 16, repo="pub", status="done",
+        finished_at=(t0 + timedelta(minutes=35)).isoformat(),
+    )
+    fixtures._settle(
+        bs, t0 + timedelta(minutes=40),
+        task_id="work-relapsed", run_nonce="p3" * 16, repo="pub", status="timeout",
+        timeout_code="stdout_silence_timeout",
+        finished_at=(t0 + timedelta(minutes=40)).isoformat(),
+    )
+    # 4. Exact-bound CI failure that later passed on the exact same (repo, pr, head) -> recovered.
+    head_rec = "a" * 40
+    fixtures._ci(bs, t0 + timedelta(minutes=45), repo="pub", pr=201, head=head_rec, run_id=2011, attempt=1, conclusion="failure")
+    fixtures._ci(bs, t0 + timedelta(minutes=50), repo="pub", pr=201, head=head_rec, run_id=2012, attempt=1, conclusion="success")
+    # 5. Refused starts: 3 tries for a task that started later + 2 tries for a task that never started.
+    for idx in range(3):
+        fixtures._settle(
+            bs, t0 + timedelta(minutes=55 + idx),
+            task_id=f"ref-hex-a-{idx}", requested_task_id="work-refused-started",
+            run_nonce=f"a{idx}" * 16, repo="pub", status="failed", never_started_reason="admission_capacity",
+            finished_at=(t0 + timedelta(minutes=55 + idx)).isoformat(),
+        )
+    fixtures._settle(
+        bs, t0 + timedelta(minutes=60),
+        task_id="work-refused-started", run_nonce="a9" * 16, repo="pub", status="done",
+        trace_id="3" * 32, span_id="4" * 16,
+        finished_at=(t0 + timedelta(minutes=60)).isoformat(),
+    )
+    for idx in range(2):
+        fixtures._settle(
+            bs, t0 + timedelta(minutes=65 + idx),
+            task_id=f"ref-hex-b-{idx}", requested_task_id="work-refused-stuck",
+            run_nonce=f"b{idx}" * 16, repo="pub", status="failed", never_started_reason="route_eligibility",
+            finished_at=(t0 + timedelta(minutes=65 + idx)).isoformat(),
+        )
+    # 6. Cancelled on purpose (1 run + 1 CI -> never counted as failed work).
+    fixtures._settle(
+        bs, t0 + timedelta(minutes=70),
+        task_id="work-cancelled-run", run_nonce="c1" * 16, repo="pub", status="cancelled",
+        finished_at=(t0 + timedelta(minutes=70)).isoformat(),
+    )
+    fixtures._ci(bs, t0 + timedelta(minutes=72), repo="pub", pr=202, head="b" * 40, run_id=2021, attempt=1, conclusion="cancelled")
+    # 7. Reporting faults: 1 unknown settlement cause + 1 unbound CI attempt.
+    fixtures._settle(
+        bs, t0 + timedelta(minutes=75),
+        task_id="work-unknown-cause", run_nonce="u1" * 16, repo="pub", status="no_deliverable",
+        finished_at=(t0 + timedelta(minutes=75)).isoformat(),
+    )
+    fixtures._ci(bs, t0 + timedelta(minutes=80), repo="pub", pr=203, head="c" * 40, run_id=None, conclusion="failure")
+
+    read = query.open_read(bs, query.TRUSTED_CALLER, repos=REPOS)
+    res = query.errors(read, hours=24)["result"]
+    acc = res["accounting"]
+    wh = res["work_health"]
+
+    assert acc["unaccounted"] == 0
+    assert acc["non_ok_accounted"] == acc["non_ok_events_total"]
+    assert acc["normal_or_delivered_events"] + acc["non_ok_accounted"] == acc["events_total"]
+    assert acc["by_bucket"] == {
+        "failed_work": 3,       # 2 attempts of work-failed-1 + final attempt of work-relapsed
+        "recovered": 3,         # work-recovered-1 + first attempt of work-relapsed + CI 2011
+        "refused": 5,           # 3 + 2 admission refusals
+        "cancelled": 2,         # 1 cancelled run + 1 cancelled CI
+        "reporting_faults": 2,  # 1 unknown settlement + 1 unbound CI
+    }
+    assert sum(acc["by_bucket"].values()) == acc["non_ok_events_total"] == 15
+
+    # Deduplicated work items: 2 active failed work items (work-failed-1 with 2 attempts, work-relapsed with 2 failed attempts).
+    assert wh["failed_work_total"] == 2
+    failed_by_task = {row["drill"]["task_id"]: row for row in wh["failed_work"]}
+    assert set(failed_by_task) == {"work-failed-1", "work-relapsed"}
+    assert failed_by_task["work-failed-1"]["attempts"] == 2
+    assert failed_by_task["work-relapsed"]["attempts"] == 2
+
+    # Recovered work: work-recovered-1 + CI on PR 201 (work-relapsed is NOT in recovered_work).
+    assert wh["recovered_work_total"] == 2
+    assert {row["recovery_kind"] for row in wh["recovered_work"]} == {"later_attempt_succeeded", "later_ci_passed_same_head"}
+
+    # Refused starts: 2 logical tasks (5 tries total, 1 started later).
+    assert wh["refused_tasks_total"] == 2
+    assert wh["refused_tries_total"] == 5
+    assert wh["refused_started_later_total"] == 1
+    ref_by_id = {row["logical_task_id"]: row for row in wh["refused_starts"]}
+    assert ref_by_id["work-refused-started"]["tries"] == 3 and ref_by_id["work-refused-started"]["started_later"] is True
+    assert ref_by_id["work-refused-stuck"]["tries"] == 2 and ref_by_id["work-refused-stuck"]["started_later"] is False
+
+    # Cancelled & unknown outcomes & missing traces stay separate.
+    assert wh["cancelled_work_total"] == 2
+    assert wh["unknown_outcomes_total"] == 2
+    assert wh["missing_traces"]["total_started_runs"] == 10
+    assert wh["missing_traces"]["missing"] == 8  # only 2 of the 10 started runs carried trace_id
+
+
+def test_stage_aggregate_exposes_overlap_and_outside_execution_without_double_counting(spans_state: Path) -> None:
+    """Defect class: concurrent CI and review spans are double-counted, or overlap and outside-execution
+    durations are omitted or coerced to zero when timestamps are missing."""
+    # Run 1: full run stage times; execution [0..60] min (3600s); review [10..20] (600s) overlaps CI [15..25] (600s) by 300s.
+    fixtures._append(
+        spans_state,
+        emit_mod.settlement_event({
+            "task_id": "author-overlap", "run_nonce": "ov-1", "repo": "priv", "status": "done",
+            "mode": "workspace-write", "delivery_prs": [7], "span_id": "a" * 16,
+            "requested_at": (_T0 - timedelta(seconds=15)).isoformat(timespec="microseconds"),
+            "admitted_at": (_T0 - timedelta(seconds=10)).isoformat(timespec="microseconds"),
+            "running_at": _at(0),
+            "provider_exited_at": _at(60),
+            "finished_at": (_T0 + timedelta(minutes=60, seconds=5)).isoformat(timespec="microseconds"),
+        }, now=_T0 + timedelta(minutes=61), repos=REPOS),
+        _T0 + timedelta(minutes=61),
+    )
+    fixtures._append(
+        spans_state,
+        emit_mod.settlement_event({
+            "task_id": "rev-overlap", "run_nonce": "rv-1", "repo": "priv", "pr": 7, "status": "done",
+            "mode": "read-only", "pinned_head": _HEAD_A, "review_author_span_id": "a" * 16,
+            "requested_at": _at(10), "finished_at": _at(20),
+        }, now=_T0 + timedelta(minutes=20), repos=REPOS),
+        _T0 + timedelta(minutes=20),
+    )
+    _landing(spans_state, pr=7, stays=(), attempts=((_HEAD_A, 1, 1, 15, 25),))
+
+    # Run 2: delivered with missing requested_at -> outside_execution_s must be None (unknown, never 0).
+    fixtures._append(
+        spans_state,
+        emit_mod.settlement_event({
+            "task_id": "author-no-req", "run_nonce": "ov-2", "repo": "priv", "status": "done",
+            "mode": "workspace-write", "delivery_prs": [8], "span_id": "b" * 16,
+            "running_at": _at(70), "provider_exited_at": _at(100),
+            "finished_at": (_T0 + timedelta(minutes=100, seconds=4)).isoformat(timespec="microseconds"),
+        }, now=_T0 + timedelta(minutes=101), repos=REPOS),
+        _T0 + timedelta(minutes=101),
+    )
+    _landing(spans_state, pr=8, stays=(), attempts=((_HEAD_A, 2, 1, 80, 90),))
+
+    read = query.open_read(spans_state, query.TRUSTED_CALLER, repos=REPOS)
+    sa = query.stage_aggregate(read, settings=query.QuerySettings(stage_window_hours=4))["result"]
+    assert sa["delivered_tasks"] == 2 and sa["complete_splits"] == 2 and sa["unknown_splits"] == 0
+    by_task = {row["task_id"]: row for row in sa["tasks"]}
+    ov = by_task["author-overlap"]
+    assert ov["stage_seconds"] == {"queue": 0.0, "review": 600.0, "ci": 300.0, "authoring_other": 2700.0}
+    assert ov["overlap_s"] == 300.0
+    assert ov["outside_execution_s"] == 20.0  # 5s admission + 10s setup + 5s closeout
+    no_req = by_task["author-no-req"]
+    assert no_req["overlap_s"] == 0.0
+    assert no_req["outside_execution_s"] is None
+    assert sa["overlap"] == {"known": 2, "unknown": 0, "p50_s": 0.0, "p95_s": 300.0}
+    assert sa["outside_execution"] == {"known": 1, "unknown": 1, "p50_s": 20.0, "p95_s": 20.0}

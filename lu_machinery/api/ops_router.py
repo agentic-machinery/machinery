@@ -548,6 +548,50 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
 
 # Fixed sets for the one subject label an alert may pass through. A value outside its set
 # is dropped, never echoed. Pools carry two id schemes (routing ids and usage-series ids).
+_ALERT_OWNER_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("The owning worker or the CTO ", "Owning worker or CTO"),
+    ("The infrastructure lane ", "Infrastructure lane"),
+    ("the infrastructure lane ", "Infrastructure lane"),
+    ("The CTO ", "CTO"),
+    ("The operator ", "Operator"),
+    ("The coordinator ", "Coordinator"),
+    ("The lane's driver ", "Lane driver"),
+    ("The owning lane ", "Owning lane"),
+    ("The release owner ", "Release owner"),
+    ("The service owner ", "Service owner"),
+    ("The task owner ", "Task owner"),
+    ("The retention job or its owner ", "Retention owner"),
+    ("The launcher ", "Launcher"),
+)
+
+
+def alert_owner_role(alertname: str) -> str | None:
+    """Return the responsible role named in ``_ALERT_TEXT`` for ``alertname``, or ``None`` if none is named."""
+    entry = _ALERT_TEXT.get(alertname)
+    if entry is None:
+        return None
+    next_step = entry[2]
+    for marker, role in _ALERT_OWNER_PATTERNS:
+        if marker in next_step:
+            return role
+    return None
+
+
+def alert_copy(alertname: str) -> dict[str, str | None] | None:
+    """Return the public title, meaning, next_step, and derived owner role for a known alert."""
+    entry = _ALERT_TEXT.get(alertname)
+    if entry is None:
+        return None
+    title, meaning, next_step, _subject_kind = entry
+    return {
+        "alertname": alertname,
+        "title": title,
+        "meaning": meaning,
+        "next_step": next_step,
+        "owner": alert_owner_role(alertname),
+    }
+
+
 _POOL_LABELS = {
     **{pool_id: name for name, pool_id in POOL_IDS.items()},
     "claude-a": "Claude a", "claude-b": "Claude b", "codex-a": "Codex a", "codex-b": "Codex b",

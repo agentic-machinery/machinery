@@ -199,3 +199,21 @@ def test_alerts_route_emits_only_allowlisted_fields(client: TestClient, monkeypa
         body = client.get("/api/ops/v1/alerts").json()
         assert (body["status"], body["reason_code"], body["alerts"]) == ("unknown", "alertmanager_invalid_response", [])
     cache_invalidate()
+
+
+def test_alert_copy_and_owner_role_reuse_token_data_stale_text() -> None:
+    """Defect class: TokenDataStale copy or responsible role drifts from ops_router._ALERT_TEXT
+    or fabricates an owner role for an unrecognized alert."""
+    from lu_machinery.api import ops_router
+
+    copy = ops_router.alert_copy("TokenDataStale")
+    assert copy is not None
+    title, meaning, next_step, _subject = ops_router._ALERT_TEXT["TokenDataStale"]
+    assert copy["title"] == title
+    assert copy["meaning"] == meaning
+    assert copy["next_step"] == next_step
+    assert copy["owner"] == "Infrastructure lane"
+    assert ops_router.alert_owner_role("PRNeedsOwner") == "CTO"
+    assert ops_router.alert_owner_role("SecretAgeUnknown") == "Operator"
+    assert ops_router.alert_copy("NotARealAlert") is None
+    assert ops_router.alert_owner_role("UnrecognizedAlert") is None
