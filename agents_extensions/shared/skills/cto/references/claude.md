@@ -101,8 +101,8 @@ continue with whatever does not depend on it.
 ## Protect your context
 
 Your window is 1M tokens. The context hook reports at 65, 70 and 75 %. It only reports: the
-handover starts with the keeper's request. Use the warning as a prompt to bring the tracker up to
-date. If you pass 70 % with no keeper request, report it once to the infra lane and keep working
+handover starts with a request in your inbox. Use the warning as a prompt to bring the tracker up to
+date. If you pass 70 % with no request, report it once to the infra lane and keep working
 in small steps.
 
 After a compaction, treat the summary as a hint. Reread this file, run `render` and `check`, read
@@ -110,18 +110,15 @@ the note, and confirm the lease and live workers before you dispatch or merge an
 
 ## Hand over
 
-Start when the keeper's request arrives and names this session and generation. Follow
-[Handoff](handoff.md), with these Claude steps:
+Start when the handoff request arrives in the inbox and names this thread and generation. Your
+background inbox wait wakes you for it. Follow [Handoff](handoff.md), with these Claude steps:
 
 1. For a Claude successor, set the account as Handoff step 5 says.
 2. After the packet is prepared and the final drain is done, stop every background task and
-   Monitor, including the inbox and worker waits. One that finishes later would start a new turn
-   and make the finished session look active. Nothing is lost: mail is stored, workers keep
+   Monitor, including the inbox and worker waits. Nothing is lost: mail is stored, workers keep
    running, and the successor's inbox wait checks stored mail first.
-3. End with the single line `HANDOFF-DONE <exact keeper token>`. Do not exit or restart yourself.
+3. Run `ready-cto` in the foreground as your last tool call. When it prints `status: ready`, end the
+   turn. Do not exit or restart yourself: the supervisor stops this session, whatever is on the screen
+   or in the input box.
 
-If you get another turn after that, the restart has not happened. Read the hold reason and report
-it once to the infra lane. Do not prepare again: a second `prepare` is refused while the packet is
-pending. Correct what the hold names without changing the note, stop any background task you
-started, and repeat the final line. `cancel-cto` is for a destination that never starts. It lets
-the source provider start a successor, and it does not put this session back to work.
+If a turn starts after that, follow [If you get another turn](handoff.md#if-you-get-another-turn).

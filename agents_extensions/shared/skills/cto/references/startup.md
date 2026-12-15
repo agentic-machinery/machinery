@@ -67,10 +67,20 @@ order or relay by message ID. The launcher's watcher owns supervisory requests
 
 ## 5. Reconcile and start the cycle
 
-Before your first dispatch, enumerate the predecessor's task IDs by exact session prefix in
-`LU_TASKS_DIR`, else `<state root>/batch_state/tasks`. The state root is `LU_STATE_ROOT`, else
-`LEARN_UKRAINIAN_PRIMARY_REPO_ROOT`. Reconcile every task against the handoff using the
-[compact status read](recipes.md#keep-tool-results-small). Task records outrank the handoff snapshot.
-Read the latest notes on the top operator order. Start a wait for every live worker with its full
-run nonce, and for each PR the note names, the way your harness file says. Then run the first
-[cycle](cycle.md).
+The note is an index, so restore the work from its sources before your first dispatch:
+
+1. For each `Live workers:` line, read the task's
+   [compact status](recipes.md#keep-tool-results-small) with the full run nonce from the note.
+2. List the predecessor's tasks in `LU_TASKS_DIR` by the exact task prefix under the note's `Mode:`.
+   If the variable is unset, use `<state root>/batch_state/tasks`, where the state root is
+   `LU_STATE_ROOT`, else `LEARN_UKRAINIAN_PRIMARY_REPO_ROOT`. For a task the note lacks, or whose
+   nonce is refused, read the full nonce from [its record](recipes.md#scoped-dispatch-status). Task
+   records outrank the note.
+3. Start a wait for every live worker with its full run nonce, the way your harness file says. That
+   includes a live task the note lacks. Handle a task that has already settled as a finished worker.
+   Record each refused nonce, missing record or unlisted task on its tracker item, and find out why
+   before you dispatch that work again.
+4. Open the issue behind each next action and each `Parked:` line, and read the latest notes on the top
+   operator order.
+
+Then run the first [cycle](cycle.md). Its step 4 covers the PRs the note names.

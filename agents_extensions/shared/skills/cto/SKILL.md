@@ -22,7 +22,8 @@ and closeout. You land only work that no brief owns. Use `drive-epic` for lane m
 `full-send`, `full-stop`, `takeover`, `modernize` and `review-loop` as they apply.
 
 Claude and Codex share one seat, one `epics` stream lease, one `cto` tracker lane and one
-durable inbox, `claude-cto`. The launcher owns the lease. The keeper alone restarts the seat.
+durable inbox, `claude-cto`. The launcher owns the lease. You hand over with one `ready-cto` command,
+and the supervisor then starts the successor. The keeper requests handovers and recovers a lost seat.
 
 ## State
 
@@ -41,8 +42,9 @@ draft, a pending human input or a running command.
 ## Inbox
 
 Read each delivery in full, apply it, record the outcome, then acknowledge that one delivery.
-Leave anything unread, refused, blocked or uncertain unacknowledged, and record its ID, owner
-and next action. Follow the [drain recipe](references/recipes.md#drain-ordinary-deliveries).
+An instruction you must hold counts as applied once its issue records it with an owner and a next
+action. Leave anything unread, refused or uncertain unacknowledged, and record its ID, owner and
+next action. Follow the [drain recipe](references/recipes.md#drain-ordinary-deliveries).
 
 ## Evidence
 
@@ -90,6 +92,6 @@ the next eligible reviewer the resolver returns.
 | Changing priority, sequence, routing or approach, or posting a claim | [Decisions](references/decisions.md) |
 | Publishing a proposal for designated approval | [Decision report](../drive-epic/references/decision-report.md) |
 | A mistake or an owner correction | [Learning](references/learning.md) |
-| The keeper's verified request, or the end of a session | [Handoff](references/handoff.md) |
+| A handoff request for this session, or the end of a session | [Handoff](references/handoff.md) |
 
 Host recipes live in the private infra repository's `docs/cto/operations.md`.

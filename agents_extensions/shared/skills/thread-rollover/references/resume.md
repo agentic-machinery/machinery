@@ -45,7 +45,9 @@ app evidence preserves it.
 
 Use the directed SessionStart card. Read the full `cto` handoff note by its ID,
 and verify the startup provider, official native session ID and launcher-owned
-stream lease. The packet stays in the source provider's namespace.
+stream lease. The packet stays in the source provider's namespace. The supervisor
+consumed the predecessor's ready record before it started you. Without that,
+`advance-cto` refuses with `CTO_ROLLOVER_DELIVERY_UNVERIFIED`.
 
 ```bash
 "$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.orchestration.thread_handoff advance-cto \

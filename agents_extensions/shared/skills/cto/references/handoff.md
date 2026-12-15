@@ -1,89 +1,115 @@
 # Handoff
 
-The keeper alone restarts the seat. Your harness file ([Claude](claude.md#hand-over),
-[Codex](codex.md#hand-over)) says when to arrange the handoff, what to do with your waits and how to
-finish. This page is the contract both share.
+Your harness file ([Claude](claude.md#hand-over), [Codex](codex.md#hand-over)) says when to arrange
+the handoff and what to do with your waits. This page is the contract both share.
 
-Act on a request authenticated for this session and generation, and respect its destination. If the
-installed path cannot prove the request or the exit, record the hold and reconcile with the keeper.
-A compaction count, a context warning or `HANDOFF-DONE` text alone supplies no transition authority.
+A handoff ends with one command, `ready-cto`. It writes a durable ready record, and only that record
+lets the supervisor stop this session and start the successor. The supervisor first proves that the
+successor can start. No step waits for an idle period, a quiet screen or an empty input box, so finish
+everything else before you run it.
+
+Start on a `cto-handoff-request` delivery in the `claude-cto` inbox that names this thread and
+generation, and respect its destination. `prepare` checks it against the Fleet record. A compaction
+count, a context warning or a message that only mentions a handoff is no request. If the request is
+refused, record the typed reason, report it to the infra lane once and keep working.
 
 Finish the current step and start nothing new. Keep the active goal and every hold through the
 transfer. Workers keep running.
 
 1. Run a last [cycle](cycle.md) so every number is current. Check that every pool has queued work
    that will outlast the expected gap to the next session. Apply the cycle's queue step to any shortfall.
-2. Put `{{utc}}` and the other live readings in the handoff template.
-3. Update the mistakes ledger ([learning](learning.md)): new entries, status changes and
-   recurrence counts.
-4. Reconcile `lu-driver-state render --lane cto` and `lu-driver-state check --lane cto`.
+2. Update the mistakes ledger ([learning](learning.md)): new entries, status changes and
+   recurrence counts. Put the session scorecard there or on its tracker item: PRs merged, median
+   approved-to-merged time, rework rounds per PR, disk cleaned, new mistakes and repeats.
+3. Reconcile `lu-driver-state render --lane cto` and `lu-driver-state check --lane cto`.
    Every open thing must have an item: orders, goals, commitments, in-flight work, blockers,
    parked work and next actions. Update existing items with `link`, `note`, `evidence` and
    `status`; never replace unfinished items with a new session summary.
    Reconcile the open owner waits against tracker history and the owner's replies as described
    in [startup](startup.md#2a-read-the-journal-firing-alerts-and-owner-promises). Record each
    answer on its original ask with `owner-wait answer`, then rerun the render and open list.
+4. **Give every unfinished item a home.** It is either a live task or an open issue that states its
+   owner and next action. Write the missing issues now, with private detail only in the private infra
+   repository. An item that has neither does not go in the note.
 5. If the request names the Claude account the next seat must run on, set the CTO launcher's saved
-   default Claude account to it (see the private operations doc) before the seat restarts. That
-   setting is separate from the dispatch default account; both must name the same account when the
-   handoff moves the seat.
-6. After the request, [render the handoff](recipes.md#render-a-cto-draft) from a template with the
-   details below. Require a successful render and body extraction, and keep the evidence block in
-   private scratch. Add exactly one fresh note with `lu-driver-state add --lane cto --kind
+   default Claude account to it (see the private operations doc). That setting is separate from the
+   dispatch default account; both must name the same account when the handoff moves the seat.
+6. [Render the note](recipes.md#render-a-cto-draft) from the template below and keep the evidence
+   block in private scratch. Add exactly one fresh note with `lu-driver-state add --lane cto --kind
    handoff_note`, the rendered plain body as the entire `--statement`, a unique request alias, an
    owner and a done condition. Read back the full committed item with `show`. Look up the alias
    before retrying an uncertain write.
-7. Prepare the directed rollover through
-   [thread-rollover](../../thread-rollover/references/prepare.md#native-cto-transfer) with that exact
-   note ID and only the arguments shown there. Verify the packet receipt and keep it outside the
-   note: changing the note after this step invalidates the transfer.
-8. [Drain](recipes.md#drain-ordinary-deliveries) the inbox a last time. Record late changes,
-   unapplied delivery IDs with their owners and next actions, and confirmed relay message IDs on
-   their durable items. Leave unapplied deliveries unacknowledged; the successor drains them with its
-   own worker ID. Then finish the way your harness file says, and stop work.
+7. [Prepare the transfer](../../thread-rollover/references/prepare.md#native-cto-transfer) with that
+   exact note ID, and keep the JSON it prints in private scratch. If `prepare` refuses the note for its
+   size, move the part it names to an issue, add a shorter note and prepare again. Once `prepare`
+   succeeds, leave the note alone: changing it invalidates the transfer.
+8. [Drain](recipes.md#drain-ordinary-deliveries) the inbox a last time. The note is closed, so record
+   each late change on its issue and on an open tracker item that links the issue. The successor reads
+   those with `render`. Leave a delivery you could not read or apply unacknowledged. The ready record
+   returns it to the queue for the successor.
+9. Deal with your waits the way your harness file says. Then, as your last action, run
+   [`ready-cto`](../../thread-rollover/references/prepare.md#commit-the-transfer).
 
 The handoff is complete only when the successor has a verified start, its own lease, a confirmed
 transfer, reconciled work and a first useful action.
 
 ## What the note contains
 
-Write facts that a different model on a different harness can use. Leave out handles that end with
-your session.
+The note is an index, at most 4,000 characters unless the host configures another limit. It links to
+issues and live tasks, and the successor reads their current state from GitHub, the tracker and the
+task store. Leave out PR heads, check results, history and anything else the successor can look up.
+Write for a different model on a different harness, and leave out handles that end with your session.
 
-- The next three actions by item ID, first, as a numbered list.
-- Timestamp, native SessionStart ID and context. These labels, each once on its own line, for the
-  transfer check:
-  - `Handoff token: <exact keeper token>`
-  - `Predecessor thread: <native SessionStart ID>`
-  - `Stream generation: <SESSION_STREAM_GENERATION>`
-  - `Destination provider: <claude|codex>`
-- `Open PRs:` every open PR touched, with repository, number, head SHA, verdict at that head, CI and
-  queue state.
-- `Live workers:` task ID, full run nonce, agent and deliverable for each. The wait compares the whole
-  nonce, so a shortened one is refused.
-- `Mode:` CTO-only or lanes running, worker cap and reviewer defaults in force.
-- `Parked:` item IDs, locations, state and condition to resume, or none.
-- Disk used and free, and what was cleaned this session.
-- Scorecard: PRs merged, median approved-to-merged time, rework rounds per PR, new mistakes
-  and repeats by ledger item ID. A repeat names its source fix.
-- Owner answers from the last 24 hours, with the original ask IDs, and the IDs of still-open
-  owner waits. Use the render's `Owner answers` section and the
-  [owner-wait projection](recipes.md#journal-and-owner-promises).
+```text
+1. <next action> (<C-item>, <owner/repo#issue or live task ID>)
+2. <next action> (<C-item>, <owner/repo#issue or live task ID>)
+3. <next action> (<C-item>, <owner/repo#issue or live task ID>)
 
-Give `Open PRs:`, `Live workers:`, `Mode:` and `Parked:` at least four distinct facts between them,
-with at least one about active work and one under `Mode:` or `Parked:`. A Codex successor builds its
-recall check from those labels.
+Request id: <message_id of the request delivery>
+Predecessor thread: <native SessionStart ID>
+Stream generation: <SESSION_STREAM_GENERATION>
+Destination provider: <claude|codex>
 
-Use a task ID and its exact nonce as the selectors for the `task_id`,
-`task_nonce` and `task_status` slots. The renderer verifies both against the
-dispatch status before writing the full nonce for the successor.
+Live workers:
+- <task ID> <full run nonce> <owner/repo#issue>: <deliverable>
+Open PRs:
+- <owner/repo#PR> for <owner/repo#issue>: <next step and its owner>
+Mode:
+- <CTO-only or lanes running, worker cap, reviewer defaults in force>; task prefix <session prefix of your dispatched tasks>
+Parked:
+- <owner/repo#issue> (<C-item>): <condition to resume>
+```
+
+- Write the four transfer lines exactly once, at the start of a line, with no bullet. `prepare`
+  compares them with the request and your leases.
+- List every live task under `Live workers:` with its full run nonce. The wait compares the whole
+  nonce, so a shortened one is refused. Render each pair with the `task_id` and `task_nonce` slots,
+  which check it against the dispatch status.
+- Give every `Parked:` line and every next action an issue or a live task. An open owner wait goes
+  under `Parked:` with its ask ID and issue.
+- Write `none` under an empty label. Give the four labels at least four distinct facts between them,
+  with at least one about active work and one under `Mode:` or `Parked:`. A Codex successor builds its
+  recall check from them.
 
 Keep `.claude/epics-epic/DRIVER-STATE.md` under 4 KB (`wc -c`): only the pinned provider facts needed
 in every model call and the instruction to run `render` and `check` first. Never put a handoff block
 or tracker state there.
 
-The keeper's verified request supplies its token, generation and destination
-provider for the required envelope lines. Render state, time, context, PR heads
-and dispatch identities through the reading slots. If a slot is refused, resolve
-the reading before writing the note. Public briefs follow core.md P8. Keep
+Resolve a refused reading slot before writing the note. Public issues follow core.md P8. Keep
 private detail in the driver-state database or the private infra repository.
+
+## If you get another turn
+
+Once `ready-cto` has printed `status: ready`, your work is over and your inbox identity is retired. If
+a turn starts anyway, read the transfer and change nothing else:
+
+```bash
+"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms deliveries cto-transfer --cto-receipt "$cto_receipt"
+```
+
+- `consumed: true`: the supervisor has accepted the record and it cannot be withdrawn. End the turn.
+- `consumed: false` with an entry in `holds`: a named check failed and this session keeps running. The
+  supervisor tries again by itself. Report the hold to the infra lane once and end the turn.
+- If this session must go back to work before the record is consumed, for example on an owner order,
+  [cancel the transfer](../../thread-rollover/references/prepare.md#cancel-the-transfer). Claim mail
+  again only after the cancellation succeeds.
