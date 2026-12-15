@@ -14,8 +14,7 @@ import pytest
 from lu_machinery.common.repo_root import StateRootError, machinery_path
 from lu_machinery.lib import session_record
 from lu_machinery.orchestration import claudex_supervisor as cs
-from lu_machinery.orchestration import process_identity
-from lu_machinery.orchestration import task_identity
+from lu_machinery.orchestration import process_identity, task_identity
 from lu_machinery.orchestration import thread_handoff as th
 from lu_machinery.orchestration.task_family import rollover, rollover_registry
 from lu_machinery.orchestration.task_family.storage import TaskFamilyStorage
@@ -4053,3 +4052,45 @@ def test_prepare_dry_run_never_prints_bootstrap_prompt(
     assert payload["bootstrap_prompt_bytes"] > 0
     assert len(payload["bootstrap_prompt_sha256"]) == 64
     assert not (tmp_path / payload["bootstrap_file"]).exists()
+
+
+@pytest.mark.parametrize("slot", ["claude-epics", "codex-epics"])
+def test_cto_undirected_prepare_cannot_seal_a_generic_packet(tmp_path, monkeypatch, capsys, slot):
+    monkeypatch.setenv("SESSION_SEAT", "cto")
+    monkeypatch.setenv("SESSION_HANDOFF_AGENT", slot)
+    monkeypatch.setattr(th, "gather_snapshot", lambda root, url: sample_snapshot(root))
+    result = th.main(["--repo-root", str(tmp_path), "prepare", "--agent", slot, "--active-thread-id", "old-thread"])
+    payload = json.loads(capsys.readouterr().out)
+    assert result == 2 and payload.get("error_code") == "CTO_ROLLOVER_TARGET_REQUIRED"
+    assert not list((tmp_path / ".agent/thread-rollovers").rglob("*.json"))
+
+
+def test_cto_note_limit_counts_characters_and_refuses_oversize_before_seal(tmp_path, monkeypatch, capsys):
+    """A multibyte note fits at the boundary, but an extra character must not reach packet publication."""
+    from lu_machinery.session_canary import handoff_select
+
+    request = "authority-message_" + "a" * 32
+    headers = (
+        f"Request id: {request}\nPredecessor thread: native\nStream generation: 1\nDestination provider: codex\n"
+    )
+    note = {"id": "C-1", "statement": headers.ljust(4000, "é")}
+    monkeypatch.setattr(handoff_select, "read_newest_handoff_note", lambda lane: note)
+    monkeypatch.setattr(th, "cto_protocol_enabled", lambda: True)
+    assert th._require_cto_note("C-1", "native", 1, "codex")["request_id"] == request
+
+    note["statement"] += "é"
+    monkeypatch.setenv("SESSION_SEAT", "cto")
+    monkeypatch.setenv("LEARN_UKRAINIAN_SESSION_ID", "native")
+    monkeypatch.setattr(th, "_current_cto_stream_lease", lambda harness: SimpleNamespace(
+        stream_id="epic:123", generation=1,
+    ))
+    monkeypatch.setattr(th, "_require_cto_thread_lease", lambda *_: 1)
+    monkeypatch.setattr(th, "lease_digest", lambda lease: pytest.fail("oversized note reached packet construction"))
+    result = th.main([
+        "--repo-root", str(tmp_path), "prepare", "--agent", "claude-epics", "--active-thread-id", "native",
+        "--cto-target", "codex", "--cto-note", "C-1",
+    ])
+    output = capsys.readouterr()
+    assert result == 2 and json.loads(output.out)["error_code"] == "CTO_ROLLOVER_NOTE_TOO_LONG"
+    assert "4000" in output.err and "issue" in output.err
+    assert not list((tmp_path / ".agent/thread-rollovers").rglob("*.json"))

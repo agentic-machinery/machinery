@@ -705,6 +705,13 @@ def _failure_publication_fixture(tmp_path: Path, *, seed_channel: bool) -> dict[
     with AuthorityService(root=plane) as service:
         if seed_channel:
             service.create_channel("cto")
+    # The recording interpreter runs outside pytest. Give the real CLI the
+    # same absent default binding as its parent so it uses the fixture plane.
+    fleet_cli = (
+        "import runpy; from pathlib import Path; from lu_machinery import host_context; "
+        f"host_context.DEFAULT_PATH = Path({str(tmp_path / 'absent-host.v1.json')!r}); "
+        "runpy.run_module('lu_machinery.fleet_comms', run_name='__main__', alter_sys=True)"
+    )
     _write_executable(
         bindir / "python",
         f"""#!/usr/bin/env bash
@@ -715,6 +722,8 @@ if [ "$1" = -m ] && [ "$2" = lu_machinery.fleet_comms ]; then
   if [ -n "${{TEST_CLOSE_EVENTS:-}}" ]; then
     [ "$(tail -n 1 "$TEST_CLOSE_EVENTS")" = close ] || exit 92
   fi
+  shift 2
+  set -- -c {shlex.quote(fleet_cli)} "$@"
 fi
 cd {shlex.quote(str(_REPO_ROOT))} || exit 93
 exec {shlex.quote(sys.executable)} "$@"

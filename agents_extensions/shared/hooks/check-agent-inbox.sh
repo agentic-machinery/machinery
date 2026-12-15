@@ -32,16 +32,26 @@ if [ "$RECIPIENT" = "codex" ] && [ -n "${SESSION_HANDOFF_AGENT:-}" ]; then
   RECIPIENT="$SESSION_HANDOFF_AGENT"
 fi
 
-RECIPIENT_LABEL=$(printf '%s' "$RECIPIENT" | tr '[:lower:]' '[:upper:]')
 INBOX_PYTHON="$CONTEXT_PROJECT_PYTHON"
 INBOX_WORKER="$RECIPIENT"
-if [ "$RECIPIENT" = claude-cto ] && [ "$CODEX_CTO_INBOX" = 1 ]; then
+SESSION_ID="${LEARN_UK_HOOK_SESSION_ID:-${LEARN_UKRAINIAN_SESSION_ID:-${CODEX_THREAD_ID:-${CODEX_SESSION_ID:-}}}}"
+if [ "${SESSION_SEAT:-}" = cto ] && [ "${SESSION_STREAM_HARNESS:-}" = claude-code ] \
+  && [ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ]; then
+  # claude-epics is the rollover slot. Fleet retires the native session's consumer.
+  RECIPIENT=claude-cto
+  SESSION_ID=$(printf '%s' "$HOOK_INPUT" | jq -ser 'select(length == 1) | .[0].session_id | strings | select(test("\\A[a-zA-Z0-9._-]+\\z"))') || {
+    printf '%s\n' 'CTO_CLAUDE_INBOX_REFUSED: missing native session identity.' >&2
+    exit 2
+  }
+  INBOX_WORKER="claude-cto-$SESSION_ID"
+elif [ "$RECIPIENT" = claude-cto ] && [ "$CODEX_CTO_INBOX" = 1 ]; then
   if [ -z "${LU_INBOX_WORKER:-}" ]; then
     printf '%s\n' 'CTO_CODEX_INBOX_REFUSED: missing verified consumer identity.' >&2
     exit 2
   fi
   INBOX_WORKER="$LU_INBOX_WORKER"
 fi
+RECIPIENT_LABEL=$(printf '%s' "$RECIPIENT" | tr '[:lower:]' '[:upper:]')
 
 # This command reads only Fleet delivery counts and IDs. It never creates a
 # database, claims mail or reads a message body. A missing store is unknown.
@@ -63,7 +73,6 @@ PENDING_IDS=$(printf '%s' "$INBOX_OUTPUT" | jq -r '.ids[]')
 # A UserPromptSubmit hook can fire repeatedly before another worker claims or
 # acknowledges its message. Suppress only an identical recipient/session ID
 # list. No session identity or unavailable state is deliberately fail-open.
-SESSION_ID="${LEARN_UK_HOOK_SESSION_ID:-${LEARN_UKRAINIAN_SESSION_ID:-${CODEX_THREAD_ID:-${CODEX_SESSION_ID:-}}}}"
 if [ -z "$SESSION_ID" ]; then
   SESSION_ID=$(printf '%s' "$HOOK_INPUT" | jq -r '.session_id // empty' 2>/dev/null)
 fi
