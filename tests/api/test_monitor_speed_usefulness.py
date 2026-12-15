@@ -1889,3 +1889,27 @@ const faultFlow = panel.render(fault);
 assert.match(faultFlow, /Recent decisions are unknown since 2030-01-01 11:59Z · task records unreadable/);
 assert.doesNotMatch(faultFlow, /2 decisions started/);
 """)
+
+
+def test_stacked_cards_keep_line_breaks_and_block_cells_on_phone():
+    """Defect class (#2598 F): at phone width (max-width: 640px), .stacked td used display: flex
+    (crushing links in Coordinators cards into 1-letter columns) and inherited td br { display: none; }
+    (mashing adjacent status phrases like 'UnknownOpen PRs' together)."""
+    import re
+
+    from lu_machinery.common.repo_root import machinery_path
+
+    css = (machinery_path("api/dashboards/machinery.css")).read_text(encoding="utf-8")
+    mobile_match = re.search(r"@media\s*\(max-width:\s*640px\)\s*\{(?P<body>.*?\n)\}", css, re.S)
+    assert mobile_match, "expected @media (max-width: 640px) block in machinery.css"
+    mobile = mobile_match.group("body")
+    assert re.search(r"\.stacked\s+td\s+br\s*\{\s*display:\s*initial\s*;", mobile), "stacked cards must restore <br> line breaks"
+    assert re.search(r"\.stacked\s+td,\s*\.stacked\s+table\.subs\s+td\s*\{[^}]*display:\s*block\s*;", mobile), (
+        "stacked cells must be display: block, never flex, so inline links do not split into 1-letter columns"
+    )
+    assert not re.search(r"\.stacked\s+td\b[^}]*display:\s*flex", mobile)
+    assert re.search(r"\.stacked\s+td::before\s*\{[^}]*display:\s*block\s*;", mobile)
+    # Defect class (#2598 F2): long stale/failed refresh lines must not wrap header-utils onto a 3rd row (>120px).
+    assert re.search(r"\.header-utils\s*\{[^}]*flex-wrap:\s*nowrap\s*;", mobile)
+    assert re.search(r"\.header-utils\s+\.refresh\s*\{[^}]*flex-wrap:\s*nowrap\s*;", mobile)
+    assert re.search(r"#last-refresh\s*\{[^}]*text-overflow:\s*ellipsis\s*;", mobile)

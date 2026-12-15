@@ -24,8 +24,9 @@
   }
   :is(a, button, select, summary, .table-scroll):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
   select { max-width: 100%; font: inherit; font-size: 13px; color: var(--fg); background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; }
-  .filters { margin-left: auto; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; font-size: 13px; max-width: 100%; }
-  .filters label { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: 100%; }
+  .filters { margin: 4px 0 8px; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; font-size: 13px; max-width: 100%; }
+  .filters label { display: inline-flex; flex-direction: row; flex: 0 1 auto; flex-wrap: wrap; align-items: center; gap: 4px; max-width: 100%; }
+  .filters select { width: auto; }
   .controls { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; margin: 4px 0 8px; font-size: 13px; }
   main { width: min(100%, 1140px); margin-inline: auto; grid-template-columns: minmax(0, 1fr); }
   @media (min-width: 1024px) {
@@ -168,6 +169,11 @@
   </div>
   <div class="header-nav">
     <nav class="pages" id="machinery-nav" aria-label="Pages">__MACHINERY_NAV__</nav>
+  </div>
+</header>
+<main id="main" tabindex="-1">
+  <section class="wide" id="summary" aria-labelledby="summary-title">
+    <h2 id="summary-title">At a glance</h2>
     <div class="filters">
       <label>Window <select id="window">
         <option value="24h">24 hours</option><option value="7d" selected>7 days</option>
@@ -175,11 +181,6 @@
       </select></label>
       <label>Model <select id="model"><option value="">All models</option></select></label>
     </div>
-  </div>
-</header>
-<main id="main" tabindex="-1">
-  <section class="wide" id="summary" aria-labelledby="summary-title">
-    <h2 id="summary-title">At a glance</h2>
     <p class="note" id="age" aria-live="polite">Loading…</p>
     <dl class="answers">
       <div><dt><a href="#quality-code">Writing good code</a></dt><dd id="glance-code">Loading…</dd></div>

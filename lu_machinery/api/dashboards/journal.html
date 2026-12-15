@@ -487,9 +487,9 @@ function repaintFromLatest() {
   const payload = runner.latest.journal;
   if (!payload) return;
   const content = document.getElementById("journal-content");
-  if (content) content.innerHTML = renderJournal(payload);
+  if (content) Machinery.replaceHtmlPreservingFocus(content, renderJournal(payload));
   const chips = document.getElementById("chips");
-  if (chips) chips.innerHTML = renderChips(runner.latest);
+  if (chips) Machinery.replaceHtmlPreservingFocus(chips, renderChips(runner.latest));
 }
 
 function currentPath() {

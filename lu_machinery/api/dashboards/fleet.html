@@ -534,7 +534,7 @@ function repaintWorkers(now = Date.now()) {
   if (!latestWorkerInputs) return;
   const {fleet, active, reading} = latestWorkerInputs;
   const box = document.getElementById("workers-content");
-  if (box) box.innerHTML = renderWorkers(fleet, active, workerSnapshotState(reading, now), currentPrs(now));
+  if (box) Machinery.replaceHtmlPreservingFocus(box, renderWorkers(fleet, active, workerSnapshotState(reading, now), currentPrs(now)));
 }
 
 function enrichWorkerPrs() {
