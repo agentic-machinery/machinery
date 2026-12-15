@@ -109,9 +109,8 @@ same-day fix, with a short weekly summary for the owner on Sunday.
 ## Before posting
 
 - [ ] File lists from `gh pr diff --name-only <N>` run now; counts match.
-- [ ] Body timestamps come from fresh `date -u` output captured before preparing the
-      [literal draft](recipes.md#publish-orders). Backup names use `date -u` in the command creating them.
-      States and SHAs come from the API this step; model evidence names the exact model ID in use.
+- [ ] Body timestamps, states, SHAs and IDs use [live reading slots](recipes.md#render-a-cto-draft).
+  Backup names use `date -u` in the command creating them. Model evidence names the exact model ID in use.
 - [ ] A fact held in JSON is read through a JSON parser that rejects duplicate keys before it
       is stated; never through grep.
 - [ ] New tracks, priorities and claimed gates cite the governing operator order in the
