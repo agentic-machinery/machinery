@@ -4825,10 +4825,9 @@ def cmd_ready_cto(args: argparse.Namespace) -> int:
             _require_cto_native_identity(transfer["source_harness"], ready.request.predecessor)
             lease = _current_cto_stream_lease(transfer["source_harness"])
             require_cto_predecessor(lease, ready.receipt)
-            did = service.cto_ready_id(ready)
-            if did is None:
+            if service.cto_ready_id(ready) is None:
                 _require_request_note(service, transfer, _check_cto_note(transfer))
-                did = service._publish_cto_ready(ready)
+            did = service._publish_cto_ready(ready)
         print(json.dumps({"status": "ready", "delivery_id": did, "request_id": ready.request_id,
                           "cto_receipt": ready.receipt}))
         return 0

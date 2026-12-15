@@ -313,6 +313,19 @@ def test_capability_absent_refuses_ready(host_layout, tmp_path, monkeypatch, cap
     host_layout.data["cto"]["handoff_protocol"] = "fleet-ready-v1"
     host_layout.write()
     th.require_cto_protocol()
+    assert original(env=env).cto.lane_pause_file is None
+    for value in (True, 1, None, {}, "", "relative", "/a/../b", "/a//b", "/a\nb"):
+        host_layout.data["cto"]["lane_pause_file"] = value
+        host_layout.write()
+        with pytest.raises(host_context.HostContextError) as err:
+            original(env=env)
+        assert err.value.code == "invalid_schema"
+    missing = tmp_path / "unpaused"
+    host_layout.data["cto"]["lane_pause_file"] = str(missing)
+    host_layout.write()
+    assert not missing.exists()
+    assert original(env=env).cto.lane_pause_file == missing
+    th.require_cto_protocol()
     projection = host_context.project_sandbox_state(tmp_path, env=env)
     env = {host_context.CONTEXT_ENV: str(projection.path)}
     refused()

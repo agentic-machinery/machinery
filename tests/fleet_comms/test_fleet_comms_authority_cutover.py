@@ -1107,21 +1107,25 @@ def test_unsubscribe_refuses_unknown_and_stops_future_fanout(tmp_path: Path, cap
         assert 'grok' in service.get_channel('cleanup').subscribers
 
 
-def _ready_for_test(service):
+def _ready_for_test(service, tmp_path, monkeypatch):
+    from lu_machinery.fleet_comms import authority
     from lu_machinery.fleet_comms.authority import CTOReady, CTORequest
 
+    cgroup = tmp_path / "cgroup"
+    cgroup.write_text("0::/lu.slice/lu-driver.slice/lu-driver-claude-epics-05592eda-1b2c-4d3e-8f4a-5b6c7d8e9f01.scope\n")
+    monkeypatch.setattr(authority, "_SELF_CGROUP", cgroup)
     request = CTORequest("epic:9999", 7, "1" * 64, "before", "claude", "codex")
     message = service.publish_cto_request(request, reason="routine")
     return CTOReady(request, message.message_id, "a" * 64)
 
 
 @pytest.mark.parametrize("prior", ["queued", "running", "excluded"])
-def test_second_ready_cannot_retire_consumer_or_obscure_open_transfer(tmp_path, prior):
+def test_second_ready_cannot_retire_consumer_or_obscure_open_transfer(tmp_path, prior, monkeypatch):
     """A later generation must not create two open transfers while the first awaits reconciliation."""
     from lu_machinery.fleet_comms.authority import CTOReady, CTORequest, cto_transfer_projection
 
     with AuthorityService(root=_root(tmp_path)) as service:
-        ready = _ready_for_test(service)
+        ready = _ready_for_test(service, tmp_path, monkeypatch)
         did = service._publish_cto_ready(ready)
         if prior != "queued":
             service._consume_cto_ready(
@@ -1167,7 +1171,7 @@ def test_retired_consumer_cannot_ack(tmp_path, monkeypatch, capsys):
         assert main(["deliveries", "effect", did, "--worker-id", old, "--fence-token", str(held.fence_token),
                      "--sha256", _sha("applied")]) == 0
         capsys.readouterr()
-        ready = _ready_for_test(service)
+        ready = _ready_for_test(service, tmp_path, monkeypatch)
         service._publish_cto_ready(ready)
         assert service.get_delivery(another.delivery.delivery_id).attempt_count == 0
         assert service.get_delivery(unrelated.delivery.delivery_id) == unrelated.delivery
@@ -1203,7 +1207,7 @@ def test_directed_hold_preserves_original_consumption(tmp_path, monkeypatch):
     clock = datetime(2030, 1, 1, tzinfo=UTC)
     monkeypatch.setattr(authority, "_utc_now", lambda: clock)
     with AuthorityService(root=_root(tmp_path)) as service:
-        ready = _ready_for_test(service)
+        ready = _ready_for_test(service, tmp_path, monkeypatch)
         did = service._publish_cto_ready(ready)
         for _ in range(5):
             running = service._consume_cto_ready(

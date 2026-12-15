@@ -809,6 +809,10 @@ def ready_packet(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(th, "shared_state_root", lambda: tmp_path)
     monkeypatch.setattr(th, "gather_git_state", gather_git)
     monkeypatch.setattr(th, "cto_protocol_enabled", lambda: True)
+    scope = "lu-driver-claude-epics-05592eda-1b2c-4d3e-8f4a-5b6c7d8e9f01.scope"
+    cgroup = tmp_path / "cgroup"
+    cgroup.write_text(f"0::/fixture/lu.slice/lu-driver.slice/{scope}/tools\n")
+    monkeypatch.setattr(authority, "_SELF_CGROUP", cgroup)
     monkeypatch.setattr(authority, "_utc_now", lambda: th.utc_now() - timedelta(minutes=1))
     monkeypatch.setattr(handoff_select, "read_newest_handoff_note", lambda lane: note if lane == "cto" else None)
     monkeypatch.setattr(RemoteEpicClient, "stream", lambda self, key, **kw: {"lease": monitor} if key == stream else {})
@@ -876,10 +880,34 @@ def ready_packet(tmp_path, monkeypatch, capsys):
         yield SimpleNamespace(
             invoke=invoke, service=service, ready=ready, receipt=receipt, cancel=["cancel-cto", *selectors],
             path=tmp_path / prepared["state_file"], monitor=monitor, source=source, note=note, stream=stream,
-            select=select, consume=consume, event=event, remote=supervisor.remote,
+            select=select, consume=consume, event=event, remote=supervisor.remote, cgroup=cgroup, scope=scope,
             advance=["advance-cto", *identity, "--thread-id", "successor"],
             detect=["detect", "--agent", "codex-epics", "--cto-target", "codex", "--stream", stream],
         )
+
+
+def test_ready_binds_only_the_publishing_seats_own_driver_scope(ready_packet, monkeypatch):
+    """A missing, ambiguous or foreign process scope cannot be supplied by the environment or a retry."""
+    c = ready_packet
+    valid = c.cgroup.read_text()
+    monkeypatch.setenv("LU_DRIVER_SCOPE_UNIT", c.scope)
+    c.cgroup.unlink()
+    assert c.invoke(*c.ready, rc=2)["error_code"] == "CTO_ROLLOVER_SCOPE_UNVERIFIED"
+    for bad in ("", "0::/\n", valid * 2, valid.replace("/tools", "/extra.scope"),
+                valid.replace("lu-driver.slice", "other.slice"), valid.replace("claude", "codex"),
+                valid.replace("epics", "devops"), valid.replace("05592eda", "fake")):
+        c.cgroup.write_text(bad)
+        assert c.invoke(*c.ready, rc=2)["error_code"] == "CTO_ROLLOVER_SCOPE_UNVERIFIED"
+    assert c.invoke("deliveries", "cto-transfer")["transfer"] is None
+    c.cgroup.write_text(valid)
+    monkeypatch.setenv("LU_DRIVER_SCOPE_UNIT", "wrong.scope")
+    did = c.invoke(*c.ready)["delivery_id"]
+    c.cgroup.write_text(valid.replace("05592eda", "ffffffff"))
+    assert c.invoke(*c.ready, rc=2)["error_code"] == "CTO_ROLLOVER_SCOPE_UNVERIFIED"
+    c.cgroup.unlink()
+    view = c.invoke("deliveries", "cto-transfer", "--cto-receipt", c.receipt)["transfer"]
+    assert view["source_scope_unit"] == c.scope and view["delivery_id"] == did
+    assert c.consume().delivery_id == did
 
 
 @pytest.mark.parametrize("scenario", ["interrupted", "concurrent", "cancel-prepared"])

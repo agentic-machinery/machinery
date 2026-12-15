@@ -210,6 +210,7 @@ _TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 # The supervisory wake watcher's inbox (``ai_agent_bridge._inbox_watch.supervisory_recipient``).
 _SUPERVISORY_RECIPIENT_RE = re.compile(r"supervisor:epic:[1-9][0-9]*")
 _SUPERVISORY_REQUEST_KIND = "supervisory-request"
+_SELF_CGROUP = Path("/proc/self/cgroup")
 _SUPERVISORY_INBOX_PREDICATE = "(? OR m.kind <> ?)"
 _SUPERVISORY_CLAIM_PREDICATE = _SUPERVISORY_INBOX_PREDICATE + """ AND NOT EXISTS (
     SELECT 1 FROM authority_idempotency i
@@ -573,6 +574,28 @@ class CTOReady:
     def key(self) -> str:
         return f"cto-ready-v1:{self.request.stream}:{self.request.generation}:{self.receipt}"
 
+    def publication_provenance(self) -> dict[str, Any]:
+        """Bind the publishing process's actual driver scope, including from a tool sub-cgroup."""
+        try:
+            paths = [line[3:] for line in _SELF_CGROUP.read_text(encoding="utf-8").splitlines()
+                     if line.startswith("0::")]
+        except (OSError, UnicodeError) as exc:
+            raise AuthorityServiceError("CTO_ROLLOVER_SCOPE_UNVERIFIED") from exc
+        if len(paths) != 1 or not paths[0].startswith("/"):
+            raise AuthorityServiceError("CTO_ROLLOVER_SCOPE_UNVERIFIED")
+        parts = paths[0].split("/")[1:]
+        scopes = [i for i, part in enumerate(parts) if part.endswith(".scope")]
+        if (
+            len(scopes) != 1 or any(part in {"", ".", ".."} for part in parts)
+            or parts[scopes[0] - 2:scopes[0]] != ["lu.slice", "lu-driver.slice"]
+            or not re.fullmatch(
+                rf"lu-driver-{self.request.source}-epics-"
+                r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.scope", parts[scopes[0]],
+            )
+        ):
+            raise AuthorityServiceError("CTO_ROLLOVER_SCOPE_UNVERIFIED")
+        return {**asdict(self), "source_scope_unit": parts[scopes[0]]}
+
     @property
     def body(self) -> str:
         return _canonical_json({
@@ -753,7 +776,8 @@ def cto_transfer_projection(
     """One read snapshot for the keeper. A held or excluded transfer still prevents ordinary recovery."""
     rows = conn.execute(
         """SELECT d.delivery_id, d.state, d.fence_token, m.provenance_json, b.subject_id AS ready_key,
-                  r.payload_sha256, r.subject_id, x.subject_id AS exclusion, c.subject_id AS closed,
+                  r.payload_sha256, r.subject_id, b.payload_sha256 AS binding_sha256,
+                  x.subject_id AS exclusion, c.subject_id AS closed,
                   (SELECT group_concat(idempotency_key) FROM authority_idempotency
                    WHERE namespace = 'cto-hold:' || d.delivery_id) AS holds,
                   (SELECT subject_id FROM authority_idempotency WHERE namespace = 'supervisory-consumption:' ||
@@ -778,6 +802,7 @@ def cto_transfer_projection(
         ready.request.stream != stream or row["ready_key"] != ready.key
         or (receipt is not None and ready.receipt != receipt) or row["subject_id"] != row["delivery_id"]
         or row["payload_sha256"] != _sha256_json(asdict(ready))
+        or row["binding_sha256"] != _sha256_json(data)
         or row["consumed"] not in (None, ready.request.lease_digest)
     ):
         raise AuthorityServiceError("CTO_ROLLOVER_BINDING_MISMATCH")
@@ -785,6 +810,7 @@ def cto_transfer_projection(
         "delivery_id": row["delivery_id"], "state": row["state"], "fence_token": row["fence_token"],
         "request_id": ready.request_id, "cto_receipt": ready.receipt, "stream": stream,
         "generation": ready.request.generation, "destination": ready.request.destination,
+        "source_scope_unit": data["source_scope_unit"],
         "source_lease_digest": ready.request.lease_digest, "consumed": row["consumed"] is not None,
         "natural_exit": row["closed"] is not None, "excluded": row["exclusion"] is not None,
         "holds": row["holds"].split(",") if row["holds"] else [],
@@ -1194,6 +1220,7 @@ class AuthorityService:
             ready.key != key or message.correlation_id != key or message.sender != ready.request.consumer
             or message.content_sha256 != _sha256_bytes(ready.body.encode())
             or row["recipient"] != f"supervisor:{ready.request.stream}"
+            or self._check_idempotency_tx("cto-bound", delivery_id, _sha256_json(data)) != key
             or self._check_idempotency_tx("cto-ready", key, _sha256_json(asdict(ready))) != delivery_id
         ):
             raise AuthorityServiceError("CTO_ROLLOVER_BINDING_MISMATCH")
@@ -1206,6 +1233,9 @@ class AuthorityService:
             if did:
                 if self._marker("cto-cancelled", did):
                     raise AuthorityServiceError("CTO_ROLLOVER_ALREADY_CANCELLED")
+                message = self.get_message(self.get_delivery(did).message_id)
+                if message.provenance != ready.publication_provenance():
+                    raise AuthorityServiceError("CTO_ROLLOVER_SCOPE_UNVERIFIED")
                 return did
             request = ready.request
             self.require_cto_request(request, ready.request_id)
@@ -1213,15 +1243,16 @@ class AuthorityService:
                 raise AuthorityServiceError("CTO_ROLLOVER_ALREADY_PENDING")
             if self._marker("message", ready.key) or self._marker("message:reclassified-request", ready.key):
                 raise AuthorityServiceError("CTO_ROLLOVER_UNBOUND_DELIVERY")
+            provenance = ready.publication_provenance()
             message = self._publish_message_tx(
                 sender=request.consumer, channel=None, body=ready.body, kind=_SUPERVISORY_REQUEST_KIND, cto_ready=ready,
                 targets=_admit_recipients((f"supervisor:{request.stream}",), mode=BRIDGE_MODE),
-                provenance=asdict(ready), correlation_id=ready.key, idempotency_key=ready.key,
+                provenance=provenance, correlation_id=ready.key, idempotency_key=ready.key,
             )
             did, = message.delivery_ids
             digest = _sha256_json(asdict(ready))
             self._insert_idempotency_tx("cto-ready", ready.key, digest, did)
-            self._insert_idempotency_tx("cto-bound", did, digest, ready.key)
+            self._insert_idempotency_tx("cto-bound", did, _sha256_json(provenance), ready.key)
             self._insert_idempotency_tx("cto-retired", request.consumer, digest, did)
             interrupted = self._conn.execute(
                 """SELECT * FROM authority_deliveries
