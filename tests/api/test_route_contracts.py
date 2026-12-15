@@ -103,7 +103,8 @@ def test_unknown_browser_path_gets_html_404_with_nav(tmp_path):
     client = TestClient(main.create_app(fixture_context(tmp_path), product=EMPTY))
     browser = {"accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
     assert client.get("/fleet", headers=browser).text == "<p>fleet.html</p>"
-    links = [page.url for page in route_contracts.PAGE_CONTRACTS] + ["/"]
+    by_file = {page.file: page for page in route_contracts.PAGE_CONTRACTS}
+    links = [by_file[lead_file].url for _, _, lead_file in route_contracts.NAV_GROUPS] + ["/"]
     for path in ("/not-a-monitor-page", "/a/b/", "/fleet/", "/fleet.html/", "/machinery/", "/index.html/", "/apix", "/files-x"):
         response = client.get(path, headers=browser)
         assert (response.status_code, response.headers["content-type"]) == (404, "text/html; charset=utf-8"), path
@@ -172,20 +173,29 @@ def test_monitor_navigation_lists_the_pages_the_product_declares(tmp_path, monke
     ))
     request = Request({"type": "http", "app": SimpleNamespace(state=SimpleNamespace(product=product))})
     context = SimpleNamespace(roots=SimpleNamespace(dashboards_dir=tmp_path))
-    machinery = [(c.url, html.escape(c.nav_label)) for c in route_contracts.PAGE_CONTRACTS]
+    by_file = {c.file: c for c in route_contracts.PAGE_CONTRACTS}
+    primary = [(by_file[lead_file].url, html.escape(group_label)) for _, group_label, lead_file in route_contracts.NAV_GROUPS]
+    lead_by_group = {g: f for g, _, f in route_contracts.NAV_GROUPS}
     for contract in route_contracts.PAGE_CONTRACTS:
-        # The product's home owns /index.html, so the Overview's file alias is /index.
+        # The product's home owns /index.html, so the Brief's file alias is /index.
+        sub = [
+            (c.url, html.escape(c.nav_label))
+            for c in route_contracts.PAGE_CONTRACTS
+            if c.nav_group == contract.nav_group and c.file != lead_by_group[contract.nav_group]
+        ]
+        expected = primary + sub
         for path in (contract.url.lstrip("/"), "index" if contract.file == "index.html" else contract.file):
             body = main.serve_static(path, request, context).body.decode("utf-8")
-            links = re.findall(r'<a href="([^"]*)"([^>]*)>([^<]*)</a>', body)
-            assert [(href, label) for href, _, label in links[: len(machinery)]] == machinery, path
+            links = re.findall(r'<a href="([^"]*)"([^>]*)>(.*?)</a>', body)
+            stripped = [(href, re.sub(r"<[^>]+>", "", inner).replace(" (current page)", "")) for href, _, inner in links]
+            assert stripped == expected, path
             # Declared product pages are served, and none of their labels is a navigation entry.
-            assert links[len(machinery) :] == [], path
             assert not any(label in {
                 "Home", "Curriculum dashboard", "Q&amp;A &quot;x&quot;", "Blank", "ab c", "Space",
                 "Machinery", "Reports", "Notes", "Again notes", "Nul", "Tab", "Dup notes", "Dashes", "/--",
-            } for _, _, label in links), path
+            } for _, label in stripped), path
             assert [href for href, attrs, _ in links if 'aria-current="page"' in attrs] == [contract.url], path
+            assert [href for href, _, inner in links if "(current page)" in inner] == [contract.url], path
 
 
 def test_unusable_static_declaration_is_rejected_at_load_not_linked(tmp_path, monkeypatch):
@@ -352,6 +362,11 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
     for asset in ("machinery.css", "machinery.js"):
         response = main.serve_static(asset, request, context)
         assert response.path == dashboards / asset
+    by_file = {contract.file: contract for contract in route_contracts.PAGE_CONTRACTS}
+    lead_by_group = {group: lead for group, _, lead in route_contracts.NAV_GROUPS}
+    assert len(route_contracts.NAV_GROUPS) == 4
+    assert {page.nav_group for page in route_contracts.PAGE_CONTRACTS} == set(lead_by_group)
+    assert "/api/journal" in by_file["index.html"].source_of_truth
     for page in route_contracts.PAGE_CONTRACTS:
         slug = page.url.lstrip("/")
         response = main.serve_static(slug, request, context)
@@ -366,14 +381,26 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
             assert main.serve_static("index", request, context).body == response.body
         else:
             assert main.serve_static(page.file, request, context).body == response.body
-        # The shared navigation is in the served HTML (no script needed), lists every machinery page in
-        # contract order, and marks exactly the page being served.
+        # The shared navigation is in the served HTML (no script needed): four primary group leads on row 1,
+        # the current group's other pages on row 2, and current-page aria + visually hidden text.
         nav = re.search(r'<nav class="pages" id="machinery-nav"[^>]*>(.*?)</nav>', body, re.S)
         assert nav, page.file
-        links = re.findall(r'<a href="([^"]*)"([^>]*)>([^<]*)</a>', nav.group(1))
-        assert [href for href, _, _ in links] == [contract.url for contract in route_contracts.PAGE_CONTRACTS]
+        links = re.findall(r'<a href="([^"]*)"([^>]*)>(.*?)</a>', nav.group(1))
+        expected_urls = [by_file[lead].url for _, _, lead in route_contracts.NAV_GROUPS] + [
+            c.url for c in route_contracts.PAGE_CONTRACTS
+            if c.nav_group == page.nav_group and c.file != lead_by_group[page.nav_group]
+        ]
+        assert [href for href, _, _ in links] == expected_urls, page.file
         assert [href for href, attrs, _ in links if 'aria-current="page"' in attrs] == [page.url], page.file
+        assert [href for href, _, inner in links if '<span class="visually-hidden"> (current page)</span>' in inner] == [page.url], page.file
+        in_group_links = [href for href, attrs, _ in links if 'class="in-group"' in attrs]
+        if page.file != lead_by_group[page.nav_group]:
+            assert in_group_links == [by_file[lead_by_group[page.nav_group]].url], page.file
+        else:
+            assert in_group_links == [], page.file
         assert not any("product" in attrs for _, attrs, _ in links)
+        # Acceptance B: no page duplicates the shared palette tokens from machinery.css.
+        assert not re.search(r"--(?:bg|card|fg|muted|link|warn|unknown|focus)\s*:", body), page.file
 
     # Every page loads the shared stylesheet, script, landmarks, and only its own API endpoints.
     milestones_contract = route_contracts.contract_for_route("/api/milestones")

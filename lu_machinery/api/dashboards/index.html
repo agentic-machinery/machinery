@@ -443,20 +443,25 @@ function renderBriefMachinery(mach, reading = null, now = Date.now(), brief = nu
   }
   const mergedDelivered = brief?.delivered ? mergeDeliveredWithJournal(brief.delivered, reading, now, journalState) : null;
   const jMergedSrc = mergedDelivered?.sources?.journal || null;
-  const jMergedFresh = jMergedSrc && sourceFreshness(jMergedSrc, jMergedSrc._clientAged ? 0 : elapsed).state === "fresh";
+  const jMergedEval = jMergedSrc ? sourceFreshness(jMergedSrc, jMergedSrc._clientAged ? 0 : elapsed) : null;
+  const jMergedFresh = Boolean(jMergedEval && jMergedEval.state === "fresh");
+  const liveLabels = brief
+    ? new Set(["Owner waits", "Limits", "Delivered history", "Alerts", "Telemetry", ...(jMergedSrc ? ["Journal"] : [])])
+    : new Set();
   const untrusted = Array.isArray(mach.untrusted_readings)
-    ? mach.untrusted_readings.filter(u => !(u.label === "Journal" && jMergedFresh)).map(u => ({...u}))
+    ? mach.untrusted_readings.filter(u => !liveLabels.has(u.label)).map(u => ({...u}))
     : [];
   if (brief) {
     const seen = new Set(untrusted.map(u => u.label));
-    for (const [label, sec, url] of [
-      ["Owner waits", brief.needs_answer, "#owner-waits"],
-      ["Blocked", brief.blocked, "/projects"],
-      ["Limits", brief.running_out, "/subscriptions"],
-      ["Delivered history", mergedDelivered?.sources?.milestones_history || mergedDelivered, "/projects"],
-      ...(jMergedSrc ? [["Journal", jMergedSrc, "/journal"]] : []),
+    for (const [label, st, url] of [
+      ["Owner waits", briefSectionState(brief.needs_answer, reading, now), "#owner-waits"],
+      ["Blocked", briefSectionState(brief.blocked, reading, now), "/projects"],
+      ["Limits", briefSectionState(brief.running_out, reading, now), "/subscriptions"],
+      ["Delivered history", briefSectionState(mergedDelivered?.sources?.milestones_history || mergedDelivered, reading, now), "/projects"],
+      ...(jMergedEval ? [["Journal", jMergedEval, "/journal"]] : []),
+      ["Alerts", al, "/machinery#alerts"],
+      ["Telemetry", fa, "/telemetry"],
     ]) {
-      const st = briefSectionState(sec, reading, now);
       if (st.state !== "fresh" && !seen.has(label)) {
         seen.add(label);
         untrusted.push({label, state: st.state, url});
@@ -945,7 +950,8 @@ function paintBrief(now = Date.now(), forceRender = false) {
   const chipsEl = document.getElementById("chips");
   if (chipsEl) {
     const nextChips = renderChips(brief, briefReading, now, jState);
-    if (chipsEl.innerHTML !== nextChips) chipsEl.innerHTML = nextChips;
+    if (typeof Machinery.replaceHtmlPreservingFocus === "function") Machinery.replaceHtmlPreservingFocus(chipsEl, nextChips);
+    else if (chipsEl.innerHTML !== nextChips) chipsEl.innerHTML = nextChips;
   }
   const repoState = sourceFreshness(brief.repo_status, elapsed);
   const repoAgeEl = document.getElementById("repo-status-age");
@@ -982,7 +988,7 @@ async function refreshBrief() {
     briefRefreshError = null;
     pendingErrorHtml = null;
     briefReading = reading;
-    if (brief.delivered?.sources?.journal?.state === "fresh") {
+    if (brief.delivered?.sources?.journal?.state === "fresh" || brief.delivered?.sources?.journal?.state === "partial") {
       const briefJAge = typeof brief.delivered.sources.journal.age_s === "number" ? brief.delivered.sources.journal.age_s : Infinity;
       const clientJFresh = journalReading ? panelFreshness(journalReading, Date.now()) : null;
       const clientJAge = clientJFresh && clientJFresh.state === "fresh" && typeof clientJFresh.age === "number" ? clientJFresh.age : Infinity;
