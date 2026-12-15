@@ -269,8 +269,17 @@ def _roster_identity(sources: tuple[Path | None, ...]) -> tuple[object, ...]:
     Any write, replacement or permission change moves ctime, so equal identities taken
     before and after a read prove the read saw one version.
     """
+    from lu_machinery.config_layer.loader import ConfigLayerError, config_cache_key, is_packaged_config
+
     key: list[object] = []
     for path in sources:
+        if path is not None and path.name in {"area_assignments.yaml", "driver_lanes.json"} and is_packaged_config(path):
+            try:
+                key.append(config_cache_key(path.name))
+            except ConfigLayerError:
+                # An unresolved binding cannot prove a stable roster across two reads.
+                key.append(object())
+            continue
         fields: tuple[int, ...] | None = None
         if path is not None:
             with contextlib.suppress(OSError):

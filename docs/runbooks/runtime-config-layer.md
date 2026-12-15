@@ -27,11 +27,24 @@ Operational configuration shipped in `lu_machinery/config/` can be adjusted at r
 - **Loud validation:** every merged document is validated against its schema before use. Malformed syntax, duplicate keys, non-finite numbers, wrong types, out-of-range values, or unknown keys raise `ConfigOverrideError` naming the exact file and dotted key path. Malformed overrides never silently fall back to defaults.
 - **Live reads:** files are read fresh from disk on each call so edits take effect immediately.
 
+## What changes on the next decision
+
+The operating reader checks trust again on every load. It keeps the last validated document in memory for the same package and override directory. A malformed edit logs the file and field and leaves that document in use. Removing the override restores the package. A cold reader with no valid snapshot reports the error. A trust failure always blocks reuse. Review tiers, review budgets and review parameters retain their stricter refusal rules below.
+
+The launcher alias table replaces the whole TSV. Supply three tab-separated values per row (selector, stream key and lane). Selectors must be unique. External registries supplied explicitly keep their own validation and do not inherit package overrides.
+
+The repository registry exposes Monitor presentation settings. Repository identity, credentials and transport stay pinned. Driver thresholds, credit timing and endpoint limits are live. A settings file cannot change launcher commands, permitted models, endpoint eligibility or CLI probe commands.
+
+`list` distinguishes packaged values, effective overrides, settings with no live reader and refused files. Inspect a refusal with `check` or `show`. These commands always diagnose the current file on disk. They never report an invalid edit as active.
+
+- `code_owners.yaml` and `reliability_checklist.yaml` are review inputs from the merge base or trusted package.
+- `agents.yaml`, `backup-allowlist.json`, `npm-audit-ignore.yaml`, `pip-audit-ignore.yaml` and `red-ci-known-failures.yaml` have no default packaged runtime reader. Their repository, index or explicit-file consumers retain their own inputs.
+
 ## Inspection CLI
 
 ```bash
 .venv/bin/python -m lu_machinery.config_layer list
-.venv/bin/python -m lu_machinery.config_layer show pool_pace.yaml
+.venv/bin/python -m lu_machinery.config_layer show credit_lanes.yaml
 .venv/bin/python -m lu_machinery.config_layer show --overrides-only --json
 .venv/bin/python -m lu_machinery.config_layer check
 ```
@@ -40,7 +53,7 @@ Exit codes: `0` valid, `1` invalid override or trust error, `2` CLI syntax error
 
 ## Live Model, Route, and Account Defaults
 
-The fleet model, routing, and default-account configs are read live through `config_layer` (with stat-validated caching where needed so edits and deletions take effect immediately with no rebuild, release, or restart):
+The fleet model, routing, and default-account configs are read live through `config_layer` (with content and file identity checks where needed so edits and deletions take effect immediately with no rebuild, release, or restart):
 
 - `model_catalog.yaml`: model metadata, `routing_wire_ids`, `seats`, `roles`, `review_candidates`, `review_ladders`, `review_scheduler.endpoints`, and `orchestrator_seats` (`lu_machinery/review/model_catalog.py`, `lu_machinery/review/reviewer_resolver.py`, `lu_machinery/dispatcher/checks.py`, `lu_machinery/dispatcher/providers/agy.py`).
 - `agent_defaults.yaml`: default subscription accounts (`accounts.{claude,codex,agy}.default` — API-key accounts are never permitted as fleet defaults), per-agent `default_model` / `default_effort` / `allowed_models` / `wire_models`, `opencode`, `ukrainian_seats.anthropic_model`, `ai_llm`, and `agent_aliases`.
@@ -56,7 +69,7 @@ The review classification, round-budget, and review-loop parameter configs are r
 
 ## No-Restart Reload in Long-Running Processes
 
-Every long-running process reading `config_layer`-backed configs validates its in-process cache against `config_layer.config_cache_key()` (device, inode, mode, uid, size, `mtime_ns`, and `ctime_ns` for the packaged file, resolved override directory, and override file):
+Derived caches that depend on file identity use `config_layer.config_cache_key()` (device, inode, mode, uid, size, `mtime_ns`, and `ctime_ns` for the packaged file, resolved override directory, and override file):
 
 - **Monitor API service:** `panel_values._catalog`, `runtime_router` (`list_runtime_agents` / `_ADAPTER_ROSTER_CACHE`), `model_stats_rows` (`model_catalog_reading`, `retired_subscription_model`, `_public_data_classes`), and `model_stats_router` (`_catalog_models`, `_known_models`, `_model_runtime_levels`) automatically reload on override edits and removals without restarting the API process.
 - **Merge-queue keeper & dispatch admission:** `merge_queue_keeper.classify_pr_files` reads `review_tiers.yaml` via its stat-validated cache, and `dispatch_admission.load_thresholds` reads `admission_limits.json` live per decision.

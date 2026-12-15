@@ -238,7 +238,7 @@ def _lifecycle_and_adoption(root: Path, max_age_s: int, check: _Check) -> dict[s
 
     streams_path = profile.config_path("issue_streams", default=machinery_path("config/issue_streams.yaml"))
     try:
-        streams = check.registry.load_streams(streams_path)
+        streams = isa.load_registry(streams_path)
     except (OSError, ValueError, yaml.YAMLError):
         streams = {}
     try:

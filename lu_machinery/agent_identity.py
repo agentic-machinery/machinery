@@ -199,9 +199,9 @@ def _read_assignments(path: Path, *, strict: bool) -> dict[Any, Any]:
     try:
         if not path.is_file():  # never block on a FIFO
             return {}
-        import yaml
+        from lu_machinery.config_layer.loader import read_runtime_yaml
 
-        raw_data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        raw_data = read_runtime_yaml(path)
     except Exception:
         return {}
     assignments = raw_data.get("assignments") if isinstance(raw_data, dict) else None
@@ -242,8 +242,13 @@ def get_valid_agents(*, assignments_path: Path | None = None) -> tuple[str, ...]
     path = (assignments_path or default_assignments_path()).resolve()
     slots: tuple[str, ...] = ()
     try:
-        st = path.stat()
-        cache_key = (str(path), st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+        from lu_machinery.config_layer.loader import config_cache_key, is_packaged_config
+
+        if is_packaged_config(path):
+            cache_key = config_cache_key(path.name)
+        else:
+            st = path.stat()
+            cache_key = (str(path), st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
         if cache_key == _SLOTS_CACHE.get("key"):
             slots = _SLOTS_CACHE.get("slots", ())
         else:

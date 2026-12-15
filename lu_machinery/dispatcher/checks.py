@@ -44,8 +44,6 @@ from lu_machinery.review.model_catalog import (
 
 _NATIVE_CLAUDE_ALIASES = frozenset({"haiku", "opus", "sonnet", "fable"})
 
-CATALOG = Path(__file__).resolve().parents[1] / "config" / "model_catalog.yaml"
-
 
 def check_trial_shadow(agent: str, model: str, record: dict) -> dict:
     """Bind a read-only trial to a successful qualified task on identical input."""

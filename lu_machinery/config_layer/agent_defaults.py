@@ -1,29 +1,24 @@
 """Live accessors for ``agent_defaults.yaml`` through ``config_layer``.
 
 Reads packaged defaults merged with any active runtime override file on disk,
-using a stat-validated cache so operational edits take effect immediately with
+using a content-validated cache so operational edits take effect immediately with
 zero restart while hot paths avoid repeated YAML parses.
 """
 
 from __future__ import annotations
 
 import os
-import threading
 from collections.abc import Callable, Mapping
 from typing import Any
 
 from lu_machinery.config_layer.loader import (
     PACKAGED_SOURCE,
     ConfigResolution,
-    config_cache_key,
-    load_config,
+    clear_runtime_cache,
+    load_runtime_config,
 )
 
 AGENT_DEFAULTS_CONFIG = "agent_defaults.yaml"
-
-_CACHE_LOCK = threading.Lock()
-_CACHE_KEY: tuple[Any, ...] | None = None
-_CACHE_VALUE: ConfigResolution | None = None
 
 
 class LiveDefault[T]:
@@ -43,26 +38,12 @@ class LiveDefault[T]:
 
 def load_agent_defaults_resolution(*, env: Mapping[str, str] | None = None) -> ConfigResolution:
     """Return the validated :class:`ConfigResolution` for ``agent_defaults.yaml``."""
-    global _CACHE_KEY, _CACHE_VALUE
-    if env is not None:
-        return load_config(AGENT_DEFAULTS_CONFIG, env=env)
-    key = config_cache_key(AGENT_DEFAULTS_CONFIG)
-    with _CACHE_LOCK:
-        if key == _CACHE_KEY and _CACHE_VALUE is not None:
-            return _CACHE_VALUE
-    res = load_config(AGENT_DEFAULTS_CONFIG)
-    with _CACHE_LOCK:
-        _CACHE_KEY = key
-        _CACHE_VALUE = res
-    return res
+    return load_runtime_config(AGENT_DEFAULTS_CONFIG, env=env)
 
 
 def clear_cache() -> None:
-    """Clear the stat-validated in-process cache."""
-    global _CACHE_KEY, _CACHE_VALUE
-    with _CACHE_LOCK:
-        _CACHE_KEY = None
-        _CACHE_VALUE = None
+    """Forget the validated snapshot for a new configuration session."""
+    clear_runtime_cache(AGENT_DEFAULTS_CONFIG)
 
 
 def load_agent_defaults(*, env: Mapping[str, str] | None = None) -> dict[str, Any]:

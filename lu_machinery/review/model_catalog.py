@@ -1120,7 +1120,7 @@ def _load_model_catalog_uncached(path: Path = CATALOG_PATH) -> dict[str, Any]:
         try:
             from lu_machinery.config_layer.loader import (
                 config_cache_key,
-                load_config,
+                load_runtime_config,
             )
         except ModuleNotFoundError:
             if os.environ.get("LU_CONFIG_DIR"):
@@ -1130,7 +1130,7 @@ def _load_model_catalog_uncached(path: Path = CATALOG_PATH) -> dict[str, Any]:
             with _CATALOG_CACHE_LOCK:
                 if cache_key == _CATALOG_CACHE_KEY and _CATALOG_CACHE_VALUE is not None:
                     return _CATALOG_CACHE_VALUE
-            resolution = load_config("model_catalog.yaml", base_path=path)
+            resolution = load_runtime_config("model_catalog.yaml")
             validated = validate_catalog(resolution.data)
             with _CATALOG_CACHE_LOCK:
                 _CATALOG_CACHE_KEY = cache_key

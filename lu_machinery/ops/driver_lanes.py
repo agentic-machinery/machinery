@@ -270,7 +270,10 @@ def load_registry(path: Path | None = None) -> Registry:
     except MachineryConfigError as exc:  # a ProfileError or an unusable root setting
         raise LaneConfigError(f"lane data unavailable: {exc}") from exc
     try:
-        _, raw = read_regular_file_bytes(source)  # its refusal is a ValueError
+        from lu_machinery.config_layer.loader import runtime_config_bytes
+
+        resolved, raw = read_regular_file_bytes(source)
+        raw = runtime_config_bytes(resolved, raw)
         data = json_depth.loads(raw.decode("utf-8"), object_pairs_hook=_unique_members, max_depth=512)
     except (OSError, ValueError, RecursionError) as exc:  # unreadable, not regular, not UTF-8, not JSON, too deep
         raise LaneConfigError(f"cannot read lane data {source.name}: {exc}") from exc

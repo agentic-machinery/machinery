@@ -114,8 +114,10 @@ def _find_area_for_slot(slot: str, assignments_path: Path) -> str | None:
         raise SlotAssignmentsConfigError(f"{assignments_path} is not a regular file")
     import yaml
 
+    from lu_machinery.config_layer.loader import read_runtime_yaml
+
     try:
-        raw_data = yaml.safe_load(assignments_path.read_text(encoding="utf-8"))
+        raw_data = read_runtime_yaml(assignments_path)
     except (OSError, yaml.YAMLError) as exc:
         raise SlotAssignmentsConfigError(f"failed to parse {assignments_path}: {exc}") from exc
     if not isinstance(raw_data, dict):

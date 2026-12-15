@@ -464,17 +464,23 @@ def _validate_agent_budgets(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     if not root:
         _fail(file_path, "<root>", "must define at least one agent budget entry")
+
+    def check_amounts(row: dict[str, Any], prefix: str) -> None:
+        for key, value in row.items():
+            field = f"{prefix}.{key}"
+            if key in {"weekly_cap_usd", "promo_weekly_cap_usd", "monthly_cap_usd", "near_cap_usd",
+                       "warm_usd", "dispatch_floor_usd"}:
+                _require_number(value, file_path, field, min_val=0)
+            elif isinstance(value, dict):
+                check_amounts(value, field)
+            elif key in ("starts_on", "promo_through"):
+                _require_str(value, file_path, field)
+            else:
+                _fail(file_path, field, "unknown budget field")
+
     for agent_name, entry in root.items():
-        if entry is None:
-            continue
-        row = _require_dict(entry, file_path, agent_name)
-        for sub_k, sub_v in row.items():
-            if isinstance(sub_v, dict):
-                for leaf_k, leaf_v in sub_v.items():
-                    if isinstance(leaf_v, bool):
-                        _fail(file_path, f"{agent_name}.{sub_k}.{leaf_k}", "boolean not allowed for budget value")
-            elif isinstance(sub_v, bool):
-                _fail(file_path, f"{agent_name}.{sub_k}", "boolean not allowed for budget value")
+        if entry is not None:
+            check_amounts(_require_dict(entry, file_path, agent_name), agent_name)
 
 
 def _validate_agent_fallback_substitutions(data: Any, file_path: Path) -> None:
@@ -577,6 +583,13 @@ def _validate_issue_streams(data: Any, file_path: Path) -> None:
     _require_int(root["schema_version"], file_path, "schema_version", min_val=1)
     _require_dict(root["repos"], file_path, "repos")
     _require_dict(root["streams"], file_path, "streams")
+    from lu_machinery.orchestration.issue_stream_audit import _parse_repos, _parse_streams
+
+    try:
+        _parse_streams(root["streams"], allow_empty_epics=False, audit_only=False)
+        _parse_repos(root)
+    except ValueError as exc:
+        _fail(file_path, "streams", str(exc))
 
 
 def _validate_area_assignments(data: Any, file_path: Path) -> None:
@@ -592,6 +605,12 @@ def _validate_area_assignments(data: Any, file_path: Path) -> None:
     _require_dict(root["assignments"], file_path, "assignments")
     if "external_recipients" in root:
         _require_list(root["external_recipients"], file_path, "external_recipients")
+    from lu_machinery.orchestration.validate_fleet_taxonomy import validate_assignments_data
+
+    try:
+        validate_assignments_data(root)
+    except ValueError as exc:
+        _fail(file_path, "assignments", str(exc))
 
 
 def _validate_driver_lanes(data: Any, file_path: Path) -> None:
@@ -626,8 +645,15 @@ def _validate_driver_lanes(data: Any, file_path: Path) -> None:
         "human_active_seconds",
     ):
         if int_field in root:
-            _require_int(root[int_field], file_path, int_field, min_val=1)
+            maximum = 100 if int_field in {"claude_handoff_pct", "codex_drop_pct"} else None
+            _require_int(root[int_field], file_path, int_field, min_val=1, max_val=maximum)
     _require_list(root["lanes"], file_path, "lanes")
+    from lu_machinery.ops.driver_lanes import parse_registry
+
+    try:
+        parse_registry(root)
+    except ValueError as exc:
+        _fail(file_path, "lanes", str(exc))
 
 
 def _validate_context_profiles(data: Any, file_path: Path) -> None:
@@ -641,6 +667,12 @@ def _validate_context_profiles(data: Any, file_path: Path) -> None:
     )
     _require_int(root["version"], file_path, "version", min_val=1)
     _require_dict(root["profiles"], file_path, "profiles")
+    from lu_machinery.lib.context_profiles import validate_registry
+
+    try:
+        validate_registry(root)
+    except ValueError as exc:
+        _fail(file_path, "profiles", str(exc))
 
 
 def _validate_fleet_taxonomy(data: Any, file_path: Path) -> None:
@@ -654,6 +686,12 @@ def _validate_fleet_taxonomy(data: Any, file_path: Path) -> None:
     )
     _require_int(root["schema_version"], file_path, "schema_version", min_val=1)
     _require_dict(root["areas"], file_path, "areas")
+    from lu_machinery.orchestration.validate_fleet_taxonomy import validate_taxonomy_data
+
+    try:
+        validate_taxonomy_data(root)
+    except ValueError as exc:
+        _fail(file_path, "areas", str(exc))
 
 
 def _validate_fleet_communications(data: Any, file_path: Path) -> None:
@@ -666,8 +704,17 @@ def _validate_fleet_communications(data: Any, file_path: Path) -> None:
         allowed=frozenset({"version", "message_plane", "formal_review_eligibility_source", "endpoints"}),
     )
     _require_int(root["version"], file_path, "version", min_val=1)
-    _require_dict(root["message_plane"], file_path, "message_plane")
+    plane = _require_dict(root["message_plane"], file_path, "message_plane")
+    mode = str(plane.get("default_mode")).strip().lower()
+    if mode not in {"0", "false", "off", "disabled", "shadow", "dual_write", "dual-write", "dualwrite", "authority"}:
+        _fail(file_path, "message_plane.default_mode", "unknown message plane mode")
     _require_list(root["endpoints"], file_path, "endpoints")
+    from lu_machinery.fleet_comms.endpoints import parse_endpoint_registry
+
+    try:
+        parse_endpoint_registry(root)
+    except (ValueError, KeyError, TypeError) as exc:
+        _fail(file_path, "endpoints", str(exc))
 
 
 def _validate_code_owners(data: Any, file_path: Path) -> None:
@@ -700,7 +747,14 @@ def _validate_reliability_checklist(data: Any, file_path: Path) -> None:
 def _validate_stack_pins(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     _check_keys(root, file_path, "", required=frozenset({"pins"}), allowed=frozenset({"pins"}))
-    _require_list(root["pins"], file_path, "pins")
+    pins = _require_list(root["pins"], file_path, "pins")
+    if not pins:
+        _fail(file_path, "pins", "empty pin list")
+    for idx, item in enumerate(pins):
+        row = _require_dict(item, file_path, f"pins[{idx}]")
+        _require_str(row.get("name"), file_path, f"pins[{idx}].name")
+        if "pinned" in row:
+            _require_str(row["pinned"], file_path, f"pins[{idx}].pinned")
 
 
 def _validate_terminal_abandon_succession(data: Any, file_path: Path) -> None:
@@ -714,6 +768,12 @@ def _validate_terminal_abandon_succession(data: Any, file_path: Path) -> None:
     )
     _require_str(root["schema"], file_path, "schema")
     _require_dict(root["streams"], file_path, "streams")
+    from lu_machinery.fleet.ignored_task_output import parse_succession_streams
+
+    try:
+        parse_succession_streams(root)
+    except ValueError as exc:
+        _fail(file_path, "streams", str(exc))
 
 
 def _validate_agents_yaml(data: Any, file_path: Path) -> None:
@@ -776,13 +836,13 @@ def _validate_red_ci_known_failures(data: Any, file_path: Path) -> None:
 def _validate_launcher_stream_aliases(data: Any, file_path: Path) -> None:
     if not isinstance(data, str):
         _fail(file_path, "<root>", f"expected TSV text, got {type(data).__name__}")
-    for line_no, raw in enumerate(data.splitlines(), 1):
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = raw.split("\t")
-        if len(parts) < 2 or any(not p.strip() for p in parts[:2]):
-            _fail(file_path, f"line:{line_no}", "expected at least two non-empty tab-separated columns")
+    from lu_machinery.orchestration.launcher_aliases import AliasRowError, parse_launcher_bindings
+
+    try:
+        parse_launcher_bindings(data)
+    except AliasRowError as exc:
+        _fail(file_path, f"line:{exc.line}", str(exc))
+
 
 
 _RESERVE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}:(?:read-only|orchestrator|workspace-write|danger)$")
@@ -1259,3 +1319,55 @@ def validate_config(name: str, data: Any, file_path: Path) -> None:
         validator(data, file_path)
     elif file_path.suffix.lower() in {".yaml", ".yml", ".json"} and not isinstance(data, (dict, list)):
         _fail(file_path, "<root>", f"expected structured mapping or list, got {type(data).__name__}")
+
+
+def validate_override_authority(name: str, base: Any, merged: Any, path: Path) -> None:
+    """A settings edit cannot redefine credentials, command execution or eligibility."""
+    if name == "fleet_repos.yaml":
+        from lu_machinery.orchestration.fleet_repos import MonitorProjectError, parse_monitor_project
+
+        if merged["repos"].keys() != base["repos"].keys():
+            _fail(path, "repos", "repository membership is pinned to the installed allowlist")
+        for index, (key, row) in enumerate(merged["repos"].items()):
+            original = base["repos"][key]
+            for field in (row.keys() | original.keys()) - {"monitor"}:
+                if field not in row or field not in original or row[field] != original[field]:
+                    _fail(path, f"repos.{key}.{field}", "only Monitor presentation is live-settable")
+            if "monitor" in row:
+                try:
+                    parse_monitor_project(row["monitor"], index)
+                except MonitorProjectError as exc:
+                    _fail(path, f"repos.{key}.monitor", str(exc))
+    elif name == "fleet_communications.yaml":
+        if merged.get("formal_review_eligibility_source") != base.get("formal_review_eligibility_source"):
+            _fail(path, "formal_review_eligibility_source", "review eligibility comes from the model catalog")
+        endpoints = {row["name"]: row for row in base["endpoints"]}
+        if {row["name"] for row in merged["endpoints"]} != endpoints.keys():
+            _fail(path, "endpoints", "endpoint membership is pinned to the installed package")
+        for index, row in enumerate(merged["endpoints"]):
+            original = endpoints[row["name"]]
+            for field in (row.keys() | original.keys()) - {"default_ttl_seconds", "concurrency_limit"}:
+                if row.get(field) != original.get(field):
+                    _fail(path, f"endpoints[{index}].{field}", "endpoint identity and eligibility are pinned")
+            for field in ("default_ttl_seconds", "concurrency_limit"):
+                if original[field] == 0 and row[field] != 0:
+                    _fail(path, f"endpoints[{index}].{field}", "disabled endpoint cannot be enabled")
+                _require_int(row[field], path, f"endpoints[{index}].{field}", min_val=min(1, original[field]))
+    elif name == "agent_budgets.yaml":
+        for agent in ("deepseek", "openrouter"):
+            amounts = _require_dict(merged.get(agent), path, agent)
+            for key in ("near_cap_usd", "warm_usd", "dispatch_floor_usd"):
+                _require_number(amounts.get(key), path, f"{agent}.{key}", min_val=0)
+    elif name == "credit_lanes.yaml" and merged["lanes"] != base["lanes"]:
+        _fail(path, "lanes", "model eligibility is pinned to the installed policy")
+    elif name == "driver_lanes.json":
+        for key in ("lanes", "guard_sender"):
+            if merged.get(key) != base.get(key):
+                _fail(path, key, "launcher identities and commands are pinned to the installed registry")
+    elif name == "stack_pins.yaml":
+        original_pins = {row["name"]: row for row in base["pins"]}
+        if len(merged["pins"]) != len(original_pins) or {row["name"] for row in merged["pins"]} != original_pins.keys():
+            _fail(path, "pins", "the monitored components are pinned to the installed package")
+        for index, row in enumerate(merged["pins"]):
+            if row.get("cli_health") != original_pins[row["name"]].get("cli_health"):
+                _fail(path, f"pins[{index}].cli_health", "CLI commands are pinned to the installed package")

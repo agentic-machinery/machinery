@@ -682,12 +682,10 @@ def api_credit_cycle_spends(
 
 def load_prepaid_budgets(budget_config_path: Path | None = None) -> dict[str, Any]:
     path = budget_config_path or machinery_path("config/agent_budgets.yaml")
+    from lu_machinery.config_layer.loader import read_runtime_yaml
+
     try:
-        import yaml
-    except ImportError:  # pragma: no cover
-        return {}
-    try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        data = read_runtime_yaml(path)
     except OSError:
         return {}
     return data if isinstance(data, dict) else {}
