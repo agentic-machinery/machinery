@@ -1011,3 +1011,393 @@ assert.equal(selectedMonitorProject(msData.monitor, "project-lu")?.key, "lu");
 """
     _run_projects_node(node_code)
 
+
+def test_projects_sources_note_guides_to_monitor_sources_and_refresh_preserves_focus_and_details() -> None:
+    """Defect class: Projects' unselected-sources note fails to lead to Monitor sources, or a refresh
+    (no-op or updating another card, under any fetch arrival order) replaces unchanged cards or header
+    chips and drops keyboard focus or open details."""
+    from lu_machinery.common.repo_root import machinery_path
+
+    dashboards = machinery_path("api/dashboards")
+    page = (dashboards / "projects.html").read_text(encoding="utf-8")
+    script = page.split('<script src="/machinery.js"></script>', 1)[1].split("<script>", 1)[1].split("</script>", 1)[0]
+    machinery_js = str(dashboards / "machinery.js")
+
+    harness = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const [machineryPath] = process.argv.slice(1);
+const pageScript = fs.readFileSync(0, "utf8");
+const Machinery = require(machineryPath);
+
+const VOID = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "wbr"]);
+const ATTR_RE = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+
+function parseAttrs(raw) {
+  const attrs = new Map();
+  let m;
+  ATTR_RE.lastIndex = 0;
+  while ((m = ATTR_RE.exec(raw))) attrs.set(m[1].toLowerCase(), m[2] ?? m[3] ?? m[4] ?? "");
+  return attrs;
+}
+
+function matchSimple(el, sel) {
+  const parts = sel.match(/(?:^[a-zA-Z0-9_-]+)|(?:#[a-zA-Z0-9_-]+)|(?:\.[a-zA-Z0-9_-]+)|(?:\[[^\]]+\])/g) || [];
+  for (const p of parts) {
+    if (p[0] === "#") { if (el.id !== p.slice(1)) return false; }
+    else if (p[0] === ".") { if (!el.className.split(/\s+/).includes(p.slice(1))) return false; }
+    else if (p[0] === "[") {
+      const m = p.match(/^\[([a-zA-Z0-9_:-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]$/);
+      if (!m) return false;
+      const k = m[1].toLowerCase();
+      if (!el.hasAttribute(k)) return false;
+      if (m[2] !== undefined || m[3] !== undefined || m[4] !== undefined) {
+        if (el.getAttribute(k) !== (m[2] ?? m[3] ?? m[4])) return false;
+      }
+    } else if (el.tagName !== p.toLowerCase()) return false;
+  }
+  return parts.length > 0;
+}
+
+function matches(el, selector) {
+  const chains = selector.split(",").map(s => s.trim()).filter(Boolean);
+  return chains.some(chain => {
+    const tokens = chain.split(/\s+/);
+    if (!matchSimple(el, tokens[tokens.length - 1])) return false;
+    let cur = el.parentNode;
+    for (let i = tokens.length - 2; i >= 0; i -= 1) {
+      while (cur && !matchSimple(cur, tokens[i])) cur = cur.parentNode;
+      if (!cur) return false;
+      cur = cur.parentNode;
+    }
+    return true;
+  });
+}
+
+function makeDom() {
+  const docListeners = new Map();
+  const doc = {
+    activeElement: null,
+    body: null,
+    createElement(tag) { return new El(tag, doc); },
+    getElementById(id) { return doc.body.querySelector(`#${id}`); },
+    querySelector(sel) { return doc.body.querySelector(sel); },
+    querySelectorAll(sel) { return doc.body.querySelectorAll(sel); },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    _dispatch(type, target) {
+      for (const fn of docListeners.get(type) || []) fn({target});
+    },
+  };
+
+  class El {
+    constructor(tag, owner, attrs = new Map()) {
+      this.tagName = tag.toLowerCase();
+      this.ownerDocument = owner;
+      this.attrs = new Map(attrs);
+      this.nodes = [];
+      this.parentNode = null;
+      this._writes = 0;
+      this.dataset = new Proxy({}, {
+        get: (_, prop) => this.attrs.get("data-" + String(prop).replace(/[A-Z]/g, c => "-" + c.toLowerCase())),
+        set: (_, prop, val) => { this.attrs.set("data-" + String(prop).replace(/[A-Z]/g, c => "-" + c.toLowerCase()), String(val)); return true; },
+      });
+    }
+    get id() { return this.attrs.get("id") || ""; }
+    set id(v) { if (v) this.attrs.set("id", String(v)); else this.attrs.delete("id"); }
+    get className() { return this.attrs.get("class") || ""; }
+    set className(v) { if (v) this.attrs.set("class", String(v)); else this.attrs.delete("class"); }
+    get hidden() { return this.attrs.has("hidden"); }
+    set hidden(v) { if (v) this.attrs.set("hidden", ""); else this.attrs.delete("hidden"); }
+    get open() { return this.attrs.has("open"); }
+    set open(v) { if (v) this.attrs.set("open", ""); else this.attrs.delete("open"); }
+    get children() { return this.nodes.filter(n => n instanceof El); }
+    get childElementCount() { return this.children.length; }
+    get textContent() { return this.nodes.map(n => (typeof n === "string" ? n : n.textContent)).join(""); }
+    set textContent(v) {
+      if (this.contains(this.ownerDocument.activeElement)) this.ownerDocument.activeElement = this.ownerDocument.body;
+      this.nodes = v === "" || v === null || v === undefined ? [] : [String(v)];
+    }
+    getAttribute(name) { const k = name.toLowerCase(); return this.attrs.has(k) ? this.attrs.get(k) : null; }
+    hasAttribute(name) { return this.attrs.has(name.toLowerCase()); }
+    setAttribute(name, val) { this.attrs.set(name.toLowerCase(), String(val)); }
+    appendChild(node) {
+      if (node instanceof El) node.parentNode = this;
+      this.nodes.push(node);
+      return node;
+    }
+    contains(other) {
+      let cur = other;
+      while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+      return false;
+    }
+    closest(sel) {
+      let cur = this;
+      while (cur) { if (matches(cur, sel)) return cur; cur = cur.parentNode; }
+      return null;
+    }
+    focus() { this.ownerDocument.activeElement = this; }
+    scrollIntoView() {}
+    click() { this.ownerDocument._dispatch("click", this); }
+    addEventListener() {}
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = node => {
+        for (const child of node.children) {
+          if (matches(child, sel)) out.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    // Reserialize boolean attributes with ="" like browsers so naive innerHTML === html fails.
+    get innerHTML() { return this.nodes.map(n => (typeof n === "string" ? n : n.outerHTML)).join(""); }
+    get outerHTML() {
+      const attrStr = [...this.attrs.entries()].map(([k, v]) => ` ${k}="${v}"`).join("");
+      return VOID.has(this.tagName) ? `<${this.tagName}${attrStr}>` : `<${this.tagName}${attrStr}>${this.innerHTML}</${this.tagName}>`;
+    }
+    set innerHTML(html) {
+      this._writes += 1;
+      if (this.contains(this.ownerDocument.activeElement)) this.ownerDocument.activeElement = this.ownerDocument.body;
+      this.nodes = [];
+      const stack = [this];
+      const tagRe = /<!--[\s\S]*?-->|<\/([a-zA-Z0-9_-]+)\s*>|<([a-zA-Z0-9_-]+)((?:\s+[a-zA-Z0-9_:-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*)\/?>|([^<]+)/g;
+      let m;
+      while ((m = tagRe.exec(String(html || "")))) {
+        const cur = stack[stack.length - 1];
+        if (m[4] !== undefined) {
+          cur.appendChild(m[4]);
+        } else if (m[1]) {
+          const close = m[1].toLowerCase();
+          for (let i = stack.length - 1; i > 0; i -= 1) {
+            if (stack[i].tagName === close) { stack.length = i; break; }
+          }
+        } else if (m[2]) {
+          const tag = m[2].toLowerCase();
+          const el = new El(tag, this.ownerDocument, parseAttrs(m[3] || ""));
+          cur.appendChild(el);
+          if (!VOID.has(tag) && !m[0].endsWith("/>")) stack.push(el);
+        }
+      }
+    }
+  }
+
+  doc.body = new El("body", doc);
+  doc.activeElement = doc.body;
+  doc.body.innerHTML = [
+    '<header><div id="chips"></div><span id="last-refresh">Loading…</span><button id="refresh-retry" hidden></button></header>',
+    '<main id="main"><section id="projects"><span id="projects-age"></span><p id="projects-status"></p>',
+    '<nav id="project-picker" hidden></nav>',
+    '<details id="project-sources" hidden><summary id="project-sources-label">Monitor sources</summary><div id="project-source-readings"></div></details>',
+    '<div id="projects-live">Loading…</div><div id="projects-content" hidden></div></section>',
+    '<section id="blockers"><div id="planning-top-blockers"></div>',
+    '<details id="ready-now" hidden><summary id="ready-now-summary"></summary><div id="ready-now-body"></div></details>',
+    '<details id="blocked-issues" hidden><summary id="blocked-issues-summary"></summary><div id="blocked-issues-body"></div></details>',
+    '<details id="other-repos" hidden><summary id="other-repos-summary"></summary><div id="other-repos-body"></div></details>',
+    '</section></main>',
+  ].join("");
+  return doc;
+}
+
+function msPayload(rev) {
+  return {
+    status: "ok", age_seconds: 30 + rev * 10, stale: false, observed_at: "2030-01-15T12:00:00Z",
+    monitor: {
+      status: "ok", reason: null,
+      projects: [
+        {key: "kd", name: "KubeDojo", accent: "#4198db", sources: ["pull_requests", "journal"]},
+        {key: "lu", name: "Learn Ukrainian", accent: "#e7ac32", sources: ["owner_waits", "journal"]},
+      ],
+    },
+    repositories: [
+      {key: "kd", monitor_key: "kd", name: "KubeDojo", repository: "ex/kd", private: false, status: "ok", stale: false, age_seconds: 30,
+        milestones: [{number: 1, title: "KD Goal", due_on: null, open_issues: 1, closed_issues: 2, issues_status: "ok",
+          issues: [{number: 10, title: "KD item", url: "https://github.com/ex/kd/issues/10", labels: []}]}]},
+      {key: "lu", monitor_key: "lu", name: "Learn Ukrainian", repository: "ex/lu", private: false, status: "ok", stale: false, age_seconds: 30,
+        milestones: [{number: 2, title: "LU Goal", due_on: null, open_issues: 1, closed_issues: rev === 0 ? 4 : 5, issues_status: "ok",
+          issues: [{number: 20, title: "LU item", url: "https://github.com/ex/lu/issues/20", labels: []}]}]},
+    ],
+    history: {status: "ok", age_seconds: 60, stale: false, stale_after_seconds: 5400, utc_day: "2030-01-15", repositories: []},
+  };
+}
+
+const planningPayload = {issues: {status: "ok", workers: "ok", age_s: 20, coverage: {dependency_unknown: 0}, blockers: [], ready: [], ready_now: [], blocked: []}};
+
+async function flushMicrotasks() {
+  for (let i = 0; i < 12; i += 1) await Promise.resolve();
+}
+
+function makeResponse(obj) {
+  const hdrs = new Map([["x-snapshot-age-s", "30"], ["x-snapshot-stale-after-s", "420"], ["x-snapshot-state", "fresh"]]);
+  return {
+    ok: true, status: 200,
+    headers: {get: k => hdrs.get(String(k).toLowerCase()) ?? null},
+    async text() { return JSON.stringify(obj); },
+    async json() { return obj; },
+  };
+}
+
+async function runOrder(order) {
+  const doc = makeDom();
+  const pending = [];
+  const win = {location: {hash: "", pathname: "/projects", search: ""}, addEventListener() {}, requestAnimationFrame: fn => fn()};
+  const fakeFetch = url => new Promise(resolve => { pending.push({url: String(url), resolve}); });
+  const resolveFetch = async (prefix, payload) => {
+    const idx = pending.findIndex(item => item.url.startsWith(prefix));
+    assert.ok(idx >= 0, `expected pending fetch for ${prefix} in order=${order}`);
+    const [req] = pending.splice(idx, 1);
+    req.resolve(makeResponse(payload));
+    await flushMicrotasks();
+  };
+
+  global.document = doc;
+  global.window = win;
+  global.location = win.location;
+  global.fetch = fakeFetch;
+  global.setInterval = () => 0;
+  global.setTimeout = () => 0;
+  global.clearTimeout = () => {};
+  const api = new Function("Machinery", "document", "window", "location", "fetch", "setInterval", "setTimeout",
+    pageScript + "\nreturn {runner, loadPlanning, repaintProjects};")(
+    Machinery, doc, win, win.location, fakeFetch, () => 0, () => 0,
+  );
+  await flushMicrotasks();
+
+  // Resolve initial fetches in the explicitly tested order (no timers or sleeps).
+  if (order === "milestones-first") {
+    await resolveFetch("/api/milestones", msPayload(0));
+    assert.equal(doc.querySelector("#project-kd .project-sources-note a")?.getAttribute("href"), "#project-kd");
+    await resolveFetch("/api/fleet/model-stats/planning", planningPayload);
+  } else {
+    await resolveFetch("/api/fleet/model-stats/planning", planningPayload);
+    await resolveFetch("/api/milestones", msPayload(0));
+  }
+  // Drain optional version fetch if queued.
+  while (pending.some(p => p.url.startsWith("/api/version"))) await resolveFetch("/api/version", {});
+
+  assert.equal(doc.querySelector("#project-kd .project-sources-note a")?.getAttribute("href"), "#project-kd");
+  assert.ok(doc.querySelector('#chips a[href="#ready-now"]'), `ready-now chip rendered (${order})`);
+
+  const live = doc.getElementById("projects-live");
+  const chips = doc.getElementById("chips");
+  const kdCard = doc.getElementById("project-kd");
+  const kdDet = kdCard.querySelector("details.goal-details");
+  const luDet = doc.getElementById("project-lu").querySelector("details.goal-details");
+  kdDet.open = true;
+  luDet.open = true;
+
+  // 1. No-op refresh with focused header chip keeps exact DOM focus node and performs 0 chip rewrites.
+  const chipLink = chips.querySelector('a[href="#ready-now"]');
+  chipLink.focus();
+  const chipWritesBefore = chips._writes;
+  const liveWritesBefore = live._writes;
+  const r1 = api.runner.refreshAll();
+  await resolveFetch("/api/milestones", msPayload(0));
+  await r1;
+  assert.equal(chips._writes, chipWritesBefore, `no-op refresh must not rewrite #chips (${order})`);
+  assert.equal(live._writes, liveWritesBefore, `no-op refresh must not rewrite #projects-live (${order})`);
+  assert.equal(doc.activeElement, chipLink, `chip focus survives no-op refresh (${order})`);
+
+  // 2. No-op milestones + planning refresh with focused card summary keeps exact DOM node and both open details.
+  const sum = kdDet.querySelector("summary");
+  sum.focus();
+  const kdWritesBefore = kdCard._writes;
+  const r2 = api.runner.refreshAll();
+  const p2 = api.loadPlanning(false);
+  if (order === "milestones-first") {
+    await resolveFetch("/api/milestones", msPayload(0));
+    await resolveFetch("/api/fleet/model-stats/planning", planningPayload);
+  } else {
+    await resolveFetch("/api/fleet/model-stats/planning", planningPayload);
+    await resolveFetch("/api/milestones", msPayload(0));
+  }
+  await Promise.all([r2, p2]);
+  assert.equal(kdCard._writes, kdWritesBefore, `no-op refresh must not rewrite #project-kd (${order})`);
+  assert.equal(doc.activeElement, sum, `card summary focus survives no-op refresh (${order})`);
+  assert.equal(doc.querySelector("#project-kd details.goal-details")?.open, true);
+  assert.equal(doc.querySelector("#project-lu details.goal-details")?.open, true);
+
+  // 3. Refresh changing ONLY #project-lu leaves #project-kd untouched and preserves focus + open details on BOTH cards.
+  const r3 = api.runner.refreshAll();
+  await resolveFetch("/api/milestones", msPayload(1));
+  await r3;
+  assert.equal(kdCard._writes, kdWritesBefore, `other-card refresh must not rewrite #project-kd (${order})`);
+  assert.equal(doc.activeElement, sum, `card summary focus survives other-card refresh (${order})`);
+  assert.equal(doc.querySelector("#project-kd details.goal-details")?.open, true);
+  assert.equal(doc.querySelector("#project-lu details.goal-details")?.open, true);
+  assert.match(doc.querySelector("#project-lu .goal-count-text")?.textContent || "", /5 of 6 issues closed/);
+
+  // 4. Selecting #project-kd shows the Monitor sources button which opens #project-sources and focuses its summary without dropping #project-kd.
+  win.location.hash = "#project-kd";
+  api.repaintProjects();
+  const btn = doc.querySelector("#project-kd button[data-open-monitor-sources]");
+  assert.ok(btn, `Monitor sources guide button present when selected (${order})`);
+  btn.click();
+  assert.equal(doc.getElementById("project-sources").open, true);
+  assert.equal(doc.activeElement?.id, "project-sources-label");
+  assert.equal(win.location.hash, "#project-kd");
+}
+
+(async () => {
+  await runOrder("milestones-first");
+  await runOrder("planning-first");
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+    ran = subprocess.run(
+        ["node", "-e", harness, machinery_js],
+        input=script, capture_output=True, text=True, check=False, timeout=15,
+    )
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+
+
+def test_warm_milestones_refreshes_hourly_history_and_respects_hourly_guard(tmp_path, monkeypatch) -> None:
+    """Defect class: warm_milestones skips hourly history so home-only brief Delivered goes stale/unknown,
+    or ignores _history_needs_refresh and over-polls GitHub within the hour."""
+    from datetime import UTC, datetime
+
+    from lu_machinery.api import state_helpers
+
+    ctx = fixture_context(tmp_path)
+    state_helpers.cache_invalidate()
+    now = datetime(2030, 6, 15, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr(milestones, "_utc_now", lambda: now)
+    monkeypatch.setattr(milestones, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "fixture/pub")}))
+
+    scheduled: list[tuple[str, float]] = []
+    monkeypatch.setattr(
+        milestones,
+        "schedule_cache_refresh",
+        lambda key, ttl, _fn: scheduled.append((str(key), float(ttl))),
+    )
+
+    # Empty caches: warm_milestones schedules both milestones and hourly history.
+    milestones.warm_milestones(ctx)
+    assert any("milestones" in k and "history" not in k for k, _ in scheduled)
+    assert any("milestones_history" in k and ttl == milestones.HISTORY_REFRESH_SECONDS for k, ttl in scheduled)
+
+    # Seed fresh same-day history and fresh milestones: warm_milestones schedules neither.
+    ms_key = state_helpers.ctx_scoped_ttl_key(ctx, "milestones")
+    hist_key = state_helpers.ctx_scoped_ttl_key(ctx, "milestones_history")
+    confirmed = frozenset({("pub", "fixture/pub")})
+    state_helpers.cache_get_or_compute(
+        ms_key, milestones.REFRESH_SECONDS,
+        lambda: {"status": "ok", "observed_at": now.isoformat(), "repositories": [], "_confirmed_public_pairs": confirmed},
+    )
+    state_helpers.cache_get_or_compute(
+        hist_key, milestones.HISTORY_REFRESH_SECONDS,
+        lambda: {"status": "ok", "observed_at": now.isoformat(), "utc_day": "2030-06-15", "repositories": [], "_confirmed_public_pairs": confirmed},
+    )
+    scheduled.clear()
+    milestones.warm_milestones(ctx)
+    assert scheduled == []
+
+    # UTC day rollover triggers hourly history refresh even within the TTL window.
+    monkeypatch.setattr(milestones, "_utc_now", lambda: datetime(2030, 6, 16, 0, 1, tzinfo=UTC))
+    milestones.warm_milestones(ctx)
+    assert len(scheduled) == 1 and "milestones_history" in scheduled[0][0]
+    state_helpers.cache_invalidate()
+

@@ -623,6 +623,25 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         response_schema_version="orient.v2",
     ),
     RouteContract(
+        "/api/monitor/brief/v1",
+        "exact",
+        "http",
+        "Daily Monitor brief for the home page and agents: needs your answer, blocked work, server-ranked limits running "
+        "out, 24h delivered work (merged PRs plus journal decisions/applied changes), machinery trouble (alerts, work "
+        "failures, disk and untrusted readings), and zero-decision lead selection.",
+        "Stored Monitor readings only: owner waits, coordinators, pull requests, planning blockers, subscription/credit "
+        "limits, milestones history, cached journal, alerts, telemetry work-health log, and cached disk census.",
+        "Local-only (shared body-read guard), Cache-Control: no-store, registered before the static catch-all. Reads "
+        "stored observations only without starting collections, calling HTTP routes or calling providers. Every section "
+        "carries source, observation time, age, bound, state and reason; private repositories appear as counts only.",
+        ("index.html", "operators", "agents"),
+        "Public-safe daily brief sharing stored readers with /api/orient?view=steering without changing orient or steering.",
+        "low; missing, stale or refused sources stay typed unknown and never hide healthy sections",
+        "keep as the shared home-page and agent daily brief",
+        locality="mixed",
+        response_schema_version="monitor-brief.v1",
+    ),
+    RouteContract(
         "/api/knowledge",
         "prefix",
         "http",
@@ -986,13 +1005,14 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "index.html",
         "/machinery",
-        "Machinery overview: firing alerts and Alertmanager heartbeat, coordinator health and current work, unspent subscription headroom per pool, live working agents, a compact Projects progress card per registry project (first attention-worthy goal, done/total counts, blocker or stale status, and link to /projects), and merge queue status with per-repository open PRs, default-branch CI, and live workers across fleet repositories.",
-        "GET /api/ops/v1/alerts, /api/ops/v1/disk, /api/runtime/subscriptions, and /api/runtime/logins. "
-        "GET /api/session-streams/v1/coordinators and GET /api/delegate/active, /api/milestones, /api/fleet/model-stats/planning, and /api/git/pull-requests "
-        "with view=monitor.",
-        "HTTP reads every 30 seconds; the header shows one honest 'as of' observation time derived from server snapshot ages, and a local one-second clock advances ages and marks any stale or unavailable panel in plain English. No model calls or agent polling.",
+        "Daily Monitor brief: needs your answer, blocked work, limits running out, 24h delivered work, and one-line "
+        "machinery trouble above folded Alerts, Coordinators, Disk and Repository main CI / live workers detail tables.",
+        "GET /api/monitor/brief/v1, plus on-demand folded detail reads from GET /api/ops/v1/alerts, "
+        "/api/session-streams/v1/coordinators, and /api/ops/v1/disk when opened or reporting a problem.",
+        "HTTP reads every 30 seconds; a local one-second monotonic clock advances every reading's age and turns expired "
+        "readings stale without reload while preserving focus, selection, scroll and opened disclosures.",
         ("humans", "operators"),
-        "The machinery overview; area pages carry the full per-area tables and product pages belong to the product.",
+        "The daily brief home; full capacity, worker and pull-request tables live on /subscriptions, /fleet and /pull-requests.",
         "medium if a stale reading is read as current",
         "keep as the machinery overview home",
         label="Overview",

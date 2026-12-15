@@ -261,7 +261,7 @@ def mark_dead_worker_terminal(
                 current["failure_reason"] = "worker_process_dead"
         else:
             if current.get("schema_version") == 2:
-                current["error"] = "supervisor exited without a result"
+                current["error"] = current.get("supervisor_error") or "supervisor exited without a result"
             current["stderr_excerpt"] = (
                 f"worker pid {pid} is not alive but state said {prior_status!r}; marked crashed by {source} probe"
             )

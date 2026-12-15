@@ -351,3 +351,73 @@ const api = new Function("Machinery", script + "\\nreturn {runner, reloadUnresol
     assert any("offset=25" in u for u in dl_urls)
     assert "offset=25" not in dl_urls[-1]
     assert "Showing 1–1 of 1 unresolved deliveries" in race["afterDriftHtml"]
+
+
+def test_fleet_unknown_count_guard_catches_unattributed_work_beside_idle_server() -> None:
+    """Defect class: Fleet reports 'No agents working right now' or '0 live agents' when one reporting
+    server is idle while another reporting server has unattributed work."""
+    out = subprocess.run(
+        ["node", "-e", """
+const fs = require("node:fs");
+const machinery = require("./machinery.js");
+const html = fs.readFileSync("fleet.html", "utf8");
+const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("\\nconst runner =")[0];
+const api = new Function("Machinery", script + "\\nreturn {renderWorkers, renderChips, setLatest: v => { latestWorkerInputs = v; }};")(machinery);
+const fleet = {
+  hosts: [
+    {host_id: "host-idle", worker_freshness: "fresh", workers_status: "reported", workers: []},
+    {host_id: "host-burn", worker_freshness: "fresh", workers_status: "reported", workers: [], unattributed_burn: {codex: 1}},
+  ],
+};
+const workersHtml = api.renderWorkers(fleet, null, "fresh");
+api.setLatest({fleet, active: null, reading: {ageHeader: "5", boundHeader: "90", state: "fresh", receivedAt: Date.now()}, state: "fresh"});
+const chipsHtml = api.renderChips({workers: fleet});
+process.stdout.write(JSON.stringify({workersHtml, chipsHtml}));
+"""],
+        cwd=machinery_path("api/dashboards"), check=True, capture_output=True, text=True, timeout=10,
+    ).stdout
+    data = json.loads(out)
+    assert "No agents working right now" not in data["workersHtml"]
+    assert "Working agent count is unknown until all reporting servers answer cleanly." in data["workersHtml"]
+    assert "Live agent count unknown on host-burn" in data["workersHtml"]
+    assert "Unattributed work" in data["workersHtml"]
+    assert "0+" in data["chipsHtml"] and "1 server unknown" in data["chipsHtml"]
+
+
+def test_comms_failed_jobs_table_states_when_truncated_at_25() -> None:
+    """Defect class: Comms silently cuts its separate unresolved failed-jobs table at 25 without saying so."""
+    out = subprocess.run(
+        ["node", "-e", """
+const fs = require("node:fs");
+const machinery = require("./machinery.js");
+const html = fs.readFileSync("comms.html", "utf8");
+const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("\\nconst runner =")[0];
+const api = new Function("Machinery", script + "\\nreturn {renderUnresolved};")(machinery);
+const metrics = {
+  store: {reachable: true},
+  failure_windows: {
+    "24h": {dead_letters: {total: 0}, failed_deliveries: {total: 0}, failed_jobs: {total: 32}},
+    "7d": {dead_letters: {total: 0}, failed_deliveries: {total: 0}, failed_jobs: {total: 32}},
+  },
+  coverage: {complete: true},
+};
+const dlDeliveries = {
+  availability: "available", total: 0, limit: 25, offset: 0, filters: {since: "7d", subject_kind: "delivery"},
+  coverage: {complete: true}, excluded_cleanup: {total: 0, by_reason: {recipient_settled: 0, expired_by_cleanup: 0}}, dead_letters: [],
+};
+const makeJob = i => ({subject_kind: "job", job_id: `job_${i}`, job_kind: "formal_review", recipient: "other", seat: "other", cause: "job_expired", dead_lettered_at: "2026-12-15T11:40:00Z"});
+const truncatedHtml = api.renderUnresolved(metrics, dlDeliveries, {
+  availability: "available", total: 32, limit: 25, offset: 0, filters: {since: "7d", subject_kind: "job"},
+  coverage: {complete: true}, dead_letters: Array.from({length: 25}, (_, i) => makeJob(i)),
+});
+const completeHtml = api.renderUnresolved(metrics, dlDeliveries, {
+  availability: "available", total: 2, limit: 25, offset: 0, filters: {since: "7d", subject_kind: "job"},
+  coverage: {complete: true}, dead_letters: [makeJob(0), makeJob(1)],
+});
+process.stdout.write(JSON.stringify({truncatedHtml, completeHtml}));
+"""],
+        cwd=machinery_path("api/dashboards"), check=True, capture_output=True, text=True, timeout=10,
+    ).stdout
+    data = json.loads(out)
+    assert "Showing newest 25 of 32 unresolved dead-lettered jobs; 7 older jobs are omitted." in data["truncatedHtml"]
+    assert "omitted" not in data["completeHtml"]

@@ -1,6 +1,6 @@
 # Release status in Monitor
 
-Open **Releases** (`/releases`) and choose a version to see its pipeline. Use **Older releases** to browse earlier versions and **Refresh** to read the current status again.
+Open **Releases** (`/releases`) to see the newest release first with a plain-words status summary for every release (installed on main host, rehearsed only, published with unknown rehearsal/install, prerelease, or withdrawn) and which stages are done, failed, in progress, or not known. Choose any version to inspect its full stage table and build hashes. Use **Older releases** to browse earlier versions and **Refresh** to read the current status again.
 
 `GET /api/releases/v1?page=1` returns up to ten release records and `next_page` when GitHub has another page. `GET /api/releases/v1/{version}` reads one version, such as `0.1.112`. Both include the release's source commit, publication time, wheel SHA-256, contract canary results by route, and pipeline stages. Stage times are in UTC. An unknown time or absent public evidence link is `null`.
 

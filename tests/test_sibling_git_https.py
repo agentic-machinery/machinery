@@ -67,8 +67,19 @@ def tls_server(tmp_path, respond, *, family=socket.AF_INET):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 30
+
+        def handle(self):
+            try:
+                self.connection.do_handshake()
+            except (ssl.SSLError, ConnectionError, TimeoutError):
+                # A peer may reject the test certificate or disconnect before HTTP.
+                return
+            super().handle()
+
         def do_GET(self):
-            requests.append((self.path, self.headers.get("Authorization")))
+            # A second field must not hide an unexpected credential behind the first.
+            requests.extend((self.path, value) for value in self.headers.get_all("Authorization") or [None])
             respond(self)
 
         def do_DELETE(self):
@@ -111,7 +122,8 @@ def tls_server(tmp_path, respond, *, family=socket.AF_INET):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(cert_file, key_file)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        # An idle peer must not hold the accept loop while the next Git client connects.
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -301,6 +313,7 @@ def test_hostile_environment_is_excluded(https_world, tmp_path, monkeypatch):
 
 
 def test_ambient_netrc_cannot_authenticate(https_world, tmp_path, monkeypatch):
+    """An incomplete handshake must not block the isolated fetch or mask a credential leak."""
     netrc_header = "Basic " + base64.b64encode(b"fixture:ambient").decode()
     with tls_server(tmp_path, static_response(https_world[2], accepted=netrc_header)) as (url, ca, requests):
         home = tmp_path / "ambient-home"
@@ -328,13 +341,7 @@ def test_ambient_netrc_cannot_authenticate(https_world, tmp_path, monkeypatch):
             timeout=30,
             check=False,
         )
-        if (
-            result.returncode == 128
-            and "could not read Username" in result.stderr
-            and "terminal prompts disabled" in result.stderr
-        ):
-            pytest.skip("This Git HTTP backend does not read ambient .netrc credentials for the control request")
-        assert result.returncode == 0, result.stderr
+        assert result.returncode == 0
         assert any(header == netrc_header for _, header in requests)
         requests.clear()
         client = runner(tmp_path, url, ca)
@@ -347,10 +354,17 @@ def test_ambient_netrc_cannot_authenticate(https_world, tmp_path, monkeypatch):
             return original_run(args, **kwargs)
 
         monkeypatch.setattr(sg.subprocess, "run", capture)
-        with pytest.raises(sg.Refusal, match="HTTPS fetch failed"):
+        # Queue a TCP peer that sends no ClientHello ahead of Git on the same listener.
+        endpoint = urlsplit(url)
+        with (
+            socket.create_connection((endpoint.hostname, endpoint.port), timeout=5),
+            pytest.raises(sg.Refusal, match="HTTPS fetch failed") as error,
+        ):
             sg.sync_main(resolved(https_world, client), https_world[0], client)
         assert fetch_homes == [str(client.scratch)]
-        assert requests and all(header != netrc_header for _, header in requests)
+        assert requests, str(error.value)
+        assert all(header != netrc_header for _, header in requests)
+        assert all(header == HEADER for _, header in requests)
 
 
 @pytest.mark.parametrize(
@@ -629,7 +643,7 @@ def test_untrusted_tls_certificate_fails_closed(https_world, tmp_path):
         client = runner(tmp_path, url, None)
         repo = resolved(https_world, client)
         before = git(https_world[1], "rev-parse", "HEAD")
-        with pytest.raises(sg.Refusal, match="HTTPS fetch failed"):
+        with pytest.raises(sg.Refusal, match=r"HTTPS fetch failed .*TLS certificate error"):
             sg.sync_main(repo, https_world[0], client)
         assert requests == []
         assert git(https_world[1], "rev-parse", "HEAD") == before
@@ -706,7 +720,7 @@ def test_fetch_revokes_same_token_once_without_changing_outcome(
         events.append("fetch")
         if fetch_state == "timeout":
             raise subprocess.TimeoutExpired(args, 120, output=TOKEN, stderr=TOKEN)
-        return subprocess.CompletedProcess(args, 0 if fetch_state == "success" else 1, TOKEN, TOKEN)
+        return subprocess.CompletedProcess(args, 0 if fetch_state == "success" else 1, TOKEN, f"{HEADER}\n{TOKEN}")
 
     def revoke(token, **kwargs):
         events.append("revoke")
@@ -722,7 +736,9 @@ def test_fetch_revokes_same_token_once_without_changing_outcome(
     else:
         with pytest.raises(sg.Refusal, match="HTTPS fetch failed") as error:
             client.fetch(repo)
-        assert TOKEN not in str(error.value)
+        expected = "timed out" if fetch_state == "timeout" else "exit 1, unclassified Git error"
+        assert expected in str(error.value)
+        assert TOKEN not in str(error.value) and HEADER not in str(error.value)
         assert error.value.__suppress_context__ is True or fetch_state == "failure"
     assert events == ["fetch", "revoke"]
     output = capsys.readouterr()

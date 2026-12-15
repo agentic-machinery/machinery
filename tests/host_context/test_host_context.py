@@ -329,3 +329,39 @@ def test_capability_absent_refuses_ready(host_layout, tmp_path, monkeypatch, cap
     projection = host_context.project_sandbox_state(tmp_path, env=env)
     env = {host_context.CONTEXT_ENV: str(projection.path)}
     refused()
+
+
+def test_additive_host_fields_do_not_break_old_readers_or_enable_capabilities(host_layout):
+    """New v1 settings must leave every previously validated binding unchanged."""
+    load = host_context.load_host_context
+    before = load(env=host_layout.env)
+    data = host_layout.data
+    for row in (data, data["runtime"], data["products"]["public"], data["private_tools"]["example"], data["cto"]):
+        row["future_option"] = {"enabled": True}
+    host_layout.write()
+    assert load(env=host_layout.env) == before
+    assert load(role="state", env=host_layout.env) == before
+    with pytest.raises(host_context.HostContextError, match="disagrees"):
+        load(role="state", env={**host_layout.env, "LU_STATE_ROOT": str(host_layout.file.parent)})
+
+
+@pytest.mark.parametrize("defect", ["version", "required", "malformed", "duplicate", "projection"])
+def test_forward_compatibility_does_not_authorize_invalid_bindings(host_layout, defect):
+    """Only additive fields on full v1 objects are safe to ignore."""
+    data = host_layout.data
+    data["future_setting"] = True
+    if defect == "version":
+        data["schema"] = "machinery.host.v2"
+    elif defect == "required":
+        del data["cto"]["starter"]
+    elif defect == "malformed":
+        data["runtime"]["wheel_sha256"] = "bad"
+    elif defect == "projection":
+        data.clear()
+        data.update(schema="machinery.sandbox-state.v1", state_root=str(host_layout.file.parent), extra=True)
+    host_layout.write()
+    if defect == "duplicate":
+        host_layout.file.write_text('{"future_setting":false,' + host_layout.file.read_text()[1:])
+    with pytest.raises(host_context.HostContextError) as error:
+        host_context.load_host_context(role="state", env=host_layout.env)
+    assert error.value.code == "invalid_schema"

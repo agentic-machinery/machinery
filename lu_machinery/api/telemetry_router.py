@@ -41,10 +41,11 @@ from lu_machinery.telemetry import query as telemetry_query
 from lu_machinery.telemetry import reader as telemetry_reader
 
 from . import config as api_config
-from . import git_hygiene_router, model_stats_router, ops_router, panel_values, planning
+from . import git_hygiene_router, milestones_router, model_stats_router, ops_router, panel_values, planning
 from .fleet_workers_collect import _placement_servers, _publishable_placement_id
 from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .ops_router import _prometheus_vector as _default_prometheus_vector
+from .opsec_sanitize import sanitize_text
 from .project_state_router import BodyTooLargeError, read_json_body_bounded
 from .repository_authority import _release_identity
 from .runtime_router import local_body_read_access_refusal, local_body_read_refusal_response
@@ -472,6 +473,7 @@ _CODE_COPY: dict[str, tuple[str, str, str | None]] = {
 _MONITOR_PROJECTS = api_config.monitor_projects
 _CACHED_TOKEN_SNAPSHOT = model_stats_router.cached_snapshot
 _STORED_ALERTS = ops_router.stored_alerts
+_STORED_MILESTONES = milestones_router.stored_milestones
 _STORED_PULL_REQUESTS = git_hygiene_router.stored_pull_requests
 
 
@@ -511,26 +513,54 @@ def _stored_titles(ctx: MonitorContext, mp: api_config.MonitorProjects) -> tuple
     """Read public issue and PR titles from already-stored Monitor caches; never makes a GitHub call."""
     issues: dict[tuple[str, int], str] = {}
     prs: dict[tuple[str, int], tuple[str, str | None]] = {}
+
+    def _public_slug(row: object) -> str | None:
+        if not isinstance(row, dict) or row.get("private") is not False or row.get("key") in mp.hidden:
+            return None
+        slug = row.get("repository")
+        return slug.lower() if isinstance(slug, str) and slug and slug.lower() not in mp.hidden_slugs else None
+
+    def _add_prs(rows: object, field: str, *, overwrite: bool) -> None:
+        for row in rows if isinstance(rows, list) else ():
+            if not isinstance(row, dict) or row.get("private") is not False or row.get("key") in mp.hidden:
+                continue
+            rslug = row.get("repository")
+            if isinstance(rslug, str) and rslug.lower() in mp.hidden_slugs:
+                continue
+            keys = [*(k for k in (row.get("key"),) if isinstance(k, str) and k), *([rslug.lower()] if isinstance(rslug, str) and rslug else [])]
+            for pr in row.get(field) or ():
+                if isinstance(pr, dict) and type(num := pr.get("number")) is int and num > 0 and isinstance(t := pr.get("title"), str) and (clean := sanitize_text(t).strip()):
+                    val = (clean, pr.get("url") if isinstance(pr.get("url"), str) and pr["url"].startswith("https://github.com/") else None)
+                    for k in keys:
+                        prs[(k, num)] = val if overwrite else prs.get((k, num), val)
+
     try:
         confirmed = git_hygiene_router.confirmed_public_by_key(ctx)
         stored_iss = planning._cached(ctx, "issues", planning.ISSUE_REFRESH_S, planning.collect_issues, schedule=False)
         if stored_iss is not None and isinstance(snap := stored_iss[0], planning.IssueSnapshot):
             snap = planning._served_public(snap, confirmed)
             for (slug, num), card in snap.issues.items():
-                if slug in snap.public and slug not in mp.hidden_slugs and isinstance(card.title, str) and card.title.strip():
-                    issues[(slug.lower(), num)] = card.title.strip()
+                if slug in snap.public and slug.lower() not in mp.hidden_slugs and isinstance(card.title, str) and (clean := sanitize_text(card.title).strip()):
+                    issues[(slug.lower(), num)] = clean
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError, AttributeError):
+        pass
+    try:
+        ms = _STORED_MILESTONES(ctx, schedule_refresh=False)
+        if isinstance(ms, dict):
+            for row in ms.get("repositories") or ():
+                if ms_slug := _public_slug(row):
+                    for m in row.get("milestones") or ():
+                        for iss in (m.get("issues") or ()) if isinstance(m, dict) else ():
+                            if isinstance(iss, dict) and type(iss_num := iss.get("number")) is int and iss_num > 0 and isinstance(t := iss.get("title"), str) and (clean := sanitize_text(t).strip()):
+                                issues.setdefault((ms_slug, iss_num), clean)
+            if isinstance(hist := ms.get("history"), dict):
+                _add_prs(hist.get("repositories"), "landed_recently", overwrite=False)
     except (OSError, KeyError, TypeError, ValueError, RuntimeError, AttributeError):
         pass
     try:
         stored_pr = _STORED_PULL_REQUESTS(ctx, schedule_refresh=False)
         if stored_pr is not None and isinstance(stored_pr[0], dict):
-            for rrow in stored_pr[0].get("repositories") or ():
-                if not isinstance(rrow, dict) or rrow.get("private") or rrow.get("key") in mp.hidden:
-                    continue
-                for pr in rrow.get("pull_requests") or ():
-                    if isinstance(pr, dict) and type(pr.get("number")) is int and isinstance(t := pr.get("title"), str) and t.strip():
-                        u = pr.get("url") if isinstance(pr.get("url"), str) and pr["url"].startswith("https://github.com/") else None
-                        prs[(str(rrow.get("key")), pr["number"])] = (t.strip(), u)
+            _add_prs(stored_pr[0].get("repositories"), "pull_requests", overwrite=True)
     except (OSError, KeyError, TypeError, ValueError, RuntimeError, AttributeError):
         pass
     return issues, prs
@@ -601,11 +631,11 @@ def _work_label(item: dict[str, Any], project: dict[str, Any], drill: dict[str, 
         return "Attribution mismatch", None
     repo = item.get("repo") if isinstance(item.get("repo"), str) else None
     slug = mp.active_slugs.get(repo) if repo else None
-    if type(pr := item.get("pr")) is int and repo and slug:
-        title, url = pr_titles.get((repo, pr), (None, None))
-        return title or f"PR #{pr}", {"label": f"PR #{pr}", "url": url or f"https://github.com/{slug}/pull/{pr}"}
-    if isinstance(ticket := item.get("ticket"), str) and "#" in ticket and ticket.rsplit("#", 1)[1].isdigit() and slug:
-        num = int(ticket.rsplit("#", 1)[1])
+    if type(pr := item.get("pr")) is int and pr > 0 and repo and slug:
+        title, url = pr_titles.get((repo, pr)) or pr_titles.get((slug.lower(), pr)) or (None, None)
+        safe_url = url if isinstance(url, str) and url.lower().startswith(f"https://github.com/{slug.lower()}/pull/") else f"https://github.com/{slug}/pull/{pr}"
+        return title or f"PR #{pr}", {"label": f"PR #{pr}", "url": safe_url}
+    if isinstance(ticket := item.get("ticket"), str) and "#" in ticket and (raw_num := ticket.rsplit("#", 1)[1]).isascii() and raw_num.isdigit() and (num := int(raw_num)) > 0 and slug:
         title = issue_titles.get((slug.lower(), num))
         return title or f"issue #{num}", {"label": f"#{num}", "url": f"https://github.com/{slug}/issues/{num}"}
     if repo == "machinery" and slug and (ref := item.get("logical_task_id") or drill.get("requested_task_id") or drill.get("task_id")):

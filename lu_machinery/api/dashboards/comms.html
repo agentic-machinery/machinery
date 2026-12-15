@@ -410,7 +410,14 @@ function renderUnresolved(metrics, dl, dlJobs = null) {
   if (dlJobs && dlJobs.availability !== "available") {
     jobsHtml = `<h3>Unresolved dead-lettered jobs (separate)</h3>${unknown("unresolved job list unavailable")}`;
   } else if (jobTotal !== null && jobTotal > 0) {
-    jobsHtml = `<h3>Unresolved dead-lettered jobs (${escapeHtml(jobTotal)} in ${escapeHtml(win)}, separate)</h3>${renderDeadLetterTable(jobRows)}`;
+    const omitted = jobTotal - jobRows.length;
+    const jobTrunc = omitted > 0
+      ? `<p class="warn">Showing newest ${escapeHtml(jobRows.length)} of ${escapeHtml(jobTotal)} unresolved dead-lettered jobs; ${escapeHtml(omitted)} older ${omitted === 1 ? "job is" : "jobs are"} omitted.</p>`
+      : "";
+    const jobCov = dlJobs?.coverage && dlJobs.coverage.complete === false && dlJobs.coverage.reason !== dl.coverage?.reason
+      ? `<p class="warn">Job coverage incomplete: ${escapeHtml(String(dlJobs.coverage.reason || "unknown").replaceAll("_", " "))} (owner: ${escapeHtml(dlJobs.coverage.owner || "fleet-comms")}).</p>`
+      : "";
+    jobsHtml = `<h3>Unresolved dead-lettered jobs (${escapeHtml(jobTotal)} in ${escapeHtml(win)}, separate)</h3>${jobCov}${jobTrunc}${renderDeadLetterTable(jobRows)}`;
   }
 
   const cleanup = dl.excluded_cleanup || {};

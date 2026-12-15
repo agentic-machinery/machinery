@@ -1973,6 +1973,15 @@ def _attach_cold_start_research(response: dict[str, Any], role: str | None) -> N
         response.pop("research", None)
 
 
+@core_router.get("/api/monitor/brief/v1")
+async def monitor_brief(request: Request, ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """Daily Monitor brief from stored readings only; local-only, no-store, no collection."""
+    if (refusal := runtime_api.local_body_read_refusal_response(request)) is not None:
+        return refusal
+    payload = await asyncio.to_thread(orient_steering.build_brief, ctx, request=request)
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+
 # ==================== STATIC FILES (MUST BE LAST) ====================
 
 
