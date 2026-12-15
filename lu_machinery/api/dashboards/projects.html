@@ -1958,15 +1958,6 @@ const PANELS = [{
 const runner = createPanelRunner({
   panels: PANELS,
   singleAsOf: true,
-  renderChips: latest => {
-    const paint = latestPaint
-      && latestPaint.projects === (latest?.projects ?? null)
-      && latestPaint.planning === (latest?.planning ?? null)
-      ? latestPaint : null;
-    return renderProjectChips(
-      latest, paint ? paint.now : Date.now(), latestPlanningReading, latestMilestoneReading, paint,
-    );
-  },
 });
 updateStickyOffset();
 if (typeof ResizeObserver === "function" && typeof document === "object" && document) {

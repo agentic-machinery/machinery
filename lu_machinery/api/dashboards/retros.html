@@ -59,9 +59,10 @@ const STATUS_LABELS = {
   rejected: "rejected",
   carried_over: "carried over",
 };
-const STATUS_CLASSES = {done: "ok", not_started: "warn", carried_over: "warn", slotted: "warn", in_progress: "warn", rejected: "muted"};
-const OPEN_PRIORITY = {not_started: 0, carried_over: 1, slotted: 2, in_progress: 3};
-const CLOSED_STATUSES = new Set(["done", "rejected"]);
+const STATUS_CLASSES = {done: "ok", not_started: "warn", slotted: "warn", in_progress: "warn", carried_over: "muted", rejected: "muted"};
+const OPEN_PRIORITY = {not_started: 0, slotted: 1, in_progress: 2};
+const CLOSED_STATUSES = new Set(["done", "rejected", "carried_over"]);
+const CLOSED_ORDER = {done: 0, carried_over: 1, rejected: 2};
 
 function sortRetrosNewestFirst(retros) {
   return [...retros].sort((a, b) => String(b?.date || "").localeCompare(String(a?.date || "")));
@@ -182,9 +183,9 @@ function renderDecisions(decisions) {
   const allRows = Array.isArray(decisions.rows) ? decisions.rows : [];
   if (!allRows.length) return decisions.total === 0 ? '<p class="muted">This retro recorded no decisions.</p>' : '<p class="warn">Decision rows are unavailable (delivery status unknown).</p>';
   const openRows = allRows.filter(r => !CLOSED_STATUSES.has(r?.status))
-    .sort((a, b) => (OPEN_PRIORITY[a?.status] ?? 4) - (OPEN_PRIORITY[b?.status] ?? 4) || String(a?.id || "").localeCompare(String(b?.id || "")));
+    .sort((a, b) => (OPEN_PRIORITY[a?.status] ?? 3) - (OPEN_PRIORITY[b?.status] ?? 3) || String(a?.id || "").localeCompare(String(b?.id || "")));
   const closedRows = allRows.filter(r => CLOSED_STATUSES.has(r?.status))
-    .sort((a, b) => (a?.status === "done" ? 0 : 1) - (b?.status === "done" ? 0 : 1) || String(a?.id || "").localeCompare(String(b?.id || "")));
+    .sort((a, b) => (CLOSED_ORDER[a?.status] ?? 3) - (CLOSED_ORDER[b?.status] ?? 3) || String(a?.id || "").localeCompare(String(b?.id || "")));
   const incomplete = !Number.isSafeInteger(decisions.total) || allRows.length < decisions.total;
   const openBlock = openRows.length
     ? `<h4>Open decisions still missing delivery (${openRows.length})</h4>${renderDecisionRows(openRows)}`

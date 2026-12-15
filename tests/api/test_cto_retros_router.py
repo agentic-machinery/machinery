@@ -161,7 +161,7 @@ const payload = {
   selected: "2026-12-13",
   retros: [
     {date: "2026-11-10", documents: [{name: "pack.md"}], decisions: {status: "unavailable", reason: "decisions_missing", total: null, summary: null}},
-    {date: "2026-12-13", documents: [{name: "pack.md"}], decisions: {status: "ok", total: 3, summary: {not_started: 1, slotted: 0, in_progress: 1, done: 1, rejected: 0, carried_over: 0}}},
+    {date: "2026-12-13", documents: [{name: "pack.md"}], decisions: {status: "ok", total: 4, summary: {not_started: 1, slotted: 0, in_progress: 1, done: 1, rejected: 0, carried_over: 1}}},
   ],
   detail: {
     status: "ok",
@@ -169,24 +169,29 @@ const payload = {
       date: "2026-12-13",
       documents: [{name: "pack.md"}],
       decisions: {
-        status: "ok", total: 4,
-        summary: {not_started: 1, slotted: 0, in_progress: 1, done: 1, rejected: 0, carried_over: 0},
+        status: "ok", total: 5,
+        summary: {not_started: 1, slotted: 0, in_progress: 1, done: 1, rejected: 0, carried_over: 1},
         rows: [
           {id: "R1", change: "Already finished item", status: "done", owner: "cto", updated: "2026-12-13"},
           {id: "R2", change: "Still running item", status: "in_progress", owner: "cto", updated: "2026-12-13"},
           {id: "R3", change: "Not yet begun item", status: "not_started", owner: "cto", updated: "2026-12-13"},
           {id: "R4", change: "Unrecognized status item", status: "mystery", owner: "cto", updated: "2026-12-13"},
+          {id: "R5", change: "Moved to next retro", status: "carried_over", owner: "cto", updated: "2026-12-13"},
         ],
       },
     },
   },
 };
 const rendered = api.renderRetros(payload);
+assert.match(rendered, /Retro 2026-12-13: 2 of 5 open \(1 not started, 1 in progress\) · 1 done, 1 carried over\./);
 assert.match(rendered, /Missing or unreadable decision ledger: 2026-11-10 \(no decision ledger yet\)/);
 assert.match(rendered, /Open decisions still missing delivery \(3\)/);
+assert.match(rendered, /Completed and closed decisions \(2\)/);
 assert.ok(rendered.indexOf("Not yet begun item") < rendered.indexOf("Still running item"));
 assert.ok(rendered.indexOf("Still running item") < rendered.indexOf("Unrecognized status item"));
 assert.ok(rendered.indexOf("Unrecognized status item") < rendered.indexOf("Already finished item"));
+assert.ok(rendered.indexOf("Already finished item") < rendered.indexOf("Moved to next retro"));
+assert.ok(rendered.indexOf("Completed and closed decisions (2)") < rendered.indexOf("Moved to next retro"));
 assert.ok(rendered.indexOf("Open decisions still missing delivery") < rendered.indexOf("All weekly retros"));
 assert.ok(rendered.indexOf("?date=2026-12-13") < rendered.indexOf("?date=2026-11-10"));
 assert.doesNotMatch(rendered, /class="ok">mystery</);

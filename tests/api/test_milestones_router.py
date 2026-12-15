@@ -1118,16 +1118,54 @@ const ready = new Promise((res, rej) => {
   const ws = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
   let seq = 0; const pending = new Map();
-  ws.onmessage = ev => { const m = JSON.parse(ev.data); if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.rej(new Error(m.error.message)) : p.res(m.result); } };
+  let onLoadFired = null;
+  ws.onmessage = ev => {
+    const m = JSON.parse(ev.data);
+    if (m.method === "Page.loadEventFired" && onLoadFired) { const fn = onLoadFired; onLoadFired = null; fn(); }
+    if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.rej(new Error(m.error.message)) : p.res(m.result); }
+  };
   const send = (method, params = {}) => new Promise((res, rej) => { const id = ++seq; pending.set(id, {res, rej}); ws.send(JSON.stringify({id, method, params})); });
   await send("Page.enable"); await send("Runtime.enable");
+  const loaded = new Promise((res, rej) => {
+    const t = setTimeout(() => rej(new Error("page load timeout")), 15000);
+    onLoadFired = () => { clearTimeout(t); res(); };
+  });
   await send("Page.navigate", {url: `http://127.0.0.1:${port}/projects`});
-  await new Promise(r => setTimeout(r, 600));
+  await loaded;
   const ev = async expr => (await send("Runtime.evaluate", {expression: expr, awaitPromise: true, returnByValue: true})).result.value;
+  // Wait deterministically for initial refreshAll() to finish and paint cards + chips (no fixed sleep).
+  const initialReady = await ev(`new Promise((resolve, reject) => {
+    const ready = () => Boolean(
+      typeof runner === 'object' && runner && runner.latest && runner.latest.projects
+      && !/Loading/.test(document.getElementById('last-refresh')?.textContent || 'Loading')
+      && document.querySelector('#project-kd .project-sources-note a')
+      && document.querySelector('#project-lu details.goal-details')
+      && document.querySelector('#chips a')
+    );
+    if (ready()) return resolve(true);
+    let settled = false;
+    const obs = new MutationObserver(() => {
+      if (!settled && ready()) { settled = true; clearTimeout(timer); obs.disconnect(); resolve(true); }
+    });
+    const timer = setTimeout(() => {
+      if (!settled) { settled = true; obs.disconnect(); reject(new Error('timed out waiting for projects initial render')); }
+    }, 10000);
+    obs.observe(document.body, {childList: true, subtree: true, attributes: true, characterData: true});
+  })`);
+  assert.equal(initialReady, true);
   // 1. All-projects unselected-sources note links to #project-kd for Monitor sources.
   const noteHref = await ev(`document.querySelector('#project-kd .project-sources-note a')?.getAttribute('href')`);
   assert.equal(noteHref, "#project-kd");
-  // 2. Open details on both cards and focus the summary inside #project-kd.
+  // 2. No-op refresh keeps exact DOM focus node on a header chip link (no unconditional chips rebuild).
+  const chipFocusKept = await ev(`(async () => {
+    const chip = document.querySelector('#chips a');
+    chip.focus();
+    window.__chipTarget = chip;
+    await runner.refreshAll();
+    return document.activeElement === window.__chipTarget;
+  })()`);
+  assert.equal(chipFocusKept, true);
+  // 3. Open details on both cards and focus the summary inside #project-kd.
   const okSetup = await ev(`(() => {
     const kdDet = document.querySelector('#project-kd details.goal-details');
     const luDet = document.querySelector('#project-lu details.goal-details');

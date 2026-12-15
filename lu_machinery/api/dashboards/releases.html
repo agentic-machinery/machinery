@@ -152,11 +152,16 @@ function showPipeline(release) {
     </details>`;
 }
 
-function showReleases(releases) {
+function showReleases(releases, pageNum = page) {
   const latest = releases[0];
   const latestSummary = latest ? summarizeRelease(latest) : null;
+  const leadTitle = latestSummary
+    ? (pageNum === 1
+      ? `Newest release v${escapeHtml(latest.version)}: ${escapeHtml(latestSummary.status)}.`
+      : `Newest on page ${escapeHtml(String(pageNum))} (v${escapeHtml(latest.version)}): ${escapeHtml(latestSummary.status)}.`)
+    : "";
   const lead = latestSummary
-    ? `<div class="release-lead ${latestSummary.tone}"><p><strong>Newest release v${escapeHtml(latest.version)}: ${escapeHtml(latestSummary.status)}.</strong></p>`
+    ? `<div class="release-lead ${latestSummary.tone}"><p><strong>${leadTitle}</strong></p>`
       + `<p>${escapeHtml(latestSummary.steps)}</p>`
       + `<p class="muted">Source: GitHub releases and Prometheus rehearsal metrics. Unknown is never shown as done.</p></div>`
     : "";

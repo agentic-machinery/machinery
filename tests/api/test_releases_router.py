@@ -251,11 +251,14 @@ const releases = api.sortReleasesNewestFirst([
   }},
 ]);
 assert.deepEqual(releases.map(r => r.version), ["0.1.112", "0.1.111", "0.1.110"]);
-const listHtml = api.showReleases(releases);
+const listHtml = api.showReleases(releases, 1);
 assert.match(listHtml, /Newest release v0\.1\.112: Installed on main host\./);
 assert.match(listHtml, /Rehearsed only \(install not known\)/);
 assert.match(listHtml, /Published \(rehearsal and install not known\)/);
 assert.match(listHtml, /Not known:.*Installed/);
+const page2Html = api.showReleases(releases, 2);
+assert.match(page2Html, /Newest on page 2 \(v0\.1\.112\): Installed on main host\./);
+assert.doesNotMatch(page2Html, /Newest release v0\.1\.112/);
 assert.ok(listHtml.indexOf("v0.1.112") < listHtml.indexOf("v0.1.111"));
 assert.ok(listHtml.indexOf("v0.1.111") < listHtml.indexOf("v0.1.110"));
 const failedInstall = api.summarizeRelease({version: "0.1.2", stages: {cut: stage("done"), rehearsal_run: stage("done"), installed: stage("failed")}});
