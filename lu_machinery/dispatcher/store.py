@@ -1426,7 +1426,12 @@ def list_tasks(
     active_only: bool = False,
     statuses: frozenset[str] | None = None,
     match_metadata: Callable[[str, str, str, str, str, str], bool] | None = None,
+    match_record: Callable[[dict], bool] | None = None,
 ) -> list[dict]:
+    """Apply match_record after parsing, never as a shortcut around strict validation."""
+    def matches(record: dict) -> bool:
+        return (status is None or record.get("status") == status) and (match_record is None or match_record(record))
+
     root = tasks_dir()
     if active_only and not include_archive and not strict:
         from lu_machinery.orchestration.dispatch_admission import iter_active_records
@@ -1435,7 +1440,7 @@ def list_tasks(
         for path, active_record in iter_active_records(root):
             if "task_id" not in active_record:
                 continue
-            if status is None or active_record.get("status") == status:
+            if matches(active_record):
                 active_record["result_file"] = relocated_result_file(path, active_record.get("result_file"))
                 active_records.append(active_record)
         return active_records
@@ -1446,7 +1451,7 @@ def list_tasks(
         for path, matched_record in iter_terminal_status_records(
             root, statuses=statuses, include_archive=bool(include_archive), match_metadata=match_metadata,
         ):
-            if status is None or matched_record.get("status") == status:
+            if matches(matched_record):
                 matched_record["result_file"] = relocated_result_file(path, matched_record.get("result_file"))
                 matched_records.append(matched_record)
         return matched_records
@@ -1480,7 +1485,7 @@ def list_tasks(
                 record = parse_task_record(path, raw)
                 if record is None or "task_id" not in record:
                     continue
-                if status is None or record.get("status") == status:
+                if matches(record):
                     record["result_file"] = relocated_result_file(path, record.get("result_file"))
                     records.append(record)
             except TaskIdentityMismatch as exc:
