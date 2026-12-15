@@ -1152,6 +1152,25 @@ def grant_paths(task_id: str, run_nonce: str, paths: list[str], reason: str, app
                     owned_paths=normalized, effective_scope=ownership.effective_scope(record), grant=grant)
 
 
+def note_supervisor_error(path: Path, record: dict, exc: Exception) -> None:
+    """Keep the cause for crash recovery without looking up a possibly broken state root."""
+    # Exception messages, paths and source lines may contain provider data.
+    frame = exc.__traceback__
+    while frame and frame.tb_next:
+        frame = frame.tb_next
+    cause = f"supervisor failed ({type(exc).__name__})"
+    if frame:
+        cause += f" in {frame.tb_frame.f_code.co_name}:{frame.tb_lineno}"
+    with task_state_lock(path):
+        current = _current_record(path)
+        if (not current or current.get("status") not in ACTIVE or not record.get("run_nonce")
+                or current.get("task_id") != path.stem or current.get("run_nonce") != record["run_nonce"]
+                or current.get("pid") != record.get("pid")):
+            return
+        current["supervisor_error"] = cause
+        _write_atomic(path, current, exclusive=False)
+
+
 def begin_settlement(record: dict) -> None:
     """Close grants and refresh them before delivery evidence is collected."""
     path = record_path(record["task_id"])

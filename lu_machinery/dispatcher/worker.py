@@ -344,7 +344,8 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
             if current["status"] not in store.ACTIVE:
                 settled = current
             else:
-                current.update(status="crashed", finished_at=store.now(), error="supervisor exited without a result")
+                current.update(status="crashed", finished_at=store.now(),
+                               error=current.get("supervisor_error") or "supervisor exited without a result")
                 if recovered is not None:
                     _project_placement(current, recovered)
                 if _placed_server(current):
@@ -3241,6 +3242,18 @@ def _allowance(record: dict, side: str) -> dict:
 def supervise(path: Path, options: dict | None = None, hard_timeout: float | None = None) -> None:
     os.umask(0o077)
     record = json_depth.loads(path.read_text(), max_depth=512)
+    try:
+        _supervise(path, record, options, hard_timeout)
+    except Exception as exc:
+        # Leave terminalization and cleanup to the observer once it can prove this process is dead.
+        try:
+            store.note_supervisor_error(path, record, exc)
+        except Exception as write_error:
+            logging.getLogger(__name__).warning("supervisor error not recorded: %s", type(write_error).__name__)
+        raise
+
+
+def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: float | None) -> None:
     load_post_start_code(bool(record.get("review_attempt")))
     if record.get("require_review_verdict") is True:
         # The code this supervisor loaded; settlement records it again (#12399).
@@ -3939,9 +3952,9 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                     cause = ("orchestrator_tree_unproven: the turn's processes were not proven gone before its tree "
                              "was checked")
                     record.update(status="no_deliverable", error=cause, no_deliverable_reason=cause)
-            if "orchestrator" not in record and (children := _running_children(record)):
+            if "orchestrator" not in record and (running_children := _running_children(record)):
                 # A run that ends while a task it dispatched still runs left that result unconsumed (#12156).
-                record["orphaned_child_tasks"] = children
+                record["orphaned_child_tasks"] = running_children
             if source:
                 record.update(_stream_attestation(source, resolved_model))
             record["provider_pgid"] = child.pid if child else None
