@@ -270,8 +270,10 @@ def test_routing_keeps_last_good_reading_while_refresh_runs_within_90s_bound(tmp
     def slow_scan(scan_ctx):
         active_entered.set()
         try:
-            # Stay blocked until run_case captures the response and signals release in finally.
-            release.wait()
+            # Stay blocked until run_case captures the response and signals release in finally;
+            # never fall through to publish a scan on timeout.
+            if not release.wait(30.0):
+                raise RuntimeError("slow_scan release timed out")
             return real_scan(scan_ctx)
         finally:
             scan_done.set()
@@ -311,7 +313,7 @@ def test_routing_keeps_last_good_reading_while_refresh_runs_within_90s_bound(tmp
         finally:
             release.set()
             if active_entered.is_set():
-                scan_done.wait(5.0)
+                assert scan_done.wait(30.0)
 
     cache_invalidate()
     monkeypatch.setattr(runtime_router, "datetime", _FixedDatetime)

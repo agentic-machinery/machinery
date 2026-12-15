@@ -646,7 +646,7 @@ def test_ai_accounts_serves_fresh_subscriptions_and_excludes_ended_when_task_cac
     assert not any("grok" in item_id for item_id in limit_ids)
 
 
-def test_limit_edge_cases_session_threshold_exhaustion_without_pace_stale_session_and_cool_plan():
+def test_limit_edge_cases_session_threshold_exhaustion_without_pace_stale_session_and_cool_plan(monkeypatch):
     """Defect class: premature 5-hour forecast, exhausted weekly without pace hidden as unknown, stale 5-hour dropped, or cool pool shown unknown."""
     now = datetime(2030, 1, 1, 9, 0, tzinfo=UTC)
     read_at = now.isoformat()
@@ -688,3 +688,13 @@ def test_limit_edge_cases_session_threshold_exhaustion_without_pace_stale_sessio
         {"status": "unknown"}, now,
     )
     assert blank_sess is None
+    # End-to-end F8: real subscriptions_snapshot with an empty/missing usage cache must never emit codex:a:session.
+    monkeypatch.setattr(subscriptions, "_read_cache", lambda: ({}, {"status": "missing"}))
+    empty_snap = subscriptions.subscriptions_snapshot(now=now, monitor_reader=lambda _k: None)
+    empty_rows = {r["account"]: r for p in empty_snap.get("providers") or [] for r in p.get("accounts") or []}
+    empty_limits = ai_accounts.build_limits(
+        account_rows=empty_rows, active_pools={"Codex a": "codex:a"}, pool_states={},
+        credit_rows=[], credit_statuses={}, credit_models={}, thresholds=None, now=now,
+    )
+    empty_ids = [i["id"] for g in ("runs_out", "unspent", "fine", "unknown") for i in empty_limits[g]]
+    assert "codex:a:weekly" in empty_ids and "codex:a:session" not in empty_ids
