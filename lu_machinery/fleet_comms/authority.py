@@ -1209,6 +1209,8 @@ class AuthorityService:
                 return did
             request = ready.request
             self.require_cto_request(request, ready.request_id)
+            if cto_transfer_projection(self._conn, request.stream) is not None:
+                raise AuthorityServiceError("CTO_ROLLOVER_ALREADY_PENDING")
             if self._marker("message", ready.key) or self._marker("message:reclassified-request", ready.key):
                 raise AuthorityServiceError("CTO_ROLLOVER_UNBOUND_DELIVERY")
             message = self._publish_message_tx(

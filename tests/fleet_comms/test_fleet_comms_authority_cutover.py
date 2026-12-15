@@ -1115,6 +1115,32 @@ def _ready_for_test(service):
     return CTOReady(request, message.message_id, "a" * 64)
 
 
+@pytest.mark.parametrize("prior", ["queued", "running", "excluded"])
+def test_second_ready_cannot_retire_consumer_or_obscure_open_transfer(tmp_path, prior):
+    """A later generation must not create two open transfers while the first awaits reconciliation."""
+    from lu_machinery.fleet_comms.authority import CTOReady, CTORequest, cto_transfer_projection
+
+    with AuthorityService(root=_root(tmp_path)) as service:
+        ready = _ready_for_test(service)
+        did = service._publish_cto_ready(ready)
+        if prior != "queued":
+            service._consume_cto_ready(
+                ready, did, worker="supervisor:source", generation_digest=ready.request.lease_digest,
+                lease_seconds=60, now=None, outcome="accept",
+            )
+        if prior == "excluded":
+            service.hold_cto_ready(did, "reconciliation", exclude=True)
+        assert service._publish_cto_ready(ready) == did
+        request = CTORequest(ready.request.stream, 8, "2" * 64, "after", "codex", "claude")
+        message = service.publish_cto_request(request, reason="next")
+        following = CTOReady(request, message.message_id, "b" * 64)
+        with pytest.raises(AuthorityServiceError, match="CTO_ROLLOVER_ALREADY_PENDING"):
+            service._publish_cto_ready(following)
+        assert service.cto_ready_id(following) is None
+        assert cto_transfer_projection(service.store.connection, request.stream)["delivery_id"] == did
+        assert service.claim_next_delivery("claude-cto", request.consumer).delivery.lease_owner == request.consumer
+
+
 def test_retired_consumer_cannot_ack(tmp_path, monkeypatch, capsys):
     """Interrupted third attempts retain history, a fresh fence and one durable effect after replay."""
     from datetime import UTC, datetime, timedelta

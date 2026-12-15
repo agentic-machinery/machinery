@@ -436,9 +436,11 @@ def test_old_key_unbound_delivery_cannot_block_ready(ready_packet, monkeypatch, 
     assert c.consume().delivery_id == did
 
 
-def test_g_plus_one_takes_over_unexpired_delivery(ready_packet):
-    """Successor replaces a live fence immediately. Neither source nor generic operations may ack."""
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_g_plus_one_takes_over_unexpired_delivery(ready_packet, monkeypatch, confirmed):
+    """Only the live successor can ack, even after its next note superseded the confirmed one."""
     from lu_machinery.fleet_comms.authority import AuthorityServiceError
+    from lu_machinery.orchestration import thread_handoff as th
 
     c = ready_packet
     did = c.invoke(*c.ready)["delivery_id"]
@@ -449,6 +451,17 @@ def test_g_plus_one_takes_over_unexpired_delivery(ready_packet):
         with pytest.raises(AuthorityServiceError, match="DIRECTED_REQUIRED"):
             operation(did, **args)
     successor = c.select("codex", "successor", 8, event.successor_session_id)
+    if confirmed:
+        monkeypatch.setenv(th.CTO_ROLLOVER_RECEIPT_ENV, c.receipt)
+        assert c.invoke(*c.advance)["status"] == "resumed"
+        assert c.invoke(*c.advance, "--confirm")["status"] == "started"
+        request = c.invoke("deliveries", "cto-request", "--generation", "8", "--predecessor", "successor",
+                           "--destination", "claude", "--reason", "next")
+        c.note.update(id="C-78", statement=f"Request id: {request['request_id']}\nPredecessor thread: successor\n"
+                      "Stream generation: 8\nDestination provider: claude\n")
+        prepare = ["prepare", "--agent", "codex-epics", "--active-thread-id", "successor",
+                   "--cto-target", "claude", "--cto-note", "C-78"]
+        assert c.invoke(*prepare, rc=2)["error_code"] == "CTO_ROLLOVER_ALREADY_PENDING"
     assert c.consume(successor) is None
     terminal = c.service.get_delivery(did)
     assert terminal.state == "acknowledged" and terminal.fence_token > event.fence_token
@@ -459,6 +472,8 @@ def test_g_plus_one_takes_over_unexpired_delivery(ready_packet):
     )] == ["reclaimed", "acknowledged"]
     with pytest.raises(AuthorityServiceError):
         c.service.acknowledge_delivery(did, **args)
+    if confirmed:
+        assert c.invoke(*prepare)["request_id"] == request["request_id"]
 
 
 @pytest.mark.parametrize("proof", ["confirmed", "pending", "wrong-session", "wrong-thread"])
@@ -467,9 +482,19 @@ def test_g_plus_two_reconciles_or_skips_unacked_handoff(ready_packet, monkeypatc
     import json
 
     from lu_machinery.orchestration import thread_handoff as th
+    from lu_machinery.session_supervisor.remote import RemoteEpicClient, RemoteUnreachableError
+
+    def offline(*args, **kwargs):
+        raise RemoteUnreachableError("connection failure")
 
     c = ready_packet
     did = c.invoke(*c.ready)["delivery_id"]
+    if proof == "confirmed":
+        with monkeypatch.context() as patch:
+            patch.setattr(RemoteEpicClient, "stream", offline)
+            with pytest.raises(RemoteUnreachableError):
+                c.consume()
+        assert c.invoke("deliveries", "cto-transfer")["transfer"]["holds"] == []
     event = c.consume()
     confirmed = proof == "confirmed"
     if proof != "pending":
@@ -483,6 +508,12 @@ def test_g_plus_two_reconciles_or_skips_unacked_handoff(ready_packet, monkeypatc
             packet["replacement"]["cto_destination"][key] = "someone-else"
             th.write_json_atomic(c.path, packet)
     later = c.select("claude", "later", 9, "later-session")
+    if confirmed:
+        with monkeypatch.context() as patch:
+            patch.setattr(RemoteEpicClient, "stream", offline)
+            with pytest.raises(RemoteUnreachableError):
+                c.consume(later)
+        assert _inbox_watch.pending_supervisory_delivery(c.service, c.stream).delivery_id == did
     assert c.consume(later) is None
     view = c.invoke("deliveries", "cto-transfer", "--cto-receipt", c.receipt)["transfer"]
     assert view["delivery_id"] == did

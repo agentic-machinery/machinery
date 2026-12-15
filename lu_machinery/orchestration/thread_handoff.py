@@ -2803,10 +2803,13 @@ def _cmd_prepare_locked(args: argparse.Namespace) -> int:
                 "note_sha256": _cto_note_sha(note),
             }
             if "request_id" in note:
-                from lu_machinery.fleet_comms.authority import AuthorityService
+                from lu_machinery.fleet_comms.authority import AuthorityService, cto_transfer_projection
 
                 directed.update(request_id=note["request_id"], thread_generation=thread_generation)
                 with AuthorityService() as service:
+                    # A started packet can still be needed to acknowledge its original delivery.
+                    if cto_transfer_projection(service.store.connection, lease.stream_id) is not None:
+                        raise ValueError("CTO_ROLLOVER_ALREADY_PENDING")
                     _require_request_note(service, directed, note)
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             return _cto_refusal(exc)
@@ -2972,7 +2975,7 @@ def _cmd_prepare_locked(args: argparse.Namespace) -> int:
             lease = _current_cto_stream_lease(directed["source_harness"])
             if lease_digest(lease) != directed["source_lease_digest"]:
                 raise ValueError("CTO_ROLLOVER_SOURCE_LEASE_CHANGED")
-        except ValueError as exc:
+        except (RuntimeError, ValueError) as exc:
             return _cto_refusal(exc)
     write_text_atomic(bootstrap_path, prompt)
     write_text_atomic(handoff_path, handoff_md)
@@ -4656,7 +4659,7 @@ def _cto_refusal(exc: BaseException) -> int:
 def _current_cto_stream_lease(harness: str) -> Lease:
     from lu_machinery.session_streams.hooks import lease_from_environment
     from lu_machinery.session_streams.model import parse_timestamp
-    from lu_machinery.session_supervisor.remote import RemoteEpicClient
+    from lu_machinery.session_supervisor.remote import RemoteEpicClient, RemoteUnavailableError
 
     try:
         lease = lease_from_environment()
@@ -4680,6 +4683,9 @@ def _current_cto_stream_lease(harness: str) -> Lease:
             or parse_timestamp(current["expires_at"]) <= utc_now()
         ):
             raise ValueError
+    except RemoteUnavailableError:
+        # A temporary outage must reach watcher backoff without excluding the handoff.
+        raise
     except (IndexError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
         raise ValueError("CTO_ROLLOVER_STREAM_LEASE_UNVERIFIED") from exc
     return lease
@@ -4894,7 +4900,9 @@ def consume_cto_ready(
             service.hold_cto_ready(did, "preflight")
             return None
     with _locked_cto_packet(event.cto_receipt, include_started=delta > 0) as (packet, ready):
-        _require_cto_bound(service, ready, did, packet, check_note=delta <= 1)
+        # Confirmation verified the predecessor note. G+1 may already have written its own.
+        confirmed = packet["status"] == "started"
+        _require_cto_bound(service, ready, did, packet, check_note=delta == 0 or (delta == 1 and not confirmed))
         if ready != bound or lease.stream_id != request.stream or event.generation != request.generation:
             raise ValueError("CTO_ROLLOVER_BINDING_MISMATCH")
         worker = f"supervisor:{lease.session_id}"
@@ -4908,19 +4916,18 @@ def consume_cto_ready(
         if delta < 1 or _current_cto_stream_lease(lease.holder.harness) != lease:
             raise ValueError("CTO_ROLLOVER_SOURCE_LEASE_CHANGED")
         destination = packet.get("cto_destination") or {}
-        if delta == 1:
+        if delta == 1 and (
+            lease.session_id != event.successor_session_id or lease.holder.agent != request.destination
+            or lease.holder.harness != packet["cto_transfer"]["target_harness"]
+            or (packet["status"] != "pending_start" and (
+                destination["stream_lease_digest"] != digest or destination["session_id"] != lease.session_id
+                or destination["provider"] != request.destination or destination["stream_generation"] != lease.generation
+            ))
+        ):
+            raise ValueError("CTO_ROLLOVER_DESTINATION_CHANGED")
+        if delta > 1 or confirmed:
             if (
-                lease.session_id != event.successor_session_id or lease.holder.agent != request.destination
-                or lease.holder.harness != packet["cto_transfer"]["target_harness"]
-                or (packet["status"] != "pending_start" and (
-                    destination["stream_lease_digest"] != digest or destination["session_id"] != lease.session_id
-                    or destination["provider"] != request.destination or destination["stream_generation"] != lease.generation
-                ))
-            ):
-                raise ValueError("CTO_ROLLOVER_DESTINATION_CHANGED")
-        else:
-            if (
-                packet["status"] != "started" or destination["stream_generation"] != request.generation + 1
+                not confirmed or destination["stream_generation"] != request.generation + 1
                 or packet["identity"]["lifecycle_state"] != "confirmed"
                 or packet["identity"]["replacement_task_id"] != packet["thread_id"]
                 or packet["resumed_thread_id"] != packet["thread_id"]
