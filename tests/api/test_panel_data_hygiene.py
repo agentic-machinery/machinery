@@ -405,3 +405,90 @@ def test_panel_keeps_configured_rows_and_typed_probe_reasons(panel_client, monke
     binding.unlink()
     assert list(agy_rows()) == ["AGY Gemini", "AGY Claude/GPT"]
     assert client.get("/api/runtime/logins").json()["accounts"][0]["reason_code"] == "probe_timeout"
+
+
+def test_monitor_brief_sanitizes_hostile_strings_and_hides_hidden_projects(panel_client, monkeypatch):
+    """Defect class: /api/monitor/brief/v1 leaks filesystem paths, tokens, hidden projects, or non-https links."""
+    from fastapi.responses import JSONResponse
+
+    from lu_machinery.api import (
+        config as api_config,
+    )
+    from lu_machinery.api import (
+        journal_router,
+        milestones_router,
+        model_stats_router,
+        orient_steering,
+        session_streams_router,
+        telemetry_router,
+    )
+    from lu_machinery.orchestration import fleet_repos
+
+    subscriptions = runtime_router.subscriptions
+
+    _, ctx = panel_client
+    now = datetime.fromisoformat(STAMP)
+    dirty_path = "Fix build /home/synthetic-private/secret"
+    monitor = api_config.MonitorProjects(
+        named={"pub": fleet_repos.MonitorProject("pu", "Public Demo", "#4198db", ("pull_requests", "milestones"), 10)},
+        hidden=frozenset({"hidden"}),
+        hidden_slugs=frozenset({"example-owner/hidden"}),
+        active_slugs={"pub": "example-owner/pub"},
+        aggregate_keys={"pub": "pub", "priv": "infra-private"},
+    )
+    monkeypatch.setattr(api_config, "monitor_projects", lambda: monitor)
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "example-owner/pub")}))
+    monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda _ctx, **_: ({
+        "observed_at": STAMP, "status": "ok", "live_workers_unattributed": 0,
+        "repositories": [
+            {"key": "pub", "name": "pub", "repository": "example-owner/pub", "private": False, "status": "ok", "open_total": 1,
+             "default_branch": {"ci": "success"}, "live_workers": 1,
+             "pull_requests": [{"number": 9, "title": dirty_path, "url": "javascript:alert(1)", "ci": "failure", "draft": False, "merge_state": "clean", "queue": None}]},
+            {"key": "priv", "name": TOKEN, "repository": f"org/{TOKEN}", "private": True, "status": "ok", "open_total": 1,
+             "default_branch": {"ci": "success"}, "live_workers": 1,
+             "pull_requests": [{"number": 11, "title": TOKEN, "url": f"https://github.com/org/{TOKEN}/pull/11", "ci": "failure", "draft": False, "merge_state": "clean", "queue": None}]},
+            {"key": "hidden", "name": "hidden", "repository": "example-owner/hidden", "private": False, "status": "ok", "open_total": 1,
+             "default_branch": {"ci": "failure"}, "live_workers": 2,
+             "pull_requests": [{"number": 10, "title": f"Secret hidden PR {TOKEN}", "url": "https://github.com/example-owner/hidden/pull/10", "ci": "failure", "draft": False, "merge_state": "clean", "queue": None}]},
+        ],
+    }, 0))
+    monkeypatch.setattr(milestones_router, "stored_milestones", lambda _ctx, **_: {
+        "observed_at": STAMP, "status": "ok",
+        "history": {
+            "observed_at": STAMP, "status": "ok", "stale": False,
+            "repositories": [
+                {"key": "pub", "name": "pub", "private": False, "status": "ok", "covered": True, "landed_24h_total": 1,
+                 "landed_recently": [{"number": 12, "title": dirty_path, "url": "https://evil.example/phish", "merged_at": STAMP}]},
+                {"key": "priv", "name": TOKEN, "private": True, "status": "ok", "covered": True, "landed_24h_total": 1,
+                 "landed_recently": [{"number": 14, "title": TOKEN, "url": f"https://github.com/org/{TOKEN}/pull/14", "merged_at": STAMP}]},
+                {"key": "hidden", "name": "hidden", "private": False, "status": "ok", "covered": True, "landed_24h_total": 1,
+                 "landed_recently": [{"number": 13, "title": f"Hidden delivered PR {TOKEN}", "url": "https://github.com/example-owner/hidden/pull/13", "merged_at": STAMP}]},
+            ],
+        },
+    })
+    monkeypatch.setattr(model_stats_router, "stored_planning", lambda *_a, **_k: {"issues": {"status": f"bad {TOKEN}"}})
+    monkeypatch.setattr(journal_router, "stored_owner_waits", lambda _ctx: {
+        "response_schema_version": "owner_waits.v1", "availability": "available", "observed_at": STAMP, "as_of": STAMP, "total": 0, "items": [],
+    })
+    monkeypatch.setattr(session_streams_router, "coordinator_status", lambda *_a, **_k: JSONResponse(
+        {"registry_available": True, "reporting_policy_available": True, "coordinators": []},
+        headers={"X-Snapshot-Age-S": "5", "X-Snapshot-Stale-After-S": "60", "X-Snapshot-State": "fresh"},
+    ))
+    monkeypatch.setattr(subscriptions, "subscriptions_snapshot", lambda **_: {"providers": []})
+    monkeypatch.setattr(subscriptions, "pace_config_or_none", lambda: None)
+    monkeypatch.setattr(ops_router, "stored_alerts", lambda _ctx: {"observed_at": STAMP, "status": "ok", "heartbeat": True, "alerts": []})
+    monkeypatch.setattr(telemetry_router, "stored_public_failures", lambda _ctx: {
+        "observed_at": STAMP, "status": "ok", "log_complete": True, "failures_by_stage": {}, "failures_by_code": {},
+    })
+    brief = orient_steering.build_brief(ctx, now=now)
+    dumped = json.dumps(brief)
+    assert TOKEN not in dumped
+    assert "/home/synthetic-private/secret" not in dumped
+    assert "[redacted-path]" in brief["blocked"]["items"][0]["title"]
+    assert "[redacted-path]" in brief["delivered"]["items"][0]["title"]
+    assert "Secret hidden PR" not in dumped
+    assert "Hidden delivered PR" not in dumped
+    assert "javascript:" not in dumped
+    assert "evil.example" not in dumped
+    assert brief["blocked"]["items"][0]["url"] == "/pull-requests"
+    assert brief["delivered"]["items"][0]["url"] == "/projects"

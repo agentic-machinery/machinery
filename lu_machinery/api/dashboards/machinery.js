@@ -115,6 +115,8 @@
 
   const OWNER_WAITS_URL = "/api/state/owner-waits/v1?view=monitor";
   let latestOwnerWaitReading = null;
+  let ownerWaitsBridge = null;
+  let pendingBriefOwnerWaits = null;
   const GITHUB_ISSUE_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}\/issues\/[1-9][0-9]{0,9}$/;
 
   function ownerWaitBlocks(blocks) {
@@ -187,17 +189,25 @@
       + `<p><b>Blocks</b> · ${ownerWaitBlocks(item.blocks)}</p></div>`;
   }
 
-  function mountOwnerWaits(fetchImpl = fetchJson) {
+  function safeBriefHref(value) {
+    if (typeof value !== "string" || !value) return null;
+    if (value.startsWith("/") && !value.startsWith("//")) return value;
+    if (value.startsWith("#") && /^#[A-Za-z0-9_-]+$/.test(value)) return value;
+    return safeHttpUrl(value);
+  }
+
+  function mountOwnerWaits(fetchImpl = fetchJson, options = {}) {
     if (typeof document !== "object" || !document || typeof document.querySelector !== "function"
       || typeof document.createElement !== "function") return null;
     const main = document.querySelector("main");
     if (!main || document.getElementById("owner-waits")) return null;
+    const external = Boolean(options?.external);
     const section = document.createElement("section");
     section.id = "owner-waits";
     const home = document.body.hasAttribute("data-monitor-home");
     section.className = home ? "wide owner-waits owner-waits-home" : "wide owner-waits";
     section.setAttribute("aria-labelledby", "owner-waits-title");
-    section.innerHTML = '<h2 id="owner-waits-title">Needs the owner</h2>'
+    section.innerHTML = `<h2 id="owner-waits-title">${home ? "Needs your answer" : "Needs the owner"}</h2>`
       + '<div class="owner-waits-lead"></div>'
       + '<div class="owner-waits-evidence"><p class="owner-waits-state">Reading owner waits…</p>'
       + '<p class="owner-waits-age muted"></p></div>'
@@ -217,22 +227,33 @@
     let latest = {state: "loading"};
     let confirmed = null;
     let shown = null;
+    let zeroLead = null;
+    let lastZeroHtml = "";
     let busy = false;
     let lastAnnouncement = "";
+
+    function zeroLeadHtml(clocksState, count) {
+      if (!home || clocksState !== "fresh" || count !== 0 || !zeroLead?.headline) return "";
+      const href = safeBriefHref(zeroLead.target);
+      const label = escapeHtml(zeroLead.headline);
+      return `<h3 class="brief-zero-lead">${href ? `<a href="${escapeHtml(href)}">${label}</a>` : label}</h3>`;
+    }
 
     function paint() {
       const now = Date.now();
       const clocks = ownerWaitClocks(latest, now);
       const changed = shown?.fingerprint !== confirmed?.fingerprint;
       let deferred = false;
+      const selection = document.getSelection?.();
+      const range = selection?.rangeCount && !selection.isCollapsed ? selection.getRangeAt(0) : null;
+      const interacting = [lead, details ?? link].some(node =>
+        node && (node.contains(document.activeElement) || range?.intersectsNode(node)));
       if (changed) {
-        const selection = document.getSelection();
-        const range = selection?.rangeCount && !selection.isCollapsed ? selection.getRangeAt(0) : null;
-        deferred = [lead, details ?? link].some(node =>
-          node.contains(document.activeElement) || range?.intersectsNode(node));
+        deferred = interacting;
         if (!deferred) {
           const next = confirmed.items;
           lead.innerHTML = next.length ? renderOwnerWait(next[0], home) : "";
+          lastZeroHtml = "";
           if (home && next.length) lead.querySelector(".owner-wait-meta").insertAdjacentHTML(
             "beforeend", '<p class="muted">Reply through the CTO.</p>');
           const listLabel = `All owner waits (${next.length})`;
@@ -248,6 +269,13 @@
       }
       if (!deferred) shown = confirmed;
       const count = shown?.items.length ?? 0;
+      if (count === 0 && !interacting) {
+        const nextZero = zeroLeadHtml(clocks.state, count);
+        if (nextZero !== lastZeroHtml) {
+          lead.innerHTML = nextZero;
+          lastZeroHtml = nextZero;
+        }
+      }
       const message = {
         loading: "Reading owner waits…",
         fresh: count ? `${count} waiting for the owner` : "Nothing is waiting for the owner.",
@@ -282,23 +310,45 @@
       }
     }
 
+    function applyBrief(reading, leadData = null) {
+      const sample = ownerWaitReading(reading);
+      latest = sample.asOf < confirmed?.asOf ? {state: "invalid"} : sample;
+      if (ownerWaitClocks(latest, Date.now()).state === "fresh") confirmed = latest;
+      zeroLead = leadData && typeof leadData === "object" ? leadData : null;
+      latestOwnerWaitReading = latest;
+      paint();
+    }
+
+    function applyBriefError(error) {
+      latest = {state: isRefusal(error) ? "refused" : String(error).includes(": Invalid JSON") ? "invalid" : "unavailable"};
+      zeroLead = null;
+      latestOwnerWaitReading = latest;
+      paint();
+    }
+
     async function load() {
       if (busy) return;
       busy = true;
       try {
-        const sample = ownerWaitReading(await fetchImpl(OWNER_WAITS_URL));
-        latest = sample.asOf < confirmed?.asOf ? {state: "invalid"} : sample;
-        if (ownerWaitClocks(latest, Date.now()).state === "fresh") confirmed = latest;
+        applyBrief(await fetchImpl(OWNER_WAITS_URL));
       } catch (error) {
-        latest = {state: isRefusal(error) ? "refused" : String(error).includes(": Invalid JSON") ? "invalid" : "unavailable"};
+        applyBriefError(error);
       } finally {
         busy = false;
       }
-      latestOwnerWaitReading = latest;
-      paint();
     }
-    load();
-    setInterval(load, REFRESH_MS);
+    if (external) {
+      ownerWaitsBridge = {applyBrief, applyBriefError, paint};
+      if (pendingBriefOwnerWaits) {
+        const queued = pendingBriefOwnerWaits;
+        pendingBriefOwnerWaits = null;
+        if (queued.error) applyBriefError(queued.error);
+        else applyBrief(queued.reading, queued.lead);
+      }
+    } else {
+      load();
+      setInterval(load, REFRESH_MS);
+    }
     setInterval(paint, 1000);
     return section;
   }
@@ -306,7 +356,8 @@
   function initChrome(preference) {
     mountTheme(preference);
     loadVersion();
-    mountOwnerWaits();
+    const external = typeof document === "object" && Boolean(document.body?.hasAttribute?.("data-monitor-home"));
+    mountOwnerWaits(fetchJson, {external});
   }
 
   // ---- Fetch & formatting ----
@@ -1192,6 +1243,14 @@
     latestOwnerWaitReading: () => latestOwnerWaitReading,
     renderOwnerWait,
     mountOwnerWaits,
+    updateOwnerWaitsFromBrief: (reading, lead) => {
+      if (ownerWaitsBridge) ownerWaitsBridge.applyBrief(reading, lead);
+      else pendingBriefOwnerWaits = {reading, lead};
+    },
+    updateOwnerWaitsError: error => {
+      if (ownerWaitsBridge) ownerWaitsBridge.applyBriefError(error);
+      else pendingBriefOwnerWaits = {error};
+    },
     fetchJson,
     toDate,
     utc,

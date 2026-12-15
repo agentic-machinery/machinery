@@ -384,15 +384,10 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
 
     expected_apis = {
         "index.html": {
+            "/api/monitor/brief/v1",
             "/api/ops/v1/alerts",
             "/api/session-streams/v1/coordinators",
             "/api/ops/v1/disk",
-            "/api/runtime/subscriptions",
-            "/api/runtime/logins",
-            "/api/delegate/active",
-            "/api/milestones",
-            "/api/fleet/model-stats/planning",
-            "/api/git/pull-requests",
         },
         "projects.html": {"/api/milestones", "/api/fleet/model-stats/planning", "/api/git/pull-requests", "/api/journal"},
         "subscriptions.html": {
@@ -475,47 +470,24 @@ const extractScript = (file, until) => {
   return inline.slice(0, inline.indexOf(until));
 };
 
-// F2 + F3 against Overview (index.html)
-const overviewBody = extractScript('index.html', '\nconst PANELS = [');
-const overview = new Function('Machinery', overviewBody + '\nreturn {renderCapacitySummary, renderQueueSummary};')(M);
+// Daily brief renderers on Overview (index.html)
+const overviewBody = extractScript('index.html', '\nconst FOLD_PANELS = {');
+const overview = new Function('Machinery', overviewBody + '\nreturn {renderBriefBlocked, renderBriefLimits, renderBriefDelivered, renderBriefMachinery, renderRepoStatus, briefSectionState};')(M);
 
-const unknownForecastSubs = {
-  stale_after_s: 900,
-  providers: [{
-    provider: 'claude',
-    accounts: [{
-      account: 'Claude a',
-      reading: {status: 'fresh', age_s: 30, read_at: '2030-01-01T00:00:00Z'},
-      weekly: {status: 'ok', left_pct: 65, resets_at: '2030-01-05T00:00:00Z'},
-      pace: {status: 'ok', state: 'on_pace', lasts_to_reset: null},
-      unspent_headroom: {status: 'unknown'},
-      plan: {status: 'ok'},
-    }],
-  }],
-};
-const signedIn = {state: 'ok', accounts: [{account: 'Claude a', logged_in: true}]};
-const capUnknown = overview.renderCapacitySummary(unknownForecastSubs, signedIn);
-assert.match(capUnknown, /Claude a/);
-assert.match(capUnknown, /1<\/b> unknown \/ stale/);
-assert.match(capUnknown, /<td[^>]*data-label="Headroom"[^>]*class="muted"[^>]*>unknown<\/td>/);
-assert.doesNotMatch(capUnknown, /GREEN<\/span>/);
-assert.doesNotMatch(capUnknown, /<\/b> on pace to spend/);
+const staleReading = {receivedAt: Date.parse('2030-01-01T00:05:00Z')};
+const unknownBlocked = overview.renderBriefBlocked({source: 'coordinators,pull_requests,planning', state: 'unknown', age_s: null, bound_s: 60, reason: 'unavailable', items: [], total: null});
+assert.match(unknownBlocked, /Unknown:/);
+assert.doesNotMatch(unknownBlocked, /Nothing blocked/);
+const partialBlocked = overview.renderBriefBlocked({source: 'coordinators,pull_requests', state: 'partial', age_s: 10, bound_s: 60, reason: 'some_repositories_unreadable', items: [], total: 0, private_count: 0});
+assert.match(partialBlocked, /Partial:/);
+assert.doesNotMatch(partialBlocked, /Nothing blocked/);
+assert.match(overview.renderBriefBlocked({source: 'coordinators,pull_requests', state: 'fresh', age_s: 10, bound_s: 60, reason: null, items: [], total: 0, private_count: 0}), /Nothing blocked\./);
 
-const knownForecastSubs = {
-  ...unknownForecastSubs,
-  providers: [{
-    provider: 'claude',
-    accounts: [{
-      ...unknownForecastSubs.providers[0].accounts[0],
-      weekly: {status: 'ok', used_pct: 64, left_pct: 36, resets_at: '2030-01-05T00:00:00Z', resets_in_s: 2 * 86400},
-      pace: {status: 'ok', state: 'on_pace', expected_used_pct: 66, lasts_to_reset: true},
-      unspent_headroom: {status: 'green', projected_left_pct: 3, resets_in_s: 2 * 86400},
-    }],
-  }],
-};
-const capHealthy = overview.renderCapacitySummary(knownForecastSubs, signedIn);
-assert.match(capHealthy, /1<\/b> on pace to spend/);
-assert.match(capHealthy, /GREEN<\/span>on pace to spend/);
+const unknownLimits = overview.renderBriefLimits({source: 'ai_accounts', state: 'unknown', age_s: null, bound_s: 900, reason: 'no_limit_reading', items: [], total: null, unknown_count: 2});
+assert.match(unknownLimits, /Unknown:/);
+assert.doesNotMatch(unknownLimits, /on pace/);
+const healthyLimits = overview.renderBriefLimits({source: 'ai_accounts', state: 'fresh', age_s: 10, bound_s: 900, reason: null, items: [], total: 0, fine_count: 2, unknown_count: 0});
+assert.match(healthyLimits, /All 2 measured limits on pace\./);
 
 const unreadableRepoPrs = {
   status: 'ok',
@@ -524,30 +496,13 @@ const unreadableRepoPrs = {
     {name: 'infra-private', status: 'unknown', reason: 'not_readable', open_total: null, pull_requests: []},
   ],
 };
-const queueUnreadable = overview.renderQueueSummary(unreadableRepoPrs);
-assert.doesNotMatch(queueUnreadable, /No PRs currently in the merge queue/);
-assert.match(queueUnreadable, /1<\/b> open PR, <b>0<\/b> queued \(incomplete\)/);
-assert.match(queueUnreadable, /coverage is incomplete/i);
 assert.match(M.prChips(unreadableRepoPrs).join(''), /1<\/b> open PR, 0 queued \(a repository is unknown\)/);
-
 const fiftyPrs = Array.from({length: 50}, (_, i) => ({number: i + 1, ci: 'success', review: 'success', queue: null}));
 const truncatedRepoPrs = {
   status: 'ok',
   repositories: [{name: 'machinery', status: 'ok', open_total: 51, pull_requests: fiftyPrs}],
 };
-const queueTruncated = overview.renderQueueSummary(truncatedRepoPrs);
-assert.doesNotMatch(queueTruncated, /No PRs currently in the merge queue/);
-assert.match(queueTruncated, /showing 50 of 51/);
-assert.match(queueTruncated, /51<\/b> open PRs, <b>0<\/b> queued \(incomplete\)/);
 assert.match(M.prChips(truncatedRepoPrs).join(''), /51<\/b> open PRs, 0 queued \(not all PRs listed\)/);
-
-const completeEmptyPrs = {
-  status: 'ok',
-  repositories: [{name: 'machinery', status: 'ok', open_total: 1, pull_requests: [{number: 1, ci: 'success', review: 'success', queue: null}]}],
-};
-assert.match(overview.renderQueueSummary(completeEmptyPrs), /No PRs currently in the merge queue\./);
-
-// F5: OK repository with open_total: null and 1 queued PR counts 1 open PR (lower bound) while per-repo Open stays '?'.
 const unknownTotalPrs = {
   status: 'ok',
   repositories: [
@@ -555,10 +510,8 @@ const unknownTotalPrs = {
     {name: 'learn-ukrainian', status: 'ok', open_total: 0, pull_requests: []},
   ],
 };
-const queueUnknownTotal = overview.renderQueueSummary(unknownTotalPrs);
-assert.match(queueUnknownTotal, /1<\/b> open PR, <b>1<\/b> queued \(incomplete\)/);
-assert.match(queueUnknownTotal, /<td>machinery<\/td><td class="num warn">\?<\/td>/);
 assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \(not all PRs listed\)/);
+void staleReading;
 
 // F1 + F4 against Fleet (fleet.html):
 // 1. Fresh 30s snapshot with readable repo + unreadable sibling (X-Snapshot-State: stale) preserves CI green & queued 1 (F4).
@@ -972,19 +925,22 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
     assert.doesNotMatch(rolledFleet, /CI green/, 'F1: rolling the monotonic clock back does not freshen an expired snapshot');
     assert.doesNotMatch(rolledFleet, /queued 1/);
 
-    // F6 Overview: 240s server age with -120s browser clock and empty queue must not say "No PRs currently in the merge queue."
-    customAgeS = 240; customOffsetS = -120; queuedInResponse = false; customPartial = false;
-    const overviewClock = new Function('Machinery', extractScript('index.html', '\nrunner.start();') + '\nreturn {runner, PANELS};')(M);
-    await overviewClock.runner.refreshAll();
-    assert.match(document.getElementById('prs-age').textContent, /^Stale \(4 min old\)$/);
-    const ovExpiredEmpty = document.getElementById('prs-content').innerHTML;
-    assert.doesNotMatch(ovExpiredEmpty, /No PRs currently in the merge queue/);
-    assert.match(ovExpiredEmpty, /Pull request data is stale \(4 min old\)/);
-    assert.doesNotMatch(ovExpiredEmpty, /cached|observed/);
-    assert.match(document.getElementById('chips').innerHTML, /1<\/b> open PR, 0 queued \(4 min old, stale\)/);
-    assert.doesNotMatch(document.getElementById('chips').innerHTML, /cached|observed/);
+    // F6 Overview brief: monotonic expiry flips a fresh brief section to stale without a reload, and rolling back never re-freshens.
+    const briefApi = new Function('Machinery', extractScript('index.html', '\nstartBrief();') + '\nreturn {briefSectionState, renderBriefBlocked};')(M);
+    const briefRead = {receivedAt: fakeNow, receivedMono: monoNow};
+    const sec = {source: 'coordinators,pull_requests', state: 'fresh', age_s: 55, bound_s: 60, reason: null, items: [], total: 0, private_count: 0,
+      sources: {coordinators: {source: 'coordinators', state: 'fresh', age_s: 55, bound_s: 60, reason: null}, pull_requests: {source: 'pull_requests', state: 'fresh', age_s: 10, bound_s: 210, reason: null}}};
+    assert.equal(briefApi.briefSectionState(sec, briefRead, fakeNow).state, 'fresh');
+    assert.match(briefApi.renderBriefBlocked(sec, briefRead, fakeNow), /Nothing blocked\./);
+    monoNow += 10000;
+    assert.equal(briefApi.briefSectionState(sec, briefRead, fakeNow).state, 'stale');
+    assert.match(briefApi.renderBriefBlocked(sec, briefRead, fakeNow), /Stale reading/);
+    assert.doesNotMatch(briefApi.renderBriefBlocked(sec, briefRead, fakeNow), /Nothing blocked\./);
+    monoNow -= 20000;
+    assert.equal(briefApi.briefSectionState(sec, briefRead, fakeNow).state, 'stale');
 
     // F6 Pull requests: 240s server age with -120s browser clock qualifies queued rows as cached.
+    customAgeS = 240; customOffsetS = -120; customPartial = false;
     queuedInResponse = true;
     const prsClock = new Function('Machinery', extractScript('pull-requests.html', '\nrunner.start();') + '\nreturn {runner, PANELS};')(M);
     await prsClock.runner.refreshAll();
@@ -996,51 +952,12 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
 
     // F6 Coverage separation: 30s snapshot with +240s clock offset and unreadable sibling still shows readable rows as non-expired.
     customAgeS = 30; customOffsetS = 240; customPartial = true;
-    await overviewClock.runner.refreshAll();
-    assert.match(document.getElementById('prs-content').innerHTML, /In merge queue \(incomplete\)/);
-    assert.doesNotMatch(document.getElementById('prs-content').innerHTML, /data is stale/);
     await prsClock.runner.refreshAll();
     assert.doesNotMatch(document.getElementById('prs-content').innerHTML, /snapshot is expired/);
     assert.match(document.getElementById('prs-content').innerHTML, /<td class="ok">position 1 · queued<\/td>/);
 
-    // F6 boundary race: 209.999s age when renderNow is sampled; even if clock advances 2ms before onTick, body, chip, and tick stay consistent.
-    const boundaryReading = {
-      url: '/api/git/pull-requests', age: 209.999, bound: 210, state: 'fresh', receivedAt: fakeNow,
-      data: {status: 'ok', observed_at: new Date(fakeNow - 209999).toISOString(), repositories: [{name: 'machinery', status: 'ok', open_total: 0, pull_requests: []}]},
-    };
-    const origNowFn = Date.now;
-    let calls = 0;
-    Date.now = () => { calls += 1; return calls <= 1 ? fakeNow : fakeNow + 2; };
-    const racePrsPanel = {id: 'prs', label: 'Merge queue', urls: ['/api/git/pull-requests'], ok: true, readings: [boundaryReading]};
-    const raceLatest = {prs: boundaryReading.data};
-    const loadNow = Date.now();
-    const initState = M.prSnapshotState(boundaryReading, loadNow);
-    assert.equal(initState.status, 'fresh');
-    raceLatest.prsStatus = initState.status;
-    const initHtml = new Function('Machinery', extractScript('index.html', '\nrunner.start();') + '\nreturn renderQueueSummary;')(M)(boundaryReading.data, initState.status, M.panelAgeSeconds(boundaryReading, loadNow));
-    assert.match(initHtml, /No PRs currently in the merge queue/);
-    const overviewPrsPanel = overviewClock.PANELS.find(p => p.id === 'prs');
-    overviewPrsPanel.onTick(racePrsPanel, raceLatest, () => {}, Date.now());
-    assert.equal(raceLatest.prsStatus, 'expired');
-    assert.match(document.getElementById('prs-content').innerHTML, /Pull request data is stale/);
-    Date.now = origNowFn;
-
-    // A non-finite tick repaints a fresh body and chip to age unknown. It does not leave the previous fresh copy.
+    // A non-finite tick repaints a fresh PR body to age unknown.
     customAgeS = 30; customOffsetS = 0; queuedInResponse = false; customPartial = false;
-    await overviewClock.runner.refreshAll();
-    assert.match(document.getElementById('prs-content').innerHTML, /No PRs currently in the merge queue/);
-    overviewPrsPanel.onTick(
-      overviewPrsPanel,
-      overviewClock.runner.latest,
-      () => {
-        const status = overviewClock.runner.latest.prsStatus;
-        document.getElementById('chips').innerHTML = M.prChips(overviewClock.runner.latest.prs, '/pull-requests', status, overviewClock.runner.latest.prsAge).join('');
-      },
-      Number.NaN,
-    );
-    assert.equal(overviewClock.runner.latest.prsStatus, 'unknown');
-    assert.match(document.getElementById('prs-content').innerHTML, /Pull request age is unknown/);
-    assert.match(document.getElementById('chips').innerHTML, /age unknown/);
     await prsClock.runner.refreshAll();
     prsClock.PANELS[0].onTick(prsClock.PANELS[0], prsClock.runner.latest, () => {}, Number.NaN);
     assert.equal(prsClock.runner.latest.prsStatus, 'unknown');
@@ -1068,10 +985,6 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
       assert.equal(M.panelAgeSeconds(reading, fakeNow), null);
       assert.match(M.headingAge([reading], false, fakeNow, undefined, fakeNow).text, /freshness unknown · source age unknown/);
       assert.doesNotMatch(M.headingAge([reading], false, fakeNow, undefined, fakeNow).text, /< 1 min old/);
-      const html = new Function('Machinery', extractScript('index.html', '\nrunner.start();') + '\nreturn renderQueueSummary;')(M)(reading.data, state.status);
-      assert.match(html, /Pull request age is unknown/);
-      assert.doesNotMatch(html, /currently in the merge queue/);
-      assert.doesNotMatch(html, /stale|cached/);
       const prHtml = new Function('Machinery', extractScript('pull-requests.html', '\nrunner.start();') + '\nreturn renderPrs;')(M)(reading.data, state.status);
       assert.match(prHtml, /Snapshot age unknown/);
       assert.doesNotMatch(prHtml, /cached/);
@@ -1090,11 +1003,6 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
     assert.match(M.headingAge([f8Reading], false, fakeNow, undefined, fakeNow).text, /unavailable/);
     assert.match(M.prChips(f8Reading.data, '/pull-requests', f8State.status).join(''), /\?.*PRs unknown/);
     assert.doesNotMatch(M.prChips(f8Reading.data, '/pull-requests', f8State.status).join(''), /cached/);
-    const ovF8 = new Function('Machinery', extractScript('index.html', '\nrunner.start();') + '\nreturn renderQueueSummary;')(M)(f8Reading.data, f8State.status);
-    assert.match(ovF8, /<b>\?<\/b> open PRs, <b>\?<\/b> queued/);
-    assert.match(ovF8, /All repositories are unavailable/);
-    assert.match(ovF8, /github unavailable/);
-    assert.doesNotMatch(ovF8, /cached/);
     const prF8 = new Function('Machinery', extractScript('pull-requests.html', '\nrunner.start();') + '\nreturn renderPrs;')(M)(f8Reading.data, f8State.status);
     assert.match(prF8, /All repositories are unavailable/);
     assert.match(prF8, /github timeout/);
@@ -1105,10 +1013,6 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
       url: '/api/git/pull-requests', state: 'unavailable', receivedAt: fakeNow,
       data: {status: 'ok', repositories: [{name: 'machinery', status: 'ok', open_total: 0, pull_requests: [{number: 9, queue: {position: 1, state: 'queued'}}]}]},
     };
-    const retainedHtml = new Function('Machinery', extractScript('index.html', '\nrunner.start();') + '\nreturn renderQueueSummary;')(M)(retained.data, 'unavailable');
-    assert.match(retainedHtml, /<b>\?<\/b> open PRs, <b>\?<\/b> queued/);
-    assert.match(retainedHtml, /data unavailable/);
-    assert.doesNotMatch(retainedHtml, /0 open|position 1/);
     const retainedPr = new Function('Machinery', extractScript('pull-requests.html', '\nrunner.start();') + '\nreturn renderPrs;')(M)(retained.data, 'unavailable');
     assert.match(retainedPr, /snapshot unavailable/);
     assert.doesNotMatch(retainedPr, /0 open|position 1/);
@@ -1122,10 +1026,6 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
       const state = M.prSnapshotState(reading, fakeNow);
       assert.equal(state.status, 'unbounded', `bound ${JSON.stringify(boundHeader)}`);
       assert.match(M.headingAge([reading], false, fakeNow, undefined, fakeNow).text, /freshness unknown · < 1 min old · bound unknown/);
-      const html = new Function('Machinery', extractScript('index.html', '\nrunner.start();') + '\nreturn renderQueueSummary;')(M)(reading.data, state.status);
-      assert.match(html, /Pull request freshness is unknown/);
-      assert.doesNotMatch(html, /age is unknown/);
-      assert.doesNotMatch(html, /currently in the merge queue/);
       const prHtml = new Function('Machinery', extractScript('pull-requests.html', '\nrunner.start();') + '\nreturn renderPrs;')(M)(reading.data, state.status);
       assert.match(prHtml, /Freshness unknown/);
       assert.doesNotMatch(prHtml, /Snapshot age unknown/);
@@ -1235,8 +1135,8 @@ const html = fs.readFileSync(path.join(path.dirname(process.argv[1]), 'index.htm
 const marker = '<script src="/machinery.js"></script>';
 const after = html.slice(html.indexOf(marker) + marker.length);
 const inline = after.slice(after.indexOf('<script>') + '<script>'.length, after.indexOf('</script>'));
-const body = inline.slice(0, inline.indexOf('\nconst PANELS = ['));
-const {renderQueueSummary} = new Function('Machinery', body + '\nreturn {renderQueueSummary};')(M);
+const body = inline.slice(0, inline.indexOf('\nconst FOLD_PANELS = {'));
+const {renderBriefDelivered} = new Function('Machinery', body + '\nreturn {renderBriefDelivered};')(M);
 
 const sixteenPrs = {
   status: 'ok',
@@ -1250,21 +1150,21 @@ const sixteenPrs = {
   ],
 };
 
-// Fresh 2-minute-old reading renders the exact plain wording for both chip and summary.
+// Fresh 2-minute-old reading renders the exact plain wording for both chip and brief delivered summary.
 const freshChip = M.prChips(sixteenPrs, '/pull-requests', 'fresh', 125).join('');
 assert.match(freshChip, /<b>16<\/b> open PRs, 0 queued \(2 min old\)/);
 assert.doesNotMatch(freshChip, /observed|cached/);
-const freshSummary = renderQueueSummary(sixteenPrs, 'fresh', 125);
-assert.match(freshSummary, /<b>16<\/b> open PRs, <b>0<\/b> queued \(2 min old\)/);
-assert.doesNotMatch(freshSummary, /observed|cached/);
+const freshDelivered = renderBriefDelivered({source: 'milestones_history', state: 'fresh', age_s: 125, bound_s: 5400, total_24h: 1, private_24h_total: 0, unreadable_repositories: [], items: [{kind: 'pr', project: 'Machinery', number: 1, title: 'Fix', url: 'https://github.com/o/r/pull/1'}], more_url: '/projects'});
+assert.match(freshDelivered, /2 min old/);
+assert.doesNotMatch(freshDelivered, /observed|cached/);
 
 // Stale 7-minute-old reading keeps the same plain wording with a stale note, never 'observed' or 'cached'.
 const staleChip = M.prChips(sixteenPrs, '/pull-requests', 'expired', 441).join('');
 assert.match(staleChip, /<b>16<\/b> open PRs, 0 queued \(7 min old, stale\)/);
 assert.doesNotMatch(staleChip, /observed|cached/);
-const staleSummary = renderQueueSummary(sixteenPrs, 'expired', 441);
-assert.match(staleSummary, /<b>16<\/b> open PRs, <b>0<\/b> queued \(7 min old, stale\)/);
-assert.doesNotMatch(staleSummary, /observed|cached|snapshot is expired/i);
+const staleDelivered = renderBriefDelivered({source: 'milestones_history', state: 'stale', age_s: 441, bound_s: 300, total_24h: 1, private_24h_total: 0, unreadable_repositories: [], items: [], more_url: '/projects'});
+assert.match(staleDelivered, /7 min old/);
+assert.doesNotMatch(staleDelivered, /observed|cached|snapshot is expired/i);
 
 // A healthy collector cannot establish zero after the Monitor configuration removed its rows.
 const unreadable = {status: 'ok', repositories: [], coverage_partial: true,
@@ -1296,9 +1196,9 @@ const fs = require('node:fs');
 const M = require(process.argv[1]);
 const page = fs.readFileSync(process.argv[2], 'utf8');
 assert.match(page, /id="coordinators-content"/);
-assert.match(page, /id: "coordinators".*\/api\/session-streams\/v1\/coordinators/);
+assert.match(page, /coordinators:.*\/api\/session-streams\/v1\/coordinators/);
 const inline = page.split('<script>')[1].split('</script>')[0];
-const functions = inline.slice(0, inline.indexOf('\nconst PANELS = ['));
+const functions = inline.slice(0, inline.indexOf('\nconst FOLD_PANELS = {'));
 const render = new Function('Machinery', functions + '\nreturn renderCoordinators;')(M);
 const markup = render({registry_available: true, coordinators: [
   {name: 'Active stream', state: 'running', task: '<img src=x>', workers: [{agent: 'codex', state: 'running'}],
