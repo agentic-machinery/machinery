@@ -958,6 +958,16 @@ globalThis.fetch = async (url) => {
     recordFoldDisclosureToggle({target: alDisc});
     syncFoldDisclosure('alerts', true);
     assert.equal(alDisc.open, false);
+    // F6: hash link (#alerts) opens once via openFoldById, and a later manual close stays closed across refresh
+    // even while location.hash remains '#alerts'.
+    globalThis.location = {hash: '#alerts'};
+    openFoldById('alerts');
+    assert.equal(alDisc.open, true);
+    alDisc.open = false;
+    recordFoldDisclosureToggle({target: alDisc});
+    syncFoldDisclosure('alerts', true);
+    assert.equal(alDisc.open, false);
+    globalThis.location = {hash: ''};
     syncFoldDisclosure('alerts', false);
     syncFoldDisclosure('alerts', true);
     assert.equal(alDisc.open, true);

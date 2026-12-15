@@ -69,13 +69,37 @@ def _packet(**sections) -> dict:
     return {"schema": orient_steering.SCHEMA, "as_of": _z(_NOW), "stale": [], "unknown": [], "sections": full}
 
 
-@pytest.fixture
-def clean_caches():
+def _clear_brief_caches() -> None:
+    from lu_machinery.api import delegate_router, subscription_usage, telemetry_router
+
     state_helpers.cache_invalidate()
     with planning._TITLE_MEMO_LOCK:
         planning._TITLE_MEMO.clear()
+    with journal_router._JOURNAL_HTTP_CACHE_LOCK:
+        journal_router._JOURNAL_HTTP_CACHE.clear()
+    with subscription_usage._refresh_lock:
+        subscription_usage._last_good_data.clear()
+        subscription_usage._last_failure_data.clear()
+    with subscription_usage._api_account_refresh_lock:
+        subscription_usage._api_account_last_good.clear()
+        subscription_usage._api_account_last_failure.clear()
+    with subscription_usage._cursor_refresh_lock:
+        subscription_usage._cursor_last_good = None
+    with subscription_usage._AGY_QUOTA_LOCK:
+        subscription_usage._agy_quota_parsed = None
+        subscription_usage._agy_quota_failure = None
+    telemetry_router._revision_cache.clear()
+    git_hygiene_router._UNKNOWN_SINCE.clear()
+    with delegate_router._TASK_SCAN_LOCK:
+        delegate_router._TASK_STATE_CACHE.clear()
+        delegate_router._DIRECTORY_TASK_STATE_CACHE.clear()
+
+
+@pytest.fixture
+def clean_caches():
+    _clear_brief_caches()
     yield
-    state_helpers.cache_invalidate()
+    _clear_brief_caches()
 
 
 def test_steering_freshness_coverage_and_ready_now_gaps(tmp_path, monkeypatch, clean_caches):
@@ -720,34 +744,128 @@ def test_steering_cache_only_nonblocking_wake_restart_and_search_cap(tmp_path, m
     assert budget.admit() is True
 
 
-def test_monitor_brief_contract_local_guard_no_collection_and_unchanged_steering(tmp_path, monkeypatch, clean_caches):
-    """Defect class: /api/monitor/brief/v1 bypasses the local guard, caches responses, gets shadowed by static files,
-    starts a collection, background refresh, or provider call from any reader, drops healthy sections when one reader
-    fails, or mutates steering output."""
-    from lu_machinery.api import ai_accounts, session_streams_router, subscription_usage
+def test_monitor_brief_starts_no_collection_or_refresh(tmp_path, monkeypatch, clean_caches):
+    """Defect class: /api/monitor/brief/v1 starts a collection, background refresh, live-worker wake,
+    or provider call from any stored reader (including when planning, PRs, milestones, and history are seeded)."""
+    from lu_machinery.api import ai_accounts, delegate_router, session_streams_router, subscription_usage
 
     ctx = fixture_context(tmp_path)
     app = api_main.create_app(ctx)
+    triggered: list[str] = []
 
-    def never(*_a, **_k):
-        raise AssertionError("brief read started a collection, background refresh, or external call")
+    def make_never(label: str):
+        def _never(*_a, **_k):
+            triggered.append(label)
+            raise AssertionError(f"brief read started {label}")
+
+        return _never
 
     def strict_provider_usage(provider: str, *, kick_refresh: bool = True, **_kwargs):
-        assert kick_refresh is False, f"brief woke provider usage refresh for {provider}"
+        if kick_refresh is not False:
+            triggered.append(f"provider_usage:{provider}")
+            raise AssertionError(f"brief woke provider usage refresh for {provider}")
         return None
 
     for module, name in ((planning, "schedule_cache_refresh"), (milestones_router, "schedule_cache_refresh"),
                          (git_hygiene_router, "schedule_cache_refresh"), (model_stats_router, "_refresh_off_loop"),
                          (git_hygiene_router, "compute_pull_requests"), (git_hygiene_router, "_live_workers"),
                          (planning, "collect_issues"), (ai_accounts, "_read_report"),
-                         (journal_router, "owner_waits_reading"),
+                         (ai_accounts, "get_api_accounts_snapshot"), (journal_router, "owner_waits_reading"),
                          (subscription_usage, "trigger_api_account_background_refresh"),
                          (subscription_usage, "get_api_accounts_snapshot")):
-        monkeypatch.setattr(module, name, never)
+        monkeypatch.setattr(module, name, make_never(f"{module.__name__}.{name}"))
     monkeypatch.setattr(subscription_usage, "get_provider_usage_data", strict_provider_usage)
+    monkeypatch.setattr(session_streams_router, "coordinator_status", lambda *_a, **_k: {"coordinators": []})
 
-    # Leave every stored reader unpatched on empty caches so any accidental schedule_refresh=True or
-    # background refresh trigger hits the raising guards above. Only coordinators raises to prove isolation.
+    # Seed stored planning (with one blocker), expired pull requests, expired milestones, and expired history
+    # so every reader gets past its empty-cache exit and hits its refresh/wake boundary under the guards.
+    now_utc = datetime.now(UTC)
+    recent_iso = _z(now_utc - timedelta(seconds=15))
+    landed_iso = _z(now_utc - timedelta(hours=2))
+    snap = planning.IssueSnapshot(
+        public=frozenset({"own/pub"}),
+        aliases={"own/pub": "pub"},
+        issues={("own/pub", 1): planning.Issue(title="Root blocker", body=""),
+                ("own/pub", 2): planning.Issue(title="Blocked child", body="Blocked by #1")},
+        dependencies={("own/pub", 2): frozenset({("own/pub", 1)})},
+        unresolved=frozenset(),
+        repositories_read=1,
+        key_by_slug={"own/pub": "pub"},
+        observed_at=recent_iso,
+        complete_repos=frozenset({"own/pub"}),
+    )
+    state_helpers.cache_set(state_helpers.ctx_scoped_ttl_key(ctx, "planning", "issues", ctx.roots), snap)
+
+    pr_payload = {
+        "status": "ok",
+        "observed_at": recent_iso,
+        "repositories": [{
+            "key": "pub", "name": "own/pub", "private": False, "status": "ok",
+            "open_total": 0, "default_branch": {"ci": "success"}, "pull_requests": [],
+        }],
+    }
+    ms_payload = {
+        "status": "ok",
+        "observed_at": recent_iso,
+        "repositories": [{
+            "key": "pub", "repository": "own/pub", "private": False, "status": "ok",
+            "observed_at": recent_iso,
+            "milestones": [{"title": "M1", "issues": [{"number": 1, "title": "Root blocker"}]}],
+        }],
+    }
+    history_payload = {
+        "status": "ok",
+        "observed_at": recent_iso,
+        "utc_day": now_utc.date().isoformat(),
+        "repositories": [{
+            "key": "pub", "repository": "own/pub", "private": False, "status": "ok",
+            "covered": True, "observed_at": recent_iso,
+            "landed_24h_total": 1,
+            "landed_recently": [{"number": 42, "title": "Shipped feature", "url": "https://github.com/own/pub/pull/42", "merged_at": landed_iso}],
+        }],
+    }
+    now_mono = state_helpers._ttl_clock()
+    with state_helpers._ttl_cache_lock:
+        state_helpers._ttl_cache[git_hygiene_router._pull_requests_cache_key(ctx)] = (
+            now_mono - git_hygiene_router.PULL_REQUESTS_TTL_S - 10.0, pr_payload,
+        )
+        state_helpers._ttl_cache[state_helpers.ctx_scoped_ttl_key(ctx, "milestones")] = (
+            now_mono - milestones_router.REFRESH_SECONDS - 10.0, ms_payload,
+        )
+        state_helpers._ttl_cache[state_helpers.ctx_scoped_ttl_key(ctx, "milestones_history")] = (
+            now_mono - milestones_router.HISTORY_REFRESH_SECONDS - 10.0, history_payload,
+        )
+
+    class _NoWakeSnapshot:
+        def read_stored(self, *, wake: bool = True):
+            if wake is not False:
+                triggered.append("active_snapshot.read_stored(wake=True)")
+                raise AssertionError("brief woke dormant active snapshot writer")
+            return ({"live_by_repository": {"own/pub": 2}}, 5.0)
+
+    monkeypatch.setattr(planning, "confirmed_public_by_key", lambda _c: frozenset({("pub", "own/pub")}))
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _c: frozenset({("pub", "own/pub")}))
+    monkeypatch.setattr(milestones_router, "_confirmed", lambda _c: frozenset({("pub", "own/pub")}))
+    monkeypatch.setattr(git_hygiene_router, "load_fleet_repos", lambda: {"pub": SimpleNamespace(slugs=("own/pub",))})
+    monkeypatch.setattr(delegate_router, "active_snapshot", lambda _c: _NoWakeSnapshot())
+
+    resp = _local(app).get("/api/monitor/brief/v1")
+    assert resp.status_code == 200
+    assert triggered == [], f"brief triggered collection/refresh: {triggered}"
+    brief = resp.json()
+    assert brief["blocked"]["sources"]["planning"]["state"] == "fresh"
+    assert brief["blocked"]["sources"]["pull_requests"]["state"] in {"fresh", "stale"}
+    assert brief["delivered"]["total_24h"] == 1
+    assert brief["repo_status"]["repositories"][0]["live_workers"] == 2
+
+
+def test_monitor_brief_local_guard_no_store_isolation_and_unchanged_steering(tmp_path, monkeypatch, clean_caches):
+    """Defect class: /api/monitor/brief/v1 bypasses the local guard, caches responses, gets shadowed by static files,
+    drops healthy sections when one reader fails, or mutates steering output."""
+    from lu_machinery.api import session_streams_router
+
+    ctx = fixture_context(tmp_path)
+    app = api_main.create_app(ctx)
     monkeypatch.setattr(session_streams_router, "coordinator_status", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("boom")))
 
     # Non-loopback caller is refused with 403 and no-store.
@@ -758,8 +876,7 @@ def test_monitor_brief_contract_local_guard_no_collection_and_unchanged_steering
 
     # Steering output before and after calling brief stays byte-for-byte identical (frozen clock).
     before_steering = orient_steering.build_packet(ctx, now=_NOW)
-    local = _local(app)
-    resp = local.get("/api/monitor/brief/v1")
+    resp = _local(app).get("/api/monitor/brief/v1")
     assert resp.status_code == 200
     assert resp.headers.get("cache-control") == "no-store"
     brief = resp.json()

@@ -630,8 +630,7 @@ function syncFoldDisclosure(key, hasProblem) {
   const details = document.getElementById(`${key}-disclosure`);
   if (!details) return;
   if (!hasProblem && manualFoldState.get(key) === false) manualFoldState.delete(key);
-  const hashTarget = typeof location === "object" && location.hash === `#${key}`;
-  const desired = hashTarget ? true : (manualFoldState.has(key) ? manualFoldState.get(key) : Boolean(hasProblem));
+  const desired = manualFoldState.has(key) ? manualFoldState.get(key) : Boolean(hasProblem);
   if (details.dataset) {
     details.dataset.hasProblem = hasProblem ? "1" : "0";
     details.dataset.renderedState = desired ? "1" : "0";
@@ -860,7 +859,8 @@ async function refreshBrief() {
 function openFoldById(key) {
   if (!["alerts", "coordinators", "disk", "repo-status"].includes(key)) return;
   manualFoldState.set(key, true);
-  syncFoldDisclosure(key, true);
+  const details = document.getElementById(`${key}-disclosure`);
+  syncFoldDisclosure(key, details?.dataset?.hasProblem === "1");
 }
 
 function handleHashOpen() {
