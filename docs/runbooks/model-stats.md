@@ -229,6 +229,13 @@ it raised (a timeout inside the collect included), answers 503 and the page show
 
 ## Read the dashboard
 
+The page opens with **At a glance** — the snapshot count and age plus the four quality-first answers (code writing,
+review accuracy, content acceptance, and work distribution). Detailed sections and tables stay folded until opened;
+following any in-page anchor or direct link (such as `/model-stats#token-use` or `/model-stats#quality-content`)
+opens its section automatically. Content ranks a catalog model as best only on recorded acceptance evidence
+(published content/Ukrainian PR review verdicts, at least 10 PRs); finished and merged counts are shown as delivery
+and missing acceptance is stated explicitly with the task count it applies to.
+
 Use the window summary to check how old the snapshot is and how many repositories it could read.
 The landing counts are exclusive. A task confirmed by both a commit trailer and a recorded merge
 appears under **Both sources**.
@@ -372,7 +379,8 @@ duplicate. A row takes the newest entry by GitHub comment time (of two at the sa
 repository is the row's, whose head is the row's and, when the row names a PR, whose PR is the row's; so an import
 never supersedes a newer publication, and an entry for another target never hides a matching one. A review
 dispatched by branch alone keeps no PR in its row, and joins the PR the recorder resolved from the entry for the
-publication figures only (reviewer accuracy and the risk tiers); the legacy author totals, matrix and review
+publication figures (reviewer accuracy, risk tiers, and content acceptance), the reviewer-author scorecard, and the
+code-quality headline (`charts.quality_leaders.code_writing`, #2527); the legacy author totals, matrix and review
 levels still read only rows that name their PR. Each collection starts by clearing cached fleet-repository readings (`refresh_fleet_readings`) and pinning one
 fresh thread-local reading of the model catalog (`pinned_catalog_reading(fresh=True)`), so the model and fleet
 catalogs are read afresh once per collection, no reading of an earlier collection (failed or valid) is reused,
