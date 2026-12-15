@@ -1133,14 +1133,14 @@ const ready = new Promise((res, rej) => {
   await send("Page.navigate", {url: `http://127.0.0.1:${port}/projects`});
   await loaded;
   const ev = async expr => (await send("Runtime.evaluate", {expression: expr, awaitPromise: true, returnByValue: true})).result.value;
-  // Wait deterministically for initial refreshAll() to finish and paint cards + chips (no fixed sleep).
+  // Wait deterministically for initial refreshAll() AND loadPlanning(false) to finish and paint cards + chips (no fixed sleep).
   const initialReady = await ev(`new Promise((resolve, reject) => {
     const ready = () => Boolean(
-      typeof runner === 'object' && runner && runner.latest && runner.latest.projects
+      typeof runner === 'object' && runner && runner.latest && runner.latest.projects && runner.latest.planning
       && !/Loading/.test(document.getElementById('last-refresh')?.textContent || 'Loading')
       && document.querySelector('#project-kd .project-sources-note a')
       && document.querySelector('#project-lu details.goal-details')
-      && document.querySelector('#chips a')
+      && document.querySelector('#chips a[href="#ready-now"]')
     );
     if (ready()) return resolve(true);
     let settled = false;
