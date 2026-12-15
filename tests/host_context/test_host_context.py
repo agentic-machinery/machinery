@@ -146,6 +146,83 @@ def test_interpreter_version_mismatch_refused(host_layout):
     assert_refused(host_layout.check(), "interpreter_version_mismatch")
 
 
+def _check_delegators(consumer, worker, python, release, *, legacy):
+    """Cover shared installation, old shell exports and pre-commit's nested post-checkout."""
+    hooks = consumer / ".githooks"
+    shutil.copytree(Path(__file__).resolve().parents[2] / ".githooks", hooks)
+    # The scratch consumer runs the real shared library and pre-commit, with its own local policy.
+    for name in ("pre-commit", "post-checkout", "commit-msg", "post-commit"):
+        body = '#!/bin/bash\nset -eu\nsource "$(dirname "$0")/_lib.sh"\n'
+        if name == "pre-commit":
+            body += 'run_pre_commit pre-commit "$@"\n'
+        if name == "post-checkout":
+            body += 'printf "%s\\n" "$LU_PYTHON" > "$HOME/nested"\n'
+        (hooks / name).write_text(body)
+    (consumer / ".pre-commit-config.yaml").write_text(
+        "repos:\n- repo: local\n  hooks:\n  - id: local-check\n    name: local-check\n"
+        "    entry: git diff --cached --check\n    language: system\n    pass_filenames: false\n"
+        "    stages: [pre-commit]\n"
+    )
+    tracked = consumer / "tracked"
+    tracked.write_text("base\n")
+    git(consumer, "add", ".pre-commit-config.yaml", "tracked")
+    identity = ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid"]
+    git(consumer, *identity, "commit", "-m", "base")
+    tracked.write_text("staged\n")
+    git(consumer, "add", "tracked")
+    tracked.write_text("unstaged\n")
+
+    def run(argv, env):
+        return subprocess.run(argv, env=env, cwd=consumer, capture_output=True, text=True, timeout=60, check=False)
+
+    installer = ["bash", str(Path(host_context.__file__).parent / "install_git_hooks.sh")]
+    plain = {k: worker[k] for k in ("PATH", "HOME", "LU_HOST_CONTEXT", "LU_PYTHON", "LEARN_UKRAINIAN_PYTHON")}
+    installed = run(installer, plain)
+    assert installed.returncode == 0, installed.stderr
+    wrapper = consumer / ".git/hooks/pre-commit"
+    stable = wrapper.read_bytes()
+    assert str(python).encode() in stable
+    for args in (["--check"], []):
+        result = run([*installer, *args], worker)
+        assert result.returncode == 0, result.stderr
+        assert wrapper.read_bytes() == stable
+    assert run([*installer, "--check"], plain).returncode == 0
+
+    child = {**worker, "LU_HOST_CONTEXT": worker["LU_CODEX_HOOK_CONTEXT"],
+             "LU_PYTHON": str(release / "bin/python"), "LEARN_UKRAINIAN_PYTHON": str(release / "bin/python"),
+             "LU_WORKER_HOOK_ORIGINAL_CONTEXT": worker["LU_HOST_CONTEXT"]}
+    for args in ([], ["--check"]):
+        refused = run([*installer, *args], child)
+        assert refused.returncode == 2 and "original host binding" in refused.stderr
+        assert wrapper.read_bytes() == stable
+    if legacy:
+        # The previous Codex shell prints LU_PYTHON but no binding. An entry must supply
+        # the matching binding itself before handing control to the tracked _lib.sh.
+        exports = run([child["LU_PYTHON"], "-I", "-B", "-m", "lu_machinery.host_context",
+                       "shell", "--require-checkout"], child)
+        assert exports.returncode == 0 and "export LU_HOST_CONTEXT=" not in exports.stdout
+    result = run(["git", *identity, "commit", "-m", "partial"], worker)
+    assert result.returncode == 0, (result.stderr, result.stdout)
+    assert tracked.read_text() == "unstaged\n"
+    assert git(consumer, "show", "HEAD:tracked").stdout == b"staged\n"
+    marker = Path(worker["HOME"]) / "nested"
+    assert marker.read_text().strip() == str(release / "bin/python")
+    marker.unlink()
+    nested = [str(consumer / ".git/hooks/post-checkout")]
+    changed = Path(worker["HOME"]) / "changed.json"
+    changed.write_text(json.dumps({**json.loads(Path(worker["LU_HOST_CONTEXT"]).read_bytes()),
+                                   "monitor_url": "http://127.0.0.1:9"}))
+    for override, reason in [
+        ({"LU_CODEX_HOOK_CONTEXT_SHA256": "0" * 64}, "untrusted_context"),
+        ({"LU_WORKER_HOOK_ORIGINAL_CONTEXT": child["LU_HOST_CONTEXT"]}, "untrusted_context"),
+        ({"LU_WORKER_HOOK_ORIGINAL_CONTEXT": str(changed)}, "interpreter_binding_mismatch"),
+        ({"LU_PYTHON": "python"}, "legacy_conflict"),
+    ]:
+        refused = run(nested, {**child, **override})
+        assert refused.returncode == 2 and f"[{reason}]" in refused.stderr, refused.stderr
+        assert not marker.exists()
+
+
 @pytest.mark.usefixtures("configured_roots")
 @pytest.mark.parametrize("pointer_first", [False, True], ids=["binding-first", "pointer-first"])
 @pytest.mark.parametrize(("agent", "projected"), [("agy", True), ("agy", False), ("claude", False), ("codex", False)])
@@ -243,7 +320,7 @@ def test_worker_hooks_do_not_mix_releases_during_pointer_switch(
         else:
             assert not result.stdout
         assert trace.read_text().splitlines()[-1] == str(release / "bin/python")
-        assert subprocess.check_output(["/bin/sh", "-c", shell], cwd=consumer, env=worker) == b"hook-ready"
+        assert subprocess.check_output(["/bin/sh", "-c", shell], cwd=consumer, env=worker, timeout=30) == b"hook-ready"
 
     def switch_pointer():
         replacement = tmp_path / "replacement"
@@ -283,6 +360,9 @@ def test_worker_hooks_do_not_mix_releases_during_pointer_switch(
                 assert result.returncode == 0 and not result.stderr, result.stderr
                 assert "HOOK-BOOTSTRAP-FAILED" not in result.stdout and "decision" not in json.loads(result.stdout)
                 assert trace.read_text().splitlines()[-1] == str(release / "bin/python")
+
+    if not pointer_first and not projected:
+        _check_delegators(consumer, before, python, old, legacy=agent == "codex")
 
     def refused(worker, code):
         result = hook(worker, "printf safe")

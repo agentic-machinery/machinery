@@ -29,6 +29,13 @@ installer_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 installer_path="$installer_dir/install_git_hooks.sh"
 # shellcheck source=lu_machinery/lib/project_interpreter.sh
 source "$installer_dir/lib/project_interpreter.sh"
+# The validated entry belongs in shared hooks. Its exports can name a task's
+# private release, which is only for the process running this installer.
+if [[ -n "${LU_CODEX_HOOK_CONTEXT:-}" && "${LU_HOST_CONTEXT:-}" == "$LU_CODEX_HOOK_CONTEXT" ]]; then
+    echo "REFUSED: shared hooks require the original host binding" >&2
+    exit 2
+fi
+printf -v rendered_python '%q' "${LU_PYTHON:-}"
 worktree_root='' main_root=''
 if [[ "$mode" == "install" ]]; then
     project_host_context --install-hooks || exit 2
@@ -36,7 +43,6 @@ else
     project_host_context --require-checkout || exit 2
 fi
 repo_root="${worktree_root:?Git hook installer requires a bound checkout}"
-printf -v rendered_python '%q' "$LU_PYTHON"
 tracked_hooks_dir="$repo_root/.githooks"
 if [[ ! -d "$tracked_hooks_dir" ]]; then
     echo "Tracked hooks directory not found at $tracked_hooks_dir" >&2

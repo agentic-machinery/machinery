@@ -54,7 +54,7 @@ from lu_machinery.host_context import (
     hook_interpreter,
     load_hook_context,
     load_host_context,
-    reenter_worker_hook,
+    worker_hook_environment,
 )
 
 GUARD_NAME = "shell-secret-print-guard"
@@ -184,7 +184,17 @@ def run_native_hook(mode: str) -> int:
     if mode not in NATIVE_HOOK_MODES:
         return _refuse_hook("", "unsupported_hook_mode", "hook mode is not registered")
     try:
-        reenter_worker_hook(mode=mode)
+        if (pinned := worker_hook_environment()) is not None:
+            # Re-enter once on the admitted release, including its policy and shell resources.
+            python = pinned["LU_PYTHON"]
+            try:
+                # The dispatcher checked this absolute interpreter at admission. Its digest-bound
+                # projection is verified above. Only a registered mode varies in the isolated argv.
+                # nosemgrep: python.lang.security.audit.dangerous-os-exec-audit
+                os.execve(python, [python, "-I", "-B", "-m", "lu_machinery.agent_runtime.agy_hook_config",
+                                   "--run-hook", mode], pinned)
+            except OSError:
+                return _refuse_hook(mode, "hook_exec_failed", "admitted interpreter could not run the hook")
         if mode == GUARD_MODE:
             state = load_host_context(role="state")
             if isinstance(state, SandboxStateContext):
