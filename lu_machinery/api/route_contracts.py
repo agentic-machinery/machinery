@@ -1051,10 +1051,11 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "fleet.html",
         "/fleet",
-        "Fleet: live agent workers with optional open-PR status, recently finished dispatches and unfinished-record "
-        "attention list, seats (with queued counts linking to /comms), Fleet Comms store/queue/failure metrics, "
-        "a link to /model-stats#token-use, legacy delivery-filter forwarding to /comms, and an on-demand loopback-only "
-        "reader for ACP discussions with best-effort secrets-and-paths redaction.",
+        "Fleet: agents at work first (plain-English role, project, model, account, running time, optional open-PR title "
+        "and status, and server reporting distinguishing observer-only, fresh, and missing Infra reports), then "
+        "recently finished dispatches; folded keep/close decisions, Fleet Comms counters, seats, a link to "
+        "/model-stats#token-use, legacy delivery-filter forwarding to /comms, and an on-demand loopback-only reader "
+        "for ACP discussions with best-effort secrets-and-paths redaction.",
         "GET /api/fleet/workers/v1, /api/delegate/active, /api/delegate/recent, /api/comms/v1/metrics, /api/fleet/seats, "
         "optional /api/git/pull-requests, "
         "and on-demand /api/fleet/acp/conversations and /api/runtime/acp/conversations/{conversation_id}/transcript.",
@@ -1071,17 +1072,18 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "comms.html",
         "/comms",
-        "Comms: filtered Fleet Comms delivery list beside an on-demand loopback-only message body and paged thread "
-        "reader with best-effort secrets-and-paths redaction, dead-letter shortcut, and responsive phone list/reader "
-        "navigation.",
-        "GET /api/fleet/seats, /api/fleet/deliveries, and on-demand /api/fleet/messages/{message_id}/body and "
-        "/api/fleet/messages/{message_id}/thread.",
-        "HTTP reads every 30 seconds for the seat roster and filtered delivery list. Load and polling make zero "
-        "body or thread requests. Selecting a message loads its body and paged thread metadata on demand using "
-        "no-store and textContent rendering.",
+        "Comms: unresolved dead-lettered deliveries and jobs first (windowed by event with separate delivery/job counts, "
+        "excluded cleanup listed apart, event-set-pinned paging, and next actor), queued/in-progress counts, and a "
+        "filtered Fleet Comms delivery list beside an on-demand loopback-only message body and paged thread reader "
+        "with best-effort secrets-and-paths redaction and responsive phone list/reader navigation.",
+        "GET /api/comms/v1/metrics, /api/comms/v1/dead-letters, /api/fleet/seats, /api/fleet/deliveries, "
+        "and on-demand /api/fleet/messages/{message_id}/body and /api/fleet/messages/{message_id}/thread.",
+        "HTTP reads every 30 seconds for unresolved metrics/dead letters, seat roster, and filtered delivery list. "
+        "Load and polling make zero body or thread requests. Selecting a message loads its body and paged thread "
+        "metadata on demand using no-store and textContent rendering.",
         ("humans", "operators"),
-        "Dedicated delivery list and message reader split out of Fleet; Fleet keeps live workers, seats, "
-        "delivery-system metrics, seven-day tokens, and ACP discussions.",
+        "Dedicated unresolved-delivery triage, delivery list, and message reader split out of Fleet; Fleet keeps live "
+        "workers, recently finished dispatches, folded seats/metrics, and ACP discussions.",
         "medium if a stale delivery list is read as live; body redaction covers secrets and filesystem paths only",
         "keep",
         label="Comms",

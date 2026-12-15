@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -43,7 +44,7 @@ from .lane_health import sanitize_error_excerpt
 from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .monitor_context import production_context as production_context  # re-export: test monkeypatches
 from .panel_values import parse_iso_datetime as _parse_iso_datetime
-from .state_helpers import SWR_DORMANT_READ_WAIT_S, PeriodicSnapshot, cache_read_swr
+from .state_helpers import PeriodicSnapshot, cache_read_swr
 
 
 def active_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[str, Any]]:
@@ -57,11 +58,7 @@ def active_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[str, Any]]:
 def recent_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[str, Any]]:
     snapshot: PeriodicSnapshot[dict[str, Any]] = ctx.runtime.get_or_create_derived(
         "delegate-recent-snapshot",
-        lambda: PeriodicSnapshot(
-            lambda: recent_finished_tasks(ctx=ctx), RECENT_SNAPSHOT_INTERVAL_S,
-            # Nobody acts on the finished list: a panel read stays inside its 1 s budget.
-            dormant_wait_s=SWR_DORMANT_READ_WAIT_S,
-        ),
+        lambda: PeriodicSnapshot(lambda: recent_finished_tasks(ctx=ctx), RECENT_SNAPSHOT_INTERVAL_S),
     )
     return snapshot
 
@@ -96,6 +93,7 @@ DELEGATE_PAGE_LIMIT = 500
 ACTIVE_SNAPSHOT_INTERVAL_S = 5.0
 # The finished list scans the whole history, so it refreshes far less often.
 RECENT_SNAPSHOT_INTERVAL_S = 30.0
+RECENT_SNAPSHOT_STALE_AFTER_S = 120.0
 RECENT_FINISHED_LIMIT = 20
 _TASK_SCAN_LOCK = threading.Lock()
 # Submit in scan order, so an older batch cannot overwrite or resurrect a newer row.
@@ -539,6 +537,7 @@ def _delegate_task_rows(
     tasks_dir: Path | None = None,
     row_limit: int | None = None,
     active_matches: list[_TaskMatch] | None = None,
+    raw_matches: list[tuple[_TaskMatch, str | None]] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """Return the matching count and public-safe task summaries in start order.
 
@@ -562,7 +561,7 @@ def _delegate_task_rows(
     with _TASK_SCAN_LOCK:
         return _delegate_task_rows_locked(
             statuses, repository=repository, ctx=ctx, task_generation=task_generation, tasks_dir=tasks_dir,
-            row_limit=row_limit, active_matches=active_matches,
+            row_limit=row_limit, active_matches=active_matches, raw_matches=raw_matches,
         )
 
 
@@ -774,6 +773,27 @@ def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
     }
 
 
+def _project_display_name(
+    repo_name: str | None,
+    catalog: Callable[[], dict[str, FleetRepo]],
+    projects: config.MonitorProjects,
+) -> str | None:
+    """Resolve a registered repository local_name to a safe Monitor project display label."""
+    if repo_name is None:
+        return None
+    for key, repo in catalog().items():
+        if repo.local_name != repo_name:
+            continue
+        if key in projects.hidden:
+            return None
+        if not projects.reason and key in projects.named and repo.authorized_visibility == "public":
+            return projects.named[key].name
+        if repo.authorized_visibility != "public":
+            return "Private infrastructure" if key == "infra-private" else "Private project"
+        return repo.local_name
+    return None
+
+
 def _delegate_task_rows_locked(
     statuses: set[str] | None = None,
     *,
@@ -783,6 +803,7 @@ def _delegate_task_rows_locked(
     tasks_dir: Path | None = None,
     row_limit: int | None = None,
     active_matches: list[_TaskMatch] | None = None,
+    raw_matches: list[tuple[_TaskMatch, str | None]] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     global _TASK_STATE_CACHE, _LAST_TASKS_DIR_STR
 
@@ -960,7 +981,10 @@ def _delegate_task_rows_locked(
             continue
 
         match = (summary, derived_status, alive, file_stat.st_mtime)
-        rows.append(match)
+        if raw_matches is not None:
+            raw_matches.append((match, claimed_repo))
+        else:
+            rows.append(match)
         if active_matches is not None and derived_status in ACTIVE_TASK_STATUSES and path.parent == tasks_dir:
             active_matches.append(match)
 
@@ -978,6 +1002,8 @@ def _delegate_task_rows_locked(
     if persist_cache and (dirty_records or vanished):
         _TASK_CACHE_WRITER.submit(_save_task_cache_entries, tasks_dir_str, dirty_records, vanished, resolved)
 
+    if raw_matches is not None:
+        return len(raw_matches), []
     return len(rows), _newest_public_rows(rows, row_limit)
 
 
@@ -1102,19 +1128,50 @@ def get_delegate_task_detail(
     }, False
 
 
+def _recent_public_row(
+    match: _TaskMatch,
+    claimed_repo: str | None,
+    catalog: Callable[[], dict[str, FleetRepo]],
+) -> dict[str, Any]:
+    row = _public_task_metadata(_task_summary_row(*match))
+    repo_name = _registered_repo_name(claimed_repo, catalog)
+    if repo_name is not None:
+        row["repo"] = repo_name
+    return row
+
+
 def recent_finished_tasks(*, ctx: MonitorContext | None = None, limit: int = RECENT_FINISHED_LIMIT) -> dict[str, Any]:
     """The last ``limit`` tasks that are no longer active, newest finish first."""
-    _, rows = _delegate_task_rows(None, ctx=ctx)
-    finished = [row for row in rows if row["status"] in RELEASED_TASK_STATUSES]
-    finished.sort(key=lambda row: _parse_iso_datetime(row.get("finished_at"))
-                  or _parse_iso_datetime(row.get("started_at")) or datetime.min.replace(tzinfo=UTC), reverse=True)
+    # Select only the top ``limit`` rows before formatting public metadata so
+    # historical scans never OPSEC-redact tens of thousands of discarded rows.
+    raw_matches: list[tuple[_TaskMatch, str | None]] = []
+    _delegate_task_rows(None, ctx=ctx, raw_matches=raw_matches)
+    catalog = cache(_fleet_catalog)
+    epoch_min = datetime.min.replace(tzinfo=UTC)
+    finished = [item for item in raw_matches if item[0][1] in RELEASED_TASK_STATUSES]
+    top_finished = heapq.nlargest(
+        limit,
+        finished,
+        key=lambda item: _parse_iso_datetime(item[0][0].get("finished_at"))
+        or _parse_iso_datetime(item[0][0].get("started_at"))
+        or epoch_min,
+    )
     # Count current unresolved statuses, never the legacy needs_finalize flag.
     # settle-stale terminalizes provably empty records; they leave this decision list.
-    attention = [row for row in rows if row["status"] in {"needs_finalize", "settling", "zombie"}]
-    attention.sort(key=lambda row: _parse_iso_datetime(row.get("started_at"))
-                   or datetime.min.replace(tzinfo=UTC), reverse=True)
-    return {"total": len(finished), "tasks": finished[:limit],
-            "needs_attention": {"total": len(attention), "tasks": attention[:limit]}}
+    attention = [item for item in raw_matches if item[0][1] in {"needs_finalize", "settling", "zombie"}]
+    top_attention = heapq.nlargest(
+        limit,
+        attention,
+        key=lambda item: _parse_iso_datetime(item[0][0].get("started_at")) or epoch_min,
+    )
+    return {
+        "total": len(finished),
+        "tasks": [_recent_public_row(match, claimed, catalog) for match, claimed in top_finished],
+        "needs_attention": {
+            "total": len(attention),
+            "tasks": [_recent_public_row(match, claimed, catalog) for match, claimed in top_attention],
+        },
+    }
 
 
 def active_delegate_count(ctx: MonitorContext | None = None) -> int:
@@ -1200,7 +1257,11 @@ async def delegate_tasks(
 
 
 
-def _panel_task(raw: object, catalog: Callable[[], dict[str, FleetRepo]]) -> dict[str, Any]:
+def _panel_task(
+    raw: object,
+    catalog: Callable[[], dict[str, FleetRepo]],
+    projects: config.MonitorProjects | None = None,
+) -> dict[str, Any]:
     """Task accounting with dispatcher-valid identifiers; no diagnostic prose."""
     row = panel_values.mapping(raw)
     out = panel_values.scalars(
@@ -1212,6 +1273,8 @@ def _panel_task(raw: object, catalog: Callable[[], dict[str, FleetRepo]]) -> dic
         account = DEFAULT_CODEX_ACCOUNT
     elif isinstance(account, str):
         account = CODEX_ACCOUNT_ALIASES.get(account, account)
+    repo_name = _registered_repo_name(row.get("repo"), catalog)
+    resolved_projects = projects if projects is not None else config.monitor_projects()
     out.update({
         "task_id": panel_values.task_reference(row.get("task_id")),
         "agent": panel_values.choice(row.get("agent"), panel_values.AGENTS, "unknown"),
@@ -1225,7 +1288,8 @@ def _panel_task(raw: object, catalog: Callable[[], dict[str, FleetRepo]]) -> dic
         "research_role": panel_values.choice(row.get("research_role"), {
             "implementer", "reviewer", "quality", "researcher", "orchestrator", "author", "driver", "recon",
         }),
-        "repo": _registered_repo_name(row.get("repo"), catalog),
+        "repo": repo_name,
+        "project": _project_display_name(repo_name, catalog, resolved_projects),
         "reason_code": "task_failed" if row.get("error") else None,
     })
     pr = row.get("delivery_pr")
@@ -1237,12 +1301,15 @@ def _panel_tasks(raw: object) -> dict[str, Any]:
     payload = panel_values.mapping(raw)
     # Resolve the current registry once for each response that names a repo.
     catalog = cache(_fleet_catalog)
+    projects = config.monitor_projects()
     result: dict[str, Any] = {"total": panel_values.number(payload.get("total")),
-              "tasks": [_panel_task(row, catalog) for row in panel_values.rows(payload.get("tasks"), 500)]}
+              "tasks": [_panel_task(row, catalog, projects) for row in panel_values.rows(payload.get("tasks"), 500)]}
     if "needs_attention" in payload:
         attention = panel_values.mapping(payload["needs_attention"])
-        result["needs_attention"] = {"total": panel_values.number(attention.get("total")),
-                                     "tasks": [_panel_task(row, catalog) for row in panel_values.rows(attention.get("tasks"), 500)]}
+        result["needs_attention"] = {
+            "total": panel_values.number(attention.get("total")),
+            "tasks": [_panel_task(row, catalog, projects) for row in panel_values.rows(attention.get("tasks"), 500)],
+        }
     return result
 
 
@@ -1266,7 +1333,10 @@ def delegate_active(ctx: MonitorContext = Depends(get_ctx), view: str | None = N
 def delegate_recent(ctx: MonitorContext = Depends(get_ctx)):
     """The most recently finished tasks, newest first, from a 30 s background snapshot."""
     payload, age = recent_snapshot(ctx).read()
-    return JSONResponse(content=_panel_tasks(payload), headers=panel_values.snapshot_headers(age, 90.0))
+    return JSONResponse(
+        content=_panel_tasks(payload),
+        headers=panel_values.snapshot_headers(age, RECENT_SNAPSHOT_STALE_AFTER_S),
+    )
 
 
 @router.get("/tasks/{task_id}")

@@ -7,6 +7,17 @@
 <link rel="icon" href="data:,">
 <script src="/machinery.js"></script>
 <link rel="stylesheet" href="/machinery.css">
+<style>
+.comms-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 14px; grid-column: 1 / -1; }
+.comms-workspace:not(.has-selection) { grid-template-columns: minmax(0, 1fr); }
+.comms-workspace:not(.has-selection) .comms-reader-pane { display: none; }
+.comms-window-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 4px 0 8px; }
+.comms-window-bar button[aria-pressed="true"] { background: var(--soft); border-color: var(--link); color: var(--link); font-weight: 600; }
+@media (min-width: 900px) {
+  .comms-workspace.has-selection { grid-template-columns: minmax(340px, 1fr) minmax(360px, 1fr); }
+  .comms-workspace.has-selection .comms-back { display: inline-flex; }
+}
+</style>
 </head>
 <body>
 <a class="skip" href="#main">Skip to main content</a>
@@ -14,7 +25,7 @@
   <div class="header-top">
     <div class="title">
       <h1>Comms</h1>
-      <p class="purpose">Dead-lettered and failed deliveries, then queued and in-progress ones, then the filtered delivery history with on-demand message and thread reading.</p>
+      <p class="purpose">Unresolved deliveries that still need action, queued and in-progress mail, and filtered delivery history with on-demand message reading.</p>
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
@@ -31,57 +42,57 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
+  <!-- Unresolved deliveries first, then queued/in-progress, then filtered history with on-demand reader. -->
+  <section class="wide stacked" id="broken">
+    <h2>Needs action: unresolved deliveries <span class="age" id="broken-age">Loading…</span></h2>
+    <p id="broken-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="broken-content">Loading…</div>
+  </section>
+  <div class="comms-strip">
+    <section id="waiting">
+      <h2>Queued <span class="age" id="waiting-age">Loading…</span></h2>
+      <p id="waiting-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+      <div id="waiting-content">Loading…</div>
+    </section>
+    <section id="moving">
+      <h2>In progress <span class="age" id="moving-age">Loading…</span></h2>
+      <p id="moving-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+      <div id="moving-content">Loading…</div>
+    </section>
+  </div>
   <div class="comms-workspace" id="comms-workspace">
     <div class="comms-list-pane">
-      <!-- Shared section order: blocked or broken, at risk, moving, done and history. -->
-      <div style="display: grid; gap: 14px">
-        <section id="broken">
-          <h2>Dead-lettered and failed <span class="age" id="broken-age">Loading…</span></h2>
-          <p id="broken-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
-          <div id="broken-content">Loading…</div>
-        </section>
-        <section id="waiting">
-          <h2>Queued <span class="age" id="waiting-age">Loading…</span></h2>
-          <p id="waiting-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
-          <div id="waiting-content">Loading…</div>
-        </section>
-        <section id="moving">
-          <h2>In progress <span class="age" id="moving-age">Loading…</span></h2>
-          <p id="moving-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
-          <div id="moving-content">Loading…</div>
-        </section>
-        <section id="deliveries" aria-labelledby="deliveries-heading">
-          <h2 id="deliveries-heading" tabindex="-1">Deliveries <span class="age" id="deliveries-age">Loading…</span></h2>
-          <form id="delivery-filters" class="filters comms-filters" method="get" action="/comms">
-            <label>To agent
-              <select id="filter-seat" name="seat" autocomplete="off">
-                <option value="">All agents</option>
-              </select>
-            </label>
-            <label>Delivery state
-              <select id="filter-state" name="state" autocomplete="off">
-                <option value="">Any state</option>
-                <option value="queued">Queued</option>
-                <option value="running">In progress</option>
-                <option value="acknowledged">Delivered · acknowledged</option>
-                <option value="dead_lettered">Dead-lettered</option>
-                <option value="failed">Failed</option>
-                <option value="expired">Expired</option>
-              </select>
-            </label>
-            <label>When
-              <select id="filter-since" name="since" autocomplete="off">
-                <option value="24h">Last 24 hours</option>
-                <option value="7d" selected>Last 7 days</option>
-                <option value="all">All time</option>
-              </select>
-            </label>
-            <button type="button" class="retry comms-action-btn" data-clear-filters>Clear filters</button>
-          </form>
-          <p id="deliveries-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
-          <div id="deliveries-content">Loading…</div>
-        </section>
-      </div>
+      <section id="deliveries" aria-labelledby="deliveries-heading">
+        <h2 id="deliveries-heading" tabindex="-1">Delivery history <span class="age" id="deliveries-age">Loading…</span></h2>
+        <form id="delivery-filters" class="filters comms-filters" method="get" action="/comms">
+          <label>To agent
+            <select id="filter-seat" name="seat" autocomplete="off">
+              <option value="">All agents</option>
+            </select>
+          </label>
+          <label>Delivery state
+            <select id="filter-state" name="state" autocomplete="off">
+              <option value="">Any state</option>
+              <option value="queued">Queued</option>
+              <option value="running">In progress</option>
+              <option value="acknowledged">Delivered · acknowledged</option>
+              <option value="dead_lettered">Dead-lettered</option>
+              <option value="failed">Failed</option>
+              <option value="expired">Expired</option>
+            </select>
+          </label>
+          <label>When
+            <select id="filter-since" name="since" autocomplete="off">
+              <option value="24h">Last 24 hours</option>
+              <option value="7d" selected>Last 7 days</option>
+              <option value="all">All time</option>
+            </select>
+          </label>
+          <button type="button" class="retry comms-action-btn" data-clear-filters>Clear filters</button>
+        </form>
+        <p id="deliveries-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+        <div id="deliveries-content">Loading…</div>
+      </section>
     </div>
     <section class="comms-reader-pane" id="message-reader" aria-label="Message reader" tabindex="-1">
       <button type="button" class="comms-back" id="reader-back" aria-label="Back to messages">← Back to messages</button>
@@ -97,93 +108,57 @@
 </main>
 <script>
 "use strict";
-const {escapeHtml, fetchJson, toDate, span, chip, createPanelRunner} = Machinery;
+const {escapeHtml, fetchJson, toDate, span, relative, table, td, text, unknown, chip, createPanelRunner} = Machinery;
 
 const SEATS_URL = "/api/fleet/seats";
 const DELIVERIES_URL = "/api/fleet/deliveries";
 const MESSAGE_URL = "/api/fleet/messages";
+const METRICS_URL = "/api/comms/v1/metrics";
+const DEAD_LETTERS_URL = "/api/comms/v1/dead-letters";
 const DEFAULT_LIMIT = 25;
 const BODY_COLLAPSE_CHARS = 1200;
 const BODY_COLLAPSE_LINES = 16;
 
 const KIND_LABELS = {
-  message: "Message",
-  request: "Request",
-  system: "System message",
-  "supervisory-request": "Request needs attention",
-  "delivery-error": "Delivery alert",
-  discussion: "Discussion",
-  "discussion-root": "Discussion started",
-  "discussion-result": "Discussion result",
-  ownership_requeue: "Returned to queue",
-  other: "Other message",
+  message: "Message", note: "Note", status: "Status update", decision: "Decision", report: "Report",
+  question: "Question", reply: "Reply", handoff: "Handoff", task: "Task notice", request: "Request",
+  system: "System message", "supervisory-request": "Request needs attention", "delivery-error": "Delivery alert",
+  discussion: "Discussion", "discussion-root": "Discussion started", "discussion-result": "Discussion result",
+  ownership_requeue: "Returned to queue", other: "Other message",
 };
-
+const CAUSE_LABELS = {
+  recipient_not_registered: "Recipient not registered", recipient_settled: "Recipient finished before read",
+  attempts_exhausted: "Delivery attempts exhausted", expired_unread: "Expired unread past deadline",
+  worker_failed: "Worker failed", job_expired: "Job deadline expired",
+  expired_by_cleanup: "Routine stale-delivery cleanup", other: "Other failure",
+};
+const JOB_KIND_LABELS = {request: "Request job", discussion: "Discussion job", formal_review: "Review job"};
 const STATE_LABELS = {
-  queued: "Queued",
-  running: "In progress",
-  acknowledged: "Delivered · acknowledged",
-  dead_lettered: "Dead-lettered",
-  failed: "Failed",
-  expired: "Expired",
-  other: "Unknown delivery state",
+  queued: "Queued", running: "In progress", acknowledged: "Delivered · acknowledged",
+  dead_lettered: "Dead-lettered", failed: "Failed", expired: "Expired", other: "Unknown delivery state",
 };
-
 const STATE_TONES = {
-  queued: "warn",
-  running: "info",
-  acknowledged: "ok",
-  dead_lettered: "bad",
-  failed: "bad",
-  expired: "warn",
-  other: "muted",
+  queued: "warn", running: "info", acknowledged: "ok", dead_lettered: "bad", failed: "bad", expired: "warn", other: "muted",
 };
-
 const AVAILABILITY_REASONS = {
-  db_unavailable: "Message store is unavailable.",
-  db_missing: "Message store does not exist on this host.",
+  db_unavailable: "Message store is unavailable.", db_missing: "Message store does not exist on this host.",
   plane_root_unavailable: "Fleet Comms store root is unavailable.",
   authority_unsupported_component: "Message store backend is not supported by this reader.",
   roster_unavailable: "Agent roster is unavailable.",
 };
-
 const FILTER_DETAIL_REASONS = {
-  unknown_seat: "Unknown agent filter.",
-  unknown_state: "Unknown delivery state filter.",
-  unknown_since: "Unknown time range filter.",
+  unknown_seat: "Unknown agent filter.", unknown_state: "Unknown delivery state filter.", unknown_since: "Unknown time range filter.",
 };
-
 const LANDMARK_HASHES = new Set(["", "main", "deliveries", "message-reader", "messages"]);
 
-function kindLabel(kind) {
-  return typeof kind === "string" && Object.hasOwn(KIND_LABELS, kind) ? KIND_LABELS[kind] : KIND_LABELS.other;
-}
-
-function stateLabel(state) {
-  return typeof state === "string" && Object.hasOwn(STATE_LABELS, state) ? STATE_LABELS[state] : STATE_LABELS.other;
-}
-
-function stateTone(state) {
-  return typeof state === "string" && Object.hasOwn(STATE_TONES, state) ? STATE_TONES[state] : STATE_TONES.other;
-}
-
-function formatUtc(value) {
-  const moment = toDate(value);
-  return moment ? moment.toISOString().slice(0, 16).replace("T", " ") + " UTC" : "Unknown time";
-}
-
+const kindLabel = k => (typeof k === "string" && Object.hasOwn(KIND_LABELS, k) ? KIND_LABELS[k] : KIND_LABELS.other);
+const stateLabel = s => (typeof s === "string" && Object.hasOwn(STATE_LABELS, s) ? STATE_LABELS[s] : STATE_LABELS.other);
+const stateTone = s => (typeof s === "string" && Object.hasOwn(STATE_TONES, s) ? STATE_TONES[s] : STATE_TONES.other);
+const formatUtc = v => { const m = toDate(v); return m ? m.toISOString().slice(0, 16).replace("T", " ") + " UTC" : "Unknown time"; };
+const currentPath = () => (typeof location === "object" && location?.pathname ? location.pathname : "/comms");
 function pageQuery() {
-  try {
-    const search = typeof location === "object" && location && typeof location.search === "string" ? location.search : "";
-    return new URLSearchParams(search);
-  } catch {
-    return new URLSearchParams();
-  }
-}
-
-function currentPath() {
-  return typeof location === "object" && location && typeof location.pathname === "string" && location.pathname
-    ? location.pathname : "/comms";
+  try { return new URLSearchParams(typeof location === "object" && typeof location?.search === "string" ? location.search : ""); }
+  catch { return new URLSearchParams(); }
 }
 
 function deliveryQuery(page = pageQuery()) {
@@ -221,102 +196,194 @@ function payloadMatchesCurrentQuery(payload, fetchedUrl) {
   return seat === expected.seat && state === expected.state && (since === null || since === expected.since);
 }
 
-function rawFragment() {
-  if (typeof location !== "object" || !location || typeof location.hash !== "string") return "";
-  return location.hash.startsWith("#") ? location.hash.slice(1) : location.hash;
-}
-
+const rawFragment = () => (typeof location === "object" && typeof location?.hash === "string" ? location.hash.replace(/^#/, "") : "");
 function readFragmentMessageId() {
   const raw = rawFragment();
   if (!raw || LANDMARK_HASHES.has(raw)) return null;
-  try {
-    const decoded = decodeURIComponent(raw);
-    return decoded && !LANDMARK_HASHES.has(decoded) ? decoded : null;
-  } catch {
-    return raw;
-  }
+  try { const d = decodeURIComponent(raw); return d && !LANDMARK_HASHES.has(d) ? d : null; } catch { return raw; }
 }
-
-function rosterReady(payload) {
-  return Boolean(payload)
-    && payload.driver_roster === "available"
-    && payload.external_roster === "available"
-    && Array.isArray(payload.seats);
-}
-
-function asText(value) {
-  if (value === null || value === undefined) return null;
-  return typeof value === "string" ? value : undefined;
-}
-
-function asNumber(value) {
-  if (value === null || value === undefined) return null;
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-function domEl(tag, className = "", textValue = null) {
+const rosterReady = p => Boolean(p && p.driver_roster === "available" && p.external_roster === "available" && Array.isArray(p.seats));
+const asText = v => (v == null ? null : typeof v === "string" ? v : undefined);
+const asNumber = v => (v == null ? null : typeof v === "number" && Number.isFinite(v) ? v : undefined);
+function domEl(tag, className = "", textValue = null, children = []) {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (textValue !== null && textValue !== undefined) node.textContent = String(textValue);
+  for (const child of children) node.appendChild(child);
   return node;
 }
-
 function setNodeChildren(container, nodes) {
   if (!container) return;
-  if (typeof container.replaceChildren === "function") {
-    container.replaceChildren(...nodes);
-    return;
-  }
+  if (typeof container.replaceChildren === "function") { container.replaceChildren(...nodes); return; }
   while (container.firstChild) container.removeChild(container.firstChild);
   for (const node of nodes) container.appendChild(node);
 }
-
 function announceRegion(id, sentence) {
-  const region = typeof document === "object" && document && typeof document.getElementById === "function"
-    ? document.getElementById(id) : null;
-  if (region) region.textContent = sentence;
+  const r = typeof document === "object" && document?.getElementById ? document.getElementById(id) : null;
+  if (r) r.textContent = sentence;
 }
-
 const failedNotice = new Set();
-
 function rememberStatus(panelId, sentence) {
-  if (typeof queueMicrotask !== "function") {
-    announceRegion(`${panelId}-status`, sentence);
-    return;
-  }
-  queueMicrotask(() => {
-    announceRegion(`${panelId}-status`, sentence);
-  });
+  if (typeof queueMicrotask !== "function") { announceRegion(`${panelId}-status`, sentence); return; }
+  queueMicrotask(() => announceRegion(`${panelId}-status`, sentence));
 }
-
 function unavailableDeliveries(reasonText, {showClear = false} = {}) {
   failedNotice.add("deliveries");
   rememberStatus("deliveries", reasonText);
-  const clearBtn = showClear
-    ? ' <button type="button" class="retry comms-action-btn" data-clear-filters>Clear filters</button>' : "";
-  return `<p class="error">${escapeHtml(reasonText)}</p>`
-    + `<p><button type="button" class="retry comms-action-btn" data-retry-panel="deliveries" aria-label="Retry deliveries">Retry deliveries</button>${clearBtn}</p>`;
+  const clearBtn = showClear ? ' <button type="button" class="retry comms-action-btn" data-clear-filters>Clear filters</button>' : "";
+  return `<p class="error">${escapeHtml(reasonText)}</p><p><button type="button" class="retry comms-action-btn" data-retry-panel="deliveries" aria-label="Retry deliveries">Retry deliveries</button>${clearBtn}</p>`;
 }
-
-function recoverNotice(panelId, label) {
-  if (!failedNotice.delete(panelId)) return;
-  rememberStatus(panelId, `${label} loaded.`);
-}
-
+const recoverNotice = (panelId, label) => { if (failedNotice.delete(panelId)) rememberStatus(panelId, `${label} loaded.`); };
 function selectable(id) {
-  const select = typeof document === "object" && document && document.getElementById ? document.getElementById(id) : null;
-  return select && typeof select.add === "function" ? select : null;
+  const s = typeof document === "object" && document?.getElementById ? document.getElementById(id) : null;
+  return s && typeof s.add === "function" ? s : null;
 }
 
-let applyingFilters = false;
-let lastKnownSeats = null;
-let loadedDeliveries = [];
-let deliveryByKey = new Map();
-let activeDeliveriesUrl = null;
-let activeDeliveriesController = null;
-let deliveriesReloadPending = false;
-let deliveriesReloadScheduled = false;
-let lastLoadedSearch = typeof location === "object" && location && typeof location.search === "string" ? location.search : "";
+let applyingFilters = false, lastKnownSeats = null, knownSeatSet = new Set(), loadedDeliveries = [], deliveryByKey = new Map();
+let activeDeliveriesUrl = null, activeDeliveriesController = null, deliveriesReloadPending = false, deliveriesReloadScheduled = false;
+let lastLoadedSearch = typeof location === "object" && typeof location?.search === "string" ? location.search : "";
+let unresolvedState = {since: "7d", offset: 0, until: null, version: null, driftNotice: false};
+
+function formatActor(value, {seat = null, fallback = "Unregistered"} = {}) {
+  if (typeof value === "string" && value.startsWith("supervisor:")) {
+    return `${value.slice("supervisor:".length)} supervisor`;
+  }
+  if (typeof seat === "string" && seat && seat !== "other") return seat;
+  if (typeof value !== "string" || !value || value === "other") return fallback;
+  if (value === "claude-cto" || value === "claude-epics") return "cto";
+  if (value === "authority-job") return "Background job queue";
+  if (knownSeatSet.has(value)) return value;
+  if (/^[a-z0-9][a-z0-9-]{0,63}$/.test(value) && value.includes("-")) return `Task ${value}`;
+  return value;
+}
+
+function deadLettersUrl() {
+  const params = new URLSearchParams({since: unresolvedState.since, limit: String(DEFAULT_LIMIT)});
+  if (unresolvedState.offset > 0) {
+    params.set("offset", String(unresolvedState.offset));
+    if (unresolvedState.until) params.set("until", unresolvedState.until);
+    if (unresolvedState.version) params.set("event_set_version", unresolvedState.version);
+  }
+  return `${DEAD_LETTERS_URL}?${params.toString()}`;
+}
+
+function causeLabel(cause) {
+  return typeof cause === "string" && Object.hasOwn(CAUSE_LABELS, cause) ? CAUSE_LABELS[cause] : CAUSE_LABELS.other;
+}
+
+function nextActorForDeadLetter(item) {
+  const who = formatActor(item.recipient, {seat: item.seat, fallback: "Fleet Comms"});
+  if (item.cause === "recipient_not_registered") return "Fleet Comms / sender (fix recipient)";
+  if (item.cause === "job_expired") return "Infra / Fleet Comms (check job worker)";
+  if (item.cause === "worker_failed") return `${who} (inspect failed worker)`;
+  if (item.cause === "attempts_exhausted" || item.cause === "expired_unread") {
+    return who === "Fleet Comms" ? "Fleet Comms / CTO (inspect unread delivery)" : `${who} (check inbox drain)`;
+  }
+  return "Fleet Comms";
+}
+
+function windowBreakdownText(dayTotal, weekTotal) {
+  const d = Number.isInteger(dayTotal) ? dayTotal : null;
+  const w = Number.isInteger(weekTotal) ? weekTotal : null;
+  if (d === null && w === null) return "unknown";
+  if (d !== null && w !== null) {
+    const earlier = w - d;
+    if (earlier < 0) return `${d} in 24 h · ${w} in 7 d (window mismatch)`;
+    return `${d} in 24 h · ${earlier} earlier in 7 d (${w} total in 7 d)`;
+  }
+  return `${d ?? "?"} in 24 h · ${w ?? "?"} in 7 d`;
+}
+
+function renderUnresolved(metrics, dl) {
+  const win = unresolvedState.since;
+  const winBar = '<div class="comms-window-bar" role="group" aria-label="Unresolved window">'
+    + `<button type="button" class="retry comms-action-btn" data-dl-since="24h" aria-pressed="${win === "24h"}">Last 24 hours</button>`
+    + `<button type="button" class="retry comms-action-btn" data-dl-since="7d" aria-pressed="${win === "7d"}">Last 7 days</button>`
+    + "</div>";
+  if (!metrics || metrics.db_error || metrics.db_missing) return winBar + unknown("Fleet Comms metrics unavailable");
+  if (!dl || dl.availability !== "available") {
+    const reason = dl && typeof dl.availability === "string" ? (AVAILABILITY_REASONS[dl.availability] || dl.availability) : "Dead-letter list unavailable.";
+    return winBar + `<p class="error">${escapeHtml(reason)} (Owner: fleet-comms)</p>`;
+  }
+  if (dl.coverage?.reason === "event_set_changed") {
+    return winBar + '<p class="warn">The unresolved event set changed while paging. '
+      + '<button type="button" class="retry comms-action-btn" data-dl-reset>Reload page 1</button></p>';
+  }
+  const fw = metrics.failure_windows || {};
+  const d24 = fw["24h"] || {}, d7 = fw["7d"] || {};
+  const dl24 = d24.dead_letters?.total, dl7 = d7.dead_letters?.total;
+  const fd24 = d24.failed_deliveries?.total, fd7 = d7.failed_deliveries?.total;
+  const fj24 = d24.failed_jobs?.total, fj7 = d7.failed_jobs?.total;
+  const dlTotal = Number.isInteger(dl.total) ? dl.total : null;
+  const rows = Array.isArray(dl.dead_letters) ? dl.dead_letters : [];
+  const summaryHtml = '<div class="summary-stats">'
+    + `<span><b>Unresolved dead letters:</b> ${escapeHtml(windowBreakdownText(dl24, dl7))}</span>`
+    + `<span><b>Failed deliveries:</b> ${escapeHtml(windowBreakdownText(fd24, fd7))}</span>`
+    + `<span><b>Failed jobs (separate):</b> ${escapeHtml(windowBreakdownText(fj24, fj7))}</span>`
+    + "</div>"
+    + '<p class="muted">Failed deliveries and failed jobs are counted separately. Each 7-day total includes the last 24 hours (no event is counted twice).</p>';
+
+  const notices = [];
+  if (unresolvedState.driftNotice) {
+    notices.push('<p class="warn">The event set changed while paging; restarted at page 1.</p>');
+  }
+  if (dl.coverage && dl.coverage.complete === false) {
+    notices.push(`<p class="warn">Coverage incomplete: ${escapeHtml(String(dl.coverage.reason || "unknown").replaceAll("_", " "))} (owner: ${escapeHtml(dl.coverage.owner || "fleet-comms")}).</p>`);
+  }
+  if (metrics.coverage && metrics.coverage.complete === false && metrics.coverage.reason !== dl.coverage?.reason) {
+    notices.push(`<p class="warn">Metrics coverage: ${escapeHtml(String(metrics.coverage.reason || "unknown").replaceAll("_", " "))} (owner: ${escapeHtml(metrics.coverage.owner || "fleet-comms")}).</p>`);
+  }
+
+  let listHtml;
+  if (dlTotal === null) {
+    listHtml = unknown("unresolved dead-letter total unavailable");
+  } else if (dlTotal === 0) {
+    listHtml = `<p class="ok">No unresolved dead-lettered deliveries or jobs in the last ${win === "24h" ? "24 hours" : "7 days"}.</p>`;
+  } else {
+    const tableRows = rows.map(item => {
+      const toWhom = formatActor(item.recipient, {seat: item.seat, fallback: "Unregistered recipient"});
+      const kind = item.subject_kind === "job"
+        ? (JOB_KIND_LABELS[item.job_kind] || "Job")
+        : item.subject_kind === "delivery" ? "Delivery" : "Unknown kind";
+      const since = item.dead_lettered_at
+        ? `${relative(item.dead_lettered_at)} · ${formatUtc(item.dead_lettered_at)}` : "Unknown time";
+      const msgCell = item.message_id
+        ? td(`<button type="button" class="retry comms-action-btn" data-open-message="${escapeHtml(item.message_id)}">Read</button>`)
+        : text(null, "muted");
+      return [
+        text(toWhom),
+        text(kind, item.subject_kind === "job" ? "warn" : ""),
+        text(since),
+        text(causeLabel(item.cause), "bad"),
+        text(nextActorForDeadLetter(item)),
+        msgCell,
+      ];
+    });
+    const offset = Number.isInteger(dl.offset) && dl.offset >= 0 ? dl.offset : 0;
+    const limit = Number.isInteger(dl.limit) && dl.limit > 0 ? dl.limit : DEFAULT_LIMIT;
+    const end = offset + rows.length;
+    const pagerParts = [
+      rows.length ? `<span>Showing ${offset + 1}–${end} of ${dlTotal} unresolved${dl.event_set_version ? " (event set pinned)" : ""}</span>` : "",
+      offset > 0 ? `<button type="button" class="retry comms-action-btn" data-dl-offset="${Math.max(0, offset - limit)}">Previous</button>` : "",
+      Number.isInteger(dl.next_offset) && dl.next_offset > offset
+        ? `<button type="button" class="retry comms-action-btn" data-dl-offset="${dl.next_offset}">Next</button>` : "",
+    ].filter(Boolean);
+    const pager = pagerParts.length ? `<nav class="pager" aria-label="Unresolved pages">${pagerParts.join(" ")}</nav>` : "";
+    listHtml = table(["To whom", "Kind", "Since", "Why it failed", "Who acts next", "Message"], tableRows, true) + pager;
+  }
+
+  const cleanup = dl.excluded_cleanup || {};
+  const cleanupTotal = Number.isInteger(cleanup.total) ? cleanup.total : null;
+  const settled = cleanup.by_reason?.recipient_settled;
+  const staleClean = cleanup.by_reason?.expired_by_cleanup;
+  const shown = typeof document === "object" && document ? document.querySelector?.("#broken-content > details") : null;
+  const dispositions = `<details${shown?.open ? " open" : ""}><summary class="muted">Handled, expired for a good reason, and cleaned up (${cleanupTotal === null ? "?" : cleanupTotal} excluded cleanup in ${win})</summary>`
+    + `<p class="muted">Excluded from unresolved counts: <b>${escapeHtml(settled ?? "?")}</b> justified expiry (recipient task finished before read) · <b>${escapeHtml(staleClean ?? "?")}</b> routine stale-delivery cleanup.</p>`
+    + '<p><a class="comms-pager-link" data-page-link href="/comms?state=acknowledged&since=7d">View handled (acknowledged)</a> '
+    + '<a class="comms-pager-link" data-page-link href="/comms?state=expired&since=7d">View expired</a></p></details>';
+
+  return winBar + summaryHtml + notices.join("") + listHtml + dispositions;
+}
 
 function setChoice(id, value) {
   const select = selectable(id);
@@ -340,8 +407,12 @@ function fillSeatOptions(payload = lastKnownSeats) {
   const current = pageQuery().get("seat") || "";
   const ids = [];
   if (rosterReady(payload)) {
+    knownSeatSet = new Set();
     for (const row of payload.seats) {
-      if (row && typeof row.seat === "string" && row.seat && !ids.includes(row.seat)) ids.push(row.seat);
+      if (row && typeof row.seat === "string" && row.seat) {
+        knownSeatSet.add(row.seat);
+        if (!ids.includes(row.seat)) ids.push(row.seat);
+      }
     }
   }
   if (current && !ids.includes(current)) ids.push(current);
@@ -409,31 +480,18 @@ function renderDeliveryDetails(row) {
   return `<details class="comms-row-details"><summary>Delivery details</summary><dl class="comms-detail-grid">${pairs}</dl></details>`;
 }
 
-let selectedMessageId = null;
-let selectedDeliveryKey = null;
-let selectedDelivery = null;
-let selectedThreadEntry = null;
-let activeThreadAnchorId = null;
-let activeThreadOffset = 0;
-let activeThreadRows = [];
-let messageBodyRequest = 0;
-let messageThreadRequest = 0;
-let activeBodyController = null;
-let activeThreadController = null;
+let selectedMessageId = null, selectedDeliveryKey = null, selectedDelivery = null, selectedThreadEntry = null;
+let activeThreadAnchorId = null, activeThreadOffset = 0, activeThreadRows = [];
+let messageBodyRequest = 0, messageThreadRequest = 0, activeBodyController = null, activeThreadController = null;
 let returnListState = {scrollY: 0, deliveryKey: null, messageId: null};
 
 function updateSelectedRowHighlight() {
-  if (typeof document !== "object" || !document || typeof document.querySelectorAll !== "function") return;
-  const items = document.querySelectorAll(".comms-delivery-item");
-  for (const item of items) {
-    const key = item.dataset ? item.dataset.deliveryKey : null;
-    const isMatch = Boolean(selectedDeliveryKey && key === selectedDeliveryKey);
-    if (item.classList && typeof item.classList.toggle === "function") item.classList.toggle("is-selected", isMatch);
-    const btn = typeof item.querySelector === "function" ? item.querySelector("button[data-open-message]") : null;
-    if (btn && typeof btn.setAttribute === "function") {
-      if (isMatch) btn.setAttribute("aria-current", "true");
-      else if (typeof btn.removeAttribute === "function") btn.removeAttribute("aria-current");
-    }
+  if (typeof document !== "object" || !document?.querySelectorAll) return;
+  for (const item of document.querySelectorAll(".comms-delivery-item")) {
+    const isMatch = Boolean(selectedDeliveryKey && item.dataset?.deliveryKey === selectedDeliveryKey);
+    item.classList?.toggle?.("is-selected", isMatch);
+    const btn = item.querySelector?.("button[data-open-message]");
+    if (btn?.setAttribute) isMatch ? btn.setAttribute("aria-current", "true") : btn.removeAttribute?.("aria-current");
   }
 }
 
@@ -535,17 +593,24 @@ function renderDeliveries(payload, readings = null) {
   recoverNotice("deliveries", "Deliveries");
   if (!parsed.length) return `<p class="muted">No deliveries on this page.</p>${pager}`;
 
+  const unregisteredSenders = parsed.filter(row => row.sender === "other").length;
+  const senderNote = unregisteredSenders > 0
+    ? `<p class="muted">Unregistered sender on ${unregisteredSenders} ${unregisteredSenders === 1 ? "delivery" : "deliveries"} below.</p>` : "";
   const itemsHtml = parsed.map(row => {
     const isSelected = Boolean(selectedDeliveryKey && row.key === selectedDeliveryKey);
     const kLabel = kindLabel(row.kind);
     const sLabel = stateLabel(row.state);
     const sTone = stateTone(row.state);
     const whenUtc = formatUtc(row.created_at);
+    const recipientText = formatActor(row.recipient, {fallback: "Unregistered recipient"});
+    const routeText = row.sender === "other"
+      ? `→ ${recipientText}`
+      : `${formatActor(row.sender, {fallback: "Unregistered sender"})} → ${recipientText}`;
     const headerHtml = `<span class="comms-row-top">`
       + `<span class="comms-row-kind">${escapeHtml(kLabel)}</span>`
       + `<span class="journal-tag ${escapeHtml(sTone)}">${escapeHtml(sLabel)}</span>`
       + `</span>`
-      + `<span class="comms-row-route">${escapeHtml(row.sender)} → ${escapeHtml(row.recipient)}</span>`
+      + `<span class="comms-row-route">${escapeHtml(routeText)}</span>`
       + `<span class="comms-row-sub">`
       + `<time datetime="${escapeHtml(row.created_at || "")}">${escapeHtml(whenUtc)}</time>`
       + `<span class="comms-row-id">${escapeHtml(row.message_id || "Message ID unavailable")}</span>`
@@ -556,32 +621,24 @@ function renderDeliveries(payload, readings = null) {
     return `<li class="comms-delivery-item${isSelected ? " is-selected" : ""}" data-delivery-key="${escapeHtml(row.key)}">${mainEl}${renderDeliveryDetails(row)}</li>`;
   }).join("");
 
-  return `<ul class="comms-delivery-list">${itemsHtml}</ul>${pager}`;
+  return `${senderNote}<ul class="comms-delivery-list">${itemsHtml}</ul>${pager}`;
 }
 
 function renderDeliveriesError(error) {
-  if ((error && error.superseded) || (error && typeof error.url === "string" && error.url !== deliveryUrl())) {
+  if (error?.superseded || (typeof error?.url === "string" && error.url !== deliveryUrl())) {
     deliveriesReloadPending = true;
     return '<p class="muted">Loading deliveries…</p>';
   }
-  const status = error && typeof error.status === "number" ? error.status : null;
-  const detail = error && typeof error.detail === "string" ? error.detail : null;
+  const status = typeof error?.status === "number" ? error.status : null;
+  const detail = typeof error?.detail === "string" ? error.detail : null;
   if (status === 422 && detail && Object.hasOwn(FILTER_DETAIL_REASONS, detail)) {
     return unavailableDeliveries(`Invalid filter: ${FILTER_DETAIL_REASONS[detail]}`, {showClear: true});
   }
-  if (status === 422) {
-    return unavailableDeliveries("Invalid delivery filter.", {showClear: true});
-  }
-  if (status !== null && status >= 500) {
-    return unavailableDeliveries(`Deliveries unavailable (HTTP ${status}).`);
-  }
-  const msg = String(error && error.message ? error.message : error || "");
-  if (/abort|timeout|timed out/i.test(msg)) {
-    return unavailableDeliveries("Deliveries timed out before answering.");
-  }
-  if (/JSON/i.test(msg)) {
-    return unavailableDeliveries("Deliveries returned unreadable data.");
-  }
+  if (status === 422) return unavailableDeliveries("Invalid delivery filter.", {showClear: true});
+  if (status !== null && status >= 500) return unavailableDeliveries(`Deliveries unavailable (HTTP ${status}).`);
+  const msg = String(error?.message || error || "");
+  if (/abort|timeout|timed out/i.test(msg)) return unavailableDeliveries("Deliveries timed out before answering.");
+  if (/JSON/i.test(msg)) return unavailableDeliveries("Deliveries returned unreadable data.");
   return unavailableDeliveries("Deliveries could not load.");
 }
 
@@ -592,9 +649,6 @@ function countSpec(state, since, label) {
 }
 
 const COUNT_SECTIONS = [
-  {id: "broken", label: "Dead-lettered and failed", empty: "No dead-lettered or failed deliveries created in the last 7 days.",
-    specs: [countSpec("dead_lettered", "7d", "dead-lettered, created in the last 7 days"),
-      countSpec("failed", "7d", "failed, created in the last 7 days")]},
   {id: "waiting", label: "Queued", empty: "No deliveries are queued.",
     specs: [countSpec("queued", "all", "queued, all time")]},
   {id: "moving", label: "In progress", empty: "No deliveries are in progress.",
@@ -623,6 +677,7 @@ function renderCounts(section, payloads) {
 
 async function commsFetchJson(url) {
   if (!url.startsWith(DELIVERIES_URL) || COUNT_URLS.has(url)) return fetchJson(url);
+  const superseded = () => ({data: {_superseded: true}, ageHeader: null, boundHeader: null, state: null, snapshot: false, receivedAt: Date.now(), url});
   activeDeliveriesUrl = url;
   if (url === deliveryUrl()) deliveriesReloadPending = false;
   const controller = typeof AbortController === "function" ? new AbortController() : null;
@@ -630,53 +685,27 @@ async function commsFetchJson(url) {
   let timedOut = false;
   const timer = controller ? setTimeout(() => { timedOut = true; controller.abort(); }, Machinery.API_TIMEOUT_MS) : null;
   try {
-    const opts = {headers: {Accept: "application/json"}};
-    if (controller) opts.signal = controller.signal;
-    const response = await fetch(url, opts);
-    if (url !== deliveryUrl()) {
-      return {data: {_superseded: true}, ageHeader: null, boundHeader: null, state: null, snapshot: false, receivedAt: Date.now(), url};
-    }
+    const response = await fetch(url, {headers: {Accept: "application/json"}, ...(controller ? {signal: controller.signal} : {})});
+    if (url !== deliveryUrl()) return superseded();
     if (!response.ok) {
       let detail = null;
-      try {
-        const parsed = JSON.parse(await response.text());
-        if (parsed && typeof parsed === "object" && typeof parsed.detail === "string") detail = parsed.detail;
-      } catch {
-        detail = null;
-      }
-      if (url !== deliveryUrl()) {
-        return {data: {_superseded: true}, ageHeader: null, boundHeader: null, state: null, snapshot: false, receivedAt: Date.now(), url};
-      }
-      const err = new Error(`${url}: HTTP ${response.status}`);
-      err.status = response.status;
-      err.detail = detail;
-      err.url = url;
-      throw err;
+      try { const p = JSON.parse(await response.text()); if (typeof p?.detail === "string") detail = p.detail; } catch {}
+      if (url !== deliveryUrl()) return superseded();
+      throw Object.assign(new Error(`${url}: HTTP ${response.status}`), {status: response.status, detail, url});
     }
-    const receivedAt = Date.now();
-    const receivedMono = Machinery.snapshotClockStamp();
+    const receivedAt = Date.now(), receivedMono = Machinery.snapshotClockStamp();
     let data;
     try { data = JSON.parse(await response.text()); } catch { throw new Error(`${url}: Invalid JSON`); }
-    if (url !== deliveryUrl()) {
-      return {data: {_superseded: true}, ageHeader: null, boundHeader: null, state: null, snapshot: false, receivedAt: Date.now(), url};
-    }
-    if (data === null || typeof data !== "object" || Array.isArray(data)) throw new Error(`${url}: Invalid JSON shape`);
-    const headers = response.headers && typeof response.headers.get === "function" ? response.headers : null;
-    const state = headers ? headers.get("X-Snapshot-State") : null;
+    if (url !== deliveryUrl()) return superseded();
+    if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error(`${url}: Invalid JSON shape`);
+    const headers = typeof response.headers?.get === "function" ? response.headers : null;
     return {
-      data,
-      ageHeader: headers ? headers.get("X-Snapshot-Age-S") : null,
-      boundHeader: headers ? headers.get("X-Snapshot-Stale-After-S") : null,
-      state,
-      snapshot: true,
-      receivedAt,
-      ...(receivedMono === null ? {} : {receivedMono}),
-      url,
+      data, ageHeader: headers?.get("X-Snapshot-Age-S") ?? null, boundHeader: headers?.get("X-Snapshot-Stale-After-S") ?? null,
+      state: headers?.get("X-Snapshot-State") ?? null, snapshot: true, receivedAt,
+      ...(receivedMono === null ? {} : {receivedMono}), url,
     };
   } catch (error) {
-    if (!timedOut && error && error.name === "AbortError" && ((controller && controller._commsSuperseded) || url !== deliveryUrl())) {
-      return {data: {_superseded: true}, ageHeader: null, boundHeader: null, state: null, snapshot: false, receivedAt: Date.now(), url};
-    }
+    if (!timedOut && error?.name === "AbortError" && (controller?._commsSuperseded || url !== deliveryUrl())) return superseded();
     if (error && typeof error === "object" && !error.url) error.url = url;
     throw error;
   } finally {
@@ -687,6 +716,15 @@ async function commsFetchJson(url) {
 
 function renderChips(latest) {
   const out = [];
+  if (latest.broken) {
+    const win = unresolvedState.since;
+    const total = latest.broken.failure_windows?.[win]?.dead_letters?.total;
+    out.push(chip("#broken", total ?? "?", `unresolved dead letters / ${win}`, total === undefined || total === null || total > 0 ? "warn" : ""));
+  }
+  const queued = latest.waiting && deliveryCount(latest.waiting, COUNT_SECTIONS[0].specs[0]);
+  if (latest.waiting) {
+    out.push(chip("#waiting", queued === null ? "?" : queued, "queued", queued === null || queued > 0 ? "warn" : ""));
+  }
   const data = latest.deliveries;
   if (data && data.availability === "available" && typeof data.total === "number" && Number.isInteger(data.total)) {
     const state = data.filters && typeof data.filters.state === "string" && data.filters.state ? stateLabel(data.filters.state).toLowerCase() : "matching";
@@ -713,67 +751,36 @@ function classifyReaderError(status, payload) {
   return {text: "Reader offline", retryable: true};
 }
 
+function formatRoute(sender, recipient) {
+  return `${formatActor(sender, {fallback: "Unregistered sender"})} → ${formatActor(recipient, {fallback: "Unregistered recipient"})}`;
+}
+
 function resolveAttribution(messageId, exactDelivery) {
-  if (exactDelivery && exactDelivery.message_id === messageId
-    && typeof exactDelivery.sender === "string" && typeof exactDelivery.recipient === "string") {
-    return {
-      status: "exact",
-      text: `${exactDelivery.sender} → ${exactDelivery.recipient}`,
-      delivery: exactDelivery,
-    };
+  if (exactDelivery?.message_id === messageId && typeof exactDelivery.sender === "string" && typeof exactDelivery.recipient === "string") {
+    return {status: "exact", text: formatRoute(exactDelivery.sender, exactDelivery.recipient), delivery: exactDelivery};
   }
   const matches = loadedDeliveries.filter(item => item.message_id === messageId);
-  if (matches.length === 1) {
-    return {
-      status: "exact",
-      text: `${matches[0].sender} → ${matches[0].recipient}`,
-      delivery: matches[0],
-    };
-  }
-  if (matches.length > 1) {
-    return {
-      status: "ambiguous",
-      text: "Attribution ambiguous (multiple deliveries for this message)",
-      delivery: null,
-    };
-  }
-  return {
-    status: "missing",
-    text: "Attribution unavailable (not in current delivery list)",
-    delivery: null,
-  };
+  if (matches.length === 1) return {status: "exact", text: formatRoute(matches[0].sender, matches[0].recipient), delivery: matches[0]};
+  if (matches.length > 1) return {status: "ambiguous", text: "Attribution ambiguous (multiple deliveries for this message)", delivery: null};
+  return {status: "missing", text: "Attribution unavailable (not in current delivery list)", delivery: null};
 }
 
 function collapseBodyText(body) {
   const lines = body.split(/\r\n|\r|\n/);
-  const codePoints = Array.from(body);
   const exceedsLines = lines.length > BODY_COLLAPSE_LINES;
-  const exceedsChars = codePoints.length > BODY_COLLAPSE_CHARS;
-  if (!exceedsLines && !exceedsChars) {
-    return {collapsed: false, preview: body};
-  }
+  if (!exceedsLines && Array.from(body).length <= BODY_COLLAPSE_CHARS) return {collapsed: false, preview: body};
   let preview = exceedsLines ? lines.slice(0, BODY_COLLAPSE_LINES).join("\n") : body;
-  const previewPoints = Array.from(preview);
-  if (previewPoints.length > BODY_COLLAPSE_CHARS) {
-    preview = previewPoints.slice(0, BODY_COLLAPSE_CHARS).join("");
-  }
+  const pts = Array.from(preview);
+  if (pts.length > BODY_COLLAPSE_CHARS) preview = pts.slice(0, BODY_COLLAPSE_CHARS).join("");
   return {collapsed: true, preview};
 }
 
 function buildReaderHeader(messageId, exactDelivery, threadRow) {
   const attribution = resolveAttribution(messageId, exactDelivery);
-  const metaDelivery = attribution.delivery;
-  const head = domEl("div", "comms-reader-head");
-
-  const kindValue = metaDelivery?.kind ?? threadRow?.kind ?? null;
-  const title = domEl("h2", "comms-reader-title", kindValue ? kindLabel(kindValue) : "Message");
-  head.appendChild(title);
-
-  const routeClass = attribution.status === "exact" ? "comms-reader-meta" : "comms-reader-meta warn";
-  head.appendChild(domEl("p", routeClass, attribution.text));
-
+  const meta = attribution.delivery;
+  const kindValue = meta?.kind ?? threadRow?.kind ?? null;
+  const createdValue = meta?.created_at ?? threadRow?.created_at ?? null;
   const subMeta = domEl("div", "comms-reader-meta");
-  const createdValue = metaDelivery?.created_at ?? threadRow?.created_at ?? null;
   if (createdValue) {
     const timeEl = domEl("time", "", formatUtc(createdValue));
     timeEl.setAttribute("datetime", createdValue);
@@ -781,32 +788,25 @@ function buildReaderHeader(messageId, exactDelivery, threadRow) {
   } else {
     subMeta.appendChild(domEl("span", "muted", "Unknown time"));
   }
-  if (metaDelivery && metaDelivery.state) {
-    subMeta.appendChild(domEl("span", `journal-tag ${stateTone(metaDelivery.state)}`, stateLabel(metaDelivery.state)));
-  }
-  head.appendChild(subMeta);
-
-  const details = domEl("details", "comms-row-details");
-  details.appendChild(domEl("summary", "", "Message details"));
+  if (meta?.state) subMeta.appendChild(domEl("span", `journal-tag ${stateTone(meta.state)}`, stateLabel(meta.state)));
   const dl = domEl("dl", "comms-detail-grid");
-  const addPair = (label, value) => {
-    dl.appendChild(domEl("dt", "", label));
-    dl.appendChild(domEl("dd", "", value));
-  };
+  const addPair = (l, v) => { dl.appendChild(domEl("dt", "", l)); dl.appendChild(domEl("dd", "", v)); };
   addPair("Message ID", messageId);
-  if (metaDelivery) {
-    addPair("Attempts", metaDelivery.attempt_count === null ? "—" : String(metaDelivery.attempt_count));
-    addPair("Completed", metaDelivery.completed_at ? formatUtc(metaDelivery.completed_at) : "—");
-    addPair("Waited", metaDelivery.waited_s === null ? "—" : metaDelivery.waited_s < 0 ? "?" : span(metaDelivery.waited_s));
+  if (meta) {
+    addPair("Attempts", meta.attempt_count === null ? "—" : String(meta.attempt_count));
+    addPair("Completed", meta.completed_at ? formatUtc(meta.completed_at) : "—");
+    addPair("Waited", meta.waited_s === null ? "—" : meta.waited_s < 0 ? "?" : span(meta.waited_s));
   }
-  details.appendChild(dl);
-  head.appendChild(details);
-  return head;
+  return domEl("div", "comms-reader-head", null, [
+    domEl("h2", "comms-reader-title", kindValue ? kindLabel(kindValue) : "Message"),
+    domEl("p", attribution.status === "exact" ? "comms-reader-meta" : "comms-reader-meta warn", attribution.text),
+    subMeta,
+    domEl("details", "comms-row-details", null, [domEl("summary", "", "Message details"), dl]),
+  ]);
 }
 
 function buildErrorBlock(errorText, retryLabel, onRetry) {
-  const box = domEl("div", "comms-error-box");
-  box.appendChild(domEl("p", "error", errorText));
+  const box = domEl("div", "comms-error-box", null, [domEl("p", "error", errorText)]);
   if (retryLabel && typeof onRetry === "function") {
     const btn = domEl("button", "retry comms-action-btn", retryLabel);
     btn.type = "button";
@@ -817,282 +817,166 @@ function buildErrorBlock(errorText, retryLabel, onRetry) {
 }
 
 function setWorkspaceSelected(selected) {
-  const workspace = typeof document === "object" && document && document.getElementById
-    ? document.getElementById("comms-workspace") : null;
-  if (workspace && workspace.classList && typeof workspace.classList.toggle === "function") {
-    workspace.classList.toggle("has-selection", Boolean(selected));
-  }
-  const threadSection = typeof document === "object" && document && document.getElementById
-    ? document.getElementById("message-thread-section") : null;
+  const doc = typeof document === "object" ? document : null;
+  doc?.getElementById?.("comms-workspace")?.classList?.toggle?.("has-selection", Boolean(selected));
+  const threadSection = doc?.getElementById?.("message-thread-section");
   if (threadSection) threadSection.hidden = !selected;
 }
 
 function clearSelection({restoreFocus = false, updateUrl = false} = {}) {
-  selectedMessageId = null;
-  selectedDeliveryKey = null;
-  selectedDelivery = null;
-  selectedThreadEntry = null;
-  activeThreadAnchorId = null;
-  activeThreadOffset = 0;
-  activeThreadRows = [];
-  messageBodyRequest += 1;
-  messageThreadRequest += 1;
-  if (activeBodyController && typeof activeBodyController.abort === "function") activeBodyController.abort();
-  if (activeThreadController && typeof activeThreadController.abort === "function") activeThreadController.abort();
-  activeBodyController = null;
-  activeThreadController = null;
-
-  setWorkspaceSelected(false);
-  updateSelectedRowHighlight();
-
-  const bodyBox = typeof document === "object" && document && document.getElementById
-    ? document.getElementById("message-body") : null;
+  selectedMessageId = selectedDeliveryKey = selectedDelivery = selectedThreadEntry = activeThreadAnchorId = null;
+  activeThreadOffset = 0; activeThreadRows = []; messageBodyRequest += 1; messageThreadRequest += 1;
+  activeBodyController?.abort?.(); activeThreadController?.abort?.();
+  activeBodyController = activeThreadController = null;
+  setWorkspaceSelected(false); updateSelectedRowHighlight();
+  const doc = typeof document === "object" ? document : null;
+  const bodyBox = doc?.getElementById?.("message-body");
   if (bodyBox) setNodeChildren(bodyBox, [domEl("p", "muted", "Choose a message")]);
-  const threadBox = typeof document === "object" && document && document.getElementById
-    ? document.getElementById("message-thread") : null;
+  const threadBox = doc?.getElementById?.("message-thread");
   if (threadBox) setNodeChildren(threadBox, []);
-
-  if (updateUrl && typeof history === "object" && history && typeof history.pushState === "function"
-    && typeof location === "object" && location && location.hash) {
+  if (updateUrl && typeof history === "object" && history?.pushState && typeof location === "object" && location?.hash) {
     history.pushState({commsList: true}, "", `${currentPath()}${location.search || ""}`);
   }
-
-  if (restoreFocus) {
-    if (typeof window === "object" && window && typeof window.scrollTo === "function") {
-      window.scrollTo(0, returnListState.scrollY || 0);
-    }
-    let target = null;
-    if (typeof document === "object" && document && typeof document.querySelector === "function") {
-      if (returnListState.deliveryKey) {
-        const buttons = document.querySelectorAll("button[data-delivery-key]");
-        for (const btn of buttons) {
-          if (btn.dataset && btn.dataset.deliveryKey === returnListState.deliveryKey) {
-            target = btn;
-            break;
-          }
-        }
-      }
-      if (!target && returnListState.messageId) {
-        const buttons = document.querySelectorAll("button[data-open-message]");
-        for (const btn of buttons) {
-          if (btn.dataset && btn.dataset.openMessage === returnListState.messageId) {
-            target = btn;
-            break;
-          }
-        }
-      }
-    }
-    if (!target && typeof document === "object" && document && typeof document.getElementById === "function") {
-      target = document.getElementById("deliveries-heading");
-    }
-    if (target && typeof target.focus === "function") {
-      try { target.focus({preventScroll: true}); } catch { target.focus(); }
-    }
+  if (!restoreFocus) return;
+  if (typeof window === "object") window?.scrollTo?.(0, returnListState.scrollY || 0);
+  let target = null;
+  if (doc?.querySelectorAll) {
+    if (returnListState.deliveryKey) target = [...doc.querySelectorAll("button[data-delivery-key]")].find(b => b.dataset?.deliveryKey === returnListState.deliveryKey) || null;
+    if (!target && returnListState.messageId) target = [...doc.querySelectorAll("button[data-open-message]")].find(b => b.dataset?.openMessage === returnListState.messageId) || null;
   }
+  if (!target) target = doc?.getElementById?.("deliveries-heading") || null;
+  if (target?.focus) { try { target.focus({preventScroll: true}); } catch { target.focus(); } }
 }
 
 async function loadMessageBody(id, {exactDelivery = selectedDelivery, threadRow = selectedThreadEntry} = {}) {
   const seq = ++messageBodyRequest;
-  if (activeBodyController && typeof activeBodyController.abort === "function") {
-    activeBodyController.abort();
-  }
+  activeBodyController?.abort?.();
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   activeBodyController = controller;
-
   const box = document.getElementById("message-body");
-  const headerNode = buildReaderHeader(id, exactDelivery, threadRow);
-  setNodeChildren(box, [headerNode, domEl("p", "muted", "Loading message…")]);
+  setNodeChildren(box, [buildReaderHeader(id, exactDelivery, threadRow), domEl("p", "muted", "Loading message…")]);
   announceRegion("reader-status", "Loading message…");
-
-  let contentNode;
-  let statusText = "Reader offline";
+  let contentNode, statusText = "Reader offline";
   try {
-    const options = {cache: "no-store", headers: {Accept: "application/json"}};
-    if (controller) options.signal = controller.signal;
-    const response = await fetch(`${MESSAGE_URL}/${encodeURIComponent(id)}/body`, options);
+    const response = await fetch(`${MESSAGE_URL}/${encodeURIComponent(id)}/body`, {
+      cache: "no-store", headers: {Accept: "application/json"}, ...(controller ? {signal: controller.signal} : {}),
+    });
     if (seq !== messageBodyRequest || id !== selectedMessageId) return;
     let payload = null;
-    try {
-      payload = typeof response.text === "function" ? JSON.parse(await response.text()) : await response.json();
-    } catch {
-      payload = null;
-    }
+    try { payload = typeof response.text === "function" ? JSON.parse(await response.text()) : await response.json(); } catch {}
     if (seq !== messageBodyRequest || id !== selectedMessageId) return;
-
-    if (response.ok && payload && payload.state === "ok" && payload.message_id === id && typeof payload.body === "string") {
+    if (response.ok && payload?.state === "ok" && payload.message_id === id && typeof payload.body === "string") {
       if (payload.body === "") {
-        contentNode = domEl("p", "muted", "Empty message");
-        statusText = "Empty message";
+        contentNode = domEl("p", "muted", "Empty message"); statusText = "Empty message";
       } else {
         const {collapsed, preview} = collapseBodyText(payload.body);
         const pre = domEl("pre", "comms-body-text", collapsed ? preview : payload.body);
         if (!collapsed) {
           contentNode = pre;
         } else {
-          const wrap = domEl("div", "comms-body-wrap");
-          wrap.appendChild(pre);
           const toggle = domEl("button", "retry comms-action-btn", "Show full message");
-          toggle.type = "button";
-          toggle.setAttribute("aria-expanded", "false");
-          let expanded = false;
-          const fullBody = payload.body;
+          toggle.type = "button"; toggle.setAttribute("aria-expanded", "false");
+          let expanded = false; const fullBody = payload.body;
           toggle.addEventListener("click", () => {
-            expanded = !expanded;
-            pre.textContent = expanded ? fullBody : preview;
+            expanded = !expanded; pre.textContent = expanded ? fullBody : preview;
             toggle.textContent = expanded ? "Show less" : "Show full message";
             toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
           });
-          wrap.appendChild(toggle);
-          contentNode = wrap;
+          contentNode = domEl("div", "comms-body-wrap", null, [pre, toggle]);
         }
         statusText = "Message loaded.";
       }
     } else if (response.ok) {
-      statusText = "Message missing or damaged";
-      contentNode = buildErrorBlock(statusText, null, null);
+      statusText = "Message missing or damaged"; contentNode = buildErrorBlock(statusText, null, null);
     } else {
       const mapped = classifyReaderError(response.status, payload);
       statusText = mapped.text;
-      contentNode = buildErrorBlock(
-        mapped.text,
-        mapped.retryable ? "Retry" : null,
-        mapped.retryable ? () => loadMessageBody(id, {exactDelivery, threadRow}) : null,
-      );
+      contentNode = buildErrorBlock(mapped.text, mapped.retryable ? "Retry" : null,
+        mapped.retryable ? () => loadMessageBody(id, {exactDelivery, threadRow}) : null);
     }
   } catch (error) {
-    if (error && error.name === "AbortError") return;
-    if (seq !== messageBodyRequest || id !== selectedMessageId) return;
-    statusText = "Reader offline";
+    if (error?.name === "AbortError" || seq !== messageBodyRequest || id !== selectedMessageId) return;
     contentNode = buildErrorBlock(statusText, "Retry", () => loadMessageBody(id, {exactDelivery, threadRow}));
   } finally {
     if (activeBodyController === controller) activeBodyController = null;
   }
-
   if (seq !== messageBodyRequest || id !== selectedMessageId) return;
   setNodeChildren(box, [buildReaderHeader(id, exactDelivery, threadRow), contentNode]);
   announceRegion("reader-status", statusText);
 }
 
 function updateThreadHighlight() {
-  const threadBox = typeof document === "object" && document && document.getElementById
-    ? document.getElementById("message-thread") : null;
-  if (!threadBox || typeof threadBox.querySelectorAll !== "function") return;
-  const buttons = threadBox.querySelectorAll("button[data-thread-message]");
-  for (const btn of buttons) {
-    const isCurrent = Boolean(selectedMessageId && btn.dataset && btn.dataset.threadMessage === selectedMessageId);
-    if (isCurrent) btn.setAttribute("aria-current", "true");
-    else if (typeof btn.removeAttribute === "function") btn.removeAttribute("aria-current");
+  const box = typeof document === "object" ? document?.getElementById?.("message-thread") : null;
+  if (!box?.querySelectorAll) return;
+  for (const btn of box.querySelectorAll("button[data-thread-message]")) {
+    if (selectedMessageId && btn.dataset?.threadMessage === selectedMessageId) btn.setAttribute("aria-current", "true");
+    else btn.removeAttribute?.("aria-current");
   }
 }
 
 function openThreadMember(row) {
   if (!row || typeof row.message_id !== "string" || !row.message_id) return;
-  selectedMessageId = row.message_id;
-  selectedDeliveryKey = null;
-  selectedDelivery = null;
-  selectedThreadEntry = row;
-  updateSelectedRowHighlight();
-  updateThreadHighlight();
-  if (typeof history === "object" && history && typeof history.pushState === "function"
-    && typeof location === "object" && location) {
+  selectedMessageId = row.message_id; selectedDeliveryKey = selectedDelivery = null; selectedThreadEntry = row;
+  updateSelectedRowHighlight(); updateThreadHighlight();
+  if (typeof history === "object" && history?.pushState && typeof location === "object" && location) {
     const nextHash = `#${encodeURIComponent(row.message_id)}`;
-    if (location.hash !== nextHash) {
-      history.pushState({commsMessageId: row.message_id}, "", `${currentPath()}${location.search || ""}${nextHash}`);
-    }
+    if (location.hash !== nextHash) history.pushState({commsMessageId: row.message_id}, "", `${currentPath()}${location.search || ""}${nextHash}`);
   }
   loadMessageBody(row.message_id, {exactDelivery: null, threadRow: row});
 }
 
 async function loadMessageThread(anchorId, offset = 0) {
-  activeThreadAnchorId = anchorId;
-  activeThreadOffset = offset;
+  activeThreadAnchorId = anchorId; activeThreadOffset = offset;
   const seq = ++messageThreadRequest;
-  if (activeThreadController && typeof activeThreadController.abort === "function") {
-    activeThreadController.abort();
-  }
+  activeThreadController?.abort?.();
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   activeThreadController = controller;
-
   const box = document.getElementById("message-thread");
   setNodeChildren(box, [domEl("p", "muted", "Loading thread…")]);
-
   const retryThread = () => loadMessageThread(anchorId, offset);
-
+  const mkBtn = (label, fn) => { const b = domEl("button", "retry comms-action-btn", label); b.type = "button"; b.addEventListener("click", fn); return b; };
   try {
-    const options = {cache: "no-store", headers: {Accept: "application/json"}};
-    if (controller) options.signal = controller.signal;
-    const response = await fetch(
-      `${MESSAGE_URL}/${encodeURIComponent(anchorId)}/thread?limit=${DEFAULT_LIMIT}&offset=${offset}`,
-      options,
-    );
+    const response = await fetch(`${MESSAGE_URL}/${encodeURIComponent(anchorId)}/thread?limit=${DEFAULT_LIMIT}&offset=${offset}`, {
+      cache: "no-store", headers: {Accept: "application/json"}, ...(controller ? {signal: controller.signal} : {}),
+    });
     if (seq !== messageThreadRequest || !selectedMessageId || anchorId !== activeThreadAnchorId) return;
     let payload = null;
-    try {
-      payload = typeof response.text === "function" ? JSON.parse(await response.text()) : await response.json();
-    } catch {
-      payload = null;
-    }
+    try { payload = typeof response.text === "function" ? JSON.parse(await response.text()) : await response.json(); } catch {}
     if (seq !== messageThreadRequest || !selectedMessageId || anchorId !== activeThreadAnchorId) return;
-
     if (!response.ok) {
       const mapped = classifyReaderError(response.status, payload);
       setNodeChildren(box, [buildErrorBlock(mapped.text, response.status === 403 ? null : "Retry thread", retryThread)]);
       return;
     }
     if (!payload || payload.state !== "ok" || !Array.isArray(payload.messages)) {
-      setNodeChildren(box, [buildErrorBlock("Reader offline", "Retry thread", retryThread)]);
-      return;
+      setNodeChildren(box, [buildErrorBlock("Reader offline", "Retry thread", retryThread)]); return;
     }
-
     activeThreadRows = payload.messages;
+    const pageLimit = Number.isSafeInteger(payload.limit) && payload.limit > 0 ? payload.limit : DEFAULT_LIMIT;
     if (!payload.messages.length) {
       const emptyNodes = [domEl("p", "muted", "No thread entries on this page.")];
-      if (offset > 0 && Number.isSafeInteger(payload.limit) && payload.limit > 0) {
-        const prevBtn = domEl("button", "retry comms-action-btn", "Previous");
-        prevBtn.type = "button";
-        prevBtn.addEventListener("click", () => loadMessageThread(anchorId, Math.max(0, offset - payload.limit)));
-        emptyNodes.push(prevBtn);
-      }
-      setNodeChildren(box, emptyNodes);
-      return;
+      if (offset > 0) emptyNodes.push(mkBtn("Previous", () => loadMessageThread(anchorId, Math.max(0, offset - pageLimit))));
+      setNodeChildren(box, emptyNodes); return;
     }
-
     const list = domEl("ul", "comms-thread-list");
     for (const row of payload.messages) {
       if (!row || typeof row !== "object" || typeof row.message_id !== "string" || !row.message_id) continue;
-      const item = domEl("li");
-      const btn = domEl("button", "comms-thread-btn");
-      btn.type = "button";
-      btn.dataset.threadMessage = row.message_id;
+      const btn = domEl("button", "comms-thread-btn", null, [
+        domEl("span", "comms-thread-time", formatUtc(row.created_at)),
+        domEl("span", "", kindLabel(row.kind)),
+        domEl("span", "comms-row-id muted", row.message_id),
+      ]);
+      btn.type = "button"; btn.dataset.threadMessage = row.message_id;
       if (row.message_id === selectedMessageId) btn.setAttribute("aria-current", "true");
-      btn.appendChild(domEl("span", "comms-thread-time", formatUtc(row.created_at)));
-      btn.appendChild(domEl("span", "", kindLabel(row.kind)));
-      btn.appendChild(domEl("span", "comms-row-id muted", row.message_id));
       btn.addEventListener("click", () => openThreadMember(row));
-      item.appendChild(btn);
-      list.appendChild(item);
+      list.appendChild(domEl("li", "", null, [btn]));
     }
-
-    const nodes = [list];
     const pager = domEl("div", "pager");
-    const pageLimit = Number.isSafeInteger(payload.limit) && payload.limit > 0 ? payload.limit : DEFAULT_LIMIT;
-    if (offset > 0) {
-      const prevBtn = domEl("button", "retry comms-action-btn", "Previous");
-      prevBtn.type = "button";
-      prevBtn.addEventListener("click", () => loadMessageThread(anchorId, Math.max(0, offset - pageLimit)));
-      pager.appendChild(prevBtn);
-    }
-    if (Number.isSafeInteger(payload.next_offset) && payload.next_offset > offset) {
-      const nextBtn = domEl("button", "retry comms-action-btn", "Next");
-      nextBtn.type = "button";
-      nextBtn.addEventListener("click", () => loadMessageThread(anchorId, payload.next_offset));
-      pager.appendChild(nextBtn);
-    }
-    if (pager.children.length > 0) nodes.push(pager);
-    setNodeChildren(box, nodes);
+    if (offset > 0) pager.appendChild(mkBtn("Previous", () => loadMessageThread(anchorId, Math.max(0, offset - pageLimit))));
+    if (Number.isSafeInteger(payload.next_offset) && payload.next_offset > offset) pager.appendChild(mkBtn("Next", () => loadMessageThread(anchorId, payload.next_offset)));
+    setNodeChildren(box, pager.children.length > 0 ? [list, pager] : [list]);
   } catch (error) {
-    if (error && error.name === "AbortError") return;
-    if (seq !== messageThreadRequest || !selectedMessageId) return;
+    if (error?.name === "AbortError" || seq !== messageThreadRequest || !selectedMessageId) return;
     setNodeChildren(box, [buildErrorBlock("Reader offline", "Retry thread", retryThread)]);
   } finally {
     if (activeThreadController === controller) activeThreadController = null;
@@ -1101,44 +985,27 @@ async function loadMessageThread(anchorId, offset = 0) {
 
 function selectMessage(id, {deliveryKey = null, pushHistory = true, focusReader = true} = {}) {
   if (typeof id !== "string" || !id) return;
-  const listVisible = !selectedMessageId
-    || (typeof window === "object" && window && typeof window.innerWidth === "number" && window.innerWidth >= 900);
+  const win = typeof window === "object" ? window : null;
+  const listVisible = !selectedMessageId || (typeof win?.innerWidth === "number" && win.innerWidth >= 900);
   if (listVisible || deliveryKey) {
     returnListState = {
-      scrollY: listVisible && typeof window === "object" && window && typeof window.scrollY === "number"
-        ? window.scrollY : returnListState.scrollY,
-      deliveryKey: deliveryKey || returnListState.deliveryKey,
-      messageId: id,
+      scrollY: listVisible && typeof win?.scrollY === "number" ? win.scrollY : returnListState.scrollY,
+      deliveryKey: deliveryKey || returnListState.deliveryKey, messageId: id,
     };
   }
   const exactDelivery = deliveryKey && deliveryByKey.has(deliveryKey) ? deliveryByKey.get(deliveryKey) : null;
-  selectedMessageId = id;
-  selectedDeliveryKey = deliveryKey;
-  selectedDelivery = exactDelivery;
-  selectedThreadEntry = null;
-  setWorkspaceSelected(true);
-  updateSelectedRowHighlight();
-
-  if (pushHistory && typeof history === "object" && history && typeof history.pushState === "function"
-    && typeof location === "object" && location) {
+  selectedMessageId = id; selectedDeliveryKey = deliveryKey; selectedDelivery = exactDelivery; selectedThreadEntry = null;
+  setWorkspaceSelected(true); updateSelectedRowHighlight();
+  if (pushHistory && typeof history === "object" && history?.pushState && typeof location === "object" && location) {
     const nextHash = `#${encodeURIComponent(id)}`;
-    if (location.hash !== nextHash) {
-      history.pushState({commsMessageId: id, commsDeliveryKey: deliveryKey}, "", `${currentPath()}${location.search || ""}${nextHash}`);
-    }
+    if (location.hash !== nextHash) history.pushState({commsMessageId: id, commsDeliveryKey: deliveryKey}, "", `${currentPath()}${location.search || ""}${nextHash}`);
   }
-
   loadMessageBody(id, {exactDelivery, threadRow: null});
   loadMessageThread(id, 0);
-
-  if (typeof window === "object" && window && typeof window.innerWidth === "number" && window.innerWidth < 900
-    && typeof window.scrollTo === "function") {
-    window.scrollTo(0, 0);
-  }
-  if (focusReader && typeof document === "object" && document && typeof document.getElementById === "function") {
-    const reader = document.getElementById("message-reader");
-    if (reader && typeof reader.focus === "function") {
-      try { reader.focus({preventScroll: true}); } catch { reader.focus(); }
-    }
+  if (typeof win?.innerWidth === "number" && win.innerWidth < 900) win?.scrollTo?.(0, 0);
+  if (focusReader && typeof document === "object") {
+    const reader = document?.getElementById?.("message-reader");
+    if (reader?.focus) { try { reader.focus({preventScroll: true}); } catch { reader.focus(); } }
   }
 }
 
@@ -1196,11 +1063,45 @@ const DELIVERIES_PANEL = {
   onError: () => schedulePendingDeliveriesReload(),
 };
 
+const UNRESOLVED_PANEL = {
+  id: "broken",
+  label: "Unresolved deliveries",
+  urls: [METRICS_URL, deadLettersUrl()],
+  sourceLabels: ["Failure windows", "Unresolved dead letters"],
+  render: renderUnresolved,
+  onData: ([, dl]) => {
+    if (!dl || dl.availability !== "available") return;
+    if (dl.coverage?.reason === "event_set_changed") {
+      unresolvedState = {...unresolvedState, offset: 0, until: null, version: null, driftNotice: true};
+      UNRESOLVED_PANEL.urls = [METRICS_URL, deadLettersUrl()];
+      runner.retryPanel("broken");
+      return;
+    }
+    if (unresolvedState.offset === 0) {
+      unresolvedState.until = dl.observed_at || dl.window?.until || null;
+      unresolvedState.version = dl.event_set_version || null;
+      unresolvedState.driftNotice = false;
+    }
+  },
+};
+
+function reloadUnresolved(next) {
+  unresolvedState = {...unresolvedState, ...next, driftNotice: false};
+  if (unresolvedState.offset === 0) {
+    unresolvedState.until = null;
+    unresolvedState.version = null;
+  }
+  UNRESOLVED_PANEL.urls = [METRICS_URL, deadLettersUrl()];
+  runner.retryPanel("broken");
+}
+
 const PANELS = [
+  UNRESOLVED_PANEL,
   ...COUNT_SECTIONS.map(section => ({
     id: section.id,
     label: section.label,
     urls: section.specs.map(spec => spec.url),
+    sourceLabels: [section.label],
     render: (...payloads) => renderCounts(section, payloads),
   })),
   DELIVERIES_PANEL,
@@ -1279,6 +1180,24 @@ function bindComms() {
   document.addEventListener("click", event => {
     const target = event.target;
     if (typeof target?.closest !== "function") return;
+
+    const dlSince = target.closest("button[data-dl-since]");
+    if (dlSince?.dataset?.dlSince) {
+      reloadUnresolved({since: dlSince.dataset.dlSince, offset: 0});
+      return;
+    }
+
+    const dlOffset = target.closest("button[data-dl-offset]");
+    if (dlOffset?.dataset?.dlOffset !== undefined) {
+      const nextOffset = Number(dlOffset.dataset.dlOffset);
+      if (Number.isInteger(nextOffset) && nextOffset >= 0) reloadUnresolved({offset: nextOffset});
+      return;
+    }
+
+    if (target.closest("button[data-dl-reset]")) {
+      reloadUnresolved({offset: 0});
+      return;
+    }
 
     const backBtn = target.closest("#reader-back");
     if (backBtn) {

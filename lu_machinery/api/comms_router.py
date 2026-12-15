@@ -62,7 +62,7 @@ from lu_machinery.fleet_comms.opsec_store import (
 from lu_machinery.fleet_comms.paths import PlaneRootAnchorError, default_plane_root
 from lu_machinery.session_streams.model import parse_timestamp
 
-from . import panel_values
+from . import fleet_router, panel_values
 from .monitor_context import MonitorContext, get_ctx
 from .state_helpers import (
     cache_get,
@@ -810,18 +810,25 @@ def _public_dead_letter_item(
     *,
     public_recipients: frozenset[str],
     seat_ids: dict[str, str],
+    tasks_dir: Path | None = None,
+    stream_names: dict[int, str] | None = None,
+    task_cache: dict[str, bool] | None = None,
 ) -> dict[str, object]:
     raw_recipient = raw.get("recipient")
+    safe_recipient = fleet_router.resolve_safe_comms_actor(
+        raw_recipient,
+        seat_ids=seat_ids,
+        tasks_dir=tasks_dir,
+        stream_names=stream_names or {},
+        task_cache=task_cache if task_cache is not None else {},
+        public_recipients=public_recipients,
+    )
     return {
         "dead_letter_id": _valid_authority_id(raw.get("dead_letter_id"), AUTHORITY_DEAD_LETTER_ID_RE),
         "dead_lettered_at": panel_values.timestamp(raw.get("dead_lettered_at")),
         "cause": panel_values.choice(raw.get("cause"), _DEAD_LETTER_DETAIL_CAUSES_SET, "other"),
         "is_cleanup": raw.get("is_cleanup") is True,
-        "recipient": (
-            raw_recipient
-            if isinstance(raw_recipient, str) and raw_recipient in public_recipients
-            else "other"
-        ),
+        "recipient": safe_recipient,
         "seat": seat_ids.get(raw_recipient, "other") if isinstance(raw_recipient, str) else "other",
         "state": panel_values.choice(raw.get("state"), _METRIC_STATES, "unknown"),
         "subject_kind": panel_values.choice(raw.get("subject_kind"), _SUBJECT_KINDS, "unknown"),
@@ -833,6 +840,9 @@ def _public_dead_letter_item(
 
 
 COMMS_METRICS_TTL_S = 30.0
+# Per-request live dead-letter reads report age 0.0; 60 s spans two 30 s page
+# cycles so a healthy page never flashes red STALE while a stopped source turns stale in 1 min.
+COMMS_DEAD_LETTERS_STALE_AFTER_S = 60.0
 
 
 def _collect_panel_metrics(ctx: MonitorContext, include_agent_success: bool) -> tuple[str, dict]:
@@ -999,7 +1009,7 @@ def comms_v1_dead_letters(
             body["reason_code"] = db_error
         return JSONResponse(
             content=body,
-            headers=panel_values.snapshot_headers(None, COMMS_METRICS_TTL_S, unavailable=True),
+            headers=panel_values.snapshot_headers(None, COMMS_DEAD_LETTERS_STALE_AFTER_S, unavailable=True),
         )
 
     if not roster_available:
@@ -1084,11 +1094,21 @@ def comms_v1_dead_letters(
         }
         return JSONResponse(
             content=drift_payload,
-            headers=panel_values.snapshot_headers(0.0, COMMS_METRICS_TTL_S, unavailable=False),
+            headers=panel_values.snapshot_headers(0.0, COMMS_DEAD_LETTERS_STALE_AFTER_S, unavailable=False),
         )
 
+    tasks_dir = ctx.roots.batch_state_dir / "tasks"
+    stream_names = fleet_router._epic_stream_names(ctx.roots.state_root)
+    task_cache: dict[str, bool] = {}
     items = [
-        _public_dead_letter_item(item, public_recipients=public_recipients, seat_ids=seat_ids)
+        _public_dead_letter_item(
+            item,
+            public_recipients=public_recipients,
+            seat_ids=seat_ids,
+            tasks_dir=tasks_dir,
+            stream_names=stream_names,
+            task_cache=task_cache,
+        )
         for item in raw.get("rows", [])
         if isinstance(item, dict)
     ]
@@ -1132,5 +1152,5 @@ def comms_v1_dead_letters(
     }
     return JSONResponse(
         content=payload,
-        headers=panel_values.snapshot_headers(0.0, COMMS_METRICS_TTL_S, unavailable=False),
+        headers=panel_values.snapshot_headers(0.0, COMMS_DEAD_LETTERS_STALE_AFTER_S, unavailable=False),
     )

@@ -172,3 +172,57 @@ def test_exporter_snapshot_isolates_contexts_and_plane_switch(monkeypatch, tmp_p
         assert comms.cached_panel_metrics(first) is None
     finally:
         cache.cache_invalidate(key)
+
+
+def test_honest_freshness_bounds_and_safe_comms_actor_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: bounds below the 30s browser poll flash false STALE, or unknown/unsafe actors leak or collapse known streams/tasks."""
+    from lu_machinery.api import comms_router, fleet_router, fleet_workers_router
+
+    # Bounds must cover source renewal + 30s browser poll so healthy reads are never red STALE between refreshes.
+    assert fleet_workers_router.WORKERS_SNAPSHOT_STALE_AFTER_S >= 90.0
+    assert fleet_router.PANEL_FRESHNESS_BOUND_S >= 60.0
+    assert comms_router.COMMS_DEAD_LETTERS_STALE_AFTER_S >= 60.0
+
+    # Safe actor resolution maps registered seats, epic stream supervisors, and verified task files, failing closed on anything else.
+    ctx = fixture_context(tmp_path)
+    tasks_dir = ctx.roots.batch_state_dir / "tasks"
+    tasks_dir.mkdir(parents=True)
+    (tasks_dir / "turn-cto-sample-task.json").write_text('{"task_id":"turn-cto-sample-task"}', encoding="utf-8")
+    stream_names = {9999: "monitor-stream"}
+    task_cache: dict[str, bool] = {}
+    seat_ids = {"claude-cto": "cto", "cto": "cto"}
+
+    def resolve(raw: object) -> str:
+        return fleet_router.resolve_safe_comms_actor(
+            raw, seat_ids=seat_ids, tasks_dir=tasks_dir, stream_names=stream_names, task_cache=task_cache
+        )
+
+    assert resolve("claude-cto") == "cto"
+    assert resolve("supervisor:epic:9999") == "supervisor:monitor-stream"
+    assert resolve("turn-cto-sample-task") == "turn-cto-sample-task"
+    # Fail closed on unregistered epic, non-existent task, or unsafe characters.
+    assert resolve("supervisor:epic:1234") == "other"
+    assert resolve("unverified-task-id") == "other"
+    assert resolve("../secret/path") == "other"
+    assert resolve("user@example.com") == "other"
+
+    # Standard Fleet Comms kinds stay named instead of collapsing to "other".
+    for kind in ("note", "status", "decision", "report", "question", "reply", "handoff", "task"):
+        assert kind in fleet_router._DELIVERY_KINDS
+
+    # Dead-letter projection preserves canonical seat while exposing safe recipient.
+    item = comms_router._public_dead_letter_item(
+        {
+            "subject_kind": "delivery",
+            "message_id": "msg_1",
+            "recipient": "supervisor:epic:9999",
+            "cause": "attempts_exhausted",
+            "dead_lettered_at": "2026-12-15T10:00:00Z",
+        },
+        public_recipients=frozenset(seat_ids),
+        seat_ids=seat_ids,
+        tasks_dir=tasks_dir,
+        stream_names=stream_names,
+    )
+    assert item["seat"] == "other"
+    assert item["recipient"] == "supervisor:monitor-stream"
