@@ -1303,9 +1303,10 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
     return path, number, head, action, evidence, rerun_mode, require_current_head
 
 
-# Headings that open a criteria section, as issues across the fleet spell them: "Acceptance (epic)",
-# "Scope and acceptance criteria", "Definition of Done (DoD)", "Done when". "After acceptance" opens none.
-_CRITERIA_HEADING_RE = re.compile(r"^(?:acceptance|dod|done when)\b|\bacceptance criteria\b|\bdefinition of done\b")
+# Headings that open a criteria section, as issues across the fleet spell them: any that names acceptance
+# ("Operational acceptance", "4. Acceptance"), "Definition of Done", "DoD" or "Done when".
+# A heading for work that follows acceptance ("After acceptance", "Post-acceptance") opens none.
+_CRITERIA_HEADING_RE = re.compile(r"(?<!after )(?<!post-)(?<!post )\bacceptance\b|\bdefinition of done\b|\bdod\b|\bdone when\b")
 # GitHub's own task-item rule (cmark-gfm ext_scanners.re, tasklist), matched from the start of the item's line.
 _TASK_ITEM_RE = re.compile(r"[ \t\v\f]*(?:[-+*]|[0-9]+[.)])[ \t\v\f]+\[(?P<mark>[ xX])\][ \t\v\f]+(?P<text>.*)")
 
@@ -1340,7 +1341,10 @@ def _rendered_checklist(body):
             outcome = outcome or (level == 2 and title == "outcome")
             if section_level is None or level <= section_level:
                 section_level = level if _CRITERIA_HEADING_RE.search(title) else None
-        elif token.type == "list_item_open" and (box := _TASK_ITEM_RE.match(lines[token.map[0]])):
+        elif token.type == "list_item_open" and tokens[index + 1].type != "code_block":
+            box = _TASK_ITEM_RE.match(lines[token.map[0]])
+            if box is None:
+                continue
             line = f"- [{box['mark']}] {box['text']}"
             stable = task_lifecycle._match_ac_checkbox_line(line)
             marked = stable or section_level is not None or task_lifecycle._AC_LIKE_CHECKBOX_RE.match(line)
