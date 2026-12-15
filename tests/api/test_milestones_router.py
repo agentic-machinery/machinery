@@ -1011,3 +1011,183 @@ assert.equal(selectedMonitorProject(msData.monitor, "project-lu")?.key, "lu");
 """
     _run_projects_node(node_code)
 
+
+def test_projects_sources_note_guides_to_monitor_sources_and_refresh_preserves_focus_and_details() -> None:
+    """Defect class: Projects' unselected-sources note fails to lead to Monitor sources, or a refresh
+    (no-op or updating another card) replaces the focused card and drops keyboard focus or open details."""
+    import http.server
+    import os
+    import shutil
+    import tempfile
+    import threading
+
+    from lu_machinery.common.repo_root import machinery_path
+
+    dashboards = machinery_path("api/dashboards")
+    chrome = (
+        shutil.which("google-chrome")
+        or shutil.which("chromium")
+        or shutil.which("chromium-browser")
+        or ("/opt/google/chrome/chrome" if Path("/opt/google/chrome/chrome").is_file() else None)
+    )
+    assert chrome is not None, "headless Chrome required for real DOM focus preservation proof"
+
+    projects_bytes = (dashboards / "projects.html").read_text(encoding="utf-8").replace("__MACHINERY_NAV__", "").encode("utf-8")
+    css_bytes = (dashboards / "machinery.css").read_bytes()
+    js_bytes = (dashboards / "machinery.js").read_bytes()
+    version_state = {"rev": 0}
+
+    def ms_payload(rev: int) -> bytes:
+        lu_closed = 4 if rev == 0 else 5
+        return json.dumps({
+            "status": "ok", "age_seconds": 30 + rev * 10, "stale": False, "observed_at": "2030-01-15T12:00:00Z",
+            "monitor": {
+                "status": "ok", "reason": None,
+                "projects": [
+                    {"key": "kd", "name": "KubeDojo", "accent": "#4198db", "sources": ["pull_requests", "journal"]},
+                    {"key": "lu", "name": "Learn Ukrainian", "accent": "#e7ac32", "sources": ["owner_waits", "journal"]},
+                ],
+            },
+            "repositories": [
+                {"key": "kd", "monitor_key": "kd", "name": "KubeDojo", "repository": "ex/kd", "private": False,
+                 "status": "ok", "stale": False, "age_seconds": 30,
+                 "milestones": [{"number": 1, "title": "KD Goal", "due_on": None, "open_issues": 1, "closed_issues": 2,
+                                 "issues_status": "ok", "issues": [{"number": 10, "title": "KD item", "url": "https://github.com/ex/kd/issues/10", "labels": []}]}]},
+                {"key": "lu", "monitor_key": "lu", "name": "Learn Ukrainian", "repository": "ex/lu", "private": False,
+                 "status": "ok", "stale": False, "age_seconds": 30,
+                 "milestones": [{"number": 2, "title": "LU Goal", "due_on": None, "open_issues": 1, "closed_issues": lu_closed,
+                                 "issues_status": "ok", "issues": [{"number": 20, "title": "LU item", "url": "https://github.com/ex/lu/issues/20", "labels": []}]}]},
+            ],
+            "history": {"status": "ok", "age_seconds": 60, "stale": False, "stale_after_seconds": 5400, "utc_day": "2030-01-15", "repositories": []},
+        }).encode("utf-8")
+
+    planning_bytes = json.dumps({"issues": {"status": "ok", "workers": "ok", "age_s": 20, "coverage": {"dependency_unknown": 0}, "blockers": [], "ready": [], "ready_now": [], "blocked": []}}).encode("utf-8")
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path == "/set-rev":
+                version_state["rev"] = int(self.path.split("=", 1)[1])
+                body, ctype = b'{"ok":true}', "application/json"
+            elif path == "/projects":
+                body, ctype = projects_bytes, "text/html; charset=utf-8"
+            elif path == "/machinery.css":
+                body, ctype = css_bytes, "text/css; charset=utf-8"
+            elif path == "/machinery.js":
+                body, ctype = js_bytes, "application/javascript; charset=utf-8"
+            elif path == "/api/milestones":
+                body, ctype = ms_payload(version_state["rev"]), "application/json"
+            elif path == "/api/fleet/model-stats/planning":
+                body, ctype = planning_bytes, "application/json"
+            elif path in {"/api/ops/v1/owner-waits", "/api/meta", "/api/git/pull-requests", "/api/journal"}:
+                body, ctype = b"{}", "application/json"
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            if ctype == "application/json":
+                self.send_header("X-Snapshot-Age-S", "30")
+                self.send_header("X-Snapshot-Stale-After-S", "420")
+                self.send_header("X-Snapshot-State", "fresh")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    cdp_check = r"""
+const {spawn} = require("node:child_process");
+const assert = require("node:assert/strict");
+const [chromeBin, userDir, port] = process.argv.slice(1);
+const proc = spawn(chromeBin, ["--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${userDir}`, "about:blank"], {stdio: ["ignore", "pipe", "pipe"]});
+let stderr = "", wsUrl = null;
+const ready = new Promise((res, rej) => {
+  const t = setTimeout(() => rej(new Error("cdp timeout: " + stderr)), 15000);
+  proc.stderr.on("data", c => { stderr += c; const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/); if (m && !wsUrl) { wsUrl = m[1]; clearTimeout(t); res(wsUrl); } });
+});
+(async () => {
+  const bws = await ready;
+  const target = (await (await fetch(bws.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*$/, "/json/list"))).json()).find(t => t.type === "page");
+  const ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+  let seq = 0; const pending = new Map();
+  ws.onmessage = ev => { const m = JSON.parse(ev.data); if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.rej(new Error(m.error.message)) : p.res(m.result); } };
+  const send = (method, params = {}) => new Promise((res, rej) => { const id = ++seq; pending.set(id, {res, rej}); ws.send(JSON.stringify({id, method, params})); });
+  await send("Page.enable"); await send("Runtime.enable");
+  await send("Page.navigate", {url: `http://127.0.0.1:${port}/projects`});
+  await new Promise(r => setTimeout(r, 600));
+  const ev = async expr => (await send("Runtime.evaluate", {expression: expr, awaitPromise: true, returnByValue: true})).result.value;
+  // 1. All-projects unselected-sources note links to #project-kd for Monitor sources.
+  const noteHref = await ev(`document.querySelector('#project-kd .project-sources-note a')?.getAttribute('href')`);
+  assert.equal(noteHref, "#project-kd");
+  // 2. Open details on both cards and focus the summary inside #project-kd.
+  const okSetup = await ev(`(() => {
+    const kdDet = document.querySelector('#project-kd details.goal-details');
+    const luDet = document.querySelector('#project-lu details.goal-details');
+    kdDet.open = true; luDet.open = true;
+    const sum = kdDet.querySelector('summary');
+    sum.focus();
+    window.__focusTarget = sum;
+    return document.activeElement === sum && kdDet.open && luDet.open;
+  })()`);
+  assert.equal(okSetup, true);
+  // 3. No-op refresh keeps exact DOM focus node and open details.
+  const afterNoop = await ev(`(async () => {
+    await runner.refreshAll();
+    return {
+      sameNode: document.activeElement === window.__focusTarget,
+      kdOpen: document.querySelector('#project-kd details.goal-details')?.open,
+      luOpen: document.querySelector('#project-lu details.goal-details')?.open,
+    };
+  })()`);
+  assert.deepEqual(afterNoop, {sameNode: true, kdOpen: true, luOpen: true});
+  // 4. Refresh changing ONLY #project-lu keeps #project-kd focus node untouched AND preserves open details on BOTH cards.
+  const afterOtherCard = await ev(`(async () => {
+    await fetch('/set-rev?rev=1');
+    await runner.refreshAll();
+    return {
+      sameNode: document.activeElement === window.__focusTarget,
+      kdOpen: document.querySelector('#project-kd details.goal-details')?.open,
+      luOpen: document.querySelector('#project-lu details.goal-details')?.open,
+      luText: document.querySelector('#project-lu .goal-count-text')?.textContent || '',
+    };
+  })()`);
+  assert.equal(afterOtherCard.sameNode, true);
+  assert.equal(afterOtherCard.kdOpen, true);
+  assert.equal(afterOtherCard.luOpen, true);
+  assert.match(afterOtherCard.luText, /5 of 6 issues closed/);
+  // 5. Selecting #project-kd shows the Monitor sources button which opens #project-sources without dropping #project-kd.
+  const afterGuide = await ev(`(() => {
+    window.location.hash = '#project-kd';
+    repaintProjects();
+    const btn = document.querySelector('#project-kd button[data-open-monitor-sources]');
+    btn?.click();
+    return {
+      hasBtn: Boolean(btn),
+      sourcesOpen: document.getElementById('project-sources')?.open,
+      hash: window.location.hash,
+      focusedId: document.activeElement?.id || '',
+    };
+  })()`);
+  assert.deepEqual(afterGuide, {hasBtn: true, sourcesOpen: true, hash: "#project-kd", focusedId: "project-sources-label"});
+  ws.close(); proc.kill();
+})().catch(err => { console.error(err); proc.kill(); process.exit(1); });
+"""
+    try:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="pj_") as short_dir:
+            env = {**os.environ, "TMPDIR": short_dir, "XDG_CONFIG_HOME": short_dir, "XDG_CACHE_HOME": short_dir}
+            ran = subprocess.run(["node", "-e", cdp_check, chrome, f"{short_dir}/u", str(port)],
+                                 capture_output=True, text=True, env=env, check=False, timeout=30)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+

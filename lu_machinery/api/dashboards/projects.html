@@ -72,7 +72,8 @@
       <summary id="project-sources-label">Monitor sources</summary>
       <div id="project-source-readings"></div>
     </details>
-    <div id="projects-content">Loading…</div>
+    <div id="projects-live">Loading…</div>
+    <div id="projects-content" hidden></div>
   </section>
   <section class="wide stacked" id="blockers">
     <div id="planning-top-blockers"><h2>Top blockers</h2><p class="muted">Loading…</p></div>
@@ -1032,7 +1033,7 @@ function renderCanStartLine(project, plan, titleMap, gap) {
   return `<strong>${escapeHtml(countText)}</strong> <span class="muted">(${escapeHtml(parts.join(", "))})</span>${leadHtml}`;
 }
 
-function renderProjectCard(project, plan, history, histFresh, titleMap, metadata = null) {
+function renderProjectCard(project, plan, history, histFresh, titleMap, metadata = null, isSelected = false) {
   const badges = [];
   if (project.isPrivate) badges.push('<span class="ms-badge muted">Private · counts only</span>');
   if (project.expired) {
@@ -1071,7 +1072,10 @@ function renderProjectCard(project, plan, history, histFresh, titleMap, metadata
     const unselected = ALL_PROJECT_SOURCES.filter(s => !metadata.sources.includes(s));
     if (unselected.length) {
       const names = unselected.map(s => PROJECT_SOURCE_LABELS[s] || s).join(", ");
-      parts.push(`<p class="project-sources-note">${escapeHtml(names)}: Source not selected for this project (detailed inventory shown below).</p>`);
+      const guide = isSelected
+        ? 'open <button type="button" class="retry" data-open-monitor-sources>Monitor sources</button> above'
+        : `open <a href="#project-${escapeHtml(metadata.key)}">${escapeHtml(metadata.name)}</a> for Monitor sources`;
+      parts.push(`<p class="project-sources-note">${escapeHtml(names)}: Source not selected for this project — ${guide} (detailed inventory shown below).</p>`);
     }
   }
 
@@ -1370,17 +1374,17 @@ function renderProjectsOverview(data, plan, now, milestoneReading = null, captur
   const fresh = capturedFresh ?? milestoneFreshness(data, milestoneReading, now);
   const {projects, entries, repos, histFresh} = collectProjects(data, plan, now, milestoneReading, fresh);
   const titleMap = buildIssueTitleMap(data, plan);
-  const out = [monitorCatalogNotice(data.monitor), renderFreshnessBanner(data, plan, fresh, histFresh)];
+  const out = [`<div class="projects-banner">${monitorCatalogNotice(data.monitor)}${renderFreshnessBanner(data, plan, fresh, histFresh)}</div>`];
 
   if (data.monitor?.status === "ok") {
     const catalog = Array.isArray(data.monitor.projects) ? data.monitor.projects : [];
     const byKey = new Map(catalog.map(project => [project.key, project]));
     const selection = selectedMonitorProject(data.monitor);
     const fragment = currentHashId();
-    const cards = rows => `<div class="project-cards">${rows.map(project =>
-      renderProjectCard(project, plan, data.history, histFresh, titleMap, byKey.get(project.repo.monitor_key))).join("")}</div>`;
+    const cards = (rows, isSelected = false) => `<div class="project-cards">${rows.map(project =>
+      renderProjectCard(project, plan, data.history, histFresh, titleMap, byKey.get(project.repo.monitor_key), isSelected)).join("")}</div>`;
     if (selection) {
-      out.push(cards(projects.filter(project => project.repo.monitor_key === selection.key)));
+      out.push(cards(projects.filter(project => project.repo.monitor_key === selection.key), true));
     } else {
       const named = projects.filter(project => byKey.has(project.repo.monitor_key));
       const others = projects.filter(project => !byKey.has(project.repo.monitor_key));
@@ -1490,7 +1494,15 @@ let fragmentRafId = null;
 let projectSourceSelection = null;
 const projectSourceReadings = new Map();
 let projectSourceRequests = new Set();
-let pendingOpenDetails = new Set();
+const lastWrittenHtml = new WeakMap();
+const lastCardHtml = new WeakMap();
+
+function writeHtml(el, html) {
+  if (!el || lastWrittenHtml.get(el) === html) return false;
+  el.innerHTML = html;
+  lastWrittenHtml.set(el, html);
+  return true;
+}
 
 function collectOpenDetails(container) {
   const keys = new Set();
@@ -1510,10 +1522,44 @@ function restoreOpenDetails(container, keys) {
 }
 
 function replaceHtmlPreservingDetails(container, html) {
-  if (!container || container.innerHTML === html) return;
+  if (!container || lastWrittenHtml.get(container) === html) return;
   const openKeys = collectOpenDetails(container);
   container.innerHTML = html;
+  lastWrittenHtml.set(container, html);
   restoreOpenDetails(container, openKeys);
+}
+
+function patchProjectsLive(container, html) {
+  if (!container || lastWrittenHtml.get(container) === html) return;
+  if (typeof document === "object" && document && typeof document.createElement === "function"
+    && typeof container.querySelectorAll === "function") {
+    const liveCards = [...container.querySelectorAll(".project-card[id]")];
+    const tmp = document.createElement("div");
+    tmp.innerHTML = html;
+    const nextCards = [...tmp.querySelectorAll(".project-card[id]")];
+    const liveBanner = container.querySelector(".projects-banner"), nextBanner = tmp.querySelector(".projects-banner");
+    if (liveCards.length && liveBanner && nextBanner && liveCards.length === nextCards.length
+      && container.childElementCount === tmp.childElementCount
+      && liveCards.every((el, i) => el.id === nextCards[i].id)
+      && container.querySelectorAll(".project-cards").length === tmp.querySelectorAll(".project-cards").length) {
+      writeHtml(liveBanner, nextBanner.innerHTML);
+      liveCards.forEach((liveCard, i) => {
+        const nextCard = nextCards[i], raw = nextCard.outerHTML;
+        if (lastCardHtml.get(liveCard) === raw) return;
+        const openKeys = collectOpenDetails(liveCard);
+        liveCard.className = nextCard.className;
+        liveCard.innerHTML = nextCard.innerHTML;
+        restoreOpenDetails(liveCard, openKeys);
+        lastCardHtml.set(liveCard, raw);
+      });
+      lastWrittenHtml.set(container, html);
+      return;
+    }
+    replaceHtmlPreservingDetails(container, html);
+    [...container.querySelectorAll(".project-card[id]")].forEach((c, i) => { if (nextCards[i]) lastCardHtml.set(c, nextCards[i].outerHTML); });
+    return;
+  }
+  replaceHtmlPreservingDetails(container, html);
 }
 
 function currentHashId() {
@@ -1628,7 +1674,7 @@ function paintProjectSources(now = Date.now()) {
     + ordered.map(source => `<div class="source-reading-row"><h3>${escapeHtml(PROJECT_SOURCE_LABELS[source] || source)}</h3>`
       + projectSourceValue(source, key, now, sources) + "</div>").join("")
     + "</div>";
-  if (box.innerHTML !== html && !box.contains(document.activeElement)) box.innerHTML = html;
+  if (lastWrittenHtml.get(box) !== html && !box.contains(document.activeElement)) writeHtml(box, html);
 }
 
 function updateProjectSelection(monitor) {
@@ -1637,9 +1683,9 @@ function updateProjectSelection(monitor) {
   if (!picker || !disclosure) return;
   const selected = selectedMonitorProject(monitor);
   const html = renderProjectPicker(monitor, selected);
-  if (picker.innerHTML !== html) {
+  if (lastWrittenHtml.get(picker) !== html) {
     const keepFocus = document.activeElement?.id === "project-select";
-    picker.innerHTML = html;
+    writeHtml(picker, html);
     const select = picker.querySelector("select");
     if (select) {
       select.addEventListener("change", () => {
@@ -1659,7 +1705,7 @@ function updateProjectSelection(monitor) {
     projectSourceRequests = new Set();
     disclosure.open = false;
     const box = document.getElementById("project-source-readings");
-    if (box) box.innerHTML = "";
+    if (box) writeHtml(box, "");
     readProjectSources();
   }
   paintProjectSources();
@@ -1708,11 +1754,11 @@ function syncDisclosure(id, summaryText, bodyHtml, visible) {
   if (!details || !summary || !body) return;
   details.hidden = !visible;
   if (!visible) {
-    if (body.innerHTML !== "") body.innerHTML = "";
+    writeHtml(body, "");
     return;
   }
   if (summary.textContent !== summaryText) summary.textContent = summaryText;
-  if (body.innerHTML !== bodyHtml) body.innerHTML = bodyHtml;
+  writeHtml(body, bodyHtml);
 }
 
 function capturePaint(projectsData, planningData, now = Date.now(), captured = null) {
@@ -1753,10 +1799,21 @@ function updatePlanningDom(now = Date.now(), captured = null) {
   );
   const box = document.getElementById("chips");
   if (box) {
-    const chipHtml = renderProjectChips(runner.latest, paint.now, latestPlanningReading, latestMilestoneReading, paint);
-    if (box.innerHTML !== chipHtml) box.innerHTML = chipHtml;
+    writeHtml(box, renderProjectChips(runner.latest, paint.now, latestPlanningReading, latestMilestoneReading, paint));
   }
   scheduleFragmentAlignment();
+}
+
+function syncProjectsLive(html = null) {
+  if (typeof document !== "object" || !document || typeof document.getElementById !== "function") return;
+  const live = document.getElementById("projects-live"), errBox = document.getElementById("projects-content");
+  if (html === null) {
+    if (live) { live.hidden = true; writeHtml(live, ""); }
+    if (errBox) errBox.hidden = false;
+    return;
+  }
+  if (live) { live.hidden = false; patchProjectsLive(live, html); }
+  if (errBox) errBox.hidden = true;
 }
 
 function repaintProjects(now = Date.now(), captured = null) {
@@ -1769,8 +1826,7 @@ function repaintProjects(now = Date.now(), captured = null) {
     latestShownRefs = shownRefs;
     latestCompleteRepos = completeRepos;
     latestTimeKey = timeKey;
-    const content = document.getElementById("projects-content");
-    if (content) replaceHtmlPreservingDetails(content, html);
+    syncProjectsLive(html);
   } else {
     latestShownRefs = new Set();
     latestCompleteRepos = new Set();
@@ -1864,9 +1920,6 @@ const PANELS = [{
   withReadings: true,
   render: (data, readings, renderNow) => {
     latestMilestoneReading = (Array.isArray(readings) && readings[0]) || null;
-    if (typeof document === "object" && document && typeof document.getElementById === "function") {
-      pendingOpenDetails = collectOpenDetails(document.getElementById("projects-content"));
-    }
     const paint = capturePaint(data, runner.latest.planning, renderNow);
     latestPaint = paint;
     const {html, shownRefs, completeRepos, timeKey} = renderProjectsOverview(
@@ -1875,14 +1928,11 @@ const PANELS = [{
     latestShownRefs = shownRefs;
     latestCompleteRepos = completeRepos;
     latestTimeKey = timeKey;
-    return html;
+    syncProjectsLive(html);
+    return "";
   },
   onData: (data, _latest, readings, renderNow) => {
     latestMilestoneReading = (Array.isArray(readings) && readings[0]) || null;
-    if (typeof document === "object" && document && typeof document.getElementById === "function") {
-      restoreOpenDetails(document.getElementById("projects-content"), pendingOpenDetails);
-      pendingOpenDetails = new Set();
-    }
     if (data?.[0]?.status !== "pending") initialProjectsSettled = true;
     const paint = latestPaint && latestPaint.projects === (data?.[0] ?? null) ? latestPaint : null;
     updatePlanningDom(renderNow, paint);
@@ -1895,6 +1945,7 @@ const PANELS = [{
     latestCompleteRepos = new Set();
     latestTimeKey = "";
     initialProjectsSettled = true;
+    syncProjectsLive(null);
     const now = Date.now();
     const paint = capturePaint(null, runner.latest.planning, now);
     latestPaint = paint;
@@ -1935,6 +1986,16 @@ if (typeof window === "object" && window && typeof window.addEventListener === "
   window.addEventListener("hashchange", () => {
     fragmentLocked = false;
     repaintProjects();
+  });
+}
+if (typeof document === "object" && document && typeof document.addEventListener === "function") {
+  document.addEventListener("click", event => {
+    if (!event.target?.closest?.("button[data-open-monitor-sources]")) return;
+    const disclosure = document.getElementById("project-sources");
+    if (!disclosure || disclosure.hidden) return;
+    disclosure.open = true;
+    disclosure.scrollIntoView?.({block: "nearest"});
+    document.getElementById("project-sources-label")?.focus?.();
   });
 }
 runner.start();

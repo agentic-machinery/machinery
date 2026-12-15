@@ -8,12 +8,15 @@
 <script src="/machinery.js"></script>
 <link rel="stylesheet" href="/machinery.css">
 <style>
-  .release-identity { overflow-wrap: anywhere; }
-  .release-pages:not([hidden]) { display: flex; gap: .75rem; align-items: center; margin-top: 1rem; }
+  .release-identity, .release-identity code, td:last-child { overflow-wrap: anywhere; }
+  .release-lead { border-left: 4px solid var(--line); padding: 6px 12px; margin: 0 0 12px; background: var(--bg); color: var(--fg); }
+  .release-lead.ok { border-left-color: var(--ok); } .release-lead.warn { border-left-color: var(--warn); } .release-lead.bad { border-left-color: var(--bad); }
+  .release-pages:not([hidden]) { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; margin-top: 1rem; }
   #release-picker { max-width: 100%; font: inherit; }
   #release-list tbody tr { cursor: pointer; }
   #release-list tbody tr:hover { background: var(--soft); }
   #release-list tbody tr.selected { background: var(--soft); font-weight: 600; }
+  @media (min-width: 641px) { #release-list td:nth-child(1), #release-list td:nth-child(2) { white-space: nowrap; } }
 </style>
 </head>
 <body>
@@ -66,44 +69,110 @@ const STAGES = {
   installed: "Installed on the main host",
 };
 const STATES = {pending: "Pending", running: "Running", done: "Done", failed: "Failed", unknown: "Unknown"};
+const STATE_TONES = {done: "ok", failed: "bad", pending: "warn", running: "warn", unknown: "warn"};
 const CANARIES = {pass: "Pass", fail: "Fail", unknown: "Unknown"};
 const byId = id => document.getElementById(id);
-let page = 1;
-let selected = null;
+let page = 1, selected = null, lastReading = null, lastCheckedAt = null;
+
+function sortReleasesNewestFirst(releases) {
+  const ver = v => String(v || "").split(".").map(n => Number.parseInt(n, 10) || 0);
+  return [...releases].sort((a, b) => {
+    const ta = Date.parse(a?.published_at || ""), tb = Date.parse(b?.published_at || "");
+    if (Number.isFinite(ta) && Number.isFinite(tb) && tb !== ta) return tb - ta;
+    if (Number.isFinite(ta) !== Number.isFinite(tb)) return Number.isFinite(tb) ? 1 : -1;
+    const va = ver(a?.version), vb = ver(b?.version);
+    for (let i = 0; i < Math.max(va.length, vb.length); i += 1) if ((vb[i] || 0) !== (va[i] || 0)) return (vb[i] || 0) - (va[i] || 0);
+    return 0;
+  });
+}
+
+function summarizeRelease(release) {
+  const stages = release?.stages && typeof release.stages === "object" ? release.stages : {};
+  const stateOf = key => (Object.hasOwn(STATES, stages[key]?.state) ? stages[key].state : "unknown");
+  const done = [], failed = [], active = [], unknown = [];
+  for (const [key, label] of Object.entries(STAGES)) {
+    const st = stateOf(key), name = label.replace(" on the second server", "").replace(" on the main host", "");
+    if (st === "done") done.push(name);
+    else if (st === "failed") failed.push(name);
+    else if (st === "pending" || st === "running") active.push(`${name} (${st})`);
+    else unknown.push(name);
+  }
+  const cut = stateOf("cut"), rAcc = stateOf("rehearsal_accepted"), rRun = stateOf("rehearsal_run"), inst = stateOf("installed");
+  const [status, tone] = cut === "failed" ? ["Withdrawn (release cut failed)", "bad"]
+    : cut === "pending" ? ["Prerelease (not promoted)", "warn"]
+    : cut !== "done" ? ["Publication not known", "warn"]
+    : inst === "failed" ? ["Install failed on main host", "bad"]
+    : rRun === "failed" ? [inst === "done" ? "Installed on main host; rehearsal failed" : "Rehearsal failed (install not known)", "bad"]
+    : rAcc === "failed" ? [inst === "done" ? "Installed on main host; rehearsal acceptance failed" : "Rehearsal acceptance failed", "bad"]
+    : inst === "done" ? (failed.length ? ["Installed on main host; follow-up step failed", "bad"] : ["Installed on main host", "ok"])
+    : rRun === "done" ? [inst === "running" || inst === "pending" ? `Rehearsed; install ${inst}` : "Rehearsed only (install not known)", "warn"]
+    : rAcc === "done" ? ["Rehearsal accepted only (run and install not known)", "warn"]
+    : ["Published (rehearsal and install not known)", "warn"];
+  const steps = [
+    done.length && `Done: ${done.join(", ")}.`,
+    failed.length && `Failed: ${failed.join(", ")}.`,
+    active.length && `In progress: ${active.join(", ")}.`,
+    unknown.length && `Not known: ${unknown.join(", ")}.`,
+  ].filter(Boolean).join(" ");
+  return {status, tone, steps};
+}
+
+function paintReleaseAge(now = Date.now()) {
+  const ageEl = byId("release-age");
+  if (!ageEl || !lastReading || lastCheckedAt === null) return;
+  const clock = clockUtc(lastCheckedAt), snapAge = panelAgeSeconds(lastReading, now);
+  ageEl.textContent = snapAge !== null ? `Snapshot ${plainAge(snapAge)} · checked ${clock}`
+    : `Live read · checked ${clock}${plainAge(Math.max(0, (now - lastCheckedAt) / 1000)) ? ` (${plainAge(Math.max(0, (now - lastCheckedAt) / 1000))})` : ""}`;
+}
 
 function showPipeline(release) {
+  const summary = summarizeRelease(release);
   const headers = ["Stage", "State", "Time (UTC)", "Evidence"];
   const stages = Object.entries(STAGES).map(([key, label]) => {
-    const stage = release.stages[key] || {};
+    const stage = release.stages?.[key] || {};
+    const st = Object.hasOwn(STATES, stage.state) ? stage.state : "unknown";
     const link = safeHttpUrl(stage.link);
     return `<tr>${labelled([
-      text(label), text(STATES[stage.state] || "Unknown"), text(stage.time || "Unknown"),
+      text(label), text(STATES[st], STATE_TONES[st] || "warn"), text(stage.time || "Unknown"),
       td(link ? `<a href="${escapeHtml(link)}" aria-label="${escapeHtml(label)} evidence">GitHub</a>` : "—"),
     ], headers)}</tr>`;
   }).join("");
-  const canaries = Object.entries(release.contract_canary).map(([route, result]) =>
+  const canaries = Object.entries(release.contract_canary || {}).map(([route, result]) =>
     `<li>${escapeHtml(displayAgent(route) || route)}: ${escapeHtml(CANARIES[result] || "Unknown")}</li>`).join("");
   return `<h3>v${escapeHtml(release.version)}</h3>
-    <dl class="release-identity">
-      <dt>Source commit</dt><dd><code>${escapeHtml(release.source_commit || "Unknown")}</code></dd>
-      <dt>Wheel SHA-256</dt><dd><code>${escapeHtml(release.wheel_sha256 || "Unknown")}</code></dd>
-    </dl>
-    <h3>Contract canary</h3>${canaries ? `<ul>${canaries}</ul>` : "<p>Unknown</p>"}
+    <p class="${summary.tone}"><strong>${escapeHtml(summary.status)}</strong> — ${escapeHtml(summary.steps)}</p>
     <table><thead><tr>${headers.map(label => `<th scope="col">${label}</th>`).join("")}</tr></thead>
-    <tbody>${stages}</tbody></table>`;
+    <tbody>${stages}</tbody></table>
+    <details><summary>Build hashes and contract canary</summary>
+      <dl class="release-identity">
+        <dt>Source commit</dt><dd><code>${escapeHtml(release.source_commit || "Unknown")}</code></dd>
+        <dt>Wheel SHA-256</dt><dd><code>${escapeHtml(release.wheel_sha256 || "Unknown")}</code></dd>
+      </dl>
+      <h3>Contract canary</h3>${canaries ? `<ul>${canaries}</ul>` : "<p>Unknown</p>"}
+    </details>`;
 }
 
 function showReleases(releases) {
-  const headers = ["Version", "Published (UTC)", "Release cut"];
-  const body = releases.map(release => `<tr tabindex="0" data-release-version="${escapeHtml(release.version)}">${labelled([
-    text(`v${release.version}`), text(release.published_at || "Unknown"),
-    text(STATES[release.stages.cut.state] || "Unknown"),
-  ], headers)}</tr>`).join("");
+  const latest = releases[0];
+  const latestSummary = latest ? summarizeRelease(latest) : null;
+  const lead = latestSummary
+    ? `<div class="release-lead ${latestSummary.tone}"><p><strong>Newest release v${escapeHtml(latest.version)}: ${escapeHtml(latestSummary.status)}.</strong></p>`
+      + `<p>${escapeHtml(latestSummary.steps)}</p>`
+      + `<p class="muted">Source: GitHub releases and Prometheus rehearsal metrics. Unknown is never shown as done.</p></div>`
+    : "";
+  const headers = ["Version", "Published (UTC)", "Status", "Steps"];
+  const body = releases.map(release => {
+    const summary = summarizeRelease(release);
+    return `<tr tabindex="0" data-release-version="${escapeHtml(release.version)}">${labelled([
+      text(`v${release.version}`), text(release.published_at || "Unknown"),
+      text(summary.status, summary.tone), text(summary.steps),
+    ], headers)}</tr>`;
+  }).join("");
   const options = releases.map(release => {
     const version = escapeHtml(release.version);
     return `<option value="${version}">v${version}</option>`;
   }).join("");
-  return `<table><thead><tr>${headers.map(label => `<th scope="col">${label}</th>`).join("")}</tr></thead>
+  return `${lead}<table><thead><tr>${headers.map(label => `<th scope="col">${label}</th>`).join("")}</tr></thead>
     <tbody>${body}</tbody></table>
     <p><label for="release-picker">Inspect release</label> <select id="release-picker">${options}</select></p>`;
 }
@@ -122,29 +191,25 @@ async function loadReleases(requestedPage) {
     const reading = await fetchJson(`${API}?page=${requestedPage}`);
     const {data} = reading;
     if (data.availability !== "ok") throw new Error("Releases unavailable");
+    const releases = sortReleasesNewestFirst(Array.isArray(data.releases) ? data.releases : []);
     page = requestedPage;
     byId("release-pages").hidden = page === 1 && !data.next_page;
     newer.disabled = page === 1;
     older.disabled = !data.next_page;
-    status.textContent = data.releases.length ? "" : "No published releases on this page.";
-    const nowClock = clockUtc();
-    const ageS = panelAgeSeconds(reading);
-    const ageEl = byId("release-age");
-    if (ageEl) {
-      ageEl.textContent = ageS !== null
-        ? `Snapshot ${plainAge(ageS)} · checked ${nowClock}`
-        : `Live read · checked ${nowClock}`;
-    }
+    status.textContent = releases.length ? "" : "No published releases on this page.";
+    lastReading = reading;
+    lastCheckedAt = Date.now();
+    paintReleaseAge(lastCheckedAt);
     const refreshEl = byId("last-refresh");
-    if (refreshEl) refreshEl.textContent = `Checked ${nowClock}`;
-    if (!data.releases.length) return;
+    if (refreshEl) refreshEl.textContent = `Checked ${clockUtc(lastCheckedAt)}`;
+    if (!releases.length) return;
     const listBox = byId("release-list");
-    listBox.innerHTML = showReleases(data.releases);
+    listBox.innerHTML = showReleases(releases);
     const picker = byId("release-picker");
-    if (data.releases.some(release => release.version === selected)) picker.value = selected;
+    if (releases.some(release => release.version === selected)) picker.value = selected;
     const selectRelease = () => {
       selected = picker.value;
-      const release = data.releases.find(item => item.version === selected);
+      const release = releases.find(item => item.version === selected) || releases[0];
       byId("pipeline").innerHTML = showPipeline(release);
       if (typeof listBox.querySelectorAll === "function") {
         for (const row of listBox.querySelectorAll("tbody tr")) {
@@ -182,6 +247,7 @@ async function loadReleases(requestedPage) {
     selectRelease();
     byId("release-detail").hidden = false;
   } catch {
+    lastReading = null;
     const ageEl = byId("release-age");
     if (ageEl) ageEl.textContent = "Unavailable";
     const refreshEl = byId("last-refresh");
@@ -195,6 +261,7 @@ async function loadReleases(requestedPage) {
 byId("refresh-releases").addEventListener("click", () => loadReleases(page));
 byId("newer").addEventListener("click", () => loadReleases(page - 1));
 byId("older").addEventListener("click", () => loadReleases(page + 1));
+if (typeof setInterval === "function") setInterval(() => paintReleaseAge(), 15000)?.unref?.();
 loadReleases(page);
 </script>
 </body>

@@ -219,3 +219,54 @@ checkPage().catch(error => { process.stderr.write(String(error)); process.exitCo
         capture_output=True, check=False, text=True, timeout=10,
     )
     assert browser_test.returncode == 0, browser_test.stderr
+
+
+def test_releases_page_plain_words_distinguishes_done_rehearsed_only_and_unknown() -> None:
+    """Defect class: Releases hides whether a release is installed, rehearsed only, or unknown,
+    orders older releases first, or displays unknown stages as done."""
+    html = (machinery_path("api/dashboards") / "releases.html").read_text(encoding="utf-8")
+    out = subprocess.run(
+        ["node", "-e", r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const machinery = require("./machinery.js");
+const html = fs.readFileSync(0, "utf8");
+const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("\nbyId(\"refresh-releases\")")[0];
+const api = new Function("Machinery", "document", script + "\nreturn {sortReleasesNewestFirst, summarizeRelease, showReleases, showPipeline};")(
+  machinery, {getElementById: () => null},
+);
+const stage = state => ({state, time: null, link: null});
+const releases = api.sortReleasesNewestFirst([
+  {version: "0.1.110", published_at: "2026-12-08T10:00:00Z", contract_canary: {}, stages: {
+    cut: stage("done"), infra_pin_pr: stage("unknown"), product_adopt_pr: stage("done"), post_release_pr: stage("done"),
+    rehearsal_accepted: stage("unknown"), rehearsal_run: stage("unknown"), installed: stage("unknown"),
+  }},
+  {version: "0.1.112", published_at: "2026-12-10T10:00:00Z", contract_canary: {}, stages: {
+    cut: stage("done"), infra_pin_pr: stage("unknown"), product_adopt_pr: stage("done"), post_release_pr: stage("done"),
+    rehearsal_accepted: stage("done"), rehearsal_run: stage("done"), installed: stage("done"),
+  }},
+  {version: "0.1.111", published_at: "2026-12-09T10:00:00Z", contract_canary: {}, stages: {
+    cut: stage("done"), infra_pin_pr: stage("unknown"), product_adopt_pr: stage("done"), post_release_pr: stage("done"),
+    rehearsal_accepted: stage("done"), rehearsal_run: stage("done"), installed: stage("unknown"),
+  }},
+]);
+assert.deepEqual(releases.map(r => r.version), ["0.1.112", "0.1.111", "0.1.110"]);
+const listHtml = api.showReleases(releases);
+assert.match(listHtml, /Newest release v0\.1\.112: Installed on main host\./);
+assert.match(listHtml, /Rehearsed only \(install not known\)/);
+assert.match(listHtml, /Published \(rehearsal and install not known\)/);
+assert.match(listHtml, /Not known:.*Installed/);
+assert.ok(listHtml.indexOf("v0.1.112") < listHtml.indexOf("v0.1.111"));
+assert.ok(listHtml.indexOf("v0.1.111") < listHtml.indexOf("v0.1.110"));
+const failedInstall = api.summarizeRelease({version: "0.1.2", stages: {cut: stage("done"), rehearsal_run: stage("done"), installed: stage("failed")}});
+assert.equal(failedInstall.status, "Install failed on main host");
+assert.equal(failedInstall.tone, "bad");
+const bogus = api.summarizeRelease({version: "0.1.1", stages: {cut: {state: "bogus"}}});
+assert.equal(bogus.status, "Publication not known");
+assert.equal(bogus.tone, "warn");
+assert.doesNotMatch(api.showPipeline(releases[1]), /Installed on the main host<\/td><td[^>]*class="ok"/);
+"""],
+        cwd=machinery_path("api/dashboards"), input=html,
+        capture_output=True, check=False, text=True, timeout=10,
+    )
+    assert out.returncode == 0, out.stderr

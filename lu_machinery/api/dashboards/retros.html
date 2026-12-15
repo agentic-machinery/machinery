@@ -7,6 +7,15 @@
 <link rel="icon" href="data:,">
 <script src="/machinery.js"></script>
 <link rel="stylesheet" href="/machinery.css">
+<style>
+  .retro-lead { border-left: 4px solid var(--line); padding: 6px 12px; margin: 0 0 12px; background: var(--bg); color: var(--fg); }
+  .retro-lead.ok { border-left-color: var(--ok); } .retro-lead.warn { border-left-color: var(--warn); }
+  .retro-fold summary { font-weight: 600; color: var(--link); cursor: pointer; }
+  .cell-val, a { overflow-wrap: anywhere; }
+  .retro-line { display: block; }
+  @media (max-width: 640px) { .stacked td:first-child { display: block; } }
+  @media (min-width: 641px) { #retros td:nth-child(2), #retros td:nth-child(3), #retros td:last-child { white-space: nowrap; } }
+</style>
 </head>
 <body>
 <a class="skip" href="#main">Skip to main content</a>
@@ -31,7 +40,7 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
-  <section class="wide" id="retros">
+  <section class="wide stacked" id="retros">
     <h2>Weekly retros <span class="age" id="retros-age">Loading…</span></h2>
     <p id="retros-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="retros-content">Loading…</div>
@@ -50,14 +59,20 @@ const STATUS_LABELS = {
   rejected: "rejected",
   carried_over: "carried over",
 };
-const STATUS_CLASSES = {done: "ok", not_started: "warn", carried_over: "warn", rejected: "muted"};
+const STATUS_CLASSES = {done: "ok", not_started: "warn", carried_over: "warn", slotted: "warn", in_progress: "warn", rejected: "muted"};
+const OPEN_PRIORITY = {not_started: 0, carried_over: 1, slotted: 2, in_progress: 3};
+const CLOSED_STATUSES = new Set(["done", "rejected"]);
+
+function sortRetrosNewestFirst(retros) {
+  return [...retros].sort((a, b) => String(b?.date || "").localeCompare(String(a?.date || "")));
+}
 
 function statusList(data) {
   return Array.isArray(data?.statuses) ? data.statuses.filter(name => typeof name === "string") : Object.keys(STATUS_LABELS);
 }
 
 function statusLabel(name) {
-  return STATUS_LABELS[name] || String(name).replaceAll("_", " ");
+  return STATUS_LABELS[name] || String(name || "unknown").replaceAll("_", " ");
 }
 
 function reasonText(value) {
@@ -72,7 +87,7 @@ function requestedDate() {
 // One reading: the list, then the selected retro (the requested date, else the newest).
 async function fetchRetros(url) {
   const list = await fetchJson(url);
-  const retros = Array.isArray(list.data.retros) ? list.data.retros : [];
+  const retros = sortRetrosNewestFirst(Array.isArray(list.data.retros) ? list.data.retros : []);
   const selected = requestedDate() || (retros[0] && typeof retros[0].date === "string" ? retros[0].date : null);
   let detail = null;
   let detailError = null;
@@ -87,7 +102,7 @@ async function fetchRetros(url) {
             : "the retro could not be read";
     }
   }
-  return {...list, data: {...list.data, selected, detail, detailError}};
+  return {...list, data: {...list.data, retros, selected, detail, detailError}};
 }
 
 // Absent ledger, invalid ledger and unreadable ledger each say so; none reads as an empty list.
@@ -97,27 +112,36 @@ function ledgerState(decisions) {
   return `unavailable (${reasonText(decisions?.reason)})`;
 }
 
-function decisionsCell(decisions) {
-  if (decisions?.status === "ok") return text(`${decisions.total} decision${decisions.total === 1 ? "" : "s"}`);
-  return text(ledgerState(decisions), "warn");
-}
-
-function countCells(decisions, statuses) {
-  return statuses.map(name => decisions?.status === "ok" && decisions.summary && Number.isSafeInteger(decisions.summary[name])
-    ? text(String(decisions.summary[name]), "num")
-    : text(null, "muted"));
+function retroDecisionSummary(decisions, statuses) {
+  if (decisions?.status !== "ok") return {text: `Unknown — ${ledgerState(decisions)}`, tone: "warn"};
+  const summary = decisions.summary && typeof decisions.summary === "object" ? decisions.summary : null;
+  if (!summary || !Number.isSafeInteger(decisions.total) || decisions.total < 0) return {text: "Unknown — decision counts unreadable", tone: "warn"};
+  if (decisions.total === 0) return {text: "No decisions recorded", tone: "muted"};
+  const openParts = [], closedParts = [];
+  let openTotal = 0, closedTotal = 0;
+  for (const name of statuses) {
+    const count = summary[name];
+    if (!Number.isSafeInteger(count) || count < 0) return {text: `${decisions.total} decisions (some status counts unknown)`, tone: "warn"};
+    if (CLOSED_STATUSES.has(name)) { closedTotal += count; if (count > 0) closedParts.push(`${count} ${statusLabel(name)}`); }
+    else { openTotal += count; if (count > 0) openParts.push(`${count} ${statusLabel(name)}`); }
+  }
+  if (openTotal > 0) return {text: `${openTotal} of ${decisions.total} open (${openParts.join(", ")})${closedParts.length ? ` · ${closedParts.join(", ")}` : ""}`, tone: "warn"};
+  return closedTotal === decisions.total
+    ? {text: `All ${decisions.total} closed (${closedParts.join(", ")})`, tone: "ok"}
+    : {text: `${decisions.total} decisions (status breakdown unknown)`, tone: "warn"};
 }
 
 function renderOverview(data, statuses) {
-  const rows = data.retros.map(retro => {
+  const rows = sortRetrosNewestFirst(data.retros).map(retro => {
     const date = escapeHtml(retro.date);
     const link = `<a href="?date=${encodeURIComponent(retro.date)}"${retro.date === data.selected ? ' aria-current="true"' : ""}>${date}</a>`;
     const docCell = Array.isArray(retro.documents)
       ? text(String(retro.documents.length), "num")
       : text("unknown", "muted");
-    return [td(link), docCell, decisionsCell(retro.decisions), ...countCells(retro.decisions, statuses)];
+    const summary = retroDecisionSummary(retro.decisions, statuses);
+    return [td(link), docCell, text(summary.text, summary.tone)];
   });
-  return table(["Retro", "Documents", "Decisions", ...statuses.map(statusLabel)], rows);
+  return table(["Retro", "Documents", "Decisions"], rows, true);
 }
 
 function linkOrText(label, url) {
@@ -134,35 +158,54 @@ function renderDocuments(retro) {
   return `<h4>Documents</h4><ul>${items}</ul>${more}`;
 }
 
-function renderSummary(decisions, statuses) {
-  const parts = statuses.map(name => `${decisions.summary?.[name] ?? "?"} ${escapeHtml(statusLabel(name))}`);
-  return `<p><strong>${escapeHtml(String(decisions.total))} decision${decisions.total === 1 ? "" : "s"}</strong>: ${parts.join(", ")}.</p>`;
+function renderDecisionRows(list) {
+  const stack = items => items.length ? items.map(item => `<span class="retro-line">${item}</span>`).join("") : "—";
+  return table(["Decision", "Status", "Owner", "Scope & issues", "Reason & evidence", "Updated"], list.map(row => {
+    const issues = (Array.isArray(row.issues) ? row.issues : []).map(issue => linkOrText(issue.ref, issue.url)).join(", ");
+    const ev = (Array.isArray(row.evidence) ? row.evidence : []).map(item => linkOrText(item.text, item.url));
+    return [
+      td(`<span class="cell-val"><strong>${escapeHtml(row.id || "—")}</strong>: ${escapeHtml(row.change || "Description unknown")}</span>`),
+      text(statusLabel(row.status), STATUS_CLASSES[row.status] || "warn"),
+      text(row.owner),
+      td(`<span class="cell-val">${stack([...[row.repo, row.milestone].filter(Boolean).map(escapeHtml), ...(issues ? [issues] : [])])}</span>`),
+      td(`<span class="cell-val">${stack([...(row.status_reason ? [escapeHtml(row.status_reason)] : []), ...ev])}</span>`),
+      text(row.updated, "num"),
+    ];
+  }), true);
 }
 
-function renderDecisions(decisions, statuses) {
+function renderDecisions(decisions) {
   if (decisions?.status !== "ok") {
-    if (decisions?.reason === "decisions_missing") {
-      return '<p class="warn">No decision ledger yet. Delivery status is unknown, not empty.</p>';
-    }
-    const detail = decisions?.detail ? `: ${escapeHtml(decisions.detail)}` : "";
-    return `<p class="warn">Decision ledger ${escapeHtml(ledgerState(decisions))}${detail}. Delivery status is unknown, not empty.</p>`;
+    const detail = decisions?.detail && decisions?.reason !== "decisions_missing" ? `: ${escapeHtml(decisions.detail)}` : "";
+    return `<p class="warn">${decisions?.reason === "decisions_missing" ? "No decision ledger yet" : `Decision ledger ${escapeHtml(ledgerState(decisions))}${detail}`}. Delivery status is unknown, not empty — never counted as done.</p>`;
   }
-  const rows = (Array.isArray(decisions.rows) ? decisions.rows : []).map(row => [
-    text(row.id),
-    text(row.change),
-    text(row.repo),
-    text(row.milestone, row.milestone ? "" : "muted"),
-    td((Array.isArray(row.issues) ? row.issues : []).map(issue => linkOrText(issue.ref, issue.url)).join(", ") || "—"),
-    text(row.owner),
-    text(statusLabel(row.status), STATUS_CLASSES[row.status] || ""),
-    text(row.status_reason, row.status_reason ? "" : "muted"),
-    td((Array.isArray(row.evidence) ? row.evidence : []).map(item => linkOrText(item.text, item.url)).join("<br>") || "—"),
-    text(row.updated, "num"),
-  ]);
-  const body = rows.length
-    ? table(["ID", "Change", "Repository", "Milestone", "Issues", "Owner", "Status", "Reason", "Evidence", "Updated"], rows, true)
-    : '<p class="muted">This retro recorded no decisions.</p>';
-  return renderSummary(decisions, statuses) + body;
+  const allRows = Array.isArray(decisions.rows) ? decisions.rows : [];
+  if (!allRows.length) return decisions.total === 0 ? '<p class="muted">This retro recorded no decisions.</p>' : '<p class="warn">Decision rows are unavailable (delivery status unknown).</p>';
+  const openRows = allRows.filter(r => !CLOSED_STATUSES.has(r?.status))
+    .sort((a, b) => (OPEN_PRIORITY[a?.status] ?? 4) - (OPEN_PRIORITY[b?.status] ?? 4) || String(a?.id || "").localeCompare(String(b?.id || "")));
+  const closedRows = allRows.filter(r => CLOSED_STATUSES.has(r?.status))
+    .sort((a, b) => (a?.status === "done" ? 0 : 1) - (b?.status === "done" ? 0 : 1) || String(a?.id || "").localeCompare(String(b?.id || "")));
+  const incomplete = !Number.isSafeInteger(decisions.total) || allRows.length < decisions.total;
+  const openBlock = openRows.length
+    ? `<h4>Open decisions still missing delivery (${openRows.length})</h4>${renderDecisionRows(openRows)}`
+    : incomplete ? '<p class="warn">Some decision rows are missing; open status is unknown.</p>'
+    : '<p class="ok">No open decisions remain in this retro.</p>';
+  const closedBlock = closedRows.length
+    ? `<details class="retro-fold"${openRows.length ? "" : " open"}><summary>Completed and closed decisions (${closedRows.length})</summary>${renderDecisionRows(closedRows)}</details>`
+    : "";
+  return openBlock + closedBlock;
+}
+
+function renderLead(data, statuses) {
+  const missing = sortRetrosNewestFirst(data.retros).filter(r => r.decisions?.status !== "ok");
+  const retro = data.detail?.status === "ok" ? data.detail.retro : null;
+  const s = retro ? retroDecisionSummary(retro.decisions, statuses) : null;
+  const headline = data.detailError ? `Retro ${data.selected}: unavailable (${data.detailError}).`
+    : retro ? `Retro ${retro.date}: ${s.text}.` : `Retro ${data.selected}: status unknown (${reasonText(data.detail?.reason)}).`;
+  const missingNote = missing.length
+    ? `<p class="warn">Missing or unreadable decision ledger: ${escapeHtml(missing.map(r => `${r.date} (${ledgerState(r.decisions)})`).join("; "))}. Unknown is never shown as done.</p>` : "";
+  const leadTone = missing.length ? "warn" : s?.tone === "ok" ? "ok" : s?.tone === "muted" ? "" : "warn";
+  return `<div class="retro-lead ${leadTone}"><p><strong>${escapeHtml(headline)}</strong></p>${missingNote}</div>`;
 }
 
 function renderDetail(data, statuses) {
@@ -171,7 +214,9 @@ function renderDetail(data, statuses) {
   if (data.detailError) return heading + `<p class="warn">Retro unavailable: ${escapeHtml(data.detailError)}.</p>`;
   const retro = data.detail?.retro;
   if (data.detail?.status !== "ok" || !retro) return heading + unknown(data.detail?.reason);
-  return heading + renderDocuments(retro) + "<h4>Decisions</h4>" + renderDecisions(retro.decisions, statuses);
+  const docCount = Array.isArray(retro.documents) ? String(retro.documents.length) : "unknown";
+  const docsFold = `<details class="retro-fold"><summary>Retro documents (${escapeHtml(docCount)})</summary>${renderDocuments(retro)}</details>`;
+  return heading + renderDecisions(retro.decisions, statuses) + docsFold;
 }
 
 function renderRetros(data) {
@@ -181,7 +226,10 @@ function renderRetros(data) {
   if (!data.retros.length) return '<p class="muted">No retro folders are recorded yet.</p>';
   const statuses = statusList(data);
   const truncated = data.truncated ? '<p class="warn">Older retros exist than are listed.</p>' : "";
-  return renderOverview(data, statuses) + truncated + renderDetail(data, statuses);
+  if (data.selected) {
+    return renderLead(data, statuses) + renderDetail(data, statuses) + "<h3>All weekly retros</h3>" + renderOverview(data, statuses) + truncated;
+  }
+  return renderOverview(data, statuses) + truncated;
 }
 
 const PANELS = [
