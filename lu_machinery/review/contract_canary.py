@@ -38,7 +38,7 @@ from lu_machinery import host_context, state_paths
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.git_credentials import SELECTOR_ENV, repository_registry
 from lu_machinery.common.repo_root import MACHINERY_ENV_VARS, STATE_ROOT_ENV
-from lu_machinery.config_layer import CONFIG_DIR_ENV, load_config_data
+from lu_machinery.config_layer import CONFIG_DIR_ENV, load_config_data, packaged_config_path
 
 # The machinery package's directory name, which a change lists its files under, from this module's
 # unresolved location: a symlinked package keeps its checkout name, and a short import spelling
@@ -684,7 +684,10 @@ def run(args: argparse.Namespace) -> int:
     if set(routes) != set(_RUN_MODELS):
         raise CanaryError("required routes changed; update the supported canary model map before running")
     config_env = {**env, CONFIG_DIR_ENV: inherited[CONFIG_DIR_ENV]} if CONFIG_DIR_ENV in inherited else env
-    plan = configured_canary_plan(_RUN_MODELS, env=config_env)
+    # Like release preflight, a dry run inspects an explicit base so a retained
+    # runtime snapshot cannot hide a malformed account override.
+    accounts_path = packaged_config_path(ACCOUNTS_CONFIG) if args.dry_run else None
+    plan = configured_canary_plan(_RUN_MODELS, base_path=accounts_path, env=config_env)
     wheelhouse = os.environ.get(WHEELHOUSE_ENV, "")
     if wheelhouse and not (os.path.isabs(wheelhouse) and os.path.isdir(wheelhouse)):
         raise CanaryError(f"{WHEELHOUSE_ENV} must be the absolute path of an existing wheelhouse directory")
