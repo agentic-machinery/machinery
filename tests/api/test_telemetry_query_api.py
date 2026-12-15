@@ -2239,15 +2239,16 @@ assert.match(agedHtml, /data-token-state="stale"/);
 assert.match(agedHtml, /This page's reading is old; select Refresh/);
 assert.match(agedHtml, /Cost:<\/b> unknown/);
 
-// 3b. Truncated refused list shows notice unfiltered and 'at least' under a project filter (F5).
+// 3b. Truncated refused list explains its real sort order (not started first, tries, newest) and qualifies filtered counts (F5, B).
 const truncDoc = structuredClone(staleDoc);
 truncDoc.result.monitor.refused_tasks_total = 264;
 const truncUnfiltered = ui.renderErrors(truncDoc, null, null, null);
-assert.match(truncUnfiltered, /Showing 2 of 264 refused tasks/);
+assert.match(truncUnfiltered, /Showing 2 of 264 refused tasks \(not started first, then most tries, then newest\); tasks that started later, had fewer tries, or were older are omitted\./);
+assert.doesNotMatch(truncUnfiltered, /Showing 2 of 264 refused tasks; older items are omitted/);
 ui.state.projectFilter = 'machinery';
 const truncFiltered = ui.renderErrors(truncDoc, null, null, null);
 assert.match(truncFiltered, /at least 1/);
-assert.match(truncFiltered, /Filtered from the newest 2 of 264 refused tasks/);
+assert.match(truncFiltered, /Filtered from the first 2 of 264 refused tasks \(not started first, then most tries, then newest\); tasks that started later, had fewer tries, or were older may be omitted\./);
 ui.state.projectFilter = '';
 
 // 4. Genuine zero failed work with complete log renders plain positive lead; incomplete log qualifies it as observed.
@@ -2282,3 +2283,136 @@ assert.match(ui.renderChips(), /3<\/b> failed work/);
         timeout=30,
     )
     assert ran.returncode == 0, ran.stdout + ran.stderr
+
+
+def test_telemetry_titles_from_stored_planning_milestones_and_prs_withhold_private_and_hidden(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: Telemetry omits stored issue/PR titles from milestones, planning, or PR caches,
+    triggers a GitHub call on read, or leaks private/hidden issue or PR titles."""
+    from lu_machinery.api import config as api_config
+    from lu_machinery.api import planning
+    from lu_machinery.orchestration import fleet_repos
+
+    repos = {
+        **fixtures.REPOS,
+        "hid": replace(fixtures.REPOS["pub"], key="hid", github="example-org/hid", local_name="hid"),
+    }
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: repos)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    monkeypatch.setattr(telemetry_query, "_now", lambda: NOW)
+
+    context = fixture_context(tmp_path)
+    bs = context.roots.batch_state_dir
+    (bs / "tasks").mkdir(parents=True, exist_ok=True)
+    t0 = NOW - timedelta(hours=1)
+    cases = [
+        ("t-ms-iss", "pub", "example-org/pub#501", None),
+        ("t-plan-iss", "pub", "example-org/pub#502", None),
+        ("t-notitle-iss", "pub", "example-org/pub#503", None),
+        ("t-open-pr", "pub", None, 801),
+        ("t-landed-pr", "pub", None, 802),
+        ("t-notitle-pr", "pub", None, 803),
+        ("t-priv-iss", "priv", "example-org/priv#901", None),
+        ("t-hid-iss", "hid", "example-org/hid#902", None),
+    ]
+    for idx, (tid, repo, ticket, pr_num) in enumerate(cases):
+        ev = emit_mod.settlement_event({
+            "task_id": tid, "run_nonce": f"a{idx}" * 16, "repo": repo, "status": "failed",
+            "finished_at": (t0 + timedelta(minutes=idx)).isoformat(),
+            **({"ticket": ticket} if ticket else {}), **({"pr": pr_num} if pr_num else {}),
+        }, now=t0 + timedelta(minutes=idx), repos=repos)
+        fixtures._append(bs, ev, t0 + timedelta(minutes=idx))
+
+    mp = api_config.MonitorProjects(
+        named={"pub": fleet_repos.MonitorProject(key="pb", name="Public App", accent="#4198db", sources=("milestones",), order=10)},
+        hidden=frozenset({"hid"}), hidden_slugs=frozenset({"example-org/hid"}),
+        active_slugs={"pub": "example-org/pub"},
+        aggregate_keys={"pub": "private-1", "priv": "private-2", "hid": "private-3"},
+    )
+    monkeypatch.setattr(telemetry_router, "_MONITOR_PROJECTS", lambda: mp)
+    monkeypatch.setattr(telemetry_router.git_hygiene_router, "confirmed_public_by_key",
+                        lambda _ctx: frozenset({("pub", "example-org/pub"), ("hid", "example-org/hid")}))
+
+    def fail_github(*_a, **_kw):
+        pytest.fail("Telemetry title lookup must never call GitHub")
+
+    monkeypatch.setattr(planning, "collect_issues", fail_github)
+    snap = planning.IssueSnapshot(
+        public=frozenset({"example-org/pub", "example-org/hid"}), aliases={},
+        issues={
+            ("example-org/pub", 502): planning.Issue("Title from planning cache", ""),
+            ("example-org/hid", 902): planning.Issue("HIDDEN_PLAN_SECRET", ""),
+            ("example-org/priv", 901): planning.Issue("PRIV_PLAN_SECRET", ""),
+        },
+        dependencies={}, unresolved=frozenset(), repositories_read=3,
+        key_by_slug={"example-org/pub": "pub", "example-org/hid": "hid", "example-org/priv": "priv"},
+    )
+
+    def assert_false(flag: bool) -> None:
+        assert flag is False, "cache-only reader must pass schedule=False"
+
+    monkeypatch.setattr(planning, "_cached", lambda _ctx, name, _i, _c, schedule=True: (
+        assert_false(schedule) or (snap, 5.0) if name == "issues" else None
+    ))
+
+    def fake_ms(_ctx, *, schedule_refresh: bool = True):
+        assert schedule_refresh is False
+        return {
+            "repositories": [
+                {"key": "pub", "repository": "example-org/pub", "private": False, "milestones": [
+                    {"issues": [{"number": 501, "title": "Title from milestones cache"}]},
+                ]},
+                {"key": "hid", "repository": "example-org/hid", "private": False, "milestones": [
+                    {"issues": [{"number": 902, "title": "HIDDEN_MS_SECRET"}]},
+                ]},
+                {"key": "priv", "repository": "example-org/priv", "private": True, "milestones": [
+                    {"issues": [{"number": 901, "title": "PRIV_MS_SECRET"}]},
+                ]},
+            ],
+            "history": {"repositories": [
+                {"key": "pub", "repository": "example-org/pub", "private": False, "landed_recently": [
+                    {"number": 802, "title": "Merged PR from history", "url": "https://github.com/example-org/pub/pull/802"},
+                ]},
+            ]},
+        }
+
+    def fake_prs(_ctx, *, schedule_refresh: bool = True):
+        assert schedule_refresh is False
+        return ({
+            "repositories": [
+                {"key": "pub", "repository": "example-org/pub", "private": False, "pull_requests": [
+                    {"number": 801, "title": "Open PR from snapshot", "url": "https://github.com/example-org/pub/pull/801"},
+                ]},
+                {"key": "hid", "repository": "example-org/hid", "private": False, "pull_requests": [
+                    {"number": 902, "title": "HIDDEN_PR_SECRET", "url": "https://github.com/example-org/hid/pull/902"},
+                ]},
+            ],
+        }, 5.0)
+
+    monkeypatch.setattr(telemetry_router, "_STORED_MILESTONES", fake_ms)
+    monkeypatch.setattr(telemetry_router, "_STORED_PULL_REQUESTS", fake_prs)
+    monkeypatch.setattr(telemetry_router, "_CACHED_TOKEN_SNAPSHOT", lambda _ctx, **_kw: None)
+    monkeypatch.setattr(telemetry_router, "_STORED_ALERTS", lambda _ctx: {"status": "ok", "observed_at": NOW.isoformat(), "alerts": []})
+
+    app = create_app(context, lifespan=_no_lifespan, product=ProductContribution())
+    with _client(app) as trusted:
+        res = trusted.get("/api/telemetry/v1/errors", params={"hours": 24, "view": "monitor"})
+        assert res.status_code == 200
+        raw = res.text
+        for secret in ("HIDDEN_PLAN_SECRET", "PRIV_PLAN_SECRET", "HIDDEN_MS_SECRET", "PRIV_MS_SECRET", "HIDDEN_PR_SECRET"):
+            assert secret not in raw
+        rows = res.json()["result"]["monitor"]["failed_work"]
+        by_tid = {r["drill"].get("task_id"): r for r in rows if r["drill"].get("task_id")}
+        assert by_tid["t-ms-iss"]["work_summary"] == "Title from milestones cache"
+        assert by_tid["t-ms-iss"]["work_link"] == {"label": "#501", "url": "https://github.com/example-org/pub/issues/501"}
+        assert by_tid["t-plan-iss"]["work_summary"] == "Title from planning cache"
+        assert by_tid["t-notitle-iss"]["work_summary"] == "issue #503"
+        assert by_tid["t-open-pr"]["work_summary"] == "Open PR from snapshot"
+        assert by_tid["t-open-pr"]["work_link"] == {"label": "PR #801", "url": "https://github.com/example-org/pub/pull/801"}
+        assert by_tid["t-landed-pr"]["work_summary"] == "Merged PR from history"
+        assert by_tid["t-notitle-pr"]["work_summary"] == "PR #803"
+        assert by_tid["t-priv-iss"]["work_summary"] == "Private work item (details withheld)"
+        assert by_tid["t-priv-iss"]["work_link"] is None
+        withheld = [r for r in rows if r["project"]["status"] == "withheld"]
+        assert len(withheld) == 1 and withheld[0]["work_link"] is None
