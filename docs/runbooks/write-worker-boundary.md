@@ -38,13 +38,16 @@ Test path: tests/test_reader.py
   additions with `New path` and removals with `Delete path`. A rename takes both. The
   dispatcher checks the planned Git tree, including symlinks and submodules. Include
   matching tests, generated outputs, the test manifest for test additions or removals,
-  and the packaging and release registries for shared resources. A declaration never grants ownership.
+  and the packaging and release registries for shared resources. Tracked route names
+  with brackets are literal. A declaration never grants ownership.
 * Use `Full-send`, `Full-stop`, a `Delivery` field or a publish branch. Continuing a PR
   requires its branch. For read-only file requests specify inline delivery in the reply
   or a task artifact destination. Stage inputs in the receiving task's `.inputs`
   directory on the main server. Isolated attempts use their own input contract.
 * Use the resolver's profile and risk names in review instructions. A review dispatch
-  must qualify on its actual route and account. A pin stays explicit or admission refuses it.
+  must qualify on its actual route and account. A read-only `--branch` names a change
+  for review. Use `--pinned-head` without `--branch` for advisory or reconnaissance
+  work at a commit. A pin stays explicit or admission refuses it.
 * Omit standard clauses. Dispatch appends them from `brief_clauses.yaml` before hashing
   a structured write. Changed or repeated markers are errors. Legacy free-form prompts
   keep their existing delivery and scope conventions.

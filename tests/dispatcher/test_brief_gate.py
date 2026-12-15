@@ -35,7 +35,8 @@ def tree(tmp_path):
     tmp_path.mkdir()
     run_git(tmp_path, "init", "-q", "-b", "main")
     for item in ("MANIFEST.in", "tests/machinery_tests.txt", "lu_machinery/agent_deploy/release.v1.json",
-                 "agents_extensions/shared/rules/existing.md", "src/parser.py", "tests/src/test_parser.py"):
+                 "agents_extensions/shared/rules/existing.md", "src/parser.py", "tests/src/test_parser.py",
+                 "pages/[slug].astro", "pages/s.astro"):
         file = tmp_path / item
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text("fixture")
@@ -286,3 +287,49 @@ def test_unregistered_test_change_would_stop_collection_before_any_shard_runs(tr
         ("brief_scope_incomplete", "missing --owned-path tests/machinery_tests.txt")
     ]
     assert evaluate(tree, text, path, "tests/machinery_tests.txt") == []
+
+
+@pytest.mark.parametrize("text", [
+    "## Input contract\nGET /api/orient\n/metrics\n| cold / warm | driver / worker |",
+    "## Inputs\nGET /api/orient and driver / worker",
+    "Fix how --risk is parsed in the reader.",
+    "--review-profile is the option the reader should display.",
+    "Document what --review-profile means.",
+    "Risk: this change touches a shared reader.",
+    "Deliver a ranked list of findings with evidence.",
+    "Deliverable: a short summary.",
+    "The earlier commit was signed with\nX-Agent: codex/author",
+    "Compare the emoji 👩‍💻 and its description.",
+    "> Inputs: /outside/old\n> Review: risk wrong, profile other",
+    "```text\nInputs: /outside/data\nDeliver file.txt\nReview: --risk bad\n```",
+])
+def test_read_only_prose_and_quoted_examples_do_not_become_brief_directives(tmp_path, text):
+    _, result = inspect(tmp_path, text, mode="read-only")
+    assert result.refusals == [] and result.prompt == text
+
+
+def test_quoted_instructions_do_not_change_a_freeform_job_or_grant_missing_paths(tree):
+    text = "Examine this example.\n```text\nX-Agent: codex/other\nNew path: absent\n- NO-TMUX: demo\n```"
+    assert not inspect(tree[0], text)[1].structured_write
+    assert [code for code, _ in evaluate(tree, BRIEF + text, "absent")] == ["brief_path_missing"]
+
+
+def test_bracketed_route_is_literal_and_cannot_cover_a_different_file(tree):
+    route = "pages/[slug].astro"
+    assert evaluate(tree, BRIEF, route) == []
+    assert evaluate(tree, BRIEF + f"Delete path: {route}", route) == []
+    assert evaluate(tree, BRIEF + "New path: pages/[...topic].astro", "pages/[...topic].astro") == []
+    assert "brief_path_invalid" in dict(evaluate(tree, BRIEF, "pages/[absent].astro"))
+    assert "brief_scope_incomplete" in dict(evaluate(tree, BRIEF + "Test path: pages/s.astro", route))
+
+
+@pytest.mark.parametrize("text", [
+    "dispatch --risk invalid", "resolve-reviewer --risk invalid", "Review: risk invalid", "Risk: invalid",
+])
+def test_invalid_risk_in_an_actual_directive_is_not_mistaken_for_prose(tmp_path, text):
+    assert "brief_review_risk_invalid" in dict(inspect(tmp_path, text, mode="read-only")[1].refusals)
+
+
+def test_format_character_cannot_hide_a_field_name_or_a_path_component(tmp_path):
+    _, result = inspect(tmp_path, "X-Age\u200dnt: codex/other", "--owned-path", "notes\u200d.md")
+    assert set(dict(result.refusals)) == {"brief_text_invalid", "brief_path_invalid"}

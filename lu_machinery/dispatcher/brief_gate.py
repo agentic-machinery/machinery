@@ -15,9 +15,10 @@ from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory
 from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.config_layer import ConfigLayerError, load_config_data
 from lu_machinery.dispatcher import git, placement
-from lu_machinery.guardrails.delegate_ownership import owned_path_matcher, path_is_owned, sanitize_for_display
+from lu_machinery.guardrails.delegate_ownership import owned_path_matcher, sanitize_for_display
 from lu_machinery.review.model_catalog import REVIEW_SELECTION_PROFILES, VALID_RISKS
 from lu_machinery.review.security_paths import is_security_sensitive_change
+from lu_machinery.review.verdict_parser import _without_code_fences
 from lu_machinery.state_paths import TASKS_PARTS
 
 if TYPE_CHECKING:
@@ -36,6 +37,7 @@ _REGISTRIES = ("MANIFEST.in", "lu_machinery/agent_deploy/release.v1.json")
 @dataclass
 class Result:
     prompt: str
+    instructions: str
     refusals: list[tuple[str, str]] = field(default_factory=list)
     appended: list[str] = field(default_factory=list)
     structured_write: bool = False
@@ -49,13 +51,21 @@ class Result:
             raise ValueError(" | ".join(f"{code}: {detail}" for code, detail in dict.fromkeys(self.refusals)))
 
 
-def _unsafe(text: str) -> bool:
-    return any(unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for char in text)
+def _unsafe(text: str, *, prose: bool = False) -> bool:
+    for i, char in enumerate(text):
+        # Emoji joiners in prose are visible as part of the composed symbol.
+        if (prose and char == "\u200d" and 0 < i < len(text) - 1
+                and (unicodedata.category(text[i - 1]) in {"So", "Sk"} or text[i - 1] == "\ufe0f")
+                and unicodedata.category(text[i + 1]) == "So"):
+            continue
+        if unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"}:
+            return True
+    return False
 
 
 def _literal(path: str) -> bool:
     return bool(path and path == path.strip() and not _unsafe(path)
-                and not any(c in path for c in "\\*?[]:")
+                and not any(c in path for c in "\\*?:")
                 and not {"", ".", "..", ".git"}.intersection(path.split("/")))
 
 
@@ -95,17 +105,23 @@ def _inputs(result: Result, args: Namespace, record_path: Path, mounts: frozense
     if args.mode == "read-only":
         # Host-only files are not visible through a read-only worker's mounts.
         in_inputs = False
-        for line in result.prompt.splitlines():
+        for line in result.instructions.splitlines():
             if line.startswith("#"):
-                in_inputs = bool(re.match(r"^#+ +inputs?\b", line, re.I))
+                in_inputs = bool(re.fullmatch(r"#+ +inputs?(?: +\([^)]*\))?:?\s*", line, re.I))
+                continue
             if in_inputs or re.match(r"^\s*[-*]?\s*inputs?:", line, re.I):
-                for token in line.split():
+                tokens = line.split()
+                for index, token in enumerate(tokens):
                     source = token.strip("()`'\",").removesuffix(".")
+                    if source == "/" or (index and tokens[index - 1].upper() in {
+                        "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "CONNECT", "TRACE",
+                    }):
+                        continue
                     if source.startswith(("/", "~/", "$HOME/")) and source not in mounts:
                         if _INPUT.fullmatch(source):
                             continue  # Validated against this task below.
                         result.refuse("brief_input_unreadable", "stage host inputs under this task's .inputs directory")
-    for ref in _INPUT.finditer(result.prompt):
+    for ref in _INPUT.finditer(result.instructions):
         # A bare filename with this suffix can also be a checksum manifest.
         if not ref["path"] and "/" not in ref["root"] and ref["root"] != root.name:
             continue
@@ -133,7 +149,7 @@ def _clauses(result: Result) -> None:
         result.refuse("brief_clause_invalid", "cannot load standard clauses")
         return
     seen = set()
-    for line in result.prompt.splitlines():
+    for line in result.instructions.splitlines():
         marker = re.match(r"^\s*(?:[-*#]+\s*)?([A-Za-z][A-Za-z-]+)(?:\s*\([^)]*\))?\s*:", line)
         if marker and (key := marker[1].upper()) in clauses:
             if key in seen or line[marker.end():].strip() != clauses[key]:
@@ -153,13 +169,15 @@ def _review_words(result: Result, args: Namespace) -> None:
         ("risk", "risk", VALID_RISKS, args.risk),
     ):
         words = [arg] if arg is not None else []
-        for line in result.prompt.splitlines():
-            prefix = rf"--{flag}\b"
-            if re.match(r"^\s*(?:[-*] )?(?:review:|risk:|profile:)", line, re.I) or re.search(
-                r"\brisk [\w-]+,? +profile\b", line, re.I
-            ):
-                prefix = rf"(?:{prefix}|\b{label}\b)"
-            words.extend(re.findall(rf"""{prefix}[ \t:=]+[`'"]?([\w-]+)""", line, re.I))
+        for line in result.instructions.splitlines():
+            if (re.match(r"^\s*(?:[-*] )?(?:review:|run +--)", line, re.I)
+                    or re.search(r"\b(?:dispatch|resolve-reviewer)\s+--", line, re.I)
+                    or re.fullmatch(r"\s*(?:--[\w-]+[ =][\w-]+\s*)+", line)):
+                words.extend(re.findall(rf"""--{flag}[ \t=]+[`'"]?([\w-]+)""", line, re.I))
+            if re.search(r"\b(?:risk [\w-]+,? +profile|profile [\w-]+,? +risk)\b", line, re.I):
+                words.extend(re.findall(rf"\b{label} +([\w-]+)", line, re.I))
+            elif single := re.fullmatch(rf"\s*(?:[-*] )?(?:review: +)?{label}[: ]+([\w-]+)\.?\s*", line, re.I):
+                words.append(single[1])
         for word in words:
             normalized = word.strip().casefold()
             if normalized not in values:
@@ -171,23 +189,25 @@ def _review_words(result: Result, args: Namespace) -> None:
 
 def inspect(args: Namespace, brief: str, agent: str, record_path: Path, *,
             mounts: frozenset[str] = frozenset()) -> Result:
-    result = Result(brief)
+    # Examples quoted for review are data, including any trailers and clauses they contain.
+    result = Result(brief, _without_code_fences(brief, keep_unclosed=False))
     fields: dict[str, list[str]] = {}
-    for key, value in _HEADER.findall(brief):
+    for key, value in _HEADER.findall(result.instructions):
         fields.setdefault(key.casefold(), []).append(value.strip())
-    full = _FULL.search(brief)
+    full = _FULL.search(result.instructions)
     result.structured_write = (
         args.mode == "workspace-write" and not getattr(args, "stream", None)
         and bool(fields or full or (args.task_card and args.owned_path))
     )
-    if _unsafe(brief.replace("\r\n", "").replace("\n", "").replace("\t", "")):
+    if _unsafe(brief.replace("\r\n", "").replace("\n", "").replace("\t", ""), prose=True):
         result.refuse("brief_text_invalid", "control or formatting character in prompt")
     for path in args.owned_path:
         if (_unsafe(path) or owned_path_matcher(path) is None
                 or (result.structured_write and not _literal(path.removesuffix("/")))):
             result.refuse("brief_path_invalid", f"invalid owned path {path!r}")
     task_id = record_path.stem
-    if (any(value != f"{agent}/{task_id}" for value in fields.get("x-agent", []))
+    if result.structured_write and (
+            any(value != f"{agent}/{task_id}" for value in fields.get("x-agent", []))
             or len(fields.get("x-agent", [])) > 1
             or any(value != task_id for value in fields.get("task-id", []))):
         result.refuse("brief_identity_mismatch", "X-Agent and Task-ID must match the dispatch agent and task id")
@@ -198,8 +218,10 @@ def inspect(args: Namespace, brief: str, agent: str, record_path: Path, *,
     if args.mode == "read-only" and not any(fields.get("delivery", [])):
         if "delivery" in fields:
             result.refuse("brief_delivery_missing", "name the reply or task artifacts as the destination")
-        for line in brief.splitlines():
-            if re.match(r"^\s*(?:[-*] )?deliver(?:ables?:| )", line, re.I) and not re.search(
+        for line in result.instructions.splitlines():
+            if not re.match(r"^\s*(?:[-*] )?deliver(?:ables?:| )", line, re.I):
+                continue
+            if re.search(r"\b(?:files?|directories|directory|folder|archive)\b|\w+\.\w{1,8}\b", line, re.I) and not re.search(
                 r"\b(?:artifacts?|inline|final (?:answer|message)|in (?:the |your )?reply)\b", line, re.I
             ):
                 result.refuse("brief_delivery_missing", "name the reply or task artifacts as the destination")
@@ -239,14 +261,14 @@ def check_scope(result: Result, args: Namespace, repo: Path, sha: str) -> None:
     deleted: set[str] = set()
     tests: set[str] = set()
     declarations = {"new path": new, "delete path": deleted, "test path": tests}
-    for name, value in _HEADER.findall(result.prompt):
+    for name, value in _HEADER.findall(result.instructions):
         if (kind := name.casefold()) in declarations:
             path = value.strip()
             if not _literal(path):
                 result.refuse("brief_path_invalid", f"invalid {kind} {path!r}")
             else:
                 declarations[kind].add(path)
-                if not path_is_owned(path, list(owned)):
+                if not any(path == claim or path.startswith(claim + "/") for claim in owned):
                     result.refuse("brief_scope_incomplete", f"missing --owned-path {path}")
     for path in sorted(new & deleted):
         result.refuse("brief_path_invalid", f"cannot add and delete the same path: {path}")
@@ -272,6 +294,10 @@ def check_scope(result: Result, args: Namespace, repo: Path, sha: str) -> None:
         if (modes.get(path) in {"120000", "160000"}
                 or any(modes.get(str(p), "040000") != "040000" for p in PurePosixPath(path).parents)):
             result.refuse("brief_path_invalid", f"symlink, submodule or non-directory component in {path}")
+        elif path not in modes and ("[" in path or "]" in path) and not (
+            path in new and re.fullmatch(r"(?:[^\[\]]|\[(?:\.\.\.)?\w+\])+\.[\w-]+", path)
+        ):
+            result.refuse("brief_path_invalid", f"unresolved bracket pattern: {path}")
         elif path not in modes and path not in new:
             result.refuse("brief_path_missing", f"{path} absent at start, declare New path if intentional")
         elif path in modes and path in new:
@@ -285,5 +311,5 @@ def check_scope(result: Result, args: Namespace, repo: Path, sha: str) -> None:
     if any(path.startswith("agents_extensions/shared/") for path in changed_names):
         required.update(set(_REGISTRIES).intersection(modes))
     for target in sorted(required):
-        if not path_is_owned(target, list(owned)):
+        if not any(target == claim or target.startswith(claim + "/") for claim in owned):
             result.refuse("brief_scope_incomplete", f"missing --owned-path {target}")
