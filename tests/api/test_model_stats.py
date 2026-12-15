@@ -5233,8 +5233,9 @@ def test_code_quality_leaderboard_excludes_ukrainian_content_prs(tmp_path):
 
 
 def test_branch_only_published_review_joins_explicit_pr_round_index(tmp_path):
-    """Defect class (F3 R2): a first-head rejection dispatched by branch only (no raw pr) and bound via
-    publication ledger is skipped by the round index, promoting the second-head approval to round 1."""
+    """Defect class (F3 R2 / #2527): a first-head rejection dispatched by branch only (no raw pr) and bound via
+    publication ledger is skipped by the round index and code-quality headline, promoting the second-head approval
+    to 100% first-round approval and 1.0 round/PR instead of 0% first-round approval and 2.0 rounds/PR."""
     batch_state, tasks = _state(tmp_path)
     # Round 1: branch-only review (no pr field on task record), published to PR #77 at head 1.
     _review(tasks, "rev-branch-r1", "incorrect", ["P1"], repo="machinery", pinned_head="a" * 40,
@@ -5250,15 +5251,60 @@ def test_branch_only_published_review_joins_explicit_pr_round_index(tmp_path):
             review_author_model="gpt-6.2-sol",
             started_at=(NOW - timedelta(hours=2)).isoformat(),
             finished_at=(NOW - timedelta(hours=1)).isoformat())
+    # Comparison PR #78: explicit-PR-only history (round 1 changes requested, round 2 approved).
+    _review(tasks, "rev-exp-r1", "incorrect", ["P1"], repo="machinery", pr=78, pinned_head="c" * 40,
+            agent="codex", model="gpt-6.2-sol", resolved_model="gpt-6.2-sol",
+            review_author_model="claude-sonnet-5-5",
+            started_at=(NOW - timedelta(hours=5)).isoformat(),
+            finished_at=(NOW - timedelta(hours=4)).isoformat())
+    _review(tasks, "rev-exp-r2", "correct", [], repo="machinery", pr=78, pinned_head="d" * 40,
+            agent="codex", model="gpt-6.2-sol", resolved_model="gpt-6.2-sol",
+            review_author_model="claude-sonnet-5-5",
+            started_at=(NOW - timedelta(hours=2)).isoformat(),
+            finished_at=(NOW - timedelta(hours=1)).isoformat())
+    # Second distinct branch-to-PR identity in another repo (public PR #402, claude-opus-5-5 authored).
+    _review(tasks, "rev-pub-branch-r1", "incorrect", ["P1"], repo="public", pinned_head="e" * 40,
+            agent="codex", model="gpt-6.2-sol", resolved_model="gpt-6.2-sol",
+            review_author_model="claude-opus-5-5",
+            started_at=(NOW - timedelta(hours=6)).isoformat(),
+            finished_at=(NOW - timedelta(hours=5)).isoformat())
+    _publish(batch_state, ("rev-pub-branch-r1", 402, "e" * 40, "CHANGES_REQUESTED"),
+             repository="learn-ukrainian/learn-ukrainian.github.io")
+    _review(tasks, "rev-pub-pr-r2", "correct", [], repo="public", pr=402, pinned_head="f" * 40,
+            agent="codex", model="gpt-6.2-sol", resolved_model="gpt-6.2-sol",
+            review_author_model="claude-opus-5-5",
+            started_at=(NOW - timedelta(hours=3)).isoformat(),
+            finished_at=(NOW - timedelta(hours=2)).isoformat())
     rows.backfill(tasks, batch_state)
     snap = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
     for view in ("windows", "page_windows"):
+        ql = snap[view]["7d"]["charts"]["quality_leaders"]
         pair = {
             (item["reviewer"], item["author"]): item
-            for item in snap[view]["7d"]["charts"]["quality_leaders"]["reviewer_refusals"]
+            for item in ql["reviewer_refusals"]
         }[("claude-opus-5-5", "gpt-6.2-sol")]
         assert pair["round_1"] == {"approved": 0, "changes_requested": 1, "blocked": 0}, view
         assert pair["round_2_plus"] == {"approved": 1, "changes_requested": 0, "blocked": 0}, view
+
+        code_by_model = {item["model"]: item for item in ql["code_writing"]}
+        # Both branch-to-PR histories give 1 PR, 0% first-round approval, and 2.0 rounds/PR in the headline.
+        for author in ("gpt-6.2-sol", "claude-opus-5-5"):
+            row = code_by_model[author]
+            assert row["prs"] == 1, (view, author, row)
+            assert row["first_round_approved"] == 0.0, (view, author, row)
+            assert row["rounds_per_pr"] == 2.0, (view, author, row)
+        # Explicit-PR-only comparison gives the exact same result in headline and legacy authors.
+        sonnet_head = code_by_model["claude-sonnet-5-5"]
+        assert (sonnet_head["prs"], sonnet_head["first_round_approved"], sonnet_head["rounds_per_pr"]) == (1, 0.0, 2.0), view
+
+        # Legacy authors cohort retains its explicit-PR-only baseline (AC-02 of #2527).
+        legacy_authors = {item["model"]: item for item in snap[view]["7d"]["authors"]}
+        assert legacy_authors["gpt-6.2-sol"]["prs"] == 1, view
+        assert legacy_authors["gpt-6.2-sol"]["first_round_approved"]["value"] == 1.0, view
+        assert legacy_authors["gpt-6.2-sol"]["rounds_per_pr"]["value"] == 1.0, view
+        assert legacy_authors["claude-sonnet-5-5"]["prs"] == 1, view
+        assert legacy_authors["claude-sonnet-5-5"]["first_round_approved"]["value"] == 0.0, view
+        assert legacy_authors["claude-sonnet-5-5"]["rounds_per_pr"]["value"] == 2.0, view
 
 
 def test_code_rework_excludes_legacy_public_merges_with_published_ukrainian_review(tmp_path):
@@ -6599,3 +6645,208 @@ def test_collection_and_refresh_keep_stat_validated_catalog_cache_and_reload_on_
         assert rows.retired_subscription_model("cache-retired-alias") is False
     finally:
         rows.refresh_readings()
+
+
+def test_content_quality_ranks_only_on_recorded_acceptance_and_labels_missing_evidence(tmp_path):
+    """Defect class (#2597 C): calling a model best at content from finished/merged delivery counts when no
+    content acceptance was recorded, or failing to state missing/low-sample acceptance with task counts."""
+    batch_state, tasks = _state(tmp_path)
+    # Model A (claude-opus-5-5): 15 completed & merged content writes, 0 published content PR reviews.
+    for i in range(15):
+        _record(tasks, f"cw-opus-{i}", repo="public", agent="claude", model="claude-opus-5-5",
+                resolved_model="claude-opus-5-5", research_task_family="curriculum",
+                mode="workspace-write", status="done", duration_s=180)
+    # Model B (gemini-4-neon): 2 content writes + 10 published Ukrainian content PR reviews (8 R1 approved).
+    for i in range(2):
+        _record(tasks, f"cw-neon-{i}", repo="public", agent="agy", model="gemini-4-neon-high",
+                resolved_model="gemini-4-neon-high", research_task_family="curriculum",
+                mode="workspace-write", status="done", duration_s=180)
+    for i in range(10):
+        pr_num = 800 + i
+        sha1 = f"{800 + i:040x}"
+        verdict = "correct" if i < 8 else "incorrect"
+        pub_verdict = "APPROVED" if i < 8 else "CHANGES_REQUESTED"
+        _review(tasks, f"uk-r1-{i}", verdict, [] if i < 8 else ["P1"], repo="public", pr=pr_num,
+                pinned_head=sha1, agent="codex", model="gpt-6.2-sol", resolved_model="gpt-6.2-sol",
+                effort="high", review_profile="ukrainian", review_risk="medium",
+                review_author_model="gemini-4-neon",
+                started_at=(NOW - timedelta(hours=10, minutes=i)).isoformat(),
+                finished_at=(NOW - timedelta(hours=9, minutes=i)).isoformat())
+        _publish(batch_state, (f"uk-r1-{i}", pr_num, sha1, pub_verdict),
+                 repository="learn-ukrainian/learn-ukrainian.github.io")
+        if i >= 8:
+            sha2 = f"{900 + i:040x}"
+            _review(tasks, f"uk-r2-{i}", "correct", [], repo="public", pr=pr_num,
+                    pinned_head=sha2, agent="codex", model="gpt-6.2-sol", resolved_model="gpt-6.2-sol",
+                    effort="high", review_profile="ukrainian", review_risk="medium",
+                    review_author_model="gemini-4-neon",
+                    started_at=(NOW - timedelta(hours=5, minutes=i)).isoformat(),
+                    finished_at=(NOW - timedelta(hours=4, minutes=i)).isoformat())
+            _publish(batch_state, (f"uk-r2-{i}", pr_num, sha2, "APPROVED"),
+                     repository="learn-ukrainian/learn-ukrainian.github.io")
+    rows.backfill(tasks, batch_state)
+    snap = stats.collect(
+        batch_state, tmp_path, NOW,
+        landing=stats.Landing(task_ids={f"cw-opus-{i}" for i in range(15)}),
+    )
+    for view in ("windows", "page_windows"):
+        content = snap[view]["7d"]["charts"]["quality_leaders"]["content"]
+        by_model = {r["model"]: r for r in content}
+        # Model with >= 10 recorded content PR acceptances ranks ahead of delivery-only model.
+        assert content[0]["model"] == "gemini-4-neon", (view, content)
+        assert by_model["gemini-4-neon"]["accepted_prs"] == 10, view
+        assert by_model["gemini-4-neon"]["first_round_approved"] == 0.8, view
+        assert by_model["gemini-4-neon"]["approved_eventually"] == 1.0, view
+        assert by_model["gemini-4-neon"]["acceptance_low_sample"] is False, view
+        assert by_model["claude-opus-5-5"]["accepted_prs"] == 0, view
+        assert by_model["claude-opus-5-5"]["acceptance_low_sample"] is True, view
+        assert by_model["claude-opus-5-5"]["writing_landed"] == 15, view
+
+    # Verify the dashboard JS separates acceptance from delivery across all three regimes:
+    # (1) zero acceptance, (2) low-sample acceptance, (3) >= 10 acceptance.
+    node_code = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const html = fs.readFileSync("model-stats.html", "utf8");
+const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("</script>")[0];
+const trimmed = script.split('\n$("window").addEventListener')[0];
+const elems = new Map();
+const getEl = (id) => {
+  if (!elems.has(id)) elems.set(id, {id, textContent: "", innerHTML: "", value: "", hidden: false, options: [], classList: {toggle(){}}});
+  return elems.get(id);
+};
+globalThis.document = {getElementById: getEl, querySelectorAll: () => []};
+const Machinery = {panelAgeSeconds: () => 0, panelBoundSeconds: () => 420, plainAge: () => "< 1 min old", snapshotClockStamp: () => 0};
+const api = new Function("Machinery", trimmed + "\ncurrent = {data: {low_sample_below: 10}};\nreturn {renderQualityContent, qualityContentAnswer};")(Machinery);
+
+const zeroPayload = {charts: {quality_leaders: {content: [
+  {model: "claude-opus-5-5", identity: "catalog", efforts: ["high"], accepted_prs: 0, first_round_approved: null, first_round_ci: null, approved_eventually: null, writing_tasks: 15, writing_done: 14, writing_done_rate: 0.933, writing_landed: 12, writing_landed_rate: 0.8, review_tasks: 3, review_done: 3, review_results: 0, review_approve_rate: null, low_sample: false},
+]}}};
+const zeroAns = api.qualityContentAnswer(zeroPayload);
+const zeroTbl = api.renderQualityContent(zeroPayload);
+assert.match(zeroAns, /No content acceptance was recorded across 15 content writes and 3 content checks, so no model is called best at content/);
+assert.match(zeroAns, /Delivery only: 14 of 15 content writes finished \(12 merged\)/);
+assert.doesNotMatch(zeroTbl, /Top content/);
+assert.match(zeroTbl, /No acceptance recorded.*15 write tasks/);
+
+const lowPayload = {charts: {quality_leaders: {content: [
+  {model: "gpt-6.2-sol", identity: "catalog", efforts: ["high"], accepted_prs: 2, first_round_approved: 0.5, first_round_ci: [0.095, 0.905], approved_eventually: 1.0, writing_tasks: 12, writing_done: 10, writing_done_rate: 0.833, writing_landed: 9, writing_landed_rate: 0.75, review_tasks: 0, review_done: 0, review_results: 0, review_approve_rate: null, low_sample: false},
+]}}};
+const lowAns = api.qualityContentAnswer(lowPayload);
+const lowTbl = api.renderQualityContent(lowPayload);
+assert.match(lowAns, /No catalog model has 10 or more reviewed content PRs yet \(2 reviewed content PRs across 12 content writes and 0 content checks, low sample\), so no model is called best at content/);
+assert.doesNotMatch(lowTbl, /Top content/);
+assert.match(lowTbl, /Low sample/);
+
+const qualPayload = {charts: {quality_leaders: {content: [
+  {model: "gemini-4-neon", identity: "catalog", efforts: ["high"], accepted_prs: 10, first_round_approved: 0.8, first_round_ci: [0.49, 0.943], approved_eventually: 1.0, writing_tasks: 2, writing_done: 2, writing_done_rate: 1.0, writing_landed: 2, writing_landed_rate: 1.0, review_tasks: 0, review_done: 0, review_results: 0, review_approve_rate: null, low_sample: true},
+  {model: "claude-opus-5-5", identity: "catalog", efforts: ["high"], accepted_prs: 0, first_round_approved: null, first_round_ci: null, approved_eventually: null, writing_tasks: 15, writing_done: 15, writing_done_rate: 1.0, writing_landed: 15, writing_landed_rate: 1.0, review_tasks: 0, review_done: 0, review_results: 0, review_approve_rate: null, low_sample: false},
+]}}};
+const qualAns = api.qualityContentAnswer(qualPayload);
+const qualTbl = api.renderQualityContent(qualPayload);
+assert.match(qualAns, /gemini-4-neon leads content acceptance at 80% first-round approval \(10 reviewed content PRs, 100% approved eventually\)/);
+assert.match(qualAns, /no acceptance recorded for 15 content writes/);
+assert.match(qualTbl, /Top content/);
+assert.match(qualTbl, /No acceptance recorded.*15 write tasks/);
+"""
+    subprocess.run(["node", "-e", node_code], cwd=machinery_path("api/dashboards"), check=True, timeout=15)
+
+
+def test_model_stats_page_folds_details_opens_hash_targets_and_handles_errors():
+    """Defect class (#2597 D/E): detail tables open by default instead of folded, direct section links fail
+    to open folded disclosures, raw snake_case refusal codes leak to readers, or error/stale/zero branches fail."""
+    html = machinery_path("api/dashboards/model-stats.html").read_text()
+    for part_id in ("part-quality", "part-work-categories", "part-choose", "part-review", "part-work", "part-tables"):
+        assert f'<details class="wide collapse-part" id="{part_id}">' in html, part_id
+        assert f'id="{part_id}" open' not in html, part_id
+
+    node_code = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const html = fs.readFileSync("model-stats.html", "utf8");
+const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("</script>")[0];
+const trimmed = script.split('\n$("window").addEventListener')[0];
+
+const elems = new Map();
+function makeEl(id, tagName = "DIV", parent = null) {
+  const classes = new Set();
+  const el = {
+    id, tagName, parentElement: parent, open: false, textContent: "", innerHTML: "", value: id === "window" ? "7d" : "",
+    hidden: false, options: [], childElementCount: 0, clientWidth: 600,
+    classList: {toggle(name, force) { if (force) classes.add(name); else classes.delete(name); }, has(name) { return classes.has(name); }},
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (sel === "details" && cur.tagName === "DETAILS") return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+    querySelector() { return null; },
+    scrollIntoView() { this._scrolled = true; },
+  };
+  elems.set(id, el);
+  return el;
+}
+const partWork = makeEl("part-work", "DETAILS", null);
+const tokenSection = makeEl("token-use", "SECTION", partWork);
+const partQuality = makeEl("part-quality", "DETAILS", null);
+const contentSection = makeEl("quality-content", "SECTION", partQuality);
+const getEl = (id) => elems.has(id) ? elems.get(id) : makeEl(id);
+globalThis.document = {getElementById: getEl, querySelectorAll: () => []};
+
+let ageNow = 60;
+const Machinery = {
+  panelAgeSeconds: () => ageNow,
+  panelBoundSeconds: (r) => r?.boundHeader ? Number(r.boundHeader) : null,
+  plainAge: (s) => s === null ? null : `${Math.floor(s / 60)} min old`,
+  snapshotClockStamp: () => 0,
+};
+const api = new Function("Machinery", trimmed + "\nreturn {load, paintModelAge, openTargetForHash, neverStarted, neverStartedAnswer};")(Machinery);
+
+// 1. Direct hash links open ancestor <details> disclosures and scroll into view.
+assert.equal(partWork.open, false);
+assert.equal(api.openTargetForHash("#token-use", true), true);
+assert.equal(partWork.open, true);
+assert.equal(tokenSection._scrolled, true);
+assert.equal(partQuality.open, false);
+assert.equal(api.openTargetForHash("#quality-content", true), true);
+assert.equal(partQuality.open, true);
+assert.equal(contentSection._scrolled, true);
+
+// 2. Stale reading flags stale once age passes the bound.
+api.paintModelAge(0, "7d from 2026-12-08 00:00 UTC", {ageHeader: "60", boundHeader: "420"});
+assert.match(getEl("age").textContent, /^0 settled tasks.*The snapshot is 1 min old\.$/);
+assert.equal(getEl("age").classList.has("warn"), false);
+ageNow = 600;
+api.paintModelAge(0, "7d from 2026-12-08 00:00 UTC", {ageHeader: "60", boundHeader: "420"});
+assert.match(getEl("age").textContent, /10 min old \(stale; older than 7 min\)\./);
+assert.equal(getEl("age").classList.has("warn"), true);
+
+// 3. Internal snake_case refusal codes render in plain words.
+const refusedModels = [{model: "gpt-6.2-sol", role: "write", never_started_reasons: {admission_capacity: 4}}];
+assert.match(api.neverStarted(refusedModels), /Admission capacity/);
+assert.doesNotMatch(api.neverStarted(refusedModels), /admission_capacity/);
+assert.match(api.neverStartedAnswer(refusedModels), /admission capacity \(4\)/);
+
+// 4. Error branches (refused 403, unavailable 503, malformed JSON) mark all four glance cards unknown.
+(async () => {
+  globalThis.fetch = async (url) => String(url).includes("view=samples")
+    ? {ok: false, status: 403, headers: {get: () => null}, json: async () => ({})}
+    : {ok: false, status: 403, headers: {get: () => null}, json: async () => { throw new Error("non-json"); }};
+  await api.load();
+  assert.match(getEl("age").innerHTML, /Refused \(HTTP 403\)/);
+  assert.match(getEl("glance-code").innerHTML, /Unknown \(reading refused\)/);
+
+  globalThis.fetch = async () => ({ok: false, status: 503, headers: {get: () => null}, json: async () => ({})});
+  await api.load();
+  assert.match(getEl("age").innerHTML, /Unavailable \(HTTP 503\)/);
+  assert.match(getEl("glance-content").innerHTML, /Unknown \(HTTP 503\)/);
+
+  globalThis.fetch = async () => ({ok: true, status: 200, headers: {get: () => null}, json: async () => ({status: "ok"})});
+  await api.load();
+  assert.match(getEl("age").innerHTML, /Malformed response/);
+  assert.match(getEl("glance-work").innerHTML, /Unknown \(malformed response\)/);
+})().catch((err) => { console.error(err); process.exitCode = 1; });
+"""
+    subprocess.run(["node", "-e", node_code], cwd=machinery_path("api/dashboards"), check=True, timeout=15)

@@ -80,7 +80,7 @@ if [[ ! "$semgrep_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ||
 fi
 
 work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/semgrep.XXXXXXXX")"
-trap 'rm -r -- "$work"' EXIT
+trap 'rm -rf -- "$work"' EXIT
 venv="$work/venv"
 rules="$work/rules"
 
