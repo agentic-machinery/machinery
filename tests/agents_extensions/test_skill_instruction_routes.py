@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.control_plane.driver_tracker import startup_items
 
 ROOT = Path(__file__).resolve().parents[2]
 SKILLS = machinery_path('agents_extensions/shared/skills')
@@ -93,6 +94,15 @@ def test_documented_cto_transfer_commands_parse_with_real_cli(
     }[module]()
     arguments = parser.parse_args([CTO_TRANSFER_VALUES.get(word, word) for word in words])
     assert operation in {getattr(arguments, "command", None), getattr(arguments, "deliveries_command", None)}
+
+
+def test_documented_kinds_for_held_work_are_listed_by_the_startup_render() -> None:
+    """Defect class: held work filed under a tracker kind the successor's default render omits."""
+    recipe = " ".join((SKILLS / "cto/references/recipes.md").read_text(encoding="utf-8").split())
+    kinds = re.findall(r"`([a-z_]+)`", recipe.split("Give the item one of these:", 1)[1].split(".", 1)[0])
+    assert kinds
+    for kind in kinds:
+        assert startup_items([{"kind": kind, "id": "item-1", "statement": "held"}]), kind
 
 
 def test_cto_note_template_gives_the_successor_its_transfer_fields_and_recall_anchors() -> None:

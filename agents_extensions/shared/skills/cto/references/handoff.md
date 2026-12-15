@@ -50,9 +50,9 @@ transfer. Workers keep running.
    size, move the part it names to an issue, add a shorter note and prepare again. Once `prepare`
    succeeds, leave the note alone: changing it invalidates the transfer.
 8. [Drain](recipes.md#drain-ordinary-deliveries) the inbox a last time. The note is closed, so record
-   each late change on its issue and on an open tracker item that links the issue. The successor reads
-   those with `render`. Leave a delivery you could not read or apply unacknowledged. The ready record
-   returns it to the queue for the successor.
+   each late change on its issue and on an open tracker item that links the issue, of a
+   [kind `render` lists](recipes.md#drain-ordinary-deliveries). Leave a delivery you could not read or
+   apply unacknowledged. The ready record returns it to the queue for the successor.
 9. Deal with your waits the way your harness file says. Then, as your last action, run
    [`ready-cto`](../../thread-rollover/references/prepare.md#commit-the-transfer).
 
@@ -115,7 +115,14 @@ a turn starts anyway, read the transfer and change nothing else:
 
 - `consumed: true`: the supervisor has accepted the record and it cannot be withdrawn. End the turn.
 - `consumed: false` with an entry in `holds`: a named check failed and this session keeps running. The
-  supervisor tries again by itself. Report the hold to the infra lane once and end the turn.
+  supervisor tries again by itself. Report the hold to the infra lane once, with the delivery ID and
+  the stages in `holds`, and end the turn.
 - If this session must go back to work before the record is consumed, for example on an owner order,
   [cancel the transfer](../../thread-rollover/references/prepare.md#cancel-the-transfer). Claim mail
   again only after the cancellation succeeds.
+
+Each failed stage also sends one durable `cto-handoff-hold` delivery from `cto-supervisor` to
+`claude-cto`, with the transfer's delivery ID, receipt and stage. That is the alert to expect. Whoever
+drains the inbox next, this session after a cancellation or the successor, reads it there. Report a
+refusal from `holds` and that delivery. Text left on the old screen is no evidence: it can be a launcher
+message, so never report it as something a person typed.

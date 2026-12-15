@@ -134,7 +134,9 @@ already recorded an outcome for this delivery, so verify that outcome instead of
 the work. Otherwise apply the authorized instruction and record its outcome, including any
 required [relay confirmation](#publish-orders). An instruction you must hold counts as
 applied once its issue records it with an owner and a next action and an open tracker item
-links that issue. The successor finds held work through `render`, not by searching issues.
+links that issue. The successor finds held work through `render`, not by searching issues,
+and `render --lane cto` lists only some kinds. Give the item one of these: `operator_order`,
+`standing_order`, `goal`, `inflight`, `blocker` or `owner_wait`.
 
 For a `claude-cto` delivery without an `effect_sha256`, save the recorded outcome's text in
 private scratch and bind its `sha256sum` to the delivery. If you stop before the
