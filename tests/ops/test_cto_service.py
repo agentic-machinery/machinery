@@ -46,9 +46,7 @@ def executable(path, body):
     path.chmod(0o700)
 
 
-@pytest.mark.parametrize("provider", svc.PROVIDERS)
-def test_empty_server_gets_own_scope_and_no_trailing_shell(seat, monkeypatch, tmp_path, provider):
-    """The detached server survives service stop. A stale packet, process or server env cannot veto the launch."""
+def configure_launcher(seat, monkeypatch, tmp_path, provider, body):
     cfg = seat.cto.config_dir
     package = tmp_path / "package"
     (package / "lib").mkdir(parents=True)
@@ -56,11 +54,7 @@ def test_empty_server_gets_own_scope_and_no_trailing_shell(seat, monkeypatch, tm
     shutil.copy(source, package / "lib" / source.name)
     monkeypatch.setattr(svc, "PACKAGE", package)
     launcher = package / f"start-{provider}-cto.sh"
-    executable(launcher, '''[[ -z "${SESSION_STREAM_ID:-}" && "$PWD" = "$LC_WORKSPACE_ROOT" ]]
-[[ "$LU_FLEET_REPO_SELECTOR_FILE" = verified && -n "$LU_CTO_INVOCATION" ]]
-printf '%s\\n' "$@" > "$CFG/args"
-exit 7
-''')
+    executable(launcher, body)
     executable(tmp_path / "pgrep", 'touch "$CFG/scanned"')
     executable(tmp_path / "logger", 'echo "$*" > "$CFG/journal"')
     executable(tmp_path / "claude", """echo '{"loggedIn": true}'""")
@@ -78,6 +72,20 @@ exit 7
     seat.cto.starter.write_text(template)
     (cfg / "cto-provider").write_text(provider)
     (cfg / "cto-status.json").write_text('{"state":"back"}')
+    monkeypatch.setattr(svc, "_scopes", lambda: [])
+    return cfg
+
+
+@pytest.mark.parametrize("provider", svc.PROVIDERS)
+def test_empty_server_gets_own_scope_and_no_trailing_shell(seat, monkeypatch, tmp_path, provider):
+    """The detached server survives service stop. A stale packet, process or server env cannot veto the launch."""
+    cfg = configure_launcher(seat, monkeypatch, tmp_path, provider, '''
+[[ -z "${SESSION_STREAM_ID:-}" && "$PWD" = "$LC_WORKSPACE_ROOT" ]]
+[[ "$LU_FLEET_REPO_SELECTOR_FILE" = verified && -n "$LU_CTO_INVOCATION" ]]
+[[ "$TERM" = tmux-256color && "$COLORTERM" = truecolor ]]
+printf '%s\\n' "$@" > "$CFG/args"
+exit 7
+''')
     calls = []
 
     def manager(*args):
@@ -87,12 +95,11 @@ exit 7
             return subprocess.CompletedProcess(args, 1, "", "no server running")
         assert args[:3] == ("systemd-run", "--user", "--scope")
         assert args[args.index("--") + 1:][:2] == ("tmux", "new-session")
-        pane = subprocess.run(args[args.index("env"):], capture_output=True, timeout=10)
+        pane = subprocess.run(args[args.index("env"):args.index(";")], capture_output=True, timeout=10)
         assert pane.returncode == 7, pane.stderr
         return subprocess.CompletedProcess(args, 0, "%1\n", "")
 
     monkeypatch.setattr(svc, "_call", manager)
-    monkeypatch.setattr(svc, "_scopes", lambda: [])
     assert svc.main(["clear"]) == 0
     assert svc.main(["run"]) == 3
     assert calls[-2:] == ["systemd-run", "tmux"]
@@ -101,6 +108,112 @@ exit 7
     assert (cfg / "args").read_text().splitlines()[-1] == (
         "fixture role" if provider == "claude" else str(cfg / "CTO-ROLE-PROMPT.txt"))
     assert svc._status(seat)["reason"] == ("CTO_CLAUDE_USAGE_REFUSED" if provider == "claude" else "CTO_LAUNCHER_EXITED")
+
+
+def test_two_restarts_keep_attached_client_window_pane_and_colour(seat, monkeypatch, tmp_path):
+    """A session kill drops the client. Targeting the active pane destroys a user's other work."""
+    cfg = configure_launcher(seat, monkeypatch, tmp_path, "codex", '''
+cd "$CFG"
+printf '%s %s %s %s\\n' "$PPID" "$$" "$TERM" "${COLORTERM:-}" > observed
+tmux -S socket wait-for -S ready
+exec sleep 60
+''')
+    # Relative socket names keep long pytest paths below the Unix socket limit.
+    command = ["tmux", "-S", "socket", "-f", os.devnull]
+    env = {"HOME": str(tmp_path), "PATH": os.defpath, "TERM": "xterm-256color"}
+
+    def manager(*args):
+        if args[0] == "systemd-run":
+            assert args[1:3] == ("--user", "--scope")
+            args = args[args.index("--") + 1:]
+        assert args[0] == "tmux"
+        return subprocess.run([*command, *args[1:]], cwd=cfg, env=env, text=True, capture_output=True, timeout=5)
+
+    def tmux(*args):
+        result = manager("tmux", *args)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    monkeypatch.setattr(svc, "_call", manager)
+    master, slave = os.openpty()
+    client = None
+    try:
+        identity = "#{session_id} #{window_id} #{pane_id}"
+        pane = svc.launch(seat, "codex", "sub")
+        tmux("wait-for", "ready")
+        original = tmux("display-message", "-pt", pane, identity)
+        with pytest.raises(svc.Refused, match="CTO_PREDECESSOR_ALIVE"):
+            svc.launch(seat, "codex", "sub")
+        client = subprocess.Popen([*command, "attach-session", "-t", "=cto", ";", "wait-for", "-S", "attached"],
+                                  stdin=slave, stdout=slave, stderr=slave, cwd=cfg, env=env)
+        tmux("wait-for", "attached")
+        sibling = tmux("split-window", "-t", pane, "-P", "-F", "#{pane_id}", "sleep", "60")
+        other = tmux("new-window", "-t", "cto", "-P", "-F", "#{pane_id}", "sleep", "60")
+        lane = tmux("new-session", "-ds", "ctother", "-P", "-F", "#{pane_id}", "sleep", "60")
+        for _ in range(2):
+            parent, launcher = (cfg / "observed").read_text().split()[:2]
+            svc.clear(seat)
+            svc.clear(seat)
+            assert svc._live_pane() is None
+            assert "CTO restarting" in tmux("capture-pane", "-pt", pane)
+            assert tmux("list-clients", "-F", "#{client_pid} #{session_name}") == f"{client.pid} cto"
+            for pid in (parent, launcher):
+                with pytest.raises(ProcessLookupError):
+                    os.kill(int(pid), 0)
+            assert svc.launch(seat, "codex", "sub") == pane
+            tmux("wait-for", "ready")
+            assert tmux("display-message", "-pt", "=cto:", identity) == original
+            observed = (cfg / "observed").read_text().split()
+            assert observed[0] == tmux("display-message", "-pt", "=cto:", "#{pane_pid}")
+            assert observed[2:] == ["tmux-256color", "truecolor"]
+            assert tmux("list-clients", "-F", "#{client_pid} #{session_name}") == f"{client.pid} cto"
+            for target in (sibling, other, lane):
+                assert tmux("display-message", "-pt", target, "#{pane_dead} #{pane_current_command}") == "0 sleep"
+            print(client.pid, original, observed)
+        tmux("kill-pane", "-t", pane)
+        svc.clear(seat)
+        assert svc._live_pane() is None
+        assert svc.launch(seat, "codex", "sub") not in (pane, sibling, other)
+        tmux("wait-for", "ready")
+        tmux("kill-session", "-t", "=cto")
+        svc.clear(seat)
+        assert tmux("list-panes", "-a", "-F", "#{pane_id}") == lane
+    finally:
+        manager("tmux", "kill-server")
+        os.close(slave)
+        os.close(master)
+        if client:
+            client.wait(timeout=5)
+
+
+def test_parked_pane_cannot_hide_a_surviving_predecessor(seat, tmp_path, monkeypatch):
+    """A successful respawn does not prove that the old program obeyed SIGHUP."""
+    configure_launcher(seat, monkeypatch, tmp_path, "codex", "exit 1")
+    parked = f"@0 %1 11 1 0 env -i LU_CTO_PREVIOUS={os.getpid()} printf restarting"
+    monkeypatch.setattr(svc, "_call", lambda *args: subprocess.CompletedProcess(args, 0, parked, ""))
+    monkeypatch.setattr(svc, "receipt", lambda _: pytest.fail("released before exit"))
+    with pytest.raises(svc.Refused, match="CTO_PREDECESSOR_ALIVE"):
+        svc.clear(seat)
+
+
+@pytest.mark.parametrize(("layout", "reason"), [
+    ("unknown", "CTO_TERMINAL_UNKNOWN"),
+    ("@0 %1 10 0 1 -\n@1 %2 11 0 1 -", "CTO_TERMINAL_AMBIGUOUS"),
+    ("@0 %1 10 0 1 -", "CTO_TERMINAL_STOP_FAILED"),
+    ("@0 %1 10 1 1 -", "CTO_TERMINAL_START_FAILED"),
+])
+def test_uncertain_or_failed_replacement_never_takes_another_pane(seat, tmp_path, monkeypatch, layout, reason):
+    configure_launcher(seat, monkeypatch, tmp_path, "codex", "exit 1")
+    def manager(*args):
+        assert args[0] == "tmux" and args[1] in ("list-panes", "set-option", "select-window")
+        return subprocess.CompletedProcess(args, int(args[1] != "list-panes"), layout, "")
+    monkeypatch.setattr(svc, "_call", manager)
+    monkeypatch.setattr(svc, "receipt", lambda _: pytest.fail("uncertain predecessor"))
+    with pytest.raises(svc.Refused, match=reason):
+        if reason == "CTO_TERMINAL_START_FAILED":
+            svc.launch(seat, "codex", "sub")
+        else:
+            svc.clear(seat)
 
 
 def test_restart_is_nonblocking_and_invalid_choice_preserves_settings(seat, monkeypatch):
@@ -143,9 +256,10 @@ def test_pause_waits_without_starting_or_restarting_then_missing_account_refuses
 def test_no_usage_for_ten_minutes_forces_only_one_restart_then_recovers(seat, monkeypatch):
     monkeypatch.setattr(svc, "launch", lambda *_: "%1")
     monkeypatch.setattr(svc, "_scopes", lambda: [])
-    live = {"cto %1 0"}
-    panes = iter([live, live, set(), set(), live, live, set()])
-    monkeypatch.setattr(svc, "_panes", lambda: next(panes))
+    live = (True, svc._Pane("@0", "%1", 1, True, None))
+    empty = (False, None)
+    panes = iter([live, live, empty, empty, live, live, empty])
+    monkeypatch.setattr(svc, "_terminal", lambda: next(panes))
     clock = iter([0, 599, 600, 700])
     observed = []
     monkeypatch.setattr(svc, "time", SimpleNamespace(
@@ -167,7 +281,7 @@ def test_crashed_launcher_exact_claim_and_usage_with_monitor_recovery(
     """A different invocation, unrelated usage or a replaced lease must never prove recovery or permit release."""
     store = SessionStreamStore(SessionStreamDatabase(tmp_path / "streams.sqlite3"))
     monkeypatch.setattr(svc, "_scopes", lambda: [])
-    monkeypatch.setattr(svc, "_panes", set)
+    monkeypatch.setattr(svc, "_terminal", lambda: (False, None))
     with epics_monitor_stub(store) as url:
         ctx = replace(seat, monitor_url=url)
         stream = f"epic:{svc.load_registry()['epics'][0]}"
@@ -228,8 +342,10 @@ def test_crashed_launcher_exact_claim_and_usage_with_monitor_recovery(
         with monkeypatch.context() as patch:
             patch.setattr(svc, "_call", lambda *args: subprocess.CompletedProcess(
                 args, 0, "ActiveState=active\nInvocationID=" + "a" * 32))
-            patch.setattr(svc, "_panes", lambda: {"cto %2 1", "cto %1 0"})
+            patch.setattr(svc, "_live_pane", lambda: "%1")
             assert svc.status(ctx)["session"] == session
+            patch.setattr(svc, "_live_pane", lambda: None)
+            assert svc.status(ctx)["reason"] == "CTO_SESSION_LOST"
         monkeypatch.setenv("INVOCATION_ID", "b" * 32)
         assert svc.back(ctx, provider, start) is None
         with monkeypatch.context() as patch:
@@ -247,7 +363,7 @@ def test_crashed_launcher_exact_claim_and_usage_with_monitor_recovery(
         assert store.lease_projection(stream) == (next_lease, "active")
         monkeypatch.setattr(svc, "_call", lambda *args: subprocess.CompletedProcess(
             args, 0, "ActiveState=active\nInvocationID=" + "a" * 32))
-        monkeypatch.setattr(svc, "_panes", lambda: {"cto %2 1", "cto %1 0"})
+        monkeypatch.setattr(svc, "_live_pane", lambda: "%1")
         assert svc.status(ctx)["state"] == "down"
 
 
@@ -259,8 +375,8 @@ def test_scope_collection_stops_launcher_and_tool_but_leaves_separate_worker(sea
     (tmp_path / "pane").touch()
     executable(tmp_path / "tmux", '''
 case "$1" in
-  list-panes) if [[ -f "$TEST_DIR/pane" ]]; then echo "cto %1 0"; fi; echo "ctother %2 0" ;;
-  kill-session) [[ "$*" = "kill-session -t =cto" ]]; unlink "$TEST_DIR/pane" ;;
+  list-panes) if [[ -f "$TEST_DIR/pane" ]]; then echo "@0 %1 $TEST_PID 0 1 -"; fi; echo "@1 %2 42 0 0 -" ;;
+  set-option) [[ "$*" = *"respawn-pane -k -t =cto:@0.%1 "* ]]; unlink "$TEST_DIR/pane" ;;
   *) exit 44 ;;
 esac
 ''')
@@ -304,7 +420,7 @@ signal.pause()
             svc.clear(seat)
             assert agent.wait(timeout=10) == 0
             assert int(agent.stdout.readline()) == -signal.SIGTERM
-            assert not svc._panes() and not alive.exists()
+            assert not svc._live_pane() and not alive.exists()
             assert worker.poll() is None
             assert "--kill-whom=all --signal=TERM " + scope in (tmp_path / "calls").read_text()
         finally:
@@ -383,7 +499,10 @@ def test_retained_invocation_does_not_make_an_inactive_unit_live(seat, monkeypat
 
 
 def test_reordered_panes_do_not_kill_the_live_launcher(seat, monkeypatch):
-    layouts = iter(["cto %2 1\ncto %1 0\n", "cto %3 0\ncto %1 0\n", "cto %3 0\n"])
+    live = "@0 %1 10 0 1 -"
+    other = "@1 %3 11 0 0 -"
+    parked = "@0 %1 12 0 0 env -i LU_CTO_PREVIOUS=10 printf restarting"
+    layouts = iter([f"@0 %2 13 1 0 -\n{live}", f"{other}\n{live}", f"{other}\n{parked}"])
     monkeypatch.setattr(svc, "_call", lambda *args: subprocess.CompletedProcess(args, 0, next(layouts)))
     monkeypatch.setattr(svc, "launch", lambda *_: "%1")
     monkeypatch.setattr(svc, "back", lambda *_: "live-1234")

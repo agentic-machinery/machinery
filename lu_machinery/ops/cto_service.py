@@ -6,11 +6,13 @@ import fcntl
 import json
 import os
 import re
+import select
 import shlex
 import stat
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -94,14 +96,66 @@ def _call(*args: str) -> CommandResult:
     return run_command(list(args), cwd=PACKAGE, timeout_s=30)
 
 
-def _panes() -> set[str]:
-    result = _call("tmux", "list-panes", "-a", "-F", "#{session_name} #{pane_id} #{pane_dead}")
+@dataclass(frozen=True)
+class _Pane:
+    window: str
+    pane: str
+    pid: int
+    live: bool
+    previous: int | None
+
+    @property
+    def target(self) -> str:
+        return f"=cto:{self.window}.{self.pane}"
+
+
+def _terminal() -> tuple[bool, _Pane | None]:
+    """Return session presence and its unique service pane, independent of focus.
+
+    Match the service argv (including pre-upgrade launches) inside tmux. Never
+    return the launch environment or inspect the contents of the screen.
+    """
+    result = _call("tmux", "list-panes", "-a", "-f", "#{==:#{session_name},cto}", "-F",
+                   "#{window_id} #{pane_id} #{pane_pid} #{pane_dead} "
+                   "#{m:env -i *LU_CTO_INVOCATION=* bash --noprofile --norc -c * cto * * *,#{pane_start_command}} "
+                   "#{?#{m:env -i LU_CTO_PREVIOUS=* printf *,#{pane_start_command}},#{pane_start_command},-}")
     if result.returncode:
         # Distinguish an absent server from an inaccessible or wedged one.
         if result.returncode == 1 and ("no server running" in result.stderr or "No such file or directory" in result.stderr):
-            return set()
+            return False, None
         raise Refused("CTO_TERMINAL_UNKNOWN")
-    return {line for line in result.stdout.splitlines() if re.fullmatch(r"cto %\d+ [01]", line)}
+    seat = None
+    for line in result.stdout.splitlines():
+        match = re.fullmatch(r"(@\d+) (%\d+) (\d+) ([01]) ([01]) (?:-|env -i LU_CTO_PREVIOUS=(\d+) printf .*)", line)
+        if not match:
+            raise Refused("CTO_TERMINAL_UNKNOWN")
+        window, pane, pid, dead, launcher, previous = match.groups()
+        if launcher == "0" and not previous:
+            continue
+        if seat:
+            raise Refused("CTO_TERMINAL_AMBIGUOUS")
+        seat = _Pane(window, pane, int(pid), launcher == "1" and dead == "0", int(previous) if previous else None)
+    return bool(result.stdout.strip()), seat
+
+
+def _live_pane() -> str | None:
+    _, seat = _terminal()
+    return seat.pane if seat and seat.live else None
+
+
+def _require_exit(pid: int) -> None:
+    # respawn-pane closes the PTY, but a process can ignore the hangup.
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        if not any(events & select.POLLIN for _, events in poller.poll(2000)):
+            raise Refused("CTO_PREDECESSOR_ALIVE")
+    finally:
+        os.close(fd)
 
 
 def _scopes() -> list[str]:
@@ -155,13 +209,25 @@ def _held(client: RemoteEpicClient, lease: Lease) -> bool:
     )
 
 
+def _retain(target: str) -> list[str]:
+    return ["set-option", "-p", "-t", target, "remain-on-exit", "on", ";",
+            "set-option", "-p", "-t", target, "remain-on-exit-format", "CTO restarting..."]
+
+
 def clear(ctx: HostContext) -> None:
-    if _panes():
-        _call("tmux", "kill-session", "-t", "=cto")
+    _, seat = _terminal()
+    if seat and seat.live:
+        # Keep the old PID in the stopped pane across stop-post and start-pre.
+        result = _call("tmux", *_retain(seat.target), ";", "respawn-pane", "-k", "-t", seat.target,
+                       "env", "-i", f"LU_CTO_PREVIOUS={seat.pid}", "printf", "CTO restarting...\n")
+        if result.returncode:
+            raise Refused("CTO_TERMINAL_STOP_FAILED")
     for unit in _scopes():
         _call("bash", "-c", 'source "$1" && driver_scope_collect "$2"', "collect",
               str(PACKAGE / "lib/driver_scope.sh"), unit)
-    if _panes() or _scopes():
+    if seat and (seat.live or seat.previous is not None):
+        _require_exit(seat.previous if seat.previous is not None else seat.pid)
+    if _live_pane() or _scopes():
         raise Refused("CTO_PREDECESSOR_ALIVE")
     saved = receipt(ctx)
     if saved:
@@ -230,17 +296,31 @@ def launch(ctx: HostContext, provider: str, account: str) -> str:
         raise Refused("CTO_LAUNCH_POLICY_INVALID")
     env = {k: os.environ[k] for k in ("PATH", "HOME", "USER", "LANG", "SHELL", "XDG_RUNTIME_DIR",
            "DBUS_SESSION_BUS_ADDRESS", "LU_HOST_CONTEXT", "LU_CONFIG_DIR") if k in os.environ}
-    env.update(hook_environment(ctx), LU_CTO_INVOCATION=os.environ["INVOCATION_ID"], TERM="tmux-256color")
+    env.update(hook_environment(ctx), LU_CTO_INVOCATION=os.environ["INVOCATION_ID"],
+               TERM="tmux-256color", COLORTERM="truecolor")
     env.update({key: value for key, value in policy.items() if not key.startswith("ACCOUNT_")})
     if provider == "claude":
         env["CLAUDE_CONFIG_DIR"] = policy[f"ACCOUNT_{account.upper()}"]
-    # Even if the shared server disappears immediately before new-session, the
-    # replacement server must outlive the service that happened to start it.
-    args = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no",
-            "--", "tmux", "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "cto", "-c", policy["REPO"],
-            "env", "-i", *(f"{k}={v}" for k, v in env.items()),
+    args = ["-c", policy["REPO"], "env", "-i", *(f"{k}={v}" for k, v in env.items()),
             "bash", "--noprofile", "--norc", "-c", _PANE, "cto", str(PACKAGE), provider, account]
-    result = _call(*(arg[:-1] + r"\;" if arg.endswith(";") else arg for arg in args))
+    args = [arg[:-1] + r"\;" if arg.endswith(";") else arg for arg in args]
+    present, seat = _terminal()
+    if seat:
+        if seat.live:
+            raise Refused("CTO_PREDECESSOR_ALIVE")
+        if seat.previous is not None:
+            _require_exit(seat.previous)
+        # The launcher checks its parent against the active pane in =cto:.
+        result = _call("tmux", "select-window", "-t", f"=cto:{seat.window}", ";",
+                       "select-pane", "-t", seat.target, ";", "respawn-pane", "-k", "-t", seat.target, *args)
+        if result.returncode:
+            raise Refused("CTO_TERMINAL_START_FAILED")
+        return seat.pane
+    # Only new-session can start a server. It must outlive the service.
+    create = (["tmux", "new-window", "-t", "=cto:"] if present else
+              ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no",
+               "--", "tmux", "new-session", "-d", "-s", "cto"])
+    result = _call(*create, "-P", "-F", "#{pane_id}", *args, ";", *_retain("=cto:"))
     if result.returncode or not re.fullmatch(r"%\d+", result.stdout.strip()):
         raise Refused("CTO_TERMINAL_START_FAILED")
     return result.stdout.strip()
@@ -350,7 +430,7 @@ def run(ctx: HostContext) -> None:
     pane = launch(ctx, provider, account)
     deadline = time.monotonic() + START_SECONDS
     session = None
-    while f"cto {pane} 0" in _panes():
+    while _live_pane() == pane:
         remaining = float(PROBE_SECONDS)
         if not session:
             try:
@@ -388,7 +468,7 @@ def status(ctx: HostContext) -> dict[str, Any]:
         if data["state"] == "back":
             saved = receipt(ctx)
             if (not saved or saved[1].get("LU_CTO_INVOCATION") != invocation
-                    or not any(pane.endswith(" 0") for pane in _panes())
+                    or not _live_pane()
                     or not _held(RemoteEpicClient(base=ctx.monitor_url), saved[0])):
                 raise Refused("CTO_SESSION_LOST")
     except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
