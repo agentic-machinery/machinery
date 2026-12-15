@@ -148,14 +148,13 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _object(value: Any, field: str, fields: str = "", *, optional: str = "") -> dict[str, Any]:
+def _object(value: Any, field: str, fields: str = "") -> dict[str, Any]:
+    """Full v1 bindings may add fields during a run. Consume only the fields this reader knows."""
     if not isinstance(value, dict):
         raise HostContextError("invalid_schema", f"{field} must be an object")
-    if fields:
-        required = set(fields.split())
-        if not required <= value.keys() <= required | set(optional.split()):
-            raise HostContextError("invalid_schema", f"{field} has missing or unknown fields")
-    elif any(not _KEY.fullmatch(key) for key in value):
+    if not set(fields.split()) <= value.keys():
+        raise HostContextError("invalid_schema", f"{field} has missing fields")
+    if any(not _KEY.fullmatch(key) for key in value):
         raise HostContextError("invalid_schema", f"{field} has an invalid key")
     return value
 
@@ -241,7 +240,11 @@ def _binding_source(env: Mapping[str, str]) -> tuple[Path, bool]:
 def _sandbox_state_row(raw: Any, *, override: bool) -> dict[str, Any]:
     if not override:
         raise HostContextError("invalid_role", "a sandbox context requires an explicit state role binding")
-    return _object(raw, "sandbox state context", "schema state_root", optional="host_id config_dir")
+    row = _object(raw, "sandbox state context", "schema state_root")
+    # A sandbox projection is a closed allowlist, never an extensible full binding.
+    if row.keys() - {"schema", "state_root", "host_id", "config_dir"}:
+        raise HostContextError("invalid_schema", "sandbox state context has unknown fields")
+    return row
 
 
 def load_host_id() -> str | None:
@@ -308,7 +311,6 @@ def _parse(raw: Any) -> HostContext:
     data = _object(
         raw, "context",
         "schema state_root runtime repos products default_product private_tools cto selector_file monitor_url",
-        optional="host host_id config_dir",
     )
     if data["schema"] != SCHEMA:
         raise HostContextError("invalid_schema", f"schema must be {SCHEMA}")
@@ -330,7 +332,7 @@ def _parse(raw: Any) -> HostContext:
     for key, value in _object(data["private_tools"], "private_tools").items():
         row = _object(value, "private tool", "path sha256")
         tools[key] = PrivateTool(_path(row["path"], "private tool path"), _digest(row["sha256"], "private tool sha256"))
-    cto = _object(data["cto"], "cto", "workspace starter config_dir", optional="handoff_protocol lane_pause_file")
+    cto = _object(data["cto"], "cto", "workspace starter config_dir")
     if "handoff_protocol" in cto and cto["handoff_protocol"] != "fleet-ready-v1":
         raise HostContextError("invalid_schema", "unsupported cto.handoff_protocol")
     return HostContext(
