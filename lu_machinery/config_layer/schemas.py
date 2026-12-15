@@ -226,6 +226,15 @@ def _validate_pool_pace(data: Any, file_path: Path) -> None:
         if unit not in {"USD", "credits"}:
             _fail(file_path, f"{prefix}.unit", f"must be 'USD' or 'credits', got {unit!r}")
 
+    # Keep the API's route, reading and renewal constraints in one place. A
+    # document it cannot use must never evict a previously accepted snapshot.
+    from lu_machinery.api.subscriptions import PaceConfigError, parse_pace_config
+
+    try:
+        parse_pace_config(root)
+    except PaceConfigError as exc:
+        _fail(file_path, exc.field, "invalid pool pace model")
+
 
 def _validate_credit_lanes(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
@@ -619,11 +628,12 @@ def _validate_driver_lanes(data: Any, file_path: Path) -> None:
         root,
         file_path,
         "",
-        required=frozenset({"schema_version", "lanes"}),
+        required=frozenset({"schema_version", "lanes", "cto_note_max_chars"}),
         allowed=frozenset({
             "schema_version",
             "description",
             "guard_sender",
+            "cto_note_max_chars",
             "claude_handoff_pct",
             "codex_max_compactions",
             "codex_drop_pct",
@@ -636,6 +646,7 @@ def _validate_driver_lanes(data: Any, file_path: Path) -> None:
     )
     _require_int(root["schema_version"], file_path, "schema_version", min_val=1)
     for int_field in (
+        "cto_note_max_chars",
         "claude_handoff_pct",
         "codex_max_compactions",
         "codex_drop_pct",

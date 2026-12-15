@@ -595,6 +595,7 @@ def test_write_boundary_mounts_explicit_override_dir_read_only_with_erofs_canary
 def _operating_readers():
     """Exercise the values consumed by each decision, including warm in-process caches."""
     from lu_machinery.agent_runtime import failover, target_admission
+    from lu_machinery.api import state_router, subscriptions
     from lu_machinery.api.session_streams_router import _expected_coordinators
     from lu_machinery.ci.stack_currency_report import load_pin_rows
     from lu_machinery.config_layer import packaged_config_path
@@ -635,7 +636,12 @@ def _operating_readers():
         "coordinator_reporting.yaml": reporting,
         "model_catalog.yaml": lambda: model_catalog.load_model_catalog()["refresh_after_days"],
         "routing_defaults.yaml": lambda: routing_policy.resolve_job("implement")["handoff"],
-        "agent_budgets.yaml": lambda: prepaid_status.load_prepaid_budgets()["deepseek"]["warm_usd"],
+        "agent_budgets.yaml": lambda: (
+            prepaid_status.load_prepaid_budgets()["deepseek"]["warm_usd"],
+            state_router._load_agent_budgets()[0]["deepseek"]["warm_usd"],
+            state_router._load_agent_budgets(packaged_config_path("agent_budgets.yaml"))[0]["deepseek"]["warm_usd"],
+        ),
+        "pool_pace.yaml": lambda: subscriptions.read_pace_config()["unspent_headroom"]["urgent_reset_hours"],
         "area_assignments.yaml": lambda: driver_agent_type.resolve_driver_agent_type("infra"),
         "context_profiles.yaml": lambda: context_profiles.get_profile("native_codex")["cold_start_budget_tokens"],
         "credit_lanes.yaml": lambda: credit_lane.load_policy().credit_max_age_s,
@@ -667,7 +673,9 @@ def _operating_readers():
          "streams: [{epic: 7994, name: Fixture, milestone: Sample, silence_minutes: -2}]", "streams[0].silence_minutes"),
         ("model_catalog.yaml", "refresh_after_days: 19", 19, "models: []", "models"),
         ("routing_defaults.yaml", "handoff: {default: [codex, claude]}", ["codex", "claude"], "handoff: []", "handoff"),
-        ("agent_budgets.yaml", "deepseek: {warm_usd: 39}", 39, "deepseek: {warm_usd: -1}", "deepseek.warm_usd"),
+        ("agent_budgets.yaml", "deepseek: {warm_usd: 39}", (39, 39, 39), "deepseek: {warm_usd: -1}", "deepseek.warm_usd"),
+        ("pool_pace.yaml", "unspent_headroom: {urgent_reset_hours: 65}", 65,
+         "unspent_headroom: {urgent_reset_hours: 0}", "unspent_headroom.urgent_reset_hours"),
         ("area_assignments.yaml", "assignments: {infra: {driver_agent_type: fixture}}", "fixture",
          "assignments: []", "assignments"),
         ("context_profiles.yaml", "profiles: {native_codex: {cold_start_budget_tokens: 20000}}", 20000,
@@ -711,6 +719,30 @@ def test_operating_reader_reloads_and_retains_last_valid_override(
     assert name in caplog.text and field in caplog.text
     path.unlink()
     assert read() == baseline
+
+
+def test_reader_inventory_has_no_unclassified_or_double_counted_settings() -> None:
+    """A new schema cannot escape the runtime, strict review or refusal checks."""
+    from lu_machinery.config_layer.loader import NON_LIVE_CONFIGS
+    from lu_machinery.config_layer.schemas import _BUILTIN_SCHEMAS
+
+    strict = ["review_tiers.yaml", "review_budget_policy.yaml", "review_parameters.yaml"]
+    assert sorted([*_operating_readers(), *strict, *NON_LIVE_CONFIGS]) == sorted(_BUILTIN_SCHEMAS)
+
+
+def test_pace_model_rejection_does_not_replace_the_last_usable_snapshot(tmp_path: Path, monkeypatch) -> None:
+    """A syntactically valid but unusable credit reading must be refused before caching."""
+    from lu_machinery.api import subscriptions
+
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    path = _write_override(directory, "pool_pace.yaml", "unspent_headroom: {urgent_reset_hours: 49}")
+    accepted = subscriptions.read_pace_config()
+    assert accepted["unspent_headroom"]["urgent_reset_hours"] == 49
+    path.write_text('credit_pools: {"codex:a:credits": {reading: unknown}}')
+    with pytest.raises(ConfigOverrideError, match=r"credit_pools\.codex:a:credits"):
+        load_config(path.name)
+    assert subscriptions.read_pace_config() == accepted
 
 
 def test_pinned_or_unused_files_never_report_active_overrides(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -792,7 +824,7 @@ def _bypasses(source: str, names: set[str]) -> list[tuple[int, str]]:
                     if param.arg == inner.func.value.id:
                         raw_args.setdefault(fn.name, set()).add(i)
 
-    hits = []
+    hits: list[tuple[int, str]] = []
     for call in nodes:
         if not isinstance(call, ast.Call):
             continue
@@ -826,8 +858,6 @@ def test_no_new_raw_packaged_reads() -> None:
         ("config_layer/schemas.py", "model_catalog.yaml"): 1,  # immutable lower bound
         ("ci/audit_dependencies.py", "pip-audit-ignore.yaml"): 2,  # repository policy
         ("opsec/prepublish.py", "fleet_repos.yaml"): 1,  # publication allowlist
-        ("api/state_router.py", "agent_budgets.yaml"): 1,  # reserved reader, #2799
-        ("api/subscriptions.py", "pool_pace.yaml"): 1,  # reserved reader, #2799
     })
     for path in root.rglob("*.py"):
         source = path.read_text(encoding="utf-8")

@@ -35,6 +35,10 @@ The launcher alias table replaces the whole TSV. Supply three tab-separated valu
 
 The repository registry exposes Monitor presentation settings. Repository identity, credentials and transport stay pinned. Driver thresholds, credit timing and endpoint limits are live. A settings file cannot change launcher commands, permitted models, endpoint eligibility or CLI probe commands.
 
+Monitor reads `agent_budgets.yaml` and `pool_pace.yaml` on each budget or pace computation. The existing HTTP snapshot refresh interval still applies. An explicit external YAML file keeps its own values.
+
+In `driver_lanes.json`, `cto_note_max_chars` sets the CTO handoff note limit in Unicode characters. The packaged default is 4,000. Use a positive integer. Check the effective limit with `.venv/bin/python -m lu_machinery.orchestration.thread_handoff prepare --help`. A longer note is refused before a packet is created. Move background and parked work to an issue.
+
 `list` distinguishes packaged values, effective overrides, settings with no live reader and refused files. Inspect a refusal with `check` or `show`. These commands always diagnose the current file on disk. They never report an invalid edit as active.
 
 - `code_owners.yaml` and `reliability_checklist.yaml` are review inputs from the merge base or trusted package.

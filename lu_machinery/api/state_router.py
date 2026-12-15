@@ -60,6 +60,7 @@ from lu_machinery.agent_runtime.usage import (
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import machinery_path, product_root, state_root
 from lu_machinery.common.task_store_paths import read_cached_task_record
+from lu_machinery.config_layer.loader import ConfigLayerError, read_runtime_yaml
 from lu_machinery.dispatcher import pool_pace as dispatch_pace
 from lu_machinery.fleet import capacity_pick, credit_lane
 from lu_machinery.fleet.claude_account_lane import CLAUDE_FORMAL_REVIEW_HEALTH, FORMAL_REVIEW_HEALTH_FIELDS
@@ -276,8 +277,8 @@ def _parse_iso_date(value: Any) -> date | None:
 
 def _read_agent_budgets_file(path: Path) -> tuple[dict[str, Any], list[str]]:
     try:
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError) as exc:
+        loaded = read_runtime_yaml(path) or {}
+    except (OSError, ConfigLayerError, yaml.YAMLError) as exc:
         return {}, [f"budget config unavailable: {type(exc).__name__}"]
     if not isinstance(loaded, dict):
         return {}, ["budget config unavailable: root is not a mapping"]
