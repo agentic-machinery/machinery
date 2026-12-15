@@ -30,6 +30,7 @@ from .config import MonitorProjects
 from .delegate_router import active_snapshot
 from .git_hygiene_router import confirmed_public_by_key, registry_public
 from .monitor_context import MonitorContext
+from .opsec_sanitize import sanitize_text
 from .panel_values import mapping, number, timestamp
 from .state_helpers import cache_get_stored, ctx_scoped_ttl_key, schedule_cache_refresh
 
@@ -116,6 +117,7 @@ class IssueSnapshot:
     observed_at: str | None = None
     # What this collection sent to GitHub, by pool, and the title backlog it left (counts only).
     forge_reads: Mapping[str, int] = field(default_factory=dict)
+    complete_repos: frozenset[str] = field(default_factory=frozenset)
 
 
 class _HourlyBudget:
@@ -428,6 +430,7 @@ def collect_issues() -> IssueSnapshot | None:
         issues, {ref: frozenset(dests) for ref, dests in deps.items()}, frozenset(unresolved),
         sum(complete for _, complete in inventories),
         key_by_slug, observed_at, dict(counts),
+        frozenset(slug for slug, (_, complete) in zip(valid, inventories, strict=True) if complete),
     )
 
 
@@ -845,13 +848,29 @@ def stored_payload(
             for group in ("blocked", "ready", "ready_now", "blockers"):
                 for row in issues[group]:
                     if row["ref"] is not None:
-                        slug = row["ref"].partition("#")[0]
+                        slug, _, raw_num = row["ref"].partition("#")
                         if key := monitor.public_key(snap.key_by_slug.get(slug, ""), slug, "planning"):
                             row["project_key"] = key
+                        if group != "blocked" and raw_num.isascii() and raw_num.isdigit():
+                            issue = snap.issues.get((slug, int(raw_num)))
+                            if issue is not None and slug in snap.public:
+                                row["title"] = sanitize_text(issue.title)
             issues["covered_project_keys"] = sorted({
                 key for slug in snap.public
                 if (key := monitor.public_key(snap.key_by_slug.get(slug, ""), slug, "planning"))
             }) if issues["status"] == "ok" else []
+            issues["repository_coverage"] = {
+                slug: {
+                    "open_issues": sum(1 for r, _ in snap.issues if r == slug),
+                    "dependency_unknown": sum(1 for r, _ in snap.unresolved if r == slug),
+                    "complete": (not stale) and (
+                        (slug in snap.complete_repos) if snap.complete_repos else (issues["status"] == "ok")
+                    ),
+                    **({"project_key": key}
+                       if (key := monitor.public_key(snap.key_by_slug.get(slug, ""), slug, "planning")) else {}),
+                }
+                for slug in sorted(snap.public)
+            }
         issues["age_s"] = round(age, 2)
         issues["observed_at"] = snap.observed_at
         issues["forge_reads"] = dict(snap.forge_reads)
