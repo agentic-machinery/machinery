@@ -179,6 +179,7 @@ function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
   const summaries = [];
   const rows = [];
   const missingServers = [];
+  const unknownServers = [];
   const observerServers = [];
   let freshReporters = 0;
   let freshLiveTotal = 0;
@@ -212,15 +213,21 @@ function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
         missingServers.push(server);
       } else if (freshness === "stale") {
         tone = "bad";
+        unknownServers.push(server);
       } else if (freshness === "unknown") {
         label = (observerOnly ? null : host.reason) || "Worker freshness unavailable";
         tone = "warn";
+        unknownServers.push(server);
       } else if (countKnown) {
         freshReporters += 1;
         freshLiveTotal += liveHere;
         freshLiveDispatched += workers.filter(w => w.state === "live" && w.source === "delegate").length;
         freshLiveDrivers += workers.filter(w => w.state === "live" && w.source !== "delegate" && w.kind === "driver").length;
         freshLiveOther += workers.filter(w => w.state === "live" && w.source !== "delegate" && w.kind !== "driver").length;
+      } else {
+        label = Object.keys(host.unattributed_burn || {}).length ? "Unattributed work" : "Worker list unavailable";
+        tone = "warn";
+        unknownServers.push(server);
       }
       summaries.push([text(server), text(count, "num"), text(label, tone)]);
     }
@@ -252,9 +259,10 @@ function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
     if (freshLiveDrivers > 0) splitParts.push(`${freshLiveDrivers} ${freshLiveDrivers === 1 ? "driver" : "drivers"}`);
     if (freshLiveOther > 0) splitParts.push(`${freshLiveOther} other`);
     const split = splitParts.length > 1 ? ` (${splitParts.join(", ")})` : "";
+    const hasUnknown = missingServers.length > 0 || unknownServers.length > 0;
     const base = freshLiveTotal === 0 && freshReporters > 0
-      ? (missingServers.length
-        ? `0 agents on ${freshReporters} ${srvNoun} (total unknown while a report is missing).`
+      ? (hasUnknown
+        ? `0 agents on ${freshReporters} ${srvNoun} (total unknown while ${missingServers.length ? "a report is missing" : "a server count is unknown"}).`
         : `No agents working right now across ${freshReporters} ${srvNoun}.`)
       : freshReporters > 0
         ? `${freshLiveTotal} ${noun} working now${split} across ${freshReporters} ${srvNoun}.`
@@ -265,9 +273,12 @@ function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
   if (missingServers.length) {
     leadParts.push(`<p class="warn">Missing worker report on ${escapeHtml(missingServers.join(", "))} — Infrastructure role to check reporter. Excluded from active totals (never counted as zero).</p>`);
   }
+  if (unknownServers.length) {
+    leadParts.push(`<p class="warn">Live agent count unknown on ${escapeHtml(unknownServers.join(", "))} (unattributed work or unreadable freshness). Excluded from active totals (never counted as zero).</p>`);
+  }
   const workersBody = rows.length
     ? table(["Task or seat", "Doing", "Project", "Agent", "Model", "Account", "Running", "Server", "PR"], rows, true)
-    : (snapshotState === "fresh" && freshReporters > 0 && missingServers.length === 0)
+    : (snapshotState === "fresh" && freshReporters > 0 && missingServers.length === 0 && unknownServers.length === 0)
       ? '<p class="muted">No agents working right now.</p>'
       : '<p class="muted">Working agent count is unknown until all reporting servers answer cleanly.</p>';
   return leadParts.join("")
@@ -487,13 +498,20 @@ function renderChips(latest) {
     const fresh = workerSnapshotState(latestWorkerInputs?.reading) === "fresh";
     const hosts = Array.isArray(latest.workers.hosts) ? latest.workers.hosts : [];
     const missing = hosts.filter(host => host.workers_status === "unreported").length;
-    const live = hosts.filter(host => (host.worker_freshness ?? host.freshness) === "fresh"
-      && host.workers_status === "reported" && !Object.keys(host.unattributed_burn || {}).length)
-      .flatMap(observedAgents).filter(worker => worker.state === "live").length;
+    const isCountKnown = host => (host.worker_freshness ?? host.freshness) === "fresh"
+      && host.workers_status === "reported" && Array.isArray(host.workers) && !Object.keys(host.unattributed_burn || {}).length;
+    const isPassiveObserver = host => host.workers_status === "reported" && host.reason === "observer_only"
+      && (host.worker_freshness ?? host.freshness) === "unknown";
+    const unknownCount = hosts.filter(host => host.host_id !== "unattributed" && host.workers_status !== "unreported" && !isPassiveObserver(host) && !isCountKnown(host)).length;
+    const live = hosts.filter(isCountKnown).flatMap(observedAgents).filter(worker => worker.state === "live").length;
     if (!fresh) {
       out.push(chip("#fleet", "?", "observed live agents", "warn"));
+    } else if (missing > 0 && unknownCount > 0) {
+      out.push(chip("#fleet", `${live}+`, `live agents (${missing} missing, ${unknownCount} unknown)`, "warn"));
     } else if (missing > 0) {
-      out.push(chip("#fleet", `${live}+`, `live agents (${missing} server missing)`, "warn"));
+      out.push(chip("#fleet", `${live}+`, `live agents (${missing} ${missing === 1 ? "server" : "servers"} missing)`, "warn"));
+    } else if (unknownCount > 0) {
+      out.push(chip("#fleet", `${live}+`, `live agents (${unknownCount} ${unknownCount === 1 ? "server" : "servers"} unknown)`, "warn"));
     } else {
       out.push(chip("#fleet", live, live === 1 ? "live agent" : "live agents"));
     }
