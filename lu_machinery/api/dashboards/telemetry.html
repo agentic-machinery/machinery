@@ -1928,7 +1928,7 @@ function paintAll(nowMs = Date.now()) {
     const el = document.getElementById(id);
     if (!el) return;
     const open = keepDetails ? snapshotOpenDetails(el) : null;
-    el.innerHTML = html;
+    Machinery.replaceHtmlPreservingFocus(el, html);
     if (open) restoreOpenDetails(el, open);
   };
   if (state.tasksDoc) syncServerOptions();
@@ -2179,7 +2179,7 @@ function bindTelemetryPage() {
   bindOnce("refresh-retry", "click", () => { loadWindow(); if (state.taskId) loadSelectedTask(state.taskId, state.highlightNonce); });
   const repaintTasks = () => {
     const el = document.getElementById("tasks-content");
-    if (el) el.innerHTML = renderTasks(state.tasksDoc, state.tasksError, {search: document.getElementById("task-search")?.value || "", mode: document.getElementById("task-filter")?.value || "all"});
+    if (el) Machinery.replaceHtmlPreservingFocus(el, renderTasks(state.tasksDoc, state.tasksError, {search: document.getElementById("task-search")?.value || "", mode: document.getElementById("task-filter")?.value || "all"}));
   };
   document.getElementById("task-search")?.addEventListener("input", repaintTasks);
   document.getElementById("task-filter")?.addEventListener("change", repaintTasks);

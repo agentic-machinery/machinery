@@ -1499,7 +1499,7 @@ const lastCardHtml = new WeakMap();
 
 function writeHtml(el, html) {
   if (!el || lastWrittenHtml.get(el) === html) return false;
-  el.innerHTML = html;
+  Machinery.replaceHtmlPreservingFocus(el, html);
   lastWrittenHtml.set(el, html);
   return true;
 }
@@ -1524,7 +1524,7 @@ function restoreOpenDetails(container, keys) {
 function replaceHtmlPreservingDetails(container, html) {
   if (!container || lastWrittenHtml.get(container) === html) return;
   const openKeys = collectOpenDetails(container);
-  container.innerHTML = html;
+  Machinery.replaceHtmlPreservingFocus(container, html);
   lastWrittenHtml.set(container, html);
   restoreOpenDetails(container, openKeys);
 }
@@ -1548,7 +1548,7 @@ function patchProjectsLive(container, html) {
         if (lastCardHtml.get(liveCard) === raw) return;
         const openKeys = collectOpenDetails(liveCard);
         liveCard.className = nextCard.className;
-        liveCard.innerHTML = nextCard.innerHTML;
+        Machinery.replaceHtmlPreservingFocus(liveCard, nextCard.innerHTML);
         restoreOpenDetails(liveCard, openKeys);
         lastCardHtml.set(liveCard, raw);
       });

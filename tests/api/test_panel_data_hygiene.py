@@ -643,20 +643,24 @@ const runner = M.createPanelRunner({
   assert.equal(focusedNode, content._summaries[3]);
   assert.equal(focusedNode._rowKey, "c");
 
-  // Projects pattern: repeated summary label disambiguated by data-detail-key when rows reorder.
+  // Projects pattern (F1): keyed <details data-detail-key> keeps both open state and <summary> focus even when
+  // rows reorder AND the count inside <summary> changes (e.g. "Open issues (3)" -> "Open issues (4)").
   let detailKeys = ["goal-1", "goal-2"];
-  renderHtml = (d) => detailKeys.map((k) => `<details data-detail-key="${k}"><summary>Details</summary>${d.label}:${k}</details>`).join("");
+  let issueCount = 3;
+  renderHtml = (d) => detailKeys.map((k) => `<details data-detail-key="${k}"><summary>Open issues (${issueCount})</summary>${d.label}:${k}</details>`).join("");
   tick = 5;
   await runner.refreshAll();
   content._details[1].open = true;
   content._summaries[1].focus();
   detailKeys = ["goal-0", "goal-1", "goal-2"];
+  issueCount = 4;
   tick = 6;
   await runner.refreshAll();
   assert.deepEqual(content._details.map((d) => [d._rowKey, d.open]), [
     ["goal-0", false], ["goal-1", false], ["goal-2", true],
   ]);
   assert.equal(focusedNode._rowKey, "goal-2");
+  assert.equal(focusedNode.textContent, "Open issues (4)");
 
   // F3b defect class: repeated identical <summary> without ids or row keys disambiguates by occurrence index.
   renderHtml = (d) => [0, 1, 2].map((i) => `<details><summary>Delivery details</summary>${d.label}:${i}</details>`).join("");

@@ -1071,6 +1071,7 @@
           if (val) return `${attr}=${val}`;
         }
       }
+      if (cur !== el && typeof cur.id === "string" && cur.id) return `id=${cur.id}`;
       cur = cur.parentElement || null;
     }
     return "";
@@ -1085,7 +1086,7 @@
       const rowKey = nearestRowKey(node, container);
       const sum = node.querySelector?.("summary")?.textContent?.trim() || "";
       const base = rowKey
-        ? `row:${rowKey}|sum:${sum}`
+        ? `row:${rowKey}`
         : (sum ? `sum:${sum}` : `idx:${index}`);
       const seen = counts.get(base) || 0;
       counts.set(base, seen + 1);
@@ -1104,6 +1105,7 @@
       const value = getAttr(attr);
       if (value) return {by: "attr", tag, rowKey, attr, value};
     }
+    if (tag === "summary" && rowKey) return {by: "summary", tag, rowKey};
     const label = typeof el.textContent === "string" ? el.textContent.trim() : "";
     return label ? {by: "text", tag, rowKey, label} : null;
   }
@@ -1112,6 +1114,7 @@
     if (!a || !b || a.by !== b.by) return false;
     if (a.by === "id") return a.value === b.value;
     if (a.tag !== b.tag || a.rowKey !== b.rowKey) return false;
+    if (a.by === "summary") return true;
     if (a.by === "attr") return a.attr === b.attr && a.value === b.value;
     if (a.by === "text") return a.label === b.label;
     return false;

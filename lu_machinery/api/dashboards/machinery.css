@@ -1308,14 +1308,14 @@ progress.goal-progress.is-stale::-moz-progress-bar {
 @media (max-width: 640px) {
   header { position: static; padding: 4px 10px; gap: 3px; }
   header .purpose { display: none; }
-  .header-top { gap: 2px 8px; justify-content: space-between; }
+  .header-top { gap: 2px 6px; justify-content: space-between; align-items: center; }
   .header-nav { gap: 3px 8px; }
   .title { flex: 1 1 auto; gap: 0 6px; }
   header h1 { font-size: 16px; line-height: 1.2; }
   #machinery-version { font-size: 11px; }
   /* Touch targets inside main stay 44 px tall; compact header controls meet WCAG 2.2 AA (24 px). */
   button.retry { min-height: 44px; min-width: 44px; padding: 6px 14px; }
-  header button.retry { min-height: 24px; min-width: 24px; padding: 1px 7px; font-size: 11px; }
+  header button.retry { min-height: 24px; min-width: 24px; padding: 1px 7px; font-size: 11px; flex: 0 0 auto; }
   .theme-options { padding: 1px; }
   .theme-options button { min-height: 24px; min-width: 24px; padding: 1px 6px; font-size: 11px; }
   nav.pages { flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; }
@@ -1326,8 +1326,11 @@ progress.goal-progress.is-stale::-moz-progress-bar {
   main { padding: 8px 10px; gap: 8px; }
   section { padding: 8px 10px; }
   .header-utils, .chips { margin-left: 0; }
-  .header-utils { gap: 3px 6px; align-items: center; }
-  .header-utils .refresh { font-size: 11px; gap: 4px; }
+  .header-utils { gap: 2px 6px; align-items: center; flex: 1 1 100%; flex-wrap: nowrap; min-width: 0; max-width: 100%; }
+  #theme-toggle { flex: 0 0 auto; }
+  .header-utils .refresh { font-size: 11px; gap: 4px; flex: 1 1 0; flex-wrap: nowrap; min-width: 0; overflow: hidden; }
+  .header-utils .refresh > span, #last-refresh { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 1 auto; }
+  .header-utils .refresh > button { flex: 0 0 auto; }
   /* One line per row; each table scrolls sideways inside its card instead of the page growing tall. */
   th, td { white-space: nowrap; }
   td br { display: none; }

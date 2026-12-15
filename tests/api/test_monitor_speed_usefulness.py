@@ -1909,3 +1909,7 @@ def test_stacked_cards_keep_line_breaks_and_block_cells_on_phone():
     )
     assert not re.search(r"\.stacked\s+td\b[^}]*display:\s*flex", mobile)
     assert re.search(r"\.stacked\s+td::before\s*\{[^}]*display:\s*block\s*;", mobile)
+    # Defect class (#2598 F2): long stale/failed refresh lines must not wrap header-utils onto a 3rd row (>120px).
+    assert re.search(r"\.header-utils\s*\{[^}]*flex-wrap:\s*nowrap\s*;", mobile)
+    assert re.search(r"\.header-utils\s+\.refresh\s*\{[^}]*flex-wrap:\s*nowrap\s*;", mobile)
+    assert re.search(r"#last-refresh\s*\{[^}]*text-overflow:\s*ellipsis\s*;", mobile)

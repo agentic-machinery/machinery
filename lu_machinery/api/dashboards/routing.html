@@ -349,7 +349,7 @@ function paintAll() {
   const data = state.data;
   if (!data) return;
   state.painted = paintKey(data);
-  document.getElementById("decisions-content").innerHTML = renderDecisions(data);
+  Machinery.replaceHtmlPreservingFocus(document.getElementById("decisions-content"), renderDecisions(data));
   paintAges();
   paintChips();
 }
@@ -364,7 +364,7 @@ function tick() {
   if (!data) return;
   if (paintKey(data) !== state.painted) {
     paintAll();
-    if (!state.failedAt) document.getElementById("flow-content").innerHTML = renderFlow(data);
+    if (!state.failedAt) Machinery.replaceHtmlPreservingFocus(document.getElementById("flow-content"), renderFlow(data));
   }
   paintChips();
   paintAges();
@@ -377,7 +377,7 @@ function paintChips() {
   if (shown === state.chips) return;
   state.chips = shown;
   const box = document.getElementById("chips");
-  if (box) box.innerHTML = shown;
+  if (box) Machinery.replaceHtmlPreservingFocus(box, shown);
 }
 
 function chips() {
@@ -426,7 +426,7 @@ const PANELS = [{
       paintAll();
     } else {
       const message = '<p class="error">Routing data could not load; see the panel above.</p>';
-      document.getElementById("decisions-content").innerHTML = message;
+      Machinery.replaceHtmlPreservingFocus(document.getElementById("decisions-content"), message);
       setAge("decisions-age", "unavailable", "bad");
       paintChips();
     }
@@ -436,20 +436,20 @@ const PANELS = [{
 
 document.getElementById("decision-filters").addEventListener("change", () => {
   state.shown = PAGE_ROWS;
-  if (state.data) document.getElementById("decisions-content").innerHTML = renderDecisions(state.data);
+  if (state.data) Machinery.replaceHtmlPreservingFocus(document.getElementById("decisions-content"), renderDecisions(state.data));
 });
 document.addEventListener("click", event => {
   const more = event.target.closest && event.target.closest("#show-more");
   if (more && state.data) {
     state.shown += PAGE_ROWS;
-    document.getElementById("decisions-content").innerHTML = renderDecisions(state.data);
+    Machinery.replaceHtmlPreservingFocus(document.getElementById("decisions-content"), renderDecisions(state.data));
     return;
   }
   const link = event.target.closest && event.target.closest("[data-outcome]");
   if (link) {
     document.getElementById("filter-outcome").value = link.dataset.outcome;
     state.shown = PAGE_ROWS;
-    if (state.data) document.getElementById("decisions-content").innerHTML = renderDecisions(state.data);
+    if (state.data) Machinery.replaceHtmlPreservingFocus(document.getElementById("decisions-content"), renderDecisions(state.data));
   }
 });
 
