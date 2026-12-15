@@ -9,6 +9,18 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.128"></a>
+## [0.1.128] - 2026-12-15
+
+### Fixed
+
+- Recover the seat through one user service ([#2842](https://github.com/agentic-machinery/machinery/pull/2842))
+- Keep the CTO terminal attached across restarts ([#2846](https://github.com/agentic-machinery/machinery/pull/2846))
+
+### Removed
+
+- Remove Work API routes and cache lifecycle (#2824) ([#2841](https://github.com/agentic-machinery/machinery/pull/2841))
+
 <a id="v0.1.127"></a>
 ## [0.1.127] - 2026-12-15
 
@@ -3023,7 +3035,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.127...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.128...HEAD
+[0.1.128]: https://github.com/agentic-machinery/machinery/compare/v0.1.127...v0.1.128
 [0.1.127]: https://github.com/agentic-machinery/machinery/compare/v0.1.126...v0.1.127
 [0.1.126]: https://github.com/agentic-machinery/machinery/compare/v0.1.125...v0.1.126
 [0.1.125]: https://github.com/agentic-machinery/machinery/compare/v0.1.124...v0.1.125
