@@ -1157,13 +1157,22 @@ def test_errors_accounting_separates_work_failures_refused_recovered_cancelled_a
             run_nonce=f"b{idx}" * 16, repo="pub", status="failed", never_started_reason="route_eligibility",
             finished_at=(t0 + timedelta(minutes=65 + idx)).isoformat(),
         )
-    # 6. Cancelled on purpose (1 run + 1 CI -> never counted as failed work).
+    # 6. Cancelled on purpose (1 run + 1 CI + 1 merge_group -> never counted as failed work).
     fixtures._settle(
         bs, t0 + timedelta(minutes=70),
         task_id="work-cancelled-run", run_nonce="c1" * 16, repo="pub", status="cancelled",
         finished_at=(t0 + timedelta(minutes=70)).isoformat(),
     )
     fixtures._ci(bs, t0 + timedelta(minutes=72), repo="pub", pr=202, head="b" * 40, run_id=2021, attempt=1, conclusion="cancelled")
+    mg_run, mg_jobs = fixtures._run(9550, 1, "d" * 40, "cancelled")
+    fixtures._append(
+        bs,
+        emit_mod.merge_group_event(
+            repo="pub", visibility="public", run=mg_run, jobs=mg_jobs, jobs_attempt=1,
+            receipt=None, now=t0 + timedelta(minutes=73), repos=REPOS,
+        ),
+        t0 + timedelta(minutes=73),
+    )
     # 7. Reporting faults: 1 unknown settlement cause + 1 unbound CI attempt.
     fixtures._settle(
         bs, t0 + timedelta(minutes=75),
@@ -1184,10 +1193,10 @@ def test_errors_accounting_separates_work_failures_refused_recovered_cancelled_a
         "failed_work": 3,       # 2 attempts of work-failed-1 + final attempt of work-relapsed
         "recovered": 3,         # work-recovered-1 + first attempt of work-relapsed + CI 2011
         "refused": 5,           # 3 + 2 admission refusals
-        "cancelled": 2,         # 1 cancelled run + 1 cancelled CI
+        "cancelled": 3,         # 1 cancelled run + 1 cancelled CI + 1 cancelled merge_group
         "reporting_faults": 2,  # 1 unknown settlement + 1 unbound CI
     }
-    assert sum(acc["by_bucket"].values()) == acc["non_ok_events_total"] == 15
+    assert sum(acc["by_bucket"].values()) == acc["non_ok_events_total"] == 16
 
     # Deduplicated work items: 2 active failed work items (work-failed-1 with 2 attempts, work-relapsed with 2 failed attempts).
     assert wh["failed_work_total"] == 2
@@ -1209,10 +1218,36 @@ def test_errors_accounting_separates_work_failures_refused_recovered_cancelled_a
     assert ref_by_id["work-refused-stuck"]["tries"] == 2 and ref_by_id["work-refused-stuck"]["started_later"] is False
 
     # Cancelled & unknown outcomes & missing traces stay separate.
-    assert wh["cancelled_work_total"] == 2
+    assert wh["cancelled_work_total"] == 3
     assert wh["unknown_outcomes_total"] == 2
     assert wh["missing_traces"]["total_started_runs"] == 10
     assert wh["missing_traces"]["missing"] == 8  # only 2 of the 10 started runs carried trace_id
+
+
+def test_errors_host_filter_preserves_cross_host_recovery_and_later_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: filtering by host_id hides recoveries or later starts recorded on another host."""
+    bs = tmp_path / "batch_state"
+    bs.mkdir(parents=True)
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    monkeypatch.setattr(query, "_now", lambda: NOW)
+    t0 = NOW - timedelta(hours=2)
+
+    def _emit_host(at: datetime, host: str, **rec: object) -> None:
+        ev = emit_mod.settlement_event(rec, now=at, repos=REPOS)
+        ev["host_id"] = host
+        fixtures._append(bs, ev, at)
+
+    _emit_host(t0, "host-a", task_id="moved-work", run_nonce="m1" * 16, repo="pub", status="failed", finished_at=t0.isoformat())
+    _emit_host(t0 + timedelta(minutes=10), "host-b", task_id="moved-work", run_nonce="m2" * 16, repo="pub", status="done", finished_at=(t0 + timedelta(minutes=10)).isoformat())
+    _emit_host(t0 + timedelta(minutes=20), "host-a", task_id="ref-hex-host", requested_task_id="moved-refusal", run_nonce="m3" * 16, repo="pub", status="failed", never_started_reason="admission_capacity", finished_at=(t0 + timedelta(minutes=20)).isoformat())
+    _emit_host(t0 + timedelta(minutes=25), "host-b", task_id="moved-refusal", run_nonce="m4" * 16, repo="pub", status="done", finished_at=(t0 + timedelta(minutes=25)).isoformat())
+
+    read = query.open_read(bs, query.TRUSTED_CALLER, repos=REPOS, host_id="host-a")
+    wh = query.errors(read, hours=24)["result"]["work_health"]
+    assert wh["failed_work_total"] == 0
+    assert wh["recovered_work_total"] == 1 and wh["recovered_work"][0]["drill"]["task_id"] == "moved-work"
+    assert wh["refused_tasks_total"] == 1 and wh["refused_starts"][0]["started_later"] is True
 
 
 def test_stage_aggregate_does_not_double_count_overlapping_review_and_ci(spans_state: Path) -> None:

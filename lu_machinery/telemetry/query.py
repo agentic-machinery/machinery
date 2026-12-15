@@ -1216,7 +1216,7 @@ def _classify_window_errors(
     review_ok_by_head: dict[tuple[str, int, str], list[datetime]] = defaultdict(list)
     tasks_by_pr_head: dict[tuple[str, int, str], set[str]] = defaultdict(set)
 
-    for ev in read.events:
+    for ev in read.all_events:
         kind, dt = ev["event_type"], _event_time(ev)
         if kind == emit.SETTLEMENT_EVENT:
             if (logical := _logical_task_id(ev)) is not None:
@@ -1284,7 +1284,7 @@ def _classify_window_errors(
         if stage == "admission":
             buckets["refused"] += 1
             refused_groups[_logical_task_id(ev) or f"unknown:{entry['ts']}"].append((ev_dt, ev, entry))
-        elif (stage == "run" and ev.get("status") == "cancelled") or (stage == "ci" and ev.get("conclusion") == "cancelled"):
+        elif (stage == "run" and ev.get("status") == "cancelled") or (stage in {"ci", "merge_group"} and ev.get("conclusion") == "cancelled"):
             buckets["cancelled"] += 1
             cancelled_groups[_work_key(ev, entry)].append((ev_dt, ev, entry))
         elif entry["outcome"] == "unknown":

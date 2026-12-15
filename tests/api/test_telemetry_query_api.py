@@ -2006,11 +2006,19 @@ def test_monitor_errors_view_separates_work_failures_token_staleness_project_mis
     freshness from the absence of an alert, omits TokenDataStale responsible role, leaks raw codes/nonces
     into the first view, or stops ageing token/alert readings in the browser while the tab stays open."""
     from lu_machinery.api import config as api_config
+    from lu_machinery.dispatcher.types import StartRefusal
     from lu_machinery.orchestration import fleet_repos
+
+    # F2: every StartRefusal and closed timeout code has plain-English copy in _CODE_COPY.
+    for member in StartRefusal:
+        assert member.value in telemetry_router._CODE_COPY, f"missing StartRefusal copy: {member.value}"
+    for tcode in emit_mod._TIMEOUT_CODES:
+        assert tcode in telemetry_router._CODE_COPY, f"missing timeout code copy: {tcode}"
 
     repos_with_two_public = {
         **fixtures.REPOS,
         "pub2": replace(fixtures.REPOS["pub"], key="pub2", github="example-org/pub2", local_name="pub2"),
+        "machinery": replace(fixtures.REPOS["pub"], key="machinery", github="example-org/machinery", local_name="machinery"),
     }
     monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: repos_with_two_public)
     monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
@@ -2050,7 +2058,7 @@ def test_monitor_errors_view_separates_work_failures_token_staleness_project_mis
         "task_id": "mon-priv-fail", "repo": "priv", "initiator": "claude-cto",
     }), encoding="utf-8")
 
-    # 4. Refused starts: 3 tries of one logical task that started later, and 1 that never started.
+    # 4. Refused starts: 3 tries of one logical task that started later, and 1 machinery refusal with hex task_id (F1).
     for idx in range(3):
         fixtures._settle(
             bs, t0 + timedelta(minutes=15 + idx), task_id=f"ref-raw-{idx}",
@@ -2062,6 +2070,16 @@ def test_monitor_errors_view_separates_work_failures_token_staleness_project_mis
         bs, t0 + timedelta(minutes=25), task_id="mon-ref-started", run_nonce="49" * 16, repo="pub",
         status="done", finished_at=(t0 + timedelta(minutes=25)).isoformat(),
     )
+    ev_mach_ref = emit_mod.settlement_event({
+        "task_id": "7e94689c593349e4b287cec7fdd918e9", "requested_task_id": "fix-2594-admission-capacity",
+        "run_nonce": "4f" * 16, "repo": "machinery", "status": "failed", "never_started_reason": "worker_placement",
+        "finished_at": (t0 + timedelta(minutes=26)).isoformat(),
+    }, now=t0 + timedelta(minutes=26), repos=repos_with_two_public)
+    fixtures._append(bs, ev_mach_ref, t0 + timedelta(minutes=26))
+    # Unmapped raw initiator label (no parent_stream) must not leak as owner (F6).
+    (bs / "tasks" / "mon-mismatch.json").write_text(json.dumps({
+        "task_id": "mon-mismatch", "repo": "pub", "initiator": "turn-cto-abcd-mach1",
+    }), encoding="utf-8")
 
     # 5. Cancelled run + unknown outcome.
     fixtures._settle(
@@ -2078,8 +2096,8 @@ def test_monitor_errors_view_separates_work_failures_token_staleness_project_mis
         named={"pub": fleet_repos.MonitorProject(key="pb", name="Public Course", accent="#e7ac32", sources=("journal",), order=10)},
         hidden=frozenset(),
         hidden_slugs=frozenset(),
-        active_slugs={"pub": "example-org/pub"},
-        aggregate_keys={"pub": "private-1", "priv": "private-2"},
+        active_slugs={"pub": "example-org/pub", "machinery": "example-org/machinery"},
+        aggregate_keys={"pub": "private-1", "priv": "private-2", "machinery": "private-3"},
         reason=None,
     )
     monkeypatch.setattr(telemetry_router, "_MONITOR_PROJECTS", lambda: mp)
@@ -2110,8 +2128,12 @@ def test_monitor_errors_view_separates_work_failures_token_staleness_project_mis
         tr_unknown = trusted.get("/api/telemetry/v1/errors", params={"hours": 24, "view": "monitor"}).json()
         mon_u = tr_unknown["result"]["monitor"]
         assert mon_u["failed_work_total"] == 3
-        assert mon_u["refused_tasks_total"] == 1 and mon_u["refused_tries_total"] == 3
+        assert mon_u["refused_tasks_total"] == 2 and mon_u["refused_tries_total"] == 4
         assert mon_u["refused_started_later_total"] == 1
+        ref_mach = next(r for r in mon_u["refused_starts"] if r["project"]["key"] == "machinery")
+        assert ref_mach["work_summary"] == "fix-2594-admission-capacity"
+        assert "7e94689c5933" not in ref_mach["work_summary"]
+        assert ref_mach["cause_known"] is True and "placement" in ref_mach["cause_plain"].lower()
         assert mon_u["cancelled_work_total"] == 1
         assert mon_u["unknown_outcomes_total"] == 1
         assert mon_u["token_freshness"]["state"] == "unknown"
@@ -2123,11 +2145,13 @@ def test_monitor_errors_view_separates_work_failures_token_staleness_project_mis
         assert by_tid["mon-failed-pub"]["next_check"] is None
         assert by_tid["mon-mismatch"]["project"]["status"] == "mismatch"
         assert by_tid["mon-mismatch"]["project"]["name"] == "Project mismatch"
+        assert by_tid["mon-mismatch"]["owner"] is None
         assert by_tid["mon-priv-fail"]["project"]["name"] == "Private project"
         assert "details withheld" in by_tid["mon-priv-fail"]["work_summary"].lower()
         assert by_tid["mon-priv-fail"]["work_link"] is None
         assert by_tid["mon-priv-fail"]["owner"] == "CTO"
         assert telemetry_router._format_owner("epic:99999", {}) == "stream 99999"
+        assert telemetry_router._format_owner("turn-cto-abcd-mach1", {}) is None
 
         # Case B: Stale token snapshot (age 900s > 420s) + unrelated DiskCensusIncomplete alert -> stale + unknown cost + TokenDataStale owner.
         monkeypatch.setattr(telemetry_router, "_CACHED_TOKEN_SNAPSHOT", lambda _ctx, **_kw: ({"metrics": {}}, 900.0))
@@ -2202,16 +2226,29 @@ const unknownHtml = ui.renderErrors(unknownDoc, null, null, null);
 assert.match(unknownHtml, /absence of an alert is never read as proof that data is fresh/i);
 assert.match(unknownHtml, /Cost:<\/b> unknown/);
 
-// 3. Browser keeps ageing token freshness while tab stays open: fresh at t0 -> stale at t0 + 60s.
+// 3. Browser keeps ageing token freshness while tab stays open: fresh at t0 -> stale at t0 + 60s, without blaming collector (F7).
 const tf = freshDoc.result.monitor.token_freshness;
 const obsMs = Date.parse(tf.observed_at);
 assert.equal(ui.liveTokenState(tf, obsMs + 400_000).state, 'fresh');
 const aged = ui.liveTokenState(tf, obsMs + 460_000);
 assert.equal(aged.state, 'stale');
+assert.equal(aged.agedInBrowser, true);
 assert.equal(aged.costState, 'unknown');
 const agedHtml = ui.renderErrors(freshDoc, null, null, null, {}, obsMs + 460_000);
 assert.match(agedHtml, /data-token-state="stale"/);
-assert.match(agedHtml, /Cost:<\/b> unknown \(token data is stale\)/);
+assert.match(agedHtml, /This page's reading is old; select Refresh/);
+assert.match(agedHtml, /Cost:<\/b> unknown/);
+
+// 3b. Truncated refused list shows notice unfiltered and 'at least' under a project filter (F5).
+const truncDoc = structuredClone(staleDoc);
+truncDoc.result.monitor.refused_tasks_total = 264;
+const truncUnfiltered = ui.renderErrors(truncDoc, null, null, null);
+assert.match(truncUnfiltered, /Showing 2 of 264 refused tasks/);
+ui.state.projectFilter = 'machinery';
+const truncFiltered = ui.renderErrors(truncDoc, null, null, null);
+assert.match(truncFiltered, /at least 1/);
+assert.match(truncFiltered, /Filtered from the newest 2 of 264 refused tasks/);
+ui.state.projectFilter = '';
 
 // 4. Genuine zero failed work with complete log renders plain positive lead; incomplete log qualifies it as observed.
 const zeroDoc = structuredClone(freshDoc);
@@ -2227,7 +2264,7 @@ assert.match(zeroHtml, /No started work failed in the last 24 hours/);
 ui.state.errorsDoc = staleDoc;
 const chipHtml = ui.renderChips();
 assert.match(chipHtml, /3 observed<\/b> failed work/);
-assert.match(chipHtml, /1 observed<\/b> not started/);
+assert.match(chipHtml, /2 observed<\/b> not started/);
 assert.match(chipHtml, /stale<\/b> token data/);
 const completeChipDoc = structuredClone(staleDoc);
 completeChipDoc.denominators.log_complete = true;

@@ -443,10 +443,25 @@ _CODE_COPY: dict[str, tuple[str, str, str | None]] = {
     "account_check": ("Not started when requested", "Account quota or sign-in check refused start", "Check account status before retrying."),
     "headroom": ("Not started when requested", "Not enough account headroom left", "Wait for headroom to recover before retrying."),
     "boundary_refusal": ("Not started when requested", "Workspace or path safety check refused start", "Check owned paths before retrying."),
+    "worker_placement": ("Not started when requested", "No eligible host available for worker placement", "Check host placement availability before retrying."),
+    "setup_refusal": ("Not started when requested", "Dispatch setup prerequisites failed", "Check dispatch setup prerequisites before retrying."),
+    "model_unavailable": ("Not started when requested", "Selected model or provider route is unavailable", "Check provider health or route availability."),
     "stdout_silence_timeout": ("Timed out with no output", "No output before the silence limit", None),
     "process_deadline_timeout": ("Timed out before finishing", "Exceeded the hard time limit", None),
+    "placed_provider_deadline_timeout": ("Timed out before finishing", "Exceeded the placed provider time limit", None),
+    "scope_runtime_max_timeout": ("Timed out before finishing", "Exceeded systemd unit maximum runtime", None),
     "initial_response_timeout": ("Timed out waiting for first response", "No initial response from the agent", "Check provider health."),
+    "startup_gate_timeout": ("Timed out during startup", "Startup gate did not complete in time", "Check startup hook health."),
+    "admission_lock_timeout": ("Timed out waiting for admission lock", "Another dispatch held the admission lock", "Check for wedged admission locks."),
+    "worktree_lock_timeout": ("Timed out waiting for worktree lock", "Another process held the worktree lock", "Check for wedged worktree locks."),
+    "provider_retry_deadline_timeout": ("Timed out retrying provider", "Provider retries exceeded the retry deadline", "Check provider health."),
+    "outside_owned_paths": ("Finished without a valid deliverable", "Edited files outside owned paths", "Keep changes inside owned paths or request a path grant."),
+    "worktree_dirty_or_unknown": ("Finished without a valid deliverable", "Worktree left uncommitted changes", "Commit or clean worktree residue before settling."),
+    "work_not_pushed_or_unknown": ("Finished without a valid deliverable", "Commits were not pushed to the remote branch", "Check push logs and push the branch."),
+    "missing_final_message": ("Finished without a valid deliverable", "Worker exited without a final report", None),
+    "orchestrator_blocked": ("Coordinator stopped blocked", "Coordinator reported a blocker", None),
     "orchestrator_handoff": ("Coordinator ended its turn before delivering", "Coordinator handed off before delivering", "Check whether the successor continued this work."),
+    "orchestrator_orphaned_children": ("Coordinator settled with live children", "Child tasks were still running at settlement", "Check active child tasks."),
     "rate_limited": ("Stopped by provider rate limit", "Provider rate limit reached", "Wait for account headroom to reset."),
     "cancelled": ("Cancelled before finishing", "Cancelled on purpose", "Not counted as a failure."),
     "settlement_cause_not_recorded": ("Run finished without a recorded cause", "Measuring or reporting fault", "Inspect missing telemetry fields."),
@@ -489,7 +504,7 @@ def _format_owner(raw: str | None, stream_names: dict[str, str]) -> str | None:
         return stream_names[raw]
     if raw.startswith("epic:") and raw[5:].isdigit():
         return f"stream {raw[5:]}"
-    return raw
+    return None
 
 
 def _stored_titles(ctx: MonitorContext, mp: api_config.MonitorProjects) -> tuple[dict[tuple[str, int], str], dict[tuple[str, int], tuple[str, str | None]]]:
@@ -522,7 +537,7 @@ def _stored_titles(ctx: MonitorContext, mp: api_config.MonitorProjects) -> tuple
 
 
 def _read_task_owner(batch_state: Path, task_id: str | None, expected_repo: str | None,
-                     caller: telemetry_query.Caller) -> str | None:
+                     caller: telemetry_query.Caller, stream_names: dict[str, str]) -> str | None:
     """Read recorded ``parent_stream`` or ``initiator`` from the task record for trusted callers; no inference."""
     if caller is not telemetry_query.TRUSTED_CALLER or not task_id or not telemetry_emit._TASK_ID.match(task_id):
         return None
@@ -544,8 +559,11 @@ def _read_task_owner(batch_state: Path, task_id: str | None, expected_repo: str 
     if not isinstance(rec, dict) or (expected_repo and isinstance(rec.get("repo"), str) and rec["repo"] and rec["repo"] != expected_repo):
         return None
     for key in ("parent_stream", "initiator"):
-        if isinstance(val := rec.get(key), str) and (cleaned := val.strip()) and len(cleaned) <= 128 and not any(ord(c) < 32 for c in cleaned):
-            return cleaned
+        if (
+            isinstance(val := rec.get(key), str) and (cleaned := val.strip()) and len(cleaned) <= 128
+            and not any(ord(c) < 32 for c in cleaned) and (formatted := _format_owner(cleaned, stream_names))
+        ):
+            return formatted
     return None
 
 
@@ -590,7 +608,7 @@ def _work_label(item: dict[str, Any], project: dict[str, Any], drill: dict[str, 
         num = int(ticket.rsplit("#", 1)[1])
         title = issue_titles.get((slug.lower(), num))
         return title or f"issue #{num}", {"label": f"#{num}", "url": f"https://github.com/{slug}/issues/{num}"}
-    if repo == "machinery" and slug and (ref := drill.get("task_id") or item.get("logical_task_id")):
+    if repo == "machinery" and slug and (ref := item.get("logical_task_id") or drill.get("requested_task_id") or drill.get("task_id")):
         return str(ref), None
     return "Recorded task", None
 
@@ -610,8 +628,10 @@ def _describe_item(item: dict[str, Any], *, is_refused: bool, is_cancelled: bool
             return "Not started when requested; started later", cause, True, "No action needed; the task started later."
         return symptom, cause, not is_unknown, next_check
     if is_refused:
+        known = bool(code and code != "reason_unknown")
         return ("Not started when requested; started later" if item.get("started_later") else "Not started when requested",
-                "Cause unknown", False, "Check host capacity or route eligibility before retrying.")
+                "Recorded start refusal (see timeline)" if known else "Cause unknown", known,
+                None if known else "Check host capacity or route eligibility before retrying.")
     if is_unknown:
         return "Outcome could not be classified", "Cause unknown (measuring fault)", False, "Inspect missing telemetry fields."
     if item.get("stage") == "ci":
@@ -622,7 +642,8 @@ def _describe_item(item: dict[str, Any], *, is_refused: bool, is_cancelled: bool
         return "Merge queue checks failed", "Cause unknown", False, "Inspect merge-queue checks for this attempt."
     symptom = {"no_deliverable": "Finished without producing a change", "timeout": "Timed out before finishing",
                "crashed": "Stopped unexpectedly"}.get(str(item.get("status") or ""), "Run ended with an error")
-    return symptom, "Cause unknown", False, None
+    recorded = bool(item.get("timeout_code") or (item.get("settle_cause") and item.get("settle_cause") != "no_commits_or_unknown"))
+    return symptom, ("Recorded cause (see timeline)" if recorded else "Cause unknown"), recorded, None
 
 
 def _reporting_alerts_reading(ctx: MonitorContext) -> dict[str, Any]:
@@ -677,7 +698,7 @@ def _enrich_monitor_errors(read: telemetry_query._Read, ctx: MonitorContext, bod
     def _owner_for(tid: str | None, repo: str | None) -> str | None:
         if not tid:
             return None
-        return owner_cache.setdefault((tid, repo), _format_owner(_read_task_owner(ctx.roots.batch_state_dir, tid, repo, read.caller), stream_names))
+        return owner_cache.setdefault((tid, repo), _read_task_owner(ctx.roots.batch_state_dir, tid, repo, read.caller, stream_names))
 
     def _shape(item: dict[str, Any], *, is_refused: bool = False, is_cancelled: bool = False,
                is_unknown: bool = False) -> dict[str, Any]:
@@ -698,7 +719,7 @@ def _enrich_monitor_errors(read: telemetry_query._Read, ctx: MonitorContext, bod
         }
         if is_refused:
             row.update(tries=item["tries"], started_later=item["started_later"], started_later_at=item.get("started_later_at"),
-                       reasons_plain=[{"label": _CODE_COPY.get(c, ("", "Cause unknown", ""))[1], "count": n}
+                       reasons_plain=[{"label": _CODE_COPY[c][1] if c in _CODE_COPY else ("Cause unknown" if c == "reason_unknown" else "Recorded start refusal (see timeline)"), "count": n}
                                       for c, n in sorted((item.get("reasons") or {}).items(), key=lambda kv: (-kv[1], kv[0]))])
         else:
             row.update(attempts=item.get("attempts", 1), recovered=bool(item.get("recovered")))

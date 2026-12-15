@@ -546,8 +546,6 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "Informational: no action needed; it is available for work again.", "pool"),
 }
 
-# Fixed sets for the one subject label an alert may pass through. A value outside its set
-# is dropped, never echoed. Pools carry two id schemes (routing ids and usage-series ids).
 _ALERT_OWNERS: tuple[tuple[str, str], ...] = (
     ("The owning worker or the CTO ", "Owning worker or CTO"), ("infrastructure lane ", "Infrastructure lane"),
     ("The CTO ", "CTO"), ("The operator ", "Operator"), ("The coordinator ", "Coordinator"),
@@ -572,6 +570,8 @@ def alert_copy(alertname: str) -> dict[str, str | None] | None:
             "owner": alert_owner_role(alertname)}
 
 
+# Fixed sets for the one subject label an alert may pass through. A value outside its set
+# is dropped, never echoed. Pools carry two id schemes (routing ids and usage-series ids).
 _POOL_LABELS = {
     **{pool_id: name for name, pool_id in POOL_IDS.items()},
     "claude-a": "Claude a", "claude-b": "Claude b", "codex-a": "Codex a", "codex-b": "Codex b",
