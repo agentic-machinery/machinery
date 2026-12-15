@@ -168,7 +168,7 @@ implementation splits into PRs.
   "schema": "operating-config.v1",
   "admission": {
     "write_workers": {"scaled": {"floor": 4, "ceiling": 13, "cadence_s": 300}},
-    "max_live_orchestrators": 2,
+    "max_live_orchestrators": 4,
     "max_children_per_turn": 4,
     "max_live_write_workers_per_meter": 8,
     "max_live_write_workers_per_meter_unknown": 2,

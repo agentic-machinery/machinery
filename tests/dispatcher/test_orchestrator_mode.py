@@ -2194,31 +2194,34 @@ def test_bounded_wait_keepalive_never_resets_stdout_silence(task_store, tmp_path
 
 def test_orchestrator_fleet_cap_and_per_turn_child_cap_refuse_excess_dispatches(task_store, tmp_path, monkeypatch):
     """Defect classes: admission counts settled children, overbooks live slots, or accepts an unreadable inventory."""
-    # Defaults and frozen ceilings: at most 2 live orchestrators, at most 4 children per turn (PR1299-F1).
+    # Packaged fleet and per-turn ceilings (PR1299-F1).
     defaults = dispatch_admission.load_thresholds({})
-    assert (defaults.max_live_orchestrators, defaults.max_children_per_turn) == (2, 4)
+    assert (defaults.max_live_orchestrators, defaults.max_children_per_turn) == (4, 4)
     lower = dispatch_admission.load_thresholds({
         "DISPATCH_MAX_LIVE_ORCHESTRATORS": "1",
         "DISPATCH_MAX_CHILDREN_PER_TURN": "2",
     })
     assert (lower.max_live_orchestrators, lower.max_children_per_turn) == (1, 2)
     with pytest.raises(ValueError, match="DISPATCH_MAX_LIVE_ORCHESTRATORS"):
-        dispatch_admission.load_thresholds({"DISPATCH_MAX_LIVE_ORCHESTRATORS": "3"})
+        dispatch_admission.load_thresholds({"DISPATCH_MAX_LIVE_ORCHESTRATORS": "5"})
     with pytest.raises(ValueError, match="DISPATCH_MAX_CHILDREN_PER_TURN"):
         dispatch_admission.load_thresholds({"DISPATCH_MAX_CHILDREN_PER_TURN": "5"})
 
-    # Fleet-wide live orchestrator cap: 2 live turns block a 3rd even with force_reason, and env cannot raise it.
+    # The fourth turn fits. The fifth is refused even with force_reason.
     live_pid = os.getpid()
     live_ident = worker._identity(live_pid)
-    for idx, stream in enumerate((STREAM, OTHER_STREAM), start=1):
+    streams = (STREAM, OTHER_STREAM, f"epic:{_STREAMS['devops'][0]}", f"epic:{_STREAMS['monitor'][0]}")
+    for idx, stream in enumerate(streams, start=1):
+        decision = host_admission.evaluate("workspace-write", sweep=False, orchestrator=True)
+        assert decision.admitted, (idx, decision.failures)
         _write(_orchestrator_record(f"turn-cap-{idx}", pid=live_pid, process_start=live_ident,
                                     orchestrator={"stream": stream}))
     refused = host_admission.evaluate("workspace-write", sweep=False, orchestrator=True)
     assert not refused.admitted and refused.orchestrator_cap_refused is True
     assert not host_admission.allows(refused, force_reason="operator override")  # F9: hard cap
-    assert any("live orchestrator turns 2/2 reached the cap" in f for f in refused.failures), refused.failures
+    assert "live orchestrator turns 4/4 reached the cap (DISPATCH_MAX_LIVE_ORCHESTRATORS=4)" in refused.failures
 
-    # PR1304-F2: truncating one of two live turn records or corrupting its PID (list/bool/None) keeps the
+    # PR1304-F2: truncating a live turn record or corrupting its PID (list/bool/None) keeps the
     # live-turn cap closed (outside --force-admission).
     cap2_path = store.record_path("turn-cap-2")
     cap2_saved = cap2_path.read_text(encoding="utf-8")
@@ -2237,7 +2240,7 @@ def test_orchestrator_fleet_cap_and_per_turn_child_cap_refuse_excess_dispatches(
         assert any("orchestrator_cap_unknown:" in f for f in pid_refused.failures), pid_refused.failures
     cap2_path.write_text(cap2_saved, encoding="utf-8")
 
-    monkeypatch.setenv("DISPATCH_MAX_LIVE_ORCHESTRATORS", "3")
+    monkeypatch.setenv("DISPATCH_MAX_LIVE_ORCHESTRATORS", "5")
     with pytest.raises(ValueError, match="DISPATCH_MAX_LIVE_ORCHESTRATORS"):
         host_admission.evaluate("workspace-write", sweep=False, orchestrator=True)
     monkeypatch.delenv("DISPATCH_MAX_LIVE_ORCHESTRATORS")
