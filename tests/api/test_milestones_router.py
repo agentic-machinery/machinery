@@ -1401,3 +1401,72 @@ def test_warm_milestones_refreshes_hourly_history_and_respects_hourly_guard(tmp_
     assert len(scheduled) == 1 and "milestones_history" in scheduled[0][0]
     state_helpers.cache_invalidate()
 
+
+def test_history_limits_finish_twelve_page_repo_and_isolate_slow_repo(monkeypatch) -> None:
+    """Defect class (#2526 / #2598 B3): a busy 12+ page repository hits the old 20s/20-page history cap,
+    makes extra page reads, or a slow repository timing out holds up sibling repositories or current goals."""
+    from datetime import UTC, datetime
+
+    assert milestones.HISTORY_MAX_PAGES >= 30
+    assert milestones.HISTORY_REPOSITORY_TIMEOUT_SECONDS >= 60.0
+    assert milestones.HISTORY_PAGE_TIMEOUT_SECONDS >= 10.0
+
+    now = datetime(2030, 6, 15, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr(milestones, "_utc_now", lambda: now)
+    repos = {
+        "machinery": FleetRepo("machinery", "fixture/machinery", "machinery", "public-sibling"),
+        "slow-repo": FleetRepo("slow-repo", "fixture/slow-repo", "slow-repo", "public-sibling"),
+        "small-repo": FleetRepo("small-repo", "fixture/small-repo", "small-repo", "public-sibling"),
+    }
+    confirmed = frozenset((k, f"fixture/{k}") for k in repos)
+    seen_timeouts: dict[str, list[float]] = {"machinery": [], "slow-repo": [], "small-repo": []}
+
+    class PagedCache:
+        def get_json(self, path, *, timeout):
+            key = path.split("/")[2]
+            seen_timeouts[key].append(timeout)
+            if "state=closed" not in path:
+                rows = [{"number": 1, "state": "open", "title": f"Goal {key}", "open_issues": 2, "closed_issues": 3}] if "/milestones?" in path else []
+                return RestResult(200, rows, None, None, False)
+            if key == "slow-repo":
+                raise GitHubRestTimeout(timeout)
+            if key == "small-repo":
+                return RestResult(200, [
+                    {"number": 10, "state": "closed", "title": "Small PR", "closed_at": "2030-06-15T10:00:00Z",
+                     "pull_request": {"merged_at": "2030-06-15T10:00:00Z"}},
+                ], None, None, False)
+            # machinery: 12 pages of closed PRs, no extra reads after page 12.
+            page = int(path.split("&page=")[-1]) if "&page=" in path else 1
+            next_link = f"repos/fixture/machinery/issues?state=closed&page={page + 1}" if page < 12 else None
+            row = {
+                "number": 1000 + page, "state": "closed", "title": f"Machinery PR {page}",
+                "closed_at": "2030-06-15T11:00:00Z" if page == 1 else "2030-06-10T11:00:00Z",
+                "pull_request": {"merged_at": "2030-06-15T11:00:00Z" if page == 1 else "2030-06-10T11:00:00Z"},
+            }
+            return RestResult(200, [row], None, next_link, False)
+
+    monkeypatch.setattr(milestones, "load_fleet_repos", lambda: repos)
+    monkeypatch.setattr(milestones, "shared_cache", PagedCache)
+
+    hist = milestones.collect_history(confirmed=confirmed)
+    by_key = {row["key"]: row for row in hist["repositories"]}
+    assert by_key["machinery"]["status"] == "ok"
+    assert by_key["machinery"]["covered"] is True
+    assert by_key["machinery"]["rest_reads"] == 12
+    assert by_key["machinery"]["landed_24h_total"] == 1
+    assert len(seen_timeouts["machinery"]) == 12
+    assert all(t <= milestones.HISTORY_PAGE_TIMEOUT_SECONDS for t in seen_timeouts["machinery"])
+
+    assert by_key["small-repo"]["status"] == "ok"
+    assert by_key["small-repo"]["covered"] is True
+    assert by_key["small-repo"]["landed_24h_total"] == 1
+
+    assert by_key["slow-repo"]["status"] == "unknown"
+    assert by_key["slow-repo"]["reason"] == "github_timeout"
+    assert by_key["slow-repo"]["covered"] is False
+
+    # Current goals are collected independently and succeed even when slow-repo timed out on history.
+    cur = milestones.collect_milestones(confirmed=confirmed)
+    assert cur["status"] == "ok"
+    assert all(row["status"] == "ok" and row["milestones"][0]["open_issues"] == 2 for row in cur["repositories"])
+

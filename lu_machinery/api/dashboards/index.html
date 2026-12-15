@@ -727,6 +727,12 @@ function journalBoundSeconds(brief) {
 }
 
 async function refreshJournal24h(brief) {
+  const jSrc = brief?.delivered?.sources?.journal;
+  if (!jSrc || jSrc.state === "fresh") {
+    journalReading = null;
+    journalError = null;
+    return;
+  }
   if (journalBusy) return;
   const now = Date.now();
   const boundMs = journalBoundSeconds(brief) * 1000;
@@ -892,8 +898,11 @@ function paintBrief(now = Date.now(), forceRender = false) {
       ageEl.className = badge.cls;
     }
     const prevState = lastSectionStates.get(id);
-    if (forceRender || prevState !== st.state || !lastRenderedHtml.has(`${id}-content`)) {
-      lastSectionStates.set(id, st.state);
+    const stateKey = id === "brief-delivered"
+      ? `${st.state}|${deliveredData?.sources?.journal?.state || ""}|${jState?.loading ? "1" : "0"}`
+      : st.state;
+    if (forceRender || prevState !== stateKey || !lastRenderedHtml.has(`${id}-content`)) {
+      lastSectionStates.set(id, stateKey);
       setHtmlStable(`${id}-content`, extra ? renderFn(brief.delivered, briefReading, now, extra) : renderFn(data, briefReading, now));
     } else {
       const spanEl = document.querySelector?.(`#${id}-content [data-brief-age]`);
@@ -912,6 +921,7 @@ function paintBrief(now = Date.now(), forceRender = false) {
     briefSectionState(brief.blocked, briefReading, now).state,
     briefSectionState(brief.running_out, briefReading, now).state,
     briefSectionState(deliveredData, briefReading, now).state,
+    deliveredData?.sources?.journal?.state || "",
     briefRefreshError ? briefRefreshError.at : "",
   ].join("|");
   if (forceRender || lastSectionStates.get("brief-machinery") !== machSig || !lastRenderedHtml.has("brief-machinery-content")) {
@@ -958,6 +968,10 @@ async function refreshBrief() {
     briefRefreshError = null;
     pendingErrorHtml = null;
     briefReading = reading;
+    if (brief.delivered?.sources?.journal?.state === "fresh") {
+      journalReading = null;
+      journalError = null;
+    }
     feedOwnerWaits(brief, reading);
     paintBrief(Date.now(), true);
     for (const [id, lbl] of [["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-delivered-status", "Delivered"]]) {
