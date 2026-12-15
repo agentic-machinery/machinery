@@ -677,3 +677,337 @@ def test_private_repository_titles_or_numbers_do_not_leak_into_history_key(tmp_p
             d["covered"] is False and d["issues_closed"] is None and d["prs_merged"] is None
             for d in malformed_hist["days"]
         )
+
+
+def test_history_landed_24h_total_and_landed_recently_bounds(tmp_path, monkeypatch) -> None:
+    """Defect class: landed_recently caps at 3 during active 24h windows, overflows past 20,
+    drops below 3 when older PRs exist, double-counts pagination duplicates, leaks private PR
+    details, or reports 0 instead of null when history is uncovered."""
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2030, 1, 15, 12, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(milestones, "_utc_now", lambda: now)
+
+    def pr(num: int, hours_ago: float, title: str | None = None, merged: bool = True) -> dict:
+        stamp = (now - timedelta(hours=hours_ago)).isoformat().replace("+00:00", "Z")
+        return {
+            "number": num,
+            "state": "closed",
+            "title": title or f"PR {num}",
+            "closed_at": stamp,
+            "pull_request": {"merged_at": stamp if merged else None},
+        }
+
+    # 25 merged in last 24h + 2 older + 1 closed-unmerged + 1 pagination duplicate of PR 101
+    busy_rows = [pr(100 + i, 0.5 + i * 0.8) for i in range(25)] + [
+        pr(101, 1.3),  # duplicate row across pages
+        pr(50, 48.0),
+        pr(49, 72.0),
+        pr(999, 1.0, "Unmerged draft", merged=False),
+    ]
+    mid_rows = [pr(200 + i, 1.0 + i * 2.0) for i in range(5)] + [pr(150, 30.0), pr(149, 50.0)]
+    few_rows = [pr(301, 2.0)] + [pr(250 + i, 30.0 + i * 10.0) for i in range(4)]
+    older_only_rows = [pr(401, 36.0), pr(402, 60.0)]
+    priv_rows = [pr(800 + i, 1.0 + i, f"SECRET_PR_{i}") for i in range(4)]
+
+    repos = {
+        "busy": FleetRepo("busy", "fixture/busy", "busy", "public-labs"),
+        "mid": FleetRepo("mid", "fixture/mid", "mid", "public-labs"),
+        "few": FleetRepo("few", "fixture/few", "few", "public-labs"),
+        "older": FleetRepo("older", "fixture/older", "older", "public-labs"),
+        "quiet": FleetRepo("quiet", "fixture/quiet", "quiet", "public-labs"),
+        "priv": FleetRepo("priv", "fixture/priv", "priv", "private-infra"),
+        "gap": FleetRepo("gap", "fixture/gap", "gap", "public-labs"),
+    }
+    confirmed = frozenset((k, f"fixture/{k}") for k in repos if k != "priv")
+    payloads = {
+        "busy": busy_rows, "mid": mid_rows, "few": few_rows,
+        "older": older_only_rows, "quiet": [], "priv": priv_rows,
+    }
+    calls: list[str] = []
+
+    class FixtureCache:
+        def get_json(self, path, *, timeout):
+            calls.append(path)
+            key = path.split("/")[2]
+            if key == "gap":
+                raise GitHubRestTimeout(5)
+            return RestResult(200, payloads[key], None, None, False)
+
+    monkeypatch.setattr(milestones, "load_fleet_repos", lambda: repos)
+    monkeypatch.setattr(milestones, "shared_cache", FixtureCache)
+
+    hist = milestones.collect_history(confirmed=confirmed)
+    assert len(calls) == len(repos)  # Zero extra GitHub calls beyond one closed-issues read per repo.
+    by_key = {row["key"]: row for row in hist["repositories"]}
+
+    # Busy: 25 in 24h -> landed_24h_total == 25, landed_recently capped at 20 newest-first with exact keys.
+    assert by_key["busy"]["landed_24h_total"] == 25
+    assert len(by_key["busy"]["landed_recently"]) == 20
+    assert by_key["busy"]["landed_recently"][0]["number"] == 100
+    assert by_key["busy"]["landed_recently"][-1]["number"] == 119
+    assert set(by_key["busy"]["landed_recently"][0].keys()) == {"number", "title", "url", "merged_at"}
+
+    # Mid: 5 in 24h -> all 5 listed (no older PRs appended).
+    assert by_key["mid"]["landed_24h_total"] == 5
+    assert [r["number"] for r in by_key["mid"]["landed_recently"]] == [200, 201, 202, 203, 204]
+
+    # Few: 1 in 24h + 4 older -> padded to 3 latest.
+    assert by_key["few"]["landed_24h_total"] == 1
+    assert [r["number"] for r in by_key["few"]["landed_recently"]] == [301, 250, 251]
+
+    # Older only: 0 in 24h + 2 older -> 2 listed.
+    assert by_key["older"]["landed_24h_total"] == 0
+    assert [r["number"] for r in by_key["older"]["landed_recently"]] == [401, 402]
+
+    # Quiet: genuine 0.
+    assert by_key["quiet"]["landed_24h_total"] == 0
+    assert by_key["quiet"]["landed_recently"] == []
+
+    # Private: integer count only, empty list, no titles leaked.
+    assert by_key["priv"]["landed_24h_total"] == 4
+    assert by_key["priv"]["landed_recently"] == []
+    assert by_key["priv"]["landed_status"] == "withheld"
+    assert "SECRET_PR_" not in json.dumps(hist["repositories"])
+
+    # Serve-time redaction keeps landed_24h_total while clearing landed_recently.
+    redacted = milestones._redact_history_row(by_key["mid"], confirmed=frozenset())
+    assert redacted["private"] is True
+    assert redacted["landed_24h_total"] == 5
+    assert redacted["landed_recently"] == []
+    assert redacted["landed_status"] == "withheld"
+
+    # Uncovered history: landed_24h_total is null, never 0.
+    assert by_key["gap"]["covered"] is False
+    assert by_key["gap"]["landed_24h_total"] is None
+    assert by_key["gap"]["landed_recently"] == []
+
+
+def test_planning_monitor_view_adds_public_titles_and_repo_coverage_without_leaking_private(tmp_path, monkeypatch) -> None:
+    """Defect class: planning?view=monitor omits issue titles or per-repository dependency-unknown counts,
+    leaks private or hidden issue titles, or alters the default agent payload."""
+    from lu_machinery.api import planning
+    from lu_machinery.api.config import MonitorProjects
+    from lu_machinery.orchestration.fleet_repos import MonitorProject
+
+    ctx = fixture_context(tmp_path)
+    pub, hidden, priv = "fixture/pub", "fixture/hidden", "fixture/priv"
+    snap = planning.IssueSnapshot(
+        public=frozenset({pub, hidden}),
+        aliases={"pub": pub, pub: pub, "hidden": hidden, hidden: hidden, "priv": priv, priv: priv},
+        issues={
+            (pub, 10): planning.Issue("Public blocker title", "## In scope\nsrc/a.py\n"),
+            (pub, 11): planning.Issue("Public blocked issue", "## In scope\nsrc/b.py\n"),
+            (pub, 12): planning.Issue("Public unresolved issue", "no deps line"),
+            (hidden, 20): planning.Issue("HIDDEN_REPO_SECRET_TITLE", "## In scope\nsrc/h.py\n"),
+            (priv, 30): planning.Issue("PRIVATE_REPO_SECRET_TITLE", "## In scope\nsrc/p.py\n"),
+        },
+        dependencies={(pub, 11): frozenset({(pub, 10)}), (hidden, 20): frozenset({(priv, 30)})},
+        unresolved=frozenset({(pub, 12)}),
+        repositories_read=3,
+        key_by_slug={pub: "pub", hidden: "hidden", priv: "priv"},
+        observed_at="2030-01-15T12:00:00Z",
+        complete_repos=frozenset({pub, hidden, priv}),
+    )
+    key = state_helpers.ctx_scoped_ttl_key(ctx, "planning", "issues", ctx.roots)
+    state_helpers.cache_set(key, snap)
+    monkeypatch.setattr(planning, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", pub), ("hidden", hidden)}))
+    monkeypatch.setattr(planning, "_workers", lambda *_a, **_k: {})
+
+    # Default view: agent contract untouched (no title, no repository_coverage).
+    default_issues = planning.stored_payload(ctx, {}, cache_only=True)["issues"]
+    assert "title" not in default_issues["blockers"][0]
+    assert "repository_coverage" not in default_issues
+
+    # Monitor view: public titles and repository_coverage present; hidden and private stripped.
+    projection = MonitorProjects(
+        {"pub": MonitorProject("pb", "Public App", "#4198db", ("planning",), 0)},
+        frozenset({"hidden"}), frozenset({hidden}), {"pub": pub}, {"pub": "private-1"},
+    )
+    mon_issues = planning.stored_payload(ctx, {}, cache_only=True, monitor=projection)["issues"]
+    raw_mon = json.dumps(mon_issues)
+    assert "HIDDEN_REPO_SECRET_TITLE" not in raw_mon
+    assert "PRIVATE_REPO_SECRET_TITLE" not in raw_mon
+    assert hidden not in raw_mon
+    assert priv not in raw_mon
+    priv_blocker = next(r for r in mon_issues["blockers"] if r["private"])
+    pub_blocker = next(r for r in mon_issues["blockers"] if r["ref"] == f"{pub}#10")
+    assert priv_blocker["ref"] is None and "title" not in priv_blocker
+    assert pub_blocker["title"] == "Public blocker title"
+    assert mon_issues["ready"][0]["title"] == "Public blocker title"
+    assert "title" not in mon_issues["blocked"][0]
+    assert mon_issues["repository_coverage"] == {
+        pub: {"open_issues": 3, "dependency_unknown": 1, "complete": True, "project_key": "pb"},
+    }
+
+
+def test_projects_page_acceptance_a_to_f_and_2526_replay() -> None:
+    """Defect class: Projects page orders blockers ahead of named projects, repeats dependency gaps
+    per goal, withholds ready issues when workers are unknown, collapses the five gap states into one
+    text, misattributes counts after repository reorder/omission, or ignores UTC day rollover."""
+    node_code = r"""
+const now = Date.parse("2030-01-15T23:59:30Z");
+const makeDays = (closed, merged, covered = true) => Array.from({length: 14}, (_, i) => ({
+  date: `2030-01-${String(i + 1).padStart(2, "0")}`,
+  covered,
+  issues_closed: covered ? (i === 13 ? closed : 0) : null,
+  prs_merged: covered ? (i === 13 ? merged : 0) : null,
+}));
+const issue = (slug, number, title) => ({
+  number, title, url: `https://github.com/${slug}/issues/${number}`, labels: [],
+});
+
+const msData = {
+  status: "ok", age_seconds: 60, stale: false, observed_at: "2030-01-15T23:58:30Z",
+  monitor: {
+    status: "ok", reason: null,
+    projects: [
+      {key: "kd", name: "KubeDojo", accent: "#4198db", sources: ["pull_requests", "journal"], legacy_anchor: "project-kube-dojo"},
+      {key: "lu", name: "Learn Ukrainian", accent: "#e7ac32", sources: ["owner_waits", "journal"], legacy_anchor: "project-public"},
+    ],
+  },
+  repositories: [
+    {key: "kd", monitor_key: "kd", name: "KubeDojo", repository: "ex/kd", private: false, status: "ok", stale: false, age_seconds: 60,
+     milestones: [
+       {number: 1, title: "KD Urgent Goal", due_on: "2030-01-10T00:00:00Z", open_issues: 2, closed_issues: 8, issues_status: "ok",
+        issues: [issue("ex/kd", 10, "Blocked KD task"), issue("ex/kd", 11, "KD blocker from milestones")]},
+       {number: 2, title: "KD Secondary Goal", due_on: null, open_issues: 1, closed_issues: 1, issues_status: "ok",
+        issues: [issue("ex/kd", 12, "Unresolved KD task")]},
+     ]},
+    {key: "lu", monitor_key: "lu", name: "Learn Ukrainian", repository: "ex/lu", private: false, status: "ok", stale: false, age_seconds: 60,
+     milestones: [{number: 3, title: "LU Goal", due_on: null, open_issues: 1, closed_issues: 4, issues_status: "ok", issues: [issue("ex/lu", 20, "LU ready item")]}]},
+    {key: "infra-private", name: "Private infrastructure", repository: null, private: true, status: "ok", stale: false, age_seconds: 60,
+     milestones: [{number: null, title: null, due_on: null, open_issues: 3, closed_issues: 7, issues_status: "withheld", issues: []}]},
+    {key: "private-4", name: "Private project", repository: null, private: true, status: "ok", stale: false, age_seconds: 60,
+     milestones: [{number: null, title: null, due_on: null, open_issues: 4, closed_issues: 6, issues_status: "withheld", issues: []}]},
+    {key: "quiet-repo", name: "quiet-repo", repository: "ex/quiet", private: false, status: "ok", stale: false, age_seconds: 60,
+     milestones: [{number: 5, title: "Quiet Goal", due_on: null, open_issues: 5, closed_issues: 5, issues_status: "ok", issues: []}]},
+    {key: "gap-repo", name: "gap-repo", repository: "ex/gap", private: false, status: "ok", stale: false, age_seconds: 60,
+     milestones: [{number: 6, title: "Gap Goal", due_on: null, open_issues: 6, closed_issues: 4, issues_status: "ok", issues: []}]},
+    {key: "partial-repo", name: "partial-repo", repository: "ex/partial", private: false, status: "partial", reason: "milestone_page_limit", stale: false, age_seconds: 60,
+     milestones: [{number: 7, title: "Partial Goal", due_on: null, open_issues: 7, closed_issues: 3, issues_status: "ok", issues: []}]},
+    {key: "extra-repo", name: "extra-repo", repository: "ex/extra", private: false, status: "ok", stale: false, age_seconds: 60,
+     milestones: [{number: 8, title: "Extra Goal", due_on: null, open_issues: 8, closed_issues: 2, issues_status: "ok", issues: []}]},
+  ],
+  history: {
+    status: "partial", age_seconds: 120, stale: false, stale_after_seconds: 5400, utc_day: "2030-01-15",
+    window_start: "2030-01-01", window_end: "2030-01-14",
+    repositories: [
+      {key: "kd", monitor_key: "kd", repository: "ex/kd", private: false, status: "ok", covered: true, reason: null, stale: false,
+       days: makeDays(11, 21), landed_status: "ok", landed_24h_total: 2,
+       landed_recently: [{number: 501, title: "KD shipped feature", url: "https://github.com/ex/kd/pull/501", merged_at: "2030-01-15T20:00:00Z"}]},
+      {key: "lu", monitor_key: "lu", repository: "ex/lu", private: false, status: "ok", covered: true, reason: null, stale: false,
+       days: makeDays(12, 22), landed_status: "ok", landed_24h_total: 0, landed_recently: []},
+      {key: "infra-private", repository: null, private: true, status: "ok", covered: true, reason: null, stale: false,
+       days: makeDays(13, 23), landed_status: "withheld", landed_24h_total: 3, landed_recently: []},
+      {key: "private-4", repository: null, private: true, status: "ok", covered: true, reason: null, stale: false,
+       days: makeDays(14, 24), landed_status: "withheld", landed_24h_total: 0, landed_recently: []},
+      {key: "quiet-repo", repository: "ex/quiet", private: false, status: "ok", covered: true, reason: null, stale: false,
+       days: makeDays(0, 0), landed_status: "ok", landed_24h_total: 0, landed_recently: []},
+      // #2526 interrupted history #1: github_unavailable
+      {key: "gap-repo", repository: "ex/gap", private: false, status: "unknown", covered: false, reason: "github_unavailable", stale: false,
+       days: makeDays(0, 0, false), landed_status: "unknown", landed_24h_total: null, landed_recently: []},
+      // #2526 interrupted history #2: history_page_limit (incomplete repository)
+      {key: "partial-repo", repository: "ex/partial", private: false, status: "partial", covered: false, reason: "history_page_limit", stale: false,
+       days: makeDays(0, 0, false), landed_status: "unknown", landed_24h_total: null, landed_recently: []},
+      {key: "extra-repo", repository: "ex/extra", private: false, status: "ok", covered: true, reason: null, stale: false,
+       days: makeDays(18, 28), landed_status: "ok", landed_24h_total: 1,
+       landed_recently: [{number: 801, title: "Extra shipped", url: "https://github.com/ex/extra/pull/801", merged_at: "2030-01-15T18:00:00Z"}]},
+    ],
+  },
+};
+
+const planning = {
+  issues: {
+    status: "ok", workers: "unknown", age_s: 30,
+    coverage: {repositories_read: 8, repositories_total: 8, open_issues: 50, dependency_unknown: 9, private_open_issues: 7, ready: 3, blocked: 1},
+    repository_coverage: {
+      "ex/kd": {open_issues: 10, dependency_unknown: 4, complete: true},
+      "ex/lu": {open_issues: 5, dependency_unknown: 0, complete: true},
+    },
+    blockers: [
+      {ref: "ex/kd#11", private: false, direct: 3, total: 5, created_at: "2030-01-10T00:00:00Z"},
+      {ref: "ex/extra#99", private: false, direct: 2, total: 4, created_at: "2030-01-11T00:00:00Z"},
+      {ref: "ex/lu#21", title: "LU blocker from planning", private: false, direct: 1, total: 3, created_at: "2030-01-12T00:00:00Z"},
+      {ref: "ex/lu#22", private: false, direct: 1, total: 2, created_at: "2030-01-13T00:00:00Z"},
+      {ref: "ex/lu#23", private: false, direct: 1, total: 1, created_at: "2030-01-14T00:00:00Z"},
+      {ref: "ex/lu#24", private: false, direct: 1, total: 1, created_at: "2030-01-15T00:00:00Z"},
+    ],
+    blocked: [{ref: "ex/kd#10", blocked_by: ["ex/kd#11"], private_blockers: 0}],
+    ready: [
+      {ref: "ex/lu#20", path_status: "worker_scope_unknown"},
+      {ref: "ex/kd#15", title: "Colliding KD task", path_status: "path_conflicts"},
+      {ref: "ex/extra#30", title: "Extra ready task", path_status: "scope_unknown"},
+    ],
+    ready_now: [],
+  },
+};
+
+const plan = analyzePlanning(planning, null, now);
+const overview = renderProjectsOverview(msData, plan, now).html;
+
+// A: Named projects lead, 3 opening lines, most urgent goal shown and rest folded.
+assert(overview.indexOf("KubeDojo") < overview.indexOf("Learn Ukrainian"));
+assert(overview.indexOf("Learn Ukrainian") < overview.indexOf("Other repositories"));
+assert.match(overview, /<dt>Delivered<\/dt><dd><strong>2 PRs merged in 24h<\/strong>.*KD shipped feature/);
+assert.match(overview, /<dt>Blocked<\/dt><dd><span class="bad">At least 1 issue blocked<\/span> by KD blocker from milestones/);
+assert.match(overview, /<dt>Can start<\/dt><dd><strong>At least 1 issue ready<\/strong>/);
+assert.match(overview, /More goals \(1\)/);
+
+// B: Blockers in words, titles from milestones + planning, missing title falls back to number, >5 behind "and 1 more".
+const blockersHtml = renderTopBlockers(plan, msData, now);
+assert.match(blockersHtml, /KD blocker from milestones \(<a[^>]+>#11<\/a>\)/);
+assert.match(blockersHtml, /LU blocker from planning \(<a[^>]+>#21<\/a>\)/);
+assert.match(blockersHtml, /<a[^>]+>ex\/extra#99<\/a>/);
+assert.match(blockersHtml, /and 1 more/);
+
+// C: Say the dependency gap once per project with its number, not repeated on every goal.
+assert.equal((overview.match(/4 open issues have unresolved dependencies/g) || []).length, 1);
+assert.doesNotMatch(overview, /open issues? (?:has|have) no planning verdict|other blockers unknown/);
+assert.match(overview, /at least 1 blocked/);
+
+// D: Ready work stays visible when workers === "unknown", separating collisions from unchecked.
+const readyHtml = renderReadyNow(plan, msData);
+assert.match(readyHtml, /collision checks are withheld, but the ready list below stays visible/);
+assert.match(readyHtml, /LU ready item \(<a[^>]+>#20<\/a>\)/);
+assert.match(readyHtml, /May collide with a running worker \(1\)/);
+assert.match(readyHtml, /Colliding KD task/);
+
+// E: All 5 distinct texts + current counts preserved during #2526 history gaps.
+assert.match(overview, /Covered — no activity/);
+assert.match(overview, /Not read \(github unavailable\)/);
+assert.match(overview, /Source not selected for this project/);
+assert.match(overview, /Incomplete repository coverage \(history page limit\)/);
+// All 8 current milestone counts remain usable despite 2 interrupted histories.
+assert.match(overview, /4 of 10 issues closed\./); // gap-repo: 6 open + 4 closed
+assert.match(overview, /3 of 10 issues closed\./); // partial-repo: 7 open + 3 closed
+
+// E (reorder + omit): reverse history rows and omit extra-repo; no figure moves to another project.
+const reordered = JSON.parse(JSON.stringify(msData));
+reordered.history.repositories = reordered.history.repositories.filter(r => r.key !== "extra-repo").reverse();
+const reorderedHtml = renderProjectsOverview(reordered, plan, now).html;
+const sliceCard = (html, id) => html.slice(html.indexOf(`id="${id}"`), html.indexOf("</article>", html.indexOf(`id="${id}"`)));
+assert.match(sliceCard(reorderedHtml, "project-kd"), /11 issues closed, 21 PRs merged/);
+assert.match(sliceCard(reorderedHtml, "project-lu"), /12 issues closed, 22 PRs merged/);
+assert.match(sliceCard(reorderedHtml, "project-quiet-repo"), /Covered — no activity: 0 issues closed, 0 PRs merged/);
+assert.match(sliceCard(reorderedHtml, "project-extra-repo"), /Not read/);
+assert.match(sliceCard(reorderedHtml, "project-extra-repo"), /2 of 10 issues closed\./); // current counts untouched!
+assert.doesNotMatch(sliceCard(reorderedHtml, "project-extra-repo"), /18 issues closed/);
+
+// E (UTC day rollover): 23:59:30Z -> 00:00:30Z next day makes history stale while current counts stay fresh.
+const afterMidnight = Date.parse("2030-01-16T00:00:30Z");
+const freshBefore = milestoneFreshness(msData, null, afterMidnight);
+assert.equal(freshBefore.stale, false);
+assert.equal(historyFreshness(msData.history, freshBefore, afterMidnight).stale, true);
+const midnightHtml = renderProjectsOverview(msData, plan, afterMidnight).html;
+assert.match(midnightHtml, /Stale history/);
+assert.match(sliceCard(midnightHtml, "project-kd"), /8 of 10 issues closed\./); // current counts stay usable!
+
+// F: Legacy anchors and short keys select the right named project.
+assert.equal(selectedMonitorProject(msData.monitor, "project-kube-dojo")?.key, "kd");
+assert.equal(selectedMonitorProject(msData.monitor, "project-kd")?.key, "kd");
+assert.equal(selectedMonitorProject(msData.monitor, "project-public")?.key, "lu");
+assert.equal(selectedMonitorProject(msData.monitor, "project-lu")?.key, "lu");
+"""
+    _run_projects_node(node_code)
+

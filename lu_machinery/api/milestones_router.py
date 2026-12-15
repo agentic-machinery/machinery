@@ -38,6 +38,8 @@ HISTORY_FRESHNESS_BOUND_SECONDS = 5400.0
 HISTORY_REPOSITORY_TIMEOUT_SECONDS = 20.0
 HISTORY_MAX_PAGES = 20
 LANDED_RECENTLY_LIMIT = 3
+LANDED_RECENTLY_MAX = 20
+LANDED_24H_WINDOW = timedelta(hours=24)
 HISTORY_FRESHNESS = (
     "Refreshes at most hourly or at the UTC day change; covers the last 14 completed UTC days. "
     "Reopened issues are not tracked."
@@ -279,6 +281,7 @@ def _history_repository(
         "days": _unknown_history_days(day_keys),
         "landed_status": "withheld" if private else "unknown",
         "landed_recently": [],
+        "landed_24h_total": None,
     }
     deadline = time.monotonic() + HISTORY_REPOSITORY_TIMEOUT_SECONDS
     if slug is None:
@@ -324,9 +327,17 @@ def _history_repository(
     issues_by_day = {day: 0 for day in day_keys}
     prs_by_day = {day: 0 for day in day_keys}
     day_set = set(day_keys)
+    cutoff_24h = now.astimezone(UTC) - LANDED_24H_WINDOW
+    landed_24h_total = 0
+    seen_numbers: set[int] = set()
     merges: list[tuple[datetime, int, dict[str, Any]]] = []
 
     for row in rows:
+        row_number = _count(row.get("number"))
+        if row_number:
+            if row_number in seen_numbers:
+                continue
+            seen_numbers.add(row_number)
         if "pull_request" in row:
             pr_info = row["pull_request"]
             if not isinstance(pr_info, dict) or "merged_at" not in pr_info:
@@ -341,17 +352,18 @@ def _history_repository(
             day_str = merged_dt.date().isoformat()
             if day_str in day_set:
                 prs_by_day[day_str] += 1
+            if merged_dt >= cutoff_24h:
+                landed_24h_total += 1
             if not private and merged_dt >= window_start_dt:
-                number = _count(row.get("number"))
-                if not number:
+                if not row_number:
                     return {**entry, "status": "unknown", "reason": "invalid_history_source"}
                 merges.append((
                     merged_dt,
-                    number,
+                    row_number,
                     {
-                        "number": number,
+                        "number": row_number,
                         "title": _text(row.get("title")),
-                        "url": f"https://github.com/{slug}/pull/{number}",
+                        "url": f"https://github.com/{slug}/pull/{row_number}",
                         "merged_at": merged_dt.isoformat().replace("+00:00", "Z"),
                     },
                 ))
@@ -372,13 +384,18 @@ def _history_repository(
     entry["covered"] = True
     entry["status"] = "ok"
     entry["reason"] = None
+    entry["landed_24h_total"] = landed_24h_total
     if private:
         entry["landed_status"] = "withheld"
         entry["landed_recently"] = []
     else:
         merges.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        recent_24h = [item[2] for item in merges if item[0] >= cutoff_24h]
+        if len(recent_24h) >= LANDED_RECENTLY_LIMIT:
+            entry["landed_recently"] = recent_24h[:LANDED_RECENTLY_MAX]
+        else:
+            entry["landed_recently"] = [item[2] for item in merges[:LANDED_RECENTLY_LIMIT]]
         entry["landed_status"] = "ok"
-        entry["landed_recently"] = [item[2] for item in merges[:LANDED_RECENTLY_LIMIT]]
     return entry
 
 

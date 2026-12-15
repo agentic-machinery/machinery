@@ -1161,8 +1161,9 @@ const plan = analyzePlanning(planningWith(40), null, now);
 const html = renderProjectsOverview(ms, plan, now, null, fresh).html;
 assert.doesNotMatch(html, /count unknown|Blocker count unknown/);
 assert.match(html, /Open issues \(3\)/);
-assert.match(html, /<span class="bad">1 blocked<\/span> <span class="warn">· 1 of 3 open issues has no planning verdict<\/span>/);
-assert.match(html, /<h4>Blocked \(1 known\)<\/h4>/);
+assert.match(html, /1 open issue has unresolved dependencies; blocked and ready counts are lower bounds\./);
+assert.match(html, /<span class="bad">at least 1 blocked<\/span>/);
+assert.match(html, /<h4>Blocked \(at least 1\)<\/h4>/);
 assert.match(html, /<h4>Other open \(2 listed\)<\/h4>/);
 assert.match(html, /1 of 1 issue closed\.<\/span><\/div><div class="goal-meta"><span class="ok">No blockers<\/span>/);
 """)
@@ -1173,7 +1174,7 @@ def test_projects_blocked_issue_is_not_labelled_as_a_blocker():
     _node(_projects_script() + r"""
 const html = renderProjectsOverview(ms, analyzePlanning(planningWith(40), null, now), now, null, fresh).html;
 assert.doesNotMatch(html, /Open blocker|known blocker/);
-assert.match(html, /<li><a href="[^"]+\/issues\/11">#11 Blocked work<\/a> <span class="bad">blocked<\/span> by <a href="[^"]+\/issues\/9">#9<\/a>/);
+assert.match(html, /<li>Blocked work \(<a href="[^"]+\/issues\/11">#11<\/a>\) <span class="bad">blocked<\/span> by <a href="[^"]+\/issues\/9">#9<\/a>/);
 """)
 
 
@@ -1183,21 +1184,23 @@ def test_projects_known_floor_counts_are_not_shown_as_unknown():
 const partial = analyzePlanning(planningWith(40), null, now);
 const top = renderTopBlockers(partial, ms, now);
 assert.match(top, /at least 2 dependent issues \(at least 1 direct\)/);
-assert.match(top, /40 open issues have dependencies that could not be fully resolved, so dependent counts are lower bounds\./);
+assert.match(top, /40 open issues have unresolved dependencies.*lower bounds\./);
 const complete = analyzePlanning(planningWith(0), null, now);
 assert.match(renderTopBlockers(complete, ms, now), /2 dependent issues \(1 direct\)/);
 const chips = renderProjectChips({projects: ms, planning: planningWith(40)}, now, null, null, {plan: partial, fresh});
 assert.match(chips, /<b>1\+<\/b> blocked \(incomplete\)/);
-const ready = renderReadyNow(partial);
-assert.match(ready, /1 ready card has no comparable scope paths/);
-assert.match(ready, /40 open issues have dependencies that could not be fully resolved/);
+const ready = renderReadyNow(partial, ms);
+assert.match(ready, /at least 1<\/strong> ready/);
+assert.match(ready, /no comparable scope paths/);
+assert.match(ready, /40 open issues have unresolved dependencies/);
 // The blocked chip counts planning rows: stale milestones do not turn an exact planning count into a floor.
 const staleMs = {...ms, stale: true};
 const exactChips = renderProjectChips({projects: staleMs, planning: planningWith(0)}, now, null, null,
   {plan: complete, fresh: milestoneFreshness(staleMs, null, now)});
 assert.match(exactChips, /<b>1<\/b> blocked</);
 assert.doesNotMatch(ready, /Some ready cards|the rest are unknown/);
-assert.equal(privateBlockersText(2, partial), "+2 private, other blockers unknown");
+assert.equal(privateBlockersText(2, partial), "+2 private");
+assert.equal(privateBlockersText(null, partial), "private blockers unknown");
 """)
 
 
