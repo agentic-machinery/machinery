@@ -1014,218 +1014,342 @@ assert.equal(selectedMonitorProject(msData.monitor, "project-lu")?.key, "lu");
 
 def test_projects_sources_note_guides_to_monitor_sources_and_refresh_preserves_focus_and_details() -> None:
     """Defect class: Projects' unselected-sources note fails to lead to Monitor sources, or a refresh
-    (no-op or updating another card) replaces the focused card and drops keyboard focus or open details."""
-    import http.server
-    import os
-    import shutil
-    import tempfile
-    import threading
-
+    (no-op or updating another card, under any fetch arrival order) replaces unchanged cards or header
+    chips and drops keyboard focus or open details."""
     from lu_machinery.common.repo_root import machinery_path
 
     dashboards = machinery_path("api/dashboards")
-    chrome = (
-        shutil.which("google-chrome")
-        or shutil.which("chromium")
-        or shutil.which("chromium-browser")
-        or ("/opt/google/chrome/chrome" if Path("/opt/google/chrome/chrome").is_file() else None)
-    )
-    assert chrome is not None, "headless Chrome required for real DOM focus preservation proof"
+    page = (dashboards / "projects.html").read_text(encoding="utf-8")
+    script = page.split('<script src="/machinery.js"></script>', 1)[1].split("<script>", 1)[1].split("</script>", 1)[0]
+    machinery_js = str(dashboards / "machinery.js")
 
-    projects_bytes = (dashboards / "projects.html").read_text(encoding="utf-8").replace("__MACHINERY_NAV__", "").encode("utf-8")
-    css_bytes = (dashboards / "machinery.css").read_bytes()
-    js_bytes = (dashboards / "machinery.js").read_bytes()
-    version_state = {"rev": 0}
-
-    def ms_payload(rev: int) -> bytes:
-        lu_closed = 4 if rev == 0 else 5
-        return json.dumps({
-            "status": "ok", "age_seconds": 30 + rev * 10, "stale": False, "observed_at": "2030-01-15T12:00:00Z",
-            "monitor": {
-                "status": "ok", "reason": None,
-                "projects": [
-                    {"key": "kd", "name": "KubeDojo", "accent": "#4198db", "sources": ["pull_requests", "journal"]},
-                    {"key": "lu", "name": "Learn Ukrainian", "accent": "#e7ac32", "sources": ["owner_waits", "journal"]},
-                ],
-            },
-            "repositories": [
-                {"key": "kd", "monitor_key": "kd", "name": "KubeDojo", "repository": "ex/kd", "private": False,
-                 "status": "ok", "stale": False, "age_seconds": 30,
-                 "milestones": [{"number": 1, "title": "KD Goal", "due_on": None, "open_issues": 1, "closed_issues": 2,
-                                 "issues_status": "ok", "issues": [{"number": 10, "title": "KD item", "url": "https://github.com/ex/kd/issues/10", "labels": []}]}]},
-                {"key": "lu", "monitor_key": "lu", "name": "Learn Ukrainian", "repository": "ex/lu", "private": False,
-                 "status": "ok", "stale": False, "age_seconds": 30,
-                 "milestones": [{"number": 2, "title": "LU Goal", "due_on": None, "open_issues": 1, "closed_issues": lu_closed,
-                                 "issues_status": "ok", "issues": [{"number": 20, "title": "LU item", "url": "https://github.com/ex/lu/issues/20", "labels": []}]}]},
-            ],
-            "history": {"status": "ok", "age_seconds": 60, "stale": False, "stale_after_seconds": 5400, "utc_day": "2030-01-15", "repositories": []},
-        }).encode("utf-8")
-
-    planning_bytes = json.dumps({"issues": {"status": "ok", "workers": "ok", "age_s": 20, "coverage": {"dependency_unknown": 0}, "blockers": [], "ready": [], "ready_now": [], "blocked": []}}).encode("utf-8")
-
-    class _Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            path = self.path.split("?", 1)[0]
-            if path == "/set-rev":
-                version_state["rev"] = int(self.path.split("=", 1)[1])
-                body, ctype = b'{"ok":true}', "application/json"
-            elif path == "/projects":
-                body, ctype = projects_bytes, "text/html; charset=utf-8"
-            elif path == "/machinery.css":
-                body, ctype = css_bytes, "text/css; charset=utf-8"
-            elif path == "/machinery.js":
-                body, ctype = js_bytes, "application/javascript; charset=utf-8"
-            elif path == "/api/milestones":
-                body, ctype = ms_payload(version_state["rev"]), "application/json"
-            elif path == "/api/fleet/model-stats/planning":
-                body, ctype = planning_bytes, "application/json"
-            elif path in {"/api/ops/v1/owner-waits", "/api/meta", "/api/git/pull-requests", "/api/journal"}:
-                body, ctype = b"{}", "application/json"
-            else:
-                self.send_response(404)
-                self.end_headers()
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            if ctype == "application/json":
-                self.send_header("X-Snapshot-Age-S", "30")
-                self.send_header("X-Snapshot-Stale-After-S", "420")
-                self.send_header("X-Snapshot-State", "fresh")
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, fmt: str, *args: object) -> None:
-            return
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    cdp_check = r"""
-const {spawn} = require("node:child_process");
+    harness = r"""
 const assert = require("node:assert/strict");
-const [chromeBin, userDir, port] = process.argv.slice(1);
-const proc = spawn(chromeBin, ["--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${userDir}`, "about:blank"], {stdio: ["ignore", "pipe", "pipe"]});
-let stderr = "", wsUrl = null;
-const ready = new Promise((res, rej) => {
-  const t = setTimeout(() => rej(new Error("cdp timeout: " + stderr)), 15000);
-  proc.stderr.on("data", c => { stderr += c; const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/); if (m && !wsUrl) { wsUrl = m[1]; clearTimeout(t); res(wsUrl); } });
-});
-(async () => {
-  const bws = await ready;
-  const target = (await (await fetch(bws.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*$/, "/json/list"))).json()).find(t => t.type === "page");
-  const ws = new WebSocket(target.webSocketDebuggerUrl);
-  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
-  let seq = 0; const pending = new Map();
-  let onLoadFired = null;
-  ws.onmessage = ev => {
-    const m = JSON.parse(ev.data);
-    if (m.method === "Page.loadEventFired" && onLoadFired) { const fn = onLoadFired; onLoadFired = null; fn(); }
-    if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.rej(new Error(m.error.message)) : p.res(m.result); }
-  };
-  const send = (method, params = {}) => new Promise((res, rej) => { const id = ++seq; pending.set(id, {res, rej}); ws.send(JSON.stringify({id, method, params})); });
-  await send("Page.enable"); await send("Runtime.enable");
-  const loaded = new Promise((res, rej) => {
-    const t = setTimeout(() => rej(new Error("page load timeout")), 15000);
-    onLoadFired = () => { clearTimeout(t); res(); };
+const fs = require("node:fs");
+const [machineryPath] = process.argv.slice(1);
+const pageScript = fs.readFileSync(0, "utf8");
+const Machinery = require(machineryPath);
+
+const VOID = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "wbr"]);
+const ATTR_RE = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+
+function parseAttrs(raw) {
+  const attrs = new Map();
+  let m;
+  ATTR_RE.lastIndex = 0;
+  while ((m = ATTR_RE.exec(raw))) attrs.set(m[1].toLowerCase(), m[2] ?? m[3] ?? m[4] ?? "");
+  return attrs;
+}
+
+function matchSimple(el, sel) {
+  const parts = sel.match(/(?:^[a-zA-Z0-9_-]+)|(?:#[a-zA-Z0-9_-]+)|(?:\.[a-zA-Z0-9_-]+)|(?:\[[^\]]+\])/g) || [];
+  for (const p of parts) {
+    if (p[0] === "#") { if (el.id !== p.slice(1)) return false; }
+    else if (p[0] === ".") { if (!el.className.split(/\s+/).includes(p.slice(1))) return false; }
+    else if (p[0] === "[") {
+      const m = p.match(/^\[([a-zA-Z0-9_:-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]$/);
+      if (!m) return false;
+      const k = m[1].toLowerCase();
+      if (!el.hasAttribute(k)) return false;
+      if (m[2] !== undefined || m[3] !== undefined || m[4] !== undefined) {
+        if (el.getAttribute(k) !== (m[2] ?? m[3] ?? m[4])) return false;
+      }
+    } else if (el.tagName !== p.toLowerCase()) return false;
+  }
+  return parts.length > 0;
+}
+
+function matches(el, selector) {
+  const chains = selector.split(",").map(s => s.trim()).filter(Boolean);
+  return chains.some(chain => {
+    const tokens = chain.split(/\s+/);
+    if (!matchSimple(el, tokens[tokens.length - 1])) return false;
+    let cur = el.parentNode;
+    for (let i = tokens.length - 2; i >= 0; i -= 1) {
+      while (cur && !matchSimple(cur, tokens[i])) cur = cur.parentNode;
+      if (!cur) return false;
+      cur = cur.parentNode;
+    }
+    return true;
   });
-  await send("Page.navigate", {url: `http://127.0.0.1:${port}/projects`});
-  await loaded;
-  const ev = async expr => (await send("Runtime.evaluate", {expression: expr, awaitPromise: true, returnByValue: true})).result.value;
-  // Wait deterministically for initial refreshAll() AND loadPlanning(false) to finish and paint cards + chips (no fixed sleep).
-  const initialReady = await ev(`new Promise((resolve, reject) => {
-    const ready = () => Boolean(
-      typeof runner === 'object' && runner && runner.latest && runner.latest.projects && runner.latest.planning
-      && !/Loading/.test(document.getElementById('last-refresh')?.textContent || 'Loading')
-      && document.querySelector('#project-kd .project-sources-note a')
-      && document.querySelector('#project-lu details.goal-details')
-      && document.querySelector('#chips a[href="#ready-now"]')
-    );
-    if (ready()) return resolve(true);
-    let settled = false;
-    const obs = new MutationObserver(() => {
-      if (!settled && ready()) { settled = true; clearTimeout(timer); obs.disconnect(); resolve(true); }
-    });
-    const timer = setTimeout(() => {
-      if (!settled) { settled = true; obs.disconnect(); reject(new Error('timed out waiting for projects initial render')); }
-    }, 10000);
-    obs.observe(document.body, {childList: true, subtree: true, attributes: true, characterData: true});
-  })`);
-  assert.equal(initialReady, true);
-  // 1. All-projects unselected-sources note links to #project-kd for Monitor sources.
-  const noteHref = await ev(`document.querySelector('#project-kd .project-sources-note a')?.getAttribute('href')`);
-  assert.equal(noteHref, "#project-kd");
-  // 2. No-op refresh keeps exact DOM focus node on a header chip link (no unconditional chips rebuild).
-  const chipFocusKept = await ev(`(async () => {
-    const chip = document.querySelector('#chips a');
-    chip.focus();
-    window.__chipTarget = chip;
-    await runner.refreshAll();
-    return document.activeElement === window.__chipTarget;
-  })()`);
-  assert.equal(chipFocusKept, true);
-  // 3. Open details on both cards and focus the summary inside #project-kd.
-  const okSetup = await ev(`(() => {
-    const kdDet = document.querySelector('#project-kd details.goal-details');
-    const luDet = document.querySelector('#project-lu details.goal-details');
-    kdDet.open = true; luDet.open = true;
-    const sum = kdDet.querySelector('summary');
-    sum.focus();
-    window.__focusTarget = sum;
-    return document.activeElement === sum && kdDet.open && luDet.open;
-  })()`);
-  assert.equal(okSetup, true);
-  // 3. No-op refresh keeps exact DOM focus node and open details.
-  const afterNoop = await ev(`(async () => {
-    await runner.refreshAll();
-    return {
-      sameNode: document.activeElement === window.__focusTarget,
-      kdOpen: document.querySelector('#project-kd details.goal-details')?.open,
-      luOpen: document.querySelector('#project-lu details.goal-details')?.open,
-    };
-  })()`);
-  assert.deepEqual(afterNoop, {sameNode: true, kdOpen: true, luOpen: true});
-  // 4. Refresh changing ONLY #project-lu keeps #project-kd focus node untouched AND preserves open details on BOTH cards.
-  const afterOtherCard = await ev(`(async () => {
-    await fetch('/set-rev?rev=1');
-    await runner.refreshAll();
-    return {
-      sameNode: document.activeElement === window.__focusTarget,
-      kdOpen: document.querySelector('#project-kd details.goal-details')?.open,
-      luOpen: document.querySelector('#project-lu details.goal-details')?.open,
-      luText: document.querySelector('#project-lu .goal-count-text')?.textContent || '',
-    };
-  })()`);
-  assert.equal(afterOtherCard.sameNode, true);
-  assert.equal(afterOtherCard.kdOpen, true);
-  assert.equal(afterOtherCard.luOpen, true);
-  assert.match(afterOtherCard.luText, /5 of 6 issues closed/);
-  // 5. Selecting #project-kd shows the Monitor sources button which opens #project-sources without dropping #project-kd.
-  const afterGuide = await ev(`(() => {
-    window.location.hash = '#project-kd';
-    repaintProjects();
-    const btn = document.querySelector('#project-kd button[data-open-monitor-sources]');
-    btn?.click();
-    return {
-      hasBtn: Boolean(btn),
-      sourcesOpen: document.getElementById('project-sources')?.open,
-      hash: window.location.hash,
-      focusedId: document.activeElement?.id || '',
-    };
-  })()`);
-  assert.deepEqual(afterGuide, {hasBtn: true, sourcesOpen: true, hash: "#project-kd", focusedId: "project-sources-label"});
-  ws.close(); proc.kill();
-})().catch(err => { console.error(err); proc.kill(); process.exit(1); });
+}
+
+function makeDom() {
+  const docListeners = new Map();
+  const doc = {
+    activeElement: null,
+    body: null,
+    createElement(tag) { return new El(tag, doc); },
+    getElementById(id) { return doc.body.querySelector(`#${id}`); },
+    querySelector(sel) { return doc.body.querySelector(sel); },
+    querySelectorAll(sel) { return doc.body.querySelectorAll(sel); },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    _dispatch(type, target) {
+      for (const fn of docListeners.get(type) || []) fn({target});
+    },
+  };
+
+  class El {
+    constructor(tag, owner, attrs = new Map()) {
+      this.tagName = tag.toLowerCase();
+      this.ownerDocument = owner;
+      this.attrs = new Map(attrs);
+      this.nodes = [];
+      this.parentNode = null;
+      this._writes = 0;
+      this.dataset = new Proxy({}, {
+        get: (_, prop) => this.attrs.get("data-" + String(prop).replace(/[A-Z]/g, c => "-" + c.toLowerCase())),
+        set: (_, prop, val) => { this.attrs.set("data-" + String(prop).replace(/[A-Z]/g, c => "-" + c.toLowerCase()), String(val)); return true; },
+      });
+    }
+    get id() { return this.attrs.get("id") || ""; }
+    set id(v) { if (v) this.attrs.set("id", String(v)); else this.attrs.delete("id"); }
+    get className() { return this.attrs.get("class") || ""; }
+    set className(v) { if (v) this.attrs.set("class", String(v)); else this.attrs.delete("class"); }
+    get hidden() { return this.attrs.has("hidden"); }
+    set hidden(v) { if (v) this.attrs.set("hidden", ""); else this.attrs.delete("hidden"); }
+    get open() { return this.attrs.has("open"); }
+    set open(v) { if (v) this.attrs.set("open", ""); else this.attrs.delete("open"); }
+    get children() { return this.nodes.filter(n => n instanceof El); }
+    get childElementCount() { return this.children.length; }
+    get textContent() { return this.nodes.map(n => (typeof n === "string" ? n : n.textContent)).join(""); }
+    set textContent(v) {
+      if (this.contains(this.ownerDocument.activeElement)) this.ownerDocument.activeElement = this.ownerDocument.body;
+      this.nodes = v === "" || v === null || v === undefined ? [] : [String(v)];
+    }
+    getAttribute(name) { const k = name.toLowerCase(); return this.attrs.has(k) ? this.attrs.get(k) : null; }
+    hasAttribute(name) { return this.attrs.has(name.toLowerCase()); }
+    setAttribute(name, val) { this.attrs.set(name.toLowerCase(), String(val)); }
+    appendChild(node) {
+      if (node instanceof El) node.parentNode = this;
+      this.nodes.push(node);
+      return node;
+    }
+    contains(other) {
+      let cur = other;
+      while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+      return false;
+    }
+    closest(sel) {
+      let cur = this;
+      while (cur) { if (matches(cur, sel)) return cur; cur = cur.parentNode; }
+      return null;
+    }
+    focus() { this.ownerDocument.activeElement = this; }
+    scrollIntoView() {}
+    click() { this.ownerDocument._dispatch("click", this); }
+    addEventListener() {}
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = node => {
+        for (const child of node.children) {
+          if (matches(child, sel)) out.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    // Reserialize boolean attributes with ="" like browsers so naive innerHTML === html fails.
+    get innerHTML() { return this.nodes.map(n => (typeof n === "string" ? n : n.outerHTML)).join(""); }
+    get outerHTML() {
+      const attrStr = [...this.attrs.entries()].map(([k, v]) => ` ${k}="${v}"`).join("");
+      return VOID.has(this.tagName) ? `<${this.tagName}${attrStr}>` : `<${this.tagName}${attrStr}>${this.innerHTML}</${this.tagName}>`;
+    }
+    set innerHTML(html) {
+      this._writes += 1;
+      if (this.contains(this.ownerDocument.activeElement)) this.ownerDocument.activeElement = this.ownerDocument.body;
+      this.nodes = [];
+      const stack = [this];
+      const tagRe = /<!--[\s\S]*?-->|<\/([a-zA-Z0-9_-]+)\s*>|<([a-zA-Z0-9_-]+)((?:\s+[a-zA-Z0-9_:-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*)\/?>|([^<]+)/g;
+      let m;
+      while ((m = tagRe.exec(String(html || "")))) {
+        const cur = stack[stack.length - 1];
+        if (m[4] !== undefined) {
+          cur.appendChild(m[4]);
+        } else if (m[1]) {
+          const close = m[1].toLowerCase();
+          for (let i = stack.length - 1; i > 0; i -= 1) {
+            if (stack[i].tagName === close) { stack.length = i; break; }
+          }
+        } else if (m[2]) {
+          const tag = m[2].toLowerCase();
+          const el = new El(tag, this.ownerDocument, parseAttrs(m[3] || ""));
+          cur.appendChild(el);
+          if (!VOID.has(tag) && !m[0].endsWith("/>")) stack.push(el);
+        }
+      }
+    }
+  }
+
+  doc.body = new El("body", doc);
+  doc.activeElement = doc.body;
+  doc.body.innerHTML = [
+    '<header><div id="chips"></div><span id="last-refresh">Loading…</span><button id="refresh-retry" hidden></button></header>',
+    '<main id="main"><section id="projects"><span id="projects-age"></span><p id="projects-status"></p>',
+    '<nav id="project-picker" hidden></nav>',
+    '<details id="project-sources" hidden><summary id="project-sources-label">Monitor sources</summary><div id="project-source-readings"></div></details>',
+    '<div id="projects-live">Loading…</div><div id="projects-content" hidden></div></section>',
+    '<section id="blockers"><div id="planning-top-blockers"></div>',
+    '<details id="ready-now" hidden><summary id="ready-now-summary"></summary><div id="ready-now-body"></div></details>',
+    '<details id="blocked-issues" hidden><summary id="blocked-issues-summary"></summary><div id="blocked-issues-body"></div></details>',
+    '<details id="other-repos" hidden><summary id="other-repos-summary"></summary><div id="other-repos-body"></div></details>',
+    '</section></main>',
+  ].join("");
+  return doc;
+}
+
+function msPayload(rev) {
+  return {
+    status: "ok", age_seconds: 30 + rev * 10, stale: false, observed_at: "2030-01-15T12:00:00Z",
+    monitor: {
+      status: "ok", reason: null,
+      projects: [
+        {key: "kd", name: "KubeDojo", accent: "#4198db", sources: ["pull_requests", "journal"]},
+        {key: "lu", name: "Learn Ukrainian", accent: "#e7ac32", sources: ["owner_waits", "journal"]},
+      ],
+    },
+    repositories: [
+      {key: "kd", monitor_key: "kd", name: "KubeDojo", repository: "ex/kd", private: false, status: "ok", stale: false, age_seconds: 30,
+        milestones: [{number: 1, title: "KD Goal", due_on: null, open_issues: 1, closed_issues: 2, issues_status: "ok",
+          issues: [{number: 10, title: "KD item", url: "https://github.com/ex/kd/issues/10", labels: []}]}]},
+      {key: "lu", monitor_key: "lu", name: "Learn Ukrainian", repository: "ex/lu", private: false, status: "ok", stale: false, age_seconds: 30,
+        milestones: [{number: 2, title: "LU Goal", due_on: null, open_issues: 1, closed_issues: rev === 0 ? 4 : 5, issues_status: "ok",
+          issues: [{number: 20, title: "LU item", url: "https://github.com/ex/lu/issues/20", labels: []}]}]},
+    ],
+    history: {status: "ok", age_seconds: 60, stale: false, stale_after_seconds: 5400, utc_day: "2030-01-15", repositories: []},
+  };
+}
+
+const planningPayload = {issues: {status: "ok", workers: "ok", age_s: 20, coverage: {dependency_unknown: 0}, blockers: [], ready: [], ready_now: [], blocked: []}};
+
+async function flushMicrotasks() {
+  for (let i = 0; i < 12; i += 1) await Promise.resolve();
+}
+
+function makeResponse(obj) {
+  const hdrs = new Map([["x-snapshot-age-s", "30"], ["x-snapshot-stale-after-s", "420"], ["x-snapshot-state", "fresh"]]);
+  return {
+    ok: true, status: 200,
+    headers: {get: k => hdrs.get(String(k).toLowerCase()) ?? null},
+    async text() { return JSON.stringify(obj); },
+    async json() { return obj; },
+  };
+}
+
+async function runOrder(order) {
+  const doc = makeDom();
+  const pending = [];
+  const win = {location: {hash: "", pathname: "/projects", search: ""}, addEventListener() {}, requestAnimationFrame: fn => fn()};
+  const fakeFetch = url => new Promise(resolve => { pending.push({url: String(url), resolve}); });
+  const resolveFetch = async (prefix, payload) => {
+    const idx = pending.findIndex(item => item.url.startsWith(prefix));
+    assert.ok(idx >= 0, `expected pending fetch for ${prefix} in order=${order}`);
+    const [req] = pending.splice(idx, 1);
+    req.resolve(makeResponse(payload));
+    await flushMicrotasks();
+  };
+
+  global.document = doc;
+  global.window = win;
+  global.location = win.location;
+  global.fetch = fakeFetch;
+  global.setInterval = () => 0;
+  global.setTimeout = () => 0;
+  global.clearTimeout = () => {};
+  const api = new Function("Machinery", "document", "window", "location", "fetch", "setInterval", "setTimeout",
+    pageScript + "\nreturn {runner, loadPlanning, repaintProjects};")(
+    Machinery, doc, win, win.location, fakeFetch, () => 0, () => 0,
+  );
+  await flushMicrotasks();
+
+  // Resolve initial fetches in the explicitly tested order (no timers or sleeps).
+  if (order === "milestones-first") {
+    await resolveFetch("/api/milestones", msPayload(0));
+    assert.equal(doc.querySelector("#project-kd .project-sources-note a")?.getAttribute("href"), "#project-kd");
+    await resolveFetch("/api/fleet/model-stats/planning", planningPayload);
+  } else {
+    await resolveFetch("/api/fleet/model-stats/planning", planningPayload);
+    await resolveFetch("/api/milestones", msPayload(0));
+  }
+  // Drain optional version fetch if queued.
+  while (pending.some(p => p.url.startsWith("/api/version"))) await resolveFetch("/api/version", {});
+
+  assert.equal(doc.querySelector("#project-kd .project-sources-note a")?.getAttribute("href"), "#project-kd");
+  assert.ok(doc.querySelector('#chips a[href="#ready-now"]'), `ready-now chip rendered (${order})`);
+
+  const live = doc.getElementById("projects-live");
+  const chips = doc.getElementById("chips");
+  const kdCard = doc.getElementById("project-kd");
+  const kdDet = kdCard.querySelector("details.goal-details");
+  const luDet = doc.getElementById("project-lu").querySelector("details.goal-details");
+  kdDet.open = true;
+  luDet.open = true;
+
+  // 1. No-op refresh with focused header chip keeps exact DOM focus node and performs 0 chip rewrites.
+  const chipLink = chips.querySelector('a[href="#ready-now"]');
+  chipLink.focus();
+  const chipWritesBefore = chips._writes;
+  const liveWritesBefore = live._writes;
+  const r1 = api.runner.refreshAll();
+  await resolveFetch("/api/milestones", msPayload(0));
+  await r1;
+  assert.equal(chips._writes, chipWritesBefore, `no-op refresh must not rewrite #chips (${order})`);
+  assert.equal(live._writes, liveWritesBefore, `no-op refresh must not rewrite #projects-live (${order})`);
+  assert.equal(doc.activeElement, chipLink, `chip focus survives no-op refresh (${order})`);
+
+  // 2. No-op milestones + planning refresh with focused card summary keeps exact DOM node and both open details.
+  const sum = kdDet.querySelector("summary");
+  sum.focus();
+  const kdWritesBefore = kdCard._writes;
+  const r2 = api.runner.refreshAll();
+  const p2 = api.loadPlanning(false);
+  if (order === "milestones-first") {
+    await resolveFetch("/api/milestones", msPayload(0));
+    await resolveFetch("/api/fleet/model-stats/planning", planningPayload);
+  } else {
+    await resolveFetch("/api/fleet/model-stats/planning", planningPayload);
+    await resolveFetch("/api/milestones", msPayload(0));
+  }
+  await Promise.all([r2, p2]);
+  assert.equal(kdCard._writes, kdWritesBefore, `no-op refresh must not rewrite #project-kd (${order})`);
+  assert.equal(doc.activeElement, sum, `card summary focus survives no-op refresh (${order})`);
+  assert.equal(doc.querySelector("#project-kd details.goal-details")?.open, true);
+  assert.equal(doc.querySelector("#project-lu details.goal-details")?.open, true);
+
+  // 3. Refresh changing ONLY #project-lu leaves #project-kd untouched and preserves focus + open details on BOTH cards.
+  const r3 = api.runner.refreshAll();
+  await resolveFetch("/api/milestones", msPayload(1));
+  await r3;
+  assert.equal(kdCard._writes, kdWritesBefore, `other-card refresh must not rewrite #project-kd (${order})`);
+  assert.equal(doc.activeElement, sum, `card summary focus survives other-card refresh (${order})`);
+  assert.equal(doc.querySelector("#project-kd details.goal-details")?.open, true);
+  assert.equal(doc.querySelector("#project-lu details.goal-details")?.open, true);
+  assert.match(doc.querySelector("#project-lu .goal-count-text")?.textContent || "", /5 of 6 issues closed/);
+
+  // 4. Selecting #project-kd shows the Monitor sources button which opens #project-sources and focuses its summary without dropping #project-kd.
+  win.location.hash = "#project-kd";
+  api.repaintProjects();
+  const btn = doc.querySelector("#project-kd button[data-open-monitor-sources]");
+  assert.ok(btn, `Monitor sources guide button present when selected (${order})`);
+  btn.click();
+  assert.equal(doc.getElementById("project-sources").open, true);
+  assert.equal(doc.activeElement?.id, "project-sources-label");
+  assert.equal(win.location.hash, "#project-kd");
+}
+
+(async () => {
+  await runOrder("milestones-first");
+  await runOrder("planning-first");
+})().catch(err => { console.error(err); process.exit(1); });
 """
-    try:
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="pj_") as short_dir:
-            env = {**os.environ, "TMPDIR": short_dir, "XDG_CONFIG_HOME": short_dir, "XDG_CACHE_HOME": short_dir}
-            ran = subprocess.run(["node", "-e", cdp_check, chrome, f"{short_dir}/u", str(port)],
-                                 capture_output=True, text=True, env=env, check=False, timeout=30)
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
+    ran = subprocess.run(
+        ["node", "-e", harness, machinery_js],
+        input=script, capture_output=True, text=True, check=False, timeout=15,
+    )
     assert ran.returncode == 0, ran.stdout + ran.stderr
 
