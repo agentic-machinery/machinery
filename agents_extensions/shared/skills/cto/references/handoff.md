@@ -8,6 +8,9 @@ lets the supervisor stop this session and start the successor. The supervisor fi
 successor can start. No step waits for an idle period, a quiet screen or an empty input box, so finish
 everything else before you run it.
 
+If the seat is waiting for a native approval, the request stays queued. Leave the approval to the
+operator. Unattended restart is verified for seats that can receive the request.
+
 Start on a `cto-handoff-request` delivery in the `claude-cto` inbox that names this thread and
 generation, and respect its destination. Record its message ID and destination on a tracker item and
 [acknowledge it](recipes.md#drain-ordinary-deliveries) before step 1: while you hold its lease,
