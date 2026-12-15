@@ -1252,7 +1252,8 @@ function renderReportingFaultsSection(mon, errorsDoc, nowMs = Date.now()) {
   const token = liveTokenState(mon.token_freshness, nowMs);
   const alerts = liveAlertsState(mon.reporting_alerts, nowMs);
   const mt = mon.missing_traces || {};
-  const unknownRows = (Array.isArray(mon.unknown_outcomes) ? mon.unknown_outcomes : []).filter(r => matchesProjectFilter(r, state.projectFilter));
+  const allUnknown = Array.isArray(mon.unknown_outcomes) ? mon.unknown_outcomes : [];
+  const unknownRows = allUnknown.filter(r => matchesProjectFilter(r, state.projectFilter));
   const logIncomplete = errorsDoc?.denominators?.log_complete === false;
 
   const tokenBadge = token.state === "fresh" ? '<span class="badge ok">Fresh</span>' : token.state === "stale" ? '<span class="badge warn">Stale</span>' : '<span class="badge unk">Unknown</span>';
@@ -1291,7 +1292,9 @@ function renderReportingFaultsSection(mon, errorsDoc, nowMs = Date.now()) {
     : !alerts.alerts.length ? "<p>No unrelated reporting or infrastructure alerts are firing.</p>"
     : `<ul class="work-list">${alerts.alerts.map(a => `<li class="work-row muted-row"><div class="work-row-top"><div class="work-title-wrap"><span class="work-summary">${escapeHtml(a.title || "Unrecognized alert")}</span>${a.subject ? `<span class="badge info">${escapeHtml(a.subject)}</span>` : ""}<span class="badge ${a.severity === "critical" ? "bad" : a.severity === "warning" ? "warn" : "muted"}">${escapeHtml(a.severity || "unknown")}</span></div><span class="work-time">${a.starts_at ? `Since ${liveTimeHtml(a.starts_at, nowMs)}` : "Start time unknown"}</span></div><div class="work-facts"><div><span>${escapeHtml(a.meaning || "No public description recorded.")}</span></div><div><span class="work-fact-label">Who looks at it:</span><span>${escapeHtml(a.owner || "Owner not recorded")}</span></div></div><div class="work-row-foot"><span><b>Next check:</b> ${escapeHtml(a.next_step || "Check alert status.")}</span></div></li>`).join("")}</ul>`;
   const alertsBlock = `<div class="fault-card ${alertTone}" data-alerts-state="${escapeHtml(alerts.status)}"><h4>Unrelated reporting &amp; infrastructure alerts ${alertBadge}</h4><p class="source-meta">${alertsAge} · Concurrent alerts do not establish cause of work failures.</p>${alertsBody}</div>`;
-  const unknownHtml = unknownRows.length ? `<details class="fold-section" data-details-key="unknown-outcomes" open><summary>Unclassified outcomes (${escapeHtml(unknownRows.length)})</summary><ul class="work-list">${unknownRows.map(r => renderWorkRow(r, {variant: "unknown"}, nowMs)).join("")}</ul></details>` : "";
+  const unknownTrunc = uTotal > allUnknown.length
+    ? `<div class="callout warn">${state.projectFilter ? `Filtered from the newest ${escapeHtml(allUnknown.length)} of ${escapeHtml(uTotal)} unclassified outcomes; older items may be omitted.` : `Showing ${escapeHtml(allUnknown.length)} of ${escapeHtml(uTotal)} unclassified outcomes; older items are omitted.`}</div>` : "";
+  const unknownHtml = (unknownRows.length || uTotal > allUnknown.length) ? `<details class="fold-section" data-details-key="unknown-outcomes" open><summary>Unclassified outcomes (${escapeHtml(state.projectFilter ? (uTotal > allUnknown.length ? `at least ${unknownRows.length}` : unknownRows.length) : uTotal)})</summary>${unknownTrunc}${unknownRows.length ? `<ul class="work-list">${unknownRows.map(r => renderWorkRow(r, {variant: "unknown"}, nowMs)).join("")}</ul>` : ""}</details>` : "";
 
   return `<div class="health-group" id="reporting-faults"><div class="health-group-head"><h3>Faults in measuring and reporting</h3><span class="muted">Kept separate from failed work</span></div><div class="fault-grid">${tokenCard}${traceCard}</div>${alertsBlock}${unknownHtml}</div>`;
 }
@@ -1432,8 +1435,12 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter
   const refusedStarted = pf ? refusedRows.filter(r => r.started_later).length : (mon.refused_started_later_total ?? 0);
   const cancelledCount = pf ? cancelledRows.length : cancelledTotalAll;
   const fmtCount = (n, trunc) => (pf && trunc && !cov.missing) ? `at least ${formatWindowCount(n, cov)}` : formatWindowCount(n, cov);
-  const truncNotice = (loaded, total, label) => total > loaded
-    ? `<div class="callout warn">${pf ? `Filtered from the newest ${escapeHtml(loaded)} of ${escapeHtml(total)} ${escapeHtml(label)}; older items may be omitted.` : `Showing ${escapeHtml(loaded)} of ${escapeHtml(total)} ${escapeHtml(label)}; older items are omitted.`}</div>` : "";
+  const truncNotice = (loaded, total, label, sortHint = null) => total > loaded
+    ? `<div class="callout warn">${sortHint
+      ? (pf ? `Filtered from the first ${escapeHtml(loaded)} of ${escapeHtml(total)} ${escapeHtml(label)} (${escapeHtml(sortHint.kept)}); ${escapeHtml(sortHint.omitted)} may be omitted.`
+            : `Showing ${escapeHtml(loaded)} of ${escapeHtml(total)} ${escapeHtml(label)} (${escapeHtml(sortHint.kept)}); ${escapeHtml(sortHint.omitted)} are omitted.`)
+      : (pf ? `Filtered from the newest ${escapeHtml(loaded)} of ${escapeHtml(total)} ${escapeHtml(label)}; older items may be omitted.`
+            : `Showing ${escapeHtml(loaded)} of ${escapeHtml(total)} ${escapeHtml(label)}; older items are omitted.`)}</div>` : "";
 
   const token = liveTokenState(mon.token_freshness, nowMs), alerts = liveAlertsState(mon.reporting_alerts, nowMs);
   const uCount = mon.unknown_outcomes_total ?? 0, mTraces = mon.missing_traces?.missing ?? 0;
@@ -1470,10 +1477,11 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter
   const cancelledHtml = cancelledRows.length ? `<details class="fold-section" data-details-key="cancelled-work"><summary>Cancelled on purpose (${escapeHtml(pf ? (cancelledTrunc ? `at least ${cancelledRows.length}` : cancelledRows.length) : cancelledTotalAll)}) — not counted as failures</summary>${truncNotice(allCancelled.length, cancelledTotalAll, "cancelled items")}<ul class="work-list">${cancelledRows.map(r => renderWorkRow(r, {variant: "cancelled"}, nowMs)).join("")}</ul></details>` : "";
   const failedSection = `<div class="health-group" id="failed-work"><div class="health-group-head"><h3>Failed work</h3><span class="muted">One line per piece of work that started and did not deliver</span></div>${failedBody}${recoveredHtml}${cancelledHtml}</div>`;
 
+  const refusedSort = {kept: "not started first, then most tries, then newest", omitted: "tasks that started later, had fewer tries, or were older"};
   const notStarted = refusedRows.filter(r => !r.started_later), startedLater = refusedRows.filter(r => r.started_later);
   const refusedBody = !refusedRows.length
-    ? `${truncNotice(allRefused.length, refusedTotalAll, "refused tasks")}<p class="muted">${escapeHtml(cov.missing ? "Refused starts are unknown because the telemetry log is incomplete." : "No tasks were refused before starting in this selection.")}</p>`
-    : truncNotice(allRefused.length, refusedTotalAll, "refused tasks")
+    ? `${truncNotice(allRefused.length, refusedTotalAll, "refused tasks", refusedSort)}<p class="muted">${escapeHtml(cov.missing ? "Refused starts are unknown because the telemetry log is incomplete." : "No tasks were refused before starting in this selection.")}</p>`
+    : truncNotice(allRefused.length, refusedTotalAll, "refused tasks", refusedSort)
       + (notStarted.length ? `<ul class="work-list">${notStarted.map(r => renderRefusedRow(r, nowMs)).join("")}</ul>` : '<p class="ok">Every refused task started on a later try.</p>')
       + (startedLater.length ? `<details class="fold-section" data-details-key="refused-started-later"><summary>Tasks that started on a later try (${escapeHtml(startedLater.length)})</summary><ul class="work-list">${startedLater.map(r => renderRefusedRow(r, nowMs)).join("")}</ul></details>` : "");
   const refusedSection = `<div class="health-group" id="refused-starts"><div class="health-group-head"><h3>Work not started (refused before running)</h3><span class="muted">${escapeHtml(`${pf && refusedTrunc ? "at least " : ""}${refusedTasks} ${refusedTasks === 1 && !(pf && refusedTrunc) ? "task" : "tasks"} · ${pf && refusedTrunc ? "at least " : ""}${refusedTries} tries · ${refusedStarted} started later`)}</span></div>${refusedBody}</div>`;
