@@ -235,9 +235,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     dispatch.add_argument("--worktree", nargs="?", const="", help="Dispatch path (default: automatic)")
     dispatch.add_argument("--server", default=argparse.SUPPRESS, metavar="NAME",
-                          help="Place a public read-only task, or a claude or codex workspace-write task that "
-                               "pushes and opens its own pull request, on a configured peer, e.g. --server review-peer. "
-                               "Use main for local execution (default: placement policy, manual-only peers require a name)")
+                          help="Select a configured peer for eligible public work, e.g. --server review-peer. "
+                               "Use main for staged .inputs or workspace writes with --branch or --pr "
+                               "(default: placement policy, manual-only peers require a name)")
     dispatch.add_argument("--pr", type=int, help="Reviewed PR number, e.g. 42 (read-only requires --repo; default: none)")
     for flag in ("subject-seat", "subject-family"):
         dispatch.add_argument(f"--{flag}", action="append", default=[],
@@ -991,6 +991,7 @@ def _dispatch(args) -> int:
         placement_config = placement.PlacementConfiguration.load()
         placement_decision, peer_limit = host_admission.plan_placement(
             server, config=placement_config, job_class=f"{agent}:{args.mode}", eligible=placeable, dry_run=args.dry_run,
+            record_path=path, takeover=args.mode == "workspace-write" and (args.branch is not None or args.pr is not None),
         )
         placed = placement_decision is not None and placement_decision.server != placement.MAIN
     # Absent unless given, so an omitted --read-path leaves every other route's advisory binding unchanged.

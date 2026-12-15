@@ -329,6 +329,11 @@ def child_env(spec: TaskSpec) -> dict[str, str]:
         NODE_DISABLE_COMPILE_CACHE="1",
     )
     if spec.mode == "workspace-write":
+        from lu_machinery.dispatcher.placement import SETTINGS_ENV
+
+        # Turns and writers dispatch children on this host. An explicit empty setting disables placement.
+        if SETTINGS_ENV in canonical:
+            env[SETTINGS_ENV] = canonical[SETTINGS_ENV]
         # A write worker runs on the host. Python (pytest's basetemp included), uv, Git and Node take their temp
         # directory from TMPDIR, so whatever they leave goes when the task settles. Only dispatched workers get
         # this: a seat or hook outside a task keeps its own TMPDIR.

@@ -4,6 +4,9 @@ With `LU_PLACEMENT_SETTINGS` unset, the dispatcher reads `placement.json` from t
 root in the host binding. Without a host binding, it uses the state root configured by
 `LU_STATE_ROOT`. Set `LU_PLACEMENT_SETTINGS` to an absolute path to select another file.
 An explicitly empty variable keeps placement off.
+Coordinator turns and local write workers inherit this override, including an empty
+value, so their child dispatches and reviews use the same setting. Set the override
+in the environment of each top-level dispatcher, including the ready queue.
 
 The settings file must be a regular file owned by the dispatcher user or root, with
 group and world write permissions disabled. When the default file is absent, ordinary
@@ -15,6 +18,21 @@ With `settings.enabled` set to `true`, add `--server <peer> --dry-run` to a disp
 to verify that the peer is eligible.
 A successful plan shows the peer in `placement.server`. The dry run creates no task or
 worker reservation.
+
+Automatic placement keeps workspace writes with `--branch` or `--pr` on main.
+Taking over a branch needs ownership and earlier task records. A read-only review
+can still name its branch and PR. Stage files before dispatch. A nonempty
+`<task-id>.inputs` directory also requires main, as does a staging directory that
+cannot be checked safely. An explicit peer request fails with
+`placement_requires_main` and the reason. An empty directory leaves placement
+unchanged. The upload carries the prompt, output schema and bound AGY `--input`
+files. The peer builds the rules, launch prompt and Codex schema locally.
+
+The peer reports CPU available after one-minute load and available memory. Placement
+checks these against the configured class reserves, accounting for the runner memory
+reserve. A busy main does not apply its local worker load or memory checks to a
+peer run. Main still enforces the release controls, account and meter checks and
+the peer's worker limit.
 
 Each placed task records the absolute settings path selected during admission. The
 supervisor and recovery commands use the recorded path even if the override is unset
@@ -52,6 +70,14 @@ tooling (`resolve-reviewer`, the verdict recorder) resolves the worker's own com
 Main serves no other task's record, so on the peer a commit by any other task stays unresolved
 and review refuses with `AUTHOR_UNRESOLVED`. Dispatch a worker that continues a pull request
 with other tasks' commits (`--branch`) on main.
+
+For review, the relay verifies the live task, repository and PR on main before
+loading the checkout settings from main's host binding. This covers the default
+product and registered sibling checkouts even when the command starts without
+shell settings. A binding that fails validation returns
+`relay_review_host_context_unavailable`. Resolve the reviewer before checking
+the round budget so the pinned PR commits are available to the read-only budget
+check on main.
 
 `--root` keeps a command on the store it names. A publish body is at most 64 KiB and must arrive
 within 60 seconds. Main then takes the task's state lock, the lock settlement takes, and accepts

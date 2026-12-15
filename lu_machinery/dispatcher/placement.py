@@ -501,6 +501,28 @@ class Decision:
         return asdict(self)
 
 
+def main_only_reason(record_path: Path, *, takeover: bool) -> str | None:
+    """Dependencies that launch_blobs and the live task's relay cannot provide on a peer."""
+    if takeover:
+        return "branch or PR takeover needs ownership and prior task records on main"
+    # The driver stages these before dispatch. Look only for an entry, never follow a link or read contents.
+    try:
+        fd = os.open(record_path.with_suffix(".inputs"), os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "cannot verify the .inputs directory on main"
+    try:
+        with os.scandir(fd) as entries:
+            if next(entries, None) is not None:
+                return "staged .inputs are available only on main"
+    except OSError:
+        return "cannot verify the .inputs directory on main"
+    finally:
+        os.close(fd)
+    return None
+
+
 def is_local_task(record: Mapping[str, object]) -> bool:
     """Only a consistent main decision or a local run without placement may use the local broker."""
     if "placement" not in record:
