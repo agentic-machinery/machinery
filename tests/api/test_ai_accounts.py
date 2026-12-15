@@ -672,7 +672,8 @@ def test_limit_edge_cases_session_threshold_exhaustion_without_pace_stale_sessio
     assert exhausted_no_pace["category"] == "runs_out" and exhausted_no_pace["exhausted"] is True
     assert exhausted_no_pace["routing"] == {"state": "admitting", "reason": "plan_invalid", "source": "pool_status"}
 
-    # F6: stale reading with a 5-hour window keeps the 5-hour line named as unknown/stale_reading.
+    # F6 + F8: stale reading with a reported 5-hour window stays named as unknown/stale_reading;
+    # a missing-reading blank placeholder (no reported 5-hour window) is omitted.
     stale_sess = ai_accounts._session_limit(
         "AGY Gemini", "agy:gemini",
         {"reading": {"status": "stale", "read_at": (now - timedelta(minutes=20)).isoformat()},
@@ -680,3 +681,10 @@ def test_limit_edge_cases_session_threshold_exhaustion_without_pace_stale_sessio
         {"status": "unknown"}, now,
     )
     assert stale_sess is not None and stale_sess["category"] == "unknown" and stale_sess["reason"] == "stale_reading"
+    blank_sess = ai_accounts._session_limit(
+        "Codex a", "codex:a",
+        {"reading": {"status": "unknown", "read_at": None},
+         "session": {"status": "unknown", "reason": "no_reading"}},
+        {"status": "unknown"}, now,
+    )
+    assert blank_sess is None

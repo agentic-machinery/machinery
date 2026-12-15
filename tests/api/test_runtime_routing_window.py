@@ -255,35 +255,51 @@ def test_routing_keeps_last_good_reading_while_refresh_runs_within_90s_bound(tmp
 
     from lu_machinery.api import state_helpers
 
+    fixed_now = datetime(2030, 1, 1, 12, 0, tzinfo=UTC)
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now if tz is not None else fixed_now.replace(tzinfo=None)
+
     real_scan = runtime_router.routing_decisions
     active_entered = Event()
     release = Event()
+    scan_done = Event()
 
     def slow_scan(scan_ctx):
         active_entered.set()
-        release.wait(5.0)
-        return real_scan(scan_ctx)
+        try:
+            # Stay blocked until run_case captures the response and signals release in finally.
+            release.wait()
+            return real_scan(scan_ctx)
+        finally:
+            scan_done.set()
 
     async def timeout_after_scan_starts(awaitable, _timeout):
         # Deterministic boundary: wait until slow_scan enters (proving _routing_store_fault finished
-        # and store_ok is True) instead of racing a wall-clock timeout.
-        assert await asyncio.to_thread(active_entered.wait, 5.0)
+        # and store_ok is True) while release stays unset so slow_scan cannot publish before the timeout.
+        await asyncio.to_thread(active_entered.wait)
         raise TimeoutError
 
     def run_case(name: str, age_seconds: int) -> dict:
-        nonlocal active_entered, release
+        nonlocal active_entered, release, scan_done
         cache_invalidate()
         base = tmp_path / name
-        _write_record(base / "tasks", "good-task", _write_task("good-task", started=_NOW - timedelta(minutes=5)))
+        _write_record(
+            base / "tasks", "good-task",
+            _write_task("good-task", started=fixed_now - timedelta(minutes=5)),
+            mtime=fixed_now - timedelta(minutes=5),
+        )
         ctx = _ctx(base)
         key = f"runtime-routing-decisions{state_helpers.ctx_cache_scope(ctx)}"
         seeded = real_scan(ctx)
-        seeded["as_of"] = _iso(datetime.now(UTC) - timedelta(seconds=age_seconds))
+        seeded["as_of"] = _iso(fixed_now - timedelta(seconds=age_seconds))
         state_helpers.cache_set(key, seeded)
         with state_helpers._ttl_cache_lock:
             ts, val = state_helpers._ttl_cache[key]
             state_helpers._ttl_cache[key] = (ts - 200.0, val)
-        active_entered, release = Event(), Event()
+        active_entered, release, scan_done = Event(), Event(), Event()
         api = FastAPI()
         api.include_router(runtime_router.router, prefix="/api/runtime")
         api.dependency_overrides[runtime_router.get_ctx] = lambda: ctx
@@ -294,15 +310,18 @@ def test_routing_keeps_last_good_reading_while_refresh_runs_within_90s_bound(tmp
                 return {"recent": resp.json()["recent"], "seeded_as_of": seeded["as_of"]}
         finally:
             release.set()
+            if active_entered.is_set():
+                scan_done.wait(5.0)
 
     cache_invalidate()
+    monkeypatch.setattr(runtime_router, "datetime", _FixedDatetime)
     monkeypatch.setattr(runtime_router, "routing_decisions", slow_scan)
     monkeypatch.setattr(runtime_router.asyncio, "wait_for", timeout_after_scan_starts)
     try:
         fresh = run_case("within-bound", 45)["recent"]
         assert fresh["status"] == "ok"
         assert fresh["total"] == 1
-        assert 44.0 <= fresh["age_s"] <= 90.0
+        assert fresh["age_s"] == 45.0
 
         expired = run_case("past-bound", 105)
         assert expired["recent"]["status"] == "pending"

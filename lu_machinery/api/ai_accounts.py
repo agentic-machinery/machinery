@@ -519,8 +519,10 @@ def _session_limit(
                        reading_at=read_dt, age_s=age_s, source="provider" if read_dt else "unknown",
                        routing=_pool_routing(pool_state))
     if reading.get("status") != "fresh":
-        item["reason"] = "stale_reading" if reading.get("status") == "stale" else str(reading.get("reason") or reading.get("status") or "no_reading")
-        return item
+        if reading.get("status") == "stale" and session.get("status") == "ok":
+            item["reason"] = "stale_reading"
+            return item
+        return None
     used = subscriptions._window_used_pct(session) if session.get("status") == "ok" else None
     resets_at = subscriptions._moment(session.get("resets_at"))
     if used is None:
