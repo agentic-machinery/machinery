@@ -28,6 +28,56 @@ def _clean_environ() -> dict[str, str]:
     return launcher_environment()
 
 
+@pytest.mark.parametrize("fault", ["fresh", "stale", "future", "pid", "descriptor", "wrapper", "malformed", "clock", "leading_zero"])
+def test_directed_stop_rejects_stale_or_mismatched_watcher_proof(tmp_path: Path, fault: str) -> None:
+    """A watcher result must still belong to this live child, wrapper and scope at TERM."""
+    script = r"""
+source "$1" || exit 10
+LC_PROVIDER=claude SESSION_SEAT=cto LC_MODE=driver
+mkfifo "$2.pipe" || exit 11
+exec 212<>"$2.pipe"
+cat <&212 >/dev/null &
+LC_DRIVER_CHILD_PID=$!
+trap 'kill "$LC_DRIVER_CHILD_PID"; wait "$LC_DRIVER_CHILD_PID" || :' EXIT
+if [[ "$3" != descriptor ]]; then exec 219>"$2"; else exec 219>&-; fi
+child=$LC_DRIVER_CHILD_PID
+stamp=$(date +%s%N)
+case "$3" in
+    stale) stamp=$((stamp - 2000000000)) ;;
+    future) stamp=$((stamp + 2000000000)) ;;
+    pid) child=$$ ;;
+    malformed) stamp=invalid ;;
+    leading_zero) stamp=0888888888888888888 ;;
+    clock) date() { return 1; } ;;
+    wrapper) LC_PROVIDER=codex ;;
+esac
+printf -v wake 'cto-handoff:authority-delivery_%032d:1:%064d' 1 2
+LC_SUPERVISORY_DELIVERY=$wake:$child:$stamp
+session_supervisor_preflight_successor || exit "$?"
+[[ "$LC_SUPERVISORY_DELIVERY" == "$wake" ]] || exit 12
+"""
+    journal = tmp_path / "journal"
+    _write_executable(tmp_path / "logger", '#!/bin/sh\necho "$*" >> "$JOURNAL"\n')
+    env = _clean_environ()
+    result = subprocess.run(
+        ["bash", "-c", script, "start-claude-cto.sh", str(machinery_path("lib/session_supervisor.sh")),
+         str(tmp_path / "scope"), fault],
+        capture_output=True, text=True, timeout=10,
+        env={**env, "JOURNAL": str(journal), "PATH": f"{tmp_path}:{env['PATH']}"}, check=False,
+    )
+    assert result.returncode == (0 if fault == "fresh" else 3), result.stderr
+    assert result.stdout == result.stderr == ""
+    if fault == "fresh":
+        assert not journal.exists()
+    else:
+        reason = {"stale": "WAKE_EXPIRED", "future": "WAKE_EXPIRED", "pid": "PROVIDER_MISMATCH",
+                  "clock": "CLOCK_UNAVAILABLE", "descriptor": "WAITER_MISSING", "wrapper": "LAUNCHER_MISMATCH",
+                  "malformed": "WAKE_MALFORMED", "leading_zero": "WAKE_MALFORMED"}
+        assert journal.read_text().splitlines() == [
+            f"-t lu-driver CTO_ROLLOVER_{reason[fault]} delivery_id=authority-delivery_{1:032d} fence=1"
+        ]
+
+
 def _write_executable(path: Path, body: str) -> None:
     # The fake interpreter still runs its stdlib snippets with this test interpreter.
     body = body.replace("/usr/bin/env python3", shlex.quote(sys.executable))
@@ -570,6 +620,17 @@ if [ '{widen_wait_window}' = True ]; then
   while [ ! -f {shlex.quote(str(wait_window))} ]; do sleep 0.01; done
 fi
 if [ '{scenario}' = normal_exit ]; then exec sleep 30; fi
+if [ '{scenario}' = cto_watcher_failure ]; then
+  if [ ! -e {shlex.quote(str(root / "lost"))} ]; then
+    echo 'inbox watcher: CTO_ROLLOVER_CLOSE_WINDOW during verify' >&2
+    echo 'untrusted private diagnostics' >&2
+    touch {shlex.quote(str(root / "lost"))}
+    exit 2
+  fi
+  kill -0 "$(cat {shlex.quote(str(provider_pid))})" || exit 98
+  touch {shlex.quote(str(root / "rearmed"))}
+  exec sleep 30
+fi
 if [ '{scenario}' = watcher_ignores_term ]; then trap '' TERM; exec sleep 30; fi
 printf 'delivery-test\\n'
 kill -USR1 "$PPID"
@@ -586,6 +647,11 @@ def stop(*args):
     raise SystemExit(0)
 signal.signal(signal.SIGTERM, stop)
 Path({str(provider_pid)!r}).write_text(str(os.getpid()))
+if {scenario!r} == "cto_watcher_failure":
+    while not (log.parent / "rearmed").exists():
+        time.sleep(0.01)
+    with log.open("a") as f: f.write("rearmed\\n")
+    stop()
 if {scenario!r} in ("normal_exit", "watcher_ignores_term"):
     time.sleep(0.1)
     stop()
@@ -660,6 +726,13 @@ def _failure_publication_fixture(tmp_path: Path, *, seed_channel: bool) -> dict[
     with AuthorityService(root=plane) as service:
         if seed_channel:
             service.create_channel("cto")
+    # The recording interpreter runs outside pytest. Give the real CLI the
+    # same absent default binding as its parent so it uses the fixture plane.
+    fleet_cli = (
+        "import runpy; from pathlib import Path; from lu_machinery import host_context; "
+        f"host_context.DEFAULT_PATH = Path({str(tmp_path / 'absent-host.v1.json')!r}); "
+        "runpy.run_module('lu_machinery.fleet_comms', run_name='__main__', alter_sys=True)"
+    )
     _write_executable(
         bindir / "python",
         f"""#!/usr/bin/env bash
@@ -670,6 +743,8 @@ if [ "$1" = -m ] && [ "$2" = lu_machinery.fleet_comms ]; then
   if [ -n "${{TEST_CLOSE_EVENTS:-}}" ]; then
     [ "$(tail -n 1 "$TEST_CLOSE_EVENTS")" = close ] || exit 92
   fi
+  shift 2
+  set -- -c {shlex.quote(fleet_cli)} "$@"
 fi
 cd {shlex.quote(str(_REPO_ROOT))} || exit 93
 exec {shlex.quote(sys.executable)} "$@"
@@ -805,3 +880,18 @@ printf 'CAPSULE=%s\\n' "$SESSION_SUPERVISOR_CAPSULE_PATH"
     no_runtime = {key: value for key, value in env.items() if key != "LU_PYTHON"}
     refused = run({**no_runtime, "LU_PRIMARY_REPO_ROOT": host_layout.data["repos"]["machinery"]})
     assert refused.returncode == 1 and "[missing_interpreter_binding]" in refused.stderr, refused
+
+def test_cto_watcher_death_rearms_before_the_provider_exits(tmp_path: Path) -> None:
+    """A watcher crash cannot stop a live CTO or close its lease before supervision resumes."""
+    journal = tmp_path / "journal"
+    _write_executable(tmp_path / "logger", '#!/bin/sh\necho "$*" >> "$JOURNAL"\n')
+    result, events, _ = _run_launcher_wake_scenario(
+        tmp_path, "cto_watcher_failure", timeout=12,
+        extra_env={"SESSION_SEAT": "cto", "JOURNAL": str(journal), "PATH": f"{tmp_path}:{_clean_environ()['PATH']}"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == result.stderr == ""
+    assert sorted(journal.read_text().splitlines()) == [
+        "-t lu-driver CTO_ROLLOVER_CLOSE_WINDOW", "-t lu-driver CTO_ROLLOVER_WATCH_UNAVAILABLE",
+    ]
+    assert events == ["rearmed", "stopped", "close"]

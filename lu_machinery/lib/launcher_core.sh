@@ -1270,6 +1270,7 @@ launcher_close_driver_lease() {
         sleep "$delay"
         delay=$((delay * 2))
         [ "$delay" -le 30 ] || delay=30
+        if [[ "${LC_SUPERVISORY_DELIVERY:-}" == cto-handoff:* && "$delay" -gt 15 ]]; then delay=15; fi
         ;;
       *) [ "$attempt" -lt 2 ] || break ;;
     esac
@@ -1378,13 +1379,25 @@ launcher_exec_command() {
   (
     trap - INT TERM HUP
     [ "$LC_DRIVER_PENDING_SIGNAL" != INT ] || exit 130
+    exec 219>&-
     exec "${LC_CHILD_ENV_COMMAND[@]}" "$@"
   ) 0<&0 &
   LC_DRIVER_CHILD_PID=$!
+  if [ "${SESSION_SEAT:-}" = cto ]; then
+    # The provider already owns its terminal. Keep launcher, heartbeat and
+    # watcher diagnostics off it until collection. No wake or waiter FD may
+    # survive in the journal reader.
+    exec 212>&2 2> >(session_supervisor_cto_watch_log 212>&- 219>&- >/dev/null 2>&1)
+  fi
   launcher_driver_renew_loop "$LC_DRIVER_CHILD_PID"
+  local watch_retry=0 watch_backoff=1
   if ! session_supervisor_start_inbox_watch; then
-    session_supervisor_stop_provider_for_wake
-    provider_rc=1
+    if [ "${SESSION_SEAT:-}" = cto ]; then
+      watch_retry=$((SECONDS + 1))
+    else
+      session_supervisor_stop_provider_for_wake
+      provider_rc=1
+    fi
   fi
   trap 'launcher_forward_driver_signal INT 130' INT
   trap 'launcher_forward_driver_signal TERM 143' TERM
@@ -1418,22 +1431,22 @@ launcher_exec_command() {
         wake_rc=0
         session_supervisor_read_wake || wake_rc=$?
         if [ "$wake_rc" -eq 0 ] && ! session_supervisor_preflight_successor; then
-          # A refused successor must leave the provider and lease alive. Resume
-          # inbox supervision so a later wake can retry after the CLI is fixed.
-          local LC_CTO_HANDOFF_HELD=0
-          if [[ "$LC_SUPERVISORY_DELIVERY" == cto-handoff:* ]]; then
-            LC_CTO_HANDOFF_HELD=1
-          fi
           LC_SUPERVISORY_DELIVERY=""
           session_supervisor_stop_inbox_watch
-          if LC_CTO_HANDOFF_HELD="$LC_CTO_HANDOFF_HELD" session_supervisor_start_inbox_watch; then
+          if [ "${SESSION_SEAT:-}" = cto ]; then
+            wake_rc=1
+          elif session_supervisor_start_inbox_watch; then
             continue
+          else
+            wake_rc=1
           fi
-          if [ "$LC_CTO_HANDOFF_HELD" = 1 ]; then
-            echo "Error: CTO_ROLLOVER_WATCH_UNAVAILABLE, predecessor retained." >&2
-            continue
-          fi
-          wake_rc=1
+        fi
+        if [ "$wake_rc" -ne 0 ] && [ "$wake_rc" -ne 76 ] && [ "${SESSION_SEAT:-}" = cto ]; then
+          # Never interpret a lost watcher or an expired fence as permission to TERM.
+          session_supervisor_stop_inbox_watch
+          LC_SUPERVISORY_DELIVERY=""
+          watch_retry=$((SECONDS + watch_backoff))
+          wake_rc=76
         fi
         if [ "$wake_rc" -ne 76 ]; then
           watcher_finished=1
@@ -1441,6 +1454,14 @@ launcher_exec_command() {
           [ "$wake_rc" -eq 0 ] || LC_SUPERVISORY_DELIVERY=""
           break
         fi
+      fi
+      if [ "$watch_retry" -gt 0 ] && [ "$SECONDS" -ge "$watch_retry" ]; then
+        if session_supervisor_start_inbox_watch; then
+          watch_retry=0
+        else
+          watch_retry=$((SECONDS + watch_backoff))
+        fi
+        watch_backoff=$((watch_backoff < 8 ? watch_backoff * 2 : 15))
       fi
       launcher_driver_wait_hook
       if [ -n "$wait_fd" ]; then
@@ -1472,6 +1493,7 @@ launcher_exec_command() {
   LC_DRIVER_CHILD_PID=""
   session_supervisor_stop_inbox_watch
   launcher_stop_driver_renew
+  if [ "${SESSION_SEAT:-}" = cto ]; then exec 2>&212 212>&-; fi
   launcher_close_driver_lease || close_rc=$?
   trap - EXIT INT TERM HUP
 
@@ -1484,9 +1506,11 @@ launcher_exec_command() {
   fi
   if [ "$close_rc" -eq 0 ] && [ -n "${LC_SUPERVISORY_DELIVERY:-}" ]; then
     if [[ "$LC_SUPERVISORY_DELIVERY" == cto-handoff:* ]]; then
-      # Only the keeper may launch this destination, even if acknowledgment fails.
-      session_supervisor_cto_handoff closed
-      return $?
+      # Only the outside waiter can reap this scope and create a fresh one.
+      # This descriptor is the verified-entry marker, never provider stdout.
+      [ "$LC_DRIVER_LEASE_CLOSED" = 1 ] || return 3
+      printf '%s\n' "$LC_SUPERVISORY_DELIVERY" >&219 || return 3
+      return 0
     fi
     session_supervisor_exec_successor
     return 1
@@ -1621,7 +1645,13 @@ launcher_bind_drive_epic() {
   if [ -n "${LC_WORKSPACE_ROOT:-}" ]; then state_python='"$LU_PYTHON" -I'; fi
   # A successful hook alone is no execution evidence; dry runs never run a probe.
   if [ "${LC_PROVIDER_CANARY_RAN:-0}" = 1 ] && [ "$LC_DRY_RUN" != 1 ]; then canary_status='ran'; fi
-  LC_DRIVER_PROMPT="First run lu-driver-state render --lane ${state_lane}, then lu-driver-state check --lane ${state_lane}. Read the newest full-content DB handoff_note as authority for goals, tasks, decisions and handoff state. Load ${skill_dir}/${entry_skill}/SKILL.md from the workspace root before continuing. The launcher already claimed the ${LC_EPIC} lease; provider canary: ${canary_status}; do not claim, renew, or reopen the lease. ${fleet_clause}${work_clause} Obtain independent cross-family review. The .claude/${LC_EPIC}-epic/DRIVER-STATE.md pointer holds only pinned provider/stream facts and DB render instructions; keep it under 4 KiB and do not update it when a goal lands. After any compaction or doubt, first repeat lu-driver-state render --lane ${state_lane} and lu-driver-state check --lane ${state_lane}; use ${state_python} -m ${LC_MACHINERY_PACKAGE}.driver_state whoami only as a pinned-identity diagnostic. For each handoff, write exactly one full-content DB handoff_note carrying rollover/lineage IDs, full live task IDs/run nonces, open order message IDs, PR heads and the next three actions. A temporary path or markdown content cannot substitute. Follow its standing decision policy: decide and execute reversible rule-following choices yourself, never ask for overrides, do listed actions in the same turn, escalate only deletes, money, security or rule changes (final message starts CTO-ESCALATION:), and end each turn with the privately configured worker target met and a wake-up armed."
+  local read_note='Read the newest full-content DB handoff_note as authority for goals, tasks, decisions and handoff state.'
+  local handoff='For each handoff, write exactly one full-content DB handoff_note carrying rollover/lineage IDs, full live task IDs/run nonces, open order message IDs, PR heads and the next three actions. A temporary path or markdown content cannot substitute. Follow its standing decision policy: decide and execute reversible rule-following choices yourself, never ask for overrides, do listed actions in the same turn, escalate only deletes, money, security or rule changes (final message starts CTO-ESCALATION:), and end each turn with the privately configured worker target met and a wake-up armed.'
+  if [ "$state_lane" = cto ]; then
+    read_note="Read the newest active CTO handoff_note and reconcile it with live Fleet and tracker state."
+    handoff="Follow ${skill_dir}/cto/references/handoff.md for both providers. Write and read back one short handoff_note with the Fleet request ID, predecessor thread, stream generation and destination provider. Preserve full run nonces, reconcile outstanding work, drain the inbox and stop all ordinary wake sources. Run the procedure's ready-cto command as your final action. After publication do no more work and arm no wake."
+  fi
+  LC_DRIVER_PROMPT="First run lu-driver-state render --lane ${state_lane}, then lu-driver-state check --lane ${state_lane}. ${read_note} Load ${skill_dir}/${entry_skill}/SKILL.md from the workspace root before continuing. The launcher already claimed the ${LC_EPIC} lease; provider canary: ${canary_status}; do not claim, renew, or reopen the lease. ${fleet_clause}${work_clause} Obtain independent cross-family review. The .claude/${LC_EPIC}-epic/DRIVER-STATE.md pointer holds only pinned provider/stream facts and DB render instructions; keep it under 4 KiB and do not update it when a goal lands. After any compaction or doubt, first repeat lu-driver-state render --lane ${state_lane} and lu-driver-state check --lane ${state_lane}; use ${state_python} -m ${LC_MACHINERY_PACKAGE}.driver_state whoami only as a pinned-identity diagnostic. ${handoff}"
   if [ "${LC_PROVIDER:-}" = codex ]; then
     LC_DRIVER_PROMPT+=" Hand off after the fourth compaction and before the eighth; native automatic compaction remains enabled."
   fi
@@ -1785,6 +1815,7 @@ launcher_claude_cap_guard() {
     launcher_error "Claude weekly usage is ${LC_CLAUDE_WEEKLY_PCT}% (stop at ${LC_CLAUDE_WEEKLY_STOP}%). No Claude launch until the weekly reset; use start-codex-driver.sh (Sol) or agy."
     exit 7
   fi
+  if [ "${LU_CTO_ADMISSION_ONLY:-}" = 1 ] && [ "$LC_CLAUDE_WEEKLY_PCT" = unknown ]; then exit 3; fi
 }
 
 launcher_main() {
@@ -1867,7 +1898,13 @@ launcher_main() {
   launcher_claude_cap_guard
   # Every admitted session, driver or interactive, enters before expensive
   # preparation, import and lease (#9624).
-  if [ "$LC_DRY_RUN" = 1 ]; then
+  if [ "${LU_CTO_ADMISSION_ONLY:-}" = 1 ]; then
+    # Exercise the actual adapter, deployment and transport before spending
+    # the delivery. Never create a scope, change trust, claim or start a CLI.
+    [ -n "${LC_WORKSPACE_ROOT:-}" ] && [ "$LC_MODE:$LC_EPIC:$LC_GOVERNOR" = driver:epics:0 ] || exit 3
+    source "$LC_MACHINERY_DIR/lib/driver_scope.sh" || exit 6
+    driver_scope_config && driver_scope_bus || exit 6
+  elif [ "$LC_DRY_RUN" = 1 ]; then
     if [ "$LC_MODE" = driver ]; then
       printf 'LAUNCHER_DRY_RUN=1: would enter a verified per-driver memory-limited scope in lu-driver.slice\n'
     else
@@ -1931,6 +1968,16 @@ launcher_main() {
   if [ "$LC_MODE" = "driver" ] && [ "$LC_GOVERNOR" = "0" ]; then
     local canary_rc=0
     launcher_prepare_driver_identity
+    if [ "${LU_CTO_ADMISSION_ONLY:-}" = 1 ]; then
+      [ "$SESSION_SEAT" = cto ] && [ "$LC_DRY_RUN" = 0 ] || exit 3
+      if [ "$LC_PROVIDER" = claude ]; then
+        project_python_run "$LU_PYTHON" -m "$LC_MACHINERY_PACKAGE.session_supervisor" claude-trust \
+          --workspace "$LC_ROOT" --check || exit 3
+      fi
+      launcher_inject_driver_agent --check-only || exit 2
+      printf 'directed-admission-ok\n'
+      exit 0
+    fi
     if declare -F launcher_adapter_prelease >/dev/null 2>&1; then
       # Continuity refusal (rollover ambiguity / already-resumed packet) is the
       # legacy public exit 1 — NOT 5, which is reserved for transport

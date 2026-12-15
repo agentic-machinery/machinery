@@ -141,3 +141,42 @@ def test_probe_empty_and_error_results(tmp_path, monkeypatch, capsys, state):
             assert db.read_bytes() == before
         assert not tripwire.exists()
         assert "-I -m lu_machinery.fleet_comms deliveries pending --recipient codex-infra" in calls.read_text().splitlines()
+
+
+@pytest.mark.parametrize("seat,task,recipient,worker", [
+    ("cto", "", "claude-cto", "claude-cto-native-session"),
+    ("driver", "", "claude-epics", "claude-epics"),
+    ("cto", "dispatched", "claude-epics", "claude-epics"),
+])
+def test_claude_cto_does_not_confuse_the_rollover_slot_and_fleet_consumer(
+    tmp_path, seat, task, recipient, worker,
+):
+    """The native CTO alone sees its durable inbox and the exact session that can consume it."""
+    layout = build_host_layout(tmp_path / "binding")
+    result = subprocess.run(
+        ["bash", str(HOOK)], input='{"session_id":"native-session"}', text=True, capture_output=True,
+        cwd=tmp_path, env={
+            "PATH": os.environ["PATH"], "HOME": str(tmp_path), **layout.env,
+            "LU_PYTHON": str(layout.python), "SESSION_HANDOFF_AGENT": "claude-epics",
+            "SESSION_STREAM_HARNESS": "claude-code", "SESSION_SEAT": seat,
+            "LEARN_UKRAINIAN_DISPATCH_TASK_ID": task, "LU_INBOX_WORKER": "claude-cto-retired",
+        }, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"deliveries receive --recipient {recipient} --worker-id {worker}" in result.stdout
+    assert "claude-cto-retired" not in result.stdout
+
+
+def test_claude_cto_does_not_offer_an_unfenced_receive_without_a_session(tmp_path):
+    layout = build_host_layout(tmp_path / "binding")
+    result = subprocess.run(
+        ["bash", str(HOOK)], input="{}", text=True, capture_output=True, cwd=tmp_path,
+        env={
+            "PATH": os.environ["PATH"], "HOME": str(tmp_path), **layout.env,
+            "LU_PYTHON": str(layout.python), "SESSION_HANDOFF_AGENT": "claude-epics",
+            "SESSION_STREAM_HARNESS": "claude-code", "SESSION_SEAT": "cto",
+            "LU_INBOX_WORKER": "claude-cto-retired",
+        }, timeout=15, check=False,
+    )
+    assert result.returncode == 2 and "CTO_CLAUDE_INBOX_REFUSED" in result.stderr
+    assert "deliveries receive" not in result.stdout

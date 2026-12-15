@@ -2,17 +2,26 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import shutil
+import sqlite3
+import stat
 import subprocess
+import sys
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.session_supervisor import cto_start_policy
+
+if TYPE_CHECKING:
+    from lu_machinery.host_context import HostContext
 
 # The only scripts sourced here are the package's own function definitions.
 # The rendered workspace launcher and selector profile are executable inputs to
@@ -166,6 +175,290 @@ def probe(provider: str, workspace: Path | None) -> list[Check]:
             checks.append(_check(root, "claude-account", "cto_start_claude_auth", account, directory))
             checks.append(_check(root, "claude-weekly-usage", "probe_claude_weekly", directory))
     return checks
+
+
+def require_unpaused(context: HostContext) -> None:
+    """Full and cleanup-only pauses both forbid stopping and launching."""
+    from lu_machinery.common.github_client import loads_strict_json
+
+    path = context.cto.lane_pause_file
+    if path is None:
+        return
+    try:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError
+            raw = handle.read(65537)
+        if len(raw) > 65536:
+            raise ValueError
+        lanes = loads_strict_json(raw, max_depth=16)["lanes"]
+        if not isinstance(lanes, dict):
+            raise ValueError
+        if "cto" not in lanes:
+            return
+        lane = lanes["cto"]
+        until = datetime.fromisoformat(lane["until"])
+        if until.tzinfo is None or any(type(lane.get(key, False)) is not bool
+                                      for key in ("cleanup_until_handoff", "handoff_done")):
+            raise ValueError
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+        raise ValueError("CTO_ROLLOVER_PAUSE_UNVERIFIED") from exc
+    if datetime.now(UTC) < until:
+        raise ValueError("CTO_ROLLOVER_PAUSED")
+
+
+def _require_collected(unit: str) -> None:
+    if not re.fullmatch(r"lu-driver-(?:claude|codex)-epics-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.scope", unit):
+        raise ValueError("CTO_ROLLOVER_SCOPE_UNVERIFIED")
+    result = subprocess.run(
+        ["systemctl", "--user", "show", unit, "-p", "Id", "-p", "LoadState", "-p", "ActiveState"],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2, check=False,
+    )
+    lines = result.stdout.splitlines()
+    if (result.returncode or len(lines) != 3 or f"Id={unit}" not in lines or "ActiveState=inactive" not in lines
+            or not {"LoadState=loaded", "LoadState=not-found"}.intersection(lines)):
+        raise ValueError("CTO_ROLLOVER_SCOPE_UNVERIFIED")
+
+
+def _new_terminal(start: DirectedStart) -> None:
+    """Give the starter a new terminal, including when a shell-only session survived."""
+    exists = subprocess.run(["tmux", "has-session", "-t", "=cto"], env=start.env, stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=3, check=False)
+    if exists.returncode not in (0, 1):
+        raise ValueError("CTO_ROLLOVER_TERMINAL_UNAVAILABLE")
+    target = ["new-window", "-d", "-t", "=cto:"] if not exists.returncode else ["new-session", "-d", "-s", "cto"]
+    # Multiple arguments use direct exec. Drop any server-side provider overrides.
+    env = [f"{k}={v}" for k, v in start.env.items() if k not in {"TMUX", "TMUX_PANE"}]
+    command = ["/usr/bin/env", "-i", *env, *("--pane" if arg == "--here" else arg for arg in start.argv)]
+    command = [arg[:-1] + r"\;" if arg.endswith(";") else arg for arg in command]
+    subprocess.run(["tmux", *target, *command], env=start.env, stdin=subprocess.DEVNULL,
+                   capture_output=True, timeout=5, check=True)
+
+
+def recover_directed(did: str) -> None:
+    """Keeper entry after waiter loss. Recheck everything again in the new pane."""
+    from lu_machinery.fleet_comms.authority import AuthorityService, cto_transfer_projection
+    from lu_machinery.orchestration.thread_handoff import cto_closed_source, cto_rollover_stream
+    from lu_machinery.session_supervisor.remote import RemoteEpicClient
+
+    with AuthorityService() as service:
+        transfer = cto_transfer_projection(service.store.connection, cto_rollover_stream())
+        if not transfer or transfer["delivery_id"] != did or transfer["excluded"]:
+            raise ValueError("CTO_ROLLOVER_BINDING_MISMATCH")
+        try:
+            receipt = transfer["cto_receipt"]
+            start = directed_start(transfer["destination"], receipt, parent_only=True)
+            if not cto_closed_source(service, RemoteEpicClient(), did, receipt, record=True):
+                raise ValueError("CTO_ROLLOVER_CLOSE_UNVERIFIED")
+            _require_collected(transfer["source_scope_unit"])
+            _new_terminal(start)
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            service.hold_cto_ready(did, "recovery")
+            raise
+
+
+def recover_directed_cli(did: str) -> int:
+    """The keeper distinguishes a refused transfer from an occupied start lock."""
+    try:
+        recover_directed(did)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        reason = str(exc)
+        print(reason if re.fullmatch(r"CTO_ROLLOVER_[A-Z_]+", reason)
+              else "CTO_ROLLOVER_RECOVERY_UNVERIFIED", file=sys.stderr)
+        return 4
+    return 0
+
+
+def verify_directed_claim(provider: str, receipt: str) -> None:
+    """The ordinary starter must never consume the generation reserved for a transfer."""
+    from lu_machinery.fleet_comms.authority import AuthorityService, cto_transfer_projection
+    from lu_machinery.orchestration.thread_handoff import cto_rollover_stream
+
+    with AuthorityService() as service:
+        transfer = cto_transfer_projection(service.store.connection, cto_rollover_stream())
+        if transfer is None:
+            if os.environ.get("LU_DIRECTED_SIGNATURE"):
+                raise ValueError("CTO_ROLLOVER_BINDING_MISMATCH")
+            return
+        if (transfer["delivery_id"] != os.environ.get("SESSION_SUPERVISOR_WAKE_DELIVERY")
+                or not transfer["consumed"] or transfer["excluded"]):
+            raise ValueError("CTO_ROLLOVER_DELIVERY_UNVERIFIED")
+        start = directed_start(provider, receipt)
+        if start.signature != os.environ.get("LU_DIRECTED_SIGNATURE"):
+            raise ValueError("CTO_ROLLOVER_DESTINATION_CHANGED")
+        _require_collected(transfer["source_scope_unit"])
+
+
+@dataclass(frozen=True)
+class DirectedStart:
+    """One destination, shared by admission, waiter exec and recovery."""
+
+    workspace: Path
+    argv: tuple[str, ...]
+    env: dict[str, str]
+    signature: str
+    source_scope_unit: str
+
+    def preflight(self) -> None:
+        # The signed starter uses the probe's own checks. Continue through
+        # the real adapter (including native hooks and transport), then exit
+        # before trust writes, scope entry, lease acquisition or CLI exec.
+        result = subprocess.run(
+            ["timeout", "-k", "2s", "180s", *self.argv],
+            env={**self.env, "LU_CTO_ADMISSION_ONLY": "1"}, cwd=self.workspace,
+            stdin=subprocess.DEVNULL, capture_output=True,
+            timeout=185, check=False,
+        )
+        if result.returncode or result.stdout.splitlines()[-1:] != [b"directed-admission-ok"]:
+            if refused := _REFUSAL.search(result.stderr.decode(errors="replace")):
+                raise ValueError(refused[1])
+            raise ValueError("CTO_ROLLOVER_PREFLIGHT_REFUSED")
+
+
+def _destination_environment(context: HostContext, delivery: str, stream: str, receipt: str) -> dict[str, str]:
+    """Rebuild from the host binding. No provider, scope or launcher overrides survive."""
+    from lu_machinery.host_context import hook_environment
+
+    terminal = (
+        "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "COLORTERM", "TERM_PROGRAM",
+        "TMUX", "TMUX_PANE", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "LU_HOST_CONTEXT",
+    )
+    env = {name: os.environ[name] for name in terminal if name in os.environ}
+    paths = [item for item in os.environ["PATH"].split(os.pathsep)
+             if item.startswith("/") and not item.endswith("/agent_runtime/shims")]
+    env.update(hook_environment(context))
+    env.update(
+        PATH=os.pathsep.join(paths), LU_FLEET_REPO_SELECTOR_FILE=str(context.selector_file),
+        LU_MONITOR_LOOPBACK=context.monitor_url,
+        SESSION_SUPERVISOR_WAKE_DELIVERY=delivery, SESSION_SUPERVISOR_WAKE_STREAM=stream,
+        SESSION_SUPERVISOR_UNATTENDED="1", CTO_START_EXPECTED_RECEIPT=receipt,
+    )
+    return env
+
+
+def _require_start_lock(lock: Path, *, parent_only: bool = False) -> None:
+    """Check kernel ownership of the exact inode, including the detached pane's flock."""
+    import psutil
+
+    if lock.is_symlink() or not lock.is_file():
+        raise ValueError("CTO_ROLLOVER_START_LOCK_UNVERIFIED")
+    parents = psutil.Process().parents()
+    try:
+        for parent in parents[:1] if parent_only else parents:
+            if parent.name() != "flock":
+                continue
+            args = parent.cmdline()[1:]
+            if not any(args[:len(mode) + 4] == [*mode, "-E", "3", "-o", str(lock)]
+                       for mode in (["-n"], ["-w", "30"])):
+                continue
+            proc = Path("/proc") / str(parent.pid)
+            for descriptor in (proc / "fd").iterdir():
+                if not descriptor.is_file() or not descriptor.samefile(lock):
+                    continue
+                info = (proc / "fdinfo" / descriptor.name).read_text()
+                if re.search(r"^lock:\s+\d+: FLOCK\s+ADVISORY\s+WRITE\s+" + str(parent.pid) + r"\s", info, re.M):
+                    return
+    except psutil.Error as exc:
+        raise ValueError("CTO_ROLLOVER_START_LOCK_UNVERIFIED") from exc
+    raise ValueError("CTO_ROLLOVER_START_LOCK_UNVERIFIED")
+
+
+def directed_start(provider: str, receipt: str, *, parent_only: bool = False) -> DirectedStart:
+    """Freeze the rendered starter and the inputs that will expand into provider argv."""
+    from lu_machinery.fleet_comms.authority import AuthorityService, cto_transfer_projection
+    from lu_machinery.host_context import HostContext, load_host_context
+    from lu_machinery.orchestration.thread_handoff import cto_rollover_stream
+    from lu_machinery.session_supervisor import codex_cto_role, cto_start_policy
+
+    context = load_host_context(role="all")
+    if not isinstance(context, HostContext) or context.cto.handoff_protocol != "fleet-ready-v1":
+        raise ValueError("CTO_ROLLOVER_PROTOCOL_UNAVAILABLE")
+    cto = context.cto
+    _require_start_lock(cto.config_dir / "start.lock", parent_only=parent_only)
+    require_unpaused(context)
+    stream = cto_rollover_stream()
+    with AuthorityService() as service:
+        transfer = cto_transfer_projection(service.store.connection, stream)
+    if (not transfer or transfer["excluded"] or transfer["destination"] != provider
+            or transfer["cto_receipt"] != receipt or provider not in {"claude", "codex"}):
+        raise ValueError("CTO_ROLLOVER_BINDING_MISMATCH")
+    env = _destination_environment(context, transfer["delivery_id"], stream, receipt)
+    policy = cto_start_policy(cto.starter, directed=True)
+    package = machinery_path("lib/launcher_core.sh").parents[1]
+    entry = package / f"start-{provider}-cto.sh"
+    selector = Path(policy["SELECTOR_PROFILE"])
+    binary = shutil.which(provider, path=env["PATH"])
+    if (
+        policy["REPO"] != str(cto.workspace) or policy["CFG"] != str(cto.config_dir)
+        or policy["LAUNCHER"] != str(package / "start-claude-cto.sh")
+        or policy["CODEX_LAUNCHER"] != str(package / "start-codex-cto.sh")
+        or policy["CODEX_ENABLED"] not in {"0", "1"}
+        or (provider == "codex" and policy["CODEX_ENABLED"] != "1")
+        or (provider == "claude" and (policy["MODEL"] != "claude-opus-5-5" or policy["EFFORT"] != "high"))
+        or not binary or not selector.is_absolute()
+        or not all(path.is_file() and path.resolve(strict=True) == path and os.access(path, os.X_OK)
+                   for path in (cto.starter, entry))
+    ):
+        raise ValueError("CTO_ROLLOVER_DESTINATION_UNVERIFIED")
+    role = codex_cto_role(cto.config_dir / "CTO-ROLE-PROMPT.txt", cto.workspace)
+    argv: tuple[str, ...] = (str(cto.starter), "--provider", provider, "--here")
+    if provider == "claude":
+        account_file = cto.config_dir / "claude-account"
+        try:
+            account = account_file.read_text().strip()
+        except FileNotFoundError:
+            account = "a"
+        if account not in {"a", "b"} or not Path(policy["ACCOUNT_" + account.upper()]).is_absolute():
+            raise ValueError("CTO_ROLLOVER_ACCOUNT_UNVERIFIED")
+        argv += (account,)
+    # The CLI can be a large binary. Bind its resolved identity and metadata,
+    # including ctime, without reading its contents on every check.
+    cli = Path(binary).resolve(strict=True)
+    info = cli.stat()
+    digest = hashlib.sha256(json.dumps([
+        argv, role, str(cli), info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns,
+        context.runtime.wheel_sha256, transfer["source_scope_unit"],
+        sorted((k, v) for k, v in env.items() if k not in {"TMUX", "TMUX_PANE", "TERM", "COLORTERM"}),
+    ]).encode())
+    for path in (cto.starter, entry, selector, context.selector_file, package / "launchers" / f"{provider}.sh"):
+        if not path.is_file() or path.is_symlink():
+            raise ValueError("CTO_ROLLOVER_DESTINATION_UNVERIFIED")
+        with path.open("rb") as handle:
+            digest.update(hashlib.file_digest(handle, "sha256").digest())
+    env["LU_DIRECTED_SIGNATURE"] = digest.hexdigest()
+    return DirectedStart(cto.workspace, argv, env, digest.hexdigest(), transfer["source_scope_unit"])
+
+
+def launch_directed(wake: str, unit: str) -> None:
+    """Called by exec from the outside waiter, after collecting its UUID scope."""
+    from lu_machinery.ai_agent_bridge._inbox_watch import supervisory_launch_plan
+    from lu_machinery.fleet_comms.authority import AuthorityService
+    from lu_machinery.orchestration.thread_handoff import cto_rollover_stream
+    from lu_machinery.session_supervisor.remote import RemoteEpicClient
+
+    marker, did, fence, signature = wake.split(":")
+    with AuthorityService() as service:
+        binding = service.cto_binding(did)
+        if marker != "cto-handoff" or binding is None or service.get_delivery(did).fence_token != int(fence):
+            raise ValueError("CTO_ROLLOVER_DELIVERY_UNVERIFIED")
+        try:
+            plan = supervisory_launch_plan(service, RemoteEpicClient(), did, cto_rollover_stream())
+            if plan is None or plan.action != marker or plan.cto_receipt != binding.receipt:
+                raise ValueError("CTO_ROLLOVER_CLOSE_UNVERIFIED")
+            start = directed_start(binding.request.destination, binding.receipt, parent_only=True)
+            if signature != start.signature or unit != start.source_scope_unit:
+                raise ValueError("CTO_ROLLOVER_DESTINATION_CHANGED")
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            service.hold_cto_ready(did, "launch")
+            raise
+    os.chdir(start.workspace)
+    # directed_start verified the physical host starter and rebuilt its environment.
+    # Only the signed command matching the watcher's frozen digest reaches exec.
+    os.execve(start.argv[0], start.argv, start.env)  # nosemgrep: python.lang.security.audit.dangerous-os-exec-audit
 
 
 def _report(provider: str, checks: list[Check]) -> int:

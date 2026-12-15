@@ -259,3 +259,13 @@ def test_claude_weekly_stop_or_missing_usage_prevents_ready(tmp_path, monkeypatc
     monkeypatch.delenv("LU_CLAUDE_CAP_OVERRIDE", raising=False)
     result = probe._check(tmp_path, "claude-weekly-usage", "probe_claude_weekly", str(tmp_path))
     assert result == {"code": "claude-weekly-usage", "ok": False, "detail": detail}
+
+
+def test_directed_admission_preserves_only_the_typed_refusal(tmp_path):
+    """A refused starter must keep its reason without forwarding private stderr to the CTO."""
+    start = probe.DirectedStart(
+        tmp_path, ("/bin/sh", "-c", "echo 'Error: CTO_ROLLOVER_PAUSED: private detail' >&2; exit 4"),
+        {}, "signature", "scope",
+    )
+    with pytest.raises(ValueError, match=r"^CTO_ROLLOVER_PAUSED$"):
+        start.preflight()

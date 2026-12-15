@@ -136,7 +136,7 @@ claim_session_supervisor_env() {
     supervisor_args+=("--task-id" "$task_id")
   fi
 
-  local expected_generation=""
+  local expected_generation="" expected_session=""
   if [ -n "${SESSION_SUPERVISOR_WAKE_DELIVERY:-}" ]; then
     if [ "${SESSION_SUPERVISOR_WAKE_STREAM:-}" != "$stream" ]; then
       echo "Error: supervisory event stream does not match this launcher." >&2
@@ -147,7 +147,8 @@ claim_session_supervisor_env() {
     launch_plan="$("$watcher" "$agent" --launch-plan "$SESSION_SUPERVISOR_WAKE_DELIVERY" --stream "$stream")" || return 1
     launch_identity="$("$python_bin" -I -c 'import json,sys; p=json.loads(sys.argv[1]); print(p["session_id"]); print(p["generation"])' "$launch_plan")" || return 1
     expected_generation="${launch_identity##*$'\n'}"
-    supervisor_args+=("--session-id" "${launch_identity%%$'\n'*}")
+    expected_session="${launch_identity%%$'\n'*}"
+    supervisor_args+=("--session-id" "$expected_session")
   fi
 
   if ! project_python_run "$python_bin" "${supervisor_args[@]}" > "$supervisor_tmp" 2>&1; then
@@ -235,7 +236,8 @@ PY
 
   # Read/claim races can advance the stream between preflight and CAS. Never
   # start a provider for a generation beyond this event's one-successor budget.
-  if [ -n "$expected_generation" ] && [ "${SESSION_STREAM_GENERATION:-}" != "$expected_generation" ]; then
+  if [ -n "$expected_generation" ] && { [ "${SESSION_STREAM_GENERATION:-}" != "$expected_generation" ] \
+      || [ "${SESSION_STREAM_SESSION_ID:-}" != "$expected_session" ]; }; then
     project_python_run "$python_bin" -m "$SESSION_SUPERVISOR_PACKAGE.session_supervisor" close --role driver >/dev/null || true
     echo "Error: supervisory wake was superseded before the lease claim." >&2
     return 1
@@ -331,6 +333,25 @@ session_supervisor_publish_start_failure() {
       >/dev/null 2>&1 || true
 }
 
+session_supervisor_cto_log() {
+  timeout --signal=KILL 1s logger -t lu-driver "$1" </dev/null >/dev/null 2>&1 || true
+}
+
+# Keep stderr separate from both the provider terminal and the anonymous wake.
+# Only a typed diagnostic may reach the journal, never provider text or argv.
+session_supervisor_cto_watch_log() {
+  local line
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^inbox\ watcher:\ (CTO_[A-Z_]+|cto-codex-[a-z-]+|codex_account_[a-z_]+)($|[[:space:]]) ]]; then
+      session_supervisor_cto_log "${BASH_REMATCH[1]}"
+    elif [[ "$line" == "LEASE LOST "* ]]; then
+      session_supervisor_cto_log CTO_ROLLOVER_LEASE_LOST
+    elif [[ "$line" == "inbox watcher: Monitor API unreachable"* ]]; then
+      session_supervisor_cto_log CTO_ROLLOVER_MONITOR_UNAVAILABLE
+    fi
+  done
+}
+
 # shellcheck disable=SC2034 # Failure reason consumed by launcher_core.sh.
 session_supervisor_start_inbox_watch() {
   local watcher bridge_dir
@@ -366,7 +387,7 @@ session_supervisor_start_inbox_watch() {
     trap - EXIT INT TERM HUP USR1
     # The watcher checks the same harness CLI before claiming a restart. These
     # values come from the initial provider argv, never from the wake body.
-    export LC_DRIVER_PROVIDER_COMMAND LC_DRIVER_PROVIDER_EXECUTABLE
+    export LC_DRIVER_PROVIDER_COMMAND LC_DRIVER_PROVIDER_EXECUTABLE LC_DRIVER_CHILD_PID
     export LC_ROOT LC_PROVIDER LC_MODE LC_DURABLE_HELPER_ROOT
     export LC_SUPERVISORY_ENTRYPOINT="$0"
     # Carry raw argv on a separate unlinked inode, like the wake above. JSON in
@@ -374,7 +395,7 @@ session_supervisor_start_inbox_watch() {
     # Capture failure refuses restart in preflight; it must not kill the watcher
     # and cause the launcher to stop a live provider.
     unset LC_SUPERVISORY_ORIGINAL_ARGS_FD
-    exec 214>&- 215<&-
+    exec 214>&- 215<&- 219>&-
     if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
       # The Codex wrapper has only a subscription label and role filename.
       # Replay verification runs before the watcher spends the wake attempt.
@@ -456,20 +477,29 @@ session_supervisor_read_wake() {
   wait "$LC_SUPERVISORY_WATCH_PID" || watcher_rc=$?
   LC_SUPERVISORY_WATCH_PID=""
   if [ "$watcher_rc" -eq 76 ]; then
-    echo "supervisory inbox watcher: waiting for Monitor API to recover; restarting watcher" >&2
+    if [ "${SESSION_SEAT:-}" = cto ]; then
+      session_supervisor_cto_log CTO_ROLLOVER_MONITOR_UNAVAILABLE
+    else
+      echo "supervisory inbox watcher: waiting for Monitor API to recover; restarting watcher" >&2
+    fi
     session_supervisor_stop_inbox_watch
     session_supervisor_start_inbox_watch || return 1
     return 76
   fi
   if [ "$watcher_rc" -ne 75 ]; then
     LC_SUPERVISORY_FAILURE_REASON="watcher-failed"
-    echo "Error: supervisory inbox watcher failed; stopping this driver closed." >&2
+    if [ "${SESSION_SEAT:-}" = cto ]; then
+      session_supervisor_cto_log CTO_ROLLOVER_WATCH_UNAVAILABLE
+    else
+      echo "Error: supervisory inbox watcher failed; stopping this driver closed." >&2
+    fi
     return 1
   fi
   if ! { IFS= read -r LC_SUPERVISORY_DELIVERY <&216; } 2>/dev/null \
       || [ -z "$LC_SUPERVISORY_DELIVERY" ]; then
     LC_SUPERVISORY_DELIVERY=""
     LC_SUPERVISORY_FAILURE_REASON=wake-file-missing
+    if [ "${SESSION_SEAT:-}" = cto ]; then session_supervisor_cto_log CTO_ROLLOVER_WAKE_MISSING; fi
     return 1
   fi
 }
@@ -545,24 +575,61 @@ session_supervisor_codex_cto_verify_replay() {
     && launcher_codex_cto_verify_native
 }
 
-session_supervisor_cto_handoff() {
-  local py
-  [ "${SESSION_SEAT:-}" = cto ] && [ "${LC_MODE:-}" = driver ] || return 3
-  case "${0##*/}:$LC_PROVIDER" in
-    start-claude-cto.sh:claude|start-codex-cto.sh:codex) ;;
-    *) return 3 ;;
-  esac
-  py="$(launcher_project_python 2>/dev/null)" || return 3
-  project_python_run "$py" -c '
+session_supervisor_cto_stop_refused() {
+  local reason=$1
+  if [[ "$LC_SUPERVISORY_DELIVERY" =~ ^cto-handoff:(authority-delivery_[a-f0-9]{32}):([1-9][0-9]*): ]]; then
+    local did=${BASH_REMATCH[1]} fence=${BASH_REMATCH[2]}
+    session_supervisor_cto_log "$reason delivery_id=$did fence=$fence"
+    if [ -n "${SESSION_STREAM_SESSION_ID:-}" ] && [ -n "${LU_PYTHON:-}" ]; then
+      project_python_command "$LU_PYTHON"
+      timeout -k 1s 5s "${PROJECT_PYTHON_COMMAND[@]}" -c '
 import sys
-from lu_machinery.ai_agent_bridge._inbox_watch import launcher_cto_handoff
-sys.exit(launcher_cto_handoff(*sys.argv[1:]))
-' "$1" "$LC_SUPERVISORY_DELIVERY" "${LC_DRIVER_CHILD_PID:-}"
+from lu_machinery.fleet_comms.authority import AuthorityService
+with AuthorityService() as service:
+    delivery = service.get_delivery(sys.argv[1])
+    if delivery.lease_owner != "supervisor:" + sys.argv[3] or delivery.fence_token != int(sys.argv[2]):
+        sys.exit(3)
+    if service.cto_binding(delivery.delivery_id) and service.cto_consumed(delivery.delivery_id):
+        service.hold_cto_ready(delivery.delivery_id, "shutdown")
+' "$did" "$fence" "$SESSION_STREAM_SESSION_ID" </dev/null >/dev/null 2>&1 || session_supervisor_cto_log CTO_ROLLOVER_ALERT_UNAVAILABLE
+    fi
+  else
+    session_supervisor_cto_log "$reason"
+  fi
+}
+
+session_supervisor_cto_handoff() {
+  # Only the verified, freshly exited child watcher has the write end.
+  # It checked the envelope, pause, lock and provider before signaling.
+  local stamp child now reason
+  local wrapper="${0##*/}:$LC_PROVIDER"
+  if [ "${SESSION_SEAT:-}" != cto ] || [ "${LC_MODE:-}" != driver ] \
+      || [[ "$wrapper" != start-claude-cto.sh:claude && "$wrapper" != start-codex-cto.sh:codex ]]; then
+    reason=CTO_ROLLOVER_LAUNCHER_MISMATCH
+  elif ! [[ "$LC_SUPERVISORY_DELIVERY" =~ ^(cto-handoff:authority-delivery_[a-f0-9]{32}:[1-9][0-9]*:[a-f0-9]{64}):([0-9]+):([1-9][0-9]{18})$ ]]; then
+    reason=CTO_ROLLOVER_WAKE_MALFORMED
+  else
+    child=${BASH_REMATCH[2]} stamp=${BASH_REMATCH[3]}
+    LC_SUPERVISORY_DELIVERY=${BASH_REMATCH[1]}
+    if [ "$child" != "$LC_DRIVER_CHILD_PID" ] || ! kill -0 "$child" 2>/dev/null; then
+      reason=CTO_ROLLOVER_PROVIDER_MISMATCH
+    elif [ ! -e "/proc/$$/fd/219" ]; then
+      reason=CTO_ROLLOVER_WAITER_MISSING
+    elif ! now="$(date +%s%N 2>/dev/null)" || ! [[ "$now" =~ ^[1-9][0-9]{18}$ ]]; then
+      reason=CTO_ROLLOVER_CLOCK_UNAVAILABLE
+    elif (( now < stamp || now - stamp >= 1000000000 )); then
+      reason=CTO_ROLLOVER_WAKE_EXPIRED
+    else
+      return 0
+    fi
+  fi
+  session_supervisor_cto_stop_refused "$reason"
+  return 3
 }
 
 session_supervisor_preflight_successor() {
   if [[ "${LC_SUPERVISORY_DELIVERY:-}" == cto-handoff:* ]]; then
-    session_supervisor_cto_handoff verify
+    session_supervisor_cto_handoff
     return $?
   fi
   if [ "${0##*/}" = start-claude-cto.sh ]; then

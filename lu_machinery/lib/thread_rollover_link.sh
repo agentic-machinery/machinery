@@ -79,6 +79,15 @@ verify_cto_start_receipt() {
     printf '%s\n' 'CTO_ROLLOVER_RECEIPT_MISMATCH: the admitted target changed before lease claim.' >&2
     return 1
   fi
+  if [ -n "${LU_DIRECTED_SIGNATURE:-}" ]; then
+    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || return 1
+    project_python_run "$LU_PYTHON" -c '
+import sys
+from lu_machinery.orchestration.cto_start_probe import verify_directed_claim
+verify_directed_claim(*sys.argv[1:])
+' "$LC_PROVIDER" "$expected" || return 1
+    unset LU_DIRECTED_SIGNATURE
+  fi
 }
 
 # resolve_codex_pending_rollover <project-dir> <handoff-agent> [<stream-id> [<cto-provider>]]
@@ -201,7 +210,9 @@ if status == "directed":
     receipt = payload.get("cto_receipt")
     if not isinstance(receipt, str) or not re.fullmatch(r"[a-f0-9]{64}", receipt):
         raise SystemExit("invalid CTO rollover receipt")
-    print("\t".join((status, fields["packet_agent"], fields["lineage_id"], fields["rollover_id"], "false", receipt)))
+    bound = "request_id" in payload and not payload.get("cto_cancelled")
+    print("\t".join((status, fields["packet_agent"], fields["lineage_id"], fields["rollover_id"], "false", receipt,
+                     "bound" if bound else "legacy")))
     raise SystemExit(0)
 
 transition = payload.get("title_transition")
@@ -255,6 +266,10 @@ print(leftovers)
     return 0
   fi
   if [ "$status" = "directed" ] && [ -n "$cto_provider" ]; then
+    if [ "$replacement_task_id" = bound ] && [ -z "${LU_DIRECTED_SIGNATURE:-}" ]; then
+      echo CTO_ROLLOVER_DIRECTED_START_REQUIRED >&2
+      return 1
+    fi
     export CTO_LAUNCHER_ROLLOVER_RECEIPT="$title_state"
     return 0
   fi

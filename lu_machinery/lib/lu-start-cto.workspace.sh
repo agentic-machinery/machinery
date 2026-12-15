@@ -2,6 +2,9 @@
 # lu-start-cto: start the CTO from its workspace through the installed native launcher.
 #
 # Usage: lu-start-cto [--provider claude|codex | --recover] [a|b] [--here]
+#        lu-start-cto --recover-directed DELIVERY_ID
+#   --recover-directed returns 0 when a fresh terminal was requested, 2 for usage,
+#   3 for a busy start lock or 4 for refusal. Confirm launch through Fleet.
 #   Cold starts default to Claude. The keeper uses --recover for the last admitted provider.
 #   a|b     Claude account for this start. Optional; it is also saved as the default, so
 #           automatic relaunches use it too. Omitted: the saved default in CFG/claude-account.
@@ -113,6 +116,12 @@ ACCT=""
 PROVIDER=""
 RECOVER=0
 ORIGINAL_ARGS=("$@")
+RECOVERY_ID=""
+if [ "$#" = 2 ] && [ "$1" = --recover-directed ] && [ -n "$2" ]; then
+  [[ "$2" =~ ^authority-delivery_[a-f0-9]{32}$ ]] || { echo CTO_PROVIDER_ARGUMENT_INVALID >&2; exit 2; }
+  RECOVERY_ID=$2
+  shift 2
+fi
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --here) HERE=1 ;;
@@ -128,7 +137,7 @@ while [ "$#" -gt 0 ]; do
       RECOVER=1
       ;;
     a|b) ACCT=$1 ;;
-    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo CTO_PROVIDER_ARGUMENT_INVALID >&2; exit 2 ;;
   esac
   shift
@@ -156,7 +165,15 @@ LOCK_ARGV=(flock -n -E 3 -o "$LOCK")
 if [ "$PANE" = 1 ]; then
   LOCK_ARGV=(flock -w 30 -E 3 -o "$LOCK")
 fi
-if [ "$SUCCESSOR" = 0 ]; then
+DIRECTED=0
+if [ -n "${LU_DIRECTED_SIGNATURE:-}" ]; then
+  # Admission and the outside waiter have independently verified the
+  # existing flock. A recovery pane takes its own lock below.
+  [[ "$LU_DIRECTED_SIGNATURE" =~ ^[0-9a-f]{64}$ && "$HERE" = 1 && -n "$PROVIDER" &&
+     "${CTO_START_EXPECTED_RECEIPT:-}" =~ ^[0-9a-f]{64}$ ]] || exit 4
+  DIRECTED=1
+fi
+if [ "$SUCCESSOR" = 0 ] && { [ "$DIRECTED" = 0 ] || [ "$PANE" = 1 ]; }; then
   HOLDER=()
   { mapfile -d '' -t HOLDER < "/proc/$PPID/cmdline"; } 2>/dev/null || HOLDER=()
   LOCKED=1
@@ -166,6 +183,24 @@ if [ "$SUCCESSOR" = 0 ]; then
   if [ "$LOCKED" = 0 ]; then
     exec "${LOCK_ARGV[@]}" "$0" "${ORIGINAL_ARGS[@]}"
   fi
+fi
+
+if [ "$DIRECTED" = 1 ] && [ "${LU_CTO_ADMISSION_ONLY:-}" != 1 ]; then
+  # The environment selects this path but cannot prove lock continuity.
+  "${LU_PYTHON:?}" -I -c '
+import sys
+from pathlib import Path
+from lu_machinery.orchestration.cto_start_probe import _require_start_lock
+_require_start_lock(Path(sys.argv[1]))
+' "$LOCK" || exit 4
+fi
+if [ -n "$RECOVERY_ID" ]; then
+  [[ "${LU_PYTHON:-}" == /* && -x "$LU_PYTHON" ]] || { echo CTO_PROVIDER_PREFLIGHT_UNAVAILABLE >&2; exit 4; }
+  exec "$LU_PYTHON" -I -c '
+import sys
+from lu_machinery.orchestration.cto_start_probe import recover_directed_cli
+sys.exit(recover_directed_cli(sys.argv[1]))
+' "$RECOVERY_ID"
 fi
 
 if [ "$RECOVER" = 1 ]; then
@@ -188,17 +223,24 @@ fi
 cto_start_role "$ROLE" || exit $?
 [[ "$SELECTOR_PROFILE" == /* && ! -L "$SELECTOR_PROFILE" && -f "$SELECTOR_PROFILE" && -r "$SELECTOR_PROFILE" ]] \
   || { echo "refused: missing or unreadable fleet repository selector profile $SELECTOR_PROFILE" >&2; exit 4; }
+ADMITTED_SELECTOR=${LU_FLEET_REPO_SELECTOR_FILE:-}
 unset LU_FLEET_REPO_SELECTOR_FILE
 # shellcheck source=/dev/null
 . "$SELECTOR_PROFILE" || { echo "refused: failed to source $SELECTOR_PROFILE" >&2; exit 4; }
 [[ -n "${LU_FLEET_REPO_SELECTOR_FILE:-}" && -n "${LU_FLEET_REPO_SELECTOR_FILE//[[:space:]]/}" ]] \
   || { echo "refused: $SELECTOR_PROFILE did not set LU_FLEET_REPO_SELECTOR_FILE" >&2; exit 4; }
+if [ "$DIRECTED" = 1 ] && [ "$LU_FLEET_REPO_SELECTOR_FILE" != "$ADMITTED_SELECTOR" ]; then exit 4; fi
 export LU_FLEET_REPO_SELECTOR_FILE
 
 unset CTO_LAUNCHER_ROLLOVER_RECEIPT
-if [ "$CODEX_ENABLED" = 1 ]; then
+if [ "$DIRECTED" = 1 ] && [ "${LU_CTO_ADMISSION_ONLY:-}" = 1 ]; then
+  # The live watcher holds the exact receipt from the verified packet.
+  # It checks the packet and lock again as it accepts. Only admission can
+  # use that snapshot. The real start always detects the current receipt.
+  :
+elif [ "$CODEX_ENABLED" = 1 ] || [ "$DIRECTED" = 1 ]; then
   RECEIPT=$(cto_start_rollover "$PROVIDER") || exit $?
-  if [ "$PANE" = 1 ] && [ "${CTO_START_EXPECTED_RECEIPT:-}" != "$RECEIPT" ]; then
+  if { [ "$PANE" = 1 ] || [ "$DIRECTED" = 1 ]; } && [ "${CTO_START_EXPECTED_RECEIPT:-}" != "$RECEIPT" ]; then
     echo CTO_PROVIDER_PREFLIGHT_CHANGED >&2
     exit 4
   fi
@@ -207,38 +249,40 @@ else
   unset CTO_START_EXPECTED_RECEIPT CTO_LAUNCHER_ROLLOVER_RECEIPT
 fi
 
-ANCESTORS=" "
-STAT_END=") "
-if [ "$SUCCESSOR" = 1 ]; then
-  PID=$PPID
-  while [[ "$PID" =~ ^[0-9]+$ ]] && [ "$PID" -gt 1 ]; do
-    ANCESTORS+="$PID "
-    { STAT=$(< "/proc/$PID/stat"); } 2>/dev/null || break
-    STAT=${STAT##*"$STAT_END"}
-    STAT=${STAT#* }
-    PID=${STAT%% *}
-  done
-fi
-# The bracketed character keeps the check from matching its own command line.
-RUNNING=0
-PIDS=$(pgrep -f "[o]perator-appointed CTO AND cross-epic") || RUNNING=$?
-case "$RUNNING" in
-  0|1) ;;
-  *) echo "refused: CTO process check failed" >&2; exit "$RUNNING" ;;
-esac
-for PID in $PIDS; do
-  if [[ "$ANCESTORS" != *" $PID "* ]]; then
-    echo "refused: a CTO process is still running" >&2
-    exit 3
+if [ "$DIRECTED" = 0 ]; then
+  ANCESTORS=" "
+  STAT_END=") "
+  if [ "$SUCCESSOR" = 1 ]; then
+    PID=$PPID
+    while [[ "$PID" =~ ^[0-9]+$ ]] && [ "$PID" -gt 1 ]; do
+      ANCESTORS+="$PID "
+      { STAT=$(< "/proc/$PID/stat"); } 2>/dev/null || break
+      STAT=${STAT##*"$STAT_END"}
+      STAT=${STAT#* }
+      PID=${STAT%% *}
+    done
   fi
-done
-if tmux has-session -t =cto 2>/dev/null; then
-  # The detached start reserves this session before it releases the lock.
-  # Only a shell already in that session may restart it in place.
-  if [[ "$HERE" = 0 || ! "${TMUX_PANE:-}" =~ ^%[0-9]+$ ]] ||
-    [[ "$(tmux display-message -p -t "$TMUX_PANE" '#{session_name}')" != cto ]]; then
-    echo "refused: tmux session cto exists (use --here inside it)" >&2
-    exit 3
+  # The bracketed character keeps the check from matching its own command line.
+  RUNNING=0
+  PIDS=$(pgrep -f "[o]perator-appointed CTO AND cross-epic") || RUNNING=$?
+  case "$RUNNING" in
+    0|1) ;;
+    *) echo "refused: CTO process check failed" >&2; exit "$RUNNING" ;;
+  esac
+  for PID in $PIDS; do
+    if [[ "$ANCESTORS" != *" $PID "* ]]; then
+      echo "refused: a CTO process is still running" >&2
+      exit 3
+    fi
+  done
+  if tmux has-session -t =cto 2>/dev/null; then
+    # The detached start reserves this session before it releases the lock.
+    # Only a shell already in that session may restart it in place.
+    if [[ "$HERE" = 0 || ! "${TMUX_PANE:-}" =~ ^%[0-9]+$ ]] ||
+      [[ "$(tmux display-message -p -t "$TMUX_PANE" '#{session_name}')" != cto ]]; then
+      echo "refused: tmux session cto exists (use --here inside it)" >&2
+      exit 3
+    fi
   fi
 fi
 
@@ -249,7 +293,7 @@ ACCOUNT_ARGS=()
 if [ "$PROVIDER" = claude ]; then
   if [ "$ACCT" = b ]; then DIR=@ACCOUNT_B@; else DIR=@ACCOUNT_A@; fi
   cto_start_claude_auth "$ACCT" "$DIR" || exit $?
-  printf '%s\n' "$ACCT" > "$ACCT_FILE"
+  if [ "${LU_CTO_ADMISSION_ONLY:-}" != 1 ]; then printf '%s\n' "$ACCT" > "$ACCT_FILE"; fi
   export CLAUDE_CONFIG_DIR=$DIR
   export CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1
   ACCOUNT_ARGS=("$ACCT")
@@ -259,10 +303,12 @@ fi
 cd -- "$REPO"
 if [ "$HERE" = 1 ]; then
   # The pane holding start.lock records the intent in a private mktemp file.
-  INTENT=$(mktemp "$CFG/.cto-provider.XXXXXX")
-  trap 'if [ -e "$INTENT" ]; then rm -- "$INTENT"; fi' EXIT
-  printf '%s\n' "$PROVIDER" > "$INTENT"
-  mv -T -- "$INTENT" "$PROVIDER_FILE"
+  if [ "${LU_CTO_ADMISSION_ONLY:-}" != 1 ]; then
+    INTENT=$(mktemp "$CFG/.cto-provider.XXXXXX")
+    trap 'if [ -e "$INTENT" ]; then rm -- "$INTENT"; fi' EXIT
+    printf '%s\n' "$PROVIDER" > "$INTENT"
+    mv -T -- "$INTENT" "$PROVIDER_FILE"
+  fi
   if [ "$PROVIDER" = codex ]; then
     LC_WORKSPACE_ROOT="$REPO" exec "$CODEX_LAUNCHER" --account "$CODEX_ACCOUNT" --role-file "$ROLE"
   fi

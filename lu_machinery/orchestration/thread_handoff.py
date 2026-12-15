@@ -136,6 +136,7 @@ LANE_SLOT_ENV = "SESSION_HANDOFF_AGENT"
 CTO_ROLLOVER_SLOTS = {"claude": ("claude-epics", "claude-code"), "codex": ("codex-epics", "codex-cli")}
 CTO_ROLLOVER_RECEIPT_ENV = "CTO_LAUNCHER_ROLLOVER_RECEIPT"
 _CTO_NOTE_ID = re.compile(r"[A-Z]+-[0-9]+")
+CTO_NOTE_MAX_CHARS = 4_000
 # Lease commands already receive the exact slot from the SessionStart hook.
 _LANE_SLOT_EXEMPT_COMMANDS = frozenset(
     {"claim-thread-lease", "release-thread-lease", "refresh-thread-lease-heartbeat"}
@@ -2773,7 +2774,7 @@ def _cmd_prepare_locked(args: argparse.Namespace) -> int:
     cto_target = getattr(args, "cto_target", None)
     cto_note = getattr(args, "cto_note", None)
     directed: dict[str, Any] | None = None
-    if os.environ.get("SESSION_SEAT") == "cto" and agent == "codex-epics" and not cto_target:
+    if os.environ.get("SESSION_SEAT") == "cto" and not cto_target:
         return _cto_refusal(ValueError("CTO_ROLLOVER_TARGET_REQUIRED"))
     if cto_target or cto_note or "cto_transfer" in previous_replacement:
         try:
@@ -4650,6 +4651,12 @@ def cto_rollover_stream() -> str:
 
 def _cto_refusal(exc: BaseException) -> int:
     reason = str(exc)
+    if reason == "CTO_ROLLOVER_NOTE_TOO_LONG":
+        print(
+            f"CTO handoff notes allow {CTO_NOTE_MAX_CHARS} characters. Move background and parked work "
+            "to an issue. Keep issue links, live task IDs with full run nonces and the next three actions.",
+            file=sys.stderr,
+        )
     if not re.fullmatch(r"CTO_ROLLOVER_[A-Z_]+", reason):
         reason = "CTO_ROLLOVER_STATE_UNVERIFIED"
     print(json.dumps({"status": "blocked", "error_code": reason}))
@@ -4951,7 +4958,10 @@ def _require_cto_note(note_id: str, predecessor: str, generation: int, provider:
     note = read_newest_handoff_note("cto")
     if not _CTO_NOTE_ID.fullmatch(note_id) or note is None or note.get("id") != note_id:
         raise ValueError("CTO_ROLLOVER_NOTE_UNVERIFIED")
-    lines = str(note["statement"]).splitlines()
+    statement = str(note["statement"])
+    if len(statement) > CTO_NOTE_MAX_CHARS:
+        raise ValueError("CTO_ROLLOVER_NOTE_TOO_LONG")
+    lines = statement.splitlines()
     fields = {
         "Predecessor thread: ": predecessor,
         "Stream generation: ": str(generation),
@@ -5850,7 +5860,7 @@ def build_parser() -> argparse.ArgumentParser:
     prepare.add_argument("--force-new-replacement", action="store_true")
     prepare.add_argument("--stream", help="Explicit session stream id for the lane.")
     prepare.add_argument("--cto-target", choices=CTO_ROLLOVER_SLOTS, help="Admitted native CTO successor provider.")
-    prepare.add_argument("--cto-note", help="Exact ID of the committed CTO handoff note.")
+    prepare.add_argument("--cto-note", help=f"Exact ID of the committed CTO handoff note (up to {CTO_NOTE_MAX_CHARS} characters).")
     prepare.add_argument(
         "--migrate-v1", action="store_true", help="Explicitly migrate a v1 lease into a fresh v2 rollover."
     )

@@ -33,7 +33,7 @@ from lu_machinery.common.repo_root import machinery_path, product_root, state_ro
 
 from ._config import MACHINERY_PACKAGE
 
-# Supervisory messages and verifier replies.
+# Supervisory messages.
 _JSON_MAX_DEPTH = 128
 
 if TYPE_CHECKING:
@@ -57,9 +57,8 @@ MAX_PREVIEW_CHARS = 240
 SUPERVISORY_RESTART_EXIT = 75
 SUPERVISORY_TRANSIENT_EXIT = 76
 SUPERVISORY_DELIVERY_SECONDS = 60
-_CTO_VERIFY_SECONDS = 10
 # Normal shutdown needs the 10s TERM grace, a Monitor close and time to reap
-# and start the acknowledgment process. A held retry can reuse an aging fence.
+# and collect the predecessor. A held retry can reuse an aging fence.
 _CTO_CLOSE_WINDOW = timedelta(seconds=30)
 
 
@@ -391,48 +390,19 @@ def wake_driver_once(
     return True
 
 
-def verify_keeper_acceptance(request: SupervisoryRequest, provider_pid: int) -> None:
-    """Only the bound keeper can attest the selected destination and current input safety."""
-    from lu_machinery.host_context import HostContext, load_host_context
-
-    verb = "cto-handoff-verify"
-    context = load_host_context()
-    if not isinstance(context, HostContext) or verb not in context.private_tools:
-        raise ValueError("CTO_ROLLOVER_VERIFIER_UNAVAILABLE")
-    try:
-        # Pin the executable independently of argv. No Fleet value selects a program.
-        result = subprocess.run(
-            ["cto-handoff-verify", verb, "--delivery-id", request.delivery_id,
-             "--cto-receipt", request.cto_receipt, "--provider-pid", str(provider_pid)],
-            executable=context.private_tools[verb].path,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=_CTO_VERIFY_SECONDS, check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise ValueError("CTO_ROLLOVER_VERIFIER_TIMEOUT") from exc
-    if result.returncode or len(result.stdout) > 4096:
-        raise ValueError("CTO_ROLLOVER_VERIFIER_REFUSED")
-    reply = loads_strict_json(result.stdout, max_depth=_JSON_MAX_DEPTH)
-    if (
-        not isinstance(reply, dict) or reply.get("accepted") is not True
-        or reply.get("delivery_id") != request.delivery_id or reply.get("cto_receipt") != request.cto_receipt
-        or type(reply.get("provider_pid")) is not int or reply["provider_pid"] != provider_pid
-    ):
-        raise ValueError("CTO_ROLLOVER_ACCEPTANCE_UNVERIFIED")
-
-
 def launcher_cto_handoff(phase: str, wake: str, child: str) -> int:
-    """Check at the launcher's stop boundary. Receipt only after its successful close."""
+    """Validate a previously admitted destination at the direct child stop boundary."""
     import psutil
 
     from lu_machinery.fleet_comms.authority import AuthorityService
+    from lu_machinery.orchestration.cto_start_probe import directed_start
     from lu_machinery.orchestration.thread_handoff import require_cto_predecessor
     from lu_machinery.session_streams.hooks import lease_from_environment
     from lu_machinery.session_streams.model import parse_timestamp
 
     try:
         lease = lease_from_environment()
-        marker, delivery_id, fence = wake.split(":")
+        marker, delivery_id, fence, signature = wake.split(":")
         if marker != "cto-handoff" or lease.holder.process_id != os.getppid():
             raise ValueError("CTO_ROLLOVER_LAUNCHER_MISMATCH")
         worker = f"supervisor:{lease.session_id}"
@@ -444,19 +414,16 @@ def launcher_cto_handoff(phase: str, wake: str, child: str) -> int:
                 or service.supervisory_delivery_status(delivery_id) != "live_driver_consumed"
             ):
                 raise ValueError("CTO_ROLLOVER_DELIVERY_UNVERIFIED")
-            if phase == "closed":
-                service.act_on_supervisory_delivery(
-                    delivery_id, worker_id=worker, fence_token=int(fence), acknowledgment=b"predecessor-closed",
-                )
-                return 0
             provider = psutil.Process(int(child))
             if phase != "verify" or provider.ppid() != lease.holder.process_id:
                 raise ValueError("CTO_ROLLOVER_PROVIDER_MISMATCH")
+            binding = service.cto_binding(delivery_id)
+            if binding is None or binding.receipt != request.cto_receipt or not service.cto_consumed(delivery_id):
+                raise ValueError("CTO_ROLLOVER_BINDING_MISMATCH")
             require_cto_predecessor(lease, request.cto_receipt)
-            started = time.monotonic()
-            verify_keeper_acceptance(request, provider.pid)
-            # A delayed reply cannot authorize a different child, transfer, lease or delivery.
-            require_cto_predecessor(lease, request.cto_receipt)
+            start = directed_start(binding.request.destination, request.cto_receipt)
+            if start.signature != signature or start.source_scope_unit != os.environ.get("LU_DRIVER_SCOPE_UNIT"):
+                raise ValueError("CTO_ROLLOVER_DESTINATION_CHANGED")
             service.read_delivery_body(delivery_id, worker_id=worker, fence_token=int(fence))
             delivery = service.get_delivery(delivery_id)
             close_by = datetime.now(UTC) + _CTO_CLOSE_WINDOW
@@ -467,12 +434,16 @@ def launcher_cto_handoff(phase: str, wake: str, child: str) -> int:
                 raise ValueError("CTO_ROLLOVER_CLOSE_WINDOW")
             if not provider.is_running() or provider.status() == psutil.STATUS_ZOMBIE or provider.ppid() != os.getppid():
                 raise ValueError("CTO_ROLLOVER_PROVIDER_MISMATCH")
-            if time.monotonic() - started >= _CTO_VERIFY_SECONDS:
-                raise ValueError("CTO_ROLLOVER_VERIFIER_TIMEOUT")
             return 0
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, IndexError, AttributeError,
             sqlite3.Error, psutil.Error, subprocess.SubprocessError) as exc:
         code = str(exc) if re.fullmatch(r"CTO_ROLLOVER_[A-Z_]+", str(exc)) else "CTO_ROLLOVER_STATE_UNVERIFIED"
+        if phase == "verify" and wake.startswith("cto-handoff:") and len(wake.split(":")) == 4:
+            try:
+                with AuthorityService() as alerts:
+                    alerts.hold_cto_ready(wake.split(":")[1], "shutdown")
+            except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                print("inbox watcher: CTO_ROLLOVER_ALERT_UNAVAILABLE", file=sys.stderr, flush=True)
         print(f"inbox watcher: {code} during {phase}", file=sys.stderr, flush=True)
         return 3
 
@@ -530,19 +501,44 @@ def run_live_supervisory_watcher(*, interval_seconds: float = DEFAULT_POLL_INTER
     from lu_machinery.session_supervisor.remote import RemoteEpicClient, RemoteUnavailableError
 
     lease = lease_from_environment()
+    from lu_machinery.orchestration.cto_start_probe import directed_start
+
     supervisor = SessionSupervisor(None, repo_root=product_root(), remote=RemoteEpicClient())
+    cto = os.environ.get("SESSION_SEAT") == "cto"
+    if cto and interval_seconds == DEFAULT_POLL_INTERVAL_SECONDS:
+        interval_seconds = 1.0
+    limit = 15.0 if cto else _MONITOR_BACKOFF_MAX_SECONDS
+    signature = ""
+
+    def admit(destination: str, receipt: str) -> bool:
+        nonlocal signature
+        try:
+            start = directed_start(destination, receipt)
+            start.preflight()
+            signature = start.signature
+            return True
+        except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            code = str(exc)
+            if not re.fullmatch(r"CTO_[A-Z_]+|cto-codex-[a-z-]+|codex_account_[a-z_]+", code):
+                code = "CTO_ROLLOVER_PREFLIGHT_REFUSED"
+            print(f"inbox watcher: {code} during preflight", file=sys.stderr, flush=True)
+            return False
+
     with AuthorityService() as service:
         require_supervisory_api(service)
-        delay = interval_seconds if os.environ.get("LC_CTO_HANDOFF_HELD") == "1" else 0.0
+        delay = 0.0
+        held_backoff = min(interval_seconds, limit)
         backoff = interval_seconds
         outage = False
         while True:
             if delay:
                 time.sleep(delay)
             delay = interval_seconds
+            signature = ""
             try:
                 request = consume_supervisory_event(
                     service, supervisor, lease, restart_preflight=preflight_supervisory_successor,
+                    directed_preflight=admit,
                 )
             except RemoteUnavailableError:
                 # One line per outage. Diagnostics stay off this stream.
@@ -553,19 +549,36 @@ def run_live_supervisory_watcher(*, interval_seconds: float = DEFAULT_POLL_INTER
                         flush=True,
                     )
                     outage = True
-                delay = backoff
-                backoff = min(backoff * 2, _MONITOR_BACKOFF_MAX_SECONDS)
+                delay = min(backoff, limit)
+                backoff = min(backoff * 2, limit)
                 continue
             if request is MONITOR_NOT_CONTACTED:
                 # Idle. Monitor was not called, so this is not a recovery.
+                held_backoff = min(interval_seconds, limit)
                 continue
             if outage:
                 print("inbox watcher: Monitor API recovered", file=sys.stderr, flush=True)
                 outage = False
             backoff = interval_seconds
+            if cto and request is None:
+                delay = held_backoff
+                held_backoff = min(held_backoff * 2, limit)
             if isinstance(request, SupervisoryRequest):
                 if request.action == "cto-handoff":
-                    print(f"cto-handoff:{request.delivery_id}:{request.fence_token}", flush=True)
+                    if not signature:
+                        # No callback means no validated ready binding. A legacy
+                        # publisher cannot turn an ordinary delivery into TERM.
+                        print("inbox watcher: CTO_ROLLOVER_BINDING_MISMATCH", file=sys.stderr, flush=True)
+                        continue
+                    wake = f"cto-handoff:{request.delivery_id}:{request.fence_token}:{signature}"
+                    child = os.environ.get("LC_DRIVER_CHILD_PID", "")
+                    if launcher_cto_handoff("verify", wake, child):
+                        delay = held_backoff
+                        held_backoff = min(held_backoff * 2, limit)
+                        continue
+                    # The anonymous wake descriptor belongs only to the
+                    # launcher and this watcher. Never replay a delayed exit.
+                    print(f"{wake}:{child}:{time.time_ns()}", flush=True)
                 else:
                     print(request.delivery_id, flush=True)
                 return SUPERVISORY_RESTART_EXIT
