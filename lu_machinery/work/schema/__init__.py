@@ -141,11 +141,11 @@ def filters_to_saved_view_raw(
 
 
 def admit_projection_filters(filters: dict[str, Any] | None) -> dict[str, Any]:
-    """Canonicalize and validate filters at every projection-builder entry point.
+    """Canonicalize and validate saved-view filters at schema admission boundaries.
 
-    Direct ``build_projection`` / ``build_public_projection`` callers cannot
-    bypass saved-view admission: unknown keys and foreign ``repository_id``
-    values raise; aliases (``kind`` / ``resource_kind``) collapse to one form.
+    Callers cannot bypass saved-view admission: unknown keys and foreign
+    ``repository_id`` values raise; aliases (``kind`` / ``resource_kind``)
+    collapse to one form.
     """
     if not filters:
         return {}

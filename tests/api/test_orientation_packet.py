@@ -1,4 +1,4 @@
-"""Bounded orientation packet and projection byte cap."""
+"""Bounded orientation packet."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.orchestration.issue_stream_audit import load_registry
-from lu_machinery.orientation_packet import PACKET_MAX_BYTES, build_packet, cap_projection, json_bytes
+from lu_machinery.orientation_packet import PACKET_MAX_BYTES, build_packet, json_bytes
 from tests.helpers import machinery_package
 
 
@@ -96,25 +96,3 @@ def test_overflow_keeps_hold_stop_and_goal_ids(tmp_path, monkeypatch):
     assert len(packet["orders"]) < 400
     assert packet["complete"] is False
     assert packet["omitted"]["count"] > 0
-
-
-def test_cap_projection_keeps_attention_prefix_and_does_not_mutate():
-    items = []
-    attention = []
-    for index in range(40):
-        work_id = f"wp1:issue:{index}"
-        items.append({"work_id": work_id, "title": "t" * 500})
-        attention.append({"work_id": work_id, "attention_rank": index})
-    payload = {"items": items, "attention": attention, "denominator": {"omissions": []}}
-    capped = cap_projection(payload)
-    assert len(json_bytes(capped)) <= PACKET_MAX_BYTES
-    assert len(capped["items"]) < len(items)
-    assert capped["items"][0]["work_id"] == "wp1:issue:0"
-    assert capped["denominator"]["omissions"][-1] == {
-        "class": "orientation_bound",
-        "reason": "lane_projection_bytes",
-        "count": len(items) - len(capped["items"]),
-        "locator": "/api/work/v1/projection#/items",
-    }
-    assert len(payload["items"]) == 40
-    assert "omissions" not in payload or payload["denominator"]["omissions"] == []
