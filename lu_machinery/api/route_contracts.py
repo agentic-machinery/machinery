@@ -155,6 +155,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Read-only coordinator roster with current work, worker states, reports and public links.",
         "Issue-stream registry, session leases, delegate records, Fleet status reports and the stored pull-request projection.",
         "Reads a current lease, a fresh active-task snapshot and the latest valid report for its exact turn. "
+        "Freshness headers reflect the active-task snapshot. Incomplete public PR reads are marked as such. "
         "Unavailable inputs remain unknown. Report summaries use the local Monitor body-read guard.",
         ("index.html", "operators"),
         "Shows the CTO and registered streams even when no coordinator is running.",

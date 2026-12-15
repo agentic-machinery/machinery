@@ -1300,7 +1300,9 @@ const render = new Function('Machinery', functions + '\nreturn renderCoordinator
 const markup = render({registry_available: true, coordinators: [
   {name: 'Active stream', state: 'running', task: '<img src=x>', workers: [{agent: 'codex', state: 'running'}],
    milestone: {name: 'Launch', url: 'https://github.com/example/project/issues/1'}},
-  {name: 'Completed stream', state: 'finished', pull_requests: [{name: 'PR #8', url: 'javascript:alert(1)'}]},
+  {name: 'Completed stream', state: 'finished', pull_requests_complete: false,
+   pull_requests: [{name: 'PR #8', url: 'javascript:alert(1)'}]},
+  {name: 'Complete read', pull_requests: [], pull_requests_complete: true},
   {name: 'Missing stream', state: 'missing', attention: true, report_state: 'none'},
 ]});
 assert.ok(markup.indexOf('Missing stream') < markup.indexOf('Active stream'));
@@ -1309,6 +1311,9 @@ assert.match(markup, /Finished/);
 assert.match(markup, /No report yet/);
 assert.match(markup, /&lt;img src=x&gt;/);
 assert.match(markup, /href="https:\/\/github\.com\/example\/project\/issues\/1"/);
+assert.match(markup, /Open PRs: PR #8 \(some repositories unknown\)/);
+assert.match(markup, /Open PRs: Unknown/);
+assert.match(markup, /Open PRs: None/);
 assert.doesNotMatch(markup, /<img|javascript:/);
 assert.match(render({registry_available: false, coordinators: []}), /roster unavailable/);
 """

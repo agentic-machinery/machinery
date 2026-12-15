@@ -322,6 +322,8 @@ function renderCoordinators(view) {
       || (toDate(row.last_report_at) ? utc(row.last_report_at) : "Unknown");
     const milestone = coordinatorLink(row.milestone, "issues", "Milestone unknown");
     const prs = Array.isArray(row.pull_requests) ? row.pull_requests.map(pr => coordinatorLink(pr, "pull", "Pull request")) : null;
+    const prText = prs?.length ? prs.join(", ") + (row.pull_requests_complete ? "" : " (some repositories unknown)")
+      : row.pull_requests_complete ? "None" : "Unknown";
     const workers = Array.isArray(row.workers)
       ? row.workers.map(worker => `${displayAgent(worker.agent) || "Unknown agent"} (${worker.state})`).join(", ") || "None"
       : "Unknown";
@@ -335,7 +337,7 @@ function renderCoordinators(view) {
       td(`${milestone}<br>${escapeHtml(row.task || "Task unknown")}<br>Blocker: ${escapeHtml(row.blocker ?? "Unknown")}`
          + (row.landed ? `<br>Landed: ${escapeHtml(row.landed)}` : "")
          + (row.need ? `<br>Needs: ${escapeHtml(row.need)}` : "")),
-      td(`Workers: ${escapeHtml(workers)}<br>Context: ${escapeHtml(context)}<br>Open PRs: ${prs ? prs.join(", ") || "None" : "Unknown"}`),
+      td(`Workers: ${escapeHtml(workers)}<br>Context: ${escapeHtml(context)}<br>Open PRs: ${prText}`),
     ];
   });
   const notice = view.registry_available !== true ? '<p class="warn">Coordinator roster unavailable.</p>'

@@ -23,6 +23,7 @@ from lu_machinery.fleet_comms.artifacts import ArtifactStore, ArtifactStoreError
 from lu_machinery.fleet_comms.efficiency_metrics import load_fleet_seat_roster
 from lu_machinery.lib.session_record import read_record as read_session_record
 from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
+from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos
 from lu_machinery.orchestration.issue_stream_audit import load_registry
 from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES
 from lu_machinery.secret_redactor import redact_text
@@ -34,7 +35,7 @@ from . import panel_values
 from .delegate_router import active_snapshot
 from .epics_router import _response_token, _safe_entry
 from .fleet_router import _plane_root, _read_connection, _seat_streams
-from .git_hygiene_router import confirmed_public_by_key, stored_pull_requests
+from .git_hygiene_router import confirmed_public_by_key, registry_public, stored_pull_requests
 from .monitor_context import MonitorContext, get_ctx
 from .opsec_scan import scan_text
 from .repository_authority import build_repository_identity
@@ -46,6 +47,7 @@ _REPORT_FIELDS = {"landed", "moving", "stuck", "need"}
 _TEXT_LINK_OR_PATH = re.compile(r"[/\\%@]|\b[a-zA-Z0-9._-]+\.[a-zA-Z]{2,}\b")
 _CONTROL_ID = re.compile(r"\b(?:[a-f0-9]{32,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\b", re.IGNORECASE)
 _ACTIVE_STATES = {"spawning", "running"}
+_COORDINATOR_STALE_AFTER_S = 60.0
 
 
 def _report_text(value: object) -> str | None:
@@ -134,7 +136,7 @@ def _last_report(ctx: MonitorContext, turn: dict[str, Any], now: datetime) -> tu
                     return panel_values.isoformat_z(at), {key: value for key, value in fields.items() if value is not None}
     except (OSError, ValueError, RuntimeError, sqlite3.Error, ArtifactStoreError):
         return "unknown", None
-    return "unknown", None
+    return None, None
 
 
 def _unique_report_keys(items: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -144,19 +146,22 @@ def _unique_report_keys(items: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _coordinator_tasks(ctx: MonitorContext) -> dict[str, dict[str, Any]] | None:
+def _coordinator_tasks(ctx: MonitorContext) -> tuple[dict[str, dict[str, Any]] | None, float | None]:
     reading = active_snapshot(ctx).read_stored()
-    if reading is None or reading[1] > 60 or reading[0].get("live_by_repository") is None:
-        return None
+    if reading is None or reading[0].get("live_by_repository") is None:
+        return None, None
+    snapshot, age = reading
+    if age > _COORDINATOR_STALE_AFTER_S:
+        return None, age
     tasks = {}
     try:
-        for row in reading[0]["tasks"]:
+        for row in snapshot["tasks"]:
             record = task_store.read(row["task_id"], row["run_nonce"], tasks_root=ctx.roots.resolved_tasks_dir)
             if record and record.get("status") in _ACTIVE_STATES and record.get("task_id") == row["task_id"]:
                 tasks[row["task_id"]] = record
     except (OSError, ValueError, KeyError):
-        return None
-    return tasks
+        return None, None
+    return tasks, age
 
 
 def _turn_for_lease(ctx: MonitorContext, stream: str, lease: dict[str, Any]) -> dict[str, Any] | None:
@@ -165,31 +170,66 @@ def _turn_for_lease(ctx: MonitorContext, stream: str, lease: dict[str, Any]) -> 
         return None
     try:
         turn = task_store.read(task_id, nonce, tasks_root=ctx.roots.resolved_tasks_dir)
-        return turn if turn and turn.get("task_id") == task_id and orchestrator_stream(turn) == stream else None
+        return turn if (turn and turn.get("task_id") == task_id and turn.get("run_nonce") == nonce
+                        and isinstance(turn.get("status"), str) and orchestrator_stream(turn) == stream) else None
     except (OSError, ValueError):
         return None
 
 
-def _coordinator_links(ctx: MonitorContext) -> tuple[dict[str, str], list[tuple[dict[str, Any], dict[str, str]]] | None]:
+def _coordinator_links(ctx: MonitorContext) -> tuple[dict[str, str], list[tuple[dict[str, Any], dict[str, str]]], bool]:
     confirmed = dict(confirmed_public_by_key(ctx))
     reading = stored_pull_requests(ctx, schedule_refresh=False)
     if reading is None or not confirmed:
-        return confirmed, None
-    prs = []
+        return confirmed, [], False
     try:
-        for repo in reading[0].get("repositories", []):
-            if repo.get("key") not in confirmed or repo.get("private") is not False:
+        expected = {key for key, repo in load_fleet_repos().items() if registry_public(repo)}
+    except FleetRepoError:
+        return confirmed, [], False
+    payload, _ = reading
+    repositories = payload.get("repositories")
+    if payload.get("status") != "ok" or not isinstance(repositories, list):
+        return confirmed, [], False
+    prs = []
+    seen = set()
+    complete = True
+    for repo in repositories:
+        if not isinstance(repo, dict) or not isinstance(repo.get("key"), str):
+            complete = False
+            continue
+        key = repo["key"]
+        if key not in expected:
+            continue
+        slug = repo.get("repository")
+        pull_requests = repo.get("pull_requests")
+        if (repo.get("status") != "ok" or repo.get("private") is not False
+                or not isinstance(slug, str) or confirmed.get(key) != slug.lower()
+                or not isinstance(pull_requests, list)):
+            complete = False
+            continue
+        seen.add(key)
+        for pr in pull_requests:
+            if not isinstance(pr, dict):
+                complete = False
                 continue
-            for pr in repo.get("pull_requests", []):
-                task_id = pr.get("task_reference")
-                if not task_id or not pr.get("url"):
-                    continue
+            task_id = pr.get("task_reference")
+            if not task_id:
+                continue
+            if not isinstance(task_id, str) or not pr.get("url") or type(pr.get("number")) is not int:
+                complete = False
+                continue
+            try:
                 task = task_store.read(task_id, missing_ok=True, tasks_root=ctx.roots.resolved_tasks_dir)
-                if task and task.get("task_id") == task_id:
-                    prs.append((task, {"name": f"PR #{pr['number']}", "url": pr["url"]}))
-    except (OSError, ValueError):
-        return confirmed, None
-    return confirmed, prs
+            except (OSError, ValueError):
+                complete = False
+                continue
+            if task and task.get("task_id") == task_id:
+                prs.append((task, {"name": f"PR #{pr['number']}", "url": pr["url"]}))
+    return confirmed, prs, complete and seen == expected
+
+
+def _live_lease(lease: dict[str, Any], now: datetime) -> bool:
+    expires = panel_values.parse_iso_datetime(lease.get("expires_at"))
+    return lease.get("state") == "active" and expires is not None and expires > now
 
 
 def _belongs_to_coordinator(task: dict[str, Any], turn: dict[str, Any] | None, stream: str | None, *, cto: bool) -> bool:
@@ -224,8 +264,8 @@ def coordinator_status(request: Request, ctx: MonitorContext = Depends(get_ctx))
     """Project coordinator observations without serving task identities or Fleet message bodies."""
     now = datetime.now(UTC)
     roster = _coordinator_roster()
-    tasks = _coordinator_tasks(ctx)
-    repos, open_prs = _coordinator_links(ctx)
+    tasks, snapshot_age = _coordinator_tasks(ctx)
+    repos, open_prs, pr_read_complete = _coordinator_links(ctx)
     owner_view = local_body_read_access_refusal(request) is None
     seats, _, _ = load_fleet_seat_roster()
     cto_stream = _seat_streams([seat for seat in seats if seat.kind == "cto"], ctx).get("cto")
@@ -247,37 +287,49 @@ def coordinator_status(request: Request, ctx: MonitorContext = Depends(get_ctx))
         cto = anchor is None
         choices = [(stream_id, (leases or {}).get(stream_id, {})) for stream_id in spec["stream_ids"]]
         stream, lease = max(choices, key=lambda pair: (
-            pair[1].get("state") == "active", pair[1].get("heartbeat_at") or "",
+            _live_lease(pair[1], now), pair[1].get("heartbeat_at") or "",
         ))
-        expires = panel_values.parse_iso_datetime(lease.get("expires_at"))
-        live = lease.get("state") == "active" and expires is not None and expires > now
-        turn = _turn_for_lease(ctx, stream, lease) if stream and lease.get("holder_harness") == TURN_HOLDER_HARNESS else None
+        live = _live_lease(lease, now)
+        is_turn = lease.get("holder_harness") == TURN_HOLDER_HARNESS
+        turn = _turn_for_lease(ctx, stream, lease) if stream and is_turn and not cto else None
+        status = turn.get("status") if turn else None
         expected = cto or "silence_minutes" in spec
         registered = cto or anchor in (roster or {})
         state = "unknown"
         if cto and cto_stream is not None and leases is not None:
-            state = "running" if live and lease.get("holder_harness") != TURN_HOLDER_HARNESS else "missing"
-        elif turn and turn.get("status") in RELEASED_TASK_STATUSES:
-            state = "finished"
-        elif turn and live and tasks is not None and turn["task_id"] in tasks:
+            state = "running" if live and not is_turn else "missing"
+        elif status in RELEASED_TASK_STATUSES:
+            state = "finished" if status == "done" else "missing"
+        elif live and not is_turn:
             state = "running"
-        elif leases is not None and tasks is not None and registered and not lease.get("holder_task_id") and not live:
+        elif live and turn and status in _ACTIVE_STATES and tasks is not None:
+            active_turn = tasks.get(turn["task_id"], {})
+            if active_turn.get("run_nonce") == turn["run_nonce"]:
+                state = "running"
+        elif registered and leases is not None and not live and (
+            lease.get("state") in {None, "released", "expired"}
+            or panel_values.parse_iso_datetime(lease.get("expires_at")) is not None
+        ):
             state = "missing"
         if not registered and state != "running":
             continue
         at, report = _last_report(ctx, turn, now) if turn else (None if state == "missing" else "unknown", None)
         age_anchor = panel_values.parse_iso_datetime(at if at != "unknown" else None)
-        if at is None and turn is not None:
-            age_anchor = panel_values.parse_iso_datetime(turn.get("started_at"))
-        overdue = bool(expected and state == "running" and age_anchor and now - age_anchor >= timedelta(minutes=spec.get("silence_minutes", 60)))
+        if age_anchor is None and turn is not None:
+            if state == "finished":
+                age_anchor = panel_values.parse_iso_datetime(turn.get("finished_at"))
+            elif at is None:
+                age_anchor = panel_values.parse_iso_datetime(turn.get("started_at"))
+        overdue = bool(expected and state in {"running", "finished"} and age_anchor
+                       and now - age_anchor >= timedelta(minutes=spec.get("silence_minutes", 60)))
         if state == "running" and report and re.match(r"^waiting\b", report["moving"], re.IGNORECASE):
             state = "waiting"
         matching = [task for task in (tasks or {}).values() if _belongs_to_coordinator(task, turn, stream, cto=cto)]
-        pr_links = [link for task, link in (open_prs or []) if _belongs_to_coordinator(task, turn, stream, cto=cto)]
+        pr_links = [link for task, link in open_prs if _belongs_to_coordinator(task, turn, stream, cto=cto)]
         repository = spec.get("repository")
         public_repo = repos.get(repository) if isinstance(repository, str) else None
         milestone_stream = spec.get("milestone_stream", anchor)
-        context_session = turn.get("provider_session_id") if turn else lease.get("session_id") if cto and state == "running" else None
+        context_session = turn.get("provider_session_id") if turn else lease.get("session_id") if state == "running" else None
         session_model, context_percent = _context_for_session(ctx, context_session, now)
         rows.append({
             "name": spec["name"],
@@ -294,11 +346,17 @@ def coordinator_status(request: Request, ctx: MonitorContext = Depends(get_ctx))
             "report_state": "not_applicable" if cto else "overdue" if overdue else "unknown" if at == "unknown" else "none" if at is None else "reported",
             "last_report_at": at if at != "unknown" else None,
             "context_percent": context_percent,
-            "pull_requests": pr_links if open_prs is not None and (turn or cto) else None,
+            "pull_requests": pr_links if pr_links or (pr_read_complete and (turn or cto)) else None,
+            "pull_requests_complete": pr_read_complete and bool(turn or cto),
         })
     rows.sort(key=lambda row: (not row["attention"], row["name"].casefold()))
-    return JSONResponse({"schema_version": "coordinator-status.v1", "registry_available": roster is not None, "reporting_policy_available": policy_available,
-                         "coordinators": rows}, headers={"Cache-Control": "no-store"})
+    return JSONResponse(
+        {"schema_version": "coordinator-status.v1", "registry_available": roster is not None,
+         "reporting_policy_available": policy_available, "coordinators": rows},
+        headers=panel_values.snapshot_headers(
+            snapshot_age, _COORDINATOR_STALE_AFTER_S, unavailable=not policy_available or leases is None,
+        ),
+    )
 
 
 def _store(ctx: MonitorContext) -> SessionStreamStore:

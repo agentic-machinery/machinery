@@ -50,8 +50,10 @@ Publish an ordinary Fleet Comms message to `claude-cto` from your exact dispatch
 ```
 
 Each value is one short plain-English sentence or an empty string. Begin `moving` with `Waiting`
-when the turn is waiting. Write text safe to show in Monitor and omit paths, URLs, credentials,
-private references and control-plane details. The latest valid report for the current turn supplies
+when the turn is waiting. Use at most 320 printable characters per value. Write text safe to
+show in Monitor and omit paths, URLs, credentials, private references and control-plane details.
+The panel discards reports with a slash, backslash, percent sign, at sign, or a token that
+looks like a domain or filename. The latest valid report for the current turn supplies
 the work, blocker and report time in Overview. The expected streams and allowed reporting silence
 are in `lu_machinery/config/coordinator_reporting.yaml`.
 
