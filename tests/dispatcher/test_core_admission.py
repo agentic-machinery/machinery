@@ -454,7 +454,9 @@ def test_read_only_dispatch_skips_the_write_cap_but_records_the_pool_check(admis
     """Ported from tests/test_delegate_admission.py::test_read_only_dispatch_is_exempt; #2107 adds the pool check."""
     monkeypatch.setenv("DISPATCH_MAX_LIVE_WRITE_WORKERS", "0")
     assert admission_dispatch.dispatch(mode="read-only") == 0
-    assert "dispatch admission: admitted — mode read-only: shared pool check only" in capsys.readouterr().err
+    summary = capsys.readouterr().err
+    assert "dispatch admission: admitted — mode read-only:" in summary
+    assert "load 0.00 per CPU" in summary and "pool check" in summary
     admission = store.read("adm-worker")["admission"]
     assert admission["admitted"] is True and admission["live_workers"] == 0
 
@@ -1331,14 +1333,33 @@ def test_early_refusal_reports_an_invalid_threshold_as_an_invalid_request(admiss
     assert lock_refusal["admission"]["forced"] is False
 
 
-def test_read_only_dispatch_on_an_overloaded_host_skips_host_checks(admission_dispatch, monkeypatch, capsys):
-    """Ported from tests/test_delegate_admission.py::test_read_only_dispatch_on_an_overloaded_host_is_exempt."""
+@pytest.mark.parametrize(("load1", "reason"), [(40.0, "above_limit"), (None, "unavailable")])
+def test_read_only_admission_ignores_load_or_strands_review(admission_dispatch, monkeypatch, capsys, load1, reason):
+    """A load deferral must leave the exact review request retryable, even at the locked recheck."""
     from lu_machinery.orchestration import dispatch_admission
 
-    overloaded = dispatch_admission.HostProbe(mem_available_bytes=1024**3, load1=40.0, cpu_count=8, proc_available=True)
-    monkeypatch.setattr(dispatch_admission, "probe_host", lambda: overloaded)
-    assert admission_dispatch.dispatch(mode="read-only") == 0
-    assert "MemAvailable" not in capsys.readouterr().err
+    monkeypatch.setenv("DISPATCH_MAX_LOAD_PER_CPU", "1")
+    healthy = dispatch_admission.HostProbe(mem_available_bytes=1, load1=8.0, cpu_count=8, proc_available=True)
+    blocked = dataclasses.replace(healthy, load1=load1)
+    samples = iter([healthy, blocked] if load1 is not None else [blocked])
+    monkeypatch.setattr(dispatch_admission, "probe_host", lambda: next(samples, healthy))
+    flags = ("--require-review-verdict", *admission_dispatch.box.review_target(CURRENT_SOL))
+
+    def review():
+        return admission_dispatch.dispatch(*flags, model=CURRENT_SOL, mode="read-only")
+
+    assert review() == 3
+    message = capsys.readouterr().err
+    assert "dispatch admission deferred for a read-only worker" in message and "Retry" in message
+    assert "MemAvailable" not in message
+    assert not admission_dispatch.spawned and store.read("adm-worker", missing_ok=True) is None
+    refusal = _admission_refusal("adm-worker")
+    _assert_capacity_diagnostic(refusal, "host_capacity", True)
+    assert refusal["admission"]["load_defer"] == reason
+    assert review() == 0
+    [started] = admission_dispatch.spawned
+    assert started["require_review_verdict"] and started["worktree_base_sha"] == flags[-1]
+    assert started["admission"]["load_per_cpu"] == 1
 
 
 @pytest.mark.parametrize("failure", ["prompt-collision", "log-directory", "interrupted-setup"])

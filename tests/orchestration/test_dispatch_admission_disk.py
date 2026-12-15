@@ -10,20 +10,22 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
-import sys
-from collections import namedtuple
-import pytest
-from lu_machinery.orchestration import dispatch_admission as adm
-from tests.helpers.product_tree import configured_roots as configured_roots
 import os
 import runpy
 import subprocess
+import sys
 import textwrap
+from collections import namedtuple
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
+
+import pytest
+
+from lu_machinery.orchestration import dispatch_admission as adm
 from lu_machinery.orchestration import sources_watchdog as wd
 from tests.agent_runtime.product_roots import agent_runtime_roots as agent_runtime_roots
+from tests.helpers.product_tree import configured_roots as configured_roots
 
 _GIB = 1024**3
 _LIMITS = adm.Thresholds(max_live_write_workers=2, min_mem_available_gib=3.5, max_load_per_cpu=1.5)
@@ -429,13 +431,13 @@ def test_write_dispatch_boundaries_refuse_only_at_90(tmp_path, host, mode, used,
 
 @pytest.mark.parametrize("mode", ["read-only", "research"])
 @pytest.mark.parametrize("used", [84.0, 85.0, 89.0, 90.0, 99.0])
-def test_read_only_dispatch_is_admitted_unchecked_at_every_level(tmp_path, host, monkeypatch, mode, used):
+def test_read_only_dispatch_checks_load_but_skips_disk_at_every_level(tmp_path, host, mode, used):
     host["readings"] = [_disk(used)]
 
     decision = adm.evaluate(mode, tmp_path, thresholds=_LIMITS)
     early = adm.precheck(mode, thresholds=_LIMITS)
 
-    assert decision.admitted and decision.disk is None and decision.probe is None
+    assert decision.admitted and decision.disk is None and decision.probe.load_per_cpu == 0.25
     assert early is None
     assert host["probes"] == 0 and host["alerts"] == []
 
