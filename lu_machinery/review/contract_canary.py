@@ -179,10 +179,16 @@ def _settled_receipt(record: Mapping[str, Any], result: str, *, head: str) -> di
     candidate dispatcher's own receipt gate accepted its reply, so rebuilding this receipt
     needs the settlement facts rather than another parse of the reply.
     """
+    from lu_machinery.dispatcher import placement
+
     if not SHA.fullmatch(head):
         raise CanaryError("PR head is not a full commit SHA")
     checks = (
         (record.get("status") == "done", "task did not settle done"),
+        # A main-side supervisor can attest the sealed candidate even when a peer ran the task.
+        # Unlike legacy local tasks, a canary must explicitly name its execution server.
+        (record.get("server") == placement.MAIN and placement.is_local_task(record),
+         "task lacks consistent evidence of execution on the main server"),
         (record.get("mode") == "read-only", "task is not read-only"),
         # Only a verdict-bound code or infra task outside a bound review attempt, and not classified
         # Ukrainian, settles through the dispatcher's canonical receipt gate (worker._receipt_failure).
@@ -515,6 +521,7 @@ def _run_steps(
     history), and ``run`` removes it once the image is built. With a wheelhouse, the consumer
     venv also finds wheels there; the lock's hashes still decide which bytes install.
     """
+    from lu_machinery.dispatcher import placement
     from lu_machinery.orchestration.dispatch_admission import ENV_RELEASE_HOLD_NONCE
 
     clone, mount = work / "source", work / "mount"
@@ -575,7 +582,7 @@ def _run_steps(
         argv.append(f"--setenv={ENV_RELEASE_HOLD_NONCE}={hold_nonce}")
         argv += [python, "-I", "-B", "-c", _RUN_ROUTE, f"{admit_by:.3f}", "dispatch", "--repo", repo_key,
                  "--agent", route, "--model", model, *account_args, "--effort", "high", "--mode", "read-only",
-                 "--worktree", "--task-id", f"{unit}", "--pinned-head", head, "--base", head,
+                 "--server", placement.MAIN, "--worktree", "--task-id", f"{unit}", "--pinned-head", head, "--base", head,
                  "--review-profile", "code", "--require-review-verdict", "--hard-timeout", str(hard_timeout),
                  "--prompt", prompt]
         commands.append((route, argv))
