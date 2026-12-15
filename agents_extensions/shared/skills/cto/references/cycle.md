@@ -1,31 +1,8 @@
 # Cycle checklist
 
 Run while work is in flight and before routing, budgeting or reporting. Cite fresh evidence
-for each line. Use the [compact tool recipes](recipes.md#keep-tool-results-small).
-
-## Turn continuity
-
-| Situation | Claude Code | Codex |
-| --- | --- | --- |
-| Status request with unfinished work | Give a short text update before the next tool call, then take that action in the same turn. | Reply in `commentary`, then take the next action in the same turn. |
-| A question arrives during a wait | Keep verified native watchers armed. Read submitted input when the harness delivers it or when a bounded wait returns. Answer with a text update and continue. | Yield or return from a bounded foreground wait, read submitted steering or drain Fleet, answer in `commentary` and continue. Keep launcher-supervised watchers armed. A background shell session ID only identifies a command. |
-| Inbox empty, work still due | Check the tracker, worker receipts and PR state. Do the next action. When waiting is the only action, use a bounded wait or a native notification path verified in this session. | Check the same sources and do the next action. If waiting is the only action, stay in the turn with a bounded wait that returns control, then reconcile again. Use an idle wake only when the installed keeper path has been verified. |
-| Context running low | Read the current context budget and prepare an early [keeper handoff](handoff.md). Verify Claude startup and continuity in the successor. | Read the current context budget and prepare the same early handoff. Verify native Codex binding and mint its recall canary. |
-
-Track the objective and the running command separately. Preserve the active goal and
-never clear it. A goal, a pending worker or an empty inbox says nothing about whether
-the harness will run another turn. For a wake, verify the installed mechanism, the
-target native session and generation, and evidence that it actually returned model
-control or started a new turn. In Claude this can be a delivered native task or Monitor
-notification. In Codex use the launcher-supervised keeper path with a verified idle wake.
-A timer, a queued delivery or an armed watcher alone only proves scheduling. Give
-control back when work has reached its terminal condition, an intentional stop applies,
-or the only remaining work is event-driven and its wake path is verified. For an
-unverified wake, use a bounded in-turn wait and recheck due work and the durable inbox.
-
-Honor an explicit pause, shutdown, handoff order or failed safety gate. Record the
-objective, holds and condition for resuming. Protect unsent drafts, pending human input
-and active commands from injected wake or exit input. Leave restarts to the keeper.
+for each line. Use the [compact tool recipes](recipes.md#keep-tool-results-small). Wait and answer
+the owner the way your harness file says ([Claude](claude.md), [Codex](codex.md)).
 
 ## Cycle steps
 
@@ -39,21 +16,10 @@ and active commands from injected wake or exit input. Leave restarts to the keep
    the last cycle, list agent-facing changes. When the PR lacks its skill pointer
    ([PR body](../../full-send/references/pr-body.md#agent-facing-capabilities)), order the
    owning lane to add it.
-1. **Inbox.** Follow [startup](startup.md#4-identity-and-inbox) at cycle start, before dispatch,
-   after workers settle and before handoff. Keep worker settle wakes armed. Once drained,
-   use a bounded wait up to the next due timer (60 seconds here).
-
-   ```bash
-   "$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms deliveries wait --recipient claude-cto --timeout 60
-   ```
-
-   On `result: pending`, [drain](recipes.md#drain-ordinary-deliveries) immediately.
-   On `result: timeout`, run due work and check the inbox again. Re-arm after each cycle.
-   The wait checks durable state on every start and includes running deliveries.
-   If nothing can be claimed despite pending mail, reconcile the lease or hold before
-   re-arming to avoid a spin. On nonzero exit or unknown output, report the reason
-   and restore the probe before relying on it. Follow [turn continuity](#turn-continuity)
-   for the wake path. A worker question waits at most one cycle. Use the
+1. **Inbox.** [Drain](recipes.md#drain-ordinary-deliveries) `claude-cto` at cycle start, before
+   dispatch, after workers settle and before handoff, then keep the inbox and worker waits armed as
+   your harness file says. The inbox wait checks durable state on every start and counts deliveries
+   you have received but not acknowledged. A worker question waits at most one cycle. Use the
    [inbox recipe](recipes.md#inbox-scope-and-worker-questions) to check prior orders before
    answering and inspect dead letters and failures.
 2. **Usage.** Read every catalog pool, including unused ones. Use the scorecard or the manual
@@ -106,8 +72,7 @@ and active commands from injected wake or exit input. Leave restarts to the keep
    and before selecting an author model for a task family (`review.first_pass_report
    --days 30`, `--by-reviewer` for seats, `docs/runbooks/review-verdicts.md`).
    Follow the [retro ledger recipe](recipes.md#retro-ledger) at the Sunday retro and
-   first Monday UTC cycle. Before restarting a lane or ordering work, verify its latest
-   state and linked PR or issue. Honor stops and send stale-open merged items to the owner.
+   first Monday UTC cycle.
 9. **Delivery.** Lanes own delivery. Get one blocker line per priority deliverable per
    cycle and an hourly check-in per lane ([lane-report](../../drive-epic/references/lane-report.md)).
    A missed report or ETA, the same blocker twice, unexplained idle time or unrelated

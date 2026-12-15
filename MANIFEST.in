@@ -70,6 +70,8 @@ include agents_extensions/shared/skills/build-monitoring/SKILL.md
 include agents_extensions/shared/skills/caveman/SKILL.md
 include agents_extensions/shared/skills/correct/SKILL.md
 include agents_extensions/shared/skills/cto/SKILL.md
+include agents_extensions/shared/skills/cto/references/claude.md
+include agents_extensions/shared/skills/cto/references/codex.md
 include agents_extensions/shared/skills/cto/references/cycle.md
 include agents_extensions/shared/skills/cto/references/decisions.md
 include agents_extensions/shared/skills/cto/references/handoff.md

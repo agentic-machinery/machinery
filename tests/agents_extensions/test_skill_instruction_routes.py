@@ -48,7 +48,6 @@ def test_documented_archive_failure_command_parses_with_real_cli() -> None:
     [
         ("/absolute/bound/python -I -m lu_machinery.dispatch status", "task-status.json"),
         ("curl -fsS", "journal-page.json"),
-        ("/absolute/bound/python -IB -m lu_machinery.orchestration.cto_start_probe", "provider-readiness.json"),
         ("gh pr view", "pr-head.json"),
     ],
 )
@@ -68,7 +67,6 @@ def test_cto_diagnostics_keep_capture_paths_literal_and_projection_separate(pref
 
 
 DISPATCH_STATUS = {"task_id": "test-task", "run_nonce": "test-nonce", "status": "done"}
-PROVIDER_CHECK = {"code": "configured", "ok": True}
 PR_HEAD = {"headRefName": "test/topic", "headRefOid": "a" * 40}
 JOURNAL_ENTRY = {"id": 7, "type": "decision", "project": "test"}
 JOURNAL_PAGE = {
@@ -88,20 +86,6 @@ EMPTY_JOURNAL = {**JOURNAL_PAGE, "total": 0, "next_offset": None, "entries": []}
         }, id="status-usable"),
         pytest.param("task-status.json", {"task_id": "test-task", "status": "done"}, None, id="status-missing-nonce"),
         pytest.param("task-status.json", {**DISPATCH_STATUS, "status": False}, None, id="status-nonstring"),
-        pytest.param("provider-readiness.json", {
-            "ready": True, "checks": [{**PROVIDER_CHECK, "detail": "omit"}],
-        }, {"ready": True, "checks": [PROVIDER_CHECK]}, id="readiness-usable"),
-        pytest.param("provider-readiness.json", {"ready": True}, None, id="readiness-missing-checks"),
-        pytest.param("provider-readiness.json", {
-            "ready": False, "checks": [PROVIDER_CHECK],
-        }, None, id="readiness-not-ready"),
-        pytest.param("provider-readiness.json", {"ready": True, "checks": []}, None, id="readiness-empty-checks"),
-        pytest.param("provider-readiness.json", {
-            "ready": True, "checks": [PROVIDER_CHECK, {"code": "other", "ok": False}],
-        }, None, id="readiness-failed-check"),
-        pytest.param("provider-readiness.json", {
-            "ready": True, "checks": [PROVIDER_CHECK, {"code": "", "ok": True}],
-        }, None, id="readiness-empty-check-code"),
         pytest.param("pr-head.json", {**PR_HEAD, "private": "omit"}, PR_HEAD, id="pr-head-usable"),
         pytest.param("pr-head.json", {"headRefName": PR_HEAD["headRefName"]}, None, id="pr-head-missing-oid"),
         pytest.param("pr-head.json", {**PR_HEAD, "headRefOid": "a" * 39}, None, id="pr-head-malformed-oid"),
@@ -134,7 +118,7 @@ EMPTY_JOURNAL = {**JOURNAL_PAGE, "total": 0, "next_offset": None, "entries": []}
         }, None, id="journal-incomplete-entry"),
         *[
             pytest.param(filename, raw, None, id=f"{filename}-{case}")
-            for filename in ("task-status.json", "journal-page.json", "provider-readiness.json", "pr-head.json")
+            for filename in ("task-status.json", "journal-page.json", "pr-head.json")
             for case, raw in (("empty", ""), ("malformed-json", '{"broken":'))
         ],
         *[
@@ -142,7 +126,6 @@ EMPTY_JOURNAL = {**JOURNAL_PAGE, "total": 0, "next_offset": None, "entries": []}
             for filename, reply in (
                 ("task-status.json", DISPATCH_STATUS),
                 ("journal-page.json", JOURNAL_PAGE),
-                ("provider-readiness.json", {"ready": True, "checks": [PROVIDER_CHECK]}),
                 ("pr-head.json", PR_HEAD),
             )
         ],
