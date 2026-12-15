@@ -205,6 +205,7 @@ def test_missing_task_store_is_unknown_not_an_empty_day(tmp_path, monkeypatch):
             raise PermissionError("listing refused")
 
         monkeypatch.setattr(runtime_router.dispatch_admission, "scan_record_candidates", listing_fault)
+        monkeypatch.setattr(runtime_router.os, "scandir", listing_fault)
         unlistable = runtime_router.routing_decisions(_ctx(tmp_path / "batch_state"))
         assert unlistable["status"] == "unknown"
         assert unlistable["reason"] == "task_records_unreadable"
@@ -245,3 +246,138 @@ def test_private_ticket_never_projected_in_routing_row(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime_router.emit, "load_fleet_repos", unreadable)
     rows = runtime_router.routing_decisions(_ctx(tmp_path / "batch_state"))["decisions"]
     assert [row["ticket"] for row in rows] == [None] * 4
+
+
+def test_routing_keeps_last_good_reading_while_refresh_runs_within_90s_bound(tmp_path, monkeypatch):
+    """Defect class: a slow refresh scan blanks Routing to pending while a <=90s reading exists, or serves >90s as fresh."""
+    import asyncio
+    from threading import Event
+
+    from lu_machinery.api import state_helpers
+
+    fixed_now = datetime(2030, 1, 1, 12, 0, tzinfo=UTC)
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now if tz is not None else fixed_now.replace(tzinfo=None)
+
+    real_scan = runtime_router.routing_decisions
+    active_entered = Event()
+    release = Event()
+    scan_done = Event()
+
+    def slow_scan(scan_ctx):
+        active_entered.set()
+        try:
+            # Stay blocked until run_case captures the response and signals release in finally;
+            # never fall through to publish a scan on timeout.
+            if not release.wait(30.0):
+                raise RuntimeError("slow_scan release timed out")
+            return real_scan(scan_ctx)
+        finally:
+            scan_done.set()
+
+    async def timeout_after_scan_starts(awaitable, _timeout):
+        # Deterministic boundary: wait until slow_scan enters (proving _routing_store_fault finished
+        # and store_ok is True) while release stays unset so slow_scan cannot publish before the timeout.
+        await asyncio.to_thread(active_entered.wait)
+        raise TimeoutError
+
+    def run_case(name: str, age_seconds: int) -> dict:
+        nonlocal active_entered, release, scan_done
+        cache_invalidate()
+        base = tmp_path / name
+        _write_record(
+            base / "tasks", "good-task",
+            _write_task("good-task", started=fixed_now - timedelta(minutes=5)),
+            mtime=fixed_now - timedelta(minutes=5),
+        )
+        ctx = _ctx(base)
+        key = f"runtime-routing-decisions{state_helpers.ctx_cache_scope(ctx)}"
+        seeded = real_scan(ctx)
+        seeded["as_of"] = _iso(fixed_now - timedelta(seconds=age_seconds))
+        state_helpers.cache_set(key, seeded)
+        with state_helpers._ttl_cache_lock:
+            ts, val = state_helpers._ttl_cache[key]
+            state_helpers._ttl_cache[key] = (ts - 200.0, val)
+        active_entered, release, scan_done = Event(), Event(), Event()
+        api = FastAPI()
+        api.include_router(runtime_router.router, prefix="/api/runtime")
+        api.dependency_overrides[runtime_router.get_ctx] = lambda: ctx
+        try:
+            with TestClient(api) as client:
+                resp = client.get("/api/runtime/routing")
+                assert resp.status_code == 200
+                return {"recent": resp.json()["recent"], "seeded_as_of": seeded["as_of"]}
+        finally:
+            release.set()
+            if active_entered.is_set():
+                assert scan_done.wait(30.0)
+
+    cache_invalidate()
+    monkeypatch.setattr(runtime_router, "datetime", _FixedDatetime)
+    monkeypatch.setattr(runtime_router, "routing_decisions", slow_scan)
+    monkeypatch.setattr(runtime_router.asyncio, "wait_for", timeout_after_scan_starts)
+    try:
+        fresh = run_case("within-bound", 45)["recent"]
+        assert fresh["status"] == "ok"
+        assert fresh["total"] == 1
+        assert fresh["age_s"] == 45.0
+
+        expired = run_case("past-bound", 105)
+        assert expired["recent"]["status"] == "pending"
+        assert "counts" not in expired["recent"]
+        assert expired["recent"]["as_of"] == expired["seeded_as_of"]
+    finally:
+        release.set()
+        cache_invalidate()
+
+
+def test_routing_work_description_uses_safe_words_confirmed_projects_or_unavailable(tmp_path, monkeypatch):
+    """Defect class: Routing exposes private/hidden project names or omits 'Work description unavailable'."""
+    from types import SimpleNamespace
+
+    from lu_machinery.api.config import MonitorProjects
+    from lu_machinery.orchestration.fleet_repos import MonitorProject
+
+    repos = {
+        "public": SimpleNamespace(slugs=("learn-ukrainian/learn-ukrainian.github.io",), authorized_visibility="public"),
+        "hidden-repo": SimpleNamespace(slugs=("example/hidden",), authorized_visibility="public"),
+        "private-repo": SimpleNamespace(slugs=("example/private",), authorized_visibility="private"),
+    }
+    monitor = MonitorProjects(
+        named={"public": MonitorProject(key="lu", name="Learn Ukrainian", accent="#e7ac32", sources=("journal",), order=1)},
+        hidden=frozenset({"hidden-repo"}),
+        hidden_slugs=frozenset({"example/hidden"}),
+        active_slugs={"public": "learn-ukrainian/learn-ukrainian.github.io"},
+        aggregate_keys={"public": "private-1", "hidden-repo": "private-2", "private-repo": "private-3"},
+    )
+    monkeypatch.setattr(runtime_router.emit, "load_fleet_repos", lambda: repos)
+    monkeypatch.setattr(runtime_router, "monitor_projects", lambda: monitor)
+
+    tasks = tmp_path / "batch_state" / "tasks"
+    started = _NOW - timedelta(minutes=5)
+    _write_record(tasks, "confirmed", _write_task(
+        "confirmed", started=started, repo="public", research_role="author",
+        ticket="learn-ukrainian/learn-ukrainian.github.io#42",
+    ))
+    _write_record(tasks, "hidden-task", _write_task(
+        "hidden-task", started=started, repo="hidden-repo", ticket="example/hidden#7",
+    ))
+    _write_record(tasks, "private-task", _write_task(
+        "private-task", started=started, repo="private-repo", ticket="example/private#9",
+    ))
+    _write_record(tasks, "bare-task", _write_task(
+        "bare-task", started=started, mode="read-only",
+    ))
+
+    rows = {row["task_id"]: row for row in runtime_router.routing_decisions(_ctx(tmp_path / "batch_state"))["decisions"]}
+    assert rows["confirmed"]["project_name"] == "Learn Ukrainian"
+    assert rows["confirmed"]["work_description"] == "Author (write) on Learn Ukrainian"
+    assert rows["hidden-task"]["project_name"] is None
+    assert rows["hidden-task"]["ticket"] is None
+    assert rows["hidden-task"]["work_description"] == "Work description unavailable"
+    assert rows["private-task"]["project_name"] is None
+    assert rows["private-task"]["work_description"] == "Work description unavailable"
+    assert rows["bare-task"]["work_description"] == "Work description unavailable"

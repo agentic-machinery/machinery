@@ -139,15 +139,20 @@
     return time && time.toISOString().slice(0, 19) === value.slice(0, 19) ? time.getTime() : null;
   }
 
+  // Uvicorn renews the HTTP Date header on a 1-second timer, so a fresh response's as_of can land
+  // a few seconds after Date. Allow bounded Date-cache lag while refusing clearly future readings
+  // and using the upper bound at the expiry check so age is never understated near the bound.
+  const OWNER_WAIT_DATE_SKEW_MS = 5000;
+
   function ownerWaitReading(reading) {
     const data = reading?.data;
     if (data?.availability === "invalid_payload") return {state: "invalid"};
     if (reading?.state === "unavailable") return {state: "unavailable"};
     const asOf = ownerWaitInstant(data?.as_of);
-    // Both timestamps come from the server. HTTP Date uses whole seconds.
+    // Both timestamps come from the server. HTTP Date uses whole seconds and may lag by up to OWNER_WAIT_DATE_SKEW_MS.
     const responseAt = Date.parse(reading?.dateHeader);
     if (data?.response_schema_version !== "owner_waits.v1" || data.availability !== "available"
-      || asOf === null || !Number.isFinite(reading.receivedAt) || !Number.isFinite(responseAt) || asOf >= responseAt + 1000
+      || asOf === null || !Number.isFinite(reading.receivedAt) || !Number.isFinite(responseAt) || asOf > responseAt + OWNER_WAIT_DATE_SKEW_MS
       || !Array.isArray(data.items) || data.total !== data.items.length
       || data.items.some(item => {
         const since = ownerWaitInstant(item?.since);
@@ -163,13 +168,13 @@
     const {reading, asOf, responseAt} = sample;
     const snapshot = panelFreshness(reading, now);
     const headerAge = parseSnapshotSeconds(headerRaw(reading, "ageHeader", "age"));
-    const elapsed = snapshot.age === null ? 0 : snapshot.age - headerAge;
-    const sourceAgeLowerBound = (responseAt - asOf) / 1000 + elapsed;
-    const sourceAge = Math.max(0, sourceAgeLowerBound);
+    const elapsed = snapshot.age === null ? 0 : Math.max(0, snapshot.age - headerAge);
+    const sourceAge = Math.max(0, (responseAt - asOf) / 1000) + elapsed;
+    const sourceAgeUpperBound = (responseAt + OWNER_WAIT_DATE_SKEW_MS - asOf) / 1000 + elapsed;
     if (snapshot.bound === null || snapshot.age === null || !Number.isFinite(sourceAge)
       || !["fresh", "stale"].includes(reading.state)) return {state: "invalid", sourceAge};
-    // Use the end of Date's second for the expiry check.
-    if (sourceAgeLowerBound + 1 > snapshot.bound) return {state: "source-stale", sourceAge};
+    // Use the latest server time compatible with the cached Date header so age is never understated near expiry.
+    if (sourceAgeUpperBound > snapshot.bound) return {state: "source-stale", sourceAge};
     if (snapshot.state === "stale") return {state: "snapshot-stale", sourceAge};
     return {state: "fresh", sourceAge};
   }

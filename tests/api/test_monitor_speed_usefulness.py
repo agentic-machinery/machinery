@@ -420,7 +420,7 @@ def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
     assert (dashboards / "projects.html").read_text().count('aria-live="polite"') == 1
     subs_page = (dashboards / "subscriptions.html").read_text()
     assert subs_page.count('aria-live="polite"') == 1
-    assert "Which subscription has unspent headroom before reset, when it resets, and whether anything is signed out." in subs_page
+    assert "Which allowance or credit runs out first, what will be left unspent, and whether work can still be sent there now." in subs_page
     assert (dashboards / "fleet.html").read_text().count('aria-live="polite"') == 5
     assert (dashboards / "comms.html").read_text().count('aria-live="polite"') == 5
     assert (dashboards / "pull-requests.html").read_text().count('aria-live="polite"') == 1
@@ -1713,19 +1713,157 @@ assert.doesNotMatch(fallbackCodexA, /2030-01-02T12:00:00Z/);
     )
 
 
-def test_ai_accounts_withholds_warning_when_weekly_quota_is_withheld():
-    """Defect class: AI Accounts warns about expiring allowance for an ended account whose quota is withheld."""
+def test_ai_accounts_removes_duplicate_quota_table_and_ages_credit_figures():
+    """Defect class: AI Accounts duplicates subscription quotas or stops advancing credit reading ages."""
+    dashboards = machinery_path("api/dashboards")
+    html = (dashboards / "ai-accounts.html").read_text(encoding="utf-8")
+    assert 'id="quotas"' not in html
+    assert 'href="/subscriptions"' in html
     _node(_DOM + _machinery_js_prelude()
-          + _page_script("ai-accounts.html", until="\nasync function load")
+          + _page_script("ai-accounts.html", until="\nlet warmingRetry;")
           + r"""
-const warning = {status: 'red', projected_left_pct: 35, resets_in_s: 7200};
-const weekly = {window: 'Weekly', quota_left_pct: {value: 42, source: 'provider', age_s: 30}};
-render({credit_pools: [], subscriptions: [
-  {account: 'Ended account', unspent_headroom: warning,
-    windows: [{...weekly, quota_left_pct: {value: null, source: 'unknown', age_s: null}}]},
-  {account: 'Current account', unspent_headroom: warning, windows: [weekly]},
-]});
-const rows = [...quotas.innerHTML.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)].map(match => match[1]);
-assert.doesNotMatch(rows.find(row => row.includes('Ended account')), /headroom-pill/);
-assert.match(rows.find(row => row.includes('Current account')), /headroom-pill">RED<\/span>35%/);
+const t0 = Date.parse('2030-01-01T12:00:00Z');
+render({
+  pool_configuration_readable: true,
+  credit_pools: [
+    {id: 'claude:b:api_credit', account: 'Claude b', unit: 'USD',
+      granted: {value: 200, source: 'estimate', age_s: 120},
+      spent: {value: 0, source: 'estimate', age_s: 120},
+      left: {value: 200, source: 'estimate', age_s: 120},
+      expires_at: {value: '2030-02-01T00:00:00Z', source: 'estimate', age_s: 120},
+      pace_reason: 'credit_expiring_unspent'},
+  ],
+}, t0);
+assert.match(credits.innerHTML, /200 USD/);
+assert.match(credits.innerHTML, /2 min old/);
+assert.match(credits.innerHTML, /Expiring unspent/);
+const fakeAgeEl = {dataset: {figureAge: '120', figureReceived: String(t0)}, textContent: '2 min old'};
+document.querySelectorAll = sel => sel === '[data-figure-age]' ? [fakeAgeEl] : [];
+tickFigureAges(t0 + 180000);
+assert.equal(fakeAgeEl.textContent, '5 min old');
+""")
+
+
+def test_subscriptions_limits_block_renders_server_order_separate_routing_and_ticks_ages():
+    """Defect class: Subscriptions re-sorts server limits, merges forecast and routing, leaks AGY/codes, or freezes ages."""
+    _node(_DOM + _machinery_js_prelude()
+          + _page_script("subscriptions.html", until="\nconst PANELS = [")
+          + r"""
+const now = Date.parse('2030-01-01T09:00:00Z');
+Date.now = () => now;
+const aiAccounts = {
+  limits: {
+    runs_out: [
+      {id: 'agy:claude_gpt:b:weekly', account: 'AGY b Claude/GPT', window: 'weekly', kind_label: 'Weekly',
+        category: 'runs_out', exhausted: true, runs_out_at: '2030-01-01T08:58:00Z', runs_out_in_s: 0,
+        shortfall_s: 172800, comes_back_at: '2030-01-03T09:00:00Z', comes_back_kind: 'reset',
+        reading_age_s: 120, reading_source: 'provider',
+        routing: {state: 'held', reason: 'weekly_used_up', source: 'pool_status'}},
+      {id: 'codex:a:weekly', account: 'Codex a', window: 'weekly', kind_label: 'Weekly',
+        category: 'runs_out', exhausted: false, runs_out_at: '2030-01-01T11:00:00Z', runs_out_in_s: 7200,
+        shortfall_s: 14400, comes_back_at: '2030-01-01T15:00:00Z', comes_back_kind: 'reset',
+        reading_age_s: 60, reading_source: 'provider',
+        routing: {state: 'admitting', reason: null, source: 'pool_status'}},
+    ],
+    unspent: [
+      {id: 'agy:gemini:b:weekly', account: 'AGY b Gemini', window: 'weekly', kind_label: 'Weekly',
+        category: 'unspent', severity: 'red', projected_left_pct: 27,
+        comes_back_at: '2030-01-02T09:00:00Z', comes_back_kind: 'reset',
+        reading_age_s: 120, reading_source: 'provider',
+        routing: {state: 'admitting', reason: null, source: 'pool_status'}},
+    ],
+    fine: [
+      {id: 'agy:gemini:session', account: 'AGY Gemini', window: 'session', kind_label: '5-hour',
+        category: 'fine', reading_age_s: 60, reading_source: 'provider',
+        routing: {state: 'admitting', reason: null, source: 'pool_status'}},
+    ],
+    unknown: [
+      {id: 'gemini:a:api_credit', account: 'Google AI plan a', window: 'credit', kind_label: 'Prepaid credit',
+        category: 'unknown', reason: 'burn_rate_not_measured', balance: 94.43, unit: 'USD',
+        comes_back_at: '2030-02-01T00:00:00Z', comes_back_kind: 'expiry',
+        reading_age_s: 180, reading_source: 'estimate',
+        routing: {state: 'pinned_only', reason: 'api_key_route', source: 'credit_pool'}},
+    ],
+  },
+};
+const html = renderLimitsBlock(aiAccounts, now);
+assert.doesNotMatch(html, /\bAGY\b/);
+assert.doesNotMatch(html, /weekly_used_up|burn_rate_not_measured/);
+assert.ok(html.indexOf('Gemini account b (Claude/GPT)') < html.indexOf('Codex a'));
+assert.match(html, /Used up now/);
+assert.match(html, /Routing: held \(weekly window used up\)/);
+assert.match(html, /Runs out 2030-01-01 11:00Z.*4h 0m before reset/);
+assert.match(html, /Routing: admitting work now/);
+assert.match(html, /27% unspent at reset/);
+assert.match(html, /Fine \(1\):<\/strong> Gemini account a \(Gemini\) \(5-hour\)\./);
+assert.match(html, /Unknown: burn rate not measured · \$94\.43 USD left · expires 2030-02-01 00:00Z/);
+assert.match(html, /Shared fleet allowances \(global across all projects\)/);
+
+const ageNode = {dataset: {limitAge: '60', limitReceived: String(now), limitCat: 'runs_out'}, textContent: '1 min old',
+  classes: new Set(), classList: {add(c) { ageNode.classes.add(c); }}};
+document.querySelectorAll = sel => sel === '[data-limit-age]' ? [ageNode] : [];
+tickLimitAges(now + 120000);
+assert.equal(ageNode.textContent, '3 min old');
+assert.equal(ageNode.classes.has('warn'), false);
+tickLimitAges(now + 900000);
+assert.match(ageNode.textContent, /16 min old \(stale/);
+assert.equal(ageNode.classes.has('warn'), true);
+""")
+
+
+def test_routing_page_keeps_last_good_on_pending_within_90s_and_renders_work_description():
+    """Defect class: Routing blanks to pending while a <90s reading exists, ignores store faults, or drops work description."""
+    _node(_DOM + _machinery_js_prelude()
+          + "const documentEl = document;\n"
+          + "documentEl.addEventListener = () => {};\n"
+          + "documentEl.createElement = () => ({value: '', textContent: ''});\n"
+          + "documentEl.getElementById('decision-filters').addEventListener = () => {};\n"
+          + "documentEl.getElementById('filter-pool').options = [{}];\n"
+          + "documentEl.getElementById('filter-pool').append = () => {};\n"
+          + "const {PANELS} = (() => {\n"
+          + _page_script("routing.html", until="\ncreatePanelRunner(")
+          + "\nreturn {PANELS};\n})();\n"
+          + r"""
+const now = Date.parse('2030-01-01T12:00:00Z');
+Date.now = () => now;
+const good = {
+  pools: [{pool: 'codex:a', label: 'Codex a'}],
+  recent: {
+    status: 'ok', reason: null, as_of: '2030-01-01T11:59:30Z', window_s: 86400, total: 2, unreadable: 0,
+    counts: {
+      brief: {total: 2, by_model: {'gpt-6.2-sol': 2}, by_pool: {'Codex a': 2}, by_account_chooser: {},
+        admission: {admitted: 2, forced: 0, deferred: 0, refused: 0, not_checked: 0, unknown: 0}, substitutions: 0, live: 0},
+      resolver: {total: 0, by_model: {}, by_pool: {}, by_account_chooser: {},
+        admission: {admitted: 0, forced: 0, deferred: 0, refused: 0, not_checked: 0, unknown: 0}, substitutions: 0, live: 0},
+    },
+    decisions: [
+      {task_id: 't1', ticket: 'agentic-machinery/machinery#2593', work_description: 'Authoring (write) on Machinery',
+        started_at: '2030-01-01T11:50:00Z', kind: 'write', role: 'author', model: 'gpt-6.2-sol', effort: 'high',
+        pool: 'codex:a', pool_label: 'Codex a', model_by: 'brief', account_by: 'helper',
+        admission: {state: 'admitted', reason: null}, status: 'done', live: false, substitution: null},
+      {task_id: null, ticket: null, work_description: 'Work description unavailable',
+        started_at: '2030-01-01T11:45:00Z', kind: 'read_only', role: null, model: 'gpt-6.2-sol', effort: 'high',
+        pool: null, pool_label: null, model_by: 'brief', account_by: null,
+        admission: {state: 'not_checked', reason: null}, status: 'done', live: false, substitution: null},
+    ],
+  },
+};
+const panel = PANELS[0];
+const firstFlow = panel.render(good);
+assert.match(firstFlow, /2 decisions started/);
+assert.match(document.getElementById('decisions-content').innerHTML, /Authoring \(write\) on Machinery/);
+assert.match(document.getElementById('decisions-content').innerHTML, /Work description unavailable/);
+
+// Pending response while good reading is 30s old (<= 90s): keeps the last good reading and still asks to retry.
+const pending = {pools: good.pools, recent: {status: 'pending', reason: 'task_records_being_read', as_of: good.recent.as_of}};
+const keptFlow = panel.render(pending);
+assert.match(keptFlow, /A newer scan is running; showing the last good reading/);
+assert.match(keptFlow, /2 decisions started/);
+assert.equal(panel.retry(pending), true);
+
+// Store fault (unknown) replaces the last good reading immediately.
+const fault = {pools: good.pools, recent: {status: 'unknown', reason: 'task_records_unreadable', as_of: good.recent.as_of}};
+const faultFlow = panel.render(fault);
+assert.match(faultFlow, /Recent decisions are unknown since 2030-01-01 11:59Z · task records unreadable/);
+assert.doesNotMatch(faultFlow, /2 decisions started/);
 """)

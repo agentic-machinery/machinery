@@ -68,6 +68,7 @@ from lu_machinery.telemetry import emit
 
 from . import account_logins, panel_values, subscriptions
 from . import delegate_router as delegate_api
+from .config import MonitorProjects, monitor_projects
 from .model_stats_rows import current_catalog_model_ids
 from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .monitor_context import production_context as production_context  # re-export: test monkeypatches
@@ -1023,20 +1024,68 @@ def _routing_status(record: Mapping[str, Any], *, now: datetime) -> tuple[str, b
     return ("running", True) if alive else ("zombie", False)
 
 
-def _routing_ticket(record: Mapping[str, Any], repos: Mapping[str, Any] | None) -> str | None:
-    """The card the task serves (``owner/repo#N``), only when the record is public; else None.
+def _routing_ticket(
+    record: Mapping[str, Any], repos: Mapping[str, Any] | None, monitor: MonitorProjects | None = None,
+) -> str | None:
+    """The card the task serves (``owner/repo#N``), only when the record is public and not hidden; else None.
 
     ``record_visibility`` is the one public/private rule telemetry uses: a private record, a private
     ticket source, a ticket outside a registered public repository, or an unreadable registry all
     withhold it. ``none`` (no card recorded) projects as None too.
     """
     ticket = emit.ticket_reference(record.get("ticket"))
-    if repos is None or ticket in (None, "none") or emit.record_visibility(record, repos) != emit.PUBLIC:
+    if repos is None or ticket is None or ticket == "none" or emit.record_visibility(record, repos) != emit.PUBLIC:
         return None
+    if monitor is not None:
+        slug = ticket.partition("#")[0].lower()
+        if slug in monitor.hidden_slugs:
+            return None
     return ticket
 
 
-def _routing_decision(record: Mapping[str, Any], *, now: datetime, repos: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+def _routing_project_name(
+    record: Mapping[str, Any], repos: Mapping[str, Any] | None, monitor: MonitorProjects | None,
+) -> str | None:
+    """Configured Monitor display name only for a confirmed public repository association."""
+    if repos is None or monitor is None or monitor.reason is not None or emit.record_visibility(record, repos) != emit.PUBLIC:
+        return None
+    repo_key = record.get("repo")
+    project = monitor.named.get(repo_key) if isinstance(repo_key, str) and repo_key not in monitor.hidden else None
+    active_slug = monitor.active_slugs.get(repo_key) if isinstance(repo_key, str) else None
+    repo = repos.get(repo_key) if isinstance(repo_key, str) else None
+    if project is None or repo is None or active_slug is None:
+        return None
+    if not any(isinstance(s, str) and s.lower() == active_slug for s in getattr(repo, "slugs", ())):
+        return None
+    return project.name
+
+
+def _routing_work_description(
+    *, kind: str, role: str | None, profile: str | None, risk: str | None,
+    project_name: str | None, ticket: str | None,
+) -> str:
+    """Safe plain-English description built from allowlisted fields only, or 'Work description unavailable'."""
+    if kind == "review":
+        if not (profile or risk or project_name or ticket):
+            return "Work description unavailable"
+        desc = f"{profile.capitalize()} review" if profile else "Review"
+        if risk:
+            desc += f" ({risk} risk)"
+        return f"{desc} for {project_name}" if project_name else desc
+    mode_word = "write" if kind == "write" else "read-only"
+    if role:
+        desc = f"{role.replace('_', ' ').capitalize()} ({mode_word})"
+        return f"{desc} on {project_name}" if project_name else desc
+    lead = "Write work" if kind == "write" else "Read-only work"
+    if project_name:
+        return f"{lead} on {project_name}"
+    return f"{lead} for {ticket}" if ticket else "Work description unavailable"
+
+
+def _routing_decision(
+    record: Mapping[str, Any], *, now: datetime, repos: Mapping[str, Any] | None = None,
+    monitor: MonitorProjects | None = None,
+) -> dict[str, Any] | None:
     """One allowlisted row, or None outside the window; raises ``_RoutingMalformed`` for an unreadable record.
 
     Rows carry ids, labels, model names and fixed words only, never paths, prompts or free text.
@@ -1061,15 +1110,25 @@ def _routing_decision(record: Mapping[str, Any], *, now: datetime, repos: Mappin
     model = panel_values.model(record.get("model"))
     pool = _routing_pool(record, refusal, cli_record)
     status, live = _routing_status(record, now=now)
-    risk = record.get("review_risk")
+    raw_risk = record.get("review_risk")
+    kind = "review" if review else "write" if write else "read_only"
+    role = panel_values.choice(record.get("research_role"), _ROUTING_ROLES)
+    profile = panel_values.choice(record.get("review_profile"), _ROUTING_PROFILES) if review else None
+    risk = raw_risk if review and isinstance(raw_risk, str) and raw_risk in _ROUTING_RISKS else None
+    ticket = _routing_ticket(record, repos, monitor)
+    project_name = _routing_project_name(record, repos, monitor)
     return {
         "task_id": panel_values.task_reference(raw_id),  # None: withheld by the public task-reference policy
-        "ticket": _routing_ticket(record, repos),  # the card in words; None: none recorded or not public
+        "ticket": ticket,  # the card in words; None: none recorded or not public
+        "project_name": project_name,  # configured public display name only for confirmed work associations
+        "work_description": _routing_work_description(
+            kind=kind, role=role, profile=profile, risk=risk, project_name=project_name, ticket=ticket,
+        ),
         "started_at": _routing_iso_z(started),
-        "kind": "review" if review else "write" if write else "read_only",
-        "role": panel_values.choice(record.get("research_role"), _ROUTING_ROLES),
-        "profile": panel_values.choice(record.get("review_profile"), _ROUTING_PROFILES) if review else None,
-        "risk": risk if review and isinstance(risk, str) and risk in _ROUTING_RISKS else None,
+        "kind": kind,
+        "role": role,
+        "profile": profile,
+        "risk": risk,
         "author_model": panel_values.model(record.get("review_author_model")) if review else None,
         "model": model,
         "effort": panel_values.choice(record.get("effort"), VALID_CODEX_EFFORTS),
@@ -1112,6 +1171,18 @@ def _routing_listing(tasks_dir: Path) -> tuple[list[Path], str | None]:
         return [], "task_records_unreadable"
 
 
+def _routing_store_fault(tasks_dir: Path) -> str | None:
+    """Fast per-request readability probe for the task store."""
+    try:
+        with os.scandir(tasks_dir) as entries:
+            next(entries, None)
+        return None
+    except FileNotFoundError:
+        return "task_records_missing"
+    except OSError:
+        return "task_records_unreadable"
+
+
 def routing_decisions(ctx: MonitorContext | None = None) -> dict[str, Any]:
     """Every dispatch and review decision started in the last day.
 
@@ -1130,6 +1201,10 @@ def routing_decisions(ctx: MonitorContext | None = None) -> dict[str, Any]:
         repos: Mapping[str, Any] | None = emit.load_fleet_repos()  # once per scan, not per record
     except Exception:  # an unreadable registry withholds tickets; the rows stay readable
         repos = None
+    try:
+        monitor: MonitorProjects | None = monitor_projects()
+    except Exception:
+        monitor = None
     rows: list[dict[str, Any]] = []
     unreadable = 0
     for path in candidates:
@@ -1143,7 +1218,7 @@ def routing_decisions(ctx: MonitorContext | None = None) -> dict[str, Any]:
             record = read_cached_task_record(path, tasks_dir=tasks_dir, display_unknown_schema=True, retain=False)
             if record is None:
                 continue  # a foreign file in the store, not a task record
-            row = _routing_decision(record, now=now, repos=repos)
+            row = _routing_decision(record, now=now, repos=repos, monitor=monitor)
         except (OSError, ValueError, TypeError, OverflowError, RecursionError):
             unreadable += 1
             continue
@@ -2876,28 +2951,28 @@ async def runtime_routing(ctx: MonitorContext = Depends(get_ctx)) -> JSONRespons
     """How work was routed: the last day's dispatch and review decisions, with per-lane counts.
 
     ``recent`` is one scan of the task records, served stale-while-revalidate.
-    The store is listed on every request, and a listing fault makes ``recent``
-    unknown even when a scan is cached. Before the deadline the request does no
-    I/O: the store's path and the cache key come from the context alone. Listing
-    the store and the scan run in one task under one deadline (routes answer
-    within 1 s): past it, ``recent`` is ``pending`` and that task runs on, so a
-    late listing still stores its scan. A result that is not a reading (unknown
-    or pending) carries no counts, and its ``as_of`` is the time of the last
-    stored reading (None when there is none). A reading's ``age_s`` and ``X-Snapshot-Age-S`` count from the
-    scan's own ``as_of``. Rows carry task references, catalog models, pool labels
-    and fixed words only: no paths, prompts or credentials.
+    Store readability is probed on every request, and a listing fault makes
+    ``recent`` unknown at once even when a scan is cached. While a newer scan
+    runs, a stored good reading within ``ROUTING_STALE_AFTER_S`` (90 s) stays
+    served with its true age; past that bound, or before any reading exists,
+    ``recent`` answers ``pending`` while the scan runs on. A result that is not
+    a reading (unknown or pending) carries no counts, and its ``as_of`` is the
+    time of the last stored reading (None when there is none). A reading's
+    ``age_s`` and ``X-Snapshot-Age-S`` count from the scan's own ``as_of``.
+    Rows carry task references, catalog models, pool labels and fixed words
+    only: no paths, prompts or credentials.
     """
-    # Path arithmetic only (no resolve): the deadline bounds every filesystem step, and a pending
-    # answer can always find the last stored reading.
     tasks_dir = delegate_api._tasks_dir(ctx)
     key = f"runtime-routing-decisions{ctx_cache_scope(ctx)}"
 
+    store_ok = False
+
     async def read() -> tuple[dict[str, Any], bool]:
-        # The listing and the scan run in this one task. Past the deadline it runs on: a listing
-        # that finishes late still starts the shared scan, which stores its value.
-        _, store_fault = await asyncio.to_thread(_routing_listing, tasks_dir)
+        nonlocal store_ok
+        store_fault = await asyncio.to_thread(_routing_store_fault, tasks_dir)
         if store_fault is not None:
             return {"status": "unknown", "reason": store_fault}, False
+        store_ok = True
         value, _, stored = await cache_read_swr(
             key, ROUTING_TTL_S, functools.partial(routing_decisions, ctx),
             storable=lambda value: value.get("status") in {"ok", "partial"},
@@ -2909,7 +2984,18 @@ async def runtime_routing(ctx: MonitorContext = Depends(get_ctx)) -> JSONRespons
     try:
         decisions, stored = await asyncio.wait_for(asyncio.shield(task), ROUTING_WAIT_S)
     except TimeoutError:
-        decisions, stored = {"status": "pending", "reason": "task_records_being_read"}, False
+        last = cache_get_stored(key) if store_ok else None
+        last_val = last[0] if last is not None and isinstance(last[0], dict) else None
+        last_scanned = _routing_started(last_val.get("as_of")) if last_val is not None else None
+        if (
+            last_val is not None
+            and last_val.get("status") in {"ok", "partial"}
+            and last_scanned is not None
+            and (datetime.now(UTC) - last_scanned).total_seconds() <= ROUTING_STALE_AFTER_S
+        ):
+            decisions, stored = last_val, True
+        else:
+            decisions, stored = {"status": "pending", "reason": "task_records_being_read"}, False
     if not stored:
         # Not a reading: "unknown since" the last stored reading, never since this attempt.
         last = cache_get_stored(key)

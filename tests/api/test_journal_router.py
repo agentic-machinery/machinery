@@ -1147,7 +1147,7 @@ assert.equal(M.ownerWaitClocks(empty, now).state, 'fresh');
 for (const malformed of [
   {...data, items: []},
   {...data, as_of: '2026-02-31T08:59:40Z'},
-  {...data, as_of: '2026-11-30T09:00:01Z'},
+  {...data, as_of: '2026-11-30T09:00:06Z'},
   {...data, items: [{...item, since: '2026-11-30T08:59:41Z'}]},
   {...data, items: [{...item, resolved_at: data.as_of}]},
 ]) assert.equal(M.ownerWaitReading(makeReading({data: malformed})).state, 'invalid');
@@ -1164,6 +1164,45 @@ assert.doesNotMatch(html, /<img|<i>|javascript:/);
 assert.match(html, /Approve &lt;img src=x onerror=alert\(1\)&gt;/);
 assert.match(html, /since 2026-11-30 08:18Z/);
 assert.match(html, /Blocks<\/b> · C-0002, <a href="https:\/\/github\.com\/fixture\/machinery\/issues\/12">machinery#12<\/a>, x#1, 2 private/);
+"""
+    )
+    subprocess.run(["node", "-e", node_code], check=True, timeout=15)
+
+
+def test_owner_waits_accepts_cached_http_date_lag_without_understating_expiry_age() -> None:
+    """Defect class: Uvicorn cached HTTP Date header lags as_of causing false invalid banner or understated expiry age."""
+    dashboards = Path(journal_router.__file__).with_name("dashboards")
+    node_code = (
+        "const assert = require('node:assert/strict');\n"
+        f"const M = require({json.dumps(str(dashboards / 'machinery.js'))});\n"
+        r"""
+const dateMs = Date.parse('2026-12-15T11:03:01Z');
+const item = {
+  id: 'C-11101', lane: 'cto', what: 'Choose an option',
+  since: '2026-12-15T09:27:17Z', blocks: {items: [], public: [], private_count: 0}, resolved_at: null,
+};
+const make = (asOf, overrides = {}) => ({
+  data: {response_schema_version: 'owner_waits.v1', availability: 'available', as_of: asOf, total: 1, items: [item]},
+  state: 'fresh', receivedAt: dateMs, ageHeader: '0', boundHeader: '60',
+  dateHeader: new Date(dateMs).toUTCString(), ...overrides,
+});
+// Observed live failure: Date 11:03:01, as_of 11:03:02.830 (+1.83 s). Must accept with non-negative age.
+const lagged = M.ownerWaitReading(make('2026-12-15T11:03:02.830Z'));
+assert.equal(lagged.state, undefined);
+assert.deepEqual(M.ownerWaitClocks(lagged, dateMs), {state: 'fresh', sourceAge: 0});
+// Age must never be understated near the 60 s expiry bound: at +58 s and +60 s elapsed it is source-stale.
+assert.equal(M.ownerWaitClocks(lagged, dateMs + 58_000).state, 'source-stale');
+assert.equal(M.ownerWaitClocks(lagged, dateMs + 60_000).state, 'source-stale');
+assert.equal(M.ownerWaitClocks(lagged, dateMs + 60_000).sourceAge, 60);
+// Near-expiry reading whose Date could have lagged up to the skew bound must not slip past expiry.
+const nearExpiry = M.ownerWaitReading(make('2026-12-15T11:02:04Z'));
+assert.equal(M.ownerWaitClocks(nearExpiry, dateMs).state, 'source-stale');
+// Boundary at +5 s is accepted and expires once 60 s elapse; > 5 s in the future is refused.
+const atEdge = M.ownerWaitReading(make('2026-12-15T11:03:06.000Z'));
+assert.deepEqual(M.ownerWaitClocks(atEdge, dateMs), {state: 'fresh', sourceAge: 0});
+assert.equal(M.ownerWaitClocks(atEdge, dateMs + 60_001).state, 'source-stale');
+assert.equal(M.ownerWaitReading(make('2026-12-15T11:03:06.001Z')).state, 'invalid');
+assert.equal(M.ownerWaitReading(make('2026-12-15T11:03:11.000Z')).state, 'invalid');
 """
     )
     subprocess.run(["node", "-e", node_code], check=True, timeout=15)
