@@ -1107,46 +1107,8 @@ def test_unsubscribe_refuses_unknown_and_stops_future_fanout(tmp_path: Path, cap
         assert 'grok' in service.get_channel('cleanup').subscribers
 
 
-def _ready_for_test(service, tmp_path, monkeypatch):
-    from lu_machinery.fleet_comms import authority
-    from lu_machinery.fleet_comms.authority import CTOReady, CTORequest
-
-    cgroup = tmp_path / "cgroup"
-    cgroup.write_text("0::/lu.slice/lu-driver.slice/lu-driver-claude-epics-05592eda-1b2c-4d3e-8f4a-5b6c7d8e9f01.scope\n")
-    monkeypatch.setattr(authority, "_SELF_CGROUP", cgroup)
-    request = CTORequest("epic:9999", 7, "1" * 64, "before", "claude", "codex")
-    message = service.publish_cto_request(request, reason="routine")
-    return CTOReady(request, message.message_id, "a" * 64)
-
-
-@pytest.mark.parametrize("prior", ["queued", "running", "excluded"])
-def test_second_ready_cannot_retire_consumer_or_obscure_open_transfer(tmp_path, prior, monkeypatch):
-    """A later generation must not create two open transfers while the first awaits reconciliation."""
-    from lu_machinery.fleet_comms.authority import CTOReady, CTORequest, cto_transfer_projection
-
-    with AuthorityService(root=_root(tmp_path)) as service:
-        ready = _ready_for_test(service, tmp_path, monkeypatch)
-        did = service._publish_cto_ready(ready)
-        if prior != "queued":
-            service._consume_cto_ready(
-                ready, did, worker="supervisor:source", generation_digest=ready.request.lease_digest,
-                lease_seconds=60, now=None, outcome="accept",
-            )
-        if prior == "excluded":
-            service.hold_cto_ready(did, "reconciliation", exclude=True)
-        assert service._publish_cto_ready(ready) == did
-        request = CTORequest(ready.request.stream, 8, "2" * 64, "after", "codex", "claude")
-        message = service.publish_cto_request(request, reason="next")
-        following = CTOReady(request, message.message_id, "b" * 64)
-        with pytest.raises(AuthorityServiceError, match="CTO_ROLLOVER_ALREADY_PENDING"):
-            service._publish_cto_ready(following)
-        assert service.cto_ready_id(following) is None
-        assert cto_transfer_projection(service.store.connection, request.stream)["delivery_id"] == did
-        assert service.claim_next_delivery("claude-cto", request.consumer).delivery.lease_owner == request.consumer
-
-
-def test_retired_consumer_cannot_ack(tmp_path, monkeypatch, capsys):
-    """Interrupted third attempts retain history, a fresh fence and one durable effect after replay."""
+def test_expired_cto_consumer_cannot_ack_or_repeat_recorded_effect(tmp_path, monkeypatch, capsys):
+    """An expired claim retains history and one durable effect on a fresh fence."""
     from datetime import UTC, datetime, timedelta
 
     from lu_machinery.fleet_comms import authority
@@ -1160,24 +1122,25 @@ def test_retired_consumer_cannot_ack(tmp_path, monkeypatch, capsys):
         for index in range(3):
             service.publish_message(sender="writer", recipients=("claude-cto",), body=str(index))
             clock += timedelta(seconds=1)
-        for _ in range(2):
-            first = service.claim_next_delivery("claude-cto", old, lease_seconds=1)
-            clock += timedelta(seconds=2)
-        held = service.claim_next_delivery("claude-cto", old)
+        first = service.claim_next_delivery("claude-cto", old, lease_seconds=1)
+        clock += timedelta(seconds=2)
+        held = service.claim_next_delivery("claude-cto", old, lease_seconds=1)
         another = service.claim_next_delivery("claude-cto", old)
         unrelated = service.claim_next_delivery("claude-cto", "third-party")
         did = held.delivery.delivery_id
-        assert first.delivery.delivery_id == did and held.delivery.attempt_count == 3
+        # These historical rows survive upgrades. They confer no authority
+        # over a new claim, the effect receipt or its acknowledgment.
+        with service._write_transaction():
+            service._insert_idempotency_tx("cto-ready", "old-key", _sha("old"), did)
+            service._insert_idempotency_tx("cto-bound", did, _sha("old"), "old-key")
+            service._insert_idempotency_tx("cto-retired", new, _sha("old"), did)
+        assert first.delivery.delivery_id == did and held.delivery.attempt_count == 2
         assert main(["deliveries", "effect", did, "--worker-id", old, "--fence-token", str(held.fence_token),
                      "--sha256", _sha("applied")]) == 0
         capsys.readouterr()
-        ready = _ready_for_test(service, tmp_path, monkeypatch)
-        service._publish_cto_ready(ready)
-        assert service.get_delivery(another.delivery.delivery_id).attempt_count == 0
+        clock += timedelta(seconds=2)
+        assert service.get_delivery(another.delivery.delivery_id) == another.delivery
         assert service.get_delivery(unrelated.delivery.delivery_id) == unrelated.delivery
-        assert service.get_delivery(did).attempt_count == 2
-        with pytest.raises(AuthorityStaleLeaseError):
-            service.claim_next_delivery("claude-cto", old)
         for operation in (service.read_delivery_body, service.acknowledge_delivery, service.cto_effect):
             with pytest.raises(AuthorityStaleLeaseError):
                 operation(did, worker_id=old, fence_token=held.fence_token)
@@ -1190,42 +1153,12 @@ def test_retired_consumer_cannot_ack(tmp_path, monkeypatch, capsys):
         assert json.loads(capsys.readouterr().out)["effect_sha256"] == _sha("applied")
         with pytest.raises(AuthorityServiceError, match="different_payload"):
             service.cto_effect(did, worker_id=new, fence_token=received["fence_token"], digest=_sha("other"))
-        service.acknowledge_delivery(did, worker_id=new, fence_token=received["fence_token"])
         with pytest.raises(AuthorityStaleLeaseError):
             service.acknowledge_delivery(did, worker_id=old, fence_token=held.fence_token)
+        done = service.acknowledge_delivery(did, worker_id=new, fence_token=received["fence_token"])
+        assert service.acknowledge_delivery(did, worker_id=old, fence_token=held.fence_token) == done
+        with pytest.raises(AuthorityStaleLeaseError, match="terminalization_conflict"):
+            service.acknowledge_delivery(did, worker_id=old, fence_token=held.fence_token, acknowledgment=b"conflict")
         assert [r[0] for r in service.store.connection.execute(
             "SELECT state FROM authority_delivery_attempts WHERE delivery_id=? ORDER BY fence_token", (did,),
-        )] == ["reclaimed"] * 3 + ["acknowledged"]
-
-
-def test_directed_hold_preserves_original_consumption(tmp_path, monkeypatch):
-    """A long hold cannot exhaust, expire, replace or lose predecessor consumption."""
-    from datetime import UTC, datetime, timedelta
-
-    from lu_machinery.fleet_comms import authority
-
-    clock = datetime(2030, 1, 1, tzinfo=UTC)
-    monkeypatch.setattr(authority, "_utc_now", lambda: clock)
-    with AuthorityService(root=_root(tmp_path)) as service:
-        ready = _ready_for_test(service, tmp_path, monkeypatch)
-        did = service._publish_cto_ready(ready)
-        for _ in range(5):
-            running = service._consume_cto_ready(
-                ready, did, worker="supervisor:source", generation_digest=ready.request.lease_digest,
-                lease_seconds=60, now=None, outcome="accept",
-            )
-            assert running.deadline_at is None
-            service.hold_cto_ready(did, "pause")
-            clock += timedelta(days=2)
-            service.reclaim_expired_deliveries(recipient=running.recipient)
-            service.expire_undelivered()
-            assert service.get_delivery(did).state == "queued"
-            assert service.supervisory_delivery_status(did) == "live_driver_consumed"
-            assert service.cto_consumed(did) and service.cto_ready_id(ready) == did
-            assert service.claim_next_delivery(running.recipient, "other") is None
-        assert service.store.connection.execute(
-            "SELECT COUNT(*) FROM comms_messages WHERE kind='cto-handoff-hold'"
-        ).fetchone()[0] == 1
-        assert service.store.connection.execute(
-            "SELECT COUNT(*) FROM authority_delivery_attempts WHERE delivery_id=?", (did,)
-        ).fetchone()[0] == 5
+        )] == ["reclaimed"] * 2 + ["acknowledged"]

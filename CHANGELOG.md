@@ -9,6 +9,36 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.127"></a>
+## [0.1.127] - 2026-12-15
+
+### Added
+
+- Unify PR round identity, separate content acceptance, and fold detail tables ([#2816](https://github.com/agentic-machinery/machinery/pull/2816))
+- Daily brief endpoint and Morning edition home ([#2834](https://github.com/agentic-machinery/machinery/pull/2834))
+- Plain words on Telemetry, Releases, Retros, Projects, Fleet and Comms ([#2833](https://github.com/agentic-machinery/machinery/pull/2833))
+- Shared palette, reviewer precision, machinery history limits, and home 24h journal ([#2843](https://github.com/agentic-machinery/machinery/pull/2843))
+
+### Changed
+
+- Telemetry: separate work failures from refused starts and reporting faults ([#2819](https://github.com/agentic-machinery/machinery/pull/2819))
+- Rank limits soonest-first, align quota pages, keep routing reading, fix owner-wait Date lag ([#2821](https://github.com/agentic-machinery/machinery/pull/2821))
+- Projects: named projects first, 24h landed work, blocker titles, ready list, and explicit history gaps ([#2828](https://github.com/agentic-machinery/machinery/pull/2828))
+- Lead Fleet with active workers and Comms with unresolved deliveries ([#2830](https://github.com/agentic-machinery/machinery/pull/2830))
+- Switch progress and orientation off the Work API ([#2836](https://github.com/agentic-machinery/machinery/pull/2836))
+
+### Fixed
+
+- Force non-interactive cleanup in Semgrep check script ([#2818](https://github.com/agentic-machinery/machinery/pull/2818))
+- Fix filtered leaders, failed-period clearing, reviewed_prs, and refusal labels ([#2822](https://github.com/agentic-machinery/machinery/pull/2822))
+- Bound ownership memory and isolate unreadable PR heads ([#2826](https://github.com/agentic-machinery/machinery/pull/2826))
+- Reload operating settings and apply the configured handoff limit ([#2814](https://github.com/agentic-machinery/machinery/pull/2814))
+- Allow four concurrent coordinator turns ([#2832](https://github.com/agentic-machinery/machinery/pull/2832))
+- Place eligible work against peer capacity and restore review bindings ([#2835](https://github.com/agentic-machinery/machinery/pull/2835))
+- Keep worker outcomes across additive host updates ([#2838](https://github.com/agentic-machinery/machinery/pull/2838))
+- Keep idle TLS clients from blocking the credential test and explain fetch refusals ([#2839](https://github.com/agentic-machinery/machinery/pull/2839))
+- Keep contract canaries on the candidate server ([#2844](https://github.com/agentic-machinery/machinery/pull/2844))
+
 <a id="v0.1.126"></a>
 ## [0.1.126] - 2026-12-15
 
@@ -2993,7 +3023,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.126...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.127...HEAD
+[0.1.127]: https://github.com/agentic-machinery/machinery/compare/v0.1.126...v0.1.127
 [0.1.126]: https://github.com/agentic-machinery/machinery/compare/v0.1.125...v0.1.126
 [0.1.125]: https://github.com/agentic-machinery/machinery/compare/v0.1.124...v0.1.125
 [0.1.124]: https://github.com/agentic-machinery/machinery/compare/v0.1.123...v0.1.124

@@ -203,13 +203,12 @@ RESTART_HINT=""
 [ -n "${SESSION_EPIC:-}" ] && RESTART_HINT=" (./start-claude-driver.sh --epic ${SESSION_EPIC})"
 LANE_NAME=""
 CTO_SEAT=0
-# Only the keeper restarts the CTO seat: context_guard.py skips its lane, so no
-# component acts on a lane handoff or a HANDOFF-DONE line this hook asks for.
+# The service owns CTO restarts. Keep the tracker current while waiting for a request.
 [ "${SESSION_SEAT:-}" = cto ] && [ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ] && CTO_SEAT=1
 [ "$CTO_SEAT" = 0 ] && [ "$ROLLOVER_MODE" = "operator_restart" ] && [ "$PCT" -ge "$TIER2_PCT" ] \
   && LANE_NAME=$(context_driver_lane_name "$PROJECT_DIR")
 if [ "$CTO_SEAT" = 1 ]; then
-  MSG="Context is at ${CONTEXT_FACT}. Only the keeper restarts the CTO seat, and the handover starts with its request. Bring the tracker up to date and keep working in small steps. Do not prepare a rollover or announce a handoff without that request. The cto skill's references/claude.md, section Protect your context, says what to do when none has arrived."
+  MSG="Context is at ${CONTEXT_FACT}. The keeper requests a handover by ordinary mail. The service restarts the CTO. Bring the tracker up to date and keep working in small steps. Do not prepare a rollover or announce a handoff without that request. The cto skill's references/claude.md, section Protect your context, says what to do when none has arrived."
 elif [ -n "$LANE_NAME" ] && [ "$PCT" -ge "$TIER3_PCT" ]; then
   MSG=$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
     "EMERGENCY: Context is at ${CONTEXT_FACT}. The profile's final rollover tier is ${TIER3_PCT}%: this session is the guard-managed driver lane ${LANE_NAME}, so it finishes its handoff and the context guard restarts it. No operator restarts it." \

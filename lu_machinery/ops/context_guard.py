@@ -147,7 +147,7 @@ DRIVER_SCOPE_RE = re.compile(r"/lu\.slice/lu-driver\.slice/(lu-[A-Za-z0-9_.:-]+\
 # ``systemctl is-active`` states: a scope in either set has a definite answer; anything else is unknown.
 SCOPE_GONE_STATES = frozenset({"inactive", "failed"})
 SCOPE_LIVE_STATES = frozenset({"active", "activating", "deactivating", "reloading", "refreshing", "maintenance"})
-# The launcher's single-instance refusal (host-local ``lu-start-cto``): exit 3 and this line. rc 3 alone
+# A lane launcher's single-instance refusal: exit 3 and this line. rc 3 alone
 # is not enough, since the repository launchers also exit 3 for interpreter and git-metadata failures.
 SINGLE_INSTANCE_RC = 3
 SINGLE_INSTANCE_REFUSAL_RE = re.compile(r"refused: .*process is still running")
@@ -712,9 +712,9 @@ class Guard:
     # ---- one lane ------------------------------------------------------
     def tick(self, lane: Lane, st: dict[str, Any]) -> None:
         if lane.restart_owner == "keeper":
-            # Drop a pending legacy handoff so it cannot inhibit keeper wakes.
+            # Keep the legacy registry spelling. Only the service restarts the CTO.
             st.pop(lane.session, None)
-            self.log(f"{lane.name}: restart owned by keeper")
+            self.log(f"{lane.name}: restart owned by {'service' if lane.session == 'cto' else 'keeper'}")
             return
         s = st.setdefault(lane.session, {"phase": "watch"})
         s.setdefault("watch_since", iso(self.now()))

@@ -62,7 +62,7 @@ fi
 HANDOFF_AGENT="${SESSION_HANDOFF_AGENT:-claude}"
 case "$HANDOFF_AGENT" in
   claude|claude-*)
-    if [ -n "$STDIN_JSON" ]; then
+    if [ "${SESSION_SEAT:-}" != cto ] && [ -n "$STDIN_JSON" ]; then
       SESSION_ID=$(printf '%s' "$STDIN_JSON" | jq -r '.session_id // empty' 2>/dev/null)
       if [ -n "$SESSION_ID" ]; then
         # CANONICAL_ROOT derived once at the top of this hook (F001 r5).

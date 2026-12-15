@@ -542,3 +542,40 @@ def test_duplicate_owner_ask_across_lanes_is_not_listed_twice(tracker_db, capsys
     assert [(row["id"], row["lane"]) for row in json.loads(capsys.readouterr().out)["items"]] == [
         (first, "cto"), (other.out.strip(), "curriculum-upgrade"),
     ]
+
+@pytest.mark.parametrize("limit", [4000, 317])
+def test_oversize_cto_note_refused_before_superseding_previous_note(tmp_path, monkeypatch, limit, caplog):
+    """Count characters, keep the validated limit on reload and leave other lanes alone."""
+    from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigOverrideError, load_config
+
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(tmp_path))
+    path = tmp_path / "driver_lanes.json"
+    if limit != 4000:
+        path.write_text(json.dumps({"cto_note_max_chars": limit}))
+    conn = MagicMock()
+    conn.execute.return_value.fetchone.return_value = {"id": "C-1"}
+
+    def add(size, lane="cto", kind="handoff_note"):
+        return tracker.add(conn, lane=lane, kind=kind, owner="fixture", statement="é" * size)
+
+    assert add(limit) == "C-1"
+    if limit != 4000:
+        path.write_text('{"cto_note_max_chars": 0}')
+        with pytest.raises(ConfigOverrideError, match="cto_note_max_chars"):
+            load_config(path.name)
+        assert add(limit) == "C-1"
+        assert path.name in caplog.text and "cto_note_max_chars" in caplog.text
+    conn.reset_mock()
+    with pytest.raises(ValueError, match=f"{limit} characters.*background and parked work.*issue"):
+        add(limit + 1)
+    conn.execute.assert_not_called()
+    assert add(limit + 1, lane="infra") == add(limit + 1, kind="goal") == "C-1"
+
+
+def test_invalid_cold_limit_refuses_only_cto_handoff_writes(tmp_path, monkeypatch):
+    from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigOverrideError
+
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(tmp_path))
+    (tmp_path / "driver_lanes.json").write_text('{"cto_note_max_chars": true}')
+    with pytest.raises(ConfigOverrideError, match="cto_note_max_chars"):
+        tracker.add(MagicMock(), lane="cto", kind="handoff_note", owner="fixture", statement="x")

@@ -973,8 +973,7 @@ Latest next action: ${fields[6]}"
 # sessions (CF review on #6414 finding 1).
 GATE_AGENT="$HANDOFF_AGENT"
 if [ "$_SS_CODEX_CTO" = 1 ]; then
-  # Bind the official identity under PR 2's lease/capsule checks before the
-  # gate can touch a native thread lease.
+  # Bind the native session to this launcher claim before the startup gate.
   if ! CTO_INBOX_WORKER=$(printf '%s' "$STDIN_JSON" | run_bounded 3 "${PROJECT_PYTHON_COMMAND[@]}" \
     -m lu_machinery.driver_state codex-cto-identity SessionStart --bind); then
     _codex_cto_stop native_identity_or_lease_unverified
@@ -994,17 +993,14 @@ fi
 [ -n "$OBSERVED_MODEL" ] && GATE_ARGS+=(--observed-model "$OBSERVED_MODEL")
 [ -n "$AGENT_TYPE" ] && GATE_ARGS+=(--agent-type "$AGENT_TYPE")
 [ -n "$REQUESTED_PROFILE_ID" ] && GATE_ARGS+=(--profile-id "$REQUESTED_PROFILE_ID")
-case "$GATE_AGENT" in
-  claude|claude-*) GATE_ARGS+=(--claim-lease) ;;
-esac
-if [ "$_SS_CODEX_CTO" = 1 ]; then
-  GATE_ARGS+=(--claim-lease --detect --cto-target codex)
-elif [ "$CODEX_NORMAL_TASK" = "0" ] && [ -z "$HANDOFF_CONTEXT" ]; then
-  GATE_ARGS+=(--detect)
-  if [ "${SESSION_SEAT:-}" = cto ] && [ "${SESSION_STREAM_HARNESS:-}" = claude-code ] \
-    && [ -n "$WORKSPACE_PROJECT" ] && [ "$SOURCE" = startup ]; then
-    GATE_ARGS+=(--cto-target claude)
-  fi
+# The launcher holds the CTO stream. Its native identity binds to the
+# launcher capsule, independently of other lanes' rollover state.
+if [ "$_SS_CODEX_CTO" != 1 ] && ! { [ "${SESSION_SEAT:-}" = cto ] && [ "${SESSION_STREAM_HARNESS:-}" = claude-code ] \
+  && [ -n "$WORKSPACE_PROJECT" ]; }; then
+  case "$GATE_AGENT" in
+    claude|claude-*) GATE_ARGS+=(--claim-lease) ;;
+  esac
+  if [ "$CODEX_NORMAL_TASK" = "0" ] && [ -z "$HANDOFF_CONTEXT" ]; then GATE_ARGS+=(--detect); fi
 fi
 if [ ${#TASK_FAMILY_ARGS[@]} -gt 0 ]; then
   GATE_ARGS+=("${TASK_FAMILY_ARGS[@]}")
@@ -1046,18 +1042,11 @@ if [ "$GATE_RC" -eq 0 ] && [ -n "$GATE_JSON" ]; then
 fi
 
 if [ "$_SS_CODEX_CTO" = 1 ]; then
-  if [[ "${GATE_FIELDS[11]:-}" =~ ^ERROR:\ (CTO_ROLLOVER_[A-Z_]+)\.\ Stop\.$ ]]; then
-    _codex_cto_stop "${BASH_REMATCH[1]}"
-  fi
   if [ "$GATE_RC" -ne 0 ] || [ "${GATE_FIELDS[0]:-}" != ok ] || [ "${GATE_FIELDS[2]:-}" != ok ] \
-    || [ "${GATE_FIELDS[4]:-}" != ok ] || [ "${GATE_FIELDS[6]:-}" != ok ] \
-    || [ "${GATE_FIELDS[10]:-}" != ok ] || [ "$SESSION_EPIC_VALID" != 1 ]; then
+    || [ "${GATE_FIELDS[4]:-}" != ok ] || [ "${GATE_FIELDS[6]:-}" != skipped ] \
+    || [ "${GATE_FIELDS[10]:-}" != skipped ] || [ "$SESSION_EPIC_VALID" != 1 ]; then
     _codex_cto_stop startup_gate_unverified
   fi
-  case "${GATE_FIELDS[12]:-}" in
-    none|directed) ;;
-    *) _codex_cto_stop startup_gate_unverified ;;
-  esac
 fi
 
 GATE_DETECT_STATUS=""
@@ -1260,7 +1249,7 @@ if [ -n "${SESSION_EPIC:-}" ] && [ "$SESSION_EPIC_VALID" = "1" ] && [ "${SESSION
   # start-claude-cto.sh: the combined CTO and cross-epic lead holds the
   # epics lease, but it is not that lane's driver (#12496).
   EPIC_BANNER="CTO SEAT: combined CTO and cross-epic lead on the ${SESSION_EPIC} lease (binding — from the launch command).
-Rollover namespace: ${HANDOFF_AGENT}. Entry point: the cto skill. State: lu-driver-state render --lane cto
+The cto skill governs service restarts. State: lu-driver-state render --lane cto
 and lu-driver-state check --lane cto (the driver-state database is the CTO state).
 $(context_handoff_authority "$HANDOFF_NOTE_LANE")"
 elif [ -n "${SESSION_EPIC:-}" ] && [ "$SESSION_EPIC_VALID" = "1" ]; then
@@ -1523,11 +1512,7 @@ if [ "$_SS_CODEX_CTO" = 1 ]; then
   CONTEXT="CODEX CTO STARTUP VERIFIED
 Native SessionStart ID $SESSION_ID. Profile native_codex_cto. Lease $SESSION_STREAM_ID generation $SESSION_STREAM_GENERATION.
 Fleet recipient claude-cto. Set LU_INBOX_WORKER=$CTO_INBOX_WORKER for each registered inbox or tracker invocation.
-Load .agents/skills/cto/SKILL.md. Run lu-driver-state render --lane cto, check --lane cto and show the newest handoff_note by ID. Read the CTO board and Fleet plane. Check stream membership, Monitor projects and milestones, and GitHub issues and PRs as directed there."
-  if [ "$GATE_DETECT_STATUS" = directed ]; then
-    CONTEXT="$GATE_DETECT_CONTEXT
-$CONTEXT"
-  fi
+Load .agents/skills/cto/SKILL.md. Run lu-driver-state render --lane cto, check --lane cto and show the newest handoff_note if present. List all live and just-settled CTO tasks. Read the CTO board and Fleet plane. Check stream membership, Monitor projects and milestones, and GitHub issues and PRs as directed there."
   _session_start_add_snapshot cto "$_SS_CODEX_CTO"
 elif [ -n "$_SS_CLAUDE_SEAT" ] && [ "${SESSION_EPIC_VALID:-0}" = "1" ]; then
   _session_start_add_snapshot "$_SS_CLAUDE_SEAT"

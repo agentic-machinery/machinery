@@ -166,8 +166,7 @@ TEMPLATE = f"""{MANAGED_BEGIN}
 
 ## Database authority
 - First run `lu-driver-state render --lane {{state_lane}}`, then `lu-driver-state check --lane {{state_lane}}` on startup and after compaction or doubt.
-- Read the newest full-content DB `handoff_note` as authority for goals, tasks, decisions and handoff state.
-- For each handoff, write exactly one full-content DB `handoff_note` with rollover/lineage IDs, full live task IDs/run nonces, open order message IDs, PR heads and the next three actions. A temporary path or markdown content cannot substitute.
+{{continuity}}
 - Keep only pinned provider/stream facts and render instructions here; record mutable state in the database.
 
 ## Hard rules
@@ -189,6 +188,16 @@ def render_managed_block(*, epic: str | None, is_cto: bool, state_lane: str | No
     return TEMPLATE.format(
         epic=epic_label,
         seat=seat,
+        continuity=(
+            "- Read the newest `handoff_note` if present. Inventory all live and just-settled CTO tasks.\n"
+            "- For a planned handover, write one short DB `handoff_note` with live task IDs and full run nonces. "
+            "Stop local waits and run `lu-start-cto --restart` last. Do not arm another wake after that."
+            if is_cto else
+            "- Read the newest full-content DB `handoff_note` as authority for goals, tasks, decisions and handoff state.\n"
+            "- For each handoff, write exactly one full-content DB `handoff_note` with rollover/lineage IDs, "
+            "full live task IDs/run nonces, open order message IDs, PR heads and the next three actions. "
+            "A temporary path or markdown content cannot substitute."
+        ),
         state_lane=lane_label,
         policy=render_policy(is_cto=is_cto),
     )

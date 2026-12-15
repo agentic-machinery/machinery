@@ -14,7 +14,7 @@ refusal.
 Set `LU_INBOX_WORKER` to the exact value in the startup banner for every inbox and tracker command.
 The durable recipient stays `claude-cto`, including in Codex.
 
-Follow [Startup](startup.md). After the lease is verified and any transfer is confirmed, mint the
+Follow [Startup](startup.md). After verifying the lease and reconciling live work, mint the
 [CTO recall canary](../../thread-rollover/references/health.md#codex-cto-recall). The launcher leaves
 this step to you. Check that all ten anchors are available before you drive.
 
@@ -102,12 +102,6 @@ supervisor closes the lease.
 
 ## Hand over
 
-Follow [Handoff](handoff.md) when the inbox wait returns a handoff request for your current thread and
-generation. Finish the current step, keep the goal and holds, and leave workers running.
-
-After the final drain, collect or stop every command you still hold a handle for. Then run `ready-cto`
-as your last tool call. When it prints `status: ready`, give one short `final` and stop work. The
-supervisor verifies the record, stops the native process, closes its lease and starts the successor,
-including for a Codex-to-Codex transfer. Never launch it yourself.
-
-If a turn starts after that, follow [If you get another turn](handoff.md#if-you-get-another-turn).
+Follow [Handoff](handoff.md) for a planned restart. After the last inbox drain,
+stop the local inbox and worker waits. Leave the dispatched workers running.
+Run `lu-start-cto --restart` in the foreground as your last tool call and end the turn.

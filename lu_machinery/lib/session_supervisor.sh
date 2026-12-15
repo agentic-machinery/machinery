@@ -262,6 +262,22 @@ PY
   capsule_name="${capsule_name// /-}"
   local capsule_path="$capsule_dir/$capsule_name"
 
+  # FAIL-HANDOFF lanes close the *exact* launcher-owned lease later by reading
+  # this receipt. Keep it derived from the export payload above so the running
+  # environment, diagnostic capsule, and close receipt cannot drift.
+  local lease_receipt_dir="$project_dir/.claude/${epic}-epic"
+  local lease_receipt_path="$lease_receipt_dir/session-lease.env"
+  local receipt
+  if ! mkdir -p "$lease_receipt_dir" || ! receipt="$(mktemp "$lease_receipt_dir/.lease.XXXXXXXX")" \
+      || ! { printf '%s\n' "$exports" && printf 'export LU_MONITOR_HOST_ID=%q\nexport SESSION_SUPERVISOR_CAPSULE_PATH=%q\nexport LU_CTO_INVOCATION=%q\n' \
+        "$host_id" "$capsule_path" "${LU_CTO_INVOCATION:-}"; } > "$receipt" || ! mv -T -- "$receipt" "$lease_receipt_path"; then
+    echo "Warning: could not write session lease receipt" >&2
+    if [ "${SESSION_SEAT:-}" = cto ]; then
+      project_python_run "$python_bin" -m "$SESSION_SUPERVISOR_PACKAGE.session_supervisor" close --role driver >/dev/null
+      return 1
+    fi
+  fi
+
   local task_id_json
   if [ -n "${SESSION_STREAM_TASK_ID:-}" ]; then
     task_id_json="\"$(_shell_json_string "$SESSION_STREAM_TASK_ID")\""
@@ -285,17 +301,6 @@ PY
   "task_id": $task_id_json
 }
 EOF
-
-  # FAIL-HANDOFF lanes close the *exact* launcher-owned lease later by reading
-  # this receipt. Keep it derived from the export payload above so the running
-  # environment, diagnostic capsule, and close receipt cannot drift.
-  local lease_receipt_dir="$project_dir/.claude/${epic}-epic"
-  local lease_receipt_path="$lease_receipt_dir/session-lease.env"
-  if ! mkdir -p "$lease_receipt_dir"; then
-    echo "Warning: could not create session lease receipt directory: ${lease_receipt_dir}" >&2
-  elif ! printf '%s\n' "$exports" > "$lease_receipt_path"; then
-    echo "Warning: could not write session lease receipt: ${lease_receipt_path}" >&2
-  fi
 
   echo "Session supervisor: claimed ${SESSION_STREAM_ID} session ${SESSION_STREAM_SESSION_ID}"
   echo "Session capsule: ${capsule_path#"$state_root/"}"
@@ -331,25 +336,6 @@ session_supervisor_publish_start_failure() {
     project_python_run "$py" -m "$SESSION_SUPERVISOR_PACKAGE.fleet_comms" channel publish cto - \
       --sender "$sender" --kind status --idempotency-key "$stream-$generation-$reason" \
       >/dev/null 2>&1 || true
-}
-
-session_supervisor_cto_log() {
-  timeout --signal=KILL 1s logger -t lu-driver "$1" </dev/null >/dev/null 2>&1 || true
-}
-
-# Keep stderr separate from both the provider terminal and the anonymous wake.
-# Only a typed diagnostic may reach the journal, never provider text or argv.
-session_supervisor_cto_watch_log() {
-  local line
-  while IFS= read -r line; do
-    if [[ "$line" =~ ^inbox\ watcher:\ (CTO_[A-Z_]+|cto-codex-[a-z-]+|codex_account_[a-z_]+)($|[[:space:]]) ]]; then
-      session_supervisor_cto_log "${BASH_REMATCH[1]}"
-    elif [[ "$line" == "LEASE LOST "* ]]; then
-      session_supervisor_cto_log CTO_ROLLOVER_LEASE_LOST
-    elif [[ "$line" == "inbox watcher: Monitor API unreachable"* ]]; then
-      session_supervisor_cto_log CTO_ROLLOVER_MONITOR_UNAVAILABLE
-    fi
-  done
 }
 
 # shellcheck disable=SC2034 # Failure reason consumed by launcher_core.sh.
@@ -390,77 +376,6 @@ session_supervisor_start_inbox_watch() {
     export LC_DRIVER_PROVIDER_COMMAND LC_DRIVER_PROVIDER_EXECUTABLE LC_DRIVER_CHILD_PID
     export LC_ROOT LC_PROVIDER LC_MODE LC_DURABLE_HELPER_ROOT
     export LC_SUPERVISORY_ENTRYPOINT="$0"
-    # Carry raw argv on a separate unlinked inode, like the wake above. JSON in
-    # an environment string can exceed exec's per-string limit or reject bytes.
-    # Capture failure refuses restart in preflight; it must not kill the watcher
-    # and cause the launcher to stop a live provider.
-    unset LC_SUPERVISORY_ORIGINAL_ARGS_FD
-    exec 214>&- 215<&- 219>&-
-    if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
-      # The Codex wrapper has only a subscription label and role filename.
-      # Replay verification runs before the watcher spends the wake attempt.
-      export LC_CTO_ACCOUNT LC_CTO_ROLE_FILE LC_CTO_REPLAY_SIGNATURE
-    fi
-    if [ "${0##*/}" = start-claude-cto.sh ]; then
-      local capture_python
-      if capture_python="$(launcher_project_python 2>/dev/null)"; then
-        # Use the existing scratch owner only while creating the anonymous
-        # capture. Exec preserves the watcher's PID and notification parent;
-        # the private argv stream avoids exec's per-string environment limit.
-        exec 214< <(
-          if [ "${#LC_DRIVER_ORIGINAL_ARGS[@]}" -gt 0 ]; then
-            printf '%s\0' "${LC_DRIVER_ORIGINAL_ARGS[@]}"
-          fi
-        )
-        exec 216<&-
-        project_python_command "$capture_python"
-        exec "${PROJECT_PYTHON_COMMAND[@]}" -c '
-import os
-import sys
-scratch = None
-try:
-    with os.fdopen(214, "rb") as original:
-        raw = original.read()
-    try:
-        os.waitpid(int(sys.argv[4]), 0)
-    except ChildProcessError:
-        pass  # Bash already reaped the producer before exec.
-    # Bash may reap printf before exec. Check the complete stream itself:
-    # every original argument has one NUL, including an empty argument.
-    if raw.count(b"\0") != int(sys.argv[3]) or (raw and not raw.endswith(b"\0")):
-        raise ValueError("argument stream incomplete")
-    import importlib
-    import tempfile
-    allocate = importlib.import_module(sys.argv[5]).allocate
-    scratch = allocate("cto-argument-capture")
-    try:
-        with tempfile.TemporaryFile(dir=scratch.payload_dir) as capture:
-            capture.write(raw)
-            capture.flush()
-            reader = os.open(f"/proc/self/fd/{capture.fileno()}", os.O_RDONLY)
-        try:
-            os.dup2(reader, 215, inheritable=True)
-        finally:
-            if reader != 215:
-                os.close(reader)
-    finally:
-        scratch.remove()
-        scratch = None
-    os.environ["LC_SUPERVISORY_ORIGINAL_ARGS_FD"] = "215"
-except Exception as exc:
-    # Capture/setup refusal leaves the watcher alive to refuse before claim.
-    print(f"inbox watcher: argument capture failed ({type(exc).__name__}); restart retained for retry", file=sys.stderr, flush=True)
-    if scratch is not None:
-        scratch.preserve()
-    try:
-        os.close(215)
-    except OSError:
-        pass
-os.execv(sys.argv[1], [sys.argv[1], sys.argv[2], "--live-supervisory", "--notify-parent"])
-' "$watcher" "${LC_DRIVER_HANDOFF:-$LC_PROVIDER}" "${#LC_DRIVER_ORIGINAL_ARGS[@]}" "$!" \
-          "$SESSION_SUPERVISOR_PACKAGE.common.task_scratch"
-      fi
-    fi
     exec 216<&-
     exec "$watcher" "${LC_DRIVER_HANDOFF:-$LC_PROVIDER}" --live-supervisory --notify-parent
   ) >&217 217>&- &
@@ -477,29 +392,20 @@ session_supervisor_read_wake() {
   wait "$LC_SUPERVISORY_WATCH_PID" || watcher_rc=$?
   LC_SUPERVISORY_WATCH_PID=""
   if [ "$watcher_rc" -eq 76 ]; then
-    if [ "${SESSION_SEAT:-}" = cto ]; then
-      session_supervisor_cto_log CTO_ROLLOVER_MONITOR_UNAVAILABLE
-    else
-      echo "supervisory inbox watcher: waiting for Monitor API to recover; restarting watcher" >&2
-    fi
+    echo "supervisory inbox watcher: waiting for Monitor API to recover; restarting watcher" >&2
     session_supervisor_stop_inbox_watch
     session_supervisor_start_inbox_watch || return 1
     return 76
   fi
   if [ "$watcher_rc" -ne 75 ]; then
     LC_SUPERVISORY_FAILURE_REASON="watcher-failed"
-    if [ "${SESSION_SEAT:-}" = cto ]; then
-      session_supervisor_cto_log CTO_ROLLOVER_WATCH_UNAVAILABLE
-    else
-      echo "Error: supervisory inbox watcher failed; stopping this driver closed." >&2
-    fi
+    echo "Error: supervisory inbox watcher failed; stopping this driver closed." >&2
     return 1
   fi
   if ! { IFS= read -r LC_SUPERVISORY_DELIVERY <&216; } 2>/dev/null \
       || [ -z "$LC_SUPERVISORY_DELIVERY" ]; then
     LC_SUPERVISORY_DELIVERY=""
     LC_SUPERVISORY_FAILURE_REASON=wake-file-missing
-    if [ "${SESSION_SEAT:-}" = cto ]; then session_supervisor_cto_log CTO_ROLLOVER_WAKE_MISSING; fi
     return 1
   fi
 }
@@ -526,26 +432,6 @@ session_supervisor_stop_inbox_watch() {
   LC_SUPERVISORY_WAKE_FILE=""
 }
 
-# Resolve before stopping the predecessor. Keep the original harness executable
-# (e.g. claude for Codex's Claude-Code harness), not the provider label (#10096).
-session_supervisor_cto_wrapper_signature() {
-  local py
-  py="$(launcher_project_python 2>/dev/null)" || return 3
-  # Private launch values travel on stdin, never in helper argv or diagnostics.
-  project_python_command "$py"
-  printf '%s\0' "${LC_DRIVER_ORIGINAL_ARGS[@]}" | "${PROJECT_PYTHON_COMMAND[@]}" -c '
-import importlib
-import sys
-from pathlib import Path
-supervisor = importlib.import_module(sys.argv[4])
-try:
-    args = sys.stdin.buffer.read().decode().split("\0")[:-1]
-    print(supervisor.cto_wrapper_signature(Path(sys.argv[2]), Path(sys.argv[1]), Path(sys.argv[3]), args))
-except (supervisor.SupervisorError, UnicodeError):
-    sys.exit(3)
-' "$LC_ROOT" "$LC_CTO_SUCCESSOR_WRAPPER" "$0" "$SESSION_SUPERVISOR_PACKAGE.session_supervisor" 2>/dev/null
-}
-
 session_supervisor_codex_cto_signature() {
   project_python_run "$LU_PYTHON" -c '
 import sys
@@ -559,97 +445,10 @@ except SupervisorError:
 ' "$LC_SESSION_ROOT" "$0" "$CODEX_HOME" "${LC_DRIVER_ORIGINAL_ARGS[@]}"
 }
 
-session_supervisor_codex_cto_match_replay() {
-  local signature
-  if [ -z "${LC_CTO_REPLAY_SIGNATURE:-}" ] \
-    || ! signature="$(session_supervisor_codex_cto_signature)" \
-    || [ "$signature" != "$LC_CTO_REPLAY_SIGNATURE" ]; then
-    printf '%s\n' 'CTO_CODEX_REPLAY_REFUSED: package launch intent changed.' >&2
-    return 3
-  fi
-}
-
-session_supervisor_codex_cto_verify_replay() {
-  session_supervisor_codex_cto_match_replay \
-    && launcher_codex_cto_workspace_check \
-    && launcher_codex_cto_verify_native
-}
-
-session_supervisor_cto_stop_refused() {
-  local reason=$1
-  if [[ "$LC_SUPERVISORY_DELIVERY" =~ ^cto-handoff:(authority-delivery_[a-f0-9]{32}):([1-9][0-9]*): ]]; then
-    local did=${BASH_REMATCH[1]} fence=${BASH_REMATCH[2]}
-    session_supervisor_cto_log "$reason delivery_id=$did fence=$fence"
-    if [ -n "${SESSION_STREAM_SESSION_ID:-}" ] && [ -n "${LU_PYTHON:-}" ]; then
-      project_python_command "$LU_PYTHON"
-      timeout -k 1s 5s "${PROJECT_PYTHON_COMMAND[@]}" -c '
-import sys
-from lu_machinery.fleet_comms.authority import AuthorityService
-with AuthorityService() as service:
-    delivery = service.get_delivery(sys.argv[1])
-    if delivery.lease_owner != "supervisor:" + sys.argv[3] or delivery.fence_token != int(sys.argv[2]):
-        sys.exit(3)
-    if service.cto_binding(delivery.delivery_id) and service.cto_consumed(delivery.delivery_id):
-        service.hold_cto_ready(delivery.delivery_id, "shutdown")
-' "$did" "$fence" "$SESSION_STREAM_SESSION_ID" </dev/null >/dev/null 2>&1 || session_supervisor_cto_log CTO_ROLLOVER_ALERT_UNAVAILABLE
-    fi
-  else
-    session_supervisor_cto_log "$reason"
-  fi
-}
-
-session_supervisor_cto_handoff() {
-  # Only the verified, freshly exited child watcher has the write end.
-  # It checked the envelope, pause, lock and provider before signaling.
-  local stamp child now reason
-  local wrapper="${0##*/}:$LC_PROVIDER"
-  if [ "${SESSION_SEAT:-}" != cto ] || [ "${LC_MODE:-}" != driver ] \
-      || [[ "$wrapper" != start-claude-cto.sh:claude && "$wrapper" != start-codex-cto.sh:codex ]]; then
-    reason=CTO_ROLLOVER_LAUNCHER_MISMATCH
-  elif ! [[ "$LC_SUPERVISORY_DELIVERY" =~ ^(cto-handoff:authority-delivery_[a-f0-9]{32}:[1-9][0-9]*:[a-f0-9]{64}):([0-9]+):([1-9][0-9]{18})$ ]]; then
-    reason=CTO_ROLLOVER_WAKE_MALFORMED
-  else
-    child=${BASH_REMATCH[2]} stamp=${BASH_REMATCH[3]}
-    LC_SUPERVISORY_DELIVERY=${BASH_REMATCH[1]}
-    if [ "$child" != "$LC_DRIVER_CHILD_PID" ] || ! kill -0 "$child" 2>/dev/null; then
-      reason=CTO_ROLLOVER_PROVIDER_MISMATCH
-    elif [ ! -e "/proc/$$/fd/219" ]; then
-      reason=CTO_ROLLOVER_WAITER_MISSING
-    elif ! now="$(date +%s%N 2>/dev/null)" || ! [[ "$now" =~ ^[1-9][0-9]{18}$ ]]; then
-      reason=CTO_ROLLOVER_CLOCK_UNAVAILABLE
-    elif (( now < stamp || now - stamp >= 1000000000 )); then
-      reason=CTO_ROLLOVER_WAKE_EXPIRED
-    else
-      return 0
-    fi
-  fi
-  session_supervisor_cto_stop_refused "$reason"
-  return 3
-}
-
+# Resolve before stopping the predecessor. Keep the original harness executable
+# (e.g. claude for Codex's Claude-Code harness), not the provider label (#10096).
 session_supervisor_preflight_successor() {
-  if [[ "${LC_SUPERVISORY_DELIVERY:-}" == cto-handoff:* ]]; then
-    session_supervisor_cto_handoff
-    return $?
-  fi
-  if [ "${0##*/}" = start-claude-cto.sh ]; then
-    LC_CTO_SUCCESSOR_WRAPPER="$HOME/.local/bin/lu-start-cto"
-    LC_CTO_SUCCESSOR_SIGNATURE=""
-    if [ "${LC_PROVIDER:-}" != claude ] || [ "${LC_MODE:-}" != driver ] \
-        || [ ! -f "$LC_CTO_SUCCESSOR_WRAPPER" ] || [ ! -x "$LC_CTO_SUCCESSOR_WRAPPER" ] \
-        || ! LC_CTO_SUCCESSOR_SIGNATURE="$(session_supervisor_cto_wrapper_signature)"; then
-      echo 'Error: cto-wrapper-unsupported: executable wrapper and source-equivalent intent required. Predecessor retained.' >&2
-      return 3
-    fi
-  fi
-  if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
-    session_supervisor_codex_cto_verify_replay || return 3
-  elif [ "$0" = "$SESSION_SUPERVISOR_PACKAGE_DIR/start-codex-cto.sh" ]; then
-    # The watcher's independent preflight sees the captured wrapper arguments,
-    # without the parent shell's route functions or private role content.
-    local LC_DRIVER_ORIGINAL_ARGS=(--account "${LC_CTO_ACCOUNT:-}" --role-file "${LC_CTO_ROLE_FILE:-}")
-    session_supervisor_codex_cto_match_replay || return 3
-  fi
+  [ "${SESSION_SEAT:-}" != cto ] || return 3
   local binary="${LC_DRIVER_PROVIDER_COMMAND:-}" candidate directory
   candidate="${LC_DRIVER_PROVIDER_EXECUTABLE:-}"
   if [ ! -f "$candidate" ] || [ ! -x "$candidate" ]; then
@@ -686,16 +485,7 @@ session_supervisor_stop_provider_for_wake() {
 session_supervisor_exec_successor() {
   [ "${LC_DRIVER_LEASE_CLOSED:-0}" = 1 ] || return 1
   [ -n "${LC_SUPERVISORY_DELIVERY:-}" ] || return 1
-  if [ "${0##*/}" = start-claude-cto.sh ]; then
-    local signature
-    [ -n "${LC_CTO_SUCCESSOR_SIGNATURE:-}" ] || return 3
-    [ -f "$LC_CTO_SUCCESSOR_WRAPPER" ] && [ -x "$LC_CTO_SUCCESSOR_WRAPPER" ] || return 3
-    signature="$(session_supervisor_cto_wrapper_signature)" || return 3
-    [ "$signature" = "$LC_CTO_SUCCESSOR_SIGNATURE" ] || return 3
-  fi
-  if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
-    session_supervisor_codex_cto_verify_replay || return 3
-  fi
+  [ "${SESSION_SEAT:-}" != cto ] || return 3
   export SESSION_SUPERVISOR_WAKE_DELIVERY="$LC_SUPERVISORY_DELIVERY"
   export SESSION_SUPERVISOR_WAKE_STREAM="$SESSION_STREAM_ID"
   export LC_SUPERVISORY_PREDECESSOR_GENERATION="${SESSION_STREAM_GENERATION:-}"
@@ -703,22 +493,12 @@ session_supervisor_exec_successor() {
   for name in ${!SESSION_STREAM_@}; do
     unset "$name"
   done
-  # Claude CTO regenerates its source-proven argv through the selection wrapper.
-  # Omit a|b so the wrapper retains ownership of its saved-selection policy.
-  if [ "${0##*/}" = start-claude-cto.sh ]; then
-    exec "$LC_CTO_SUCCESSOR_WRAPPER" --here
-  fi
-  if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
-    export LC_CTO_EXPECTED_REPLAY_SIGNATURE="$LC_CTO_REPLAY_SIGNATURE"
-    exec "$0" "${LC_DRIVER_ORIGINAL_ARGS[@]}"
-  fi
   # Other seats replay original argv without the one-shot --force, then make
   # a fresh Monitor TTL/CAS claim through their existing entrypoint: a product
   # wrapper from the product checkout, a lane wrapper from this machinery
   # package directory (site-packages for an installed release).
   local entrypoint="$LC_ROOT/start-${LC_PROVIDER}-driver.sh"
   case "${0##*/}" in
-    start-codex-cto.sh) entrypoint="$LC_ROOT/${0##*/}" ;;
     # A lane wrapper adds its fixed lane and instruction to the caller argv (#12553).
     start-kube-dojo-driver.sh) entrypoint="$SESSION_SUPERVISOR_PACKAGE_DIR/${0##*/}" ;;
   esac

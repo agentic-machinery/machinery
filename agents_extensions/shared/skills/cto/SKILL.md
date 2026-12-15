@@ -1,6 +1,6 @@
 ---
 name: cto
-description: Lead strategy and delivery across epics. Bind the CTO rollover, drain the inbox, run the fleet cycle, dispatch workers and hand off.
+description: Lead strategy and delivery across epics. Reconcile the CTO seat, drain the inbox, run the fleet cycle, dispatch workers and hand off.
 effort: high
 ---
 
@@ -22,8 +22,9 @@ and closeout. You land only work that no brief owns. Use `drive-epic` for lane m
 `full-send`, `full-stop`, `takeover`, `modernize` and `review-loop` as they apply.
 
 Claude and Codex share one seat, one `epics` stream lease, one `cto` tracker lane and one
-durable inbox, `claude-cto`. The launcher owns the lease. You hand over with one `ready-cto` command,
-and the supervisor then starts the successor. The keeper requests handovers and recovers a lost seat.
+durable inbox, `claude-cto`. The launcher owns the lease. For a planned handover, write
+one note and run `lu-start-cto --restart`. The user service restores the seat after a restart,
+a crash or a reboot. Only the launcher may claim the stream.
 
 ## State
 

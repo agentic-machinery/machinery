@@ -12,9 +12,9 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-13: product PR #13900 updates AGY failover fixtures to launch
-# Opus (keeping Sonnet as an observed substitution) for machinery #2643 slice 2.
-commit b3ad35421e7026ddd85fedff559325228fe764ca
+# Pinned 2026-12-15. Product PR #13953 supplies the service invocation and
+# pane identity for the CTO launcher tests in machinery #2840.
+commit 143a6ce22068761557d6ead6a6ebe4104b05a998
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py

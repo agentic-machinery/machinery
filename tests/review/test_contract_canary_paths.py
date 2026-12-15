@@ -2,7 +2,6 @@
 
 
 
-from lu_machinery.review.contract_canary import CONTRACT_PATHS, touches_contract
 import hashlib
 import json
 import os
@@ -11,11 +10,14 @@ import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+
 import pytest
+
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.review import contract_canary as canary
-from tests.helpers.product_tree import configured_roots as configured_roots
+from lu_machinery.review.contract_canary import CONTRACT_PATHS, touches_contract
 from tests.helpers import current_sol
+from tests.helpers.product_tree import configured_roots as configured_roots
 
 CURRENT_SOL = current_sol()
 
@@ -100,6 +102,7 @@ def task(route: str, head: str, **changes: object) -> dict:
     record = {
         "task_id": f"contract-canary-1-{route}",
         "status": "done",
+        "server": "main",
         "mode": "read-only",
         "require_review_verdict": True,
         "schema_version": 2,
@@ -255,12 +258,25 @@ def test_receipts_bound_to_another_route_or_head_refuse(repo) -> None:
 
 @pytest.mark.usefixtures('configured_roots', 'tasks')
 def test_a_receipt_must_still_match_its_settled_task(repo, tasks) -> None:
+    """A peer can run different code even when the main dispatcher attests the candidate head."""
     root, head = repo
     write_all(root, head)
     record, _ = tasks.pop("contract-canary-1-codex")
     assert canary.refusal([CONTRACT_FILE], head, root) == "unverifiable: task behind the receipt for codex"
     tasks["contract-canary-1-codex"] = ({**record, "status": "failed"}, RECEIPT)
     assert canary.refusal([CONTRACT_FILE], head, root) == "unverifiable: task behind the receipt for codex"
+    for placed in (
+        {**record, "server": "peer", "placement": {"server": "peer"}},
+        {**record, "placement": {"server": "peer"}},
+        {**record, "server": "peer"},
+        {key: value for key, value in record.items() if key != "server"},
+    ):
+        tasks["contract-canary-1-codex"] = (placed, RECEIPT)
+        with pytest.raises(canary.CanaryError, match="main server"):
+            canary.build_receipt(placed, RECEIPT, head=head)
+        assert canary.refusal([CONTRACT_FILE], head, root) == "unverifiable: task behind the receipt for codex"
+    tasks["contract-canary-1-codex"] = ({**record, "placement": {"server": "main"}}, RECEIPT)
+    assert canary.refusal([CONTRACT_FILE], head, root) is None
     tasks["contract-canary-1-codex"] = (record, RECEIPT)
     path = canary.receipt_root(root) / head / "codex.json"
     path.write_text(json.dumps({**json.loads(path.read_text()), "model": "gpt-6-astra"}))
@@ -313,6 +329,7 @@ def test_a_change_outside_the_contract_needs_no_canary(repo) -> None:
 def runner_roots(tmp_path, configured_roots, monkeypatch):
     """A host context with all external orchestration replaced by an argv fake."""
     import sys
+
     from lu_machinery import host_context
     from lu_machinery.dispatcher import git as dispatch_git
 
@@ -520,7 +537,13 @@ def test_runner_failures_cannot_score_green_or_delete_a_live_mount(
         assert canary.main(["run", "--head", "b" * 40]) == expected
     output = capsys.readouterr()
     if failure in {None, "route", "check"}:
-        assert sum(cmd[0] == "systemd-run" for cmd in commands) == len(canary.required_routes())
+        units = [cmd for cmd in commands if cmd[0] == "systemd-run"]
+        assert len(units) == len(canary.required_routes())
+        # Automatic placement can send a route away from the sealed candidate.
+        for unit in units:
+            dispatch = unit[unit.index("dispatch"):]
+            assert dispatch.count("--server") == 1
+            assert dispatch[dispatch.index("--server") + 1] == "main"
         assert "squashfs sha256:" in output.out
         assert "claude: FAIL" in output.out if failure == "route" else "claude: PASS" in output.out
     if failure == "unit-lost":
@@ -755,6 +778,7 @@ def test_route_bootstrap_records_only_terminal_success_and_cancels_interruption(
     """Unknown dispatch/wait status never signals settlement or records a receipt."""
     import signal
     import sys
+
     from lu_machinery.dispatcher import cli
 
     calls = []

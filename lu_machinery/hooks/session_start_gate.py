@@ -142,6 +142,13 @@ def phase_session_record(args: argparse.Namespace) -> dict[str, Any]:
                     rc = int(exc.code) if isinstance(exc.code, int) else (0 if exc.code is None else 1)
         finally:
             sys.argv = old_argv
+        if (rc == 0 and args.source == "startup" and os.environ.get("SESSION_SEAT") == "cto"
+                and os.environ.get("SESSION_STREAM_HARNESS") == "claude-code"
+                and not os.environ.get("LEARN_UKRAINIAN_DISPATCH_TASK_ID")):
+            from lu_machinery.session_streams.hooks import lease_from_environment
+            from lu_machinery.session_supervisor import bind_cto_capsule
+
+            bind_cto_capsule(lease_from_environment(), record_session_id, "start-claude-cto.sh", bind=True)
     except Exception as exc:
         return _crash(exc)
     if rc != 0:
@@ -368,17 +375,6 @@ def phase_rollover_detect(args: argparse.Namespace) -> dict[str, Any]:
     stream_args: list[str] = []
     if getattr(args, "stream", ""):
         stream_args = ["--stream", args.stream]
-    cto_target = getattr(args, "cto_target", None)
-    if cto_target:
-        if not args.stream or not args.session_id:
-            return {
-                "status": "stop", "detect_status": "blocked",
-                "context": "ERROR: CTO_ROLLOVER_DESTINATION_UNVERIFIED. Stop.",
-            }
-        stream_args += ["--cto-target", cto_target]
-        receipt = os.environ.get("CTO_LAUNCHER_ROLLOVER_RECEIPT", "")
-        if receipt:
-            stream_args += ["--cto-receipt", receipt]
     base = [
         "--repo-root",
         args.repo_root,
@@ -402,8 +398,6 @@ def phase_rollover_detect(args: argparse.Namespace) -> dict[str, Any]:
     if rc != 0:
         payload = _parse_protocol_payload(out, err)
         error_code = str(payload.get("error_code") or "") if isinstance(payload, dict) else ""
-        if cto_target and error_code.startswith("CTO_ROLLOVER_"):
-            return {"status": "stop", "detect_status": "blocked", "context": f"ERROR: {error_code}. Stop."}
         if error_code == "MULTIPLE_LIVE_PENDING_ROLLOVERS":
             try:
                 frc, fout, _ferr = _formatted()
@@ -434,12 +428,6 @@ def phase_rollover_detect(args: argparse.Namespace) -> dict[str, Any]:
             "context": (f"ERROR: thread_handoff.py detect output could not be parsed. Stop.\nOutput:\n{(out or err)}"),
         }
     detect_status = str(payload.get("status") or "")
-    if detect_status == "directed" and cto_target:
-        try:
-            context = thread_handoff.render_cto_session_start(payload, args.session_id)
-        except Exception as exc:
-            return _crash(exc)
-        return {"status": "ok", "context": context, "detect_status": "directed"}
     if detect_status in {"ambiguous", "pending_start", "resumed"}:
         try:
             frc, fout, ferr = _formatted()
@@ -522,31 +510,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--claim-lease", action="store_true")
     parser.add_argument("--detect", action="store_true")
     parser.add_argument("--stream", default="")
-    parser.add_argument("--cto-target", choices=("claude", "codex"), help="Verify the launcher-frozen CTO transfer.")
     args = parser.parse_args(argv)
 
     result: dict[str, Any] = {
         "session_record": phase_session_record(args),
         "python_version": phase_python_version(args),
         "primary_main": phase_primary_main(args),
+        "thread_lease": phase_thread_lease(args),
     }
-    # Verify a directed receipt before touching the destination's thread lease.
-    # The undirected Claude path still reports its authoritative lease verdict first.
-    directed = phase_rollover_detect(args) if args.cto_target else None
-    expected_directed = bool(os.environ.get("CTO_LAUNCHER_ROLLOVER_RECEIPT"))
-    if directed is not None and (
-        directed.get("detect_status") == "blocked"
-        or (expected_directed and directed.get("detect_status") != "directed")
-        or (args.cto_target == "codex" and directed.get("detect_status") not in {"none", "directed"})
-    ):
-        result["thread_lease"] = {"status": "skipped", "reason": "CTO rollover unverified"}
-        result["rollover_detect"] = directed
+    # Preserve the historical ordering guarantee: a lease stop is authoritative
+    # and detect must not run (never replace a lease verdict with detect output).
+    lease_status = result["thread_lease"]["status"]
+    if lease_status in {"stop", "crashed"}:
+        result["rollover_detect"] = {"status": "skipped", "reason": "lease verdict is authoritative"}
     else:
-        result["thread_lease"] = phase_thread_lease(args)
-        if result["thread_lease"]["status"] in {"stop", "crashed"}:
-            result["rollover_detect"] = {"status": "skipped", "reason": "lease verdict is authoritative"}
-        else:
-            result["rollover_detect"] = directed if directed is not None else phase_rollover_detect(args)
+        result["rollover_detect"] = phase_rollover_detect(args)
 
     if (args.agent == "codex" or args.agent.startswith("codex-")) and _dispatch_worker_identity(args) is not None:
         # Host-wide diagnostics belong to the operator session. A worker's

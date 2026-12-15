@@ -45,8 +45,8 @@ def created(fake: FakeTmux) -> list[str]:
     return out
 
 
-def test_relaunch_leaves_the_cto_to_the_keeper_and_second_run_is_noop(tmp_path: Path) -> None:
-    """Defect class: boot relaunch starts a second CTO alongside keeper recovery."""
+def test_relaunch_leaves_the_cto_to_the_service_and_second_run_is_noop(tmp_path: Path) -> None:
+    """Defect class: boot relaunch starts a second CTO alongside service recovery."""
     fake = FakeTmux(server_running=False)
     first = run(fake, tmp_path)
     assert created(fake) == SESSIONS
