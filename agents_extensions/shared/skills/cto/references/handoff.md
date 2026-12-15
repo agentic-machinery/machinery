@@ -9,7 +9,7 @@ successor can start. No step waits for an idle period, a quiet screen or an empt
 everything else before you run it.
 
 If the seat is waiting for a native approval, the request stays queued. Leave the approval to the
-operator. Unattended restart is verified for seats that can receive the request.
+operator. Unattended restart requires the seat to receive the request.
 
 Start on a `cto-handoff-request` delivery in the `claude-cto` inbox that names this thread and
 generation, and respect its destination. Record its message ID and destination on a tracker item and
