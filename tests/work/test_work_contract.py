@@ -200,13 +200,7 @@ def test_saved_view_rejects_free_text_and_private_keys():
 
 
 def test_public_repository_identity_ignores_env_override(monkeypatch):
-    """WORK_PUBLIC_REPOSITORY must not repoint source, query, cache, or projection."""
-    from fastapi.testclient import TestClient
-
-    from lu_machinery.api.main import create_app
-    from lu_machinery.api.monitor_context import production_context
-    from lu_machinery.api.state_helpers import cache_invalidate
-    from lu_machinery.api.work_router import projection_cache_key
+    """WORK_PUBLIC_REPOSITORY must not repoint source, query, or projection."""
     from lu_machinery.work.sources_public import (
         DEFAULT_PUBLIC_REPOSITORY,
         admit_public_repository_id,
@@ -228,8 +222,6 @@ def test_public_repository_identity_ignores_env_override(monkeypatch):
     assert ok["repository_id"] == [REPO]
     with pytest.raises(SchemaValidationError, match="invalid repository_id"):
         parse_saved_view_params({"repository_id": foreign})
-    assert projection_cache_key(ok) == projection_cache_key({"repository_id": [REPO]})
-    assert foreign not in projection_cache_key(ok)
 
     # Collectors must query the closed public repo even when env names another.
     seen_repos: list[str] = []
@@ -303,23 +295,14 @@ def test_public_repository_identity_ignores_env_override(monkeypatch):
     with pytest.raises(ValueError, match="public repository_id must be exactly"):
         fetch_fleet_reviews(loader=fleet_loader, repository_id=foreign)
 
-    # Capabilities surface remains pinned to the closed identity under env poison.
-    cache_invalidate("work:v1:projection")
-    client = TestClient(create_app(production_context()), raise_server_exceptions=False)
-    caps = client.get("/api/work/v1/capabilities")
-    assert caps.status_code == 200
-    assert caps.json()["public_repository_id"] == REPO
-    assert foreign not in caps.text
-
 
 def test_collector_entry_points_fail_closed_before_runner():
     """Direct collector invocation must admit repo identity before any runner call.
 
     Foreign / cased / suffixed / whitespace-padded repository ids must raise and
-    must not touch issues, PRs, reviews, normalization, cache keys, filters, or
-    emitted projection payloads.
+    must not touch issues, PRs, reviews, normalization, filters, or emitted
+    projection payloads.
     """
-    from lu_machinery.api.work_router import projection_cache_key
     from lu_machinery.work.normalize import build_projection, build_public_projection
     from lu_machinery.work.sources_public import (
         admit_public_repository_id,
@@ -476,33 +459,18 @@ def test_collector_entry_points_fail_closed_before_runner():
     validate_projection(projection)
     assert {item["repository_id"] for item in projection["items"]} == {REPO}
     blob = json.dumps(projection)
-    cache_key = projection_cache_key(parse_saved_view_params({"repository_id": REPO}))
     for bad in adversarial_ids:
         if not bad.strip():
             # Whitespace-only forms are not embeddable repository ids; skip
             # substring checks that would false-positive on normal JSON.
             continue
         assert bad not in blob
-        assert bad not in cache_key
     assert foreign_exact not in blob
-    assert foreign_exact not in cache_key
 
     ok_filters = parse_saved_view_params({"repository_id": REPO})
     assert ok_filters["repository_id"] == [REPO]
-    assert projection_cache_key(ok_filters) == projection_cache_key({"repository_id": [REPO]})
-    # Foreign filter values never become cache-key material — including via
-    # direct projection_cache_key calls (self-validating boundary).
-    for bad in saved_view_rejected:
-        with pytest.raises(SchemaValidationError, match="invalid repository_id"):
-            projection_cache_key(parse_saved_view_params({"repository_id": bad}))
-        with pytest.raises(SchemaValidationError, match="invalid repository_id"):
-            projection_cache_key({"repository_id": bad})
-    # Padded canonical forms: parser strips before admit, so exact public id
-    # remains the only cache-key identity.
     padded = parse_saved_view_params({"repository_id": f"  {REPO}  "})
     assert padded["repository_id"] == [REPO]
-    assert projection_cache_key(padded) == projection_cache_key(ok_filters)
-    assert projection_cache_key({"repository_id": f"  {REPO}  "}) == projection_cache_key(ok_filters)
 
 
 def test_fleet_reviews_and_projection_reject_mixed_repositories():
@@ -1487,51 +1455,6 @@ def test_fetch_fleet_reviews_production_default_loader():
     assert all(r["repository"] == REPO for r in section.payload["reviews"])
 
 
-def test_work_projection_single_flight_under_concurrent_load(monkeypatch):
-    """Multiple concurrent requests on a cold restart share a single background build task (#6859)."""
-    import asyncio
-    import time
-
-    from httpx2 import ASGITransport, AsyncClient
-
-    import lu_machinery.api.main as api_main
-    import lu_machinery.api.work_router as work_router
-    from lu_machinery.api.monitor_context import production_context
-    from lu_machinery.api.state_helpers import cache_invalidate
-
-    cache_invalidate(work_router.CACHE_KEY)
-    app = api_main.create_app(production_context())
-    app.state.ctx.stores.work_in_flight.clear()
-
-    build_calls = 0
-    real_build_sync = work_router._build_sync
-
-    def slow_build(filters, *, cache_age_s=0.0):
-        nonlocal build_calls
-        build_calls += 1
-        time.sleep(0.05)
-        return real_build_sync(filters, cache_age_s=cache_age_s)
-
-    monkeypatch.setattr(work_router, "_build_sync", slow_build)
-
-    async def run_concurrent():
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
-            tasks = [ac.get("/api/work/v1/projection?stream=infra-harness") for _ in range(8)]
-            responses = await asyncio.gather(*tasks)
-            return responses
-
-    responses = asyncio.run(run_concurrent())
-
-    for resp in responses:
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["schema_version"] == "work-projection.v1"
-        assert "attention" in data
-
-    # 8 concurrent requests resulted in only 1 build execution
-    assert build_calls == 1
-
-
 # ---------------------------------------------------------------------------
 # #9741 — evidence qualification. These names are the acceptance ledger.
 # ---------------------------------------------------------------------------
@@ -2167,3 +2090,41 @@ def test_refresh_does_not_call_authority_seam(monkeypatch, test_name, target):
     projection = build_projection(_empty_sections_9741(), repository_id=REPO, lifecycle_ledgers=[])
     assert projection["schema_version"] == "work-projection.v1"
     assert projection["capabilities"]["mutation"] is False
+
+
+def test_work_sources_and_relations_refuse_non_ascii_slugs_and_digits():
+    """Defect class: NBSP-padded delegate repos or Unicode issue digits bypass work projection and relation parsers."""
+    from lu_machinery.work import relations, sources_public
+
+    assert sources_public._authoritative_delegate_repository({"repository_id": "\u00a0learn-ukrainian/machinery"}) is None
+    assert sources_public._authoritative_delegate_repository({"repository": "learn-u\u212arainian/machinery"}) is None
+    # F1: present non-ASCII claims must be refused even under trusted_scoped=True (never stamped as public).
+    assert sources_public.admit_delegate_task_row(
+        {"task_id": "t1", "repository_id": "\u00a0other-org/private-repo"},
+        trusted_scoped=True,
+    ) is None
+    assert sources_public.admit_delegate_task_row(
+        {"task_id": "t2", "repository": "learn-u\u212arainian/machinery"},
+        trusted_scoped=True,
+    ) is None
+    assert sources_public.admit_delegate_task_row(
+        {"task_id": "t3", "repository_id": "\u00a0"},
+        trusted_scoped=True,
+    ) is None
+    assert sources_public.admit_delegate_task_row({"task_id": "t4"}, trusted_scoped=True) is not None
+
+    assert relations._BLOCKED_BY_RE.findall("blocked by #42 blocked by #\u0664\u0662 blocked by #4\u0662") == ["42"]
+    valid_wid = relations.issue_work_id("learn-ukrainian/machinery", 42)
+    assert relations.parse_issue_work_id(valid_wid) == ("learn-ukrainian/machinery", 42)
+    assert relations.parse_issue_work_id(relations.issue_work_id("learn-ukrainian/machinery", "\u0664\u0662")) is None
+    assert relations.parse_issue_work_id(relations.issue_work_id("learn-u\u212arainian/machinery", 42)) is None
+
+    items = [{
+        "work_id": relations.issue_work_id("learn-ukrainian/machinery", 10),
+        "resource_kind": "issue",
+        "lifecycle": "open",
+        "relationships": [{"type": "blocked_by", "target_id": valid_wid}],
+        "has_blocker": True,
+    }]
+    relations.resolve_live_blockers(items, target_lifecycle_by_id={"\u0664\u0662": "closed"})
+    assert items[0]["has_blocker"] is True

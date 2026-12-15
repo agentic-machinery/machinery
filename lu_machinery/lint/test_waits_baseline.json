@@ -525,48 +525,6 @@
       "scope": "wait_until",
       "fingerprint": "51b050b25b8f4978e351449cd8c087dc19b8c82e9a574ee2e00bf51e623d1c1c",
       "occurrence": 0
-    },
-    {
-      "path": "tests/work/test_work_api.py",
-      "kind": "sleep",
-      "scope": "test_overlapping_rebuild_after_wait_timeout_discards_late_result",
-      "fingerprint": "7d93e7c7fc165e9dd7e5793c5d8835c82fa9a8acb70d9687699520d913bc3e54",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/work/test_work_api.py",
-      "kind": "sleep",
-      "scope": "test_overlapping_rebuild_after_wait_timeout_discards_late_result",
-      "fingerprint": "efc8863a3ce5b2dd08e4fef4aa6f192783b3915f1dc366ff11cfc0c4a357a16b",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/work/test_work_api.py",
-      "kind": "sleep",
-      "scope": "test_periodic_refresh_keeps_idle_next_warm",
-      "fingerprint": "6cc0d4e84dec7b8de0c6afe846f6b36e804e3cf711bca62d3f51844616065217",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/work/test_work_api.py",
-      "kind": "sleep",
-      "scope": "test_periodic_refresh_keeps_idle_next_warm",
-      "fingerprint": "f9019effb240932d6db923dff7dc7c7138a7856322f668fab0ec31f4c0d320af",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/work/test_work_api.py",
-      "kind": "timer-poll",
-      "scope": "test_periodic_refresh_keeps_idle_next_warm",
-      "fingerprint": "9dc9815d3efae707cc3d93b6db18997fd32e0ee5f00d7af94ad60d10ae671a94",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/work/test_work_contract.py",
-      "kind": "sleep",
-      "scope": "test_work_projection_single_flight_under_concurrent_load.slow_build",
-      "fingerprint": "23ad923543e1dd1e2b8bc805ea8abf22c163f1d1790b570dc1f0292ec2300977",
-      "occurrence": 0
     }
   ]
 }

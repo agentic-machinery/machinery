@@ -34,7 +34,6 @@ from lu_machinery.work.schema import admit_projection_filters
 from lu_machinery.work.sources_public import (
     GH_ENUM_LIMIT,
     PR_SNAPSHOT_FRESHNESS_S,
-    WORK_PROJECTION_FRESHNESS_S,
     SectionResult,
     admit_public_repository_id,
     allowlist_stream_names,
@@ -45,7 +44,6 @@ from lu_machinery.work.sources_public import (
     private_source_envelope,
     public_source_envelope,
     registry_stream_names,
-    work_observation_age,
 )
 
 
@@ -55,7 +53,6 @@ def _iso_now() -> str:
 
 _AUDIT_MEMBERSHIP_KEYS = ("membership_complete", "incomplete_nodes", "effective_membership")
 _SOURCE_HARD_FAIL = frozenset({"unavailable", "timeout"})
-_PROJECTION_STALE_REASON = "projection_cache_past_freshness"
 
 
 def _label_names(raw: Any) -> list[str]:
@@ -972,53 +969,6 @@ def build_projection(
     return payload
 
 
-def qualify_issue_snapshot_age(
-    payload: dict[str, Any], *, cache_age: float, refresh_timed_out: bool = False,
-) -> None:
-    """Re-age issue evidence in a reader's copy before it derives the pick list."""
-    for source in payload.get("sources") or []:
-        if source.get("source_id") != SOURCE_PUBLIC:
-            continue
-        section = (source.get("sections") or {}).get("issues")
-        if section is None:
-            continue
-        observed_at = section.get("observed_at")
-        age = max(cache_age, work_observation_age(observed_at)) if observed_at else None
-        section["age_s"] = age
-        if age is not None and (freshness := source.get("freshness")) is not None:
-            freshness["age_s"] = max(freshness.get("age_s") or 0.0, age)
-        if section["status"] in {"ok", "truncated"} and (
-            age is None or age >= WORK_PROJECTION_FRESHNESS_S or refresh_timed_out
-        ):
-            section.update(
-                status="stale",
-                reason="work_projection_timeout" if refresh_timed_out else "gh_issue_snapshot_stale",
-            )
-            if source.get("status") in {"ok", "truncated"}:
-                source["status"] = "stale"
-            payload["denominator"]["omissions"].append(
-                {"class": "issues", "reason": section["reason"], "count": section["count"]}
-            )
-        stale = section["status"] == "stale"
-        action = {"code": "INSPECT_UNKNOWN", "reason_codes": ["issues_stale"], "state": "unknown"}
-        downgraded = set()
-        for item in payload.get("items") or []:
-            if item.get("resource_kind") != "issue":
-                continue
-            for authority in item.get("authority") or []:
-                if authority.get("domain") == "github":
-                    authority["age_s"] = age
-                    if stale:
-                        authority["stale"] = True
-            if stale and item["flags"].get("source_ok"):
-                item["flags"].update(source_ok=False, attention=False)
-                item.update(health="UNKNOWN", safe_next_action=action)
-                downgraded.add(item["work_id"])
-        for row in payload.get("attention") or []:
-            if row["work_id"] in downgraded:
-                row.update(health="UNKNOWN", safe_next_action=action)
-
-
 def qualify_pr_snapshot_age(payload: dict[str, Any]) -> dict[str, Any]:
     """Age PR evidence even when its enclosing projection cache is still warm.
 
@@ -1178,79 +1128,11 @@ def load_persisted_lifecycle_ledgers(
         return []
 
 
-def downgrade_expired_projection(payload: dict[str, Any], *, age_s: float, freshness_s: float) -> dict[str, Any]:
-    """Copy a cached projection and, past the freshness bound, drop decision fields.
-
-    The cache object is not mutated. Within the bound the copy only refreshes
-    ``cache_age_s``. Past it, health, next action, membership, CI, review, and
-    merge evidence become unknown with an age reason. The row may stay visible
-    as history.
-    """
-    out = copy.deepcopy(payload)
-    out["cache_age_s"] = float(age_s)
-    if age_s <= freshness_s:
-        return out
-    unknown_action = {
-        "code": "INSPECT_UNKNOWN",
-        "reason_codes": [_PROJECTION_STALE_REASON],
-        "state": "unknown",
-    }
-    for item in out.get("items") or []:
-        if not isinstance(item, dict):
-            continue
-        item["health"] = "UNKNOWN"
-        item["safe_next_action"] = dict(unknown_action)
-        flags = item.get("flags")
-        if not isinstance(flags, dict):
-            flags = {}
-            item["flags"] = flags
-        flags["attention"] = False
-        projections = item.get("projections") if isinstance(item.get("projections"), dict) else {}
-        stream = projections.get("stream") if isinstance(projections.get("stream"), dict) else None
-        if stream is not None:
-            status = stream.get("status")
-            if status not in {None, "n/a", "unknown"}:
-                stream.setdefault("historical_status", status)
-            streams = stream.get("streams")
-            if isinstance(streams, list) and streams:
-                stream.setdefault("historical_streams", list(streams))
-            stream["status"] = "unknown"
-            stream["streams"] = []
-            stream["membership_reason"] = _PROJECTION_STALE_REASON
-            stream["fresh"] = False
-            stream["stale"] = True
-        verification = projections.get("verification") if isinstance(projections.get("verification"), dict) else None
-        if verification is not None:
-            if "ci_state" in verification:
-                verification["ci_state"] = "unknown"
-            if verification.get("kind") not in {None, "none"}:
-                verification["state"] = "unknown"
-            verification["merge_evidence"] = {"state": "unknown", "reason": _PROJECTION_STALE_REASON}
-        review = projections.get("review") if isinstance(projections.get("review"), dict) else None
-        if review is not None and "review_decision" in review:
-            review["review_decision"] = "UNKNOWN"
-        dispatch = projections.get("dispatch") if isinstance(projections.get("dispatch"), dict) else None
-        if dispatch is not None and isinstance(dispatch.get("alive"), list):
-            dispatch["alive"] = [None for _flag in dispatch["alive"]]
-        for entry in item.get("authority") or []:
-            if isinstance(entry, dict):
-                entry["stale"] = True
-    for row in out.get("attention") or []:
-        if isinstance(row, dict):
-            row["health"] = "UNKNOWN"
-            row["safe_next_action"] = dict(unknown_action)
-    denominator = out.get("denominator")
-    if isinstance(denominator, dict):
-        denominator["streams_complete"] = False
-    return out
-
-
 # Re-export identity helper for tests/docs.
 __all__ = [
     "apply_filters",
     "build_projection",
     "build_public_projection",
-    "downgrade_expired_projection",
     "load_persisted_lifecycle_ledgers",
     "make_work_id",
 ]

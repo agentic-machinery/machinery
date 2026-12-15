@@ -853,18 +853,6 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         locality="cluster_authoritative",
     ),
     RouteContract(
-        "/api/work",
-        "prefix",
-        "http",
-        "Read-only Work control-plane projection: normalized public attention list, source envelopes, open PR rows plus bounded merged history qualified only by GitHub merged_at, and optional private-source capability seam.",
-        "GitHub open issue/PR list enumerations (cap 1000), public /api/issues/streams, and frozen class-4 summaries (/api/delegate/active, /api/delegate/tasks, and in-process formal-review rows).",
-        "Warm projection cache ~30s with cache_age_s; warm target <=2s; typed degradation within 5s; never proxies private adapters.",
-        ("operators", "agents"),
-        "Joins existing GH list + streams + class-4 summaries; does not replace GitHub or those sources as authority.",
-        "medium if GitHub is slow or a class-4 section degrades independently",
-        "keep as the Work foundation surface; FOUNDATION_COMPLETE only",
-    ),
-    RouteContract(
         "/api/occupancy",
         "exact",
         "http",

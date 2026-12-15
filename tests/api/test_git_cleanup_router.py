@@ -1423,15 +1423,12 @@ def test_pull_requests_periodic_refresher_renews_cache_before_freshness_bound(mo
     monkeypatch.setattr(api_main, "warm_pull_requests", lambda _ctx: None)
     monkeypatch.setattr(api_main, "seed_manifest_inventory", lambda *_a, **_k: None)
     monkeypatch.setattr(api_main.isa, "schedule_refresh", lambda **_k: None)
-    monkeypatch.setattr(api_main, "warm_projection_cache", lambda **_k: None)
     monkeypatch.setattr(api_main, "schedule_state_scan_warmup", lambda *_a, **_k: None)
-    monkeypatch.setattr(api_main, "refresh_projection_cache_periodically", _idle)
     monkeypatch.setattr(api_main, "refresh_panel_metrics_periodically", _idle)
     monkeypatch.setattr(api_main, "refresh_pull_requests_periodically", fake_periodic)
     monkeypatch.setattr(api_main, "refresh_orient_periodically", _idle)
     monkeypatch.setattr(api_main, "start_periodic_refresh", lambda: None)
     monkeypatch.setattr(api_main, "stop_periodic_refresh", lambda: None)
-    monkeypatch.setattr(api_main, "drain_context_background_work", _idle)
 
     async def exercise_lifespan() -> None:
         app = FastAPI()

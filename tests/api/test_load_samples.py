@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from lu_machinery.api import load_samples as sampler
-from lu_machinery.api import work_router
+from lu_machinery.api import main as api_main
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.ops_router import router
 from lu_machinery.api.route_contracts import contract_for_route
@@ -204,14 +204,14 @@ def test_unreadable_ring_returns_path_free_error(tmp_path):
 
 
 @pytest.mark.parametrize("fails", [False, True])
-def test_existing_periodic_collector_samples_even_with_warm_projection(tmp_path, monkeypatch, fails):
+def test_steering_periodic_collector_samples_host_load_without_leaking_paths(tmp_path, monkeypatch, caplog, fails):
+    """Defect class: removing Work API refresh stops periodic host-load sampling or leaks paths on error."""
     ctx = fixture_context(tmp_path)
-    work_router._work_demand(ctx).touch()  # Work readers keep both source snapshots warm.
+    assert api_main._sample_host_load in api_main._STEERING_WARM_STEPS
     calls = []
 
     async def tick(_):
-        if calls:
-            raise asyncio.CancelledError
+        raise asyncio.CancelledError
 
     def sample(path):
         assert path == ctx.roots.batch_state_dir
@@ -219,35 +219,12 @@ def test_existing_periodic_collector_samples_even_with_warm_projection(tmp_path,
         if fails:
             raise OSError("private path must not enter logs")
 
-    monkeypatch.setattr(work_router.asyncio, "sleep", tick)
-    monkeypatch.setattr(work_router, "sample_host_load", sample)
-    monkeypatch.setattr(work_router, "fetch_open_prs", lambda: calls.append("prs"))
-    monkeypatch.setattr(work_router, "fetch_delegate_inventory", lambda repo, *, wait: calls.append("delegate"))
-    monkeypatch.setattr(work_router, "cache_get_with_age", lambda *_: ({}, 0))
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(work_router.refresh_projection_cache_periodically(ctx))
-    assert calls == ["sample", "prs", "delegate"]
-
-
-def test_periodic_work_refresh_skips_github_without_recent_work_reads(tmp_path, monkeypatch):
-    """Defect class: an unread Work board kept a GitHub fan-out and a projection build running every tick.
-
-    With no Work read in the demand window, the tick still samples host load
-    but collects no source snapshots and builds nothing, even with the cache expired.
-    """
-    ctx = fixture_context(tmp_path)
-    calls = []
-
-    async def tick(_):
-        if calls:
-            raise asyncio.CancelledError
-
-    monkeypatch.setattr(work_router.asyncio, "sleep", tick)
-    monkeypatch.setattr(work_router, "sample_host_load", lambda _path: calls.append("sample"))
-    monkeypatch.setattr(work_router, "fetch_open_prs", lambda: calls.append("prs"))
-    monkeypatch.setattr(work_router, "fetch_delegate_inventory", lambda repo, *, wait: calls.append("delegate"))
-    monkeypatch.setattr(work_router, "cache_get_with_age", lambda *_: None)
-    monkeypatch.setattr(work_router, "_get_or_create_build_task", lambda *_: calls.append("build"))
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(work_router.refresh_projection_cache_periodically(ctx))
+    monkeypatch.setattr(api_main.asyncio, "sleep", tick)
+    monkeypatch.setattr(api_main, "sample_host_load", sample)
+    monkeypatch.setattr(api_main, "_STEERING_WARM_STEPS", (api_main._sample_host_load,))
+    with caplog.at_level("WARNING", logger=api_main.logger.name), pytest.raises(asyncio.CancelledError):
+        asyncio.run(api_main.refresh_steering_caches_periodically(ctx))
     assert calls == ["sample"]
+    if fails:
+        assert any("OSError" in r.getMessage() for r in caplog.records)
+        assert not any("private path must not enter logs" in r.getMessage() for r in caplog.records)

@@ -6,16 +6,13 @@ import importlib.metadata
 import json
 import re
 import subprocess
-from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
 
-from lu_machinery.api import work_router
 from lu_machinery.api.main import app
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.orchestration import fleet_repos
-from lu_machinery.work import sources_public
 
 
 def _node(script: str) -> None:
@@ -34,64 +31,6 @@ def _page_script(page: str, *, until: str = "\nrunner.start();") -> str:
     after = html.split(marker, 1)[1]
     inline = after.split("<script>", 1)[1].split("</script>", 1)[0]
     return inline.split(until, 1)[0]
-
-
-@pytest.mark.parametrize("source_status", ["ok", "degraded", "unavailable"])
-def test_next_empty_queue_preserves_source_completeness(monkeypatch, source_status):
-    now = datetime(2026, 9, 4, tzinfo=UTC)
-    monkeypatch.setattr(sources_public, "_utc_now", lambda: now)
-    complete = source_status == "ok"
-    issue_section = {
-        "status": "ok" if complete else "timeout",
-        "count": 0,
-        "observed_at": now.isoformat() if complete else None,
-        "age_s": 0.0 if complete else None,
-    }
-    source = {
-        "source_id": "public-monitor",
-        "status": source_status,
-        "sections": {"issues": issue_section},
-    }
-    denominator = {
-        "issues_open": 0,
-        "omissions": [] if complete else [{"class": "issues", "reason": "timeout", "count": 0}],
-    }
-    payload = {
-        "items": [],
-        "sources": [source, {"source_id": "private-local-adapter", "status": "unavailable"}],
-        "denominator": denominator,
-        "generated_at": "2026-09-04T00:00:00Z",
-    }
-    monkeypatch.setattr(work_router, "_known_streams", lambda _ctx: ["infra-harness"])
-    monkeypatch.setattr(work_router, "cache_get_with_age", lambda *_args: (payload, 1.0))
-    response = TestClient(app).get("/api/work/v1/next?stream=infra-harness")
-    assert response.status_code == 200
-    assert response.json()["queue"] == []
-    served_issues = {**issue_section, "age_s": 1.0 if complete else None}
-    assert response.json()["sources"] == [{**source, "sections": {"issues": served_issues}}]
-    assert issue_section["age_s"] == (0.0 if complete else None)
-    assert response.json()["denominator"] == denominator
-
-
-def test_projection_direct_json_retains_opsec_middleware(monkeypatch):
-    payload = {
-        "items": [
-            {
-                "title": "/home/synthetic-private/data.json",
-                "projections": {"stream": {"streams": ["infra-harness"]}},
-            }
-        ],
-        "attention": [],
-        "cache_age_s": 0,
-    }
-    monkeypatch.setattr(work_router, "cache_get_with_age", lambda *_args: (payload, 1.0))
-    response = TestClient(app).get("/api/work/v1/projection?stream=infra-harness")
-    assert response.status_code == 200
-    item = response.json()["items"][0]
-    assert item["title"] == "[redacted-path]"
-    assert "/home/synthetic-private" not in response.text
-    assert response.json()["cache_age_s"] == 1.0
-    assert payload["items"][0]["title"] == "/home/synthetic-private/data.json"
 
 
 _DOM = r"""

@@ -442,7 +442,7 @@ def test_orient_lifespan_warms_shared_sections_and_cancels_timer(monkeypatch, tm
     monkeypatch.setattr(api_main, "_collect_orient_sections", observe)
     monkeypatch.setattr(api_main, "refresh_orient_periodically", wait_for_cancellation)
     for name in ("preload_all", "install_signal_logging", "seed_manifest_inventory",
-                 "warm_projection_cache", "schedule_state_scan_warmup", "start_periodic_refresh", "stop_periodic_refresh"):
+                 "schedule_state_scan_warmup", "start_periodic_refresh", "stop_periodic_refresh"):
         monkeypatch.setattr(api_main, name, Mock())
     monkeypatch.setattr(api_main.isa, "schedule_refresh", Mock())
     try:
@@ -645,7 +645,6 @@ def test_monitor_reads_report_unknown_on_probe_error_and_never_repair(monkeypatc
         "/api/orient?sections=git&fresh=true",
         "/api/epics/graph/v1?fresh=true",
         "/api/issues/streams?fresh=true",
-        "/api/work/v1/projection?fresh=true&stream=infra-harness",
         "/api/occupancy?fresh=true",
     ):
         response = remote.get(url)

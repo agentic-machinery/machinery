@@ -1128,24 +1128,6 @@ def work_observation_age(observed_at: str) -> float:
     return max(0.0, (_utc_now() - datetime.fromisoformat(observed_at)).total_seconds())
 
 
-def delegate_inventory_refreshed(observed_at: str | None) -> bool:
-    """Whether a newer usable delegate observation can replace a pending board."""
-    from lu_machinery.api.monitor_context import resolve_context
-    from lu_machinery.api.state_helpers import cache_get_stored
-
-    stored = cache_get_stored(_delegate_inventory_key(public_repository_id(), resolve_context()))
-    if stored is None:
-        return False
-    active, history = cast(tuple[SectionResult, SectionResult], stored[0])
-    return (
-        active.status == "ok"
-        and history.status in {"ok", "truncated"}
-        and active.observed_at is not None
-        and active.observed_at != observed_at
-        and work_observation_age(active.observed_at) < WORK_PROJECTION_FRESHNESS_S
-    )
-
-
 def fetch_delegate_inventory(repo: str, *, wait: bool = True) -> tuple[SectionResult, SectionResult]:
     """Read the scoped snapshot while its independent refresh runs."""
     from lu_machinery.api.monitor_context import resolve_context
