@@ -1,4 +1,4 @@
-# Route, dispatch, settle (drive-epic §3, §3-routing, §3a, §4, §5)
+# Route, dispatch, settle (drive-epic §3, §3-routing, §3a, §4, CTO rules, §5)
 
 Read before every implement dispatch and while a worker runs. The §4a and §5a inbox drains are
 stated once in the core `SKILL.md` loop.
@@ -140,6 +140,124 @@ tests in the foreground. PR CI runs the affected tests and the merge-group CI Ga
 suite on the real candidate (rules core r2-root); those runs are the proof, so trigger no extra
 full runs. Use `.venv/bin/python -m lu_machinery.publish workflow-run --workflow ci.yml --ref <branch>`
 only when the brief explicitly asks for it.
+
+## CTO brief and dispatch rules
+
+The owner's rules for the CTO seat's briefs and dispatches. Lanes follow them too where they apply.
+
+### Before you dispatch
+
+- Read the issue's latest comments for holds and decisions, not only the body. Before writing a brief
+  from a tracker item, read its full history with `lu-driver-state show <id>`: amendments are notes.
+- Pin main once and use it for every read below: `git fetch origin`, then
+  `BASE_SHA="$(git rev-parse origin/main)"`. `--base` stays `origin/main`; a commit SHA is refused.
+- Run `git log "$BASE_SHA" --oneline --grep='#<N>'` and read the issue's linked and referencing PRs. If
+  fixes already landed, verify the acceptance criteria on main and close or narrow the issue instead.
+  List the open PRs for the same issue, or record that a successful lookup found none, and say in the
+  brief how it relates to any overlapping work.
+- Read pace from routing-budget `pools` before choosing a provider. `pace_deficit_pct_per_hour` above 0
+  means the pool is behind its target, and `extra_workers` is how many more workers it can take.
+  `target_source` and `window_start_source` say where its target and window start come from (reset
+  models in `lu_machinery/config/pool_pace.yaml`). `credit_pools` lists the prepaid credits; API credits
+  there are reported only, never routed to agent dispatches.
+- Before putting an author on an existing branch or PR, work out at the change's risk the full review
+  plan the branch will need once that author's family has committed to it, including both seats of a
+  mixed-family pair. Pick an author only when every seat of that plan is eligible. A resolver preview
+  that only adds the new author's family can return a different plan, so it does not settle this.
+- Before briefing a fix for a refusal or a fail-closed check, confirm that policy allows the state after
+  the fix (attested model and variant, operator keep-list, honest provenance). A census or residual that
+  names such a blocker stops the dispatch; record the item as blocked.
+- Read the provider's full docs (`llms-full.txt` or equivalent) before the first paid call, and put its
+  request and response rules in the brief.
+- For a GitHub rate census, read `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.common.github_usage pools`
+  (sends, cache hits and refusals per pool) and `limits` (GitHub's limit responses, oldest first), both
+  `--hours` up to 6; `top` names the heaviest core callers.
+
+### What the brief says
+
+- The reader-facing outcome, the expected eligible PR lines and files, and a one-line size justification
+  above the `workflow.md` small-batch threshold, including data files.
+- The open issue card its PR closes. The publisher refuses any other PR (`PR_ISSUE_LINK_REQUIRED`),
+  unless the change is Trivial tier, or Low tier with a top-level `## Card` section in the PR body whose
+  visible prose states the outcome and acceptance criteria.
+- A MAIN-PROBE line, the evidence for a claimed defect: the output of the authoritative check for that
+  defect, run on current main or the live host. Examples are
+  `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.agent_deploy --check --project-root <affected root>` (plus
+  `--workspace` for the CTO workspace) for config drift, the merged-PR search for a stale card, or the
+  live endpoint for a runtime claim. A symptom message or an issue's line numbers alone are not evidence.
+- A stop or proof condition the worker can run. Check that a tool or CI path produces that proof for this
+  change, and rewrite any condition that has none (a census nobody measured, a hosted replay of a check
+  that CI loads from the base commit).
+- Every binding fact and ruling. Workers may never read a mid-task message, so later rulings go in a
+  successor task, unless they answer a question the worker asked.
+- The follow-up cap: how many follow-up tasks the worker may start and in which owned paths (rules core
+  P1).
+- For a question or a blocked tool: report to claude-cto and wait for the reply as `full-send` describes.
+  Never only "stop and report": a worker reads that as the end of its task.
+- For a Sonnet 5.5 workspace-write worker, or a Haiku 5.5 one dispatched with `--advisor opus`: it has an
+  Opus advisor and may consult it at most twice per task, before committing to an approach and before
+  declaring done. The brief is the only limit (`model-assignment.md`, Claude headless advisor).
+- Worker-local checks: Ruff and explicitly named test files for the changed module, under a 10-minute
+  timeout. Never expand to all importers.
+- Never "bring current main into the branch" before review. The merge queue tests the PR against main, so
+  a worker refreshes only when GitHub reports a conflict or a required check fails because of a change on
+  main. Each refresh restarts exact-head CI.
+- Never make regenerated or deployed gitignored copies (for example from `npm run agents:deploy`) a
+  deliverable. Before writing a criterion about generated files, check `.gitignore` and whether they
+  belong in the PR. A worker that edits `agents_extensions` sources still redeploys in its worktree when
+  the pre-push gate reports deploy drift, and never commits or deletes the deployed copies.
+- Retained evidence, evaluation material and anything a later session needs goes under
+  `<durable-state-root>/<topic>/` (mode 0700 when private), never a session scratchpad, and the brief
+  names that path.
+- For an issue with a lifecycle ledger: its canonical locator, repository, issue, identity and frozen AC
+  hash. Dispatch v2 does not forward the ledger. If the worker must initialize it with its own fresh
+  thread ID, supply the remaining identity fields, AC policy, author family and required checks. Ask for
+  the [worktree observation](../../full-send/references/delivery.md#capture-the-worktree) receipt ID and
+  head in the hand-off, and check them against the ledger before relying on post-settlement
+  reconciliation.
+
+### Owned paths
+
+- Use exact file paths. Never claim a shared subtree for an optional edit. Check every owned path in the
+  brief and the `--owned-path` flags with `git ls-files --error-unmatch <path>`, or mark it as a new file
+  the worker creates.
+- `git grep` the changed modules' names in `tests/`, including the root `tests/*.py` files, and own every
+  matching file, so the worker can update the tests that pin the changed behaviour.
+- A change that adds or renames tracked files under `registry/` or `docs/` also owns
+  `docs/knowledge/catalogue.yaml` and `docs/README.md`: the docs catalogue check requires a family glob
+  for every tracked file there, and the family table in `docs/README.md` regenerated when the catalogue
+  changes (`"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.docs.catalogue readme`).
+
+### The dispatch command
+
+- Run every dispatch through the scratch table helper. It builds each `dispatch.py dispatch` argv from a
+  table and logs stdout and stderr per task. Grep the log for `run_nonce=`, `SUBSTITUTE` and
+  `queued behind`, and record the actual substituted identity.
+- Omit `--claude-account` and `--codex-account` unless a current order names an exception; then also pass
+  `--account-reason`. Unpinned, the dispatcher runs on the eligible account furthest behind pace
+  (`lu_machinery/dispatcher/pool_pace.py`) and records its inputs as the task's `account_choice`. When
+  pace is unknown, or the dispatch is a review, it keeps the saved default account.
+- Run every Claude dispatch from the seat as
+  `env -u CLAUDE_CONFIG_DIR "$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.dispatch dispatch ...`. The
+  launcher exports `CLAUDE_CONFIG_DIR`, and while it is set the dispatcher refuses an explicit account
+  (`claude_account_ambient_conflict`) and leaves only the default account eligible.
+- A takeover that continues a PR passes `--branch <the PR's head branch>` with `--base origin/main`, never
+  the PR branch as base. Without `--branch`, `lu_machinery.orchestration.pr_ownership accept` refuses it
+  (`publish_branch_required`). With the PR branch as base, the ownership check can count newer main
+  commits as the worker's changes and refuse the push. Read the branch and head with the
+  [PR metadata recipe](../../cto/references/recipes.md#read-only-pr-metadata).
+- That successor's owned paths cover the PR's full diff against `$BASE_SHA`, not only its own fixes,
+  because `delivered_paths` (`lu_machinery/dispatcher/ownership.py`) counts the PR's inherited commits.
+- A task that includes review rounds, the merge queue or long authoring passes sets
+  `--hard-timeout 14400`: the default is 7200 seconds (`lu_machinery/dispatcher/cli.py`), and a running
+  task's deadline cannot be extended. `--silence-timeout` (default 3600 seconds) applies separately.
+
+### Record it
+
+Record each new in-flight task with
+`lu-driver-state add --lane cto --kind inflight --task-id <task-id> --statement "<work>" --owner <owner> --done-when "<condition>"`,
+and its full run nonce with `lu-driver-state note <id> "<run-nonce>"`, so the next session can re-arm its
+wait. Use `next_action` for work without a dispatch and `handoff_note` for session handoffs.
 
 ## §5. Settle loop (never poll by hand)
 

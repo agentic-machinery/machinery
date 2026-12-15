@@ -117,6 +117,20 @@ def test_advisor_aggregate_does_not_write_false_emergency_state(hook_case):
     assert state.read_text() == "3 760000\n"
 
 
+@pytest.mark.parametrize("tokens", [700_000, 750_000])
+def test_keeper_owned_cto_seat_is_never_told_to_run_a_handoff_nothing_restarts(hook_case, tokens):
+    """Defect class: a context hook sends the keeper-owned CTO seat into a handoff no component acts on."""
+    _, env, payload = hook_case
+    env.update(SESSION_SEAT="cto", SESSION_EPIC="epics")
+    transcript = Path(json.loads(payload)["transcript_path"])
+    transcript.write_text(json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": tokens}}}) + "\n")
+    announced = json.loads(run_hook(hook_case))["hookSpecificOutput"]["additionalContext"]
+    text = announced + run_hook(hook_case, "context-rollover-guard.sh")
+    assert "keeper" in announced
+    for wrong in ("thread_handoff prepare", "HANDOFF-DONE", "operator"):
+        assert wrong not in text
+
+
 @pytest.mark.parametrize("redirect", ["tier", "lock", "directory", "batch_state"])
 @pytest.mark.parametrize("hook", ["context-monitor.sh", "context-rollover-guard.sh"])
 def test_redirect_refused_leaves_outside_byte_identical(hook_case, tmp_path, redirect, hook):

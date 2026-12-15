@@ -1,23 +1,12 @@
 # Decisions: strategy, tactics, results
 
 Applies core.md P3, P6 and the unconditional invariants without restating them.
-Practices used:
-
-- **Theory of Constraints** (Goldratt): throughput is set by one binding constraint.
-- **OODA loop** (Boyd): observe, orient, decide, act, on fresh observation.
-- **One-way and two-way doors** (Bezos, 2015 letter): reversible fast, irreversible slow.
-- **Pre-mortem** (Klein, HBR 2007): assume failure and list why, before starting.
-- **WIP limits and Little's law**: finishing before starting is the cheapest speed-up.
-- **DORA metrics**: measure lead time, failure and recovery, not activity.
 
 ## Strategic layer: per program and session
 
-The newest full handoff is authoritative. Use the guide only for pointers. If the
-guide is missing or stale, continue [startup](startup.md) from the compact index. Read
-the top `operator_order` and its goals with `lu-driver-state show <ID>`, including
-the latest notes. Newer operator orders supersede conflicting plans. Keep paused
-work parked until its restart condition is met. Check live task records and verify
-review and CI against each current PR head. Preserve that proof in the [handoff](handoff.md).
+Read the top `operator_order` and its goals with `lu-driver-state show <ID>`, including the latest
+notes. Newer operator orders supersede conflicting plans. Keep paused work parked until its restart
+condition is met. Check live task records, and verify review and CI against each current PR head.
 
 Identify the decision that most affects delivery. Weigh dependencies, machine
 headroom and provider quotas. Recommend the next authorized action and explain
@@ -60,8 +49,9 @@ what it unblocks, who owns it and what evidence will prove the result.
 - Hold your own design rulings to the evidence bar set for workers: a ruling that overrides a
   worker's proposal cites the probe, source or file:line that shows it works, and an
   acceptance criterion in a brief names the evidence that makes it necessary.
-- Use the [CI recovery recipe](recipes.md#ci-recovery) before the single rerun, which is
-  only for an infrastructure failure: a failing test node is fixed or deleted, never rerun.
+- Never rerun a failing test node: it is fixed or deleted. Only an infrastructure failure gets the
+  one evidenced recovery in `docs/runbooks/ci-gate.md` (core P4). First confirm that the passing runs
+  you compare with executed the step that failed.
 - For review scope and repeated findings, apply the canonical
   [review budget](../../review-loop/references/policy.md).
 - If the review budget ends with a blocker, limit work to open findings and allow at most one
@@ -131,19 +121,8 @@ same-day fix, with a short weekly summary for the owner on Sunday.
 - [ ] Every factual claim in a brief, an order, or a proposal the CTO endorses or relays is checked against its source text with one command, cited, beyond confirming the source exists.
 - [ ] A worker's claim goes into a brief, a report to the owner or the tracker only with its
       source and after the CTO checked it against code or tool output; a worker's claim the CTO
-      has not checked is labelled as the worker's unverified claim. One claim relayed unchecked
-      said that landing refuses a review run at a lower risk than the tier; no landing check
-      compares the two.
+      has not checked is labelled as the worker's unverified claim.
 - [ ] A claim that something is absent from a file or tree comes from a whole-file search (`git grep -n`, `grep -n` on the full blob), never from a head, tail or line-range slice.
 - [ ] Anything not re-derived says NOT CHECKED with its command.
 - [ ] To the operator: answer a direct question first and honestly, then the action; a
       choice uses the P6 format with one recommendation, never a menu of questions.
-
-## Examples
-
-- **Fix that never shipped.** A merged fix's failure recurs: the drift audit shows the
-  installed copy predates the merge, so deploy and add a drift check.
-- **Which PR first.** With review as the constraint: land the green one, post the missing
-  evidence, seat the scarce reviewer on the critical-path PR, send the decision to advisors.
-
-Escalate per P6 with one recommendation, the evidence and the rejected option.

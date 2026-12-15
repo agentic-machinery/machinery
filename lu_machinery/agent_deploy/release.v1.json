@@ -884,6 +884,44 @@
         ]
       }
     },
+    "skills/cto/references/claude.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {
+        "agy": [
+          ".agent/skills/cto/references/claude.md",
+          ".agents/skills/cto/references/claude.md"
+        ],
+        "claude": [
+          ".claude/skills/cto/references/claude.md"
+        ],
+        "codex": [
+          ".agents/skills/cto/references/claude.md"
+        ],
+        "cursor": [
+          ".cursor/skills/cto/references/claude.md"
+        ]
+      }
+    },
+    "skills/cto/references/codex.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {
+        "agy": [
+          ".agent/skills/cto/references/codex.md",
+          ".agents/skills/cto/references/codex.md"
+        ],
+        "claude": [
+          ".claude/skills/cto/references/codex.md"
+        ],
+        "codex": [
+          ".agents/skills/cto/references/codex.md"
+        ],
+        "cursor": [
+          ".cursor/skills/cto/references/codex.md"
+        ]
+      }
+    },
     "skills/cto/references/cycle.md": {
       "mode": 420,
       "owner": "fleet",
