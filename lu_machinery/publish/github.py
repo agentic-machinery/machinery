@@ -1303,51 +1303,79 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
     return path, number, head, action, evidence, rerun_mode, require_current_head
 
 
-def _issue_criteria(body, *, require_for_outcome=False):
-    """Read stable-ID criteria and find open legacy checkboxes in criteria sections."""
+# Headings that open a criteria section, as issues across the fleet spell them
+# ("Acceptance criteria", "Scope and acceptance criteria", "Definition of Done (DoD)").
+_CRITERIA_HEADING_RE = re.compile(r"\b(?:acceptance|definition of done)\b", re.IGNORECASE)
+_TASK_BOX_RE = re.compile(r"\[(?P<mark>[ xX])\](?:\s+(?P<text>.*)|\Z)")
+
+
+def _rendered_checklist(body):
+    """Read an issue body as GitHub renders it, from the Markdown tokens and never from source lines.
+
+    Returns whether it has a top-level ``## Outcome`` section, and ``(stable ID or None, text, checked)``
+    for every criterion checkbox: one in a criteria section (its subsections included), or one anywhere
+    that the task lifecycle's grammar reads, or rejects, as an acceptance criterion.
+    """
     from lu_machinery.orchestration import task_lifecycle
 
     parser = _markdown_parser()
     tokens = parser.parse(body)
     if any(token.level >= parser.options["maxNesting"] - 1 for token in tokens):
-        raise gate.PublishBlocked("ACCEPTANCE_CRITERIA_REFUSED: issue body exceeds the Markdown nesting limit.")
-
-    # Token maps use CommonMark line endings. Preserve their line numbers in lifecycle diagnostics.
-    lines = re.split(r"\r\n?|\n", body)
-    checklist = [""] * len(lines)
-    outcome = False
-    open_legacy = False
-    criteria_level = None
+        raise gate.PublishBlocked(
+            "ACCEPTANCE_CRITERIA_REFUSED: the issue body nests deeper than the Markdown parser reads, "
+            "so its criteria cannot be verified."
+        )
+    outcome, section_level, criteria = False, None, []
     for index, token in enumerate(tokens):
         if token.type == "heading_open" and token.level == 0:
-            heading = "".join(
-                child.content if child.type == "text" else "\0"
-                for child in tokens[index + 1].children or () if not child.nesting
-            ).strip().casefold()
+            title = "".join(
+                " " if child.type == "softbreak" else child.content
+                for child in tokens[index + 1].children or () if child.type not in {"html_inline", "image"}
+            )
             level = int(token.tag[1])
-            outcome |= level == 2 and heading == "outcome"
-            if criteria_level is not None and level <= criteria_level:
-                criteria_level = None
-            if heading == "acceptance criteria" and criteria_level is None:
-                criteria_level = level
-        elif token.type == "list_item_open" and token.map:
-            line_number = token.map[0]
-            # The lifecycle also splits on Unicode separators. Only the fragment at the actual list marker counts.
-            checklist[line_number] = lines[line_number].splitlines()[0]
-            if criteria_level is not None and tokens[index + 1].type == "paragraph_open":
-                item = tokens[index + 2]
-                open_legacy |= item.type == "inline" and bool(re.match(r"^\[[ \t]\][ \t]+", item.content))
+            outcome = outcome or (level == 2 and title.strip().casefold() == "outcome")
+            if section_level is None or level <= section_level:
+                section_level = level if _CRITERIA_HEADING_RE.search(title) else None
+        elif token.type == "list_item_open" and tokens[index + 2].type == "inline":
+            box = _TASK_BOX_RE.match(tokens[index + 2].content)
+            if box is None:
+                continue
+            text = box["text"] or ""
+            line = f"- [{box['mark']}] {text}"
+            stable = task_lifecycle._match_ac_checkbox_line(line)
+            if stable or section_level is not None or task_lifecycle._AC_LIKE_CHECKBOX_RE.match(line):
+                criteria.append((stable["id"] if stable else None, text, box["mark"] != " "))
+    return outcome, criteria
+
+
+def _refuse_unreadable_criteria(body, *, creating=False):
+    """Refuse an issue body whose acceptance criteria the task lifecycle would reject.
+
+    The lifecycle's own parser decides, so a body that publishes here also initializes
+    there. A body with no criteria is not a task card and passes, unless it creates an issue
+    with an ``## Outcome`` section: that card needs a criterion both GitHub and the lifecycle show.
+    """
+    from lu_machinery.orchestration import task_lifecycle
+
+    readable = set()
     try:
-        return task_lifecycle.parse_issue_acceptance_criteria("\n".join(checklist)), open_legacy
+        readable = {item["id"] for item in task_lifecycle.parse_issue_acceptance_criteria(body)}
     except task_lifecycle.MalformedAcceptanceCriterion as exc:
         raise gate.PublishBlocked(
             f"ACCEPTANCE_CRITERIA_REFUSED: line {exc.line_number}: the task lifecycle rejects it ({exc}; "
-            "use `- [ ] **AC-01** — text`)."
+            f"use `- [ ] **AC-01** — text`): {exc.line[:80]}"
         ) from None
     except task_lifecycle.LifecycleError as exc:
-        if (require_for_outcome and outcome) or str(exc) != task_lifecycle.NO_ACCEPTANCE_CRITERIA:
+        if str(exc) != task_lifecycle.NO_ACCEPTANCE_CRITERIA:
             raise gate.PublishBlocked(f"ACCEPTANCE_CRITERIA_REFUSED: {exc}") from None
-        return [], open_legacy
+    if not creating:
+        return
+    outcome, criteria = _rendered_checklist(body)
+    if outcome and readable.isdisjoint(ac_id for ac_id, _, _ in criteria):
+        raise gate.PublishBlocked(
+            "ACCEPTANCE_CRITERIA_REFUSED: an issue with an `## Outcome` section needs at least one visible "
+            "criterion (use `- [ ] **AC-01** — text`). Nothing was created."
+        )
 
 
 def _require_completed_issue_criteria(read_runner, dest, number, cwd, environment, *, injected):
@@ -1362,15 +1390,13 @@ def _require_completed_issue_criteria(read_runner, dest, number, cwd, environmen
     ):
         raise gate.PublishBlocked(f"ISSUE_CLOSE_UNVERIFIABLE: issue #{number} body is unreadable; nothing was closed.")
 
-    criteria, open_legacy = _issue_criteria(document["body"] or "")
-    unchecked = [item["id"] for item in criteria if not item["checked"]]
+    _, criteria = _rendered_checklist(document["body"] or "")
+    unchecked = [ac_id or text[:60] for ac_id, text, checked in criteria if not checked]
     if unchecked:
         raise gate.PublishBlocked(
-            f"ISSUE_CLOSE_OPEN_CRITERIA: issue #{number} still has unchecked criteria ({', '.join(unchecked)})."
+            f"ISSUE_CLOSE_OPEN_CRITERIA: issue #{number} still has unchecked criteria ({', '.join(unchecked)}); "
+            "nothing was closed."
         )
-
-    if open_legacy:
-        raise gate.PublishBlocked(f"ISSUE_CLOSE_OPEN_CRITERIA: issue #{number} still has unchecked criteria.")
 
 
 def _issue_node(read_runner, gh_repo, number, cwd, environment, *, allowed_slugs=None):
@@ -1659,6 +1685,7 @@ def _parent_epic_node(read_runner, active, repos, parent, cwd, environment):
 
 
 def _default_parent_epic(read_runner, active, repos, cwd, environment, *, injected):
+    """Return the repository, number and node ID of the newest open root with space in the target's one stream."""
     target, registry = _parent_epic_registry(active, repos, environment)
     requirement = f"--parent <number> of a registered, open stream epic in {target.active_github}"
     if target is not active:
@@ -1673,7 +1700,7 @@ def _default_parent_epic(read_runner, active, repos, cwd, environment, *, inject
     else:
         candidates = next(iter(registry.values()), [])
 
-    """Root issue numbers increase within their repository. Never skip an unreadable root."""
+    # Root issue numbers increase within their repository. Never skip an unreadable root.
     for number in sorted(candidates, reverse=True):
         document, _ = _fetch_issue_document(
             read_runner, "github.com", target.active_github, number, cwd, environment, injected=injected,
@@ -6331,7 +6358,7 @@ def publish(
                 except UnicodeError:
                     raise gate.PublishBlocked("OPSEC: publisher text is not UTF-8.") from None
         if verb in {"issue-create", "issue-edit"} and "body" in fields:
-            _issue_criteria(fields["body"], require_for_outcome=verb == "issue-create")
+            _refuse_unreadable_criteria(fields["body"], creating=verb == "issue-create")
         _refuse_verdict_markers(verb, fields)
         thread_active_repo = None
         thread_actor = None

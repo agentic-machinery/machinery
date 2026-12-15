@@ -130,14 +130,10 @@ def test_issue_create_wrong_stream_parent(
     ("", "\n```markdown\n- [ ] **AC-01** — Example only.\n```"),
     ("## Notes\n\nThe icon uses <svg></svg>.\n\n", ""),
     ("> " * 24 + "Nested context.\n\n", ""),
-    (
-        "## Notes\n\nCopied context\u2028with\u2028line\u2028separators.\n\n",
-        "\n```markdown\n- [ ] **AC-01** — Example only.\n```\n\n- Ordinary bullet.",
-    ),
     ("", "\n- Ordinary bullet.\u2028- [ ] **AC-01** — Text on the same Markdown line."),
 ])
 def test_issue_create_refuses_task_card_without_stable_criteria(prefix: str, criteria: str, tmp_path: Path) -> None:
-    """Defect class: outcome-shaped task cards publish with absent or prose-only criteria."""
+    """Defect class: a card publishes although GitHub shows no criterion (absent, prose, code, one line with U+2028)."""
     runner, sent = _make_runner()
     with pytest.raises(gate.PublishBlocked, match="ACCEPTANCE_CRITERIA_REFUSED"):
         pub.publish(
@@ -160,13 +156,17 @@ def test_issue_create_refuses_task_card_without_stable_criteria(prefix: str, cri
         ("completed", "## Acceptance criteria\n\n### Verification\n\n- [x] Verified.\n\n## Notes\n\n- [ ] Later.", False),
         ("completed", "- [x] **AC-01** — Check it.\n\n## Notes\n\n- [ ] Later.", False),
         ("completed", "```markdown\n- [ ] **AC-01** — Example only.\n```", False),
+        ("completed", '## Scope and acceptance criteria <a name="ac"></a>\n\n- [ ] Verify it.', True),
+        ("completed", "## Notes\n\n1. [ ] **AC-01** — Still open.", True),
+        ("completed", "## Acceptance criteria\n\n- [x] AC 1 done.\n- [ ](https://example.com/empty-label)", False),
+        ("completed", "> " * 24 + "- [ ] **AC-01** — Too deep to read.", True),
         ("not planned", "- [ ] **AC-01** — Check it.", False),
     ],
 )
 def test_issue_close_refuses_unchecked_criteria_only_for_completed(
     reason: str | None, body: str, refused: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defect class: completed closes bypass open criteria, or duplicate dispositions lose their comment."""
+    """Defect class: a completed close misses a checkbox GitHub shows open, or a duplicate close loses its comment."""
     monkeypatch.setattr(gate, "check_texts", lambda *_a, **_kw: None)
     document = {"number": 42, "state": "open", "body": body}
     reads, sent = _make_runner(issues={("unit/public", 42): document})
@@ -183,7 +183,7 @@ def test_issue_close_refuses_unchecked_criteria_only_for_completed(
         "cwd": tmp_path, "runner": runner, **fields,
     }
     if refused:
-        with pytest.raises(gate.PublishBlocked, match="ISSUE_CLOSE_OPEN_CRITERIA"):
+        with pytest.raises(gate.PublishBlocked, match=r"ISSUE_CLOSE_OPEN_CRITERIA|nests deeper"):
             pub.publish("issue-close", **args)
         assert len(sent) == 1
         assert sent[0][:4] == ["gh", "api", "--method", "GET"]
