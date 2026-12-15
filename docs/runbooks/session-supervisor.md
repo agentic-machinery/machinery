@@ -27,6 +27,22 @@ after stop, runs `run` in the foreground and retries after 30 seconds without a
 start limit. The keeper sends context requests by ordinary mail. After 30 minutes
 without an answer it can ask the service for one restart. It never types into a pane.
 
+On restart, `clear` replaces the CTO program in its tmux pane with a short
+restart message. The pane stays open after the command exits. The service
+waits for the old pane process and the CTO driver scopes to exit before
+releasing the matching claim. A second `clear` checks the same predecessor.
+The placeholder cannot prove recovery.
+
+`run` selects that window and pane for the launcher's parent check, then
+starts the new program there with `TERM=tmux-256color` and
+`COLORTERM=truecolor`. Attached clients keep the same session, window and
+pane IDs. With several panes the service identifies its own by the launch
+command, regardless of focus. It leaves other windows and splits running.
+Multiple matching panes stop the restart with `CTO_TERMINAL_AMBIGUOUS`.
+If someone closed just the CTO pane, the service opens a window in the
+remaining session. If the session is gone, it creates `cto` again, starting
+any new tmux server in a separate scope.
+
 For a planned handover follow the CTO skill. Write a short note and finish with
 `lu-start-cto --restart`. A crash needs no note or manual intervention. Check
 the new session with the release interpreter.
