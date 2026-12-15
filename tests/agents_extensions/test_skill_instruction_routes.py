@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.control_plane.driver_tracker import startup_items
 
 ROOT = Path(__file__).resolve().parents[2]
 SKILLS = machinery_path('agents_extensions/shared/skills')
@@ -41,6 +42,90 @@ def test_documented_archive_failure_command_parses_with_real_cli() -> None:
     assert arguments.succeeded is False
     assert arguments.error == substitutions["<actual native failure>"]
     assert arguments.evidence == substitutions["<tool-backed evidence of the attempted archive and its failure>"]
+
+
+def _documented_command(relative: str, marker: str) -> tuple[str, list[str]]:
+    """Return the module and arguments of the one documented command that contains the marker."""
+    blocks = re.findall(r"```bash\n(.*?)\n```", (SKILLS / relative).read_text(encoding="utf-8"), re.DOTALL)
+    command, = [block for block in blocks if marker in block]
+    words = shlex.split(command.replace("\\\n", " "))
+    module = words.index("-m") + 1
+    return words[module], words[module + 1:]
+
+
+CTO_TRANSFER_VALUES = {
+    "$SESSION_HANDOFF_AGENT": "claude-epics", "$packet_agent": "claude-epics", "$source_slot": "claude-epics",
+    "$destination_provider": "codex", "$generation": "1", "$handoff_note_id": "C-77",
+    "$lineage_id": "lineage-test", "$rollover_id": "rollover-test", "$cto_receipt": "a" * 64,
+    "<fence-token>": "1", "<outcome digest>": "b" * 64,
+}
+
+
+@pytest.mark.parametrize(
+    ("relative", "marker", "operation", "step_one"),
+    [
+        ("thread-rollover/references/prepare.md", "--cto-target", "prepare", False),
+        ("thread-rollover/references/prepare.md", "ready-cto", "ready-cto", True),
+        ("thread-rollover/references/prepare.md", "cancel-cto", "cancel-cto", False),
+        ("thread-rollover/references/resume.md", "advance-cto", "advance-cto", False),
+        ("cto/references/handoff.md", "cto-transfer", "cto-transfer", True),
+        ("cto/references/recipes.md", "deliveries effect", "effect", True),
+        ("cto/references/recipes.md", "deliveries ack", "ack", False),
+    ],
+)
+def test_documented_cto_transfer_commands_parse_with_real_cli(
+    relative: str, marker: str, operation: str, step_one: bool,
+) -> None:
+    """Catch a CTO handoff step whose documented flags the real command refuses at the last action."""
+    from lu_machinery.fleet_comms import authority, cli
+    from lu_machinery.orchestration import thread_handoff
+
+    # Any one of these proves #2802 is in the tree, so renaming a single command fails instead of skipping.
+    ready_record = (
+        hasattr(thread_handoff, "cmd_ready_cto") or hasattr(cli, "_cto_delivery")
+        or hasattr(authority.AuthorityService, "cto_effect")
+    )
+    if step_one and not ready_record:
+        pytest.skip("the ready-record commands land with #2802")
+    module, words = _documented_command(relative, marker)
+    parser = {
+        "lu_machinery.fleet_comms": cli.build_parser,
+        "lu_machinery.orchestration.thread_handoff": thread_handoff.build_parser,
+    }[module]()
+    arguments = parser.parse_args([CTO_TRANSFER_VALUES.get(word, word) for word in words])
+    assert operation in {getattr(arguments, "command", None), getattr(arguments, "deliveries_command", None)}
+
+
+def test_documented_kinds_for_held_work_are_listed_by_the_startup_render() -> None:
+    """Defect class: held work filed under a tracker kind the successor's default render omits."""
+    recipe = " ".join((SKILLS / "cto/references/recipes.md").read_text(encoding="utf-8").split())
+    kinds = re.findall(r"`([a-z_]+)`", recipe.split("Give the item one of these:", 1)[1].split(".", 1)[0])
+    assert kinds
+    for kind in kinds:
+        assert startup_items([{"kind": kind, "id": "item-1", "statement": "held"}]), kind
+
+
+def test_cto_note_template_gives_the_successor_its_transfer_fields_and_recall_anchors() -> None:
+    """Catch a note template that loses a transfer line or a label the successor's checks read."""
+    from lu_machinery.session_canary.recall_core import _cto_anchors
+
+    template, = re.findall(
+        r"```text\n(.*?)\n```", (SKILLS / "cto/references/handoff.md").read_text(encoding="utf-8"), re.DOTALL,
+    )
+    for prefix in ("Request id: ", "Predecessor thread: ", "Stream generation: ", "Destination provider: "):
+        assert sum(line.startswith(prefix) for line in template.splitlines()) == 1
+    workers = [(f"cto-test-{index}", f"{index:032x}") for index in range(10)]
+    worker_line, = [line for line in template.splitlines() if line.startswith("- <task ID> <full run nonce>")]
+    note = template.replace(worker_line, "\n".join(
+        f"- {task} {nonce} owner/repo#{index}: deliverable {index}" for index, (task, nonce) in enumerate(workers)
+    ))
+    actions = iter(("first", "second", "third"))
+    note = re.sub("<next action>", lambda _: next(actions), note).replace("<C-item>", "C-9")
+    note = re.sub(r"<([^<>\n]+)>", r"\1", note)
+    _, anchors = _cto_anchors({"id": "C-77", "statement": note}, "epics", "epic:1", [])
+    assert {"next-handoff-3", "workset-1", "constraint-1"} <= {anchor["id"] for anchor in anchors}
+    assert len(anchors) == 10
+    assert len(note) <= 4_000
 
 
 @pytest.mark.parametrize(

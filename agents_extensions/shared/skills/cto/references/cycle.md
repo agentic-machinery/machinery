@@ -62,7 +62,9 @@ the owner the way your harness file says ([Claude](claude.md), [Codex](codex.md)
    into a free slot, and dispatch any residual above zero this session.
 7. **Tracker.** Use `lu-driver-state add --lane cto` with kind, owner and done condition.
    Put goals under their `operator_order` with `--parent <id>`. Record blockers, link
-   references, note progress, and add proof before marking done. Check each exit code.
+   references, note progress, and add proof before marking done. Put work you hold or park on an
+   issue with its owner and next action now, because the handoff note only links to issues and
+   live tasks. Check each exit code.
    `SQLSTATE P0001` with exit 2 is a refused transition. On another error, read
    `show <ID>` before reporting or retrying because the write may have committed.
    Keep the IDs in the report.
