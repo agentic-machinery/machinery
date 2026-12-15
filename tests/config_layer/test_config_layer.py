@@ -600,6 +600,7 @@ def _operating_readers():
     from lu_machinery.ci.stack_currency_report import load_pin_rows
     from lu_machinery.config_layer import packaged_config_path
     from lu_machinery.config_layer.agent_defaults import default_account_setting
+    from lu_machinery.dispatcher import brief_gate
     from lu_machinery.fleet import credit_lane, ignored_task_output, prepaid_status, routing_policy
     from lu_machinery.fleet_comms import message_plane
     from lu_machinery.lib import context_profiles
@@ -629,6 +630,7 @@ def _operating_readers():
             packaged_config_path("agent_fallback_substitutions.yaml")
         )["claude"],
         "agent_runtime_failover.yaml": cooldown,
+        "brief_clauses.yaml": lambda: brief_gate.standard_clauses()["NO-TMUX"],
         "contract_canary_accounts.yaml": lambda: contract_canary.configured_canary_plan(
             {"claude": "model"}
         )["claude"][1]["--claude-account"],
@@ -667,6 +669,7 @@ def _operating_readers():
         ("agent_runtime_failover.yaml",
          "chains: {codex: {cooldown_ttl_s: 125, routes: [{provider: codex}, {provider: codex, model: gpt-6.1-terra}]}}",
          125, "chains: {codex: {routes: []}}", "chains.codex.routes"),
+        ("brief_clauses.yaml", "clauses: {NO-TMUX: fixture}", "fixture", "clauses: {NO-TMUX: []}", "clauses.NO-TMUX"),
         ("contract_canary_accounts.yaml", "claude: a", "a", "claude: invalid", "claude"),
         ("coordinator_reporting.yaml", "streams: [{epic: 7994, name: Fixture, milestone: Sample}]", "Fixture",
          "streams: [{epic: 7994, name: Fixture, milestone: Sample, silence_minutes: -2}]", "streams[0].silence_minutes"),

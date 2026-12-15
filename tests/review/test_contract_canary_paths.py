@@ -429,6 +429,16 @@ def test_runner_dry_run_never_mounts_dispatches_or_writes(runner_roots, monkeypa
     assert list(runner_roots.iterdir()) == []
 
 
+def test_canary_plan_never_borrows_a_code_profile_from_a_different_account(monkeypatch):
+    """The actual canary pins must be admitted by the same seat check as live code reviews."""
+    from lu_machinery.dispatcher.checks import check_model_admission
+
+    monkeypatch.delenv("LU_CONFIG_DIR", raising=False)
+    for route, (model, flags) in canary.configured_canary_plan(canary._RUN_MODELS, env={}).items():
+        options = {key[2:].replace("-", "_"): value for key, value in flags.items()}
+        check_model_admission(route, model, "read-only", {**options, "review_profile": "code"}, b"Review")
+
+
 def test_canary_dry_run_and_config_cli_follow_account_override(runner_roots, tmp_path, monkeypatch, capsys):
     """Defect class: the config CLI sees a changed account while the canary still plans an old account."""
     from lu_machinery.config_layer import cli
@@ -446,7 +456,7 @@ def test_canary_dry_run_and_config_cli_follow_account_override(runner_roots, tmp
     assert canary.main(args) == 0
     output = capsys.readouterr().out
     assert "--codex-account sub" in output and "--claude-account a" in output
-    assert "--agent agy --model gemini-4-neon-high --effort high" in output
+    assert "--agent agy --model gemini-4-neon-high --agy-account b --effort high" in output
 
     override.write_text("codex: b-api\n", encoding="utf-8")
     assert cli.main(["check", override.name]) == 1

@@ -1,0 +1,270 @@
+"""Admission at the submitted brief and the exact Git tree it will run on."""
+
+import json
+import os
+import sys
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from lu_machinery.config_layer import load_config_data
+from lu_machinery.dispatcher import brief_gate, checks, cli, git, store, worker
+from lu_machinery.review import record_cf_verdict as recorder
+from tests.dispatcher.conftest import run_git
+from tests.helpers import current_sol
+from tests.helpers.product_tree import configured_roots  # noqa: F401
+
+BRIEF = "Card: example/project#42\nX-Agent: codex/adm-worker\nFull-send. Fix the reader.\n"
+SOURCE = "MANIFEST.in"
+pytestmark = pytest.mark.usefixtures("configured_roots")
+
+
+def inspect(tmp_path, text, *flags, mode="workspace-write"):
+    args = cli.build_parser().parse_args([
+        "dispatch", "--agent", "codex", "--model", current_sol(), "--task-id", "adm-worker",
+        "--mode", mode, "--prompt", text, *flags,
+    ])
+    return args, brief_gate.inspect(args, text, "codex", tmp_path / "adm-worker.json")
+
+
+@pytest.fixture
+def tree(tmp_path):
+    tmp_path = tmp_path / "repo"
+    tmp_path.mkdir()
+    run_git(tmp_path, "init", "-q", "-b", "main")
+    for item in ("MANIFEST.in", "lu_machinery/agent_deploy/release.v1.json",
+                 "agents_extensions/shared/rules/existing.md", "src/parser.py", "tests/src/test_parser.py"):
+        file = tmp_path / item
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("fixture")
+    (tmp_path / "link").symlink_to("src")
+    run_git(tmp_path, "add", ".")
+    run_git(tmp_path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    return tmp_path, run_git(tmp_path, "rev-parse", "HEAD")
+
+
+def evaluate(tree, text, *paths):
+    repo, sha = tree
+    args, report = inspect(repo, text, *(arg for path in paths for arg in ("--owned-path", path)))
+    brief_gate.check_scope(report, args, repo, sha)
+    return report.refusals
+
+
+def test_missing_owned_path_at_exact_start_ignores_untracked_checkout_files(tree):
+    (tree[0] / "missing.py").touch()
+    assert [code for code, _ in evaluate(tree, BRIEF, "missing.py")] == ["brief_path_missing"]
+    assert evaluate(tree, BRIEF + "New path: missing.py", "missing.py") == []
+
+
+@pytest.mark.parametrize("operation,name", [("New", "added"), ("Delete", "existing")])
+def test_shared_resource_change_cannot_omit_either_registry(tree, operation, name):
+    path = f"agents_extensions/shared/rules/{name}.md"
+    text = BRIEF + f"{operation} path: {path}"
+    assert evaluate(tree, text, path) == [
+        ("brief_scope_incomplete", "missing --owned-path MANIFEST.in"),
+        ("brief_scope_incomplete", "missing --owned-path lu_machinery/agent_deploy/release.v1.json"),
+    ]
+    assert evaluate(tree, text, path, "MANIFEST.in", "lu_machinery/agent_deploy") == []
+
+
+def test_omitted_companion_or_declared_test_requires_ownership_without_auto_grants(tree):
+    assert evaluate(tree, BRIEF, "src/parser.py") == [
+        ("brief_scope_incomplete", "missing --owned-path tests/src/test_parser.py")
+    ]
+    assert evaluate(tree, BRIEF, "src/parser.py", "tests/src") == []
+    assert evaluate(tree, BRIEF + "Test path: tests/src/test_parser.py", "MANIFEST.in")[0][0] == "brief_scope_incomplete"
+
+
+@pytest.mark.parametrize("bad", ["link", "link/new.py", "../src", "/etc", "./src", ".git/config", "x\\y",
+                                 "src/*.py", "src/[ab]", "x\u202e.md", "x\n.md", "x\x00.md", "src/parser.py/a"])
+def test_new_path_cannot_smuggle_an_escape_pattern_symlink_or_control_character(tree, bad):
+    errors = evaluate(tree, BRIEF + f"New path: {bad}", bad)
+    assert "brief_path_invalid" in dict(errors)
+    assert all("\n" not in msg and "\u202e" not in msg for _, msg in errors)
+
+
+def test_unreadable_base_is_not_treated_as_an_empty_tree(tree):
+    assert evaluate((tree[0], "a" * 40), BRIEF + "New path: target", "target")[0][0] == "brief_base_unreadable"
+
+
+def test_unreadable_staged_input_and_wrong_server_refuse_even_with_a_readable_sibling(tmp_path):
+    root = tmp_path / "adm-worker.inputs"
+    root.mkdir()
+    (root / "file").write_text("data")
+    (root / "link").symlink_to(root / "file")
+    (root / "dir").symlink_to(root)
+    os.mkfifo(root / "fifo")
+    (root / "unreadable").touch(mode=0o000)
+
+    def inputs(path, *flags):
+        return inspect(tmp_path, f"Inputs: batch_state/tasks/{path}", *flags, mode="read-only")[1].refusals
+
+    assert not inputs("adm-worker.inputs/file")
+    assert not inputs("adm-worker.inputs/")
+    for path in ("other.inputs/file", "adm-worker.inputs/missing", "adm-worker.inputs/link", "adm-worker.inputs/fifo",
+                 "adm-worker.inputs/dir/file", "adm-worker.inputs/../file", "adm-worker.inputs/unreadable"):
+        assert "brief_input_unreadable" in dict(inputs(path))
+    assert "brief_input_unreadable" in dict(inputs("adm-worker.inputs/file", "--server", "some-peer"))
+    assert "brief_input_unreadable" in dict(inputs("adm-worker.inputs/file", "--review-attempt", "manifest"))
+
+
+def test_wrong_review_profile_and_risk_report_both_argument_and_brief_defects(tmp_path):
+    for text, flags in [
+        ("Review: profile docs, risk normal", []),
+        ("Run --review-profile=docs --risk normal", []),
+        ("Check the reader.", ["--review-profile", "docs", "--risk=normal"]),
+    ]:
+        _, result = inspect(tmp_path, text, *flags, mode="read-only")
+        assert set(dict(result.refusals)) == {"brief_review_profile_invalid", "brief_review_risk_invalid"}
+
+
+@pytest.mark.parametrize("line", ["X-Agent: codex/wrong", "X-Agent: other/adm-worker", "X-Agent: adm-worker",
+                                  "Task-ID: wrong", "X-Agent: codex/adm-worker\nX-Agent: codex/adm-worker"])
+def test_x_agent_or_task_id_drift_cannot_misattribute_commits(tmp_path, line):
+    _, result = inspect(tmp_path, line, "--owned-path", SOURCE)
+    assert "brief_identity_mismatch" in dict(result.refusals)
+
+
+def test_structured_write_without_delivery_or_scope_and_an_unsafe_prompt_refuse_together(tmp_path):
+    _, result = inspect(tmp_path, "Card: #42\nFix it.\x1b")
+    assert set(dict(result.refusals)) == {"brief_scope_missing", "brief_delivery_missing", "brief_text_invalid"}
+
+
+def test_standard_clauses_append_once_and_changed_marker_cannot_replace_policy(tmp_path):
+    _, result = inspect(tmp_path, BRIEF, "--owned-path", SOURCE)
+    clauses = load_config_data("brief_clauses.yaml")["clauses"]
+    assert result.appended == list(clauses)
+    for key, body in clauses.items():
+        assert result.prompt.count(f"- {key}: {body}") == 1
+    _, replay = inspect(tmp_path, result.prompt, "--owned-path", SOURCE)
+    assert not replay.refusals and not replay.appended and replay.prompt == result.prompt
+    _, drift = inspect(tmp_path, BRIEF + "- NO-TMUX: other rules", "--owned-path", SOURCE)
+    assert "brief_clause_invalid" in dict(drift.refusals)
+
+
+def test_account_conflict_with_abbreviated_and_equals_flags_is_never_last_pin_wins(tmp_path):
+    _, report = inspect(tmp_path, BRIEF, "--codex-account=sub", "--codex-acc", "b-sub")
+    assert "brief_account_refused" in dict(report.refusals)
+
+
+@pytest.mark.parametrize("profile", [None, "code", "infra"])
+def test_excluded_review_profile_cannot_borrow_eligibility_from_another_account(monkeypatch, profile):
+    model = "gemini-4-neon-high"
+    seats = recorder.REVIEW_CANDIDATES
+    monkeypatch.setitem(seats, model, replace(seats[model], review_profiles=frozenset({"ukrainian"})))
+    options = {"review_profile": profile, "research_role": "review"}
+    for extra in ({}, {"agy_account": "a"}):
+        with pytest.raises(store.RefusalError, match="review_profile_refused") as refusal:
+            checks.check_model_admission("agy", model, "read-only", {**options, **extra}, b"Review")
+        assert refusal.value.refusal_reason == store.RefusalReason.REVIEW_REVIEWER_INELIGIBLE
+    checks.check_model_admission("agy", model, "read-only", {**options, "agy_account": "b"}, b"Review")
+    checks.check_model_admission("agy", model, "read-only", {"review_profile": "ukrainian"}, b"Review")
+
+
+@pytest.fixture
+def admission_dispatch(tree, tmp_path, monkeypatch, hermetic_monitor):
+    repo, _ = tree
+    tasks = tmp_path / "tasks"
+    remote = tmp_path / "origin.git"
+    run_git(repo, "clone", "--bare", ".", str(remote))
+    run_git(repo, "remote", "add", "origin", str(remote))
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setenv("LEARN_UKRAINIAN_PYTHON", sys.executable)
+    monkeypatch.setattr(git, "resolve_repo", lambda _: (repo, dict(key="public", github=str(remote), transport="file")))
+    spawned = []
+
+    def start(spec, record, prompt, timeout, **kwargs):
+        store.create(record, prompt)
+        spawned.append(record)
+
+    monkeypatch.setattr(worker, "start", start)
+
+    def dispatch(*args):
+        return cli.main(["dispatch", "--agent", "codex", "--model", current_sol(), "--mode", "workspace-write",
+                         "--task-id", "adm-worker", *args])
+
+    return SimpleNamespace(dispatch=dispatch, tasks=tasks, spawned=spawned)
+
+
+@pytest.mark.parametrize("dry", [True, False])
+def test_all_brief_refusals_precede_task_publication_and_start(admission_dispatch, capsys, dry):
+    text = "Card: #21\nX-Agent: codex/old\nReview: --risk normal --review-profile docs\nInput: old.inputs/file"
+    assert admission_dispatch.dispatch("--prompt", text, "--owned-path", "missing", *(["--dry-run"] if dry else [])) == 2
+    error = capsys.readouterr().err
+    for code in ("brief_path_missing", "brief_delivery_missing", "brief_identity_mismatch",
+                 "brief_review_risk_invalid", "brief_review_profile_invalid", "brief_input_unreadable"):
+        assert code in error
+    assert not admission_dispatch.spawned and not list(admission_dispatch.tasks.glob("*.json"))
+
+
+def test_standing_issue_and_continuation_words_do_not_select_a_branch_or_require_a_list(
+    admission_dispatch, capsys,
+):
+    flags = ("--prompt", BRIEF + "Adopt the best parts of #12 and #13.\n", "--owned-path", SOURCE,
+             "--owned-path", SOURCE, "--codex-account=sub", "--account-reason", "pinned")
+    assert admission_dispatch.dispatch(*flags, "--dry-run") == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["account_choice"]["source"] == "explicit" and plan["codex_account"] == "sub"
+    assert "NO-TMUX" in plan["brief_gate"]["appended_clauses"]
+    assert not admission_dispatch.spawned and not list(admission_dispatch.tasks.glob("*.json"))
+    assert admission_dispatch.dispatch(*flags) == 0
+    record, = admission_dispatch.spawned
+    assert record["owned_paths"] == [SOURCE]
+    prompt = Path(record["prompt_file"]).read_bytes()
+    assert b"- NO-TMUX:" in prompt and store.digest(prompt) == record["prompt_sha256"]
+
+
+def test_read_only_file_delivery_requires_a_destination_and_host_files_need_staging(tmp_path):
+    brief = "## Inputs\n- /outside/data\n## Output\nDeliver the revised files."
+    _, result = inspect(tmp_path, brief, mode="read-only")
+    assert set(dict(result.refusals)) == {"brief_delivery_missing", "brief_input_unreadable"}
+    _, valid = inspect(tmp_path, "Inputs: included below\nDeliver the revised files inline.", mode="read-only")
+    assert not valid.refusals
+
+
+def test_protected_tooling_cannot_request_an_ordinary_code_review_in_the_write_brief(tmp_path):
+    flags = ("--owned-path", "lu_machinery/agent_runtime/example.py")
+    _, wrong = inspect(tmp_path, BRIEF + "Review: risk critical, profile code.", *flags)
+    assert "brief_review_profile_invalid" in dict(wrong.refusals)
+    _, right = inspect(tmp_path, BRIEF + "Review: risk critical, profile infra.", *flags)
+    assert not right.refusals
+
+
+def test_unlisted_route_cannot_borrow_the_models_review_profile():
+    with pytest.raises(store.RefusalError, match="review_profile_refused"):
+        checks.check_model_admission("cursor", "grok-4.7-high", "read-only", {"review_profile": "code"}, b"Review")
+
+
+def test_missing_generated_output_is_reported_before_grant_or_launch(admission_dispatch, capsys):
+    assert admission_dispatch.dispatch("--prompt", BRIEF + "New path: site/src/components/front.ts",
+                                        "--owned-path", "site/src/components/front.ts", "--dry-run") == 2
+    assert "brief_scope_incomplete: missing --owned-path docs/lesson-schema.yaml" in capsys.readouterr().err
+    assert not admission_dispatch.spawned
+
+
+def test_write_pr_requires_a_real_publish_branch_not_a_narrative_mention(tmp_path):
+    _, result = inspect(tmp_path, BRIEF + "Continue #42 on the same branch.", "--owned-path", SOURCE, "--pr", "42")
+    assert "brief_delivery_missing" in dict(result.refusals)
+
+
+def test_input_manifest_name_is_not_another_tasks_directory(tmp_path):
+    text = "Inputs: ./notes.md and manifest.inputs"
+    assert not inspect(tmp_path, text, mode="read-only")[1].refusals
+
+
+def test_unknown_pin_and_wrong_seat_are_reported_with_other_errors_without_echoing_input(tmp_path):
+    _, report = inspect(tmp_path, BRIEF, "--codex-account", "untrusted-value", "--claude-account", "a")
+    assert [code for code, _ in report.refusals].count("brief_account_refused") == 2
+    assert "brief_scope_missing" in dict(report.refusals)
+    assert "untrusted-value" not in str(report.refusals)
+
+
+def test_wrong_publish_pr_head_refused_before_any_worker_start(admission_dispatch, monkeypatch, capsys):
+    monkeypatch.setattr(recorder, "_pr", lambda *_: {"headRefName": "other", "headRefOid": "0" * 40})
+    monkeypatch.setattr(git, "publish_start", lambda repo, *_: (run_git(repo, "rev-parse", "HEAD"), "origin"))
+    assert admission_dispatch.dispatch("--prompt", BRIEF, "--branch", "feature", "--pr", "42",
+                                       "--owned-path", SOURCE) == 2
+    assert "brief_delivery_missing" in capsys.readouterr().err
+    assert not admission_dispatch.spawned and not list(admission_dispatch.tasks.glob("*.json"))
