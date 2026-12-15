@@ -91,8 +91,9 @@ const {escapeHtml, safeHttpUrl, utc, span, table, td, text, chip, poolDisplayLab
 
 const PAGE_ROWS = 25;
 const STALE_AFTER_S = 90;
-// data: the last successful response. failedAt: the last failed refresh, until one succeeds. chips: what the chip box shows.
-const state = {data: null, failedAt: null, shown: PAGE_ROWS, painted: "", chips: null};
+// data: the last successful response. failedAt: the last failed refresh, until one succeeds.
+// refreshing: true while a newer scan answered pending and we kept the last good reading within 90 s.
+const state = {data: null, failedAt: null, refreshing: false, shown: PAGE_ROWS, painted: "", chips: null};
 
 const ACCOUNT_BY = {helper: "account helper", pace: "furthest behind pace", saved_default: "saved default account", builtin_default: "built-in default", single_account: "only account", not_recorded: "not recorded"};
 const MODEL_BY = {brief: "brief", not_recorded: "not recorded"};
@@ -215,6 +216,9 @@ function recentNote(data) {
   if (st === "partial") {
     return `<p class="callout warn">${recent.unreadable} task records in the window could not be read, so these counts and rows may be incomplete.</p>`;
   }
+  if (state.refreshing) {
+    return '<p class="callout">A newer scan is running; showing the last good reading with its true age.</p>';
+  }
   return "";
 }
 
@@ -254,12 +258,18 @@ function ticketLink(ticket) {
   return url ? `<a href="${escapeHtml(url)}">${escapeHtml(ticket)}</a>` : escapeHtml(ticket);
 }
 
-// Primary label: the card; the raw task id (or its absence) is the secondary line.
+// Primary label: safe plain-English work description (or "Work description unavailable");
+// secondary line: confirmed public card link (when any), task id and timestamp.
 function workCell(row) {
-  const id = row.task_id ? escapeHtml(row.task_id) : '<span class="muted">id withheld</span>';
+  const desc = typeof row.work_description === "string" && row.work_description.trim()
+    ? row.work_description.trim() : "Work description unavailable";
   const when = escapeHtml(utc(row.started_at));
-  if (row.ticket) return `${ticketLink(row.ticket)}<span class="why">task ${id} · ${when}</span>`;
-  return `${id}<span class="why">no card recorded · ${when}</span>`;
+  const meta = [];
+  if (row.ticket) meta.push(ticketLink(row.ticket));
+  if (row.task_id) meta.push(`task ${escapeHtml(row.task_id)}`);
+  else if (!row.ticket) meta.push('<span class="muted">id withheld</span>');
+  meta.push(when);
+  return `${escapeHtml(desc)}<span class="why">${meta.join(" · ")}</span>`;
 }
 
 function decisionRow(row) {
@@ -391,14 +401,25 @@ const PANELS = [{
   label: "Routing",
   urls: ["/api/runtime/routing"],
   render: data => {
+    const pending = data?.recent?.status === "pending";
+    const prior = state.data;
+    const priorGood = prior && ["ok", "partial"].includes(prior.recent?.status);
+    const priorAge = priorGood ? ageOf(prior.recent.as_of) : null;
+    if (pending && priorGood && priorAge !== null && priorAge <= STALE_AFTER_S) {
+      state.refreshing = true;
+      state.failedAt = null;
+      paintAll();
+      return renderFlow(state.data);
+    }
     state.data = data;
+    state.refreshing = false;
     state.failedAt = null;
     fillPoolFilter(data);
     paintAll();
     return renderFlow(data);
   },
-  // A cold scan answers "pending": read again shortly rather than wait 30 s.
-  retry: data => data?.recent?.status === "pending",
+  // A cold or refreshing scan answers "pending" (or stale while refresh runs): read again shortly rather than wait 30 s.
+  retry: data => data?.recent?.status === "pending" || recentState(data) === "stale",
   onError: () => {
     state.failedAt = Date.now();
     if (state.data) {

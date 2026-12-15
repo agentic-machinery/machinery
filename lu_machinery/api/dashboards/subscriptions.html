@@ -14,7 +14,7 @@
   <div class="header-top">
     <div class="title">
       <h1>Subscriptions</h1>
-      <p class="purpose">Which subscription has unspent headroom before reset, when it resets, and whether anything is signed out.</p>
+      <p class="purpose">Which allowance or credit runs out first, what will be left unspent, and whether work can still be sent there now.</p>
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
@@ -32,7 +32,7 @@
 </header>
 <main id="main" tabindex="-1">
   <section class="wide stacked" id="subs">
-    <h2>Subscriptions: usage, pace, resets and sign-in <a class="more" href="/ai-accounts">AI accounts →</a> <span class="age" id="usage-age">Loading…</span></h2>
+    <h2>Limits and subscriptions <a class="more" href="/ai-accounts">Prepaid credits →</a> <span class="age" id="usage-age">Loading…</span></h2>
     <p id="usage-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="usage-content">Loading…</div>
   </section>
@@ -40,13 +40,138 @@
 <script>
 "use strict";
 const {
-  escapeHtml, toDate, utc, relative, validPct, pct, labelled, table, td, text, unknown,
+  escapeHtml, toDate, utc, span, plainAge, relative, validPct, pct, labelled, table, td, text, unknown,
   readingState, freshnessCell, windowLeft, formatHeadroomCell, readingCell, signInCell,
   subscriptionChips, createPanelRunner, poolDisplayLabel,
 } = Machinery;
 
 function labelAccount(value) {
   return typeof poolDisplayLabel === "function" ? poolDisplayLabel(value) : value;
+}
+
+const LIMITS_NUMBER = new Intl.NumberFormat("en-US", {maximumFractionDigits: 2});
+const LIMIT_REASONS = {
+  stale_reading: "reading is stale", stale: "reading is stale", no_reading: "no reading yet",
+  reset_passed: "reset passed; awaiting next reading", reset_unknown: "reset time not reported",
+  too_early_in_window: "too early in the window for a forecast", lower_bound_spend: "lower-bound spend only; exact burn unknown",
+  balance_unmeasured: "balance not measured", burn_rate_not_measured: "burn rate not measured",
+  no_expiry: "no renewal or expiry date", partial_cycle: "too early in the credit cycle for a forecast",
+  weekly_used_up: "weekly window used up", session_used_up: "5-hour window used up", credit_used_up: "credit balance used up",
+  conserve: "held by conserve plan", cto_reserve: "held for CTO reserve",
+};
+const plainReason = code => !code ? "" : Object.hasOwn(LIMIT_REASONS, code) ? LIMIT_REASONS[code] : String(code).replaceAll("_", " ");
+const formatAmount = (v, unit) => typeof v !== "number" || !Number.isFinite(v) ? null
+  : unit === "USD" ? `$${LIMITS_NUMBER.format(v)} USD` : unit ? `${LIMITS_NUMBER.format(v)} ${unit}` : LIMITS_NUMBER.format(v);
+const limitName = item => ({
+  account: labelAccount(item.account || item.pool_id || "Unknown"),
+  kind: item.kind_label || (item.window === "session" ? "5-hour" : item.window === "credit" ? "Prepaid credit" : "Weekly"),
+});
+
+function routingSummary(routing) {
+  const s = routing?.state, why = plainReason(routing?.reason);
+  if (s === "admitting") return {text: "Routing: admitting work now", cls: "ok"};
+  if (s === "pinned_only") return {text: "Routing: pinned work only", cls: "muted"};
+  if (s === "not_routed") return {text: "Routing: not used for dispatches", cls: "muted"};
+  if (s === "held") return {text: `Routing: held${why ? ` (${why})` : ""}`, cls: "bad"};
+  return {text: `Routing: unknown${why ? ` (${why})` : ""}`, cls: "muted"};
+}
+
+function comesBack(item, withRelative = true) {
+  if (!item.comes_back_at) return null;
+  const verb = item.comes_back_kind === "expiry" ? "expires" : item.comes_back_kind === "renewal" ? "renews" : "resets";
+  const rel = withRelative ? relative(item.comes_back_at) : "";
+  return `${verb} ${utc(item.comes_back_at)}${rel ? ` (${rel})` : ""}`;
+}
+
+function renderLimitRow(item, receivedAt) {
+  const {account, kind} = limitName(item);
+  const routing = routingSummary(item.routing);
+  const noun = item.comes_back_kind === "expiry" ? "expiry" : item.comes_back_kind === "renewal" ? "renewal" : "reset";
+  let rowCls = "is-unknown", forecastCls = "muted", forecastHtml = "";
+  if (item.category === "runs_out") {
+    rowCls = item.exhausted ? "is-exhausted" : "is-runs-out";
+    forecastCls = "";
+    const parts = [];
+    if (item.exhausted) {
+      parts.push('<strong class="bad">Used up now</strong>');
+      if (item.shortfall_s > 0) parts.push(escapeHtml(`${span(item.shortfall_s)} until ${noun}`));
+      const back = comesBack(item, false);
+      if (back) parts.push(escapeHtml(back));
+    } else {
+      parts.push(`<strong class="warn">Runs out ${escapeHtml(item.runs_out_at ? `${utc(item.runs_out_at)} (${relative(item.runs_out_at)})` : `before ${noun}`)}</strong>`);
+      const shortBits = [
+        item.shortfall_amount > 0 ? `${formatAmount(item.shortfall_amount, item.unit)} short` : null,
+        item.shortfall_s > 0 ? `${span(item.shortfall_s)} before ${noun}` : null,
+      ].filter(Boolean);
+      if (shortBits.length) parts.push(escapeHtml(shortBits.join(" · ")));
+      const back = comesBack(item);
+      if (back) parts.push(escapeHtml(back));
+    }
+    forecastHtml = parts.join(" · ");
+  } else if (item.category === "unspent") {
+    const red = item.severity === "red";
+    rowCls = red ? "is-unspent-red" : "is-unspent-amber";
+    forecastCls = "";
+    const amt = item.window === "credit" && typeof item.projected_left === "number" ? `${formatAmount(item.projected_left, item.unit)} unspent`
+      : typeof item.projected_left_pct === "number" ? `${item.projected_left_pct}% unspent at reset` : "unspent allowance projected";
+    const back = comesBack(item);
+    forecastHtml = `<span class="${red ? "bad" : "warn"}"><span class="headroom-pill">${red ? "RED" : "AMBER"}</span>${escapeHtml(amt)}</span>${back ? ` · ${escapeHtml(back)}` : ""}`;
+  } else {
+    const parts = [`Unknown: ${plainReason(item.reason) || "cannot be judged"}`];
+    if (item.window === "credit" && typeof item.balance === "number") parts.push(`${formatAmount(item.balance, item.unit)} left`);
+    const back = comesBack(item);
+    if (back) parts.push(back);
+    forecastHtml = escapeHtml(parts.join(" · "));
+  }
+  const src = item.reading_source === "provider" ? "Provider · " : item.reading_source === "estimate" ? "Estimate · " : "";
+  const ageS = typeof item.reading_age_s === "number" && Number.isFinite(item.reading_age_s) ? item.reading_age_s : null;
+  const ageAttrs = ageS !== null ? ` data-limit-age="${ageS}" data-limit-received="${receivedAt}" data-limit-cat="${escapeHtml(item.category || "")}"` : "";
+  return `<li class="limit-row ${rowCls}">`
+    + `<div class="limit-row-head"><span class="limit-name">${escapeHtml(account)}</span><span class="limit-kind">${escapeHtml(kind)}</span></div>`
+    + `<div class="limit-facts"><span class="limit-forecast ${forecastCls}">${forecastHtml}</span>`
+    + `<span class="limit-routing ${routing.cls}">${escapeHtml(routing.text)}</span></div>`
+    + `<span class="limit-meta">${escapeHtml(src)}<span${ageAttrs}>${escapeHtml(ageS !== null ? plainAge(ageS) : "reading age unknown")}</span></span></li>`;
+}
+
+function limitsHeadline(limits) {
+  const runsOut = limits.runs_out || [], unspent = limits.unspent || [], unknownList = limits.unknown || [];
+  if (runsOut.length) {
+    const first = runsOut[0], {account, kind} = limitName(first);
+    const ex = runsOut.filter(i => i.exhausted).length, proj = runsOut.length - ex;
+    const timing = first.exhausted ? `${account} (${kind}) is used up now`
+      : `${account} (${kind}) runs out first ${first.runs_out_at ? relative(first.runs_out_at) : "before reset"}`;
+    const route = first.routing?.state === "admitting" ? " (routing still admits work)"
+      : first.routing?.state === "held" ? " (routing is held)" : "";
+    const extra = runsOut.length === 1 ? "" : ex && proj ? ` — ${ex} used up, ${proj} more projected to run out` : ` — ${runsOut.length} limits total`;
+    return `${timing}${route}${extra}.`;
+  }
+  if (unspent.length) {
+    const first = unspent[0], {account, kind} = limitName(first), back = first.comes_back_at ? relative(first.comes_back_at) : "";
+    return `No limit is projected to run out before reset. Nearest unspent reset: ${account} (${kind})${back ? ` ${back}` : ""}.`;
+  }
+  if (unknownList.length) return `No limit is known to run out, but ${unknownList.length} limit${unknownList.length === 1 ? "" : "s"} could not be judged.`;
+  return "All measured limits are on pace.";
+}
+
+function renderLimitsBlock(aiAccounts, receivedAt = Date.now()) {
+  const limits = aiAccounts?.limits;
+  if (!limits || typeof limits !== "object") {
+    return '<div class="limits-lead" id="limits-summary"><p class="limits-headline">Limits ranking is warming or unavailable.</p>'
+      + '<p class="limits-scope">Shared fleet allowances (global across all projects). Forecast and routing are checked separately.</p></div>';
+  }
+  const runsOut = Array.isArray(limits.runs_out) ? limits.runs_out : [];
+  const unspent = Array.isArray(limits.unspent) ? limits.unspent : [];
+  const fine = Array.isArray(limits.fine) ? limits.fine : [];
+  const unknownList = Array.isArray(limits.unknown) ? limits.unknown : [];
+  const section = (title, items) => items.length
+    ? `<div class="limits-group"><h3>${title}</h3><ul class="limits-list">${items.map(i => renderLimitRow(i, receivedAt)).join("")}</ul></div>` : "";
+  const fineHtml = fine.length
+    ? `<p class="limits-fine"><strong>Fine (${fine.length}):</strong> ${escapeHtml(fine.map(i => { const n = limitName(i); return `${n.account} (${n.kind})`; }).join(", "))}.</p>` : "";
+  return `<div class="limits-lead" id="limits-summary">`
+    + `<p class="limits-headline">${escapeHtml(limitsHeadline(limits))}</p>`
+    + '<p class="limits-scope">Shared fleet allowances (global across all projects). Forecast and routing come from separate sources.</p>'
+    + section("First to run out", runsOut) + section("Will be left unspent (nearest reset first)", unspent)
+    + fineHtml + section("Cannot be judged", unknownList) + "</div>";
 }
 
 // A provider's unset reset time arrives as the Unix epoch: at or before it, no reset was reported.
@@ -314,8 +439,6 @@ const POOL_LABELS = {
   "agy:claude_gpt": "Gemini account a (Claude/GPT)", "agy:claude_gpt:b": "Gemini account b (Claude/GPT)",
   grok: "Grok+Cursor",
 };
-// Second Gemini account pools exist only while the fleet has two Gemini accounts (agy_accounts.json):
-// each gets a row when the routing budget returns it, and a one-account fleet's page is unchanged.
 const OPTIONAL_POOLS = new Set(["agy:gemini:b", "agy:claude_gpt:b"]);
 const POOL_IDS_BY_LABEL = {
   ...Object.fromEntries(Object.entries(POOL_LABELS).map(([id, label]) => [label, id])),
@@ -334,8 +457,6 @@ const POOL_VERDICTS = {
   too_early_in_window: "too early in the window for a pace",
 };
 
-// A drain plan entry that no longer steers its pool names both moments, as its alert does (#2393).
-// The binding compares to the second, so both are shown as served, never rounded to the minute.
 function planBindingNote(pool) {
   if (pool.target_reason === "plan_stale") {
     const plan = reportedReset(pool.plan_window_resets_at) ? pool.plan_window_resets_at : "an unreadable window";
@@ -393,7 +514,6 @@ const POOL_HEADERS = ["Pool", "Unspent at reset", "Dispatch pace", "Weekly: actu
 function burnPlan(budget) {
   const pools = budget?.pools;
   if (!pools || typeof pools !== "object") return unknown("pool view: the routing budget did not answer");
-  // A stale reading or a stale routing snapshot hides its figures, as the account table below does.
   const snapshotStale = budget.diagnostics?.stale === true;
   const hidden = text("hidden (stale reading)", "muted");
   const rows = Object.entries(POOL_LABELS).filter(([id]) => !OPTIONAL_POOLS.has(id) || Object.hasOwn(pools, id)).map(([id, label]) => {
@@ -414,58 +534,79 @@ function burnPlan(budget) {
   const note = !snapshotStale && typeof unattributed === "number" && unattributed > 0
     ? `<p class="muted">${unattributed} running task(s) recorded no subscription account and are not counted on any pool.</p>` : "";
   return "<h3>Burn plan: each pool's verdict, actual use against target pace, and when it is back</h3>"
-    + table(POOL_HEADERS, rows, true) + note
-    + '<p class="muted">Target is the share of the weekly window an even burn would have used by now. '
-    + "In flight counts running tasks on that account; Gemini account tasks count on the Claude/GPT pool for claude- and gpt- models.</p>";
+    + table(POOL_HEADERS, rows, true) + note;
 }
 
-function renderUsage(subs, budget, logins) {
+const detailState = {accounts: false, extra: false};
+function renderUsage(subs, budget, logins, aiAccounts = null, receivedAt = Date.now()) {
+  if (typeof document === "object" && document && typeof document.getElementById === "function") {
+    const a = document.getElementById("subs-accounts-detail"), e = document.getElementById("subs-extra-detail");
+    if (a) detailState.accounts = Boolean(a.open);
+    if (e) detailState.extra = Boolean(e.open);
+  }
+  const limitsHtml = renderLimitsBlock(aiAccounts, receivedAt);
   const api = budget ? table(["API account", "Balance / spend", "Reading", ""], apiRows(budget), true)
     : unknown("API account balances: the routing budget did not answer");
-  if (!subs) return burnPlan(budget) + unknown("subscription account snapshot unavailable") + cursorUsage(budget) + api;
+  if (!subs) return limitsHtml + burnPlan(budget) + unknown("subscription account snapshot unavailable") + cursorUsage(budget) + api;
   const {groups, hidden} = subscriptionRows(subs, budget, logins);
-  const snapshotStale = budget?.diagnostics?.stale === true;
-  const unattributed = budget?.unattributed_in_flight;
-  const facts = subs.sources?.plan_facts;
-  const notes = [];
-  if (!snapshotStale && typeof unattributed === "number" && unattributed > 0) {
+  const snapshotStale = budget?.diagnostics?.stale === true, unattributed = budget?.unattributed_in_flight;
+  const facts = subs.sources?.plan_facts, cache = subs.sources?.usage_cache, notes = [];
+  if (!snapshotStale && typeof unattributed === "number" && unattributed > 0)
     notes.push(`${unattributed} running task(s) recorded no subscription account and are not counted on any pool.`);
-  }
-  if (!budget?.pools || typeof budget.pools !== "object") {
+  if (!budget?.pools || typeof budget.pools !== "object")
     notes.push("Routing budget pool targets and in-flight counts unavailable: the routing budget did not answer.");
-  }
-  if (facts?.reason_code) {
-    notes.push(`Plan facts: ${facts.reason_code === "not_configured" ? "not configured" : facts.reason_code}; renewal and plan show unknown.`);
-  }
-  const cache = subs.sources?.usage_cache;
+  if (facts?.reason_code) notes.push(`Plan facts: ${facts.reason_code === "not_configured" ? "not configured" : facts.reason_code}; renewal and plan show unknown.`);
   if (cache && cache.status !== "ok") notes.push(`Usage cache: ${cache.status}.`);
   if (hidden.length) notes.push(`Hidden, subscription ended: ${hidden.join(", ")}.`);
   if (logins === null || logins === undefined) notes.push("Sign-in state unknown: the sign-in reader did not answer.");
-  notes.push("Unspent headroom projects allowance left at the weekly reset. Red means reset is near, amber means more time remains, and green means on pace to spend. A run-out warning means current use would exhaust the allowance before reset. "
-    + "Dispatch pace compares current burn with the burn required to meet the configured target, which can fall before the weekly reset. "
-    + "In flight counts running tasks on that account; Gemini account tasks count on the Claude/GPT pool for claude- and gpt- models. "
-    + "The Codex API credits belong to Codex a and renew with its monthly turnover.");
   const head = `<thead><tr>${SUBSCRIPTION_HEADERS.map(h => `<th>${escapeHtml(h)}</th>`).join("")}</tr></thead>`;
-  const subsTable = groups ? `<table class="subs">${head}<tbody>${groups}</tbody></table>`
-    : '<p class="muted">None.</p>';
-  return subsTable + cursorUsage(budget) + notes.map(note => `<p class="muted">${escapeHtml(note)}</p>`).join("") + api;
+  const subsTable = groups ? `<table class="subs">${head}<tbody>${groups}</tbody></table>` : '<p class="muted">None.</p>';
+  const activeCount = (subs.providers || []).flatMap(p => p.accounts || []).filter(row => !row.plan?.ended).length;
+  return limitsHtml
+    + `<details class="subs-details" id="subs-accounts-detail"${detailState.accounts ? " open" : ""}>`
+    + `<summary>All subscription accounts (${activeCount} active · weekly, 5-hour, pace, sign-in)</summary>${subsTable}`
+    + notes.map(note => `<p class="muted">${escapeHtml(note)}</p>`).join("") + "</details>"
+    + `<details class="subs-details" id="subs-extra-detail"${detailState.extra ? " open" : ""}>`
+    + `<summary>Cursor windows and API account balances</summary>${cursorUsage(budget)}${api}</details>`;
+}
+
+function tickLimitAges(now = Date.now()) {
+  if (typeof document !== "object" || !document || typeof document.querySelectorAll !== "function") return;
+  for (const el of document.querySelectorAll("[data-limit-age]")) {
+    const base = Number(el.dataset?.limitAge), received = Number(el.dataset?.limitReceived);
+    if (!Number.isFinite(base) || !Number.isFinite(received)) continue;
+    const total = base + Math.max(0, (now - received) / 1000);
+    const stale = total > 900 && el.dataset?.limitCat !== "unknown", ageText = plainAge(total);
+    if (!ageText) continue;
+    const next = stale ? `${ageText} (stale — forecast withheld until refreshed)` : ageText;
+    if (el.textContent !== next) el.textContent = next;
+    if (stale) {
+      if (el.classList) el.classList.add("warn");
+      const fc = el.closest?.(".limit-row")?.querySelector?.(".limit-forecast");
+      if (fc && fc.textContent !== "Unknown: reading is stale") { fc.textContent = "Unknown: reading is stale"; fc.className = "limit-forecast muted"; }
+    }
+  }
 }
 
 const PANELS = [
   {
     id: "usage",
     label: "Subscriptions",
-    urls: ["/api/state/routing-budget?include_subscriptions=true", "/api/runtime/logins"],
-    sourceLabels: ["Routing budget", "Sign-in"],
-    render: (budget, logins) => renderUsage(budget?.subscriptions, budget, logins),
-    onData: (data, latest) => { latest.logins = data[1]; },
-    onError: latest => { latest.logins = null; },
-    retry: (budget, logins) => !budget.subscriptions || !logins || logins.state === "pending",
+    urls: ["/api/state/routing-budget?include_subscriptions=true", "/api/runtime/logins", "/api/ai-accounts/v1"],
+    sourceLabels: ["Routing budget", "Sign-in", "Limits"],
+    withReadings: true,
+    render: (budget, logins, aiAccounts, readings, renderNow) =>
+      renderUsage(budget?.subscriptions, budget, logins, aiAccounts, readings?.[2]?.receivedAt ?? renderNow),
+    onData: (data, latest) => { latest.logins = data[1]; latest.aiAccounts = data[2]; },
+    onError: latest => { latest.logins = null; latest.aiAccounts = null; },
+    retry: (budget, logins, aiAccounts) => !budget?.subscriptions || !logins || logins.state === "pending" || !aiAccounts,
+    onTick: (_panel, _latest, _chips, now) => tickLimitAges(now),
   },
 ];
 
 const runner = createPanelRunner({
   panels: PANELS,
+  optionalUrls: new Set(["/api/runtime/logins", "/api/ai-accounts/v1"]),
   renderChips: latest => subscriptionChips(latest.usage?.subscriptions, latest.logins, "#subs").join(""),
 });
 runner.start();

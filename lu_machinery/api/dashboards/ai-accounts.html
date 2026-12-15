@@ -12,7 +12,10 @@
 <a class="skip" href="#main">Skip to main content</a>
 <header>
   <div class="header-top">
-    <div class="title"><h1>AI Accounts</h1></div>
+    <div class="title">
+      <h1>AI Accounts</h1>
+      <p class="purpose">Prepaid API credit balances, expiry dates and observation ages. Subscription quotas live on Subscriptions.</p>
+    </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
       <div id="theme-toggle"></div>
@@ -26,13 +29,10 @@
 <main id="main" tabindex="-1">
   <p class="visually-hidden" id="accounts-status" role="status">Loading AI accounts…</p>
   <section class="wide stacked" aria-labelledby="credits-heading">
-    <h2 id="credits-heading">Prepaid API credits</h2>
+    <h2 id="credits-heading">Prepaid API credits <a class="more" href="/subscriptions">Subscription quotas &amp; limits →</a></h2>
+    <p class="muted">Shared fleet credit pools (global across all projects). For weekly and 5-hour subscription quotas and which limit runs out first, see <a href="/subscriptions">Subscriptions</a>.</p>
     <p id="credits-status" class="muted" hidden></p>
     <div id="credits">Loading…</div>
-  </section>
-  <section class="wide stacked" aria-labelledby="quota-heading">
-    <h2 id="quota-heading">Subscription quota <a class="more" href="/subscriptions">Subscription details →</a></h2>
-    <div id="quotas">Loading…</div>
   </section>
   <section class="wide stacked" id="usage-panel" aria-labelledby="usage-heading" hidden>
     <h2 id="usage-heading">Gemini project usage</h2>
@@ -42,31 +42,44 @@
 </main>
 <script>
 "use strict";
-const {RETRY_LIMIT, escapeHtml, fetchJson, formatHeadroomCell, plainAge, table, td, text, utc} = Machinery;
+const {RETRY_LIMIT, escapeHtml, fetchJson, plainAge, table, td, text, utc} = Machinery;
 const refresh = document.getElementById("refresh-accounts");
 const status = document.getElementById("accounts-status");
 const credits = document.getElementById("credits");
 const creditsStatus = document.getElementById("credits-status");
-const quotas = document.getElementById("quotas");
 const usage = document.getElementById("usage");
 const usagePanel = document.getElementById("usage-panel");
 const numbers = new Intl.NumberFormat(undefined, {maximumFractionDigits: 2});
 const sources = {provider: "Provider", estimate: "Estimate"};
 
-function figureCell(figure, format, note = "") {
+function figureCell(figure, format, note = "", receivedAt = Date.now()) {
   const age = plainAge(figure?.age_s);
   if (figure?.value == null || !Object.hasOwn(sources, figure.source) || age == null) {
     return text("Unknown", "muted");
   }
-  return td(escapeHtml(format(figure.value)) +
-    '<br><span class="muted">' + escapeHtml([sources[figure.source], age, note].filter(Boolean).join(" · ")) + "</span>");
+  const suffix = note ? ` · ${escapeHtml(note)}` : "";
+  return td(escapeHtml(format(figure.value))
+    + '<br><span class="muted">' + escapeHtml(sources[figure.source])
+    + ` · <span data-figure-age="${escapeHtml(figure.age_s)}" data-figure-received="${escapeHtml(receivedAt)}">${escapeHtml(age)}</span>`
+    + suffix + "</span>");
 }
 
 function dateLabel(value) {
   return typeof value === "string" && value.length === 10 ? value + " UTC" : utc(value);
 }
 
-function render(data) {
+function tickFigureAges(now = Date.now()) {
+  if (typeof document !== "object" || !document || typeof document.querySelectorAll !== "function") return;
+  for (const el of document.querySelectorAll("[data-figure-age]")) {
+    const base = Number(el.dataset?.figureAge);
+    const received = Number(el.dataset?.figureReceived);
+    if (!Number.isFinite(base) || !Number.isFinite(received)) continue;
+    const next = plainAge(base + Math.max(0, (now - received) / 1000));
+    if (next && el.textContent !== next) el.textContent = next;
+  }
+}
+
+function render(data, receivedAt = Date.now()) {
   creditsStatus.hidden = data.pool_configuration_readable === true;
   creditsStatus.textContent = creditsStatus.hidden ? "" : "The prepaid pool configuration is unreadable.";
   credits.innerHTML = table(["Account", "Granted", "Spent", "Left", "Expires"], data.credit_pools.map(row => {
@@ -76,24 +89,17 @@ function render(data) {
       : row.spend_since ? "Since " + row.spend_since : row.spend_scope || "";
     const expiryNote = row.pace_reason === "credit_expiring_unspent" ? "Expiring unspent" : "";
     return [
-      text(account), figureCell(row.granted, money), figureCell(row.spent, money, spendNote),
-      figureCell(row.left, money), figureCell(row.expires_at, dateLabel, expiryNote),
+      text(account), figureCell(row.granted, money, "", receivedAt),
+      figureCell(row.spent, money, spendNote, receivedAt),
+      figureCell(row.left, money, "", receivedAt),
+      figureCell(row.expires_at, dateLabel, expiryNote, receivedAt),
     ];
   }), true);
-  quotas.innerHTML = table(["Account", "Window", "Quota left", "Resets", "Unspent at reset"],
-    data.subscriptions.flatMap(row => row.windows.map(window => {
-      const warning = window.quota_left_pct?.value == null ? null : row.unspent_headroom;
-      return [
-        text(row.account), text(window.window), figureCell(window.quota_left_pct, value => numbers.format(value) + "%"),
-        figureCell(window.resets_at, dateLabel),
-        window.window === "Weekly" ? formatHeadroomCell(warning) : text("—", "muted"),
-      ];
-    })), true);
   const projects = data.credit_pools.filter(row => row.project_usage_24h);
   usagePanel.hidden = projects.length === 0;
   usage.innerHTML = usagePanel.hidden ? "" : table(["Account", "Requests", "Input tokens"], projects.map(row => [
-    text(row.account), figureCell(row.project_usage_24h.requests, value => numbers.format(value)),
-    figureCell(row.project_usage_24h.input_tokens, value => numbers.format(value)),
+    text(row.account), figureCell(row.project_usage_24h.requests, value => numbers.format(value), "", receivedAt),
+    figureCell(row.project_usage_24h.input_tokens, value => numbers.format(value), "", receivedAt),
   ]), true);
 }
 
@@ -102,8 +108,8 @@ async function load(attempt = 0) {
   clearTimeout(warmingRetry);
   refresh.disabled = true;
   try {
-    const {data} = await fetchJson("/api/ai-accounts/v1");
-    render(data);
+    const reading = await fetchJson("/api/ai-accounts/v1");
+    render(reading.data, reading.receivedAt ?? Date.now());
     status.textContent = "AI accounts refreshed.";
   } catch (error) {
     if (error?.message === "/api/ai-accounts/v1: HTTP 503" && attempt < RETRY_LIMIT) {
@@ -112,7 +118,6 @@ async function load(attempt = 0) {
       return;
     }
     credits.textContent = "Could not load credit figures. Retry with Refresh.";
-    quotas.textContent = "Could not load subscription quotas.";
     creditsStatus.hidden = true;
     usagePanel.hidden = true;
     status.textContent = "Could not load AI accounts.";
@@ -122,6 +127,7 @@ async function load(attempt = 0) {
 }
 
 refresh.addEventListener("click", () => load());
+setInterval(() => tickFigureAges(), 1000);
 load();
 </script>
 </body>

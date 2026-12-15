@@ -435,4 +435,212 @@ def test_shipped_page_links_quota_detail_and_registered_api(monitor):
     assert '<a href="/ai-accounts" aria-current="page">AI Accounts</a>' in response.text
     assert 'href="/subscriptions"' in response.text
     assert 'fetchJson("/api/ai-accounts/v1")' in response.text
+    assert 'id="quotas"' not in response.text
     assert _ROUTE in client.get("/openapi.json").json()["paths"]
+
+
+def test_limits_ranking_orders_runouts_unspent_fine_unknown_and_separates_routing():
+    """Defect class: limits rank wrongly, conflate forecast with routing admission, or include ended subscriptions."""
+    now = datetime(2030, 1, 1, 9, 0, tzinfo=UTC)
+    read_at = (now - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+    plan = {"status": "ok", "ended": False, "next_renewal_on": "2030-01-20", "renews_on": "2029-12-20"}
+    ended_plan = {"status": "ok", "ended": True, "cancelled": True, "ends_on": "2029-12-31"}
+    reading = {"status": "fresh", "read_at": read_at, "age_s": 60}
+
+    accounts = {
+        "AGY b Claude/GPT": {
+            "account": "AGY b Claude/GPT", "plan": plan, "reading": reading,
+            "weekly": {"status": "ok", "used_pct": 100.0, "left_pct": 0.0, "reset_passed": False,
+                       "resets_at": "2030-01-03T09:00:00Z", "resets_in_s": 172800},
+            "session": {"status": "none"},
+            "pace": {"status": "ok", "lasts_to_reset": False, "runs_out_at": read_at},
+        },
+        "Codex a": {
+            "account": "Codex a", "plan": plan, "reading": reading,
+            "weekly": {"status": "ok", "used_pct": 40.0, "left_pct": 60.0, "reset_passed": False,
+                       "resets_at": "2030-01-01T15:00:00Z", "resets_in_s": 21600},
+            "session": {"status": "unknown", "reason": "not_reported"},
+            "pace": {"status": "ok", "lasts_to_reset": False, "runs_out_at": "2030-01-01T11:00:00Z"},
+        },
+        "AGY Gemini": {
+            "account": "AGY Gemini", "plan": plan, "reading": reading,
+            "weekly": {"status": "ok", "used_pct": 10.0, "left_pct": 90.0, "reset_passed": False,
+                       "resets_at": "2030-01-04T09:00:00Z", "resets_in_s": 259200},
+            # 5-hour session: 2h elapsed (40%), 70% used -> burns 35%/h -> remaining 30% runs out in ~51m (before Codex a's 11:00!)
+            "session": {"status": "ok", "used_pct": 70.0, "left_pct": 30.0, "window_minutes": 300,
+                        "reset_passed": False, "resets_at": "2030-01-01T12:00:00Z", "resets_in_s": 10800},
+            "pace": {"status": "ok", "lasts_to_reset": True, "expected_used_pct": 50.0},
+        },
+        "Claude a": {
+            "account": "Claude a", "plan": plan, "reading": reading,
+            "weekly": {"status": "ok", "used_pct": 35.0, "left_pct": 65.0, "reset_passed": False,
+                       "resets_at": "2030-01-02T09:00:00Z", "resets_in_s": 86400},
+            "session": {"status": "unknown", "reason": "not_reported"},
+            "pace": {"status": "ok", "lasts_to_reset": True, "expected_used_pct": 50.0},
+        },
+        "Codex b": {
+            "account": "Codex b", "plan": plan, "reading": reading,
+            "weekly": {"status": "ok", "used_pct": 48.0, "left_pct": 52.0, "reset_passed": False,
+                       "resets_at": "2030-01-05T09:00:00Z", "resets_in_s": 345600},
+            "session": {"status": "unknown", "reason": "not_reported"},
+            "pace": {"status": "ok", "lasts_to_reset": True, "expected_used_pct": 50.0},
+        },
+        "Grok+Cursor": {
+            "account": "Grok+Cursor", "plan": ended_plan, "reading": reading,
+            "weekly": {"status": "ok", "used_pct": 1.0, "left_pct": 99.0, "reset_passed": False,
+                       "resets_at": "2030-01-05T09:00:00Z", "resets_in_s": 345600},
+            "session": {"status": "none"},
+            "pace": {"status": "ok", "lasts_to_reset": True, "expected_used_pct": 50.0},
+        },
+    }
+    active_pools = {
+        "AGY b Claude/GPT": "agy:claude_gpt:b",
+        "Codex a": "codex:a",
+        "AGY Gemini": "agy:gemini",
+        "Claude a": "claude:a",
+        "Codex b": "codex:b",
+        "Grok+Cursor": "grok",
+    }
+    pool_states = {
+        "agy:claude_gpt:b": {"status": "near_cap", "pace_reason": "weekly_used_up", "spend_allowed": False},
+        "codex:a": {"status": "cool", "pace_reason": "runs_out_before_reset", "spend_allowed": True},
+        "agy:gemini": {"status": "cool", "pace_reason": "lasts_to_reset", "spend_allowed": True},
+        "claude:a": {"status": "cool", "pace_reason": "lasts_to_reset", "spend_allowed": True},
+        "codex:b": {"status": "cool", "pace_reason": "on_pace", "spend_allowed": True},
+        "grok": {"status": "near_cap", "pace_reason": "conserve", "spend_allowed": False},
+    }
+    thresholds = {"material_leftover_pct": 10.0, "urgent_reset_hours": 72.0}
+    limits = ai_accounts.build_limits(
+        account_rows=accounts,
+        active_pools=active_pools,
+        pool_states=pool_states,
+        credit_rows=[],
+        credit_statuses={},
+        credit_models={},
+        thresholds=thresholds,
+        now=now,
+    )
+    assert [item["id"] for item in limits["runs_out"]] == [
+        "agy:claude_gpt:b:weekly",
+        "agy:gemini:session",
+        "codex:a:weekly",
+    ]
+    assert limits["lead"]["id"] == "agy:claude_gpt:b:weekly"
+    assert limits["runs_out"][0]["exhausted"] is True
+    assert limits["runs_out"][0]["routing"] == {"state": "held", "reason": "weekly_used_up", "source": "pool_status"}
+    codex_a = limits["runs_out"][2]
+    # At 09:00, 11:00 run-out with 15:00 reset is 14,400 s (4 h) short even while routing still admits work.
+    assert codex_a["shortfall_s"] == 14400
+    assert codex_a["routing"] == {"state": "admitting", "reason": None, "source": "pool_status"}
+    assert [item["id"] for item in limits["unspent"]] == ["claude:a:weekly", "agy:gemini:weekly"]
+    assert [item["id"] for item in limits["fine"]] == ["codex:b:weekly"]
+    all_ids = [item["id"] for group in ("runs_out", "unspent", "fine", "unknown") for item in limits[group]]
+    assert not any("grok" in item_id for item_id in all_ids)
+
+
+def test_credit_limit_arithmetic_and_refusals():
+    """Defect class: invented credit forecast from invalid inputs, wrong USD projection, or mixed units."""
+    now = datetime(2030, 1, 1, 9, 0, tzinfo=UTC)
+    expiry = "2030-01-01T15:00:00Z"  # 6 hours ahead
+    thresholds = {"material_leftover_pct": 10.0, "urgent_reset_hours": 72.0}
+
+    def row(bal: float | None, unit: str = "USD", age: int = 0, lb: bool = False, exp: str | None = expiry) -> dict:
+        out: dict = {
+            "id": "claude:b:api_credit", "account": "Claude b", "unit": unit,
+            "spent": {"value": 0.0, "source": "estimate", "age_s": age},
+            "left": {"value": bal, "source": "estimate", "age_s": age},
+            "expires_at": {"value": exp, "source": "estimate", "age_s": age},
+        }
+        if lb:
+            out["spent_lower_bound"] = True
+        return out
+
+    # $18 left at $2/h (= 11.111%/h of $18) for 6 hours leaves $6 unspent.
+    leaves_six = ai_accounts._credit_limit(
+        row(18.0), {"burn_pct_per_hour": 2.0 * 100.0 / 18.0, "unmeasured": []},
+        None, None, {}, thresholds, now,
+    )
+    assert leaves_six is not None and leaves_six["category"] == "unspent"
+    assert leaves_six["projected_left"] == 6.0 and leaves_six["unit"] == "USD"
+
+    # $18 left at $4/h (= 22.222%/h of $18) for 6 hours is $6 short (runs out in 4.5h, 1.5h = 5400s before expiry).
+    short_six = ai_accounts._credit_limit(
+        row(18.0), {"burn_pct_per_hour": 4.0 * 100.0 / 18.0, "unmeasured": []},
+        None, None, {}, thresholds, now,
+    )
+    assert short_six is not None and short_six["category"] == "runs_out" and short_six["exhausted"] is False
+    assert short_six["shortfall_amount"] == 6.0 and short_six["runs_out_in_s"] == 16200 and short_six["shortfall_s"] == 5400
+
+    # Genuine zero balance is exhausted now; measured burn of 0 is a real zero (unspent).
+    zero = ai_accounts._credit_limit(row(0.0), None, None, None, {}, thresholds, now)
+    assert zero is not None and zero["category"] == "runs_out" and zero["exhausted"] is True
+    credits_zero = ai_accounts._credit_limit(
+        row(500.0, unit="credits"), {"burn_pct_per_hour": 0.0, "unmeasured": []}, None, None, {}, thresholds, now,
+    )
+    assert credits_zero is not None and credits_zero["category"] == "unspent"
+    assert credits_zero["unit"] == "credits" and credits_zero["projected_left"] == 500.0
+
+    # Stale reading, lower-bound spend, missing expiry, and unmeasured burn all refuse forecast.
+    assert ai_accounts._credit_limit(row(18.0, age=901), {"burn_pct_per_hour": 10.0}, None, None, {}, thresholds, now)["reason"] == "stale_reading"
+    assert ai_accounts._credit_limit(row(18.0, lb=True), {"burn_pct_per_hour": 10.0}, None, None, {}, thresholds, now)["reason"] == "lower_bound_spend"
+    assert ai_accounts._credit_limit(row(18.0, exp=None), {"burn_pct_per_hour": 10.0}, None, None, {}, thresholds, now)["reason"] == "no_expiry"
+    missing = ai_accounts._credit_limit(row(18.0), {"burn_pct_per_hour": None, "unmeasured": ["burn"]}, None, None, {}, thresholds, now)
+    assert missing is not None and missing["category"] == "unknown" and missing["reason"] == "burn_rate_not_measured"
+    assert missing["balance"] == 18.0 and missing["comes_back_at"] == expiry
+
+    # Provider cost report never mixes in conflicting local estimate burn_pct_per_hour.
+    provider_item = ai_accounts._credit_limit(
+        {
+            "id": "codex:a:api_credit", "account": "Codex a", "unit": "USD",
+            "spent": {"value": 40.0, "source": "provider", "age_s": 60},
+            "left": {"value": 160.0, "source": "estimate", "age_s": 60},
+            "expires_at": {"value": expiry, "source": "estimate", "age_s": 60},
+        },
+        {"burn_pct_per_hour": 99.0, "unmeasured": []}, None, None, {}, thresholds, now,
+    )
+    assert provider_item is not None and provider_item["category"] == "unknown" and provider_item["reason"] == "burn_rate_not_measured"
+
+
+def test_ai_accounts_serves_fresh_subscriptions_and_excludes_ended_when_task_cache_is_old(monitor, monkeypatch):
+    """Defect class: dormant task-store cache serves stale subscription figures or lists ended subscriptions."""
+    client, _ = monitor
+    now = datetime.now(UTC)
+    reset = (now + timedelta(days=2)).isoformat()
+    plan_day = (now + timedelta(days=2)).date().isoformat()
+    read_at = (now - timedelta(seconds=30)).isoformat()
+    stale_snapshot = {"providers": [{"accounts": [{
+        "account": "Claude a", "plan": {"status": "ok", "next_renewal_on": plan_day},
+        "reading": {"status": "unknown", "read_at": None}, "weekly": {"status": "unknown"},
+    }]}]}
+    monkeypatch.setattr(subscriptions, "subscriptions_snapshot", lambda **_: stale_snapshot)
+    ctx = client.app.state.ctx
+    # Warm the local task cache while Claude a was unknown.
+    state_helpers.cache_get_or_compute(
+        state_helpers.ctx_scoped_ttl_key(ctx, ai_accounts._SCHEMA),
+        3600.0,
+        lambda: ai_accounts._read_local(ctx),
+    )
+    # Now Subscriptions has a fresh Claude a reading and an ended Grok+Cursor plan.
+    fresh_snapshot = {"providers": [{"accounts": [
+        {
+            "account": "Claude a", "plan": {"status": "ok", "ended": False, "next_renewal_on": plan_day},
+            "reading": {"status": "fresh", "read_at": read_at, "age_s": 30},
+            "weekly": {"status": "ok", "used_pct": 24.0, "left_pct": 76.0, "resets_at": reset, "reset_passed": False},
+            "pace": {"status": "ok", "lasts_to_reset": False, "runs_out_at": (now + timedelta(hours=12)).isoformat()},
+        },
+        {
+            "account": "Grok+Cursor", "plan": {"status": "ok", "ended": True, "cancelled": True, "ends_on": "2026-12-14"},
+            "reading": {"status": "fresh", "read_at": read_at, "age_s": 30},
+            "weekly": {"status": "ok", "used_pct": 1.0, "left_pct": 99.0, "resets_at": reset, "reset_passed": False},
+        },
+    ]}]}
+    monkeypatch.setattr(subscriptions, "subscriptions_snapshot", lambda **_: fresh_snapshot)
+    monkeypatch.setattr(ai_accounts, "_LOCAL_TTL_S", 3600.0)
+    data = client.get(_ROUTE).json()
+    subs_by_id = {row["id"]: row for row in data["subscriptions"]}
+    assert subs_by_id["claude:a"]["windows"][0]["quota_left_pct"]["value"] == 76.0
+    assert subs_by_id["claude:a"]["unspent_headroom"]["status"] == "runs_out"
+    assert "grok" not in subs_by_id
+    limit_ids = [item["id"] for group in ("runs_out", "unspent", "fine", "unknown") for item in data["limits"][group]]
+    assert "claude:a:weekly" in [item["id"] for item in data["limits"]["runs_out"]]
+    assert not any("grok" in item_id for item_id in limit_ids)

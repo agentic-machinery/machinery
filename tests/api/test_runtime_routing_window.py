@@ -245,3 +245,109 @@ def test_private_ticket_never_projected_in_routing_row(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime_router.emit, "load_fleet_repos", unreadable)
     rows = runtime_router.routing_decisions(_ctx(tmp_path / "batch_state"))["decisions"]
     assert [row["ticket"] for row in rows] == [None] * 4
+
+
+def test_routing_keeps_last_good_reading_while_refresh_runs_within_90s_bound(tmp_path, monkeypatch):
+    """Defect class: a slow refresh scan blanks Routing to pending while a <=90s reading exists, or serves >90s as fresh."""
+    from threading import Event
+
+    from lu_machinery.api import state_helpers
+
+    tasks = tmp_path / "batch_state" / "tasks"
+    _write_record(tasks, "good-task", _write_task("good-task", started=_NOW - timedelta(minutes=5)))
+    ctx = _ctx(tmp_path / "batch_state")
+    cache_invalidate()
+    api = FastAPI()
+    api.include_router(runtime_router.router, prefix="/api/runtime")
+    api.dependency_overrides[runtime_router.get_ctx] = lambda: ctx
+
+    entered, release = Event(), Event()
+    real_scan = runtime_router.routing_decisions
+
+    def slow_scan(scan_ctx):
+        entered.set()
+        release.wait(2.0)
+        return real_scan(scan_ctx)
+
+    key = f"runtime-routing-decisions{state_helpers.ctx_cache_scope(ctx)}"
+    recent_reading = real_scan(ctx)
+    recent_reading["as_of"] = _iso(datetime.now(UTC) - timedelta(seconds=45))
+    state_helpers.cache_set(key, recent_reading)
+    # Age the cache entry past ROUTING_TTL_S + DEMAND_WINDOW_S so cache_read_swr enters the dormant wait.
+    with state_helpers._ttl_cache_lock:
+        ts, val = state_helpers._ttl_cache[key]
+        state_helpers._ttl_cache[key] = (ts - 200.0, val)
+
+    monkeypatch.setattr(runtime_router, "routing_decisions", slow_scan)
+    monkeypatch.setattr(runtime_router, "ROUTING_WAIT_S", 0.05)
+    try:
+        with TestClient(api) as client:
+            resp = client.get("/api/runtime/routing")
+            assert resp.status_code == 200
+            body = resp.json()["recent"]
+            assert body["status"] == "ok"
+            assert body["total"] == 1
+            assert 44.0 <= body["age_s"] <= 90.0
+
+            # Once the stored reading is older than 90s, a slow refresh answers pending with no counts.
+            expired_reading = {**recent_reading, "as_of": _iso(datetime.now(UTC) - timedelta(seconds=105))}
+            state_helpers.cache_set(key, expired_reading)
+            with state_helpers._ttl_cache_lock:
+                ts, val = state_helpers._ttl_cache[key]
+                state_helpers._ttl_cache[key] = (ts - 200.0, val)
+            expired_resp = client.get("/api/runtime/routing").json()["recent"]
+            assert expired_resp["status"] == "pending"
+            assert "counts" not in expired_resp
+            assert expired_resp["as_of"] == expired_reading["as_of"]
+    finally:
+        release.set()
+        cache_invalidate()
+
+
+def test_routing_work_description_uses_safe_words_confirmed_projects_or_unavailable(tmp_path, monkeypatch):
+    """Defect class: Routing exposes private/hidden project names or omits 'Work description unavailable'."""
+    from types import SimpleNamespace
+
+    from lu_machinery.api.config import MonitorProjects
+    from lu_machinery.orchestration.fleet_repos import MonitorProject
+
+    repos = {
+        "public": SimpleNamespace(slugs=("learn-ukrainian/learn-ukrainian.github.io",), authorized_visibility="public"),
+        "hidden-repo": SimpleNamespace(slugs=("example/hidden",), authorized_visibility="public"),
+        "private-repo": SimpleNamespace(slugs=("example/private",), authorized_visibility="private"),
+    }
+    monitor = MonitorProjects(
+        named={"public": MonitorProject(key="lu", name="Learn Ukrainian", accent="#e7ac32", sources=("journal",), order=1)},
+        hidden=frozenset({"hidden-repo"}),
+        hidden_slugs=frozenset({"example/hidden"}),
+        active_slugs={"public": "learn-ukrainian/learn-ukrainian.github.io"},
+        aggregate_keys={"public": "private-1", "hidden-repo": "private-2", "private-repo": "private-3"},
+    )
+    monkeypatch.setattr(runtime_router.emit, "load_fleet_repos", lambda: repos)
+    monkeypatch.setattr(runtime_router, "monitor_projects", lambda: monitor)
+
+    tasks = tmp_path / "batch_state" / "tasks"
+    started = _NOW - timedelta(minutes=5)
+    _write_record(tasks, "confirmed", _write_task(
+        "confirmed", started=started, repo="public", research_role="author",
+        ticket="learn-ukrainian/learn-ukrainian.github.io#42",
+    ))
+    _write_record(tasks, "hidden-task", _write_task(
+        "hidden-task", started=started, repo="hidden-repo", ticket="example/hidden#7",
+    ))
+    _write_record(tasks, "private-task", _write_task(
+        "private-task", started=started, repo="private-repo", ticket="example/private#9",
+    ))
+    _write_record(tasks, "bare-task", _write_task(
+        "bare-task", started=started, mode="read-only",
+    ))
+
+    rows = {row["task_id"]: row for row in runtime_router.routing_decisions(_ctx(tmp_path / "batch_state"))["decisions"]}
+    assert rows["confirmed"]["project_name"] == "Learn Ukrainian"
+    assert rows["confirmed"]["work_description"] == "Author (write) on Learn Ukrainian"
+    assert rows["hidden-task"]["project_name"] is None
+    assert rows["hidden-task"]["ticket"] is None
+    assert rows["hidden-task"]["work_description"] == "Work description unavailable"
+    assert rows["private-task"]["project_name"] is None
+    assert rows["private-task"]["work_description"] == "Work description unavailable"
+    assert rows["bare-task"]["work_description"] == "Work description unavailable"

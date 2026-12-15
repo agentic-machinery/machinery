@@ -434,16 +434,17 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/runtime/routing",
         "exact",
         "http",
-        "How work was routed, for the Routing page: one row per dispatch and review seat in the last 24 hours (what "
-        "was asked, the model and pool chosen, who chose each where the record proves it, the admission outcome, any "
-        "recorded substitution) with per-lane counts, and the subscription pools in page order.",
-        "Hot task records (batch_state/tasks) with the admission snapshot each dispatch records; the start-refusal "
-        f"and pid-less liveness rules of {_rel('orchestration', 'dispatch_admission.py')}.",
-        "recent is one scan of the task records, served stale-while-revalidate (state_helpers.cache_read_swr): the "
-        "last value at once, refreshed after 30 s, stale after 90 s; a read waits up to 0.5 s for a first scan, else "
-        "answers pending and the page reads again after 3 s. Its age_s and X-Snapshot-Age-S count from the scan's "
-        "as_of. The task store is listed on every request: a listing fault is typed unknown with its reason, never "
-        "zero, and unreadable records make the scan partial.",
+        "How work was routed, for the Routing page: one row per dispatch and review seat in the last 24 hours (safe "
+        "work description or 'Work description unavailable', confirmed public project display name, what was asked, "
+        "the model and pool chosen, who chose each where the record proves it, the admission outcome, any recorded "
+        "substitution) with per-lane counts, and the subscription pools in page order.",
+        "Hot task records (batch_state/tasks) with the admission snapshot each dispatch records, the Monitor project "
+        f"catalog, and the start-refusal and pid-less liveness rules of {_rel('orchestration', 'dispatch_admission.py')}.",
+        "recent is one scan of the task records, served stale-while-revalidate (state_helpers.cache_read_swr): while "
+        "a newer scan runs, the last good reading stays served with its true age up to 90 s (refreshed after 30 s, "
+        "stale after 90 s); a cold or expired read waits up to 0.5 s before answering pending and retrying after 3 s. "
+        "Its age_s and X-Snapshot-Age-S count from the scan's as_of. Store readability is probed on every request: "
+        "a listing fault is typed unknown with its reason at once, never zero, and unreadable records make the scan partial.",
         ("routing.html", "operators", "agents"),
         "Replaces /api/runtime/routing-assignments, whose routing-reservation ledger lost its only writer when the "
         "sealed formal review path was retired; reads the task records dispatch already writes instead of keeping a "
@@ -469,14 +470,17 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/ai-accounts/v1",
         "exact",
         "http",
-        "Subscription quota, reset times, the unspent headroom verdict and prepaid API credit figures by account, with a source and age per figure.",
-        "Monitor subscription and prepaid readers, dispatch spend estimates, and optional provider reports.",
-        "Local figures refresh on demand. Provider reports are briefly cached and carry their observation age. "
-        "Unreadable figures are null with source unknown.",
-        ("ai-accounts.html", "operators"),
-        "Complements /api/runtime/subscriptions and /api/state/routing-budget with credit reporting.",
+        "Server-ranked limits (weekly, 5-hour and prepaid credit run-outs soonest first, unspent nearest reset first, "
+        "fine summary and unknown with reasons, each with separate routing state), non-ended subscription quota and "
+        "prepaid API credit figures with a source and age per figure.",
+        "Live Monitor subscription, pool-status and API-account readers, cached dispatch spend estimates, and optional provider reports.",
+        "Subscription windows, routing verdicts and in-memory API balances are read fresh per request so they agree with "
+        "Subscriptions; task-store credit spend scans use a bounded SWR cache and provider reports carry their observation age. "
+        "Unreadable, stale or lower-bound figures stay unknown.",
+        ("subscriptions.html", "ai-accounts.html", "operators", "agents"),
+        "Single server-side limits ranking shared by Subscriptions and future home/agent consumers; complements /api/state/routing-budget.",
         "medium if estimated remaining credit or delayed billing data is treated as a current provider balance",
-        "use for account and credit checks",
+        "use for ranked limits, account and credit checks",
         response_schema_version="ai-accounts.v1",
     ),
     RouteContract(
@@ -1027,11 +1031,11 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "subscriptions.html",
         "/subscriptions",
-        "Subscriptions: per-account weekly usage, pace, resets, 5-hour and scoped windows, credits, banked resets, plan renewal or end, sign-in state, Cursor Auto and API windows, and API account balances.",
-        "GET /api/state/routing-budget?include_subscriptions=true and /api/runtime/logins.",
-        "HTTP reads every 30 seconds; stale or unverified readings hide actionable quota, pace, reset and balance figures.",
+        "Subscriptions: server-ranked limits showing which allowance or credit runs out first, unspent headroom nearest reset first, separate routing admission state, and folded per-account weekly, 5-hour, credit, plan, sign-in and API details.",
+        "GET /api/state/routing-budget?include_subscriptions=true, /api/runtime/logins, and /api/ai-accounts/v1.",
+        "HTTP reads every 30 seconds with a local one-second age clock; stale, lower-bound or unverified readings stay unknown with their reason.",
         ("humans", "operators"),
-        "Full detail backing the Overview capacity summary.",
+        "Primary limits view; /ai-accounts links here for subscription quota and keeps prepaid API credits.",
         "medium if a stale reading is read as current",
         "keep",
         label="Subscriptions",
@@ -1039,13 +1043,13 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "ai-accounts.html",
         "/ai-accounts",
-        "AI Accounts: subscription quota and resets, prepaid API credits, and the source and age of each figure.",
+        "AI Accounts: prepaid API credits, optional Gemini project usage, and the source and live-ticking age of each figure, with a link to Subscriptions for subscription quotas.",
         "GET /api/ai-accounts/v1.",
-        "Fetches on load and on request. Each figure carries its observation age.",
+        "Fetches on load and on request; local clock advances each figure's observation age while open.",
         ("humans", "operators"),
-        "Links to /subscriptions for pacing, plan and sign-in detail.",
+        "Prepaid credits companion to /subscriptions; duplicate subscription quota table removed.",
         "medium if a reader overlooks the age of provider or estimated figures",
-        "use for fleet credit and quota checks",
+        "use for fleet prepaid credit checks",
         label="AI Accounts",
     ),
     PageContract(
@@ -1102,11 +1106,11 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "routing.html",
         "/routing",
         "Routing: a flow picture of the four routing stages (who picks the model, which account pays, admission, what "
-        "ran) with the last 24 hours' counts, and one row per recent dispatch and review seat with what was asked, "
-        "what was chosen, by whom where the record proves it, and why.",
+        "ran) with the last 24 hours' counts, and one row per recent dispatch and review seat with safe work "
+        "description or 'Work description unavailable', what was asked, what was chosen, by whom where the record proves it, and why.",
         "GET /api/runtime/routing.",
-        "HTTP reads every 30 seconds; recent decisions are at most 90 seconds old and their age is shown; a stale or "
-        "missing source reads unknown since the time of its last reading.",
+        "HTTP reads every 30 seconds; keeps the last good reading with its true age while a newer scan runs up to the "
+        "90-second bound, then says unknown; a store fault says unknown at once.",
         ("humans", "operators"),
         "Shows routing decisions; the Subscriptions page keeps the full per-account usage and Fleet the live worker list.",
         "medium if a review row's model is read as the resolver's pick",

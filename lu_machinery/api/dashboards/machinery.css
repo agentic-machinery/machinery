@@ -1294,3 +1294,24 @@ progress.goal-progress.is-stale::-moz-progress-bar {
 @media (max-width: 370px) {
   .owner-waits time + span { display: block; }
 }
+
+/* ---- Server-ranked limits block (Subscriptions) ---- */
+.limits-lead { border-block: 3px double var(--fg); padding: 10px 0 12px; margin: 0 0 12px; overflow-wrap: anywhere; }
+.limits-headline { margin: 0 0 4px; font-size: 16px; font-weight: 700; color: var(--fg); overflow-wrap: anywhere; }
+.limits-scope { margin: 0 0 10px; font-size: 12px; color: var(--muted); }
+.limits-group { margin: 10px 0; }
+.limits-group h3 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; color: var(--muted); }
+.limits-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.limit-row { display: flex; flex-direction: column; gap: 4px; border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 6px; padding: 8px 10px; background: var(--bg); min-width: 0; overflow-wrap: anywhere; }
+.limit-row.is-runs-out, .limit-row.is-unspent-amber { border-left-color: var(--warn); }
+.limit-row.is-exhausted, .limit-row.is-unspent-red { border-left-color: var(--bad); }
+.limit-row.is-unknown { border-left-color: var(--muted); }
+.limit-row-head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; justify-content: space-between; }
+.limit-name { font-weight: 600; color: var(--fg); }
+.limit-kind { display: inline-block; border: 1px solid var(--line); border-radius: 999px; padding: 0 7px; font-size: 11px; font-weight: 600; color: var(--muted); background: var(--card); }
+.limit-facts { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.limit-meta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.limits-fine { margin: 10px 0 6px; font-size: 13px; color: var(--ok); overflow-wrap: anywhere; }
+.subs-details { margin: 12px 0 0; border-top: 1px solid var(--line); padding-top: 8px; }
+.subs-details > summary { font-size: 13px; font-weight: 600; color: var(--link); padding: 6px 0; min-height: 36px; }
+.subs-details > summary:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
