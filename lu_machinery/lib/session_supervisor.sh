@@ -606,7 +606,7 @@ session_supervisor_cto_handoff() {
   if [ "${SESSION_SEAT:-}" != cto ] || [ "${LC_MODE:-}" != driver ] \
       || [[ "$wrapper" != start-claude-cto.sh:claude && "$wrapper" != start-codex-cto.sh:codex ]]; then
     reason=CTO_ROLLOVER_LAUNCHER_MISMATCH
-  elif ! [[ "$LC_SUPERVISORY_DELIVERY" =~ ^(cto-handoff:authority-delivery_[a-f0-9]{32}:[1-9][0-9]*:[a-f0-9]{64}):([0-9]+):([0-9]{19})$ ]]; then
+  elif ! [[ "$LC_SUPERVISORY_DELIVERY" =~ ^(cto-handoff:authority-delivery_[a-f0-9]{32}:[1-9][0-9]*:[a-f0-9]{64}):([0-9]+):([1-9][0-9]{18})$ ]]; then
     reason=CTO_ROLLOVER_WAKE_MALFORMED
   else
     child=${BASH_REMATCH[2]} stamp=${BASH_REMATCH[3]}
@@ -615,9 +615,9 @@ session_supervisor_cto_handoff() {
       reason=CTO_ROLLOVER_PROVIDER_MISMATCH
     elif [ ! -e "/proc/$$/fd/219" ]; then
       reason=CTO_ROLLOVER_WAITER_MISSING
-    elif ! now="$(date +%s%N 2>/dev/null)" || ! [[ "$now" =~ ^[0-9]{19}$ ]]; then
+    elif ! now="$(date +%s%N 2>/dev/null)" || ! [[ "$now" =~ ^[1-9][0-9]{18}$ ]]; then
       reason=CTO_ROLLOVER_CLOCK_UNAVAILABLE
-    elif (( now < 10#$stamp || now - 10#$stamp >= 1000000000 )); then
+    elif (( now < stamp || now - stamp >= 1000000000 )); then
       reason=CTO_ROLLOVER_WAKE_EXPIRED
     else
       return 0

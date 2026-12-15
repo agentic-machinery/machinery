@@ -28,7 +28,7 @@ def _clean_environ() -> dict[str, str]:
     return launcher_environment()
 
 
-@pytest.mark.parametrize("fault", ["fresh", "stale", "future", "pid", "descriptor", "wrapper", "malformed", "clock"])
+@pytest.mark.parametrize("fault", ["fresh", "stale", "future", "pid", "descriptor", "wrapper", "malformed", "clock", "leading_zero"])
 def test_directed_stop_rejects_stale_or_mismatched_watcher_proof(tmp_path: Path, fault: str) -> None:
     """A watcher result must still belong to this live child, wrapper and scope at TERM."""
     script = r"""
@@ -47,6 +47,7 @@ case "$3" in
     future) stamp=$((stamp + 2000000000)) ;;
     pid) child=$$ ;;
     malformed) stamp=invalid ;;
+    leading_zero) stamp=0888888888888888888 ;;
     clock) date() { return 1; } ;;
     wrapper) LC_PROVIDER=codex ;;
 esac
@@ -71,7 +72,7 @@ session_supervisor_preflight_successor || exit "$?"
     else:
         reason = {"stale": "WAKE_EXPIRED", "future": "WAKE_EXPIRED", "pid": "PROVIDER_MISMATCH",
                   "clock": "CLOCK_UNAVAILABLE", "descriptor": "WAITER_MISSING", "wrapper": "LAUNCHER_MISMATCH",
-                  "malformed": "WAKE_MALFORMED"}
+                  "malformed": "WAKE_MALFORMED", "leading_zero": "WAKE_MALFORMED"}
         assert journal.read_text().splitlines() == [
             f"-t lu-driver CTO_ROLLOVER_{reason[fault]} delivery_id=authority-delivery_{1:032d} fence=1"
         ]
