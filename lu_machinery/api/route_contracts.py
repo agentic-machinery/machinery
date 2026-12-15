@@ -149,6 +149,21 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         mutates=True,
     ),
     RouteContract(
+        "/api/session-streams/v1/coordinators",
+        "exact",
+        "http",
+        "Read-only coordinator roster with current work, worker states, reports and public links.",
+        "Issue-stream registry, session leases, delegate records, Fleet status reports and the stored pull-request projection.",
+        "Reads a current lease, a fresh active-task snapshot and the latest valid report for its exact turn. "
+        "Freshness headers reflect the active-task snapshot. Incomplete public PR reads are marked as such. "
+        "Unavailable inputs remain unknown. Report summaries use the local Monitor body-read guard.",
+        ("index.html", "operators"),
+        "Shows the CTO and registered streams even when no coordinator is running.",
+        "medium if an unavailable source is mistaken for a missing coordinator",
+        "keep",
+        response_schema_version="coordinator-status.v1",
+    ),
+    RouteContract(
         "/api/session-streams",
         "prefix",
         "http",
@@ -979,9 +994,9 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "index.html",
         "/machinery",
-        "Machinery overview: firing alerts and Alertmanager heartbeat, unspent subscription headroom per pool, live working agents, a compact Projects progress card per registry project (first attention-worthy goal, done/total counts, blocker or stale status, and link to /projects), and merge queue status with per-repository open PRs, default-branch CI, and live workers across fleet repositories.",
+        "Machinery overview: firing alerts and Alertmanager heartbeat, coordinator health and current work, unspent subscription headroom per pool, live working agents, a compact Projects progress card per registry project (first attention-worthy goal, done/total counts, blocker or stale status, and link to /projects), and merge queue status with per-repository open PRs, default-branch CI, and live workers across fleet repositories.",
         "GET /api/ops/v1/alerts, /api/ops/v1/disk, /api/runtime/subscriptions, and /api/runtime/logins. "
-        "GET /api/delegate/active, /api/milestones, /api/fleet/model-stats/planning, and /api/git/pull-requests "
+        "GET /api/session-streams/v1/coordinators and GET /api/delegate/active, /api/milestones, /api/fleet/model-stats/planning, and /api/git/pull-requests "
         "with view=monitor.",
         "HTTP reads every 30 seconds; the header shows one honest 'as of' observation time derived from server snapshot ages, and a local one-second clock advances ages and marks any stale or unavailable panel in plain English. No model calls or agent polling.",
         ("humans", "operators"),

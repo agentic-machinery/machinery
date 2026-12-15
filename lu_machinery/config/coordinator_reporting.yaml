@@ -1,0 +1,11 @@
+schema_version: coordinator-reporting.v1
+streams:
+  - epic: 11254
+    name: Machinery
+    milestone: Reliable CTO handoffs
+  - epic: 7994
+    name: A1 lessons
+    milestone: Rebuild A1–C2 as 60-minute lessons
+  - epic: 2836
+    name: Folk, history and biographies
+    milestone: "Folk track: told as stories"

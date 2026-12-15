@@ -4,18 +4,25 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from lu_machinery.api import main as api_main
+from lu_machinery.api import session_streams_router as coordinators
 from lu_machinery.api.monitor_context import (
     MonitorContext,
     fixture_context,
     production_context,
 )
 from lu_machinery.api.session_streams_router import router
+from lu_machinery.fleet_comms.authority import AuthorityService
+from lu_machinery.lib.session_record import write_record
+from lu_machinery.orchestration.fleet_repos import FleetRepo
 from lu_machinery.session_streams.db import SessionStreamDatabase
 
 
@@ -24,6 +31,226 @@ def _client(ctx: MonitorContext | None = None) -> TestClient:
     app.state.ctx = ctx or production_context()
     app.include_router(router, prefix="/api/session-streams")
     return TestClient(app)
+
+
+def test_coordinator_status_joins_only_the_current_run_and_orders_missing_and_overdue_first(monkeypatch, tmp_path):
+    """Defect class: the dashboard loses empty seats, mixes workers from a reused task, or serves lease identity."""
+    now = datetime.now(UTC)
+    started = (now - timedelta(hours=2)).isoformat()
+    expires = (now + timedelta(hours=1)).isoformat()
+    specs = {
+        "epic:1": {"name": "Present", "milestone": "Launch", "repository": "machinery", "stream_ids": ["epic:1"], "silence_minutes": 60},
+        "epic:2": {"name": "Complete", "stream_ids": ["epic:2"]},
+        "epic:3": {"name": "Expected", "stream_ids": ["epic:3"], "silence_minutes": 60},
+        "epic:4": {"name": "Unassigned", "stream_ids": ["epic:4"]},
+    }
+    turns = {
+        "current": {"task_id": "current", "run_nonce": "current-private-nonce", "orchestrator": {"stream": "epic:1"}, "status": "running", "started_at": started, "model": "gpt-6.2-sol"},
+        "complete": {"task_id": "complete", "run_nonce": "complete-private-nonce", "orchestrator": {"stream": "epic:2"}, "status": "done", "started_at": started},
+    }
+
+    class Leases:
+        def list_remote_projections(self):
+            return [
+                {"stream_id": turn["orchestrator"]["stream"], "holder_harness": "dispatch-turn", "holder_agent": "codex",
+                 "holder_task_id": task_id, "holder_instance_id": turn["run_nonce"], "expires_at": expires,
+                 "state": "active" if turn["status"] == "running" else "released"}
+                for task_id, turn in turns.items()
+            ]
+
+    workers = {"current": turns["current"]}
+    for task_id, nonce in (("new-worker", "current-private-nonce"), ("previous-worker", "old-run")):
+        workers[task_id] = {"task_id": task_id, "agent": "claude", "status": "running", "parent_task_id": "current",
+                            "parent_run_nonce": nonce, "parent_stream": "epic:1"}
+
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: specs)
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_store", lambda ctx: Leases())
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda seats, ctx: {"cto": "epic:9"})
+    monkeypatch.setattr(coordinators, "_coordinator_tasks", lambda ctx: (workers, 8.0))
+    monkeypatch.setattr(coordinators, "_last_report", lambda ctx, turn, now: (started, {"moving": "Waiting on CI.", "stuck": ""}))
+    monkeypatch.setattr(coordinators.task_store, "read", lambda task_id, nonce, **kwargs: turns.get(task_id))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda ctx: (
+        {"machinery": "agentic-machinery/machinery"},
+        [(workers["new-worker"], {"name": "PR #7", "url": "https://github.com/agentic-machinery/machinery/pull/7"})],
+        True,
+    ))
+    app = _client(ctx).app
+    local = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    response = local.get("/api/session-streams/v1/coordinators")
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["x-snapshot-age-s"] == "8.000"
+    assert float(response.headers["x-snapshot-stale-after-s"]) == 60
+    assert response.headers["x-snapshot-state"] == "fresh"
+    assert "private-nonce" not in response.text and "new-worker" not in response.text
+    rows = response.json()["coordinators"]
+    assert [row["name"] for row in rows] == ["CTO", "Expected", "Present", "Complete", "Unassigned"]
+    assert [(row["state"], row["attention"]) for row in rows] == [
+        ("missing", True), ("missing", True), ("waiting", True), ("finished", False), ("missing", False),
+    ]
+    present = rows[2]
+    assert present["model"] == "gpt-6.2-sol"
+    assert present["task"] == "Waiting on CI."
+    assert present["report_state"] == "overdue"
+    assert present["workers"] == [{"agent": "claude", "state": "running"}]
+    assert present["pull_requests"][0]["url"].endswith("/pull/7")
+    assert present["pull_requests_complete"] is True
+    assert present["milestone"]["url"].endswith("/issues/1")
+
+    untrusted = _client(ctx).get("/api/session-streams/v1/coordinators").json()["coordinators"][2]
+    assert untrusted["task"] is None and untrusted["blocker"] is None
+
+    def unavailable(ctx):
+        raise FileNotFoundError("private lease path")
+
+    monkeypatch.setattr(coordinators, "_store", unavailable)
+    response = local.get("/api/session-streams/v1/coordinators")
+    assert response.headers["x-snapshot-state"] == "unavailable"
+    assert "private lease path" not in response.text
+    assert all(row["state"] == "unknown" and not row["attention"] for row in response.json()["coordinators"])
+
+
+@pytest.mark.parametrize(("status", "lease_state", "fresh", "report_at", "state", "attention"), [
+    ("done", "released", True, None, "finished", False),
+    ("done", "released", False, None, "finished", True),
+    ("done", "released", False, "unknown", "finished", True),
+    ("failed", "released", True, None, "missing", True),
+    ("timeout", "active", True, None, "missing", True),
+    ("crashed", "released", True, None, "missing", True),
+    ("cancelled", "released", True, None, "missing", True),
+    ("rate_limited", "released", True, None, "missing", True),
+    ("no_deliverable", "released", True, None, "missing", True),
+    ("dry_run", "released", True, None, "missing", True),
+    ("running", "released", True, None, "missing", True),
+    ("running", "expired", False, None, "missing", True),
+    ("running", "active", True, None, "running", True),
+    ("running", "active", True, "unknown", "running", False),
+    ("running", "active", False, None, "missing", True),
+    (None, "active", True, None, "unknown", False),
+])
+def test_expected_coordinator_surfaces_unsuccessful_released_and_silent_turns(
+    monkeypatch, tmp_path, status, lease_state, fresh, report_at, state, attention,
+):
+    """Defect class: terminal, expired, or silent expected turns disappear among healthy rows."""
+    now = datetime.now(UTC)
+    current_time = now + (timedelta(minutes=20) if fresh else -timedelta(hours=2))
+    turn = {"task_id": "turn", "run_nonce": "nonce", "status": status,
+            "started_at": (now - timedelta(hours=4)).isoformat(),
+            "finished_at": (min(current_time, now) - timedelta(minutes=5)).isoformat()}
+    lease = {"stream_id": "epic:1", "state": lease_state, "expires_at": current_time.isoformat(),
+             "holder_harness": "dispatch-turn", "holder_task_id": "turn"}
+    legacy = {"stream_id": "epic:2", "state": "active", "expires_at": (now + timedelta(minutes=20)).isoformat(),
+              "holder_harness": "native", "holder_agent": "claude"}
+    roster = {"epic:1": {"name": "Expected", "stream_ids": ["epic:1"], "silence_minutes": 60},
+              "epic:2": {"name": "Legacy", "stream_ids": ["epic:2"], "silence_minutes": 60}}
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: roster)
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_store",
+                        lambda ctx: SimpleNamespace(list_remote_projections=lambda: [lease, legacy]))
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda seats, ctx: {"cto": "epic:2"})
+    monkeypatch.setattr(coordinators, "_turn_for_lease", lambda ctx, stream, lease: turn if status is not None else None)
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda ctx: ({}, [], False))
+    monkeypatch.setattr(coordinators, "_coordinator_tasks", lambda ctx: ({"turn": turn}, 0.0))
+    monkeypatch.setattr(coordinators, "_last_report", lambda ctx, turn, now: (report_at, None))
+
+    response = _client(fixture_context(tmp_path)).get("/api/session-streams/v1/coordinators")
+    rows = response.json()["coordinators"]
+    assert [row["name"] for row in rows] == (["Expected", "CTO", "Legacy"] if attention else ["CTO", "Expected", "Legacy"])
+    by_name = {row["name"]: row for row in rows}
+    assert (by_name["Expected"]["state"], by_name["Expected"]["attention"]) == (state, attention)
+    assert by_name["CTO"]["state"] == by_name["Legacy"]["state"] == "running"
+    assert by_name["Legacy"]["task"] is None and by_name["Legacy"]["report_state"] == "unknown"
+
+
+@pytest.mark.parametrize(("age", "partition_available", "state"), [
+    (None, True, "unavailable"), (77.0, True, "stale"), (10.0, False, "unavailable"), (10.0, True, "fresh"),
+])
+def test_coordinator_freshness_uses_active_snapshot_age(monkeypatch, tmp_path, age, partition_available, state):
+    """Defect class: a missing, stale or degraded source appears freshly observed."""
+    snapshot = {"live_by_repository": {} if partition_available else None, "tasks": []}
+    reading = (snapshot, age) if age is not None else None
+    monkeypatch.setattr(coordinators, "active_snapshot", lambda ctx: SimpleNamespace(read_stored=lambda: reading))
+    monkeypatch.setattr(coordinators, "_store", lambda ctx: SimpleNamespace(list_remote_projections=list))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda ctx: ({}, [], False))
+
+    response = _client(fixture_context(tmp_path)).get("/api/session-streams/v1/coordinators")
+    assert response.headers["x-snapshot-state"] == state
+    assert response.headers["x-snapshot-age-s"] == ("unknown" if age is None or not partition_available else f"{age:.3f}")
+
+
+@pytest.mark.parametrize("other_read", ["ok", "missing", "error", "unconfirmed", "malformed"])
+def test_coordinator_pr_coverage_keeps_public_links_but_reports_partial_reads(monkeypatch, tmp_path, other_read):
+    """Defect class: an absent, failed or unconfirmed public repository read becomes a complete empty list."""
+    catalog = {key: FleetRepo(key, f"example/{key}", key, f"{privacy}-primary", visibility=privacy)
+               for key, privacy in (("primary", "public"), ("other", "public"), ("private", "private"))}
+    first = {"key": "primary", "repository": "example/primary", "private": False, "status": "ok",
+             "pull_requests": [{"number": 7, "task_reference": "worker", "url": "https://github.com/example/primary/pull/7"}]}
+    other = {"key": "other", "repository": "example/other", "private": False, "status": "ok", "pull_requests": []}
+    if other_read == "error":
+        other["status"] = "error"
+    if other_read == "malformed":
+        other["pull_requests"] = None
+    private = {**first, "key": "private", "repository": "example/private", "status": "error", "private": True}
+    rows = [first, private] if other_read == "missing" else [first, other, private]
+    confirmed = {("primary", "example/primary")}
+    if other_read in {"ok", "malformed"}:
+        confirmed.add(("other", "example/other"))
+    monkeypatch.setattr(coordinators, "load_fleet_repos", lambda: catalog)
+    monkeypatch.setattr(coordinators, "confirmed_public_by_key", lambda ctx: confirmed)
+    monkeypatch.setattr(coordinators, "stored_pull_requests",
+                        lambda ctx, schedule_refresh: ({"status": "ok", "repositories": rows}, 4.0))
+    monkeypatch.setattr(coordinators.task_store, "read", lambda task_id, **kwargs: {"task_id": task_id})
+
+    _, links, complete = coordinators._coordinator_links(fixture_context(tmp_path))
+    assert complete is (other_read == "ok")
+    assert [link["url"] for _, link in links] == ["https://github.com/example/primary/pull/7"]
+
+
+def test_coordinator_report_uses_latest_valid_status_for_same_turn(monkeypatch, tmp_path):
+    """Defect class: a stale, unrelated, malformed or sensitive Fleet message is accepted as a turn report."""
+    ctx = fixture_context(tmp_path)
+    plane = tmp_path / "comms"
+    monkeypatch.setattr(coordinators, "_plane_root", lambda ctx: plane)
+    read_connection = coordinators._read_connection
+    monkeypatch.setattr(coordinators, "_read_connection", lambda ctx: read_connection(ctx, plane_root=plane))
+    now = datetime.now(UTC).replace(microsecond=0)
+    report = {"schema": "coordinator-report.v1", "landed": "", "moving": "Checking the queue.", "stuck": "", "need": ""}
+    with AuthorityService(root=plane) as service:
+        for seconds, sender, kind, body in (
+            (180, "turn-fixture", "status", json.dumps({**report, "moving": "Previous turn."})),
+            (30, "turn-fixture", "status", json.dumps(report)),
+            (20, "turn-fixture", "message", json.dumps({**report, "moving": "A generic message."})),
+            (15, "other-turn", "status", json.dumps({**report, "moving": "A different turn."})),
+            (10, "turn-fixture", "status", json.dumps({**report, "moving": "Private path /home/example."})),
+            (8, "turn-fixture", "status", json.dumps({**report, "moving": f"Lease lease-{'c' * 32}."})),
+            (5, "turn-fixture", "status", '{"schema":"coordinator-report.v1","moving":null}'),
+        ):
+            service.publish_message(sender=sender, recipients=["claude-cto"], kind=kind, body=body,
+                                    created_at=(now - timedelta(seconds=seconds)).isoformat())
+    turn = {"task_id": "turn-fixture", "started_at": (now - timedelta(minutes=1)).isoformat()}
+    at, payload = coordinators._last_report(ctx, turn, now)
+    assert at == (now - timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
+    assert payload == {key: value for key, value in report.items() if key != "schema"}
+    assert coordinators._last_report(
+        ctx, {**turn, "started_at": (now - timedelta(seconds=12)).isoformat()}, now,
+    ) == (None, None)
+    assert coordinators._last_report(ctx, {**turn, "started_at": now.isoformat()}, now) == (None, None)
+
+
+def test_coordinator_context_requires_a_fresh_exact_session_record(tmp_path):
+    """Defect class: coordinator context is borrowed from a different session or treats stale usage as current."""
+    ctx = fixture_context(tmp_path)
+    now = datetime.now(UTC)
+    session = "caef40e1-f7ab-473a-a0dc-dd95e83bcb28"
+    write_record(session, {"schema_version": 1, "session_id": session, "observed_model_id": "gpt-6.2-sol",
+                           "observed_context_used_tokens": 30_000, "actual_context_window_tokens": 100_000,
+                           "observed_context_used_at_epoch": int(now.timestamp()), "model_mismatch": False,
+                           "window_mismatch": False}, state_root=ctx.roots.state_root)
+    assert coordinators._context_for_session(ctx, session, now) == ("gpt-6.2-sol", 30.0)
+    assert coordinators._context_for_session(ctx, None, now) == (None, None)
+    assert coordinators._context_for_session(ctx, session, now + timedelta(minutes=10)) == ("gpt-6.2-sol", None)
 
 
 def test_session_streams_health_and_plane_continuity() -> None:
