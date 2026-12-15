@@ -202,12 +202,16 @@ def _fetch_json_fail_open(url: str, *, timeout_seconds: float = 2.0) -> dict[str
     try:
         req = urllib.request.Request(url, headers={"Accept": "application/json"})
         with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            snapshot = resp.headers.get("X-Snapshot-State")
             body = resp.read().decode("utf-8")
-        payload = json_depth.loads(body, max_depth=512) if body else {}
+        payload = json_depth.loads(body, max_depth=512)
         if isinstance(payload, dict):
+            if snapshot != "fresh":
+                reason = snapshot if snapshot in {"stale", "unavailable"} else "unknown_snapshot"
+                return {"available": False, "reason": reason, "payload": payload}
             return {"available": True, "payload": payload}
         return {"available": False, "reason": "non_object_json"}
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, ValueError, RecursionError, OSError) as exc:
         return {"available": False, "reason": type(exc).__name__}
 
 
@@ -215,51 +219,37 @@ def _fetch_json_fail_open(url: str, *, timeout_seconds: float = 2.0) -> dict[str
 _STALE_ACTIVE_AGE_S = 3600.0
 
 
-def _work_next_availability(work_next: dict[str, Any]) -> str | None:
-    """Return the existing coverage reason for an incomplete lane observation."""
-    from lu_machinery.work import SOURCE_PUBLIC
-
-    if not work_next.get("available"):
-        return work_next.get("reason") or "work_next_unavailable"
-    payload = work_next.get("payload")
-    if not isinstance(payload, dict):
-        return "work_next_payload_missing"
-    sections = next(
-        (source.get("sections") for source in payload.get("sources") or []
-         if isinstance(source, dict) and source.get("source_id") == SOURCE_PUBLIC),
-        None,
-    )
-    denominator = payload.get("denominator")
-    denominator = denominator if isinstance(denominator, dict) else {}
-    reasons = []
-    for name in ("issues", "streams"):
-        section = sections.get(name) if isinstance(sections, dict) else None
-        section = section if isinstance(section, dict) else {}
-        status = section.get("status")
-        if status == "ok" and (name == "issues" or denominator.get("streams_complete") is True):
-            continue
-        reason = section.get("reason") or next(
-            (row["reason"] for row in denominator.get("omissions") or []
-             if isinstance(row, dict) and row.get("class") == name and row.get("reason")),
-            ("incomplete" if status == "ok" else status) or "missing",
-        )
-        reasons.append(f"{name}:{reason}")
-    return ", ".join(reasons) or None
+def _delegate_tasks(source: dict[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
+    """A bounded page can still identify exceptions even when coverage is incomplete."""
+    reason = source.get("reason")
+    if not source.get("available"):
+        reason = reason or "unavailable"
+    payload = source.get("payload")
+    if not isinstance(payload, dict) or not isinstance(payload.get("tasks"), list):
+        return [], reason or "missing_tasks"
+    tasks = payload["tasks"]
+    total = payload.get("total")
+    if type(total) is not int or total < len(tasks):
+        reason = reason or "invalid_total"
+    elif total > len(tasks):
+        reason = reason or "truncated"
+    rows = [t for t in tasks if isinstance(t, dict) and isinstance(t.get("task_id"), str) and t["task_id"]]
+    if len(rows) != len(tasks):
+        reason = reason or "invalid_task"
+    return rows, reason
 
 
 def fleet_progress_payload(
     *,
     repo_root: Path | None = None,
     monitor_url: str | None = None,
-    stream: str = "infra-harness",
     idle_store: Path | None = None,
     idle_events: list[dict[str, Any]] | None = None,
-    work_next: dict[str, Any] | None = None,
     delegate_active: dict[str, Any] | None = None,
     delegate_failed: dict[str, Any] | None = None,
     stale_active_age_s: float = _STALE_ACTIVE_AGE_S,
 ) -> dict[str, Any]:
-    """Exception-based supervision projection over existing idle_settle + Work API.
+    """Report idle-settle and delegate exceptions, including incomplete sources.
 
     Private #670 AC-PROGRESS: surfaces actionable exceptions only — never invents
     a second controller. Injected kwargs support unit tests without live HTTP.
@@ -274,65 +264,41 @@ def fleet_progress_payload(
 
     root = repo_root or Path.cwd()
     store_path = idle_store if idle_store is not None else idle_settle.default_store_path(root)
+    idle_reason = None
     if idle_events is None:
-        idle_events = idle_settle.load_events(store_path)
+        idle_events, idle_reason = idle_settle.load_events_with_reason(store_path)
     idle_report = idle_settle.build_report(idle_events)
 
     base = _monitor_base_url(monitor_url)
-    if work_next is None:
-        query = urllib.parse.urlencode({"stream": stream, "limit": 7})
-        work_next = _fetch_json_fail_open(f"{base}/api/work/v1/next?{query}")
     if delegate_active is None:
         delegate_active = _fetch_json_fail_open(f"{base}/api/delegate/active")
     if delegate_failed is None:
         failed_query = urllib.parse.urlencode({"status": "failed", "limit": 20})
         delegate_failed = _fetch_json_fail_open(f"{base}/api/delegate/tasks?{failed_query}")
 
-    work_payload = work_next.get("payload") if work_next.get("available") else {}
-    work_reason = _work_next_availability(work_next)
-    queue = list((work_payload or {}).get("queue") or []) if isinstance(work_payload, dict) else []
-    blockers = []
-    if isinstance(work_payload, dict):
-        digest = work_payload.get("digest") or {}
-        other = digest.get("other_streams") or {}
-        blockers = list(other.get("top_blockers") or [])[:7]
-
-    failed_tasks: list[dict[str, Any]] = []
-    if delegate_failed.get("available"):
-        fpayload = delegate_failed.get("payload") or {}
-        if isinstance(fpayload, dict):
-            for task in fpayload.get("tasks") or []:
-                if not isinstance(task, dict):
-                    continue
-                failed_tasks.append(
-                    {
-                        "task_id": task.get("task_id"),
-                        "agent": task.get("agent"),
-                        "status": task.get("status") or "failed",
-                    }
-                )
-
+    failed, failed_reason = _delegate_tasks(delegate_failed)
+    failed_tasks = [
+        {"task_id": task["task_id"], "agent": task.get("agent"), "status": task.get("status") or "failed"}
+        for task in failed
+    ]
+    active, active_reason = _delegate_tasks(delegate_active)
     stale_active: list[dict[str, Any]] = []
-    if delegate_active.get("available"):
-        dpayload = delegate_active.get("payload") or {}
-        if isinstance(dpayload, dict):
-            for task in dpayload.get("tasks") or []:
-                if not isinstance(task, dict):
-                    continue
-                age = task.get("age_s")
-                try:
-                    age_f = float(age) if age is not None else None
-                except (TypeError, ValueError):
-                    age_f = None
-                if age_f is not None and age_f >= stale_active_age_s:
-                    stale_active.append(
-                        {
-                            "task_id": task.get("task_id"),
-                            "agent": task.get("agent"),
-                            "status": task.get("status"),
-                            "age_s": age_f,
-                        }
-                    )
+    for task in active:
+        try:
+            raw_age = task.get("age_s")
+            age = float(raw_age) if raw_age is not None and not isinstance(raw_age, bool) else math.nan
+        except (TypeError, ValueError, OverflowError):
+            active_reason = active_reason or "invalid_age"
+            continue
+        if not math.isfinite(age) or age < 0:
+            active_reason = active_reason or "invalid_age"
+        elif age >= stale_active_age_s:
+            stale_active.append({
+                "task_id": task["task_id"],
+                "agent": task.get("agent"),
+                "status": task.get("status"),
+                "age_s": age,
+            })
 
     missing = int(idle_report.get("settle_events_missing_action") or 0)
     dishonest = int(idle_report.get("settle_events_dishonest") or 0)
@@ -345,28 +311,11 @@ def fleet_progress_payload(
         exceptions.append({"kind": "idle_settle_dishonest", "count": dishonest})
     if invalid:
         exceptions.append({"kind": "idle_settle_invalid_disposition", "count": invalid})
-    if work_reason is not None:
-        exceptions.append({"kind": "work_next_unavailable", "reason": work_reason})
-    for item in queue:
-        if not isinstance(item, dict):
-            continue
-        action = item.get("safe_next_action") or {}
-        code = action.get("code") if isinstance(action, dict) else None
-        health = item.get("health")
-        if health in {"OFF_TRACK", "AT_RISK"} or code in {
-            "FIX_CI",
-            "RESOLVE_BLOCKER",
-            "INSPECT_UNKNOWN",
-        }:
-            exceptions.append(
-                {
-                    "kind": "work_queue",
-                    "health": health,
-                    "action": code,
-                    "remote_id": item.get("remote_id"),
-                    "title": (item.get("title") or "")[:120],
-                }
-            )
+    for source, reason in (
+        ("idle_settle", idle_reason), ("delegate_active", active_reason), ("delegate_failed", failed_reason),
+    ):
+        if reason is not None:
+            exceptions.append({"kind": f"{source}_unavailable", "reason": reason})
     for task in failed_tasks:
         exceptions.append({"kind": "delegate_failed", **task})
     for task in stale_active:
@@ -377,6 +326,8 @@ def fleet_progress_payload(
         "ac": "AC-PROGRESS",
         "idle_settle": {
             "store_exists": store_path.exists(),
+            "available": idle_reason is None,
+            "reason": idle_reason,
             "event_count": idle_report.get("event_count"),
             "missing_action": missing,
             "invalid_disposition": invalid,
@@ -385,26 +336,11 @@ def fleet_progress_payload(
                 "eligible_idle_opportunity_seconds"
             ),
         },
-        "work_next": {
-            "available": work_reason is None,
-            "reason": work_reason,
-            "stream": stream,
-            "queue_len": len(queue),
-            "top_blockers": [
-                {
-                    "action_code": b.get("action_code"),
-                    "health": b.get("health"),
-                    "title": (b.get("title") or "")[:120],
-                }
-                for b in blockers
-                if isinstance(b, dict)
-            ],
-        },
         "delegate": {
-            "active_available": bool(delegate_active.get("available")),
-            "active_reason": delegate_active.get("reason"),
-            "failed_available": bool(delegate_failed.get("available")),
-            "failed_reason": delegate_failed.get("reason"),
+            "active_available": active_reason is None,
+            "active_reason": active_reason,
+            "failed_available": failed_reason is None,
+            "failed_reason": failed_reason,
             "failed_tasks": failed_tasks,
             "stale_active": stale_active,
             "stale_active_age_s": stale_active_age_s,
@@ -423,7 +359,6 @@ def cmd_fleet_progress(args: argparse.Namespace) -> int:
             fleet_progress_payload(
                 repo_root=repo_root,
                 monitor_url=getattr(args, "monitor_url", None),
-                stream=args.stream,
                 idle_store=idle_store,
             )
         )
@@ -1624,18 +1559,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     fleet_progress = fleet_sub.add_parser(
         "progress",
-        help="AC-PROGRESS exception supervision (idle_settle + work next + delegate)",
+        help="AC-PROGRESS exception supervision (idle_settle + delegate)",
+        description="Report dispatch and idle-settle exceptions as JSON. Check availability and reasons "
+                    "before interpreting counts. Incomplete sources can still contribute exceptions.",
     )
     fleet_progress.add_argument("--repo-root", default=None, help="Repo root for idle_settle store")
     fleet_progress.add_argument(
         "--idle-store",
         default=None,
         help="idle_settle events JSONL (default: batch_state/idle_settle/events.jsonl)",
-    )
-    fleet_progress.add_argument(
-        "--stream",
-        default="infra-harness",
-        help="Work API stream for /api/work/v1/next (default: infra-harness)",
     )
     fleet_progress.add_argument(
         "--monitor-url",

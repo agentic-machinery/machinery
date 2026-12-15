@@ -782,11 +782,10 @@ def test_work_projection_endpoint_contract(make_cache, monkeypatch):
     ],
 )
 def test_work_issue_coverage_distinguishes_empty_from_missing_evidence(
-    mode, status, reason, issue_count, queue_count, request_count, make_cache, monkeypatch, tmp_path
+    mode, status, reason, issue_count, queue_count, request_count, make_cache, monkeypatch
 ):
     """Conditional REST through both HTTP readers, including warm page-two failure and recovery."""
     from lu_machinery.api import work_router
-    from lu_machinery.fleet_comms.cli import fleet_progress_payload
     from lu_machinery.work import normalize, sources_public
 
     start = datetime.now(UTC)
@@ -875,12 +874,6 @@ def test_work_issue_coverage_distinguishes_empty_from_missing_evidence(
         assert response.headers["x-content-type-options"] == "nosniff"
         return response.json()
 
-    def progress(body):
-        return fleet_progress_payload(
-            repo_root=tmp_path, idle_events=[], work_next={"available": True, "payload": body},
-            delegate_active={"available": True}, delegate_failed={"available": True},
-        )
-
     try:
         board = read("projection", fresh=True)
         if mode == "retry":
@@ -905,7 +898,6 @@ def test_work_issue_coverage_distinguishes_empty_from_missing_evidence(
             assert all(item["health"] == "UNKNOWN" for item in read("projection")["items"])
             assert failed["queue"] == []
             assert failed["digest"]["unscoped_unknown"]["count"] == 2
-            assert progress(failed)["work_next"]["available"] is False
             assert calls == [(first, '"issue-101"'), (second, '"issue-102"')]
             phase = "complete"
             calls.clear()
@@ -925,18 +917,32 @@ def test_work_issue_coverage_distinguishes_empty_from_missing_evidence(
         if mode in {"timeout", "error"}:
             assert body["sources"][0]["sections"]["issues"]["observed_at"] is None
         assert len(body["queue"]) == queue_count, (body, board["items"])
-        summary = progress(body)
-        assert summary["work_next"]["available"] is (reason is None)
-        assert summary["work_next"]["queue_len"] == queue_count
-        if reason is None:
-            assert summary["work_next"]["reason"] is None
+        sections = body["sources"][0]["sections"]
+        section = sections["streams" if mode == "streams_down" else "issues"]
+        if mode == "truncated":
+            omissions = body["denominator"]["omissions"]
+            assert [row["reason"] for row in omissions if row["class"] == "issues"] == [reason]
         else:
-            assert reason in summary["work_next"]["reason"]
-            assert summary["exception_count"] > 0
+            assert section.get("reason") == reason
+        assert body["denominator"]["streams_complete"] is (mode != "streams_down")
         assert len(calls) == request_count
     finally:
         work_router.wait_for_in_flight_build(key, ctx=ctx)
         cache_invalidate("work:v1:")
+
+
+def test_work_route_retirement_does_not_preempt_schema_consumers():
+    """A reader switch must leave public liveness and schema discovery available."""
+    from lu_machinery.work.schema import schema_digest_sha256
+
+    http = local_client._get()
+    health = http.get("/api/work/v1/health")
+    caps = http.get("/api/work/v1/capabilities")
+    assert health.status_code == caps.status_code == 200
+    assert health.json()["ok"] is True
+    assert health.json()["schema_version"] == caps.json()["schema_version"] == "work-projection.v1"
+    assert caps.json()["schema_digest_sha256"] == schema_digest_sha256()
+    assert caps.json()["mutation"] is False
 
 
 def test_one_approval_is_not_approved_and_fails_closed():

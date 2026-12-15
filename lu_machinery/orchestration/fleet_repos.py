@@ -201,8 +201,11 @@ def parse_monitor_project(block: object, registry_order: int) -> MonitorProject 
 
 
 def monitor_declarations(path: Path) -> dict[str, object]:
-    """Read only the optional presentation blocks from the same cached registry as routing."""
-    return {key: body["monitor"] for key, body in repository_registry(path).items() if "monitor" in body}
+    """Presentation is live. Credential and settlement identities remain pinned."""
+    from lu_machinery.config_layer.loader import is_packaged_config, read_runtime_yaml
+
+    rows = read_runtime_yaml(path)["repos"] if is_packaged_config(path) else repository_registry(path)
+    return {key: body["monitor"] for key, body in rows.items() if "monitor" in body}
 
 
 class MissingFleetCheckout(FleetRepoError):

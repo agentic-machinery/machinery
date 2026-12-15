@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 # Direct file-path callers need this checkout on the import path before installation.
 # This selects code only; product and shared-state roots remain explicitly configured.
@@ -37,6 +37,7 @@ if not __package__:
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import primary_root, product_root
 from lu_machinery.common.repo_root import state_root as shared_state_root
+from lu_machinery.config_layer import ConfigLayerError, load_config_data
 from lu_machinery.identity import KNOWN_HARNESS_EXECUTABLES
 from lu_machinery.orchestration import task_identity
 from lu_machinery.orchestration.process_identity import (
@@ -136,7 +137,6 @@ LANE_SLOT_ENV = "SESSION_HANDOFF_AGENT"
 CTO_ROLLOVER_SLOTS = {"claude": ("claude-epics", "claude-code"), "codex": ("codex-epics", "codex-cli")}
 CTO_ROLLOVER_RECEIPT_ENV = "CTO_LAUNCHER_ROLLOVER_RECEIPT"
 _CTO_NOTE_ID = re.compile(r"[A-Z]+-[0-9]+")
-CTO_NOTE_MAX_CHARS = 4_000
 # Lease commands already receive the exact slot from the SessionStart hook.
 _LANE_SLOT_EXEMPT_COMMANDS = frozenset(
     {"claim-thread-lease", "release-thread-lease", "refresh-thread-lease-heartbeat"}
@@ -4649,11 +4649,23 @@ def cto_rollover_stream() -> str:
     return f"epic:{load_registry()['epics'][0]}"
 
 
+def _cto_note_limit() -> int:
+    return cast(int, load_config_data("driver_lanes.json")["cto_note_max_chars"])
+
+
+class _CtoNoteTooLong(ValueError):
+    """Keep the limit that rejected this note even if the setting changes before reporting."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__("CTO_ROLLOVER_NOTE_TOO_LONG")
+        self.limit = limit
+
+
 def _cto_refusal(exc: BaseException) -> int:
     reason = str(exc)
-    if reason == "CTO_ROLLOVER_NOTE_TOO_LONG":
+    if isinstance(exc, _CtoNoteTooLong):
         print(
-            f"CTO handoff notes allow {CTO_NOTE_MAX_CHARS} characters. Move background and parked work "
+            f"CTO handoff notes allow {exc.limit} characters. Move background and parked work "
             "to an issue. Keep issue links, live task IDs with full run nonces and the next three actions.",
             file=sys.stderr,
         )
@@ -4959,8 +4971,9 @@ def _require_cto_note(note_id: str, predecessor: str, generation: int, provider:
     if not _CTO_NOTE_ID.fullmatch(note_id) or note is None or note.get("id") != note_id:
         raise ValueError("CTO_ROLLOVER_NOTE_UNVERIFIED")
     statement = str(note["statement"])
-    if len(statement) > CTO_NOTE_MAX_CHARS:
-        raise ValueError("CTO_ROLLOVER_NOTE_TOO_LONG")
+    limit = _cto_note_limit()
+    if len(statement) > limit:
+        raise _CtoNoteTooLong(limit)
     lines = statement.splitlines()
     fields = {
         "Predecessor thread: ": predecessor,
@@ -5860,7 +5873,12 @@ def build_parser() -> argparse.ArgumentParser:
     prepare.add_argument("--force-new-replacement", action="store_true")
     prepare.add_argument("--stream", help="Explicit session stream id for the lane.")
     prepare.add_argument("--cto-target", choices=CTO_ROLLOVER_SLOTS, help="Admitted native CTO successor provider.")
-    prepare.add_argument("--cto-note", help=f"Exact ID of the committed CTO handoff note (up to {CTO_NOTE_MAX_CHARS} characters).")
+    try:
+        limit_help = f"up to {_cto_note_limit()} characters"
+    except (OSError, ConfigLayerError):
+        # A cold invalid setting blocks directed prepare, not unrelated subcommands.
+        limit_help = "limit unavailable, check driver_lanes.json"
+    prepare.add_argument("--cto-note", help=f"Exact ID of the committed CTO handoff note ({limit_help}).")
     prepare.add_argument(
         "--migrate-v1", action="store_true", help="Explicitly migrate a v1 lease into a fresh v2 rollover."
     )

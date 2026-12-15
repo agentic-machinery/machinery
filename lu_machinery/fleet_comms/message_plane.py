@@ -124,8 +124,10 @@ def _configured_default_plane_mode() -> PlaneMode:
     cfg_path = machinery_path("config/fleet_communications.yaml")
     if not cfg_path.is_file():
         return "off"
+    from lu_machinery.config_layer.loader import read_runtime_yaml
+
     try:
-        data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        data = read_runtime_yaml(cfg_path) or {}
     except (OSError, yaml.YAMLError, UnicodeError):
         # Fail-open to off: never crash plane-status / MessagePlane on bad config.
         return "off"

@@ -584,9 +584,28 @@ def _schedule_milestones(ctx: MonitorContext, stored: tuple[object, float] | Non
                                lambda: collect_milestones(confirmed=_confirmed(ctx)))
 
 
+def _schedule_history(
+    ctx: MonitorContext,
+    history_stored: tuple[object, float] | None,
+    *,
+    today_utc: str,
+    confirmed: Confirmed,
+) -> None:
+    """One background history collection when expired, missing, UTC day rolled, or a pair became public."""
+    if _history_needs_refresh(history_stored, today_utc=today_utc, confirmed=confirmed):
+        schedule_cache_refresh(
+            ctx_scoped_ttl_key(ctx, "milestones_history"),
+            HISTORY_REFRESH_SECONDS,
+            lambda: collect_history(confirmed=_confirmed(ctx)),
+        )
+
+
 def warm_milestones(ctx: MonitorContext) -> None:
-    """The scheduled warmer's milestone step: the same refresh rule a page read applies, no history."""
-    _schedule_milestones(ctx, cache_get_stored(ctx_scoped_ttl_key(ctx, "milestones")), _confirmed(ctx))
+    """The scheduled warmer's milestone step: refreshes milestones and hourly history under the same rules as a page read."""
+    today_utc = _utc_now().astimezone(UTC).date().isoformat()
+    confirmed = _confirmed(ctx)
+    _schedule_milestones(ctx, cache_get_stored(ctx_scoped_ttl_key(ctx, "milestones")), confirmed)
+    _schedule_history(ctx, cache_get_stored(ctx_scoped_ttl_key(ctx, "milestones_history")), today_utc=today_utc, confirmed=confirmed)
 
 
 def stored_milestones(ctx: MonitorContext, *, schedule_refresh: bool = True) -> dict[str, Any]:
@@ -599,13 +618,10 @@ def stored_milestones(ctx: MonitorContext, *, schedule_refresh: bool = True) -> 
     confirmed = _confirmed(ctx)
 
     stored = cache_get_stored(ctx_scoped_ttl_key(ctx, "milestones"))
-    history_key = ctx_scoped_ttl_key(ctx, "milestones_history")
-    history_stored = cache_get_stored(history_key)
+    history_stored = cache_get_stored(ctx_scoped_ttl_key(ctx, "milestones_history"))
     if schedule_refresh:
         _schedule_milestones(ctx, stored, confirmed)
-        if _history_needs_refresh(history_stored, today_utc=today_utc, confirmed=confirmed):
-            schedule_cache_refresh(history_key, HISTORY_REFRESH_SECONDS,
-                                   lambda: collect_history(confirmed=_confirmed(ctx)))
+        _schedule_history(ctx, history_stored, today_utc=today_utc, confirmed=confirmed)
 
     history_payload = _history_with_age(
         cast(dict[str, Any], history_stored[0]) if history_stored is not None else None,

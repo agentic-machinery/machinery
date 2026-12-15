@@ -298,3 +298,21 @@ def test_confirmed_nested_namespace_dead_pid_ignores_legacy_unknown_callback(pro
         "pid": 999_999_998, "start_time": 100, "pid_namespace": "pid:[999999]",
     }}
     assert d.worker_liveness(record, pid_alive=lambda pid: True) is False
+
+
+def test_dead_worker_sweep_preserves_supervisor_failure(proc, tmp_path, monkeypatch):
+    """Recovery outside dispatch wait must not erase the settlement failure."""
+    import json
+
+    path = tmp_path / "worker.json"
+    failure = "supervisor failed (RuntimeError) in begin_settlement:12"
+    record = dict(schema_version=2, task_id="worker", status="running", run_nonce="run", pid=123,
+                  process_start="boot:100", supervisor_error=failure)
+    path.write_text(json.dumps(record))
+    monkeypatch.setattr(d, "worker_liveness", lambda *args, **kwargs: False)
+    _, changed = d.mark_dead_worker_terminal(
+        path, record, source="admission", terminal_status="crashed", allowed_statuses=("running",),
+        pid_alive=lambda pid: False, resolve_head=lambda path: None, write=d.write_state_unlocked,
+    )
+    assert changed
+    assert json.loads(path.read_text())["error"] == failure

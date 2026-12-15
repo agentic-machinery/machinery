@@ -427,7 +427,7 @@ def _collect_stream_evidence(stream_id: str, *, deadline: float) -> dict[str, An
         else {
             "kind": "queue_orientation",
             "entry_id": digest.high_water_entry_id,
-            "instruction": "Reconcile stream and handoff, Work API projection and next queue, and GitHub issue/PR state before dispatch.",
+            "instruction": "Reconcile stream and handoff, Monitor projects and milestones, and GitHub issues and PRs before dispatch.",
         }
     )
     return {

@@ -736,10 +736,17 @@ def succession_streams(path: Path | None = None) -> tuple[dict[str, str], str]:
         target = default_succession_map_path() if path is None else path
         # The fleet-config read and YAML rule: no blocking open of a non-regular file, no key
         # written twice in one mapping (``<<`` included), no cyclic anchor.
-        _, raw = read_regular_file_bytes(target)
+        from lu_machinery.config_layer.loader import runtime_config_bytes
+
+        resolved, raw = read_regular_file_bytes(target)
+        raw = runtime_config_bytes(resolved, raw)
         data = load_yaml_mapping_bytes(raw, target)
     except (MachineryConfigError, FleetTaxonomyValidationError) as exc:
         raise ValueError("succession map unreadable") from exc
+    return parse_succession_streams(data), hashlib.sha256(raw).hexdigest()
+
+
+def parse_succession_streams(data: object) -> dict[str, str]:
     if not isinstance(data, dict) or set(data) != {"schema", "streams"}:
         raise ValueError("succession map invalid")
     if data["schema"] != "terminal-abandon-succession-map.v1" or not isinstance(data["streams"], dict):
@@ -758,7 +765,7 @@ def succession_streams(path: Path | None = None) -> tuple[dict[str, str], str]:
             if not isinstance(initiator, str) or not _SUCCESSION_INITIATOR.fullmatch(initiator) or initiator in mapping:
                 raise ValueError("succession map invalid")
             mapping[initiator] = stream
-    return mapping, hashlib.sha256(raw).hexdigest()
+    return mapping
 
 
 def _verify_succession(

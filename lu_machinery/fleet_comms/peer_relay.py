@@ -402,6 +402,18 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
     if verb != "review-finding" and pr.get("headRefOid") != head:
         raise Refused("relay_review_head_moved")
 
+    if local_brief is None and verb != "review-wait":
+        from lu_machinery import host_context
+        from lu_machinery.common.repo_root import configure_native_hook_roots
+
+        # SSH can read task state without a shell's product and sibling checkout settings.
+        # Only the authority's binding supplies those roots, after verifying the task and PR.
+        if host_context.CONTEXT_ENV in os.environ or os.path.lexists(host_context.DEFAULT_PATH):
+            try:
+                configure_native_hook_roots(Path.cwd())
+            except (OSError, ValueError):
+                raise Refused("relay_review_host_context_unavailable") from None
+
     if verb == "review-resolve":
         from lu_machinery.review import closeout_cli
 

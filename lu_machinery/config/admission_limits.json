@@ -3,7 +3,7 @@
   "admission": {
     "max_live_write_workers": 2,
     "write_scaler": null,
-    "max_live_orchestrators": 2,
+    "max_live_orchestrators": 4,
     "max_children_per_turn": 4,
     "max_live_write_workers_per_meter": 8,
     "max_live_write_workers_per_meter_unknown": 2,

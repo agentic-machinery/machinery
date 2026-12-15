@@ -1719,4 +1719,80 @@ def test_concurrent_dispatches_use_distinct_records(sandbox):
     assert all(sandbox.settle(task)["status"] == "done" for task in tasks)
 
 
+@pytest.mark.parametrize(("upgrade_binding", "failed"), [(False, False), (True, False), (True, True)])
+def test_release_switch_keeps_provider_result(sandbox, tmp_path, upgrade_binding, failed):
+    """An old supervisor must still settle when a release extends the host binding (#2831)."""
+    from tests.conftest import HOST_BINDING_ENV_VARS
+    from tests.host_context.conftest import build_host_layout
+
+    layout = build_host_layout(tmp_path)
+    state = Path(layout.data["state_root"])
+    tasks = state / "batch_state" / "tasks"
+    layout.data["repos"] = {"machinery": str(sandbox.repo)}
+    layout.data["products"]["public"]["repo"] = "machinery"
+    layout.data["monitor_url"] = sandbox.env["LU_MONITOR_LOOPBACK"]
+    layout.write()
+    for key in HOST_BINDING_ENV_VARS:
+        if key not in {"LU_MONITOR_LOOPBACK", "DELEGATE_MONITOR_API", "LU_PRODUCT_ROOT",
+                       "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT"}:
+            sandbox.env.pop(key, None)
+    sandbox.env.update(layout.env, LU_STATE_ROOT=str(state), LU_TASKS_DIR=str(tasks))
+
+    # Launch through the moving venv, with a separate installed copy of the dispatcher on each side.
+    live = Path(sandbox.python).parents[1]
+    first, second = tmp_path / "first", tmp_path / "second"
+    live.rename(first)
+    live.symlink_to(first)
+    site = next(first.glob("lib/python*/site-packages"))
+    shutil.copytree(sandbox.repo / "lu_machinery", site / "lu_machinery")
+    shutil.copytree(sandbox.repo / "agents_extensions", site / "agents_extensions")
+    shutil.copy(SOURCE / "lu_machinery/host_context.py", site / "lu_machinery")
+    shutil.copy(SOURCE / "lu_machinery/config/fleet_repos.yaml", site / "lu_machinery/config")
+    shutil.copytree(first, second, symlinks=True)
+    reply = "PARSE_ERROR" if failed else "literal final response"
+    task = sandbox.cli("dispatch", "--agent", "sol", "--model", "blocked", "--prompt", reply).stdout.splitlines()
+    await_file(tasks / f"{task[0]}.started")
+    switch = tmp_path / "switch"
+    switch.symlink_to(second)
+    switch.replace(live)
+    if upgrade_binding:
+        # Keep the observer independent of the old reader under test.
+        observer = tmp_path / "observer.json"
+        shutil.copy(layout.file, observer)
+        sandbox.env["LU_HOST_CONTEXT"] = str(observer)
+        layout.data["cto"]["future_option"] = True
+        layout.write()
+    (tasks / f"{task[0]}.release").touch()
+    record = sandbox.settle(task, expected=int(failed))
+    assert record["status"] == ("failed" if failed else "done")
+    assert record["error"] == ("terminal error" if failed else None)
+    assert record["returncode"] == 0
+    assert Path(record["result_file"]).read_text() == reply
+    assert record["result_sha256"] == hashlib.sha256(reply.encode()).hexdigest()
+    assert record["worktree_disposition"] == "removed"
+
+
+def test_settlement_exception_survives_crash_recovery_without_sensitive_text(sandbox):
+    """An exception escaping the final write must leave a safe cause for the observer."""
+    module = sandbox.repo / "lu_machinery/dispatcher/store.py"
+    with module.open("a") as source:
+        source.write("\n\ndef begin_settlement(record):\n    raise RuntimeError('sensitive task text')\n")
+    record = sandbox.settle(sandbox.dispatch(), expected=1)
+    assert record["status"] == "crashed"
+    assert "RuntimeError" in record["error"]
+    assert "begin_settlement" in record["error"]
+    assert "sensitive task text" not in json.dumps(record)
+
+
+@pytest.mark.parametrize("change", [{"run_nonce": "other"}, {"pid": 2}, {"status": "done"}])
+def test_supervisor_diagnostic_never_overwrites_a_replacement_or_terminal_result(tmp_path, change):
+    """A late exception cannot annotate another supervisor's record or rewrite a settled task."""
+    path = tmp_path / "task.json"
+    record = dict(task_id="task", status="running", run_nonce="original", pid=1)
+    original = json.dumps({**record, **change})
+    path.write_text(original)
+    store.note_supervisor_error(path, record, RuntimeError("sensitive"))
+    assert path.read_text() == original
+
+
 pytestmark = pytest.mark.usefixtures("configured_roots")

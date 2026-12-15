@@ -4,8 +4,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-import yaml
-
 REGISTRY_PATH = Path(__file__).resolve().parents[1] / "config" / "fleet_communications.yaml"
 _STATES = frozenset({"live", "draining", "retired", "local_only"})
 
@@ -44,8 +42,13 @@ class EndpointRegistry:
 
 
 def load_endpoint_registry(path: Path = REGISTRY_PATH) -> EndpointRegistry:
-    """Load the immutable v1 defaults; future behavior consumes a snapshot."""
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    """Load the endpoint registry for one decision."""
+    from lu_machinery.config_layer.loader import read_runtime_yaml
+
+    return parse_endpoint_registry(read_runtime_yaml(path))
+
+
+def parse_endpoint_registry(raw: object) -> EndpointRegistry:
     if not isinstance(raw, dict) or raw.get("version") != 1:
         raise ValueError("fleet communications registry must have version: 1")
     parsed: list[Endpoint] = []

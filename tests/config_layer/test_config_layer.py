@@ -5,6 +5,7 @@ Each test names the defect class it catches (docs/best-practices/test-quality.md
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import subprocess
@@ -15,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from lu_machinery import config_layer
+from lu_machinery.common.repo_root import machinery_path, machinery_root
 from lu_machinery.config_layer import (
     CONFIG_DIR_ENV,
     PACKAGED_SOURCE,
@@ -117,12 +119,15 @@ def test_replace_mode_replaces_entire_document_and_validates(tmp_path: Path) -> 
 def test_tsv_override_replaces_text_and_rejects_malformed_rows(tmp_path: Path) -> None:
     """Defect class: TSV override silently accepted with malformed columns or ignored."""
     override_dir = _make_override_dir(tmp_path)
-    _write_override(override_dir, "launcher_stream_aliases.tsv", "# header\nalpha\tstream-a\n")
+    _write_override(override_dir, "launcher_stream_aliases.tsv", "# header\nalpha\tstream-a\tlane-a\n")
     res = load_config("launcher_stream_aliases.tsv", override_dir=override_dir)
     assert res.merge_mode == "replace"
-    assert "alpha\tstream-a" in res.data
+    assert "alpha\tstream-a\tlane-a" in res.data
     assert res.sources["<root>"] == "override:launcher_stream_aliases.tsv"
 
+    _write_override(override_dir, "launcher_stream_aliases.tsv", "alpha\tstream-a\n")
+    with pytest.raises(ConfigOverrideError, match="line:1"):
+        load_config("launcher_stream_aliases.tsv", override_dir=override_dir)
     _write_override(override_dir, "launcher_stream_aliases.tsv", "broken-single-column\n")
     with pytest.raises(ConfigOverrideError) as exc_info:
         load_config("launcher_stream_aliases.tsv", override_dir=override_dir)
@@ -585,3 +590,481 @@ def test_write_boundary_mounts_explicit_override_dir_read_only_with_erofs_canary
         for p in receipt["canary"]["probes"]
     )
     assert json.loads(out_file.read_text(encoding="utf-8")) == {"val": 96}
+
+
+def _operating_readers():
+    """Exercise the values consumed by each decision, including warm in-process caches."""
+    from lu_machinery.agent_runtime import failover, target_admission
+    from lu_machinery.api import config, state_router, subscriptions
+    from lu_machinery.api.session_streams_router import _expected_coordinators
+    from lu_machinery.ci.stack_currency_report import load_pin_rows
+    from lu_machinery.config_layer import packaged_config_path
+    from lu_machinery.config_layer.agent_defaults import default_account_setting
+    from lu_machinery.fleet import credit_lane, ignored_task_output, prepaid_status, routing_policy
+    from lu_machinery.fleet_comms import message_plane
+    from lu_machinery.lib import context_profiles
+    from lu_machinery.ops import driver_lanes
+    from lu_machinery.orchestration import (
+        dispatch_admission,
+        driver_agent_type,
+        fleet_taxonomy,
+        issue_stream_audit,
+        launcher_aliases,
+    )
+    from lu_machinery.review import contract_canary, model_catalog
+
+    def cooldown() -> int | None:
+        chain = failover.load_failover_chain("codex", effective_model="gpt-6.2-sol")
+        return chain.cooldown_ttl_s if chain else None
+
+    def reporting():
+        roster = {str(n): {"stream_ids": [f"epic:{n}"]} for n in (11254, 7994, 2836)}
+        assert _expected_coordinators(roster)
+        return roster["7994"]["name"]
+
+    return {
+        "admission_limits.json": lambda: dispatch_admission.config_defaults().max_live_write_workers,
+        "agent_defaults.yaml": lambda: default_account_setting("claude")[0],
+        "agent_fallback_substitutions.yaml": lambda: target_admission._load_fallbacks(
+            packaged_config_path("agent_fallback_substitutions.yaml")
+        )["claude"],
+        "agent_runtime_failover.yaml": cooldown,
+        "contract_canary_accounts.yaml": lambda: contract_canary.configured_canary_plan(
+            {"claude": "model"}
+        )["claude"][1]["--claude-account"],
+        "coordinator_reporting.yaml": reporting,
+        "model_catalog.yaml": lambda: model_catalog.load_model_catalog()["refresh_after_days"],
+        "routing_defaults.yaml": lambda: routing_policy.resolve_job("implement")["handoff"],
+        "agent_budgets.yaml": lambda: (
+            prepaid_status.load_prepaid_budgets()["deepseek"]["warm_usd"],
+            state_router._load_agent_budgets()[0]["deepseek"]["warm_usd"],
+            state_router._load_agent_budgets(packaged_config_path("agent_budgets.yaml"))[0]["deepseek"]["warm_usd"],
+        ),
+        "pool_pace.yaml": lambda: subscriptions.read_pace_config()["unspent_headroom"]["urgent_reset_hours"],
+        "area_assignments.yaml": lambda: driver_agent_type.resolve_driver_agent_type("infra"),
+        "context_profiles.yaml": lambda: context_profiles.get_profile("native_codex")["cold_start_budget_tokens"],
+        "credit_lanes.yaml": lambda: credit_lane.load_policy().credit_max_age_s,
+        "driver_lanes.json": lambda: driver_lanes.load_registry().settings["claude_handoff_pct"],
+        "fleet_communications.yaml": message_plane._configured_default_plane_mode,
+        "fleet_repos.yaml": lambda: config.monitor_projects().named["public"].name,
+        "fleet_taxonomy.yaml": lambda: fleet_taxonomy.load_fleet_taxonomy().areas["infra"].aliases,
+        "issue_streams.yaml": lambda: issue_stream_audit.load_registry().get("fixture"),
+        "launcher_stream_aliases.tsv": lambda: launcher_aliases.load_launcher_aliases().get("fixture"),
+        "stack_pins.yaml": lambda: load_pin_rows(packaged_config_path("stack_pins.yaml"))[0]["pinned"],
+        "terminal_abandon_succession.yaml": lambda: ignored_task_output.succession_streams()[0].get("codex-fixture"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("name", "valid", "expected", "invalid", "field"),
+    [
+        ("admission_limits.json", '{"admission":{"max_live_write_workers":7}}', 7,
+         '{"admission":{"max_live_write_workers":-1}}', "admission.max_live_write_workers"),
+        ("agent_defaults.yaml", "accounts: {claude: {default: b}}", "b",
+         "accounts: {claude: {default: invalid}}", "accounts.claude.default"),
+        ("agent_fallback_substitutions.yaml", "dispatch_fallbacks: {claude: agy}", "agy",
+         "dispatch_fallbacks: {claude: 1}", "dispatch_fallbacks.claude"),
+        ("agent_runtime_failover.yaml",
+         "chains: {codex: {cooldown_ttl_s: 125, routes: [{provider: codex}, {provider: codex, model: gpt-6.1-terra}]}}",
+         125, "chains: {codex: {routes: []}}", "chains.codex.routes"),
+        ("contract_canary_accounts.yaml", "claude: a", "a", "claude: invalid", "claude"),
+        ("coordinator_reporting.yaml", "streams: [{epic: 7994, name: Fixture, milestone: Sample}]", "Fixture",
+         "streams: [{epic: 7994, name: Fixture, milestone: Sample, silence_minutes: -2}]", "streams[0].silence_minutes"),
+        ("model_catalog.yaml", "refresh_after_days: 19", 19, "models: []", "models"),
+        ("routing_defaults.yaml", "handoff: {default: [codex, claude]}", ["codex", "claude"], "handoff: []", "handoff"),
+        ("agent_budgets.yaml", "deepseek: {warm_usd: 39}", (39, 39, 39), "deepseek: {warm_usd: -1}", "deepseek.warm_usd"),
+        ("pool_pace.yaml", "unspent_headroom: {urgent_reset_hours: 65}", 65,
+         "unspent_headroom: {urgent_reset_hours: 0}", "unspent_headroom.urgent_reset_hours"),
+        ("area_assignments.yaml", "assignments: {infra: {driver_agent_type: fixture}}", "fixture",
+         "assignments: []", "assignments"),
+        ("context_profiles.yaml", "profiles: {native_codex: {cold_start_budget_tokens: 20000}}", 20000,
+         "profiles: []", "profiles"),
+        ("credit_lanes.yaml", "credit_max_age_s: 101", 101, "credit_max_age_s: -1", "credit_max_age_s"),
+        ("driver_lanes.json", '{"claude_handoff_pct":71}', 71, '{"claude_handoff_pct":101}', "claude_handoff_pct"),
+        ("fleet_communications.yaml", "message_plane: {default_mode: shadow}", "shadow",
+         "message_plane: {default_mode: bad}", "message_plane.default_mode"),
+        ("fleet_repos.yaml", "repos: {public: {monitor: {name: Fixture}}}", "Fixture",
+         "repos: []", "repos"),
+        ("fleet_taxonomy.yaml", "areas: {infra: {aliases: [fixture]}}", ("fixture",), "areas: []", "areas"),
+        ("issue_streams.yaml", "streams: {fixture: {epics: [987654321]}}", [987654321], "streams: []", "streams"),
+        ("launcher_stream_aliases.tsv", "fixture\tinfra-harness\tinfra\n", "infra-harness", "invalid", "line:1"),
+        ("stack_pins.yaml", "1.2.3", "1.2.3", "pins: {}", "pins"),
+        ("terminal_abandon_succession.yaml", 'streams: {"epic:987654321": {initiators: [codex-fixture]}}',
+         "epic:987654321", "streams: []", "streams"),
+    ],
+)
+def test_operating_reader_reloads_and_retains_last_valid_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    name: str, valid: str, expected: object, invalid: str, field: str,
+) -> None:
+    """Catch wheel-only reads, stale caches and invalid edits replacing a working decision."""
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    monkeypatch.delenv("LU_FAILOVER_CONFIG", raising=False)
+    read = _operating_readers()[name]
+    baseline = read()
+    assert baseline != expected
+    if name == "stack_pins.yaml":
+        base = load_config(name).data
+        base["pins"][0]["pinned"] = valid
+        valid = json.dumps(base)
+    path = _write_override(directory, name, valid)
+    assert read() == expected
+    path.write_text(invalid, encoding="utf-8")
+    with pytest.raises(ConfigOverrideError) as exc:
+        load_config(name)
+    assert exc.value.key_path == field
+    assert read() == expected
+    assert name in caplog.text and field in caplog.text
+    path.unlink()
+    assert read() == baseline
+
+
+@pytest.mark.parametrize(
+    ("name", "valid", "invalid", "field"),
+    [
+        ("model_catalog.yaml", "refresh_after_days: 19", "reviewed_on: 2026-11-31", "reviewed_on"),
+        ("model_catalog.yaml", "refresh_after_days: 19", "reviewed_on: [2026-11-31]", "line:1"),
+        ("model_catalog.yaml", "refresh_after_days: 19",
+         "review_ladders: {medium: [[{rol: legacy_reviewers, seat: google_bounded, field: legacy_label}]]}",
+         "review_ladders.medium"),
+        ("model_catalog.yaml", "refresh_after_days: 19", "review_ladders: {medium: [[[nested]]]}", "review_ladders.medium"),
+        ("model_catalog.yaml", "refresh_after_days: 19",
+         "policy: {risk_quality_floor: {high: [frontier]}}", "policy.risk_quality_floor.high"),
+        ("agent_budgets.yaml", "deepseek: {warm_usd: 39}", "claude: {agentic_pool: {starts_on: 2026-06-31}}",
+         "starts_on"),
+        ("agent_budgets.yaml", "deepseek: {warm_usd: 39}", "deepseek: {warm_usd: !!int invalid}", "warm_usd"),
+        ("context_profiles.yaml", "profiles: {native_codex: {cold_start_budget_tokens: 20000}}",
+         "profiles: {native_codex: {transport: []}}", "transport"),
+    ],
+)
+def test_bad_yaml_scalars_and_profile_types_cannot_crash_cli_or_warm_readers(
+    tmp_path, monkeypatch, capsys, name, valid, invalid, field,
+) -> None:
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    read = _operating_readers()[name]
+    original = read()
+    path = _write_override(directory, name, valid)
+    accepted = read()
+    assert accepted != original
+    path.write_text(invalid)
+    assert read() == accepted
+    for args in (["check"], ["list"], ["show", name]):
+        assert cli.main(args) != 0
+        out, err = capsys.readouterr()
+        assert name in out + err and field in out + err
+
+
+@pytest.mark.parametrize(
+    ("invalid", "field"),
+    [
+        ("handoff: {default: codex}", "handoff.default"),
+        ("handoff: {default: 1}", "handoff.default"),
+        ("handoff: {default: []}", "handoff.default"),
+        ("handoff: {language: [grok]}", "handoff.language"),
+        ("handoff: {default: [codxe]}", "handoff.default[0]"),
+        ("pairs: [invalid]", "pairs[0]"),
+        ("job_types: {orchestrate: {pair: grok-with-cluade}}", "job_types.orchestrate.pair"),
+        ("job_types: {implement: {role: missing}}", "job_types.implement.role"),
+    ],
+)
+def test_unusable_routing_must_not_replace_the_last_working_successor(tmp_path, monkeypatch, invalid, field) -> None:
+    from lu_machinery.fleet import routing_policy
+
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    path = _write_override(directory, "routing_defaults.yaml", "handoff: {default: [codex, claude]}")
+    accepted = routing_policy.resolve_job("orchestrate")
+    assert accepted["handoff"] == ["codex", "claude"]
+    path.write_text(invalid)
+    with pytest.raises(ConfigOverrideError) as error:
+        load_config(path.name)
+    assert error.value.key_path == field
+    assert routing_policy.resolve_job("orchestrate") == accepted
+
+
+def test_monitor_recovers_from_cold_errors_and_never_reuses_stale_visibility(tmp_path, monkeypatch) -> None:
+    from lu_machinery.api.config import monitor_projects
+
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    path = _write_override(directory, "fleet_repos.yaml", "repos: []")
+    assert monitor_projects().reason == "monitor_registry_unavailable"
+    path.write_text("repos: {public: {monitor: {name: Fixture}}}")
+    accepted = monitor_projects()
+    assert accepted.named["public"].name == "Fixture"
+    duplicate = accepted.named["kube-dojo"].key
+    path.write_text(json.dumps({"repos": {"public": {"monitor": {"key": duplicate}}}}))
+    with pytest.raises(ConfigOverrideError, match="duplicate_monitor_key"):
+        load_config(path.name)
+    assert monitor_projects() == accepted
+    path.write_text("repos: {public: {monitor: {visible: false}}}")
+    hidden = monitor_projects()
+    assert "public" in hidden.hidden and "public" not in hidden.named
+    assert "public" not in hidden.active_slugs
+    path.unlink()
+    restored = monitor_projects()
+    assert "public" in restored.named and restored.active_slugs == accepted.active_slugs
+
+
+def test_current_catalog_statistics_never_report_a_retained_operating_snapshot_as_fresh(tmp_path, monkeypatch) -> None:
+    from lu_machinery.api import model_stats_rows
+    from lu_machinery.review.model_catalog import load_model_catalog
+
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    path = _write_override(directory, "model_catalog.yaml", "refresh_after_days: 19")
+    assert load_model_catalog()["refresh_after_days"] == 19
+    assert model_stats_rows.model_catalog_reading()["refresh_after_days"] == 19
+    path.write_text("reviewed_on: 2026-11-31")
+    assert load_model_catalog()["refresh_after_days"] == 19
+    with model_stats_rows.pinned_catalog_reading(fresh=True):
+        assert model_stats_rows.model_catalog_reading() is None
+    assert load_model_catalog()["refresh_after_days"] == 19
+    path.write_text("refresh_after_days: 17")
+    assert model_stats_rows.model_catalog_reading()["refresh_after_days"] == 17
+    assert load_model_catalog()["refresh_after_days"] == 17
+
+
+def test_reader_inventory_has_no_unclassified_or_double_counted_settings() -> None:
+    """A new schema cannot escape the runtime, strict review or refusal checks."""
+    from lu_machinery.config_layer.loader import NON_LIVE_CONFIGS
+    from lu_machinery.config_layer.schemas import _BUILTIN_SCHEMAS
+
+    strict = ["review_tiers.yaml", "review_budget_policy.yaml", "review_parameters.yaml"]
+    assert sorted([*_operating_readers(), *strict, *NON_LIVE_CONFIGS]) == sorted(_BUILTIN_SCHEMAS)
+
+
+def test_pace_model_rejection_does_not_replace_the_last_usable_snapshot(tmp_path: Path, monkeypatch) -> None:
+    """A syntactically valid but unusable credit reading must be refused before caching."""
+    from lu_machinery.api import subscriptions
+
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    path = _write_override(directory, "pool_pace.yaml", "unspent_headroom: {urgent_reset_hours: 49}")
+    accepted = subscriptions.read_pace_config()
+    assert accepted["unspent_headroom"]["urgent_reset_hours"] == 49
+    path.write_text('credit_pools: {"codex:a:credits": {reading: unknown}}')
+    with pytest.raises(ConfigOverrideError, match=r"credit_pools\.codex:a:credits"):
+        load_config(path.name)
+    assert subscriptions.read_pace_config() == accepted
+
+
+def test_pinned_or_unused_files_never_report_active_overrides(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A syntactically valid copy of a pinned input must not appear usable in list, show or check."""
+    from lu_machinery.config_layer.loader import NON_LIVE_CONFIGS, packaged_config_path
+
+    directory = _make_override_dir(tmp_path)
+    for name in NON_LIVE_CONFIGS:
+        (directory / name).write_bytes(packaged_config_path(name).read_bytes())
+    args = ["--override-dir", str(directory)]
+    assert cli.main([*args, "list", "--json"]) == 1
+    listed = {row["name"]: row for row in json.loads(capsys.readouterr().out)["configs"]}
+    for name, reason in NON_LIVE_CONFIGS.items():
+        assert listed[name]["status"] == "refused" and not listed[name]["has_override"]
+        assert reason in listed[name]["reason"]
+        for verb in ("show", "check"):
+            assert cli.main([*args, verb, name, "--json"]) == 1
+            reply = json.loads(capsys.readouterr().out)
+            failure = reply["results"][0] if verb == "check" else reply
+            assert failure["code"] == "not_live_settable"
+            assert failure["file"] == str(directory / name) and reason in failure["message"]
+
+
+def test_last_good_cannot_cross_bindings_or_override_trust_refusals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cache hit cannot leak another binding, a caller mutation or an untrusted file."""
+    from lu_machinery.fleet.prepaid_status import load_prepaid_budgets
+
+    first, other = _make_override_dir(tmp_path), _make_override_dir(tmp_path, "other")
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(first))
+    path = _write_override(first, "agent_budgets.yaml", "deepseek: {warm_usd: 34}")
+    data = load_prepaid_budgets()
+    assert data["deepseek"]["warm_usd"] == 34
+    data["deepseek"]["warm_usd"] = 0
+    path.write_text("deepseek: {warm_usd: invalid}")
+    assert load_prepaid_budgets()["deepseek"]["warm_usd"] == 34
+    path.chmod(0o666)
+    with pytest.raises(ConfigTrustError):
+        load_prepaid_budgets()
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(other))
+    _write_override(other, path.name, "deepseek: {warm_usd: invalid}")
+    with pytest.raises(ConfigOverrideError, match=r"deepseek\.warm_usd"):
+        load_prepaid_budgets()
+
+
+def _bypasses(source: str, names: set[str]) -> list[tuple[int, str]]:
+    """Trace config paths through bindings to unmediated file I/O."""
+    paths: dict[str, set[str]] = {}
+
+    def files(expr: ast.AST) -> set[str]:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return {expr.value.rsplit("/", 1)[-1]} & names
+        if isinstance(expr, ast.Name):
+            return paths.get(expr.id, set())
+        if isinstance(expr, ast.Call) and ast.unparse(expr.func).split(".")[-1] not in {
+            "Path", "machinery_path", "packaged_config_path", "joinpath", "join", "resolve", "files",
+        }:
+            return set()
+        return set().union(*(files(child) for child in ast.iter_child_nodes(expr)))
+
+    nodes = list(ast.walk(ast.parse(source)))
+    for node in sorted(nodes, key=lambda n: getattr(n, "lineno", 0)):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    paths.setdefault(target.id, set()).update(files(node.value))
+    # Follow raw helper arguments too, e.g. read_file(machinery_path(...)).
+    raw_args: dict[str, set[int]] = {}
+    for fn in nodes:
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for inner in ast.walk(fn):
+            if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Attribute) and (
+                inner.func.attr in {"open", "read_text", "read_bytes"} and isinstance(inner.func.value, ast.Name)
+            ):
+                for i, param in enumerate(fn.args.args):
+                    if param.arg == inner.func.value.id:
+                        raw_args.setdefault(fn.name, set()).add(i)
+
+    hits: list[tuple[int, str]] = []
+    for call in nodes:
+        if not isinstance(call, ast.Call):
+            continue
+        if isinstance(call.func, ast.Attribute) and call.func.attr in {"read_bytes", "read_text", "open"}:
+            bound = files(call.func.value)
+        elif isinstance(call.func, ast.Name) and call.func.id == "open" and call.args:
+            bound = files(call.args[0])
+        elif isinstance(call.func, ast.Name) and call.func.id in raw_args:
+            bound = set().union(*(files(call.args[i]) for i in raw_args[call.func.id] if i < len(call.args)))
+        else:
+            continue
+        hits.extend((call.lineno, name) for name in sorted(bound))
+    return hits
+
+
+def test_no_new_raw_packaged_reads() -> None:
+    """Catch new readers even in modules which already contain a valid config_layer call."""
+    from collections import Counter
+
+    from lu_machinery.config_layer.schemas import _BUILTIN_SCHEMAS
+
+    names = set(_BUILTIN_SCHEMAS)
+    assert names == set(list_packaged_configs())
+    root = machinery_root()
+    assert (root / "config_layer/loader.py").is_file(), "missing production tree for bypass census"
+    # Count individual sinks. A second unmediated read of the same input is a regression.
+    allowed = Counter({
+        ("config.py", "admission_limits.json"): 1,  # import defaults only, #2798
+        ("review/findings_db.py", "review_parameters.yaml"): 1,  # explicit path branch
+        ("config_layer/schemas.py", "review_tiers.yaml"): 1,  # immutable lower bound
+        ("config_layer/schemas.py", "model_catalog.yaml"): 1,  # immutable lower bound
+        ("ci/audit_dependencies.py", "pip-audit-ignore.yaml"): 2,  # repository policy
+        ("opsec/prepublish.py", "fleet_repos.yaml"): 1,  # publication allowlist
+    })
+    for path in root.rglob("*.py"):
+        source = path.read_text(encoding="utf-8")
+        if not any(name in source for name in names):
+            continue
+        for line, name in _bypasses(source, names):
+            key = path.relative_to(root).as_posix(), name
+            assert allowed[key] > 0, f"{key[0]}:{line} reads {name} outside config_layer"
+            allowed[key] -= 1
+
+
+@pytest.mark.parametrize("sink", ["path.read_text()", "path.read_bytes()", "open(path)", "path.open()"])
+def test_bypass_detector_catches_second_unmediated_reader(sink: str) -> None:
+    """Catch blind spots when a correct load sits beside a direct read through a variable."""
+    source = (
+        'ok = load_config("agent_defaults.yaml")\n'
+        'base = machinery_path("config") / "agent_defaults.yaml"\n'
+        f'path = base\nraw = {sink}'
+    )
+    assert _bypasses(source, {"agent_defaults.yaml"}) == [(4, "agent_defaults.yaml")]
+
+
+def test_bypass_detector_follows_reader_argument() -> None:
+    """A raw helper must not hide a packaged path supplied by its caller."""
+    source = 'def read(path): return path.read_text()\nread(machinery_path("config/agent_budgets.yaml"))'
+    assert _bypasses(source, {"agent_budgets.yaml"}) == [(2, "agent_budgets.yaml")]
+
+
+def test_shell_and_python_resolve_the_same_live_stream(tmp_path: Path) -> None:
+    """Shell launches must see both changed alias targets and changed epic bindings."""
+    directory = _make_override_dir(tmp_path)
+    _write_override(directory, "launcher_stream_aliases.tsv", "fixture\tfixture-stream\tfixture-lane\n")
+    _write_override(directory, "issue_streams.yaml", "streams: {fixture-stream: {epics: [987654321]}}")
+    script = machinery_path("lib/handoff_identity.sh")
+    env = {
+        **os.environ,
+        CONFIG_DIR_ENV: str(directory),
+        "LU_PYTHON": sys.executable,
+        "LEARN_UKRAINIAN_PYTHON": sys.executable,
+    }
+    env.pop("HANDOFF_ISSUE_STREAMS_YAML", None)
+    result = subprocess.run(
+        ["bash", "-c", 'source "$1" && launcher_selector_resolve fixture', "launcher", str(script)],
+        env=env, text=True, capture_output=True, check=False, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "fixture-lane\tepic:987654321\n"
+
+
+def test_settings_cannot_replace_pinned_authority(tmp_path: Path) -> None:
+    """An otherwise well-formed settings edit cannot redefine commands, credentials or eligible seats."""
+    directory = _make_override_dir(tmp_path)
+    for name, keys, value in [
+        ("driver_lanes.json", ("guard_sender",), "different-sender"),
+        ("credit_lanes.yaml", ("lanes", "codex", "allowed_models"), ["different-model"]),
+        ("fleet_repos.yaml", ("repos", "public", "local_name"), "different-repo"),
+        ("fleet_communications.yaml", ("formal_review_eligibility_source",), "different-policy"),
+        ("stack_pins.yaml", ("pins", 0, "cli_health"), {}),
+    ]:
+        data = load_config(name, env={}).data
+        row = data
+        for key in keys[:-1]:
+            row = row[key]
+        row[keys[-1]] = value
+        _write_override(directory, name, json.dumps({"merge_mode": "replace", **data}))
+        with pytest.raises(ConfigOverrideError) as error:
+            load_config(name, override_dir=directory)
+        assert error.value.key_path.endswith(str(keys[-1])) or error.value.key_path == "lanes"
+
+
+def test_recreated_directory_cannot_inherit_last_valid_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An invalid file under a new directory at the old name cannot inherit the prior authority."""
+    from lu_machinery.fleet.prepaid_status import load_prepaid_budgets
+
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    _write_override(directory, "agent_budgets.yaml", "deepseek: {warm_usd: 34}")
+    assert load_prepaid_budgets()["deepseek"]["warm_usd"] == 34
+    directory.rename(tmp_path / "old")
+    _write_override(_make_override_dir(tmp_path), "agent_budgets.yaml", "deepseek: {warm_usd: invalid}")
+    with pytest.raises(ConfigOverrideError, match=r"deepseek\.warm_usd"):
+        load_prepaid_budgets()
+
+
+def test_warm_recipient_roster_follows_packaged_assignments_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An old roster must not retain removed recipients after a same-process registry edit."""
+    from lu_machinery.fleet_comms import authority
+
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    monkeypatch.setattr(authority, "_ROSTER_CACHE", {})
+    original, complete = authority._load_roster()
+    assert complete and "fixture-reader" not in original
+    path = _write_override(directory, "area_assignments.yaml", "external_recipients: [fixture-reader]")
+    assert "fixture-reader" in authority._registered_recipients()
+    path.write_text("external_recipients: [fixture-new]")
+    fresh, complete = authority._load_roster()
+    assert complete and "fixture-new" in fresh and "fixture-reader" not in fresh
+    path.write_text("external_recipients: [fixture-new, fixture-new]")
+    assert authority._load_roster() == (fresh, True)
+    path.unlink()
+    assert authority._load_roster() == (original, True)

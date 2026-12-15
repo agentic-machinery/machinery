@@ -266,11 +266,13 @@ def report(decision, *, force_reason=None):
 
 
 def precheck(mode, *, force_reason=None, placed=False, orchestrator=False):
-    if force_reason is not None:
+    # This early check only rejects on local worker memory/load. A peer has already passed its own
+    # capacity check. The shared release and meter checks still run in evaluate(), including under lock.
+    if force_reason is not None or placed:
         return
     try:
         thresholds = None
-        if mode in legacy.WRITE_CAPABLE_MODES and not (placed or orchestrator):
+        if mode in legacy.WRITE_CAPABLE_MODES and not orchestrator:
             thresholds = legacy.load_thresholds()
             if thresholds.write_scaler is not None:
                 # The locked check samples refused attempts too. It enforces
@@ -316,6 +318,7 @@ def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrat
 
 def plan_placement(
     server: str | None, *, config: placement.PlacementConfiguration, job_class: str, eligible: bool, dry_run: bool,
+    record_path: Path, takeover: bool,
 ) -> tuple[placement.Decision | None, int]:
     """Resolve placement before admission. An explicit peer request cannot become a main run."""
     if config.missing_default is not None and server not in (None, placement.MAIN):
@@ -326,6 +329,10 @@ def plan_placement(
             open_charges=lambda _: 0, quarantined=lambda _: False, now=time.monotonic(), server=server,
         )
         return (decision if config.settings.enabled else None), 0
+    if reason := placement.main_only_reason(record_path, takeover=takeover):
+        if server is not None:
+            raise placement.PlacementError("placement_requires_main", reason)
+        return placement.Decision(placement.MAIN, reason), 0
     task_class = config.classes.get(job_class)
     if not eligible or task_class is None:
         if server is not None:

@@ -169,8 +169,10 @@ def _policy_number(payload: dict[str, Any], name: str, path: Path, *, positive: 
 def load_policy(path: Path | None = None) -> CreditPolicy:
     """Read and validate the credit-period policy (default :data:`POLICY_PATH`); a missing or malformed file raises ``ValueError``."""
     path = path if path is not None else POLICY_PATH
+    from lu_machinery.config_layer.loader import read_runtime_yaml
+
     try:
-        payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+        payload = read_runtime_yaml(path)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise ValueError(f"{path}: cannot read credit-lane policy: {exc}") from exc
     if not isinstance(payload, dict) or payload.get("schema_version") != SCHEMA_VERSION:

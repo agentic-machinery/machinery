@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import errno
 import json
 import os
 import re
@@ -129,8 +130,10 @@ class Repository:
 
 def _registry_transport(key: str, *, registry_path: Path | None = None) -> str:
     resolved_path = _registry_path() if registry_path is None else registry_path
+    from lu_machinery.config_layer.loader import read_runtime_yaml
+
     try:
-        document = yaml.safe_load(resolved_path.read_text(encoding="utf-8"))
+        document = read_runtime_yaml(resolved_path)
         transport = document["repos"].get(key, {}).get("transport", "ssh")
     except (OSError, yaml.YAMLError, KeyError, TypeError, AttributeError) as exc:
         raise Refusal("cannot inspect registered transport") from exc
@@ -154,6 +157,34 @@ def _https_url(remote: str, github: str) -> None:
         f"https://github.com/{github}",
     ):
         raise Refusal("origin must be the registered canonical HTTPS remote")
+
+
+def _https_failure_reason(stderr: str) -> str:
+    # Git diagnostics may contain credentials, paths or arbitrary server text.
+    # Only emit fixed labels, even for an unrecognized Git or curl message.
+    message = stderr.lower()
+    for marker, reason in (
+        ("could not resolve host", "host resolution failed"),
+        ("failed to connect", "connection failed"),
+        ("timed out", "connection timed out"),
+        ("certificate verification failed", "TLS certificate error"),
+        ("ssl certificate", "TLS certificate error"),
+        ("certificate verify failed", "TLS certificate error"),
+        ("gnutls_handshake", "TLS handshake failed"),
+        ("ssl_connect", "TLS handshake failed"),
+        ("authentication failed", "authentication failed"),
+        ("could not read username", "authentication unavailable"),
+        ("unable to get password", "authentication unavailable"),
+        ("cannot lock", "lock failed"),
+        (".lock': file exists", "lock failed"),
+        ("no such file or directory", "missing file or directory"),
+        ("permission denied", "permission denied"),
+        ("bad config", "invalid configuration"),
+        ("invalid config", "invalid configuration"),
+    ):
+        if marker in message:
+            return reason
+    return "unclassified Git error"
 
 
 class Git:
@@ -371,13 +402,20 @@ class Git:
                     env=env,
                     capture_output=True,
                     text=True,
+                    errors="replace",
                     timeout=120,
                     check=False,
                 )
-            except (OSError, subprocess.SubprocessError):
-                raise Refusal("HTTPS fetch failed; maintenance stopped") from None
+            except subprocess.TimeoutExpired:
+                raise Refusal("HTTPS fetch failed (timed out); maintenance stopped") from None
+            except OSError as exc:
+                code = errno.errorcode.get(exc.errno or 0, "OS error")
+                raise Refusal(f"HTTPS fetch failed ({code}); maintenance stopped") from None
+            except subprocess.SubprocessError:
+                raise Refusal("HTTPS fetch failed (subprocess error); maintenance stopped") from None
             if result.returncode:
-                raise Refusal("HTTPS fetch failed; maintenance stopped")
+                reason = _https_failure_reason(result.stderr)
+                raise Refusal(f"HTTPS fetch failed (exit {result.returncode}, {reason}); maintenance stopped")
         finally:
             try:
                 revoke_installation_token(identity.token, api_base_url=self.api_base_url, ssl_context=self.ssl_context)

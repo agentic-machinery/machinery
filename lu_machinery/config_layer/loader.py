@@ -19,12 +19,16 @@ from __future__ import annotations
 
 import copy
 import errno
+import json
+import logging
 import math
 import os
 import stat
+import threading
 import unicodedata
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -48,6 +52,18 @@ VALID_MERGE_MODES = frozenset({"merge", "replace"})
 # Files inside lu_machinery/config/ that are build/lint metadata or templates, not runtime configs.
 EXCLUDED_PACKAGED_FILES = frozenset({"package_boundary.yaml", "retention-plan.plist.example"})
 PACKAGED_SOURCE = "packaged"
+
+# These are supported package artifacts, but no runtime setting can supersede
+# a reviewed blob, a repository-specific policy, or an explicit input.
+NON_LIVE_CONFIGS = {
+    "agents.yaml": "legacy watcher registry has no production reader",
+    "backup-allowlist.json": "backup facts are verified against the Git index",
+    "code_owners.yaml": "review ownership is pinned to the merge base or trusted package",
+    "npm-audit-ignore.yaml": "npm audit uses repository policy or an explicit ignore file",
+    "pip-audit-ignore.yaml": "pip audit uses repository policy or an explicit ignore file",
+    "red-ci-known-failures.yaml": "red CI lookup requires an explicit registry",
+    "reliability_checklist.yaml": "review checklist is pinned to the merge base or trusted package",
+}
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
@@ -94,9 +110,13 @@ class ConfigResolution:
     data: Any
     sources: Mapping[str, str]
     merge_mode: str
+    retained: bool = False
 
 
 _STRICT_YAML_LOADER: type[Any] | None = None
+# PyYAML's SafeConstructor also raises native exceptions for malformed scalars
+# (e.g. impossible dates, empty tagged integers and unknown tagged booleans).
+_YAML_SCALAR_ERRORS = (ValueError, OverflowError, LookupError, AttributeError)
 
 
 def _get_strict_yaml_loader() -> type[Any]:
@@ -108,6 +128,17 @@ def _get_strict_yaml_loader() -> type[Any]:
 
     class _StrictSafeLoader(yaml.SafeLoader):
         """YAML SafeLoader that refuses duplicate mapping keys."""
+
+        def construct_sequence(self, node: yaml.SequenceNode, deep: bool = False) -> list[Any]:
+            # SafeLoader defers sequence items until after the enclosing
+            # mapping returns, so a scalar failure needs its own location.
+            try:
+                items: list[Any] = super().construct_sequence(node, deep=deep)
+                return items
+            except _YAML_SCALAR_ERRORS as exc:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a sequence", node.start_mark, str(exc), node.start_mark,
+                ) from None
 
     def _construct_unique_mapping(
         loader: yaml.SafeLoader,
@@ -125,7 +156,13 @@ def _get_strict_yaml_loader() -> type[Any]:
                     f"duplicate key {key!r}",
                     key_node.start_mark,
                 )
-            result[key] = loader.construct_object(value_node, deep=deep)
+            try:
+                result[key] = loader.construct_object(value_node, deep=deep)
+            except _YAML_SCALAR_ERRORS as exc:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping", node.start_mark,
+                    f"invalid YAML value for {key!r}: {exc}", value_node.start_mark,
+                ) from None
         return result
 
     _StrictSafeLoader.add_constructor(
@@ -427,7 +464,7 @@ def _parse_structured(raw: bytes, path: Path) -> Any:
 
         try:
             data = yaml.load(text, Loader=_get_strict_yaml_loader())  # nosec B506 — SafeLoader subclass
-        except yaml.YAMLError as exc:
+        except (yaml.YAMLError, TypeError, RecursionError, *_YAML_SCALAR_ERRORS) as exc:
             mark = getattr(exc, "problem_mark", None)
             where = f"line:{mark.line + 1}" if mark is not None else "<root>"
             raise ConfigOverrideError(path, where, f"invalid YAML: {exc}") from None
@@ -550,30 +587,45 @@ def load_config(
     safe_name = _validate_filename(name)
     packaged = packaged_config_path(safe_name) if base_path is None else Path(base_path)
     base_bytes = packaged.read_bytes()
-    base_data = _parse_structured(base_bytes, packaged)
+    directory, allow_user = resolve_override_dir(override_dir=override_dir, env=env)
+    with _override_directory(directory, allow_user) as fd:
+        raw = _read_file_below(fd, directory, safe_name, allow_current_user=allow_user) if fd is not None and directory else None
+    return _resolve(
+        safe_name, packaged, base_bytes, directory, raw,
+        base_source=PACKAGED_SOURCE if base_path is None else f"base:{packaged.name}",
+        validator=validator, apply_registered_schema=apply_registered_schema,
+    )
 
-    base_source = PACKAGED_SOURCE if base_path is None else f"base:{packaged.name}"
+
+@contextmanager
+def _override_directory(directory: Path | None, allow_user: bool) -> Iterator[int | None]:
+    if directory is None:
+        yield None
+        return
+    fd = _check_directory_trust(
+        directory, allow_current_user=allow_user, check_ancestors=not allow_user, label=str(directory),
+    )
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _resolve(
+    safe_name: str,
+    packaged: Path,
+    base_bytes: bytes,
+    directory: Path | None,
+    override_bytes: bytes | None,
+    *,
+    base_source: str = PACKAGED_SOURCE,
+    validator: SchemaValidator | None = None,
+    apply_registered_schema: bool = True,
+) -> ConfigResolution:
+    base_data = _parse_structured(base_bytes, packaged)
     sources: dict[str, str] = {}
     _record_leaf_sources(base_data, base_source, sources)
-
-    resolved_dir, allow_user = resolve_override_dir(override_dir=override_dir, env=env)
-    override_path: Path | None = None
-    override_bytes: bytes | None = None
-    if resolved_dir is not None:
-        check_ancestors = not allow_user
-        dir_fd = _check_directory_trust(
-            resolved_dir,
-            allow_current_user=allow_user,
-            check_ancestors=check_ancestors,
-            label=str(resolved_dir),
-        )
-        try:
-            override_bytes = _read_file_below(dir_fd, resolved_dir, safe_name, allow_current_user=allow_user)
-        finally:
-            os.close(dir_fd)
-        if override_bytes is not None:
-            override_path = resolved_dir / safe_name
-
+    override_path = directory / safe_name if directory is not None and override_bytes is not None else None
     merged_data: Any = base_data
     merge_mode = "packaged"
     if override_bytes is not None and override_path is not None:
@@ -631,6 +683,12 @@ def load_config(
         from lu_machinery.config_layer.schemas import validate_config
 
         validate_config(safe_name, merged_data, report_path)
+    if override_path is not None:
+        if safe_name in NON_LIVE_CONFIGS:
+            raise ConfigOverrideError(override_path, "<root>", NON_LIVE_CONFIGS[safe_name], code="not_live_settable")
+        from lu_machinery.config_layer.schemas import validate_override_authority
+
+        validate_override_authority(safe_name, base_data, merged_data, override_path)
     if validator is not None:
         validator(merged_data, report_path)
 
@@ -644,6 +702,105 @@ def load_config(
     )
 
 
+@dataclass(frozen=True)
+class _RuntimeSnapshot:
+    authority: tuple[Path, bytes, Path | None, bool, tuple[int, int] | None]
+    override: bytes | None
+    resolution: ConfigResolution
+
+
+# Only the latest validated document per packaged file. Never cache trust:
+# re-open via the checked descriptor on every decision, including cache hits.
+_RUNTIME: dict[str, _RuntimeSnapshot] = {}
+_RUNTIME_LOCK = threading.RLock()
+
+
+def _runtime_resolution(
+    path: Path, base: bytes, *, env: Mapping[str, str] | None = None,
+) -> ConfigResolution:
+    name = path.name
+    directory, allow_user = resolve_override_dir(env=env)
+    with _RUNTIME_LOCK, _override_directory(directory, allow_user) as fd:
+        info = os.fstat(fd) if fd is not None else None
+        authority = (path, base, directory, allow_user, (info.st_dev, info.st_ino) if info else None)
+        prior = _RUNTIME.get(name)
+        if prior is not None and prior.authority != authority:
+            prior = None
+        try:
+            raw = (
+                _read_file_below(fd, directory, name, allow_current_user=allow_user)
+                if fd is not None and directory else None
+            )
+            if prior is not None and raw == prior.override:
+                return prior.resolution
+            result = _resolve(name, path, base, directory, raw)
+        except ConfigOverrideError as exc:
+            # Inspection (load_config, check, show) always reports the actual
+            # failure. Runtime decisions can retain only a previously validated
+            # value from this exact base and binding. Trust errors propagate.
+            logging.getLogger(__name__).error("Rejected %s [%s]", name, exc.key_path)
+            if prior is None:
+                raise
+            return replace(prior.resolution, retained=True)
+        _RUNTIME[name] = _RuntimeSnapshot(authority, raw, result)
+        return result
+
+
+def load_runtime_config(name: str, *, env: Mapping[str, str] | None = None) -> ConfigResolution:
+    """Return an independent copy of the last validated decision input, with provenance."""
+    path = packaged_config_path(name)
+    result = _runtime_resolution(path, path.read_bytes(), env=env)
+    return replace(result, data=copy.deepcopy(result.data))
+
+
+def clear_runtime_cache(name: str) -> None:
+    with _RUNTIME_LOCK:
+        _RUNTIME.pop(name, None)
+
+
+def is_packaged_config(path: Path) -> bool:
+    """Explicit files and profile registries keep their own validation and authority."""
+    return path.parent == machinery_path("config")
+
+
+def read_runtime_yaml(path: Path, *, owner_section: str | None = None) -> Any:
+    """Read a packaged operating setting, or the caller's independent YAML document."""
+    if is_packaged_config(path):
+        base = path.read_bytes()
+        try:
+            return copy.deepcopy(_runtime_resolution(path, base).data)
+        except ConfigOverrideError as exc:
+            # A documentation package can ship just an owner index. Only
+            # that consumer accepts a single-section base. An override must
+            # always validate as a complete operating registry.
+            if owner_section is not None and exc.file_path == str(path):
+                index = _parse_structured(base, path)
+                if isinstance(index, dict) and index.keys() == {owner_section}:
+                    return index
+            raise
+    import yaml
+
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def runtime_config_bytes(path: Path, base: bytes | None = None) -> bytes:
+    """Keep exact base bytes unless a validated overlay changes this packaged input.
+
+    Byte-based parsers, content caches and evidence digests must all see the same
+    effective document. JSON is also a valid input to the fleet YAML readers.
+    """
+    if base is None:
+        base = path.read_bytes()
+    if not is_packaged_config(path):
+        return base
+    result = _runtime_resolution(path, base)
+    if result.override_path is None:
+        return base
+    if isinstance(result.data, str):
+        return result.data.encode("utf-8")
+    return json.dumps(result.data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
 def load_config_data(
     name: str,
     *,
@@ -652,7 +809,9 @@ def load_config_data(
     env: Mapping[str, str] | None = None,
     validator: SchemaValidator | None = None,
 ) -> Any:
-    """Convenience wrapper returning the validated effective data for ``name``."""
+    """Read live defaults for decisions. Explicit inspection and custom validation stay strict."""
+    if base_path is None and override_dir is None and validator is None:
+        return load_runtime_config(name, env=env).data
     return load_config(
         name,
         base_path=base_path,

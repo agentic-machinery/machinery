@@ -12,7 +12,6 @@ import shlex
 import sys
 from collections import Counter
 from datetime import UTC, datetime
-from importlib.resources import files  # nosemgrep: python.lang.compatibility.python37-compatibility-importlib2
 from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -623,9 +622,10 @@ def _registry_keys() -> set[str]:
     """Repository keys from the packaged fleet registry, never a checkout path."""
     import yaml
 
+    from lu_machinery.config_layer.loader import packaged_config_path, read_runtime_yaml
+
     try:
-        resource = files("lu_machinery").joinpath("config", "fleet_repos.yaml")
-        registry = yaml.safe_load(resource.read_text(encoding="utf-8"))
+        registry = read_runtime_yaml(packaged_config_path("fleet_repos.yaml"))
     except OSError, UnicodeError, yaml.YAMLError:
         raise argparse.ArgumentTypeError("installed fleet repository registry is unreadable") from None
     repos = registry.get("repos") if isinstance(registry, dict) else None

@@ -35,7 +35,7 @@ never starts another turn.
 
 ## Operating limits
 
-- Live turns fleet-wide: the code ceiling is 2 (`DISPATCH_MAX_LIVE_ORCHESTRATORS` can only lower
+- Live turns fleet-wide: the packaged ceiling is 4 (`DISPATCH_MAX_LIVE_ORCHESTRATORS` can only lower
   it). During the canary the CTO runs **one** live turn fleet-wide and starts the next only after
   the previous settles. That one is an operating rule; the code does not enforce it.
 - At most 4 child tasks per turn (`DISPATCH_MAX_CHILDREN_PER_TURN`, ceiling 4).

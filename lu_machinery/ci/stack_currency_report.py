@@ -189,8 +189,10 @@ def fetch_latest(name: str, *, opener: Callable[..., Any] = urllib.request.urlop
 
 def load_pin_rows(path: Path) -> list[dict[str, str]]:
     """Return name, pinned, and source. A blank pinned value is ``missing``."""
+    from lu_machinery.config_layer.loader import read_runtime_yaml
+
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data = read_runtime_yaml(path)
     except (OSError, yaml.YAMLError, ValueError) as exc:
         raise PinFileError("stack pins file could not be read") from exc
     if not isinstance(data, dict) or not isinstance(data.get("pins"), list):

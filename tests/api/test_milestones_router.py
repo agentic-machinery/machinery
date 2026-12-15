@@ -1353,3 +1353,51 @@ async function runOrder(order) {
     )
     assert ran.returncode == 0, ran.stdout + ran.stderr
 
+
+def test_warm_milestones_refreshes_hourly_history_and_respects_hourly_guard(tmp_path, monkeypatch) -> None:
+    """Defect class: warm_milestones skips hourly history so home-only brief Delivered goes stale/unknown,
+    or ignores _history_needs_refresh and over-polls GitHub within the hour."""
+    from datetime import UTC, datetime
+
+    from lu_machinery.api import state_helpers
+
+    ctx = fixture_context(tmp_path)
+    state_helpers.cache_invalidate()
+    now = datetime(2030, 6, 15, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr(milestones, "_utc_now", lambda: now)
+    monkeypatch.setattr(milestones, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "fixture/pub")}))
+
+    scheduled: list[tuple[str, float]] = []
+    monkeypatch.setattr(
+        milestones,
+        "schedule_cache_refresh",
+        lambda key, ttl, _fn: scheduled.append((str(key), float(ttl))),
+    )
+
+    # Empty caches: warm_milestones schedules both milestones and hourly history.
+    milestones.warm_milestones(ctx)
+    assert any("milestones" in k and "history" not in k for k, _ in scheduled)
+    assert any("milestones_history" in k and ttl == milestones.HISTORY_REFRESH_SECONDS for k, ttl in scheduled)
+
+    # Seed fresh same-day history and fresh milestones: warm_milestones schedules neither.
+    ms_key = state_helpers.ctx_scoped_ttl_key(ctx, "milestones")
+    hist_key = state_helpers.ctx_scoped_ttl_key(ctx, "milestones_history")
+    confirmed = frozenset({("pub", "fixture/pub")})
+    state_helpers.cache_get_or_compute(
+        ms_key, milestones.REFRESH_SECONDS,
+        lambda: {"status": "ok", "observed_at": now.isoformat(), "repositories": [], "_confirmed_public_pairs": confirmed},
+    )
+    state_helpers.cache_get_or_compute(
+        hist_key, milestones.HISTORY_REFRESH_SECONDS,
+        lambda: {"status": "ok", "observed_at": now.isoformat(), "utc_day": "2030-06-15", "repositories": [], "_confirmed_public_pairs": confirmed},
+    )
+    scheduled.clear()
+    milestones.warm_milestones(ctx)
+    assert scheduled == []
+
+    # UTC day rollover triggers hourly history refresh even within the TTL window.
+    monkeypatch.setattr(milestones, "_utc_now", lambda: datetime(2030, 6, 16, 0, 1, tzinfo=UTC))
+    milestones.warm_milestones(ctx)
+    assert len(scheduled) == 1 and "milestones_history" in scheduled[0][0]
+    state_helpers.cache_invalidate()
+

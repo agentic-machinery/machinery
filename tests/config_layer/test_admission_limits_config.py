@@ -86,7 +86,7 @@ def test_no_override_keeps_every_admission_threshold_of_main(tmp_path: Path) -> 
         "max_live_write_workers_per_meter": 8,
         "max_live_write_workers_per_meter_unknown": 2,
         "min_meter_launch_interval_s": 30.0,
-        "max_live_orchestrators": 2,
+        "max_live_orchestrators": 4,
         "max_children_per_turn": 4,
         "worker_mem_warmup_s": 60.0,
         "worker_mem_decay_margin": 1.25,
@@ -105,9 +105,10 @@ def test_no_override_keeps_every_admission_threshold_of_main(tmp_path: Path) -> 
     assert {name: getattr(thresholds, name) for name in expected} == expected
     assert thresholds.reserve_matrix_map() == _MAIN_RESERVE_MATRIX_GIB
 
-    # Env overrides still cannot raise orchestrator caps past main's ceilings.
+    # The environment can lower the packaged ceiling but cannot raise it.
+    assert adm.load_thresholds({**env, adm.ENV_MAX_LIVE_ORCHESTRATORS: "3"}).max_live_orchestrators == 3
     with pytest.raises(ValueError, match=adm.ENV_MAX_LIVE_ORCHESTRATORS):
-        adm.load_thresholds({**env, adm.ENV_MAX_LIVE_ORCHESTRATORS: "3"})
+        adm.load_thresholds({**env, adm.ENV_MAX_LIVE_ORCHESTRATORS: "5"})
     with pytest.raises(ValueError, match=adm.ENV_MAX_CHILDREN_PER_TURN):
         adm.load_thresholds({**env, adm.ENV_MAX_CHILDREN_PER_TURN: "5"})
 
@@ -138,7 +139,7 @@ def test_runtime_override_applies_on_next_read_without_restart(tmp_path: Path) -
             "admission": {
                 "max_live_write_workers": 5,
                 "write_scaler": {"floor": 2, "ceiling": 6, "cadence_s": 180},
-                "max_live_orchestrators": 4,
+                "max_live_orchestrators": 3,
                 "max_children_per_turn": 8,
                 "min_mem_available_gib": 12.0,
                 "worker_mem_reserve_matrix_gib": {"agy:read-only": 0.9},
@@ -151,7 +152,7 @@ def test_runtime_override_applies_on_next_read_without_restart(tmp_path: Path) -
     limits = adm.load_thresholds(env)
     assert limits.max_live_write_workers == 5
     assert limits.write_scaler == adm.WriteScalerConfig(floor=2, ceiling=6, cadence_s=180)
-    assert limits.max_live_orchestrators == 4
+    assert limits.max_live_orchestrators == 3
     assert limits.max_children_per_turn == 8
     assert limits.min_mem_available_gib == 12.0
     # Deep-merge preserves sibling reserve matrix entries while overriding the targeted one.
@@ -179,7 +180,7 @@ def test_runtime_override_applies_on_next_read_without_restart(tmp_path: Path) -
 
     # Env still cannot exceed the operator-configured orchestrator ceiling.
     with pytest.raises(ValueError, match=adm.ENV_MAX_LIVE_ORCHESTRATORS):
-        adm.load_thresholds({**env, adm.ENV_MAX_LIVE_ORCHESTRATORS: "5"})
+        adm.load_thresholds({**env, adm.ENV_MAX_LIVE_ORCHESTRATORS: "4"})
     with pytest.raises(ValueError, match=adm.ENV_MAX_CHILDREN_PER_TURN):
         adm.load_thresholds({**env, adm.ENV_MAX_CHILDREN_PER_TURN: "9"})
 

@@ -4065,19 +4065,41 @@ def test_cto_undirected_prepare_cannot_seal_a_generic_packet(tmp_path, monkeypat
     assert not list((tmp_path / ".agent/thread-rollovers").rglob("*.json"))
 
 
-def test_cto_note_limit_counts_characters_and_refuses_oversize_before_seal(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("limit", [4000, 317])
+def test_cto_note_limit_counts_characters_and_refuses_oversize_before_seal(tmp_path, monkeypatch, capsys, limit, caplog):
     """A multibyte note fits at the boundary, but an extra character must not reach packet publication."""
+    from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigOverrideError, load_config
     from lu_machinery.session_canary import handoff_select
+
+    directory = tmp_path / "overrides"
+    directory.mkdir()
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    path = directory / "driver_lanes.json"
+    if limit != 4000:
+        path.write_text(json.dumps({"cto_note_max_chars": limit}))
+    with pytest.raises(SystemExit) as help_exit:
+        th.main(["prepare", "--help"])
+    assert help_exit.value.code == 0
+    assert f"{limit} characters" in " ".join(capsys.readouterr().out.split())
 
     request = "authority-message_" + "a" * 32
     headers = (
         f"Request id: {request}\nPredecessor thread: native\nStream generation: 1\nDestination provider: codex\n"
     )
-    note = {"id": "C-1", "statement": headers.ljust(4000, "é")}
+    note = {"id": "C-1", "statement": headers.ljust(limit, "é")}
     monkeypatch.setattr(handoff_select, "read_newest_handoff_note", lambda lane: note)
     monkeypatch.setattr(th, "cto_protocol_enabled", lambda: True)
     assert th._require_cto_note("C-1", "native", 1, "codex")["request_id"] == request
 
+    if limit != 4000:
+        path.write_text('{"cto_note_max_chars": 0}')
+        with pytest.raises(ConfigOverrideError, match="cto_note_max_chars"):
+            load_config(path.name)
+        assert th._require_cto_note("C-1", "native", 1, "codex")["request_id"] == request
+        assert path.name in caplog.text and "cto_note_max_chars" in caplog.text
+        with pytest.raises(SystemExit):
+            th.main(["prepare", "--help"])
+        assert f"{limit} characters" in " ".join(capsys.readouterr().out.split())
     note["statement"] += "é"
     monkeypatch.setenv("SESSION_SEAT", "cto")
     monkeypatch.setenv("LEARN_UKRAINIAN_SESSION_ID", "native")
@@ -4092,5 +4114,21 @@ def test_cto_note_limit_counts_characters_and_refuses_oversize_before_seal(tmp_p
     ])
     output = capsys.readouterr()
     assert result == 2 and json.loads(output.out)["error_code"] == "CTO_ROLLOVER_NOTE_TOO_LONG"
-    assert "4000" in output.err and "issue" in output.err
+    assert f"{limit} characters" in output.err
+    assert all(word in output.err.lower() for word in ("background", "parked", "issue"))
     assert not list((tmp_path / ".agent/thread-rollovers").rglob("*.json"))
+
+
+def test_cold_invalid_note_limit_does_not_break_other_commands_or_allow_a_note(tmp_path, monkeypatch, capsys):
+    """Without a validated limit, help remains available and directed handoffs fail closed."""
+    from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigOverrideError
+    from lu_machinery.session_canary import handoff_select
+
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(tmp_path))
+    (tmp_path / "driver_lanes.json").write_text('{"cto_note_max_chars": true}')
+    with pytest.raises(SystemExit) as result:
+        th.main(["prepare", "--help"])
+    assert result.value.code == 0 and "driver_lanes.json" in capsys.readouterr().out
+    monkeypatch.setattr(handoff_select, "read_newest_handoff_note", lambda lane: {"id": "C-1", "statement": ""})
+    with pytest.raises(ConfigOverrideError, match="cto_note_max_chars"):
+        th._require_cto_note("C-1", "native", 1, "codex")

@@ -133,6 +133,13 @@ def read_regular_file_bytes(path: Path) -> tuple[Path, bytes]:
     finally:
         if fd >= 0:
             os.close(fd)
+    if resolved in (_PACKAGED_ASSIGNMENTS_PATH, _PACKAGED_TAXONOMY_PATH):
+        from lu_machinery.config_layer.loader import ConfigLayerError, runtime_config_bytes
+
+        try:
+            content = runtime_config_bytes(resolved, content)
+        except ConfigLayerError as exc:
+            raise FleetTaxonomyValidationError(str(exc)) from exc
     return resolved, content
 
 

@@ -85,7 +85,13 @@ from lu_machinery.review.findings import (
     PRIOR_RELEASE_OUTCOME_LABELS,
     RESOLUTION_OUTCOMES,
 )
-from lu_machinery.review.model_catalog import VARIANT_SUFFIX, canonical_model_id, load_model_catalog
+from lu_machinery.review.model_catalog import (
+    VARIANT_SUFFIX,
+    canonical_model_id,
+)
+from lu_machinery.review.model_catalog import (
+    load_current_model_catalog as load_model_catalog,
+)
 from lu_machinery.review.review_contract import SCHEMA_VERSION, ContractError, parse_reviewer_json
 from lu_machinery.review.verdict_parser import (
     checked_findings_payload,
