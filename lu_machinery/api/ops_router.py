@@ -546,6 +546,30 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "Informational: no action needed; it is available for work again.", "pool"),
 }
 
+_ALERT_OWNERS: tuple[tuple[str, str], ...] = (
+    ("The owning worker or the CTO ", "Owning worker or CTO"), ("infrastructure lane ", "Infrastructure lane"),
+    ("The CTO ", "CTO"), ("The operator ", "Operator"), ("The coordinator ", "Coordinator"),
+    ("The lane's driver ", "Lane driver"), ("The owning lane ", "Owning lane"), ("The release owner ", "Release owner"),
+    ("The service owner ", "Service owner"), ("The task owner ", "Task owner"),
+    ("The retention job or its owner ", "Retention owner"), ("The launcher ", "Launcher"),
+)
+
+
+def alert_owner_role(alertname: str) -> str | None:
+    """Return the responsible role named in ``_ALERT_TEXT`` for ``alertname``, or ``None``."""
+    entry = _ALERT_TEXT.get(alertname)
+    return next((role for marker, role in _ALERT_OWNERS if marker in entry[2]), None) if entry else None
+
+
+def alert_copy(alertname: str) -> dict[str, str | None] | None:
+    """Return public title, meaning, next_step, and owner role for a known alert."""
+    entry = _ALERT_TEXT.get(alertname)
+    if entry is None:
+        return None
+    return {"alertname": alertname, "title": entry[0], "meaning": entry[1], "next_step": entry[2],
+            "owner": alert_owner_role(alertname)}
+
+
 # Fixed sets for the one subject label an alert may pass through. A value outside its set
 # is dropped, never echoed. Pools carry two id schemes (routing ids and usage-series ids).
 _POOL_LABELS = {

@@ -1996,3 +1996,289 @@ assert.ok(!emptyMeta.includes(expectedStreamUi), emptyMeta);
         timeout=30,
     )
     assert ran.returncode == 0, ran.stdout + ran.stderr
+
+
+def test_monitor_errors_view_separates_work_failures_token_staleness_project_mismatch_and_live_aging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: /api/telemetry/v1/errors?view=monitor accepts invalid views, leaks private attempts or
+    task-record metadata to public callers, guesses mismatched project/ticket attribution, infers token
+    freshness from the absence of an alert, omits TokenDataStale responsible role, leaks raw codes/nonces
+    into the first view, or stops ageing token/alert readings in the browser while the tab stays open."""
+    from lu_machinery.api import config as api_config
+    from lu_machinery.dispatcher.types import StartRefusal
+    from lu_machinery.orchestration import fleet_repos
+
+    # F2: every StartRefusal and closed timeout code has plain-English copy in _CODE_COPY.
+    for member in StartRefusal:
+        assert member.value in telemetry_router._CODE_COPY, f"missing StartRefusal copy: {member.value}"
+    for tcode in emit_mod._TIMEOUT_CODES:
+        assert tcode in telemetry_router._CODE_COPY, f"missing timeout code copy: {tcode}"
+
+    repos_with_two_public = {
+        **fixtures.REPOS,
+        "pub2": replace(fixtures.REPOS["pub"], key="pub2", github="example-org/pub2", local_name="pub2"),
+        "machinery": replace(fixtures.REPOS["pub"], key="machinery", github="example-org/machinery", local_name="machinery"),
+    }
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: repos_with_two_public)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    monkeypatch.setattr(telemetry_query, "_now", lambda: NOW)
+
+    context = fixture_context(tmp_path)
+    bs = context.roots.batch_state_dir
+    (bs / "tasks").mkdir(parents=True, exist_ok=True)
+    t0 = NOW - timedelta(hours=2)
+
+    # 1. Public failed run with recorded owner (parent_stream epic:11254 -> Infrastructure lane) and missing trace.
+    fixtures._settle(
+        bs, t0, task_id="mon-failed-pub", run_nonce="1a" * 16, repo="pub",
+        ticket="example-org/pub#501", status="no_deliverable", no_deliverable_reason="no_commits_or_unknown",
+        finished_at=t0.isoformat(),
+    )
+    (bs / "tasks" / "mon-failed-pub.json").write_text(json.dumps({
+        "task_id": "mon-failed-pub", "repo": "pub", "initiator": "turn-cto-abcd-mach1",
+        "parent_stream": "epic:11254", "research_role": "author", "research_task_family": "monitor",
+    }), encoding="utf-8")
+
+    # 2. Public failed run with mismatched ticket slug (pub repo vs pub2 ticket -> Project mismatch, never guessed).
+    ev_mismatch = emit_mod.settlement_event({
+        "task_id": "mon-mismatch", "run_nonce": "2b" * 16, "repo": "pub",
+        "ticket": "example-org/pub2#77", "status": "failed",
+        "finished_at": (t0 + timedelta(minutes=5)).isoformat(),
+    }, now=t0 + timedelta(minutes=5), repos=repos_with_two_public)
+    fixtures._append(bs, ev_mismatch, t0 + timedelta(minutes=5))
+
+    # 3. Private failed run (must stay hidden from public callers; trusted sees "Private project" / details withheld).
+    fixtures._settle(
+        bs, t0 + timedelta(minutes=10), task_id="mon-priv-fail", run_nonce="3c" * 16, repo="priv",
+        ticket="example-org/priv#99", status="failed",
+        finished_at=(t0 + timedelta(minutes=10)).isoformat(),
+    )
+    (bs / "tasks" / "mon-priv-fail.json").write_text(json.dumps({
+        "task_id": "mon-priv-fail", "repo": "priv", "initiator": "claude-cto",
+    }), encoding="utf-8")
+
+    # 4. Refused starts: 3 tries of one logical task that started later, and 1 machinery refusal with hex task_id (F1).
+    for idx in range(3):
+        fixtures._settle(
+            bs, t0 + timedelta(minutes=15 + idx), task_id=f"ref-raw-{idx}",
+            requested_task_id="mon-ref-started", run_nonce=f"4{idx}" * 16, repo="pub",
+            status="failed", never_started_reason="admission_capacity",
+            finished_at=(t0 + timedelta(minutes=15 + idx)).isoformat(),
+        )
+    fixtures._settle(
+        bs, t0 + timedelta(minutes=25), task_id="mon-ref-started", run_nonce="49" * 16, repo="pub",
+        status="done", finished_at=(t0 + timedelta(minutes=25)).isoformat(),
+    )
+    ev_mach_ref = emit_mod.settlement_event({
+        "task_id": "7e94689c593349e4b287cec7fdd918e9", "requested_task_id": "fix-2594-admission-capacity",
+        "run_nonce": "4f" * 16, "repo": "machinery", "status": "failed", "never_started_reason": "worker_placement",
+        "finished_at": (t0 + timedelta(minutes=26)).isoformat(),
+    }, now=t0 + timedelta(minutes=26), repos=repos_with_two_public)
+    fixtures._append(bs, ev_mach_ref, t0 + timedelta(minutes=26))
+    # Unmapped raw initiator label (no parent_stream) must not leak as owner (F6).
+    (bs / "tasks" / "mon-mismatch.json").write_text(json.dumps({
+        "task_id": "mon-mismatch", "repo": "pub", "initiator": "turn-cto-abcd-mach1",
+    }), encoding="utf-8")
+
+    # 5. Cancelled run + unknown outcome.
+    fixtures._settle(
+        bs, t0 + timedelta(minutes=30), task_id="mon-cancelled", run_nonce="5a" * 16, repo="pub",
+        status="cancelled", finished_at=(t0 + timedelta(minutes=30)).isoformat(),
+    )
+    fixtures._settle(
+        bs, t0 + timedelta(minutes=35), task_id="mon-unknown-out", run_nonce="6a" * 16, repo="pub",
+        status="no_deliverable", finished_at=(t0 + timedelta(minutes=35)).isoformat(),
+    )
+
+    # Configured monitor projects fixture.
+    mp = api_config.MonitorProjects(
+        named={"pub": fleet_repos.MonitorProject(key="pb", name="Public Course", accent="#e7ac32", sources=("journal",), order=10)},
+        hidden=frozenset(),
+        hidden_slugs=frozenset(),
+        active_slugs={"pub": "example-org/pub", "machinery": "example-org/machinery"},
+        aggregate_keys={"pub": "private-1", "priv": "private-2", "machinery": "private-3"},
+        reason=None,
+    )
+    monkeypatch.setattr(telemetry_router, "_MONITOR_PROJECTS", lambda: mp)
+
+    # Case A: Missing token snapshot + NO firing alerts -> token_freshness MUST be "unknown" (never "fresh"!).
+    alerts_now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    monkeypatch.setattr(telemetry_router, "_CACHED_TOKEN_SNAPSHOT", lambda _ctx, **_kw: None)
+    monkeypatch.setattr(telemetry_router, "_STORED_ALERTS", lambda _ctx: {
+        "status": "ok", "reason_code": None, "observed_at": alerts_now, "heartbeat": True, "alerts": [],
+    })
+
+    app = create_app(context, lifespan=_no_lifespan, product=ProductContribution())
+    with _client(app) as trusted, _client(app, peer="203.0.113.9") as public:
+        # Invalid view fails closed with 422.
+        assert trusted.get("/api/telemetry/v1/errors", params={"hours": 24, "view": "bogus"}).status_code == 422
+
+        # Public caller: private attempt is completely absent and task JSON owner metadata is never read.
+        pub_doc = public.get("/api/telemetry/v1/errors", params={"hours": 24, "view": "monitor"}).json()
+        pub_mon = pub_doc["result"]["monitor"]
+        assert pub_mon["failed_work_total"] == 2
+        assert all(row["visibility"] == "public" for row in pub_mon["failed_work"])
+        assert all(row["owner"] is None for row in pub_mon["failed_work"])
+        assert pub_mon["token_freshness"]["state"] == "unknown"
+        assert pub_mon["token_freshness"]["cost_state"] == "unknown"
+        assert pub_mon["token_freshness"]["absence_is_not_fresh"] is True
+
+        # Trusted caller with missing snapshot + no alerts: still unknown token freshness, sees private item withheld & owners.
+        tr_unknown = trusted.get("/api/telemetry/v1/errors", params={"hours": 24, "view": "monitor"}).json()
+        mon_u = tr_unknown["result"]["monitor"]
+        assert mon_u["failed_work_total"] == 3
+        assert mon_u["refused_tasks_total"] == 2 and mon_u["refused_tries_total"] == 4
+        assert mon_u["refused_started_later_total"] == 1
+        ref_mach = next(r for r in mon_u["refused_starts"] if r["project"]["key"] == "machinery")
+        assert ref_mach["work_summary"] == "fix-2594-admission-capacity"
+        assert "7e94689c5933" not in ref_mach["work_summary"]
+        assert ref_mach["cause_known"] is True and "placement" in ref_mach["cause_plain"].lower()
+        assert mon_u["cancelled_work_total"] == 1
+        assert mon_u["unknown_outcomes_total"] == 1
+        assert mon_u["token_freshness"]["state"] == "unknown"
+        assert mon_u["token_freshness"]["cost_state"] == "unknown"
+        by_tid = {row["drill"]["task_id"]: row for row in mon_u["failed_work"]}
+        assert by_tid["mon-failed-pub"]["project"]["name"] == "Public Course"
+        assert by_tid["mon-failed-pub"]["owner"] == "Machinery coordinator"
+        assert by_tid["mon-failed-pub"]["work_link"] == {"label": "#501", "url": "https://github.com/example-org/pub/issues/501"}
+        assert by_tid["mon-failed-pub"]["next_check"] is None
+        assert by_tid["mon-mismatch"]["project"]["status"] == "mismatch"
+        assert by_tid["mon-mismatch"]["project"]["name"] == "Project mismatch"
+        assert by_tid["mon-mismatch"]["owner"] is None
+        assert by_tid["mon-priv-fail"]["project"]["name"] == "Private project"
+        assert "details withheld" in by_tid["mon-priv-fail"]["work_summary"].lower()
+        assert by_tid["mon-priv-fail"]["work_link"] is None
+        assert by_tid["mon-priv-fail"]["owner"] == "CTO"
+        assert telemetry_router._format_owner("epic:99999", {}) == "stream 99999"
+        assert telemetry_router._format_owner("turn-cto-abcd-mach1", {}) is None
+
+        # Case B: Stale token snapshot (age 900s > 420s) + unrelated DiskCensusIncomplete alert -> stale + unknown cost + TokenDataStale owner.
+        monkeypatch.setattr(telemetry_router, "_CACHED_TOKEN_SNAPSHOT", lambda _ctx, **_kw: ({"metrics": {}}, 900.0))
+        monkeypatch.setattr(telemetry_router, "_STORED_ALERTS", lambda _ctx: {
+            "status": "ok", "reason_code": None, "observed_at": alerts_now, "heartbeat": True,
+            "alerts": [{
+                "alertname": "DiskCensusIncomplete",
+                "title": "Disk census is incomplete",
+                "meaning": "The disk census could not account for all used space within its tolerance.",
+                "next_step": "The infrastructure lane reads the census reason and fixes access or the time budget.",
+                "subject": None,
+                "severity": "warning",
+                "starts_at": alerts_now,
+            }],
+        })
+        tr_stale = trusted.get("/api/telemetry/v1/errors", params={"hours": 24, "view": "monitor"}).json()
+        mon_s = tr_stale["result"]["monitor"]
+        assert mon_s["token_freshness"]["state"] == "stale"
+        assert mon_s["token_freshness"]["cost_state"] == "unknown"
+        assert mon_s["token_freshness"]["alert_copy"]["owner"] == "Infrastructure lane"
+        assert mon_s["reporting_alerts"]["causal_link_to_work_failures"] is False
+        assert mon_s["reporting_alerts"]["alerts"][0]["owner"] == "Infrastructure lane"
+
+        # Case C: Fresh token snapshot (age 400s <= 420s) so browser live-aging test can advance clock past 420s!
+        monkeypatch.setattr(telemetry_router, "_CACHED_TOKEN_SNAPSHOT", lambda _ctx, **_kw: ({"metrics": {}}, 400.0))
+        tr_fresh = trusted.get("/api/telemetry/v1/errors", params={"hours": 24, "view": "monitor"}).json()
+        assert tr_fresh["result"]["monitor"]["token_freshness"]["state"] == "fresh"
+
+    dashboards = machinery_path("api/dashboards")
+    node_script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const M = require(process.argv[1]);
+const html = fs.readFileSync(path.join(path.dirname(process.argv[1]), 'telemetry.html'), 'utf8');
+const marker = '<script src="/machinery.js"></script>';
+const after = html.slice(html.indexOf(marker) + marker.length);
+const inline = after.slice(after.indexOf('<script>') + '<script>'.length, after.indexOf('</script>'));
+const body = inline.slice(0, inline.indexOf('\nbindTelemetryPage();'));
+const ui = new Function('Machinery', body + '\nreturn {state, renderErrors, renderChips, liveTokenState, liveAlertsState, formatDurationShort};')(M);
+
+const unknownDoc = JSON.parse(process.argv[2]);
+const staleDoc = JSON.parse(process.argv[3]);
+const freshDoc = JSON.parse(process.argv[4]);
+
+// 1. First view (outside collapsed technical breakdown) hides raw nonces and raw codes while showing plain-English facts.
+const staleHtml = ui.renderErrors(staleDoc, null, null, null);
+const rawIdx = staleHtml.indexOf('data-details-key="raw-breakdown"');
+assert.ok(rawIdx > 0, 'raw-breakdown disclosure must exist');
+const firstView = staleHtml.slice(0, rawIdx);
+const firstViewText = firstView.replace(/<[^>]+>/g, ' ');
+assert.doesNotMatch(firstViewText, /admission_capacity/);
+assert.doesNotMatch(firstViewText, /no_commits_or_unknown/);
+assert.doesNotMatch(firstViewText, /1a1a1a1a/);
+assert.match(firstView, /3 pieces of work failed/);
+assert.match(firstView, /Public Course/);
+assert.match(firstView, /Machinery coordinator/);
+assert.match(firstView, /https:\/\/github\.com\/example-org\/pub\/issues\/501/);
+assert.doesNotMatch(firstView, /Open the attempt timeline to check details/);
+assert.match(firstView, /Infrastructure lane/);
+assert.match(firstView, /Project mismatch/);
+assert.match(firstView, /Work not started \(refused before running\)/);
+assert.match(firstView, /3 tries/);
+assert.match(firstView, /Started later/);
+assert.match(firstView, /Token usage readings are stale/);
+assert.match(firstView, /Cost:<\/b> unknown \(token data is stale\)/);
+assert.match(firstView, /Concurrent alerts do not establish cause/);
+assert.match(firstView, /Time per stage for delivered work/);
+
+// 2. Absence of alert never proves token freshness.
+const unknownHtml = ui.renderErrors(unknownDoc, null, null, null);
+assert.match(unknownHtml, /absence of an alert is never read as proof that data is fresh/i);
+assert.match(unknownHtml, /Cost:<\/b> unknown/);
+
+// 3. Browser keeps ageing token freshness while tab stays open: fresh at t0 -> stale at t0 + 60s, without blaming collector (F7).
+const tf = freshDoc.result.monitor.token_freshness;
+const obsMs = Date.parse(tf.observed_at);
+assert.equal(ui.liveTokenState(tf, obsMs + 400_000).state, 'fresh');
+const aged = ui.liveTokenState(tf, obsMs + 460_000);
+assert.equal(aged.state, 'stale');
+assert.equal(aged.agedInBrowser, true);
+assert.equal(aged.costState, 'unknown');
+const agedHtml = ui.renderErrors(freshDoc, null, null, null, {}, obsMs + 460_000);
+assert.match(agedHtml, /data-token-state="stale"/);
+assert.match(agedHtml, /This page's reading is old; select Refresh/);
+assert.match(agedHtml, /Cost:<\/b> unknown/);
+
+// 3b. Truncated refused list shows notice unfiltered and 'at least' under a project filter (F5).
+const truncDoc = structuredClone(staleDoc);
+truncDoc.result.monitor.refused_tasks_total = 264;
+const truncUnfiltered = ui.renderErrors(truncDoc, null, null, null);
+assert.match(truncUnfiltered, /Showing 2 of 264 refused tasks/);
+ui.state.projectFilter = 'machinery';
+const truncFiltered = ui.renderErrors(truncDoc, null, null, null);
+assert.match(truncFiltered, /at least 1/);
+assert.match(truncFiltered, /Filtered from the newest 2 of 264 refused tasks/);
+ui.state.projectFilter = '';
+
+// 4. Genuine zero failed work with complete log renders plain positive lead; incomplete log qualifies it as observed.
+const zeroDoc = structuredClone(freshDoc);
+zeroDoc.result.monitor.failed_work_total = 0;
+zeroDoc.result.monitor.failed_work = [];
+zeroDoc.denominators.log_complete = false;
+assert.match(ui.renderErrors(zeroDoc, null, null, null), /No started work failures observed in the last 24 hours \(log incomplete\)/);
+zeroDoc.denominators.log_complete = true;
+const zeroHtml = ui.renderErrors(zeroDoc, null, null, null);
+assert.match(zeroHtml, /No started work failed in the last 24 hours/);
+
+// 5. Header chips reflect separated failed work and refused starts (not inflated combined count).
+ui.state.errorsDoc = staleDoc;
+const chipHtml = ui.renderChips();
+assert.match(chipHtml, /3 observed<\/b> failed work/);
+assert.match(chipHtml, /2 observed<\/b> not started/);
+assert.match(chipHtml, /stale<\/b> token data/);
+const completeChipDoc = structuredClone(staleDoc);
+completeChipDoc.denominators.log_complete = true;
+ui.state.errorsDoc = completeChipDoc;
+assert.match(ui.renderChips(), /3<\/b> failed work/);
+"""
+    ran = subprocess.run(
+        [
+            "node", "-e", node_script, str(dashboards / "machinery.js"),
+            json.dumps(tr_unknown), json.dumps(tr_stale), json.dumps(tr_fresh),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert ran.returncode == 0, ran.stdout + ran.stderr

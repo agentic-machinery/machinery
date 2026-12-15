@@ -212,3 +212,36 @@ def test_paging_pinned_window_returns_each_task_once(tmp_path: Path, monkeypatch
                                offset=page["next_offset"])["result"]
     assert next_page["total_tasks"] == 203 and next_page["next_offset"] is None
     assert [row["task_id"] for row in page["tasks"] + next_page["tasks"]] == task_ids
+
+
+def test_public_work_health_isolates_private_attempts_and_never_guesses_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: private attempts or private recovery events leak into public work health,
+    or a CI pass on a different head SHA falsely marks an unmerged earlier head as recovered."""
+    bs = tmp_path / "batch_state"
+    bs.mkdir()
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    monkeypatch.setattr(query, "_now", lambda: NOW)
+    t0 = NOW - timedelta(hours=2)
+
+    # Public failed run + private done run with the SAME task_id: public caller must NOT see private recovery!
+    fixtures._settle(
+        bs, t0, task_id="shared-id", run_nonce="pub1" * 8, repo="pub", status="failed",
+        finished_at=t0.isoformat(),
+    )
+    fixtures._settle(
+        bs, t0 + timedelta(minutes=10), task_id="shared-id", run_nonce="priv1" * 8, repo="priv", status="done",
+        finished_at=(t0 + timedelta(minutes=10)).isoformat(),
+    )
+    # Public CI failure on head A, followed by CI pass on DIFFERENT head B (no merge): must NOT guess same-head recovery.
+    head_a, head_b = "1" * 40, "2" * 40
+    fixtures._ci(bs, t0 + timedelta(minutes=20), repo="pub", pr=301, head=head_a, run_id=3011, attempt=1, conclusion="failure")
+    fixtures._ci(bs, t0 + timedelta(minutes=30), repo="pub", pr=301, head=head_b, run_id=3012, attempt=1, conclusion="success")
+
+    pub_res = query.errors(query.open_read(bs, query.PUBLIC_CALLER, repos=fixtures.REPOS), hours=24)["result"]
+    assert pub_res["accounting"]["by_bucket"]["failed_work"] == 2
+    assert pub_res["accounting"]["by_bucket"]["recovered"] == 0
+    assert pub_res["work_health"]["failed_work_total"] == 2
+    assert pub_res["work_health"]["recovered_work_total"] == 0
+    assert pub_res["accounting"]["unaccounted"] == 0

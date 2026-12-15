@@ -1190,6 +1190,184 @@ def stage_aggregate(read: _Read, *, since: str | None = None, hours: int | None 
 _FAILURE_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 
+def _logical_task_id(event: Mapping[str, Any]) -> str | None:
+    return next((v for k in ("requested_task_id", "task_id") if isinstance(v := event.get(k), str) and v), None)
+
+
+def _work_key(event: Mapping[str, Any], entry: Mapping[str, Any]) -> tuple[Any, ...]:
+    stage = entry["stage"]
+    if stage in {"run", "admission"} and (logical := _logical_task_id(event)):
+        return ("task", logical)
+    if stage == "ci" and len(prs := _pr_keys(event)) == 1 and (head := _ci_head(event)) is not None:
+        return ("ci", *next(iter(prs)), head)
+    if stage == "merge_group" and isinstance(event.get("repo"), str) and type(event.get("blamed_pr")) is int:
+        return ("merge_group", event["repo"], event["blamed_pr"])
+    return (stage, event.get("repo"), event.get("run_id"), event.get("run_attempt"), entry["ts"], event.get("run_nonce"))
+
+
+def _classify_window_errors(
+    read: _Read, window_events: Sequence[dict[str, Any]], entries: Sequence[dict[str, Any]], settings: QuerySettings,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Put every non-ok window event into one disjoint bucket and group items once per work item or task."""
+    done_by_task: dict[str, list[datetime]] = defaultdict(list)
+    started_by_task: dict[str, list[datetime]] = defaultdict(list)
+    ci_ok_by_head: dict[tuple[str, int, str], list[datetime]] = defaultdict(list)
+    landed_by_pr: dict[tuple[str, int], list[datetime]] = defaultdict(list)
+    review_ok_by_head: dict[tuple[str, int, str], list[datetime]] = defaultdict(list)
+    tasks_by_pr_head: dict[tuple[str, int, str], set[str]] = defaultdict(set)
+
+    for ev in read.all_events:
+        kind, dt = ev["event_type"], _event_time(ev)
+        if kind == emit.SETTLEMENT_EVENT:
+            if (logical := _logical_task_id(ev)) is not None:
+                if not ev.get("never_started_reason") and not _reason_unknown(ev):
+                    started_by_task[logical].append(dt)
+                if ev.get("status") == "done":
+                    done_by_task[logical].append(dt)
+            if ev.get("mode") != _REVIEW_MODE and isinstance(ev.get("pinned_head"), str) and isinstance(ev.get("task_id"), str):
+                for repo, pr in _pr_keys(ev):
+                    tasks_by_pr_head[(repo, pr, ev["pinned_head"])].add(ev["task_id"])
+        elif kind == emit.CI_EVENT and _exact_attempt(ev) and _outcome(ev) == "ok" and (head := _ci_head(ev)):
+            for repo, pr in _pr_keys(ev):
+                ci_ok_by_head[(repo, pr, head)].append(dt)
+        elif kind == emit.LANDING_EVENT:
+            landed_by_pr[(ev["repo"], ev["pr"])].append(_parse_ts(ev["merged_at"]))
+        elif kind == emit.REVIEW_EVENT and ev.get("verdict") in _REVIEW_OUTCOMES:
+            review_ok_by_head[(ev["repo"], ev["pr"], ev["reviewed_sha"])].append(dt)
+
+    for idx_map in (done_by_task, started_by_task, ci_ok_by_head, landed_by_pr, review_ok_by_head):
+        for stamps in idx_map.values():
+            stamps.sort()
+
+    def _recovery_after(ev: Mapping[str, Any], stage: str, ev_dt: datetime) -> tuple[str, datetime] | None:
+        if stage == "run":
+            if (logical := _logical_task_id(ev)) and (t := next((x for x in done_by_task.get(logical, ()) if x > ev_dt), None)):
+                return ("later_attempt_succeeded", t)
+            if (
+                ev.get("mode") == _REVIEW_MODE and isinstance(ev.get("repo"), str)
+                and type(ev.get("pr")) is int and isinstance(ev.get("pinned_head"), str)
+                and (t := next((x for x in review_ok_by_head.get((ev["repo"], ev["pr"], ev["pinned_head"]), ()) if x > ev_dt), None))
+            ):
+                return ("later_review_recorded", t)
+            if ev.get("mode") != _REVIEW_MODE and len(prs := _pr_keys(ev)) == 1 and (
+                t := next((x for x in landed_by_pr.get(next(iter(prs)), ()) if x > ev_dt), None)
+            ):
+                return ("pr_merged", t)
+        elif stage == "ci" and len(prs := _pr_keys(ev)) == 1:
+            repo, pr = next(iter(prs))
+            if (head := _ci_head(ev)) and (t := next((x for x in ci_ok_by_head.get((repo, pr, head), ()) if x > ev_dt), None)):
+                return ("later_ci_passed_same_head", t)
+            if t := next((x for x in landed_by_pr.get((repo, pr), ()) if x > ev_dt), None):
+                return ("pr_merged", t)
+        elif (
+            stage == "merge_group" and isinstance(ev.get("repo"), str) and type(ev.get("blamed_pr")) is int
+            and (t := next((x for x in landed_by_pr.get((ev["repo"], ev["blamed_pr"]), ()) if x > ev_dt), None))
+        ):
+            return ("pr_merged", t)
+        return None
+
+    buckets = {"failed_work": 0, "recovered": 0, "refused": 0, "cancelled": 0, "reporting_faults": 0}
+    normal = started_runs = missing_traces = 0
+    work_groups: dict[tuple[Any, ...], list[tuple[datetime, dict[str, Any], dict[str, Any]]]] = defaultdict(list)
+    refused_groups: dict[str, list[tuple[datetime, dict[str, Any], dict[str, Any]]]] = defaultdict(list)
+    cancelled_groups: dict[tuple[Any, ...], list[tuple[datetime, dict[str, Any], dict[str, Any]]]] = defaultdict(list)
+    unknown_items: list[tuple[datetime, dict[str, Any], dict[str, Any]]] = []
+
+    for ev, entry in zip(window_events, entries, strict=True):
+        if ev["event_type"] == emit.SETTLEMENT_EVENT and entry["stage"] == "run":
+            started_runs += 1
+            missing_traces += int(not ev.get("trace_id"))
+        if entry["outcome"] not in {"failed", "unknown"}:
+            normal += 1
+            continue
+        ev_dt, stage = _event_time(ev), entry["stage"]
+        if stage == "admission":
+            buckets["refused"] += 1
+            refused_groups[_logical_task_id(ev) or f"unknown:{entry['ts']}"].append((ev_dt, ev, entry))
+        elif (stage == "run" and ev.get("status") == "cancelled") or (stage in {"ci", "merge_group"} and ev.get("conclusion") == "cancelled"):
+            buckets["cancelled"] += 1
+            cancelled_groups[_work_key(ev, entry)].append((ev_dt, ev, entry))
+        elif entry["outcome"] == "unknown":
+            buckets["reporting_faults"] += 1
+            unknown_items.append((ev_dt, ev, entry))
+        else:
+            buckets["recovered" if _recovery_after(ev, stage, ev_dt) else "failed_work"] += 1
+            work_groups[_work_key(ev, entry)].append((ev_dt, ev, entry))
+
+    def _drill(ev: Mapping[str, Any], entry: Mapping[str, Any]) -> dict[str, Any]:
+        prs = sorted(_pr_keys(ev))
+        repo = ev.get("repo") if isinstance(ev.get("repo"), str) else (prs[0][0] if len(prs) == 1 else None)
+        pr = prs[0][1] if len(prs) == 1 else (ev.get("blamed_pr") if type(ev.get("blamed_pr")) is int else None)
+        head = ev.get("pinned_head") or _ci_head(ev)
+        tid = ev.get("task_id") if isinstance(ev.get("task_id"), str) else None
+        if tid is None and repo and pr is not None and isinstance(head, str) and ev.get("binding") in (None, "exact"):
+            matched = tasks_by_pr_head.get((repo, pr, head))
+            tid = next(iter(matched)) if matched and len(matched) == 1 else None
+        return {"task_id": tid, "requested_task_id": ev.get("requested_task_id"), "run_nonce": ev.get("run_nonce"),
+                "repo": repo, "pr": pr, "head_sha": head if isinstance(head, str) else None,
+                "run_id": ev.get("run_id"), "run_attempt": ev.get("run_attempt"), "event_type": entry["event_type"]}
+
+    def _row(group: list[tuple[datetime, dict[str, Any], dict[str, Any]]],
+             rec: tuple[str, datetime] | None = None) -> tuple[float, dict[str, Any]]:
+        group.sort(key=lambda item: item[0])
+        latest_dt, ev, entry = group[-1]
+        drill = _drill(ev, entry)
+        return latest_dt.timestamp(), {
+            "ts": entry["ts"], "attempts": len(group), "stage": entry["stage"], "event_type": entry["event_type"],
+            "outcome": entry["outcome"], "visibility": entry["visibility"], "host_id": entry["host_id"],
+            "repo": drill["repo"], "pr": drill["pr"], "ticket": ev.get("ticket"), "status": ev.get("status"),
+            "conclusion": ev.get("conclusion"), "failure_code": entry.get("failure_code"),
+            "settle_cause": ev.get("settle_cause"), "timeout_code": ev.get("timeout_code"),
+            "failed_jobs": ev.get("failed_jobs"), "blamed_pr": ev.get("blamed_pr"),
+            "unknown_reason": entry.get("unknown_reason"), "drill": drill, "recovered": rec is not None,
+            **({"recovery_kind": rec[0], "recovered_at": _iso(rec[1])} if rec else {}),
+        }
+
+    failed_rows: list[tuple[float, dict[str, Any]]] = []
+    recovered_rows: list[tuple[float, dict[str, Any]]] = []
+    for group in work_groups.values():
+        group.sort(key=lambda item: item[0])
+        rec = _recovery_after(group[-1][1], group[-1][2]["stage"], group[-1][0])
+        (recovered_rows if rec else failed_rows).append(_row(group, rec))
+
+    refused_rows: list[tuple[tuple[bool, int, float], dict[str, Any]]] = []
+    for logical, group in refused_groups.items():
+        group.sort(key=lambda item: item[0])
+        latest_dt, ev, entry = group[-1]
+        later = next((t for t in started_by_task.get(logical, ()) if t > latest_dt), None)
+        reasons = Counter(x.get("never_started_reason") or "reason_unknown" for _, x, _ in group)
+        drill = _drill(ev, entry)
+        refused_rows.append(((later is not None, -len(group), -latest_dt.timestamp()), {
+            "logical_task_id": logical, "ts": entry["ts"], "tries": len(group),
+            "reasons": dict(sorted(reasons.items())), "latest_reason": ev.get("never_started_reason") or "reason_unknown",
+            "started_later": later is not None, "started_later_at": _iso(later) if later else None,
+            "visibility": entry["visibility"], "host_id": entry["host_id"],
+            "repo": drill["repo"], "pr": drill["pr"], "ticket": ev.get("ticket"), "drill": drill,
+        }))
+
+    cancelled_rows = [_row(group) for group in cancelled_groups.values()]
+    unknown_rows = [_row([item]) for item in unknown_items]
+
+    def _top(rows: list[tuple[float, dict[str, Any]]]) -> list[dict[str, Any]]:
+        return [r for _, r in sorted(rows, key=lambda x: -x[0])[: settings.max_items]]
+
+    non_ok = sum(buckets.values())
+    accounting = {"events_total": len(window_events), "normal_or_delivered_events": normal,
+                  "non_ok_events_total": non_ok, "by_bucket": buckets,
+                  "non_ok_accounted": non_ok, "unaccounted": len(window_events) - normal - non_ok}
+    work_health = {
+        "failed_work_total": len(failed_rows), "failed_work": _top(failed_rows),
+        "recovered_work_total": len(recovered_rows), "recovered_work": _top(recovered_rows),
+        "refused_tasks_total": len(refused_rows), "refused_tries_total": buckets["refused"],
+        "refused_started_later_total": sum(1 for _, r in refused_rows if r["started_later"]),
+        "refused_starts": [r for _, r in sorted(refused_rows, key=lambda x: x[0])[: settings.max_items]],
+        "cancelled_work_total": len(cancelled_rows), "cancelled_work": _top(cancelled_rows),
+        "unknown_outcomes_total": len(unknown_rows), "unknown_outcomes": _top(unknown_rows),
+        "missing_traces": {"missing": missing_traces, "total_started_runs": started_runs},
+    }
+    return accounting, work_health
+
+
 def errors(read: _Read, *, since: str | None = None, hours: int | None = None,
            stage: str | None = None, failure_code: str | None = None,
            settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
@@ -1201,6 +1379,7 @@ def errors(read: _Read, *, since: str | None = None, hours: int | None = None,
     window = _window(since, hours, settings)
     events = read.in_window(window)
     entries = [_entry(event) for event in events]
+    accounting, work_health = _classify_window_errors(read, events, entries, settings)
     failures = [entry for entry in entries if entry["outcome"] == "failed"]
     failures.sort(key=_event_time)
     by_stage = Counter(entry["stage"] for entry in failures)
@@ -1224,7 +1403,9 @@ def errors(read: _Read, *, since: str | None = None, hours: int | None = None,
               "delegated": delegated, "failures": matched[::-1][:settings.max_items],
               "failures_total": len(matched),
               "filter": {"stage": stage, "failure_code": failure_code},
-              "events_by_host": event_counts_by_host(events)}
+              "events_by_host": event_counts_by_host(events),
+              "accounting": accounting,
+              "work_health": work_health}
     return read.envelope("errors", result, window=window, considered=len(entries), dataset_events=events)
 
 

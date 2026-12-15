@@ -147,6 +147,16 @@ How to read the answers:
   contributes no failure. A legacy `no_deliverable` settlement without a recorded cause counts as unknown.
   See `unknown_by_reason` for the missing evidence. A failed merge queue candidate counts once in errors.
   The task and work-item views show unknown attribution for a PR when the result does not name it as the cause.
+  `accounting` partitions every event in the window into normal/delivered events plus five disjoint non-ok
+  buckets (`failed_work`, `recovered`, `refused`, `cancelled`, `reporting_faults`) with `unaccounted: 0`.
+  `work_health` groups started failures, recovered items, refused starts (once per logical task with try count
+  and whether it started later), cancelled work, unknown outcomes, and missing traces.
+  On `GET /api/telemetry/v1/errors?view=monitor`, Monitor adds a `monitor` projection with configured project
+  attribution (`config.monitor_projects()`, flagging repository/ticket mismatches rather than guessing), safe
+  plain-English descriptions, recorded task-record ownership (trusted local callers only), delivered-work
+  `stage_timing` from `stage-aggregate`, `token_freshness` reusing `TokenDataStale` copy (never inferring
+  freshness from the absence of an alert), and unrelated firing alerts from `ops_router`. Any other `view`
+  value returns `422`.
 - **tasks.** The first page defaults to 200 rows. Supply `limit` from 1 to 200 and an optional nonnegative
   `offset`. To continue, use `next_offset` and pass `page_until` back as `until` with the same `hours` or
   `since`. For example, the next request is
@@ -291,11 +301,13 @@ task listing supports additional pages. Defaults live in `QuerySettings`.
 
 The Monitor page at `/telemetry` (`lu_machinery/api/dashboards/telemetry.html`) reads only `/api/telemetry/v1/*`:
 
-- Lists recent visible tasks and fetches the next page when you select **Load more tasks**. Search and filters
-  apply to the pages you have loaded. You can also open any visible `task_id` via `?task_id=<id>`.
-- The **Server** selector filters recent tasks, the task timeline, errors, admission capacity and the process
-  report at the API. Trace links can connect events emitted on different servers. The filter selects which linked
-  events appear in the timeline. `unknown` is a separate choice for records with no attributed server.
+- Leads with **Work health & failures** (`GET /api/telemetry/v1/errors?view=monitor`): started work that did not deliver, one line per piece of work in plain English (project, safe work summary, failed stage, observed symptom, known cause or `Cause unknown`, recorded owner or `Owner not recorded`, next check, and exact-attempt drill-down). Recovered work moves down; work cancelled on purpose is not counted as a failure.
+- Keeps **Work not started (refused before running)** apart, counted once per logical task with try count and whether it started later.
+- Keeps **Faults in measuring and reporting** apart: token & cost data freshness (reusing `TokenDataStale` copy and responsible role, marking cost unknown when stale or missing, and never reading the absence of an alert as proof of freshness), missing traces, log completeness, unclassified outcomes, and unrelated reporting/infrastructure alerts. Ages keep advancing while the tab stays open.
+- Shows **Time per stage for delivered work** (from `stage-aggregate`): queue, writing & uncovered execution (`authoring_other`), review, and non-overlapping CI, with complete/incomplete task denominators and explicit non-double-counting of concurrent review and CI.
+- Keeps run IDs, nonces, raw codes, and stage/code filters inside the **Attempt drill-down** and collapsed technical breakdown.
+- Lists recent visible tasks inside a collapsible section and fetches the next page when you select **Load more tasks**. Search and filters apply to the pages you have loaded. You can also open any visible `task_id` via `?task_id=<id>`.
+- The **Project** and **Server** selectors filter the health view (and **Server** filters the API queries). Trace links can connect events emitted on different servers. `unknown` is a separate choice for records with no attributed server.
 - Shows the selected task's timeline through admission, execution, review, CI, the merge group and the merge.
   The page also shows PR trigger coverage, admission constraints, exact-attempt CI test failures, errors and
   deploy regression checks.
