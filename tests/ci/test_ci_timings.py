@@ -436,7 +436,6 @@ def test_machinery_readers_refuse_overlong_digit_captures_without_unbounded_int(
     from lu_machinery.hygiene import branch_sweep
     from lu_machinery.orchestration import merge_queue_keeper, postmerge_criteria
     from lu_machinery.publish import github as publish_github
-    from lu_machinery.work import relations
 
     huge = "9" * 5000
     prev_limit = sys.get_int_max_str_digits()
@@ -458,19 +457,6 @@ def test_machinery_readers_refuse_overlong_digit_captures_without_unbounded_int(
         for bad_pr in (f"https://github.com/o/r/pull/{huge}", f"pr-{huge}", huge, f"feature-123-pr-{huge}"):
             with pytest.raises(ValueError, match="Could not parse pull request number"):
                 gh_merge_queue_status.parse_pr_identifier(bad_pr)
-
-        rels = relations.extract_body_relations(
-            f"blocks #{huge} and depends on #0 and supersedes #42",
-            repository_id="learn-ukrainian/machinery",
-            self_number=1,
-        )
-        assert rels == [
-            {
-                "type": "supersedes",
-                "target_id": relations.issue_work_id("learn-ukrainian/machinery", 42),
-                "evidence": "issue_body",
-            }
-        ]
 
         assert check_agent_attribution.pr_number_from_subject(f"fix: subject (#{huge})") is None
         assert check_agent_attribution.pr_number_from_subject("fix: subject (#42)") == 42
@@ -530,7 +516,6 @@ def test_machinery_readers_refuse_overlong_digit_captures_without_unbounded_int(
         with pytest.raises(SystemExit) as exc_info:
             postmerge_criteria.main(["--pr", "1" * 20])
         assert exc_info.value.code == 2
-        assert relations.parse_issue_work_id(f"work:public:learn-ukrainian/machinery:issue:{huge}") is None
 
         assert publish_github._created_resource_number(
             f"https://github.com/learn-ukrainian/machinery/pull/{huge}", kind="pull"

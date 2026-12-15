@@ -14,15 +14,8 @@ from fastapi.testclient import TestClient
 import lu_machinery.api.main as api_main
 import lu_machinery.github_rest_cache as github_rest
 from lu_machinery.api import state_helpers
-from lu_machinery.api.state_helpers import cache_invalidate
 from lu_machinery.common import github_client
-from lu_machinery.work.attention import _pr_check_state, derive_health
-from lu_machinery.work.normalize import _assignee_logins, _label_names
-from lu_machinery.work.sources_public import (
-    SectionResult,
-    fetch_issue_states_batched,
-    fetch_open_issues,
-)
+from lu_machinery.github_check_rollup import collapse_status_rollup
 
 pytestmark = pytest.mark.usefixtures("monitor_roots")
 
@@ -49,7 +42,7 @@ class _Lazy:
 
 
 def _load_app():
-    """Build the app for this product. See tests/work/test_work_api.py."""
+    """Build the Monitor app for this test product."""
     from lu_machinery.api.main import create_app
     from lu_machinery.api.monitor_context import production_context
     from lu_machinery.api.product_contribution import ProductContribution
@@ -211,13 +204,12 @@ def test_issue_projection_keeps_only_fields_consumers_read():
     }
     assert projected["state"] == "OPEN"
     assert projected["labels"] == [{"name": "bug"}]
-    assert _label_names(projected["labels"]) == ["bug"]
-    assert _assignee_logins(projected["assignees"]) == ["octocat"]
+    assert projected["assignees"] == [{"login": "octocat"}]
     assert "node_id" not in projected
     assert projected["body"] == "blocked by #1"
 
 
-def test_pull_projection_matches_work_and_idle_consumers():
+def test_pull_projection_matches_idle_consumer():
     updated = "2026-08-13T08:00:00Z"
     now = datetime(2026, 8, 13, 12, tzinfo=UTC)
     projected = github_rest.project_pull_request(
@@ -276,21 +268,7 @@ def test_pull_projection_matches_work_and_idle_consumers():
     assert projected["reviews"] == [{"state": "APPROVED", "commit": {"oid": SHA}}]
     assert projected["comments"] == [{"body": "note", "createdAt": updated}]
     assert projected["mergeStateStatus"] == "CLEAN"
-    assert _pr_check_state(projected) == "passing"
     assert api_main._eligible_idle_pr(projected, now=now) is None
-    health = derive_health(
-        {
-            "resource_kind": "pr",
-            "lifecycle": "open",
-            "flags": {},
-            "projections": {
-                "review": {"review_decision": projected["reviewDecision"]},
-                "verification": {"ci_state": "passing"},
-            },
-        },
-        source_ok=True,
-    )
-    assert health != "ON_TRACK"
 
 
 def test_non_actions_app_slug_collapses_and_actions_without_workflow_does_not():
@@ -333,7 +311,7 @@ def test_non_actions_app_slug_collapses_and_actions_without_workflow_does_not():
         workflow_names={},
     )
     assert codeql["statusCheckRollup"][0]["appSlug"] == "github-code-scanning"
-    assert _pr_check_state(codeql) == "passing"
+    assert [row["conclusion"] for row in collapse_status_rollup(codeql["statusCheckRollup"])] == ["SUCCESS"]
 
     actions = github_rest.project_pull_request(
         raw,
@@ -363,7 +341,10 @@ def test_non_actions_app_slug_collapses_and_actions_without_workflow_does_not():
     )
     assert "workflowName" not in actions["statusCheckRollup"][0]
     assert "appSlug" not in actions["statusCheckRollup"][0]
-    assert _pr_check_state(actions) == "failing"
+    assert [row["conclusion"] for row in collapse_status_rollup(actions["statusCheckRollup"])] == [
+        "CANCELLED",
+        "SUCCESS",
+    ]
 
 
 def test_changes_requested_beats_a_later_approval_from_someone_else():
@@ -493,7 +474,7 @@ def test_open_pr_detail_is_conditional_and_bounded_to_open_pulls(make_cache):
     assert first == second
     assert first[0]["number"] == 77
     assert first[0]["reviewDecision"] is None
-    assert _pr_check_state(first[0]) == "passing"
+    assert [row["conclusion"] for row in collapse_status_rollup(first[0]["statusCheckRollup"])] == ["SUCCESS"]
     assert [row.get("workflowName") for row in first[0]["statusCheckRollup"]] == ["CI", "CI"]
     assert len(calls) == 14
     assert calls[0][1] is None
@@ -550,17 +531,6 @@ def test_one_failed_pr_detail_does_not_discard_other_prs(make_cache, error):
     assert result[1]["reviewDecision"] is None
 
 
-def test_fetch_open_issues_rest_timeout_is_not_a_successful_section(monkeypatch):
-    def boom(repo, *, limit, timeout, cache=None):
-        raise github_rest.GitHubRestTimeout(timeout)
-
-    monkeypatch.setattr(github_rest, "list_open_issues", boom)
-    section = fetch_open_issues(REPO)
-    assert section.status == "timeout"
-    assert section.reason == "gh_issue_list_timeout"
-    assert section.payload is None
-
-
 def test_issue_state_rest_omits_404_and_does_not_cache_it(make_cache):
     resources = _scripted_repo()
 
@@ -581,26 +551,6 @@ def test_issue_state_rest_omits_404_and_does_not_cache_it(make_cache):
     assert found == {9: "open", 1: "closed"}
     again = github_rest.issue_states(REPO, [1, 404, 500], timeout=1.0, cache=cache)
     assert again == {1: "closed"}
-
-
-def test_fetch_issue_states_rest_contract(make_cache, monkeypatch):
-    resources = _scripted_repo()
-    cache = make_cache(
-        lambda path, headers, timeout: (
-            200,
-            {"etag": resources[path][0]},
-            json.dumps(resources[path][1]).encode(),
-        ),
-    )
-    monkeypatch.setattr(github_rest, "shared_cache", lambda: cache)
-
-    states = fetch_issue_states_batched([9, 1], repository_id=REPO)
-
-    from lu_machinery.work.relations import issue_work_id
-
-    assert states[issue_work_id(REPO, 9)] == "open"
-    assert states[issue_work_id(REPO, 1)] == "closed"
-    assert states["1"] == "closed"
 
 
 def test_orient_issues_endpoint_contract(monkeypatch):
@@ -684,265 +634,29 @@ def test_orient_idle_prs_endpoint_contract(monkeypatch):
     assert row["minutes_idle"] >= 60
 
 
-def test_work_projection_endpoint_contract(make_cache, monkeypatch):
-    resources = _scripted_repo()
-    resources[f"repos/{REPO}/pulls/77"][1]["mergeable_state"] = "clean"
-
-    def transport(path, headers, timeout):
-        etag, body = resources[path]
-        if headers.get("If-None-Match") == etag:
-            return 304, {}, b""
-        return 200, {"etag": etag}, json.dumps(body).encode()
-
-    cache = make_cache(transport)
-    monkeypatch.setattr(github_rest, "shared_cache", lambda: cache)
-
-    from lu_machinery.work import sources_public
-
-    snapshot = sources_public._PRSnapshot(REPO, 1000)
-    snapshot._refresh(sources_public._iso_now())
-    monkeypatch.setattr(sources_public, "_pr_snapshot", lambda *_args: snapshot)
-
-    monkeypatch.setattr(
-        sources_public,
-        "fetch_streams_projection",
-        lambda loader=None: SectionResult(
-            "streams",
-            "ok",
-            payload={
-                "orphans": [],
-                "multi_homed": [],
-                "pending_native_link": [],
-                "open_total": 1,
-                "open_issue_numbers": [9],
-                "streams": {"infra-harness": [9]},
-                "open_stream_membership": {"9": ["infra-harness"]},
-            },
-            count=1,
-        ),
-    )
-    monkeypatch.setattr(
-        sources_public,
-        "fetch_delegate_active",
-        lambda loader=None, repository_id=None: SectionResult(
-            "delegate_active", "ok", payload={"total": 0, "tasks": []}, count=0
-        ),
-    )
-    monkeypatch.setattr(
-        sources_public,
-        "fetch_delegate_tasks",
-        lambda loader=None, repository_id=None: SectionResult(
-            "delegate_tasks", "ok", payload={"total": 0, "tasks": []}, count=0
-        ),
-    )
-    monkeypatch.setattr(
-        sources_public,
-        "fetch_fleet_reviews",
-        lambda loader=None, repository_id=None: SectionResult(
-            "fleet_reviews", "ok", payload={"total": 0, "reviews": []}, count=0
-        ),
-    )
-    cache_invalidate("work:v1:projection")
-
-    response = local_client.get("/api/work/v1/projection?fresh=true&stream=infra-harness")
-
-    assert response.status_code == 200
-    items = response.json()["items"]
-    issue = next(item for item in items if item["resource_kind"] == "issue")
-    assert issue["title"] == "Public issue"
-    assert issue["lifecycle"] == "open"
-    assert issue["labels"] == ["bug"]
-    assert issue["urls"]["html"].endswith("/issues/9")
-    assert "body" not in issue
-    assert all(item["resource_kind"] != "pr" for item in items)
-    from lu_machinery.api.state_helpers import cache_get_with_age
-    from lu_machinery.api.work_router import projection_cache_key
-
-    cached, _age = cache_get_with_age(projection_cache_key({}, client.app.state.ctx), float("inf"))
-    pull = next(item for item in cached["items"] if item["resource_kind"] == "pr")
-    assert pull["lifecycle"] == "open"
-    assert pull["flags"]["is_draft"] is False
-    assert pull["projections"]["verification"]["ci_state"] == "passing"
-    assert pull["projections"]["verification"]["merge_state_status"] == "CLEAN"
-    assert pull["projections"]["verification"]["head_sha"] == SHA
-    assert pull["projections"]["review"]["review_decision"] is None
-    assert pull["health"] != "ON_TRACK"
-
-
-@pytest.mark.parametrize(
-    ("mode", "status", "reason", "issue_count", "queue_count", "request_count"),
-    [
-        ("complete", "ok", None, 2, 1, 2),
-        ("empty", "ok", None, 0, 0, 1),
-        ("timeout", "timeout", "gh_issue_list_timeout", 0, 0, 1),
-        ("error", "unavailable", "github_http_error", 0, 0, 1),
-        ("truncated", "truncated", "enumeration_cap", 1, 1, 1),
-        ("streams_down", "ok", "membership_source_unavailable", 2, 0, 2),
-        ("retry", "ok", None, 2, 1, 3),
-    ],
-)
-def test_work_issue_coverage_distinguishes_empty_from_missing_evidence(
-    mode, status, reason, issue_count, queue_count, request_count, make_cache, monkeypatch
-):
-    """Conditional REST through both HTTP readers, including warm page-two failure and recovery."""
-    from lu_machinery.api import work_router
-    from lu_machinery.work import normalize, sources_public
-
-    start = datetime.now(UTC)
-    elapsed = 0.0
-    monkeypatch.setattr(sources_public, "_utc_now", lambda: start + timedelta(seconds=elapsed))
-    monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: elapsed)
-    first = f"repos/{REPO}/issues?state=open&per_page=100&sort=created&direction=desc"
-    second = f"https://api.github.com/repos/{REPO}/issues?page=2"
-    blocker = f"repos/{REPO}/issues/201"
-    phase = mode
-    calls = []
-
-    def transport(path, headers, timeout):
-        assert path in {first, second, blocker}, path
-        assert 0 < timeout <= sources_public.SECTION_TIMEOUT_S
-        incoming_etag = headers.get("If-None-Match")
-        calls.append((path, incoming_etag))
-        if phase == "timeout" or (phase == "page_two_timeout" and path == second):
-            raise subprocess.TimeoutExpired("fixture", timeout)
-        if phase == "error":
-            return 502, {}, b"{}"
-        if incoming_etag:
-            return 304, {}, b""
-        if path == blocker:
-            assert mode == "retry"
-            return 200, {"etag": '"blocker-201"'}, b'{"number":201,"state":"closed"}'
-        number = 101 if path == first else 102
-        issue = {
-            "number": number,
-            "title": f"Issue {number}",
-            "state": "open",
-            "html_url": f"https://github.com/{REPO}/issues/{number}",
-            "created_at": "2026-08-01T00:00:00Z",
-            "updated_at": "2026-08-01T00:00:00Z",
-        }
-        if mode == "retry" and path == first:
-            issue["body"] = "Blocked by #201"
-        response_headers = {"etag": f'"issue-{number}"'}
-        if path == first and phase != "empty":
-            response_headers["link"] = f"<{second}>; rel=next"
-        return 200, response_headers, json.dumps([] if phase == "empty" else [issue]).encode()
-
-    cache = make_cache(transport)
-    monkeypatch.setattr(github_rest, "shared_cache", lambda: cache)
-    if mode == "truncated":
-        monkeypatch.setattr(github_rest, "_MAX_PAGES", 1)
-
-    monkeypatch.setattr(work_router, "_known_streams", lambda *_args, **_kwargs: ["epics"])
-    monkeypatch.setattr(
-        normalize, "load_persisted_lifecycle_ledgers", lambda *_args, **_kwargs: []
-    )
-    monkeypatch.setattr(sources_public, "fetch_open_prs", lambda *_args, **_kwargs: SectionResult("prs", "ok", []))
-    monkeypatch.setattr(
-        sources_public, "fetch_merged_prs", lambda *_args, **_kwargs: SectionResult("prs_merged", "ok", [])
-    )
-    monkeypatch.setattr(
-        sources_public, "fetch_streams_projection",
-        lambda loader=None: SectionResult("streams", "unavailable", reason="membership_source_unavailable")
-        if mode == "streams_down"
-        else SectionResult(
-            "streams", "ok", {
-                "streams": {"epics": [10]},
-                "open_stream_membership": {"101": ["epics"], "102": ["epics"]},
-                "pending_native_link": [101],
-            },
-        ),
-    )
-    monkeypatch.setattr(
-        sources_public, "fetch_delegate_inventory",
-        lambda *_args, **_kwargs: (
-            SectionResult("delegate_active", "ok", {"tasks": []}),
-            SectionResult("delegate_tasks", "ok", {"tasks": []}),
-        ),
-    )
-    monkeypatch.setattr(
-        sources_public, "fetch_fleet_reviews", lambda **_kwargs: SectionResult("fleet_reviews", "ok", {"reviews": []})
-    )
-    cache_invalidate("work:v1:")
-    http = local_client._get()
-    ctx = http.app.state.ctx
-    key = work_router.projection_cache_key({}, ctx)
-
-    def read(route, *, fresh=False):
-        response = http.get(f"/api/work/v1/{route}?stream=epics" + ("&fresh=true" if fresh else ""))
-        assert response.status_code == 200, response.text
-        assert response.headers["x-content-type-options"] == "nosniff"
-        return response.json()
-
-    try:
-        board = read("projection", fresh=True)
-        if mode == "retry":
-            assert calls == [(first, None), (second, None), (blocker, None)]
-            observed_at = board["sources"][0]["sections"]["issues"]["observed_at"]
-            calls.clear()
-            elapsed = 35.0
-            phase = "page_two_timeout"
-            expired = read("next")
-            assert expired["queue"] == []
-            assert expired["sources"][0]["sections"]["issues"]["status"] == "stale"
-            work_router.wait_for_in_flight_build(key, ctx=ctx)
-            failed = read("next")
-            section = failed["sources"][0]["sections"]["issues"]
-            assert section == {
-                "status": "stale", "count": 2, "observed_at": observed_at,
-                "age_s": 35.0, "reason": "gh_issue_list_timeout",
-            }
-            assert [row for row in failed["denominator"]["omissions"] if row["class"] == "issues"] == [
-                {"class": "issues", "count": 2, "reason": "gh_issue_list_timeout"}
-            ]
-            assert all(item["health"] == "UNKNOWN" for item in read("projection")["items"])
-            assert failed["queue"] == []
-            assert failed["digest"]["unscoped_unknown"]["count"] == 2
-            assert calls == [(first, '"issue-101"'), (second, '"issue-102"')]
-            phase = "complete"
-            calls.clear()
-            elapsed += work_router.CACHE_TTL_S / 2 - 1
-            assert read("next")["queue"] == []
-            assert calls == []
-            elapsed += 1
-            read("next")
-            work_router.wait_for_in_flight_build(key, ctx=ctx)
-            assert calls == [(first, '"issue-101"'), (second, '"issue-102"'), (blocker, '"blocker-201"')]
-            board = read("projection")
-            assert board["sources"][0]["sections"]["issues"]["observed_at"] != observed_at
-
-        assert board["denominator"]["issues_open"] == issue_count
-        body = read("next")
-        assert body["sources"][0]["sections"]["issues"]["status"] == status
-        if mode in {"timeout", "error"}:
-            assert body["sources"][0]["sections"]["issues"]["observed_at"] is None
-        assert len(body["queue"]) == queue_count, (body, board["items"])
-        sections = body["sources"][0]["sections"]
-        section = sections["streams" if mode == "streams_down" else "issues"]
-        if mode == "truncated":
-            omissions = body["denominator"]["omissions"]
-            assert [row["reason"] for row in omissions if row["class"] == "issues"] == [reason]
-        else:
-            assert section.get("reason") == reason
-        assert body["denominator"]["streams_complete"] is (mode != "streams_down")
-        assert len(calls) == request_count
-    finally:
-        work_router.wait_for_in_flight_build(key, ctx=ctx)
-        cache_invalidate("work:v1:")
-
-
-def test_work_route_retirement_does_not_preempt_schema_consumers():
-    """A reader switch must leave public liveness and schema discovery available."""
-    from lu_machinery.work.schema import schema_digest_sha256
+def test_work_routes_return_404_while_health_and_packaged_schema_stay():
+    """Defect class: retired Work API routes stay mounted or deleting them drops the packaged schema."""
+    from lu_machinery.work import SOURCE_PRIVATE, SOURCE_PUBLIC
+    from lu_machinery.work.schema import load_schema, schema_path
 
     http = local_client._get()
-    health = http.get("/api/work/v1/health")
-    caps = http.get("/api/work/v1/capabilities")
-    assert health.status_code == caps.status_code == 200
-    assert health.json()["ok"] is True
-    assert health.json()["schema_version"] == caps.json()["schema_version"] == "work-projection.v1"
-    assert caps.json()["schema_digest_sha256"] == schema_digest_sha256()
-    assert caps.json()["mutation"] is False
+    for path in (
+        "/api/work/v1/projection",
+        "/api/work/v1/projection?stream=infra-harness",
+        "/api/work/v1/next",
+        "/api/work/v1/next?stream=infra-harness",
+        "/api/work/v1/capabilities",
+        "/api/work/v1/health",
+    ):
+        response = http.get(path)
+        assert response.status_code == 404, path
+    health = http.get("/api/health")
+    assert health.status_code == 200
+    assert schema_path().is_file()
+    schema = load_schema()
+    assert schema["$id"].endswith("/work_projection.v1.json")
+    schema_sources = set(schema["properties"]["filters_applied"]["properties"]["source_id"]["items"]["enum"])
+    assert {SOURCE_PUBLIC, SOURCE_PRIVATE} == schema_sources
 
 
 def test_one_approval_is_not_approved_and_fails_closed():
@@ -979,21 +693,6 @@ def test_one_approval_is_not_approved_and_fails_closed():
     )
     assert projected["reviewDecision"] is None
     assert api_main._eligible_idle_pr(projected, now=datetime(2026, 8, 13, 12, tzinfo=UTC)) is None
-    assert (
-        derive_health(
-            {
-                "resource_kind": "pr",
-                "lifecycle": "open",
-                "flags": {},
-                "projections": {
-                    "review": {"review_decision": projected["reviewDecision"]},
-                    "verification": {"ci_state": _pr_check_state(projected)},
-                },
-            },
-            source_ok=True,
-        )
-        != "ON_TRACK"
-    )
 
 
 def test_pagination_follows_next_and_a_page_cap_is_truncated(make_cache, monkeypatch):
@@ -1048,11 +747,6 @@ def test_pagination_follows_next_and_a_page_cap_is_truncated(make_cache, monkeyp
     short = github_rest.list_open_issues(REPO, limit=1000, timeout=2.0, cache=capped)
     assert short.truncated is True
     assert [item["number"] for item in short] == []
-    monkeypatch.setattr(github_rest, "shared_cache", lambda: capped)
-    section = fetch_open_issues(REPO)
-    assert section.status == "truncated"
-    assert section.truncated is True
-    assert section.count == 0
 
     pulls_path = f"repos/{REPO}/pulls?state=open&per_page=100&sort=created&direction=desc"
     checks_next = f"https://api.github.com/repos/{REPO}/commits/{SHA}/check-runs?page=2"
@@ -1142,7 +836,7 @@ def test_pagination_follows_next_and_a_page_cap_is_truncated(make_cache, monkeyp
         "b": "CHANGES_REQUESTED",
     }
     assert projected[0]["reviewDecision"] == "CHANGES_REQUESTED"
-    assert _pr_check_state(projected[0]) == "failing"
+    assert any(row.get("conclusion") == "FAILURE" for row in projected[0]["statusCheckRollup"])
 
     monkeypatch.setattr(github_rest, "_MAX_PAGES", 1)
     partial = make_cache(detail_transport)
@@ -1150,7 +844,6 @@ def test_pagination_follows_next_and_a_page_cap_is_truncated(make_cache, monkeyp
     assert unknown.truncated is False
     assert unknown[0]["reviewDecision"] is None
     assert unknown[0]["statusCheckRollup"] is None
-    assert _pr_check_state(unknown[0]) == "unknown"
 
 
 def test_cache_is_scoped_by_credentials_and_expires_at_the_common_client_ttl(make_cache):

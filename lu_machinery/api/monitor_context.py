@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import concurrent.futures
 import inspect
 import os
 import threading
@@ -33,12 +32,6 @@ if TYPE_CHECKING:
 
     from .observer_presence import ObserverPresence
     from .project_state_store import StoredReport
-
-# Production singleton for work-router single-flight handles. Fixture contexts
-# get a fresh dict; production_context() reuses this object so existing tests
-# that inspect ``work_router._IN_FLIGHT_BUILDS`` keep seeing the live slot map.
-_WORK_IN_FLIGHT_BUILDS: dict[Any, Any] = {}
-
 
 
 def _as_path(value: os.PathLike[str] | str) -> Path:
@@ -109,7 +102,6 @@ class MonitorStores:
     session_streams_store: SessionStreamStore | None = None
     epics_database: SessionStreamDatabase | None = None
     epics_store: SessionStreamStore | None = None
-    work_in_flight: dict[str, concurrent.futures.Future[dict[str, Any]]] | None = None
 
 
 @dataclass
@@ -118,13 +110,12 @@ class MonitorRuntime:
 
     ``MonitorContext`` itself remains frozen so roots and store wiring cannot
     drift after app construction.  This small runtime holder is the safe home
-    for lazy, immutable snapshots and for work/resources that must be drained
-    when the app exits.
+    for lazy, immutable snapshots and for resources that must be closed when
+    the app exits.
     """
 
     _derived: dict[str, Any] = field(default_factory=dict, repr=False)
     _resources: list[Any] = field(default_factory=list, repr=False)
-    _background_work: set[Any] = field(default_factory=set, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
     # Key -> (building thread, set when that build settles).
     _building: dict[str, tuple[int, threading.Event]] = field(default_factory=dict, repr=False)
@@ -182,25 +173,6 @@ class MonitorRuntime:
             if resource not in self._resources:
                 self._resources.append(resource)
         return resource
-
-    def register_background_work(self, work: Any) -> Any:
-        """Track a future-like context task until it settles."""
-        with self._lock:
-            self._background_work.add(work)
-
-        add_done_callback = getattr(work, "add_done_callback", None)
-        if callable(add_done_callback):
-            add_done_callback(self._forget_background_work)
-        return work
-
-    def _forget_background_work(self, work: Any) -> None:
-        with self._lock:
-            self._background_work.discard(work)
-
-    def background_work(self) -> tuple[Any, ...]:
-        """Return a stable snapshot of not-yet-drained context work."""
-        with self._lock:
-            return tuple(self._background_work)
 
     def resources(self) -> tuple[Any, ...]:
         """Return resources retained by this context."""
@@ -347,7 +319,6 @@ def _stores(context: MonitorContext, *, fixture: bool) -> MonitorStores:
     if fixture:
         presence_store: dict[Any, Any] = {}
         report_store: dict[Any, Any] = {}
-        work_in_flight: dict[Any, Any] = {}
     else:
         # Lazy imports avoid a cycle: monitor_context ↔ observer_presence /
         # project_state_store (those modules Depends(get_ctx) on us).
@@ -360,7 +331,6 @@ def _stores(context: MonitorContext, *, fixture: bool) -> MonitorStores:
 
         presence_store = _PRESENCE_STORE
         report_store = _REPORT_STORE
-        work_in_flight = _WORK_IN_FLIGHT_BUILDS
 
     session_store = SessionStreamStore(session_database)
 
@@ -374,7 +344,6 @@ def _stores(context: MonitorContext, *, fixture: bool) -> MonitorStores:
         # store: both are projections over the same context-owned file.
         epics_database=session_database,
         epics_store=session_store,
-        work_in_flight=work_in_flight,
     )
 
 

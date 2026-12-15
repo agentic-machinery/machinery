@@ -224,7 +224,7 @@ class GhGitHubAdapter:
             else:
                 epic_repository = task_lifecycle.stream_registry_repository(repository)
                 repo_key = None
-            # Closed epics stay in the file for launcher and Work API consumers.
+            # Closed epics stay in the file for launcher consumers.
             # Membership roots are the audit registry only (#12176).
             registry = issue_stream_audit.load_registry(
                 profile.config_path("issue_streams", default=machinery_path("config/issue_streams.yaml")),

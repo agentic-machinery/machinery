@@ -10,15 +10,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 import lu_machinery.api.main as api_main
-from lu_machinery.api import work_router
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.observer_presence import _STORE as PRODUCTION_PRESENCE_STORE
 from lu_machinery.api.observer_presence import list_live, reset_observer_presence
 from lu_machinery.api.opsec_sanitize import REDACTED_ABSOLUTE_PATH, opsec_path_sanitizer_middleware
 from lu_machinery.api.project_state_store import reset_project_state_store
-from lu_machinery.api.state_helpers import cache_get, cache_invalidate, cache_set, ctx_cache_scope
+from lu_machinery.api.state_helpers import cache_invalidate
 from tests.epics_monitor_stub import epics_app_for_store
-
 
 PLANTED_PATH = "/srv/opsec-canary-root/repo"
 _HEARTBEAT = {
@@ -70,21 +68,6 @@ def test_fixture_presence_post_never_touches_production_store(tmp_path: Path) ->
     assert not list_live(store=PRODUCTION_PRESENCE_STORE) or all(
         row.task_id != "7494" for row in list_live(store=PRODUCTION_PRESENCE_STORE)
     )
-
-
-def test_work_projection_cache_is_scoped_per_context(tmp_path: Path) -> None:
-    """#7494: two apps must not share work projection TTL entries."""
-    a_ctx = fixture_context(tmp_path / "a")
-    b_ctx = fixture_context(tmp_path / "b")
-    key_a = work_router.projection_cache_key({}, a_ctx)
-    key_b = work_router.projection_cache_key({}, b_ctx)
-    assert key_a != key_b
-    assert ctx_cache_scope(a_ctx) in key_a
-    assert ctx_cache_scope(b_ctx) in key_b
-
-    cache_set(key_a, {"items": [], "sentinel": "a-only"})
-    assert cache_get(key_b, ttl=30.0) is None
-    assert cache_get(key_a, ttl=30.0)["sentinel"] == "a-only"
 
 
 def test_epics_stub_runs_create_app_opsec_sanitizer(tmp_path: Path, monkeypatch) -> None:

@@ -171,11 +171,12 @@ The launcher exits 75 and prints a `{"test_slots": {"outcome": "refused", ...}}`
 
 ## High-load attribution
 
-The Monitor's existing periodic collector checks load on its refresh ticks, with a 15-second sleep
-between ticks. A work projection refresh can delay the next tick. When the 1-minute load is
-greater than `LU_LOAD_SAMPLE_THRESHOLD` (default `20`), it records at most one sample per 60 seconds,
-including across Monitor workers and restarts. The threshold must be finite and non-negative.
-Collection failures leave the work projection collector running and log only the exception type.
+The Monitor's steering refresh loop (`refresh_steering_caches_periodically`) checks load as its
+first step on each tick, with a 30-second sleep between ticks. Earlier steering steps in the loop
+can delay the next sample. When the 1-minute load is greater than `LU_LOAD_SAMPLE_THRESHOLD`
+(default `20`), it records at most one sample per 60 seconds, including across Monitor workers and
+restarts. The threshold must be finite and non-negative. Collection failures leave the steering
+refresh loop running and log only the exception type.
 
 `GET /api/ops/v1/load-samples?limit=50` reads the latest samples in chronological order, with
 `limit` from 1 to 500. The ignored runtime ring at `batch_state/load-samples/samples.jsonl` retains

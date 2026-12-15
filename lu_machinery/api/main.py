@@ -49,7 +49,7 @@ from lu_machinery.common.repo_root import ProductRootError, machinery_path
 from lu_machinery.control_plane.storage import StoreId, assert_component_supported
 from lu_machinery.github_check_rollup import group_collapsed_by_name
 from lu_machinery.guardrails import worktree_containment
-from lu_machinery.orientation_packet import PACKET_MAX_BYTES, cap_response, json_bytes
+from lu_machinery.orientation_packet import PACKET_MAX_BYTES, json_bytes
 from lu_machinery.research import registry as reg
 from lu_machinery.telemetry import reader as telemetry_reader
 
@@ -93,6 +93,7 @@ from .issues_router import router as issues_router
 from .journal_router import owner_waits_router, warm_owner_waits
 from .journal_router import router as journal_router
 from .knowledge_router import router as knowledge_router
+from .load_samples import sample as sample_host_load
 from .milestones_router import router as milestones_router
 from .milestones_router import warm_milestones
 from .model_stats_router import ModelStatsCollector
@@ -137,8 +138,6 @@ from .telemetry.response import add_json_telemetry, session_id_from_request
 from .telemetry_router import live_revision as telemetry_live_revision
 from .telemetry_router import router as telemetry_router
 from .telemetry_router import warm_public_failures
-from .work_router import drain_context_background_work, refresh_projection_cache_periodically, warm_projection_cache
-from .work_router import router as work_router
 from .worktrees_router import router as worktrees_router
 
 # Read-only Git children (status refreshing the index) must never take
@@ -178,7 +177,6 @@ async def _lifespan(_app: FastAPI):
     """
     ctx = _app.state.ctx
     product: ProductContribution = _app.state.product
-    projection_refresh_task = None
     panel_refresh_task = None
     pull_requests_refresh_task = None
     repo_leftovers_refresh_task = None
@@ -199,7 +197,7 @@ async def _lifespan(_app: FastAPI):
             ctx=ctx,
         )
         # Warm the first routing-budget snapshot before launching background
-        # warmers (work projection, steering/model-stats, CodexBar) so they
+        # warmers (steering/model-stats, CodexBar) so they
         # cannot hold _TASK_SCAN_LOCK or starve the GIL during startup. A saved
         # snapshot restored at startup is servable at once, so it skips the wait.
         try:
@@ -214,13 +212,6 @@ async def _lifespan(_app: FastAPI):
             isa.schedule_refresh(force=False)
         except Exception as exc:
             logger.warning("Issue stream audit refresh schedule on startup failed: %s", exc)
-        try:
-            warm_projection_cache(ctx=ctx)
-        except Exception as exc:
-            logger.warning("Work projection warmup schedule on startup failed: %s", exc)
-        projection_refresh_task = asyncio.create_task(
-            refresh_projection_cache_periodically(ctx), name="work-projection-refresh"
-        )
         panel_refresh_task = asyncio.create_task(refresh_panel_metrics_periodically(ctx), name="comms-metrics-refresh")
         pull_requests_refresh_task = asyncio.create_task(
             refresh_pull_requests_periodically(ctx), name="pull-requests-refresh"
@@ -255,21 +246,14 @@ async def _lifespan(_app: FastAPI):
             panel_refresh_task.cancel()
             with suppress(asyncio.CancelledError):
                 await panel_refresh_task
-        if projection_refresh_task is not None:
-            projection_refresh_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await projection_refresh_task
         try:
             stop_periodic_refresh()
         finally:
-            try:
-                await drain_context_background_work(ctx)
-            finally:
-                await ctx.runtime.close_resources()
+            await ctx.runtime.close_resources()
 
 
 def _error_envelope(
-    error: str, detail: Any, *, status_code: int, headers: dict[str, str] | None = None, bounded: bool = False
+    error: str, detail: Any, *, status_code: int, headers: dict[str, str] | None = None
 ) -> JSONResponse:
     """Build the public error shape without serializing exception text.
 
@@ -279,8 +263,6 @@ def _error_envelope(
     id is the only diagnostic handle exposed on the wire.
     """
     content = {"error": error, "error_id": uuid.uuid4().hex, "detail": detail}
-    if bounded:
-        content = cap_response(content, locator="/api/work/v1/projection")
     return JSONResponse(
         status_code=status_code,
         headers=headers,
@@ -351,7 +333,6 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
         _sanitize_public_detail(exc.detail),
         status_code=exc.status_code,
         headers=exc.headers,
-        bounded=request.url.path == "/api/work/v1/projection",
     )
 
 
@@ -361,9 +342,7 @@ async def request_validation_exception_handler(request: Request, exc: RequestVal
     for error in exc.errors():
         sanitized = {key: _sanitize_public_detail(value) for key, value in error.items() if key not in {"ctx", "input"}}
         sanitized_errors.append(sanitized)
-    return _error_envelope(
-        "validation_error", sanitized_errors, status_code=422, bounded=request.url.path == "/api/work/v1/projection"
-    )
+    return _error_envelope("validation_error", sanitized_errors, status_code=422)
 
 
 # No Monitor response is meant to be framed or type-sniffed. A script-src policy
@@ -1755,7 +1734,16 @@ def _wake_worker_snapshot(ctx: MonitorContext) -> None:
     delegate_api.active_snapshot(ctx).read_stored(wake=True)
 
 
+def _sample_host_load(ctx: MonitorContext) -> None:
+    """Record a bounded host-load sample off the event loop without leaking paths on error."""
+    try:
+        sample_host_load(ctx.roots.batch_state_dir)
+    except Exception as exc:
+        logger.warning("Load sampling failed: %s", type(exc).__name__)
+
+
 _STEERING_WARM_STEPS: tuple[Callable[[MonitorContext], Any], ...] = (
+    _sample_host_load,
     warm_alerts,
     warm_owner_waits,
     warm_public_failures,
@@ -2561,7 +2549,6 @@ def create_app(
     factory_app.include_router(state_router, prefix="/api/state")
     factory_app.include_router(telemetry_router)
     factory_app.include_router(worktrees_router, prefix="/api/worktrees", tags=["worktrees"])
-    factory_app.include_router(work_router, prefix="/api/work", tags=["work"])
     factory_app.include_router(core_router)
     return factory_app
 

@@ -647,12 +647,7 @@ tests/test_worktree_claims_lock_identity.py
 tests/tools/test_detach_session_task.py
 tests/utils/test_claude_version.py
 tests/work/test_github_rest_cache.py
-tests/work/test_merged_pr_history.py
-tests/work/test_work_actionable_honesty.py
-tests/work/test_work_api.py
 tests/work/test_work_contract.py
-tests/work/test_work_ownership_contract.py
-tests/work/test_work_pr_snapshot.py
 
 tests/publish/test_pr_merge_squash_scan_ported.py
 tests/publish/test_slow_nightly_workflow_dispatch.py

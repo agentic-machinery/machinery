@@ -8,19 +8,15 @@ test reads a live store or service.
 
 from __future__ import annotations
 
-import asyncio
-import concurrent.futures
 import logging
 import threading
 import time
-from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from lu_machinery.api import resilience, state_helpers, work_router
-from lu_machinery.api.monitor_context import fixture_context
+from lu_machinery.api import resilience, state_helpers
 from lu_machinery.ops import verify_run
 
 
@@ -140,39 +136,3 @@ def test_planned_bounded_wait_reported_as_slow(monkeypatch, caplog):
     lines = _slow_lines(caplog)
     assert [r.levelno for r in lines] == [logging.WARNING]
     assert "path=/really-slow" in lines[0].getMessage()
-
-
-def test_false_caller_timeout_warning(monkeypatch, caplog, tmp_path: Path):
-    """Defect class: false caller-timeout warning.
-
-    A projection build kicked with no HTTP caller waiting (the startup warmup,
-    a /next stale refresh) that runs longer than any caller bound logs no
-    "caller bound" warning: nobody stopped waiting for it.
-    """
-    work_router.shutdown_worker_loop()
-    ctx = fixture_context(tmp_path)
-    bound_s = 0.05
-    monkeypatch.setattr(work_router, "NEXT_BUILD_TIMEOUT_S", bound_s)
-    monkeypatch.setattr(work_router, "TIMEOUT_S", bound_s)
-    release = threading.Event()
-
-    def slow_build(_filters, *, cache_age_s=0.0):
-        assert release.wait(10.0), "test never released the build"
-        return {"marker": "built", "cache_age_s": cache_age_s}
-
-    monkeypatch.setattr(work_router, "_build_sync", slow_build)
-    key = "test:slow-request-logging:work-warmup"
-    caplog.set_level(logging.INFO, logger=work_router.__name__)
-    try:
-        handle = work_router._ensure_in_flight(key, {}, ctx)
-        with pytest.raises(concurrent.futures.TimeoutError):
-            handle.result(timeout=bound_s * 4)  # still building well past every bound
-        release.set()
-        assert handle.result(timeout=10.0)["marker"] == "built"
-    finally:
-        release.set()
-        asyncio.run(work_router.drain_context_background_work(ctx, timeout_s=5.0))
-        state_helpers.cache_invalidate(key)
-    finished = [r for r in caplog.records if r.name == work_router.__name__ and "build finish" in r.getMessage()]
-    assert len(finished) == 1, "the build did not run"
-    assert [r.getMessage() for r in caplog.records if "caller bound" in r.getMessage()] == []
