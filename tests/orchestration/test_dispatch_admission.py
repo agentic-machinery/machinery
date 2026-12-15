@@ -1213,6 +1213,7 @@ def test_low_mem_available_is_refused(tmp_path, probe):
     assert not decision.admitted
     [failure] = decision.failures
     assert failure == ("MemAvailable 2.5 GiB is below the floor of 3.5 GiB (DISPATCH_MIN_MEM_AVAILABLE_GIB=3.5)")
+    assert decision.to_record()["min_mem_available_gib"] == _LIMITS.min_mem_available_gib
 
 
 def test_high_load_per_cpu_is_refused(tmp_path, probe):
@@ -1259,6 +1260,9 @@ def test_read_only_admission_ignores_load(tmp_path, probe, mode):
     busy = adm.evaluate(mode, tasks, thresholds=limits)
     assert not busy.admitted
     assert busy.to_record()["load_defer"] == "above_limit"
+    # Monitor compares the two memory fields to attribute a refusal, even for an override.
+    assert busy.to_record()["min_mem_available_gib"] is None
+    assert busy.to_record(force_reason="override")["min_mem_available_gib"] is None
     assert "load 1.75 per CPU" in busy.refusal_line()
     assert "Retry" in busy.refusal_line() and "1.5" in busy.refusal_line()
     assert "MemAvailable" not in busy.refusal_line()
@@ -1270,6 +1274,7 @@ def test_read_only_admission_ignores_load(tmp_path, probe, mode):
         probe["probe"] = replace(probe["probe"], load1=load1)
         allowed = adm.evaluate(mode, tasks, thresholds=limits)
         assert allowed.admitted and allowed.to_record()["load_defer"] is None
+        assert allowed.to_record()["min_mem_available_gib"] is None
         assert allowed.to_record()["load_per_cpu"] == load1 / 8
         assert "live write workers" not in allowed.summary() and "MemAvailable" not in allowed.summary()
 

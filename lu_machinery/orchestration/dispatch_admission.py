@@ -834,7 +834,9 @@ class AdmissionDecision:
             "orchestrator_cap_refused": self.orchestrator_cap_refused,
             "release_pause_refused": self.release_pause_refused,
             "mem_available_gib": round(mem, 2) if mem is not None else None,
-            "min_mem_available_gib": limits.min_mem_available_gib if limits else None,
+            "min_mem_available_gib": (
+                limits.min_mem_available_gib if limits and self.mode in WRITE_CAPABLE_MODES else None
+            ),
             "load1": probe.load1 if probe else None,
             "cpu_count": probe.cpu_count if probe else None,
             "load_per_cpu": round(load, 3) if load is not None else None,
