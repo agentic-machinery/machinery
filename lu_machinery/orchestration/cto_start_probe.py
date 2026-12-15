@@ -226,8 +226,8 @@ def _require_collected(unit: str) -> None:
 
 def _new_terminal(start: DirectedStart) -> None:
     """Give the starter a new terminal, including when a shell-only session survived."""
-    client = ["tmux", "has-session", "-t", "=cto"]
-    exists = subprocess.run(client, env=start.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=3, check=False)
+    exists = subprocess.run(["tmux", "has-session", "-t", "=cto"], env=start.env, stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=3, check=False)
     if exists.returncode not in (0, 1):
         raise ValueError("CTO_ROLLOVER_TERMINAL_UNAVAILABLE")
     target = ["new-window", "-d", "-t", "=cto:"] if not exists.returncode else ["new-session", "-d", "-s", "cto"]
@@ -454,7 +454,9 @@ def launch_directed(wake: str, unit: str) -> None:
             service.hold_cto_ready(did, "launch")
             raise
     os.chdir(start.workspace)
-    os.execve(start.argv[0], start.argv, start.env)
+    # directed_start verified the physical host starter and rebuilt its environment.
+    # Only the signed command matching the watcher's frozen digest reaches exec.
+    os.execve(start.argv[0], start.argv, start.env)  # nosemgrep: python.lang.security.audit.dangerous-os-exec-audit
 
 
 def _report(provider: str, checks: list[Check]) -> int:

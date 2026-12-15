@@ -357,7 +357,10 @@ def test_cto_watcher_immediate_first_read_bounded_holds_and_no_attempt_during_tr
         assert len(waits) < 7, "preflight was never admitted"
         waits.append(delay)
 
-    monkeypatch.setattr(_inbox_watch.time, "sleep", sleep)
+    # Keep subprocess timeouts on the real clock during authority checks.
+    clock = Mock(wraps=_inbox_watch.time)
+    clock.sleep.side_effect = sleep
+    monkeypatch.setattr(_inbox_watch, "time", clock)
     assert _inbox_watch.run_live_supervisory_watcher() == 75
     assert waits == [1, 2, 4, 8, 15, 15]
     assert c.service.store.connection.execute(

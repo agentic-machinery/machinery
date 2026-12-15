@@ -28,6 +28,40 @@ def _clean_environ() -> dict[str, str]:
     return launcher_environment()
 
 
+@pytest.mark.parametrize("fault", ["fresh", "stale", "future", "pid", "descriptor", "wrapper", "malformed"])
+def test_directed_stop_rejects_stale_or_mismatched_watcher_proof(tmp_path: Path, fault: str) -> None:
+    """A watcher result must still belong to this live child, wrapper and scope at TERM."""
+    script = r"""
+source "$1" || exit 10
+LC_PROVIDER=claude SESSION_SEAT=cto LC_MODE=driver
+mkfifo "$2.pipe" || exit 11
+exec 212<>"$2.pipe"
+cat <&212 >/dev/null &
+LC_DRIVER_CHILD_PID=$!
+trap 'kill "$LC_DRIVER_CHILD_PID"; wait "$LC_DRIVER_CHILD_PID" || :' EXIT
+if [[ "$3" != descriptor ]]; then exec 219>"$2"; else exec 219>&-; fi
+child=$LC_DRIVER_CHILD_PID
+stamp=$(date +%s%N)
+case "$3" in
+    stale) stamp=$((stamp - 2000000000)) ;;
+    future) stamp=$((stamp + 2000000000)) ;;
+    pid) child=$$ ;;
+    malformed) stamp=invalid ;;
+    wrapper) LC_PROVIDER=codex ;;
+esac
+printf -v wake 'cto-handoff:authority-delivery_%032d:1:%064d' 1 2
+LC_SUPERVISORY_DELIVERY=$wake:$child:$stamp
+session_supervisor_preflight_successor || exit "$?"
+[[ "$LC_SUPERVISORY_DELIVERY" == "$wake" ]] || exit 12
+"""
+    result = subprocess.run(
+        ["bash", "-c", script, "start-claude-cto.sh", str(machinery_path("lib/session_supervisor.sh")),
+         str(tmp_path / "scope"), fault],
+        capture_output=True, text=True, timeout=10, env=_clean_environ(), check=False,
+    )
+    assert result.returncode == (0 if fault == "fresh" else 3), result.stderr
+
+
 def _write_executable(path: Path, body: str) -> None:
     # The fake interpreter still runs its stdlib snippets with this test interpreter.
     body = body.replace("/usr/bin/env python3", shlex.quote(sys.executable))
