@@ -92,6 +92,95 @@ def test_placed_opencode_without_inputs_or_outputs_keeps_an_empty_read_only_task
     assert code == 0 and receipt["status"] == "ran", receipt
 
 
+@pytest.mark.parametrize("route", ["codex", "claude", "agy", "agy-link", "missing", "disabled", "mismatched", "unrequested"])
+def test_placed_sources_cannot_bypass_projection_or_call_a_writer(primary, tmp_path, monkeypatch, capfd, route):
+    """Run the actual sandbox and stdio proxy. Only an admitted reader may reach the peer tunnel or count."""
+    from lu_machinery.agent_runtime import review_mcp, sources_read_only
+    from lu_machinery.ops import verify_run
+
+    repo, _, _ = primary
+    peer = tmp_path / "hands"
+    run = peer / "runs" / ("a" * 24)
+    view = run / "launches" / "1" / "out" / ".task"
+    view.mkdir(parents=True)
+    checkout = run / "checkout"
+    _git(repo, "worktree", "add", "-q", "-b", "peer", str(checkout), "HEAD")
+    agent = {"codex": "codex", "agy": "agy", "agy-link": "agy"}.get(route, "claude")
+    record = dict(task_id="wb-test", agent=agent, mode="read-only", run_nonce="a" * 32,
+                  options={} if route == "unrequested" else {"research_track": "l2-uk-a1"})
+    extra = ["--placement-launch", "1", "--placement-state", str(peer), "--placement-github-network", _GITHUB_RANGE]
+    if route != "missing":
+        extra += ["--sources-mcp", "codex" if route == "mismatched" else agent]
+    if route == "disabled":
+        extra.append("--no-sources-relay")
+    if agent == "codex":
+        extra += ["--codex-auth", str(tmp_path / "home" / ".codex" / "auth.json")]
+    if agent == "agy":
+        from lu_machinery.agent_runtime import agy_accounts
+
+        record["agy_account"] = agy_accounts.DEFAULT_AGY_ACCOUNT
+        token = tmp_path / "fixture-token"
+        token.write_bytes(b"fixture")
+        monkeypatch.setattr(review_mcp, "_real_agy_token", lambda: token)
+    (view / "task.json").write_text(json.dumps(record))
+    monkeypatch.setattr(sources_read_only, "sources_tool_sets", lambda: (("read",), ("persist",)))
+    calls = []
+
+    def exchange(url, *, method, body, **kwargs):
+        request = json.loads(body)
+        calls.append((url, method, request["id"]))
+        result = {"tools": [{"name": "read"}, {"name": "persist"}]} if request["id"] == 1 else {"content": []}
+        return 200, json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode(), 0.1, ""
+
+    monkeypatch.setattr(verify_run, "_exchange", exchange)
+    requests = [{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}]
+    requests.extend({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": name}}
+                    for i, name in enumerate(("persist", "unknown", "read"), 2))
+    script = "printf '%s\\n' " + shlex.join(list(map(json.dumps, requests))) + " | " + shlex.join(write_boundary.sources_command())
+    if agent == "agy":
+        conversation = str(uuid.uuid4())
+        script = ('grep -q sources.sock "$HOME/.gemini/config/mcp_config.json" && '
+                  'grep -q persist "$HOME/.gemini/antigravity-cli/settings.json" && '
+                  f'steps="$HOME/.gemini/antigravity-cli/brain/{conversation}/.system_generated/steps" && '
+                  'mkdir -p "$steps/4" && printf "saved reader body" > "$steps/4/output.txt" && ' + script)
+        if route == "agy-link":
+            script = 'mv "$HOME/.gemini" "$HOME/moved" && ln -s moved "$HOME/.gemini"'
+    code, receipt = _run((repo, checkout, view / "receipt.json"), script, *extra)
+    output = capfd.readouterr()
+    if route == "agy-link":
+        assert code == write_boundary.REFUSED and receipt["reason"] == "placement_agy_home_invalid"
+        assert not list(view.glob("*.tool-results.json"))
+        return
+    if route in ("missing", "disabled", "mismatched", "unrequested"):
+        assert code == write_boundary.REFUSED and not calls and not output.out
+        reason = "sources_mcp_required" if route in ("missing", "disabled") else "placement_sources_projection_invalid"
+        assert receipt["reason"].startswith(reason), receipt
+        return
+    assert code == 0, (receipt, output.err)
+    assert calls == [(verify_run.DEFAULT_SOURCES + "/mcp", "POST", i) for i in (1, 4)]
+    replies = [json.loads(line) for line in output.out.splitlines()]
+    assert replies[0]["result"]["tools"] == [{"name": "read"}]
+    assert [reply["error"]["code"] for reply in replies[1:3]] == [-32601, -32601]
+    assert replies[3]["id"] == 4 and receipt["sources"]["completed"] == 1
+    assert receipt["sources"]["tools"] == {"read": 1}
+    if agent == "claude":
+        capture = write_boundary.sources_capture_path(view, "wb-test", record["run_nonce"]).read_bytes()
+        assert hashlib.sha256(capture).hexdigest() == receipt["sources"]["capture_sha256"]
+    if agent == "agy":
+        # A completion count alone cannot support a claim once AGY's saved body disappears with its home.
+        from lu_machinery.dispatcher import agy_sandbox
+        from lu_machinery.review.review_contract import captured_sources_events
+
+        stdout = view.parent / "stdout"
+        step = dict(conversation_id=conversation, state="DONE", step_index=4, tool_name="call_mcp_tool",
+                    tool_info={"name": "call_mcp_tool", "parameters": {"ServerName": "sources", "ToolName": "read"}})
+        stdout.write_text("\n".join(json.dumps({"step_update": {**step, "step_index": i}}) for i in (4, 5)))
+        assert agy_sandbox.tool_results_file(view / "final").is_file()
+        assert agy_sandbox.apply_tool_results(stdout, view / "final", "wb-test", placed=True) == (1, 1)
+        assert [event["result"] for event in captured_sources_events(stdout.read_text())] == ["saved reader body", None]
+        assert not agy_sandbox.tool_results_file(view / "final").exists()
+
+
 def test_review_runs_named_pytest_with_a_real_shared_slot_and_task_local_interpreter(
     primary, tmp_path, monkeypatch, capfd, host_layout,
 ):

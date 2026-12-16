@@ -43,8 +43,10 @@ def launch(tmp_path, monkeypatch):
 
 def test_empty_launch_keeps_original_wire_fields_and_budget_charges_all_blobs(launch):
     spec, record = launch
+    spec.options.update(research_task_family="code", research_track="ordinary", language_lane="False")
     original = pl.launch_blobs(spec, record)
     assert set(original) == {"prompt", "spec"}
+    assert set(json.loads(original["spec"])["options"]) == {"placement_github_networks"}
     assert not {"owned_paths", "staged_inputs"} & pl.validate_request(original, TASK, NONCE).keys()
     schema = spec.prompt_file.with_suffix(".schema")
     schema.write_bytes(b"{}")
@@ -205,7 +207,84 @@ def finish(world: World, n: int = 1) -> int:
     return child.wait(timeout=5)
 
 
-# ------------------------------------------------------------------------------------------- R0, settings
+@pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
+@pytest.mark.parametrize("healthy,reason", [(False, "placement_sources_unavailable"),
+                                             (True, "placement_sources_binding_invalid")])
+def test_peer_refuses_lost_tunnel_or_unbound_product_before_provider_setup(
+    launch, tmp_path, monkeypatch, mode, healthy, reason,
+):
+    """A queued task needs a fresh probe and trusted tool policy. The task clone cannot supply that policy."""
+    from dataclasses import replace
+
+    from lu_machinery.dispatcher import hands_serve, worker
+    from tests.dispatcher.conftest import CURRENT_SOL
+
+    spec, record = launch
+    spec = replace(spec, mode=mode, model=CURRENT_SOL, options={"research_track": "l2-uk-a1"})
+    blobs = pl.launch_blobs(spec, record)
+    assert pl.validate_request(blobs, TASK, NONCE)["options"]["research_track"] == "l2-uk-a1"
+    out = tmp_path / "out"
+    out.mkdir()
+    monkeypatch.setattr(hands_serve, "sources_available", lambda: healthy)
+    monkeypatch.delenv(pl.write_boundary.PLACEMENT_HOST_CONTEXT_ENV, raising=False)
+    monkeypatch.setattr(worker, "_build_invocation", lambda *_a, **_kw: pytest.fail("unexpected provider"))
+    with pytest.raises(pl.PlacementError, match=reason):
+        worker.run_placed_provider(task_id=TASK, run_nonce=NONCE, launch_number=1, worktree=tmp_path / "repo",
+                                   run_dir=out, peer_state=tmp_path, blobs=blobs)
+
+
+@pytest.mark.parametrize("count", [True, -1, "1", None, 0, 3])
+def test_placed_recovery_never_promotes_invalid_or_missing_call_counts(world, count):
+    """Only nonnegative integers from the verified launch survive recovery and only a positive count records."""
+    from lu_machinery.dispatcher import worker
+    from lu_machinery.review import record_cf_verdict
+
+    bound = json.loads(receipt())
+    bound["sources"] = {"completed": count}
+    world.provider = pl.FakeProvider(outputs(receipt=json.dumps(bound).encode()))
+    assert finish(world) == 0
+    record = {"review_profile": "ukrainian", "placement": {}}
+    worker._project_placement(record, world.record())
+    if type(count) is int and count >= 0:
+        assert record["sources_mcp_call_count"] == count
+    else:
+        assert "sources_mcp_call_count" not in record
+    if count == 3:
+        record_cf_verdict._require_sources_mcp_calls(record)
+    else:
+        with pytest.raises(record_cf_verdict.RecordError, match="Sources MCP"):
+            record_cf_verdict._require_sources_mcp_calls(record)
+
+
+@pytest.mark.parametrize("tamper", [False, True])
+def test_placed_claude_review_requires_capture_bound_to_its_receipt(world, tamper):
+    """A missing or mismatched relay trace cannot support Ukrainian claims at recording time."""
+    from lu_machinery.dispatcher import worker
+    from lu_machinery.dispatcher.types import TaskSpec
+    from lu_machinery.review import record_cf_verdict
+
+    capture = b'{"tool":"reader","arguments":{},"result":{"content":[]}}\n'
+    receipt_doc = json.loads(receipt())
+    receipt_doc["sources"] = {"completed": 1, "capture_sha256": pl._sha256(capture)}
+    files = outputs(receipt=json.dumps(receipt_doc).encode())
+    files[pl.SOURCES_BLOB] = capture + (b" " if tamper else b"")
+    world.provider = pl.FakeProvider(files)
+    child = world.run.start(1, "inputs")
+    assert child is not None and child.wait(timeout=5) == 0
+    record = {"agent": "claude", "run_nonce": NONCE, "placement": {}, "review_profile": "ukrainian"}
+    spec = TaskSpec(TASK, "claude", "model", "high", "read-only", world.state, world.state / "prompt",
+                    world.state / "final", options={"review_profile": "ukrainian"})
+    (world.state / "logs").mkdir()
+    args = (world.run, spec, record, child, world.state / "out", world.state / "err", None)
+    if tamper:
+        with pytest.raises(pl.PlacementImportRefused, match="sources_capture_mismatch"):
+            worker._settle_placed_provider(*args)
+        assert not list((world.state / "logs").iterdir())
+    else:
+        worker._settle_placed_provider(*args)
+        worker._project_placement(record, world.record())
+        events = record_cf_verdict._retained_claude_sources(record, TASK, world.state)
+        assert events and events[0]["tool"] == "reader"
 
 
 def test_sol9_r0_disabled_setting_reads_no_snapshot_and_refuses_placed_runs(tmp_path: Path) -> None:

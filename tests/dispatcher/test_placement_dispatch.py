@@ -54,6 +54,8 @@ class Hands(placement.InProcessHands):
         self.linger = False
         self.fail_prepare = False
         self.hello_calls = 0
+        self.capabilities = {}
+        self.expect_sources = False
         self.final_text = "Placed review complete."
         self.origin = ORIGIN
         self.write = None  # a placed write run's provider: commits in the peer checkout (``write_outputs``)
@@ -61,7 +63,7 @@ class Hands(placement.InProcessHands):
     def hello(self):
         self.hello_calls += 1
         return {"protocol_version": 1, "wheel_sha256": WHEEL, "boot_id": "test-boot", "available_memory_bytes": 128,
-                "available_cpu": 4, "ops_slice_memory_bytes": 0, "runner_slice_memory_bytes": 8}
+                "available_cpu": 4, "ops_slice_memory_bytes": 0, "runner_slice_memory_bytes": 8, **self.capabilities}
 
     def prepare(self, h, task_id, nonce, spec):
         assert spec["origin_url"] == self.origin
@@ -108,7 +110,9 @@ class Hands(placement.InProcessHands):
             assert argv[argv.index("--placement-state") + 1] == str(peer_state)
             assert argv[argv.index("--placement-launch") + 1] == str(n)
             assert argv[argv.index("--placement-github-network") + 1] == "192.0.2.0/24"
-            assert "--task-artifacts" not in argv and "--sources-mcp" not in argv
+            assert "--task-artifacts" not in argv
+            assert ("--sources-mcp" in argv) is self.expect_sources
+            self.boundary_argv = argv
             assert stdin.read() == blobs["prompt"]
             receipt = Path(argv[argv.index("--receipt") + 1])
             self.worker_tasks = Path(env["LU_TASKS_DIR"])
@@ -120,6 +124,15 @@ class Hands(placement.InProcessHands):
             return SimpleNamespace(returncode=0)
 
         with pytest.MonkeyPatch.context() as monkeypatch:
+            if self.expect_sources:
+                from tests.conftest import HOST_BINDING_ENV_VARS
+
+                binding = build_host_layout(self.scratch / "bound-product")
+                for name in HOST_BINDING_ENV_VARS:
+                    monkeypatch.delenv(name, raising=False)
+                monkeypatch.setenv(host_context.CONTEXT_ENV, str(binding.file))
+                monkeypatch.setenv("LU_PYTHON", str(binding.python))
+                assert isinstance(host_context.load_host_context(role="state"), host_context.HostContext)
             monkeypatch.setenv(write_boundary.PLACEMENT_HOST_CONTEXT_ENV, "")
             monkeypatch.setenv(hands_serve.MONITOR_HOST_ID_ENV, "")
             monkeypatch.setenv("LU_RUNTIME_TMP_BASE_ROOT", str(out))
@@ -134,9 +147,17 @@ class Hands(placement.InProcessHands):
                 [sys.executable, *([] if self.write is None else [str(spec.final_file)])],
                 spec.prompt_file.read_bytes(), {"PATH": str(shims)}, spec.final_file))
             monkeypatch.setattr(worker.providers, "read_only_refusal", lambda *_: None)
-            monkeypatch.setattr(worker.subprocess, "Popen", fake_boundary if self.write is None else self.write)
+            real_popen = subprocess.Popen
+
+            def popen(argv, *args, **kwargs):
+                if "--placement-launch" in argv:
+                    return fake_boundary(argv, *args, **kwargs)
+                return real_popen(argv, *args, **kwargs)
+
+            monkeypatch.setattr(worker.subprocess, "Popen", popen if self.write is None else self.write)
             monkeypatch.setattr(worker, "communicate", lambda *_a, **_kw: False)
             monkeypatch.setattr(hands_serve, "_own_cgroup", lambda: "/fixture-unit")
+            monkeypatch.setattr(hands_serve, "sources_available", lambda: self.capabilities.get("sources_available", False))
             monkeypatch.setenv("INVOCATION_ID", "a" * 32)
             assert peer.gate(h, n) == 0
             monkeypatch.setenv("INVOCATION_ID", "b" * 32)
@@ -148,6 +169,9 @@ class Hands(placement.InProcessHands):
             assert peer.exec(h, n) == 2 and _refused_only(out, "hands_serve: exec_input_digest_mismatch")
             peer_prompt.write_bytes(prompt)
             assert peer.exec(h, n) == 0
+            if self.expect_sources:
+                assert os.environ["LU_PRODUCT_ROOT"] == binding.data["repos"]["public"]
+                assert os.environ[host_context.CONTEXT_ENV] != str(binding.file)
             monkeypatch.delenv("MAINPID", raising=False)
             monkeypatch.setenv("SERVICE_RESULT", "success")
             monkeypatch.setenv("EXIT_CODE", "exited")
@@ -175,6 +199,7 @@ class Hands(placement.InProcessHands):
         receipt.write_text(json.dumps({
             "schema": 1, "task_id": task, "mode": "read-only", "status": "ran", "canary": {"passed": True},
             "import": {"status": "unchanged"}, "launch_id": f"{task}:{nonce}:{n}",
+            "sources": {"completed": 3} if "--sources-mcp" in self.boundary_argv else {"status": "disabled"},
         }))
 
 
@@ -422,6 +447,7 @@ def test_peer_dispatch_preserves_nested_staging_without_other_task_files(world, 
     record = world.supervise()
     assert record["status"] == "done", record.get("error")
     state = world.hands.worker_tasks
+    assert "--sources-mcp" not in world.hands.boundary_argv and "sources_mcp_call_count" not in record
     assert state != world.tasks and state.name == ".task"
     spec = worker._spec(json.loads((state / "task.json").read_bytes()), {})
     body = worker.runtime_context.prompt(spec, placed_tasks=state).decode()
@@ -549,7 +575,95 @@ def test_unreachable_placed_run_never_falls_back_to_main(world, monkeypatch):
     assert world.index.count(PEER) == 1
 
 
-@pytest.mark.parametrize("advertised", [{"protocol_version": 2}, {"wheel_sha256": "b" * 64}])
+@pytest.mark.parametrize("flag,value", [
+    ("--language-lane", "ukrainian"), ("--review-profile", "ukrainian"),
+    ("--research-track", "l2-uk-a1"), ("--research-task-family", "ukrainian-review"),
+])
+def test_ukrainian_peer_preserves_sources_requirement_and_verified_count(world, flag, value):
+    """Dropping the marker in transit disables the relay. Provider stdout alone cannot prove a call."""
+    world.enable(weight="normal")
+    world.hands.capabilities["sources_available"] = True
+    world.hands.expect_sources = True
+    code, output = world.dispatch(flag, value, "--server", PEER)
+    assert code == 0, output.err
+    record = world.supervise()
+    assert record["status"] == "done", record["error"]
+    assert record["server"] == PEER
+    options = json.loads((world.hands.worker_tasks / "task.json").read_bytes())["options"]
+    assert options[flag[2:].replace("-", "_")] == value
+    argv = world.hands.boundary_argv
+    assert argv[argv.index("--sources-mcp") + 1] == "codex"
+    assert record["sources_mcp_call_count"] == record["write_boundary"]["sources"]["completed"] == 3
+
+
+@pytest.fixture
+def sources_product(tmp_path, configured_roots, monkeypatch):  # noqa: F811
+    from lu_machinery.ops.verify_run import DEFAULT_SOURCES
+
+    product = tmp_path / "sources-product"
+    shutil.copytree(configured_roots.product, product)
+    (product / ".mcp.json").write_text(json.dumps({"mcpServers": {"sources": {"url": DEFAULT_SOURCES + "/mcp"}}}))
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(product))
+    return product
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_placed_author_cannot_silently_drop_sources_or_enable_writers(world, sources_product, monkeypatch, agent):
+    """A healthy tunnel cannot stand in for the write provider's trusted MCP configuration or reader policy."""
+    from lu_machinery.agent_runtime.sources_read_only import sources_tool_sets
+    from lu_machinery.ops.verify_run import DEFAULT_SOURCES
+
+    monkeypatch.setenv(write_boundary.PLACEMENT_HOST_CONTEXT_ENV, "fixture")
+    prompt = world.tasks / "prompt"
+    prompt.write_text("Author a lesson.")
+    spec = TaskSpec(TASK, agent, MODEL if agent == "codex" else "claude-opus-5-5", "high", "workspace-write",
+                    world.repo, prompt, world.tasks / "final", options={"research_track": "l2-uk-a1"})
+    (world.repo / ".mcp.json").write_text('{"mcpServers":{"sources":{"command":"untrusted"}}}')
+    provider = worker.providers.load(agent)
+    argv = provider.build(spec, {}).argv
+    assert "untrusted" not in " ".join(argv)
+    readers, writers = sources_tool_sets()
+    if agent == "codex":
+        assert f'mcp_servers.sources.url="{DEFAULT_SOURCES}/mcp"' in argv
+        flag = next(arg for arg in argv if arg.startswith("mcp_servers.sources.enabled_tools="))
+        assert json.loads(flag.split("=", 1)[1]) == list(readers)
+    else:
+        config = json.loads(argv[argv.index("--mcp-config") + 1])
+        assert config["mcpServers"]["sources"] == {"url": DEFAULT_SOURCES + "/mcp"}
+        assert "--strict-mcp-config" in argv
+        denied = argv[argv.index("--disallowedTools") + 1].split(",")
+        assert writers and all(f"mcp__sources__{name}" in denied for name in writers)
+    (sources_product / ".mcp.json").write_text("{}")
+    with pytest.raises(ValueError, match="sources_mcp_unavailable"):
+        provider.build(spec, {})
+
+
+@pytest.mark.parametrize("capabilities", [{}, {"sources_available": False}])
+@pytest.mark.parametrize("args", [
+    ("--language-lane", "ukrainian"), ("--review-profile", "ukrainian"),
+    ("--research-track", "l2-uk-a1"), ("--mode", "workspace-write", "--research-task-family", "ukrainian-authoring"),
+])
+def test_ukrainian_automatic_fallback_and_explicit_refusal_on_old_or_offline_peer(
+    world, local_origin, sources_product, capabilities, args,
+):
+    """An absent tunnel must neither start a peer nor misdiagnose a supported class."""
+    world.enable(("codex:read-only", "codex:workspace-write"), weight="normal")
+    world.hands.capabilities = capabilities
+    args = (*args, "--base", "origin/main")
+    code, output = world.dispatch(*args, "--dry-run")
+    assert code == 0, output.err
+    plan = json.loads(output.out)
+    assert plan["server"] == placement.MAIN and plan["placement"]["refused"] == {PEER: "sources_unavailable"}
+    code, output = world.dispatch(*args, "--server", PEER)
+    assert code == 2 and "placement_sources_unavailable" in output.err
+    assert world.hands.audit == [("list", "*", None)] and store.read(TASK, missing_ok=True) is None
+    world.hands.capabilities = {"sources_available": True}
+    code, output = world.dispatch(*args, "--dry-run")
+    assert code == 0 and json.loads(output.out)["server"] == PEER, output.err
+
+
+@pytest.mark.parametrize("advertised", [{"protocol_version": 2}, {"wheel_sha256": "b" * 64},
+                                        {"sources_available": 1}, {"sources_available": "true"}, {"sources_available": None}])
 def test_incompatible_peer_never_starts_or_falls_back_to_main(world, monkeypatch, advertised):
     world.enable()
     hello = world.hands.hello() | advertised
@@ -561,10 +675,12 @@ def test_incompatible_peer_never_starts_or_falls_back_to_main(world, monkeypatch
     assert store.read(TASK, missing_ok=True) is None
 
 
-def test_private_repo_placement_never_starts_or_falls_back_to_main(world):
+@pytest.mark.parametrize("args", [(), ("--language-lane", "ukrainian")])
+def test_private_repo_placement_never_starts_or_falls_back_to_main(world, args):
     world.enable()
+    world.hands.capabilities["sources_available"] = True
     world.metadata["role"] = "private-code"
-    code, output = world.dispatch("--server", PEER)
+    code, output = world.dispatch("--server", PEER, *args)
     assert code == 2 and "placement_repo_private_unsupported" in output.err
     assert not world.hands.hello_calls and not world.hands.audit
     assert store.read(TASK, missing_ok=True) is None

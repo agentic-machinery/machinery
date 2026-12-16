@@ -1285,7 +1285,7 @@ def discard(task_id: str) -> str | None:
     return None
 
 
-def apply_tool_results(stdout_path: Path, final_file: Path, task_id: str) -> tuple[int, int]:
+def apply_tool_results(stdout_path: Path, final_file: Path, task_id: str, *, placed: bool = False) -> tuple[int, int]:
     """Write exported Sources bodies onto the retained stream, then drop the export.
 
     If the launcher could not export before deleting the scratch, read the files
@@ -1306,7 +1306,7 @@ def apply_tool_results(stdout_path: Path, final_file: Path, task_id: str) -> tup
             and isinstance(payload.get("calls"), list)
         ):
             saved = payload["calls"]
-    if not saved:
+    if not saved and not placed:  # peer launches have private exports and never consult a local task's scratch
         app = scratch(task_id) / "runtime" / "home" / ".gemini" / "antigravity-cli"
         if app.is_dir():
             saved = export_saved_step_outputs(app)
@@ -1474,7 +1474,7 @@ _SOURCES_ERROR_LIMIT = 4096
 class SourcesRelay:
     """Parent-owned Sources MCP for one sandbox: read-only tools only, completed calls counted.
 
-    Each connection gets its own stdio server from this checkout (never the reviewed worktree).
+    Local connections get a trusted stdio server. Placed launches use the fixed loopback tunnel.
     Client messages are re-serialized after the check, so the server receives exactly what was
     checked; batches, unknown methods and non-read-only tools are refused. Every forwarded request
     holds its id until answered, so no other request can share it, and a response with an id
@@ -1482,9 +1482,7 @@ class SourcesRelay:
     with content and no error.
     """
 
-    def __init__(
-        self, endpoint: Path, readers: frozenset[str], env: dict[str, str], *, capture: BinaryIO | None = None,
-    ):
+    def _local_server(self) -> None:
         from lu_machinery.agent_runtime.sources_read_only import SERVER_RELATIVE_PATH
 
         try:
@@ -1501,6 +1499,14 @@ class SourcesRelay:
         if binding.repos[product.repo] != self.checkout:
             raise Refused("sources_checkout_mismatch: bound product and trusted Sources checkout differ")
         self.server = [str(product.python), "-I", str(self.checkout / SERVER_RELATIVE_PATH)]
+
+    def __init__(
+        self, endpoint: Path, readers: frozenset[str], env: dict[str, str], *, capture: BinaryIO | None = None,
+        placed: bool = False,
+    ):
+        if not placed:
+            self._local_server()
+        self.placed = placed
         self.readers, self.env = readers, env
         self.capture = capture
         self.capture_digest = hashlib.sha256()
@@ -1544,7 +1550,45 @@ class SourcesRelay:
                 return
             with self.lock:
                 self.connections.append(connection)
-            threading.Thread(target=self._serve, args=(connection,), daemon=True).start()
+            serve = self._serve_placed if self.placed else self._serve
+            threading.Thread(target=serve, args=(connection,), daemon=True).start()
+
+    def _serve_placed(self, connection: socket.socket) -> None:
+        """One stateless JSON POST per admitted message, using the same filter and evidence as stdio."""
+        from lu_machinery.ops import verify_run
+
+        pending: dict[str, tuple[str, str | None, object]] = {}
+        pending_lock = threading.Lock()
+
+        def reply(message: dict) -> None:
+            connection.sendall(json.dumps(message, separators=(",", ":")).encode() + b"\n")
+
+        try:
+            with connection, connection.makefile("rb") as reader:
+                while line := reader.readline(_MAX_LINE + 1):
+                    if len(line) > _MAX_LINE:
+                        return
+                    message = json_depth.loads(line, max_depth=512)
+                    if not isinstance(message, dict):
+                        return
+                    if not self._admit(message, pending, pending_lock, reply):
+                        continue
+                    status, data, _, detail = verify_run._exchange(
+                        verify_run.DEFAULT_SOURCES + "/mcp", method="POST", timeout=verify_run.TOOL_TIMEOUT_S,
+                        headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+                        body=json.dumps(message, separators=(",", ":")).encode(), read_limit=_MAX_LINE,
+                    )
+                    if "id" not in message and status in (200, 202, 204):
+                        continue
+                    if status != 200 or detail:
+                        return
+                    response = json_depth.loads(data, max_depth=512)
+                    if (not isinstance(response, dict) or "method" in response
+                            or (result := self._settle(response, pending, pending_lock)) is None):
+                        return
+                    reply(result)
+        except (OSError, ValueError):
+            return
 
     def _serve(self, connection: socket.socket) -> None:
         with self.lock:
@@ -1650,7 +1694,8 @@ class SourcesRelay:
             params = {}
         name = params.get("name") if method == "tools/call" else None
         request_id = message.get("id")
-        allowed = method in _SOURCES_METHODS and (method != "tools/call" or name in self.readers)
+        allowed = (isinstance(method, str) and method in _SOURCES_METHODS
+                   and (method != "tools/call" or (isinstance(name, str) and name in self.readers)))
         if allowed and "id" in message:
             key = json.dumps(request_id)
             with pending_lock:

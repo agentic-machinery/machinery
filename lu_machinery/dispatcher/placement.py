@@ -47,7 +47,7 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
 from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
 from lu_machinery.common.safe_open import safe_open_below
-from lu_machinery.dispatcher import agy_sandbox, pool_selector, write_boundary
+from lu_machinery.dispatcher import agy_sandbox, pool_selector, providers, write_boundary
 from lu_machinery.dispatcher.store import TERMINAL, _record_artifact_directory
 from lu_machinery.orchestration.task_record_store import task_state_lock
 
@@ -60,6 +60,7 @@ _SHA256 = re.compile(r"[a-f0-9]{64}")
 # Files a seal may list besides declared result files; the parser reads the first three in full.
 PARSER_INPUTS = ("stdout", "stderr", "final")
 RECEIPT_BLOB = "receipt"
+SOURCES_BLOB = "sources-capture"
 DELIVERY_BLOB = "final-delivery"
 # A placed write run's deliverable: a Git bundle of the commits it made on its start head, which main lands.
 COMMITS_BLOB = "commits"
@@ -74,8 +75,10 @@ PLACED_AGENTS = frozenset({"agy", "claude", "codex", "cursor", "grok", "opencode
 # the start head, and main lands their commits (``worker._land_placed_commits``).
 PLACED_WRITE_AGENTS = frozenset({"agy", "claude", "codex"})
 PLACED_MODES = ("read-only", "workspace-write")
-PLACED_OPTIONS = frozenset({"data_class", "max_budget_usd", "max_tokens", "pr", "require_review_verdict", "review_profile",
-                            "review_mode", "review_author_model", "risk", "placement_github_networks"})
+_SOURCES_OPTIONS = frozenset({"language_lane", "research_task_family", "research_track"})
+PLACED_OPTIONS = _SOURCES_OPTIONS | frozenset({
+    "data_class", "max_budget_usd", "max_tokens", "pr", "require_review_verdict", "review_profile",
+    "review_mode", "review_author_model", "risk", "placement_github_networks"})
 # Why an uncommitted run's imported delivery was never published, by the status it settled with.
 _ABANDONED = {"cancelled": "cancelled", "timeout": "expired", "crashed": "crashed", "failed": "failed",
               "rate_limited": "rate_limited", "no_deliverable": "no_deliverable"}
@@ -325,6 +328,7 @@ class Snapshot:
     weight: str = "normal"
     worker_limit: int = 0
     classes: frozenset[str] = frozenset()
+    sources_available: bool = False
 
 
 @dataclass(frozen=True)
@@ -473,8 +477,13 @@ class PlacementConfiguration:
 
     def snapshot(self, hands: HelloHands) -> Snapshot:
         taken_at = time.monotonic()
-        hello = hands.hello()
         entry = self.servers[hands.server]
+        try:
+            hello = hands.hello()
+        except PlacementError as exc:
+            if exc.code != "placement_hello_invalid":
+                raise
+            hello = {}
         available = hello.get("available_memory_bytes") if isinstance(hello, Mapping) else None
         runner_use = hello.get("runner_slice_memory_bytes") if isinstance(hello, Mapping) else None
         cpu = hello.get("available_cpu") if isinstance(hello, Mapping) else None
@@ -485,11 +494,12 @@ class PlacementConfiguration:
             and _number(available, integer=True) and _number(cpu)
             and _number(hello.get("ops_slice_memory_bytes"), integer=True)
             and _number(runner_use, integer=True)
+            and type(hello.get("sources_available", False)) is bool
         )
         if compatible and type(available) is int and type(runner_use) is int and isinstance(cpu, int | float):
             memory = max(0, available - max(0, entry.runner_reserve_bytes - runner_use))
             return Snapshot(hands.server, taken_at, True, memory, cpu, entry.weight, entry.worker_limit,
-                            frozenset(entry.classes))
+                            frozenset(entry.classes), sources_available=hello.get("sources_available") is True)
         return Snapshot(hands.server, taken_at, False, 0, 0, entry.weight, entry.worker_limit,
                         frozenset(entry.classes))
 
@@ -622,6 +632,7 @@ def place(
     now: float,
     canary: bool = False,
     canary_override: bool = False,
+    requires_sources: bool = False,
     server: str | None = None,
 ) -> Decision:
     """Choose where one task runs. Off by default: no snapshot (no SSH) is read and main is returned.
@@ -670,6 +681,8 @@ def place(
             refused[name] = "quarantined"
         elif task_class.name not in snap.classes:
             refused[name] = "class_not_placeable"
+        elif requires_sources and snap.sources_available is not True:
+            refused[name] = "sources_unavailable"
         elif open_charges(name) >= snap.worker_limit:
             refused[name] = "worker_limit"
         elif fit(snap) < 1.0:
@@ -679,6 +692,8 @@ def place(
         else:
             scores[name] = weight(snap) * fit(snap)
     if server is not None:
+        if refused.get(server) == "sources_unavailable":
+            raise PlacementError("placement_sources_unavailable", server)
         if server not in scores:
             raise PlacementError("placement_server_ineligible", f"{server}: {refused.get(server, 'unknown')}")
         return Decision(server, "--server", scores, refused)
@@ -878,6 +893,10 @@ def pack_launch(spec, record: Mapping[str, Any], staged: dict[str, bytes], budge
     )}
     request.update({name: record[name] for name in ("run_nonce", "hard_timeout", "silence_timeout", "initial_response_timeout")})
     options = {name: value for name, value in spec.options.items() if name in PLACED_OPTIONS}
+    # Legacy peers enforce an exact option allowlist. Keep their wire format for ordinary work.
+    if not providers.is_ukrainian_content_task(options):
+        for key in _SOURCES_OPTIONS:
+            options.pop(key, None)
     # The existing shared client runs on main. The peer receives the public egress policy data, not a login.
     try:
         options["placement_github_networks"] = " ".join(map(str, write_boundary.github_networks()))
@@ -992,8 +1011,7 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
         raise PlacementError("placement_request_invalid")
     if request["recipient"] is not None and (not _ID.fullmatch(request["recipient"]) or request["recipient"] == task_id):
         raise PlacementError("placement_request_invalid", "invalid recipient")
-    if (request["options"].get("review_profile") == "ukrainian"
-            or request["options"].get("data_class", "").startswith("private-")
+    if (request["options"].get("data_class", "").startswith("private-")
             or request["provider"] == write_boundary.SAVANT_PROVIDER):
         raise PlacementError("placement_request_invalid", "provider input needs local handling")
     return request
@@ -1654,7 +1672,7 @@ class PlacementRun:
             raise PlacementError("placement_import_io", type(exc).__name__) from exc
 
     def imported_output(self, n: int, name: str) -> bytes | None:
-        if name not in (*PARSER_INPUTS, COMMITS_BLOB):
+        if name not in (*PARSER_INPUTS, COMMITS_BLOB, SOURCES_BLOB):
             raise ValueError(f"not a provider output: {name}")
         launch = self.read()["launches"][str(n)]
         if launch["state"] != "imported":
@@ -1695,7 +1713,7 @@ class PlacementRun:
                     or entry["size"] < 0
                     or not isinstance(entry.get("sha256"), str) or not _SHA256.fullmatch(entry["sha256"])):
                 raise PlacementImportRefused("seal_invalid", repr(name))
-            if name in PARSER_INPUTS and entry["size"] > self.settings.parser_input_bytes:
+            if name in (*PARSER_INPUTS, SOURCES_BLOB) and entry["size"] > self.settings.parser_input_bytes:
                 raise PlacementImportRefused("parser_input_too_large", name)
             if name in (RECEIPT_BLOB, DELIVERY_BLOB) and entry["size"] > self.settings.control_doc_bytes:
                 raise PlacementImportRefused("control_doc_too_large", name)
@@ -1723,7 +1741,8 @@ class PlacementRun:
             current["launches"][str(n)].update(
                 state="imported", exit_status=exit_status, boundary=boundary,
                 files={name: {"size": entry["size"], "sha256": entry["sha256"]}
-                       for name, entry in files.items() if name in (*PARSER_INPUTS, DELIVERY_BLOB, COMMITS_BLOB)})
+                       for name, entry in files.items()
+                       if name in (*PARSER_INPUTS, DELIVERY_BLOB, COMMITS_BLOB, SOURCES_BLOB)})
         return exit_status
 
     def _verify_receipt(self, record: Mapping[str, Any], launch: Mapping[str, Any], staged: Path) -> object:

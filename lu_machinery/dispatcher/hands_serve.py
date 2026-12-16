@@ -52,6 +52,7 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
 from lu_machinery.dispatcher import placement
 from lu_machinery.dispatcher.placement import input_manifest_digest as inputs_digest
+from lu_machinery.ops import verify_run
 
 PROTOCOL = 1
 REQUEST_MAX_BYTES = 4096
@@ -76,6 +77,14 @@ _ACTIVE_STATES_QUIET = frozenset({"inactive", "failed"})
 _LOCK_POLL_S = 0.05
 # Output names the protocol owns: ``get`` serves "seal" from the launch, and main rebuilds "task.json" itself.
 _RESERVED_OUTPUTS = frozenset({"seal", "task.json"})
+
+
+def sources_available() -> bool:
+    """Use the fixed loopback origin directly. HTTPConnection follows neither proxies nor redirects."""
+    status, _, elapsed, _ = verify_run._exchange(
+        verify_run.DEFAULT_SOURCES + "/health", method="GET", timeout=2.0,
+    )
+    return status == 200 and elapsed < 2.0
 
 
 class Refusal(Exception):
@@ -414,6 +423,7 @@ class Host:
             "available_cpu": max(0.0, len(os.sched_getaffinity(0)) - os.getloadavg()[0]),
             "ops_slice_memory_bytes": ops_slice,
             "runner_slice_memory_bytes": self._memory_current(slice_cgroup(self.settings.runner_slice)) or 0,
+            "sources_available": sources_available(),
         }
 
     def _memory_current(self, cgroup: str) -> int | None:

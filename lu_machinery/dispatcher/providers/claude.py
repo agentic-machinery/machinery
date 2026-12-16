@@ -13,7 +13,7 @@ from lu_machinery.agent_runtime.sources_read_only import sources_server_path, so
 from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import jsonl_lines
 from lu_machinery.common.repo_root import product_root
-from lu_machinery.dispatcher.providers import is_ukrainian_content_task
+from lu_machinery.dispatcher.providers import is_ukrainian_content_task, load_product_sources_server
 from lu_machinery.dispatcher.providers.stream_json import SOURCES_SERVER, one_model
 from lu_machinery.dispatcher.types import ClaudeProviderRefusal, Invocation, ParsedResult, TaskSpec, mcp_failure_counts
 from lu_machinery.dispatcher.write_boundary import PLACEMENT_HOST_CONTEXT_ENV, sources_command
@@ -296,7 +296,10 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     prompt = spec.prompt_file.read_bytes()
     readers: tuple[str, ...] = ()
     writers: tuple[str, ...] = ()
-    # A placed run's product is the peer's clone of its origin (#2333); a fleet row may declare no Sources server.
+    # A placed write uses the bound product's configuration. Never start a required run with an empty map.
+    if (spec.mode == "workspace-write" and os.environ.get(PLACEMENT_HOST_CONTEXT_ENV)
+            and is_ukrainian_content_task(spec.options) and load_product_sources_server("claude") is None):
+        raise ValueError("claude_sources_mcp_unavailable: the product declares no active Sources MCP server")
     if spec.mode == "read-only" and os.environ.get(PLACEMENT_HOST_CONTEXT_ENV) and sources_server_path() is None:
         if is_ukrainian_content_task(spec.options) or b"mcp__sources__" in prompt:
             raise ValueError("claude_sources_undeclared: mcp__sources__ tools are unavailable")
