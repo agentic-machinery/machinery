@@ -626,6 +626,9 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
             or (name in _BOUND_ROOTS and invocation.env.get(name) != host_source.get(name))
             # The supervisor's AGY binding: the canary proves each bound account's login absent (_view_probes).
             or (name in _HOST_EMPTY_IS_SET and name in host_source and name not in invocation.env)}
+    if placement_launch is not None:
+        # The launcher checks the host binding before it masks peer data. Only the provider gets the private view.
+        host["LU_TASKS_DIR"] = host_source.get("LU_TASKS_DIR", "")
     # The launcher starts with the provider's environment. Its own GitHub reads (the published address ranges, the
     # github-read relay) use the dispatcher's gh login, never gh under a provider's private config root, where it
     # reads anonymously and the client refuses it below the landing reserve. No GH_* variable reaches the provider.
@@ -2145,6 +2148,7 @@ class _Boundary:
             own = [path for path in (state_dir / "final.rules-core", state_dir / "final.launch-prompt",
                                      state_dir / "output-schema.json",
                                      state_dir / ".codex-schemas" / f"{self.args.task_id}.json") if path.is_file()]
+            own.extend(path for path in task_reads(self.args.task_id, root=state_dir) if path.is_dir())
         base_masks, base_restores = [*_MASKED_ROOTS, *data, home], [*toolchain, *checkouts]
         context_path = Path(os.environ.get(host_context.CONTEXT_ENV, str(host_context.DEFAULT_PATH)))
         sensitive = _private_state(checkouts)
@@ -2226,12 +2230,13 @@ class _Boundary:
         nonce = uuid.uuid4().hex
         probes = self._probes(repository, common, sockets, outputs, tmp, nonce, snapshot_only,
                               lambda path: not _hidden(path, masks, restores))
-        probes += self._view_probes(home, data, masks, restores, private, credentials, own, nonce)
+        probes += self._view_probes(home, data, masks, restores, private, credentials, own, nonce, state_dir)
         agy_home = None
         if state_dir is not None and record.get("agent") == "agy":
             agy_home = tmp / "home"
             self._placed_agy(record, agy_home, probes)
         if state_dir is not None:
+            probes.append({"op": "create", "path": str(state_dir / f".canary-{nonce}"), "expect_any": ["EROFS"]})
             probes.append({"op": "stat", "path": str(state_dir / "task.json"), "expect_any": ["ENOENT"]})
         if opencode:
             probes.extend({"op": "write_open", "path": str(path), "expect_any": ["EROFS"]} for path in credentials)
@@ -2298,6 +2303,9 @@ class _Boundary:
             argv += ["--tmpfs", str(path)] if path.is_dir() else ["--ro-bind", "/dev/null", str(path)]
         if state_stub is not None and stub_after_private_masks:
             argv += ["--perms", "0700", "--tmpfs", str(state_stub)]
+        if state_dir is not None:
+            # Keep the private view even when no child mounts create it. Never bind the host task record.
+            argv += ["--perms", "0700", "--dir", str(state_dir)]
         if state_context is not None:
             argv += ["--setenv", host_context.CONTEXT_ENV, str(state_context.path)]
         if login is not None:  # the selected login's private projection; its key file and credential go on top
@@ -2872,7 +2880,7 @@ class _Boundary:
         return probes
 
     def _view_probes(self, home: Path, data: list[Path], masks: list[Path], restores: list[Path], private: list[Path],
-                     credentials: list[Path], own: list[Path], nonce: str) -> list[dict]:
+                     credentials: list[Path], own: list[Path], nonce: str, task_view: Path | None = None) -> list[dict]:
         """Canary checks of the view (decision A4): hidden host paths are absent, restored ones are present.
 
         Negative controls: the other providers' logins, each emptied private path, and every hidden entry below
@@ -2919,7 +2927,9 @@ class _Boundary:
                 for child in children[:_MAX_PROBES_PER_DIRECTORY]:
                     if child in restores:
                         continue
-                    if child in masks or any(restore != child and restore.is_relative_to(child) for restore in restores):
+                    # Descend through the empty launch directory, still checking each unmounted child.
+                    if (child in masks or (task_view is not None and task_view.is_relative_to(child))
+                            or any(restore != child and restore.is_relative_to(child) for restore in restores)):
                         pending.append(child)
                     else:
                         absent(child)

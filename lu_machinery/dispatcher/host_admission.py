@@ -15,7 +15,7 @@ import sys
 import time
 import urllib.error
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -318,7 +318,7 @@ def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrat
 
 def plan_placement(
     server: str | None, *, config: placement.PlacementConfiguration, job_class: str, eligible: bool, dry_run: bool,
-    record_path: Path, takeover: bool,
+    record_path: Path, takeover: bool, check_upload: Callable[[dict[str, bytes]], None],
 ) -> tuple[placement.Decision | None, int]:
     """Resolve placement before admission. An explicit peer request cannot become a main run."""
     if config.missing_default is not None and server not in (None, placement.MAIN):
@@ -329,15 +329,16 @@ def plan_placement(
             open_charges=lambda _: 0, quarantined=lambda _: False, now=time.monotonic(), server=server,
         )
         return (decision if config.settings.enabled else None), 0
-    if reason := placement.main_only_reason(record_path, takeover=takeover):
-        if server is not None:
-            raise placement.PlacementError("placement_requires_main", reason)
-        return placement.Decision(placement.MAIN, reason), 0
     task_class = config.classes.get(job_class)
     if not eligible or task_class is None:
         if server is not None:
             raise placement.PlacementError("placement_class_unsupported", job_class)
         return placement.Decision(placement.MAIN, "class not placeable"), 0
+    if reason := placement.main_only_reason(record_path, takeover=takeover, budget=config.settings.upload_budget_bytes,
+                                            check_upload=check_upload):
+        if server is not None:
+            raise placement.PlacementError("placement_requires_main", reason)
+        return placement.Decision(placement.MAIN, reason), 0
     if server is not None and server not in config.servers:
         raise placement.PlacementError("placement_server_ineligible", f"{server}: unknown")
 

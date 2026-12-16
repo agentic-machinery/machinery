@@ -2758,11 +2758,12 @@ def _admit_invocation(spec: TaskSpec, invocation: Invocation, record: dict) -> I
 
 
 def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, worktree: Path, run_dir: Path,
-                        peer_state: Path, blobs: Mapping[str, bytes]) -> int:
+                        peer_state: Path, blobs: Mapping[str, bytes],
+                        put_quota_bytes: int = placement.PlacementSettings.upload_budget_bytes) -> int:
     """Peer unit entry point. Build the provider launch from the verified upload."""
     from lu_machinery.dispatcher import checks, output_schema
 
-    request = placement.validate_request(blobs, task_id, run_nonce)
+    request = placement.validate_request(blobs, task_id, run_nonce, put_quota_bytes=put_quota_bytes)
     if (not run_dir.is_absolute() or run_dir.is_symlink() or not run_dir.is_dir()
             or not run_dir.is_relative_to(peer_state) or run_dir.is_relative_to(worktree)):
         raise placement.PlacementError("placement_run_directory_invalid")
@@ -2773,6 +2774,13 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
     state_dir = run_dir / ".task"
     state_dir.mkdir(mode=0o700)
     os.environ["LU_RUNTIME_TMP_BASE_ROOT"] = str(state_dir)
+    if staged := request.pop("staged_inputs", []):
+        root = state_dir / f"{task_id}.inputs"
+        root.mkdir(mode=0o700)
+        for entry in staged:
+            destination = root / entry["path"]
+            destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            agy_sandbox._write_private(destination, blobs[f"staged-input-{entry['index']}"], mode=0o400)
     options = request.pop("options")
     github_networks = tuple(options.pop("placement_github_networks").split())
     if request["agent"] == "agy":
@@ -2821,7 +2829,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
     try:
         if start is not None:
             scratch.start(record, spec.task_id)  # the provider's TMPDIR, before any provider CLI runs with it
-        invocation = _admit_invocation(spec, _build_invocation(spec), record)
+        invocation = _admit_invocation(spec, _build_invocation(spec, placed_tasks=state_dir), record)
         if start is None:
             if refusal := providers.read_only_refusal(spec.agent, invocation.env):
                 raise placement.PlacementError("placement_provider_boundary_refused", refusal)
@@ -2831,6 +2839,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                                               placement_networks=github_networks, placement_state=peer_state)
         else:
             invocation = _placed_write_invocation(invocation, worktree)
+        invocation.env.update(LU_TASKS_DIR=str(state_dir),
+                              LU_PLACED_LAUNCH=f"{task_id}:{placement.run_hash(task_id, run_nonce)}:{launch_number}")
         stdout_path = run_dir / "stdout"
         with (tempfile.TemporaryFile(dir=ensure_scratch_root()) as stdin, stdout_path.open("xb") as out,
               (run_dir / "stderr").open("xb") as err):
@@ -3150,7 +3160,7 @@ def _supervise_placed_provider(run: placement.PlacementRun, spec: TaskSpec, reco
             return
         if not run.prepare(record["placement_prepare"]):
             return
-        blobs = placement.launch_blobs(spec, record)
+        blobs = placement.launch_blobs(spec, record, budget=run.settings.upload_budget_bytes)
         placement.upload(run.hands, run.read()["h"], blobs, run.settings, cancelled=lambda: cancelled() or run.cancel_marked())
         if cancelled():
             run.cancel(record["run_nonce"])

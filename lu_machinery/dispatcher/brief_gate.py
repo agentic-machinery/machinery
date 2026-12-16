@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
 from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.config_layer import ConfigLayerError, load_config_data
-from lu_machinery.dispatcher import git, placement
+from lu_machinery.dispatcher import git
 from lu_machinery.guardrails.delegate_ownership import owned_path_matcher, sanitize_for_display
 from lu_machinery.review.model_catalog import REVIEW_SELECTION_PROFILES, VALID_RISKS
 from lu_machinery.review.security_paths import is_security_sensitive_change
@@ -140,8 +140,8 @@ def _inputs(result: Result, args: Namespace, record_path: Path, mounts: frozense
             relative = relative[:-1]
         if ref["root"] not in allowed or (relative and not _literal(relative)):
             result.refuse("brief_input_unreadable", "use a literal path under this task's .inputs directory")
-        elif getattr(args, "server", None) not in (None, placement.MAIN) or args.review_attempt:
-            result.refuse("brief_input_unreadable", "staged inputs require main and a non-isolated task")
+        elif args.review_attempt:
+            result.refuse("brief_input_unreadable", "staged inputs require a non-isolated task")
         elif not _readable(root, relative):
             result.refuse("brief_input_unreadable", relative or "empty or unavailable staging directory")
 

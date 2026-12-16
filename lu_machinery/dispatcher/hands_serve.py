@@ -815,7 +815,8 @@ class Host:
             os.environ[PRODUCT_ROOT_ENV] = str(primary)
             return worker.run_placed_provider(task_id=task_id, run_nonce=nonce, launch_number=n,
                                               worktree=run / "checkout", run_dir=launch / "out",
-                                              peer_state=self.root, blobs=blobs)
+                                              peer_state=self.root, blobs=blobs,
+                                              put_quota_bytes=self.settings.put_quota_bytes)
         except (Refusal, placement.PlacementError) as exc:
             self._exec_failed(h, n, f"hands_serve: {exc.code}")
         except OSError as exc:

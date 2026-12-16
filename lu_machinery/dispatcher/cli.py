@@ -253,7 +253,7 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument("--worktree", nargs="?", const="", help="Dispatch path (default: automatic)")
     dispatch.add_argument("--server", default=argparse.SUPPRESS, metavar="NAME",
                           help="Select a configured peer for eligible public work, e.g. --server review-peer. "
-                               "Use main for staged .inputs or workspace writes with --branch or --pr "
+                               "Use main for workspace writes with --branch or --pr "
                                "(default: placement policy, manual-only peers require a name)")
     dispatch.add_argument("--pr", type=int, help="Reviewed PR number, e.g. 42 (read-only requires --repo; default: none)")
     for flag in ("subject-seat", "subject-family"):
@@ -951,7 +951,13 @@ def _dispatch(args) -> int:
             else:
                 if (pr.get("headRefName"), pr.get("headRefOid")) != (args.branch, planned_write[2]):
                     report.refuse("brief_delivery_missing", "publish branch and start must match the open PR head")
-    report.require_valid()
+    try:
+        report.require_valid()
+    except ValueError as exc:
+        if (getattr(args, "server", None) not in (None, placement.MAIN) and not args.review_attempt
+                and any(code in {"brief_input_unreadable", "brief_path_invalid"} for code, _ in report.refusals)):
+            raise placement.PlacementError("placement_request_invalid", str(exc)) from exc
+        raise
     prompt = report.prompt.encode()
     with record_refusal(args, agent, StartRefusal.ACCOUNT):
         account_choice = choose_account(args, agent, "orchestrator" if orchestrator_requested else None)
@@ -1050,17 +1056,62 @@ def _dispatch(args) -> int:
             raise host_admission.Refused(f"❌ {pause_refusal}", 3, refusal_reason=RefusalReason.RELEASE_PAUSED)
     with record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.TURN_CHILD_CAP):
         host_admission.check_turn_child_cap(linkage)
+    prompt_path = _PromptPath(path.with_suffix(".prompt"))
+    prompt_path.content = prompt
+    fields = {name: getattr(args, name) for name in (
+        "model", "mode", "claude_account", "provider", "codex_account", "agy_account")}
+    if agent == "opencode":
+        from lu_machinery.dispatcher.providers import opencode
+
+        # The endpoint is explicit on the task record, the default included (#12376).
+        fields["provider"] = opencode.endpoint(fields["provider"])
+
+    @functools.cache
+    def launch_bindings() -> dict[str, str]:
+        bindings: dict[str, str] = {}
+        if bound_inputs:
+            bindings["inputs"] = json.dumps(bound_inputs, separators=(",", ":"), sort_keys=True)
+        review_findings_schema = False
+        if agent in {"codex", "agy", "claude"} and args.require_review_verdict:
+            from lu_machinery.review.review_contract import schema_path
+
+            review_findings_schema = schema_path(profile=args.review_profile, task=vars(args)) is not None
+        if review_findings_schema:
+            from lu_machinery.dispatcher.output_schema import bind_review_schema
+
+            bindings.update(bind_review_schema(args.output_schema, repo))
+        elif args.output_schema is not None:
+            from lu_machinery.dispatcher.output_schema import bind
+
+            bindings.update(bind(args.output_schema, repo))
+        return bindings
+
+    staged_digest: str | None = None
+
+    def check_upload(staged: dict[str, bytes]) -> None:
+        # The nonce is allocated with the hold. Price its fixed-width wire value before choosing a host.
+        nonlocal staged_digest
+        staged_digest = placement.inputs_digest(staged)
+        if report.staged_inputs and not staged:
+            raise placement.PlacementError("placement_request_invalid", "missing staged .inputs")
+        if not staged and not args.owned_path:
+            return
+        preview = {k: str(v) for k, v in vars(args).items() if v is not None and k in placement.PLACED_OPTIONS}
+        preview.update(launch_bindings())
+        probe = TaskSpec(task_id, agent, worktree=repo, prompt_file=prompt_path, final_file=path.with_suffix(".result"),
+                         options=preview, effort=args.effort, **fields)
+        record = dict(linkage, initiator=args.initiator, owned_paths=args.owned_path, repo=info["key"], run_nonce="0" * 32)
+        record.update(zip(("hard_timeout", "silence_timeout", "initial_response_timeout"), deadlines(vars(args)), strict=True))
+        placement.pack_launch(probe, record, staged, placement_config.settings.upload_budget_bytes)
+
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         github: str = active_slug(info)[0] if info.get("alternate_github") is not None else info.get("github", "")
         server = getattr(args, "server", None)
-        if report.staged_inputs and server is None:
-            server = placement.MAIN
         public = (info.get("visibility") or str(info.get("role", "")).partition("-")[0]) == "public"
         public = public and not info.get("private")
         if server not in (None, placement.MAIN) and not public:
             raise placement.PlacementError("placement_repo_private_unsupported")
-        # A write run is placeable for the agents the peer launches as main does; Ukrainian content needs Sources,
-        # which no peer has, and an orchestrator turn needs main's Monitor and Fleet Comms.
+        # Ukrainian work and orchestrator turns retain their existing main-only admission rules.
         writable = (args.mode == "workspace-write" and orchestrator is None and agent in placement.PLACED_WRITE_AGENTS
                     and not providers.is_ukrainian_content_task(vars(args)))
         from lu_machinery.dispatcher.providers.opencode import main_only_endpoint
@@ -1073,7 +1124,8 @@ def _dispatch(args) -> int:
         placement_config = placement.PlacementConfiguration.load()
         placement_decision, peer_limit = host_admission.plan_placement(
             server, config=placement_config, job_class=f"{agent}:{args.mode}", eligible=placeable, dry_run=args.dry_run,
-            record_path=path, takeover=args.mode == "workspace-write" and (args.branch is not None or args.pr is not None),
+            check_upload=check_upload, record_path=path,
+            takeover=args.mode == "workspace-write" and (args.branch is not None or args.pr is not None),
         )
         placed = placement_decision is not None and placement_decision.server != placement.MAIN
     # Absent unless given, so an omitted --read-path leaves every other route's advisory binding unchanged.
@@ -1275,8 +1327,6 @@ def _dispatch(args) -> int:
             prepare_placement = {"branch": branch, "origin_url": origin, "head": sha, "base": base_sha}
     if review_pr is not None and args.pinned_head:
         args.pinned_head = args.pinned_head.lower()
-    prompt_path = _PromptPath(path.with_suffix(".prompt"))
-    prompt_path.content = prompt
     options = {key: str(value) for key, value in vars(args).items()
                if value is not None and key not in {"prompt", "input", "read_path"}}
     turn_run_nonce = uuid.uuid4().hex if orchestrator is not None else None
@@ -1287,21 +1337,7 @@ def _dispatch(args) -> int:
     options.update(trace)
     if read_paths:
         options["read_paths"] = json.dumps(read_paths, separators=(",", ":"))
-    if bound_inputs:
-        options["inputs"] = json.dumps(bound_inputs, separators=(",", ":"), sort_keys=True)
-    review_findings_schema = False
-    if agent in {"codex", "agy", "claude"} and args.require_review_verdict:
-        from lu_machinery.review.review_contract import schema_path
-
-        review_findings_schema = schema_path(profile=args.review_profile, task=vars(args)) is not None
-    if review_findings_schema:
-        from lu_machinery.dispatcher.output_schema import bind_review_schema
-
-        options.update(bind_review_schema(args.output_schema, repo))
-    elif args.output_schema is not None:
-        from lu_machinery.dispatcher.output_schema import bind
-
-        options.update(bind(args.output_schema, repo))
+    options.update(launch_bindings())
     if options.get("output_schema_path") is not None:
         if agent == "agy":
             from lu_machinery.dispatcher.providers.agy import schema_argument
@@ -1311,13 +1347,6 @@ def _dispatch(args) -> int:
             from lu_machinery.dispatcher.providers.claude import schema_argument
 
             schema_argument(options)
-    fields = {name: getattr(args, name) for name in (
-        "model", "effort", "mode", "claude_account", "provider", "codex_account", "agy_account")}
-    if agent == "opencode":
-        from lu_machinery.dispatcher.providers import opencode
-
-        # The endpoint is explicit on the task record, the default included (#12376).
-        fields["provider"] = opencode.endpoint(fields["provider"])
     spec = TaskSpec(
         task_id,
         agent,
@@ -1325,6 +1354,7 @@ def _dispatch(args) -> int:
         prompt_file=prompt_path,
         final_file=path.with_suffix(".result"),
         options=options,
+        effort=args.effort,  # Main-only routes can set a default after placement.
         **fields,
     )
     # An endpoint without access or funds is refused before a worktree or slot is taken.
@@ -1618,6 +1648,7 @@ def _dispatch(args) -> int:
                         prefetched_refs = refs_box
             record = store.new_record(spec, info, branch, sha, vars(args), binding=binding, admission_hold=hold)
             if placed:
+                record["placement_staged_digest"] = staged_digest
                 record["placement_prepare"] = prepare_placement
                 record["placement_settings_file"] = placement_config.settings_file
             # A task dispatched from inside another task's run names that run, whose settlement then names it while

@@ -40,11 +40,13 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from subprocess import TimeoutExpired
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeGuard
 
 from lu_machinery.agent_runtime import agy_accounts
 from lu_machinery.common import json_depth
+from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
 from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
+from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.dispatcher import agy_sandbox, pool_selector, write_boundary
 from lu_machinery.dispatcher.store import TERMINAL, _record_artifact_directory
 from lu_machinery.orchestration.task_record_store import task_state_lock
@@ -507,25 +509,97 @@ class Decision:
         return asdict(self)
 
 
-def main_only_reason(record_path: Path, *, takeover: bool) -> str | None:
+# Each file costs a separate Hands put, including zero-byte files. Bound directory-only trees too.
+MAX_STAGED_FILES = 128
+_MAX_STAGED_DIRS = 256
+_MAX_STAGED_DEPTH = 32
+
+
+def _safe_relative(path: object, *, owned: bool = False) -> TypeGuard[str]:
+    if not isinstance(path, str) or not path or path != path.strip() or "\\" in path or ":" in path:
+        return False
+    if any(unicodedata.category(c) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for c in path):
+        return False
+    # Owned directory selectors conventionally end in one slash. Preserve the exact selector.
+    parts = (path.removesuffix("/") if owned else path).split("/")
+    return (not any(part in {"", ".", "..", ".git"} for part in parts)
+            and (owned or (len(parts) <= _MAX_STAGED_DEPTH and len(path.encode()) <= 3072
+                           and all(len(part.encode()) <= 255 for part in parts))))
+
+
+def _owned_paths(record: Mapping[str, Any]) -> list[str]:
+    paths = record.get("owned_paths", [])
+    if not isinstance(paths, list) or not all(_safe_relative(path, owned=True) for path in paths):
+        raise PlacementError("placement_request_invalid", "invalid owned_paths")
+    return paths
+
+
+def _staged_files(root: Path, budget: int) -> dict[str, bytes]:
+    """Read only this task's tree, anchored to open directories. Refuse the entire tree on any error."""
+    files: dict[str, bytes] = {}
+    directories = 0
+
+    def visit(fd: int, prefix: str) -> None:
+        nonlocal budget, directories
+        if not os.fstat(fd).st_mode & stat.S_IRUSR:
+            raise OSError("unreadable directory")
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                path = prefix + entry.name
+                if not _safe_relative(path):
+                    raise PlacementError("placement_request_invalid", "invalid .inputs path")
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    directories += 1
+                    if directories > _MAX_STAGED_DIRS:
+                        raise PlacementError("placement_request_invalid", ".inputs directory count exceeded")
+                    child = open_directory_component(fd, entry.name)
+                    try:
+                        visit(child, path + "/")
+                    finally:
+                        os.close(child)
+                    continue
+                if len(files) >= MAX_STAGED_FILES:
+                    raise PlacementError("placement_request_invalid", ".inputs file count exceeded")
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_mode & stat.S_IRUSR:
+                    raise PlacementError("placement_request_invalid", "unsafe or unreadable .inputs file")
+                with os.fdopen(safe_open_below(fd, entry.name, os.O_RDONLY), "rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if not os.path.samestat(info, opened) or opened.st_nlink != 1:
+                        raise OSError("input changed")
+                    if opened.st_size > budget:
+                        raise PlacementError("placement_request_invalid", ".inputs upload budget exceeded")
+                    data = stream.read(opened.st_size + 1)
+                    if len(data) != opened.st_size or os.fstat(stream.fileno()).st_ctime_ns != opened.st_ctime_ns:
+                        raise OSError("input changed")
+                    files[path] = data
+                    budget -= len(data)
+
+    try:
+        try:
+            fd = open_directory_component(None, str(root))
+        except FileNotFoundError:
+            return {}
+        try:
+            visit(fd, "")
+        finally:
+            os.close(fd)
+    except (OSError, ComponentOpenError) as exc:
+        raise PlacementError("placement_request_invalid", "cannot verify the .inputs directory on main") from exc
+    return files
+
+
+def main_only_reason(record_path: Path, *, takeover: bool, budget: int = PlacementSettings.upload_budget_bytes,
+                     check_upload: Callable[[dict[str, bytes]], None] | None = None) -> str | None:
     """Dependencies that launch_blobs and the live task's relay cannot provide on a peer."""
     if takeover:
         return "branch or PR takeover needs ownership and prior task records on main"
-    # The driver stages these before dispatch. Look only for an entry, never follow a link or read contents.
     try:
-        fd = os.open(record_path.with_suffix(".inputs"), os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        return None
-    except OSError:
-        return "cannot verify the .inputs directory on main"
-    try:
-        with os.scandir(fd) as entries:
-            if next(entries, None) is not None:
-                return "staged .inputs are available only on main"
-    except OSError:
-        return "cannot verify the .inputs directory on main"
-    finally:
-        os.close(fd)
+        staged = _staged_files(record_path.with_suffix(".inputs"), budget)
+        if check_upload is not None:
+            check_upload(staged)
+    except PlacementError as exc:
+        return str(exc)
     return None
 
 
@@ -788,7 +862,16 @@ def input_manifest_digest(hashes: Mapping[str, str]) -> str:
     return _sha256(json.dumps(dict(hashes), sort_keys=True, separators=(",", ":")).encode())
 
 
-def launch_blobs(spec, record: Mapping[str, Any]) -> dict[str, bytes]:
+def launch_blobs(spec, record: Mapping[str, Any], *,
+                 budget: int = PlacementSettings.upload_budget_bytes) -> dict[str, bytes]:
+    staged = _staged_files(spec.prompt_file.with_name(f"{spec.task_id}.inputs"), budget)
+    if "placement_staged_digest" in record and record["placement_staged_digest"] != inputs_digest(staged):
+        raise PlacementError("placement_request_invalid", ".inputs changed after admission")
+    return pack_launch(spec, record, staged, budget)
+
+
+def pack_launch(spec, record: Mapping[str, Any], staged: dict[str, bytes], budget: int) -> dict[str, bytes]:
+    """Use the same wire representation to price the upload at admission and to launch it."""
     target = write_boundary._final_delivery(dict(record), spec.task_id, record["run_nonce"])
     request = {name: getattr(spec, name) for name in (
         "task_id", "mode", "agent", "model", "effort", "provider", "claude_account", "codex_account",
@@ -818,24 +901,66 @@ def launch_blobs(spec, record: Mapping[str, Any]) -> dict[str, bytes]:
                 raise PlacementError("placement_agy_inputs_invalid") from exc
         request["agy_inputs"] = agy_sandbox._input_proof(items)
         blobs.update({f"agy-input-{item['index']}": item["data"] for item in items})
+    if paths := _owned_paths(record):
+        request["owned_paths"] = paths
+    if staged:
+        manifest = []
+        for index, (path, data) in enumerate(sorted(staged.items())):
+            manifest.append(dict(index=index, path=path, bytes=len(data), sha256=_sha256(data)))
+            blobs[f"staged-input-{index}"] = data
+        request["staged_inputs"] = manifest
     blobs["spec"] = json.dumps(request, allow_nan=False).encode()
     if schema := spec.options.get("output_schema_path"):
         data = Path(schema).read_bytes()
         if _sha256(data) != spec.options.get("output_schema_sha256"):
             raise PlacementError("placement_output_schema_changed")
         blobs["output-schema"] = data
+    if sum(map(len, blobs.values())) > budget:
+        raise PlacementError("placement_request_invalid", ".inputs and launch data exceed upload budget")
     return blobs
 
 
-def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str) -> dict:
+def _validate_staged(request: dict, blobs: Mapping[str, bytes], extra: set[str]) -> None:
+    manifest = request.get("staged_inputs", [])
+    if not isinstance(manifest, list) or len(manifest) > MAX_STAGED_FILES:
+        raise PlacementError("placement_request_invalid", "invalid staged_inputs")
+    paths: set[str] = set()
+    dirs: set[str] = set()
+    for index, item in enumerate(manifest):
+        name = f"staged-input-{index}"
+        data = blobs.get(name)
+        if (not isinstance(item, dict) or not isinstance(data, bytes)
+                or type(item.get("index")) is not int or type(item.get("bytes")) is not int
+                or not _safe_relative(path := item.get("path"))
+                or item != {"index": index, "path": path, "bytes": len(data), "sha256": _sha256(data)}):
+            raise PlacementError("placement_request_invalid", "invalid staged input")
+        paths.add(path)
+        dirs.update(str(parent) for parent in Path(path).parents if parent != Path("."))
+        extra.remove(name)
+    if len(paths) != len(manifest) or paths & dirs or len(dirs) > _MAX_STAGED_DIRS:
+        raise PlacementError("placement_request_invalid", "conflicting or excessive staged paths")
+
+
+def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
+                     put_quota_bytes: int = PlacementSettings.upload_budget_bytes) -> dict:
     _check_identity(task_id, nonce)
     if not {"spec", "prompt"} <= blobs.keys():
         raise PlacementError("placement_request_invalid", "missing input blobs")
-    request = _load_json(blobs["spec"], "request_invalid")
+    if any(not isinstance(data, bytes) for data in blobs.values()) or sum(map(len, blobs.values())) > put_quota_bytes:
+        raise PlacementError("placement_request_invalid", "invalid input data or quota exceeded")
+    try:
+        request = json_depth.loads(blobs["spec"].decode("utf-8"), max_depth=_JSON_MAX_DEPTH)
+    except (ValueError, RecursionError) as exc:
+        raise PlacementError("placement_request_invalid", "invalid input document") from exc
+    if not isinstance(request, dict):
+        raise PlacementError("placement_request_invalid")
     required = {"version", "task_id", "run_nonce", "mode", "agent", "model", "effort", "provider", "claude_account",
                 "codex_account", "recipient", "options", "hard_timeout", "silence_timeout", "initial_response_timeout"}
     extra = set(blobs) - {"spec", "prompt", "output-schema"}
-    if isinstance(request, dict) and request.get("agent") == "agy":
+    required.update(request.keys() & {"owned_paths", "staged_inputs"})
+    _owned_paths(request)
+    _validate_staged(request, blobs, extra)
+    if request.get("agent") == "agy":
         required.update(("agy_account", "agy_inputs"))
         proof = request.get("agy_inputs")
         if (request.get("agy_account") not in agy_accounts.AGY_ACCOUNT_LABELS
@@ -852,7 +977,7 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str) -> di
             extra.remove(name)
     if extra:
         raise PlacementError("placement_request_invalid", "unexpected input blobs")
-    if (not isinstance(request, dict) or set(request) != required
+    if (set(request) != required
             or type(request["version"]) is not int or request["version"] != 1
             or request["task_id"] != task_id or request["run_nonce"] != nonce or request["mode"] not in PLACED_MODES
             or not isinstance(request["agent"], str) or request["agent"] not in PLACED_AGENTS
