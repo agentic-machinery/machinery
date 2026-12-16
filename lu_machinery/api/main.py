@@ -169,7 +169,6 @@ from .worktrees_router import router as worktrees_router
 os.environ.setdefault("GIT_OPTIONAL_LOCKS", "0")
 
 core_router = APIRouter()
-_ORIG_COMPUTE_ROUTING_BUDGET = state_api.compute_routing_budget
 
 
 def _initialize_epics_store(store: Any) -> None:
@@ -1149,25 +1148,13 @@ def _collect_delegate_orient_data(ctx: MonitorContext | None = None) -> dict:
 
 def _collect_capacity_orient_data(ctx: MonitorContext | None = None) -> dict:
     resolved_ctx = resolve_context(ctx)
-    budget: dict[str, Any] | None = None
-    if state_api.compute_routing_budget is _ORIG_COMPUTE_ROUTING_BUDGET:
-        stored = cache_get_stored(state_api._ctx_cache_key(resolved_ctx, "routing-budget", "dispatch", 0))
-        if (
-            stored is not None
-            and stored[1] < state_api.ROUTING_BUDGET_TTL_S
-            and isinstance(stored[0], tuple)
-            and len(stored[0]) == 2
-            and isinstance(stored[0][1], dict)
-        ):
-            budget = stored[0][1]
-    if budget is None:
-        budget = state_api.compute_routing_budget(
-            budget_config_path=machinery_path("config/agent_budgets.yaml"),
-            tasks_dir=resolved_ctx.roots.batch_state_dir / "tasks",
-            project_root=resolved_ctx.roots.project_root,
-            curriculum_root=resolved_ctx.roots.curriculum_root,
-            batch_state_dir=resolved_ctx.roots.batch_state_dir,
-        )
+    budget = state_api.compute_routing_budget(
+        budget_config_path=machinery_path("config/agent_budgets.yaml"),
+        tasks_dir=resolved_ctx.roots.batch_state_dir / "tasks",
+        project_root=resolved_ctx.roots.project_root,
+        curriculum_root=resolved_ctx.roots.curriculum_root,
+        batch_state_dir=resolved_ctx.roots.batch_state_dir,
+    )
     lanes_summary = {}
     agents = budget.get("agents", {})
     in_flight = budget.get("in_flight", {})
@@ -1900,15 +1887,30 @@ def _cap_lean_orient(response: dict[str, Any]) -> dict[str, Any]:
     if size(response) <= PACKET_MAX_BYTES:
         return response
     omitted: list[str] = []
+    existing_bound = response.get("orientation_bound")
+    if isinstance(existing_bound, dict):
+        existing_omitted = existing_bound.get("omitted")
+        if isinstance(existing_omitted, dict) and isinstance(existing_omitted.get("locators"), list):
+            for locator in existing_omitted["locators"]:
+                if isinstance(locator, str) and locator not in omitted:
+                    omitted.append(locator)
     bound: dict[str, Any] = {
         "max_bytes": PACKET_MAX_BYTES,
         "complete": False,
-        "omitted": {"count": 0, "locators": omitted},
+        "omitted": {"count": len(omitted), "locators": omitted},
     }
     response["orientation_bound"] = bound
-    candidates = [(response, key) for key in response if key not in protected]
+    candidates = [
+        (response, key)
+        for key in response
+        if key not in protected and not (isinstance(response[key], dict) and response[key].get("omitted") is True)
+    ]
     meta = response.get("meta", {})
-    candidates.extend((meta, key) for key in meta)
+    candidates.extend(
+        (meta, key)
+        for key in meta
+        if not (isinstance(meta[key], dict) and meta[key].get("omitted") is True)
+    )
     while size(response) > PACKET_MAX_BYTES:
         if not candidates:
             break

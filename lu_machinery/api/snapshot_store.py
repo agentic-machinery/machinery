@@ -45,7 +45,7 @@ from lu_machinery.orchestration.fleet_repos import (
     load_fleet_repos,
     resolve_active_fleet_repo,
 )
-from lu_machinery.orientation_packet import PACKET_MAX_BYTES
+from lu_machinery.orientation_packet import PACKET_MAX_BYTES, json_bytes
 
 if TYPE_CHECKING:
     from lu_machinery.api.state_helpers import PeriodicSnapshot
@@ -1770,11 +1770,11 @@ def _apply_dynamic_aging(
             data["_telemetry"] = telemetry_payload
         else:
             data.pop("_telemetry", None)
-        body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        body = json_bytes(data)
         cap_fn = options.get("cap_lean_orient")
         if options.get("orient_lean") and telemetry_enabled and callable(cap_fn) and len(body) > PACKET_MAX_BYTES:
             data = cap_fn(data)
-            body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+            body = json_bytes(data)
         return body, compute_etag(body), is_stale
 
     return record.body, record.etag, False

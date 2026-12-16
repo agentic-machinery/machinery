@@ -756,6 +756,46 @@ def test_orient_snapshot_session_telemetry_and_stale_aging(
         assert stale.headers.get("X-Snapshot-State") == "stale"
         assert stale.json()["meta"]["git"]["stale"] is True
 
+    # Lean orient with non-ASCII text + prior orientation_bound + injected _telemetry stays within PACKET_MAX_BYTES
+    # in UTF-8 wire bytes (no ASCII-escaping inflation) and preserves prior omitted locators.
+    from lu_machinery.orientation_packet import PACKET_MAX_BYTES, json_bytes
+
+    heavy_lean = {
+        "generated_at": "2026-12-16T04:00:00Z",
+        "git": {"branch": "main", "note": "Україна — " * 800},
+        "issues": {"omitted": True, "locator": "GET /api/orient?sections=issues", "bytes": 4096},
+        "orientation_bound": {
+            "max_bytes": PACKET_MAX_BYTES,
+            "complete": False,
+            "omitted": {"count": 1, "locators": ["GET /api/orient?sections=issues"]},
+        },
+        "meta": {"git": {"ok": True, "stale": False}},
+    }
+    assert len(json_bytes(heavy_lean)) <= PACKET_MAX_BYTES
+    writer3 = SnapshotStoreWriter(db)
+    writer3.write_snapshot(
+        key="orient:lean",
+        status_code=200,
+        content_type="application/json",
+        body=json_bytes(heavy_lean),
+        collected_at=now - 5.0,
+        stale_after_s=SNAPSHOT_SPECS_BY_KEY["orient:lean"].stale_after_s,
+    )
+    writer3.close()
+    monkeypatch.setenv("LEARN_UKRAINIAN_TELEMETRY_FOOTER", "1")
+    monkeypatch.setattr(
+        telemetry_response,
+        "build_telemetry_payload",
+        lambda session_id=None, **_kw: {"session_seen": session_id, "pad": "x" * 1600},
+    )
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        capped = client.get("/api/orient?lean=true&session=cccc3333-3333-3333-3333-333333333333")
+        assert capped.status_code == 200
+        assert len(capped.content) <= PACKET_MAX_BYTES
+        payload = capped.json()
+        assert "GET /api/orient?sections=issues" in payload["orientation_bound"]["omitted"]["locators"]
+        assert "GET /api/orient?sections=git" in payload["orientation_bound"]["omitted"]["locators"]
+
 
 def test_telemetry_errors_hours_steps_and_outside_fallthrough(tmp_path: Path) -> None:
     """Defect class: /api/telemetry/v1/errors missing page hour steps or mishandling values outside those steps."""

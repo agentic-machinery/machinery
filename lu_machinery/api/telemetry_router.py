@@ -51,7 +51,11 @@ from .opsec_sanitize import sanitize_text
 from .project_state_router import BodyTooLargeError, read_json_body_bounded
 from .repository_authority import _release_identity
 from .runtime_router import local_body_read_access_refusal, local_body_read_refusal_response
-from .snapshot_store import is_snapshot_serve_mode, read_periodic_snapshot_in_snapshot_mode
+from .snapshot_store import (
+    compute_registry_visibility_digest,
+    is_snapshot_serve_mode,
+    read_periodic_snapshot_in_snapshot_mode,
+)
 from .state_helpers import (
     SWR_DORMANT_READ_WAIT_S,
     PeriodicSnapshot,
@@ -327,9 +331,11 @@ _NO_STORE = {"Cache-Control": "no-store"}
 _query_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="telemetry-query")
 _REVISION_TTL_S = 60.0
 _revision_cache: dict[str, tuple[float, str | None]] = {}
+_WaveReadKey = tuple[Path, str, str | None]
 _wave_read_lock = threading.Lock()
 _wave_read_depths: dict[str, int] = {}
-_wave_reads: dict[tuple[Path, str], telemetry_query._Read] = {}
+_wave_reads: dict[_WaveReadKey, tuple[telemetry_query._Read, float]] = {}
+_wave_read_inflight: dict[_WaveReadKey, threading.Event] = {}
 
 
 @contextmanager
@@ -353,6 +359,19 @@ def reuse_wave_reads(caller_scope: str | None = None) -> Iterator[None]:
                     _wave_read_depths[scope] = remaining
 
 
+def wave_read_loaded_at(caller_scope: str, *, vis_digest: str | None = None) -> float | None:
+    """Earliest load timestamp for an active wave-cached read in ``caller_scope``, if any."""
+    with _wave_read_lock:
+        if _wave_read_depths.get(caller_scope, 0) == 0:
+            return None
+        timestamps = [
+            loaded_at
+            for (_, scope, digest), (_, loaded_at) in _wave_reads.items()
+            if scope == caller_scope and (vis_digest is None or digest == vis_digest)
+        ]
+    return min(timestamps) if timestamps else None
+
+
 def _open_read_for_query(
     batch_state: Path,
     caller: telemetry_query.Caller,
@@ -360,19 +379,46 @@ def _open_read_for_query(
 ) -> telemetry_query._Read:
     if host_id is not None:
         return telemetry_query.open_read(batch_state, caller, host_id=host_id)
-    key = (batch_state, caller.name)
-    with _wave_read_lock:
-        if _wave_read_depths.get(caller.name, 0) == 0:
-            return telemetry_query.open_read(batch_state, caller, host_id=None)
-        cached = _wave_reads.get(key)
-        if cached is not None:
-            return cached
+    while True:
+        with _wave_read_lock:
+            if _wave_read_depths.get(caller.name, 0) == 0:
+                return telemetry_query.open_read(batch_state, caller, host_id=None)
+        vis_digest: str | None = None
+        if caller.name == telemetry_query.PUBLIC_CALLER.name:
+            # Compute the registry digest BEFORE reading so any mid-wave visibility change
+            # misses the cache and forces a freshly classified public read.
+            vis_digest = compute_registry_visibility_digest()
+            if vis_digest is None:
+                return telemetry_query.open_read(batch_state, caller, host_id=None)
+        key: _WaveReadKey = (batch_state, caller.name, vis_digest)
+        with _wave_read_lock:
+            if _wave_read_depths.get(caller.name, 0) == 0:
+                return telemetry_query.open_read(batch_state, caller, host_id=None)
+            cached = _wave_reads.get(key)
+            if cached is not None:
+                return cached[0]
+            waiter = _wave_read_inflight.get(key)
+            if waiter is None:
+                event = threading.Event()
+                _wave_read_inflight[key] = event
+                break
+        # Wait outside the global lock so other scopes/keys are never serialized behind disk I/O.
+        waiter.wait()
+    try:
+        loaded_at = time.time()
         read = telemetry_query.open_read(batch_state, caller, host_id=None)
         _ = read.all_events
         _ = read.events
         _ = read.stage_events
-        _wave_reads[key] = read
+        digest_stable = vis_digest is None or compute_registry_visibility_digest() == vis_digest
+        with _wave_read_lock:
+            if digest_stable and _wave_read_depths.get(caller.name, 0) > 0:
+                _wave_reads[key] = (read, loaded_at)
         return read
+    finally:
+        with _wave_read_lock:
+            _wave_read_inflight.pop(key, None)
+        event.set()
 
 
 def _caller(request: Request) -> telemetry_query.Caller:
