@@ -150,7 +150,6 @@ from .state_helpers import (
     Demand,
     PeriodicSnapshot,
     cache_get,
-    cache_get_stored,
     cache_invalidate,
     cache_set,
     ctx_cache_scope,
