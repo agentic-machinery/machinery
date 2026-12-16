@@ -1403,3 +1403,30 @@ def test_acp_health_cannot_mutate_the_shared_dispatch_budget(tmp_path, monkeypat
     assert loads == ["dispatch"]
     assert acp == {"transport": "acp", "agents": {"codex": {"eligible": False}}}
     assert dispatch == {"transport": "dispatch", "agents": {"codex": {"eligible": True}}}
+
+
+def test_one_unreadable_task_cannot_hide_healthy_siblings_or_mask_missing_directory(tmp_path):
+    """Distinguish a single rejected entry from a failed directory scan in both routing consumers."""
+    import os
+
+    from lu_machinery.api import lane_health, state_router
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+
+    root = tmp_path / "tasks"
+    index = CollectorTaskIndex(root, snapshot_collector._project_task)
+    root.mkdir()
+    (root / "live.json").write_text(json.dumps({
+        "task_id": "live", "agent": "codex", "status": "running", "pid": os.getpid(),
+        "started_at": datetime.now(UTC).isoformat(),
+    }))
+    (root / "rejected.json").symlink_to(tmp_path / "outside")
+    with CollectorTaskBatch(index).use():
+        assert lane_health.scan_lane_health(root).observed
+        assert state_router._in_flight_by_agent(root)["codex"] == 1
+
+    root.rename(tmp_path / "moved")
+    generation = []
+    with CollectorTaskBatch(index).use():
+        assert not lane_health.scan_lane_health(root).observed
+        assert state_router._in_flight_by_agent(root, task_generation=generation) is None
+        assert generation == ["missing"]

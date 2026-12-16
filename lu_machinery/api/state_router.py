@@ -484,7 +484,10 @@ def _in_flight_by_agent(
             try:
                 batch = collector_task_batch(tasks_dir)
                 if batch is not None:
-                    if batch.directories()[tasks_dir].failures:
+                    error = batch.directories()[tasks_dir].failures.get(tasks_dir)
+                    if isinstance(error, FileNotFoundError):
+                        raise FileNotFoundError(tasks_dir)
+                    if error is not None:
                         return None
                 else:
                     with os.scandir(tasks_dir):

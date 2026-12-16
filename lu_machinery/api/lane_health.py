@@ -367,9 +367,9 @@ def scan_lane_health(
         # first so a failed scan cannot be reported as observed idle/healthy.
         batch = collector_task_batch(tasks_path)
         if batch is not None:
-            for listing in batch.directories().values():
-                if listing.failures:
-                    raise OSError("task inventory incomplete")
+            for directory, listing in batch.directories().items():
+                if directory in listing.failures:
+                    raise OSError("task directory unreadable")
         else:
             for directory in (tasks_path, tasks_path / ARCHIVE_DIR_NAME):
                 if directory == tasks_path or directory.exists():
