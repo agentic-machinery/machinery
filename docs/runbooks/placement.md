@@ -21,12 +21,23 @@ worker reservation.
 
 Automatic placement keeps workspace writes with `--branch` or `--pr` on main.
 Taking over a branch needs ownership and earlier task records. A read-only review
-can still name its branch and PR. Stage files before dispatch. A nonempty
-`<task-id>.inputs` directory also requires main, as does a staging directory that
-cannot be checked safely. An explicit peer request fails with
-`placement_requires_main` and the reason. An empty directory leaves placement
-unchanged. The upload carries the prompt, output schema and bound AGY `--input`
-files. The peer builds the rules, launch prompt and Codex schema locally.
+can still name its branch and PR.
+
+For eligible public work, stage files before dispatch in the task store under
+`<task-id>.inputs/`. Refer to them in the brief as
+`$LU_TASKS_DIR/<task-id>.inputs/path`. On the peer, this variable and the dispatch
+context point to this launch's private directory. A write worker can read its
+original owned paths in `$LU_TASKS_DIR/task.json`. The relay still supplies the
+authoritative scope and later grants for the commit and push checks.
+
+Placement accepts up to 128 readable, single-link regular files and 256 directories.
+Use normalized relative paths up to 32 components and 3072 UTF-8 bytes. Links,
+special files, unsafe names and unreadable entries keep the task on main. The
+upload budget covers all files, the prompt, specification, manifest, output schema
+and bound AGY inputs together. An unsafe or oversized tree makes an explicit peer
+request fail with `placement_requires_main`. An empty directory leaves placement
+unchanged. A change to staged files after admission stops the launch. The peer
+checks each file's size and digest before exposing read-only copies.
 
 The peer reports CPU available after one-minute load and available memory. Placement
 checks these against the configured class reserves, accounting for the runner memory

@@ -29,6 +29,86 @@ KEY = f"dispatch-final:{TASK}:{NONCE}"
 SPEC = {"branch": "review/x", "origin_url": "https://github.com/org/repo.git", "head": "a" * 40, "base": "b" * 40}
 
 
+@pytest.fixture
+def launch(tmp_path, monkeypatch):
+    from lu_machinery.dispatcher.types import TaskSpec
+
+    monkeypatch.setattr(pl.write_boundary, "github_networks", lambda: ("192.0.2.0/24",))
+    prompt = tmp_path / f"{TASK}.prompt"
+    prompt.write_bytes(b"Read the input")
+    spec = TaskSpec(TASK, "codex", "model", "high", "workspace-write", tmp_path, prompt, tmp_path / "final")
+    record = dict(run_nonce=NONCE, hard_timeout=120, silence_timeout=60, initial_response_timeout=10)
+    return spec, record
+
+
+def test_empty_launch_keeps_original_wire_fields_and_budget_charges_all_blobs(launch):
+    spec, record = launch
+    original = pl.launch_blobs(spec, record)
+    assert set(original) == {"prompt", "spec"}
+    assert not {"owned_paths", "staged_inputs"} & pl.validate_request(original, TASK, NONCE).keys()
+    schema = spec.prompt_file.with_suffix(".schema")
+    schema.write_bytes(b"{}")
+    spec.options.update(output_schema_path=str(schema), output_schema_sha256=pl._sha256(b"{}"))
+    root = spec.prompt_file.with_suffix(".inputs")
+    root.mkdir()
+    (root / "zero").touch()
+    blobs = pl.launch_blobs(spec, record)
+    size = sum(map(len, blobs.values()))
+    assert pl.launch_blobs(spec, record, budget=size) == blobs
+    assert pl.validate_request(blobs, TASK, NONCE, put_quota_bytes=size)["staged_inputs"][0]["bytes"] == 0
+    with pytest.raises(pl.PlacementError, match="upload budget"):
+        pl.launch_blobs(spec, record, budget=size - 1)
+    with pytest.raises(pl.PlacementError, match="placement_request_invalid"):
+        pl.validate_request(blobs, TASK, NONCE, put_quota_bytes=size - 1)
+
+
+def test_manifest_and_owned_scope_reject_unsafe_names_on_both_ends(launch):
+    spec, record = launch
+    root = spec.prompt_file.with_suffix(".inputs")
+    root.mkdir()
+    (root / "safe").write_bytes(b"abc")
+    blobs = pl.launch_blobs(spec, {**record, "owned_paths": ["docs/", "example.py"]})
+    request = pl.validate_request(blobs, TASK, NONCE)
+    assert request["owned_paths"] == ["docs/", "example.py"]
+    entry, = request["staged_inputs"]
+    for path in ("", ".", "./x", "a//b", "a/../x", "/x", ".git/config", "a/.git/x", "a\\b", "C:/x",
+                 "bad\0", "bad\nx", "bad\u202e", "bad\u2028", "bad\udc80", 1, None):
+        with pytest.raises(pl.PlacementError, match="invalid owned_paths"):
+            pl.launch_blobs(spec, {**record, "owned_paths": [path]})
+        for change in ({"owned_paths": [path]}, {"staged_inputs": [{**entry, "path": path}]}):
+            with pytest.raises(pl.PlacementError, match="placement_request_invalid"):
+                pl.validate_request({**blobs, "spec": json.dumps({**request, **change}).encode()}, TASK, NONCE)
+
+
+def test_manifest_tampering_refused_before_creating_peer_state(launch, tmp_path):
+    from lu_machinery.dispatcher import worker
+
+    spec, record = launch
+    root = spec.prompt_file.with_suffix(".inputs")
+    root.mkdir()
+    (root / "a").write_bytes(b"x")
+    (root / "b").write_bytes(b"y")
+    blobs = pl.launch_blobs(spec, record)
+    request = pl.validate_request(blobs, TASK, NONCE)
+    a, b = request["staged_inputs"]
+    out = tmp_path / "out"
+    out.mkdir()
+    bad = [{**blobs, "staged-input-1": b"x"}, {**blobs, "staged-input-2": b""},
+           {k: v for k, v in blobs.items() if k != "staged-input-0"}, {**blobs, "spec": b"{"}]
+    for change in ({"index": False}, {"index": 1}, {"bytes": True}, {"bytes": 0}, {"sha256": "0" * 64},
+                   {"path": "b"}, {"path": "b/sub"}, {"extra": True}):
+        bad.append({**blobs, "spec": json.dumps({**request, "staged_inputs": [{**a, **change}, b]}).encode()})
+    for change in ({"staged_inputs": None}, {"staged_inputs": [a] * (pl.MAX_STAGED_FILES + 1)}, {"owned_paths": "a"}):
+        bad.append({**blobs, "spec": json.dumps({**request, **change}).encode()})
+    for changed in bad:
+        assert pl.inputs_digest(changed) != pl.inputs_digest(blobs)
+        with pytest.raises(pl.PlacementError) as error:
+            worker.run_placed_provider(task_id=TASK, run_nonce=NONCE, launch_number=1, worktree=tmp_path / "repo",
+                                       run_dir=out, peer_state=tmp_path, blobs=changed)
+        assert error.value.code == "placement_request_invalid"
+        assert not (out / ".task").exists()
+
+
 class FakeClock(pl.Clock):
     def __init__(self) -> None:
         self.t = 1000.0

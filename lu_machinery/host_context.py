@@ -376,9 +376,28 @@ def _state_assertions(root: Path) -> dict[str, Path]:
     }
 
 
+def _placed_task_view(expected: Path | str | None, env: Mapping[str, str]) -> bool:
+    """A provider's private input view never redirects the authoritative host task store."""
+    task = env.get("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "")
+    launch = env.get("LU_PLACED_LAUNCH", "")
+    match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]{0,127}):([a-f0-9]{24}):([1-9][0-9]*)", launch)
+    if not isinstance(expected, Path) or not match or match[1] != task:
+        return False
+    run = expected.parent.parent / "hands" / "runs" / match[2]
+    view = run / "launches" / match[3] / "out" / ".task"
+    if env.get("LU_TASKS_DIR") != str(view) or env.get("LU_PLACED_WORKTREE", str(run / "checkout")) != str(run / "checkout"):
+        return False
+    try:
+        return view.resolve(strict=True) == view and view.is_dir()
+    except (OSError, RuntimeError):
+        return False
+
+
 def _check_assertions(assertions: Mapping[str, Path | str | None], env: Mapping[str, str]) -> None:
     for name, expected in assertions.items():
         if name in env and (expected is None or env[name] != str(expected)):
+            if name == "LU_TASKS_DIR" and _placed_task_view(expected, env):
+                continue
             raise HostContextError("legacy_conflict", f"{name} disagrees with host context")
 
 

@@ -626,6 +626,9 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
             or (name in _BOUND_ROOTS and invocation.env.get(name) != host_source.get(name))
             # The supervisor's AGY binding: the canary proves each bound account's login absent (_view_probes).
             or (name in _HOST_EMPTY_IS_SET and name in host_source and name not in invocation.env)}
+    if placement_launch is not None:
+        # The launcher checks the host binding before it masks peer data. Only the provider gets the private view.
+        host["LU_TASKS_DIR"] = host_source.get("LU_TASKS_DIR", "")
     # The launcher starts with the provider's environment. Its own GitHub reads (the published address ranges, the
     # github-read relay) use the dispatcher's gh login, never gh under a provider's private config root, where it
     # reads anonymously and the client refuses it below the landing reserve. No GH_* variable reaches the provider.
@@ -2145,6 +2148,7 @@ class _Boundary:
             own = [path for path in (state_dir / "final.rules-core", state_dir / "final.launch-prompt",
                                      state_dir / "output-schema.json",
                                      state_dir / ".codex-schemas" / f"{self.args.task_id}.json") if path.is_file()]
+            own.extend(path for path in task_reads(self.args.task_id, root=state_dir) if path.is_dir())
         base_masks, base_restores = [*_MASKED_ROOTS, *data, home], [*toolchain, *checkouts]
         context_path = Path(os.environ.get(host_context.CONTEXT_ENV, str(host_context.DEFAULT_PATH)))
         sensitive = _private_state(checkouts)

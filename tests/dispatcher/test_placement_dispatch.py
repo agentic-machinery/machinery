@@ -111,6 +111,8 @@ class Hands(placement.InProcessHands):
             assert "--task-artifacts" not in argv and "--sources-mcp" not in argv
             assert stdin.read() == blobs["prompt"]
             receipt = Path(argv[argv.index("--receipt") + 1])
+            self.worker_tasks = Path(env["LU_TASKS_DIR"])
+            assert self.worker_tasks == receipt.parent
             record = json.loads(receipt.with_name("task.json").read_bytes())
             assert (record["task_id"], record["run_nonce"], record["parent_task_id"]) == (task, nonce, "claude-cto")
             self.write_outputs(receipt, record, n)
@@ -128,7 +130,7 @@ class Hands(placement.InProcessHands):
             (shims / "git").write_text("#!/bin/sh\n")
             (shims / "git").chmod(0o755)
             monkeypatch.setenv(peer_relay.RELAY_ENV, "main-fleet")
-            monkeypatch.setattr(worker, "_build_invocation", lambda spec: Invocation(
+            monkeypatch.setattr(worker, "_build_invocation", lambda spec, *, placed_tasks: Invocation(
                 [sys.executable, *([] if self.write is None else [str(spec.final_file)])],
                 spec.prompt_file.read_bytes(), {"PATH": str(shims)}, spec.final_file))
             monkeypatch.setattr(worker.providers, "read_only_refusal", lambda *_: None)
@@ -349,9 +351,10 @@ def test_peer_shortfall_cannot_be_covered_by_idle_main(world, monkeypatch, resou
     assert code == 2 and "does_not_fit" in output.err
 
 
-@pytest.mark.parametrize("case", ["branch", "pr", "inputs", "write-inputs", "symlink", "not-directory"])
+@pytest.mark.parametrize("case", ["branch", "pr", "fifo", "write-inputs", "symlink", "not-directory", "link", "hardlink", "unreadable",
+                                "traversal", "count", "budget", "control"])
 def test_main_only_dependencies_never_reach_a_peer(world, local_origin, case):
-    """Automatic placement strands takeovers or staged files. A forced peer must explain the dependency."""
+    """Automatic placement must keep takeovers and unsafe staged files on main. A forced peer must explain the dependency."""
     world.enable(("codex:read-only", "codex:workspace-write"), weight="normal")
     args = ["--dry-run"]
     if case in {"branch", "pr", "write-inputs"}:
@@ -368,7 +371,31 @@ def test_main_only_dependencies_never_reach_a_peer(world, local_origin, case):
             inputs.touch()
         else:
             inputs.mkdir()
+            leaf = inputs / "file"
             (inputs / ".hidden").write_text("staged")
+            if case == "fifo":
+                os.mkfifo(leaf)
+            elif case == "link":
+                leaf.symlink_to(inputs, target_is_directory=True)
+            elif case == "hardlink":
+                leaf.hardlink_to(inputs / ".hidden")
+            elif case == "unreadable":
+                leaf.touch(mode=0)
+            elif case == "traversal":
+                (inputs / ".git").mkdir()
+            elif case == "count":
+                for index in range(placement.MAX_STAGED_FILES):
+                    (inputs / str(index)).touch()
+            elif case == "budget":
+                config = Path(os.environ[placement.SETTINGS_ENV])
+                settings = json.loads(config.read_bytes())
+                settings["settings"]["upload_budget_bytes"] = 2048
+                config.write_text(json.dumps(settings))
+                leaf.write_bytes(b"a" * 1900)  # Files alone fit. The prompt, spec and manifest do not.
+            elif case == "control":
+                (inputs / "bad\u202e").touch()
+            else:
+                leaf.symlink_to(inputs / ".hidden")
         reason = ".inputs"
     code, output = world.dispatch(*args)
     assert code == 0, output.err
@@ -376,6 +403,50 @@ def test_main_only_dependencies_never_reach_a_peer(world, local_origin, case):
     code, output = world.dispatch(*args, "--server", PEER)
     assert code == 2 and "placement_requires_main" in output.err and reason in output.err, output.err
     assert not world.hands.hello_calls and store.read(TASK, missing_ok=True) is None
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_peer_dispatch_preserves_nested_staging_without_other_task_files(world, explicit):
+    world.enable(weight="normal")
+    root = world.tasks / f"{TASK}.inputs"
+    (root / "nested").mkdir(parents=True)
+    (root / "nested" / ".hidden").write_bytes(b"\x00packet")
+    (root / "empty").touch()
+    (world.tasks / "other.inputs").mkdir()
+    (world.tasks / "other.inputs" / "secret").write_bytes(b"other")
+    prompt = f"Read $LU_TASKS_DIR/{root.name}/empty and {root.name}/nested/.hidden"
+    args = ("--server", PEER) if explicit else ()
+    code, output = world.dispatch("--prompt", prompt, *args)
+    assert code == 0, output.err
+    assert store.read(TASK)["server"] == PEER
+    record = world.supervise()
+    assert record["status"] == "done", record.get("error")
+    state = world.hands.worker_tasks
+    assert state != world.tasks and state.name == ".task"
+    spec = worker._spec(json.loads((state / "task.json").read_bytes()), {})
+    body = worker.runtime_context.prompt(spec, placed_tasks=state).decode()
+    context = json.loads(body.split("<dispatch-context>")[1].split("</dispatch-context>")[0])
+    assert Path(context["tasks_dir"]) == state and "task_record" not in context
+    assert prompt in body and str(world.tasks) not in body
+    assert worker.runtime_context.task_reads(TASK, root=state) == [state / root.name]
+    assert not (state / "other.inputs").exists()
+    assert (state / root.name / "empty").read_bytes() == b""
+    nested = state / root.name / "nested"
+    assert (nested / ".hidden").read_bytes() == b"\x00packet"
+    assert [(p.stat().st_mode & 0o777) for p in (nested.parent, nested, nested / ".hidden")] == [0o700, 0o700, 0o400]
+
+
+def test_changed_staging_cannot_replace_admitted_files_before_upload(world):
+    world.enable(weight="normal")
+    root = world.tasks / f"{TASK}.inputs"
+    root.mkdir()
+    (root / "file").write_bytes(b"ok")
+    code, output = world.dispatch("--server", PEER)
+    assert code == 0, output.err
+    (root / "file").write_bytes(b"no")
+    record = world.supervise()
+    assert (record["status"], record["error"]) == ("failed", "placement_request_invalid")
+    assert not world.hands.provider_execs
 
 
 def test_empty_input_directory_does_not_strand_eligible_work(world):
@@ -854,6 +925,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
             return real_popen(argv, **kwargs)
         stdin, stdout, cwd = kwargs["stdin"], kwargs["stdout"], kwargs["cwd"]
         assert "--receipt" not in argv and stdin.read()  # an ordinary write launch, not the read-only boundary
+        state = Path(kwargs["env"]["LU_TASKS_DIR"])
+        assert json.loads((state / "task.json").read_bytes())["owned_paths"] == [owned]
         if case == "reverted_outside_owned_paths":  # a revert commit still counts, as for a worker's own push
             (cwd / "unowned.txt").write_text("outside the owned paths\n")
             run_git(cwd, "add", "unowned.txt")
@@ -1100,13 +1173,21 @@ def test_agy_peer_preserves_account_and_delivers(world, account_b, tmp_path, mon
     provider.write_text(f"""#!/bin/sh
 set -eu
 test "$(cat "$HOME/.gemini/antigravity-cli/antigravity-oauth-token")" = fixture-login-{account}
-grep -q 'Review this public checkout'
+request=$(cat)
+echo "$request" | grep -q 'Review this public checkout'
+echo "$request" | grep -Fq "$LU_TASKS_DIR"
+test "$(cat "$LU_TASKS_DIR/{TASK}.inputs/nested/file")" = staged
+test ! -e "$LU_TASKS_DIR/other.inputs"
 if [ "{mode}" = read-only ]; then
+    test ! -e "$LU_TASKS_DIR/task.json"
+    if touch "$LU_TASKS_DIR/{TASK}.inputs/new"; then exit 1; fi
+    if echo changed > "$LU_TASKS_DIR/{TASK}.inputs/nested/file"; then exit 1; fi
     test "$(cat /agy-inputs/0)" = first
     test "$(cat /agy-inputs/1)" = second
     if echo changed > /agy-inputs/0; then exit 1; fi
     if touch forbidden; then exit 1; fi
 else
+    grep -q 'example.py' "$LU_TASKS_DIR/task.json"
     echo committed > example.py
     git add example.py
     git -c user.name=Peer -c user.email=peer@example.invalid commit -qm "Fixture
@@ -1123,8 +1204,9 @@ echo '{{"event":"result","result":{{"status":"SUCCESS","response":"Placed respon
         blobs = {name: bytes(item[2]) for name, item in run.puts.items()}
         assert str(tmp_path).encode() not in blobs["spec"]
         assert all(b"fixture-login-" not in data for data in blobs.values())
-        peer = tmp_path / "peer"
-        checkout, out = peer / "checkout", peer / "out"
+        peer = world.tasks.parent.parent / "hands"
+        run_root = peer / "runs" / h
+        checkout, out = run_root / "checkout", run_root / "launches" / str(n) / "out"
         out.mkdir(parents=True)
         run_git(world.repo, "worktree", "add", "-b", "peer", str(checkout), "HEAD")
         with monkeypatch.context() as unit:
@@ -1145,6 +1227,10 @@ echo '{{"event":"result","result":{{"status":"SUCCESS","response":"Placed respon
         return placement.FakeProvider({p.name: p.read_bytes() for p in out.iterdir() if p.is_file()})
 
     world.hands.provider = launch
+    staged = world.tasks / f"{TASK}.inputs" / "nested"
+    staged.mkdir(parents=True)
+    (staged / "file").write_text("staged")
+    (world.tasks / "other.inputs").mkdir()
     if mode == "read-only":
         world.bind_state()
     world.enable((f"agy:{mode}",))

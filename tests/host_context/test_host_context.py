@@ -76,6 +76,36 @@ def test_valid_context_passes_check(host_layout, tmp_path, monkeypatch):
     assert json.loads(nested.path.read_text()) == json.loads(projected.path.read_text())
 
 
+def test_placed_worker_view_cannot_redirect_host_state_or_another_launch(host_layout, tmp_path, monkeypatch):
+    from lu_machinery.common.task_store_paths import tasks_dir
+
+    state = Path(host_layout.data["state_root"])
+    run = state / "hands" / "runs" / ("a" * 24)
+    view = run / "launches" / "1" / "out" / ".task"
+    view.mkdir(parents=True)
+    (view / "placed.inputs").mkdir()
+    (view / "other.inputs").mkdir()
+    env = dict(host_layout.env, LU_TASKS_DIR=str(view), LU_PLACED_LAUNCH=f"placed:{run.name}:1",
+               LEARN_UKRAINIAN_DISPATCH_TASK_ID="placed", LU_PLACED_WORKTREE=str(run / "checkout"))
+    projection = host_context.project_sandbox_state(tmp_path, env=host_layout.env)
+    for source in (host_layout.file, projection.path):
+        monkeypatch.setattr(os, "environ", {**env, host_context.CONTEXT_ENV: str(source)})
+        assert host_context.load_host_context(role="state").state_root == state
+        assert tasks_dir() == state / "batch_state" / "tasks"
+        assert runtime_context.task_reads("placed") == [view / "placed.inputs"]
+        assert not runtime_context.task_reads("other")
+        for change in ({"LU_PLACED_LAUNCH": ""}, {"LU_PLACED_LAUNCH": f"placed:{run.name}:2"},
+                       {"LEARN_UKRAINIAN_DISPATCH_TASK_ID": "other"}, {"LU_PLACED_WORKTREE": str(tmp_path)},
+                       {"LU_TASKS_DIR": str(tmp_path)}, {"LU_STATE_ROOT": str(tmp_path)}):
+            with pytest.raises(host_context.HostContextError, match="disagrees") as error:
+                host_context.load_host_context(role="state", env={**os.environ, **change})
+            assert error.value.code == "legacy_conflict"
+    view.rename(view.with_name("elsewhere"))
+    view.symlink_to("elsewhere")
+    with pytest.raises(host_context.HostContextError, match="LU_TASKS_DIR disagrees"):
+        host_context.load_host_context(role="state")
+
+
 def test_invalid_host_id_is_refused(host_layout, monkeypatch):
     """An invalid identity could leak a hostname or be reported as a different launch's host."""
     monkeypatch.setenv(host_context.CONTEXT_ENV, str(host_layout.file))

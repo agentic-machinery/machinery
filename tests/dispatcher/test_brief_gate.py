@@ -90,7 +90,7 @@ def test_unreadable_base_is_not_treated_as_an_empty_tree(tree):
     assert evaluate((tree[0], "a" * 40), BRIEF + "New path: target", "target")[0][0] == "brief_base_unreadable"
 
 
-def test_unreadable_staged_input_and_wrong_server_refuse_even_with_a_readable_sibling(tmp_path):
+def test_unreadable_staged_input_and_isolated_review_refuse_even_with_a_readable_sibling(tmp_path):
     root = tmp_path / "adm-worker.inputs"
     root.mkdir()
     (root / "file").write_text("data")
@@ -107,7 +107,7 @@ def test_unreadable_staged_input_and_wrong_server_refuse_even_with_a_readable_si
     for path in ("other.inputs/file", "adm-worker.inputs/missing", "adm-worker.inputs/link", "adm-worker.inputs/fifo",
                  "adm-worker.inputs/dir/file", "adm-worker.inputs/../file", "adm-worker.inputs/unreadable"):
         assert "brief_input_unreadable" in dict(inputs(path))
-    assert "brief_input_unreadable" in dict(inputs("adm-worker.inputs/file", "--server", "some-peer"))
+    assert not inputs("adm-worker.inputs/file", "--server", "some-peer")
     assert "brief_input_unreadable" in dict(inputs("adm-worker.inputs/file", "--review-attempt", "manifest"))
 
 
@@ -166,6 +166,8 @@ def test_excluded_review_profile_cannot_borrow_eligibility_from_another_account(
 
 @pytest.fixture
 def admission_dispatch(tree, tmp_path, monkeypatch, hermetic_monitor):
+    # This fixture is the main dispatcher even when pytest itself runs inside a placed worker.
+    monkeypatch.delenv(worker.ownership.PLACED_WORKTREE_ENV, raising=False)
     repo, _ = tree
     tasks = tmp_path / "tasks"
     remote = tmp_path / "origin.git"
