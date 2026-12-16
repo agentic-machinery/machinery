@@ -22,7 +22,7 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, contextmanager
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -52,12 +52,20 @@ from .opsec_sanitize import sanitize_text
 from .project_state_router import BodyTooLargeError, read_json_body_bounded
 from .repository_authority import _release_identity
 from .runtime_router import local_body_read_access_refusal, local_body_read_refusal_response
-from .snapshot_store import get_snapshot_reader, is_snapshot_serve_mode, read_periodic_snapshot_in_snapshot_mode
+from .snapshot_store import (
+    SnapshotStoreReader,
+    VisibilityProof,
+    get_snapshot_reader,
+    is_snapshot_serve_mode,
+    read_periodic_snapshot_in_snapshot_mode,
+    visibility_epoch_is_current,
+)
 from .state_helpers import (
     SWR_DORMANT_READ_WAIT_S,
     PeriodicSnapshot,
     cache_get_or_compute,
     cache_get_stored,
+    cache_set,
     ctx_scoped_ttl_key,
 )
 
@@ -78,7 +86,7 @@ def _process_report_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[_ProcessRe
     def build_snapshot() -> _ProcessReportSnapshot:
         batch_state = ctx.roots.batch_state_dir
         inputs = process_report.read_model_stats(batch_state)
-        read = telemetry_query.open_read(batch_state, telemetry_query.TRUSTED_CALLER)
+        read = _open_read_for_query(batch_state, telemetry_query.TRUSTED_CALLER, None)
         return _ProcessReportSnapshot(process_report.build(read, model_stats=lambda: inputs), inputs)
 
     snapshot: PeriodicSnapshot[_ProcessReportSnapshot] = ctx.runtime.get_or_create_derived(
@@ -328,28 +336,68 @@ _NO_STORE = {"Cache-Control": "no-store"}
 _query_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="telemetry-query")
 _REVISION_TTL_S = 60.0
 _revision_cache: dict[str, tuple[float, str | None]] = {}
-@dataclass
-class _TrustedWaveCache:
-    """Per-wave cache and single-flight state owned exclusively by one Wave 1 trusted pass."""
 
+
+@dataclass
+class _WaveCache:
+    """One audience and one wave. Public owners travel with the render context."""
+
+    proof: VisibilityProof | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
-    reads: dict[Path, tuple[telemetry_query._Read, float]] = field(default_factory=dict)
-    inflight: dict[Path, threading.Event] = field(default_factory=dict)
+    reads: dict[Path | tuple[Path, str], tuple[telemetry_query._Read, float]] = field(default_factory=dict)
+    inflight: dict[Path | tuple[Path, str], threading.Event] = field(default_factory=dict)
     active: bool = True
+    reports: dict[Path, dict[str, Any]] = field(default_factory=dict)
+    failed: set[Path | tuple[Path, str]] = field(default_factory=set)
+
+    def close(self) -> None:
+        with self.lock:
+            self.active = False
+            self.reads.clear()
+            self.reports.clear()
+            self.failed.clear()
+            for waiter in self.inflight.values():
+                waiter.set()
+            self.inflight.clear()
+
+    def check_public(self) -> VisibilityProof:
+        if (not self.active or self is not _public_wave.get() or self.proof is None
+                or self.proof.confirmed != telemetry_reader.confirmed_public_pairs()
+                or not visibility_epoch_is_current(self.proof.observed_at, time.time())):
+            raise telemetry_query.Unavailable("public telemetry wave unconfirmed")
+        return self.proof
+
+
+_public_wave: ContextVar[_WaveCache | None] = ContextVar("public_telemetry_wave", default=None)
+
+
+@contextmanager
+def reuse_public_wave_reads(proof: VisibilityProof) -> Iterator[None]:
+    """Wave 3 only. A late executor job keeps its closed owner, never the next wave."""
+    if not proof.confirmed <= proof.registry or not visibility_epoch_is_current(proof.observed_at, time.time()):
+        raise telemetry_query.Unavailable("public telemetry wave unconfirmed")
+    wave = _WaveCache(proof)
+    token = _public_wave.set(wave)
+    try:
+        with telemetry_reader.public_visibility(proof.confirmed):
+            yield
+    finally:
+        wave.close()
+        _public_wave.reset(token)
 
 
 _wave_cache_lock = threading.Lock()
-_active_trusted_wave: _TrustedWaveCache | None = None
+_active_trusted_wave: _WaveCache | None = None
 _active_trusted_wave_depth: int = 0
 
 
 @contextmanager
 def reuse_wave_reads() -> Iterator[None]:
-    """Share materialized trusted ``_Read`` instances across one Wave 1 pass, then discard that wave's cache."""
+    """Share materialized trusted ``_Read`` instances across one trusted pass, then discard that wave's cache."""
     global _active_trusted_wave, _active_trusted_wave_depth
     with _wave_cache_lock:
         if _active_trusted_wave is None:
-            _active_trusted_wave = _TrustedWaveCache()
+            _active_trusted_wave = _WaveCache()
         wave = _active_trusted_wave
         _active_trusted_wave_depth += 1
     try:
@@ -359,20 +407,15 @@ def reuse_wave_reads() -> Iterator[None]:
             _active_trusted_wave_depth = max(0, _active_trusted_wave_depth - 1)
             if _active_trusted_wave_depth == 0 and _active_trusted_wave is wave:
                 _active_trusted_wave = None
-                with wave.lock:
-                    wave.active = False
-                    wave.reads.clear()
-                    # The loader can outlive its timed-out request. Release the
-                    # other query worker without waiting for that loader's I/O.
-                    for waiter in wave.inflight.values():
-                        waiter.set()
-                    wave.inflight.clear()
+                wave.close()
 
 
 def wave_read_loaded_at() -> float | None:
-    """Earliest load timestamp for the currently active trusted wave cache, if any."""
-    with _wave_cache_lock:
-        wave = _active_trusted_wave
+    """Charge every window for time since its audience's initial scan."""
+    wave = _public_wave.get()
+    if wave is None:
+        with _wave_cache_lock:
+            wave = _active_trusted_wave
     if wave is None:
         return None
     with wave.lock:
@@ -383,44 +426,64 @@ def _open_read_for_query(
     batch_state: Path,
     caller: telemetry_query.Caller,
     host_id: str | None,
-    wave: _TrustedWaveCache | None = None,
+    wave: _WaveCache | None = None,
 ) -> telemetry_query._Read:
-    # Public reads never share across specs: every public spec opens its own read
-    # strictly after snapshot_collector records its visibility digest.
-    if host_id is not None or caller.name != telemetry_query.TRUSTED_CALLER.name:
+    if host_id is not None:
         return telemetry_query.open_read(batch_state, caller, host_id=host_id)
-    if wave is None:
-        with _wave_cache_lock:
-            wave = _active_trusted_wave
+    key: Path | tuple[Path, str] = batch_state
+    if caller is telemetry_query.PUBLIC_CALLER:
+        wave = wave or _public_wave.get()
+        if wave is not None:
+            key = (batch_state, wave.check_public().digest)
+    elif caller is telemetry_query.TRUSTED_CALLER:
+        if wave is None:
+            with _wave_cache_lock:
+                wave = _active_trusted_wave
+        if wave is not None and wave.proof is not None:
+            raise telemetry_query.Unavailable("wrong telemetry audience")
+    else:
+        raise telemetry_query.QueryError("unknown caller scope")
     if wave is None:
         return telemetry_query.open_read(batch_state, caller, host_id=None)
     while True:
         with wave.lock:
             if not wave.active:
-                raise telemetry_query.Unavailable("trusted telemetry wave ended")
-            cached = wave.reads.get(batch_state)
+                raise telemetry_query.Unavailable("telemetry wave ended")
+            if wave.proof is not None:
+                wave.check_public()
+            if key in wave.failed:
+                raise telemetry_query.Unavailable("wave read failed")
+            cached = wave.reads.get(key)
             if cached is not None:
                 return cached[0]
-            waiter = wave.inflight.get(batch_state)
+            waiter = wave.inflight.get(key)
             if waiter is None:
                 event = threading.Event()
-                wave.inflight[batch_state] = event
+                wave.inflight[key] = event
                 break
-        # Wait outside the wave lock; another wave has its own _TrustedWaveCache instance.
+        # Wait outside the wave lock; another wave has its own _WaveCache instance.
         waiter.wait()
     try:
         loaded_at = time.time()
         read = telemetry_query.open_read(batch_state, caller, host_id=None)
+        read._wave_events = []  # Preserve as-of pagination without reclassifying the log.
         _ = read.all_events
         _ = read.events
         _ = read.stage_events
         with wave.lock:
+            if wave.proof is not None:
+                wave.check_public()
             if wave.active:
-                wave.reads[batch_state] = (read, loaded_at)
+                wave.reads[key] = (read, loaded_at)
         return read
+    except Exception:
+        with wave.lock:
+            if wave.active:
+                wave.failed.add(key)
+        raise
     finally:
         with wave.lock:
-            wave.inflight.pop(batch_state, None)
+            wave.inflight.pop(key, None)
         event.set()
 
 
@@ -452,9 +515,9 @@ def live_revision(ctx: MonitorContext) -> str | None:
 async def _answer(request: Request, ctx: MonitorContext, run: Any, *, host_id: str | None = None) -> JSONResponse:
     # A queued spec may first reach a worker *after* its wave has ended.
     # Capture the owner before submission so it cannot load into a later wave.
-    with _wave_cache_lock:
-        wave = _active_trusted_wave
     caller = _caller(request)
+    with _wave_cache_lock:
+        wave = _active_trusted_wave if caller is telemetry_query.TRUSTED_CALLER else _public_wave.get()
 
     async def execute() -> JSONResponse:
         return await asyncio.get_running_loop().run_in_executor(
@@ -488,7 +551,7 @@ async def _with_visibility(
 
 
 def _run_query(
-    batch_state: Path, caller: telemetry_query.Caller, run: Any, host_id: str | None, wave: _TrustedWaveCache | None,
+    batch_state: Path, caller: telemetry_query.Caller, run: Any, host_id: str | None, wave: _WaveCache | None,
 ) -> JSONResponse:
     try:
         read = (telemetry_query.open_read(batch_state, caller, host_id=host_id) if wave is None
@@ -535,7 +598,9 @@ FAILURES_WINDOW_HOURS = 6
 def _public_failures(ctx: MonitorContext) -> dict[str, Any]:
     observed_at = _now_z()
     try:
-        read = telemetry_query.open_read(ctx.roots.batch_state_dir, telemetry_query.PUBLIC_CALLER)
+        read = _open_read_for_query(ctx.roots.batch_state_dir, telemetry_query.PUBLIC_CALLER, None)
+        if _public_wave.get() is not None and (loaded := wave_read_loaded_at()) is not None:
+            observed_at = _isoformat_z(datetime.fromtimestamp(loaded, UTC))
         body = telemetry_query.errors(read, hours=FAILURES_WINDOW_HOURS)
     except (telemetry_query.QueryError, telemetry_query.Unavailable, OSError, sqlite3.Error):
         return {"status": "unknown", "reason": "telemetry_unavailable", "observed_at": observed_at}
@@ -548,6 +613,10 @@ def _public_failures(ctx: MonitorContext) -> dict[str, Any]:
             "log_complete": denominators.get("log_complete") is True}
 
 
+def store_wave_failures(ctx: MonitorContext, database: Path, proof: VisibilityProof, payload: dict[str, Any]) -> None:
+    cache_set(ctx_scoped_ttl_key(ctx, "telemetry", "public-failures"), (database, proof, payload))
+
+
 def warm_public_failures(ctx: MonitorContext) -> None:
     """Keep the public failure groups current without a page open: one scan per TTL at most."""
     cache_get_or_compute(ctx_scoped_ttl_key(ctx, "telemetry", "public-failures"), FAILURES_TTL_S,
@@ -557,6 +626,15 @@ def warm_public_failures(ctx: MonitorContext) -> None:
 def stored_public_failures(ctx: MonitorContext) -> dict[str, Any] | None:
     """The last public failure reading, never a new one; None before the first."""
     stored = cache_get_stored(ctx_scoped_ttl_key(ctx, "telemetry", "public-failures"))
+    if stored is not None and isinstance(stored[0], tuple):
+        database, proof, payload = stored[0]
+        reader: SnapshotStoreReader = ctx.runtime.get_or_create_resource(
+            f"telemetry-wave-reader:{database}", lambda: SnapshotStoreReader(database),
+        )
+        if (isinstance(payload, dict) and visibility_epoch_is_current(proof.observed_at, time.time())
+                and proof.matches(reader.current_visibility())):
+            return payload
+        return None
     return stored[0] if stored is not None and isinstance(stored[0], dict) else None
 
 
@@ -853,6 +931,31 @@ def _token_freshness_reading(ctx: MonitorContext, caller: telemetry_query.Caller
             "age_s": round(float(age_s), 1)}
 
 
+@dataclass(frozen=True)
+class MonitorReadings:
+    """The parent's cache-only inputs to the monitor projection, without its stores or raw task rows."""
+
+    issues: dict[tuple[str, int], str]
+    prs: dict[tuple[str, int], tuple[str, str | None]]
+    alerts: dict[str, Any]
+    tokens: dict[str, Any]
+
+
+def monitor_readings(ctx: MonitorContext, public: bool) -> MonitorReadings:
+    confirmed = telemetry_reader.confirmed_public_pairs()
+    if public and confirmed is None:
+        raise telemetry_query.Unavailable("missing title visibility proof")
+    issues, prs = _stored_titles(ctx, _MONITOR_PROJECTS())
+    if public and confirmed is not None:
+        slugs = {slug for _, slug in confirmed}
+        allowed = slugs | {key for key, _ in confirmed}
+        issues = {k: v for k, v in issues.items() if k[0] in slugs}
+        prs = {k: v for k, v in prs.items() if k[0] in allowed}
+    alerts = _reporting_alerts_reading(ctx)
+    caller = telemetry_query.PUBLIC_CALLER if public else telemetry_query.TRUSTED_CALLER
+    return MonitorReadings(issues, prs, alerts, _token_freshness_reading(ctx, caller, alerts))
+
+
 def _enrich_monitor_errors(read: telemetry_query._Read, ctx: MonitorContext, body: dict[str, Any],
                            *, since: str | None, hours: int | None) -> dict[str, Any]:
     result, wh, mp = body["result"], body["result"]["work_health"], _MONITOR_PROJECTS()
@@ -860,7 +963,11 @@ def _enrich_monitor_errors(read: telemetry_query._Read, ctx: MonitorContext, bod
         active = {key: slug for key, slug in mp.active_slugs.items() if (key, slug) in confirmed}
         mp = replace(mp, active_slugs=active, named={k: v for k, v in mp.named.items() if k in active})
     stream_names = _stream_names()
-    issue_titles, pr_titles = _stored_titles(ctx, mp)
+    readings = ctx.runtime.get_or_create_derived("telemetry-wave-inputs", lambda: None)
+    if readings is None:
+        issue_titles, pr_titles = _stored_titles(ctx, mp)
+    else:
+        issue_titles, pr_titles = readings.issues, readings.prs
     owner_cache: dict[tuple[str, str | None], str | None] = {}
 
     def _owner_for(tid: str | None, repo: str | None) -> str | None:
@@ -897,7 +1004,7 @@ def _enrich_monitor_errors(read: telemetry_query._Read, ctx: MonitorContext, bod
         return row
 
     stage_doc = telemetry_query.stage_aggregate(read, since=since, hours=hours)
-    alerts = _reporting_alerts_reading(ctx)
+    alerts = readings.alerts if readings else _reporting_alerts_reading(ctx)
     result["monitor"] = {
         "projects": mp.catalog(), "accounting": result["accounting"],
         "failed_work_total": wh["failed_work_total"], "failed_work": [_shape(i) for i in wh["failed_work"]],
@@ -909,7 +1016,7 @@ def _enrich_monitor_errors(read: telemetry_query._Read, ctx: MonitorContext, bod
         "cancelled_work": [_shape(i, is_cancelled=True) for i in wh["cancelled_work"]],
         "unknown_outcomes_total": wh["unknown_outcomes_total"],
         "unknown_outcomes": [_shape(i, is_unknown=True) for i in wh["unknown_outcomes"]],
-        "missing_traces": wh["missing_traces"], "token_freshness": _token_freshness_reading(ctx, read.caller, alerts),
+        "missing_traces": wh["missing_traces"], "token_freshness": readings.tokens if readings else _token_freshness_reading(ctx, read.caller, alerts),
         "reporting_alerts": alerts,
         "stage_timing": {**stage_doc["result"], "freshness": stage_doc["freshness"],
                          "provenance": stage_doc["provenance"], "considered": stage_doc["denominators"]["events_considered"]},
@@ -967,6 +1074,18 @@ async def telemetry_v1_capacity(request: Request, task_id: str | None = Query(No
                                                                        hours=hours), host_id=host_id)
 
 
+def prepare_public_report(ctx: MonitorContext) -> None:
+    """Build before entering the HTTP timeout or occupying a query worker."""
+    wave = _public_wave.get()
+    if wave is None:
+        raise telemetry_query.Unavailable("missing public wave")
+    batch = ctx.roots.batch_state_dir
+    report = process_report.build(_open_read_for_query(batch, telemetry_query.PUBLIC_CALLER, None))
+    with wave.lock:
+        wave.check_public()
+        wave.reports[batch] = report
+
+
 def _read_process_report_snapshot(ctx: MonitorContext) -> tuple[_ProcessReportSnapshot, float]:
     return read_periodic_snapshot_in_snapshot_mode(ctx, _process_report_snapshot(ctx))
 
@@ -977,6 +1096,11 @@ async def telemetry_v1_process_report(request: Request, until: str | None = Quer
                                       ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """The weekly process report (#1880): flow metrics this week against last week, with denominators, unknown
     shares and the top bottleneck. Trusted default reads use the last complete report."""
+    wave = _public_wave.get()
+    if until is None and host_id is None and _caller(request) is telemetry_query.PUBLIC_CALLER and wave is not None:
+        wave.check_public()
+        if (report := wave.reports.get(ctx.roots.batch_state_dir)) is not None:
+            return JSONResponse(content=report, headers=_NO_STORE)
     if until is None and host_id is None and _caller(request) is telemetry_query.TRUSTED_CALLER:
         if is_snapshot_serve_mode(ctx):
             snapshot, age = await asyncio.to_thread(_read_process_report_snapshot, ctx)

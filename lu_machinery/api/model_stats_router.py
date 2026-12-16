@@ -3029,6 +3029,19 @@ def _public_cache_key(ctx: MonitorContext) -> str:
     return _scoped_key(ctx, "model-stats-public")
 
 
+def confirmed_cache_key(ctx: MonitorContext, confirmed: frozenset[tuple[str, str]]) -> str:
+    prefix = _scoped_key(ctx, "model-stats-confirmed") + ":"
+    key = prefix + repr(sorted(confirmed))
+    cache_retain(prefix, key)
+    return key
+
+
+def store_collector_summary(ctx: MonitorContext, public: bool, summary: dict[str, Any], observed_at: float) -> None:
+    """Keep only the planning or metrics projection, never a second full analytics snapshot."""
+    key = _public_cache_key(ctx) if public else _cache_key(ctx)
+    cache_set(key + ":collector", (telemetry_reader.confirmed_public_pairs(), summary, max(0.0, time.time() - observed_at)))
+
+
 def _compute(ctx: MonitorContext, *, public_only: bool = False) -> Callable[[], dict[str, Any]]:
     return lambda: collect(ctx.roots.batch_state_dir, ctx.roots.live_repo_root, public_only=public_only)
 
@@ -3309,6 +3322,15 @@ def cached_snapshot(
     ``schedule_refresh`` False is a cache-only read: it never starts a collection.
     """
     key = _public_cache_key(ctx) if public_only else _cache_key(ctx)
+    if collector_task_batch(ctx.roots.batch_state_dir / "tasks") is not None:
+        # Planning, orient and scrapes must not restart a heavy refresh in the parent.
+        entry = cache_get_stored(key + ":collector")
+        if entry is None:
+            return None
+        (pairs, summary, duration), age = cast(tuple[tuple[object, dict[str, Any], float], float], entry)
+        if public_only and pairs != telemetry_reader.confirmed_public_pairs():
+            return None
+        return summary, age + duration
     stored = cache_get_stored(key)
     if schedule_refresh and (stored is None or stored[1] >= REFRESH_SECONDS):
         _refresh_off_loop(key, _compute(ctx, public_only=public_only), scope="public" if public_only else "full")
@@ -3358,9 +3380,7 @@ async def model_stats(
     key = _cache_key(ctx)
     if confirmed is not None:
         # All fifteen variants share one computation, never the trusted or pre-revocation aggregate.
-        prefix = _scoped_key(ctx, "model-stats-confirmed") + ":"
-        key = prefix + repr(sorted(confirmed))
-        cache_retain(prefix, key)
+        key = confirmed_cache_key(ctx, confirmed)
         await cache_get_or_compute_async(key, REFRESH_SECONDS, _compute(ctx, public_only=True))
         stored = cache_get_stored(key)
         if stored is None:

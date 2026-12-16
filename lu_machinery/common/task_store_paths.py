@@ -308,7 +308,8 @@ def read_cached_task_record(
                 # No traceback or JSONDecodeError.doc is retained in the cache.
                 record = ValueError(str(exc))
             # Do not memoize a concurrent rewrite under the earlier stat key.
-            if (retain or not isinstance(record, dict)) and stamp == opened_stamp == finished_stamp:
+            if (collector_task_batch(tasks_dir) is None and (retain or not isinstance(record, dict))
+                    and stamp == opened_stamp == finished_stamp):
                 # Bound serialized content as well as the metadata entry count;
                 # parsed-object overhead is measured separately in the RSS proof.
                 cost = len(raw) if isinstance(record, dict) else len(str(record).encode("utf-8"))

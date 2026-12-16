@@ -288,8 +288,10 @@ def collect_delegate_workers(
 ) -> list[CollectedWorker]:
     clock = now or datetime.now(UTC)
     rows: list[CollectedWorker] = []
+    batch = collector_task_batch(tasks_dir)
+    inventory = batch.directories()[tasks_dir].files if batch is not None else None
     try:
-        tasks_root = os.path.realpath(tasks_dir)
+        tasks_root = None if batch is not None else os.path.realpath(tasks_dir)
     except OSError:
         tasks_root = None
     prior_settled: dict[str, tuple[int, int, int, int, int]] = {}
@@ -297,8 +299,12 @@ def collect_delegate_workers(
         with _SETTLED_TASK_STAMPS_LOCK:
             prior_settled = dict(_SETTLED_TASK_STAMPS.get(tasks_root, ()))
     settled: dict[str, tuple[int, int, int, int, int]] = {}
-    collecting = collector_task_batch(tasks_dir) is not None
     for entry, listed in iter_task_record_stats(tasks_dir, include_archive=False, on_error=on_error):
+        if inventory is not None:
+            # Keep scan-error reporting, but skip settled rows without copying the projection.
+            data = inventory[entry].data
+            if not isinstance(data, dict) or _stored_delegate_status(data.get("status")) is None:
+                continue
         path_str = str(entry)
         stamp: tuple[int, int, int, int, int] | None = None
         if tasks_root is not None:
@@ -322,7 +328,7 @@ def collect_delegate_workers(
                 ):
                     settled[path_str] = stamp
                     continue
-                if not collecting and not _record_may_name_active_status(entry, tasks_root, stamp):
+                if not _record_may_name_active_status(entry, tasks_root, stamp):
                     settled[path_str] = stamp
                     continue
         try:

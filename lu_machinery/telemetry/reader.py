@@ -159,7 +159,10 @@ class _SegmentCache:
 
         A file cut below the bytes already read returns a short tail, so it never matches.
         """
-        if saved.limits != limits or saved.identity[:2] != identity[:2]:
+        # A same-size rewrite (changed mtime) or truncation can preserve the
+        # cached tail while replacing earlier lines. Only growth is an append.
+        if (saved.limits != limits or saved.identity[:2] != identity[:2]
+                or (saved.identity != identity and identity[2] <= saved.identity[2])):
             return False
         return os.pread(fd, len(saved.tail), saved.offset - len(saved.tail)) == saved.tail
 
@@ -186,6 +189,9 @@ def _window(scope_dir: Path, limits: emit.EventLogLimits, today: datetime | None
         if total > limits.scope_bytes:
             break
         window.append(item)
+    # Footprint and freshness readers may be the only readers after rollover.
+    # Prune on every complete inventory, including an empty directory.
+    _SEGMENTS.retain(scope_dir, scope_dir.name, (path for _day, path, _size in window))
     return window[::-1]
 
 
@@ -193,7 +199,6 @@ def _events(batch_state: Path, scope: str, limits: emit.EventLogLimits, today: d
             repos: Mapping[str, Any] | None, *, reclassify: bool = True) -> Iterator[dict[str, Any]]:
     scope_dir = emit.checked_scope_dir(batch_state, scope)
     window = _window(scope_dir, limits, today)
-    _SEGMENTS.retain(scope_dir, scope, (path for _day, path, _size in window))
     for _day, path, _size in window:
         for event in _SEGMENTS.events(path, scope, limits):
             if reclassify and scope == emit.PUBLIC and emit.record_visibility(event, repos) != emit.PUBLIC:
