@@ -653,9 +653,11 @@ def test_project_python_and_githooks_follow_the_rule(tmp_path: Path, host_layout
     _tracked_pre_push_scans_the_outgoing_range(tmp_path / "push-proof", host_layout)
 
 
-def test_repo_root_launchers_follow_the_rule(tmp_path: Path) -> None:
+def test_repo_root_launchers_follow_the_rule(tmp_path: Path, host_layout) -> None:
     """Launchers that take a checkout use the override or the primary venv, and refuse an invalid one."""
     primary, worktree, log = _layout(tmp_path, primary_venv=True, worktree_venv=True)
+    # The cleanup launcher also scans the bound state root, independently of --repo-root.
+    env = {**_base_env(tmp_path), **host_layout.env}
     plain = tmp_path / "plain-file"
     plain.write_text("", encoding="utf-8")
     cases = (
@@ -668,11 +670,11 @@ def test_repo_root_launchers_follow_the_rule(tmp_path: Path) -> None:
         refused = _run(
             [str(script), *argv],
             cwd=worktree,
-            env={**_base_env(tmp_path), "LEARN_UKRAINIAN_PYTHON": str(plain)},
+            env={**env, "LEARN_UKRAINIAN_PYTHON": str(plain)},
         )
         assert refused.returncode != 0, script
         assert log.read_text(encoding="utf-8") == "", script
-        selected = _run([str(script), *argv], cwd=worktree, env=_base_env(tmp_path))
+        selected = _run([str(script), *argv], cwd=worktree, env=env)
         picked = set(log.read_text(encoding="utf-8").split())
         assert str(primary / ".venv/bin/python") in picked, (script, selected.stderr)
         assert str(worktree / ".venv/bin/python") not in picked, script
@@ -742,11 +744,14 @@ def test_remaining_shell_programs_select_the_rule_and_refuse_invalid(tmp_path: P
         denied = _run(
             argv, cwd=worktree, env={**bound_env, "LEARN_UKRAINIAN_PYTHON": str(plain)}, stdin="{}",
         )
-        assert json.loads(denied.stdout)["decision"] == "deny"
+        assert json.loads(denied.stdout) == {
+            "injectSteps": [{"ephemeralMessage": "HOOK-BOOTSTRAP-FAILED: hook context unavailable."}]
+        }
         assert "[legacy_conflict]" in denied.stderr
         selected_hook = _run(argv, cwd=worktree, env={**bound_env, "LU_DRIVER_STATE_PYTHON": str(decoy)}, stdin="{}")
         assert selected_hook.returncode == 0, selected_hook.stderr
-        assert json.loads(selected_hook.stdout).get("decision") != "deny"
+        assert "decision" not in json.loads(selected_hook.stdout)
+        assert "HOOK-BOOTSTRAP-FAILED" not in selected_hook.stdout
         assert decoy_log.read_text(encoding="utf-8") == ""
 
     deploy = str(SOURCE / "lu_machinery/deploy_prompts.sh")
