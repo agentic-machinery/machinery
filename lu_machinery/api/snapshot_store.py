@@ -1522,12 +1522,12 @@ def resolve_request_snapshot(
         if not (ok_h and ok_v and hours_raw is not None):
             return None
         try:
-            hours = int(hours_raw)
+            hours_val = int(hours_raw)
         except ValueError:
             return None
-        if hours not in TELEMETRY_ERRORS_HOURS:
+        if hours_val not in TELEMETRY_ERRORS_HOURS:
             return None
-        suffix = "" if hours == 24 else f":{hours}h"
+        suffix = "" if hours_val == 24 else f":{hours_val}h"
         if view is None:
             return SNAPSHOT_SPECS_BY_KEY[f"telemetry:errors{suffix}:{trust_suffix}"], {}
         if view == "monitor":
@@ -1750,8 +1750,11 @@ def _apply_dynamic_aging(
     if spec.aging_kind == "orient":
         is_stale = age_s > spec.stale_after_s
         telemetry_opt = options.get("orient_telemetry")
-        telemetry_enabled = isinstance(telemetry_opt, tuple) and len(telemetry_opt) == 2 and bool(telemetry_opt[0])
-        telemetry_payload = telemetry_opt[1] if telemetry_enabled else None
+        telemetry_enabled = False
+        telemetry_payload: Any = None
+        if isinstance(telemetry_opt, tuple) and len(telemetry_opt) == 2 and bool(telemetry_opt[0]):
+            telemetry_enabled = True
+            telemetry_payload = telemetry_opt[1]
         has_stray_telemetry = not telemetry_enabled and b'"_telemetry"' in record.body
         if not is_stale and not telemetry_enabled and not has_stray_telemetry:
             return record.body, record.etag, False
@@ -1869,7 +1872,8 @@ class _SnapshotRouteLabel:
 
 async def _resolve_orient_session_telemetry(request: Request) -> tuple[bool, dict[str, Any] | None]:
     """Compute only the session-dependent ``_telemetry`` block on the request path."""
-    from lu_machinery.api.telemetry import response as telemetry_response  # noqa: PLC0415  # break snapshot_store <-> observer_presence cycle
+    # Break snapshot_store <-> observer_presence cycle.
+    from lu_machinery.api.telemetry import response as telemetry_response  # noqa: PLC0415
 
     if not telemetry_response.telemetry_footer_enabled():
         return False, None
