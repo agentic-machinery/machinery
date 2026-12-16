@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -869,7 +870,10 @@ def _dispatch(args) -> int:
     if args.mode == "read-only" and args.pr is not None and not args.repo:
         with record_refusal(args, agent, StartRefusal.REVIEW_SETUP, refusal_reason=RefusalReason.REVIEW_REPO_REQUIRED):
             keys = ", ".join(sorted(repository_registry(git._fleet_repos_path())))
-            raise ValueError(f"review_repo_required: --pr requires --repo. Pass a fleet repository key ({keys}).")
+            raise RefusalError(
+                RefusalReason.REVIEW_REPO_REQUIRED,
+                f"review_repo_required: --pr requires --repo. Pass a fleet repository key ({keys}).",
+            )
     # A CTO seat in safe mode starts no new write work. Read-only diagnosis and advisory binding still run.
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         if args.mode != "read-only" and not args.print_advisory_binding and (
@@ -906,7 +910,7 @@ def _dispatch(args) -> int:
         bound_inputs = bind_inputs(args.input, repo_root=git.resolve_repo(args.repo)[0])
     with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.READ_ONLY_BOUNDARY):
         if args.mode == "read-only" and (refusal := providers.read_only_refusal(agent)):
-            raise ValueError(refusal)
+            raise RefusalError(RefusalReason.READ_ONLY_BOUNDARY, refusal)
     deadlines(vars(args))
     if args.cwd and (args.branch or args.pinned_head or args.worktree is not None):
         raise ValueError("invalid process deadline or conflicting existing-worktree options")
@@ -1043,7 +1047,7 @@ def _dispatch(args) -> int:
             parent_task_id=linkage.get("parent_task_id"),
         )
         if pause_refusal is not None:
-            raise host_admission.Refused(f"❌ {pause_refusal}", 3)
+            raise host_admission.Refused(f"❌ {pause_refusal}", 3, refusal_reason=RefusalReason.RELEASE_PAUSED)
     with record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.TURN_CHILD_CAP):
         host_admission.check_turn_child_cap(linkage)
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
@@ -1130,8 +1134,18 @@ def _dispatch(args) -> int:
             headroom.check_plan(agent, args.model, role_record,
                                 review=admission.review_typed(vars(args)) or bool(args.risk))
         except headroom.model_pause.ModelPausedRefused as exc:
-            raise host_admission.Refused(f"❌ {exc}", 2) from None
-        host_admission.check_credit(agent, args.model, args.codex_account)
+            raise _typed_host_refused_cls()(
+                f"❌ {exc}", 2, dispatch_refusal=_classify_model_pause_refusal(exc),
+            ) from None
+        try:
+            host_admission.check_credit(agent, args.model, args.codex_account)
+        except host_admission.Refused as exc:
+            from lu_machinery.fleet.credit_lane import REFUSAL_CODE as CREDIT_PERIOD_REFUSAL_CODE
+
+            raise _typed_host_refused_cls()(
+                str(exc), exc.code, admission_record=exc.admission_record, refusal_reason=exc.refusal_reason,
+                dispatch_refusal=DispatchRefusal(CREDIT_PERIOD_REFUSAL_CODE),
+            ) from None
     try:
         checks.check_model_admission(agent, args.model, args.mode, vars(args), prompt)
     except ValueError as exc:
@@ -1160,12 +1174,17 @@ def _dispatch(args) -> int:
             try:
                 review_pr = _pr(github, args.branch or "", args.pr)
             except RecordError as exc:
-                raise ValueError(f"review admission for {github}#{args.pr}: {exc}") from None
+                raise RefusalError(
+                    RefusalReason.REVIEW_PR_UNAVAILABLE, f"review admission for {github}#{args.pr}: {exc}",
+                ) from None
             raw_pr_branch = review_pr.get("headRefName")
             if not isinstance(raw_pr_branch, str):
                 raise RefusalError(RefusalReason.REVIEW_BRANCH_INVALID, "review admission: PR head branch is unavailable")
         with record_refusal(args, agent, StartRefusal.REVIEW_SETUP, refusal_reason=RefusalReason.REVIEW_BRANCH_INVALID):
-            pr_branch = validate_plain_branch_name(raw_pr_branch, repo_root=repo)
+            try:
+                pr_branch = validate_plain_branch_name(raw_pr_branch, repo_root=repo)
+            except ValueError as exc:
+                raise RefusalError(RefusalReason.REVIEW_BRANCH_INVALID, str(exc)) from None
             if args.branch is not None and args.branch != pr_branch:
                 raise RefusalError(RefusalReason.REVIEW_BRANCH_MISMATCH,
                                    "review admission: --branch does not match the PR head branch")
@@ -1332,17 +1351,17 @@ def _dispatch(args) -> int:
             else:
                 refusal = providers.read_only_refusal(agent, current_env)
             if refusal:
-                raise ValueError(refusal)
+                raise RefusalError(RefusalReason.READ_ONLY_BOUNDARY, refusal)
     if args.mode == "workspace-write":
         with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.WORKSPACE_SOURCES_BOUNDARY):
             if refusal := providers.workspace_sources_refusal(spec, _spec_env()):
-                raise ValueError(refusal)
+                raise RefusalError(RefusalReason.WORKSPACE_SOURCES_BOUNDARY, refusal)
     if args.mode == "read-only" and not placed and not binding and agent not in {"agy", "muse"}:
         with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.NATIVE_BOUNDARY):
             from lu_machinery.dispatcher import agy_sandbox
 
             if refusal := agy_sandbox.native_unavailable():
-                raise ValueError(f"read_only_unenforceable: {refusal}")
+                raise RefusalError(RefusalReason.NATIVE_BOUNDARY, f"read_only_unenforceable: {refusal}")
     # A bound attempt is admitted before anything exists: its prompt is the exact render of its manifest
     # with these ids, its tools are granted and its pins are the commit's bytes (#12114).
     if binding and not args.dry_run:
@@ -1492,7 +1511,7 @@ def _dispatch(args) -> int:
         try:
             headroom.check_runtime(agent, args.model, codex_account=args.codex_account, agy_account=args.agy_account)
         except headroom.RateLimitedError as exc:
-            raise host_admission.Refused(str(exc), 3) from None
+            raise _typed_host_refused_cls()(str(exc), 3, dispatch_refusal=_classify_rate_limited(exc)) from None
     # A new tree inherits the repository's origin. Refuse known trust failures before creating
     # a hold, directory or branch; new_record still verifies the actual worktree after creation.
     if args.mode == "workspace-write" and args.owned_path:
@@ -1538,7 +1557,7 @@ def _dispatch(args) -> int:
         with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id, hold=hold,
                             refusal_reason=RefusalReason.RELEASE_PAUSED):
             if late_pause := _dispatch_admission.release_pause_refusal(store.tasks_dir()):
-                raise host_admission.Refused(f"❌ {late_pause}", 3)
+                raise host_admission.Refused(f"❌ {late_pause}", 3, refusal_reason=RefusalReason.RELEASE_PAUSED)
         with record_refusal(args, agent, StartRefusal.SETUP, task_id=task_id, hold=hold):
             if binding:
                 store.check_review_attempt(binding)  # the supervisor claims it (review_attempt.run)
@@ -1864,13 +1883,199 @@ def _relay_review_dispatch(args, *, broker: str | None = None) -> int:
     return peer_relay.print_review_call("review-dispatch", fields, raw.decode("utf-8"))
 
 
-def main(argv=None, *, initialize_process: bool = False) -> int:
+@dataclass(frozen=True, slots=True)
+class DispatchRefusal:
+    """Typed, value-free refusal summary handed from ``cli.main`` to in-process callers such as ``peer_relay``."""
+
+    code: str
+    defer: str | None = None
+    retry_after_s: int | None = None
+
+
+_MAX_RETRY_AFTER_S = 86_400
+_SAFE_LOWER_CODE = re.compile(r"[a-z][a-z0-9_]{1,63}")
+_MODEL_PAUSE_CODES = frozenset({
+    "MODEL_PAUSED",
+    "MODEL_PAUSE_POLICY_UNREADABLE",
+    "MODEL_HEADROOM_MONITOR_UNAVAILABLE",
+    "MODEL_HEADROOM_USAGE_UNKNOWN",
+    "MODEL_HEADROOM",
+    "MODEL_ROLE_POLICY_INVALID",
+    "MODEL_ROLE_REQUIRED",
+    "MODEL_ROLE_BANNED",
+    "MODEL_ROLE_TRIAL_SHADOW_REQUIRED",
+    "MODEL_ROLE_TRIAL_REFUSED",
+})
+_EXACT_VALUE_ERROR_CODES = frozenset({
+    "REVIEW_BUDGET_EXHAUSTED",
+    "UKRAINIAN_REVIEW_SEAT_REFUSED",
+})
+_HOLD_WAIT_RE = re.compile(r"\bfor ([0-9]+(?:\.[0-9]+)?)s more\b")
+_CADENCE_RETRY_RE = re.compile(r"\(retry in ([0-9]+(?:\.[0-9]+)?)s\)")
+_RATE_LIMIT_AGE_RE = re.compile(r"\brate_limited ([0-9]+)s ago\b")
+
+
+def _bounded_wait_seconds(raw: str) -> int | None:
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(value) or value < 0 or value > _MAX_RETRY_AFTER_S:
+        return None
+    return max(1, math.ceil(value))
+
+
+@functools.lru_cache(maxsize=1)
+def _typed_host_refused_cls() -> type:
+    from lu_machinery.dispatcher import host_admission
+
+    class _TypedHostRefused(host_admission.Refused):
+        def __init__(
+            self,
+            message: str,
+            code: int,
+            *,
+            dispatch_refusal: DispatchRefusal,
+            admission_record: dict | None = None,
+            refusal_reason=None,
+        ) -> None:
+            super().__init__(message, code, admission_record=admission_record, refusal_reason=refusal_reason)
+            self.dispatch_refusal = dispatch_refusal
+
+    return _TypedHostRefused
+
+
+def _classify_model_pause_refusal(exc: BaseException) -> DispatchRefusal:
+    from lu_machinery.agent_runtime.model_pause import ModelRoleRefused
+
+    prefix = str(exc).partition(":")[0].strip()
+    if prefix in _MODEL_PAUSE_CODES:
+        return DispatchRefusal(prefix)
+    return DispatchRefusal("MODEL_ROLE_REFUSED" if isinstance(exc, ModelRoleRefused) else "MODEL_PAUSED")
+
+
+def _classify_rate_limited(exc: BaseException) -> DispatchRefusal:
+    from lu_machinery.agent_runtime import usage
+
+    reason = getattr(exc, "reason", "")
+    retry_after_s = None
+    if isinstance(reason, str):
+        age_match = _RATE_LIMIT_AGE_RE.search(reason)
+        if age_match is not None:
+            remaining = usage._RECENCY_BLOCK_THRESHOLD_S - int(age_match.group(1))
+            if 0 < remaining <= _MAX_RETRY_AFTER_S:
+                retry_after_s = max(1, remaining)
+    return DispatchRefusal("rate_limited", retry_after_s=retry_after_s)
+
+
+def _classify_host_refusal(exc: BaseException) -> DispatchRefusal | None:
+    from lu_machinery.dispatcher.store import RefusalReason
+    from lu_machinery.orchestration import dispatch_admission
+
+    carried = getattr(exc, "dispatch_refusal", None)
+    if isinstance(carried, DispatchRefusal):
+        return carried
+    raw_record = getattr(exc, "admission_record", None)
+    record = raw_record if isinstance(raw_record, dict) else {}
+    reason = getattr(exc, "refusal_reason", None)
+    code = getattr(exc, "code", None)
+    if code == 4 or reason is RefusalReason.DISK_PRESSURE or record.get("disk_refused") is True:
+        return DispatchRefusal(RefusalReason.DISK_PRESSURE.value)
+    if reason is RefusalReason.RELEASE_PAUSED or record.get("release_pause_refused") is True:
+        return DispatchRefusal(RefusalReason.RELEASE_PAUSED.value)
+    if reason is RefusalReason.TURN_CAP or record.get("orchestrator_cap_refused") is True:
+        return DispatchRefusal(RefusalReason.TURN_CAP.value)
+    failures = record.get("failures")
+    failure_lines = [entry for entry in failures if isinstance(entry, str)] if isinstance(failures, list) else []
+    for entry in failure_lines:
+        for hold_code in (dispatch_admission.RELEASE_HOLD_ACTIVE, dispatch_admission.RELEASE_HOLD_UNREADABLE):
+            if entry.startswith(f"{hold_code}:"):
+                wait_match = _HOLD_WAIT_RE.search(entry)
+                retry = _bounded_wait_seconds(wait_match.group(1)) if wait_match is not None else None
+                return DispatchRefusal(hold_code, retry_after_s=retry)
+    if reason is RefusalReason.SUBSCRIPTION_CAPACITY or record.get("meter_refused") is True:
+        raw_defer = record.get("meter_defer")
+        meter_defers = {member.value for member in dispatch_admission.MeterDefer}
+        defer = raw_defer if isinstance(raw_defer, str) and raw_defer in meter_defers else None
+        retry_after_s = None
+        if defer == dispatch_admission.MeterDefer.CADENCE.value:
+            for text in (*failure_lines, str(exc)):
+                retry_match = _CADENCE_RETRY_RE.search(text)
+                if retry_match is not None:
+                    retry_after_s = _bounded_wait_seconds(retry_match.group(1))
+                    break
+        return DispatchRefusal(RefusalReason.SUBSCRIPTION_CAPACITY.value, defer=defer, retry_after_s=retry_after_s)
+    if reason in (None, RefusalReason.HOST_CAPACITY):
+        raw_load = record.get("load_defer")
+        load_defers = {member.value for member in dispatch_admission.LoadDefer}
+        if isinstance(raw_load, str) and raw_load in load_defers:
+            return DispatchRefusal(RefusalReason.HOST_CAPACITY.value, defer=raw_load)
+    if isinstance(reason, RefusalReason):
+        return DispatchRefusal(reason.value)
+    if code == 3 and record:
+        return DispatchRefusal(RefusalReason.HOST_CAPACITY.value)
+    return None
+
+
+def _classify_dispatch_exception(exc: BaseException) -> DispatchRefusal | None:
+    """Derive a typed, value-free refusal from a caught dispatch exception without echoing free error text."""
+    from lu_machinery.agent_runtime.agy_accounts import AgyAccountRefused
+    from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_ACCOUNT_REFUSAL_CODES, ClaudeAccountRefused
+    from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused
+    from lu_machinery.agent_runtime.errors import RateLimitedError
+    from lu_machinery.agent_runtime.model_pause import ModelPausedRefused
+    from lu_machinery.dispatcher import host_admission, placement
+    from lu_machinery.dispatcher.store import REFUSAL_REASONS_BY_CODE, RefusalError
+
+    if isinstance(exc, host_admission.Refused):
+        return _classify_host_refusal(exc)
+    if isinstance(exc, RefusalError):
+        return DispatchRefusal(exc.refusal_reason.value)
+    if isinstance(exc, RateLimitedError):
+        return _classify_rate_limited(exc)
+    if isinstance(exc, ModelPausedRefused):
+        return _classify_model_pause_refusal(exc)
+    if isinstance(exc, CodexAccountRefused):
+        code = exc.code if isinstance(exc.code, str) and _SAFE_LOWER_CODE.fullmatch(exc.code) else "codex_account_refused"
+        return DispatchRefusal(code)
+    if isinstance(exc, AgyAccountRefused):
+        code = exc.code if isinstance(exc.code, str) and _SAFE_LOWER_CODE.fullmatch(exc.code) else "agy_account_refused"
+        return DispatchRefusal(code)
+    if isinstance(exc, ClaudeAccountRefused):
+        code = (
+            exc.code
+            if isinstance(exc.code, str) and exc.code in CLAUDE_ACCOUNT_REFUSAL_CODES
+            else "claude_account_refused"
+        )
+        return DispatchRefusal(code)
+    if isinstance(exc, placement.PlacementError):
+        code = exc.code if isinstance(exc.code, str) and _SAFE_LOWER_CODE.fullmatch(exc.code) else "placement_refused"
+        return DispatchRefusal(code)
+    if isinstance(exc, ValueError):
+        text = str(exc)
+        first_line = text.splitlines()[0].strip() if text else ""
+        if first_line == "CLAUDE_ACCOUNT_REFUSED" or first_line.startswith("CLAUDE_ACCOUNT_REFUSED:"):
+            rest = first_line.partition(":")[2].strip()
+            token = rest.split(None, 1)[0] if rest else ""
+            if token in CLAUDE_ACCOUNT_REFUSAL_CODES or token in REFUSAL_REASONS_BY_CODE:
+                return DispatchRefusal(token)
+            return DispatchRefusal("claude_account_refused")
+        lead = first_line.partition(":")[0].strip()
+        if lead in _EXACT_VALUE_ERROR_CODES:
+            return DispatchRefusal(lead)
+    return None
+
+
+def main(
+    argv=None, *, initialize_process: bool = False, refusal_out: list[DispatchRefusal] | None = None,
+) -> int:
     """Run one dispatcher command; ``initialize_process`` is the executable entry's (``dispatch.py``)."""
     args = build_parser().parse_args(argv)
     # Loaded after parsing, so help and a usage error never pay for them, and before the ``try``, whose handlers name them.
     import json
     import subprocess
 
+    from lu_machinery.agent_runtime.errors import RateLimitedError
     from lu_machinery.dispatcher import host_admission, store, worker
     from lu_machinery.fleet_comms import peer_relay
 
@@ -1937,9 +2142,18 @@ def main(argv=None, *, initialize_process: bool = False) -> int:
         print(json.dumps(result, indent=2))
         return code
     except host_admission.Refused as exc:
+        if refusal_out is not None and (typed := _classify_dispatch_exception(exc)) is not None:
+            refusal_out.append(typed)
         print(str(exc), file=sys.stderr)
         return exc.code
+    except RateLimitedError as exc:
+        if refusal_out is not None:
+            refusal_out.append(_classify_rate_limited(exc))
+        print(str(exc), file=sys.stderr)
+        return 3
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if refusal_out is not None and (typed := _classify_dispatch_exception(exc)) is not None:
+            refusal_out.append(typed)
         if isinstance(exc, ValueError):
             message = str(exc).splitlines()[0]
         elif isinstance(exc, subprocess.CalledProcessError):

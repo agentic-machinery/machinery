@@ -41,7 +41,6 @@ import argparse
 import hashlib
 import io
 import json
-import math
 import os
 import pwd
 import re
@@ -51,8 +50,8 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
-from contextlib import chdir, redirect_stderr, redirect_stdout
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -351,6 +350,22 @@ def _review_receipt(record: Mapping[str, Any], verb: str, pr: int, head: str, **
         raise Refused("relay_review_receipt_unavailable") from None
 
 
+@contextmanager
+def _login_bin_path() -> Iterator[None]:
+    """Augment ``PATH`` with login install dirs so SSH forced commands find provider CLIs as a local dispatch does."""
+    from lu_machinery.agent_runtime.binary_resolve import augment_path_for_login_bins
+
+    previous = os.environ.get("PATH")
+    os.environ["PATH"] = augment_path_for_login_bins(previous)
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = previous
+
+
 def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str, *,
                       local_brief: tuple[str, str] | None = None) -> int:
     from lu_machinery.dispatcher import store, worker
@@ -439,7 +454,7 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
     from lu_machinery.dispatcher import git
 
     root, _ = git.resolve_repo(repo)
-    with chdir(root):
+    with chdir(root), _login_bin_path():
         if verb == "review-resolve":
             from lu_machinery.review import closeout_cli
 
@@ -589,10 +604,11 @@ def _dispatch_review(
     if request.get("dry_run"):
         argv.append("--dry-run")
     out, err = io.StringIO(), io.StringIO()
+    refusals: list[cli.DispatchRefusal] = []
     with redirect_stdout(out), redirect_stderr(err):
-        code = cli.main(argv, initialize_process=True)
+        code = cli.main(argv, initialize_process=True, refusal_out=refusals)
     if code != 0:
-        reason, details = _classify_dispatch_refusal(code, err.getvalue())
+        reason, details = _dispatch_refusal_payload(refusals[0] if refusals else None)
         raise Refused(reason, **details)
     if request.get("dry_run"):
         plan = json_depth.loads(out.getvalue(), max_depth=32)
@@ -605,137 +621,26 @@ def _dispatch_review(
 
 
 _MAX_RETRY_AFTER_S = 86_400
-_UPPER_DISPATCH_REFUSALS = re.compile(
-    r"\b("
-    r"MODEL_(?:HEADROOM_MONITOR_UNAVAILABLE|HEADROOM_USAGE_UNKNOWN|HEADROOM|PAUSED"
-    r"|ROLE_(?:POLICY_INVALID|REQUIRED|BANNED|TRIAL_SHADOW_REQUIRED|TRIAL_REFUSED))"
-    r"|REVIEW_BUDGET_EXHAUSTED"
-    r"|UKRAINIAN_REVIEW_SEAT_REFUSED"
-    r")\b"
-)
-_REGISTERED_DISPATCH_REFUSALS = frozenset({
-    "agy_account_ambient_conflict",
-    "agy_account_mode_unsupported",
-    "agy_account_not_logged_in",
-    "agy_account_pool_held",
-    "agy_account_projected_state",
-    "agy_account_review_unsupported",
-    "agy_account_seat_unsupported",
-    "agy_account_unbound",
-    "agy_account_unknown",
-    "agy_account_write_unavailable",
-    "codex_account_ambient_conflict",
-    "codex_account_seat_unsupported",
-    "codex_account_unbound",
-    "codex_account_unknown",
-    "placement_class_unsupported",
-    "placement_disabled",
-    "placement_repo_private_unsupported",
-    "placement_requires_main",
-    "placement_server_ineligible",
-    "placement_settings_invalid",
-})
+_SAFE_REFUSAL_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{1,63}")
+_SAFE_DEFER_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 
-def _bounded_wait_seconds(raw: str) -> int | None:
-    try:
-        value = float(raw)
-    except ValueError:
-        return None
-    if not math.isfinite(value) or value < 0 or value > _MAX_RETRY_AFTER_S:
-        return None
-    return max(1, math.ceil(value))
+def _dispatch_refusal_payload(refusal: object) -> tuple[str, dict[str, Any]]:
+    """Validate the dispatcher's typed refusal before sending it across the relay boundary.
 
-
-def _classify_dispatch_refusal(code: int, stderr: str) -> tuple[str, dict[str, Any]]:
-    """Map main's dispatcher refusal onto registered reason codes and deferral waits only.
-
-    Never echoes unchecked stderr text, host paths or account labels.
+    Never reads stderr or forwards host paths, account labels, or free error text.
     """
-    from lu_machinery.agent_runtime import usage
-    from lu_machinery.dispatcher.store import REFUSAL_REASONS_BY_CODE, RefusalReason
-    from lu_machinery.orchestration import dispatch_admission
-
-    if code == 4:
-        return RefusalReason.DISK_PRESSURE.value, {}
-    if code == 3:
-        if re.search(r"\brelease_pause_(?:active|unreadable)\b", stderr):
-            return RefusalReason.RELEASE_PAUSED.value, {}
-        hold_match = re.search(
-            rf"\b({re.escape(dispatch_admission.RELEASE_HOLD_ACTIVE)}"
-            rf"|{re.escape(dispatch_admission.RELEASE_HOLD_UNREADABLE)})\b",
-            stderr,
-        )
-        if hold_match is not None:
-            details: dict[str, Any] = {}
-            wait_match = re.search(r"\bfor ([0-9]+(?:\.[0-9]+)?)s more\b", stderr)
-            if wait_match is not None and (wait := _bounded_wait_seconds(wait_match.group(1))) is not None:
-                details["retry_after_s"] = wait
-            return hold_match.group(1), details
-        meter_match = re.search(r"\bsubscription_meter_defer=([a-z_]+)\b", stderr)
-        if meter_match is not None and meter_match.group(1) in {m.value for m in dispatch_admission.MeterDefer}:
-            defer = meter_match.group(1)
-            details = {"defer": defer}
-            if defer == dispatch_admission.MeterDefer.CADENCE.value:
-                retry_match = re.search(r"\(retry in ([0-9]+(?:\.[0-9]+)?)s\)", stderr)
-                if retry_match is not None and (wait := _bounded_wait_seconds(retry_match.group(1))) is not None:
-                    details["retry_after_s"] = wait
-            return RefusalReason.SUBSCRIPTION_CAPACITY.value, details
-        load_match = re.search(r"\bload_defer=([a-z_]+)\b", stderr)
-        if load_match is not None and load_match.group(1) in {d.value for d in dispatch_admission.LoadDefer}:
-            return RefusalReason.HOST_CAPACITY.value, {"defer": load_match.group(1)}
-        if re.search(r"\brate limited\b", stderr):
-            age_match = re.search(r"\brate_limited ([0-9]+)s ago\b", stderr)
-            details = {}
-            if age_match is not None:
-                remaining = usage._RECENCY_BLOCK_THRESHOLD_S - int(age_match.group(1))
-                if 0 < remaining <= _MAX_RETRY_AFTER_S:
-                    details["retry_after_s"] = max(1, remaining)
-            return "rate_limited", details
-        if "dispatch admission lock unavailable" in stderr:
-            return RefusalReason.ADMISSION_LOCK.value, {}
-        if "dispatch admission deferred" in stderr or "dispatch admission refused" in stderr:
-            return RefusalReason.HOST_CAPACITY.value, {}
-    if (upper := _UPPER_DISPATCH_REFUSALS.search(stderr)) is not None:
-        return upper.group(1), {}
-    if "REVIEW_REQUIRED_CHECK_FAILED" in stderr:
-        return RefusalReason.REVIEW_CI_FAILED.value, {}
-    if "REVIEW_REQUIRED_CHECK_UNVERIFIABLE" in stderr:
-        if "other checks still running" in stderr:
-            return RefusalReason.REVIEW_CI_INCOHERENT.value, {}
-        if "could not read checks" in stderr:
-            return RefusalReason.REVIEW_CI_UNAVAILABLE.value, {}
-        return RefusalReason.REVIEW_CI_UNVERIFIABLE.value, {}
-    if "SELF_REVIEW_DETECTED" in stderr:
-        return RefusalReason.REVIEW_SELF.value, {}
-    if "AUTHOR_IDENTITY_UNRESOLVED" in stderr or "AUTHOR_UNRESOLVED" in stderr:
-        return RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE.value, {}
-    if "RED_TEAM_REFUSED" in stderr:
-        return RefusalReason.REVIEW_REVIEWER_INELIGIBLE.value, {}
-    if "invalid dispatch admission threshold" in stderr:
-        return RefusalReason.ADMISSION_CONFIG.value, {}
-    if "could not publish the admission hold" in stderr:
-        return RefusalReason.SLOT_RESERVATION.value, {}
-    if (claude := re.search(r"\bCLAUDE_ACCOUNT_REFUSED:\s*([a-z][a-z0-9_]{1,63})\b", stderr)) is not None:
-        token = claude.group(1)
-        return (token if token in REFUSAL_REASONS_BY_CODE else "claude_account_refused"), {}
-    if "CLAUDE_ACCOUNT_REFUSED" in stderr:
-        return "claude_account_refused", {}
-    for line in stderr.splitlines():
-        lead = re.match(r"^\s*(?:dispatcher:\s*|❌\s*)?([a-z][a-z0-9_]{1,63})(?:$|\s|:)", line)
-        if lead is not None:
-            token = lead.group(1)
-            if token in REFUSAL_REASONS_BY_CODE or token in _REGISTERED_DISPATCH_REFUSALS:
-                return token, {}
-    if "review independence" in stderr:
-        return RefusalReason.REVIEW_INDEPENDENCE.value, {}
-    if "review admission:" in stderr:
-        return RefusalReason.REVIEW_REVIEWER_INELIGIBLE.value, {}
-    if "subject exclusion" in stderr:
-        return RefusalReason.REVIEW_SUBJECT_INVALID.value, {}
-    if "review dispatch refused:" in stderr:
-        return RefusalReason.REVIEW_BUDGET_UNAVAILABLE.value, {}
-    return "relay_review_dispatch_refused", {}
+    code = getattr(refusal, "code", None)
+    if not isinstance(code, str) or not _SAFE_REFUSAL_CODE.fullmatch(code):
+        return "relay_review_dispatch_refused", {}
+    details: dict[str, Any] = {}
+    defer = getattr(refusal, "defer", None)
+    if isinstance(defer, str) and _SAFE_DEFER_CODE.fullmatch(defer):
+        details["defer"] = defer
+    retry_after_s = getattr(refusal, "retry_after_s", None)
+    if type(retry_after_s) is int and 1 <= retry_after_s <= _MAX_RETRY_AFTER_S:
+        details["retry_after_s"] = retry_after_s
+    return code, details
 
 
 def _review_reply(child: dict[str, Any]) -> int:

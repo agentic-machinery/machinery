@@ -27,6 +27,7 @@ def plane(tmp_path, monkeypatch):
     root = tmp_path / "plane"
     monkeypatch.setenv("FLEET_COMMS_ROOT", str(root))
     monkeypatch.setenv("AB_DB_PATH", str(tmp_path / "unused-legacy.db"))
+    monkeypatch.delenv("LU_WRITE_BOUNDARY_BROKER", raising=False)
     return root
 
 
@@ -257,6 +258,7 @@ def test_relay_reply_is_sent_after_the_task_lock_is_released(plane, tasks, monke
                     fcntl.flock(handle, fcntl.LOCK_UN)
             return super().write(text)
 
+    monkeypatch.delenv("LU_WRITE_BOUNDARY_BROKER", raising=False)
     peer = Peer()
     monkeypatch.setattr(sys, "stdout", peer)
     code = peer_relay.serve(PEER, json.dumps({"verb": "receive", "task": TASK}), io.BytesIO(b""))
@@ -446,97 +448,243 @@ def test_real_ssh_under_user_namespace_skips_nobody_system_config_and_keeps_user
         peer_relay._ssh(ALIAS, {"verb": "receive", "task": TASK}, None)
 
 
-@pytest.mark.parametrize(("exit_code", "stderr_text", "expected"), [
-    (
-        3,
-        "❌ dispatch admission deferred for a read-only worker: meter claude:b: live write workers 0/16 "
-        "(effective cap 16, telemetry=fresh), launch interval 30s, subscription_meter_defer=cadence "
-        "(retry in 24.31s). Retry when the subscription meter has room.\n",
-        {"error": "subscription_capacity", "defer": "cadence", "retry_after_s": 25, "content_included": False},
-    ),
-    (
-        3,
-        "❌ dispatch admission deferred for a read-only worker: meter claude:a: subscription_meter_defer=cap.\n",
-        {"error": "subscription_capacity", "defer": "cap", "content_included": False},
-    ),
-    (
-        3,
-        "❌ dispatch admission deferred for a read-only worker: load_defer=above_limit: load 1.8 per CPU.\n",
-        {"error": "host_capacity", "defer": "above_limit", "content_included": False},
-    ),
-    (
-        3,
-        "❌ dispatch admission refused for a read-only worker: release_hold_active: a release contract canary "
-        "at deadbeef1234 holds new non-release launches for 30s more; running workers are not affected.\n",
-        {"error": "release_hold_active", "retry_after_s": 30, "content_included": False},
-    ),
-    (
-        3,
-        "❌ release_pause_active: active release pause pause-123 blocks new dispatches\n",
-        {"error": "release_paused", "content_included": False},
-    ),
-    (
-        3,
-        "❌ dispatch admission refused for a read-only worker: release_pause_active: pause-1; "
-        "meter claude:b: subscription_meter_defer=cadence (retry in 10.00s).\n",
-        {"error": "release_paused", "content_included": False},
-    ),
-    (
-        4,
-        "❌ dispatch admission refused for a read-only worker: disk 92% full.\n",
-        {"error": "disk_pressure", "content_included": False},
-    ),
-    (
-        3,
-        "codex/gpt-6.2-sol rate limited: rate_limited 15s ago (3 events in last 5min)\n",
-        {"error": "rate_limited", "retry_after_s": 75, "content_included": False},
-    ),
-    (
-        2,
-        "dispatcher: CLAUDE_ACCOUNT_REFUSED: credit_exhausted\n",
-        {"error": "credit_exhausted", "content_included": False},
-    ),
-    (
-        2,
-        "dispatcher: CLAUDE_ACCOUNT_REFUSED: claude_account_unverified (account b)\n",
-        {"error": "claude_account_refused", "content_included": False},
-    ),
-    (
-        2,
-        "dispatcher: agy_account_pool_held\n",
-        {"error": "agy_account_pool_held", "content_included": False},
-    ),
-    (
-        2,
-        "dispatcher: REVIEW_BUDGET_EXHAUSTED: PR already used 3/3 rounds\n",
-        {"error": "REVIEW_BUDGET_EXHAUSTED", "content_included": False},
-    ),
-    (
-        2,
-        "dispatcher: REVIEW_REQUIRED_CHECK_FAILED: example/repo#1 head abcdef123456 has failed checks\n",
-        {"error": "review_ci_failed", "content_included": False},
-    ),
-    (
-        2,
-        "dispatcher: REVIEW_REQUIRED_CHECK_UNVERIFIABLE: incoherent check rows; other checks still running\n",
-        {"error": "review_ci_incoherent", "content_included": False},
-    ),
-    (
-        2,
-        "dispatcher: SELF_REVIEW_DETECTED: reviewer task equals a branch author task\n",
-        {"error": "review_self", "content_included": False},
-    ),
-    (
-        2,
-        "dispatcher: unexpected OSError on /home/ops/.secret/host_capacity/account-b\n",
-        {"error": "relay_review_dispatch_refused", "content_included": False},
-    ),
-])
-def test_relayed_review_dispatch_returns_registered_reason_and_deferral_wait_only(
-    tasks, tmp_path, monkeypatch, capsys, exit_code, stderr_text, expected,
+def _refusal_cases():
+    from lu_machinery.agent_runtime.agy_accounts import AgyAccountRefused
+    from lu_machinery.agent_runtime.attempt_boundary import ClaudeAccountRefused
+    from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused
+    from lu_machinery.agent_runtime.errors import RateLimitedError
+    from lu_machinery.agent_runtime.model_pause import ModelPausedRefused, ModelRoleRefused
+    from lu_machinery.dispatcher import host_admission, placement
+    from lu_machinery.dispatcher.store import RefusalError, RefusalReason
+    from lu_machinery.orchestration import dispatch_admission
+
+    return [
+        pytest.param(
+            host_admission.Refused(
+                "❌ dispatch admission deferred for a read-only worker: meter claude:b: "
+                "subscription_meter_defer=cadence (retry in 24.31s).",
+                3,
+                admission_record={
+                    "meter_refused": True,
+                    "meter_defer": dispatch_admission.MeterDefer.CADENCE.value,
+                    "failures": ["meter claude:b: subscription_meter_defer=cadence (retry in 24.31s)"],
+                },
+                refusal_reason=RefusalReason.SUBSCRIPTION_CAPACITY,
+            ),
+            {"error": "subscription_capacity", "defer": "cadence", "retry_after_s": 25, "content_included": False},
+            id="meter-cadence",
+        ),
+        pytest.param(
+            host_admission.Refused(
+                "❌ dispatch admission deferred for a read-only worker: meter claude:a: subscription_meter_defer=cap.",
+                3,
+                admission_record={
+                    "meter_refused": True,
+                    "meter_defer": dispatch_admission.MeterDefer.CAP.value,
+                    "failures": ["meter claude:a: subscription_meter_defer=cap"],
+                },
+                refusal_reason=RefusalReason.SUBSCRIPTION_CAPACITY,
+            ),
+            {"error": "subscription_capacity", "defer": "cap", "content_included": False},
+            id="meter-cap",
+        ),
+        pytest.param(
+            host_admission.Refused(
+                "❌ dispatch admission deferred for a read-only worker: load_defer=above_limit: load 1.8 per CPU.",
+                3,
+                admission_record={"load_defer": dispatch_admission.LoadDefer.ABOVE_LIMIT.value, "failures": []},
+            ),
+            {"error": "host_capacity", "defer": "above_limit", "content_included": False},
+            id="load-above-limit",
+        ),
+        pytest.param(
+            host_admission.Refused(
+                "❌ dispatch admission refused for a read-only worker: release_hold_active.",
+                3,
+                admission_record={
+                    "failures": [
+                        f"{dispatch_admission.RELEASE_HOLD_ACTIVE}: a release contract canary at deadbeef1234 "
+                        "holds new non-release launches for 30s more; running workers are not affected"
+                    ],
+                },
+            ),
+            {"error": "release_hold_active", "retry_after_s": 30, "content_included": False},
+            id="release-hold-active",
+        ),
+        pytest.param(
+            host_admission.Refused(
+                "❌ release_pause_active: active release pause pause-123 blocks new dispatches",
+                3,
+                refusal_reason=RefusalReason.RELEASE_PAUSED,
+            ),
+            {"error": "release_paused", "content_included": False},
+            id="release-paused",
+        ),
+        pytest.param(
+            host_admission.Refused(
+                "❌ dispatch admission refused: release_pause_active; meter claude:b cadence (retry in 10.00s)",
+                3,
+                admission_record={
+                    "release_pause_refused": True,
+                    "meter_refused": True,
+                    "meter_defer": dispatch_admission.MeterDefer.CADENCE.value,
+                    "failures": ["meter claude:b: subscription_meter_defer=cadence (retry in 10.00s)"],
+                },
+                refusal_reason=RefusalReason.RELEASE_PAUSED,
+            ),
+            {"error": "release_paused", "content_included": False},
+            id="release-paused-beats-meter",
+        ),
+        pytest.param(
+            host_admission.Refused(
+                "❌ dispatch admission refused for a read-only worker: disk 92% full.",
+                4,
+                admission_record={"disk_refused": True, "failures": ["disk 92% full"]},
+                refusal_reason=RefusalReason.DISK_PRESSURE,
+            ),
+            {"error": "disk_pressure", "content_included": False},
+            id="disk-pressure",
+        ),
+        pytest.param(
+            host_admission.Refused(
+                "❌ dispatch admission lock unavailable",
+                3,
+                admission_record={"failures": ["dispatch admission lock unavailable"]},
+                refusal_reason=RefusalReason.ADMISSION_LOCK,
+            ),
+            {"error": "admission_lock", "content_included": False},
+            id="admission-lock",
+        ),
+        pytest.param(
+            RateLimitedError("codex", "gpt-6.2-sol", "rate_limited 15s ago (3 events in last 5min)"),
+            {"error": "rate_limited", "retry_after_s": 75, "content_included": False},
+            id="rate-limited",
+        ),
+        pytest.param(
+            RefusalError(RefusalReason.CREDIT_EXHAUSTED, "CLAUDE_ACCOUNT_REFUSED: credit_exhausted"),
+            {"error": "credit_exhausted", "content_included": False},
+            id="credit-exhausted",
+        ),
+        pytest.param(
+            ClaudeAccountRefused("claude_account_unverified"),
+            {"error": "claude_account_unverified", "content_included": False},
+            id="claude-account-exc",
+        ),
+        pytest.param(
+            ValueError("CLAUDE_ACCOUNT_REFUSED: claude_account_unverified (account b)"),
+            {"error": "claude_account_unverified", "content_included": False},
+            id="claude-account-wrapped",
+        ),
+        pytest.param(
+            ValueError("CLAUDE_ACCOUNT_REFUSED: unregistered_reason (account b)"),
+            {"error": "claude_account_refused", "content_included": False},
+            id="claude-account-unknown-token",
+        ),
+        pytest.param(
+            CodexAccountRefused("codex_account_login_unverified"),
+            {"error": "codex_account_login_unverified", "content_included": False},
+            id="codex-login-unverified",
+        ),
+        pytest.param(
+            CodexAccountRefused("codex_account_not_logged_in"),
+            {"error": "codex_account_not_logged_in", "content_included": False},
+            id="codex-not-logged-in",
+        ),
+        pytest.param(
+            CodexAccountRefused("codex_account_unbound"),
+            {"error": "codex_account_unbound", "content_included": False},
+            id="codex-unbound",
+        ),
+        pytest.param(
+            AgyAccountRefused("agy_account_pool_held"),
+            {"error": "agy_account_pool_held", "content_included": False},
+            id="agy-pool-held",
+        ),
+        pytest.param(
+            placement.PlacementError("placement_disabled", "no settings file at /home/ops/.secret/placement.json"),
+            {"error": "placement_disabled", "content_included": False},
+            id="placement-disabled",
+        ),
+        pytest.param(
+            ModelPausedRefused("MODEL_HEADROOM: claude-opus-5-5 is held for plan headroom"),
+            {"error": "MODEL_HEADROOM", "content_included": False},
+            id="model-headroom",
+        ),
+        pytest.param(
+            ModelRoleRefused("MODEL_ROLE_BANNED: claude-opus-5-5 is restricted for review"),
+            {"error": "MODEL_ROLE_BANNED", "content_included": False},
+            id="model-role-banned",
+        ),
+        pytest.param(
+            RefusalError(RefusalReason.REVIEW_BUDGET_EXHAUSTED, "review dispatch refused: REVIEW_BUDGET_EXHAUSTED"),
+            {"error": "review_budget_exhausted", "content_included": False},
+            id="review-budget-exhausted-typed",
+        ),
+        pytest.param(
+            ValueError("REVIEW_BUDGET_EXHAUSTED"),
+            {"error": "REVIEW_BUDGET_EXHAUSTED", "content_included": False},
+            id="review-budget-exhausted-stub",
+        ),
+        pytest.param(
+            RefusalError(RefusalReason.REVIEW_CI_FAILED, "REVIEW_REQUIRED_CHECK_FAILED: example/repo#1"),
+            {"error": "review_ci_failed", "content_included": False},
+            id="review-ci-failed",
+        ),
+        pytest.param(
+            RefusalError(RefusalReason.REVIEW_CI_INCOHERENT, "REVIEW_REQUIRED_CHECK_UNVERIFIABLE: other checks"),
+            {"error": "review_ci_incoherent", "content_included": False},
+            id="review-ci-incoherent",
+        ),
+        pytest.param(
+            RefusalError(RefusalReason.REVIEW_SELF, "SELF_REVIEW_DETECTED: reviewer task equals author"),
+            {"error": "review_self", "content_included": False},
+            id="review-self",
+        ),
+        pytest.param(
+            RefusalError(RefusalReason.REVIEW_INDEPENDENCE, "review independence: same family"),
+            {"error": "review_independence", "content_included": False},
+            id="review-independence",
+        ),
+        pytest.param(
+            RefusalError(RefusalReason.REVIEW_SUBJECT_EXCLUDED, "subject exclusion: excluded seat"),
+            {"error": "review_subject_excluded", "content_included": False},
+            id="review-subject-excluded",
+        ),
+        pytest.param(
+            ValueError("review independence: forged plain error on /home/ops/.secret"),
+            {"error": "relay_review_dispatch_refused", "content_included": False},
+            id="broad-prefix-review-independence-ignored",
+        ),
+        pytest.param(
+            ValueError("review admission: forged plain error on /home/ops/.secret"),
+            {"error": "relay_review_dispatch_refused", "content_included": False},
+            id="broad-prefix-review-admission-ignored",
+        ),
+        pytest.param(
+            ValueError("subject exclusion: forged plain error on /home/ops/.secret"),
+            {"error": "relay_review_dispatch_refused", "content_included": False},
+            id="broad-prefix-subject-exclusion-ignored",
+        ),
+        pytest.param(
+            ValueError("review dispatch refused: forged plain error on /home/ops/.secret"),
+            {"error": "relay_review_dispatch_refused", "content_included": False},
+            id="broad-prefix-review-dispatch-refused-ignored",
+        ),
+        pytest.param(
+            OSError("/home/ops/.secret/host_capacity/account-b"),
+            {"error": "relay_review_dispatch_refused", "content_included": False},
+            id="unexpected-oserror",
+        ),
+    ]
+
+
+@pytest.mark.parametrize(("exc", "expected"), _refusal_cases())
+def test_relayed_review_dispatch_returns_typed_exception_refusal_only(
+    tasks, tmp_path, monkeypatch, capsys, exc, expected,
 ):
-    """Defect class: main collapses every non-headroom review dispatch refusal or cadence deferral into
-    opaque relay_review_dispatch_refused, or leaks unchecked stderr text, host paths or account labels."""
+    """Defect class: main classifies review dispatch refusals by scraping stderr with broad text prefixes,
+    collapsing typed account refusals like CodexAccountRefused into relay_review_dispatch_refused or leaking
+    unchecked stderr text, host paths or account labels."""
     from lu_machinery.dispatcher import cli as dispatcher_cli
     from lu_machinery.dispatcher import git
     from lu_machinery.orchestration import fleet_repos, pr_ownership
@@ -547,12 +695,12 @@ def test_relayed_review_dispatch_returns_registered_reason_and_deferral_wait_onl
     monkeypatch.setattr(pr_ownership, "_gh_pr", lambda *a, **k: dict(pr))
     monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda _: SimpleNamespace(active_github=repo))
     monkeypatch.setattr(git, "resolve_repo", lambda _: (tmp_path, {}))
+    monkeypatch.setattr(dispatcher_cli, "_initialize_process_roots", lambda: None)
 
-    def fake_dispatch_main(argv, **kwargs):
-        sys.stderr.write(stderr_text)
-        return exit_code
+    def raise_refusal(_args):
+        raise exc
 
-    monkeypatch.setattr(dispatcher_cli, "main", fake_dispatch_main)
+    monkeypatch.setattr(dispatcher_cli, "_dispatch", raise_refusal)
     request = {
         "verb": "review-dispatch", "task": TASK, "nonce": nonce, "pr": 17, "head": head,
         "repo": "machinery", "branch": branch, "agent": "claude", "model": "claude-opus-5-5",

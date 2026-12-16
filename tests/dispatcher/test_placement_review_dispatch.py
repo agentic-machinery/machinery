@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -353,3 +354,197 @@ def test_review_dispatch_round_two_from_non_repo_cwd_runs_in_repository(tmp_path
     assert len(lines) == 2 and lines[0] == "review-round-2" and peer_relay._NONCE.fullmatch(lines[1])
     assert started_cwds == [repo_root]
     assert Path.cwd() == outside
+
+
+def test_review_dispatch_codex_b_sub_under_ssh_short_path_and_typed_refusals(tmp_path, monkeypatch, capsys):
+    """Defect class: sshd invokes peer_relay with a minimal PATH (/usr/local/bin:/usr/bin:/bin) that omits
+    ~/.local/bin, so codex_account_env('b-sub') fails with codex_account_login_unverified when b-sub is healthy;
+    and CodexAccountRefused codes collapse to opaque relay_review_dispatch_refused."""
+    from lu_machinery.dispatcher import agy_sandbox, checks, headroom, host_admission, providers, runtime_context
+    from tests.helpers import current_sol
+
+    repository = "agentic-machinery/machinery"
+    model = current_sol()
+    repo_root = tmp_path / "machinery"
+    repo_root.mkdir()
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    fake_home = tmp_path / "home"
+    login_bin = fake_home / ".local" / "bin"
+    login_bin.mkdir(parents=True)
+    codex_bin = login_bin / "codex"
+    codex_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    codex_bin.chmod(0o755)
+    codex_home = fake_home / ".codex-b"
+    codex_home.mkdir(mode=0o700)
+    accounts_file = fake_home / "codex_accounts.json"
+    accounts_file.write_text(
+        json.dumps({"schema_version": 1, "accounts": {"b-sub": {"codex_home": str(codex_home), "budget_usd": 200}}}),
+        encoding="utf-8",
+    )
+    accounts_file.chmod(0o600)
+
+    short_path = "/usr/local/bin:/usr/bin:/bin"
+    assert shutil.which("codex", path=short_path) is None
+
+    monkeypatch.delenv(ownership.PLACED_WORKTREE_ENV, raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    for var in ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks_dir))
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("LU_CODEX_ACCOUNTS_FILE", str(accounts_file))
+    monkeypatch.setenv("PATH", short_path)
+
+    (tasks_dir / f"{TASK}.json").write_text(json.dumps({
+        "task_id": TASK, "run_nonce": NONCE, "status": "running", "mode": "workspace-write",
+        "placement": {"server": "test-peer"}, "repo": "machinery", "repository": repository,
+        "worktree_branch": BRANCH, "model": "gemini-4-neon-high",
+    }), encoding="utf-8")
+
+    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False}
+    monkeypatch.setattr(pr_ownership, "_gh_pr", lambda *a, **k: dict(pr))
+    monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda *a, **k: SimpleNamespace(active_github=repository))
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    monkeypatch.setattr(git, "resolve_repo", lambda _: (repo_root, {"key": "machinery", "github": repository}))
+    monkeypatch.setattr(git, "review_branch_start", lambda *a, **k: HEAD)
+    monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path / "wt", "codex/review-b", HEAD))
+    monkeypatch.setattr(record_cf_verdict, "_pr", lambda *a, **k: dict(pr))
+    monkeypatch.setattr(record_cf_verdict.GitHubAdapter, "pr_file_rows", lambda *a, **k: [])
+    monkeypatch.setattr(checks, "check_branch_author_families", lambda *a, **k: None)
+    monkeypatch.setattr(providers, "read_only_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(agy_sandbox, "native_unavailable", lambda: None)
+    monkeypatch.setattr(headroom, "check_plan", lambda *a, **k: None)
+    monkeypatch.setattr(host_admission, "precheck", lambda *a, **k: None)
+    monkeypatch.setattr(host_admission, "check_credit", lambda *a, **k: None)
+    monkeypatch.setattr(host_admission, "check", lambda *a, **k: SimpleNamespace(admitted=True))
+    monkeypatch.setattr(runtime_context, "build", lambda *a, **k: SimpleNamespace(argv=[str(codex_bin)]))
+
+    request = {
+        "verb": "review-dispatch", "task": TASK, "nonce": NONCE, "pr": 17, "head": HEAD,
+        "repo": "machinery", "branch": BRANCH, "agent": "codex", "model": model, "codex_account": "b-sub",
+        "effort": "high", "profile": "infra", "risk": "medium", "dry_run": True,
+    }
+
+    # 1. Healthy b-sub under sshd minimal PATH succeeds via login-bin augmentation and restores PATH.
+    code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Review brief."))
+    raw_out = capsys.readouterr().out
+    assert code == 0, raw_out
+    assert json.loads(raw_out) == {"admitted": True, "start_sha": HEAD, "pr": 17}
+    assert os.environ["PATH"] == short_path
+
+    # 2. Logged-out b-sub surfaces codex_account_not_logged_in without leaking paths or account labels.
+    codex_bin.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    codex_bin.chmod(0o755)
+    code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Review brief."))
+    raw_out = capsys.readouterr().out
+    assert code == 3
+    assert json.loads(raw_out) == {"error": "codex_account_not_logged_in", "content_included": False}
+    for forbidden in (str(fake_home), "b-sub", ".codex-b"):
+        assert forbidden not in raw_out
+
+    # 3. Missing codex binary surfaces codex_account_login_unverified rather than relay_review_dispatch_refused.
+    codex_bin.unlink()
+    code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Review brief."))
+    raw_out = capsys.readouterr().out
+    assert code == 3
+    assert json.loads(raw_out) == {"error": "codex_account_login_unverified", "content_included": False}
+    for forbidden in (str(fake_home), "b-sub", ".codex-b"):
+        assert forbidden not in raw_out
+
+    # 4. Unbound b-sub surfaces codex_account_unbound.
+    other_home = fake_home / ".codex-api"
+    other_home.mkdir(mode=0o700)
+    accounts_file.write_text(
+        json.dumps({"schema_version": 1, "accounts": {"api": {"codex_home": str(other_home), "budget_usd": 200}}}),
+        encoding="utf-8",
+    )
+    code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Review brief."))
+    raw_out = capsys.readouterr().out
+    assert code == 3
+    assert json.loads(raw_out) == {"error": "codex_account_unbound", "content_included": False}
+    for forbidden in (str(fake_home), "b-sub", ".codex-api"):
+        assert forbidden not in raw_out
+
+
+@pytest.mark.parametrize(("stage", "expected"), [
+    ("model_paused", {"error": "MODEL_PAUSED", "content_included": False}),
+    ("credit_period", {"error": "CREDIT_PERIOD_MODEL_REFUSED", "content_included": False}),
+    ("rate_limited", {"error": "rate_limited", "retry_after_s": 75, "content_included": False}),
+])
+def test_review_dispatch_preserves_typed_refusal_through_cli_dispatch_wrappers(
+    tmp_path, monkeypatch, capsys, stage, expected,
+):
+    """Defect class: cli._dispatch re-wraps ModelPausedRefused, check_credit and RateLimitedError into
+    host_admission.Refused, losing their typed refusal codes or deferral wait before cli.main catches them."""
+    from lu_machinery.agent_runtime.errors import RateLimitedError
+    from lu_machinery.agent_runtime.model_pause import ModelPausedRefused
+    from lu_machinery.dispatcher import admission, agy_sandbox, checks, headroom, host_admission, providers
+    from tests.helpers import current_sol
+
+    repository = "agentic-machinery/machinery"
+    model = current_sol()
+    repo_root = tmp_path / "machinery"
+    repo_root.mkdir()
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    monkeypatch.delenv(ownership.PLACED_WORKTREE_ENV, raising=False)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks_dir))
+    (tasks_dir / f"{TASK}.json").write_text(json.dumps({
+        "task_id": TASK, "run_nonce": NONCE, "status": "running", "mode": "workspace-write",
+        "placement": {"server": "test-peer"}, "repo": "machinery", "repository": repository,
+        "worktree_branch": BRANCH, "model": "gemini-4-neon-high",
+    }), encoding="utf-8")
+
+    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False}
+    monkeypatch.setattr(pr_ownership, "_gh_pr", lambda *a, **k: dict(pr))
+    monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda *a, **k: SimpleNamespace(active_github=repository))
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    monkeypatch.setattr(admission, "codex_account", lambda *a, **k: {"codex_account": "sub"})
+    monkeypatch.setattr(git, "resolve_repo", lambda _: (repo_root, {"key": "machinery", "github": repository}))
+    monkeypatch.setattr(git, "review_branch_start", lambda *a, **k: HEAD)
+    monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path / "wt", "codex/review-w", HEAD))
+    monkeypatch.setattr(record_cf_verdict, "_pr", lambda *a, **k: dict(pr))
+    monkeypatch.setattr(record_cf_verdict.GitHubAdapter, "pr_file_rows", lambda *a, **k: [])
+    monkeypatch.setattr(checks, "check_branch_author_families", lambda *a, **k: None)
+    monkeypatch.setattr(providers, "read_only_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(agy_sandbox, "native_unavailable", lambda: None)
+    monkeypatch.setattr(host_admission, "precheck", lambda *a, **k: None)
+    monkeypatch.setattr(host_admission, "check", lambda *a, **k: SimpleNamespace(admitted=True))
+
+    if stage == "model_paused":
+        monkeypatch.setattr(
+            headroom, "check_plan",
+            lambda *a, **k: (_ for _ in ()).throw(ModelPausedRefused(f"MODEL_PAUSED: {model} is paused")),
+        )
+        monkeypatch.setattr(host_admission, "check_credit", lambda *a, **k: None)
+        monkeypatch.setattr(headroom, "check_runtime", lambda *a, **k: None)
+    elif stage == "credit_period":
+        monkeypatch.setattr(headroom, "check_plan", lambda *a, **k: None)
+        monkeypatch.setattr(
+            host_admission, "check_credit",
+            lambda *a, **k: (_ for _ in ()).throw(
+                host_admission.Refused("❌ dispatch refused: CREDIT_PERIOD_MODEL_REFUSED: lane codex:b", 2),
+            ),
+        )
+        monkeypatch.setattr(headroom, "check_runtime", lambda *a, **k: None)
+    else:
+        monkeypatch.setattr(headroom, "check_plan", lambda *a, **k: None)
+        monkeypatch.setattr(host_admission, "check_credit", lambda *a, **k: None)
+        monkeypatch.setattr(
+            headroom, "check_runtime",
+            lambda *a, **k: (_ for _ in ()).throw(
+                RateLimitedError("codex", model, "rate_limited 15s ago (3 events in last 5min)"),
+            ),
+        )
+
+    request = {
+        "verb": "review-dispatch", "task": TASK, "nonce": NONCE, "pr": 17, "head": HEAD,
+        "repo": "machinery", "branch": BRANCH, "agent": "codex", "model": model,
+        "effort": "high", "profile": "infra", "risk": "medium",
+    }
+    code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Review brief."))
+    raw_out = capsys.readouterr().out
+    assert code == 3
+    assert json.loads(raw_out) == expected
+    assert "codex:b" not in raw_out
