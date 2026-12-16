@@ -77,7 +77,7 @@ def test_refuse_unreviewable_heads(inbox, head, reason):
     runner.start.assert_not_called()
 
 
-def test_limit_restart_duplicate_and_second_project(inbox):
+def test_restart_cannot_drop_waiters_exceed_capacity_or_duplicate_or_conflate_projects(inbox):
     tick, read, runner, runs = inbox
     runner.active.return_value = 2
     tick(ASK)
