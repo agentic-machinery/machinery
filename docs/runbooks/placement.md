@@ -51,7 +51,16 @@ restrict,from="<peer address>",command="<main python> -I -m lu_machinery.fleet_c
 
 `<peer name>` is the peer's name in `placement.json`. On the peer, set `LU_FLEET_COMMS_RELAY`
 to the ssh host alias that reaches main with that key, in the environment the peer's units start
-with. The alias's ssh configuration holds the key, `IdentitiesOnly` and main's pinned host key.
+with. The alias's per-user ssh configuration holds the key, `IdentitiesOnly` and main's pinned
+host key. When that file exists (`LU_FLEET_COMMS_SSH_CONFIG` if set, otherwise `<pw_dir>/.ssh/config`
+from the user's passwd entry so a sandbox changing `HOME` still finds it), `peer_relay` verifies
+OpenSSH's owner and mode rules (regular file, owned by the caller or root, not group- or
+world-writable, because `ssh -F` skips that check on the top-level file) and passes `-F <config>`
+so `ssh` ignores `/etc/ssh/ssh_config` (which fails owner checks inside unprivileged user
+namespaces where root-owned files appear as `nobody`). When the default file is absent, `ssh`
+runs without `-F`; a config file with bad owner/permissions or an invalid/missing explicit
+`LU_FLEET_COMMS_SSH_CONFIG` override fails closed with `relay_ssh_config_invalid` or
+`relay_ssh_config_missing`.
 A placed write launch refuses to start its provider with `placement_write_relay_missing` when the
 variable is unset, and with `placement_write_push_guard_missing` when the first `git` on the
 provider's `PATH` is not the agent git shim (`lu_machinery/agent_runtime/shims/git`), which runs
@@ -87,6 +96,10 @@ begins; its reply is sent after the lock is released. The task id is the sender 
 ack. A refusal prints `{"error": <code>, "content_included": false}` and exits 3:
 `relay_task_not_placed_here`, `relay_task_unreadable`, `relay_request_invalid`,
 `relay_recipient_refused`, `relay_delivery_not_owned`, `relay_body_too_large`,
-`relay_body_timeout` or `relay_body_invalid`. A failed ssh connection is `relay_unreachable`, with
-ssh's own message on standard error. Every other answer is the ordinary command's output and exit
-status.
+`relay_body_timeout` or `relay_body_invalid`. An invalid or missing explicit `LU_FLEET_COMMS_SSH_CONFIG`
+override fails closed with `relay_ssh_config_invalid` or `relay_ssh_config_missing`. A failed ssh
+connection is `relay_unreachable` (or `relay_review_unreachable` for review verbs), keeping ssh's
+own message. When main refuses a relayed review dispatch, the reply carries the dispatcher's
+registered reason (and `defer` / `retry_after_s` in whole seconds for deferrals such as meter
+cadence or release holds) without unchecked text, host paths or account labels. Every other answer
+is the ordinary command's output and exit status.
