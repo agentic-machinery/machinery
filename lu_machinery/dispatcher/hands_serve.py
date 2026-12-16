@@ -824,9 +824,16 @@ class Host:
                                     f"path={self._path_category(h, exc.filename)}")
         except ValueError as exc:
             # Only the leading typed code of the message (worker's provider-setup rule); its detail can name paths.
-            code = worker._MESSAGE_REFUSAL_CODE.match(exc.args[0]) if (
-                len(exc.args) == 1 and type(exc.args[0]) is str) else None
+            message = exc.args[0] if len(exc.args) == 1 and type(exc.args[0]) is str else ""
+            code = worker._MESSAGE_REFUSAL_CODE.match(message)
             suffix = f" code={code.group(1)}" if code is not None and "_" in code.group(1) else ""
+            # claude_launch wraps a value-free refusal. A label verified on main still needs its own peer binding.
+            if message.startswith("CLAUDE_ACCOUNT_REFUSED: "):
+                from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_ACCOUNT_REFUSAL_CODES
+
+                reason = message.removeprefix("CLAUDE_ACCOUNT_REFUSED: ")
+                if reason in CLAUDE_ACCOUNT_REFUSAL_CODES:
+                    suffix = f" code={reason}"
             self._exec_failed(h, n, f"hands_serve: exec_failed: {type(exc).__name__}{suffix}")
         return 2
 

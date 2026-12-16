@@ -3046,24 +3046,40 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     errors = run.imported_output(n, "stderr") or b""
     final = run.imported_output(n, "final")
     stdout.write_bytes(output)
-    stderr.write_bytes(errors)
     code = child.returncode
     assert code is not None
+    # Keep the original stream for the provider parser. Only a bounded, redacted diagnostic leaves
+    # staging on a failed launch, even when the provider never opened stdout.
+    error_text = errors.decode(errors="replace")
     provider = providers.load(spec.agent)
     parse_options = {"output_schema": schema} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
-    parsed = provider.parse(output.decode(errors="replace"), errors.decode(errors="replace"), code,
+    parsed = provider.parse(output.decode(errors="replace"), error_text, code,
                             final.decode(errors="replace") if final is not None else None, **parse_options)
+    tail = ""
+    if code:
+        # Never put a command or a deliberately withheld excerpt back into a Codex error.
+        if getattr(parsed, "exec_rejection_reasons", ()) or "[stderr excerpt withheld:" in (parsed.error or ""):
+            tail = parsed.error or ""
+        else:
+            tail = placement.stderr_tail(error_text)
+    stderr.write_bytes(tail.encode() if code else errors)
     _record_provider_findings(record, parsed)
     if source := getattr(provider, "MODEL_SOURCE", None):
         record.update(_stream_attestation(source, parsed.resolved_model))
     record["usage"] = parsed.usage
     if parsed.step_usage is not None:
         record["step_usage"] = list(parsed.step_usage)
+
+    def failure(message: str | None) -> str | None:
+        if not tail or (message and tail in message):
+            return message
+        return f"{message}: {tail}" if message else tail
+
     if code == 124:
-        run.abandon("timeout", "placed provider deadline exceeded")
+        run.abandon("timeout", failure("placed provider deadline exceeded"))
         return
     if parsed.rate_limited and code >= 0:
-        run.abandon("rate_limited", parsed.error)
+        run.abandon("rate_limited", failure(parsed.error))
         return
     text = parsed.text
     if code != 0 or parsed.error:
@@ -3074,7 +3090,7 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             return
         if code >= 0 and not parsed.incomplete and parsed.provider_terminal_error_code is not None:
             record["provider_terminal_error_code"] = parsed.provider_terminal_error_code
-        run.abandon("crashed" if code < 0 else "failed", parsed.error or "provider exited unsuccessfully")
+        run.abandon("crashed" if code < 0 else "failed", failure(parsed.error or "provider exited unsuccessfully"))
         return
     if not text or not text.strip():
         run.abandon("no_deliverable", "provider returned no successful final response")
@@ -3153,6 +3169,8 @@ def _supervise_placed_provider(run: placement.PlacementRun, spec: TaskSpec, reco
         placement.quarantine(path.parent, run.hands.server)
         run.fail("placement_unreachable")
     except placement.PlacementError as exc:
+        if isinstance(exc, placement.PlacementImportRefused) and exc.stderr_tail:
+            stderr.write_text(exc.stderr_tail, encoding="utf-8")
         if cancelled() and not run.cancel_marked():
             run.cancel(record["run_nonce"])
         run.fail(exc.code)

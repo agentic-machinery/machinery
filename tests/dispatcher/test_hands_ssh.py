@@ -34,6 +34,8 @@ from lu_machinery.dispatcher import placement as pl
 from lu_machinery.dispatcher.hands_ssh import HELLO_FIELDS, SshHands
 from lu_machinery.dispatcher.providers import codex
 from lu_machinery.dispatcher.types import TaskSpec
+from tests.agent_runtime.test_claude_account_worker import _calls
+from tests.agent_runtime.test_claude_account_worker import accounts as accounts
 from tests.conftest import HOST_BINDING_ENV_VARS
 from tests.dispatcher.conftest import CURRENT_SOL
 from tests.host_context.conftest import build_host_layout
@@ -332,6 +334,63 @@ def test_placed_claude_exec_opens_only_product_paths_its_registered_clone_declar
                     assert (peer.host.launch_dir(H, 1) / "out" / "stderr").read_text().splitlines()[-1] == line
             finally:
                 os.umask(umask)
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_placed_claude_write_requires_peer_binding_and_keeps_refusal_reason(
+    peer: PeerHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, accounts, bound: bool,
+) -> None:
+    """A label admitted on main must not fall back to the peer's default or lose the local refusal."""
+    binding = build_host_layout(tmp_path / "host")
+    source = Path(binding.data["repos"]["public"]) / SERVER_RELATIVE_PATH
+    source.parent.mkdir(parents=True)
+    shutil.copyfile(Path(__file__).parents[1] / "fixtures" / "product_tree" / SERVER_RELATIVE_PATH, source)
+    for name in HOST_BINDING_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(host_context.CONTEXT_ENV, str(binding.file))
+    monkeypatch.setenv("LU_PYTHON", str(binding.python))
+    if not bound:
+        monkeypatch.setenv("LU_CLAUDE_ACCOUNTS_FILE", str(tmp_path / "missing.json"))
+    monkeypatch.setattr(environment, "TASK_SCRATCH_BASE", tmp_path)
+    monkeypatch.setattr(environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    for name in (write_boundary.PLACEMENT_HOST_CONTEXT_ENV, ownership.TASK_ID_ENV, "LU_RUNTIME_TMP_BASE_ROOT",
+                 hs.MONITOR_HOST_ID_ENV):
+        monkeypatch.setenv(name, "")
+    request = {"version": 1, "task_id": TASK, "run_nonce": NONCE, "mode": "workspace-write", "agent": "claude",
+               "model": "claude-opus-5-5", "effort": "high", "provider": None, "claude_account": "b",
+               "codex_account": None, "recipient": None, "options": {"placement_github_networks": "192.0.2.0/24"},
+               "hard_timeout": 600, "silence_timeout": 300, "initial_response_timeout": 300}
+    started = peer.launch(1, inputs={"spec": json.dumps(request).encode(), "prompt": b"Hello"})
+    monkeypatch.setenv("INVOCATION_ID", started["invocation_id"])
+    monkeypatch.setenv("LU_FLEET_COMMS_RELAY", "fixture")
+    child_env = worker.child_env
+
+    def fixture_env(spec):
+        env = child_env(spec)
+        shims = Path(worker.__file__).parents[1] / "agent_runtime" / "shims"
+        env["PATH"] = os.pathsep.join((str(accounts.binary.parent), str(shims), env["PATH"]))
+        env["LU_FAKE_CLAUDE_DUMP"] = str(accounts.dump)
+        return env
+
+    monkeypatch.setattr(worker, "child_env", fixture_env)
+    umask = os.umask(0o077)
+    try:
+        status = peer.host.exec(H, 1)
+    finally:
+        os.umask(umask)
+    out = peer.host.launch_dir(H, 1) / "out"
+    if bound:
+        assert status == 0, (out / "stderr").read_text()
+        (call,) = _calls(accounts, "run")
+        assert call["env"]["CLAUDE_CONFIG_DIR"] == str(accounts.config_dir)
+        argv = call["argv"]
+        assert argv[argv.index("--setting-sources") + 1] == "project,local"
+        assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
+        assert "CronCreate" in argv[argv.index("--disallowedTools") + 1].split(",")
+        return
+    assert status == 2 and not accounts.dump.exists()
+    assert not (out / "stdout").exists()
+    assert (out / "stderr").read_text() == "hands_serve: exec_failed: ValueError code=claude_account_binding_missing\n"
 
 
 def test_prepare_fetches_only_missing_commits(peer: PeerHost, monkeypatch: pytest.MonkeyPatch) -> None:

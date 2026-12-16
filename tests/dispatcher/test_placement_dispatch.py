@@ -548,6 +548,74 @@ def test_success_and_recovery_cannot_publish_a_second_message(world, monkeypatch
     assert len(world.messages) == 1 and world.hands.provider_execs == 1
 
 
+@pytest.mark.parametrize("case", ["write", "read", "before-boundary"])
+def test_placed_start_failure_keeps_only_redacted_stderr_tail_in_record_and_log(world, local_origin, case):
+    """A provider can exit without stdout, or exec can fail before the read-only receipt exists."""
+    write = case == "write"
+    agent, model, mode = ("claude", "claude-opus-5-5", "workspace-write") if write else ("codex", MODEL, "read-only")
+    world.enable((f"{agent}:{mode}",))
+    secret = "private-fixture-" * 100
+
+    def launch(h, n):
+        # Redact the assignment before truncation, even when its key would be outside the tail.
+        warning = "" if case == "read" else "old warning\n" + "x" * 1400 + "\n\x1b[31m"
+        files = {"stderr": (warning + "startup refused /private/fixture API_KEY=" + secret + "\n").encode()}
+        if case == "read":
+            files["receipt"] = json.dumps({
+                "schema": 1, "task_id": TASK, "mode": mode, "status": "ran", "canary": {"passed": True},
+                "import": {"status": "unchanged"}, "launch_id": f"{TASK}:{world.hands.runs[h].nonce}:{n}",
+            }).encode()
+        return placement.FakeProvider(files, exit_status=2)
+
+    world.hands.provider = launch
+    code, output = world.dispatch("--agent", agent, "--model", model, "--mode", mode, "--base", "origin/main",
+                                  "--server", PEER)
+    assert code == 0, output.err
+    record = world.supervise()
+    assert record["status"] == "failed"
+    if case == "before-boundary":
+        assert record["error"].startswith("placement_import_refused:seal_invalid: no receipt")
+    else:
+        assert record["returncode"] == 2
+    log = Path(record["log_paths"]["stderr"]).read_text().strip()
+    for text in (log, record["error"]):
+        assert "startup refused <path>" in text
+        assert "private-fixture" not in text and "old warning" not in text and "\x1b" not in text
+        assert "/private/" not in text
+        assert "[REDACTED_SECRET]" in text
+    assert len(log) <= placement._RECORD_TEXT_MAX and log in record["error"]
+    assert not world.messages and not Path(record["result_file"]).exists()
+
+
+def _settle_stderr_only(tmp_path, agent, diagnostic):
+    spec = TaskSpec(TASK, agent, "fixture", "high", "read-only", tmp_path, tmp_path / "prompt", tmp_path / "final")
+    settled = {}
+    run = SimpleNamespace(imported_output=lambda n, name: diagnostic if name == "stderr" else None,
+                          abandon=lambda status, error: settled.update(status=status, error=error))
+    log = tmp_path / "stderr"
+    worker._settle_placed_provider(run, spec, {}, SimpleNamespace(n=1, returncode=2), tmp_path / "stdout", log, None)
+    assert settled["status"] == "failed"
+    assert log.read_text() in settled["error"] and "fixture-private-value" not in settled["error"]
+    return log.read_text()
+
+
+@pytest.mark.parametrize("agent", sorted(placement.PLACED_AGENTS))
+def test_placed_empty_stdout_does_not_hide_provider_stderr(tmp_path, agent):
+    """Every placed parser must retain the final diagnostic without publishing a secret."""
+    log = _settle_stderr_only(tmp_path, agent, b"configuration rejected API_KEY=fixture-private-value\n")
+    assert log == "configuration rejected API_KEY=[REDACTED_SECRET]"
+
+
+@pytest.mark.parametrize(("agent", "diagnostic", "expected"), [
+    ("claude", b"PASS\xe2\x80\x8bWORD=fixture-private-value", "withheld"),
+    ("codex", b"PASS\xe2\x80\x8bWORD=fixture-private-value", "withheld"),
+    ("codex", br'CreateProcess { message: "Rejected(\"Failed to create unified exec process: fixture-private-value (os error 7)\")" }',
+     "stderr_cause=exec_launch_failed_os_error_7"),
+])
+def test_placed_stderr_tail_cannot_restore_withheld_commands_or_split_secrets(tmp_path, agent, diagnostic, expected):
+    assert expected in _settle_stderr_only(tmp_path, agent, diagnostic)
+
+
 @pytest.mark.parametrize("case", ["invalid", "valid", "review-schema", "review-receipt"])
 def test_placed_result_never_publishes_invalid_structured_output(world, tmp_path, case):
     world.enable()
