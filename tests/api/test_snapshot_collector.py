@@ -905,66 +905,108 @@ def test_collector_wave_reuses_telemetry_read_across_error_windows(
         results = asyncio.run(collector.run_once())
         assert all(results.values()), f"expected all error snapshots to succeed: {results}"
         assert open_calls == 1, f"expected 1 shared open_read across wave 1, got {open_calls}"
-        assert telemetry_router._wave_reads == {}, "wave read cache must clear immediately after wave exit"
+        assert telemetry_router._active_trusted_wave is None, "trusted wave cache must clear on wave exit"
     finally:
         collector.close()
 
 
-def test_public_wave_reclassifies_when_visibility_digest_changes_mid_wave(
+def test_public_wave_never_shares_telemetry_read_across_specs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defect class: shared public wave read reusing events classified under an older fleet registry digest."""
+    """Defect class: public visibility-gated telemetry specs sharing a wave read instead of opening fresh per spec."""
     from lu_machinery.api import telemetry_router
     from lu_machinery.telemetry import query as telemetry_query
 
     ctx = fixture_context(tmp_path)
-    digest_state: dict[str, str | None] = {"value": "R0"}
-    open_digests: list[str | None] = []
+    open_calls = 0
+    orig_open = telemetry_query.open_read
 
-    class _FakeRead:
-        def __init__(self, tag: str | None) -> None:
+    def counting_open(*args: Any, **kwargs: Any) -> Any:
+        nonlocal open_calls
+        open_calls += 1
+        return orig_open(*args, **kwargs)
+
+    monkeypatch.setattr(telemetry_query, "open_read", counting_open)
+    specs = (
+        SNAPSHOT_SPECS_BY_KEY["telemetry:errors:public"],
+        SNAPSHOT_SPECS_BY_KEY["telemetry:errors:6h:public"],
+    )
+    collector = SnapshotCollector(ctx, specs=specs, concurrency=2, include_metrics=False)
+    try:
+        results = asyncio.run(collector.run_once())
+        assert all(results.values()), f"expected both public error snapshots to succeed: {results}"
+        assert open_calls == 2, f"public specs must never share reads, expected 2 opens, got {open_calls}"
+    finally:
+        collector.close()
+
+    # Even while a trusted wave cache is active, PUBLIC_CALLER still opens a fresh read every call.
+    open_calls = 0
+    batch = ctx.roots.batch_state_dir
+    with telemetry_router.reuse_wave_reads():
+        r1 = telemetry_router._open_read_for_query(batch, telemetry_query.PUBLIC_CALLER, None)
+        r2 = telemetry_router._open_read_for_query(batch, telemetry_query.PUBLIC_CALLER, None)
+        assert r1 is not r2
+        assert open_calls == 2
+
+
+def test_trusted_wave_cache_is_isolated_per_wave_from_late_loads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: a late-finishing load from wave N populating the next wave N+1's trusted cache."""
+    from lu_machinery.api import telemetry_router
+    from lu_machinery.telemetry import query as telemetry_query
+
+    ctx = fixture_context(tmp_path)
+    batch = ctx.roots.batch_state_dir
+    wave1_started = threading.Event()
+    release_wave1 = threading.Event()
+    loads: list[str] = []
+
+    class _StubRead:
+        def __init__(self, tag: str) -> None:
             self.tag = tag
             self.all_events: tuple[Any, ...] = ()
             self.events: tuple[Any, ...] = ()
             self.stage_events: tuple[Any, ...] = ()
 
-    def fake_open_read(_batch: Path, _caller: Any, *, host_id: str | None = None) -> Any:
-        open_digests.append(digest_state["value"])
-        return _FakeRead(digest_state["value"])
+    def fake_open(_batch: Path, _caller: Any, *, host_id: str | None = None) -> Any:
+        idx = len(loads) + 1
+        tag = f"load-{idx}"
+        loads.append(tag)
+        if idx == 1:
+            wave1_started.set()
+            release_wave1.wait(timeout=5.0)
+        return _StubRead(tag)
 
-    monkeypatch.setattr(telemetry_router, "compute_registry_visibility_digest", lambda: digest_state["value"])
-    monkeypatch.setattr(telemetry_query, "open_read", fake_open_read)
+    monkeypatch.setattr(telemetry_query, "open_read", fake_open)
 
-    batch = ctx.roots.batch_state_dir
-    with telemetry_router.reuse_wave_reads("public"):
-        r1 = telemetry_router._open_read_for_query(batch, telemetry_query.PUBLIC_CALLER, None)
-        r1_again = telemetry_router._open_read_for_query(batch, telemetry_query.PUBLIC_CALLER, None)
-        assert r1 is r1_again
-        assert open_digests == ["R0"]
-
-        # Registry changes mid-wave: next public open MUST reclassify against R1 rather than reuse R0.
-        digest_state["value"] = "R1"
-        r2 = telemetry_router._open_read_for_query(batch, telemetry_query.PUBLIC_CALLER, None)
-        assert r2 is not r1
-        assert r2.tag == "R1"
-        assert open_digests == ["R0", "R1"]
-
-        # Unreadable registry (None digest) must never cache or reuse a public read.
-        digest_state["value"] = None
-        r3 = telemetry_router._open_read_for_query(batch, telemetry_query.PUBLIC_CALLER, None)
-        r4 = telemetry_router._open_read_for_query(batch, telemetry_query.PUBLIC_CALLER, None)
-        assert r3 is not r4
-        assert open_digests == ["R0", "R1", None, None]
-
-    assert telemetry_router._wave_reads == {}
+    late_results: list[Any] = []
+    with telemetry_router.reuse_wave_reads():
+        t = threading.Thread(
+            target=lambda: late_results.append(
+                telemetry_router._open_read_for_query(batch, telemetry_query.TRUSTED_CALLER, None)
+            )
+        )
+        t.start()
+        assert wave1_started.wait(timeout=5.0)
+    # Wave 1 has exited while load-1 is still running; start wave 2 and let load-1 finish first.
+    with telemetry_router.reuse_wave_reads():
+        release_wave1.set()
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        assert len(late_results) == 1 and late_results[0].tag == "load-1"
+        wave2_read = telemetry_router._open_read_for_query(batch, telemetry_query.TRUSTED_CALLER, None)
+        assert wave2_read.tag == "load-2", "late load from wave 1 must not populate wave 2's cache"
+    assert telemetry_router._active_trusted_wave is None
 
 
 def test_collector_clamps_telemetry_snapshot_collected_at_to_wave_read_load_time(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defect class: shared telemetry wave read understating snapshot age and visibility freshness."""
+    """Defect class: shared trusted telemetry wave read understating snapshot age."""
     from lu_machinery.api import telemetry_router
 
     ctx = fixture_context(tmp_path)
@@ -972,7 +1014,7 @@ def test_collector_clamps_telemetry_snapshot_collected_at_to_wave_read_load_time
     now = time.time()
     earlier = now - 12.0
 
-    monkeypatch.setattr(telemetry_router, "wave_read_loaded_at", lambda _scope, *, vis_digest=None: earlier)
+    monkeypatch.setattr(telemetry_router, "wave_read_loaded_at", lambda: earlier)
 
     async def runner(_spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
         return 200, {"content-type": "application/json"}, b'{"schema":"telemetry-query.v1","query":"errors"}'

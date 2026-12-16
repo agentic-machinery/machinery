@@ -756,10 +756,41 @@ def test_orient_snapshot_session_telemetry_and_stale_aging(
         assert stale.headers.get("X-Snapshot-State") == "stale"
         assert stale.json()["meta"]["git"]["stale"] is True
 
-    # Lean orient with non-ASCII text + prior orientation_bound + injected _telemetry stays within PACKET_MAX_BYTES
-    # in UTF-8 wire bytes (no ASCII-escaping inflation) and preserves prior omitted locators.
+    # Cyrillic lean orient whose UTF-8 wire size fits PACKET_MAX_BYTES (~9.7 KB) but whose ASCII-escaped
+    # json.dumps form exceeds PACKET_MAX_BYTES (~25 KB): fails if orient re-serialization uses ensure_ascii=True.
     from lu_machinery.orientation_packet import PACKET_MAX_BYTES, json_bytes
 
+    cyrillic_lean = {
+        "generated_at": "2026-12-16T04:00:00Z",
+        "git": {"branch": "main", "note": "Україна — " * 500},
+        "meta": {"git": {"ok": True, "stale": False}},
+    }
+    assert len(json_bytes(cyrillic_lean)) <= PACKET_MAX_BYTES
+    assert len(json.dumps(cyrillic_lean, separators=(",", ":")).encode("utf-8")) > PACKET_MAX_BYTES
+    writer_cyr = SnapshotStoreWriter(db)
+    writer_cyr.write_snapshot(
+        key="orient:lean",
+        status_code=200,
+        content_type="application/json",
+        body=json_bytes(cyrillic_lean),
+        collected_at=now - 5.0,
+        stale_after_s=SNAPSHOT_SPECS_BY_KEY["orient:lean"].stale_after_s,
+    )
+    writer_cyr.close()
+    monkeypatch.setenv("LEARN_UKRAINIAN_TELEMETRY_FOOTER", "1")
+    monkeypatch.setattr(
+        telemetry_response,
+        "build_telemetry_payload",
+        lambda session_id=None, **_kw: {"session_seen": session_id},
+    )
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        cyr_resp = client.get("/api/orient?lean=true&session=dddd4444-4444-4444-4444-444444444444")
+        assert cyr_resp.status_code == 200
+        assert len(cyr_resp.content) <= PACKET_MAX_BYTES
+        assert b"\\u04" not in cyr_resp.content
+        assert "Україна —".encode("utf-8") in cyr_resp.content
+
+    # Second-pass capping after _telemetry injection stays within PACKET_MAX_BYTES and preserves prior omitted locators.
     heavy_lean = {
         "generated_at": "2026-12-16T04:00:00Z",
         "git": {"branch": "main", "note": "Україна — " * 800},
@@ -782,7 +813,6 @@ def test_orient_snapshot_session_telemetry_and_stale_aging(
         stale_after_s=SNAPSHOT_SPECS_BY_KEY["orient:lean"].stale_after_s,
     )
     writer3.close()
-    monkeypatch.setenv("LEARN_UKRAINIAN_TELEMETRY_FOOTER", "1")
     monkeypatch.setattr(
         telemetry_response,
         "build_telemetry_payload",

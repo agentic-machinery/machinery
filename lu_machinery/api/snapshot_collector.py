@@ -675,13 +675,8 @@ class SnapshotCollector:
             observed_at = parse_observed_at_epoch(parsed)
             content_type = _header_ci(headers, "content-type") or "application/json"
             collected_at = started_epoch
-            wave_loaded: float | None = None
-            if spec.key.startswith("telemetry:"):
-                wave_scope = "public" if spec.key.endswith(":public") else "trusted"
-                wave_loaded = telemetry_router.wave_read_loaded_at(
-                    wave_scope,
-                    vis_digest=vis_digest if spec.visibility_gated else None,
-                )
+            if spec.key.startswith("telemetry:") and not spec.key.endswith(":public"):
+                wave_loaded = telemetry_router.wave_read_loaded_at()
                 if wave_loaded is not None:
                     collected_at = min(collected_at, wave_loaded)
             vis_observed_at: float | None = None
@@ -693,8 +688,6 @@ class SnapshotCollector:
                     vis_observed_at = vis_evidence_before
                 elif spec.key.startswith("git:pull-requests") and vis_evidence_after is not None:
                     vis_observed_at = vis_evidence_after
-                if vis_observed_at is not None and wave_loaded is not None:
-                    vis_observed_at = min(vis_observed_at, wave_loaded)
             self.writer.write_snapshot(
                 key=spec.key,
                 status_code=status_code,
@@ -866,8 +859,8 @@ class SnapshotCollector:
                 self._next_due[spec.key] = wave_started + spec.interval_s
             await self._run_prep_wave(wave, {s.key for s in wave_specs}, blocking_history=True)
             wave_cm = (
-                telemetry_router.reuse_wave_reads("trusted" if wave == 1 else "public")
-                if self._job_runner is None and wave in {1, 3}
+                telemetry_router.reuse_wave_reads()
+                if self._job_runner is None and wave == 1
                 else nullcontext()
             )
             with wave_cm:
@@ -916,8 +909,8 @@ class SnapshotCollector:
                             await self.collect_one(spec)
 
                     wave_cm = (
-                        telemetry_router.reuse_wave_reads("trusted" if wave == 1 else "public")
-                        if self._job_runner is None and wave in {1, 3}
+                        telemetry_router.reuse_wave_reads()
+                        if self._job_runner is None and wave == 1
                         else nullcontext()
                     )
                     with wave_cm:
