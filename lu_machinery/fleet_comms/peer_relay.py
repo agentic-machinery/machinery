@@ -431,28 +431,6 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
             except (OSError, ValueError):
                 raise Refused("relay_review_host_context_unavailable") from None
 
-    if verb == "review-resolve":
-        from lu_machinery.review import closeout_cli
-
-        model = _review_author(request, record)
-        try:
-            code, result = closeout_cli.resolve_placed_pr(repo, repository, number, head, model, request)
-        except closeout_cli.CloseoutStateError:
-            raise Refused("relay_review_resolution_unavailable") from None
-        print(json.dumps(result))
-        return code
-    if verb == "review-dispatch":
-        if local_brief is not None:
-            name, digest = local_brief
-            data = review_brief_bytes(record["task_id"], name)
-            if hashlib.sha256(data).hexdigest() != digest:
-                raise Refused("relay_review_brief_changed")
-            try:
-                body = data.decode("utf-8")
-            except UnicodeDecodeError:
-                raise Refused("relay_review_brief_invalid") from None
-            _resolve_local_dispatch(request, record, repo, repository, number, head, digest)
-        return _dispatch_review(request, record, body, repo, number, head, branch)
     if verb == "review-wait":
         if child is None:
             raise Refused("relay_review_child_not_owned")
@@ -462,6 +440,28 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
 
     root, _ = git.resolve_repo(repo)
     with chdir(root):
+        if verb == "review-resolve":
+            from lu_machinery.review import closeout_cli
+
+            model = _review_author(request, record)
+            try:
+                code, result = closeout_cli.resolve_placed_pr(repo, repository, number, head, model, request)
+            except closeout_cli.CloseoutStateError:
+                raise Refused("relay_review_resolution_unavailable") from None
+            print(json.dumps(result))
+            return code
+        if verb == "review-dispatch":
+            if local_brief is not None:
+                name, digest = local_brief
+                data = review_brief_bytes(record["task_id"], name)
+                if hashlib.sha256(data).hexdigest() != digest:
+                    raise Refused("relay_review_brief_changed")
+                try:
+                    body = data.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise Refused("relay_review_brief_invalid") from None
+                _resolve_local_dispatch(request, record, repo, repository, number, head, digest)
+            return _dispatch_review(request, record, body, repo, number, head, branch)
         if verb == "review-budget":
             return recorder.budget_check_main(["--repository", repository, "--pr", str(number)], head=head)
         if child is None:
