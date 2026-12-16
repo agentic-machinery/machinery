@@ -579,7 +579,8 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
         # The selected account's login: the only thing the task-local CODEX_HOME takes from the real one.
         home = Path(invocation.env.get("HOME") or Path.home())
         argv += ["--codex-auth", str(Path(invocation.env.get("CODEX_HOME") or home / ".codex") / "auth.json")]
-    if spec.mode == "read-only" and not savant and placement_launch is None and spec.agent in _SOURCES_MCP_ROUTES:
+    if (spec.mode == "read-only" and not savant and (placed_agy or spec.agent in _SOURCES_MCP_ROUTES)
+            and (placement_launch is None or is_ukrainian_content_task(spec.options))):
         argv += ["--sources-mcp", spec.agent]
     if spec.mode == "read-only" and not savant and placement_launch is None and monitor_reads_eligible(spec):
         argv.append("--monitor-reads")
@@ -2070,7 +2071,15 @@ class _Boundary:
             record = task_store.read(self.args.task_id, missing_ok=True) or {}
         opencode = self.args.sources_mcp == "opencode"
         openai_api = bool(self.args.openai_api_key)
-        sources_required = is_ukrainian_content_task(record) if opencode else is_ukrainian_review(record)
+        if placement_launch is not None:
+            # Only the sealed launch's options can request the peer relay. Other peer tasks keep no socket.
+            sources_required = is_ukrainian_content_task(record.get("options", {}))
+            if self.args.sources_mcp is not None and (
+                not sources_required or self.args.sources_mcp != record.get("agent")
+            ):
+                raise Refused("placement_sources_projection_invalid")
+        else:
+            sources_required = is_ukrainian_content_task(record) if opencode else is_ukrainian_review(record)
         if sources_required and (self.args.sources_mcp is None or self.args.no_sources_relay
                                  or (self.args.sources_mcp == "codex" and self.args.codex_auth is None)):
             raise Refused("sources_mcp_required: Ukrainian review needs a Sources MCP projection and relay")
@@ -2383,8 +2392,7 @@ class _Boundary:
             _write_private(boundary / "bin" / "gh", agy_sandbox._GH_SHIM.format(interpreter=interpreter).encode(), 0o500)
             self.gh = agy_sandbox._GhBroker(boundary / "gh.sock", self.worktree)
         try:
-            # Sources goes through the read-only AGY boundary's relay: read-only tools only, one server per
-            # connection, started by the launcher from the product checkout. Providers reach it through
+            # Sources goes through the read-only AGY boundary's relay. Providers reach it through
             # ``sources_command``. A Savant run has none: nothing inside reaches a host service.
             if self.args.no_sources_relay:
                 self.receipt["sources"] = {"status": "disabled"}
@@ -2394,6 +2402,8 @@ class _Boundary:
                 readers, _writers = sources_tool_sets()
                 if sources_required and self.args.sources_mcp == "claude":
                     path = sources_capture_path(Path(self.args.receipt).parent, self.args.task_id, record.get("run_nonce"))
+                    if state_dir is not None:
+                        path.parent.mkdir(mode=0o700, exist_ok=True)
                     logs_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                     try:
                         fd = safe_open_below(logs_fd, path.name, os.O_WRONLY | os.O_CREAT)
@@ -2403,7 +2413,8 @@ class _Boundary:
                     self.sources_capture.truncate()
                 env = {name: os.environ[name] for name in ("PATH", "HOME", "LANG", "TMPDIR") if name in os.environ}
                 capture = {"capture": self.sources_capture} if self.sources_capture is not None else {}
-                self.relay = agy_sandbox.SourcesRelay(boundary / "sources.sock", frozenset(readers), env, **capture)
+                self.relay = agy_sandbox.SourcesRelay(boundary / "sources.sock", frozenset(readers), env,
+                                                      placed=state_dir is not None, **capture)
         except Exception as exc:
             self.receipt["sources"] = {"status": "unavailable", "reason": f"{type(exc).__name__}: {exc}"[:200]}
             if sources_required:
@@ -2598,6 +2609,19 @@ class _Boundary:
         login.parent.mkdir(mode=0o700, parents=True)
         _write_private(login, token)
         probes.append({"op": "stat", "path": str(login), "expect_any": ["OK"]})
+        if self.args.sources_mcp == "agy":
+            from lu_machinery.agent_runtime.sources_read_only import sources_tool_sets
+
+            _, writers = sources_tool_sets()
+            command, *args = sources_command()
+            config = home / ".gemini" / "config"
+            config.mkdir(mode=0o700)
+            _write_private(config / "mcp_config.json", json.dumps({"mcpServers": {"sources": {
+                "command": command, "args": args,
+            }}}).encode())
+            _write_private(login.parent / "settings.json", json.dumps({"permissions": {
+                "deny": [f"mcp(sources/{name})" for name in writers],
+            }}).encode())
         items = json_depth.loads(record["options"].get("inputs", "[]"), max_depth=64)
         confirmed = agy_sandbox.confirm_inputs(items, repo_root=self.repository)
         self.receipt.update(agy_account=account, inputs=agy_sandbox._input_proof(confirmed))
@@ -3299,7 +3323,7 @@ def main(argv: list[str]) -> int:
                         help="Grant this read-only task its own persistent artifacts and final Fleet delivery")
     parser.add_argument("--placement-launch", type=_positive_bytes,
                         help="Placed read-only launch number, e.g. 1. Defer Fleet delivery to main and disable "
-                             "GitHub and Sources relays (default: local launch)")
+                             "GitHub relays. Sources requires a matching task and projection (default: local launch)")
     parser.add_argument("--placement-github-network", action="append", type=ipaddress.ip_network, default=[],
                         help="GitHub egress range verified by main, repeatable and required for placed launches")
     parser.add_argument("--placement-state", help="Peer state directory to mask, required for placed launches")
@@ -3308,7 +3332,7 @@ def main(argv: list[str]) -> int:
                         "projected as private copies")
     parser.add_argument("--codex-auth", help="The selected Codex account's auth.json, linked into a task-local "
                         "CODEX_HOME that holds only the Sources server")
-    parser.add_argument("--sources-mcp", choices=_SOURCES_MCP_ROUTES,
+    parser.add_argument("--sources-mcp", choices=(*_SOURCES_MCP_ROUTES, "agy"),
                         help="Sources projection used by the read-only provider (default: none)")
     parser.add_argument("--openai-api-key", action="store_true",
                         help="Read-only OpenCode OpenAI API-key launch: omit the worktree .venv alias and refuse "
@@ -3342,13 +3366,16 @@ def main(argv: list[str]) -> int:
         parser.error(f"--read-path needs --snapshot-bytes and is repeatable at most {MAX_READ_PATHS} times")
     write = args.mode == "workspace-write"
     if args.placement_launch is not None:
-        if write or args.task_artifacts or args.sources_mcp is not None or args.snapshot_bytes is not None:
-            parser.error("--placement-launch requires a read-only launch without artifacts, Sources or a snapshot")
-        args.no_github_relays = args.no_sources_relay = True
+        if write or args.task_artifacts or args.snapshot_bytes is not None:
+            parser.error("--placement-launch requires a read-only launch without artifacts or a snapshot")
+        args.no_github_relays = True
+        args.no_sources_relay = args.no_sources_relay or args.sources_mcp is None
         if args.placement_state is None or not any(network.version == 4 for network in args.placement_github_network):
             parser.error("--placement-launch requires peer state and a verified GitHub network list")
     elif args.placement_github_network or args.placement_state is not None:
         parser.error("--placement-github-network and --placement-state require --placement-launch")
+    elif args.sources_mcp == "agy":
+        parser.error("--sources-mcp agy requires --placement-launch")
     if args.task_artifacts and (write or args.no_github_relays):
         parser.error("--task-artifacts requires read-only mode and the host broker")
     if args.monitor_reads and (write or args.no_github_relays):

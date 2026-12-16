@@ -319,6 +319,7 @@ def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrat
 def plan_placement(
     server: str | None, *, config: placement.PlacementConfiguration, job_class: str, eligible: bool, dry_run: bool,
     record_path: Path, takeover: bool, check_upload: Callable[[dict[str, bytes]], None],
+    requires_sources: bool = False,
 ) -> tuple[placement.Decision | None, int]:
     """Resolve placement before admission. An explicit peer request cannot become a main run."""
     if config.missing_default is not None and server not in (None, placement.MAIN):
@@ -373,7 +374,7 @@ def plan_placement(
         snapshots[name] = snapshot
     decision = placement.place(
         config.settings, task_class=task_class, snapshots=lambda: snapshots, open_charges=index.count,
-        quarantined=index.quarantined, now=time.monotonic(), server=server,
+        quarantined=index.quarantined, now=time.monotonic(), server=server, requires_sources=requires_sources,
     )
     return decision, config.servers[decision.server].worker_limit if decision.server != placement.MAIN else 0
 

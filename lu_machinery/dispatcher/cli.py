@@ -253,6 +253,7 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument("--worktree", nargs="?", const="", help="Dispatch path (default: automatic)")
     dispatch.add_argument("--server", default=argparse.SUPPRESS, metavar="NAME",
                           help="Select a configured peer for eligible public work, e.g. --server review-peer. "
+                               "Ukrainian work requires a healthy Sources tunnel on the peer. "
                                "Use main for workspace writes with --branch or --pr "
                                "(default: placement policy, manual-only peers require a name)")
     dispatch.add_argument("--pr", type=int, help="Reviewed PR number, e.g. 42 (read-only requires --repo; default: none)")
@@ -1111,20 +1112,20 @@ def _dispatch(args) -> int:
         public = public and not info.get("private")
         if server not in (None, placement.MAIN) and not public:
             raise placement.PlacementError("placement_repo_private_unsupported")
-        # Ukrainian work and orchestrator turns retain their existing main-only admission rules.
-        writable = (args.mode == "workspace-write" and orchestrator is None and agent in placement.PLACED_WRITE_AGENTS
-                    and not providers.is_ukrainian_content_task(vars(args)))
+        # The content classifier covers Ukrainian reviews, language lanes and curriculum tracks.
+        requires_sources = providers.is_ukrainian_content_task(vars(args))
+        writable = args.mode == "workspace-write" and agent in placement.PLACED_WRITE_AGENTS
         from lu_machinery.dispatcher.providers.opencode import main_only_endpoint
 
         placeable = (public and (args.mode == "read-only" or writable) and agent in placement.PLACED_AGENTS
-                     and not binding and not args.cwd and not is_ukrainian_review(vars(args))
+                     and orchestrator is None and not binding and not args.cwd
                      and not str(args.data_class or "").startswith("private-")
                      and not (agent == "opencode" and (args.provider == SAVANT_PROVIDER
                                                        or main_only_endpoint(args.provider))))
         placement_config = placement.PlacementConfiguration.load()
         placement_decision, peer_limit = host_admission.plan_placement(
             server, config=placement_config, job_class=f"{agent}:{args.mode}", eligible=placeable, dry_run=args.dry_run,
-            check_upload=check_upload, record_path=path,
+            check_upload=check_upload, record_path=path, requires_sources=requires_sources,
             takeover=args.mode == "workspace-write" and (args.branch is not None or args.pr is not None),
         )
         placed = placement_decision is not None and placement_decision.server != placement.MAIN

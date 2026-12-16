@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import errno
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -874,7 +875,54 @@ def test_release_answers_for_its_own_run_whatever_other_leftovers_do(tmp_path: P
         undeletable.chmod(0o700)
 
 
-def test_hello_reads_a_nested_runner_slice_at_its_cgroup_path(tmp_path: Path) -> None:
+@pytest.mark.parametrize("response", [200, 204, 301, 307, 503, TimeoutError(), ConnectionRefusedError(),
+                                      http.client.BadStatusLine("invalid")])
+def test_hello_sources_never_follows_a_redirect_or_proxy_or_accepts_a_failed_probe(peer, monkeypatch, response):
+    calls = []
+
+    class Connection:
+        def __init__(self, host, port, *, timeout):
+            assert (host, port) == (LOOPBACK, 8766)
+            assert 0 < timeout <= 2
+
+        def request(self, method, path, **kwargs):
+            calls.append((method, path))
+
+        def getresponse(self):
+            if isinstance(response, Exception):
+                raise response
+            return self
+
+        status = response
+
+        def close(self):
+            pass
+
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid")
+    monkeypatch.setattr(http.client, "HTTPConnection", Connection)
+    monkeypatch.setattr(peer.host, "_memory_current", lambda _: 0)
+    assert peer.host.hello()["sources_available"] is (response == 200)
+    assert calls == [("GET", "/health")]
+
+
+@pytest.mark.parametrize("value", [True, False, 1, 0, "true", None, [], {}])
+def test_ssh_hello_requires_a_real_boolean_but_accepts_legacy_omission(monkeypatch, value):
+    hands = SshHands.__new__(SshHands)
+    hands.server = SERVER
+    reply = dict(ok=True, server=SERVER, protocol_version=1, wheel_sha256=WHEEL, available_cpu=2,
+                 boot_id="12345678-1234-1234-1234-123456789abc", available_memory_bytes=128,
+                 ops_slice_memory_bytes=0, runner_slice_memory_bytes=0)
+    monkeypatch.setattr(hands, "_call", lambda verb: (reply, b""))
+    assert hands.hello()["sources_available"] is False
+    reply["sources_available"] = value
+    if type(value) is bool:
+        assert hands.hello()["sources_available"] is value
+    else:
+        with pytest.raises(pl.PlacementError, match="placement_hello_invalid"):
+            hands.hello()
+
+
+def test_hello_reads_a_nested_runner_slice_at_its_cgroup_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class (#2313): a dashed slice name is read as one flat cgroup directory. systemd nests
     ``actions-runners.slice`` under ``actions.slice``, so the flat read finds nothing, ``hello`` reports 0 bytes of
     runner memory and main deducts the whole runner reserve while the runners are busy. A name with an empty
@@ -887,6 +935,7 @@ def test_hello_reads_a_nested_runner_slice_at_its_cgroup_path(tmp_path: Path) ->
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
     settings = hs.ServeSettings(SERVER, state, WHEEL, cgroup_root=cgroups, runner_slice="actions-runners.slice")
+    monkeypatch.setattr(hs, "sources_available", lambda: False)
     hello = hs.Host(settings, tmp_path / "settings.json").hello()
     assert (hello["ops_slice_memory_bytes"], hello["runner_slice_memory_bytes"]) == (4096, 7340032)
     assert hs.slice_cgroup("a-b-c.slice") == "a.slice/a-b.slice/a-b-c.slice"

@@ -2761,9 +2761,13 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                         peer_state: Path, blobs: Mapping[str, bytes],
                         put_quota_bytes: int = placement.PlacementSettings.upload_budget_bytes) -> int:
     """Peer unit entry point. Build the provider launch from the verified upload."""
-    from lu_machinery.dispatcher import checks, output_schema
+    from lu_machinery.dispatcher import checks, hands_serve, output_schema
 
     request = placement.validate_request(blobs, task_id, run_nonce, put_quota_bytes=put_quota_bytes)
+    needs_sources = providers.is_ukrainian_content_task(request["options"])
+    # A queued launch can outlive its hello. Never start the provider on a stale capability.
+    if needs_sources and not hands_serve.sources_available():
+        raise placement.PlacementError("placement_sources_unavailable")
     if (not run_dir.is_absolute() or run_dir.is_symlink() or not run_dir.is_dir()
             or not run_dir.is_relative_to(peer_state) or run_dir.is_relative_to(worktree)):
         raise placement.PlacementError("placement_run_directory_invalid")
@@ -2782,6 +2786,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             agy_sandbox._write_private(destination, blobs[f"staged-input-{entry['index']}"], mode=0o400)
     options = request.pop("options")
+    if needs_sources and request["mode"] == "read-only":
+        _placed_sources_product()
     github_networks = tuple(options.pop("placement_github_networks").split())
     if request["agent"] == "agy":
         from lu_machinery.agent_runtime import agy_accounts
@@ -2825,7 +2831,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
     # A write run is launched as main launches a write worker (no boundary, NO-WORKER-SANDBOX-1115), in the run's
     # checkout of the start head, and publishes its own branch and pull request; its commits on that head also leave
     # as a bundle, which main lands only when the worker did not publish them (``_land_placed_commits``).
-    start = _placed_write_start(worktree) if spec.mode != "read-only" else None
+    start = _placed_write_start(worktree, requires_sources=needs_sources) if spec.mode != "read-only" else None
     try:
         if start is not None:
             scratch.start(record, spec.task_id)  # the provider's TMPDIR, before any provider CLI runs with it
@@ -2868,6 +2874,10 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 if child.returncode is None:
                     _end_lingering(child, spec)
     finally:
+        if needs_sources and spec.mode == "read-only" and spec.agent == "claude":
+            capture = write_boundary.sources_capture_path(state_dir, task_id, run_nonce)
+            if capture.is_file():
+                os.replace(capture, run_dir / placement.SOURCES_BLOB)
         for source, name in ((write_boundary.receipt_file(path), placement.RECEIPT_BLOB),
                              (state_dir / placement.DELIVERY_BLOB, placement.DELIVERY_BLOB),
                              (spec.final_file, "final")):
@@ -2877,6 +2887,22 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             _discard_read_only_scratch(record)
         if start is not None:
             _finish_placed_write(record, worktree, start, run_dir)
+
+
+def _placed_sources_product() -> None:
+    """Take audited tool declarations from the bound product, keeping the state-only sandbox binding."""
+    binding_path = os.environ.get(write_boundary.PLACEMENT_HOST_CONTEXT_ENV)
+    if not binding_path:
+        raise placement.PlacementError("placement_sources_binding_invalid")
+    env = {**os.environ, host_context.CONTEXT_ENV: binding_path}
+    env.pop(PRODUCT_ROOT_ENV, None)  # hands_serve selected the task's clone, which cannot set relay policy
+    try:
+        context = host_context.load_host_context(role="state", env=env)
+    except host_context.HostContextError:
+        raise placement.PlacementError("placement_sources_binding_invalid") from None
+    if not isinstance(context, host_context.HostContext):
+        raise placement.PlacementError("placement_sources_binding_invalid")
+    os.environ[PRODUCT_ROOT_ENV] = host_context.hook_environment(context)[PRODUCT_ROOT_ENV]
 
 
 def _placed_write_invocation(invocation: Invocation, worktree: Path) -> Invocation:
@@ -2900,7 +2926,7 @@ def _placed_write_invocation(invocation: Invocation, worktree: Path) -> Invocati
                                     ownership.PLACED_WORKTREE_ENV: str(worktree)})
 
 
-def _placed_write_start(worktree: Path) -> str:
+def _placed_write_start(worktree: Path, *, requires_sources: bool = False) -> str:
     """A placed write run's start head. Its checkout gets the product's agent extensions (hooks, settings, rules)
     as main's write worktree does (``git.create_worktree``), so the worker never runs without the product's guards.
 
@@ -2919,6 +2945,8 @@ def _placed_write_start(worktree: Path) -> str:
                 raise ValueError("placement_write_binding_partial: the host binding names no product")
             # The installed runtime has no implicit product: name the binding's own, as the host's environment does.
             os.environ[PRODUCT_ROOT_ENV] = host_context.hook_environment(context)[PRODUCT_ROOT_ENV]
+        elif requires_sources:
+            raise ValueError("placement_sources_binding_invalid: a task clone cannot supply trusted Sources policy")
         else:  # the host has no binding, so hands_serve projected none: its product stays the task clone
             os.environ.pop(host_context.CONTEXT_ENV, None)
         start = git._verification_git(worktree, "rev-parse", "--verify", "HEAD^{commit}")
@@ -3013,6 +3041,12 @@ def _open_placed_run(path: Path, record: Mapping) -> placement.PlacementRun:
                                   result_root=path.parent)
 
 
+def _verified_sources_count(boundary: dict) -> int | None:
+    evidence = boundary.get("sources")
+    count = evidence.get("completed") if isinstance(evidence, dict) else None
+    return count if type(count) is int and count >= 0 else None
+
+
 def _project_placement(record: dict, outcome: dict) -> None:
     record.update(status=outcome["status"], error=outcome["error"])
     record["placement"]["final_delivery"] = outcome.get("final_delivery")
@@ -3024,6 +3058,8 @@ def _project_placement(record: dict, outcome: dict) -> None:
         record["returncode"] = launch.get("exit_status")
         if boundary := launch.get("boundary"):
             record["write_boundary"] = boundary
+            if (count := _verified_sources_count(boundary)) is not None:
+                record["sources_mcp_call_count"] = count
 
 
 def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement.PlacementSettings, *,
@@ -3057,6 +3093,14 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     output = run.imported_output(n, "stdout") or b""
     errors = run.imported_output(n, "stderr") or b""
     final = run.imported_output(n, "final")
+    if spec.mode == "read-only" and spec.agent == "claude" and providers.is_ukrainian_content_task(spec.options):
+        # The recorder replays the relay capture, including results too large for Claude's own stream.
+        capture = run.imported_output(n, placement.SOURCES_BLOB)
+        sources = run.read()["launches"][str(n)]["boundary"].get("sources")
+        if capture is None or not isinstance(sources, dict) or store.digest(capture) != sources.get("capture_sha256"):
+            raise placement.PlacementImportRefused("sources_capture_mismatch")
+        destination = write_boundary.sources_capture_path(spec.final_file.parent, spec.task_id, record["run_nonce"])
+        agy_sandbox._write_private(destination, capture)
     stdout.write_bytes(output)
     code = child.returncode
     assert code is not None
@@ -3755,10 +3799,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                     start_refusal = StartRefusal.BOUNDARY
                     refusal_reason = store.RefusalReason.WORKER_FILESYSTEM_BOUNDARY
                 return
-            evidence = boundary.get("sources")
-            count = evidence.get("completed") if isinstance(evidence, dict) else None
-            if type(count) is int and count >= 0:
-                sources_calls = count
+            sources_calls = _verified_sources_count(boundary)
         if rollout_policy is not None and exit_code >= 0 and parsed.error:
             # A typed policy refusal is only in the fresh thread's rollout. A contained run's task-local home goes
             # with the boundary's scratch, so its launcher records the code before removing it (#1083).

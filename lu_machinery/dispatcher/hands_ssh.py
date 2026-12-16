@@ -55,7 +55,7 @@ _AUTHENTICATED = b"Authenticated to "
 # The ``hello`` mapping of the C3 placement contract (card #2279): main compares protocol and wheel with its
 # configuration and deducts the runner reservation from these figures.
 HELLO_FIELDS = ("protocol_version", "wheel_sha256", "boot_id", "available_memory_bytes", "available_cpu",
-                "ops_slice_memory_bytes", "runner_slice_memory_bytes")
+                "ops_slice_memory_bytes", "runner_slice_memory_bytes", "sources_available")
 
 
 def _network(cidr: object) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
@@ -181,11 +181,14 @@ class SshHands:
         reply, _ = self._call("hello")
         if reply.get("server") != self.server:
             raise PlacementError("placement_hello_mismatch", "server")
+        # Older peers omit this capability. An explicit null is a malformed claim.
+        reply = {"sources_available": False, **reply}
         hello: dict[str, Any] = {name: reply.get(name) for name in HELLO_FIELDS}
         counts = [hello[name] for name in ("protocol_version", "available_memory_bytes", "ops_slice_memory_bytes",
                                            "runner_slice_memory_bytes")]
         cpu = hello["available_cpu"]
         if (set(reply) != {"ok", "server", *HELLO_FIELDS}
+                or type(hello["sources_available"]) is not bool
                 or not all(type(value) is int and value >= 0 for value in counts)
                 or not isinstance(hello["wheel_sha256"], str) or not placement._SHA256.fullmatch(hello["wheel_sha256"])
                 or not isinstance(hello["boot_id"], str) or not _BOOT_ID.fullmatch(hello["boot_id"])
