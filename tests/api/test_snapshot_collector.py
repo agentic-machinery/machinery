@@ -10,6 +10,7 @@ import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -813,3 +814,63 @@ def test_milestones_history_and_milestones_respect_configured_cadences(
         assert calls == {"prs": 4, "milestones": 1, "history": 2}
     finally:
         collector.close()
+
+
+def test_cold_start_slow_later_wave_counts_early_wave_next_due_from_wave_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: cold-start run_once seeding _next_due from pass end delays early-wave refreshes."""
+    ctx = fixture_context(tmp_path)
+    now_mono = 1000.0
+    metrics_calls = 0
+
+    def slow_metrics(_ctx: Any) -> tuple[bytes, bytes]:
+        nonlocal now_mono, metrics_calls
+        metrics_calls += 1
+        if metrics_calls == 1:
+            now_mono += 10.0
+        return b"", b""
+
+    fake_time = SimpleNamespace(monotonic=lambda: now_mono, time=time.time, perf_counter=time.perf_counter)
+    monkeypatch.setattr(snapshot_collector, "time", fake_time)
+    monkeypatch.setattr(snapshot_collector, "_collect_prometheus_metrics", slow_metrics)
+    specs = (
+        SnapshotSpec("early:due", "/api/early-due", interval_s=30.0, stale_after_s=60.0, timeout_s=5.0, wave=0),
+        SnapshotSpec("early:later", "/api/early-later", interval_s=120.0, stale_after_s=240.0, timeout_s=5.0, wave=0),
+        SnapshotSpec("late:slow", "/api/late-slow", interval_s=120.0, stale_after_s=240.0, timeout_s=5.0, wave=3),
+    )
+    calls: dict[str, int] = {"early:due": 0, "early:later": 0, "late:slow": 0}
+
+    async def _exercise() -> None:
+        nonlocal now_mono
+        early_refreshed, release_early, late_refreshed, stop_event = (asyncio.Event() for _ in range(4))
+
+        async def runner(spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
+            nonlocal now_mono
+            calls[spec.key] += 1
+            if spec.key == "early:due" and calls[spec.key] == 2:
+                early_refreshed.set()
+                await release_early.wait()
+            elif spec.key == "late:slow" and calls[spec.key] == 1:
+                now_mono += 50.0
+            elif spec.key == "late:slow" and calls[spec.key] == 2:
+                late_refreshed.set()
+            return 200, {"content-type": "application/json"}, b'{"status":"ok"}'
+
+        collector = SnapshotCollector(ctx, specs=specs, concurrency=2, include_metrics=True, job_runner=runner)
+        run_task = asyncio.create_task(collector.run_forever(stop_event=stop_event))
+        try:
+            await asyncio.wait_for(early_refreshed.wait(), timeout=2.0)
+            assert collector._next_due["early:later"] == 1120.0
+            assert collector._next_due["late:slow"] == 1120.0
+            assert collector._next_metrics_due == 1050.0 + snapshot_collector._METRICS_INTERVAL_S
+            now_mono = 1130.0
+            await asyncio.wait_for(late_refreshed.wait(), timeout=5.0)
+            assert calls == {"early:due": 2, "early:later": 1, "late:slow": 2}
+        finally:
+            release_early.set()
+            stop_event.set()
+            await asyncio.wait_for(run_task, timeout=5.0)
+            collector.close()
+
+    asyncio.run(_exercise())

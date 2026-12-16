@@ -824,7 +824,7 @@ class SnapshotCollector:
         task.add_done_callback(self._bg_tasks.discard)
 
     async def run_once(self) -> dict[str, bool]:
-        """Run one full ordered pass across waves 0 -> 1 -> 2 -> 3, maintenance, and metrics."""
+        """Run one full ordered pass across configured waves, maintenance, and metrics."""
         self.writer.open()
         self._emit_heartbeat(force=True)
         results: dict[str, bool] = {}
@@ -834,18 +834,24 @@ class SnapshotCollector:
             async with sem:
                 results[spec.key] = await self.collect_one(spec)
 
-        for wave in (0, 1, 2, 3, 4):
+        for wave in sorted({s.wave for s in self.specs}):
             wave_specs = [s for s in self.specs if s.wave == wave]
-            if not wave_specs:
-                continue
+            wave_started = time.monotonic()
+            for spec in wave_specs:
+                self._next_due[spec.key] = wave_started + spec.interval_s
             await self._run_prep_wave(wave, {s.key for s in wave_specs}, blocking_history=True)
             await asyncio.gather(*(_guarded(spec) for spec in wave_specs))
         if self._job_runner is None:
+            maint_started = time.monotonic()
+            self._next_host_load_due = maint_started + _HOST_LOAD_INTERVAL_S
+            self._next_repo_leftovers_due = maint_started + _REPO_LEFTOVERS_INTERVAL_S
             await asyncio.gather(
                 self._run_host_load_sample(),
                 self._run_repo_leftovers_refresh(),
             )
         if self.include_metrics:
+            metrics_started = time.monotonic()
+            self._next_metrics_due = metrics_started + _METRICS_INTERVAL_S
             results[METRICS_PUBLIC_KEY] = await self.collect_metrics()
         self._cycle_count += 1
         self._emit_heartbeat(force=True)
@@ -863,14 +869,9 @@ class SnapshotCollector:
                 codexbar_usage.start_periodic_refresh(run_immediately=True)
                 started_periodic = True
         try:
-            # First pass runs waves in order so composite views see warm prerequisites.
+            # First pass runs waves in order so composite views see warm prerequisites,
+            # and seeds each phase's next-due deadline from its own monotonic start.
             await self.run_once()
-            now = time.monotonic()
-            for spec in self.specs:
-                self._next_due[spec.key] = now + spec.interval_s
-            self._next_metrics_due = now + _METRICS_INTERVAL_S
-            self._next_host_load_due = now + _HOST_LOAD_INTERVAL_S
-            self._next_repo_leftovers_due = now + _REPO_LEFTOVERS_INTERVAL_S
 
             sem = asyncio.Semaphore(self.concurrency)
             wave_in_flight: set[int] = set()
