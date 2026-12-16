@@ -67,8 +67,10 @@ def test_valid_context_passes_check(host_layout, tmp_path, monkeypatch):
     assert_refused(host_layout.check(env=env), "invalid_role")
     assert_refused(host_layout.check("--role", "state", env={**env, "LU_STATE_ROOT": str(tmp_path)}),
                    "legacy_conflict")
-    monkeypatch.setenv(host_context.CONTEXT_ENV, str(projected.path))
+    monkeypatch.setattr(os, "environ", env)
     assert host_context.load_host_id() == "host-alpha"
+    with pytest.raises(host_context.HostContextError, match="requires a full host binding"):
+        host_context.hook_interpreter()
     nested = host_context.project_sandbox_state(tmp_path, env=env)
     assert nested is not None
     assert json.loads(nested.path.read_text()) == json.loads(projected.path.read_text())
@@ -342,6 +344,13 @@ def test_worker_hooks_do_not_mix_releases_during_pointer_switch(
     after = admit("after")
     for worker, release in ((before, old), (after, new)):
         allowed(worker, release)
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "environ", worker)
+            patch.setattr(sys, "executable", str(python))
+            child = host_context.worker_hook_environment()
+            patch.setattr(os, "environ", child)
+            patch.setattr(sys, "executable", child["LU_PYTHON"])
+            assert native_hook_command(mode) == native_hook_command(mode, python=python)
         # Git's bootstrap has no preceding native re-entry and must keep the same checks.
         git_hook = subprocess.run(
             [python, "-I", "-B", "-m", "lu_machinery.host_context", "shell", "--require-checkout"],
@@ -414,6 +423,52 @@ def test_worker_hooks_do_not_mix_releases_during_pointer_switch(
     refused(before, "hook_exec_failed")
     old.rename(tmp_path / "removed")
     refused(before, "invalid_interpreter")
+
+
+def test_registration_cannot_be_redirected_by_a_rehashed_projection(host_layout, tmp_path, monkeypatch):
+    """Only the deployed entry can authorize the path used to compare hook commands."""
+    pointer = tmp_path / "current"
+    pointer.symlink_to(host_layout.python.parent.parent)
+    entry = pointer / "bin/python"
+    host_layout.data["runtime"]["python"] = str(entry)
+    host_layout.write()
+    worker = {**host_layout.env, "LEARN_UKRAINIAN_DISPATCH_AGENT": "agy",
+              "LEARN_UKRAINIAN_DISPATCH_TASK_ID": "registration", "LU_TASK_SCRATCH": str(tmp_path)}
+    host_context.project_worker_hook_context(worker)
+    monkeypatch.setattr(os, "environ", worker)
+    monkeypatch.setattr(sys, "executable", str(entry))
+    child = host_context.worker_hook_environment()
+    projection = Path(child["LU_HOST_CONTEXT"])
+    data = json.loads(projection.read_bytes())
+    alias = tmp_path / "other"
+    alias.symlink_to(pointer)
+    data["runtime"]["registration_python"] = str(alias / "bin/python")
+    projection.write_text(json.dumps(data))
+    digest = hashlib.sha256(projection.read_bytes()).hexdigest()
+    monkeypatch.setattr(os, "environ", {**worker, "LU_CODEX_HOOK_CONTEXT_SHA256": digest})
+    with pytest.raises(host_context.HostContextError, match="host binding changed since admission"):
+        host_context.worker_hook_environment()
+    monkeypatch.setattr(os, "environ", child)
+    with pytest.raises(host_context.HostContextError, match="hook binding changed since admission"):
+        host_context.hook_interpreter()
+    child["LU_CODEX_HOOK_CONTEXT_SHA256"] = digest
+    with pytest.raises(host_context.HostContextError, match="host binding changed since admission"):
+        host_context.hook_interpreter()
+    monkeypatch.setattr(os, "environ", {"LU_HOST_CONTEXT": str(projection)})
+    with pytest.raises(host_context.HostContextError, match="only a worker hook projection"):
+        host_context.hook_interpreter()
+
+    # A previous release may still execute through the new bootstrap. Its
+    # projection cannot serve as authority for rendering new registrations.
+    del data["runtime"]["registration_python"]
+    projection.write_text(json.dumps(data))
+    worker["LU_CODEX_HOOK_CONTEXT_SHA256"] = hashlib.sha256(projection.read_bytes()).hexdigest()
+    monkeypatch.setattr(os, "environ", worker)
+    legacy = host_context.worker_hook_environment()
+    assert legacy["LU_PYTHON"] == str(host_layout.python)
+    monkeypatch.setattr(os, "environ", legacy)
+    with pytest.raises(host_context.HostContextError, match="registration entry is missing"):
+        host_context.hook_interpreter()
 
 
 def test_legacy_env_disagreeing_with_file_refused(host_layout, tmp_path, monkeypatch):
