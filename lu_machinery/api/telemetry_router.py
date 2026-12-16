@@ -476,6 +476,14 @@ async def _with_visibility(
             response = await execute()
         if proof.matches(await asyncio.to_thread(reader.current_visibility)):
             return response
+    elif not is_snapshot_serve_mode(ctx):
+        # Legacy Monitor has no collector. Its local PR reading confirms zero
+        # repositories during an outage, so public queries can still answer.
+        confirmed = await asyncio.to_thread(git_hygiene_router.confirmed_public_by_key, ctx)
+        with telemetry_reader.public_visibility(confirmed):
+            response = await execute()
+        if not confirmed or confirmed == await asyncio.to_thread(git_hygiene_router.confirmed_public_by_key, ctx):
+            return response
     return JSONResponse(status_code=503, content={"detail": "telemetry_unavailable"}, headers=_NO_STORE)
 
 
@@ -1835,4 +1843,7 @@ async def telemetry_v1_servers(request: Request, ctx: MonitorContext = Depends(g
         payload = await asyncio.to_thread(_server_health_reading, ctx)
         return JSONResponse(content=payload, headers=_NO_STORE)
 
+    if not is_snapshot_serve_mode(ctx):
+        # Server health contains no repository data and has no legacy visibility dependency.
+        return await execute()
     return await _with_visibility(ctx, _caller(request), execute)

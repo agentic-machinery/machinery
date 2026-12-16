@@ -2517,6 +2517,39 @@ def test_on_demand_public_queries_never_restore_revoked_events_from_registry(
         writer.close()
 
 
+def test_legacy_monitor_without_snapshot_store_never_restores_unconfirmed_events_or_breaks_empty_queries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a collector, a missing GitHub reading must hide registered events and preserve route contracts."""
+    from lu_machinery.api import git_hygiene_router, state_helpers
+
+    for module in (emit_mod, git_hygiene_router, snapshot_store):
+        monkeypatch.setattr(module, "load_fleet_repos", lambda: fixtures.REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    monkeypatch.setattr(telemetry_query, "_now", lambda: NOW)
+    ctx = fixture_context(tmp_path)
+    fixtures.build(ctx.roots.batch_state_dir.parent, NOW)
+    legacy = create_app(ctx, snapshot_mode="legacy", lifespan=_no_lifespan, product=ProductContribution())
+    trace = "/api/telemetry/v1/trace/heldout-fix-1"
+    with _client(legacy, peer="203.0.113.9") as public, _client(legacy) as trusted:
+        assert trusted.get(trace).status_code == 200
+        assert public.get(trace).status_code == 404
+        assert public.get("/api/telemetry/v1/work-item?repo=pub&pr=101").status_code == 404
+        assert public.get("/api/telemetry/v1/servers").status_code == 200
+        for route in ("errors", "capacity", "tasks", "process-report"):
+            response = public.get(f"/api/telemetry/v1/{route}")
+            assert response.status_code == 200, route
+            assert response.json()["denominators"]["events_considered"] == 0, route
+        key = git_hygiene_router._pull_requests_cache_key(ctx)
+        for private, expected in ((False, 200), (True, 404)):
+            state_helpers.cache_set(key, {
+                "status": "ok", "observed_at": datetime.now(UTC).isoformat(),
+                "repositories": [{"key": "pub", "repository": fixtures.REPOS["pub"].github,
+                                  "status": "ok", "private": private}],
+            })
+            assert public.get(trace).status_code == expected
+
+
 def test_revocation_during_on_demand_query_discards_in_flight_response(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
     """An on-demand trace opened before a privacy change must not leave the server after revocation."""
     writer = snapshot_store.SnapshotStoreWriter(snapshot_store.snapshot_db_path(app.state.ctx))
