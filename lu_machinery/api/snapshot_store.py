@@ -54,6 +54,7 @@ logger = logging.getLogger(__name__)
 
 ROUTING_BUDGET_MAX_AGE_S = 900.0
 VISIBILITY_FRESHNESS_BOUND_S = 210.0
+_VISIBILITY_KEY = "visibility:current"
 VISIBILITY_DIGEST_HEADER = "x-snapshot-visibility-digest"
 VISIBILITY_OBSERVED_AT_HEADER = "x-snapshot-visibility-observed-at"
 _VISIBILITY_FUTURE_SKEW_TOLERANCE_S = 5.0
@@ -247,6 +248,8 @@ class SnapshotRecord:
     headers: Mapping[str, str]
     payload_bytes: int
     collect_ms: float
+    latest_visibility_digest: bytes | None = None
+    latest_visibility_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -275,28 +278,57 @@ class CollectorJobStatus:
     state: str
 
 
-def compute_registry_visibility_digest() -> str | None:
-    """Return a SHA-256 fingerprint of currently registry-public ``(key, active_slug)`` pairs.
+type PublicPairs = frozenset[tuple[str, str]]
 
-    Returns ``None`` on any registry or selector failure so visibility-gated snapshots
-    fail closed rather than serving potentially private repository metadata.
-    """
+
+def registry_public_pairs() -> PublicPairs | None:
+    """Resolve the entire public registry or fail closed, including on a broken selector."""
     try:
         registry = load_fleet_repos()
+        pairs = set()
+        for key, repo in registry.items():
+            if not (repo.role.startswith("public-") and repo.visibility in (None, "public")):
+                continue
+            active = resolve_active_fleet_repo(repo.key, repos=registry).active_github
+            if not active.isascii():
+                return None
+            pairs.add((key, active.lower()))
+        return frozenset(pairs)
     except (FleetRepoError, OSError, RuntimeError):
         return None
-    pairs: list[tuple[str, str]] = []
-    for key, repo in sorted(registry.items()):
-        if not (repo.role.startswith("public-") and repo.visibility in (None, "public")):
-            continue
-        try:
-            active = resolve_active_fleet_repo(repo.key, repos=registry).active_github
-        except FleetRepoError:
-            continue
-        if active.isascii():
-            pairs.append((key, active.lower()))
-    payload = json.dumps(pairs, separators=(",", ":")).encode("utf-8")
+
+
+def _pairs_digest(pairs: PublicPairs) -> str:
+    payload = json.dumps(sorted(pairs), separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def compute_registry_visibility_digest() -> str | None:
+    """Fingerprint the live registry, returning None on any registry or selector failure."""
+    pairs = registry_public_pairs()
+    return None if pairs is None else _pairs_digest(pairs)
+
+
+@dataclass(frozen=True)
+class VisibilityProof:
+    registry: PublicPairs
+    confirmed: PublicPairs
+    observed_at: float
+
+    def matches(self, other: VisibilityProof | None) -> bool:
+        """A refresh of the same public set does not invalidate a render or renew its original time."""
+        return other is not None and self.registry == other.registry and self.confirmed == other.confirmed
+
+    @property
+    def digest(self) -> str:
+        # Keep the registry half independently checkable in the serving process.
+        return f"{_pairs_digest(self.registry)}:{_pairs_digest(self.confirmed)}"
+
+
+def visibility_epoch_is_current(epoch: float, now: float) -> bool:
+    return isinstance(epoch, (float, int)) and math.isfinite(epoch) and epoch > 0 and (
+        -_VISIBILITY_FUTURE_SKEW_TOLERANCE_S <= now - epoch <= VISIBILITY_FRESHNESS_BOUND_S
+    )
 
 
 def visibility_is_current(
@@ -305,8 +337,11 @@ def visibility_is_current(
     *,
     now: float | None = None,
 ) -> bool:
-    """True only when a visibility-gated snapshot's PR evidence is within 210 s and matches the live registry."""
-    if age_s > VISIBILITY_FRESHNESS_BOUND_S:
+    """Require a current build and proof. Source age affects staleness only."""
+    current = time.time() if now is None else float(now)
+    if not visibility_epoch_is_current(record.collected_at, current):
+        return False
+    if record.latest_visibility_at is None or not visibility_epoch_is_current(record.latest_visibility_at, current):
         return False
     recorded_digest: str | None = None
     recorded_observed_raw: str | None = None
@@ -322,15 +357,12 @@ def visibility_is_current(
         recorded_observed_at = float(recorded_observed_raw)
     except ValueError:
         return False
-    if not math.isfinite(recorded_observed_at) or recorded_observed_at <= 0.0:
+    if not visibility_epoch_is_current(recorded_observed_at, current):
         return False
-    current = time.time() if now is None else float(now)
-    if recorded_observed_at > current + _VISIBILITY_FUTURE_SKEW_TOLERANCE_S:
+    if not recorded_digest.isascii() or record.latest_visibility_digest != recorded_digest.encode("ascii"):
         return False
-    if (current - recorded_observed_at) > VISIBILITY_FRESHNESS_BOUND_S:
-        return False
-    current_digest = compute_registry_visibility_digest()
-    return current_digest is not None and recorded_digest == current_digest
+    registry, separator, _ = recorded_digest.partition(":")
+    return bool(separator) and registry == compute_registry_visibility_digest()
 
 
 _PERIODIC_REFRESH_LOCKS_GUARD = threading.Lock()
@@ -417,6 +449,15 @@ class SnapshotStoreWriter:
                     self._conn.close()
                 finally:
                     self._conn = None
+
+    def publish_visibility(self, proof: VisibilityProof | None) -> None:
+        """Publish the latest decision before rendering. Never replace last-good view bytes on failure."""
+        self.write_snapshot(
+            key=_VISIBILITY_KEY, status_code=200 if proof else 503, content_type="application/octet-stream",
+            body=proof.digest.encode("ascii") if proof else b"", collected_at=time.time(),
+            observed_at=proof.observed_at if proof else None, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S,
+            unavailable=proof is None,
+        )
 
     def write_snapshot(
         self,
@@ -658,13 +699,15 @@ class SnapshotStoreReader:
         try:
             row = conn.execute(
                 """
-                SELECT key, schema_version, status_code, content_type, body,
-                       etag, collected_at, observed_at, stale_after_s, unavailable,
-                       headers_json, payload_bytes, collect_ms
-                FROM snapshots
-                WHERE key = ? AND schema_version = ?
+                SELECT s.key, s.schema_version, s.status_code, s.content_type, s.body,
+                       s.etag, s.collected_at, s.observed_at, s.stale_after_s, s.unavailable,
+                       s.headers_json, s.payload_bytes, s.collect_ms, proof.body, proof.observed_at
+                FROM snapshots AS s
+                LEFT JOIN snapshots AS proof
+                  ON proof.key = ? AND proof.schema_version = s.schema_version AND NOT proof.unavailable
+                WHERE s.key = ? AND s.schema_version = ?
                 """,
-                (key, schema_version),
+                (_VISIBILITY_KEY, key, schema_version),
             ).fetchone()
         except sqlite3.Error:
             self._close_thread_conn()
@@ -694,6 +737,8 @@ class SnapshotStoreReader:
             headers={str(k): str(v) for k, v in headers.items()},
             payload_bytes=int(row[11]),
             collect_ms=float(row[12]),
+            latest_visibility_digest=row[13],
+            latest_visibility_at=row[14],
         )
 
     def read_heartbeat(self) -> CollectorHeartbeat | None:

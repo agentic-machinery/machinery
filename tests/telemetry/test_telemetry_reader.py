@@ -176,3 +176,21 @@ def test_symlinked_rows_directory_is_never_read(batch_state: Path, tmp_path: Pat
     (batch_state / "model-stats").symlink_to(elsewhere, target_is_directory=True)
 
     assert reader.public_snapshot(batch_state, today=NOW, repos=REPOS).independent_settlement_last_ts is None
+
+
+def test_visibility_change_removes_warm_events_and_settlement_times_only_from_public_reads(batch_state: Path) -> None:
+    """AC-01. Decoded events and the model-stats cursor retained a now-private repository."""
+    _emit(batch_state, "task-a", "n1")
+    rows = reader.model_stats_rows_path(batch_state)
+    rows.parent.mkdir(parents=True, exist_ok=True)
+    rows.write_text(_row("task-a", "pub", NOW))
+    with reader.public_visibility(frozenset({("pub", "example-org/pub")})):
+        before = reader.public_snapshot(batch_state, today=NOW)
+        assert before.events_last_ts == before.independent_settlement_last_ts == NOW.timestamp()
+        assert len(list(reader.events(batch_state, "public", today=NOW))) == 1
+    with reader.public_visibility(frozenset()):
+        after = reader.public_snapshot(batch_state, today=NOW)
+        assert after.events_last_ts is after.independent_settlement_last_ts is None
+        assert not list(reader.events(batch_state, "public", today=NOW))
+        assert len(list(reader.events(batch_state, "public", today=NOW, trusted=True))) == 1
+    assert len(list(reader.events(batch_state, "public", today=NOW))) == 1

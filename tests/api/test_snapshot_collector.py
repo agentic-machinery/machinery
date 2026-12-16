@@ -41,10 +41,12 @@ from lu_machinery.api.snapshot_store import (
     SnapshotStoreReader,
     SnapshotStoreWriter,
     build_snapshot_response,
-    compute_registry_visibility_digest,
+    registry_public_pairs,
     snapshot_db_path,
     visibility_is_current,
 )
+from tests.api.test_snapshot_store import public_registry as public_registry
+from tests.api.test_snapshot_store import seed_public_proof
 
 _VOLATILE_KEYS = frozenset({
     "age_s",
@@ -70,6 +72,19 @@ def _strip_volatile(value: Any) -> Any:
     return value
 
 
+def _public_reading(timestamp: str | None = None) -> dict[str, Any]:
+    pairs = registry_public_pairs()
+    assert pairs is not None
+    return {
+        "status": "ok", "observed_at": timestamp or datetime.now(UTC).isoformat(),
+        "repositories": [
+            {"key": key, "repository": slug, "status": "ok", "private": False}
+            for key, slug in sorted(pairs)
+        ],
+    }
+
+
+@pytest.mark.usefixtures("public_registry")
 def test_collector_and_legacy_field_by_field_parity_on_fixtures(tmp_path: Path) -> None:
     """Defect class: snapshot mode diverging in fields, status, or structure from legacy handlers."""
     ctx = fixture_context(tmp_path)
@@ -110,12 +125,7 @@ def test_collector_and_legacy_field_by_field_parity_on_fixtures(tmp_path: Path) 
         SNAPSHOT_SPECS_BY_KEY["telemetry:tasks:public"],
     )
 
-    # Seed a current GitHub visibility reading (empty confirmed set) so visibility-gated
-    # fixtures record a valid visibility_observed_at while still withholding unconfirmed repos.
-    state_helpers.cache_set(
-        git_hygiene_router._pull_requests_cache_key(ctx),
-        {"status": "ok", "observed_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"), "repositories": []},
-    )
+    state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(ctx), _public_reading())
 
     collector = SnapshotCollector(ctx, specs=parity_specs, concurrency=2, include_metrics=False)
     try:
@@ -160,6 +170,7 @@ def test_collector_and_legacy_field_by_field_parity_on_fixtures(tmp_path: Path) 
             assert _strip_volatile(r_new.json()) == _strip_volatile(r_old.json()), f"field mismatch on {url}"
 
 
+@pytest.mark.usefixtures("public_registry")
 def test_local_only_and_caller_scoped_privacy_guards_enforced_in_snapshot_mode(tmp_path: Path) -> None:
     """Defect class: snapshot serving bypassing local-only 403 guard or serving trusted snapshot to public callers."""
     ctx = fixture_context(tmp_path)
@@ -196,7 +207,7 @@ def test_local_only_and_caller_scoped_privacy_guards_enforced_in_snapshot_mode(t
         body=json.dumps({"coordinators": [{"name": "CTO", "task": None}]}).encode("utf-8"),
         collected_at=now,
         stale_after_s=60.0,
-        visibility_digest=compute_registry_visibility_digest(),
+        visibility_digest=seed_public_proof(writer, now),
         visibility_observed_at=now,
     )
     writer.close()
@@ -302,6 +313,7 @@ def test_hung_and_crashing_collector_jobs_isolated_and_preserve_last_good(tmp_pa
         assert resp.headers["X-Snapshot-State"] == "unavailable"
 
 
+@pytest.mark.usefixtures("public_registry")
 def test_metrics_snapshot_mode_merges_live_http_and_process_with_stored_families(tmp_path: Path) -> None:
     """Defect class: snapshot-mode /metrics dropping live HTTP/process metrics or leaking private series publicly."""
     ctx = fixture_context(tmp_path)
@@ -314,7 +326,7 @@ def test_metrics_snapshot_mode_merges_live_http_and_process_with_stored_families
         body=b"# HELP lu_demo_public_total Demo public counter.\n# TYPE lu_demo_public_total counter\nlu_demo_public_total 42.0\n",
         collected_at=now,
         stale_after_s=60.0,
-        visibility_digest=compute_registry_visibility_digest(),
+        visibility_digest=seed_public_proof(writer, now),
         visibility_observed_at=now,
     )
     writer.write_snapshot(
@@ -419,12 +431,14 @@ def test_embedded_collector_subprocess_restarts_after_crash(
     assert telemetry_router._process_report_snapshot is not None
 
 
+@pytest.mark.usefixtures("public_registry")
 def test_hung_prep_step_does_not_block_other_specs_or_heartbeat(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Defect class: hung collector prep step blocking other specs, waves, and heartbeat emission."""
     ctx = fixture_context(tmp_path)
     db = snapshot_db_path(ctx)
+    state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(ctx), _public_reading())
     release_prep = threading.Event()
     prep_entered = threading.Event()
 
@@ -584,6 +598,7 @@ def test_filtered_fallthrough_queries_succeed_in_snapshot_mode(tmp_path: Path) -
         assert counts == {"workers": 2, "active": 2, "process": 2}
 
 
+@pytest.mark.usefixtures("public_registry")
 def test_visibility_gate_enforces_pr_evidence_age_not_snapshot_age(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -592,17 +607,7 @@ def test_visibility_gate_enforces_pr_evidence_age_not_snapshot_age(
     db = snapshot_db_path(ctx)
     base_now = time.time()
     evidence_ts = datetime.fromtimestamp(base_now - 200.0, tz=UTC).isoformat().replace("+00:00", "Z")
-    # Seed a 200 s old GitHub PR visibility reading confirming kubedojo-labs as public.
-    state_helpers.cache_set(
-        git_hygiene_router._pull_requests_cache_key(ctx),
-        {
-            "status": "ok",
-            "observed_at": evidence_ts,
-            "repositories": [
-                {"key": "kubedojo-labs", "repository": "kube-dojo/kubedojo-labs", "status": "ok", "private": False},
-            ],
-        },
-    )
+    state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(ctx), _public_reading(evidence_ts))
     fresh_ts = datetime.fromtimestamp(base_now, tz=UTC).isoformat().replace("+00:00", "Z")
     monkeypatch.setattr(
         milestones_router,
@@ -610,7 +615,7 @@ def test_visibility_gate_enforces_pr_evidence_age_not_snapshot_age(
         lambda confirmed=frozenset(): {
             "status": "ok",
             "observed_at": fresh_ts,
-            "_confirmed_public_pairs": list(confirmed),
+            "_confirmed_public_pairs": confirmed,
             "repositories": [
                 {
                     "key": "kubedojo-labs",
@@ -631,7 +636,7 @@ def test_visibility_gate_enforces_pr_evidence_age_not_snapshot_age(
             "reason": None,
             "observed_at": fresh_ts,
             "utc_day": datetime.fromtimestamp(base_now, tz=UTC).date().isoformat(),
-            "_confirmed_public_pairs": list(confirmed),
+            "_confirmed_public_pairs": confirmed,
             "repositories": [],
         },
     )
@@ -679,6 +684,7 @@ def test_visibility_gate_enforces_pr_evidence_age_not_snapshot_age(
         reader.close()
 
 
+@pytest.mark.usefixtures("public_registry")
 def test_pull_requests_prep_waits_synchronously_and_stores_current_cycle_reading(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -699,14 +705,14 @@ def test_pull_requests_prep_waits_synchronously_and_stores_current_cycle_reading
     def fake_compute_prs(_root: Path, *, tasks_dir: Path | None = None) -> dict[str, Any]:
         events.append("pr_start")
         events.append("pr_end")
-        return {"status": "ok", "reason": None, "observed_at": fresh_ts, "repositories": []}
+        return _public_reading(fresh_ts)
 
     def fake_collect_milestones(confirmed: Any = frozenset()) -> dict[str, Any]:
         events.append("milestones")
         return {
             "status": "ok",
             "observed_at": fresh_ts,
-            "_confirmed_public_pairs": list(confirmed),
+            "_confirmed_public_pairs": confirmed,
             "repositories": [],
         }
 
@@ -716,7 +722,7 @@ def test_pull_requests_prep_waits_synchronously_and_stores_current_cycle_reading
             "reason": None,
             "observed_at": fresh_ts,
             "utc_day": datetime.now(UTC).date().isoformat(),
-            "_confirmed_public_pairs": list(confirmed),
+            "_confirmed_public_pairs": confirmed,
             "repositories": [],
         }
 
@@ -750,6 +756,7 @@ def test_pull_requests_prep_waits_synchronously_and_stores_current_cycle_reading
         reader.close()
 
 
+@pytest.mark.usefixtures("public_registry")
 def test_milestones_history_and_milestones_respect_configured_cadences(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -761,12 +768,12 @@ def test_milestones_history_and_milestones_respect_configured_cadences(
     def fake_compute_prs(_root: Path, *, tasks_dir: Path | None = None) -> dict[str, Any]:
         calls["prs"] += 1
         ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        return {"status": "ok", "reason": None, "observed_at": ts, "repositories": []}
+        return _public_reading(ts)
 
     def fake_collect_milestones(confirmed: Any = frozenset()) -> dict[str, Any]:
         calls["milestones"] += 1
         ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        return {"status": "ok", "observed_at": ts, "_confirmed_public_pairs": list(confirmed), "repositories": []}
+        return {"status": "ok", "observed_at": ts, "_confirmed_public_pairs": confirmed, "repositories": []}
 
     def fake_collect_history(confirmed: Any = frozenset()) -> dict[str, Any]:
         calls["history"] += 1
@@ -776,7 +783,7 @@ def test_milestones_history_and_milestones_respect_configured_cadences(
             "reason": None,
             "observed_at": now_dt.isoformat().replace("+00:00", "Z"),
             "utc_day": now_dt.date().isoformat(),
-            "_confirmed_public_pairs": list(confirmed),
+            "_confirmed_public_pairs": confirmed,
             "repositories": [],
         }
 
@@ -910,6 +917,7 @@ def test_collector_wave_reuses_telemetry_read_across_error_windows(
         collector.close()
 
 
+@pytest.mark.usefixtures("public_registry")
 def test_public_wave_never_shares_telemetry_read_across_specs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -919,6 +927,7 @@ def test_public_wave_never_shares_telemetry_read_across_specs(
     from lu_machinery.telemetry import query as telemetry_query
 
     ctx = fixture_context(tmp_path)
+    state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(ctx), _public_reading())
     open_calls = 0
     orig_open = telemetry_query.open_read
 
@@ -1430,3 +1439,146 @@ def test_one_unreadable_task_cannot_hide_healthy_siblings_or_mask_missing_direct
         assert not lane_health.scan_lane_health(root).observed
         assert state_router._in_flight_by_agent(root, task_generation=generation) is None
         assert generation == ["missing"]
+
+
+def _reading(ctx: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    from lu_machinery.api import snapshot_store
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
+    from lu_machinery.telemetry import emit
+
+    repos = {key: FleetRepo(key, f"org/{key}", key, "public-labs") for key in ("open", "changed", "machinery")}
+    for module in (snapshot_store, git_hygiene_router, emit):
+        monkeypatch.setattr(module, "load_fleet_repos", lambda: repos)
+    payload = {
+        "status": "ok", "observed_at": datetime.now(UTC).isoformat(),
+        "repositories": [
+            {"key": key, "repository": repo.github, "status": "ok", "private": False}
+            for key, repo in repos.items()
+        ],
+    }
+    state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(ctx), payload)
+    return payload
+
+
+def test_new_private_reading_revokes_every_stored_public_view_before_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC-01/02. A fresh registry-only digest kept serving pre-transition bytes in the separate server."""
+    ctx = fixture_context(tmp_path)
+    payload = _reading(ctx, monkeypatch)
+    specs = tuple(s for s in SNAPSHOT_SPECS_BY_KEY.values() if s.visibility_gated)
+
+    async def render(_spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
+        return 200, {"content-type": "application/json"}, b'{"work":"old-public-marker"}'
+
+    monkeypatch.setattr(snapshot_collector, "_collect_prometheus_metrics",
+                        lambda _: (b"old_public_marker 1\n", b"local_marker 1\n"))
+    collector = SnapshotCollector(ctx, specs=specs, job_runner=render)
+    app = create_app(fixture_context(tmp_path), snapshot_mode="snapshot", collector_mode="external")
+    try:
+        assert all(asyncio.run(collector.run_once()).values())
+        with TestClient(app, client=("198.51.100.1", 50000)) as client:
+            for spec in specs:
+                assert "old-public-marker" in client.get(spec.request_target).text, spec.key
+            assert "old_public_marker" in client.get("/metrics").text
+            payload["repositories"][1]["private"] = True
+            monkeypatch.setattr(git_hygiene_router, "compute_pull_requests", lambda *a, **kw: payload)
+            collector._prep_pull_requests()
+            for spec in specs:
+                response = client.get(spec.request_target)
+                assert response.status_code == 503, spec.key
+                assert response.json()["reason"] == "visibility_unconfirmed"
+                assert "old-public-marker" not in response.text
+            assert "old_public_marker" not in client.get("/metrics").text
+            # Registry-only aggregates cannot be filtered after the fact. The
+            # local scrape still gets its own fresh body on this cycle.
+            monkeypatch.setattr(snapshot_collector, "_collect_prometheus_metrics",
+                                lambda _: (b"mixed_marker 1\n", b"new_local_marker 1\n"))
+            assert not asyncio.run(collector.collect_metrics())
+            assert "mixed_marker" not in client.get("/metrics").text
+            with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as local:
+                assert "new_local_marker" in local.get("/metrics").text
+            # Release versions and commit IDs come from machinery itself.
+            payload["repositories"][2]["private"] = True
+            assert not asyncio.run(collector.collect_one(SNAPSHOT_SPECS_BY_KEY["releases:v1:p1"]))
+            assert client.get("/api/releases/v1").status_code == 503
+    finally:
+        collector.close()
+
+
+@pytest.mark.parametrize("failure", ["missing", "unreadable", "missing_row", "wrong_slug", "changed_during_render"])
+def test_failed_or_changed_reading_cannot_replace_the_last_good_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    """AC-02. A failed or changing reading overwrote the last good payload and renewed its stamp."""
+    ctx = fixture_context(tmp_path)
+    payload = _reading(ctx, monkeypatch)
+    key = git_hygiene_router._pull_requests_cache_key(ctx)
+    spec = SNAPSHOT_SPECS_BY_KEY["milestones:default"]
+    first = True
+
+    async def render(_spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
+        if not first and failure == "changed_during_render":
+            state_helpers.cache_set(key, {**payload, "repositories": [
+                payload["repositories"][0], {**payload["repositories"][1], "private": True},
+                payload["repositories"][2],
+            ]})
+        return 200, {"content-type": "application/json"}, b'{"last":true}' if first else b'{"unsafe":true}'
+
+    collector = SnapshotCollector(ctx, specs=(spec,), job_runner=render, include_metrics=False)
+    reader = SnapshotStoreReader(snapshot_db_path(ctx))
+    try:
+        assert asyncio.run(collector.collect_one(spec))
+        first = False
+        if failure == "missing":
+            state_helpers.cache_invalidate(key)
+        elif failure == "unreadable":
+            payload["repositories"][1]["status"] = "unknown"
+        elif failure == "missing_row":
+            payload["repositories"].pop()
+        elif failure == "wrong_slug":
+            payload["repositories"][1]["repository"] = "other/changed"
+        assert not asyncio.run(collector.collect_one(spec))
+        record = reader.read_snapshot(spec.key)
+        assert record is not None and record.body == b'{"last":true}'
+        assert not visibility_is_current(record, 0)
+    finally:
+        reader.close()
+        collector.close()
+
+
+def test_public_telemetry_reclassifies_cached_events_on_github_only_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC-01. The query executor used the registry alone, even for an already-decoded public event."""
+    from lu_machinery.telemetry import emit
+
+    ctx = fixture_context(tmp_path)
+    payload = _reading(ctx, monkeypatch)
+    ctx.roots.batch_state_dir.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(UTC)
+    for repo in ("open", "changed"):
+        event = emit.settlement_event(
+            {"task_id": f"work-{repo}", "run_nonce": "nonce", "repo": repo, "status": "done"}, now=now,
+        )
+        assert emit.append_event(ctx.roots.batch_state_dir, event, now=now) == "written"
+    public = SNAPSHOT_SPECS_BY_KEY["telemetry:tasks:public"]
+    trusted = SNAPSHOT_SPECS_BY_KEY["telemetry:tasks:trusted"]
+    collector = SnapshotCollector(ctx, specs=(public, trusted), include_metrics=False)
+    reader = SnapshotStoreReader(snapshot_db_path(ctx))
+    try:
+        assert asyncio.run(collector.collect_one(public))
+        before = reader.read_snapshot(public.key)
+        assert before is not None and b"work-changed" in before.body
+        payload["repositories"][1]["private"] = True
+        assert asyncio.run(collector.collect_one(public))
+        after = reader.read_snapshot(public.key)
+        assert after is not None and b"work-open" in after.body
+        assert b"work-changed" not in after.body
+        assert after.headers["x-snapshot-visibility-digest"] != before.headers["x-snapshot-visibility-digest"]
+        assert asyncio.run(collector.collect_one(trusted))
+        local = reader.read_snapshot(trusted.key)
+        assert local is not None and b"work-changed" in local.body
+    finally:
+        reader.close()
+        collector.close()

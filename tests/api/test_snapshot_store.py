@@ -7,6 +7,7 @@ import json
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,31 @@ from lu_machinery.api.snapshot_store import (
     snapshot_db_path,
 )
 from lu_machinery.api.telemetry import response as telemetry_response
+
+
+@pytest.fixture
+def public_registry() -> Iterator[None]:
+    """The host's dual-slug selector is deliberately absent in isolated tests."""
+    from lu_machinery.api import git_hygiene_router
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
+
+    repos = {
+        "machinery": FleetRepo("machinery", "org/machinery", "machinery", "public-labs"),
+        "kubedojo-labs": FleetRepo("kubedojo-labs", "kube-dojo/kubedojo-labs", "labs", "public-labs"),
+    }
+    with pytest.MonkeyPatch.context() as patch:
+        for module in (snapshot_store, git_hygiene_router):
+            patch.setattr(module, "load_fleet_repos", lambda: repos)
+        yield
+
+
+def seed_public_proof(writer: SnapshotStoreWriter, now: float) -> str:
+    """A complete all-public GitHub reading for tests that write view bytes directly."""
+    pairs = snapshot_store.registry_public_pairs()
+    assert pairs is not None
+    proof = snapshot_store.VisibilityProof(pairs, pairs, now)
+    writer.publish_visibility(proof)
+    return proof.digest
 
 
 def _snapshot_client(ctx: Any) -> TestClient:
@@ -90,6 +116,7 @@ def test_empty_store_answers_immediately_with_honest_unavailable(tmp_path: Path)
             assert resp.json()["detail"] == expected_detail
 
 
+@pytest.mark.usefixtures("public_registry")
 def test_wal_round_trip_etag_304_gzip_and_true_age(tmp_path: Path) -> None:
     """Defect class: losing true observation age, ETag revalidation, or gzip compression."""
     ctx = fixture_context(tmp_path)
@@ -108,7 +135,7 @@ def test_wal_round_trip_etag_304_gzip_and_true_age(tmp_path: Path) -> None:
         observed_at=observed_at,
         stale_after_s=VISIBILITY_FRESHNESS_BOUND_S,
         headers={"Cache-Control": "no-store"},
-        visibility_digest=compute_registry_visibility_digest(),
+        visibility_digest=seed_public_proof(writer, observed_at),
         visibility_observed_at=observed_at,
     )
     writer.close()
@@ -256,6 +283,7 @@ def test_delegate_tasks_slices_from_persisted_500_page(tmp_path: Path) -> None:
         assert [t["task_id"] for t in body["tasks"]] == ["task-0", "task-1", "task-2"]
 
 
+@pytest.mark.usefixtures("public_registry")
 def test_restart_serves_persisted_snapshot_immediately(tmp_path: Path) -> None:
     """Defect class: restart losing snapshots and blocking or returning 503 on first read."""
     ctx1 = fixture_context(tmp_path)
@@ -268,7 +296,7 @@ def test_restart_serves_persisted_snapshot_immediately(tmp_path: Path) -> None:
         body=json.dumps({"availability": "ok", "releases": [{"version": "0.1.128"}]}).encode("utf-8"),
         collected_at=now - 35.0,
         stale_after_s=VISIBILITY_FRESHNESS_BOUND_S,
-        visibility_digest=compute_registry_visibility_digest(),
+        visibility_digest=seed_public_proof(writer, now),
         visibility_observed_at=now - 35.0,
     )
     writer.close()
@@ -496,17 +524,16 @@ def test_opsec_sanitizer_still_redacts_tampered_snapshot_store_rows(tmp_path: Pa
             assert "[redacted-path]" in r.text, url
 
 
+@pytest.mark.usefixtures("public_registry")
 def test_visibility_gated_public_snapshots_and_metrics_fail_closed_on_expiry_and_registry_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Defect class: stale or re-privatized public snapshots leaking repository titles or public metrics."""
     ctx = fixture_context(tmp_path)
     db = snapshot_db_path(ctx)
-    digest = compute_registry_visibility_digest()
-    assert digest is not None
-
     now = time.time()
     writer = SnapshotStoreWriter(db)
+    digest = seed_public_proof(writer, now)
     writer.write_snapshot(
         key="git:pull-requests",
         status_code=200,
@@ -788,7 +815,7 @@ def test_orient_snapshot_session_telemetry_and_stale_aging(
         assert cyr_resp.status_code == 200
         assert len(cyr_resp.content) <= PACKET_MAX_BYTES
         assert b"\\u04" not in cyr_resp.content
-        assert "Україна —".encode("utf-8") in cyr_resp.content
+        assert "Україна —".encode() in cyr_resp.content
 
     # Second-pass capping after _telemetry injection stays within PACKET_MAX_BYTES and preserves prior omitted locators.
     heavy_lean = {
@@ -827,13 +854,14 @@ def test_orient_snapshot_session_telemetry_and_stale_aging(
         assert "GET /api/orient?sections=git" in payload["orientation_bound"]["omitted"]["locators"]
 
 
+@pytest.mark.usefixtures("public_registry")
 def test_telemetry_errors_hours_steps_and_outside_fallthrough(tmp_path: Path) -> None:
     """Defect class: /api/telemetry/v1/errors missing page hour steps or mishandling values outside those steps."""
     ctx = fixture_context(tmp_path)
     db = snapshot_db_path(ctx)
     now = time.time()
-    vis_digest = compute_registry_visibility_digest()
     writer = SnapshotStoreWriter(db)
+    vis_digest = seed_public_proof(writer, now)
     for hours in snapshot_store.TELEMETRY_ERRORS_HOURS:
         suffix = "" if hours == 24 else f":{hours}h"
         for view_suffix in ("", ":monitor"):
@@ -882,3 +910,65 @@ def test_telemetry_errors_hours_steps_and_outside_fallthrough(tmp_path: Path) ->
         assert pub6.headers.get("X-Snapshot-Source") == "store"
         assert pub6.json()["scope"] == "public"
         assert pub6.json()["hours_tag"] == 6
+
+
+def test_unresolved_public_selector_cannot_sign_a_partial_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC-03. Skipping a failed selector minted a usable digest for the remaining repositories."""
+    from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError
+
+    repos = {key: FleetRepo(key, f"org/{key}", key, "public-labs") for key in ("first", "second")}
+    monkeypatch.setattr(snapshot_store, "load_fleet_repos", lambda: repos)
+    resolve = snapshot_store.resolve_active_fleet_repo
+
+    def broken(key: str, **kwargs: Any) -> Any:
+        if key == "second":
+            raise FleetRepoError("missing selector")
+        return resolve(key, **kwargs)
+
+    monkeypatch.setattr(snapshot_store, "resolve_active_fleet_repo", broken)
+    assert compute_registry_visibility_digest() is None
+
+
+@pytest.mark.parametrize("case", ["old_data", "expired_proof", "expired_view", "changed_digest"])
+@pytest.mark.usefixtures("public_registry")
+def test_data_age_cannot_expire_visibility_or_renew_a_view(tmp_path: Path, case: str) -> None:
+    """AC-06. Old source data hid both milestone pages even with a current build and proof."""
+    from fastapi import Request
+
+    now = 1_800_000_000.0
+    db = snapshot_db_path(fixture_context(tmp_path))
+    writer = SnapshotStoreWriter(db)
+    reader = SnapshotStoreReader(db)
+    digest = seed_public_proof(writer, now)
+    if case == "changed_digest":
+        pairs = snapshot_store.registry_public_pairs()
+        assert pairs
+        writer.publish_visibility(snapshot_store.VisibilityProof(pairs, frozenset(), now))
+    try:
+        for spec in SNAPSHOT_SPECS_BY_KEY.values():
+            if not spec.visibility_gated:
+                continue
+            writer.write_snapshot(
+                key=spec.key, status_code=200, content_type="application/json", body=b'{"marker":"visible"}',
+                collected_at=now - (211 if case == "expired_view" else 45),
+                observed_at=now - (294 if case == "old_data" else 10), stale_after_s=spec.stale_after_s,
+                visibility_digest=digest,
+                visibility_observed_at=now - (211 if case == "expired_proof" else 62),
+            )
+            record = reader.read_snapshot(spec.key)
+            assert record is not None
+            request = Request({"type": "http", "method": "GET", "path": spec.path, "headers": []})
+            response = snapshot_store.build_snapshot_response(request, spec, record, now=now)
+            if case == "old_data":
+                assert response.status_code == 200, spec.key
+                assert float(response.headers["X-Snapshot-Age-S"]) == 294
+                assert response.headers["X-Snapshot-State"] == "stale"
+                if spec.aging_kind == "milestones":
+                    assert json.loads(response.body)["stale"] is True
+            else:
+                assert response.status_code == 503, spec.key
+                assert b"visible" not in response.body
+                assert json.loads(response.body)["reason"] == "visibility_unconfirmed"
+    finally:
+        writer.close()
+        reader.close()
