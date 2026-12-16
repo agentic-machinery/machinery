@@ -704,14 +704,19 @@ def _charges_round(run: ReviewRun) -> bool:
     if run.record.get("mode") == "workspace-write":
         return False
     status = run.record.get("status")
-    if not isinstance(status, str) or status not in TERMINAL_TASK_STATUSES:
-        return True
     if (
         status == "failed"
         and run.record.get("mode") == "read-only"
         and run.record.get("require_review_verdict") is True
         and run.record.get("error") == "review_structured_reply_invalid"
     ):
+        # A placed worker can attest a rejected submission before PR attribution.
+        # Keep that evidence for the supervisor. PR budgets first select targeted
+        # records in _budget_review_records and bind them with lineage_member.
+        return True
+    if not recorder.is_pr_review_dispatch(run.record):
+        return False
+    if not isinstance(status, str) or status not in TERMINAL_TASK_STATUSES:
         return True
     if run.reply is None:
         # Admission refusals can attest that no provider ran without writing a digest field.
@@ -758,7 +763,6 @@ def dispatched_rounds(
     The lineage's one uncharged capability failure opens no round.
     ``exclude_head`` drops the round being decided.
     """
-    runs = [run for run in runs if recorder.is_pr_review_dispatch(run.record)]
     exempt = capability_exemption(runs=runs, comments=comments, login=login)
     rounds: dict[str, list[str]] = {}
     for run in runs:
