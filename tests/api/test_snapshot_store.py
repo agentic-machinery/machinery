@@ -108,6 +108,7 @@ def test_wal_round_trip_etag_304_gzip_and_true_age(tmp_path: Path) -> None:
         stale_after_s=VISIBILITY_FRESHNESS_BOUND_S,
         headers={"Cache-Control": "no-store"},
         visibility_digest=compute_registry_visibility_digest(),
+        visibility_observed_at=observed_at,
     )
     writer.close()
 
@@ -257,15 +258,17 @@ def test_delegate_tasks_slices_from_persisted_500_page(tmp_path: Path) -> None:
 def test_restart_serves_persisted_snapshot_immediately(tmp_path: Path) -> None:
     """Defect class: restart losing snapshots and blocking or returning 503 on first read."""
     ctx1 = fixture_context(tmp_path)
+    now = time.time()
     writer = SnapshotStoreWriter(snapshot_db_path(ctx1))
     writer.write_snapshot(
         key="releases:v1:p1",
         status_code=200,
         content_type="application/json",
         body=json.dumps({"availability": "ok", "releases": [{"version": "0.1.128"}]}).encode("utf-8"),
-        collected_at=time.time() - 35.0,
+        collected_at=now - 35.0,
         stale_after_s=VISIBILITY_FRESHNESS_BOUND_S,
         visibility_digest=compute_registry_visibility_digest(),
+        visibility_observed_at=now - 35.0,
     )
     writer.close()
 
@@ -501,24 +504,27 @@ def test_visibility_gated_public_snapshots_and_metrics_fail_closed_on_expiry_and
     digest = compute_registry_visibility_digest()
     assert digest is not None
 
+    now = time.time()
     writer = SnapshotStoreWriter(db)
     writer.write_snapshot(
         key="git:pull-requests",
         status_code=200,
         content_type="application/json",
         body=json.dumps({"repositories": [{"key": "machinery", "title": "MARKER-TITLE", "private": False}]}).encode("utf-8"),
-        collected_at=time.time(),
+        collected_at=now,
         stale_after_s=VISIBILITY_FRESHNESS_BOUND_S,
         visibility_digest=digest,
+        visibility_observed_at=now,
     )
     writer.write_snapshot(
         key=METRICS_PUBLIC_KEY,
         status_code=200,
         content_type="text/plain; version=0.0.4; charset=utf-8",
         body=b"# HELP lu_fleet_git_test Test.\n# TYPE lu_fleet_git_test gauge\nlu_fleet_git_test 1.0\n",
-        collected_at=time.time(),
+        collected_at=now,
         stale_after_s=VISIBILITY_FRESHNESS_BOUND_S,
         visibility_digest=digest,
+        visibility_observed_at=now,
     )
     writer.close()
 
@@ -527,7 +533,9 @@ def test_visibility_gated_public_snapshots_and_metrics_fail_closed_on_expiry_and
         fresh_pr = public_client.get("/api/git/pull-requests")
         assert fresh_pr.status_code == 200
         assert "MARKER-TITLE" in fresh_pr.text
-        assert "x-snapshot-visibility-digest" not in {k.lower() for k in fresh_pr.headers}
+        lower_headers = {k.lower() for k in fresh_pr.headers}
+        assert "x-snapshot-visibility-digest" not in lower_headers
+        assert "x-snapshot-visibility-observed-at" not in lower_headers
         fresh_metrics = public_client.get("/metrics")
         assert fresh_metrics.status_code == 200
         assert "lu_fleet_git_test 1.0" in fresh_metrics.text
@@ -542,24 +550,28 @@ def test_visibility_gated_public_snapshots_and_metrics_fail_closed_on_expiry_and
         assert "lu_fleet_git_test" not in changed_metrics.text
 
     monkeypatch.undo()
+    # Evidence older than 210 s fails closed even when collected_at itself is brand-new.
+    stale_now = time.time()
     writer2 = SnapshotStoreWriter(db)
     writer2.write_snapshot(
         key="git:pull-requests",
         status_code=200,
         content_type="application/json",
         body=json.dumps({"repositories": [{"key": "machinery", "title": "MARKER-TITLE", "private": False}]}).encode("utf-8"),
-        collected_at=time.time() - (VISIBILITY_FRESHNESS_BOUND_S + 30.0),
+        collected_at=stale_now,
         stale_after_s=VISIBILITY_FRESHNESS_BOUND_S,
         visibility_digest=digest,
+        visibility_observed_at=stale_now - (VISIBILITY_FRESHNESS_BOUND_S + 15.0),
     )
     writer2.write_snapshot(
         key=METRICS_PUBLIC_KEY,
         status_code=200,
         content_type="text/plain; version=0.0.4; charset=utf-8",
         body=b"# HELP lu_fleet_git_test Test.\n# TYPE lu_fleet_git_test gauge\nlu_fleet_git_test 1.0\n",
-        collected_at=time.time() - (VISIBILITY_FRESHNESS_BOUND_S + 30.0),
+        collected_at=stale_now,
         stale_after_s=VISIBILITY_FRESHNESS_BOUND_S,
         visibility_digest=digest,
+        visibility_observed_at=stale_now - (VISIBILITY_FRESHNESS_BOUND_S + 15.0),
     )
     writer2.close()
 
@@ -570,3 +582,21 @@ def test_visibility_gated_public_snapshots_and_metrics_fail_closed_on_expiry_and
         stale_metrics = public_client.get("/metrics")
         assert stale_metrics.status_code == 200
         assert "lu_fleet_git_test" not in stale_metrics.text
+
+    # Missing visibility_observed_at also fails closed.
+    writer3 = SnapshotStoreWriter(db)
+    writer3.write_snapshot(
+        key="git:pull-requests",
+        status_code=200,
+        content_type="application/json",
+        body=json.dumps({"repositories": [{"key": "machinery", "title": "MARKER-TITLE", "private": False}]}).encode("utf-8"),
+        collected_at=time.time(),
+        stale_after_s=VISIBILITY_FRESHNESS_BOUND_S,
+        visibility_digest=digest,
+    )
+    writer3.close()
+
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("198.51.100.1", 50000)) as public_client:
+        missing_ev = public_client.get("/api/git/pull-requests")
+        assert missing_ev.status_code == 503
+        assert "MARKER-TITLE" not in missing_ev.text

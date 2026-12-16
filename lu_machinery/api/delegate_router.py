@@ -44,7 +44,7 @@ from .lane_health import sanitize_error_excerpt
 from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .monitor_context import production_context as production_context  # re-export: test monkeypatches
 from .panel_values import parse_iso_datetime as _parse_iso_datetime
-from .snapshot_store import is_snapshot_serve_mode
+from .snapshot_store import read_periodic_snapshot_in_snapshot_mode
 from .state_helpers import PeriodicSnapshot, cache_read_swr
 
 
@@ -1342,23 +1342,11 @@ def _panel_tasks(raw: object) -> dict[str, Any]:
     return result
 
 
-def _read_or_refresh_in_snapshot_mode(
-    ctx: MonitorContext, snap: PeriodicSnapshot[dict[str, Any]],
-) -> tuple[dict[str, Any], float]:
-    try:
-        return snap.read()
-    except HTTPException as exc:
-        if exc.status_code != 503 or not is_snapshot_serve_mode(ctx):
-            raise
-        snap.refresh()
-        return snap.read()
-
-
 # Sync handlers run in the thread pool: a read that wakes a dormant snapshot
 # may wait for its fresh collection, which must never block the event loop.
 @router.get("/active")
 def delegate_active(ctx: MonitorContext = Depends(get_ctx), view: str | None = None):
-    payload, age = _read_or_refresh_in_snapshot_mode(ctx, active_snapshot(ctx))
+    payload, age = read_periodic_snapshot_in_snapshot_mode(ctx, active_snapshot(ctx))
     panel = _panel_tasks(payload)
     if view == "monitor":
         fields = ("agent", "model", "observed_model", "claude_account", "codex_account", "agy_account",
@@ -1373,7 +1361,7 @@ def delegate_active(ctx: MonitorContext = Depends(get_ctx), view: str | None = N
 @router.get("/recent")
 def delegate_recent(ctx: MonitorContext = Depends(get_ctx)):
     """The most recently finished tasks, newest first, from a 30 s background snapshot."""
-    payload, age = _read_or_refresh_in_snapshot_mode(ctx, recent_snapshot(ctx))
+    payload, age = read_periodic_snapshot_in_snapshot_mode(ctx, recent_snapshot(ctx))
     return JSONResponse(
         content=_panel_tasks(payload),
         headers=panel_values.snapshot_headers(age, RECENT_SNAPSHOT_STALE_AFTER_S),

@@ -3,22 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import sys
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import Request
 from fastapi.testclient import TestClient
 
 from lu_machinery.api import (
     delegate_router,
     fleet_workers_router,
     git_hygiene_router,
+    milestones_router,
     planning,
     snapshot_collector,
+    state_helpers,
     telemetry_router,
 )
 from lu_machinery.api import (
@@ -34,8 +39,10 @@ from lu_machinery.api.snapshot_store import (
     SnapshotSpec,
     SnapshotStoreReader,
     SnapshotStoreWriter,
+    build_snapshot_response,
     compute_registry_visibility_digest,
     snapshot_db_path,
+    visibility_is_current,
 )
 
 _VOLATILE_KEYS = frozenset({
@@ -100,6 +107,13 @@ def test_collector_and_legacy_field_by_field_parity_on_fixtures(tmp_path: Path) 
         SNAPSHOT_SPECS_BY_KEY["coordinators:public"],
         SNAPSHOT_SPECS_BY_KEY["telemetry:tasks:trusted"],
         SNAPSHOT_SPECS_BY_KEY["telemetry:tasks:public"],
+    )
+
+    # Seed a current GitHub visibility reading (empty confirmed set) so visibility-gated
+    # fixtures record a valid visibility_observed_at while still withholding unconfirmed repos.
+    state_helpers.cache_set(
+        git_hygiene_router._pull_requests_cache_key(ctx),
+        {"status": "ok", "observed_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"), "repositories": []},
     )
 
     collector = SnapshotCollector(ctx, specs=parity_specs, concurrency=2, include_metrics=False)
@@ -182,6 +196,7 @@ def test_local_only_and_caller_scoped_privacy_guards_enforced_in_snapshot_mode(t
         collected_at=now,
         stale_after_s=60.0,
         visibility_digest=compute_registry_visibility_digest(),
+        visibility_observed_at=now,
     )
     writer.close()
 
@@ -289,15 +304,17 @@ def test_hung_and_crashing_collector_jobs_isolated_and_preserve_last_good(tmp_pa
 def test_metrics_snapshot_mode_merges_live_http_and_process_with_stored_families(tmp_path: Path) -> None:
     """Defect class: snapshot-mode /metrics dropping live HTTP/process metrics or leaking private series publicly."""
     ctx = fixture_context(tmp_path)
+    now = time.time()
     writer = SnapshotStoreWriter(snapshot_db_path(ctx))
     writer.write_snapshot(
         key=METRICS_PUBLIC_KEY,
         status_code=200,
         content_type="text/plain; version=0.0.4; charset=utf-8",
         body=b"# HELP lu_demo_public_total Demo public counter.\n# TYPE lu_demo_public_total counter\nlu_demo_public_total 42.0\n",
-        collected_at=time.time(),
+        collected_at=now,
         stale_after_s=60.0,
         visibility_digest=compute_registry_visibility_digest(),
+        visibility_observed_at=now,
     )
     writer.write_snapshot(
         key=METRICS_LOCAL_KEY,
@@ -410,11 +427,12 @@ def test_hung_prep_step_does_not_block_other_specs_or_heartbeat(
     release_prep = threading.Event()
     prep_entered = threading.Event()
 
-    def blocked_planning(_ctx: Any) -> None:
+    def blocked_issues() -> Any:
         prep_entered.set()
         release_prep.wait(timeout=5.0)
+        return None
 
-    monkeypatch.setattr(planning, "warm_planning", blocked_planning)
+    monkeypatch.setattr(planning, "collect_issues", blocked_issues)
     monkeypatch.setattr(api_main, "_sample_host_load", lambda _ctx: None)
     monkeypatch.setattr(snapshot_collector, "load_fleet_repos", lambda: {})
 
@@ -512,13 +530,286 @@ def test_collector_runs_host_load_sampling_and_repo_leftovers_refresh(
 
 
 def test_filtered_fallthrough_queries_succeed_in_snapshot_mode(tmp_path: Path) -> None:
-    """Defect class: non-allowlisted filtered queries hitting disabled PeriodicSnapshots and returning permanent 503."""
+    """Defect class: filtered fall-through queries returning 503 or staying frozen after the first refresh."""
     ctx = fixture_context(tmp_path)
+    counts = {"workers": 0, "active": 0, "process": 0}
+
+    def _wrap_compute(snap: Any, key: str) -> None:
+        orig = snap.compute
+
+        def _counted() -> Any:
+            counts[key] += 1
+            return orig()
+
+        snap.compute = _counted
+
+    w_snap = fleet_workers_router.workers_snapshot(ctx)
+    a_snap = delegate_router.active_snapshot(ctx)
+    p_snap = telemetry_router._process_report_snapshot(ctx)
+    _wrap_compute(w_snap, "workers")
+    _wrap_compute(a_snap, "active")
+    _wrap_compute(p_snap, "process")
+
     app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
     with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
-        r_workers = client.get("/api/fleet/workers/v1?host_id=host-teacher")
-        assert r_workers.status_code == 200
-        r_proc = client.get("/api/telemetry/v1/process-report?until=2026-12-14T00:00:00Z")
-        assert r_proc.status_code == 200
-        r_active = client.get("/api/delegate/active?view=other")
-        assert r_active.status_code == 200
+        # Round 1: cold on-demand refresh succeeds.
+        assert client.get("/api/fleet/workers/v1?host_id=host-teacher").status_code == 200
+        assert client.get("/api/telemetry/v1/process-report?until=2026-12-14T00:00:00Z").status_code == 200
+        assert client.get("/api/delegate/active?view=other").status_code == 200
+        assert counts == {"workers": 1, "active": 1, "process": 1}
+
+        # Round 2 within interval reuses cached snapshot without redundant recomputation.
+        assert client.get("/api/fleet/workers/v1?host_id=host-teacher").status_code == 200
+        assert client.get("/api/delegate/active?view=other").status_code == 200
+        assert counts == {"workers": 1, "active": 1, "process": 1}
+
+        # Age all three snapshots past their configured intervals; next reads MUST recompute.
+        for snap in (w_snap, a_snap, p_snap):
+            assert snap._entry is not None
+            snap._entry = (snap._entry[0] - (snap.interval + 60.0), snap._entry[1])
+
+        # Concurrent readers hitting the stale snapshot coalesce into one refresh under the lock.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(client.get, "/api/fleet/workers/v1?host_id=host-teacher") for _ in range(6)]
+            worker_resps = [f.result(timeout=10.0) for f in futs]
+        assert all(r.status_code == 200 for r in worker_resps)
+        assert all(float(r.headers["X-Snapshot-Age-S"]) < 30.0 for r in worker_resps)
+
+        r_proc2 = client.get("/api/telemetry/v1/process-report?until=2026-12-14T00:00:00Z")
+        assert r_proc2.status_code == 200
+        r_active2 = client.get("/api/delegate/active?view=other")
+        assert r_active2.status_code == 200
+        assert float(r_active2.headers["X-Snapshot-Age-S"]) < 30.0
+        assert counts == {"workers": 2, "active": 2, "process": 2}
+
+
+def test_visibility_gate_enforces_pr_evidence_age_not_snapshot_age(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: serving public titles/metrics past 210 s of PR evidence age because snapshot collected_at is fresh."""
+    ctx = fixture_context(tmp_path)
+    db = snapshot_db_path(ctx)
+    base_now = time.time()
+    evidence_ts = datetime.fromtimestamp(base_now - 200.0, tz=UTC).isoformat().replace("+00:00", "Z")
+    # Seed a 200 s old GitHub PR visibility reading confirming kubedojo-labs as public.
+    state_helpers.cache_set(
+        git_hygiene_router._pull_requests_cache_key(ctx),
+        {
+            "status": "ok",
+            "observed_at": evidence_ts,
+            "repositories": [
+                {"key": "kubedojo-labs", "repository": "kube-dojo/kubedojo-labs", "status": "ok", "private": False},
+            ],
+        },
+    )
+    fresh_ts = datetime.fromtimestamp(base_now, tz=UTC).isoformat().replace("+00:00", "Z")
+    monkeypatch.setattr(
+        milestones_router,
+        "collect_milestones",
+        lambda confirmed=frozenset(): {
+            "status": "ok",
+            "observed_at": fresh_ts,
+            "_confirmed_public_pairs": list(confirmed),
+            "repositories": [
+                {
+                    "key": "kubedojo-labs",
+                    "repository": "kube-dojo/kubedojo-labs",
+                    "status": "ok",
+                    "private": False,
+                    "observed_at": fresh_ts,
+                    "milestones": [{"title": "MARKER-MILESTONE", "issues": []}],
+                }
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        milestones_router,
+        "collect_history",
+        lambda confirmed=frozenset(): {
+            "status": "ok",
+            "reason": None,
+            "observed_at": fresh_ts,
+            "utc_day": datetime.fromtimestamp(base_now, tz=UTC).date().isoformat(),
+            "_confirmed_public_pairs": list(confirmed),
+            "repositories": [],
+        },
+    )
+    monkeypatch.setattr(api_main, "_sample_host_load", lambda _ctx: None)
+    monkeypatch.setattr(snapshot_collector, "load_fleet_repos", lambda: {})
+    monkeypatch.setattr(
+        snapshot_collector,
+        "_collect_prometheus_metrics",
+        lambda _ctx: (b"lu_public_series 1.0\n", b"lu_local_series 2.0\n"),
+    )
+
+    collector = SnapshotCollector(
+        ctx, db_path=db, specs=(SNAPSHOT_SPECS_BY_KEY["milestones:default"],),
+        concurrency=1, include_metrics=True,
+    )
+    try:
+        asyncio.run(collector.run_once())
+    finally:
+        collector.close()
+
+    reader = SnapshotStoreReader(db)
+    try:
+        ms_rec = reader.read_snapshot("milestones:default")
+        metrics_rec = reader.read_snapshot(METRICS_PUBLIC_KEY)
+        assert ms_rec is not None
+        assert metrics_rec is not None
+        assert b"MARKER-MILESTONE" in ms_rec.body
+
+        req = Request({"type": "http", "method": "GET", "path": "/api/milestones", "headers": [], "query_string": b""})
+        # At +5 s after collection (PR evidence age ~205 s <= 210 s), response is 200 and strips internal headers.
+        resp_ok = build_snapshot_response(req, SNAPSHOT_SPECS_BY_KEY["milestones:default"], ms_rec, now=base_now + 5.0)
+        assert resp_ok.status_code == 200
+        assert b"MARKER-MILESTONE" in resp_ok.body
+        assert "x-snapshot-visibility-observed-at" not in {k.lower() for k in resp_ok.headers}
+        assert visibility_is_current(metrics_rec, 5.0, now=base_now + 5.0) is True
+
+        # At +15 s after collection (snapshot age only 15 s, but PR evidence age ~215 s > 210 s), MUST fail closed!
+        resp_expired = build_snapshot_response(
+            req, SNAPSHOT_SPECS_BY_KEY["milestones:default"], ms_rec, now=base_now + 15.0,
+        )
+        assert resp_expired.status_code == 503
+        assert b"MARKER-MILESTONE" not in resp_expired.body
+        assert visibility_is_current(metrics_rec, 15.0, now=base_now + 15.0) is False
+    finally:
+        reader.close()
+
+
+def test_pull_requests_prep_waits_synchronously_and_stores_current_cycle_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: async warm_pull_requests storing a previous cycle's PR reading and causing 210 s 503 storms."""
+    ctx = fixture_context(tmp_path)
+    db = snapshot_db_path(ctx)
+    # Seed an 115 s old PR cache entry (under 120 s TTL, which async warm_pull_requests would skip!).
+    old_ts = (datetime.now(UTC) - timedelta(seconds=115)).isoformat().replace("+00:00", "Z")
+    pr_key = git_hygiene_router._pull_requests_cache_key(ctx)
+    state_helpers.cache_set(
+        pr_key,
+        {"status": "ok", "reason": None, "observed_at": old_ts, "repositories": []},
+    )
+
+    events: list[str] = []
+    fresh_ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+    def fake_compute_prs(_root: Path, *, tasks_dir: Path | None = None) -> dict[str, Any]:
+        events.append("pr_start")
+        events.append("pr_end")
+        return {"status": "ok", "reason": None, "observed_at": fresh_ts, "repositories": []}
+
+    def fake_collect_milestones(confirmed: Any = frozenset()) -> dict[str, Any]:
+        events.append("milestones")
+        return {
+            "status": "ok",
+            "observed_at": fresh_ts,
+            "_confirmed_public_pairs": list(confirmed),
+            "repositories": [],
+        }
+
+    def fake_collect_history(confirmed: Any = frozenset()) -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "reason": None,
+            "observed_at": fresh_ts,
+            "utc_day": datetime.now(UTC).date().isoformat(),
+            "_confirmed_public_pairs": list(confirmed),
+            "repositories": [],
+        }
+
+    monkeypatch.setattr(git_hygiene_router, "compute_pull_requests", fake_compute_prs)
+    monkeypatch.setattr(milestones_router, "collect_milestones", fake_collect_milestones)
+    monkeypatch.setattr(milestones_router, "collect_history", fake_collect_history)
+    monkeypatch.setattr(api_main, "_sample_host_load", lambda _ctx: None)
+    monkeypatch.setattr(snapshot_collector, "load_fleet_repos", lambda: {})
+
+    collector = SnapshotCollector(
+        ctx,
+        db_path=db,
+        specs=(SNAPSHOT_SPECS_BY_KEY["git:pull-requests"], SNAPSHOT_SPECS_BY_KEY["milestones:default"]),
+        concurrency=2,
+        include_metrics=False,
+    )
+    try:
+        asyncio.run(collector.run_once())
+    finally:
+        collector.close()
+
+    # PR prep ran synchronously to completion strictly BEFORE milestones prep.
+    assert events == ["pr_start", "pr_end", "milestones"]
+    reader = SnapshotStoreReader(db)
+    try:
+        pr_rec = reader.read_snapshot("git:pull-requests")
+        assert pr_rec is not None
+        assert json.loads(pr_rec.body)["observed_at"] == fresh_ts
+        assert json.loads(pr_rec.body)["observed_at"] != old_ts
+    finally:
+        reader.close()
+
+
+def test_milestones_history_and_milestones_respect_configured_cadences(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: collector forcing hourly milestone history (or 5 min milestones) on every 120 s cycle."""
+    ctx = fixture_context(tmp_path)
+    db = snapshot_db_path(ctx)
+    calls = {"prs": 0, "milestones": 0, "history": 0}
+
+    def fake_compute_prs(_root: Path, *, tasks_dir: Path | None = None) -> dict[str, Any]:
+        calls["prs"] += 1
+        ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        return {"status": "ok", "reason": None, "observed_at": ts, "repositories": []}
+
+    def fake_collect_milestones(confirmed: Any = frozenset()) -> dict[str, Any]:
+        calls["milestones"] += 1
+        ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        return {"status": "ok", "observed_at": ts, "_confirmed_public_pairs": list(confirmed), "repositories": []}
+
+    def fake_collect_history(confirmed: Any = frozenset()) -> dict[str, Any]:
+        calls["history"] += 1
+        now_dt = datetime.now(UTC)
+        return {
+            "status": "ok",
+            "reason": None,
+            "observed_at": now_dt.isoformat().replace("+00:00", "Z"),
+            "utc_day": now_dt.date().isoformat(),
+            "_confirmed_public_pairs": list(confirmed),
+            "repositories": [],
+        }
+
+    monkeypatch.setattr(git_hygiene_router, "compute_pull_requests", fake_compute_prs)
+    monkeypatch.setattr(milestones_router, "collect_milestones", fake_collect_milestones)
+    monkeypatch.setattr(milestones_router, "collect_history", fake_collect_history)
+    monkeypatch.setattr(api_main, "_sample_host_load", lambda _ctx: None)
+    monkeypatch.setattr(snapshot_collector, "load_fleet_repos", lambda: {})
+
+    collector = SnapshotCollector(
+        ctx,
+        db_path=db,
+        specs=(
+            SNAPSHOT_SPECS_BY_KEY["git:pull-requests"],
+            SNAPSHOT_SPECS_BY_KEY["milestones:default"],
+            SNAPSHOT_SPECS_BY_KEY["milestones:monitor"],
+        ),
+        concurrency=2,
+        include_metrics=False,
+    )
+    try:
+        for _ in range(3):
+            asyncio.run(collector.run_once())
+        assert calls == {"prs": 3, "milestones": 1, "history": 1}
+
+        # Aging the history cache entry past HISTORY_REFRESH_SECONDS triggers exactly one new history fetch.
+        hist_key = state_helpers.ctx_scoped_ttl_key(ctx, "milestones_history")
+        with state_helpers._ttl_cache_lock:
+            _ts, val = state_helpers._ttl_cache[hist_key]
+            state_helpers._ttl_cache[hist_key] = (
+                state_helpers._ttl_clock() - (milestones_router.HISTORY_REFRESH_SECONDS + 10.0),
+                val,
+            )
+        asyncio.run(collector.run_once())
+        assert calls == {"prs": 4, "milestones": 1, "history": 2}
+    finally:
+        collector.close()

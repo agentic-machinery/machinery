@@ -2374,14 +2374,15 @@ class PrometheusMetricsMiddleware:
         names = parse_qs(query.decode("utf-8")).get("name[]") if query else None
         live_body = generate_latest(live_reg.restricted_registry(names) if names else live_reg)
         stored = get_snapshot_reader(self._context).read_snapshot(METRICS_LOCAL_KEY if local else METRICS_PUBLIC_KEY)
+        now = time.time()
         if stored is not None and not local:
-            stored_age = max(0.0, time.time() - stored.collected_at)
-            if not visibility_is_current(stored, stored_age):
+            stored_age = max(0.0, now - stored.collected_at)
+            if not visibility_is_current(stored, stored_age, now=now):
                 stored = None
         if stored is not None:
             stored_body = _filter_prometheus_text(stored.body, names) if names else stored.body
             body = stored_body + live_body
-            age_header = f"{max(0.0, time.time() - stored.collected_at):.3f}"
+            age_header = f"{max(0.0, now - stored.collected_at):.3f}"
         else:
             body = live_body
             age_header = "unknown"

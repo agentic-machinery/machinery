@@ -27,6 +27,7 @@ import sys
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
+from datetime import UTC
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -81,6 +82,7 @@ from lu_machinery.api.snapshot_store import (
 )
 from lu_machinery.api.state_helpers import (
     cache_get_or_compute,
+    cache_get_stored,
     ctx_cache_scope,
     ctx_scoped_ttl_key,
     reports_failure,
@@ -92,15 +94,32 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_CONCURRENCY = 2
 _HEARTBEAT_INTERVAL_S = 10.0
-_METRICS_INTERVAL_S = 60.0
+_METRICS_INTERVAL_S = 45.0
 _METRICS_TIMEOUT_S = 45.0
 _HOST_LOAD_INTERVAL_S = 30.0
 _HOST_LOAD_TIMEOUT_S = 10.0
 _REPO_LEFTOVERS_INTERVAL_S = git_hygiene_router.LEFTOVERS_TTL_S / 2.0
 _REPO_LEFTOVERS_TIMEOUT_S = 45.0
+_MILESTONES_HISTORY_TIMEOUT_S = max(90.0, milestones_router.HISTORY_REPOSITORY_TIMEOUT_SECONDS * 2.0)
 _STALE_HEARTBEAT_S = 180.0
 _CHECKPOINT_EVERY_CYCLES = 10
 _EMBEDDED_BACKOFF_S: tuple[float, ...] = (1.0, 2.0, 5.0, 15.0, 30.0)
+
+
+def _capture_visibility_evidence_epoch(ctx: MonitorContext) -> float | None:
+    """Return the effective epoch of the stored GitHub PR visibility reading, or None if unavailable.
+
+    Matches ``git_hygiene_router.confirmed_public_by_key``: both cache age and payload
+    ``observed_at`` must remain within 210 s, so the stricter (older) epoch governs.
+    """
+    stored = cache_get_stored(git_hygiene_router._pull_requests_cache_key(ctx))
+    if stored is None or not isinstance(stored[0], dict):
+        return None
+    observed_epoch = parse_observed_at_epoch(stored[0])
+    if observed_epoch is None:
+        return None
+    cache_stored_epoch = time.time() - max(0.0, float(stored[1]))
+    return min(cache_stored_epoch, observed_epoch)
 
 
 async def invoke_asgi_get(
@@ -363,43 +382,94 @@ class SnapshotCollector:
                     ),
                     90.0,
                 ))
-            if any(k.startswith("model-stats:planning") for k in keys):
-                jobs.append(("prep:planning", lambda: planning.warm_planning(self.ctx), 30.0))
-            if any(k.startswith("milestones:") for k in keys):
-                jobs.append((
-                    "prep:milestones",
-                    lambda: cache_get_or_compute(
-                        ctx_scoped_ttl_key(self.ctx, "milestones"),
-                        milestones_router.REFRESH_SECONDS,
-                        lambda: milestones_router.collect_milestones(
-                            confirmed=milestones_router._confirmed(self.ctx),
-                        ),
-                        force=True,
-                    ),
-                    30.0,
-                ))
-                jobs.append((
-                    "prep:milestones-history",
-                    lambda: cache_get_or_compute(
-                        ctx_scoped_ttl_key(self.ctx, "milestones_history"),
-                        milestones_router.HISTORY_REFRESH_SECONDS,
-                        lambda: milestones_router.collect_history(
-                            confirmed=milestones_router._confirmed(self.ctx),
-                        ),
-                        force=True,
-                    ),
-                    30.0,
-                ))
-            if any(k.startswith("git:pull-requests") for k in keys):
-                jobs.append(("prep:pull-requests", lambda: git_hygiene_router.warm_pull_requests(self.ctx), 30.0))
         elif wave == 3:
+            if any(k.startswith("model-stats:planning") for k in keys):
+                jobs.append(("prep:planning", self._prep_planning, 30.0))
+            if any(k.startswith("milestones:") for k in keys):
+                jobs.append(("prep:milestones", self._prep_milestones, 30.0))
+        elif wave == 4:
             jobs.extend([
                 ("prep:alerts", lambda: ops_router.warm_alerts(self.ctx), 20.0),
                 ("prep:owner-waits", lambda: journal_router.warm_owner_waits(self.ctx), 20.0),
                 ("prep:public-failures", lambda: telemetry_router.warm_public_failures(self.ctx), 30.0),
-                ("prep:comms-metrics", lambda: comms_router.warm_panel_metrics(self.ctx), 20.0),
+                (
+                    "prep:comms-metrics",
+                    lambda: cache_get_or_compute(
+                        comms_router._metrics_cache_key(self.ctx),
+                        comms_router.COMMS_METRICS_TTL_S,
+                        lambda: comms_router._collect_panel_metrics(self.ctx, False),
+                    ),
+                    20.0,
+                ),
             ])
         return jobs
+
+    def _prep_pull_requests(self) -> None:
+        """Synchronously refresh the shared GitHub PR visibility reading for the current wave."""
+        cache_get_or_compute(
+            git_hygiene_router._pull_requests_cache_key(self.ctx),
+            git_hygiene_router.PULL_REQUESTS_TTL_S,
+            lambda: git_hygiene_router.compute_pull_requests(
+                self.ctx.roots.project_root,
+                tasks_dir=self.ctx.roots.resolved_tasks_dir,
+            ),
+            force=True,
+        )
+
+    def _prep_planning(self) -> None:
+        """Synchronously refresh planning caches only when missing or past their configured TTLs."""
+        issues_key = ctx_scoped_ttl_key(self.ctx, "planning", "issues", self.ctx.roots)
+        stored_issues = cache_get_stored(issues_key)
+        if stored_issues is None or stored_issues[1] >= planning.ISSUE_REFRESH_S:
+            cache_get_or_compute(issues_key, planning.ISSUE_REFRESH_S, planning.collect_issues, force=True)
+        meters_key = ctx_scoped_ttl_key(self.ctx, "planning", "meters", self.ctx.roots)
+        stored_meters = cache_get_stored(meters_key)
+        if stored_meters is None or stored_meters[1] >= planning.METER_REFRESH_S:
+            cache_get_or_compute(meters_key, planning.METER_REFRESH_S, planning.collect_meters, force=True)
+
+    def _prep_milestones(self) -> None:
+        """Synchronously refresh milestones only when missing, expired, or new public pairs appeared."""
+        ms_key = ctx_scoped_ttl_key(self.ctx, "milestones")
+        confirmed = milestones_router._confirmed(self.ctx)
+        stored = cache_get_stored(ms_key)
+        if (
+            stored is None
+            or stored[1] >= milestones_router.REFRESH_SECONDS
+            or milestones_router._has_uncollected_public_pairs(stored[0], confirmed)
+        ):
+            cache_get_or_compute(
+                ms_key,
+                milestones_router.REFRESH_SECONDS,
+                lambda: milestones_router.collect_milestones(confirmed=confirmed),
+                force=True,
+            )
+
+    def _milestones_history_due(self) -> bool:
+        hist_key = ctx_scoped_ttl_key(self.ctx, "milestones_history")
+        today_utc = milestones_router._utc_now().astimezone(UTC).date().isoformat()
+        confirmed = milestones_router._confirmed(self.ctx)
+        return milestones_router._history_needs_refresh(
+            cache_get_stored(hist_key),
+            today_utc=today_utc,
+            confirmed=confirmed,
+        )
+
+    def _prep_milestones_history(self) -> None:
+        """Synchronously refresh 14-day milestone history only when hourly/day-rollover rules require it."""
+        hist_key = ctx_scoped_ttl_key(self.ctx, "milestones_history")
+        today_utc = milestones_router._utc_now().astimezone(UTC).date().isoformat()
+        confirmed = milestones_router._confirmed(self.ctx)
+        if milestones_router._history_needs_refresh(
+            cache_get_stored(hist_key),
+            today_utc=today_utc,
+            confirmed=confirmed,
+        ):
+            cache_get_or_compute(
+                hist_key,
+                milestones_router.HISTORY_REFRESH_SECONDS,
+                lambda: milestones_router.collect_history(confirmed=confirmed),
+                force=True,
+            )
 
     async def _run_bounded_sync_job(self, job_key: str, fn: Callable[[], Any], timeout_s: float) -> bool:
         """Run one blocking prep/maintenance callable with its own timeout and in-flight guard."""
@@ -444,8 +514,29 @@ class SnapshotCollector:
             self._in_flight.discard(job_key)
             return False
 
-    async def _run_prep_wave(self, wave: int, keys: set[str]) -> None:
+    async def _run_prep_wave(self, wave: int, keys: set[str], *, blocking_history: bool = False) -> None:
+        if self._job_runner is not None:
+            return
+        # Wave 3 refreshes GitHub PR visibility FIRST synchronously so milestones, planning,
+        # and every visibility-gated handler in the wave read the current cycle's confirmation.
+        if wave == 3 and any(k.startswith("git:pull-requests") for k in keys):
+            await self._run_bounded_sync_job("prep:pull-requests", self._prep_pull_requests, 30.0)
         jobs = self._prep_jobs_for_wave(wave, keys)
+        if wave == 3 and any(k.startswith("milestones:") for k in keys) and self._milestones_history_due():
+            if blocking_history:
+                jobs.append((
+                    "prep:milestones-history",
+                    self._prep_milestones_history,
+                    _MILESTONES_HISTORY_TIMEOUT_S,
+                ))
+            else:
+                self._spawn_bg(
+                    self._run_bounded_sync_job(
+                        "prep:milestones-history",
+                        self._prep_milestones_history,
+                        _MILESTONES_HISTORY_TIMEOUT_S,
+                    )
+                )
         if not jobs:
             return
         await asyncio.gather(*(self._run_bounded_sync_job(k, fn, t) for k, fn, t in jobs))
@@ -530,6 +621,8 @@ class SnapshotCollector:
         self._in_flight.add(spec.key)
         started_epoch = time.time()
         started_mono = time.perf_counter()
+        vis_digest = compute_registry_visibility_digest() if spec.visibility_gated else None
+        vis_evidence_before = _capture_visibility_evidence_epoch(self.ctx) if spec.visibility_gated else None
         try:
             task = asyncio.create_task(self._execute_spec(spec))
             try:
@@ -568,7 +661,15 @@ class SnapshotCollector:
 
             observed_at = parse_observed_at_epoch(parsed)
             content_type = _header_ci(headers, "content-type") or "application/json"
-            vis_digest = compute_registry_visibility_digest() if spec.visibility_gated else None
+            vis_observed_at: float | None = None
+            if spec.visibility_gated:
+                vis_evidence_after = _capture_visibility_evidence_epoch(self.ctx)
+                if vis_evidence_before is not None and vis_evidence_after is not None:
+                    vis_observed_at = min(vis_evidence_before, vis_evidence_after)
+                elif vis_evidence_before is not None:
+                    vis_observed_at = vis_evidence_before
+                elif spec.key.startswith("git:pull-requests") and vis_evidence_after is not None:
+                    vis_observed_at = vis_evidence_after
             self.writer.write_snapshot(
                 key=spec.key,
                 status_code=status_code,
@@ -582,6 +683,7 @@ class SnapshotCollector:
                 collect_ms=duration_ms,
                 schema_version=SNAPSHOT_SCHEMA_VERSION,
                 visibility_digest=vis_digest,
+                visibility_observed_at=vis_observed_at,
             )
             self._last_write_error = None
             self._record_status_safe(
@@ -624,6 +726,8 @@ class SnapshotCollector:
         self._in_flight.add(METRICS_PUBLIC_KEY)
         started_epoch = time.time()
         started_mono = time.perf_counter()
+        vis_digest = compute_registry_visibility_digest()
+        vis_evidence_before = _capture_visibility_evidence_epoch(self.ctx)
         task = asyncio.create_task(asyncio.to_thread(_collect_prometheus_metrics, self.ctx))
         try:
             try:
@@ -644,7 +748,11 @@ class SnapshotCollector:
                 )
                 return False
             duration_ms = (time.perf_counter() - started_mono) * 1000.0
-            vis_digest = compute_registry_visibility_digest()
+            vis_evidence_after = _capture_visibility_evidence_epoch(self.ctx)
+            if vis_evidence_before is not None and vis_evidence_after is not None:
+                vis_observed_at: float | None = min(vis_evidence_before, vis_evidence_after)
+            else:
+                vis_observed_at = vis_evidence_before
             for key, body in ((METRICS_PUBLIC_KEY, public_body), (METRICS_LOCAL_KEY, local_body)):
                 self.writer.write_snapshot(
                     key=key,
@@ -657,6 +765,7 @@ class SnapshotCollector:
                     headers={"Cache-Control": "no-store"},
                     collect_ms=duration_ms,
                     visibility_digest=vis_digest if key == METRICS_PUBLIC_KEY else None,
+                    visibility_observed_at=vis_observed_at if key == METRICS_PUBLIC_KEY else None,
                 )
             self._last_write_error = None
             self._record_status_safe(
@@ -725,11 +834,11 @@ class SnapshotCollector:
             async with sem:
                 results[spec.key] = await self.collect_one(spec)
 
-        for wave in (0, 1, 2, 3):
+        for wave in (0, 1, 2, 3, 4):
             wave_specs = [s for s in self.specs if s.wave == wave]
             if not wave_specs:
                 continue
-            await self._run_prep_wave(wave, {s.key for s in wave_specs})
+            await self._run_prep_wave(wave, {s.key for s in wave_specs}, blocking_history=True)
             await asyncio.gather(*(_guarded(spec) for spec in wave_specs))
         if self._job_runner is None:
             await asyncio.gather(
@@ -768,14 +877,17 @@ class SnapshotCollector:
 
             async def _run_wave_batch(wave: int, batch: list[SnapshotSpec]) -> None:
                 try:
-                    await self._run_prep_wave(wave, {s.key for s in batch})
+                    await self._run_prep_wave(wave, {s.key for s in batch}, blocking_history=False)
 
                     async def _run_due(spec: SnapshotSpec) -> None:
                         async with sem:
                             await self.collect_one(spec)
-                            self._next_due[spec.key] = time.monotonic() + spec.interval_s
 
                     await asyncio.gather(*(_run_due(spec) for spec in batch))
+                    finished = time.monotonic()
+                    for spec in batch:
+                        if self._next_due.get(spec.key, 0.0) <= finished:
+                            self._next_due[spec.key] = finished + 1.0
                     self._cycle_count += 1
                     if self._cycle_count % _CHECKPOINT_EVERY_CYCLES == 0:
                         self.writer.checkpoint()

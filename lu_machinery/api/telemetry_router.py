@@ -49,7 +49,7 @@ from .opsec_sanitize import sanitize_text
 from .project_state_router import BodyTooLargeError, read_json_body_bounded
 from .repository_authority import _release_identity
 from .runtime_router import local_body_read_access_refusal, local_body_read_refusal_response
-from .snapshot_store import is_snapshot_serve_mode
+from .snapshot_store import is_snapshot_serve_mode, read_periodic_snapshot_in_snapshot_mode
 from .state_helpers import (
     SWR_DORMANT_READ_WAIT_S,
     PeriodicSnapshot,
@@ -831,14 +831,7 @@ async def telemetry_v1_capacity(request: Request, task_id: str | None = Query(No
 
 
 def _read_process_report_snapshot(ctx: MonitorContext) -> tuple[_ProcessReportSnapshot, float]:
-    snap = _process_report_snapshot(ctx)
-    try:
-        return snap.read()
-    except HTTPException as exc:
-        if exc.status_code != 503 or not is_snapshot_serve_mode(ctx):
-            raise
-        snap.refresh()
-        return snap.read()
+    return read_periodic_snapshot_in_snapshot_mode(ctx, _process_report_snapshot(ctx))
 
 
 @router.get("/v1/process-report")
@@ -848,8 +841,11 @@ async def telemetry_v1_process_report(request: Request, until: str | None = Quer
     """The weekly process report (#1880): flow metrics this week against last week, with denominators, unknown
     shares and the top bottleneck. Trusted default reads use the last complete report."""
     if until is None and host_id is None and _caller(request) is telemetry_query.TRUSTED_CALLER:
-        # On the event loop, read() wakes a dormant refresh without waiting for it.
-        snapshot, age = _read_process_report_snapshot(ctx)
+        if is_snapshot_serve_mode(ctx):
+            snapshot, age = await asyncio.to_thread(_read_process_report_snapshot, ctx)
+        else:
+            # On the event loop, read() wakes a dormant refresh without waiting for it.
+            snapshot, age = _process_report_snapshot(ctx).read()
         document = snapshot.report
         freshness = {**document["freshness"], "report_stale": age >= _PROCESS_REPORT_REFRESH_S}
         return JSONResponse(content={**document, "freshness": freshness}, headers=_NO_STORE)

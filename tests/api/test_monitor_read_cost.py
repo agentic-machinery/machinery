@@ -102,6 +102,7 @@ def test_page_reads_perform_zero_scans_or_subprocesses_in_snapshot_mode(
             stale_after_s=spec.stale_after_s,
             headers={"Cache-Control": "no-store"},
             visibility_digest=vis_digest if spec.visibility_gated else None,
+            visibility_observed_at=now if spec.visibility_gated else None,
         )
     writer.close()
 

@@ -16,18 +16,20 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import sqlite3
 import stat
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import parse_qsl, urlencode
 
 from fastapi import Request, Response
@@ -43,11 +45,16 @@ from lu_machinery.orchestration.fleet_repos import (
     resolve_active_fleet_repo,
 )
 
+if TYPE_CHECKING:
+    from lu_machinery.api.state_helpers import PeriodicSnapshot
+
 logger = logging.getLogger(__name__)
 
 ROUTING_BUDGET_MAX_AGE_S = 900.0
 VISIBILITY_FRESHNESS_BOUND_S = 210.0
 VISIBILITY_DIGEST_HEADER = "x-snapshot-visibility-digest"
+VISIBILITY_OBSERVED_AT_HEADER = "x-snapshot-visibility-observed-at"
+_VISIBILITY_FUTURE_SKEW_TOLERANCE_S = 5.0
 
 SNAPSHOT_MODE_ENV = "LU_MONITOR_SNAPSHOT_MODE"
 SNAPSHOT_COLLECTOR_ENV = "LU_MONITOR_SNAPSHOT_COLLECTOR"
@@ -288,19 +295,75 @@ def compute_registry_visibility_digest() -> str | None:
     return hashlib.sha256(payload).hexdigest()
 
 
-def visibility_is_current(record: SnapshotRecord, age_s: float) -> bool:
-    """True only when a visibility-gated snapshot is within 210 s and matches the live registry."""
+def visibility_is_current(
+    record: SnapshotRecord,
+    age_s: float,
+    *,
+    now: float | None = None,
+) -> bool:
+    """True only when a visibility-gated snapshot's PR evidence is within 210 s and matches the live registry."""
     if age_s > VISIBILITY_FRESHNESS_BOUND_S:
         return False
-    recorded: str | None = None
+    recorded_digest: str | None = None
+    recorded_observed_raw: str | None = None
     for k, v in record.headers.items():
-        if k.lower() == VISIBILITY_DIGEST_HEADER:
-            recorded = v
-            break
-    if not recorded:
+        lk = k.lower()
+        if lk == VISIBILITY_DIGEST_HEADER:
+            recorded_digest = v
+        elif lk == VISIBILITY_OBSERVED_AT_HEADER:
+            recorded_observed_raw = v
+    if not recorded_digest or not recorded_observed_raw:
         return False
-    current = compute_registry_visibility_digest()
-    return current is not None and recorded == current
+    try:
+        recorded_observed_at = float(recorded_observed_raw)
+    except ValueError:
+        return False
+    if not math.isfinite(recorded_observed_at) or recorded_observed_at <= 0.0:
+        return False
+    current = time.time() if now is None else float(now)
+    if recorded_observed_at > current + _VISIBILITY_FUTURE_SKEW_TOLERANCE_S:
+        return False
+    if (current - recorded_observed_at) > VISIBILITY_FRESHNESS_BOUND_S:
+        return False
+    current_digest = compute_registry_visibility_digest()
+    return current_digest is not None and recorded_digest == current_digest
+
+
+_PERIODIC_REFRESH_LOCKS_GUARD = threading.Lock()
+_PERIODIC_REFRESH_LOCKS: weakref.WeakKeyDictionary[Any, threading.Lock] = weakref.WeakKeyDictionary()
+
+
+def _periodic_refresh_lock(snap: Any) -> threading.Lock:
+    with _PERIODIC_REFRESH_LOCKS_GUARD:
+        lock = _PERIODIC_REFRESH_LOCKS.get(snap)
+        if lock is None:
+            lock = threading.Lock()
+            _PERIODIC_REFRESH_LOCKS[snap] = lock
+        return lock
+
+
+def read_periodic_snapshot_in_snapshot_mode[T](
+    ctx: MonitorContext,
+    snap: PeriodicSnapshot[T],
+) -> tuple[T, float]:
+    """Read a ``PeriodicSnapshot``, refreshing under a lock in snapshot mode when empty or stale.
+
+    Legacy mode delegates directly to ``snap.read()`` with unchanged lifespan semantics.
+    Snapshot mode disables per-router background writers, so fall-through filtered queries
+    refresh on demand whenever nothing is stored or the stored age reaches ``snap.interval``,
+    coalescing concurrent readers onto one refresh.
+    """
+    if not is_snapshot_serve_mode(ctx):
+        return snap.read()
+    stored = snap.read_stored(wake=False)
+    if stored is not None and stored[1] < snap.interval:
+        return stored
+    with _periodic_refresh_lock(snap):
+        stored = snap.read_stored(wake=False)
+        if stored is not None and stored[1] < snap.interval:
+            return stored
+        snap.refresh()
+        return snap.read()
 
 
 def compute_etag(body: bytes) -> str:
@@ -366,6 +429,7 @@ class SnapshotStoreWriter:
         collect_ms: float = 0.0,
         schema_version: int = SNAPSHOT_SCHEMA_VERSION,
         visibility_digest: str | None = None,
+        visibility_observed_at: float | None = None,
     ) -> str:
         """Atomically store one pre-rendered snapshot and return its ETag."""
         etag = compute_etag(body)
@@ -377,6 +441,8 @@ class SnapshotStoreWriter:
         merged_headers = dict(headers or {})
         if visibility_digest is not None:
             merged_headers[VISIBILITY_DIGEST_HEADER] = visibility_digest
+        if visibility_observed_at is not None and math.isfinite(float(visibility_observed_at)):
+            merged_headers[VISIBILITY_OBSERVED_AT_HEADER] = f"{float(visibility_observed_at):.6f}"
         headers_json = json.dumps(merged_headers, separators=(",", ":"), sort_keys=True)
         with self._lock:
             conn = self._ensure_open()
@@ -862,7 +928,8 @@ class SnapshotSpec:
     warming_detail: str = "snapshot not ready"
     # Optional key of a lightweight dynamic aging hook applied on read.
     aging_kind: str | None = None
-    # Collector wave: 0 = core fast readings, 1 = medium/DB, 2 = slow/GitHub/composite.
+    # Collector wave: 0 = core fast local, 1 = medium local/DB, 2 = heavy analytics,
+    # 3 = visibility-gated / GitHub (synchronized with PR visibility read), 4 = composite views.
     wave: int = 1
     # True when response content depends on confirmed_public_by_key (210 s bound + live registry).
     visibility_gated: bool = False
@@ -940,11 +1007,7 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
             "coordinators:trusted", "/api/session-streams/v1/coordinators", scope="caller_scoped",
             interval_s=45.0, stale_after_s=150.0, wave=0,
         ),
-        SnapshotSpec(
-            "coordinators:public", "/api/session-streams/v1/coordinators", scope="caller_scoped",
-            interval_s=45.0, stale_after_s=150.0, wave=0, visibility_gated=True,
-        ),
-        # Wave 1: task-store, routing-budget, worktrees, telemetry, ACP
+        # Wave 1: task-store, routing-budget, worktrees, trusted telemetry, ACP
         SnapshotSpec(
             "routing-budget:dispatch", "/api/state/routing-budget",
             interval_s=60.0, stale_after_s=ROUTING_BUDGET_MAX_AGE_S, timeout_s=45.0,
@@ -985,88 +1048,94 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
             interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
         ),
         SnapshotSpec(
-            "telemetry:tasks:public", "/api/telemetry/v1/tasks", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=1, visibility_gated=True,
-        ),
-        SnapshotSpec(
             "telemetry:errors:trusted", "/api/telemetry/v1/errors", scope="caller_scoped",
             interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
-        ),
-        SnapshotSpec(
-            "telemetry:errors:public", "/api/telemetry/v1/errors", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=1, visibility_gated=True,
         ),
         SnapshotSpec(
             "telemetry:errors:monitor:trusted", "/api/telemetry/v1/errors", query="view=monitor", scope="caller_scoped",
             interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
         ),
         SnapshotSpec(
-            "telemetry:errors:monitor:public", "/api/telemetry/v1/errors", query="view=monitor", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=1, visibility_gated=True,
-        ),
-        SnapshotSpec(
             "telemetry:capacity:trusted", "/api/telemetry/v1/capacity", scope="caller_scoped",
             interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
-        ),
-        SnapshotSpec(
-            "telemetry:capacity:public", "/api/telemetry/v1/capacity", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=1, visibility_gated=True,
         ),
         SnapshotSpec(
             "telemetry:servers:trusted", "/api/telemetry/v1/servers", scope="caller_scoped",
             interval_s=120.0, stale_after_s=360.0, timeout_s=20.0, wave=1,
         ),
-        SnapshotSpec(
-            "telemetry:servers:public", "/api/telemetry/v1/servers", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=20.0, wave=1, visibility_gated=True,
-        ),
+        # Wave 2: heavy analytics (model-stats + trusted process report), isolated from wave 3 visibility gate
         SnapshotSpec(
             "telemetry:process-report:trusted", "/api/telemetry/v1/process-report", scope="caller_scoped",
             interval_s=120.0, stale_after_s=300.0, timeout_s=45.0,
             aging_kind="process_report", wave=2,
         ),
+        # Wave 3: ALL visibility-gated specs, synchronized on 120 s cadence right after synchronous PR prep
+        SnapshotSpec(
+            "coordinators:public", "/api/session-streams/v1/coordinators", scope="caller_scoped",
+            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, wave=3, visibility_gated=True,
+        ),
+        SnapshotSpec(
+            "telemetry:tasks:public", "/api/telemetry/v1/tasks", scope="caller_scoped",
+            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=3, visibility_gated=True,
+        ),
+        SnapshotSpec(
+            "telemetry:errors:public", "/api/telemetry/v1/errors", scope="caller_scoped",
+            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=3, visibility_gated=True,
+        ),
+        SnapshotSpec(
+            "telemetry:errors:monitor:public", "/api/telemetry/v1/errors", query="view=monitor", scope="caller_scoped",
+            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=3, visibility_gated=True,
+        ),
+        SnapshotSpec(
+            "telemetry:capacity:public", "/api/telemetry/v1/capacity", scope="caller_scoped",
+            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=3, visibility_gated=True,
+        ),
+        SnapshotSpec(
+            "telemetry:servers:public", "/api/telemetry/v1/servers", scope="caller_scoped",
+            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=20.0, wave=3, visibility_gated=True,
+        ),
         SnapshotSpec(
             "telemetry:process-report:public", "/api/telemetry/v1/process-report", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=45.0, wave=2, visibility_gated=True,
+            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=45.0, wave=3, visibility_gated=True,
         ),
-        # Wave 2: GitHub-backed, model-stats, and composite views (built after wave 0/1 warm caches)
         SnapshotSpec(
             "releases:v1:p1", "/api/releases/v1",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=2, visibility_gated=True,
+            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=3, visibility_gated=True,
         ),
         SnapshotSpec(
             "git:pull-requests", "/api/git/pull-requests",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=2, visibility_gated=True,
+            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=3, visibility_gated=True,
         ),
         SnapshotSpec(
             "git:pull-requests:monitor", "/api/git/pull-requests", query="view=monitor",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=2, visibility_gated=True,
+            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=3, visibility_gated=True,
         ),
         SnapshotSpec(
             "milestones:default", "/api/milestones",
             interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0,
-            aging_kind="milestones", wave=2, visibility_gated=True,
+            aging_kind="milestones", wave=3, visibility_gated=True,
         ),
         SnapshotSpec(
             "milestones:monitor", "/api/milestones", query="view=monitor",
             interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0,
-            aging_kind="milestones", wave=2, visibility_gated=True,
+            aging_kind="milestones", wave=3, visibility_gated=True,
         ),
         SnapshotSpec(
             "model-stats:planning", "/api/fleet/model-stats/planning",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=2, visibility_gated=True,
+            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=3, visibility_gated=True,
         ),
         SnapshotSpec(
             "model-stats:planning:monitor", "/api/fleet/model-stats/planning", query="view=monitor",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=2, visibility_gated=True,
+            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=3, visibility_gated=True,
         ),
+        # Wave 4: composite views built after waves 0-3 warm all prerequisites
         SnapshotSpec(
             "monitor:brief:v1", "/api/monitor/brief/v1", scope="local_only",
-            interval_s=60.0, stale_after_s=180.0, timeout_s=30.0, wave=3,
+            interval_s=60.0, stale_after_s=180.0, timeout_s=30.0, wave=4,
         ),
         SnapshotSpec(
             "orient:steering", "/api/orient", query="lean=true&view=steering&cache_only=true", scope="local_only",
-            interval_s=60.0, stale_after_s=180.0, timeout_s=15.0, wave=3,
+            interval_s=60.0, stale_after_s=180.0, timeout_s=15.0, wave=4,
         ),
     ]
     for window in _MODEL_STATS_WINDOWS:
@@ -1610,7 +1679,7 @@ def build_snapshot_response(
     """Build the HTTP response from a persisted ``SnapshotRecord`` with true wall-clock age."""
     current = time.time() if now is None else now
     age_s = _true_age_s(record, current)
-    if spec.visibility_gated and not visibility_is_current(record, age_s):
+    if spec.visibility_gated and not visibility_is_current(record, age_s, now=current):
         return build_warming_response(spec, reason="visibility_unconfirmed")
     body, etag, force_stale = _apply_dynamic_aging(spec, record, age_s, options or {})
     freshness = panel_values.snapshot_headers(
@@ -1632,6 +1701,7 @@ def build_snapshot_response(
             "x-snapshot-state",
             "x-request-duration-ms",
             VISIBILITY_DIGEST_HEADER,
+            VISIBILITY_OBSERVED_AT_HEADER,
         }:
             continue
         headers[k] = v
