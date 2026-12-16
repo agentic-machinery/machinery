@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from lu_machinery.api import model_stats_rows
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.credits.__main__ import main as credits_cli_main
 from lu_machinery.credits.check import check_repo
-from lu_machinery.credits.schema import sha256_bytes
+from lu_machinery.credits.schema import CreditsError, sha256_bytes
 from lu_machinery.credits.sync import sync_repo
 from lu_machinery.review import findings_db, record_cf_verdict
 
@@ -518,3 +521,49 @@ def test_sync_falls_back_to_pr_comment_author_when_trailer_task_record_missing(t
     writer_row = next(r for r in rows if r["role"] == "writer")
     assert writer_row["task"] == "missing-archived-task"
     assert writer_row["evidence"]["kind"] == "pr_comment"
+
+
+def test_github_fetchers_use_shared_client_and_fail_closed_on_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: GitHub fetchers silently turn rate limits into object_unavailable or retain user logins."""
+    from lu_machinery.credits import sync as credits_sync
+
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        calls.append(list(args))
+        endpoint = args[-1] if args[-1].startswith("repos/") else args[2]
+        if "/comments" in endpoint:
+            payload = json.dumps([
+                {
+                    "body": "### Cross-family review\nVERDICT: APPROVED",
+                    "created_at": "2026-12-10T00:00:00Z",
+                    "html_url": "https://github.com/org/repo/pull/1#issuecomment-1",
+                    "user": {"login": "should-never-be-kept"},
+                }
+            ])
+            return subprocess.CompletedProcess(args, 0, payload, "")
+        if "missing.yaml" in endpoint:
+            return subprocess.CompletedProcess(args, 1, b"", b'{"error":"github_http_error","status":404}')
+        if "rate-limited.yaml" in endpoint:
+            return subprocess.CompletedProcess(args, 75, b"", b'{"error":"github_rate_limited","reset_at":999}')
+        if "/commits/deadbee" in endpoint:
+            return subprocess.CompletedProcess(args, 1, "", '{"error":"github_http_error","status":422}')
+        raise AssertionError(f"unexpected args: {args}")
+
+    monkeypatch.setattr(credits_sync.github_client, "run", fake_run)
+
+    comments = credits_sync._default_pr_comments_fetcher("org/repo", 1)
+    assert comments == [
+        {
+            "body": "### Cross-family review\nVERDICT: APPROVED",
+            "created_at": "2026-12-10T00:00:00Z",
+            "html_url": "https://github.com/org/repo/pull/1#issuecomment-1",
+        }
+    ]
+    assert "user" not in comments[0]
+    assert credits_sync._default_github_blob_fetcher("org/repo", "abc1234", "missing.yaml") is None
+    assert credits_sync._default_github_commit_sha_fetcher("org/repo", "deadbee") is None
+    with pytest.raises(CreditsError) as exc_info:
+        credits_sync._default_github_blob_fetcher("org/repo", "abc1234", "rate-limited.yaml")
+    assert exc_info.value.code == "source_unavailable"
+    assert len(calls) == 4

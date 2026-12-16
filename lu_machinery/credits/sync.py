@@ -20,16 +20,15 @@ import os
 import re
 import sqlite3
 import subprocess
-import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import yaml
 
 from lu_machinery.api import model_stats_rows
-from lu_machinery.common import json_depth
+from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.credits.schema import (
     ROW_SCHEMA,
@@ -131,49 +130,57 @@ def _git_rev_parse(repo_root: Path, rev: str) -> str | None:
 
 
 def _gh_run(args: Sequence[str], *, text: bool = True) -> subprocess.CompletedProcess[Any]:
-    """Run ``gh`` with bounded secondary-rate-limit retry."""
-    for _attempt in range(5):
-        proc = subprocess.run(
+    """Run a read-only GitHub API call through the shared ``github_client``."""
+    return cast(
+        subprocess.CompletedProcess[Any],
+        github_client.run(
             ["gh", *args],
             capture_output=True,
             text=text,
             check=False,
             timeout=_GH_TIMEOUT_S,
-        )
-        if proc.returncode == 0:
-            return proc
-        err_text = (proc.stderr if text else proc.stderr.decode("utf-8", errors="ignore")) + (
-            proc.stdout if text else ""
-        )
-        hold = re.search(r'"reset_at":\s*(\d+)', err_text)
-        if not hold:
-            return proc
-        wait_s = min(max(int(hold.group(1)) - int(time.time()) + 2, 1), 60)
-        time.sleep(wait_s)
-    return proc
+        ),
+    )
+
+
+def _is_github_status(proc: subprocess.CompletedProcess[Any], statuses: tuple[int, ...]) -> bool:
+    result = getattr(proc, "github_result", None)
+    if result is not None and getattr(result, "status", None) in statuses:
+        return True
+    err = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode("utf-8", errors="ignore")
+    try:
+        parsed = json_depth.loads(err, max_depth=_JSON_MAX_DEPTH)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(parsed, dict) and parsed.get("status") in statuses
 
 
 def _default_pr_comments_fetcher(repo_slug: str, pr_number: int) -> list[dict[str, Any]]:
-    """Fetch PR comments via ``gh api --paginate``, returning only review-comment fields (no logins)."""
+    """Fetch PR comments via ``github_client`` REST pagination, projecting only review-comment fields (no logins)."""
     proc = _gh_run(
         [
             "api",
             "--paginate",
-            f"repos/{repo_slug}/issues/{pr_number}/comments",
-            "--jq",
-            '.[] | {body: .body, created_at: .created_at, html_url: .html_url} | @json',
+            f"repos/{repo_slug}/issues/{pr_number}/comments?per_page=100",
         ],
         text=True,
     )
     if proc.returncode != 0:
         raise CreditsError("source_unavailable", f"github_comments: PR #{pr_number} unreadable")
+    try:
+        raw = json_depth.loads(proc.stdout or "[]", max_depth=_JSON_MAX_DEPTH)
+    except (ValueError, RecursionError) as exc:
+        raise CreditsError("source_unavailable", f"github_comments: PR #{pr_number} malformed JSON: {exc}") from exc
+    if not isinstance(raw, list):
+        raise CreditsError("source_unavailable", f"github_comments: PR #{pr_number} expected JSON list")
     out: list[dict[str, Any]] = []
-    for line in proc.stdout.splitlines():
-        if not line.strip():
-            continue
-        item = json_depth.loads(line, max_depth=_JSON_MAX_DEPTH)
+    for item in raw:
         if isinstance(item, dict):
-            out.append(item)
+            out.append({
+                "body": item.get("body"),
+                "created_at": item.get("created_at"),
+                "html_url": item.get("html_url"),
+            })
     return out
 
 
@@ -187,13 +194,25 @@ def _default_github_blob_fetcher(repo_slug: str, ref: str, rel_path: str) -> byt
         ],
         text=False,
     )
-    return proc.stdout if proc.returncode == 0 else None
+    if proc.returncode == 0:
+        return proc.stdout if isinstance(proc.stdout, bytes) else proc.stdout.encode("utf-8")
+    if _is_github_status(proc, (404,)):
+        return None
+    raise CreditsError("source_unavailable", f"github_blob: {repo_slug}@{ref}:{rel_path} unreadable")
 
 
 def _default_github_commit_sha_fetcher(repo_slug: str, short_sha: str) -> str | None:
-    proc = _gh_run(["api", f"repos/{repo_slug}/commits/{short_sha}", "--jq", ".sha"], text=True)
-    sha = proc.stdout.strip()
-    return sha if proc.returncode == 0 and _SHA1_RE.fullmatch(sha) else None
+    proc = _gh_run(["api", f"repos/{repo_slug}/commits/{short_sha}"], text=True)
+    if proc.returncode != 0:
+        if _is_github_status(proc, (404, 422)):
+            return None
+        raise CreditsError("source_unavailable", f"github_commit: {repo_slug}@{short_sha} unreadable")
+    try:
+        payload = json_depth.loads(proc.stdout or "{}", max_depth=_JSON_MAX_DEPTH)
+    except (ValueError, RecursionError):
+        return None
+    sha = payload.get("sha") if isinstance(payload, dict) else None
+    return sha if isinstance(sha, str) and _SHA1_RE.fullmatch(sha) else None
 
 
 def _normalize_task_id(raw: object) -> str | None:

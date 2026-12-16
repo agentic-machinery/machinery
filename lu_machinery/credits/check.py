@@ -151,7 +151,7 @@ def _check_git_append_only(
             if path.endswith(".jsonl") and surface_map.is_under_credits_dir(path):
                 row_changes.append((status, path, None))
 
-    for status, changed_path, new_path in row_changes:
+    for status, changed_path, renamed_path in row_changes:
         if status == "A":
             continue
         if status == "D":
@@ -163,9 +163,9 @@ def _check_git_append_only(
                     "detail": "credits row file deleted without deleting its page in the same change",
                 })
             continue
-        if status.startswith("R") and new_path is not None:
+        if status.startswith("R") and renamed_path is not None:
             old_matched = surface_map.match_row_file(changed_path)
-            new_matched = surface_map.match_row_file(new_path)
+            new_matched = surface_map.match_row_file(renamed_path)
             if (
                 old_matched is None
                 or new_matched is None
@@ -174,17 +174,17 @@ def _check_git_append_only(
             ):
                 errors.append({
                     "code": "credits_rewritten",
-                    "path": new_path,
+                    "path": renamed_path,
                     "detail": "credits row file renamed without a matching page rename in the same change",
                 })
                 continue
             base_text = _git_read_text(repo_root, base, changed_path) or ""
-            head_text = _git_read_text(repo_root, head, new_path) or ""
+            head_text = _git_read_text(repo_root, head, renamed_path) or ""
             violation = _classify_append_only_violation(base_text.splitlines(), head_text.splitlines())
             if violation is not None:
                 errors.append({
                     "code": violation,
-                    "path": new_path,
+                    "path": renamed_path,
                     "detail": f"renamed credits row file violated append-only rule ({violation})",
                 })
             continue

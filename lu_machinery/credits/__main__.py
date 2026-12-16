@@ -8,6 +8,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from lu_machinery import state_paths
 from lu_machinery.common.repo_root import state_root
 from lu_machinery.credits.check import check_repo
 from lu_machinery.credits.schema import CreditsError, is_valid_page_id
@@ -94,7 +95,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             batch_state = args.batch_state
             if batch_state is None:
                 try:
-                    batch_state = state_root() / "batch_state"
+                    batch_state = state_paths.batch_state_dir()
                 except Exception:
                     batch_state = None
             result = sync_repo(
