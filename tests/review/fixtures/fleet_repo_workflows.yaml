@@ -96,3 +96,7 @@ repos:
     checks: []
     pull_request:
       - .github/workflows/ci.yml
+  willow:
+    merge_queue: false
+    checks: []
+    pull_request: []

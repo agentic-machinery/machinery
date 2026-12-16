@@ -485,11 +485,13 @@ def test_every_registered_row_requires_exactly_its_repository_merge_gates(monkey
     import yaml
 
     from lu_machinery.common import git_credentials
+    from lu_machinery.orchestration.fleet_repos import default_config_path
 
     document = yaml.safe_load((Path(__file__).parent / "review/fixtures/fleet_repo_workflows.yaml").read_text())
     assert isinstance(document, dict) and isinstance(document.get("repos"), dict)
     recorded = document["repos"]
     registered = recorder.load_fleet_repos()
+    raw_registry = git_credentials.repository_registry(default_config_path())
     # A transferred row resolves only through a host selector; the test owns one, never the host's.
     selected = {key: repo.github.lower() for key, repo in registered.items() if repo.alternate_github}
     monkeypatch.setattr(git_credentials, "load_selector", lambda **_kwargs: git_credentials.SelectorState(selected, "d" * 64))
@@ -509,12 +511,46 @@ def test_every_registered_row_requires_exactly_its_repository_merge_gates(monkey
         ):
             wrong[key] = f"malformed fixture row {row!r}"
             continue
-        required = repair_round.required_workflows(repo.github)
+        raw_row = raw_registry[key]
+        required: tuple[str, ...]
+        if (
+            raw_row.get("verdict_recorder") is False
+            and "required_workflow" not in raw_row
+            and row == {"merge_queue": False, "checks": [], "pull_request": []}
+        ):
+            required = ()
+        else:
+            required = repair_round.required_workflows(repo.github)
         if sorted(required) != sorted(row["checks"] or row["pull_request"]):
             wrong[key] = sorted(required)
         elif row["merge_queue"] and len(required) != 1:
             wrong[key] = f"merge queue with {len(required)} workflows"
     assert wrong == {}
+
+
+def test_willow_stays_private_and_excluded_from_monitor_and_public_registry(monkeypatch):
+    from lu_machinery.api.snapshot_store import registry_public_pairs
+    from lu_machinery.common import git_credentials
+    from lu_machinery.orchestration.fleet_repos import (
+        default_config_path,
+        monitor_declarations,
+        parse_monitor_project,
+        resolve_active_fleet_repo,
+    )
+
+    registered = recorder.load_fleet_repos()
+    selected = {key: repo.github.lower() for key, repo in registered.items() if repo.alternate_github}
+    monkeypatch.setattr(git_credentials, "load_selector", lambda **_kwargs: git_credentials.SelectorState(selected, "d" * 64))
+    willow = resolve_active_fleet_repo("willow", repos=registered)
+    assert willow.active_github == "krisztiankoos/willow"
+    assert willow.repo.authorized_visibility == "private"
+    assert willow.repo.security_alerts is False
+    path = default_config_path()
+    assert git_credentials.repository_registry(path)["willow"]["verdict_recorder"] is False
+    assert parse_monitor_project(monitor_declarations(path)["willow"], 0) is None
+    public_pairs = registry_public_pairs()
+    assert public_pairs is not None
+    assert all(key != "willow" and slug != "krisztiankoos/willow" for key, slug in public_pairs)
 
 
 def _misnamed_copy(tasks, name, **updates):
