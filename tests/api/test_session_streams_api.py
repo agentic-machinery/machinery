@@ -452,6 +452,8 @@ def _seed_coordinator_snapshots(
     active_unreadable: int = 0,
     inv_incomplete: bool = False,
     inv_unreadable: int = 0,
+    landed_prs: list[dict[str, object]] | None = None,
+    landed_coverage_ok: bool = True,
 ) -> None:
     from lu_machinery.api import delegate_router, state_helpers
 
@@ -473,6 +475,8 @@ def _seed_coordinator_snapshots(
                 "records": inventory,
                 "incomplete": inv_incomplete,
                 "unreadable": inv_unreadable,
+                "landed_prs": landed_prs or [],
+                "landed_coverage_ok": landed_coverage_ok,
             },
         })
 
@@ -723,7 +727,7 @@ def test_coordinator_waits_dead_supervisor_before_lease_expiry_and_unknown_liven
     t_dead = {"task_id": "t-dead", "run_nonce": "nd-1", "agent": "codex", "status": "running", "liveness": "dead", "started_at": started, "orchestrator": {"stream": "epic:1"}}
     t_rem = {"task_id": "t-rem", "run_nonce": "nr-1", "agent": "codex", "status": "running", "liveness": "unknown", "started_at": started, "orchestrator": {"stream": "epic:2"}}
     t_wait = {"task_id": "t-wait", "run_nonce": "nw-1", "agent": "codex", "status": "running", "liveness": "alive", "started_at": started, "orchestrator": {"stream": "epic:3"}}
-    w_wait = {"task_id": "w-wait", "run_nonce": "ww-1", "agent": "agy", "status": "running", "liveness": "alive", "parent_task_id": "t-wait", "parent_run_nonce": "nw-1", "parent_stream": "epic:3"}
+    w_wait = {"task_id": "w-wait", "run_nonce": "ww-1", "agent": "agy", "status": "running", "liveness": "alive", "parent_task_id": "t-wait", "parent_run_nonce": "nw-1", "parent_stream": "epic:3", "repository": "agentic-machinery/machinery", "delivery_pr": "agentic-machinery/machinery#55"}
 
     class ReadOnlyLeases:
         def list_remote_projections(self):
@@ -897,3 +901,69 @@ def test_coordinator_owner_vs_public_privacy_boundary_and_unknown_visibility(mon
     assert unk_pub["turns"] is None
     assert unk_pub["history_24h"]["status"] == "unknown"
     assert unk_pub["history_24h"]["usage"]["status"] == "unknown"
+
+
+def test_coordinator_review_regressions_private_options_post_settlement_merge_demand_collision_and_cto(monkeypatch, tmp_path):
+    """Defect class: private options leak to public view, post-settlement merges dropped, legacy history goes dormant,
+    suffix-only lookalike PRs credited, CTO/roster stream IDs collide, or bare initiator label credits CTO."""
+    from lu_machinery.api import delegate_router
+
+    now = datetime.now(UTC)
+    started = (now - timedelta(hours=1)).isoformat()
+    merged_at = (now - timedelta(minutes=10)).isoformat()
+    old_done = (now - timedelta(hours=30)).isoformat()
+    sha = "d" * 40
+    specs = {"epic:1": {"name": "SharedEpic", "repository": "machinery", "stream_ids": ["epic:1"], "silence_minutes": 60}}
+    t_curr = {"task_id": "t-shared", "run_nonce": "ns-1", "agent": "codex", "status": "running", "liveness": "alive", "started_at": started, "orchestrator": {"stream": "epic:1"}, "repository": "agentic-machinery/machinery"}
+    # F1: private_docs declared in options against confirmed-public repo.
+    priv_opt_job = {"task_id": "j-priv-opt", "run_nonce": "jpo-9", "agent": "codex", "status": "done", "finished_at": started, "parent_task_id": "t-shared", "parent_run_nonce": "ns-1", "parent_stream": "epic:1", "repository": "agentic-machinery/machinery", "options": {"data_class": "private_docs"}}
+    # F3: worker settled >24h ago without delivery_merge_sha; PR merged 10m ago via pr.landed.
+    post_settle = {"task_id": "j-post", "run_nonce": "jp-9", "agent": "agy", "status": "done", "finished_at": old_done, "parent_task_id": "t-shared", "parent_run_nonce": "ns-1", "parent_stream": "epic:1", "repository": "agentic-machinery/machinery", "head_sha": sha, "delivery_pr": "agentic-machinery/machinery#301"}
+    # F5: same task_reference suffix on an unrelated lookalike PR #302.
+    lookalike_pr = (post_settle, {"name": "PR #302", "url": "https://github.com/agentic-machinery/machinery/pull/302", "head_branch": "other/j-post", "_dedupe": ("agentic-machinery/machinery", 302)})
+    verified_pr = (post_settle, {"name": "PR #301", "url": "https://github.com/agentic-machinery/machinery/pull/301", "_dedupe": ("agentic-machinery/machinery", 301)})
+    # F8: top-level task with only caller-supplied initiator="claude-cto".
+    forged_cto = {"task_id": "j-forged-cto", "run_nonce": "jfc-1", "agent": "claude", "status": "done", "finished_at": started, "initiator": "claude-cto", "repository": "agentic-machinery/machinery"}
+    landed = [{"repo": "agentic-machinery/machinery", "pr": 301, "head_sha": sha, "merged_at": merged_at, "visibility": "public"}]
+
+    ctx = fixture_context(tmp_path)
+    _seed_coordinator_snapshots(ctx, active=[t_curr], inventory=[t_curr, priv_opt_job, post_settle, forged_cto], landed_prs=landed, landed_coverage_ok=True)
+    # Force recent_snapshot demand dormant to prove F4 wakes it on legacy coordinator reads.
+    delegate_router.recent_snapshot(ctx)._demand._last = -1e9
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: specs)
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_store", lambda _c: SimpleNamespace(list_remote_projections=lambda: [
+        {"stream_id": "epic:1", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "t-shared", "holder_instance_id": "ns-1", "expires_at": (now + timedelta(hours=1)).isoformat(), "state": "active"},
+    ]))
+    # F7: CTO shares epic:1 with registered roster row epic:1.
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda _s, _c: {"cto": "epic:1"})
+    monkeypatch.setattr(coordinators, "_last_report", lambda _c, _t, _n: (started, None))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda _c: ({"machinery": "agentic-machinery/machinery"}, [verified_pr, lookalike_pr], True))
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda _c: {"availability": "available", "items": []})
+
+    app = _client(ctx).app
+    owner = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    public = TestClient(app)
+
+    # F7: epic:1 resolves to SharedEpic, never CTO.
+    own_epic = owner.get("/api/session-streams/v1/coordinators/epic:1").json()
+    assert own_epic["coordinator"]["id"] == "epic:1" and own_epic["coordinator"]["name"] == "SharedEpic"
+    # F4: legacy coordinator read signaled demand on recent_snapshot.
+    assert delegate_router.recent_snapshot(ctx)._demand.active() is True
+    # F3: post-settlement pr.landed counted with forge merged_at even though worker finished >24h ago.
+    assert own_epic["history_24h"]["merged_prs_count"] == 1
+    assert own_epic["history_24h"]["merged_prs"][0]["name"] == "PR #301"
+    assert own_epic["history_24h"]["merged_prs"][0]["merged_at"] == merged_at.replace("+00:00", "Z")
+    # F5: lookalike PR #302 rejected, verified PR #301 kept.
+    assert [p["name"] for p in own_epic["coordinator"]["pull_requests"]] == ["PR #301"]
+    # F8: label-only initiator="claude-cto" is ambiguous/unknown, never credited to CTO.
+    own_cto = owner.get("/api/session-streams/v1/coordinators/cto").json()
+    assert own_cto["history_24h"]["finished_jobs"] == 0
+    assert own_cto["attribution_summary"]["ambiguous_24h_tasks"] == 1
+    # F1: private_docs option job excluded from public roster & detail.
+    pub_epic = public.get("/api/session-streams/v1/coordinators/epic:1").json()
+    assert pub_epic["history_24h"]["finished_jobs"] == 0
+    assert pub_epic["history_24h"]["merged_prs_count"] == 1
+    # F3: missing merge coverage marks results_24h partial.
+    _seed_coordinator_snapshots(ctx, active=[t_curr], inventory=[t_curr], landed_prs=[], landed_coverage_ok=False)
+    assert owner.get("/api/session-streams/v1/coordinators/epic:1").json()["history_24h"]["status"] == "partial"

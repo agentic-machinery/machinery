@@ -1916,7 +1916,7 @@ def build_snapshot_response(
         data = _load_json_dict(record.body) or {}
         aliases = raw_a if isinstance(raw_a := data.get("aliases"), dict) else {}
         details = data.get("details")
-        detail = details.get(aliases.get(coord_id, coord_id)) if isinstance(details, dict) else None
+        detail = (details.get(coord_id) or (details.get(aliases[coord_id]) if isinstance(aliases.get(coord_id), str) else None)) if isinstance(details, dict) else None
         if not isinstance(detail, dict):
             return JSONResponse(status_code=404, content={"detail": "coordinator not found"}, headers={"Cache-Control": "no-store", "X-Snapshot-Source": "store"})
         body, force_stale = json.dumps(detail, separators=(",", ":")).encode("utf-8"), False

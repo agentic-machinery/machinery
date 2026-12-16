@@ -1028,8 +1028,11 @@ def test_coordinator_detail_served_from_details_snapshot_with_visibility_gate(tm
     trusted_bundle = {
         "schema_version": "coordinator-details.v1",
         "audience": "owner",
-        "details": {"epic:1": {"schema_version": "coordinator-detail.v1", "audience": "owner", "coordinator": {"id": "epic:1", "task": "SECRET_OWNER_ONLY"}}},
-        "aliases": {"epic:10": "epic:1"},
+        "details": {
+            "cto": {"schema_version": "coordinator-detail.v1", "audience": "owner", "coordinator": {"id": "cto", "task": None}},
+            "epic:1": {"schema_version": "coordinator-detail.v1", "audience": "owner", "coordinator": {"id": "epic:1", "task": "SECRET_OWNER_ONLY"}},
+        },
+        "aliases": {"epic:1": "cto", "epic:10": "epic:1"},
     }
     public_bundle = {
         "schema_version": "coordinator-details.v1",

@@ -38,7 +38,7 @@ from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME as TAS
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats
 from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES
 from lu_machinery.telemetry import reader as telemetry_reader
-from lu_machinery.telemetry.emit import record_server
+from lu_machinery.telemetry.emit import LANDING_EVENT, PRIVATE, PUBLIC, record_server, record_visibility
 from lu_machinery.work.sources_public import public_repository_id
 
 from . import config, panel_values
@@ -133,6 +133,8 @@ def _task_observations(task: dict[str, Any]) -> dict[str, Any]:
         result["delivery_pr"] = f"#{match[1]}" if match else None
     if "error" in task:
         result["error"] = sanitize_error_excerpt(task["error"])
+    if task.get("record_private") is True or task.get("ticket_source_private") is True or task.get("data_class") is not None or (isinstance(o := task.get("options"), dict) and o.get("data_class") is not None):
+        result["record_private"] = True
     return result
 
 
@@ -637,7 +639,7 @@ def _task_summary_row(
         if status != "running":
             alive = _pid_alive(summary.get("pid"))
         summary = _task_summary(source, summary)
-    return {
+    return {k: v for k, v in {
         **summary,
         **recorded_model_accounting_fields(summary),
         **_task_observations(summary),
@@ -645,7 +647,7 @@ def _task_summary_row(
         "age_s": _task_age_seconds(summary.get("started_at")),
         "updated_at": datetime.fromtimestamp(mtime, UTC).isoformat().replace("+00:00", "Z"),
         "alive": alive,
-    }
+    }.items() if k != "record_private"}
 
 
 def _sort_public_task_rows(rows: list[dict[str, Any]], limit: int | None = None) -> list[dict[str, Any]]:
@@ -702,7 +704,11 @@ def _registered_repo_name(claimed: Any, catalog: Callable[[], dict[str, FleetRep
     return None
 
 
-_COORDINATOR_FIELDS = frozenset({"schema_version", "task_id", "run_nonce", "agent", "model", "resolved_model", "observed_model", "status", "mode", "started_at", "finished_at", "duration_s", "hard_timeout", "last_output_at", "parent_task_id", "parent_run_nonce", "parent_stream", "initiator", "orchestrator", "orchestrator_handoff_receipt", "provider_session_id", "research_role", "review_profile", "review_risk", "review_author_model", "require_review_verdict", "claude_account", "codex_account", "agy_account", "repo", "repository", "repository_id", "ticket", "ticket_source_private", "data_class", "delivery_pr", "delivery_prs", "delivery_merge_sha", "worktree_base_ref", "usage"})
+_COORDINATOR_FIELDS = frozenset({"schema_version", "task_id", "run_nonce", "agent", "model", "resolved_model", "observed_model", "status", "mode", "started_at", "finished_at", "duration_s", "hard_timeout", "last_output_at", "parent_task_id", "parent_run_nonce", "parent_stream", "initiator", "orchestrator", "orchestrator_handoff_receipt", "provider_session_id", "research_role", "review_profile", "review_risk", "review_author_model", "require_review_verdict", "claude_account", "codex_account", "agy_account", "repo", "repository", "repository_id", "ticket", "ticket_source_private", "data_class", "delivery_pr", "delivery_prs", "delivery_merge_sha", "worktree_base_ref", "worktree_branch", "publish_branch", "head_sha", "remote_head_sha", "pr", "usage"})
+
+
+def _coord_rec(task: dict[str, Any], repos: dict[str, FleetRepo], *, liveness: str | None = None) -> dict[str, Any]:
+    return {**{k: v for k, v in task.items() if k in _COORDINATOR_FIELDS}, "record_visibility": record_visibility(task, repos=repos), **({"liveness": liveness} if liveness is not None else {})}
 
 
 def _coordinator_task_liveness(task: dict[str, Any], *, now: datetime) -> str:
@@ -715,10 +721,12 @@ def _coordinator_task_liveness(task: dict[str, Any], *, now: datetime) -> str:
 
 
 def _collect_coordinator_inventory(ctx: MonitorContext | None) -> dict[str, Any]:
-    tasks_dir, cutoff, records, incomplete = _tasks_dir(ctx), time.time() - 48 * 3600.0, [], False
+    tasks_dir, cutoff, records, incomplete, repos, available = _tasks_dir(ctx), time.time() - 48 * 3600.0, [], False, _fleet_catalog(), True
     errs: list[Any] = []
     if (batch := collector_task_batch(tasks_dir)) is not None:
-        for directory, listing in batch.directories().items():
+        dirs = batch.directories()
+        available = tasks_dir in dirs and tasks_dir not in dirs[tasks_dir].failures
+        for directory, listing in dirs.items():
             incomplete = incomplete or (directory in listing.failures)
             errs.extend(listing.failures)
             for v in listing.files.values():
@@ -726,15 +734,24 @@ def _collect_coordinator_inventory(ctx: MonitorContext | None) -> dict[str, Any]
                     incomplete = True
                     errs.append(v.data)
                 elif isinstance(d := v.data, dict) and (d.get("status") in ACTIVE_TASK_STATUSES or "orchestrator" in d or d.get("delivery_pr") or d.get("delivery_prs") or v.info.st_mtime >= cutoff):
-                    records.append({k: x for k, x in d.items() if k in _COORDINATOR_FIELDS})
-    elif tasks_dir.exists():
+                    records.append(_coord_rec(d, repos))
+    elif tasks_dir.is_dir() and os.access(tasks_dir, os.R_OK | os.X_OK):
         for path, listed in iter_task_record_stats(tasks_dir, include_archive=True, on_error=lambda _p, _e: errs.append(1)):
             try:
                 if (path.parent == tasks_dir or (listed or path.stat()).st_mtime >= cutoff) and isinstance(d := _read_task_state(str(path), tasks_dir=tasks_dir, raise_read_errors=True, retain=False), dict):
-                    records.append({k: x for k, x in d.items() if k in _COORDINATOR_FIELDS})
+                    records.append(_coord_rec(d, repos))
             except (OSError, ValueError):
                 errs.append(1)
-    return {"records": records, "incomplete": incomplete or bool(errs), "unreadable": len(errs)}
+    else:
+        available = False
+    ev_root = tasks_dir.parent / "events"
+    landed, landed_ok = [], ev_root.is_dir() and os.access(ev_root, os.R_OK | os.X_OK)
+    if landed_ok:
+        try:
+            landed = [{"repo": e.get("repo"), "pr": e.get("pr"), "head_sha": e.get("head_sha"), "merged_at": e.get("merged_at"), "visibility": e.get("visibility")} for s in (PUBLIC, PRIVATE) for e in telemetry_reader.events(tasks_dir.parent, s, trusted=True) if e.get("event_type") == LANDING_EVENT]
+        except (OSError, ValueError, RuntimeError):
+            landed_ok = False
+    return {"records": records if available else None, "incomplete": (not available) or incomplete or bool(errs), "unreadable": len(errs), "landed_prs": landed, "landed_coverage_ok": landed_ok}
 
 
 def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = None) -> dict[str, Any]:
@@ -807,11 +824,13 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
                     settled[path_str] = fingerprint
                 continue
             if allowed is None:
-                coordinator_active.append({**{k: v for k, v in task.items() if k in _COORDINATOR_FIELDS}, "liveness": _coordinator_task_liveness(task, now=now)})
+                coordinator_active.append(_coord_rec(task, catalog(), liveness=_coordinator_task_liveness(task, now=now)))
             status, alive = _derived_task_status(task)
             if status not in ACTIVE_TASK_STATUSES:
                 continue
             summary = _task_summary(path, task)
+            if record_visibility(task, repos=_fleet_catalog()) != PUBLIC:
+                summary["record_private"] = True
         except OSError as exc:
             claims.append((None, []))
             if not isinstance(exc, FileNotFoundError):  # a record removed during the scan is no worker
@@ -823,7 +842,7 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
             unreadable += 1
             continue
         claimed = (_authoritative_task_repository(task) if task else None) or ""
-        if allowed is not None and claimed.lower() not in allowed:
+        if allowed is not None and (claimed.lower() not in allowed or task is None or record_visibility(task, repos=catalog()) != PUBLIC):
             continue
         row = _task_summary_row(summary, status, alive, file_stat.st_mtime)
         repo_name = _registered_repo_name(claimed, catalog)
@@ -1034,6 +1053,8 @@ def _delegate_task_rows_locked(
             pid = task.get("pid")
             pid_int = _task_pid(pid)
             summary = _task_summary(path, task)
+            if record_visibility(task, repos=_fleet_catalog()) != PUBLIC:
+                summary["record_private"] = True
             subst = summary["substitution"]
             linked_issues = summary.get("linked_issues")
             cached_tuple = (
@@ -1080,7 +1101,7 @@ def _delegate_task_rows_locked(
             continue
 
         # Scope applies on raw task state only — never re-emit repository identity.
-        if allowed is not None and (claimed_repo is None or claimed_repo.lower() not in allowed):
+        if allowed is not None and (claimed_repo is None or claimed_repo.lower() not in allowed or summary.get("record_private") is True or (inventory is not None and record_visibility(summary, repos=_fleet_catalog()) != PUBLIC)):
             continue
         if repo_predicate is not None and (
             claimed_repo is None or claimed_repo != repo_predicate
@@ -1166,7 +1187,7 @@ def _public_task_metadata(task: dict[str, Any]) -> dict[str, Any]:
     at any depth: a dispatch turn's envelope (``TURN_LEASE_KEY``), and any receipt that copied a lease, would let a
     loopback reader of this route renew or release that lease (machinery-infra#1659). The record keeps them.
     """
-    private = {"substitution", "requested_selector", TURN_LEASE_KEY}
+    private = {"substitution", "requested_selector", TURN_LEASE_KEY, "record_private"}
     public: dict[str, Any] = _without_lease_ids({key: value for key, value in task.items() if key not in private})
     if (allowed := _confirmed_slugs()) is not None:
         # A confirmed task can also mention a foreign issue or include diagnostic prose.

@@ -1479,3 +1479,36 @@ def test_coordinator_task_liveness_distinguishes_dead_local_from_remote_and_part
     assert delegate_router._coordinator_task_liveness(dead_local, now=now) == "dead"
     assert delegate_router._coordinator_task_liveness(placed_remote, now=now) == "unknown"
     assert delegate_router._coordinator_task_liveness(partial_id, now=now) == "unknown"
+
+
+def test_public_delegate_suppresses_private_classified_tasks_and_absent_tasks_dir_is_unavailable(tmp_path, monkeypatch):
+    """Defect class: private-classified review leaks on public /active or /recent, or missing tasks_dir fakes empty inventory."""
+    from lu_machinery.api.monitor_context import fixture_context
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
+    from lu_machinery.telemetry import reader as telemetry_reader
+
+    ctx = fixture_context(tmp_path)
+    # F6: absent tasks directory must return records=None (unavailable), never an empty complete list.
+    missing_inv = delegate_router._collect_coordinator_inventory(ctx)
+    assert missing_inv["records"] is None and missing_inv["incomplete"] is True
+
+    # F2: ticket_source_private=True against confirmed-public repo must be excluded from public /active and /recent.
+    tasks_dir = ctx.roots.batch_state_dir / "tasks"
+    tasks_dir.mkdir(parents=True)
+    now = datetime.now(UTC)
+    public_repo = "agentic-machinery/machinery"
+    _write_task(tasks_dir / "priv-rev-live.json", _task_payload("priv-rev-live", status="running", pid=333, started_at=_iso(now), repository=public_repo, ticket_source_private=True))
+    _write_task(tasks_dir / "priv-rev-done.json", _task_payload("priv-rev-done", status="done", started_at=_iso(now - timedelta(minutes=2)), finished_at=_iso(now - timedelta(minutes=1)), repository=public_repo, ticket_source_private=True))
+    _write_task(tasks_dir / "pub-live.json", _task_payload("pub-live", status="running", pid=334, started_at=_iso(now), repository=public_repo))
+    _write_task(tasks_dir / "pub-done.json", _task_payload("pub-done", status="done", started_at=_iso(now - timedelta(minutes=2)), finished_at=_iso(now - timedelta(minutes=1)), repository=public_repo))
+    monkeypatch.setattr(delegate_router.os, "kill", lambda pid, sig: None)
+    monkeypatch.setattr(delegate_router, "load_fleet_repos", lambda: {
+        "machinery": FleetRepo("machinery", public_repo, "machinery", "machinery", visibility="public"),
+    })
+    with telemetry_reader.public_visibility(frozenset({("machinery", public_repo)})):
+        active_pub = delegate_router._active_snapshot_tasks(ctx, allowed={public_repo})
+        recent_pub = delegate_router.recent_finished_tasks(ctx=ctx)
+    assert [t["task_id"] for t in active_pub["tasks"]] == ["pub-live"]
+    assert [t["task_id"] for t in recent_pub["tasks"]] == ["pub-done"]
+    assert "priv-rev-live" not in json.dumps(active_pub)
+    assert "priv-rev-done" not in json.dumps(recent_pub)
