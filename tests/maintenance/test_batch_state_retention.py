@@ -95,7 +95,7 @@ def test_task_log_expiry_requires_every_run_old_settled_and_unheld(
     old_logs = {
         "settled.v2.stdout.log", "settled.v2.stderr.log", "archived-only.stderr.log", "reused.stdout.log",
         "held.stderr.log", "archived-hold.stdout.log", "malformed-hold.stdout.log", "recent.stdout.log",
-        "still-live.stderr.log", "busy.stderr.log", "bad-archive.stderr.log", "missing.stdout.log",
+        "still-live.stderr.log", "busy.stderr.log", "bad-archive.stderr.log", "orphan.stdout.log",
         "live-provider.stdout.log", "unknown-finish.stderr.log", "unknown-fallback.stderr.log", "unrecognized.log",
     }
     for name in old_logs:
@@ -107,6 +107,7 @@ def test_task_log_expiry_requires_every_run_old_settled_and_unheld(
 
     eligible = {
         "archived-only.stderr.log", "settled.v2.stderr.log", "settled.v2.stdout.log", "recent-write.stdout.log",
+        "orphan.stdout.log",
     }
     before = {entry.name for entry in logs.iterdir()}
     def keep_fixture(_root: Path, *, apply: bool) -> task_log_retention.KeepSet:
@@ -127,7 +128,7 @@ def test_task_log_expiry_requires_every_run_old_settled_and_unheld(
     with task_state_lock(tasks / "busy.json"):
         assert task_log_retention.main(["--apply"]) == 0
         applied = capsys.readouterr().out
-        assert "deleted_entries=4 " in applied
+        assert f"deleted_entries={len(eligible)} " in applied
         assert "task_record_unknown:" in applied
         assert "task_too_recent:" in applied
         assert "task_finish_unknown:" in applied
