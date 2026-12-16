@@ -55,6 +55,10 @@ def panel_client(tmp_path, monkeypatch, synthetic_opsec):
     state_helpers.cache_invalidate()
 
 
+def _local_delegate_client(client):
+    return TestClient(client.app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+
+
 def test_monitor_working_now_keeps_workers_without_repository_or_task_identifiers(panel_client, monkeypatch):
     """A project hidden from Monitor must not leak via the home worker payload."""
     client, _ = panel_client
@@ -67,6 +71,7 @@ def test_monitor_working_now_keeps_workers_without_repository_or_task_identifier
     })
     monkeypatch.setattr(delegate_router, "active_snapshot", lambda _: SimpleNamespace(read=lambda: (active, 0)))
 
+    client = _local_delegate_client(client)
     url = "/api/delegate/active"
     original = client.get(url)
     monitor = client.get(url + "?view=monitor")
@@ -194,6 +199,8 @@ def test_panel_response_never_echoes_unvetted_provider_values(panel_client, monk
     """Every panel must reject dirty values while still showing real measured data."""
     client, ctx = panel_client
     _inputs(monkeypatch, ctx, dirty)
+    if route.startswith("/api/delegate/"):
+        client = _local_delegate_client(client)
     response = client.get(route)
     assert response.status_code == 200, response.text
     data = response.json()
@@ -332,6 +339,7 @@ def test_panel_metadata_preserves_internal_worktree_guard_and_account_load(panel
     from lu_machinery.orchestration import worktree_git
 
     client, _ctx = panel_client
+    client = _local_delegate_client(client)
     task_id = "fixture-review-47-r2"
     payload = {"total": 1, "tasks": [{"task_id": task_id, "agent": "codex", "model": "gpt-6.1-sol",
                                     "status": "spawning", "codex_account": "b"}]}

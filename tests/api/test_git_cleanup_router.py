@@ -1166,6 +1166,7 @@ def test_identifier_routes_withhold_untrusted_text(tmp_path, monkeypatch):
     for value in (*refused, _UNKNOWN, _MISMATCH_NAME, _MISMATCH_RECORDED):
         assert value not in body
 
+    client = TestClient(client.app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
     for route in ("/api/delegate/active", "/api/delegate/recent"):
         response = client.get(route)
         assert response.status_code == 200
@@ -1212,6 +1213,7 @@ def test_identifier_routes_keep_a_recorded_task_id(tmp_path, monkeypatch):
     missed = git_hygiene_router.compute_pull_requests(tmp_path)
     assert missed["repositories"][0]["pull_requests"][0]["task_reference"] is None
 
+    client = TestClient(client.app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
     active = client.get("/api/delegate/active")
     recent = client.get("/api/delegate/recent")
     assert active.status_code == recent.status_code == 200

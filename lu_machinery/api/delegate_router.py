@@ -12,7 +12,7 @@ import re
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, suppress
 from datetime import UTC, datetime
@@ -21,7 +21,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from lu_machinery.agent_runtime.accounting import recorded_model_accounting_fields
@@ -1283,8 +1283,28 @@ def _dir_token(path: Path) -> str:
     return f"{st.st_mtime_ns}:{getattr(st, 'st_nlink', 0)}"
 
 
+def _needs_public_scope(request: Request) -> bool:
+    from .runtime_router import local_body_read_access_refusal  # noqa: PLC0415  # lazy-ok: import cycle
+
+    # Snapshot middleware and the collector already own their render's visibility proof.
+    return telemetry_reader.confirmed_public_pairs() is None and local_body_read_access_refusal(request) is not None
+
+
+@contextlib.contextmanager
+def _legacy_public_scope(ctx: MonitorContext) -> Iterator[None]:
+    from . import git_hygiene_router  # noqa: PLC0415  # lazy-ok: import cycle
+
+    confirmed = git_hygiene_router.confirmed_public_by_key(ctx)
+    with telemetry_reader.public_visibility(confirmed):
+        yield
+    # A history scan can outlive the reading that authorized it.
+    if confirmed and confirmed != git_hygiene_router.confirmed_public_by_key(ctx):
+        raise HTTPException(status_code=503, detail="visibility_unconfirmed", headers={"Cache-Control": "no-store"})
+
+
 @router.get("/tasks")
 async def delegate_tasks(
+    request: Request,
     status: Literal[
         "running", "done", "failed", "timeout", "spawning",
         "needs_finalize", "no_deliverable", "crashed", "cancelled", "rate_limited", "dry_run", "all",
@@ -1299,7 +1319,13 @@ async def delegate_tasks(
     def load_page() -> dict[str, Any]:
         return list_delegate_tasks(status=status, limit=DELEGATE_PAGE_LIMIT, ctx=ctx)
 
-    if telemetry_reader.confirmed_public_pairs() is not None or collector_task_batch(_tasks_dir(ctx)) is not None:
+    if _needs_public_scope(request):
+        def load_public_page() -> dict[str, Any]:
+            with _legacy_public_scope(ctx):
+                return load_page()
+
+        page, age = await asyncio.to_thread(load_public_page), 0.0
+    elif telemetry_reader.confirmed_public_pairs() is not None or collector_task_batch(_tasks_dir(ctx)) is not None:
         # The collector is already the background refresh. A second SWR
         # thread would lose the batch and return the previous cycle's page.
         page, age = await asyncio.to_thread(load_page), 0.0
@@ -1380,7 +1406,12 @@ def _panel_tasks(raw: object) -> dict[str, Any]:
 # Sync handlers run in the thread pool: a read that wakes a dormant snapshot
 # may wait for its fresh collection, which must never block the event loop.
 @router.get("/active")
-def delegate_active(ctx: MonitorContext = Depends(get_ctx), view: str | None = None):
+def delegate_active(request: Request, ctx: MonitorContext = Depends(get_ctx), view: str | None = None):
+    with _legacy_public_scope(ctx) if _needs_public_scope(request) else contextlib.nullcontext():
+        return _active_response(ctx, view)
+
+
+def _active_response(ctx: MonitorContext, view: str | None):
     if (allowed := _confirmed_slugs()) is not None:
         # The local periodic projection has already dropped authoritative repository claims.
         payload, age = _active_snapshot_tasks(ctx, allowed=allowed), 0.0
@@ -1398,24 +1429,32 @@ def delegate_active(ctx: MonitorContext = Depends(get_ctx), view: str | None = N
 
 
 @router.get("/recent")
-def delegate_recent(ctx: MonitorContext = Depends(get_ctx)):
+def delegate_recent(request: Request, ctx: MonitorContext = Depends(get_ctx)):
     """The most recently finished tasks, newest first, from a 30 s background snapshot."""
-    if telemetry_reader.confirmed_public_pairs() is not None:
-        payload, age = recent_finished_tasks(ctx=ctx), 0.0
-    else:
-        payload, age = read_periodic_snapshot_in_snapshot_mode(ctx, recent_snapshot(ctx))
-    return JSONResponse(
-        content=_panel_tasks(payload),
-        headers=panel_values.snapshot_headers(age, RECENT_SNAPSHOT_STALE_AFTER_S),
-    )
+    with _legacy_public_scope(ctx) if _needs_public_scope(request) else contextlib.nullcontext():
+        if telemetry_reader.confirmed_public_pairs() is not None:
+            payload, age = recent_finished_tasks(ctx=ctx), 0.0
+        else:
+            payload, age = read_periodic_snapshot_in_snapshot_mode(ctx, recent_snapshot(ctx))
+        return JSONResponse(
+            content=_panel_tasks(payload),
+            headers=panel_values.snapshot_headers(age, RECENT_SNAPSHOT_STALE_AFTER_S),
+        )
 
 
 @router.get("/tasks/{task_id}")
 async def delegate_task_detail(
     task_id: str,
+    request: Request,
     run_nonce: str | None = Query(None),
     ctx: MonitorContext = Depends(get_ctx),
 ):
+    from .runtime_router import local_body_read_refusal_response  # noqa: PLC0415  # lazy-ok: import cycle
+
+    refusal = local_body_read_refusal_response(request)
+    if refusal is not None:
+        return refusal
+
     task, response, nonce_mismatch = await asyncio.to_thread(
         get_delegate_task_detail,
         task_id,
