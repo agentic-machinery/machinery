@@ -298,6 +298,15 @@ def test_unregistered_test_change_would_stop_collection_before_any_shard_runs(tr
     "Risk: this change touches a shared reader.",
     "Deliver a ranked list of findings with evidence.",
     "Deliverable: a short summary.",
+    "Deliver findings with file:line evidence.",
+    "Deliver a list of the files that import it.",
+    "Deliver a verdict on release 0.1.128.",
+    "Deliverable: one table, e.g. path and reason.",
+    "Deliver your findings as JSON with file, line and reason.",
+    "Deliver file:line evidence for reader.py.",
+    "Deliver a summary of changes to the archive and reader.md.",
+    "Deliver file names and directory counts.",
+    "Deliverable: e.g. a ranked list.",
     "The earlier commit was signed with\nX-Agent: codex/author",
     "Compare the emoji 👩‍💻 and its description.",
     "> Inputs: /outside/old\n> Review: risk wrong, profile other",
@@ -306,6 +315,30 @@ def test_unregistered_test_change_would_stop_collection_before_any_shard_runs(tr
 def test_read_only_prose_and_quoted_examples_do_not_become_brief_directives(tmp_path, text):
     _, result = inspect(tmp_path, text, mode="read-only")
     assert result.refusals == [] and result.prompt == text
+
+
+@pytest.mark.parametrize("instruction", [
+    "Deliver a file.", "Deliver the revised files.", "Deliverable: an archive.",
+    "Deliver a JSON file.", "Deliver a single zip archive.",
+    "Deliverables: results.csv and notes.md.", "Deliver the updated set (one.md, two.md).",
+    "Deliver `reports/output.json`.", "Deliver the output directory.",
+])
+def test_read_only_file_objects_need_destinations_even_when_named_as_a_set(tmp_path, instruction):
+    _, missing = inspect(tmp_path, instruction, mode="read-only")
+    assert set(dict(missing.refusals)) == {"brief_delivery_missing"}
+    assert not inspect(tmp_path, instruction + "\nDelivery: inline", mode="read-only")[1].refusals
+
+
+@pytest.mark.parametrize("verb", ["get", "Patch", "delete"])
+def test_host_inputs_after_ordinary_verbs_are_not_http_endpoints(tmp_path, verb):
+    text = f"## Inputs\n- {verb} /outside/data.json and compare"
+    assert "brief_input_unreadable" in dict(inspect(tmp_path, text, mode="read-only")[1].refusals)
+    assert not inspect(tmp_path, text.replace(verb, verb.upper()), mode="read-only")[1].refusals
+
+
+def test_blank_line_after_blockquote_restores_brief_field_visibility(tmp_path):
+    text = "> A quoted example.\n\nInputs: /outside/data"
+    assert "brief_input_unreadable" in dict(inspect(tmp_path, text, mode="read-only")[1].refusals)
 
 
 def test_quoted_instructions_do_not_change_a_freeform_job_or_grant_missing_paths(tree):

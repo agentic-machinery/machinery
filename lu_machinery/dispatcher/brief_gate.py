@@ -29,6 +29,14 @@ _HEADER = re.compile(
     re.I | re.M,
 )
 _FULL = re.compile(r"(?im)^[ \t]*/?full[- ](?:send|stop)\b")
+# Match the requested object, not evidence such as "findings with file:line references".
+_FILE_REQUEST = re.compile(
+    r"^\s*(?:[-*] )?deliver(?:ables?:| )\s*(?:(?:the|a|an|one|two|\d+) +)?"
+    r"(?:(?:full|complete|final|single|separate) +)?"
+    r"(?:(?:[\w-]+ +)?(?:files?|directories|directory|folders?|archives?)(?=$|[.,;(]|: | +(?:of|with|for|and|in|to|containing)\b)"
+    r"|(?:(?:[\w-]+ +)?(?:set|bundle|package) *[(:] *)?[`'\"(]?[\w./-]+\.[a-z][\w-]+\b)",
+    re.I,
+)
 _INPUT = re.compile(r"""(?<![^\s`'"(,;:])(?P<root>[^\s`'"[\](){},;:]*\.inputs)(?P<path>/[^\s`'"\])},;:]*)?(?=$|[\s`'"\])},;:.])""")
 _TEST_MANIFEST = "tests/machinery_tests.txt"
 _REGISTRIES = ("MANIFEST.in", "lu_machinery/agent_deploy/release.v1.json")
@@ -113,7 +121,7 @@ def _inputs(result: Result, args: Namespace, record_path: Path, mounts: frozense
                 tokens = line.split()
                 for index, token in enumerate(tokens):
                     source = token.strip("()`'\",").removesuffix(".")
-                    if source == "/" or (index and tokens[index - 1].upper() in {
+                    if source == "/" or (index and tokens[index - 1] in {
                         "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "CONNECT", "TRACE",
                     }):
                         continue
@@ -219,9 +227,7 @@ def inspect(args: Namespace, brief: str, agent: str, record_path: Path, *,
         if "delivery" in fields:
             result.refuse("brief_delivery_missing", "name the reply or task artifacts as the destination")
         for line in result.instructions.splitlines():
-            if not re.match(r"^\s*(?:[-*] )?deliver(?:ables?:| )", line, re.I):
-                continue
-            if re.search(r"\b(?:files?|directories|directory|folder|archive)\b|\w+\.\w{1,8}\b", line, re.I) and not re.search(
+            if _FILE_REQUEST.match(line) and not re.search(
                 r"\b(?:artifacts?|inline|final (?:answer|message)|in (?:the |your )?reply)\b", line, re.I
             ):
                 result.refuse("brief_delivery_missing", "name the reply or task artifacts as the destination")

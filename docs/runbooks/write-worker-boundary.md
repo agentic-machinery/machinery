@@ -23,7 +23,9 @@ Run the intended `dispatch` command with `--dry-run`. Exit 2 lists the brief def
 On success the plan shows the start commit, account choice and `brief_gate.appended_clauses`.
 Neither result starts a worker or creates a task. Remove the flag to launch the same request.
 
-Use a separate line for each field. For example, a write with `--task-id example`,
+Use a separate line for each field. Keep instructions outside fenced examples and
+leave a blank line after a blockquote so Markdown ends the quote before the next field.
+For example, a write with `--task-id example`,
 `--agent codex` and ownership of both files and the test manifest might say
 
 ```text
@@ -42,8 +44,11 @@ Test path: tests/test_reader.py
   with brackets are literal. A declaration never grants ownership.
 * Use `Full-send`, `Full-stop`, a `Delivery` field or a publish branch. Continuing a PR
   requires its branch. For read-only file requests specify inline delivery in the reply
-  or a task artifact destination. Stage inputs in the receiving task's `.inputs`
-  directory on the main server. Isolated attempts use their own input contract.
+  or a task artifact destination. Findings and file references can use the normal reply.
+  Stage inputs in the receiving task's `.inputs` directory on the main server.
+  In an Inputs section, prefix API paths with the uppercase HTTP method, such as
+  `GET /api/orient`, to distinguish them from host files. Isolated attempts use their
+  own input contract.
 * Use the resolver's profile and risk names in review instructions. A review dispatch
   must qualify on its actual route and account. A read-only `--branch` names a change
   for review. Use `--pinned-head` without `--branch` for advisory or reconnaissance
