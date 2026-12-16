@@ -45,7 +45,7 @@ from typing import Any, Protocol
 from lu_machinery.agent_runtime import agy_accounts
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
-from lu_machinery.dispatcher import agy_sandbox, write_boundary
+from lu_machinery.dispatcher import agy_sandbox, pool_selector, write_boundary
 from lu_machinery.dispatcher.store import TERMINAL, _record_artifact_directory
 from lu_machinery.orchestration.task_record_store import task_state_lock
 
@@ -93,7 +93,9 @@ class PlacementImportRefused(PlacementError):
     def __init__(self, reason: str, detail: str = "", *, stderr_tail: str = "") -> None:
         self.stderr_tail = stderr_tail
         if stderr_tail:
-            reason += f": no receipt; {stderr_tail}"
+            # As on ordinary nonzero exits, an untrusted diagnostic cannot become a billing signal.
+            excerpt = "see stderr log" if pool_selector.pool_exhausted(stderr_tail) else stderr_tail
+            reason += f": no receipt; {excerpt}"
         super().__init__(f"placement_import_refused:{reason}", detail)
 
 

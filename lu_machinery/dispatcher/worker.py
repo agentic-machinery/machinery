@@ -33,6 +33,7 @@ from lu_machinery.agent_runtime.codex_accounts import (
     resolve_codex_account_label,
 )
 from lu_machinery.agent_runtime.env_sanitize import CLAUDE_LAUNCH_GUARD_EXIT
+from lu_machinery.agent_runtime.failure_codes import PROVIDER_RETRY_DEADLINE_TIMEOUT
 from lu_machinery.agent_runtime.read_only_tmp import create_dispatch_lease, discard_dispatch_lease, dispatch_lease
 from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
 from lu_machinery.common import json_depth, task_scratch
@@ -52,6 +53,7 @@ from lu_machinery.dispatcher import (
     headroom,
     ownership,
     placement,
+    pool_selector,
     providers,
     runtime_context,
     scratch,
@@ -3073,10 +3075,17 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     def failure(message: str | None) -> str | None:
         if not tail or (message and tail in message):
             return message
-        return f"{message}: {tail}" if message else tail
+        # These exact diagnostics drive timeout telemetry. Stderr remains available in the log.
+        if message == f"grok: {PROVIDER_RETRY_DEADLINE_TIMEOUT}":
+            return message
+        combined = f"{message}: {tail}" if message else tail
+        # The task error feeds credit admission. Only the original parser can supply a billing signal.
+        if pool_selector.pool_exhausted(combined):
+            return f"{message}: see stderr log" if message else "see stderr log"
+        return combined
 
     if code == 124:
-        run.abandon("timeout", failure("placed provider deadline exceeded"))
+        run.abandon("timeout", "placed provider deadline exceeded")
         return
     if parsed.rate_limited and code >= 0:
         run.abandon("rate_limited", failure(parsed.error))

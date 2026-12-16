@@ -587,22 +587,23 @@ def test_placed_start_failure_keeps_only_redacted_stderr_tail_in_record_and_log(
     assert not world.messages and not Path(record["result_file"]).exists()
 
 
-def _settle_stderr_only(tmp_path, agent, diagnostic):
+def _settle_stderr_only(tmp_path, agent, diagnostic, code=2):
     spec = TaskSpec(TASK, agent, "fixture", "high", "read-only", tmp_path, tmp_path / "prompt", tmp_path / "final")
     settled = {}
     run = SimpleNamespace(imported_output=lambda n, name: diagnostic if name == "stderr" else None,
                           abandon=lambda status, error: settled.update(status=status, error=error))
     log = tmp_path / "stderr"
-    worker._settle_placed_provider(run, spec, {}, SimpleNamespace(n=1, returncode=2), tmp_path / "stdout", log, None)
-    assert settled["status"] == "failed"
-    assert log.read_text() in settled["error"] and "fixture-private-value" not in settled["error"]
-    return log.read_text()
+    worker._settle_placed_provider(run, spec, {}, SimpleNamespace(n=1, returncode=code), tmp_path / "stdout", log, None)
+    assert settled["status"] == ("timeout" if code == 124 else "failed")
+    assert "fixture-private-value" not in settled["error"] and "fixture-private-value" not in log.read_text()
+    return settled, log.read_text()
 
 
 @pytest.mark.parametrize("agent", sorted(placement.PLACED_AGENTS))
 def test_placed_empty_stdout_does_not_hide_provider_stderr(tmp_path, agent):
     """Every placed parser must retain the final diagnostic without publishing a secret."""
-    log = _settle_stderr_only(tmp_path, agent, b"configuration rejected API_KEY=fixture-private-value\n")
+    settled, log = _settle_stderr_only(tmp_path, agent, b"configuration rejected API_KEY=fixture-private-value\n")
+    assert log in settled["error"]
     assert log == "configuration rejected API_KEY=[REDACTED_SECRET]"
 
 
@@ -613,7 +614,36 @@ def test_placed_empty_stdout_does_not_hide_provider_stderr(tmp_path, agent):
      "stderr_cause=exec_launch_failed_os_error_7"),
 ])
 def test_placed_stderr_tail_cannot_restore_withheld_commands_or_split_secrets(tmp_path, agent, diagnostic, expected):
-    assert expected in _settle_stderr_only(tmp_path, agent, diagnostic)
+    settled, log = _settle_stderr_only(tmp_path, agent, diagnostic)
+    assert expected in log and log in settled["error"]
+
+
+@pytest.mark.parametrize("agent", sorted(placement.PLACED_AGENTS))
+@pytest.mark.parametrize("signal", ["credit balance is too low", "insufficient_quota", "billing error 429"])
+def test_placed_stderr_alone_cannot_exhaust_api_credit(tmp_path, monkeypatch, agent, signal):
+    from lu_machinery.api import lane_health
+    from lu_machinery.dispatcher import pool_selector
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    settled, log = _settle_stderr_only(tmp_path, agent, signal.encode())
+    settled.update(agent=agent, task_id=TASK, claude_account="kk")
+    assert signal in log
+    assert not pool_selector._provider_exhausted(settled)
+    assert not lane_health._credit_failure(settled, store.record_path(TASK))
+    refused = placement.PlacementImportRefused("seal_invalid", stderr_tail=signal)
+    assert refused.stderr_tail == signal and not pool_selector.pool_exhausted(refused.code)
+
+
+@pytest.mark.parametrize(("agent", "code", "text", "expected"), [
+    ("claude", 124, "deadline reached", "placed_provider_deadline_timeout"),
+    ("grok", 1, "The model did not answer within 45s, the headless retry deadline.", "provider_retry_deadline_timeout"),
+])
+def test_placed_stderr_does_not_change_typed_timeout(tmp_path, agent, code, text, expected):
+    from lu_machinery.telemetry import emit
+
+    settled, log = _settle_stderr_only(tmp_path, agent, text.encode(), code)
+    assert text in log
+    assert emit._settlement_timeout_code(dict(settled, agent=agent)) == expected
 
 
 @pytest.mark.parametrize("case", ["invalid", "valid", "review-schema", "review-receipt"])
