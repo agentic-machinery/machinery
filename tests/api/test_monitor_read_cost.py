@@ -20,7 +20,8 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from lu_machinery.api import state_helpers, state_router, subscriptions
+from lu_machinery.api import fleet_router, state_helpers, state_router, subscriptions
+from lu_machinery.api import main as api_main
 from lu_machinery.api.main import create_app
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.snapshot_store import (
@@ -29,9 +30,11 @@ from lu_machinery.api.snapshot_store import (
     compute_registry_visibility_digest,
     snapshot_db_path,
 )
+from lu_machinery.api.telemetry import response as telemetry_response
 from lu_machinery.common import task_store_paths
 from lu_machinery.fleet import prepaid_status
 from lu_machinery.orchestration import task_record_store
+from lu_machinery.telemetry import query as telemetry_query
 
 _PAGE_READ_URLS: tuple[str, ...] = (
     "/api/monitor/brief/v1",
@@ -47,6 +50,8 @@ _PAGE_READ_URLS: tuple[str, ...] = (
     "/api/fleet/deliveries?limit=25",
     "/api/fleet/deliveries?limit=1&state=queued&since=all",
     "/api/fleet/deliveries?limit=1&state=running&since=all",
+    "/api/fleet/requests",
+    "/api/fleet/requests?limit=25",
     "/api/fleet/workers/v1",
     "/api/fleet/acp/conversations",
     "/api/delegate/active",
@@ -71,13 +76,22 @@ _PAGE_READ_URLS: tuple[str, ...] = (
     "/api/telemetry/v1/tasks",
     "/api/telemetry/v1/tasks?hours=24",
     "/api/telemetry/v1/errors",
+    "/api/telemetry/v1/errors?hours=6",
+    "/api/telemetry/v1/errors?hours=6&view=monitor",
     "/api/telemetry/v1/errors?hours=24&view=monitor",
+    "/api/telemetry/v1/errors?hours=168",
+    "/api/telemetry/v1/errors?hours=168&view=monitor",
+    "/api/telemetry/v1/errors?hours=336",
+    "/api/telemetry/v1/errors?hours=336&view=monitor",
     "/api/telemetry/v1/capacity",
     "/api/telemetry/v1/capacity?hours=24",
     "/api/telemetry/v1/servers",
     "/api/telemetry/v1/process-report",
     "/api/worktrees",
     "/api/epics/v1",
+    "/api/orient",
+    "/api/orient?lean=true",
+    "/api/orient?lean=true&session=11111111-1111-1111-1111-111111111111",
     "/api/orient?lean=true&view=steering&cache_only=true",
 )
 
@@ -179,6 +193,96 @@ def test_page_reads_perform_zero_scans_or_subprocesses_in_snapshot_mode(
             assert resp.headers.get("X-Snapshot-Source") == "store", f"{url} missed snapshot store"
 
     assert work_counts == dict.fromkeys(work_counts, 0), f"Page reads performed scanning work: {work_counts}"
+
+
+def test_slow_reads_do_not_scan_sources_on_request_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: /api/fleet/requests, /api/orient, or /api/telemetry/v1/errors regressing to source scans."""
+    ctx = fixture_context(tmp_path)
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    now = time.time()
+    vis_digest = compute_registry_visibility_digest()
+    for spec in SNAPSHOT_SPECS:
+        payload: dict[str, Any] = {"status": "ok", "key": spec.key}
+        if spec.key == "fleet:requests":
+            payload = {
+                "read_only": True,
+                "availability": "available",
+                "db_exists": True,
+                "requests": [{"request_id": "req-1"}],
+                "total": 1,
+                "limit": 100,
+                "offset": 0,
+                "next_offset": None,
+                "filters": {},
+            }
+        elif spec.aging_kind == "orient":
+            payload = {
+                "generated_at": "2026-12-16T04:00:00Z",
+                "meta": {"git": {"generated_at": "2026-12-16T04:00:00Z", "stale_after_s": 30.0, "source": "git", "cache": "hit"}},
+                "git": {"branch": "main", "head": "abcdef123"},
+            }
+        writer.write_snapshot(
+            key=spec.key,
+            status_code=200,
+            content_type="application/json",
+            body=json.dumps(payload).encode("utf-8"),
+            collected_at=now,
+            stale_after_s=spec.stale_after_s,
+            headers={"Cache-Control": "no-store"},
+            visibility_digest=vis_digest if spec.visibility_gated else None,
+            visibility_observed_at=now if spec.visibility_gated else None,
+        )
+    writer.close()
+
+    def _forbid_fleet_db(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("fleet_requests scanned comms DB on request path")
+
+    async def _forbid_orient_collect(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("orient ran section collectors on request path")
+
+    def _forbid_telemetry_read(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("telemetry errors scanned event log on request path")
+
+    monkeypatch.setattr(fleet_router, "_read_connection", _forbid_fleet_db)
+    monkeypatch.setattr(api_main, "_collect_orient_sections", _forbid_orient_collect)
+    monkeypatch.setattr(telemetry_query, "open_read", _forbid_telemetry_read)
+    telemetry_calls: list[str | None] = []
+    monkeypatch.setattr(
+        telemetry_response,
+        "build_telemetry_payload",
+        lambda session_id=None, **_kw: (telemetry_calls.append(session_id) or {"ctx": 1234, "caller_match": True}),
+    )
+
+    app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        for url in (
+            "/api/fleet/requests",
+            "/api/fleet/requests?limit=25",
+            "/api/orient",
+            "/api/orient?lean=true",
+            "/api/telemetry/v1/errors?hours=6",
+            "/api/telemetry/v1/errors?hours=6&view=monitor",
+            "/api/telemetry/v1/errors?hours=24",
+            "/api/telemetry/v1/errors?hours=168",
+            "/api/telemetry/v1/errors?hours=168&view=monitor",
+            "/api/telemetry/v1/errors?hours=336",
+            "/api/telemetry/v1/errors?hours=336&view=monitor",
+        ):
+            resp = client.get(url)
+            assert resp.status_code == 200, f"{url} returned {resp.status_code}"
+            assert resp.headers.get("X-Snapshot-Source") == "store", f"{url} bypassed snapshot store"
+
+        # With telemetry footer enabled, ONLY session telemetry runs on the request path.
+        monkeypatch.setenv("LEARN_UKRAINIAN_TELEMETRY_FOOTER", "1")
+        monkeypatch.delenv("AGENT_NO_TELEMETRY_FOOTER", raising=False)
+        session_resp = client.get("/api/orient?lean=true&session=11111111-1111-1111-1111-111111111111")
+        assert session_resp.status_code == 200
+        assert session_resp.headers.get("X-Snapshot-Source") == "store"
+        assert session_resp.json()["_telemetry"] == {"ctx": 1234, "caller_match": True}
+        assert telemetry_calls == ["11111111-1111-1111-1111-111111111111"]
 
 
 def test_credit_spend_cache_avoids_repeated_full_archive_scans(

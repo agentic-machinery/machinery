@@ -146,7 +146,15 @@ from .snapshot_store import (
     snapshot_db_path,
     visibility_is_current,
 )
-from .state_helpers import Demand, PeriodicSnapshot, cache_get, cache_invalidate, cache_set, ctx_cache_scope
+from .state_helpers import (
+    Demand,
+    PeriodicSnapshot,
+    cache_get,
+    cache_get_stored,
+    cache_invalidate,
+    cache_set,
+    ctx_cache_scope,
+)
 from .state_router import router as state_router
 from .state_router import schedule_state_scan_warmup, wait_for_routing_budget_startup
 from .telemetry.response import add_json_telemetry, session_id_from_request
@@ -161,6 +169,7 @@ from .worktrees_router import router as worktrees_router
 os.environ.setdefault("GIT_OPTIONAL_LOCKS", "0")
 
 core_router = APIRouter()
+_ORIG_COMPUTE_ROUTING_BUDGET = state_api.compute_routing_budget
 
 
 def _initialize_epics_store(store: Any) -> None:
@@ -1140,13 +1149,25 @@ def _collect_delegate_orient_data(ctx: MonitorContext | None = None) -> dict:
 
 def _collect_capacity_orient_data(ctx: MonitorContext | None = None) -> dict:
     resolved_ctx = resolve_context(ctx)
-    budget = state_api.compute_routing_budget(
-        budget_config_path=machinery_path("config/agent_budgets.yaml"),
-        tasks_dir=resolved_ctx.roots.batch_state_dir / "tasks",
-        project_root=resolved_ctx.roots.project_root,
-        curriculum_root=resolved_ctx.roots.curriculum_root,
-        batch_state_dir=resolved_ctx.roots.batch_state_dir,
-    )
+    budget: dict[str, Any] | None = None
+    if state_api.compute_routing_budget is _ORIG_COMPUTE_ROUTING_BUDGET:
+        stored = cache_get_stored(state_api._ctx_cache_key(resolved_ctx, "routing-budget", "dispatch", 0))
+        if (
+            stored is not None
+            and stored[1] < state_api.ROUTING_BUDGET_TTL_S
+            and isinstance(stored[0], tuple)
+            and len(stored[0]) == 2
+            and isinstance(stored[0][1], dict)
+        ):
+            budget = stored[0][1]
+    if budget is None:
+        budget = state_api.compute_routing_budget(
+            budget_config_path=machinery_path("config/agent_budgets.yaml"),
+            tasks_dir=resolved_ctx.roots.batch_state_dir / "tasks",
+            project_root=resolved_ctx.roots.project_root,
+            curriculum_root=resolved_ctx.roots.curriculum_root,
+            batch_state_dir=resolved_ctx.roots.batch_state_dir,
+        )
     lanes_summary = {}
     agents = budget.get("agents", {})
     in_flight = budget.get("in_flight", {})
@@ -1759,6 +1780,46 @@ async def _collect_orient_sections(
         )
         for key in selected
     ))
+
+
+def warm_orient_for_collector(ctx: MonitorContext, product: ProductContribution) -> None:
+    """Populate cold or expired orient sections so snapshot collection never persists placeholders."""
+    layout = _orient_layout(product)
+    state = _orient_state(ctx)
+    now = _orient_clock()
+    threads: list[threading.Thread] = []
+    for key in layout.keys:
+        if key == "idle_prs":
+            ttl = ORIENT_SECTION_TTLS["idle_prs"]
+            scope = _ctx_cache_scope(ctx)
+            if cache_get(f"{IDLE_PR_CACHE_KEY}{scope}", ttl=ttl) is None:
+                collector = functools.partial(layout.specs[key][0], ctx)
+                _schedule_idle_pr_refresh(collector, scope)
+                with _idle_pr_refresh_lock:
+                    idle_thread = _idle_pr_refresh_threads.get(scope)
+                if idle_thread is not None and idle_thread.is_alive():
+                    threads.append(idle_thread)
+            continue
+        product_sec = layout.product.get(key)
+        ttl = product_sec.ttl_s if product_sec is not None else ORIENT_SECTION_TTLS.get(key, 60.0)
+        with state.lock:
+            stored = state.values.get(key)
+        if stored is not None and now - stored[2] < ttl:
+            continue
+        collector_fn, is_async = layout.specs[key]
+
+        def _compute(fn: Callable[..., Any] = collector_fn, flag: bool = is_async) -> Any:
+            return asyncio.run(fn(ctx)) if flag else fn(ctx)
+
+        detached = key in DETACHED_ORIENT_SECTION_KEYS or key in layout.product
+        worker = _schedule_detached_orient_refresh(key, _compute, state, collect_slot=detached, fresh=False)
+        threads.append(worker)
+    deadline = time.monotonic() + ORIENT_SECTION_HARD_TIMEOUT_S
+    for thread in threads:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        thread.join(timeout=remaining)
 
 
 async def refresh_orient_periodically(ctx: MonitorContext, product: ProductContribution) -> None:
@@ -2662,6 +2723,7 @@ def create_app(
             ctx=context,
             local_access_refusal=runtime_api.local_body_read_access_refusal,
             local_refusal_response=runtime_api.local_body_read_refusal_response,
+            cap_lean_orient=_cap_lean_orient,
         )
     factory_app.add_middleware(MonitorRequestBodyLimitMiddleware)
     factory_app.add_middleware(MonitorBrowserRequestMiddleware)

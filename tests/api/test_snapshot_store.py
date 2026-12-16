@@ -39,6 +39,7 @@ from lu_machinery.api.snapshot_store import (
     resolve_snapshot_mode,
     snapshot_db_path,
 )
+from lu_machinery.api.telemetry import response as telemetry_response
 
 
 def _snapshot_client(ctx: Any) -> TestClient:
@@ -600,3 +601,214 @@ def test_visibility_gated_public_snapshots_and_metrics_fail_closed_on_expiry_and
         missing_ev = public_client.get("/api/git/pull-requests")
         assert missing_ev.status_code == 503
         assert "MARKER-TITLE" not in missing_ev.text
+
+
+def test_fleet_requests_snapshot_slicing_staleness_and_missing(tmp_path: Path) -> None:
+    """Defect class: /api/fleet/requests snapshot missing pagination slicing, age headers, or fail-closed warming."""
+    ctx = fixture_context(tmp_path)
+    db = snapshot_db_path(ctx)
+    app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+
+    # Missing snapshot must fail closed (503 unavailable), never fresh or empty.
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        missing = client.get("/api/fleet/requests")
+        assert missing.status_code == 503
+        assert missing.headers.get("X-Snapshot-State") == "unavailable"
+        assert missing.headers.get("X-Snapshot-Source") == "store-empty"
+
+    now = time.time()
+    items = [{"request_id": f"req-{i:03d}"} for i in range(60)]
+    payload = {
+        "read_only": True,
+        "availability": "available",
+        "db_exists": True,
+        "requests": items,
+        "total": 120,
+        "limit": 100,
+        "offset": 0,
+        "next_offset": 60,
+        "filters": {"kind": None, "state": None, "agent": None, "source": None, "conversation": None, "since": None, "until": None},
+    }
+    writer = SnapshotStoreWriter(db)
+    writer.write_snapshot(
+        key="fleet:requests",
+        status_code=200,
+        content_type="application/json",
+        body=json.dumps(payload).encode("utf-8"),
+        collected_at=now - 5.0,
+        stale_after_s=SNAPSHOT_SPECS_BY_KEY["fleet:requests"].stale_after_s,
+    )
+    writer.close()
+
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        default_resp = client.get("/api/fleet/requests")
+        assert default_resp.status_code == 200
+        assert default_resp.headers.get("X-Snapshot-Source") == "store"
+        assert default_resp.headers.get("X-Snapshot-State") == "fresh"
+        body = default_resp.json()
+        assert body["limit"] == 50
+        assert len(body["requests"]) == 50
+        assert body["next_offset"] == 50
+        assert body["total"] == 120
+
+        small_resp = client.get("/api/fleet/requests?limit=10")
+        assert small_resp.status_code == 200
+        assert small_resp.headers.get("X-Snapshot-Source") == "store"
+        small_body = small_resp.json()
+        assert small_body["limit"] == 10
+        assert len(small_body["requests"]) == 10
+        assert small_body["next_offset"] == 10
+
+    # Stale snapshot reports stale state and real age.
+    writer2 = SnapshotStoreWriter(db)
+    writer2.write_snapshot(
+        key="fleet:requests",
+        status_code=200,
+        content_type="application/json",
+        body=json.dumps(payload).encode("utf-8"),
+        collected_at=now - 300.0,
+        stale_after_s=SNAPSHOT_SPECS_BY_KEY["fleet:requests"].stale_after_s,
+    )
+    writer2.close()
+
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        stale_resp = client.get("/api/fleet/requests")
+        assert stale_resp.status_code == 200
+        assert stale_resp.headers.get("X-Snapshot-State") == "stale"
+        assert float(stale_resp.headers["X-Snapshot-Age-S"]) >= 295.0
+
+
+def test_orient_snapshot_session_telemetry_and_stale_aging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: /api/orient snapshot leaking cross-session _telemetry, hiding staleness, or blocking fresh bypass."""
+    ctx = fixture_context(tmp_path)
+    db = snapshot_db_path(ctx)
+    app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+
+    # Missing orient snapshot fails closed (503 unavailable), never fresh or empty.
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        missing = client.get("/api/orient?lean=true&session=11111111-1111-1111-1111-111111111111")
+        assert missing.status_code == 503
+        assert missing.headers.get("X-Snapshot-State") == "unavailable"
+
+    now = time.time()
+    orient_doc = {
+        "generated_at": datetime.fromtimestamp(now - 10.0, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "meta": {"git": {"generated_at": "2026-12-16T04:00:00Z", "stale_after_s": 30.0, "source": "git", "cache": "hit"}},
+        "git": {"branch": "main", "head": "abcdef123"},
+        "_telemetry": {"ctx": 999999, "caller_match": False, "reason": "stale-collector-leak"},
+    }
+    writer = SnapshotStoreWriter(db)
+    for key in ("orient:full", "orient:lean"):
+        writer.write_snapshot(
+            key=key,
+            status_code=200,
+            content_type="application/json",
+            body=json.dumps(orient_doc).encode("utf-8"),
+            collected_at=now - 10.0,
+            stale_after_s=SNAPSHOT_SPECS_BY_KEY[key].stale_after_s,
+        )
+    writer.close()
+
+    monkeypatch.delenv("LEARN_UKRAINIAN_TELEMETRY_FOOTER", raising=False)
+    monkeypatch.delenv("AGENT_NO_TELEMETRY_FOOTER", raising=False)
+
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        # Footer disabled: stray collector _telemetry is stripped and age header is fresh.
+        plain = client.get("/api/orient?lean=true")
+        assert plain.status_code == 200
+        assert plain.headers.get("X-Snapshot-Source") == "store"
+        assert plain.headers.get("X-Snapshot-State") == "fresh"
+        assert "_telemetry" not in plain.json()
+
+        # Footer enabled: session-specific _telemetry is computed per caller without reusing another session's value.
+        monkeypatch.setenv("LEARN_UKRAINIAN_TELEMETRY_FOOTER", "1")
+        monkeypatch.setattr(
+            telemetry_response,
+            "build_telemetry_payload",
+            lambda session_id=None, **_kw: {"session_seen": session_id, "caller_match": session_id is not None},
+        )
+        r_a = client.get("/api/orient?lean=true&session=aaaa1111-1111-1111-1111-111111111111")
+        r_b = client.get("/api/orient", headers={"X-Session-Id": "bbbb2222-2222-2222-2222-222222222222"})
+        assert r_a.status_code == 200
+        assert r_b.status_code == 200
+        assert r_a.json()["_telemetry"] == {"session_seen": "aaaa1111-1111-1111-1111-111111111111", "caller_match": True}
+        assert r_b.json()["_telemetry"] == {"session_seen": "bbbb2222-2222-2222-2222-222222222222", "caller_match": True}
+        assert r_a.headers.get("ETag") != r_b.headers.get("ETag")
+
+    # Stale orient snapshot marks both headers and per-section meta stale.
+    writer2 = SnapshotStoreWriter(db)
+    writer2.write_snapshot(
+        key="orient:full",
+        status_code=200,
+        content_type="application/json",
+        body=json.dumps(orient_doc).encode("utf-8"),
+        collected_at=now - 400.0,
+        stale_after_s=SNAPSHOT_SPECS_BY_KEY["orient:full"].stale_after_s,
+    )
+    writer2.close()
+    monkeypatch.delenv("LEARN_UKRAINIAN_TELEMETRY_FOOTER", raising=False)
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        stale = client.get("/api/orient")
+        assert stale.status_code == 200
+        assert stale.headers.get("X-Snapshot-State") == "stale"
+        assert stale.json()["meta"]["git"]["stale"] is True
+
+
+def test_telemetry_errors_hours_steps_and_outside_fallthrough(tmp_path: Path) -> None:
+    """Defect class: /api/telemetry/v1/errors missing page hour steps or mishandling values outside those steps."""
+    ctx = fixture_context(tmp_path)
+    db = snapshot_db_path(ctx)
+    now = time.time()
+    vis_digest = compute_registry_visibility_digest()
+    writer = SnapshotStoreWriter(db)
+    for hours in snapshot_store.TELEMETRY_ERRORS_HOURS:
+        suffix = "" if hours == 24 else f":{hours}h"
+        for view_suffix in ("", ":monitor"):
+            for scope in ("trusted", "public"):
+                key = f"telemetry:errors{suffix}{view_suffix}:{scope}"
+                spec = SNAPSHOT_SPECS_BY_KEY[key]
+                writer.write_snapshot(
+                    key=key,
+                    status_code=200,
+                    content_type="application/json",
+                    body=json.dumps({"schema": "telemetry-query.v1", "hours_tag": hours, "view": view_suffix or "raw", "scope": scope}).encode("utf-8"),
+                    collected_at=now,
+                    stale_after_s=spec.stale_after_s,
+                    visibility_digest=vis_digest if spec.visibility_gated else None,
+                    visibility_observed_at=now if spec.visibility_gated else None,
+                )
+    writer.close()
+
+    app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        for hours in snapshot_store.TELEMETRY_ERRORS_HOURS:
+            for query, expected_view in ((f"hours={hours}", "raw"), (f"hours={hours}&view=monitor", ":monitor")):
+                resp = client.get(f"/api/telemetry/v1/errors?{query}")
+                assert resp.status_code == 200
+                assert resp.headers.get("X-Snapshot-Source") == "store"
+                assert resp.headers.get("X-Snapshot-State") == "fresh"
+                body = resp.json()
+                assert body["hours_tag"] == hours
+                assert body["view"] == expected_view
+                assert body["scope"] == "trusted"
+
+        # Hours outside the page steps fall through to the live query handler and still return the right answer.
+        outside = client.get("/api/telemetry/v1/errors?hours=12")
+        assert outside.status_code == 200
+        assert outside.headers.get("X-Snapshot-Source") is None
+        assert outside.json()["query"] == "errors"
+
+        invalid = client.get("/api/telemetry/v1/errors?hours=0")
+        assert invalid.status_code == 422
+        assert invalid.headers.get("X-Snapshot-Source") is None
+
+    # Public caller gets the visibility-gated public snapshot for non-24h windows too.
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("198.51.100.1", 50000)) as pub_client:
+        pub6 = pub_client.get("/api/telemetry/v1/errors?hours=6&view=monitor")
+        assert pub6.status_code == 200
+        assert pub6.headers.get("X-Snapshot-Source") == "store"
+        assert pub6.json()["scope"] == "public"
+        assert pub6.json()["hours_tag"] == 6

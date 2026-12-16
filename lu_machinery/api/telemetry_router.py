@@ -16,10 +16,12 @@ import math
 import os
 import re
 import sqlite3
+import threading
 import time
 from collections import defaultdict
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -325,6 +327,52 @@ _NO_STORE = {"Cache-Control": "no-store"}
 _query_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="telemetry-query")
 _REVISION_TTL_S = 60.0
 _revision_cache: dict[str, tuple[float, str | None]] = {}
+_wave_read_lock = threading.Lock()
+_wave_read_depths: dict[str, int] = {}
+_wave_reads: dict[tuple[Path, str], telemetry_query._Read] = {}
+
+
+@contextmanager
+def reuse_wave_reads(caller_scope: str | None = None) -> Iterator[None]:
+    """Share materialized ``_Read`` instances across one snapshot collector wave, then drop them."""
+    scopes = (caller_scope,) if caller_scope is not None else ("trusted", "public")
+    with _wave_read_lock:
+        for scope in scopes:
+            _wave_read_depths[scope] = _wave_read_depths.get(scope, 0) + 1
+    try:
+        yield
+    finally:
+        with _wave_read_lock:
+            for scope in scopes:
+                remaining = max(0, _wave_read_depths.get(scope, 0) - 1)
+                if remaining == 0:
+                    _wave_read_depths.pop(scope, None)
+                    for key in [k for k in _wave_reads if k[1] == scope]:
+                        del _wave_reads[key]
+                else:
+                    _wave_read_depths[scope] = remaining
+
+
+def _open_read_for_query(
+    batch_state: Path,
+    caller: telemetry_query.Caller,
+    host_id: str | None,
+) -> telemetry_query._Read:
+    if host_id is not None:
+        return telemetry_query.open_read(batch_state, caller, host_id=host_id)
+    key = (batch_state, caller.name)
+    with _wave_read_lock:
+        if _wave_read_depths.get(caller.name, 0) == 0:
+            return telemetry_query.open_read(batch_state, caller, host_id=None)
+        cached = _wave_reads.get(key)
+        if cached is not None:
+            return cached
+        read = telemetry_query.open_read(batch_state, caller, host_id=None)
+        _ = read.all_events
+        _ = read.events
+        _ = read.stage_events
+        _wave_reads[key] = read
+        return read
 
 
 def _caller(request: Request) -> telemetry_query.Caller:
@@ -359,7 +407,7 @@ async def _answer(request: Request, ctx: MonitorContext, run: Any, *, host_id: s
 
 def _run_query(batch_state: Path, caller: telemetry_query.Caller, run: Any, host_id: str | None) -> JSONResponse:
     try:
-        body = run(telemetry_query.open_read(batch_state, caller, host_id=host_id))
+        body = run(_open_read_for_query(batch_state, caller, host_id))
     except telemetry_query.NotFound:
         return JSONResponse(status_code=404, content={"detail": "not_found"}, headers=_NO_STORE)
     except telemetry_query.QueryError as exc:

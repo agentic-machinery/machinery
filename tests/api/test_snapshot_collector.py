@@ -874,3 +874,37 @@ def test_cold_start_slow_later_wave_counts_early_wave_next_due_from_wave_start(
             collector.close()
 
     asyncio.run(_exercise())
+
+
+def test_collector_wave_reuses_telemetry_read_across_error_windows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: collecting multiple telemetry:errors hour windows re-scanning the event log once per window."""
+    from lu_machinery.api import telemetry_router
+    from lu_machinery.telemetry import query as telemetry_query
+
+    ctx = fixture_context(tmp_path)
+    open_calls = 0
+    orig_open = telemetry_query.open_read
+
+    def counting_open(*args: Any, **kwargs: Any) -> Any:
+        nonlocal open_calls
+        open_calls += 1
+        return orig_open(*args, **kwargs)
+
+    monkeypatch.setattr(telemetry_query, "open_read", counting_open)
+    specs = (
+        SNAPSHOT_SPECS_BY_KEY["telemetry:errors:trusted"],
+        SNAPSHOT_SPECS_BY_KEY["telemetry:errors:6h:trusted"],
+        SNAPSHOT_SPECS_BY_KEY["telemetry:errors:168h:trusted"],
+        SNAPSHOT_SPECS_BY_KEY["telemetry:errors:336h:trusted"],
+    )
+    collector = SnapshotCollector(ctx, specs=specs, concurrency=2, include_metrics=False)
+    try:
+        results = asyncio.run(collector.run_once())
+        assert all(results.values()), f"expected all error snapshots to succeed: {results}"
+        assert open_calls == 1, f"expected 1 shared open_read across wave 1, got {open_calls}"
+        assert telemetry_router._wave_reads == {}, "wave read cache must clear immediately after wave exit"
+    finally:
+        collector.close()
