@@ -17,6 +17,10 @@ from lu_machinery.api import config, delegate_router, state_router
 from lu_machinery.api.monitor_context import fixture_context
 
 
+def _loopback_client(app):
+    return TestClient(app, client=("127.0.0.1", 50000), base_url=f"http://{config.API_HOST}:{config.API_PORT}")
+
+
 def test_task_record_cache_rereads_changed_records(tmp_path, monkeypatch):
     """Defect class: stale changed records or repeated decoding of unchanged records."""
     from collections import OrderedDict
@@ -190,7 +194,7 @@ def test_mixed_records_survive_http_and_worker_collection(tmp_path, monkeypatch,
     app.state.ctx = ctx
     app.include_router(delegate_router.router, prefix="/api/delegate")
     app.dependency_overrides[delegate_router.get_ctx] = lambda: ctx
-    with TestClient(app, client=("127.0.0.1", 50000), base_url=f"http://{config.API_HOST}:{config.API_PORT}") as client:
+    with _loopback_client(app) as client:
         response = client.get("/api/delegate/tasks")
         assert response.status_code == 200
         rows = {row["task_id"]: row for row in response.json()["tasks"]}
@@ -389,7 +393,7 @@ def test_task_inventory_reads_current_rows_while_sqlite_writer_is_locked(tmp_pat
     app = FastAPI()
     app.state.ctx = ctx
     app.include_router(delegate_router.router, prefix="/api/delegate")
-    client = TestClient(app)
+    client = _loopback_client(app)
     with ThreadPoolExecutor(max_workers=1) as readers, closing(sqlite3.connect(db_path)) as lock:
         lock.execute("BEGIN EXCLUSIVE")
         try:
@@ -510,7 +514,7 @@ def test_recent_finished_tasks_skips_formatting_discarded_history_and_attaches_p
     app = FastAPI()
     app.state.ctx = ctx
     app.include_router(delegate_router.router, prefix="/api/delegate")
-    with TestClient(app) as client:
+    with _loopback_client(app) as client:
         resp = client.get("/api/delegate/recent")
         assert resp.status_code == 200
         assert float(resp.headers["X-Snapshot-Stale-After-S"]) == 120.0
@@ -589,7 +593,7 @@ def test_recent_endpoint_withholds_private_and_hidden_repository_local_names(tmp
     app = FastAPI()
     app.state.ctx = ctx
     app.include_router(delegate_router.router, prefix="/api/delegate")
-    with TestClient(app) as client:
+    with _loopback_client(app) as client:
         resp = client.get("/api/delegate/recent")
         assert resp.status_code == 200
         assert "private-vault-repo" not in resp.text

@@ -86,12 +86,16 @@ def test_ledger_reads_and_timing_database_writes_use_state(roots):
         directory = root / "batch_state/agent-ledger/tasks"
         directory.mkdir(parents=True)
         (directory / f"{task_id}.json").write_text(json.dumps({"task_id": task_id, "status": "running"}))
-    from fastapi import HTTPException
+    from fastapi import HTTPException, Request
 
+    request = Request({
+        "type": "http", "server": ("127.0.0.1", 8765), "client": ("127.0.0.1", 50000),
+        "scheme": "http", "headers": [(b"host", b"127.0.0.1:8765")],
+    })
     ctx = monitor_context.production_context()
-    assert asyncio.run(coordination_router.coordination_task("state-task", ctx))["task_id"] == "state-task"
+    assert asyncio.run(coordination_router.coordination_task("state-task", request, ctx))["task_id"] == "state-task"
     with pytest.raises(HTTPException) as caught:
-        asyncio.run(coordination_router.coordination_task("product-decoy", ctx))
+        asyncio.run(coordination_router.coordination_task("product-decoy", request, ctx))
     assert caught.value.status_code == 404
     assert telemetry_router._tool_timings_path(ctx) == state / "data/telemetry/tool_timings.db"
     telemetry_router._init_db(ctx)

@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
 import lu_machinery.api.config as api_config
@@ -19,7 +19,13 @@ import lu_machinery.api.state_helpers as state_helpers
 from lu_machinery.api.main import app
 
 _LISTENER_ORIGIN = f"http://{api_config.API_HOST}:{api_config.API_PORT}"
-client = TestClient(app, raise_server_exceptions=False, client=("127.0.0.1", 50000), base_url=_LISTENER_ORIGIN)
+
+
+def _loopback_client(target, **kwargs):
+    return TestClient(target, client=("127.0.0.1", 50000), base_url=_LISTENER_ORIGIN, **kwargs)
+
+
+client = _loopback_client(app, raise_server_exceptions=False)
 
 
 @contextmanager
@@ -27,7 +33,7 @@ def _snapshot_client(ctx=None):
     snapshot_app = FastAPI()
     snapshot_app.state.ctx = ctx or app.state.ctx
     snapshot_app.include_router(delegate_router.router, prefix="/api/delegate")
-    with TestClient(snapshot_app) as running:
+    with _loopback_client(snapshot_app) as running:
         deadline = time.monotonic() + 5
         for snapshot in (delegate_router.active_snapshot(snapshot_app.state.ctx),
                          delegate_router.recent_snapshot(snapshot_app.state.ctx)):
@@ -299,7 +305,9 @@ def test_task_detail_refuses_untrusted_reads_before_task_or_nonce_lookup(
         _task_payload("sample", repository_id="example/fixture", run_nonce="current", result_file=str(result)),
     )
     caller = TestClient(target, client=(peer, 50000), base_url=_LISTENER_ORIGIN)
-    paths = ("sample", "sample?run_nonce=current", "sample?run_nonce=stale", "missing", "missing?run_nonce=stale")
+    _write_task(tasks / "unknown.json", _task_payload("unknown", run_nonce="current"))
+    paths = ("sample", "sample?run_nonce=current", "sample?run_nonce=stale", "unknown",
+             "unknown?run_nonce=current", "missing", "missing?run_nonce=stale")
     with patch.object(
         delegate_router, "get_delegate_task_detail", wraps=delegate_router.get_delegate_task_detail
     ) as lookup:
@@ -309,6 +317,81 @@ def test_task_detail_refuses_untrusted_reads_before_task_or_nonce_lookup(
             assert response.headers["cache-control"] == "no-store"
             assert response.json() == {"detail": "Forbidden", "reason": reason}
         lookup.assert_not_called()
+
+
+@pytest.mark.parametrize(("peer", "headers"), [
+    ("127.0.0.1", {"Forwarded": "for=192.0.2.1"}),
+    ("192.0.2.1", {}),
+])
+@pytest.mark.parametrize(("route", "public_ids"), [
+    ("tasks", {"public-spawning", "public-done", "public-needs-finalize"}),
+    ("active", {"public-spawning"}),
+    ("active?view=monitor", {"public-spawning"}),
+    ("recent", {"public-done"}),
+])
+def test_legacy_lists_isolate_public_rows_counts_and_local_caches(tmp_path, monkeypatch, peer, headers, route, public_ids):
+    """Defect class: legacy lists reuse local pages or snapshots and disclose unconfirmed tasks."""
+    from lu_machinery.api import git_hygiene_router
+
+    tasks = tmp_path / "tasks"
+    ctx = _pin_tasks_dir(monkeypatch, tasks)
+    target = FastAPI()
+    target.state.ctx = ctx
+    target.state.snapshot_mode = "legacy"
+    target.include_router(delegate_router.router, prefix="/api/delegate")
+    catalog = {
+        key: delegate_router.FleetRepo(key, f"example/{key}", f"{key}-local", key, visibility=key)
+        for key in ("public", "private")
+    }
+    monkeypatch.setattr(delegate_router, "load_fleet_repos", lambda: catalog)
+    links = [{"issue": n, "repo": f"example/{key}"} for n, key in enumerate(("public", "private", "unknown"), 1)]
+    for key in ("public", "private", "unknown"):
+        for status in ("spawning", "done", "needs_finalize"):
+            task_id = f"{key}-{status}".replace("_", "-")
+            _write_task(tasks / f"{task_id}.json", _task_payload(
+                task_id, status=status, pid=None, repository_id=f"example/{key}",
+                error="internal diagnostic", dor_preflight={"issue_repositories": links},
+            ))
+    delegate_router.active_snapshot(ctx).refresh()
+    delegate_router.recent_snapshot(ctx).refresh()
+    local = _loopback_client(target)
+    remote = TestClient(target, base_url=_LISTENER_ORIGIN, client=(peer, 50000))
+    path = f"/api/delegate/{route}"
+    before = local.get(path)
+    assert before.status_code == 200 and before.json()["total"] == 3 * len(public_ids)
+    if route == "tasks":
+        assert "example/private" in before.text and "internal diagnostic" in before.text
+    if route == "active":
+        assert "private-local" in before.text
+
+    confirmed = frozenset({("public", "example/public")})
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _: confirmed)
+    response = remote.get(path, headers=headers)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["total"] == len(data["tasks"]) == len(public_ids)
+    assert all(value not in response.text for value in ("private-", "unknown-", "example/private", "example/unknown",
+                                                        "Private project", "internal diagnostic"))
+    if route != "active?view=monitor":
+        assert {row["task_id"] for row in data["tasks"]} == public_ids
+    if route == "tasks":
+        for row in data["tasks"]:
+            assert row["linked_issues"] == [{"issue": 1, "repository": "example/public"}]
+            assert "error" not in row
+    if route == "recent":
+        assert data["needs_attention"]["total"] == 1
+        assert [row["task_id"] for row in data["needs_attention"]["tasks"]] == ["public-needs-finalize"]
+
+    # Never serve the page if its proof expires during the scan.
+    with patch.object(git_hygiene_router, "confirmed_public_by_key", side_effect=[confirmed, frozenset()]):
+        revoked = remote.get(path, headers=headers)
+        assert revoked.status_code == 503 and revoked.headers["cache-control"] == "no-store"
+        assert revoked.json() == {"detail": "visibility_unconfirmed"}
+
+    confirmed = frozenset()
+    empty = remote.get(path, headers=headers)
+    assert empty.status_code == 200 and empty.json()["total"] == 0 and not empty.json()["tasks"]
+    assert local.get(path).json() == before.json()
 
 
 def test_task_detail_truncates_large_result(tmp_path, monkeypatch):
@@ -1164,8 +1247,12 @@ def test_snapshot_age_includes_collection_and_failed_refresh(tmp_path, monkeypat
     ctx = fixture_context(tmp_path)
     clock = [100.0]
     monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: clock[0])
+    request = Request({
+        "type": "http", "server": ("127.0.0.1", 8765), "client": ("127.0.0.1", 50000),
+        "scheme": "http", "headers": [(b"host", b"127.0.0.1:8765")],
+    })
     for snapshot, route, payload in (
-        (delegate_router.active_snapshot(ctx), lambda: delegate_router.delegate_active(ctx), {"tasks": []}),
+        (delegate_router.active_snapshot(ctx), lambda: delegate_router.delegate_active(request, ctx), {"tasks": []}),
         (fleet_workers_router.workers_snapshot(ctx), lambda: fleet_workers_router.get_workers(None, ctx), {None: {}, "": {}}),
     ):
         def fail():
