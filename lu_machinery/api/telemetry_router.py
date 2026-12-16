@@ -19,11 +19,11 @@ import sqlite3
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, contextmanager
 from contextvars import copy_context
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -52,7 +52,7 @@ from .opsec_sanitize import sanitize_text
 from .project_state_router import BodyTooLargeError, read_json_body_bounded
 from .repository_authority import _release_identity
 from .runtime_router import local_body_read_access_refusal, local_body_read_refusal_response
-from .snapshot_store import is_snapshot_serve_mode, read_periodic_snapshot_in_snapshot_mode
+from .snapshot_store import get_snapshot_reader, is_snapshot_serve_mode, read_periodic_snapshot_in_snapshot_mode
 from .state_helpers import (
     SWR_DORMANT_READ_WAIT_S,
     PeriodicSnapshot,
@@ -454,8 +454,37 @@ async def _answer(request: Request, ctx: MonitorContext, run: Any, *, host_id: s
     # Capture the owner before submission so it cannot load into a later wave.
     with _wave_cache_lock:
         wave = _active_trusted_wave
-    return await asyncio.get_running_loop().run_in_executor(
-        _query_executor, copy_context().run, _run_query, ctx.roots.batch_state_dir, _caller(request), run, host_id, wave)
+    caller = _caller(request)
+
+    async def execute() -> JSONResponse:
+        return await asyncio.get_running_loop().run_in_executor(
+            _query_executor, copy_context().run, _run_query, ctx.roots.batch_state_dir, caller, run, host_id, wave)
+
+    return await _with_visibility(ctx, caller, execute)
+
+
+async def _with_visibility(
+    ctx: MonitorContext, caller: telemetry_query.Caller, execute: Callable[[], Awaitable[JSONResponse]],
+) -> JSONResponse:
+    # Collector renders already have a scoped proof and a post-render check.
+    if caller is telemetry_query.TRUSTED_CALLER or telemetry_reader.confirmed_public_pairs() is not None:
+        return await execute()
+    reader = get_snapshot_reader(ctx)
+    proof = await asyncio.to_thread(reader.current_visibility)
+    if proof is not None:
+        with telemetry_reader.public_visibility(proof.confirmed):
+            response = await execute()
+        if proof.matches(await asyncio.to_thread(reader.current_visibility)):
+            return response
+    elif not is_snapshot_serve_mode(ctx):
+        # Legacy Monitor has no collector. Its local PR reading confirms zero
+        # repositories during an outage, so public queries can still answer.
+        confirmed = await asyncio.to_thread(git_hygiene_router.confirmed_public_by_key, ctx)
+        with telemetry_reader.public_visibility(confirmed):
+            response = await execute()
+        if not confirmed or confirmed == await asyncio.to_thread(git_hygiene_router.confirmed_public_by_key, ctx):
+            return response
+    return JSONResponse(status_code=503, content={"detail": "telemetry_unavailable"}, headers=_NO_STORE)
 
 
 def _run_query(
@@ -827,6 +856,9 @@ def _token_freshness_reading(ctx: MonitorContext, caller: telemetry_query.Caller
 def _enrich_monitor_errors(read: telemetry_query._Read, ctx: MonitorContext, body: dict[str, Any],
                            *, since: str | None, hours: int | None) -> dict[str, Any]:
     result, wh, mp = body["result"], body["result"]["work_health"], _MONITOR_PROJECTS()
+    if (confirmed := telemetry_reader.confirmed_public_pairs()) is not None:
+        active = {key: slug for key, slug in mp.active_slugs.items() if (key, slug) in confirmed}
+        mp = replace(mp, active_slugs=active, named={k: v for k, v in mp.named.items() if k in active})
     stream_names = _stream_names()
     issue_titles, pr_titles = _stored_titles(ctx, mp)
     owner_cache: dict[tuple[str, str | None], str | None] = {}
@@ -1805,7 +1837,13 @@ def _server_health_reading(ctx: MonitorContext) -> dict[str, Any]:
 
 
 @router.get("/v1/servers")
-async def telemetry_v1_servers(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+async def telemetry_v1_servers(request: Request, ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """Main and second server load, memory, and root disk from Prometheus node/node_remote jobs."""
-    payload = await asyncio.to_thread(_server_health_reading, ctx)
-    return JSONResponse(content=payload, headers={"Cache-Control": "no-store"})
+    async def execute() -> JSONResponse:
+        payload = await asyncio.to_thread(_server_health_reading, ctx)
+        return JSONResponse(content=payload, headers=_NO_STORE)
+
+    if not is_snapshot_serve_mode(ctx):
+        # Server health contains no repository data and has no legacy visibility dependency.
+        return await execute()
+    return await _with_visibility(ctx, _caller(request), execute)

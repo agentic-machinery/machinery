@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -21,9 +22,9 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from lu_machinery.api import telemetry_router
+from lu_machinery.api import snapshot_store, telemetry_router
 from lu_machinery.api.main import PublicTelemetryCollector, create_app
-from lu_machinery.api.monitor_context import fixture_context
+from lu_machinery.api.monitor_context import MonitorContext, fixture_context
 from lu_machinery.api.product_contribution import ProductContribution
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.dispatcher.providers import claude
@@ -53,6 +54,17 @@ async def _no_lifespan(_app: FastAPI) -> Iterator[None]:
     yield
 
 
+def _confirm_fixture_repos(ctx: MonitorContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(snapshot_store, "load_fleet_repos", emit_mod.load_fleet_repos)
+    pairs = snapshot_store.registry_public_pairs()
+    assert pairs
+    writer = snapshot_store.SnapshotStoreWriter(snapshot_store.snapshot_db_path(ctx))
+    try:
+        writer.publish_visibility(snapshot_store.VisibilityProof(pairs, pairs, time.time()))
+    finally:
+        writer.close()
+
+
 @pytest.fixture
 def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FastAPI:
     monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: fixtures.REPOS)
@@ -60,6 +72,7 @@ def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FastAPI:
     context = fixture_context(tmp_path)
     fixtures.build(context.roots.batch_state_dir.parent, NOW)
     assert (context.roots.batch_state_dir / "telemetry").is_dir()
+    _confirm_fixture_repos(context, monkeypatch)
     return create_app(context, lifespan=_no_lifespan, product=ProductContribution())
 
 
@@ -349,7 +362,9 @@ def test_telemetry_tasks_endpoint_caller_scoping_and_private_isolation(
     )
     assert emit_mod.append_event(ctx_with_priv.roots.batch_state_dir, priv_ev, now=NOW - timedelta(minutes=5), disk=fixtures._ample_disk) == "written"
 
+    _confirm_fixture_repos(ctx_only_pub, monkeypatch)
     app_only_pub = create_app(ctx_only_pub, lifespan=_no_lifespan, product=ProductContribution())
+    _confirm_fixture_repos(ctx_with_priv, monkeypatch)
     app_with_priv = create_app(ctx_with_priv, lifespan=_no_lifespan, product=ProductContribution())
     with _client(app_only_pub, peer="203.0.113.9") as c1, _client(app_with_priv, peer="203.0.113.9") as c2:
         b1, b2 = c1.get("/api/telemetry/v1/tasks?hours=24").json(), c2.get("/api/telemetry/v1/tasks?hours=24").json()
@@ -401,6 +416,7 @@ def test_telemetry_tasks_endpoint_caller_scoping_and_private_isolation(
         return real_entry(event)
 
     monkeypatch.setattr(telemetry_query, "_entry", _counting_entry)
+    _confirm_fixture_repos(ctx_burst, monkeypatch)
     app_burst = create_app(ctx_burst, lifespan=_no_lifespan, product=ProductContribution())
     with _client(app_burst, peer="203.0.113.9") as burst_client:
         burst_resp = burst_client.get("/api/telemetry/v1/tasks?hours=24")
@@ -557,6 +573,7 @@ def test_telemetry_page_renders_timeline_refusals_and_opsec_clean(
     context = fixture_context(tmp_path)
     context = replace(context, roots=replace(context.roots, dashboards_dir=dashboards))
     fixtures.build(context.roots.batch_state_dir.parent, NOW)
+    _confirm_fixture_repos(context, monkeypatch)
     app = create_app(context, lifespan=_no_lifespan, product=ProductContribution())
     claude_run = {"run_nonce": "b" * 32, "agent": "claude", "status": "done", "repo": "pub", "model": "sonnet"}
     model = "claude-sonnet-5-5"
@@ -2109,6 +2126,7 @@ def test_monitor_errors_view_separates_work_failures_token_staleness_project_mis
         "status": "ok", "reason_code": None, "observed_at": alerts_now, "heartbeat": True, "alerts": [],
     })
 
+    _confirm_fixture_repos(context, monkeypatch)
     app = create_app(context, lifespan=_no_lifespan, product=ProductContribution())
     with _client(app) as trusted, _client(app, peer="203.0.113.9") as public:
         # Invalid view fails closed with 422.
@@ -2450,3 +2468,102 @@ def test_approved_palette_lives_once_in_machinery_css_not_in_single_pages():
         assert not re.search(alias, telemetry_html), f"telemetry.html still references removed alias {alias}"
     for shared_token in ("var(--warn-fill)", "var(--unknown)", "var(--unknown-fill)"):
         assert shared_token in telemetry_html, f"telemetry.html missing shared token {shared_token}"
+
+
+def test_on_demand_public_queries_never_restore_revoked_events_from_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A serving worker must reclassify cached events on revocation and refuse absent or expired proof."""
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: fixtures.REPOS)
+    monkeypatch.setattr(snapshot_store, "load_fleet_repos", lambda: fixtures.REPOS)
+    monkeypatch.setattr(telemetry_query, "_now", lambda: NOW)
+    ctx = fixture_context(tmp_path)
+    fixtures.build(ctx.roots.batch_state_dir.parent, NOW)
+    app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+    paths = ["/api/telemetry/v1/" + path for path in (
+        "trace/heldout-fix-1", "work-item?repo=pub&pr=101", "capacity?task_id=heldout-fix-1",
+        "errors?hours=23", "tasks?hours=23", "process-report?until=2026-11-28T12:00:00Z",
+        "deploy-check?deployed_at=2026-11-28T10:00:00Z",
+    )]
+    pairs = snapshot_store.registry_public_pairs()
+    assert pairs
+    writer = snapshot_store.SnapshotStoreWriter(snapshot_store.snapshot_db_path(ctx))
+    try:
+        with _client(app, peer="203.0.113.9") as public, _client(app) as trusted:
+            for proof in (None, snapshot_store.VisibilityProof(pairs, pairs, time.time() - 211),
+                          snapshot_store.VisibilityProof(frozenset(), frozenset(), time.time())):
+                writer.publish_visibility(proof)
+                for path in [*paths, "/api/telemetry/v1/servers?extra=1",
+                             "/api/telemetry/v1/tests?repo=pub&run_id=9001", "/api/telemetry/v1/triggers?repo=pub&pr=101"]:
+                    response = public.get(path)
+                    assert response.status_code == 503 and response.json()["detail"] == "telemetry_unavailable", path
+                    if path in paths:
+                        assert trusted.get(path).status_code == 200, path
+            writer.publish_visibility(snapshot_store.VisibilityProof(pairs, pairs, time.time()))
+            for path in paths:
+                response = public.get(path)
+                assert response.status_code == 200, path
+                assert response.json()["denominators"]["events_considered"] > 0, path
+            writer.publish_visibility(snapshot_store.VisibilityProof(pairs, frozenset(), time.time()))
+            for path in paths:
+                response = public.get(path)
+                if path in paths[:3]:
+                    assert response.status_code == 404, path
+                else:
+                    assert response.status_code == 200 and response.json()["denominators"]["events_considered"] == 0, path
+                assert trusted.get(path).status_code == 200, path
+    finally:
+        writer.close()
+
+
+def test_legacy_monitor_without_snapshot_store_never_restores_unconfirmed_events_or_breaks_empty_queries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a collector, a missing GitHub reading must hide registered events and preserve route contracts."""
+    from lu_machinery.api import git_hygiene_router, state_helpers
+
+    for module in (emit_mod, git_hygiene_router, snapshot_store):
+        monkeypatch.setattr(module, "load_fleet_repos", lambda: fixtures.REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    monkeypatch.setattr(telemetry_query, "_now", lambda: NOW)
+    ctx = fixture_context(tmp_path)
+    fixtures.build(ctx.roots.batch_state_dir.parent, NOW)
+    legacy = create_app(ctx, snapshot_mode="legacy", lifespan=_no_lifespan, product=ProductContribution())
+    trace = "/api/telemetry/v1/trace/heldout-fix-1"
+    with _client(legacy, peer="203.0.113.9") as public, _client(legacy) as trusted:
+        assert trusted.get(trace).status_code == 200
+        assert public.get(trace).status_code == 404
+        assert public.get("/api/telemetry/v1/work-item?repo=pub&pr=101").status_code == 404
+        assert public.get("/api/telemetry/v1/servers").status_code == 200
+        for route in ("errors", "capacity", "tasks", "process-report"):
+            response = public.get(f"/api/telemetry/v1/{route}")
+            assert response.status_code == 200, route
+            assert response.json()["denominators"]["events_considered"] == 0, route
+        key = git_hygiene_router._pull_requests_cache_key(ctx)
+        for private, expected in ((False, 200), (True, 404)):
+            state_helpers.cache_set(key, {
+                "status": "ok", "observed_at": datetime.now(UTC).isoformat(),
+                "repositories": [{"key": "pub", "repository": fixtures.REPOS["pub"].github,
+                                  "status": "ok", "private": private}],
+            })
+            assert public.get(trace).status_code == expected
+
+
+def test_revocation_during_on_demand_query_discards_in_flight_response(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An on-demand trace opened before a privacy change must not leave the server after revocation."""
+    writer = snapshot_store.SnapshotStoreWriter(snapshot_store.snapshot_db_path(app.state.ctx))
+    trace = telemetry_query.trace
+
+    def revoke(*args, **kwargs):
+        body = trace(*args, **kwargs)
+        writer.publish_visibility(None)
+        return body
+
+    monkeypatch.setattr(telemetry_query, "trace", revoke)
+    try:
+        with _client(app, peer="203.0.113.9") as client:
+            response = client.get("/api/telemetry/v1/trace/heldout-fix-1")
+            assert response.status_code == 503 and response.json() == {"detail": "telemetry_unavailable"}
+    finally:
+        writer.close()

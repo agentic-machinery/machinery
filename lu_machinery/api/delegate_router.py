@@ -36,6 +36,7 @@ from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, lo
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME as TASK_ARCHIVE_DIR_NAME
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats
 from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES
+from lu_machinery.telemetry import reader as telemetry_reader
 from lu_machinery.telemetry.emit import record_server
 from lu_machinery.work.sources_public import public_repository_id
 
@@ -662,9 +663,14 @@ def _newest_public_rows(matches: list[_TaskMatch], limit: int | None) -> list[di
     return [_public_task_metadata(_task_summary_row(*match)) for match in islice(matches, limit)]
 
 
+def _confirmed_slugs() -> set[str] | None:
+    pairs = telemetry_reader.confirmed_public_pairs()
+    return None if pairs is None else {slug for _, slug in pairs}
+
+
 def _fleet_catalog() -> dict[str, FleetRepo]:
     try:
-        return load_fleet_repos()
+        return telemetry_reader.scoped_repos(load_fleet_repos())
     except FleetRepoError:
         return {}
 
@@ -686,7 +692,7 @@ def _registered_repo_name(claimed: Any, catalog: Callable[[], dict[str, FleetRep
     return None
 
 
-def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
+def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = None) -> dict[str, Any]:
     """Read hot records without waiting for the history scan or writing its cache."""
     tasks_dir = _tasks_dir(ctx)
     catalog = cache(_fleet_catalog)
@@ -755,6 +761,8 @@ def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
             incomplete = True
             continue
         claimed = (_authoritative_task_repository(task) if task else None) or ""
+        if allowed is not None and claimed.lower() not in allowed:
+            continue
         row = _task_summary_row(summary, status, alive, file_stat.st_mtime)
         repo_name = _registered_repo_name(claimed, catalog)
         if repo_name is not None:
@@ -853,6 +861,7 @@ def _delegate_task_rows_locked(
         write_cache = directory_cache
 
     repo_predicate = _normalize_repository_predicate(repository)
+    allowed = _confirmed_slugs()
 
     rows: list[_TaskMatch] = []
     if not tasks_dir.exists():
@@ -989,6 +998,8 @@ def _delegate_task_rows_locked(
             continue
 
         # Scope applies on raw task state only — never re-emit repository identity.
+        if allowed is not None and (claimed_repo is None or claimed_repo.lower() not in allowed):
+            continue
         if repo_predicate is not None and (
             claimed_repo is None or claimed_repo != repo_predicate
         ):
@@ -1075,6 +1086,14 @@ def _public_task_metadata(task: dict[str, Any]) -> dict[str, Any]:
     """
     private = {"substitution", "requested_selector", TURN_LEASE_KEY}
     public: dict[str, Any] = _without_lease_ids({key: value for key, value in task.items() if key not in private})
+    if (allowed := _confirmed_slugs()) is not None:
+        # A confirmed task can also mention a foreign issue or include diagnostic prose.
+        public.pop("error", None)
+        if "linked_issues" in public:
+            public["linked_issues"] = [
+                link for link in public["linked_issues"] if isinstance(link, dict)
+                and isinstance(slug := link.get("repository"), str) and slug.isascii() and slug.lower() in allowed
+            ]
     return public
 
 
@@ -1280,7 +1299,7 @@ async def delegate_tasks(
     def load_page() -> dict[str, Any]:
         return list_delegate_tasks(status=status, limit=DELEGATE_PAGE_LIMIT, ctx=ctx)
 
-    if collector_task_batch(_tasks_dir(ctx)) is not None:
+    if telemetry_reader.confirmed_public_pairs() is not None or collector_task_batch(_tasks_dir(ctx)) is not None:
         # The collector is already the background refresh. A second SWR
         # thread would lose the batch and return the previous cycle's page.
         page, age = await asyncio.to_thread(load_page), 0.0
@@ -1362,7 +1381,11 @@ def _panel_tasks(raw: object) -> dict[str, Any]:
 # may wait for its fresh collection, which must never block the event loop.
 @router.get("/active")
 def delegate_active(ctx: MonitorContext = Depends(get_ctx), view: str | None = None):
-    payload, age = read_periodic_snapshot_in_snapshot_mode(ctx, active_snapshot(ctx))
+    if (allowed := _confirmed_slugs()) is not None:
+        # The local periodic projection has already dropped authoritative repository claims.
+        payload, age = _active_snapshot_tasks(ctx, allowed=allowed), 0.0
+    else:
+        payload, age = read_periodic_snapshot_in_snapshot_mode(ctx, active_snapshot(ctx))
     panel = _panel_tasks(payload)
     if view == "monitor":
         fields = ("agent", "model", "observed_model", "claude_account", "codex_account", "agy_account",
@@ -1377,7 +1400,10 @@ def delegate_active(ctx: MonitorContext = Depends(get_ctx), view: str | None = N
 @router.get("/recent")
 def delegate_recent(ctx: MonitorContext = Depends(get_ctx)):
     """The most recently finished tasks, newest first, from a 30 s background snapshot."""
-    payload, age = read_periodic_snapshot_in_snapshot_mode(ctx, recent_snapshot(ctx))
+    if telemetry_reader.confirmed_public_pairs() is not None:
+        payload, age = recent_finished_tasks(ctx=ctx), 0.0
+    else:
+        payload, age = read_periodic_snapshot_in_snapshot_mode(ctx, recent_snapshot(ctx))
     return JSONResponse(
         content=_panel_tasks(payload),
         headers=panel_values.snapshot_headers(age, RECENT_SNAPSHOT_STALE_AFTER_S),

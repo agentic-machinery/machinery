@@ -27,7 +27,7 @@ import time
 import weakref
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -35,7 +35,7 @@ from urllib.parse import parse_qsl, urlencode
 
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from lu_machinery.api import panel_values
 from lu_machinery.api.monitor_context import MonitorContext
@@ -46,6 +46,7 @@ from lu_machinery.orchestration.fleet_repos import (
     resolve_active_fleet_repo,
 )
 from lu_machinery.orientation_packet import PACKET_MAX_BYTES, json_bytes
+from lu_machinery.telemetry import reader as telemetry_reader
 
 if TYPE_CHECKING:
     from lu_machinery.api.state_helpers import PeriodicSnapshot
@@ -55,6 +56,7 @@ logger = logging.getLogger(__name__)
 ROUTING_BUDGET_MAX_AGE_S = 900.0
 VISIBILITY_FRESHNESS_BOUND_S = 210.0
 _VISIBILITY_KEY = "visibility:current"
+_CONFIRMED_PAIRS = "confirmed-public-pairs"
 VISIBILITY_DIGEST_HEADER = "x-snapshot-visibility-digest"
 VISIBILITY_OBSERVED_AT_HEADER = "x-snapshot-visibility-observed-at"
 _VISIBILITY_FUTURE_SKEW_TOLERANCE_S = 5.0
@@ -455,6 +457,7 @@ class SnapshotStoreWriter:
         self.write_snapshot(
             key=_VISIBILITY_KEY, status_code=200 if proof else 503, content_type="application/octet-stream",
             body=proof.digest.encode("ascii") if proof else b"", collected_at=time.time(),
+            headers={_CONFIRMED_PAIRS: json.dumps(sorted(proof.confirmed))} if proof else {},
             observed_at=proof.observed_at if proof else None, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S,
             unavailable=proof is None,
         )
@@ -741,6 +744,31 @@ class SnapshotStoreReader:
             latest_visibility_at=row[14],
         )
 
+    def current_visibility(self) -> VisibilityProof | None:
+        """Read the pair set and its digest atomically. Legacy digest-only rows cannot authorize a query."""
+        record = self.read_snapshot(_VISIBILITY_KEY)
+        if record is None or record.unavailable or record.status_code != 200 or record.observed_at is None:
+            return None
+        if not visibility_epoch_is_current(record.observed_at, time.time()):
+            return None
+        registry = registry_public_pairs()
+        if registry is None:
+            return None
+        try:
+            pairs = json_depth.loads(record.headers[_CONFIRMED_PAIRS], max_depth=3)
+        except (KeyError, ValueError, RecursionError):
+            return None
+        if not isinstance(pairs, list) or not all(
+            isinstance(pair, list) and len(pair) == 2 and all(isinstance(part, str) for part in pair)
+            for pair in pairs
+        ):
+            return None
+        confirmed = frozenset((key, slug) for key, slug in pairs)
+        proof = VisibilityProof(registry, confirmed, record.observed_at)
+        if not confirmed <= registry or proof.digest.encode("ascii") != record.body:
+            return None
+        return proof
+
     def read_heartbeat(self) -> CollectorHeartbeat | None:
         conn = self._connection()
         if conn is None:
@@ -986,6 +1014,13 @@ class SnapshotSpec:
     @property
     def request_target(self) -> str:
         return f"{self.path}?{self.query}" if self.query else self.path
+
+
+# Preserve the original keys and schedules for loopback polling. Only the separate
+# public renders run in the GitHub wave, before the 210 s proof bound expires.
+_AUDIENCE_PATHS = frozenset({
+    "/api/delegate/active", "/api/delegate/recent", "/api/delegate/tasks", "/api/fleet/model-stats",
+})
 
 
 def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
@@ -1249,6 +1284,13 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
                     wave=2,
                 )
             )
+    for index, spec in enumerate(tuple(specs)):
+        if spec.path in _AUDIENCE_PATHS:
+            specs[index] = replace(spec, scope="caller_scoped")
+            specs.append(replace(
+                spec, key=f"{spec.key}:public", scope="caller_scoped", wave=3, visibility_gated=True,
+                interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S,
+            ))
     return tuple(specs)
 
 
@@ -1300,6 +1342,7 @@ def resolve_request_snapshot(
         return None
     params = _normalized_query(request)
     trust_suffix = "trusted" if is_trusted else "public"
+    audience = "" if is_trusted else ":public"
 
     # Routes with zero query parameters on their snapshotted variant
     if path in {
@@ -1326,7 +1369,7 @@ def resolve_request_snapshot(
             "/api/runtime/logins": "runtime:logins",
             "/api/runtime/agents": "runtime:agents",
             "/api/cto/retros": "cto:retros",
-            "/api/delegate/recent": "delegate:recent",
+            "/api/delegate/recent": f"delegate:recent{audience}",
             "/api/ai-accounts/v1": "ai-accounts:v1",
             "/api/runtime/routing": "runtime:routing",
             "/api/worktrees": "worktrees",
@@ -1369,9 +1412,9 @@ def resolve_request_snapshot(
         if not ok:
             return None
         if view is None:
-            return SNAPSHOT_SPECS_BY_KEY["delegate:active"], {}
+            return SNAPSHOT_SPECS_BY_KEY[f"delegate:active{audience}"], {}
         if view == "monitor":
-            return SNAPSHOT_SPECS_BY_KEY["delegate:active:monitor"], {}
+            return SNAPSHOT_SPECS_BY_KEY[f"delegate:active:monitor{audience}"], {}
         return None
 
     if path == "/api/delegate/tasks":
@@ -1387,7 +1430,7 @@ def resolve_request_snapshot(
             return None
         if not 1 <= limit <= 500:
             return None
-        return SNAPSHOT_SPECS_BY_KEY["delegate:tasks:all:500"], {"slice_tasks_limit": limit}
+        return SNAPSHOT_SPECS_BY_KEY[f"delegate:tasks:all:500{audience}"], {"slice_tasks_limit": limit}
 
     if path == "/api/comms/v1/dead-letters":
         allowed = {"since", "limit", "offset", "include_cleanup", "subject_kind"}
@@ -1517,7 +1560,7 @@ def resolve_request_snapshot(
         ok_w, window = _single_param(params, "window", "7d")
         ok_v, view = _single_param(params, "view", "full")
         if ok_w and ok_v and window in _MODEL_STATS_WINDOWS and view in {"page", "full", "samples"}:
-            return SNAPSHOT_SPECS_BY_KEY[f"model-stats:{window}:{view}"], {}
+            return SNAPSHOT_SPECS_BY_KEY[f"model-stats:{window}:{view}{audience}"], {}
         return None
 
     if path == "/api/state/routing-budget":
@@ -1965,6 +2008,28 @@ class SnapshotServeMiddleware:
         is_trusted = self._local_access_refusal(request) is None
         matched = resolve_request_snapshot(request, is_trusted=is_trusted)
         if matched is None:
+            # Unknown or repeated parameters must never fall through to a local-only cache.
+            if not is_trusted and request.url.path in _AUDIENCE_PATHS:
+                current = get_snapshot_reader(self._ctx).current_visibility
+                proof = await asyncio.to_thread(current)
+                denied = JSONResponse({"reason": "visibility_unconfirmed"}, status_code=503)
+                if proof is None:
+                    await denied(scope, receive, send)
+                    return
+                revoked = False
+
+                async def checked_send(message: Message) -> None:
+                    nonlocal revoked
+                    # A filtered task scan or token computation can outlive its proof.
+                    if message["type"] == "http.response.start" and not proof.matches(await asyncio.to_thread(current)):
+                        revoked = True
+                        await denied(scope, receive, send)
+                    if not revoked:
+                        await send(message)
+
+                with telemetry_reader.public_visibility(proof.confirmed):
+                    await self.app(scope, receive, checked_send)
+                return
             await self.app(scope, receive, send)
             return
         spec, options = matched
@@ -1978,7 +2043,10 @@ class SnapshotServeMiddleware:
         record = reader.read_snapshot(spec.key)
         response: Response
         if record is None:
-            response = build_warming_response(spec)
+            response = build_warming_response(
+                spec, reason="visibility_unconfirmed" if spec.visibility_gated and spec.path in _AUDIENCE_PATHS
+                else "snapshot_not_ready",
+            )
         else:
             extra_options = dict(options)
             injected_telemetry = False
