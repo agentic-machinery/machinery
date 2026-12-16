@@ -103,25 +103,27 @@ class LineageRefused(recorder.RecordError):
 
 
 def _is_review_task(task: Mapping[str, Any]) -> bool:
-    """Use the explicit role and verdict requirement, with dispatch and legacy review flags as fallback.
+    """Keep the wider historical candidate set for published verdicts and lane evidence.
 
-    The exclusion (``record_cf_verdict.review_role_excluded``) and the fallback
-    (``record_cf_verdict.review_dispatch_typed``) are the recorder's own, so every run the recorder can
-    publish, a branch review typed only by a subject selector or a language lane included, reaches the
-    lineage gate (#2404). An advisory decision (``advisory_role``) is not a review; its consumer checks it.
+    Older recorders could publish runs typed only by routing hints. Only
+    ``is_pr_review_dispatch`` decides which unpublished runs must count today.
     """
+    from lu_machinery.dispatcher.admission import review_typed
+
     if recorder.review_role_excluded(task):
         return False
     raw_role = task.get("research_role")
     role = normalize_role(raw_role) if isinstance(raw_role, str) else None
     # A verification run that is not excluded requires a review verdict or binds a review attempt.
-    return role in {"review", "verification"} or recorder.review_dispatch_typed(task)
+    return role in {"review", "verification"} or review_typed(dict(task)) or task.get("type") == "review" or any(
+        task.get(name) for name in ("review_mode", "language_lane", "review_subject_seats", "review_subject_families")
+    )
 
 
 def _review_branches(task: Mapping[str, Any]) -> tuple[str, ...]:
     """The branch identities the recorder reads for this run (``record_cf_verdict._review_branch``)."""
     fields = ("review_branch",) if task.get("schema_version") == 2 else ("review_branch", "worktree_branch")
-    return tuple(value for field in fields if type(value := task.get(field)) is str)
+    return tuple(value.strip() for field in fields if type(value := task.get(field)) is str)
 
 
 @dataclass(frozen=True)
@@ -439,14 +441,15 @@ def lineage_runs(
     number: int | None,
     branch: str | None,
     records: Sequence[tuple[Path, Mapping[str, Any]]] | None = None,
+    pr_view: Mapping[str, Any] | None = None,
 ) -> list[ReviewRun]:
     """Every hot and archived review run of this PR; an archived run is kept beside a hot one.
 
     A run belongs to this PR when its recorded ``pr`` equals ``number``, or when it has
-    no recorded ``pr`` and ``branch`` is one of its review branches. A run recorded for
+    no recorded ``pr`` and its review branch matches without predating the PR. A run recorded for
     another PR does not belong here even on the same branch. A caller that knows only
     one of them passes None for the other. ``records`` is the caller's own
-    :func:`review_records` read, when it has one.
+    :func:`review_records` read. Reuse an existing GitHub view when the caller has one.
     """
     try:
         with task_archive_lock(task_root):
@@ -455,17 +458,39 @@ def lineage_runs(
             else:
                 for path, record in records:
                     _require_record_shape(_record_task_id(record, path.stem), record)
+            created_at = None
+            if pr_view is None and number is not None and branch and any(
+                record.get("pr") is None and branch in _review_branches(record) and record.get("started_at")
+                and recorder.is_pr_review_dispatch(record) for _, record in records
+            ):
+                # Only a dated branch-only review needs disambiguating. Never infer a new
+                # budget from a branch rename, a changed head or an unverified timestamp.
+                pr_view = recorder._run_json([
+                    "gh", "pr", "view", str(number), "--repo", recorder._review_github(repository).active,
+                    "--json", "number,headRefName,createdAt",
+                ])
+            if isinstance(pr_view, Mapping) and pr_view.get("number") == number and pr_view.get("headRefName") == branch:
+                created_at = pr_view.get("createdAt")
             return [_read_run(path, record) for path, record in records
-                    if lineage_member(record, number=number, branch=branch)]
+                    if lineage_member(record, number=number, branch=branch, created_at=created_at)]
     except OSError as exc:
         raise LineageRefused(f"task ledger unavailable: {exc}") from None
 
 
-def lineage_member(record: Mapping[str, Any], *, number: int | None, branch: str | None) -> bool:
-    """Whether a review record belongs to the PR ``number`` or, with no recorded PR, to ``branch`` (:func:`lineage_runs`)."""
-    return (number is not None and record.get("pr") == number) or (
-        record.get("pr") is None and branch in _review_branches(record)
-    )
+def lineage_member(
+    record: Mapping[str, Any], *, number: int | None, branch: str | None, created_at: object = None,
+) -> bool:
+    """An explicit PR wins. Only exclude a branch match proven older than this PR."""
+    if record.get("pr") is not None:
+        return type(record["pr"]) is int and record["pr"] == number
+    if branch not in _review_branches(record):
+        return False
+    try:
+        opened = _timestamp(created_at)
+    except OverflowError:
+        return True
+    started = _timestamp(record.get("started_at"))
+    return opened is None or started is None or started >= opened
 
 
 def _trusted_markers(
@@ -733,6 +758,7 @@ def dispatched_rounds(
     The lineage's one uncharged capability failure opens no round.
     ``exclude_head`` drops the round being decided.
     """
+    runs = [run for run in runs if recorder.is_pr_review_dispatch(run.record)]
     exempt = capability_exemption(runs=runs, comments=comments, login=login)
     rounds: dict[str, list[str]] = {}
     for run in runs:
