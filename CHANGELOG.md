@@ -9,6 +9,19 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.130"></a>
+## [0.1.130] - 2026-12-16
+
+### Changed
+
+- Serve fleet requests, orient, and telemetry error windows from snapshot store ([#2860](https://github.com/agentic-machinery/machinery/pull/2860))
+
+### Fixed
+
+- Verify deployed registrations on pinned worker releases ([#2861](https://github.com/agentic-machinery/machinery/pull/2861))
+- Register machinery overflow root #2862 ([#2863](https://github.com/agentic-machinery/machinery/pull/2863))
+- Run relayed review-dispatch and review-resolve in repository cwd ([#2865](https://github.com/agentic-machinery/machinery/pull/2865))
+
 <a id="v0.1.129"></a>
 ## [0.1.129] - 2026-12-16
 
@@ -3056,7 +3069,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.129...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.130...HEAD
+[0.1.130]: https://github.com/agentic-machinery/machinery/compare/v0.1.129...v0.1.130
 [0.1.129]: https://github.com/agentic-machinery/machinery/compare/v0.1.128...v0.1.129
 [0.1.128]: https://github.com/agentic-machinery/machinery/compare/v0.1.127...v0.1.128
 [0.1.127]: https://github.com/agentic-machinery/machinery/compare/v0.1.126...v0.1.127
