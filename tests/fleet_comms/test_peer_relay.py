@@ -533,11 +533,12 @@ def test_real_ssh_under_user_namespace_skips_nobody_system_config_and_keeps_user
     ),
 ])
 def test_relayed_review_dispatch_returns_registered_reason_and_deferral_wait_only(
-    tasks, monkeypatch, capsys, exit_code, stderr_text, expected,
+    tasks, tmp_path, monkeypatch, capsys, exit_code, stderr_text, expected,
 ):
     """Defect class: main collapses every non-headroom review dispatch refusal or cadence deferral into
     opaque relay_review_dispatch_refused, or leaks unchecked stderr text, host paths or account labels."""
     from lu_machinery.dispatcher import cli as dispatcher_cli
+    from lu_machinery.dispatcher import git
     from lu_machinery.orchestration import fleet_repos, pr_ownership
 
     nonce, head, branch, repo = "a" * 32, "b" * 40, "agy/placed-writer", "example/machinery"
@@ -545,6 +546,7 @@ def test_relayed_review_dispatch_returns_registered_reason_and_deferral_wait_onl
     pr = {"number": 17, "headRefOid": head, "headRefName": branch, "state": "OPEN", "isCrossRepository": False}
     monkeypatch.setattr(pr_ownership, "_gh_pr", lambda *a, **k: dict(pr))
     monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda _: SimpleNamespace(active_github=repo))
+    monkeypatch.setattr(git, "resolve_repo", lambda _: (tmp_path, {}))
 
     def fake_dispatch_main(argv, **kwargs):
         sys.stderr.write(stderr_text)

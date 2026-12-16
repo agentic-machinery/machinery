@@ -50,6 +50,7 @@ def author(tmp_path, monkeypatch):
     pr = {"number": 17, "state": "OPEN", "headRefOid": HEAD, "headRefName": BRANCH, "isCrossRepository": False}
     monkeypatch.setattr(pr_ownership, "_gh_pr", lambda *a, **k: dict(pr))
     monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda _: SimpleNamespace(active_github=REPO))
+    monkeypatch.setattr(git, "resolve_repo", lambda _: (tmp_path, {}))
     resolution = {"selected": {"invocation": f"dispatch --agent codex --model {MODEL} --effort high"}}
     resolve = Mock(return_value=(0, resolution))
     monkeypatch.setattr(closeout_cli, "resolve_placed_pr", resolve)

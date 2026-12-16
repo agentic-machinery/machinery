@@ -64,6 +64,7 @@ def test_review_relay_finds_bound_checkout_without_shell_roots(authority, tmp_pa
 
     def moved_target(mode, root, *, pr_number, expected_head_sha):
         assert (mode, root, pr_number, expected_head_sha) == ("pr", Path(layout.data["repos"][repo]), 17, HEAD)
+        assert Path.cwd() == Path(layout.data["repos"][repo])
         return SimpleNamespace(head_sha="c" * 40)
 
     monkeypatch.setattr(record_cf_verdict, "budget_check", budget)
@@ -110,6 +111,7 @@ def test_placed_worker_dry_run_uses_main_dispatch_and_audits_the_binding(authori
     monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", TASK)
     monkeypatch.setenv(peer_relay.RELAY_ENV, "test-authority")
     monkeypatch.setattr(peer_relay, "task_scope", lambda *_: {"run_nonce": NONCE})
+    monkeypatch.setattr(git, "resolve_repo", lambda key: (tmp_path, {}))
     monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
 
     def admit(args):
@@ -249,3 +251,105 @@ def test_finding_outcome_binds_the_placed_author_and_prior_review(authority, tmp
     assert peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Regression passed.")) == 0
     assert json.loads(capsys.readouterr().out) == {"status": "recorded"}
     assert os.environ.get(ownership.TASK_ID_ENV) == "authority-caller"
+
+
+def test_review_dispatch_round_two_from_non_repo_cwd_runs_in_repository(tmp_path, monkeypatch, capsys):
+    """Defect class: relayed review-dispatch runs outside any Git repository (as sshd does), so round 2
+    with a round-1 verdict on record fails with review_budget_unavailable in budget_check -> _repo_root()."""
+    from contextlib import nullcontext
+
+    from lu_machinery.api import model_stats_rows
+    from lu_machinery.dispatcher import admission, checks, headroom, host_admission, providers
+    from lu_machinery.review import target_resolution
+
+    repository = "agentic-machinery/machinery"
+    round1_head = "1" * 40
+    repo_root = tmp_path / "machinery"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "--template=", str(repo_root)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo_root), "remote", "add", "origin", f"https://github.com/{repository}.git"],
+        check=True, capture_output=True,
+    )
+    outside = tmp_path / "not-a-repo"
+    outside.mkdir()
+    batch_state = tmp_path / "batch_state"
+    tasks_dir = batch_state / "tasks"
+    tasks_dir.mkdir(parents=True)
+
+    monkeypatch.delenv(ownership.PLACED_WORKTREE_ENV, raising=False)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks_dir))
+    monkeypatch.setenv("LU_REPOS_ROOT", str(tmp_path))
+    monkeypatch.chdir(outside)
+
+    (tasks_dir / f"{TASK}.json").write_text(json.dumps({
+        "task_id": TASK, "run_nonce": NONCE, "status": "running", "mode": "workspace-write",
+        "placement": {"server": "test-peer"}, "repo": "machinery", "repository": repository,
+        "worktree_branch": BRANCH, "model": "gemini-4-neon-high",
+    }), encoding="utf-8")
+    # Record a round-1 verdict requirement and its author label so dispatch_budget_check enters budget_check().
+    model_stats_rows.record_finding_outcomes(batch_state, [
+        model_stats_rows.verdict_outcome(
+            task_id="review-round-1", repository=repository, pr=17, head=round1_head,
+            started_at="2026-12-16T04:00:00Z", recorded_at="2026-12-16T04:05:00Z",
+            finding_ids=[], reviewer_model="claude-opus-5-5",
+        ),
+        model_stats_rows.verdict_outcome(
+            task_id="review-round-1", repository=repository, pr=17, head=round1_head,
+            started_at="2026-12-16T04:00:00Z", recorded_at="2026-12-16T04:10:00Z",
+            label="fixed", evidence="Fixed round-1 blocker.", recorded_by=TASK,
+        ),
+    ])
+
+    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False}
+    active = fleet_repos.ActiveFleetRepo(
+        repo=fleet_repos.load_fleet_repos()["machinery"],
+        active_github=repository,
+        selector_value=repository,
+        selector_digest="0" * 64,
+    )
+    monkeypatch.setattr(pr_ownership, "_gh_pr", lambda *a, **k: dict(pr))
+    monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda *a, **k: active)
+    monkeypatch.setattr(target_resolution, "resolve_active_fleet_repo", lambda *a, **k: active)
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    monkeypatch.setattr(admission, "claude_account", lambda *a, **k: {})
+    monkeypatch.setattr(git, "resolve_repo", lambda _: (repo_root, {"key": "machinery", "github": repository}))
+    monkeypatch.setattr(git, "review_branch_start", lambda *a, **k: HEAD)
+    monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path / "wt", "claude/review-r2", HEAD))
+    monkeypatch.setattr(git, "create_worktree", lambda *a, **k: None)
+    monkeypatch.setattr(git, "registry_path", lambda *a, **k: None)
+    monkeypatch.setattr(record_cf_verdict, "_pr", lambda *a, **k: dict(pr))
+    monkeypatch.setattr(record_cf_verdict, "_run_json", lambda *a, **k: dict(pr))
+    monkeypatch.setattr(record_cf_verdict, "pr_review_facts", lambda *a, **k: None)
+    monkeypatch.setattr(record_cf_verdict.GitHubAdapter, "pr_file_rows", lambda *a, **k: [])
+    monkeypatch.setattr(record_cf_verdict.GitHubAdapter, "identity", lambda self: "bot-login")
+    monkeypatch.setattr(record_cf_verdict.GitHubAdapter, "comments", lambda self, *a, **k: [])
+    monkeypatch.setattr(checks, "check_resources", lambda *a, **k: None)
+    monkeypatch.setattr(checks, "check_review_required_checks", lambda *a, **k: None)
+    monkeypatch.setattr(checks, "check_branch_author_families", lambda *a, **k: None)
+    monkeypatch.setattr(providers, "read_only_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(headroom, "check_runtime", lambda *a, **k: None)
+    monkeypatch.setattr(host_admission, "precheck", lambda *a, **k: None)
+    monkeypatch.setattr(host_admission, "check_credit", lambda *a, **k: None)
+    monkeypatch.setattr(host_admission, "check", lambda *a, **k: SimpleNamespace(admitted=True))
+    monkeypatch.setattr(host_admission, "reserve", lambda *a, **k: nullcontext(None))
+
+    started_cwds: list[Path] = []
+
+    def fake_start(spec, *a, **k):
+        started_cwds.append(Path.cwd())
+        return 0
+
+    monkeypatch.setattr(worker, "start", fake_start)
+    request = {
+        "verb": "review-dispatch", "task": TASK, "nonce": NONCE, "pr": 17, "head": HEAD,
+        "repo": "machinery", "branch": BRANCH, "agent": "claude", "model": "claude-opus-5-5",
+        "effort": "high", "profile": "infra", "risk": "medium", "review_task": "review-round-2",
+    }
+    code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Round 2 review brief."))
+    output = capsys.readouterr().out
+    assert code == 0, output
+    lines = output.splitlines()
+    assert len(lines) == 2 and lines[0] == "review-round-2" and peer_relay._NONCE.fullmatch(lines[1])
+    assert started_cwds == [repo_root]
+    assert Path.cwd() == outside
