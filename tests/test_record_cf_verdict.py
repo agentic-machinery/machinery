@@ -1557,6 +1557,7 @@ def test_published_verdict_stores_one_local_publication_marker(monkeypatch, tmp_
     assert _ledger(tmp_path) == [{
         "schema": "review-publication.v1", "task_id": "review-one", "repository": "owner/repo", "pr": 42,
         "head": SHA, "verdict": verdict, "published_at": comments[0]["created_at"], "effort": "unknown",
+        "reviewer_model": "gpt-6.2-sol", "reviewer_family": "openai", "author_models": ["grok-4.7"],
     }]
 
 

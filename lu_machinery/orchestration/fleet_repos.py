@@ -93,6 +93,7 @@ class FleetRepo:
     alternate_github: str | None = None
     sources_server: str | None = None
     admission_policy: str | None = None
+    credits_map: str | None = None
     transfer_complete: bool = False
 
     @property
@@ -216,6 +217,16 @@ class MissingFleetCheckout(FleetRepoError):
     """
 
 
+def _valid_repo_relative_path(value: object) -> bool:
+    """Return True when *value* is a clean ASCII repo-relative POSIX file path."""
+    if not isinstance(value, str) or not value or not value.isascii() or value != value.strip():
+        return False
+    if value.startswith("/") or "\\" in value or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return False
+    parts = value.split("/")
+    return all(part not in {"", ".", ".."} for part in parts)
+
+
 def load_fleet_repos(path: Path | None = None) -> dict[str, FleetRepo]:
     cfg_path = _resolved_registry_path(path)
     try:
@@ -236,6 +247,9 @@ def load_fleet_repos(path: Path | None = None) -> dict[str, FleetRepo]:
         visibility = body.get("visibility")
         alternate_github = body.get("alternate_github")
         transfer_complete = body.get("transfer_complete", False)
+        credits_map = body.get("credits_map")
+        if credits_map is not None and not _valid_repo_relative_path(credits_map):
+            raise FleetRepoError(f"fleet_repos[{key!r}].credits_map must be a clean repo-relative POSIX path")
         product_files = {field: body[field] for field in _PRODUCT_FILE_CANONICAL if field in body}
         for field, value in product_files.items():
             if not isinstance(value, str) or not value.strip():
@@ -278,6 +292,7 @@ def load_fleet_repos(path: Path | None = None) -> dict[str, FleetRepo]:
             repository_id=repository_id,
             visibility=visibility,
             alternate_github=alternate_github,
+            credits_map=credits_map,
             transfer_complete=transfer_complete,
             **product_files,
         )

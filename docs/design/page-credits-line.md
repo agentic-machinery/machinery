@@ -1,6 +1,6 @@
 # Page credits line
 
-Version: 1 (2026-12-08). Card: agentic-machinery/machinery#2328.
+Version: 2 (2026-12-15; F7–F9 resolved in agentic-machinery/machinery#2336). Original design: Version 1 (2026-12-08), card agentic-machinery/machinery#2328.
 
 Every published KubeDojo accepted page, Daily Dojo pack and A1 lesson shows one line that names the
 models that wrote, revised and checked it. The line is generated from durable records. It never
@@ -109,8 +109,9 @@ Two more options were rejected:
 | `commit` | 40-hex or null | The merged commit on the default branch. |
 | `date` | `YYYY-MM-DD` | The merge date, or the record date for verifier rows. |
 | `page_sha256` | 64-hex or null | The landed page bytes at `commit`. |
-| `checked_head` | 40-hex or null | Reviewer and verifier rows only: the commit or manifest the check saw (the verdict's recorded head). |
-| `checked_sha256` | 64-hex or null | Reviewer and verifier rows only: the page bytes that check saw. This is the page blob at `checked_head`, a KubeDojo receipt's `page_digest`, or an A1 manifest's lesson pin. It is `null`, with `unknown_reason: not_recorded`, when no record binds the bytes, as with archived A1 reviews. |
+| `checked_head` | 40-hex, 64-hex or null | Reviewer and verifier rows only: the commit (40-hex Git SHA) or manifest (64-hex SHA-256 digest) the check saw (F7). |
+| `checked_sha256` | 64-hex or null | Reviewer and verifier rows only: the page bytes that check saw. This is the page blob at `checked_head`, a KubeDojo receipt's `page_digest`, or an A1 manifest's lesson pin. When no record binds the bytes (as with archived A1 reviews or gone head objects), `checked_sha256` is `null` and `checked_unknown_reason` explains why (F8). |
+| `checked_unknown_reason` | string, only when `role` is `reviewer` or `verifier` and `checked_sha256` is null | Typed reason for unknown checked bytes, kept separate from `unknown_reason` (which applies only when `model` is null, F8): `not_recorded`, `object_unavailable`, `manifest_unavailable`. |
 | `evidence` | object | A typed reference, one of the kinds below. |
 
 `evidence` is a typed, public-safe reference with one of four kinds:
@@ -176,8 +177,10 @@ Two sources live outside Git and change without any commit:
 - the publications ledger, which can gain a late import after a failed publication.
 
 Sync walks these by their own watermark: the database's `attempts.seq` and the ledger's line
-offset. The newest value read is stored in `credits/summary.json` and maps each new record to
-its pages through the manifest pin or the PR it names.
+offset. Watermarks are host-local sync state stored outside the product repository (under
+`batch_state/credits/<repo>.watermarks.json`, never in `credits/summary.json`, F9) so that
+`credits/summary.json` remains a pure, offline-recomputable projection of the committed row files.
+Each new off-Git record maps to its pages through the manifest pin or the PR it names.
 
 For each merged PR or new record and each page it affects, sync derives:
 
@@ -200,7 +203,7 @@ For each merged PR or new record and each page it affects, sync derives:
    Each row records the verdict's head as `checked_head`, and the page blob at that head as
    `checked_sha256`. Intermediate heads stay readable through `refs/pull/<n>/head` and the GitHub
    contents API. When the head's objects are gone, `checked_sha256` is `null` with
-   `unknown_reason: not_recorded`, and the row never counts as a check of the current version.
+   `checked_unknown_reason: not_recorded`, and the row never counts as a check of the current version.
 3. **Verifier rows,** per surface:
    - KubeDojo pages: from the page's row in `docs/content-upgrade/page-reviews.json` at the merged
      commit: `source_acceptance.verifier` and `source_acceptance.editorial.reviewer`. Their
@@ -231,7 +234,6 @@ the reduction lives once, in machinery:
 
 ```json
 {"schema": "page_credits_summary.v1",
- "watermarks": {"findings_db/a1": 0, "verdict_ledger": 0},
  "pages": {"daily-pack/ztt-module-0.1": {"writer": "gpt-6.2-sol", "revisers": ["claude-opus-5-5"],
    "checkers": ["gpt-6.2-sol"], "incomplete": false, "page_sha256": "<hex>"}}}
 ```
@@ -304,7 +306,7 @@ commit author names or `Co-Authored-By` trailers.
 | KubeDojo pages | Each historical revision of the page's ledger row (`git log -p` of `page-reviews.json`) gives `source_acceptance.author` as a reviser and `verifier` and `editorial.reviewer` as verifiers, for that round, with `checked_sha256` set to that revision's `page_digest`. PR review comments give reviewer and author rows, and they exist on 40 of the 42 pages' PRs. Pages created before task records existed get no writer row. | Reviser named on 42 of 42 accepted pages, and checker of the current version on 42 of 42; writer on 0 of 42 ("Original version: author not recorded"). |
 | Daily Dojo packs | PR comments of the PR that added the current pack file (writer) and of every later PR (revisers, reviewers). | Writer, reviser (when revised) and checker of the current version on 34 of 34 packs. |
 | A1 rebuild lessons | None needed: lessons are not on `main` yet. The first landing is credited by the normal sync from `lesson-<n>.writer.yaml`, the findings database and the PR verdicts. | 0 lessons today; 42 lessons locked in 9 module plans. |
-| A1 previous edition (`/a1-v1/`) | `archived_dispatch`: the 2026-04-08 archive under `curriculum/l2-uk-en/_archive/a1-backup-2026-04-08/orchestration/<slug>/dispatch/*-meta.json`. Rows are written as follows:<br>• Successful `write` phases give the writer only when every successful write for the slug is by one model. The metadata names no output digest, so several models give `ambiguous_record`.<br>• `write-fix` and `section-rewrite` give revisers.<br>• `review` gives verifiers with `checked_sha256: null`. They checked an archived draft, not the published bytes, so they never show as "Checked by".<br>• Later PR comments give revisers and reviewers.<br>• PRs with no recorded verdict set `incomplete`. | Writer on 51 of 55 once the catalog resolves `claude-opus-4-6` (0 today), and `ambiguous_record` on 4. Reviser after the archive on 52 of 55. Checker of the current version on 52 of 55. Every page is `incomplete`. |
+| A1 previous edition (`/a1-v1/`) | `archived_dispatch`: the 2026-04-08 archive under `curriculum/l2-uk-en/_archive/a1-backup-2026-04-08/orchestration/<slug>/dispatch/*-meta.json`. Rows are written as follows:<br>• Successful `write` phases give the writer only when every successful write for the slug is by one model. The metadata names no output digest, so several models give `ambiguous_record`.<br>• `write-fix` and `section-rewrite` give revisers.<br>• `review` gives verifiers with `checked_sha256: null` and `checked_unknown_reason: not_recorded`. They checked an archived draft, not the published bytes, so they never show as "Checked by".<br>• Later PR comments give revisers and reviewers.<br>• PRs with no recorded verdict set `incomplete`. | Writer on 51 of 55 once the catalog resolves `claude-opus-4-6` (0 today), and `ambiguous_record` on 4. Reviser after the archive on 52 of 55. Checker of the current version on 52 of 55. Every page is `incomplete`. |
 
 ## 7. Monitor read
 

@@ -60,6 +60,10 @@
 # learner payloads). A checkout that cannot be matched, or that carries the
 # curriculum marker, keeps both Learn Ukrainian files and refuses without them.
 #
+# `credits_map` (optional) declares the product's credits surface map path relative to
+# its checkout (for example `credits/surfaces.v1.json`). A row without `credits_map` has
+# no credits configured (`credits_not_configured`).
+#
 # Dual-slug transfer bridge (PLAN NEW-ORG-1122 A01):
 # - `alternate_github` (optional, owner/name) names the one exact alternate slug
 #   for a planned or completed transfer. Both `github` and `alternate_github`
@@ -108,6 +112,7 @@ repos:
     default: true
     sources_server: .mcp/servers/sources/server.py
     admission_policy: scripts/curriculum/admission_policy.v1.json
+    credits_map: credits/surfaces.v1.json
     release_issue: agentic-machinery/machinery#1705
     monitor: {key: lu, name: Learn Ukrainian, accent: "#e7ac32", sources: [owner_waits, journal], order: 20}
   infra-private:
@@ -167,6 +172,7 @@ repos:
     # Ignored registry in the repository's primary checkout, written by the dispatcher for every worktree
     # it creates or removes (kube-dojo docs/ops/workspace-hygiene.md); a path relative to that checkout.
     worktree_registry: .agent/workspace-hygiene.json
+    credits_map: credits/surfaces.v1.json
   kubedojo-labs:
     github: kube-dojo/kubedojo-labs
     local_name: kubedojo-labs

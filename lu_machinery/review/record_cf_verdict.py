@@ -1200,6 +1200,30 @@ def _placed_author_task(task_id: str) -> dict | None:
     return _PLACED_SCOPES[key]
 
 
+def attribute_commit_authors(
+    entry: dict[str, Any],
+    *,
+    repository: str,
+    task_root: Path,
+    base_sha: Callable[[], str],
+    checkout: Path | None = None,
+    unknown_history: Iterable[str] = (),
+    app_bot_login: Callable[[str], str | None] | None = None,
+    range_shas: frozenset[str] = frozenset(),
+) -> tuple[CommitAttribution, ...]:
+    """Public per-commit author attribution shared with the credits writer (#2336)."""
+    return _attribute_commit_authors(
+        entry,
+        repository=repository,
+        task_root=task_root,
+        base_sha=base_sha,
+        checkout=checkout,
+        unknown_history=unknown_history,
+        app_bot_login=app_bot_login,
+        range_shas=range_shas,
+    )
+
+
 def _attribute_commit_authors(
     entry: dict[str, Any],
     *,
@@ -3862,6 +3886,50 @@ def _post_comment(repository: str, number: int, comment: str, login: str) -> dic
     return readback
 
 
+_COMMENT_AUTHORED_BY = re.compile(r"(?m)^Authored by:\s*(.+?)\s*$")
+
+
+def _comment_author_models(body: str) -> list[str] | None:
+    """Extract distinct author model tokens from the trusted prefix of a verdict comment."""
+    prefix = body.split("<details>", 1)[0]
+    match = _COMMENT_AUTHORED_BY.search(prefix)
+    if match is None:
+        return None
+    models = list(dict.fromkeys(part.strip() for part in match.group(1).split(",") if part.strip()))
+    return models or None
+
+
+def _optional_publication_model(raw: object) -> str | None:
+    """Normalize an optional model token for ``publications.jsonl`` without ever rejecting a verdict."""
+    from lu_machinery.api import model_stats_rows
+    from lu_machinery.review.model_catalog import canonical_model_id
+
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    normalized = canonical_model_id(text) or text
+    return normalized if model_stats_rows._publication_model_ok(normalized) else None
+
+
+def _optional_publication_author_models(body: object) -> list[str] | None:
+    """Normalize comment author models for ``publications.jsonl``; omit if any token cannot fit."""
+    from lu_machinery.api import model_stats_rows
+
+    raw_models = _comment_author_models(body) if isinstance(body, str) else None
+    if not raw_models:
+        return None
+    normalized: list[str] = []
+    for item in raw_models:
+        token = _optional_publication_model(item)
+        if token is None:
+            return None
+        if token not in normalized:
+            normalized.append(token)
+    return normalized if normalized and model_stats_rows._publication_author_models_ok(normalized) else None
+
+
 def publication_of(
     repository: str, number: int, comment: Mapping[str, Any], *, fleet_repo_selector: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
@@ -3882,11 +3950,16 @@ def publication_of(
     if is_second_review(marker) or not reviews_of_record(marker["model"], recorded=True):
         return None, "not a reviewer of record"
     verdict = integration_sweep.VERDICT_ALIASES.get(marker["verdict"], marker["verdict"])
+    reviewer_model = _optional_publication_model(marker.get("model"))
+    raw_family = marker.get("family")
+    reviewer_family = raw_family if model_stats_rows._publication_family_ok(raw_family) else None
+    author_models = _optional_publication_author_models(body)
     try:
         entry = model_stats_rows.publication(
             task_id=marker["task"], repository=repository, pr=number, head=marker["sha"], verdict=verdict,
             published_at=comment.get("created_at"), fleet_repo_selector=fleet_repo_selector,
-            effort=marker.get("effort"),
+            effort=marker.get("effort"), reviewer_model=reviewer_model,
+            reviewer_family=reviewer_family, author_models=author_models,
         )
     except ValueError:
         return None, "malformed field"

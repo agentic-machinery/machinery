@@ -1071,3 +1071,34 @@ def test_warm_recipient_roster_follows_packaged_assignments_override(
     assert authority._load_roster() == (fresh, True)
     path.unlink()
     assert authority._load_roster() == (original, True)
+
+
+def test_fleet_repos_credits_map_schema_validation(tmp_path: Path) -> None:
+    """Defect class: fleet_repos.yaml accepts an absolute or traversal credits_map path instead of failing closed."""
+    from lu_machinery.config_layer.schemas import _validate_fleet_repos
+
+    valid = {
+        "version": 1,
+        "repos": {
+            "demo": {
+                "github": "example/demo",
+                "local_name": "demo",
+                "credits_map": "credits/surfaces.v1.json",
+            }
+        },
+    }
+    _validate_fleet_repos(valid, tmp_path / "fleet_repos.yaml")
+
+    for bad_path in ("/etc/passwd", "../credits/surfaces.v1.json", "credits\\surfaces.v1.json", ""):
+        bad = {
+            "version": 1,
+            "repos": {
+                "demo": {
+                    "github": "example/demo",
+                    "local_name": "demo",
+                    "credits_map": bad_path,
+                }
+            },
+        }
+        with pytest.raises(ConfigOverrideError, match=r"repos\.demo\.credits_map"):
+            _validate_fleet_repos(bad, tmp_path / "fleet_repos.yaml")

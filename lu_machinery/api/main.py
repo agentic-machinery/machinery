@@ -74,6 +74,7 @@ from .comms_prometheus import CommsCollector
 from .comms_router import refresh_panel_metrics_periodically, warm_panel_metrics
 from .comms_router import router as comms_router
 from .coordination_router import router as coordination_router
+from .credits_router import router as credits_router
 from .cto_retros_router import router as cto_retros_router
 from .delegate_router import router as delegate_router
 from .docs_router import router as docs_router
@@ -2689,6 +2690,7 @@ def create_app(
     factory_app.include_router(model_stats_router, prefix="/api/fleet/model-stats", tags=["fleet"])
     factory_app.include_router(session_streams_router, prefix="/api/session-streams", tags=["session-streams"])
     factory_app.include_router(coordination_router, prefix="/api/coordination")
+    factory_app.include_router(credits_router, prefix="/api/credits", tags=["credits"])
     factory_app.include_router(cto_retros_router, prefix="/api/cto/retros", tags=["cto"])
     factory_app.include_router(ai_accounts_router, tags=["ai-accounts"])
     factory_app.include_router(cluster_router, prefix="/api/cluster", tags=["cluster"])
