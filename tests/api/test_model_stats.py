@@ -7136,3 +7136,41 @@ console.log(JSON.stringify({labels, rendered}));
         if "_" in code:
             assert code not in entry["table"], (code, entry["table"])
             assert code not in entry["answer"], (code, entry["answer"])
+
+
+def test_collector_public_metrics_never_inherit_private_rows_from_trusted_flight(tmp_path, monkeypatch):
+    """Catch mixing trusted and public rows, including a formerly public repository."""
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+
+    state, tasks = _state(tmp_path)
+    registry = {
+        "open": FleetRepo("open", "org/open", "open", "public-product"),
+        "closed": FleetRepo("closed", "org/closed", "closed", "private-product"),
+    }
+    monkeypatch.setattr(stats, "fleet_catalog", lambda: registry)
+    for repo, model in (("open", "gpt-6.2-sol"), ("closed", "gpt-6.3-astra")):
+        record = _record(tasks, repo, model=model, repo=repo, repository=f"org/{repo}")
+        row = rows.summary_row(tasks / f"{repo}.json", record)
+        assert row
+        rows.append_row(state, {**row, "repo": repo, "repository": f"org/{repo}", "visibility": "public"})
+
+    reads = 0
+    original = rows._read_rows
+
+    def counted(directory):
+        nonlocal reads
+        reads += 1
+        return original(directory)
+
+    monkeypatch.setattr(rows, "_read_rows", counted)
+
+    def models(public):
+        payload = stats.collect(state, tmp_path, NOW, landing=stats.Landing(), public_only=public)
+        return {model["model"] for model in payload["windows"]["7d"]["models"]}
+
+    with CollectorTaskBatch(CollectorTaskIndex(tasks, dict)).use():
+        assert len(rows.read_rows(state)[0]) == 2
+        assert models(False) == {"gpt-6.2-sol", "gpt-6.3-astra"}
+        assert reads == 1
+        assert models(True) == {"gpt-6.2-sol"}
+        assert reads == 2

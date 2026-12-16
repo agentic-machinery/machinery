@@ -50,7 +50,7 @@ from lu_machinery.agent_runtime.failure_codes import RUNTIME_FAILURE_CODES
 from lu_machinery.agent_runtime.usage import _iter_usage_records as _iter_usage_file_records
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import machinery_path
-from lu_machinery.common.task_store_paths import read_cached_task_record
+from lu_machinery.common.task_store_paths import collector_task_batch, read_monitor_task
 from lu_machinery.config_layer import PACKAGED_SOURCE, config_cache_key
 from lu_machinery.config_layer.agent_defaults import AGENT_DEFAULTS_CONFIG, load_agent_defaults_resolution
 from lu_machinery.control_plane.storage import Authority, ControlPlaneError, StoreId, resolve_authority
@@ -1174,6 +1174,12 @@ def _routing_listing(tasks_dir: Path) -> tuple[list[Path], str | None]:
 def _routing_store_fault(tasks_dir: Path) -> str | None:
     """Fast per-request readability probe for the task store."""
     try:
+        batch = collector_task_batch(tasks_dir)
+        if batch is not None:
+            error = batch.directories()[tasks_dir].failures.get(tasks_dir)
+            if error is not None:
+                raise error
+            return None
         with os.scandir(tasks_dir) as entries:
             next(entries, None)
         return None
@@ -1193,9 +1199,19 @@ def routing_decisions(ctx: MonitorContext | None = None) -> dict[str, Any]:
     """
     now = datetime.now(UTC)
     tasks_dir = delegate_api._tasks_dir(resolve_context(ctx))
-    candidates, fault = _routing_listing(tasks_dir)
-    if fault is not None:
-        return {"status": "unknown", "reason": fault, "as_of": _routing_iso_z(now)}
+    batch = collector_task_batch(tasks_dir)
+    listing = batch.directories()[tasks_dir] if batch is not None else None
+    unreadable = 0
+    if listing is None:
+        candidates, fault = _routing_listing(tasks_dir)
+        if fault is not None:
+            return {"status": "unknown", "reason": fault, "as_of": _routing_iso_z(now)}
+    else:
+        if error := listing.failures.get(tasks_dir):
+            reason = "task_records_missing" if isinstance(error, FileNotFoundError) else "task_records_unreadable"
+            return {"status": "unknown", "reason": reason, "as_of": _routing_iso_z(now)}
+        candidates = list(listing.files)
+        unreadable = len(listing.failures)
     cutoff = now.timestamp() - ROUTING_WINDOW_S
     try:
         repos: Mapping[str, Any] | None = emit.load_fleet_repos()  # once per scan, not per record
@@ -1206,16 +1222,15 @@ def routing_decisions(ctx: MonitorContext | None = None) -> dict[str, Any]:
     except Exception:
         monitor = None
     rows: list[dict[str, Any]] = []
-    unreadable = 0
     for path in candidates:
         try:
             try:
-                written = path.stat().st_mtime
+                written = (listing.files[path].info if listing is not None else path.stat()).st_mtime
             except FileNotFoundError:
                 continue  # archived or removed since the listing: no longer a hot record
             if written < cutoff:
                 continue
-            record = read_cached_task_record(path, tasks_dir=tasks_dir, display_unknown_schema=True, retain=False)
+            record = read_monitor_task(path, tasks_dir=tasks_dir, display_unknown_schema=True, retain=False)
             if record is None:
                 continue  # a foreign file in the store, not a task record
             row = _routing_decision(record, now=now, repos=repos, monitor=monitor)

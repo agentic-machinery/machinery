@@ -61,7 +61,7 @@ from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_SUBSCRIPTION_ACCO
 from lu_machinery.api.opsec_scan import scan_text
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.git_credentials import _is_valid_slug as _is_selector_slug
-from lu_machinery.common.task_store_paths import read_cached_task_record, tasks_dir
+from lu_machinery.common.task_store_paths import collector_task_batch, read_cached_task_record, tasks_dir
 from lu_machinery.config_layer.loader import config_cache_key
 from lu_machinery.dispatcher.admission import review_typed
 from lu_machinery.dispatcher.types import NEVER_STARTED, StartRefusal
@@ -2515,8 +2515,21 @@ def _well_formed(row: Mapping[str, Any], *, check_sample_visibility: bool = True
     ))
 
 
-def read_rows(batch_state_dir: Path) -> tuple[list[dict[str, Any]], Counter[str]]:
+def read_rows(batch_state_dir: Path, *, independent: bool = False) -> tuple[list[dict[str, Any]], Counter[str]]:
     """Every task's latest row (a later line of a task id supersedes an earlier one), and read counts."""
+    batch = collector_task_batch(batch_state_dir / "tasks")
+    if batch is None or independent:
+        # Public metrics always read independently and re-authorize the latest
+        # version of each row. Never hand a public caller the trusted flight.
+        return _read_rows(batch_state_dir)
+    with pinned_catalog_reading():
+        public, slugs, default = _fleet_repo_visibility()
+        key = ("trusted-model-rows", public, frozenset(slugs.items()), default, _public_data_classes())
+        rows, counts = batch.once(key, lambda: _read_rows(batch_state_dir), timeout=40)
+        return rows.copy(), counts.copy()
+
+
+def _read_rows(batch_state_dir: Path) -> tuple[list[dict[str, Any]], Counter[str]]:
     counts: Counter[str] = Counter()
     latest: dict[str, dict[str, Any]] = {}
     try:

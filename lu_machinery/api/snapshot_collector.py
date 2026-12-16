@@ -88,7 +88,11 @@ from lu_machinery.api.state_helpers import (
     reports_failure,
 )
 from lu_machinery.common import json_depth
+from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex, collector_task_batch
+from lu_machinery.fleet.prepaid_status import CREDIT_POOL_ACCOUNTS
+from lu_machinery.orchestration.dispatch_admission import NEVER_STARTED_LAUNCH_FIELDS
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos
+from lu_machinery.orchestration.task_record_store import REVIEW_TASK_FLAG_FIELDS
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +108,62 @@ _MILESTONES_HISTORY_TIMEOUT_S = max(90.0, milestones_router.HISTORY_REPOSITORY_T
 _STALE_HEARTBEAT_S = 180.0
 _CHECKPOINT_EVERY_CYCLES = 10
 _EMBEDDED_BACKOFF_S: tuple[float, ...] = (1.0, 2.0, 5.0, 15.0, 30.0)
+
+# Only fields used by worker and Git summaries, lane health, routing and
+# prepaid meters survive the parse. In particular options can contain a whole
+# command, and neither its text nor its other arguments belong in the index.
+_TASK_FIELDS = (
+    "schema_version", "task_id", "agent", "model", "effort", "status", "pid", "started_at", "finished_at",
+    "duration_s", "returncode", "run_nonce", "cli_version", "substitution", "requested_selector",
+    "observed_model", "observed_model_source", "observed_model_provenance", "identity_state", "model_identity",
+    "head_sha", "remote_head_sha", "push_state", "commits_ahead", "worktree_dirty_on_exit", "delivery_pr",
+    "worktree_branch", "publish_branch", "worktree_path",
+    "repo", "repository", "repository_id", "ticket", "ticket_source_private", "data_class", "mode", "provider",
+    "claude_account", "codex_account", "agy_account", "claude_account_source", "parent_task_id",
+    "research_role", "requested_task_id", "never_started_reason", "refusal_reason", "provider_terminal_failure",
+    "provider_terminal_status", "provider_terminal_error_code", "provider_terminal_error", "error", "stderr_excerpt",
+    "resolved_model", "resolved_model_known", "review_language_lane", "language_lane", "research_task_family",
+    "task_family", *REVIEW_TASK_FLAG_FIELDS,
+)
+_LIVE_FIELDS = (
+    "owned_paths", "owned_path_grants", "server", "placement", "harness", "epic", "admission_hold",
+    "worktree_prep", "process_start", "worker_identity",
+)
+_NESTED_FIELDS = {
+    "options": ("repo", "repository", "repository_id", "data_class"),
+    "dor_preflight": ("issues", "issue_repositories"),
+    "account_choice": ("source", "default_source"),
+    "admission": (
+        "admitted", "forced", "meter", "meter_defer", "live_write_workers", "max_live_write_workers",
+        "orchestrator_cap_refused", "min_mem_available_gib", "mem_available_gib", "load_per_cpu",
+        "max_load_per_cpu", "pool_check_skipped", "pool_committed_gib", "pool_nonreclaimable_gib",
+        "worker_mem_reserve_gib", "pool_limit_gib", "test_slot_queue_depth", "max_test_slot_queue",
+        "test_slot_queue_skipped", "disk_refused", "disk_check_skipped", "disk_used_percent",
+    ),
+}
+
+
+def _project_task(record: dict[str, Any]) -> dict[str, Any]:
+    result = {key: record[key] for key in _TASK_FIELDS if key in record}
+    if record.get("never_started_reason") is not None:
+        # Refusal classification distinguishes a supervisor launch from a
+        # pre-launch refusal even when no worker PID was ever recorded.
+        result.update((key, record[key]) for key in NEVER_STARTED_LAUNCH_FIELDS if key in record)
+    if record.get("status") in ("running", "spawning"):
+        result.update((key, record[key]) for key in _LIVE_FIELDS if key in record)
+    for key, fields in _NESTED_FIELDS.items():
+        value = record.get(key)
+        if isinstance(value, dict):
+            result[key] = {field: value[field] for field in fields if field in value}
+    agent = record.get("agent")
+    pools = CREDIT_POOL_ACCOUNTS.get(agent, {}) if isinstance(agent, str) else {}
+    account = record.get(f"{agent}_account") if pools else None
+    if (agent == "opencode" or record.get("provider_terminal_error_code")
+            or (isinstance(account, str) and any(account in labels for labels in pools.values()))):
+        for key in ("usage", "step_usage"):
+            if key in record:
+                result[key] = record[key]
+    return result
 
 
 def _capture_visibility_evidence_epoch(ctx: MonitorContext) -> float | None:
@@ -276,6 +336,7 @@ class SnapshotCollector:
         self._last_write_error: str | None = None
         self._last_heartbeat_at = 0.0
         self._proc = psutil.Process()
+        self._task_index = CollectorTaskIndex(ctx.roots.batch_state_dir / "tasks", _project_task)
 
     def _ensure_app(self) -> ASGIApp:
         if self._app is None:
@@ -627,6 +688,13 @@ class SnapshotCollector:
         trusted = not spec.key.endswith(":public")
         return await invoke_asgi_get(app, spec.request_target, trusted=trusted)
 
+    def _task_observed_at(self, started_epoch: float) -> float:
+        """Charge task-backed views for time since the shared scan, even across startup waves."""
+        batch = collector_task_batch(self._task_index.root)
+        if batch is None or batch.started_at is None:
+            return started_epoch
+        return min(started_epoch, batch.started_at)
+
     async def collect_one(self, spec: SnapshotSpec) -> bool:
         """Collect and persist a single ``SnapshotSpec``. Returns True on a good write."""
         if spec.key in self._in_flight:
@@ -675,6 +743,11 @@ class SnapshotCollector:
             observed_at = parse_observed_at_epoch(parsed)
             content_type = _header_ci(headers, "content-type") or "application/json"
             collected_at = started_epoch
+            if spec.key.startswith((
+                "delegate:", "fleet:workers", "runtime:routing", "routing-budget:", "ai-accounts:",
+                "worktrees", "git:pull-requests", "orient:", "monitor:brief:",
+            )):
+                collected_at = self._task_observed_at(started_epoch)
             if spec.key.startswith("telemetry:") and not spec.key.endswith(":public"):
                 wave_loaded = telemetry_router.wave_read_loaded_at()
                 if wave_loaded is not None:
@@ -777,7 +850,7 @@ class SnapshotCollector:
                     status_code=200,
                     content_type=CONTENT_TYPE_PLAIN_0_0_4,
                     body=body,
-                    collected_at=started_epoch,
+                    collected_at=self._task_observed_at(started_epoch),
                     stale_after_s=METRICS_SNAPSHOT_STALE_AFTER_S,
                     unavailable=False,
                     headers={"Cache-Control": "no-store"},
@@ -843,6 +916,10 @@ class SnapshotCollector:
 
     async def run_once(self) -> dict[str, bool]:
         """Run one full ordered pass across configured waves, maintenance, and metrics."""
+        with CollectorTaskBatch(self._task_index).use():
+            return await self._run_pass()
+
+    async def _run_pass(self) -> dict[str, bool]:
         self.writer.open()
         self._emit_heartbeat(force=True)
         results: dict[str, bool] = {}
@@ -888,14 +965,17 @@ class SnapshotCollector:
         self._emit_heartbeat(force=True)
         hb_task = asyncio.create_task(self._heartbeat_loop(stop_event), name="snapshot-collector-heartbeat")
         started_periodic = False
+        initial = CollectorTaskBatch(self._task_index)
         if self._job_runner is None:
             with suppress(Exception):
-                codexbar_usage.start_periodic_refresh(run_immediately=True)
+                codexbar_usage.start_periodic_refresh(run_immediately=True, task_batch=initial)
                 started_periodic = True
         try:
             # First pass runs waves in order so composite views see warm prerequisites,
             # and seeds each phase's next-due deadline from its own monotonic start.
-            await self.run_once()
+            with initial.use():
+                await self._run_pass()
+            del initial
 
             sem = asyncio.Semaphore(self.concurrency)
             wave_in_flight: set[int] = set()
@@ -933,22 +1013,23 @@ class SnapshotCollector:
                     and spec.key not in self._in_flight
                     and spec.wave not in wave_in_flight
                 ]
-                if due_specs:
-                    for wave in sorted({spec.wave for spec in due_specs}):
-                        batch = [spec for spec in due_specs if spec.wave == wave]
-                        for spec in batch:
-                            self._next_due[spec.key] = now + spec.interval_s
-                        wave_in_flight.add(wave)
-                        self._spawn_bg(_run_wave_batch(wave, batch))
-                if self._job_runner is None and self._next_host_load_due <= now:
-                    self._next_host_load_due = now + _HOST_LOAD_INTERVAL_S
-                    self._spawn_bg(self._run_host_load_sample())
-                if self._job_runner is None and self._next_repo_leftovers_due <= now:
-                    self._next_repo_leftovers_due = now + _REPO_LEFTOVERS_INTERVAL_S
-                    self._spawn_bg(self._run_repo_leftovers_refresh())
-                if self.include_metrics and self._next_metrics_due <= now and METRICS_PUBLIC_KEY not in self._in_flight:
-                    self._next_metrics_due = now + _METRICS_INTERVAL_S
-                    self._spawn_bg(self.collect_metrics())
+                with CollectorTaskBatch(self._task_index).use():
+                    if due_specs:
+                        for wave in sorted({spec.wave for spec in due_specs}):
+                            batch = [spec for spec in due_specs if spec.wave == wave]
+                            for spec in batch:
+                                self._next_due[spec.key] = now + spec.interval_s
+                            wave_in_flight.add(wave)
+                            self._spawn_bg(_run_wave_batch(wave, batch))
+                    if self._job_runner is None and self._next_host_load_due <= now:
+                        self._next_host_load_due = now + _HOST_LOAD_INTERVAL_S
+                        self._spawn_bg(self._run_host_load_sample())
+                    if self._job_runner is None and self._next_repo_leftovers_due <= now:
+                        self._next_repo_leftovers_due = now + _REPO_LEFTOVERS_INTERVAL_S
+                        self._spawn_bg(self._run_repo_leftovers_refresh())
+                    if self.include_metrics and self._next_metrics_due <= now and METRICS_PUBLIC_KEY not in self._in_flight:
+                        self._next_metrics_due = now + _METRICS_INTERVAL_S
+                        self._spawn_bg(self.collect_metrics())
 
                 # Sleep until the earliest due job (bounded to 1 s so shutdown stays snappy).
                 next_times = [t for k, t in self._next_due.items() if k not in self._in_flight]
@@ -1119,8 +1200,6 @@ async def _run_cli(args: argparse.Namespace) -> int:
         with suppress(NotImplementedError, RuntimeError):
             loop.add_signal_handler(sig, stop_event.set)
 
-    if not args.once:
-        codexbar_usage.start_periodic_refresh(run_immediately=True)
     try:
         if args.once:
             await collector.run_once()
@@ -1128,8 +1207,6 @@ async def _run_cli(args: argparse.Namespace) -> int:
             await collector.run_forever(stop_event=stop_event)
         return 0
     finally:
-        if not args.once:
-            codexbar_usage.stop_periodic_refresh()
         collector.close()
         await ctx.runtime.close_resources()
 

@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from lu_machinery.common import json_depth
+from lu_machinery.common.task_store_paths import NonRegularTaskFile, collector_task_batch
 
 # Deepest JSON this module reads (json_depth): dispatcher task records.
 _JSON_MAX_DEPTH = 128
@@ -545,6 +546,20 @@ def _scan_task_records(
     with _FOREIGN_LOCK:
         _SCAN_DEPTH += 1
     try:
+        batch = collector_task_batch(tasks_dir)
+        if batch is not None:
+            # The collector pins the stat and the corresponding parsed row together.
+            # Ordinary scans (including admission) still stat each path as reached.
+            for directory, listing in batch.directories().items():
+                if directory != tasks_dir and not include_archive:
+                    continue
+                if on_error is not None:
+                    for path, error in listing.failures.items():
+                        if report_non_regular or not isinstance(error, NonRegularTaskFile):
+                            on_error(path, error)
+                for path, version in listing.files.items():
+                    yield path, version.info if with_stat else None
+            return
         directories = [tasks_dir, tasks_dir / ARCHIVE_DIR_NAME] if include_archive else [tasks_dir]
         for directory in directories:
             try:

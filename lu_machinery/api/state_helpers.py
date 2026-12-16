@@ -36,6 +36,8 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from fastapi import HTTPException, Response
 
+from lu_machinery.common.task_store_paths import bind_collector_batch
+
 from .panel_values import snapshot_headers
 from .resilience import planned_wait
 
@@ -459,7 +461,7 @@ def schedule_cache_refresh(
         if key in _refresh_keys:
             return
         _refresh_keys.add(key)
-    threading.Thread(target=_run, name="status-cache-refresh", daemon=True).start()
+    threading.Thread(target=bind_collector_batch(_run), name="status-cache-refresh", daemon=True).start()
 
 
 # Stale-while-revalidate refreshes wait their turn on two shared threads. A page
@@ -489,7 +491,7 @@ def _queue_swr_refresh(key: str, ttl: float, compute: Callable[[], object]) -> N
         if key in _swr_refresh_keys:
             return
         _swr_refresh_keys.add(key)
-    _swr_refresh_executor.submit(_run)
+    _swr_refresh_executor.submit(bind_collector_batch(_run))
 
 
 class _Unstorable(Exception):
@@ -642,7 +644,7 @@ def cache_get_or_refresh(key: str, ttl: float, compute: Callable[[], object], *,
             with suppress(Exception):
                 _finish_flight(key, fut, compute)
 
-        threading.Thread(target=_lead, name="status-cache-refresh", daemon=True).start()
+        threading.Thread(target=bind_collector_batch(_lead), name="status-cache-refresh", daemon=True).start()
     try:
         with planned_wait():
             return fut.result(timeout=wait_s), 0.0

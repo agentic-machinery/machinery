@@ -1080,11 +1080,6 @@
     {
       "path": "lu_machinery/api/state_router.py",
       "code": "arg-type",
-      "message": "Argument \"transport\" to \"compute_routing_budget\" has incompatible type \"str\"; expected \"Literal['acp', 'dispatch']\""
-    },
-    {
-      "path": "lu_machinery/api/state_router.py",
-      "code": "arg-type",
       "message": "Argument 1 to \"get\" of \"dict\" has incompatible type \"Any | None\"; expected \"bool\""
     },
     {

@@ -25,7 +25,7 @@ from lu_machinery.agent_identity import normalize_seat, seat_read_aliases
 from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_POOLS, DEFAULT_AGY_ACCOUNT, agy_account_of_record
 from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_API_KEY_ACCOUNT_LABELS, DEFAULT_CLAUDE_ACCOUNT
 from lu_machinery.api.lane_health_redaction import REDACTION_PLACEHOLDER_RE, redact_lane_health_diagnostics
-from lu_machinery.common.task_store_paths import read_cached_task_record
+from lu_machinery.common.task_store_paths import collector_task_batch, read_monitor_task
 from lu_machinery.dispatcher import pool_selector, store
 from lu_machinery.dispatcher.types import ClaudeProviderRefusal
 from lu_machinery.fleet.claude_account_lane import account_from_record
@@ -222,10 +222,13 @@ def _credit_failure(record: dict[str, Any], path: Path) -> bool:
 def exhausted_claude_accounts(root: Path, now: datetime) -> set[str]:
     """Keep billing evidence beyond the spawn window using the existing terminal index."""
     failed: dict[str, datetime] = {}
-    for path, record in iter_terminal_status_records(
-        root, statuses=frozenset({"failed", "rate_limited"}), include_archive=True,
+    statuses = frozenset({"failed", "rate_limited"})
+    batch = collector_task_batch(root)
+    failures = batch.matching(statuses, archive=True) if batch is not None else iter_terminal_status_records(
+        root, statuses=statuses, include_archive=True,
         match_metadata=lambda _, agent, provider, label, *_rest: agent == "claude" and label in CLAUDE_API_KEY_ACCOUNT_LABELS,
-    ):
+    )
+    for path, record in failures:
         at = pool_selector.timestamp(record.get("finished_at") or record.get("started_at"))
         if at and at <= now and _credit_failure(record, path):
             label = record["claude_account"]
@@ -252,7 +255,7 @@ def exhausted_claude_accounts(root: Path, now: datetime) -> set[str]:
         if stat and stat.st_mtime < min(failed.values()).timestamp():
             continue
         try:
-            task = read_cached_task_record(path, tasks_dir=root, retain=False)
+            task = read_monitor_task(path, tasks_dir=root, retain=False)
         except (OSError, ValueError):
             continue
         if (not task or task.get("agent") != "claude" or task.get("status") != "done"
@@ -362,10 +365,16 @@ def scan_lane_health(
     try:
         # The shared iterator omits unavailable directories. Probe readability
         # first so a failed scan cannot be reported as observed idle/healthy.
-        for directory in (tasks_path, tasks_path / ARCHIVE_DIR_NAME):
-            if directory == tasks_path or directory.exists():
-                with os.scandir(directory):
-                    pass
+        batch = collector_task_batch(tasks_path)
+        if batch is not None:
+            for directory, listing in batch.directories().items():
+                if directory in listing.failures:
+                    raise OSError("task directory unreadable")
+        else:
+            for directory in (tasks_path, tasks_path / ARCHIVE_DIR_NAME):
+                if directory == tasks_path or directory.exists():
+                    with os.scandir(directory):
+                        pass
         for exhausted_label in exhausted_claude_accounts(tasks_path, now):
             health_data[f"claude:{exhausted_label}"] = {"healthy": False, "reason": "credit_exhausted"}
         for entry, listed in iter_task_record_stats(tasks_path, include_archive=True):
@@ -376,7 +385,7 @@ def scan_lane_health(
                 if stat.st_mtime < cutoff_timestamp:
                     continue
 
-                record = read_cached_task_record(entry, tasks_dir=tasks_path, retain=False)
+                record = read_monitor_task(entry, tasks_dir=tasks_path, retain=False)
 
                 if not isinstance(record, dict):
                     continue

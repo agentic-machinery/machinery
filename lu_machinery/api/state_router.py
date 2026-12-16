@@ -59,7 +59,7 @@ from lu_machinery.agent_runtime.usage import (
 )
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import machinery_path, product_root, state_root
-from lu_machinery.common.task_store_paths import read_cached_task_record
+from lu_machinery.common.task_store_paths import collector_task_batch, read_monitor_task
 from lu_machinery.config_layer.loader import ConfigLayerError, read_runtime_yaml
 from lu_machinery.dispatcher import pool_pace as dispatch_pace
 from lu_machinery.fleet import capacity_pick, credit_lane, prepaid_status
@@ -482,8 +482,16 @@ def _in_flight_by_agent(
             # The indexed collector treats a missing directory as empty. Check
             # observability first so an unreadable plane remains unknown here.
             try:
-                with os.scandir(tasks_dir):
-                    pass
+                batch = collector_task_batch(tasks_dir)
+                if batch is not None:
+                    error = batch.directories()[tasks_dir].failures.get(tasks_dir)
+                    if isinstance(error, FileNotFoundError):
+                        raise FileNotFoundError(tasks_dir)
+                    if error is not None:
+                        return None
+                else:
+                    with os.scandir(tasks_dir):
+                        pass
             except FileNotFoundError:
                 if task_generation is not None:
                     task_generation.append("missing")
@@ -2462,7 +2470,7 @@ def _task_file_field(tasks_dir: Path, task_id: str, field: str) -> object:
     if resolved.parent != root or not resolved.is_file():
         return None
     try:
-        payload = read_cached_task_record(resolved, tasks_dir=tasks_dir, retain=False)
+        payload = read_monitor_task(resolved, tasks_dir=tasks_dir, retain=False)
     except (OSError, ValueError):
         return None
     if not isinstance(payload, dict):
@@ -2746,6 +2754,14 @@ def compute_routing_budget(
     if transport == "dispatch":
         return budget
 
+    return _apply_acp_health(budget, now, project_root, batch_state_dir, budget_config_path)
+
+
+def _apply_acp_health(
+    budget: dict[str, Any], now: datetime | None, project_root: Path | None, batch_state_dir: Path | None,
+    budget_config_path: Path | None,
+) -> dict[str, Any]:
+    """Apply the transport-specific probes only to ACP's private copy."""
     dispatch_codex = budget["agents"].get("codex")
     dispatch_stale = budget.get("diagnostics", {}).get("stale", False)
     reserve_relaxes_codex = codex_is_threatened(dispatch_codex) and codex_reset_reserve_eligible(
@@ -3270,17 +3286,17 @@ def _restore_routing_budget(ctx: MonitorContext, key: str) -> bool:
 
 
 def _routing_budget_compute(
-    ctx: MonitorContext, transport: str, refresh_requested: bool
+    ctx: MonitorContext, transport: Literal["dispatch", "acp"], refresh_requested: bool
 ) -> Callable[[], tuple[_RoutingBudgetGeneration, dict[str, Any]]]:
     """The cache compute for one routing-budget key, shared by the route and the startup warmup."""
     tasks_dir = ctx.roots.batch_state_dir / "tasks"
 
-    def _compute() -> tuple[_RoutingBudgetGeneration, dict[str, Any]]:
+    def _load(transport_name: Literal["dispatch", "acp"]) -> tuple[float, str, list[str], dict[str, Any]]:
         started_at = state_helpers._ttl_clock()
         directory_token = delegate_api._dir_token(tasks_dir)
         generation: list[str] = []
         value = compute_routing_budget(
-            transport=transport,
+            transport=transport_name,
             fresh_codexbar=False,
             refresh_requested=refresh_requested,
             budget_config_path=machinery_path("config/agent_budgets.yaml"),
@@ -3292,7 +3308,28 @@ def _routing_budget_compute(
             task_generation=generation,
             include_subscriptions=True,
         )
+        return started_at, directory_token, generation, value
+
+    def _compute() -> tuple[_RoutingBudgetGeneration, dict[str, Any]]:
+        batch = collector_task_batch(tasks_dir)
+        if batch is None or refresh_requested:
+            started_at, directory_token, generation, value = _load(transport)
+        else:
+            started_at, directory_token, generation, value = batch.once(
+                "routing-budget", lambda: _load("dispatch"), timeout=40,
+            )
+            if transport == "acp":
+                value = copy.deepcopy(value)
+                value["transport"] = "acp"
+                value = _apply_acp_health(
+                    value, None, ctx.roots.project_root, ctx.roots.batch_state_dir,
+                    machinery_path("config/agent_budgets.yaml"),
+                )
         observed = _RoutingBudgetGeneration(generation[0] if generation else None, directory_token, started_at)
+        if batch is not None:
+            # The preparation just checked this batch. Preserve the normal
+            # invalidation path if the directory changes before serving.
+            observed.last_inventory_check_at = observed.last_error_check_at = state_helpers._ttl_clock()
         # No all-file sweep here: the next warm read compares the scan's
         # content token (``_needs_refresh``), so an in-place rewrite during
         # this compute is caught there. Repeating that sweep after every

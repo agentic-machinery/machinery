@@ -46,6 +46,7 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import physical_lines
 from lu_machinery.common.release_layout import is_release_root
 from lu_machinery.common.repo_root import ProductRootError, machinery_path
+from lu_machinery.common.task_store_paths import bind_collector_batch
 from lu_machinery.control_plane.storage import StoreId, assert_component_supported
 from lu_machinery.github_check_rollup import group_collapsed_by_name
 from lu_machinery.guardrails import worktree_containment
@@ -868,7 +869,7 @@ def _schedule_idle_pr_refresh(collector: Callable[[], Any], scope: str) -> None:
         if thread is not None and thread.is_alive():
             return
         worker = threading.Thread(
-            target=_run_idle_pr_refresh,
+            target=bind_collector_batch(_run_idle_pr_refresh),
             args=(collector, scope),
             daemon=True,
             name="orient-idle-pr-refresh",
@@ -1008,7 +1009,7 @@ def _schedule_detached_orient_refresh(
         if thread is not None and thread.is_alive():
             return thread
         worker = threading.Thread(
-            target=_collect_orient_section,
+            target=bind_collector_batch(_collect_orient_section),
             args=(collector, key, state),
             kwargs={"collect_slot": collect_slot, "background": not fresh},
             daemon=True,

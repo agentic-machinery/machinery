@@ -1284,3 +1284,35 @@ def test_metrics_and_detail_share_canonical_seat_keys_while_preserving_prometheu
             "owner": "fleet-comms",
             "detail_route": "/api/comms/v1/dead-letters",
         }
+
+
+def test_collector_dead_letter_filters_share_one_read_without_slicing_the_combined_page(tmp_path):
+    """A second query can observe a different generation, and filtering a limited page loses jobs."""
+    from datetime import UTC, datetime
+
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+    from lu_machinery.fleet_comms.efficiency_metrics import collect_dead_letter_events_authority
+
+    db = _seed_authority_plane(tmp_path / "plane")
+    now = datetime(2026, 8, 2, tzinfo=UTC)
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO authority_dead_letters VALUES "
+                     "('earlier',NULL,'auth-j1','deadline_expired','2026-08-01T10:00:00Z')")
+        conn.execute("INSERT INTO authority_dead_letters VALUES "
+                     "('swept','auth-d3',NULL,'expired_by_cleanup','2026-08-01T11:00:00Z')")
+
+    def page(kind, batch=None):
+        return collect_dead_letter_events_authority(db, subject_kind=kind, now=now, limit=1, batch=batch)
+
+    expected = {kind: page(kind) for kind in (None, "delivery", "job")}
+    assert expected[None]["total"] == 2 and expected["job"]["rows"][0]["dead_letter_id"] == "earlier"
+    batch = CollectorTaskBatch(CollectorTaskIndex(tmp_path, dict))
+    assert page(None, batch) == expected[None]
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO authority_jobs VALUES ('auth-j2','request','auth-m1','art2','expired',"
+                     "NULL,NULL,NULL,0,0,NULL,NULL,'k2','2026-08-01T10:00:00Z','2026-08-01T12:00:00Z',NULL)")
+        conn.execute("INSERT INTO authority_dead_letters VALUES "
+                     "('later',NULL,'auth-j2','deadline_expired','2026-08-01T12:00:00Z')")
+    assert page("delivery", batch) == expected["delivery"]
+    assert page("job", batch) == expected["job"]
+    assert page("job", CollectorTaskBatch(batch.index))["total"] == 2

@@ -28,7 +28,7 @@ from lu_machinery.agent_runtime.accounting import recorded_model_accounting_fiel
 from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_LABELS
 from lu_machinery.agent_runtime.codex_accounts import CODEX_ACCOUNT_ALIASES, CODEX_ACCOUNT_LABELS, DEFAULT_CODEX_ACCOUNT
 from lu_machinery.common import json_depth
-from lu_machinery.common.task_store_paths import read_cached_task_record
+from lu_machinery.common.task_store_paths import collector_task_batch, read_cached_task_record, read_monitor_task
 from lu_machinery.dispatcher.host_admission import TURN_LEASE_KEY
 from lu_machinery.dispatcher.ownership import effective_scope
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection
@@ -178,11 +178,15 @@ def _read_task_state(
     is raised, so scans can tell them from a foreign file.
     """
     root = tasks_dir if tasks_dir is not None else _tasks_dir(ctx)
-    for attempt in range(TASK_READ_RETRIES):
+    # Detail requests still need the complete record. A frozen batch cannot
+    # recover by repeatedly decoding the same malformed version.
+    read = read_cached_task_record if retain else read_monitor_task
+    retries = 1 if not retain and collector_task_batch(root) is not None else TASK_READ_RETRIES
+    for attempt in range(retries):
         try:
-            data = read_cached_task_record(Path(path), tasks_dir=root, display_unknown_schema=True, retain=retain)
+            data = read(Path(path), tasks_dir=root, display_unknown_schema=True, retain=retain)
         except (OSError, ValueError):
-            if attempt + 1 == TASK_READ_RETRIES:
+            if attempt + 1 == retries:
                 if raise_read_errors:
                     raise
                 return None
@@ -816,6 +820,11 @@ def _delegate_task_rows_locked(
     persist_cache = tasks_dir is None
     resolved = resolve_context(ctx) if persist_cache else ctx
     tasks_dir = _tasks_dir(resolved) if tasks_dir is None else tasks_dir
+    collecting = collector_task_batch(tasks_dir) is not None
+    if collecting:
+        # The collector owns an in-memory projection. Don't deserialize a
+        # second copy from SQLite or submit writes to the live task directory.
+        persist_cache = False
     tasks_dir_str = str(tasks_dir)
     if persist_cache and tasks_dir_str != _LAST_TASKS_DIR_STR:
         _TASK_STATE_CACHE.clear()
@@ -837,7 +846,7 @@ def _delegate_task_rows_locked(
             _DIRECTORY_TASK_STATE_CACHE[tasks_dir_str] = directory_cache
             # The app can reuse an existing index on its first routing read.
             # A missing or older index leaves the task files as the source.
-            if resolved is not None and tasks_dir_str != _LAST_TASKS_DIR_STR:
+            if not collecting and resolved is not None and tasks_dir_str != _LAST_TASKS_DIR_STR:
                 directory_cache.update(_load_task_cache_from_db(tasks_dir_str, resolved))
         # Sparse overlay over _TASK_STATE_CACHE: avoids copying all persisted
         # summaries on every directory-only scan while keeping SQLite untouched.
@@ -945,35 +954,36 @@ def _delegate_task_rows_locked(
                 pid_int,
             )
             write_cache[path_str] = cached_tuple
-            subst_str = (
-                json.dumps(subst)
-                if isinstance(subst, dict)
-                else (str(subst) if subst is not None else None)
-            )
-            dirty_records.append(
-                (
-                    path_str,
-                    file_stat.st_mtime,
-                    summary["task_id"],
-                    summary["status"],
-                    derived_status,
-                    pid_int,
-                    1 if alive else 0,
-                    summary["started_at"],
-                    summary["duration_s"],
-                    summary["agent"],
-                    summary["model"],
-                    summary["effort"],
-                    summary["cli_version"],
-                    subst_str,
-                    claimed_repo,
-                    summary["run_nonce"],
-                    json.dumps(linked_issues) if linked_issues is not None else None,
-                    json.dumps(recorded_model_accounting_fields(summary)),
-                    json.dumps(fingerprint),
-                    json.dumps(_task_observations(summary)),
+            if persist_cache:
+                subst_str = (
+                    json.dumps(subst)
+                    if isinstance(subst, dict)
+                    else (str(subst) if subst is not None else None)
                 )
-            )
+                dirty_records.append(
+                    (
+                        path_str,
+                        file_stat.st_mtime,
+                        summary["task_id"],
+                        summary["status"],
+                        derived_status,
+                        pid_int,
+                        1 if alive else 0,
+                        summary["started_at"],
+                        summary["duration_s"],
+                        summary["agent"],
+                        summary["model"],
+                        summary["effort"],
+                        summary["cli_version"],
+                        subst_str,
+                        claimed_repo,
+                        summary["run_nonce"],
+                        json.dumps(linked_issues) if linked_issues is not None else None,
+                        json.dumps(recorded_model_accounting_fields(summary)),
+                        json.dumps(fingerprint),
+                        json.dumps(_task_observations(summary)),
+                    )
+                )
 
         if statuses is not None and derived_status not in statuses:
             continue
@@ -1267,9 +1277,15 @@ async def delegate_tasks(
     # All limits share the same ordered page for a status. Store at most one
     # page per status and app context, and slice it for the caller.
     key = f"delegate-tasks:{ctx.roots!r}:{status}"
-    page, age, _ = await cache_read_swr(
-        key, DELEGATE_LIST_TTL_S, lambda: list_delegate_tasks(status=status, limit=DELEGATE_PAGE_LIMIT, ctx=ctx),
-    )
+    def load_page() -> dict[str, Any]:
+        return list_delegate_tasks(status=status, limit=DELEGATE_PAGE_LIMIT, ctx=ctx)
+
+    if collector_task_batch(_tasks_dir(ctx)) is not None:
+        # The collector is already the background refresh. A second SWR
+        # thread would lose the batch and return the previous cycle's page.
+        page, age = await asyncio.to_thread(load_page), 0.0
+    else:
+        page, age, _ = await cache_read_swr(key, DELEGATE_LIST_TTL_S, load_page)
     return JSONResponse(
         content={"total": page["total"], "tasks": page["tasks"][:limit]},
         headers=panel_values.snapshot_headers(age, DELEGATE_LIST_TTL_S),

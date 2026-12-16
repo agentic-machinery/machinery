@@ -34,6 +34,7 @@ from pydantic import BaseModel
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import MachineryConfigError
+from lu_machinery.common.task_store_paths import collector_task_batch
 from lu_machinery.control_plane.storage import Authority, ControlPlaneError, StoreId, resolve_authority
 from lu_machinery.fleet_comms.agent_success_metrics import collect_agent_success
 from lu_machinery.fleet_comms.authority import AUTHORITY_MESSAGE_ID_RE, CLEANUP_EXPIRY_REASON
@@ -941,6 +942,9 @@ def comms_v1_dead_letters(
 
     public_recipients = frozenset(_PUBLIC_RECIPIENTS | {r for item in seats for r in item.recipients})
     seat_ids = recipient_seat_map(seats)
+    batch = collector_task_batch(ctx.roots.batch_state_dir / "tasks")
+    if batch is not None and parsed_until is None:
+        parsed_until = batch.once("dead-letter-until", lambda: datetime.now(UTC))
     if since != "all":
         try:
             cutoff, observed_at = observation_window_bounds(since, now=parsed_until)
@@ -1041,6 +1045,7 @@ def comms_v1_dead_letters(
             recipients=recipients_filter,
             exclude_recipients=exclude_recipients,
             expected_event_set_version=event_set_version,
+            batch=batch,
             limit=limit,
             offset=offset,
         )

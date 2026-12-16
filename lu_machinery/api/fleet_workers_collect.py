@@ -44,7 +44,7 @@ from lu_machinery.api.occupancy_local import (
 from lu_machinery.api.occupancy_sanitize import CLOUD_OBSERVER_HOST_ID, opaque_host_id, safe_field
 from lu_machinery.api.product_contribution import atlas_provider
 from lu_machinery.api.project_state_store import freshness_from_age, get_live_report
-from lu_machinery.common.task_store_paths import TASK_RECORD_CACHE_MAX_ENTRIES
+from lu_machinery.common.task_store_paths import TASK_RECORD_CACHE_MAX_ENTRIES, collector_task_batch
 from lu_machinery.control_plane import storage
 from lu_machinery.dispatcher import placement
 from lu_machinery.lib.readonly_sqlite import open_readonly
@@ -297,6 +297,7 @@ def collect_delegate_workers(
         with _SETTLED_TASK_STAMPS_LOCK:
             prior_settled = dict(_SETTLED_TASK_STAMPS.get(tasks_root, ()))
     settled: dict[str, tuple[int, int, int, int, int]] = {}
+    collecting = collector_task_batch(tasks_dir) is not None
     for entry, listed in iter_task_record_stats(tasks_dir, include_archive=False, on_error=on_error):
         path_str = str(entry)
         stamp: tuple[int, int, int, int, int] | None = None
@@ -321,7 +322,7 @@ def collect_delegate_workers(
                 ):
                     settled[path_str] = stamp
                     continue
-                if not _record_may_name_active_status(entry, tasks_root, stamp):
+                if not collecting and not _record_may_name_active_status(entry, tasks_root, stamp):
                     settled[path_str] = stamp
                     continue
         try:
