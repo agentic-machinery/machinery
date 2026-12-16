@@ -15,7 +15,7 @@
 # Pinned 2026-12-15. Includes product PR #13952 (removed Work API imports),
 # PR #13953 (CTO service launcher tests for machinery #2840), and PR #13956
 # (dropped Work API assertions from test_app_factory for machinery #2824).
-commit 33759eca9c39a14fc0b2e229ff5ff1765ded4e11
+commit 8198bca40319b53bd3e3b532f3ce9a33c1bfe4d3
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py
