@@ -33,6 +33,7 @@ import shutil
 import stat
 import threading
 import time
+import unicodedata
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
@@ -44,7 +45,7 @@ from typing import Any, Protocol
 from lu_machinery.agent_runtime import agy_accounts
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
-from lu_machinery.dispatcher import agy_sandbox, write_boundary
+from lu_machinery.dispatcher import agy_sandbox, pool_selector, write_boundary
 from lu_machinery.dispatcher.store import TERMINAL, _record_artifact_directory
 from lu_machinery.orchestration.task_record_store import task_state_lock
 
@@ -89,7 +90,12 @@ class PlacementError(ValueError):
 
 
 class PlacementImportRefused(PlacementError):
-    def __init__(self, reason: str, detail: str = "") -> None:
+    def __init__(self, reason: str, detail: str = "", *, stderr_tail: str = "") -> None:
+        self.stderr_tail = stderr_tail
+        if stderr_tail:
+            # As on ordinary nonzero exits, an untrusted diagnostic cannot become a billing signal.
+            excerpt = "see stderr log" if pool_selector.pool_exhausted(stderr_tail) else stderr_tail
+            reason += f": no receipt; {excerpt}"
         super().__init__(f"placement_import_refused:{reason}", detail)
 
 
@@ -1004,6 +1010,28 @@ def _record_text(text: str) -> str:
     return printable if len(printable) <= _RECORD_TEXT_MAX else printable[:_RECORD_TEXT_MAX - 1] + "…"
 
 
+def stderr_tail(text: str, *, last_line: bool = False) -> str:
+    """Redact the verified stream before cutting it: a secret may straddle the tail or a line break."""
+    from lu_machinery.agent_runtime.watchdog import _strip_ansi
+    from lu_machinery.orchestration.dispatch_admission import redact_paths
+    from lu_machinery.secret_redactor import redact_text
+
+    clean = _strip_ansi(text).strip().replace("\r\n", "\n")
+    if any(c != "\n" and unicodedata.category(c) in {"Cc", "Cf"} for c in clean):
+        return "[stderr excerpt withheld: control or format characters]"
+    safe = (redact_text(clean) or "").rstrip()
+    if last_line and safe:
+        safe = safe.splitlines()[-1]
+    # Keep path matching bounded. A word cut at the left edge could be the suffix of a private path.
+    if len(safe) > _RECORD_TEXT_MAX:
+        cut = len(safe) - _RECORD_TEXT_MAX
+        if not safe[cut - 1].isspace():
+            while cut < len(safe) and not safe[cut].isspace():
+                cut += 1
+        safe = safe[cut:] or "[overlong stderr word withheld]"
+    return _record_text(redact_paths(safe.strip()))
+
+
 def _load_json(data: bytes, code: str) -> object:
     """Remote bytes to JSON; every decode failure (encoding, syntax, depth) is the typed refusal ``code``."""
     try:
@@ -1528,7 +1556,8 @@ class PlacementRun:
         bounded = record["mode"] == "read-only"
         if bounded and RECEIPT_BLOB not in files:
             # No boundary ran: the peer's exec ended first and wrote why to its sealed stderr (#2325).
-            raise PlacementImportRefused(self._no_receipt_reason(h, n, files.get("stderr"), deadline, staged))
+            tail = self._no_receipt_stderr(h, n, files.get("stderr"), deadline, staged)
+            raise PlacementImportRefused("seal_invalid", stderr_tail=tail)
         if not bounded and RECEIPT_BLOB in files:
             raise PlacementImportRefused("seal_invalid", "a write run lists a receipt")
         if len(files) > self.settings.max_result_files:
@@ -1602,8 +1631,8 @@ class PlacementRun:
         os.replace(receipt_path, staged / RECEIPT_BLOB)
         return boundary
 
-    def _no_receipt_reason(self, h: str, n: int, entry: object, deadline: float, staged: Path) -> str:
-        """``seal_invalid``, with the last line of a sealed ``stderr`` when the seal lists one within the control-document
+    def _no_receipt_stderr(self, h: str, n: int, entry: object, deadline: float, staged: Path) -> str:
+        """The last line of a sealed ``stderr`` when the seal lists one within the control-document
         limit, the import budget and the disk reserve. The bytes are checked against the seal's digest; a fetch that
         fails keeps the bare code."""
         if (not isinstance(entry, dict) or type(entry.get("size")) is not int
@@ -1611,13 +1640,12 @@ class PlacementRun:
                 or not isinstance(entry.get("sha256"), str) or not _SHA256.fullmatch(entry["sha256"])
                 # Main's own budget and disk reserve hold for this file as for any import (PR 2370 F1).
                 or shutil.disk_usage(staged).free - entry["size"] < self.settings.import_free_floor_bytes):
-            return "seal_invalid"
+            return ""
         try:
             data = self._get_all(h, n, "stderr", entry, entry["size"], deadline, staged=staged)
         except PlacementImportRefused:
-            return "seal_invalid"
-        lines = [line for line in data.decode("utf-8", "replace").splitlines() if line.strip()]
-        return f"seal_invalid: no receipt; {_record_text(lines[-1].strip())}" if lines else "seal_invalid"
+            return ""
+        return stderr_tail(data.decode("utf-8", "replace"), last_line=True)
 
     def _get_all(self, h: str, n: int, name: str, entry: Mapping[str, Any] | None, limit: int, deadline: float,
                  *, staged: Path | None = None) -> bytes:

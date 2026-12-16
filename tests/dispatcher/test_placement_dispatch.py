@@ -548,6 +548,104 @@ def test_success_and_recovery_cannot_publish_a_second_message(world, monkeypatch
     assert len(world.messages) == 1 and world.hands.provider_execs == 1
 
 
+@pytest.mark.parametrize("case", ["write", "read", "before-boundary"])
+def test_placed_start_failure_keeps_only_redacted_stderr_tail_in_record_and_log(world, local_origin, case):
+    """A provider can exit without stdout, or exec can fail before the read-only receipt exists."""
+    write = case == "write"
+    agent, model, mode = ("claude", "claude-opus-5-5", "workspace-write") if write else ("codex", MODEL, "read-only")
+    world.enable((f"{agent}:{mode}",))
+    secret = "private-fixture-" * 100
+
+    def launch(h, n):
+        # Redact the assignment before truncation, even when its key would be outside the tail.
+        warning = "" if case == "read" else "old warning\n" + "x" * 1400 + "\n\x1b[31m"
+        files = {"stderr": (warning + "startup refused /private/fixture API_KEY=" + secret + "\n").encode()}
+        if case == "read":
+            files["receipt"] = json.dumps({
+                "schema": 1, "task_id": TASK, "mode": mode, "status": "ran", "canary": {"passed": True},
+                "import": {"status": "unchanged"}, "launch_id": f"{TASK}:{world.hands.runs[h].nonce}:{n}",
+            }).encode()
+        return placement.FakeProvider(files, exit_status=2)
+
+    world.hands.provider = launch
+    code, output = world.dispatch("--agent", agent, "--model", model, "--mode", mode, "--base", "origin/main",
+                                  "--server", PEER)
+    assert code == 0, output.err
+    record = world.supervise()
+    assert record["status"] == "failed"
+    if case == "before-boundary":
+        assert record["error"].startswith("placement_import_refused:seal_invalid: no receipt")
+    else:
+        assert record["returncode"] == 2
+    log = Path(record["log_paths"]["stderr"]).read_text().strip()
+    for text in (log, record["error"]):
+        assert "startup refused <path>" in text
+        assert "private-fixture" not in text and "old warning" not in text and "\x1b" not in text
+        assert "/private/" not in text
+        assert "[REDACTED_SECRET]" in text
+    assert len(log) <= placement._RECORD_TEXT_MAX and log in record["error"]
+    assert not world.messages and not Path(record["result_file"]).exists()
+
+
+def _settle_stderr_only(tmp_path, agent, diagnostic, code=2):
+    spec = TaskSpec(TASK, agent, "fixture", "high", "read-only", tmp_path, tmp_path / "prompt", tmp_path / "final")
+    settled = {}
+    run = SimpleNamespace(imported_output=lambda n, name: diagnostic if name == "stderr" else None,
+                          abandon=lambda status, error: settled.update(status=status, error=error))
+    log = tmp_path / "stderr"
+    worker._settle_placed_provider(run, spec, {}, SimpleNamespace(n=1, returncode=code), tmp_path / "stdout", log, None)
+    assert settled["status"] == ("timeout" if code == 124 else "failed")
+    assert "fixture-private-value" not in settled["error"] and "fixture-private-value" not in log.read_text()
+    return settled, log.read_text()
+
+
+@pytest.mark.parametrize("agent", sorted(placement.PLACED_AGENTS))
+def test_placed_empty_stdout_does_not_hide_provider_stderr(tmp_path, agent):
+    """Every placed parser must retain the final diagnostic without publishing a secret."""
+    settled, log = _settle_stderr_only(tmp_path, agent, b"configuration rejected API_KEY=fixture-private-value\n")
+    assert log in settled["error"]
+    assert log == "configuration rejected API_KEY=[REDACTED_SECRET]"
+
+
+@pytest.mark.parametrize(("agent", "diagnostic", "expected"), [
+    ("claude", b"PASS\xe2\x80\x8bWORD=fixture-private-value", "withheld"),
+    ("codex", b"PASS\xe2\x80\x8bWORD=fixture-private-value", "withheld"),
+    ("codex", br'CreateProcess { message: "Rejected(\"Failed to create unified exec process: fixture-private-value (os error 7)\")" }',
+     "stderr_cause=exec_launch_failed_os_error_7"),
+])
+def test_placed_stderr_tail_cannot_restore_withheld_commands_or_split_secrets(tmp_path, agent, diagnostic, expected):
+    settled, log = _settle_stderr_only(tmp_path, agent, diagnostic)
+    assert expected in log and log in settled["error"]
+
+
+@pytest.mark.parametrize("agent", sorted(placement.PLACED_AGENTS))
+@pytest.mark.parametrize("signal", ["credit balance is too low", "insufficient_quota", "billing error 429"])
+def test_placed_stderr_alone_cannot_exhaust_api_credit(tmp_path, monkeypatch, agent, signal):
+    from lu_machinery.api import lane_health
+    from lu_machinery.dispatcher import pool_selector
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    settled, log = _settle_stderr_only(tmp_path, agent, signal.encode())
+    settled.update(agent=agent, task_id=TASK, claude_account="kk")
+    assert signal in log
+    assert not pool_selector._provider_exhausted(settled)
+    assert not lane_health._credit_failure(settled, store.record_path(TASK))
+    refused = placement.PlacementImportRefused("seal_invalid", stderr_tail=signal)
+    assert refused.stderr_tail == signal and not pool_selector.pool_exhausted(refused.code)
+
+
+@pytest.mark.parametrize(("agent", "code", "text", "expected"), [
+    ("claude", 124, "deadline reached", "placed_provider_deadline_timeout"),
+    ("grok", 1, "The model did not answer within 45s, the headless retry deadline.", "provider_retry_deadline_timeout"),
+])
+def test_placed_stderr_does_not_change_typed_timeout(tmp_path, agent, code, text, expected):
+    from lu_machinery.telemetry import emit
+
+    settled, log = _settle_stderr_only(tmp_path, agent, text.encode(), code)
+    assert text in log
+    assert emit._settlement_timeout_code(dict(settled, agent=agent)) == expected
+
+
 @pytest.mark.parametrize("case", ["invalid", "valid", "review-schema", "review-receipt"])
 def test_placed_result_never_publishes_invalid_structured_output(world, tmp_path, case):
     world.enable()
