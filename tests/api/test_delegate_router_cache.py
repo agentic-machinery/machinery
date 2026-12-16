@@ -13,7 +13,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from lu_machinery.api import delegate_router, state_router
+from lu_machinery.api import config, delegate_router, state_router
 from lu_machinery.api.monitor_context import fixture_context
 
 
@@ -190,7 +190,7 @@ def test_mixed_records_survive_http_and_worker_collection(tmp_path, monkeypatch,
     app.state.ctx = ctx
     app.include_router(delegate_router.router, prefix="/api/delegate")
     app.dependency_overrides[delegate_router.get_ctx] = lambda: ctx
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000), base_url=f"http://{config.API_HOST}:{config.API_PORT}") as client:
         response = client.get("/api/delegate/tasks")
         assert response.status_code == 200
         rows = {row["task_id"]: row for row in response.json()["tasks"]}

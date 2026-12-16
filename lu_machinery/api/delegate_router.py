@@ -21,7 +21,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from lu_machinery.agent_runtime.accounting import recorded_model_accounting_fields
@@ -1413,9 +1413,16 @@ def delegate_recent(ctx: MonitorContext = Depends(get_ctx)):
 @router.get("/tasks/{task_id}")
 async def delegate_task_detail(
     task_id: str,
+    request: Request,
     run_nonce: str | None = Query(None),
     ctx: MonitorContext = Depends(get_ctx),
 ):
+    from .runtime_router import local_body_read_refusal_response  # noqa: PLC0415  # lazy-ok: import cycle
+
+    refusal = local_body_read_refusal_response(request)
+    if refusal is not None:
+        return refusal
+
     task, response, nonce_mismatch = await asyncio.to_thread(
         get_delegate_task_detail,
         task_id,

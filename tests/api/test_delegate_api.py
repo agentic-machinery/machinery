@@ -7,16 +7,19 @@ import time
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
+import lu_machinery.api.config as api_config
 import lu_machinery.api.delegate_router as delegate_router
 import lu_machinery.api.state_helpers as state_helpers
 from lu_machinery.api.main import app
 
-client = TestClient(app, raise_server_exceptions=False)
+_LISTENER_ORIGIN = f"http://{api_config.API_HOST}:{api_config.API_PORT}"
+client = TestClient(app, raise_server_exceptions=False, client=("127.0.0.1", 50000), base_url=_LISTENER_ORIGIN)
 
 
 @contextmanager
@@ -266,6 +269,46 @@ def test_task_state_path_stays_under_tasks_dir(tmp_path, monkeypatch):
         resolved = path.resolve()
         assert resolved == tasks_dir.resolve() / resolved.name
         assert resolved.is_relative_to(tasks_dir.resolve())
+
+
+@pytest.mark.parametrize(
+    ("peer", "headers", "reason"),
+    [
+        ("127.0.0.1", {"X-Forwarded-For": "192.0.2.1"}, "forwarding_header_present"),
+        ("127.0.0.1", {"Forwarded": "for=192.0.2.1"}, "forwarding_header_present"),
+        ("127.0.0.1", {"X-Forwarded-Host": "other.example"}, "forwarding_header_present"),
+        ("192.0.2.1", {}, "non_loopback_peer"),
+        ("127.0.0.1", {"Host": "other.example"}, "invalid_host"),
+        ("127.0.0.1", {"Origin": "https://other.example"}, "invalid_origin"),
+        ("127.0.0.1", {"Sec-Fetch-Site": "cross-site"}, "cross_site_request"),
+    ],
+)
+def test_task_detail_refuses_untrusted_reads_before_task_or_nonce_lookup(
+    tmp_path, monkeypatch, peer, headers, reason
+):
+    """Defect class: task metadata, results, existence or nonce disclosed before caller validation."""
+    tasks = tmp_path / "tasks"
+    # Mount only the router so browser middleware cannot mask a missing route guard.
+    target = FastAPI()
+    target.state.ctx = _pin_tasks_dir(monkeypatch, tasks)
+    target.include_router(delegate_router.router, prefix="/api/delegate")
+    result = tasks / "sample.result"
+    result.write_text("fixture result", encoding="utf-8")
+    _write_task(
+        tasks / "sample.json",
+        _task_payload("sample", repository_id="example/fixture", run_nonce="current", result_file=str(result)),
+    )
+    caller = TestClient(target, client=(peer, 50000), base_url=_LISTENER_ORIGIN)
+    paths = ("sample", "sample?run_nonce=current", "sample?run_nonce=stale", "missing", "missing?run_nonce=stale")
+    with patch.object(
+        delegate_router, "get_delegate_task_detail", wraps=delegate_router.get_delegate_task_detail
+    ) as lookup:
+        for path in paths:
+            response = caller.get(f"/api/delegate/tasks/{path}", headers=headers)
+            assert response.status_code == 403
+            assert response.headers["cache-control"] == "no-store"
+            assert response.json() == {"detail": "Forbidden", "reason": reason}
+        lookup.assert_not_called()
 
 
 def test_task_detail_truncates_large_result(tmp_path, monkeypatch):
