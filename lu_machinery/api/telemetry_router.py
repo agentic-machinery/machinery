@@ -22,6 +22,7 @@ from collections import defaultdict
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -454,7 +455,7 @@ async def _answer(request: Request, ctx: MonitorContext, run: Any, *, host_id: s
     with _wave_cache_lock:
         wave = _active_trusted_wave
     return await asyncio.get_running_loop().run_in_executor(
-        _query_executor, _run_query, ctx.roots.batch_state_dir, _caller(request), run, host_id, wave)
+        _query_executor, copy_context().run, _run_query, ctx.roots.batch_state_dir, _caller(request), run, host_id, wave)
 
 
 def _run_query(

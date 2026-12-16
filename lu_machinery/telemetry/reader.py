@@ -21,7 +21,9 @@ import logging
 import os
 import stat
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock
@@ -256,9 +258,32 @@ def trace(batch_state: Path, task_id: str, *, limits: emit.EventLogLimits | None
     return sorted(found, key=lambda event: event["ts"])
 
 
+_CONFIRMED: ContextVar[frozenset[tuple[str, str]] | None] = ContextVar("confirmed_public", default=None)
+
+
+@contextmanager
+def public_visibility(confirmed: frozenset[tuple[str, str]]) -> Iterator[None]:
+    """Restrict one Monitor render to the active slugs in its GitHub proof."""
+    token = _CONFIRMED.set(confirmed)
+    try:
+        yield
+    finally:
+        _CONFIRMED.reset(token)
+
+
 def _repos_or_empty() -> Mapping[str, Any]:
     try:
-        return emit.load_fleet_repos()
+        repos = emit.load_fleet_repos()
+        confirmed = _CONFIRMED.get()
+        if confirmed is None:
+            return repos
+        # record_visibility checks both the event and its ticket. A transferred
+        # repository's other slug was not confirmed by this reading.
+        return {
+            key: replace(repo, github=slug, alternate_github=None)
+            for key, slug in confirmed
+            if (repo := repos.get(key)) is not None and slug in {s.lower() for s in repo.slugs}
+        }
     except Exception:
         return {}  # an unreadable registry classifies nothing as public
 

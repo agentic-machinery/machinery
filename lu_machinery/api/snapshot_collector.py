@@ -24,6 +24,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import nullcontext, suppress
@@ -74,11 +75,13 @@ from lu_machinery.api.snapshot_store import (
     SnapshotStoreReader,
     SnapshotStoreWriteError,
     SnapshotStoreWriter,
-    compute_registry_visibility_digest,
+    VisibilityProof,
     load_pushed_presence,
     load_pushed_reports,
     parse_observed_at_epoch,
+    registry_public_pairs,
     snapshot_db_path,
+    visibility_epoch_is_current,
 )
 from lu_machinery.api.state_helpers import (
     cache_get_or_compute,
@@ -93,6 +96,7 @@ from lu_machinery.fleet.prepaid_status import CREDIT_POOL_ACCOUNTS
 from lu_machinery.orchestration.dispatch_admission import NEVER_STARTED_LAUNCH_FIELDS
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos
 from lu_machinery.orchestration.task_record_store import REVIEW_TASK_FLAG_FIELDS
+from lu_machinery.telemetry import reader as telemetry_reader
 
 logger = logging.getLogger(__name__)
 
@@ -166,20 +170,45 @@ def _project_task(record: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _capture_visibility_evidence_epoch(ctx: MonitorContext) -> float | None:
-    """Return the effective epoch of the stored GitHub PR visibility reading, or None if unavailable.
+class VisibilityUnconfirmed(RuntimeError):
+    """No complete, stable visibility decision for this build."""
 
-    Matches ``git_hygiene_router.confirmed_public_by_key``: both cache age and payload
-    ``observed_at`` must remain within 210 s, so the stricter (older) epoch governs.
-    """
+
+def _capture_visibility(ctx: MonitorContext) -> VisibilityProof | None:
+    """Bind the active registry to one complete GitHub reading, never just its timestamp."""
+    registry = registry_public_pairs()
     stored = cache_get_stored(git_hygiene_router._pull_requests_cache_key(ctx))
-    if stored is None or not isinstance(stored[0], dict):
+    if registry is None or stored is None:
         return None
-    observed_epoch = parse_observed_at_epoch(stored[0])
-    if observed_epoch is None:
+    payload, cache_age = stored
+    if not isinstance(payload, dict):
         return None
-    cache_stored_epoch = time.time() - max(0.0, float(stored[1]))
-    return min(cache_stored_epoch, observed_epoch)
+    now = time.time()
+    observed = parse_observed_at_epoch({"observed_at": payload.get("observed_at")})
+    if (observed is None or not visibility_epoch_is_current(observed, now)
+            or not visibility_epoch_is_current(now - cache_age, now)):
+        return None
+    rows = payload.get("repositories")
+    if payload.get("status") != "ok" or not isinstance(rows, list):
+        return None
+    expected = dict(registry)
+    confirmed = set()
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(key := row.get("key"), str) or key in seen:
+            return None
+        seen.add(key)
+        if key not in expected:
+            continue
+        slug = row.get("repository")
+        if (row.get("status") != "ok" or not isinstance(row.get("private"), bool)
+                or not isinstance(slug, str) or not slug.isascii() or slug.lower() != expected[key]):
+            return None
+        if row["private"] is False:
+            confirmed.add((key, expected[key]))
+    if not seen.issuperset(expected):
+        return None
+    return VisibilityProof(registry, frozenset(confirmed), min(now - cache_age, observed))
 
 
 async def invoke_asgi_get(
@@ -317,6 +346,8 @@ class SnapshotCollector:
         self.ctx = ctx
         self.db_path = db_path if db_path is not None else snapshot_db_path(ctx)
         self.writer = SnapshotStoreWriter(self.db_path)
+        self._visibility_lock = threading.Lock()
+        self._published_visibility: object = object()
         self.specs = tuple(specs)
         self.concurrency = max(1, concurrency)
         self.include_metrics = include_metrics
@@ -478,6 +509,16 @@ class SnapshotCollector:
         if product is not None:
             warm_orient_for_collector(self.ctx, product)
 
+    def _visibility(self) -> VisibilityProof | None:
+        # The prep thread and concurrent jobs must publish in capture order. The
+        # HTTP server runs in another process and cannot see this process's TTL cache.
+        with self._visibility_lock:
+            proof = _capture_visibility(self.ctx)
+            if proof != self._published_visibility:
+                self.writer.publish_visibility(proof)
+                self._published_visibility = proof
+            return proof
+
     def _prep_pull_requests(self) -> None:
         """Synchronously refresh the shared GitHub PR visibility reading for the current wave."""
         cache_get_or_compute(
@@ -489,6 +530,7 @@ class SnapshotCollector:
             ),
             force=True,
         )
+        self._visibility()
 
     def _prep_planning(self) -> None:
         """Synchronously refresh planning caches only when missing or past their configured TTLs."""
@@ -702,10 +744,14 @@ class SnapshotCollector:
         self._in_flight.add(spec.key)
         started_epoch = time.time()
         started_mono = time.perf_counter()
-        vis_digest = compute_registry_visibility_digest() if spec.visibility_gated else None
-        vis_evidence_before = _capture_visibility_evidence_epoch(self.ctx) if spec.visibility_gated else None
         try:
-            task = asyncio.create_task(self._execute_spec(spec))
+            proof = self._visibility() if spec.visibility_gated else None
+            if spec.visibility_gated and proof is None:
+                raise VisibilityUnconfirmed
+            if proof is not None and spec.key == "releases:v1:p1" and "machinery" not in dict(proof.confirmed):
+                raise VisibilityUnconfirmed
+            with telemetry_reader.public_visibility(proof.confirmed) if proof else nullcontext():
+                task = asyncio.create_task(self._execute_spec(spec))
             try:
                 status_code, headers, body = await asyncio.wait_for(asyncio.shield(task), timeout=spec.timeout_s)
             except TimeoutError:
@@ -722,6 +768,8 @@ class SnapshotCollector:
                 )
                 return False
             duration_ms = (time.perf_counter() - started_mono) * 1000.0
+            if proof is not None and not proof.matches(self._visibility()):
+                raise VisibilityUnconfirmed
             unavailable, parsed = _is_response_unavailable(status_code, headers, body)
             if status_code >= 500:
                 self._record_status_safe(
@@ -752,15 +800,9 @@ class SnapshotCollector:
                 wave_loaded = telemetry_router.wave_read_loaded_at()
                 if wave_loaded is not None:
                     collected_at = min(collected_at, wave_loaded)
-            vis_observed_at: float | None = None
-            if spec.visibility_gated:
-                vis_evidence_after = _capture_visibility_evidence_epoch(self.ctx)
-                if vis_evidence_before is not None and vis_evidence_after is not None:
-                    vis_observed_at = min(vis_evidence_before, vis_evidence_after)
-                elif vis_evidence_before is not None:
-                    vis_observed_at = vis_evidence_before
-                elif spec.key.startswith("git:pull-requests") and vis_evidence_after is not None:
-                    vis_observed_at = vis_evidence_after
+            if proof is not None and collected_at < started_epoch:
+                observed_at = min(collected_at, observed_at) if observed_at is not None else collected_at
+                collected_at = started_epoch
             self.writer.write_snapshot(
                 key=spec.key,
                 status_code=status_code,
@@ -773,8 +815,8 @@ class SnapshotCollector:
                 headers=headers,
                 collect_ms=duration_ms,
                 schema_version=SNAPSHOT_SCHEMA_VERSION,
-                visibility_digest=vis_digest,
-                visibility_observed_at=vis_observed_at,
+                visibility_digest=proof.digest if proof else None,
+                visibility_observed_at=proof.observed_at if proof else None,
             )
             self._last_write_error = None
             self._record_status_safe(
@@ -817,10 +859,10 @@ class SnapshotCollector:
         self._in_flight.add(METRICS_PUBLIC_KEY)
         started_epoch = time.time()
         started_mono = time.perf_counter()
-        vis_digest = compute_registry_visibility_digest()
-        vis_evidence_before = _capture_visibility_evidence_epoch(self.ctx)
-        task = asyncio.create_task(asyncio.to_thread(_collect_prometheus_metrics, self.ctx))
         try:
+            proof = self._visibility()
+            with telemetry_reader.public_visibility(proof.confirmed if proof else frozenset()):
+                task = asyncio.create_task(asyncio.to_thread(_collect_prometheus_metrics, self.ctx))
             try:
                 public_body, local_body = await asyncio.wait_for(
                     asyncio.shield(task),
@@ -839,12 +881,13 @@ class SnapshotCollector:
                 )
                 return False
             duration_ms = (time.perf_counter() - started_mono) * 1000.0
-            vis_evidence_after = _capture_visibility_evidence_epoch(self.ctx)
-            if vis_evidence_before is not None and vis_evidence_after is not None:
-                vis_observed_at: float | None = min(vis_evidence_before, vis_evidence_after)
-            else:
-                vis_observed_at = vis_evidence_before
+            current = self._visibility()
+            # Model-stats families aggregate the registry-public scope before this
+            # scrape. They cannot be separated by repository after a privacy change.
+            public_ok = proof is not None and proof.matches(current) and proof.confirmed == proof.registry
             for key, body in ((METRICS_PUBLIC_KEY, public_body), (METRICS_LOCAL_KEY, local_body)):
+                if key == METRICS_PUBLIC_KEY and not public_ok:
+                    continue
                 self.writer.write_snapshot(
                     key=key,
                     status_code=200,
@@ -855,9 +898,11 @@ class SnapshotCollector:
                     unavailable=False,
                     headers={"Cache-Control": "no-store"},
                     collect_ms=duration_ms,
-                    visibility_digest=vis_digest if key == METRICS_PUBLIC_KEY else None,
-                    visibility_observed_at=vis_observed_at if key == METRICS_PUBLIC_KEY else None,
+                    visibility_digest=proof.digest if proof and key == METRICS_PUBLIC_KEY else None,
+                    visibility_observed_at=proof.observed_at if proof and key == METRICS_PUBLIC_KEY else None,
                 )
+            if not public_ok:
+                raise VisibilityUnconfirmed
             self._last_write_error = None
             self._record_status_safe(
                 key=METRICS_PUBLIC_KEY, attempt_at=started_epoch, state="ok",

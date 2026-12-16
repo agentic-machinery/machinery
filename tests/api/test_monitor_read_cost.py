@@ -27,7 +27,6 @@ from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.snapshot_store import (
     SNAPSHOT_SPECS,
     SnapshotStoreWriter,
-    compute_registry_visibility_digest,
     snapshot_db_path,
 )
 from lu_machinery.api.telemetry import response as telemetry_response
@@ -35,6 +34,8 @@ from lu_machinery.common import task_store_paths
 from lu_machinery.fleet import prepaid_status
 from lu_machinery.orchestration import task_record_store
 from lu_machinery.telemetry import query as telemetry_query
+from tests.api.test_snapshot_store import public_registry as public_registry
+from tests.api.test_snapshot_store import seed_public_proof
 
 _PAGE_READ_URLS: tuple[str, ...] = (
     "/api/monitor/brief/v1",
@@ -96,6 +97,7 @@ _PAGE_READ_URLS: tuple[str, ...] = (
 )
 
 
+@pytest.mark.usefixtures("public_registry")
 def test_page_reads_perform_zero_scans_or_subprocesses_in_snapshot_mode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -104,7 +106,7 @@ def test_page_reads_perform_zero_scans_or_subprocesses_in_snapshot_mode(
     ctx = fixture_context(tmp_path)
     writer = SnapshotStoreWriter(snapshot_db_path(ctx))
     now = time.time()
-    vis_digest = compute_registry_visibility_digest()
+    vis_digest = seed_public_proof(writer, now)
     for spec in SNAPSHOT_SPECS:
         body = json.dumps({"status": "ok", "key": spec.key, "total": 0, "tasks": []}).encode("utf-8")
         writer.write_snapshot(
@@ -195,6 +197,7 @@ def test_page_reads_perform_zero_scans_or_subprocesses_in_snapshot_mode(
     assert work_counts == dict.fromkeys(work_counts, 0), f"Page reads performed scanning work: {work_counts}"
 
 
+@pytest.mark.usefixtures("public_registry")
 def test_slow_reads_do_not_scan_sources_on_request_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -203,7 +206,7 @@ def test_slow_reads_do_not_scan_sources_on_request_path(
     ctx = fixture_context(tmp_path)
     writer = SnapshotStoreWriter(snapshot_db_path(ctx))
     now = time.time()
-    vis_digest = compute_registry_visibility_digest()
+    vis_digest = seed_public_proof(writer, now)
     for spec in SNAPSHOT_SPECS:
         payload: dict[str, Any] = {"status": "ok", "key": spec.key}
         if spec.key == "fleet:requests":
