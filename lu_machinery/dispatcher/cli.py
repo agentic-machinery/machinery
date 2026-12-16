@@ -1059,7 +1059,7 @@ def _dispatch(args) -> int:
     prompt_path = _PromptPath(path.with_suffix(".prompt"))
     prompt_path.content = prompt
     fields = {name: getattr(args, name) for name in (
-        "model", "effort", "mode", "claude_account", "provider", "codex_account", "agy_account")}
+        "model", "mode", "claude_account", "provider", "codex_account", "agy_account")}
     if agent == "opencode":
         from lu_machinery.dispatcher.providers import opencode
 
@@ -1099,7 +1099,7 @@ def _dispatch(args) -> int:
         preview = {k: str(v) for k, v in vars(args).items() if v is not None and k in placement.PLACED_OPTIONS}
         preview.update(launch_bindings())
         probe = TaskSpec(task_id, agent, worktree=repo, prompt_file=prompt_path, final_file=path.with_suffix(".result"),
-                         options=preview, **fields)
+                         options=preview, effort=args.effort, **fields)
         record = dict(linkage, initiator=args.initiator, owned_paths=args.owned_path, repo=info["key"], run_nonce="0" * 32)
         record.update(zip(("hard_timeout", "silence_timeout", "initial_response_timeout"), deadlines(vars(args)), strict=True))
         placement.pack_launch(probe, record, staged, placement_config.settings.upload_budget_bytes)
@@ -1354,6 +1354,7 @@ def _dispatch(args) -> int:
         prompt_file=prompt_path,
         final_file=path.with_suffix(".result"),
         options=options,
+        effort=args.effort,  # Main-only routes can set a default after placement.
         **fields,
     )
     # An endpoint without access or funds is refused before a worktree or slot is taken.
