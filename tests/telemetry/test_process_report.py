@@ -285,6 +285,7 @@ def test_monitor_route_serves_the_report_without_private_ledgers_to_public_calle
     from lu_machinery.api.main import create_app
     from lu_machinery.api.monitor_context import fixture_context
     from lu_machinery.api.product_contribution import ProductContribution
+    from tests.api.test_telemetry_query_api import _confirm_fixture_repos
 
     @asynccontextmanager
     async def no_lifespan(_app: Any) -> Any:
@@ -294,6 +295,7 @@ def test_monitor_route_serves_the_report_without_private_ledgers_to_public_calle
     monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
     context = fixture_context(tmp_path)
     fixtures.build(context.roots.batch_state_dir.parent, NOW)
+    _confirm_fixture_repos(context, monkeypatch)
 
     def refuse(*_args: object) -> Any:
         raise AssertionError("a public caller read the model-stats ledgers")

@@ -323,11 +323,13 @@ def test_settled_timeouts_are_classified_under_distinct_failure_codes(
     from lu_machinery.api import telemetry_router
     from lu_machinery.api.monitor_context import fixture_context
     from lu_machinery.dispatcher.providers import grok
+    from tests.api.test_telemetry_query_api import _confirm_fixture_repos
 
     monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
     monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
     ctx = fixture_context(tmp_path)
     ctx.roots.batch_state_dir.mkdir()
+    _confirm_fixture_repos(ctx, monkeypatch)
     deadline = {"error_kind": "retry_deadline", "message": "The model did not answer within 300s, the headless retry deadline."}
     grok_error = grok.parse("", json.dumps(deadline), 1, None).error
     grok_review_code = GrokBuildAdapter().parse_response(
