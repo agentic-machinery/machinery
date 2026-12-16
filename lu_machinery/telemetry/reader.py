@@ -27,10 +27,13 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock
-from typing import Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 from lu_machinery.common import json_depth
 from lu_machinery.telemetry import emit
+
+if TYPE_CHECKING:
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
 
 _log = logging.getLogger(__name__)
 _EVENT_MAX_DEPTH = 3
@@ -271,19 +274,26 @@ def public_visibility(confirmed: frozenset[tuple[str, str]]) -> Iterator[None]:
         _CONFIRMED.reset(token)
 
 
+def confirmed_public_pairs() -> frozenset[tuple[str, str]] | None:
+    """None means no scoped render. An empty set authorizes no repository."""
+    return _CONFIRMED.get()
+
+
+def scoped_repos(repos: Mapping[str, FleetRepo]) -> dict[str, FleetRepo]:
+    """Narrow a fleet catalog to the exact active repository identities of this render."""
+    confirmed = confirmed_public_pairs()
+    if confirmed is None:
+        return dict(repos)
+    return {
+        key: replace(repo, github=slug, alternate_github=None)
+        for key, slug in confirmed
+        if (repo := repos.get(key)) is not None and slug in {s.lower() for s in repo.slugs}
+    }
+
+
 def _repos_or_empty() -> Mapping[str, Any]:
     try:
-        repos = emit.load_fleet_repos()
-        confirmed = _CONFIRMED.get()
-        if confirmed is None:
-            return repos
-        # record_visibility checks both the event and its ticket. A transferred
-        # repository's other slug was not confirmed by this reading.
-        return {
-            key: replace(repo, github=slug, alternate_github=None)
-            for key, slug in confirmed
-            if (repo := repos.get(key)) is not None and slug in {s.lower() for s in repo.slugs}
-        }
+        return scoped_repos(emit.load_fleet_repos())
     except Exception:
         return {}  # an unreadable registry classifies nothing as public
 

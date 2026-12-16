@@ -972,3 +972,47 @@ def test_data_age_cannot_expire_visibility_or_renew_a_view(tmp_path: Path, case:
     finally:
         writer.close()
         reader.close()
+
+
+@pytest.mark.usefixtures("public_registry")
+@pytest.mark.parametrize("pairs", [None, "not-json", "[[1,2]]", "[]"])
+def test_digest_only_or_corrupt_pair_set_cannot_authorize_on_demand_reads(tmp_path: Path, pairs: str | None) -> None:
+    """An old writer, malformed pairs or a set inconsistent with the digest must never authorize the registry."""
+    db = snapshot_db_path(fixture_context(tmp_path))
+    writer, reader = SnapshotStoreWriter(db), SnapshotStoreReader(db)
+    now = time.time()
+    try:
+        digest = seed_public_proof(writer, now)
+        writer.write_snapshot(
+            key="visibility:current", status_code=200, content_type="application/octet-stream",
+            body=digest.encode(), collected_at=now, observed_at=now, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S,
+            headers={} if pairs is None else {"confirmed-public-pairs": pairs},
+        )
+        assert reader.current_visibility() is None
+    finally:
+        reader.close()
+        writer.close()
+
+
+@pytest.mark.usefixtures("public_registry")
+def test_revoked_filtered_delegate_result_cannot_escape_after_a_long_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A filtered request must discard both headers and body when the proof changes during the scan."""
+    from lu_machinery.api import delegate_router
+
+    ctx = fixture_context(tmp_path)
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    seed_public_proof(writer, time.time())
+
+    def scan(**_kwargs: Any) -> dict[str, Any]:
+        writer.publish_visibility(None)
+        return {"total": 1, "tasks": [{"task_id": "revoked-marker"}]}
+
+    monkeypatch.setattr(delegate_router, "list_delegate_tasks", scan)
+    app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+    try:
+        with TestClient(app, client=("198.51.100.1", 50000)) as public:
+            response = public.get("/api/delegate/tasks?status=done")
+            assert response.status_code == 503 and response.json()["reason"] == "visibility_unconfirmed"
+            assert "revoked-marker" not in response.text
+    finally:
+        writer.close()

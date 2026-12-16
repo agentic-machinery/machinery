@@ -1582,3 +1582,136 @@ def test_public_telemetry_reclassifies_cached_events_on_github_only_change(
     finally:
         reader.close()
         collector.close()
+
+
+def test_unconfirmed_public_delegate_and_statistics_never_reuse_local_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing, expired or registry-mismatched proof must close all 19 views without breaking local polls."""
+    from lu_machinery.api import snapshot_store
+
+    ctx = fixture_context(tmp_path)
+    _reading(ctx, monkeypatch)
+    keys = ["delegate:active", "delegate:active:monitor", "delegate:recent", "delegate:tasks:all:500"]
+    keys.extend(f"model-stats:{window}:{view}" for window in ("24h", "7d", "30d", "90d", "all")
+                for view in ("page", "full", "samples"))
+    targets = [SNAPSHOT_SPECS_BY_KEY[key].request_target for key in keys]
+    specs = tuple(s for s in SNAPSHOT_SPECS_BY_KEY.values() if s.request_target in targets)
+
+    async def render(spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
+        body = {"audience": "public" if spec.visibility_gated else "local", "tasks": []}
+        return 200, {"content-type": "application/json"}, json.dumps(body).encode()
+
+    collector = SnapshotCollector(ctx, specs=specs, job_runner=render, include_metrics=False)
+    app = create_app(fixture_context(tmp_path), snapshot_mode="snapshot", collector_mode="external")
+    try:
+        assert all(asyncio.run(collector.run_once()).values())
+        pairs = registry_public_pairs()
+        assert pairs
+        now = time.time()
+        with (
+            TestClient(app, client=("198.51.100.1", 50000)) as public,
+            TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as local,
+        ):
+            current = snapshot_store.VisibilityProof(pairs, pairs, now)
+            collector.writer.publish_visibility(None)
+            for url in ("/api/delegate/active?view=other", "/api/delegate/recent?extra=1",
+                        "/api/delegate/tasks?status=done", "/api/fleet/model-stats?view=tokens"):
+                assert public.get(url).status_code == 503
+            for case, proof in (("missing", None), ("expired", snapshot_store.VisibilityProof(pairs, pairs, now - 211)),
+                                ("registry changed", current)):
+                collector.writer.publish_visibility(proof)
+                with monkeypatch.context() as patch:
+                    if case == "registry changed":
+                        patch.setattr(snapshot_store, "compute_registry_visibility_digest", lambda: "changed")
+                    for target in targets:
+                        denied = public.get(target)
+                        assert denied.status_code == 503 and denied.json()["reason"] == "visibility_unconfirmed", target
+                        assert local.get(target).json()["audience"] == "local"
+            for target in targets:
+                response = public.get(target)
+                assert response.status_code == 200 and response.json()["audience"] == "public", target
+    finally:
+        collector.close()
+
+
+def test_public_renders_drop_revoked_tasks_links_and_model_samples_before_aggregation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fresh proof must never be attached to a trusted or previously public cached projection."""
+    from lu_machinery.api import model_stats_router as stats
+    from lu_machinery.api import model_stats_rows as rows
+    from lu_machinery.telemetry import emit
+
+    ctx = fixture_context(tmp_path)
+    reading = _reading(ctx, monkeypatch)
+    for module in (delegate_router, rows, stats):
+        monkeypatch.setattr(module, "load_fleet_repos", emit.load_fleet_repos)
+    monkeypatch.setattr(delegate_router, "public_repository_id", lambda: "org/open")
+    scanned = set()
+
+    def no_checkout(key: str, **_kwargs: Any) -> None:
+        scanned.add(key)
+        raise stats.FleetRepoError("no checkout")
+
+    monkeypatch.setattr(stats, "resolve_fleet_repo", no_checkout)
+    state = ctx.roots.batch_state_dir
+    tasks = state / "tasks"
+    tasks.mkdir(parents=True, exist_ok=True)
+    for repo, model in (("open", "gpt-6.2-sol"), ("changed", "gpt-6.3-astra")):
+        for status in ("spawning", "done"):
+            task_id = f"{repo}-{status}"
+            record = {
+                "task_id": task_id, "schema_version": 2, "agent": "codex", "model": model, "effort": "high",
+                "status": status, "repo": repo, "repository": f"org/{repo}", "started_at": datetime.now(UTC).isoformat(),
+                "dor_preflight": {"issue_repositories": [{"issue": 3, "repo": "org/changed"}]},
+            }
+            path = tasks / f"{task_id}.json"
+            path.write_text(json.dumps(record))
+            if status == "done":
+                row = rows.summary_row(path, {**record, "finished_at": datetime.now(UTC).isoformat()})
+                assert row
+                rows.append_row(state, {**row, "visibility": "public", "role": "review", "review": {
+                    "verdict": "unparsed", "priorities": None, "unparsed_reason": "bad_format",
+                    "unparsed_sample": f"{repo} sample",
+                }})
+    keys = ("delegate:active", "delegate:active:monitor", "delegate:recent", "delegate:tasks:all:500",
+            "model-stats:7d:page", "model-stats:7d:full", "model-stats:7d:samples")
+    specs = tuple(SNAPSHOT_SPECS_BY_KEY[f"{key}:public"] for key in keys)
+    collector = SnapshotCollector(ctx, specs=specs, include_metrics=False)
+    reader = SnapshotStoreReader(snapshot_db_path(ctx))
+
+    async def render() -> dict[str, bytes]:
+        bodies = {}
+        for spec in specs:
+            assert await collector.collect_one(spec), spec.key
+            stored = reader.read_snapshot(spec.key)
+            assert stored and visibility_is_current(stored, 0)
+            bodies[spec.key.removesuffix(":public")] = stored.body
+        return bodies
+
+    try:
+        before = asyncio.run(render())
+        assert b"changed sample" in before["model-stats:7d:samples"]
+        assert b"org/changed" in before["delegate:tasks:all:500"]
+        assert "changed" in scanned
+        scanned.clear()
+        reading["repositories"][1]["private"] = True
+        after = asyncio.run(render())
+        assert scanned == {"open", "machinery"}
+        for key in keys:
+            for marker in (b"org/changed", b"changed-done", b"changed-spawning", b"changed sample"):
+                assert marker not in after[key], key
+            if key.startswith("delegate:"):
+                expected = 2 if key == "delegate:tasks:all:500" else 1
+                assert json.loads(before[key])["total"] == 2 * expected
+                assert json.loads(after[key])["total"] == expected
+            else:
+                # Idle catalog entries are intentional. Check models with measured work.
+                assert {row["model"] for row in json.loads(before[key])["models"]} == {"gpt-6.2-sol", "gpt-6.3-astra"}
+                assert {row["model"] for row in json.loads(after[key])["models"]} == {"gpt-6.2-sol"}
+        assert b"open sample" in after["model-stats:7d:samples"]
+    finally:
+        reader.close()
+        collector.close()
+        rows.refresh_fleet_readings()

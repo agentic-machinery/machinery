@@ -76,6 +76,7 @@ from lu_machinery.review.model_catalog import (
     VALID_REVIEW_PROFILES,
     VALID_RISKS,
 )
+from lu_machinery.telemetry import reader as telemetry_reader
 from lu_machinery.telemetry.emit import record_visibility
 
 from . import planning
@@ -116,7 +117,14 @@ from .model_stats_rows import (
 from .monitor_context import MonitorContext, get_ctx
 from .panel_values import snapshot_headers
 from .resilience import request_timeout_s
-from .state_helpers import cache_get, cache_get_stored, cache_set, ctx_scoped_ttl_key
+from .state_helpers import (
+    cache_get,
+    cache_get_or_compute_async,
+    cache_get_stored,
+    cache_retain,
+    cache_set,
+    ctx_scoped_ttl_key,
+)
 
 SCHEMA_VERSION = "model-stats.v2"
 REFRESH_SECONDS = 300.0
@@ -276,7 +284,10 @@ def scan_landing(primary_root: Path, since: datetime, *,
     """
     landing = Landing()
     try:
-        repos = [repo for repo in load_fleet_repos().values()
+        registry = load_fleet_repos()
+        if public_only:
+            registry = telemetry_reader.scoped_repos(registry)
+        repos = [repo for repo in registry.values()
                  if not public_only or repo.authorized_visibility == "public"]
     except FleetRepoError:
         landing.repositories["registry_unavailable"] += 1
@@ -2719,20 +2730,34 @@ def _collect_pinned(batch_state_dir: Path, primary_root: Path, now: datetime | N
         raw_rows, row_counts = read_rows(batch_state_dir, independent=True)
     else:
         raw_rows, row_counts = read_rows(batch_state_dir)
+    catalog = fleet_catalog()
+    confirmed = telemetry_reader.confirmed_public_pairs() if public_only else None
+    if confirmed is not None:
+        catalog = telemetry_reader.scoped_repos(catalog or {})
+    keys = repository_keys(catalog)
     publications, publication_counts = read_publications(batch_state_dir)
+    if confirmed is not None:
+        publications = {task: [entry for entry in entries if entry["repository"].lower() in keys]
+                        for task, entries in publications.items()}
+        publication_counts = Counter(lines=sum(map(len, publications.values())))
     try:
         labels, contests, outcome_counts = read_finding_outcomes(batch_state_dir)
         requirements, requirement_counts = read_published_requirements(batch_state_dir, publications=publications)
         outcome_counts.update(requirement_counts)
+        if confirmed is not None:
+            identities = {repo.repository_id or repo.github.lower() for repo in (catalog or {}).values()}
+            labels = {key: value for key, value in labels.items() if key[1] in identities}
+            requirements = {key: value for key, value in requirements.items() if key[1] in identities}
+            outcome_counts = Counter(labels=len(labels), requirements=len(requirements))
         outcomes = _Outcomes(labels, contests, requirements)
     except FleetRepoError:  # an unreadable registry cannot resolve repository identities: fail closed
         outcomes, outcome_counts = _Outcomes(), Counter({"registry_unreadable": 1})
-    catalog = fleet_catalog()
-    keys = repository_keys(catalog)
     public_keys = frozenset(key for key, repo in (catalog or {}).items() if repo.authorized_visibility == "public")
     if public_only:
         raw_rows = [raw for raw in raw_rows
                     if catalog and raw.get("visibility") == "public" and record_visibility(raw, catalog) == "public"]
+    if confirmed is not None:
+        row_counts = Counter(rows=len(raw_rows))
     moments = [m for m in map(_moment, raw_rows) if m]
     first = min(moments, default=until)
     rows = [row for row in _rows(raw_rows, landing or Landing(), alias_resolver(raw_rows), publications, keys)
@@ -2933,6 +2958,10 @@ def ruff_quality(batch_state_dir: Path, rows: Sequence[Mapping[str, Any]]) -> di
     missing-evidence, guard, base-only and ambiguous attempts are reported beside it, never inside it.
     """
     receipts, counts = read_ruff_attempts(batch_state_dir)
+    if (confirmed := telemetry_reader.confirmed_public_pairs()) is not None:
+        slugs = {slug for _, slug in confirmed}
+        receipts = [receipt for receipt in receipts if receipt["repository"].lower() in slugs]
+        counts = Counter(lines=len(receipts))
     try:
         state = read_ruff_state(batch_state_dir)
         state_reading = "absent" if state is None else "ok"
@@ -3325,9 +3354,20 @@ async def model_stats(
     background refresh beside it), waits for it up to ``COLD_WAIT_SECONDS`` and is answered as soon as it finishes,
     so the first page load waits for the collect itself, never a poll interval.
     """
+    confirmed = telemetry_reader.confirmed_public_pairs()
     key = _cache_key(ctx)
-    stored = cache_get_stored(key)
-    if stored is not None and stored[1] >= REFRESH_SECONDS:
+    if confirmed is not None:
+        # All fifteen variants share one computation, never the trusted or pre-revocation aggregate.
+        prefix = _scoped_key(ctx, "model-stats-confirmed") + ":"
+        key = prefix + repr(sorted(confirmed))
+        cache_retain(prefix, key)
+        await cache_get_or_compute_async(key, REFRESH_SECONDS, _compute(ctx, public_only=True))
+        stored = cache_get_stored(key)
+        if stored is None:
+            return JSONResponse({"status": "unavailable"}, status_code=503)
+    else:
+        stored = cache_get_stored(key)
+    if confirmed is None and stored is not None and stored[1] >= REFRESH_SECONDS:
         _refresh_off_loop(key, _compute(ctx), scope="full")
     if stored is None:
         flight, cached, failed_error = _ensure_flight(key, _compute(ctx), scope="full", record_skip=False)
