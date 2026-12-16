@@ -1200,6 +1200,30 @@ def _placed_author_task(task_id: str) -> dict | None:
     return _PLACED_SCOPES[key]
 
 
+def attribute_commit_authors(
+    entry: dict[str, Any],
+    *,
+    repository: str,
+    task_root: Path,
+    base_sha: Callable[[], str],
+    checkout: Path | None = None,
+    unknown_history: Iterable[str] = (),
+    app_bot_login: Callable[[str], str | None] | None = None,
+    range_shas: frozenset[str] = frozenset(),
+) -> tuple[CommitAttribution, ...]:
+    """Public per-commit author attribution shared with the credits writer (#2336)."""
+    return _attribute_commit_authors(
+        entry,
+        repository=repository,
+        task_root=task_root,
+        base_sha=base_sha,
+        checkout=checkout,
+        unknown_history=unknown_history,
+        app_bot_login=app_bot_login,
+        range_shas=range_shas,
+    )
+
+
 def _attribute_commit_authors(
     entry: dict[str, Any],
     *,
@@ -3862,6 +3886,19 @@ def _post_comment(repository: str, number: int, comment: str, login: str) -> dic
     return readback
 
 
+_COMMENT_AUTHORED_BY = re.compile(r"(?m)^Authored by:\s*(.+?)\s*$")
+
+
+def _comment_author_models(body: str) -> list[str] | None:
+    """Extract distinct author model tokens from the trusted prefix of a verdict comment."""
+    prefix = body.split("<details>", 1)[0]
+    match = _COMMENT_AUTHORED_BY.search(prefix)
+    if match is None:
+        return None
+    models = list(dict.fromkeys(part.strip() for part in match.group(1).split(",") if part.strip()))
+    return models or None
+
+
 def publication_of(
     repository: str, number: int, comment: Mapping[str, Any], *, fleet_repo_selector: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
@@ -3882,11 +3919,13 @@ def publication_of(
     if is_second_review(marker) or not reviews_of_record(marker["model"], recorded=True):
         return None, "not a reviewer of record"
     verdict = integration_sweep.VERDICT_ALIASES.get(marker["verdict"], marker["verdict"])
+    author_models = _comment_author_models(body) if isinstance(body, str) else None
     try:
         entry = model_stats_rows.publication(
             task_id=marker["task"], repository=repository, pr=number, head=marker["sha"], verdict=verdict,
             published_at=comment.get("created_at"), fleet_repo_selector=fleet_repo_selector,
-            effort=marker.get("effort"),
+            effort=marker.get("effort"), reviewer_model=marker.get("model"),
+            reviewer_family=marker.get("family"), author_models=author_models,
         )
     except ValueError:
         return None, "malformed field"

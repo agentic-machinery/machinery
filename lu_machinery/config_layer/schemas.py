@@ -614,6 +614,17 @@ def _validate_fleet_repos(data: Any, file_path: Path) -> None:
         row = _require_dict(entry, file_path, f"repos.{key}")
         _require_str(row.get("github"), file_path, f"repos.{key}.github")
         _require_str(row.get("local_name"), file_path, f"repos.{key}.local_name")
+        if "credits_map" in row and row["credits_map"] is not None:
+            credits_map = _require_str(row["credits_map"], file_path, f"repos.{key}.credits_map")
+            if (
+                not credits_map.isascii()
+                or credits_map != credits_map.strip()
+                or credits_map.startswith("/")
+                or "\\" in credits_map
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in credits_map)
+                or any(part in {"", ".", ".."} for part in credits_map.split("/"))
+            ):
+                _fail(file_path, f"repos.{key}.credits_map", "must be a clean repo-relative POSIX path")
 
 
 def _validate_issue_streams(data: Any, file_path: Path) -> None:

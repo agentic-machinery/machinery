@@ -420,6 +420,22 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "keep",
     ),
     RouteContract(
+        "/api/credits",
+        "exact",
+        "http",
+        "Read-only per-page credits gauges and per-page contribution rows (#2336). Without repo, lists configured "
+        "public repositories; with repo, returns per-surface totals, writer/reviser/checker counts, incomplete and "
+        "checkout staleness; with page, returns the page's canonical rows and public-safe store verification.",
+        f"Configured product primary checkouts via {_rel('config', 'fleet_repos.yaml')} credits_map, "
+        "credits/summary.json, credits/<surface>/*.jsonl, and read-only store digest checks.",
+        "Read live per request; Cache-Control: no-store; never mutates storage and never exposes host paths.",
+        ("operators", "agents"),
+        "Read-only Monitor view over the credits files written by python -m lu_machinery.credits sync.",
+        "low; read-only, path-free, fails closed with credits_not_configured for unconfigured repositories",
+        "keep as the read-only page-credits observer",
+        response_schema_version="credits_api.v1",
+    ),
+    RouteContract(
         "/api/worktrees",
         "exact",
         "http",

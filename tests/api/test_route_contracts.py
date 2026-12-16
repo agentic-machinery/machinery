@@ -34,6 +34,16 @@ def test_fleet_panels_have_exact_read_only_contracts(path: str) -> None:
     assert contract.mutates is False
 
 
+def test_credits_route_has_exact_read_only_contract() -> None:
+    """Defect class: /api/credits misses its read-only route contract or mutates flag."""
+    contract = contract_for_route("/api/credits")
+    assert contract is not None
+    assert contract.pattern == "/api/credits"
+    assert contract.match == "exact"
+    assert contract.mutates is False
+    assert contract.response_schema_version == "credits_api.v1"
+
+
 def test_product_home_replaces_machinery_index_and_contract(tmp_path, monkeypatch):
     """Defect class: a packaged fallback shadows a declared product home and duplicates its contract."""
     from lu_machinery.api import main, route_contracts

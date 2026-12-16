@@ -71,7 +71,7 @@ from lu_machinery.fleet_comms.review_publication import (
     normalize_verdict,
 )
 from lu_machinery.github_check_rollup import check_run_attempts
-from lu_machinery.model_families import canonical_cursor_model
+from lu_machinery.model_families import Family, canonical_cursor_model
 from lu_machinery.orchestration.fleet_repos import (
     FleetRepo,
     clear_repository_cache,
@@ -1464,6 +1464,18 @@ PUBLISHED_VERDICTS = frozenset({"APPROVED", "CHANGES_REQUESTED", "BLOCKED"})
 _PUBLICATION_KEYS = frozenset({"schema", "task_id", "repository", "pr", "head", "verdict", "published_at"})
 _PUBLICATION_SELECTOR = "fleet_repo_selector"
 _PUBLICATION_EFFORT = "effort"
+_PUBLICATION_REVIEWER_MODEL = "reviewer_model"
+_PUBLICATION_REVIEWER_FAMILY = "reviewer_family"
+_PUBLICATION_AUTHOR_MODELS = "author_models"
+_PUBLICATION_OPTIONAL_KEYS = frozenset({
+    _PUBLICATION_SELECTOR,
+    _PUBLICATION_EFFORT,
+    _PUBLICATION_REVIEWER_MODEL,
+    _PUBLICATION_REVIEWER_FAMILY,
+    _PUBLICATION_AUTHOR_MODELS,
+})
+_PUBLICATION_MODEL_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
+_PUBLICATION_FAMILIES = frozenset(family.value for family in Family) - {Family.FIXTURE.value}
 REPOSITORY_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}\Z")
 
 
@@ -1497,12 +1509,32 @@ def _publication_effort_ok(effort: object) -> bool:
     return isinstance(effort, str) and (effort == UNKNOWN_EFFORT or VARIANT_SUFFIX.fullmatch(effort) is not None)
 
 
+def _publication_model_ok(model: object) -> bool:
+    return isinstance(model, str) and _PUBLICATION_MODEL_TOKEN.fullmatch(model) is not None
+
+
+def _publication_family_ok(family: object) -> bool:
+    return isinstance(family, str) and family in _PUBLICATION_FAMILIES
+
+
+def _publication_author_models_ok(models: object) -> bool:
+    if not isinstance(models, list) or len(models) > 64:
+        return False
+    return all(_publication_model_ok(item) for item in models) and len(set(models)) == len(models)
+
+
 def _publication_ok(entry: object) -> bool:
-    if not isinstance(entry, dict) or entry.keys() - {_PUBLICATION_SELECTOR, _PUBLICATION_EFFORT} != _PUBLICATION_KEYS:
+    if not isinstance(entry, dict) or entry.keys() - _PUBLICATION_OPTIONAL_KEYS != _PUBLICATION_KEYS:
         return False
     if not _selector_ok(entry.get(_PUBLICATION_SELECTOR)):
         return False
     if _PUBLICATION_EFFORT in entry and (entry[_PUBLICATION_EFFORT] is None or not _publication_effort_ok(entry[_PUBLICATION_EFFORT])):
+        return False
+    if _PUBLICATION_REVIEWER_MODEL in entry and not _publication_model_ok(entry[_PUBLICATION_REVIEWER_MODEL]):
+        return False
+    if _PUBLICATION_REVIEWER_FAMILY in entry and not _publication_family_ok(entry[_PUBLICATION_REVIEWER_FAMILY]):
+        return False
+    if _PUBLICATION_AUTHOR_MODELS in entry and not _publication_author_models_ok(entry[_PUBLICATION_AUTHOR_MODELS]):
         return False
     pr, repository = entry["pr"], entry["repository"]
     return (entry["schema"] == PUBLICATION_SCHEMA and valid_task_id(entry["task_id"])
@@ -1514,14 +1546,16 @@ def _publication_ok(entry: object) -> bool:
 
 def publication(*, task_id: str, repository: str, pr: int, head: str, verdict: str,
                 published_at: object, fleet_repo_selector: Mapping[str, Any] | None = None,
-                effort: str | None = None) -> dict[str, Any]:
+                effort: str | None = None, reviewer_model: str | None = None,
+                reviewer_family: str | None = None,
+                author_models: Iterable[str] | None = None) -> dict[str, Any]:
     """One ledger line: which review task's verdict was published on which PR head, and when GitHub stored it.
 
     ``published_at`` is GitHub's comment time as read back (any value; only an ISO timestamp is accepted).
     ``fleet_repo_selector`` is the selector receipt the writer resolved a dual-slug repository with; the line carries
-    it only when it is not None. ``effort`` is the reviewer effort recorded on the verdict; omitted when None so
-    legacy entries stay unchanged. Raises ValueError when a field has the wrong shape, so a malformed line is never
-    written.
+    it only when it is not None. ``effort``, ``reviewer_model``, ``reviewer_family`` and ``author_models`` are
+    omitted when None so legacy entries stay unchanged. Raises ValueError when a field has the wrong shape, so a
+    malformed line is never written.
     """
     entry: dict[str, Any] = {"schema": PUBLICATION_SCHEMA, "task_id": task_id, "repository": repository, "pr": pr,
                              "head": head, "verdict": verdict, "published_at": published_at}
@@ -1529,6 +1563,23 @@ def publication(*, task_id: str, repository: str, pr: int, head: str, verdict: s
         if not isinstance(effort, str):
             raise ValueError("publication field has the wrong shape")
         entry[_PUBLICATION_EFFORT] = str.__str__(effort)
+    if reviewer_model is not None:
+        if not isinstance(reviewer_model, str):
+            raise ValueError("publication field has the wrong shape")
+        entry[_PUBLICATION_REVIEWER_MODEL] = str.__str__(reviewer_model)
+    if reviewer_family is not None:
+        if not isinstance(reviewer_family, str):
+            raise ValueError("publication field has the wrong shape")
+        entry[_PUBLICATION_REVIEWER_FAMILY] = str.__str__(reviewer_family)
+    if author_models is not None:
+        if isinstance(author_models, (str, bytes)):
+            raise ValueError("publication field has the wrong shape")
+        normalized_authors: list[str] = []
+        for item in author_models:
+            if not isinstance(item, str):
+                raise ValueError("publication field has the wrong shape")
+            normalized_authors.append(str.__str__(item))
+        entry[_PUBLICATION_AUTHOR_MODELS] = normalized_authors
     if fleet_repo_selector is not None:
         if not isinstance(fleet_repo_selector, Mapping):
             raise ValueError("publication field has the wrong shape")
