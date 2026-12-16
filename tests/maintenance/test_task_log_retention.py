@@ -14,6 +14,7 @@ import pytest
 from lu_machinery.api import delegate_router, model_stats_rows
 from lu_machinery.control_plane import driver_tracker
 from lu_machinery.dispatcher import cli, store, worker
+from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.maintenance import task_log_retention
 from lu_machinery.orchestration import fleet_repos, issue_stream_audit, release_pause, task_lifecycle
 from lu_machinery.orchestration.task_record_store import task_state_lock
@@ -36,6 +37,8 @@ def _setup_store(
     logs.mkdir()
     monkeypatch.delenv("LU_HOST_CONTEXT", raising=False)
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    # CLI reads in these fixtures belong to the isolated store, even on a placed worker.
+    monkeypatch.setattr(peer_relay, "placed_review", lambda: False)
     monkeypatch.setattr(delegate_router.config, "BATCH_STATE_DIR", tasks.parent)
     hold_list = tmp_path / "holds.json"
     hold_list.write_text('{"schema":"batch-state-retention.v1","holds":[]}', encoding="utf-8")
@@ -419,6 +422,241 @@ def _family(tasks: Path, task_id: str, finished: datetime, **record: object) -> 
     return tasks / f"{task_id}.json", reply, prompt, artifact
 
 
+@pytest.mark.parametrize("reference", ["none", "driver_state", "open_pr"])
+def test_settled_inputs_expire_without_expiring_evidence(
+    reference: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: the payload floor or an indirect reference pins disposable inputs."""
+    tasks, _, logs, _, now, _ = _setup_store(tmp_path, monkeypatch)
+    finished = now - timedelta(days=2 if reference == "none" else 40)
+    retained = _family(tasks, "staged", finished, pr=42)
+    retained += (_write_log(logs, "staged.stdout.log", 11, mtime=finished),)
+    inputs = tasks / "staged.inputs"
+    inputs.mkdir()
+    (inputs / "snapshot.bin").write_bytes(b"staged")
+    if reference == "driver_state":
+        monkeypatch.setattr(task_log_retention, "_tracker_refs", lambda: {"staged"})
+    elif reference == "open_pr":
+        monkeypatch.setattr(task_log_retention, "fetch_open_prs",
+                            lambda _slug: [{"number": 42, "headRefName": "branch"}])
+    _seed_stats(tasks)
+
+    receipt = tmp_path / "receipt.json"
+    assert task_log_retention.main(["--receipt", str(receipt), "--code-sha", "c" * 40]) == 0
+    details = json.loads(receipt.read_text())
+    assert details["settings"]["inputs_days"] == 1
+    assert [row["path"] for row in details["eligible_examples"]] == ["staged.inputs"]
+    assert inputs.is_dir()
+    capsys.readouterr()
+    assert task_log_retention.main(["--apply"]) == 0
+    assert _summary(capsys)["deleted_entries"] == "1"
+    assert not inputs.exists()
+    assert all(path.exists() for path in retained)
+
+
+@pytest.mark.parametrize(("history", "hold"), [
+    ({"status": "running"}, "task_not_settled"),
+    ({"finished_at": None}, "task_finish_unknown"),
+    ({"launch_mode": "popen-fallback"}, "task_liveness_unproven"),
+    ({"worktree_retention_hold": True}, "retention_hold"),
+    ({}, "batch_state_hold"),
+])
+def test_inputs_keep_all_family_holds(
+    history: dict, hold: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: short input floor ignores an archived retry or a family-wide explicit hold."""
+    tasks, archive, _, hold_list, now, _ = _setup_store(tmp_path, monkeypatch)
+    old = now - timedelta(days=40)
+    _write_record(tasks, "staged", old=old)
+    _write_record(archive, "staged", old=old, name="staged.20261010T093000Z.archived.json", **history)
+    inputs = tasks / "staged.inputs"
+    inputs.mkdir()
+    _write_record(tasks, "unrelated", old=now - timedelta(days=2))
+    unrelated = tasks / "unrelated.inputs"
+    unrelated.mkdir()
+    if hold == "batch_state_hold":
+        hold_list.write_text(json.dumps({"schema": "batch-state-retention.v1", "holds": [
+            {"path": "batch_state/tasks/staged.artifacts/file", "reason": "citation"},
+        ]}))
+    _seed_stats(tasks)
+    assert task_log_retention.main(["--apply"]) == 0
+    assert _held(_summary(capsys))[hold] == 3
+    assert inputs.is_dir()
+    assert not unrelated.exists()
+
+
+def test_inputs_age_setting_and_strict_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: configurable input floor accepts sub-day values or expires on the boundary."""
+    tasks, _, _, _, now, _ = _setup_store(tmp_path, monkeypatch)
+    finished = now.replace(microsecond=0) - timedelta(days=40)
+    kept = _family(tasks, "staged", finished)
+    inputs = tasks / "staged.inputs"
+    inputs.mkdir()
+    _seed_stats(tasks)
+
+    with pytest.raises(SystemExit) as exc:
+        task_log_retention.main(["--inputs-age-days", "0.5"])
+    assert exc.value.code == 2
+    assert "inputs" in capsys.readouterr().err
+    assert task_log_retention.main(["--apply", "--inputs-age-days", "45"]) == 0
+    assert all(path.exists() for path in (*kept[:2], inputs))
+    result = task_log_retention.sweep(
+        tasks, cutoff=(now - timedelta(days=7)).timestamp(), inputs_cutoff=finished.timestamp(), apply=False,
+    )
+    assert next(entry.reason for entry in result.entries if entry.name == inputs.name) == "task_too_recent"
+
+
+def test_orphan_expiry_uses_tree_age_and_keeps_stable_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: orphan storage never expires, recent descendants go, or flock anchors are unlinked."""
+    tasks, archive, logs, _, now, old = _setup_store(tmp_path, monkeypatch)
+    expired = [_write_log(logs, "orphan.stdout.log", 1, mtime=old)]
+    for suffix in (".prompt", ".rules-core", ".launch-prompt", ".diag", ".diag.prev", ".log",
+                   ".sandbox.json", ".write-boundary.json", ".tool-results.json"):
+        path = _write_log(tasks, f"orphan{suffix}", 2, mtime=old)
+        if suffix.endswith(".json"):
+            path.write_text("{}")
+            os.utime(path, (old.timestamp(), old.timestamp()))
+        expired.append(path)
+    mid = now - timedelta(days=2)
+    inputs = tasks / "orphan.inputs"
+    inputs.mkdir()
+    _write_log(inputs, "data", 4, mtime=mid)
+    os.utime(inputs, (mid.timestamp(), mid.timestamp()))
+    expired.append(inputs)
+    artifacts = tasks / "orphan.artifacts"
+    artifacts.mkdir()
+    os.utime(artifacts, (mid.timestamp(), mid.timestamp()))
+    old_artifacts = archive / "orphan.artifacts"
+    old_artifacts.mkdir()
+    os.utime(old_artifacts, (old.timestamp(), old.timestamp()))
+    expired.append(old_artifacts)
+    recent_inputs = tasks / "recent.inputs"
+    recent_inputs.mkdir()
+    nested = recent_inputs / "nested"
+    nested.mkdir()
+    _write_log(nested, "written-today", 3, mtime=now)
+    for path in (nested, recent_inputs):
+        os.utime(path, (old.timestamp(), old.timestamp()))
+    lock = _write_log(tasks, "orphan.json.lock", 5, mtime=old)
+    lock_before = lock.stat()
+    result = _write_log(tasks, "orphan.result", 6, mtime=old)
+    recent_log = _write_log(logs, "orphan.stderr.log", 7, mtime=mid)
+
+    assert task_log_retention.main([]) == 0
+    preview = _summary(capsys)
+    assert int(preview["eligible_entries"]) == len(expired)
+    assert all(path.exists() for path in expired)
+    assert task_log_retention.main(["--apply"]) == 0
+    applied = _summary(capsys)
+    assert applied["deleted_entries"] == preview["eligible_entries"]
+    assert _held(applied)["stable_lock"] == 1
+    assert not any(path.exists() for path in expired)
+    assert all(path.exists() for path in (artifacts, recent_inputs, result, recent_log))
+    assert lock.stat() == lock_before
+
+
+def test_orphans_with_references_or_unsafe_paths_are_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: orphan expiry overrides references, follows symlinks, or crosses mounts."""
+    tasks, _, _, hold_list, _, old = _setup_store(tmp_path, monkeypatch)
+    monkeypatch.setattr(task_log_retention, "_tracker_refs", lambda: {"tracked"})
+    monkeypatch.setattr(task_log_retention, "_ledger_refs", lambda *_args: {"lifecycle"})
+    monkeypatch.setattr(release_pause, "inspect_active_pauses", lambda _root: [{"targets": {"paused": {}}}])
+    monkeypatch.setattr(task_log_retention, "fetch_open_prs",
+                        lambda _slug: [{"number": 42, "headRefName": "codex/pr-task"}])
+    hold_list.write_text(json.dumps({"schema": "batch-state-retention.v1", "holds": [
+        {"path": "batch_state/tasks/explicit.artifacts/data", "reason": "citation"},
+    ]}))
+    held = [_write_log(tasks, f"{task_id}.prompt", 8, mtime=old)
+            for task_id in ("tracked", "lifecycle", "paused", "pr-task", "explicit", "busy")]
+    outside = _write_log(tmp_path, "outside", 9, mtime=old)
+    top_link = tasks / "top.inputs"
+    top_link.symlink_to(tmp_path, target_is_directory=True)
+    linked_tree = tasks / "linked.inputs"
+    linked_tree.mkdir()
+    child_link = linked_tree / "link"
+    child_link.symlink_to(outside)
+    os.utime(child_link, (old.timestamp(), old.timestamp()), follow_symlinks=False)
+    mounted_tree = tasks / "mounted.inputs"
+    nested_mount = mounted_tree / "nested"
+    nested_mount.mkdir(parents=True)
+    for path in (linked_tree, mounted_tree, nested_mount):
+        os.utime(path, (old.timestamp(), old.timestamp()))
+    monkeypatch.setattr(task_log_retention, "mount_points", lambda: frozenset({str(nested_mount)}))
+
+    with task_state_lock(tasks / "busy.json"):
+        assert task_log_retention.main(["--apply"]) == 0
+    summary = _summary(capsys)
+    assert summary["deleted_entries"] == "0"
+    assert {"driver_state", "open_issue_lifecycle", "release_pause", "open_pr",
+            "batch_state_hold", "task_lock_busy", "orphan_entry_unsafe"} <= _held(summary).keys()
+    assert all(path.exists() for path in (*held, top_link, child_link, nested_mount))
+    assert outside.read_bytes() == b"x" * 9
+
+
+@pytest.mark.parametrize(("record_name", "damaged"), [
+    ("staged.json", False),
+    ("staged.20261010T093000Z.archived.json", False),
+    ("staged.json", True),
+])
+def test_orphan_candidate_rechecks_history_after_census(
+    record_name: str, damaged: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: a record published after the census is ignored during orphan deletion."""
+    tasks, archive, _, _, _, old = _setup_store(tmp_path, monkeypatch)
+    sidecar = _write_log(tasks, "staged.prompt", 10, mtime=old)
+    lock_task = task_log_retention._lock_task
+
+    def publish_before_lock(parent_fd, task_id, *, apply, stack):
+        if damaged:
+            (archive / record_name).write_text("{")
+        else:
+            _write_record(archive, task_id, old=old, name=record_name, status="running")
+        return lock_task(parent_fd, task_id, apply=apply, stack=stack)
+
+    monkeypatch.setattr(task_log_retention, "_lock_task", publish_before_lock)
+    assert task_log_retention.main(["--apply"]) == 0
+    expected = "task_record_unknown" if damaged else "task_record_changed"
+    assert _held(_summary(capsys))[expected] == 1
+    assert sidecar.read_bytes() == b"x" * 10
+
+
+@pytest.mark.parametrize("change", ["record_created", "entry_replaced", "descendant_written"])
+def test_orphan_apply_refuses_changes_after_planning(
+    change: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: orphan apply trusts an old plan after new staging or identity changes."""
+    tasks, _, _, _, now, old = _setup_store(tmp_path, monkeypatch)
+    inputs = tasks / "staged.inputs"
+    inputs.mkdir()
+    data = _write_log(inputs, "data", 10, mtime=old)
+    os.utime(inputs, (old.timestamp(), old.timestamp()))
+    apply_family = task_log_retention._apply_family
+
+    def stage_after_plan(entries, records, fds, **kwargs):
+        if change == "record_created":
+            _write_record(tasks, "staged", old=now, status="running")
+        elif change == "entry_replaced":
+            inputs.rename(tasks / "saved")
+            inputs.mkdir()
+            os.utime(inputs, (old.timestamp(), old.timestamp()))
+        else:
+            data.write_bytes(b"fresh inputs")
+        return apply_family(entries, records, fds, **kwargs)
+
+    monkeypatch.setattr(task_log_retention, "_apply_family", stage_after_plan)
+    assert task_log_retention.main(["--apply"]) == 1
+    assert _held(_summary(capsys))["unlink_refused"] == 1
+    assert inputs.is_dir()
+
+
 class _TrackerConnection:
     """Respond to SQL reads from the tracker snapshot and capture settle_inflight writes."""
 
@@ -696,7 +934,8 @@ def test_keep_source_failure_deletes_nothing(
     """
     tasks, _, logs, _, now, _ = _setup_store(tmp_path, monkeypatch)
     old = now - timedelta(days=40)
-    paths = (*_family(tasks, "eligible", old), _write_log(logs, "eligible.stdout.log", 9, mtime=old))
+    paths = (*_family(tasks, "eligible", old), _write_log(logs, "eligible.stdout.log", 9, mtime=old),
+             _write_log(tasks, "orphan.prompt", 9, mtime=old))
     _seed_stats(tasks)
 
     def unavailable(*_args: object) -> None:

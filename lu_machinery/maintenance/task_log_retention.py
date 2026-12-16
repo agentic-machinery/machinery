@@ -15,6 +15,7 @@ import subprocess
 import time
 from bisect import bisect_left
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -45,6 +46,7 @@ from lu_machinery.orchestration.task_record_store import (
 
 DEFAULT_MIN_AGE_DAYS = 7
 DEFAULT_RECORD_AGE_DAYS = 30
+DEFAULT_INPUTS_AGE_DAYS = 1
 DEFAULT_NIGHTLY_HOUR_UTC = 3
 _POLICY = "1"
 _SIDE_DIRS = frozenset({".inputs", ".artifacts", ".evidence", ".snapshots"})
@@ -52,6 +54,7 @@ _RECORD = "record"
 _RESULT = ".result"
 _LOCK = ".json.lock"
 _SUFFIXES = tuple(sorted(_DISPATCHER_SIDECAR_SUFFIXES, key=len, reverse=True))
+_ORPHAN_SIDECARS = (frozenset(_SUFFIXES) - {_LOCK, _RESULT}) | {"stream_log"}
 _TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _STAMPED_SNAPSHOTS = re.compile(r"(?P<base>.+)\.snapshots\.(?P<tag>\d{8}T\d{6}\d*Z(?:\.\d+)?)\.archived")
 _REVIEW_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -107,25 +110,25 @@ def _record_names(names: list[str], task_id: str) -> tuple[str, ...]:
     return candidate_task_record_names(task_id, names[bisect_left(names, task_id + "."):bisect_left(names, task_id + "/")])
 
 
-def _record_reason(record: dict, cutoff: float) -> str | None:
+def _record_settlement(record: dict, latest_cutoff: float) -> tuple[str | None, datetime | None]:
     if store.retention_hold_error(record):
-        return "retention_hold_invalid"
+        return "retention_hold_invalid", None
     if record.get("worktree_retention_hold") is True:
-        return "retention_hold"
+        return "retention_hold", None
     status = record.get("status")
     if not isinstance(status, str) or status not in store.TERMINAL:
-        return "task_not_settled"
+        return "task_not_settled", None
     finished = record.get("finished_at")
     if not isinstance(finished, str):
-        return "task_finish_unknown"
+        return "task_finish_unknown", None
     try:
         when = datetime.fromisoformat(finished)
         if when.tzinfo is None:
-            return "task_finish_unknown"
-        if when.timestamp() > cutoff:
-            return "task_too_recent"
+            return "task_finish_unknown", None
+        if when.timestamp() > latest_cutoff:
+            return "task_too_recent", None
     except (ValueError, OverflowError, OSError):
-        return "task_finish_unknown"
+        return "task_finish_unknown", None
     try:
         launch_mode, pid = record.get("launch_mode"), record.get("pid")
         # Only a scope proves that descendants which left the process group have exited.
@@ -134,10 +137,10 @@ def _record_reason(record: dict, cutoff: float) -> str | None:
         if (record.get("admission_hold") is not None or (no_scope and launched)
                 or (pid is not None and worker_liveness(record) is not False)
                 or worker._provider_alive(record) is not False):
-            return "task_liveness_unproven"
+            return "task_liveness_unproven", None
     except (AttributeError, OSError, TypeError, ValueError, OverflowError):
-        return "task_liveness_unproven"
-    return None
+        return "task_liveness_unproven", None
+    return None, when
 
 
 def _task_id(value: object) -> bool:
@@ -341,6 +344,7 @@ def _review_receipts(task_root: Path) -> set[tuple[str, str]]:
 class KeepSet:
     prs: dict[str, set[int]] = field(default_factory=dict)
     branches: dict[str, set[str]] = field(default_factory=dict)
+    pr_task_refs: set[str] = field(default_factory=set)
     tracker: set[str] = field(default_factory=set)
     lifecycle: set[str] = field(default_factory=set)
     pauses: set[str] = field(default_factory=set)
@@ -350,25 +354,22 @@ class KeepSet:
     withheld: str = "none"
     withheld_error: str = "none"
 
-    def record_reason(self, task_id: str, record: dict) -> str | None:
-        options = model_stats_rows._options(record)
-        repos = [record.get("repository"), record.get("repository_id"), record.get("repo"), options.get("repo")]
-        keys = {str(repo).casefold() for repo in repos if isinstance(repo, (int, str))}
-        known = keys & self.prs.keys()
-        if not known:
-            known = set(self.prs)
-        numbers = (record.get("pr"), options.get("pr"), record.get("pr_number"))
-        branches = tuple(fields.get(key) for fields in (record, options)
-                         for key in ("branch", "worktree_branch", "review_branch", "publish_branch"))
-        if any((any(type(n) is int and n in self.prs[key] for n in numbers)
-                or any(isinstance(b, str) and b in self.branches[key] for b in branches)) for key in known):
+    def reference_reason(self, task_id: str, *, inputs_only: bool = False) -> str | None:
+        if not inputs_only and task_id in self.pr_task_refs:
             return "open_pr"
-        if task_id in self.tracker:
+        if not inputs_only and task_id in self.tracker:
             return "driver_state"
         if task_id in self.lifecycle:
             return "open_issue_lifecycle"
         if task_id in self.pauses:
             return "release_pause"
+        return None
+
+    def record_reason(self, task_id: str, record: dict, *, inputs_only: bool = False) -> str | None:
+        if not inputs_only and self._record_has_open_pr(record):
+            return "open_pr"
+        if reason := self.reference_reason(task_id, inputs_only=inputs_only):
+            return reason
         attempt = record.get("review_attempt")
         if attempt is not None:
             if not isinstance(attempt, dict):
@@ -380,6 +381,19 @@ class KeepSet:
         if not isinstance(nonce, str) or not _RUN_NONCE.fullmatch(nonce) or (task_id, nonce) not in self.stats:
             return "model_stats_missing"
         return None
+
+    def _record_has_open_pr(self, record: dict) -> bool:
+        options = model_stats_rows._options(record)
+        repos = [record.get("repository"), record.get("repository_id"), record.get("repo"), options.get("repo")]
+        keys = {str(repo).casefold() for repo in repos if isinstance(repo, (int, str))}
+        known = keys & self.prs.keys()
+        if not known:
+            known = set(self.prs)
+        numbers = (record.get("pr"), options.get("pr"), record.get("pr_number"))
+        branches = tuple(fields.get(key) for fields in (record, options)
+                         for key in ("branch", "worktree_branch", "review_branch", "publish_branch"))
+        return any((any(type(n) is int and n in self.prs[key] for n in numbers)
+                    or any(isinstance(b, str) and b in self.branches[key] for b in branches)) for key in known)
 
 
 def _keep_set(task_root: Path, *, apply: bool) -> KeepSet:
@@ -395,6 +409,10 @@ def _keep_set(task_root: Path, *, apply: bool) -> KeepSet:
             prs = fetch_open_prs(slug)
             numbers = {row["number"] for row in prs}
             branches = {row["headRefName"] for row in prs}
+            for row in prs:
+                keep.pr_task_refs.update(_reference_tokens(row["headRefName"]))
+                if isinstance(title := row.get("title"), str):
+                    keep.pr_task_refs.update(_reference_tokens(title))
             aliases = (key, *repo.slugs) if repo.repository_id is None else (key, *repo.slugs, str(repo.repository_id))
             for alias in aliases:
                 keep.prs[alias.casefold()] = numbers
@@ -447,14 +465,19 @@ class Entry:
 
 
 def _measure_tree(
-    fd: int, path: Path, mounts: frozenset[str], seen: set[tuple[int, int]], device: int,
-) -> tuple[int, int, int]:
+    fd: int, path: Path, mounts: frozenset[str], seen: set[tuple[int, int]], root: os.stat_result,
+    *, orphan_mount: int | None = None,
+) -> tuple[int, int, int, float]:
     """Measure without following links and refuse trees containing a mount."""
     allocated = count = logical = 0
+    newest_mtime = root.st_mtime
     for name in os.listdir(fd):
         info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if info.st_dev != device or str(path / name) in mounts:
+        if info.st_dev != root.st_dev or str(path / name) in mounts:
             raise OSError("task tree contains a mount")
+        if orphan_mount is not None and not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            raise OSError("orphan task tree contains an unsafe entry type")
+        newest_mtime = max(newest_mtime, info.st_mtime)
         allocated += _allocated(info, seen)
         count += 1
         logical += info.st_size if stat.S_ISREG(info.st_mode) else 0
@@ -463,11 +486,18 @@ def _measure_tree(
                 child = _open_child(fd, name, stack)
                 if child is None:
                     raise FileNotFoundError(name)
-                size, inodes, content = _measure_tree(child, path / name, mounts, seen, device)
+                if orphan_mount is not None:
+                    held = os.fstat(child)
+                    if _entry_identity(held) != _entry_identity(info) or fd_mount_id(child) != orphan_mount:
+                        raise OSError("task tree changed or crossed a mount")
+                size, inodes, content, mtime = _measure_tree(
+                    child, path / name, mounts, seen, info, orphan_mount=orphan_mount,
+                )
                 allocated += size
                 count += inodes
                 logical += content
-    return allocated, count, logical
+                newest_mtime = max(newest_mtime, mtime)
+    return allocated, count, logical, newest_mtime
 
 
 def _allocated(info: os.stat_result, seen: set[tuple[int, int]]) -> int:
@@ -539,7 +569,7 @@ def _inventory(task_root: Path, fds: dict[str, int], mounts: frozenset[str]) -> 
                         child = _open_child(fd, name, stack)
                         if child is None:
                             raise FileNotFoundError(name)
-                        size, count, logical = _measure_tree(child, path, mounts, seen, info.st_dev)
+                        size, count, logical, _ = _measure_tree(child, path, mounts, seen, info)
                     entry.allocated += size
                     entry.inodes += count
                     entry.logical += logical
@@ -579,37 +609,91 @@ def _family_hold(task_id: str, entries: list[Entry], keep: KeepSet) -> bool:
     return False
 
 
-def _history_reason(
-    task_id: str, parents: list[tuple[str, int, list[str]]], entries: list[Entry], cutoff: float, keep: KeepSet,
-) -> tuple[str | None, dict[tuple[str, str], tuple[dict, str]]]:
+def _history(
+    task_id: str, parents: list[tuple[str, int, list[str]]], entries: list[Entry], latest_cutoff: float,
+) -> tuple[str | None, dict[tuple[str, str], tuple[dict, str]], datetime | None]:
+    """Distinguish a locked, empty history from an unreadable or changed family."""
     records: dict[tuple[str, str], tuple[dict, str]] = {}
+    newest = None
     known = {(entry.parent, entry.name) for entry in entries if entry.kind == _RECORD}
     for parent, fd, names in parents:
         for name in _record_names(names, task_id):
             try:
                 record, digest = _read_record(fd, name)
             except (OSError, ValueError):
-                return "task_record_unknown", {}
+                return "task_record_unknown", {}, None
             if record is None:
                 if not any(name.endswith(suffix) for suffix in _SUFFIXES) and _routine_kind(name) is None:
-                    return "task_record_unknown", {}
+                    return "task_record_unknown", {}, None
                 continue
             record_id = record.get("task_id")
             if not _task_id(record_id) or record_id not in _record_ids(name):
-                return "task_record_unknown", {}
+                return "task_record_unknown", {}, None
             if record_id != task_id:
                 continue
             if (parent, name) not in known:
-                return "task_record_changed", {}
-            if reason := _record_reason(record, cutoff):
-                return reason, {}
+                return "task_record_changed", {}, None
+            reason, finished = _record_settlement(record, latest_cutoff)
+            if reason:
+                return reason, {}, None
+            assert finished is not None
+            newest = finished if newest is None else max(newest, finished)
             records[parent, name] = (record, digest)
-    if not records or records.keys() != known:
-        return "task_record_missing", {}
+    if records.keys() != known:
+        return "task_record_changed", {}, None
+    return None, records, newest
+
+
+def _recorded_hold(
+    task_id: str, records: dict[tuple[str, str], tuple[dict, str]], keep: KeepSet, *, too_recent: bool,
+    inputs_only: bool = False,
+) -> str | None:
+    if too_recent:
+        return "task_too_recent"
     for record, _ in records.values():
-        if reason := keep.record_reason(task_id, record):
-            return reason, {}
-    return None, records
+        if reason := keep.record_reason(task_id, record, inputs_only=inputs_only):
+            return reason
+    return None
+
+
+def _orphan_entry_reason(
+    entry: Entry, fds: dict[str, int], task_root: Path, mounts: frozenset[str], cutoff: float,
+) -> str | None:
+    if entry.task_id is None or entry.kind not in _ORPHAN_SIDECARS:
+        return "task_record_missing"
+    fd = fds[entry.parent]
+    path = task_root / entry.path
+    try:
+        # _history checked the collision names from the locked directory
+        # listing. The same locks serialize archive moves and record creation.
+        for parent in ("", ARCHIVE_DIR_NAME):
+            if (record_fd := fds.get(parent)) is not None:
+                try:
+                    os.stat(f"{entry.task_id}.json", dir_fd=record_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                return "task_record_changed"
+        info = os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
+        if _entry_identity(info) != _entry_identity(entry.info):
+            return "orphan_entry_changed"
+        device = os.fstat(fds[""]).st_dev
+        if info.st_dev != device or str(path) in mounts or (entry.parent and str(path.parent) in mounts):
+            return "orphan_entry_unsafe"
+        if info.st_mtime >= cutoff:
+            return "orphan_too_recent"
+        if entry.kind in _SIDE_DIRS:
+            with ExitStack() as stack:
+                child = _open_child(fd, entry.name, stack)
+                mount = fd_mount_id(fds[""])
+                if (child is None or mount is None or fd_mount_id(child) != mount
+                        or _entry_identity(os.fstat(child)) != _entry_identity(info)):
+                    return "orphan_entry_unsafe"
+                _, _, _, newest = _measure_tree(child, path, mounts, set(), info, orphan_mount=mount)
+                if newest >= cutoff:
+                    return "orphan_too_recent"
+    except (OSError, RecursionError):
+        return "orphan_entry_unsafe"
+    return None
 
 
 def _unchanged(
@@ -636,6 +720,7 @@ def _entry_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
 
 def _apply_family(
     entries: list[Entry], records: dict[tuple[str, str], tuple[dict, str]], fds: dict[str, int],
+    *, check_orphan: Callable[[Entry], str | None] | None = None,
 ) -> tuple[int, int]:
     deleted = unlinked = 0
     for entry in entries:
@@ -643,6 +728,8 @@ def _apply_family(
             continue
         fd = fds[entry.parent]
         try:
+            if check_orphan is not None and check_orphan(entry) is not None:
+                raise ValueError("orphan changed under lock")
             if not _unchanged(fds, records) or _entry_identity(entry.info) != _entry_identity(
                 os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
             ):
@@ -682,14 +769,19 @@ class SweepResult:
     withheld_error: str = "none"
 
 
-def sweep(task_root: Path, *, cutoff: float, apply: bool, record_cutoff: float | None = None) -> SweepResult:
-    """Use one plan for preview and apply, retaining every run in the collision family together."""
+def sweep(
+    task_root: Path, *, cutoff: float, apply: bool, record_cutoff: float | None = None,
+    inputs_cutoff: float | None = None,
+) -> SweepResult:
+    """Use one plan for preview and apply, checking the complete collision history."""
     if not task_root.is_absolute():
         raise ValueError("task root must be absolute")
     if record_cutoff is None:
         record_cutoff = cutoff - (DEFAULT_RECORD_AGE_DAYS - DEFAULT_MIN_AGE_DAYS) * 86400
-    if not math.isfinite(cutoff) or not math.isfinite(record_cutoff) or record_cutoff > cutoff:
-        raise ValueError("cutoffs must be finite and ordered")
+    input_floor = (cutoff + (DEFAULT_MIN_AGE_DAYS - DEFAULT_INPUTS_AGE_DAYS) * 86400
+                   if inputs_cutoff is None else inputs_cutoff)
+    if not all(map(math.isfinite, (cutoff, record_cutoff, input_floor))) or record_cutoff > cutoff:
+        raise ValueError("cutoffs must be finite and the record floor at least the payload floor")
     mounts = mount_points()
     if mounts is None:
         return SweepResult(withheld="mount_inventory", errors=1)
@@ -701,6 +793,11 @@ def sweep(task_root: Path, *, cutoff: float, apply: bool, record_cutoff: float |
         for parent in (ARCHIVE_DIR_NAME, "logs"):
             if (child := _open_child(tasks_fd, parent, roots)) is not None:
                 fds[parent] = child
+
+        def check_orphan(entry: Entry) -> str | None:
+            floor = input_floor if entry.kind == ".inputs" else cutoff
+            return _orphan_entry_reason(entry, fds, task_root, mounts, floor)
+
         entries = _inventory(task_root, fds, mounts)
         result = SweepResult(entries, keep.withheld, withheld_error=keep.withheld_error)
         families: dict[str, list[Entry]] = defaultdict(list)
@@ -732,11 +829,25 @@ def sweep(task_root: Path, *, cutoff: float, apply: bool, record_cutoff: float |
                     if reason is None and _family_hold(task_id, family, keep):
                         reason = "batch_state_hold"
                     records: dict[tuple[str, str], tuple[dict, str]] = {}
+                    newest = None
+                    has_inputs = any(entry.kind == ".inputs" and entry.state == "held" for entry in family)
                     if reason is None:
-                        reason, records = _history_reason(task_id, parents, family, cutoff, keep)
-                    newest = max((datetime.fromisoformat(record["finished_at"]) for record, _ in records.values()),
-                                 default=None)
-                    old_anchors = newest is not None and newest.timestamp() <= record_cutoff
+                        latest_cutoff = max(cutoff, input_floor) if has_inputs else cutoff
+                        reason, records, newest = _history(task_id, parents, family, latest_cutoff)
+                    payload_hold = inputs_hold = None
+                    old_anchors = False
+                    if newest is not None:
+                        settled_at = newest.timestamp()
+                        payload_hold = _recorded_hold(task_id, records, keep, too_recent=settled_at > cutoff)
+                        if has_inputs:
+                            inputs_hold = _recorded_hold(
+                                task_id, records, keep, too_recent=settled_at >= input_floor, inputs_only=True,
+                            )
+                        # A custom inputs floor can outlast the anchor floor.
+                        # Preserve the recorded finish time until inputs can expire.
+                        old_anchors = settled_at <= record_cutoff and inputs_hold is None
+                    elif reason is None:
+                        reason = keep.reference_reason(task_id)
                     unsafe = any(entry.task_id and entry.state == "unknown" and entry.kind != _LOCK for entry in family)
                     for entry in family:
                         if entry.kind == _LOCK:
@@ -744,13 +855,17 @@ def sweep(task_root: Path, *, cutoff: float, apply: bool, record_cutoff: float |
                         elif entry.state == "held":
                             entry.newest = newest.isoformat() if newest else None
                             hold = reason
-                            if not hold and entry.kind in {_RECORD, _RESULT}:
-                                hold = "unsafe_family_entry" if unsafe else (None if old_anchors else "anchor_too_recent")
+                            if hold is None and records:
+                                hold = inputs_hold if entry.kind == ".inputs" else payload_hold
+                                if hold is None and entry.kind in {_RECORD, _RESULT}:
+                                    hold = "unsafe_family_entry" if unsafe else (None if old_anchors else "anchor_too_recent")
+                            elif hold is None:
+                                hold = check_orphan(entry)
                             entry.state, entry.reason = ("held", hold) if hold else ("eligible", "past_floor")
-                    if apply and reason is None:
+                    if apply and any(entry.state == "eligible" for entry in family):
                         # Keep the hot record last so interruption leaves the normal by-ID anchor.
                         family.sort(key=lambda e: (e.kind == _RECORD, e.kind == _RESULT, not e.parent, e.name))
-                        deleted, unlinked = _apply_family(family, records, fds)
+                        deleted, unlinked = _apply_family(family, records, fds, check_orphan=None if records else check_orphan)
                         result.deleted += deleted
                         result.unlinked += unlinked
                         if any(entry.reason == "unlink_refused" for entry in family):
@@ -845,7 +960,7 @@ def _journal(result: SweepResult, *, apply: bool, started: float) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Preview expiry of finished task families. The default is report-only.",
+        description="Preview expiry of settled task state and old orphan sidecars. Use --apply to unlink eligible entries.",
         epilog=(
             "Examples:\n"
             "  .venv/bin/python -m lu_machinery.maintenance.task_log_retention\n"
@@ -860,6 +975,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Payload floor from settlement, at least 7 days (default 7).")
     parser.add_argument("--record-age-days", type=float, default=DEFAULT_RECORD_AGE_DAYS,
                         help="Record and result floor from settlement, at least 30 days (default 30).")
+    parser.add_argument("--inputs-age-days", type=float, default=DEFAULT_INPUTS_AGE_DAYS,
+                        help="Staged inputs floor from settlement or orphan mtime, at least 1 day (default 1).")
     parser.add_argument("--apply", action="store_true", help="Unlink eligible entries. Default is report-only.")
     parser.add_argument("--summary", action="store_true", help="Print the public summary (the default).")
     parser.add_argument("--scheduled", action="store_true",
@@ -871,6 +988,8 @@ def main(argv: list[str] | None = None) -> int:
             and args.min_age_days >= DEFAULT_MIN_AGE_DAYS
             and args.record_age_days >= max(args.min_age_days, DEFAULT_RECORD_AGE_DAYS)):
         parser.error("floors must be finite and at least 7 and 30 days, with the record floor at least the payload floor")
+    if not math.isfinite(args.inputs_age_days) or args.inputs_age_days < DEFAULT_INPUTS_AGE_DAYS:
+        parser.error("--inputs-age-days must be finite and at least 1 day")
     if args.receipt and (args.apply or args.scheduled or not re.fullmatch(r"[a-f0-9]{40}", args.code_sha or "")):
         parser.error("--receipt requires an unscheduled report and a full --code-sha")
     as_of = datetime.now(UTC)
@@ -890,7 +1009,8 @@ def main(argv: list[str] | None = None) -> int:
         apply = apply_value == "1"
     try:
         result = sweep(tasks_dir(), cutoff=as_of.timestamp() - args.min_age_days * 86400,
-                       record_cutoff=as_of.timestamp() - args.record_age_days * 86400, apply=apply)
+                       record_cutoff=as_of.timestamp() - args.record_age_days * 86400,
+                       inputs_cutoff=as_of.timestamp() - args.inputs_age_days * 86400, apply=apply)
     except (OSError, ValueError, RuntimeError, OverflowError) as error:
         result = SweepResult(withheld="task_inventory", errors=1, withheld_error=_error_code(error))
     if args.receipt:
@@ -898,7 +1018,7 @@ def main(argv: list[str] | None = None) -> int:
             fd = os.open(args.receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 settings = {"policy": _POLICY, "payload_days": args.min_age_days, "record_days": args.record_age_days,
-                            "apply": apply}
+                            "inputs_days": args.inputs_age_days, "apply": apply}
                 json.dump(_receipt(result, as_of, args.code_sha, settings), stream, sort_keys=True)
                 stream.write("\n")
         except OSError:
