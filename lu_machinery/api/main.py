@@ -126,7 +126,7 @@ from .releases_router import router as releases_router
 from .repository_authority import build_repository_authority, cwd_role
 from .resilience import get_resilience_snapshot, resilience_middleware, route_template
 from .rollover_router import collect_rollover_orient_data
-from .route_contracts import PAGE_CONTRACTS, PageContract
+from .route_contracts import NAV_GROUPS, PAGE_CONTRACTS
 from .rules_router import router as rules_router
 from .runtime_router import router as runtime_router
 from .session_router import router as session_router
@@ -2066,16 +2066,38 @@ def _dashboard_file(dashboards_dir: Path, path: str, product: ProductContributio
 
 
 def _machinery_nav_html(current_file: str | None) -> str:
-    """The shared Monitor navigation: each machinery page once.
+    """The shared Monitor navigation: four group leads on the first row, the current group's other pages on the second.
 
-    The current page is the machinery page whose file is being served. Pages a product
+    No script is required. The current page carries both ``aria-current="page"`` and visually
+    hidden text (" (current page)") so every screen reader announces it in text. Pages a product
     declares stay served by the static route and are not entries here.
     """
+    by_file = {page.file: page for page in PAGE_CONTRACTS}
+    current_page = by_file.get(current_file) if current_file is not None else None
+    active_group = current_page.nav_group if current_page is not None else None
 
-    def link(page: PageContract, attrs: str) -> str:
-        return f'<a href="{html.escape(page.url, quote=True)}"{attrs}>{html.escape(page.nav_label)}</a>'
+    def link(url: str, label: str, *, is_current: bool, in_group: bool = False) -> str:
+        attrs = []
+        if in_group and not is_current:
+            attrs.append('class="in-group"')
+        if is_current:
+            attrs.append('aria-current="page"')
+        attr_str = f" {' '.join(attrs)}" if attrs else ""
+        sr = '<span class="visually-hidden"> (current page)</span>' if is_current else ""
+        return f'<a href="{html.escape(url, quote=True)}"{attr_str}>{html.escape(label)}{sr}</a>'
 
-    return "".join(link(page, ' aria-current="page"' if page.file == current_file else "") for page in PAGE_CONTRACTS)
+    primary = "".join(
+        link(by_file[lead_file].url, group_label, is_current=(lead_file == current_file), in_group=(active_group == group_key))
+        for group_key, group_label, lead_file in NAV_GROUPS
+    )
+    out = f'<span class="nav-row nav-primary">{primary}</span>'
+    if active_group is not None:
+        lead_file = {g: f for g, _, f in NAV_GROUPS}[active_group]
+        sub_pages = [p for p in PAGE_CONTRACTS if p.nav_group == active_group and p.file != lead_file]
+        if sub_pages:
+            sub = "".join(link(p.url, p.nav_label, is_current=(p.file == current_file)) for p in sub_pages)
+            out += f'<span class="nav-row nav-group">{sub}</span>'
+    return out
 
 
 def _machinery_page_response(page: Path, current_file: str) -> HTMLResponse:

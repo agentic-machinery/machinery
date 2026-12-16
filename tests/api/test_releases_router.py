@@ -169,7 +169,7 @@ def test_monitor_switches_pipeline_to_selected_release(release_monitor):
     client, _, _, _ = release_monitor
     page = client.get("/releases")
     assert page.status_code == 200
-    assert '<a href="/releases" aria-current="page">Releases</a>' in page.text
+    assert '<a href="/releases" aria-current="page">Releases<span class="visually-hidden"> (current page)</span></a>' in page.text
     shared_script = '<script src="/machinery.js"></script>'
     assert page.text.count(shared_script) == 1
     assert page.text.index(shared_script) < page.text.index('<link rel="stylesheet" href="/machinery.css">')

@@ -432,7 +432,7 @@ def test_shipped_page_links_quota_detail_and_registered_api(monitor):
     client, _ = monitor
     response = client.get("/ai-accounts")
     assert response.status_code == 200
-    assert '<a href="/ai-accounts" aria-current="page">AI Accounts</a>' in response.text
+    assert '<a href="/ai-accounts" aria-current="page">AI Accounts<span class="visually-hidden"> (current page)</span></a>' in response.text
     assert 'href="/subscriptions"' in response.text
     assert 'fetchJson("/api/ai-accounts/v1")' in response.text
     assert 'id="quotas"' not in response.text

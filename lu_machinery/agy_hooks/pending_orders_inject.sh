@@ -2,16 +2,17 @@
 # Read-only AGY PreInvocation announcement. Never persist stdin or probe output.
 # The product, shared-state anchor and interpreter come from the one hook rule,
 # project_host_context (lib/project_interpreter.sh), before the child
-# starts. Without that context the hook denies with the bootstrap diagnostic;
+# starts. Without that context the hook injects the bootstrap diagnostic;
 # "unknown" is kept for a child that ran and could not read its stores.
 fleet_module=lu_machinery.fleet_comms
 fallback='{"injectSteps":[{"ephemeralMessage":"PENDING ORDERS: unknown; authority: project interpreter -I -m '"$fleet_module"' deliveries --help"}]}'
+refusal='{"injectSteps":[{"ephemeralMessage":"HOOK-BOOTSTRAP-FAILED: hook context unavailable."}]}'
 bootstrap_failed() {
     cat >/dev/null 2>&1
     if [ "$#" -gt 0 ]; then
       printf 'HOOK-BOOTSTRAP-FAILED: [hook_unavailable] %s\n' "$1" >&2
   fi
-    printf '%s\n' '{"decision":"deny","reason":"HOOK-BOOTSTRAP-FAILED: hook context unavailable."}'
+    printf '%s\n' "$refusal"
     exit 0
 }
 code=$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd) || bootstrap_failed "installed hook directory is unavailable."
@@ -28,7 +29,7 @@ else
 fi
 cat >/dev/null
 # The child's own context refusal stays a refusal, never an "unknown" announcement.
-if [ "$child_ok" = 1 ] && [ "$output" = '{"decision":"deny","reason":"HOOK-BOOTSTRAP-FAILED: hook context unavailable."}' ]; then
+if [ "$child_ok" = 1 ] && [ "$output" = "$refusal" ]; then
     bootstrap_failed "installed hook code is unavailable."
 fi
 if [ "$child_ok" = 1 ] && validated=$(printf '%s' "$output" | "$py" -I -c '

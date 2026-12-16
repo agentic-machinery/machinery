@@ -827,7 +827,7 @@ def _gate_failure(
 def _context_refusal(hook: str) -> dict:
     """The native refusal of ``hook`` when its product or shared-state context cannot resolve.
 
-    The other AGY hooks deny and Claude SessionStart/UserPromptSubmit stops. A Stop
+    AGY PreInvocation injects a diagnostic, PreToolUse denies and Claude SessionStart/UserPromptSubmit stops. A Stop
     refusal keeps the turn going (AGY continue, Claude block) only in a driver session,
     the launcher's ``LU_DRIVER_STATE_FILE`` and ``SESSION_HANDOFF_AGENT`` pair; any
     other session ends the turn with the diagnostic, since a continuation nothing can
@@ -835,6 +835,8 @@ def _context_refusal(hook: str) -> dict:
     No counter or failure record is written, since no task state could be located.
     """
     driver = bool(os.environ.get(STATE_ENV)) and bool(os.environ.get("SESSION_HANDOFF_AGENT"))
+    if hook == "agy-hook":
+        return {"injectSteps": [{"ephemeralMessage": HOOK_BOOTSTRAP_REASON}]}
     if hook == "agy-stop-hook":
         return {"decision": "continue" if driver else "allow", "reason": HOOK_BOOTSTRAP_REASON}
     if hook == "claude-stop-hook":

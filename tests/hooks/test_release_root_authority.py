@@ -915,9 +915,15 @@ def test_hook_bootstrap_uses_the_bound_interpreter(release, product, tmp_path, e
     result = subprocess.run(argv, check=False, input=json.dumps(payload), text=True, capture_output=True,
                             cwd=worktree, env=env, timeout=60)
     assert not marker.exists(), result.stderr
-    # Without the anchor every entry refuses (a non-zero exit, or AGY's deny answer); with it,
-    # each one runs. Marker absence alone would also pass a fail-open or always-refusing hook.
-    refused = result.returncode != 0 or '"decision":"deny"' in result.stdout
+    # PreInvocation reports a failed bootstrap through an injected message. Only tool guards deny.
+    if entry == "agy-pending-orders":
+        assert result.returncode == 0, result.stderr
+        assert "decision" not in json.loads(result.stdout)
+        refused = json.loads(result.stdout) == {
+            "injectSteps": [{"ephemeralMessage": "HOOK-BOOTSTRAP-FAILED: hook context unavailable."}]
+        }
+    else:
+        refused = result.returncode != 0 or '"decision":"deny"' in result.stdout
     if anchor == "configured" and entry == "git-hook-lib":
         assert refused and "[invocation_repo_unbound]" in result.stderr, result.stderr
         admitted = subprocess.run(
@@ -1101,6 +1107,31 @@ def test_hook_driver_without_tmpdir_uses_the_system_temporary_directory(release,
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {"decision": "allow"}
     assert result.stderr == ""
+
+
+@pytest.mark.parametrize(("mode", "module", "option"), [
+    ("agy-hook", "lu_machinery.driver_state", "agy-hook"),
+    ("agy-pending-orders", "lu_machinery.inbox_pending", "--agy-hook"),
+])
+@pytest.mark.parametrize("layer", ["wrapper", "entry", "module"])
+def test_preinvocation_bootstrap_does_not_send_an_unreadable_tool_decision(
+    tmp_path, binding, mode, module, option, layer,
+):
+    """AGY rejects decision/reason on PreInvocation, hiding the real bootstrap diagnostic."""
+    env = {"PATH": os.defpath, "HOME": str(tmp_path), **binding.env,
+           "LU_HOST_CONTEXT": str(tmp_path / "absent-host.json")}
+    if layer == "module":
+        argv = [str(binding.python), "-I", "-B", "-m", module, option]
+    else:
+        python = tmp_path / "absent-python" if layer == "wrapper" else binding.python
+        argv = ["/bin/sh", "-c", native_hook_command(mode, python=python)]
+    result = subprocess.run(argv, check=False, input="{}", text=True, capture_output=True,
+                            cwd=tmp_path, env=env, timeout=30)
+    assert result.returncode == 0, result.stderr
+    answer = json.loads(result.stdout)
+    assert set(answer) == {"injectSteps"}
+    step, = answer["injectSteps"]
+    assert set(step) == {"ephemeralMessage"} and step["ephemeralMessage"].startswith("HOOK-BOOTSTRAP-FAILED:")
 
 
 # Every bootstrap layer a Stop hook passes: the deployed wrapper whose interpreter cannot start,

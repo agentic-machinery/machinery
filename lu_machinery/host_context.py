@@ -36,8 +36,10 @@ SCHEMA = "machinery.host.v1"
 _SANDBOX_STATE_SCHEMA = "machinery.sandbox-state.v1"
 DEFAULT_PATH = Path("/etc/machinery/host.v1.json")
 CONTEXT_ENV = "LU_HOST_CONTEXT"
-_CODEX_CONTEXT = "LU_CODEX_HOOK_CONTEXT"
-_CODEX_DIGEST = "LU_CODEX_HOOK_CONTEXT_SHA256"
+# Keep the wire names so a new bootstrap can re-enter a pre-upgrade Codex worker.
+_HOOK_CONTEXT = "LU_CODEX_HOOK_CONTEXT"
+_HOOK_DIGEST = "LU_CODEX_HOOK_CONTEXT_SHA256"
+_HOOK_ORIGIN = "LU_WORKER_HOOK_ORIGINAL_CONTEXT"
 REGISTRY_PATH = Path(__file__).with_name("config") / "fleet_repos.yaml"
 _MAX_BYTES = 64 * 1024
 _KEY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
@@ -192,10 +194,10 @@ def _read(source: Path, env: Mapping[str, str], *, override: bool) -> Any:
     content = _read_bytes(source, override=override)
     # Scratch remains writable after admission. Each reader must verify the bytes it decodes.
     if (
-        override and env.get(_CODEX_CONTEXT) == str(source)
-        and hashlib.sha256(content).hexdigest() != env.get(_CODEX_DIGEST)
+        override and env.get(_HOOK_CONTEXT) == str(source)
+        and hashlib.sha256(content).hexdigest() != env.get(_HOOK_DIGEST)
     ):
-        raise HostContextError("untrusted_context", "Codex hook binding changed since admission")
+        raise HostContextError("untrusted_context", "Worker hook binding changed since admission")
     return _decode(content)
 
 
@@ -640,7 +642,7 @@ def hook_interpreter() -> Path:
     return context.runtime.python
 
 
-def project_codex_hook_context(env: dict[str, str]) -> None:
+def project_worker_hook_context(env: dict[str, str]) -> None:
     """Pin a write worker's hook runtime before launch, leaving its shell's host binding alone."""
     source, override = _binding_source(env)
     try:
@@ -665,30 +667,70 @@ def project_codex_hook_context(env: dict[str, str]) -> None:
     if len(content) > _MAX_BYTES:
         raise HostContextError("invalid_schema", "projected host context exceeds 64 KiB")
     scratch = _path(env.get("LU_TASK_SCRATCH"), "LU_TASK_SCRATCH")
-    with tempfile.NamedTemporaryFile(dir=scratch, prefix=".codex-hook-", suffix=".json", delete=False) as binding:
+    with tempfile.NamedTemporaryFile(dir=scratch, prefix=".worker-hook-", suffix=".json", delete=False) as binding:
         binding.write(content)
-    env[_CODEX_CONTEXT] = binding.name
-    env[_CODEX_DIGEST] = hashlib.sha256(content).hexdigest()
+    env[_HOOK_CONTEXT] = binding.name
+    env[_HOOK_DIGEST] = hashlib.sha256(content).hexdigest()
 
 
-def codex_hook_environment() -> dict[str, str] | None:
+def _check_hook_release(entry: Path, pinned: Runtime) -> None:
+    """A scratch path and its digest cannot authorize an executable.
+
+    Only the protected entry's own interpreter or a published physical sibling
+    can run. Both installers use version and wheel digest, with an optional
+    rebuild timestamp or peer interpreter digest. Never execute a scratch path
+    to find out whether it qualifies.
+    """
+    try:
+        current = entry.parent.resolve(strict=True)
+        candidate = pinned.python.parent.resolve(strict=True)
+    except OSError:
+        raise HostContextError("invalid_interpreter", "admitted runtime directory is unavailable") from None
+    if candidate != pinned.python.parent or candidate.name != current.name or pinned.python.name != entry.name:
+        raise HostContextError("untrusted_context", "hook interpreter does not match the bound interpreter layout")
+    if candidate == current:
+        return
+    release = f"{pinned.lu_machinery}-{pinned.wheel_sha256[:12]}"
+    if (candidate.parent.parent != current.parent.parent
+            or not re.fullmatch(re.escape(release) + r"(?:-[0-9]+|-py[0-9a-f]{12})?", candidate.parent.name)):
+        raise HostContextError("untrusted_context", "hook interpreter is outside the bound releases")
+
+
+def worker_hook_environment() -> dict[str, str] | None:
     """Check the deployed entry and the admission snapshot before switching to the pinned release."""
     env = os.environ.copy()
-    if env.get("LEARN_UKRAINIAN_DISPATCH_AGENT") != "codex" or not env.get("LEARN_UKRAINIAN_DISPATCH_TASK_ID"):
+    if _HOOK_CONTEXT not in env and _HOOK_DIGEST not in env:
         return None
-    if _CODEX_CONTEXT not in env and _CODEX_DIGEST not in env:
-        return None
+    if (env.get("LEARN_UKRAINIAN_DISPATCH_AGENT") not in {"agy", "claude", "codex"}
+            or not env.get("LEARN_UKRAINIAN_DISPATCH_TASK_ID")):
+        raise HostContextError("untrusted_context", "worker hook binding requires a dispatched worker")
     source, override = _binding_source(env)
-    path = _path(env.get(_CODEX_CONTEXT), _CODEX_CONTEXT)
+    path = _path(env.get(_HOOK_CONTEXT), _HOOK_CONTEXT)
     if path.parent != _path(env.get("LU_TASK_SCRATCH"), "LU_TASK_SCRATCH"):
-        raise HostContextError("untrusted_context", "Codex hook binding is outside task scratch")
+        raise HostContextError("untrusted_context", "Worker hook binding is outside task scratch")
+    entry = Path(sys.executable)
     if source == path:
-        return None  # Already re-entered. Keep the path and digest for downstream readers.
-    live, _ = _load_binding(_read(source, env, override=override), env, running_python=Path(sys.executable))
+        # A physical child validates its projection in load_hook_context. A nested Git
+        # delegator instead starts on the host pointer with its parent's exports.
+        if entry.parent.resolve(strict=True) == entry.parent:
+            return None
+        if _HOOK_ORIGIN not in env:
+            raise HostContextError("untrusted_context", "hook entry must start with the host binding")
+        original = env[_HOOK_ORIGIN]
+        source, override = (_path(original, _HOOK_ORIGIN), True) if original else (DEFAULT_PATH, False)
+        if source == path:
+            raise HostContextError("untrusted_context", "hook projection cannot be the original binding")
+        # Validate inherited aliases against the projection before restoring the entry's
+        # aliases. The same host, digest and release checks below apply at every depth.
+        _load_binding(_read(path, env, override=True), env)
+        env.update(LU_PYTHON=str(entry), LEARN_UKRAINIAN_PYTHON=str(entry))
+    live, _ = _load_binding(_read(source, env, override=override), env, running_python=entry)
     pinned = _parse(_read(path, env, override=True))
     if replace(pinned, runtime=live.runtime) != live:
-        raise HostContextError("interpreter_binding_mismatch", "Codex hook host binding changed since admission")
+        raise HostContextError("interpreter_binding_mismatch", "Worker hook host binding changed since admission")
+    _check_hook_release(live.runtime.python, pinned.runtime)
     python = str(pinned.runtime.python)
+    env[_HOOK_ORIGIN] = str(source) if override else ""
     env[CONTEXT_ENV] = str(path)
     env.update(LU_PYTHON=python, LEARN_UKRAINIAN_PYTHON=python)
     return env
@@ -813,6 +855,30 @@ def hook_environment(context: HostContext) -> dict[str, str]:
 def _shell_context(directory: Path, *, require_checkout: bool, outside_checkout: bool, install_hooks: bool) -> int:
     """Emit shell assignments only after all required inputs have validated."""
     try:
+        # Git hooks enter here directly, without the provider's native bootstrap.
+        options = [f"--directory={directory}"]
+        if require_checkout:
+            options.append("--require-checkout")
+        if outside_checkout:
+            options.append("--outside-checkout")
+        if install_hooks:
+            options.append("--install-hooks")
+        if (pinned := worker_hook_environment()) is not None:
+            # Previously admitted releases only print LU_PYTHON. The *entry* must
+            # supply the corresponding context for the next hook in the chain.
+            try:
+                result = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                    [pinned["LU_PYTHON"], "-I", "-B", "-m", "lu_machinery.host_context", "shell", *options],
+                    env=pinned, stdout=subprocess.PIPE, timeout=30, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                raise HostContextError("hook_exec_failed", "admitted interpreter could not run the hook") from None
+            if result.returncode:
+                return 2
+            sys.stdout.buffer.write(result.stdout)
+            for name in (CONTEXT_ENV, _HOOK_ORIGIN, "LEARN_UKRAINIAN_PYTHON"):
+                print(f"export {name}={shlex.quote(pinned[name])}")
+            return 0
         context, checkout = load_hook_context(
             directory, require_checkout=require_checkout, outside_checkout=outside_checkout, _install_hooks=install_hooks,
         )

@@ -1300,6 +1300,28 @@ const api = new Function("Machinery", trimmed + "\nreturn {startBrief, refreshBr
   assert.match(partialHtml, /brief-tag warn">partial/);
   assert.doesNotMatch(partialHtml, /brief-tag ok">fresh/);
   assert.match(getEl("brief-machinery-content").innerHTML, /Journal \(partial\)/);
+  assert.doesNotMatch(getEl("brief-machinery-content").innerHTML, /Journal \(stale\)/);
+  // Live-state sync defect class: server brief carrying stale Journal in untrusted_readings must still reflect
+  // the fresh partial client Journal (never keep stale server "Journal (stale)" beside "Journal coverage is partial").
+  const briefWithStaleJournal = {
+    ...baseBrief,
+    delivered: {
+      ...baseBrief.delivered,
+      state: "stale",
+      sources: {
+        milestones_history: baseBrief.delivered.sources.milestones_history,
+        journal: {source: "journal", state: "stale", age_s: 120, bound_s: 60, reason: "journal_stale"},
+      },
+    },
+    machinery: {
+      ...baseBrief.machinery,
+      untrusted_readings: [{label: "Journal", source: "journal", state: "stale", reason: "journal_stale", url: "/journal"}],
+    },
+  };
+  currentBrief = briefWithStaleJournal;
+  await api.refreshBrief();
+  assert.match(getEl("brief-machinery-content").innerHTML, /Journal \(partial\)/);
+  assert.doesNotMatch(getEl("brief-machinery-content").innerHTML, /Journal \(stale\)/);
   // Throttle stays bounded: ticking again within 60s does not refetch.
   nowMs += 10000;
   tick1s();
@@ -1419,3 +1441,85 @@ const api = new Function("Machinery", trimmed + "\nreturn {startBrief, refreshBr
 })().catch((e) => { console.error(e); process.exitCode = 1; });
 """
     subprocess.run(["node", "-e", node_code, str(dashboards)], check=True, timeout=15)
+
+
+def test_monitor_brief_delivered_marks_cached_truncated_or_partial_journal_partial(tmp_path, monkeypatch, clean_caches):
+    """Defect class (#2598 G): _brief_delivered calls a warm cached Journal fresh from age alone when
+    more pages follow (next_offset), coverage_partial is true, or excluded private/hidden projects make the
+    monitor projection partial, flipping the home page from partial to fresh on reload within 60 seconds."""
+    from lu_machinery.api import config as api_config
+    from lu_machinery.orchestration import fleet_repos
+
+    ctx = fixture_context(tmp_path)
+    recent = _z(_NOW - timedelta(seconds=10))
+    stale = _z(_NOW - timedelta(seconds=90))
+    inside_24h = _z(_NOW - timedelta(hours=1))
+    monitor = api_config.MonitorProjects(
+        named={"public": fleet_repos.MonitorProject("lu", "Learn Ukrainian", "#e7ac32", ("milestones", "journal"), 10)},
+        hidden=frozenset(),
+        hidden_slugs=frozenset(),
+        active_slugs={"public": "learn-ukrainian/learn-ukrainian.github.io"},
+        aggregate_keys={"public": "public"},
+    )
+    monkeypatch.setattr(api_config, "monitor_projects", lambda: monitor)
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({
+        ("public", "learn-ukrainian/learn-ukrainian.github.io"),
+    }))
+    monkeypatch.setattr(milestones_router, "stored_milestones", lambda *_a, **_k: {
+        "status": "ok", "observed_at": recent, "repositories": [],
+        "history": {"status": "ok", "observed_at": recent, "stale": False, "repositories": [
+            {"key": "public", "name": "Learn Ukrainian", "private": False, "status": "ok", "covered": True, "landed_24h_total": 1,
+             "landed_recently": [
+                 {"number": 701, "title": "Fresh PR", "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/701", "merged_at": inside_24h},
+             ]},
+        ]},
+    })
+
+    def _seed(payload: dict) -> dict:
+        with journal_router._JOURNAL_HTTP_CACHE_LOCK:
+            journal_router._JOURNAL_HTTP_CACHE.clear()
+            journal_router._JOURNAL_HTTP_CACHE[("stamp", None, None, "24h", 100, ())] = (
+                state_helpers._ttl_clock(),
+                payload,
+            )
+        return orient_steering.build_brief(ctx, now=_NOW)
+
+    base_entry = {"id": 11, "type": "decision", "project": "public", "headline": "Kept partial decision", "occurred_at": inside_24h}
+    pub_proj = [{"key": "public", "label": "Learn Ukrainian", "private": False}]
+
+    # 1. Warm cached Journal with next_offset != None must report partial (journal_truncated), never fresh.
+    b_trunc = _seed({"availability": "available", "observed_at": recent, "total": 150, "next_offset": 100,
+                     "coverage_partial": False, "projects": pub_proj, "entries": [base_entry]})
+    assert b_trunc["delivered"]["sources"]["journal"]["state"] == "partial"
+    assert b_trunc["delivered"]["sources"]["journal"]["reason"] == "journal_truncated"
+    assert b_trunc["delivered"]["state"] == "partial"
+    assert b_trunc["delivered"]["journal_24h_total"] == 1
+    assert b_trunc["delivered"]["total_24h"] == 2
+    assert any(i["title"] == "Kept partial decision" for i in b_trunc["delivered"]["items"])
+    assert any(u["label"] == "Journal" and u["state"] == "partial" for u in b_trunc["machinery"]["untrusted_readings"])
+
+    # 2. Warm cached Journal with explicit coverage_partial=True must report partial (journal_partial), never fresh.
+    b_cov = _seed({"availability": "available", "observed_at": recent, "total": None, "next_offset": None,
+                   "coverage_partial": True, "projects": pub_proj, "entries": [base_entry]})
+    assert b_cov["delivered"]["sources"]["journal"]["state"] == "partial"
+    assert b_cov["delivered"]["sources"]["journal"]["reason"] == "journal_partial"
+    assert b_cov["delivered"]["state"] == "partial"
+    assert b_cov["delivered"]["journal_24h_total"] == 1
+
+    # 3. Raw _JOURNAL_HTTP_CACHE payload (no coverage_partial key yet) containing an excluded private project
+    #    must match _journal_response's partiality instead of flipping from partial to fresh on reload.
+    b_raw_priv = _seed({
+        "availability": "available", "observed_at": recent, "total": 2, "next_offset": None,
+        "projects": [*pub_proj, {"key": "infra-private", "label": "Private", "private": True}],
+        "entries": [base_entry, {"id": 12, "type": "decision", "project": "infra-private", "headline": "Secret", "occurred_at": inside_24h}],
+    })
+    assert b_raw_priv["delivered"]["sources"]["journal"]["state"] == "partial"
+    assert b_raw_priv["delivered"]["sources"]["journal"]["reason"] == "journal_partial"
+    assert b_raw_priv["delivered"]["journal_24h_total"] == 1
+    assert "Secret" not in json.dumps(b_raw_priv)
+
+    # 4. Stale cached Journal with next_offset != None must stay stale (never downgraded to partial).
+    b_stale = _seed({"availability": "available", "observed_at": stale, "total": 150, "next_offset": 100,
+                     "coverage_partial": True, "projects": pub_proj, "entries": [base_entry]})
+    assert b_stale["delivered"]["sources"]["journal"]["state"] == "stale"
+    assert b_stale["delivered"]["journal_24h_total"] is None

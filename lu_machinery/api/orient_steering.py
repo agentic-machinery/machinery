@@ -778,21 +778,44 @@ def _brief_delivered(ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[
                   if len(k) >= 4 and k[1] is None and k[2] is None and k[3] in {"24h", "7d", "30d", "all"}]
     if cached:
         j_payload = max(cached, key=lambda pair: pair[0])[1]
-        j_meta = _brief_src("journal", j_payload.get("observed_at"), j_bound, now)
-        if j_meta["state"] == "fresh":
-            visible = readers.journal._monitor_journal_projects(j_payload.get("projects") or [], monitor, confirmed)
-            for e in j_payload.get("entries") or []:
-                if (isinstance(e, Mapping) and e.get("type") in {"decision", "applied"}
-                        and (at := _stamp(e.get("occurred_at"))) and datetime.fromisoformat(at.replace("Z", "+00:00")) >= now - timedelta(hours=24)
-                        and (proj_row := visible.get(e.get("project")))):
-                    journal_count += 1
-                    items.append({"kind": e["type"], "source": "journal", "project": proj_row["label"], "project_key": proj_row["key"],
-                                  "number": None, "title": _clean_text(e.get("headline"), readers, max_len=110) or e["type"], "url": "/journal", "at": at})
+        j_avail = j_payload.get("availability")
+        if j_avail is not None and j_avail != "available":
+            j_meta = _brief_src("journal", None, j_bound, now, reason=f"journal_{_token(j_avail) or 'unavailable'}")
+        else:
+            j_raw_meta = _brief_src("journal", j_payload.get("observed_at"), j_bound, now)
+            if j_raw_meta["state"] == "fresh":
+                raw_projects = j_payload.get("projects") or []
+                raw_entries = j_payload.get("entries") or []
+                visible = readers.journal._monitor_journal_projects(raw_projects, monitor, confirmed)
+                visible_entries = [e for e in raw_entries if isinstance(e, Mapping) and e.get("project") in visible]
+                j_truncated = j_payload.get("next_offset") is not None
+                j_partial = (
+                    j_payload.get("coverage_partial") is True
+                    or len(visible_entries) != len(raw_entries)
+                    or (j_payload.get("total") not in (None, 0) and len(visible) != len(raw_projects))
+                )
+                if j_truncated or j_partial:
+                    j_meta = {
+                        **j_raw_meta,
+                        "state": "partial",
+                        "reason": "journal_truncated" if j_truncated else "journal_partial",
+                    }
+                else:
+                    j_meta = j_raw_meta
+                for e in visible_entries:
+                    if (e.get("type") in {"decision", "applied"}
+                            and (at := _stamp(e.get("occurred_at"))) and datetime.fromisoformat(at.replace("Z", "+00:00")) >= now - timedelta(hours=24)
+                            and (proj_row := visible.get(e.get("project")))):
+                        journal_count += 1
+                        items.append({"kind": e["type"], "source": "journal", "project": proj_row["label"], "project_key": proj_row["key"],
+                                      "number": None, "title": _clean_text(e.get("headline"), readers, max_len=110) or e["type"], "url": "/journal", "at": at})
+            else:
+                j_meta = j_raw_meta
     items.sort(key=lambda i: i.get("at") or "", reverse=True)
     sources = {"milestones_history": h_meta, "journal": j_meta}
     comb = _combine_brief(sources)
     return {**comb, "sources": sources, "total_24h": total_24h + journal_count if covered_repos > 0 else None,
-            "journal_24h_total": journal_count if j_meta["state"] == "fresh" else None,
+            "journal_24h_total": journal_count if j_meta["state"] in {"fresh", "partial"} else None,
             "private_24h_total": private_24h, "unreadable_repositories": unreadable, "items": items[:20], "more_url": "/projects"}
 
 

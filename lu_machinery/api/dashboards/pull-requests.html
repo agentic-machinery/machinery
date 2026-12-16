@@ -260,7 +260,7 @@ const PANELS = [
       latest.prsStatus = next.status;
       lastPrsState = next.status;
       const box = document.getElementById("prs-content");
-      if (box && reading && reading.data) box.innerHTML = renderPrs(reading.data, next.status, activePrFilter);
+      if (box && reading && reading.data) Machinery.replaceHtmlPreservingFocus(box, renderPrs(reading.data, next.status, activePrFilter));
       updateChips();
     },
   },
@@ -277,7 +277,7 @@ if (typeof document === "object" && document && typeof document.addEventListener
       el.setAttribute("aria-pressed", active ? "true" : "false");
     }
     const box = document.getElementById("prs-content");
-    if (box && lastPrsData) box.innerHTML = renderPrs(lastPrsData, lastPrsState, activePrFilter);
+    if (box && lastPrsData) Machinery.replaceHtmlPreservingFocus(box, renderPrs(lastPrsData, lastPrsState, activePrFilter));
   });
 }
 

@@ -104,6 +104,7 @@ class PageContract:
     stale_risk: str
     recommendation: str
     label: str = ""
+    nav_group: str = ""
 
     @property
     def nav_label(self) -> str:
@@ -1001,21 +1002,30 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
 )
 
 
+NAV_GROUPS: tuple[tuple[str, str, str], ...] = (
+    ("brief", "Brief", "index.html"),
+    ("projects", "Projects", "projects.html"),
+    ("budget", "Budget", "subscriptions.html"),
+    ("health", "Health", "telemetry.html"),
+)
+
 PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "index.html",
         "/machinery",
         "Daily Monitor brief: needs your answer, blocked work, limits running out, 24h delivered work, and one-line "
         "machinery trouble above folded Alerts, Coordinators, Disk and Repository main CI / live workers detail tables.",
-        "GET /api/monitor/brief/v1, plus on-demand folded detail reads from GET /api/ops/v1/alerts, "
-        "/api/session-streams/v1/coordinators, and /api/ops/v1/disk when opened or reporting a problem.",
+        "GET /api/monitor/brief/v1 and GET /api/journal?since=24h&limit=100&view=monitor after first paint, plus "
+        "on-demand folded detail reads from GET /api/ops/v1/alerts, /api/session-streams/v1/coordinators, and "
+        "/api/ops/v1/disk when opened or reporting a problem.",
         "HTTP reads every 30 seconds; a local one-second monotonic clock advances every reading's age and turns expired "
         "readings stale without reload while preserving focus, selection, scroll and opened disclosures.",
         ("humans", "operators"),
         "The daily brief home; full capacity, worker and pull-request tables live on /subscriptions, /fleet and /pull-requests.",
         "medium if a stale reading is read as current",
         "keep as the machinery overview home",
-        label="Overview",
+        label="Brief",
+        nav_group="brief",
     ),
     PageContract(
         "projects.html",
@@ -1035,6 +1045,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "medium if a stale, partial, or uncovered reading is mistaken for current progress or complete activity",
         "keep as the primary projects and goal progress page",
         label="Projects",
+        nav_group="projects",
     ),
     PageContract(
         "subscriptions.html",
@@ -1046,7 +1057,8 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "Primary limits view; /ai-accounts links here for subscription quota and keeps prepaid API credits.",
         "medium if a stale reading is read as current",
         "keep",
-        label="Subscriptions",
+        label="Budget",
+        nav_group="budget",
     ),
     PageContract(
         "ai-accounts.html",
@@ -1059,6 +1071,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "medium if a reader overlooks the age of provider or estimated figures",
         "use for fleet prepaid credit checks",
         label="AI Accounts",
+        nav_group="budget",
     ),
     PageContract(
         "fleet.html",
@@ -1080,6 +1093,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "medium if a stale reading is read as current; transcript redaction covers secrets and filesystem paths only",
         "keep",
         label="Fleet",
+        nav_group="health",
     ),
     PageContract(
         "comms.html",
@@ -1099,6 +1113,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "medium if a stale delivery list is read as live; body redaction covers secrets and filesystem paths only",
         "keep",
         label="Comms",
+        nav_group="health",
     ),
     PageContract(
         "pull-requests.html",
@@ -1111,6 +1126,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "medium if a two-minute-old queue position is read as live",
         "keep",
         label="Pull requests",
+        nav_group="projects",
     ),
     PageContract(
         "routing.html",
@@ -1126,6 +1142,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "medium if a review row's model is read as the resolver's pick",
         "keep",
         label="Routing",
+        nav_group="budget",
     ),
     PageContract(
         "model-stats.html",
@@ -1143,6 +1160,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "medium if a low-sample rate is read as a verdict",
         "keep",
         label="Model statistics",
+        nav_group="budget",
     ),
     PageContract(
         "journal.html",
@@ -1155,6 +1173,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "low; loopback-only API, read-only display with plain-text bodies",
         "keep",
         label="Journal",
+        nav_group="brief",
     ),
     PageContract(
         "retros.html",
@@ -1169,6 +1188,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "low; loopback-only API, read-only display with plain-text cells",
         "keep",
         label="Retros",
+        nav_group="brief",
     ),
     PageContract(
         "releases.html",
@@ -1181,6 +1201,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "low; reports unknown for missing evidence",
         "keep",
         label="Releases",
+        nav_group="health",
     ),
     PageContract(
         "telemetry.html",
@@ -1192,7 +1213,8 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "Dedicated Monitor UI over the telemetry query API; metric charts stay in Grafana.",
         "low; inherits /api/telemetry/v1 caller scoping (private tasks and host Grafana URLs stay behind the trusted local body-read guard) and contains no hardcoded localhost:PORT literals",
         "keep",
-        label="Telemetry",
+        label="Health",
+        nav_group="health",
     ),
 )
 
