@@ -34,6 +34,7 @@ from lu_machinery.api.project_state_store import (
     upsert_report,
     workers_status_from_document,
 )
+from lu_machinery.api.snapshot_store import mirror_pushed_reports
 from lu_machinery.common import json_depth
 
 router = APIRouter(prefix="/projects/v1", tags=["fleet-projects"])
@@ -397,6 +398,7 @@ async def post_project_report(
         return JSONResponse(status_code=400, content={"detail": "invalid collected_at"}, headers=no_store)
     except StaleReportError:
         return JSONResponse(status_code=409, content={"detail": "stale_report"}, headers=no_store)
+    mirror_pushed_reports(ctx, ctx.stores.report_store)
 
     schema = PROJECT_STATE_SCHEMA_V2 if "workers" in document else PROJECT_STATE_SCHEMA
     return JSONResponse(

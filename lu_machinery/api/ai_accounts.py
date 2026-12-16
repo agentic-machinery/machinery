@@ -22,9 +22,10 @@ from fastapi.responses import JSONResponse
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.safe_open import safe_open_below
+from lu_machinery.fleet import prepaid_status
 from lu_machinery.fleet.prepaid_status import gemini_api_credit_estimates
 
-from . import panel_values, subscriptions
+from . import panel_values, state_router, subscriptions
 from .monitor_context import MonitorContext, get_ctx
 from .runtime_router import _WINDOW_LABELS
 from .state_helpers import (
@@ -37,6 +38,8 @@ from .state_helpers import (
 from .subscription_usage import compute_usage_pace, get_api_accounts_snapshot, pace_is_visible
 
 router = APIRouter()
+_ORIG_GEMINI_API_CREDIT_ESTIMATES = gemini_api_credit_estimates
+_ORIG_ITER_TASK_RECORD_STATS = prepaid_status.iter_task_record_stats
 _SCHEMA = "ai-accounts.v1"
 _LOCAL_TTL_S = 30.0
 _REPORT_TTL_S = 300.0
@@ -701,7 +704,13 @@ def _read_local(ctx: MonitorContext) -> dict[str, Any]:
         "credits": subscriptions.credit_pool_statuses(
             snapshot, config, now=now, readings=subscriptions.READINGS, tasks=tasks,
         ),
-        "gemini": gemini_api_credit_estimates(tasks, now=now),
+        "gemini": (
+            state_router._cached_credit_estimate(
+                "gemini", tasks, now, gemini_api_credit_estimates, _ORIG_GEMINI_API_CREDIT_ESTIMATES,
+            )
+            if prepaid_status.iter_task_record_stats is _ORIG_ITER_TASK_RECORD_STATS
+            else gemini_api_credit_estimates(tasks, now=now)
+        ),
         "api": get_api_accounts_snapshot(),
         "pool_configuration_readable": config is not None,
     }

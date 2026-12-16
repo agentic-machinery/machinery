@@ -15,6 +15,7 @@ from lu_machinery.api.fleet_workers_collect import WORKERS_SCHEMA
 from lu_machinery.api.fleet_workers_collect import workers_payload as workers_payload
 from lu_machinery.api.monitor_context import MonitorContext, get_ctx
 from lu_machinery.api.project_state_router import get_cached_local_document
+from lu_machinery.api.snapshot_store import read_periodic_snapshot_in_snapshot_mode
 from lu_machinery.api.state_helpers import PeriodicSnapshot
 
 # Each refresh stats every hot task record; 2 s made this informational panel
@@ -59,6 +60,9 @@ def workers_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[str | None, d
 
 @asynccontextmanager
 async def _workers_lifespan(app):
+    if getattr(app.state, "disable_background_loops", False) or getattr(app.state, "snapshot_mode", "legacy") == "snapshot":
+        yield
+        return
     async with workers_snapshot(app.state.ctx).lifespan():
         yield
 
@@ -71,7 +75,7 @@ def get_workers(
     host_id: str | None = Query(default=None),
     ctx: MonitorContext = Depends(get_ctx),
 ) -> JSONResponse:
-    snapshots, age = workers_snapshot(ctx).read()
+    snapshots, age = read_periodic_snapshot_in_snapshot_mode(ctx, workers_snapshot(ctx))
     payload = copy.deepcopy(snapshots.get(host_id, snapshots[""]))
     return JSONResponse(
         content=payload,

@@ -62,7 +62,7 @@ from lu_machinery.common.repo_root import machinery_path, product_root, state_ro
 from lu_machinery.common.task_store_paths import read_cached_task_record
 from lu_machinery.config_layer.loader import ConfigLayerError, read_runtime_yaml
 from lu_machinery.dispatcher import pool_pace as dispatch_pace
-from lu_machinery.fleet import capacity_pick, credit_lane
+from lu_machinery.fleet import capacity_pick, credit_lane, prepaid_status
 from lu_machinery.fleet.claude_account_lane import CLAUDE_FORMAL_REVIEW_HEALTH, FORMAL_REVIEW_HEALTH_FIELDS
 from lu_machinery.fleet.prepaid_status import (
     CODEX_API_ESTIMATE_SOURCE,
@@ -83,6 +83,47 @@ from lu_machinery.telemetry.cost_report import CostRecord, load_cost_records
 
 from . import delegate_router as delegate_api
 from . import panel_values, state_helpers, subscription_usage, subscriptions
+
+_ORIG_CODEX_API_CREDIT_ESTIMATE = codex_api_credit_estimate
+_ORIG_GEMINI_API_CREDIT_ESTIMATES = gemini_api_credit_estimates
+_ORIG_ITER_TASK_RECORD_STATS = prepaid_status.iter_task_record_stats
+_CREDIT_ESTIMATE_CACHE_TTL_S = 120.0
+
+
+def _credit_tasks_stamp(tasks_dir: Path) -> tuple[int, int]:
+    """Stamp ``archive/`` mtime when present (avoid busting 120 s archive cache on active task writes)."""
+    archive_dir = tasks_dir / "archive"
+    try:
+        archive_mtime = os.stat(archive_dir).st_mtime_ns
+    except OSError:
+        archive_mtime = 0
+    if archive_mtime:
+        return 0, archive_mtime
+    try:
+        root_mtime = os.stat(tasks_dir).st_mtime_ns
+    except OSError:
+        root_mtime = 0
+    return root_mtime, 0
+
+
+def _cached_credit_estimate(
+    kind: str,
+    tasks_dir: Path,
+    now: datetime,
+    fn: Callable[..., Any],
+    orig: Callable[..., Any],
+) -> Any:
+    """Cache full-archive API credit estimates for 120 s via ``state_helpers`` (cleared on ``cache_invalidate``)."""
+    if fn is not orig or prepaid_status.iter_task_record_stats is not _ORIG_ITER_TASK_RECORD_STATS:
+        return fn(tasks_dir, now=now)
+    stamp = _credit_tasks_stamp(tasks_dir)
+    cache_key = f"credit-estimate:{kind}:{os.fspath(tasks_dir)}:{stamp[0]}:{stamp[1]}"
+    result = state_helpers.cache_get_or_compute(
+        cache_key,
+        _CREDIT_ESTIMATE_CACHE_TTL_S,
+        lambda: fn(tasks_dir, now=now),
+    )
+    return copy.deepcopy(result)
 from .claude_account_usage import ROW_REASON_CODES, revalidated_routing_budget_fields
 from .claude_account_usage import routing_budget_fields as claude_account_routing_fields
 from .codexbar_usage import (
@@ -1364,9 +1405,13 @@ def _compute_dispatch_routing_budget(
     pool_flight = None if in_flight_by_agent is None else in_flight_by_pool
     unattributed_in_flight = None if pool_flight is None else pool_flight.get(_UNATTRIBUTED_POOL, 0)
     api_accounts = _build_api_accounts_payload(fresh=fresh_codexbar, health_records=health_records)
-    codex_api_credit = codex_api_credit_estimate(resolved_tasks_dir, now=current_time)
+    codex_api_credit = _cached_credit_estimate(
+        "codex", resolved_tasks_dir, current_time, codex_api_credit_estimate, _ORIG_CODEX_API_CREDIT_ESTIMATE
+    )
     # One row per Google AI plan account: the Neon Gemini API endpoints' credit (opencode --provider gemini-a|b).
-    gemini_api_credit = gemini_api_credit_estimates(resolved_tasks_dir, now=current_time)
+    gemini_api_credit = _cached_credit_estimate(
+        "gemini", resolved_tasks_dir, current_time, gemini_api_credit_estimates, _ORIG_GEMINI_API_CREDIT_ESTIMATES
+    )
     agents: dict[str, Any] = {}
     # Empty config case: unknown statuses, suppressed rec (no confident pick from absent data)
     if not budgets:

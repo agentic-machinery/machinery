@@ -26,6 +26,21 @@ from lu_machinery.common import json_depth
 REDACTED_ABSOLUTE_PATH = "[redacted-path]"
 # Bound the copy made by middleware, including streams without Content-Length.
 MAX_SANITIZED_RESPONSE_BYTES = 16 * 1024 * 1024
+_BOUNDED_ROOT_BYTES: tuple[bytes, ...] = tuple(root.encode("utf-8") for root in BOUNDED_FILESYSTEM_ROOTS)
+
+
+def _raw_may_contain_root(raw: bytes) -> bool:
+    """Fast exact pre-screen: False proves no JSON string in ``raw`` can trigger ``sanitize_text``.
+
+    ``sanitize_text`` only rewrites when ``%`` or a token from ``BOUNDED_FILESYSTEM_ROOTS``
+    (all POSIX ``/...`` roots, no backslashes) appears in the decoded string. In UTF-8 JSON
+    bytes, none of those ASCII tokens can appear after decoding unless the raw bytes contain
+    ``%``, a JSON escape that can emit ``/`` or an arbitrary codepoint (``\\u``, ``\\/``),
+    or a literal root byte sequence.
+    """
+    if b"%" in raw or b"\\u" in raw or b"\\/" in raw:
+        return True
+    return any(root in raw for root in _BOUNDED_ROOT_BYTES)
 
 
 def sanitize_text(text: str) -> str:
@@ -105,14 +120,19 @@ async def _read_response_body(response: Response) -> bytes | None:
     return bytes(body)
 
 
-def _sanitize_body(raw: bytes, *, json_content: bool, file_bytes: bool) -> bytes:
+def _sanitize_body(raw: bytes, *, json_content: bool, file_bytes: bool, prevalidated_json: bool = False) -> bytes:
     if json_content:
+        if prevalidated_json and not _raw_may_contain_root(raw):
+            raw.decode("utf-8")
+            return raw
         try:
             payload = json_depth.loads(raw, max_depth=512)
         except (json.JSONDecodeError, UnicodeDecodeError):
             if not file_bytes:
                 raise
         else:
+            if not _raw_may_contain_root(raw):
+                return raw
             sanitized = sanitize_document(payload)
             return raw if sanitized is payload else bytes(JSONResponse(sanitized).body)
 
@@ -153,10 +173,19 @@ async def opsec_path_sanitizer_middleware(
         return JSONResponse({"detail": "response exceeds sanitization limit"}, status_code=502)
     body = raw
     if raw:
+        prevalidated = json_content and api and bool(getattr(request.state, "snapshot_json_prevalidated", False))
         try:
-            body = await run_in_threadpool(
-                _sanitize_body, raw, json_content=json_content, file_bytes=not api
-            )
+            if prevalidated and not _raw_may_contain_root(raw):
+                raw.decode("utf-8")
+                body = raw
+            else:
+                body = await run_in_threadpool(
+                    _sanitize_body,
+                    raw,
+                    json_content=json_content,
+                    file_bytes=not api,
+                    prevalidated_json=prevalidated,
+                )
         except (ValueError, RecursionError):
             return JSONResponse({"detail": "invalid response for sanitization"}, status_code=502)
 

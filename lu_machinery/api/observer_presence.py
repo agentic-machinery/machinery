@@ -29,6 +29,7 @@ from lu_machinery.api.occupancy_sanitize import (
 from lu_machinery.api.occupancy_sanitize import (
     safe_summary as _safe_summary,
 )
+from lu_machinery.api.snapshot_store import mirror_pushed_presence
 
 router = APIRouter(tags=["observer"])
 
@@ -323,4 +324,5 @@ async def post_presence(
         return JSONResponse(status_code=400, content={"detail": "invalid observer presence"}, headers=no_store)
     except PresenceStoreFullError:
         return JSONResponse(status_code=503, content={"detail": "presence store full"}, headers=no_store)
+    mirror_pushed_presence(ctx, store)
     return JSONResponse(content=_row_payload(row), headers=no_store)

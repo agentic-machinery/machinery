@@ -58,11 +58,61 @@ import yaml
 from prometheus_client.core import GaugeMetricFamily
 
 from lu_machinery.agent_runtime.agy_accounts import agy_accounts_configured
+from lu_machinery.api import state_helpers
 from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import tasks_dir as default_tasks_dir
 from lu_machinery.config_layer.loader import ConfigLayerError, read_runtime_yaml
-from lu_machinery.fleet import credit_lane
+from lu_machinery.fleet import credit_lane, prepaid_status
 from lu_machinery.fleet.prepaid_status import CREDIT_POOL_ACCOUNTS, api_credit_cycle_spends
+
+_ORIG_API_CREDIT_CYCLE_SPENDS = api_credit_cycle_spends
+_ORIG_ITER_TASK_RECORD_STATS = prepaid_status.iter_task_record_stats
+_CREDIT_SPEND_CACHE_TTL_S = 120.0
+
+
+def _tasks_dir_stamp(tasks_dir: Path) -> tuple[int, int]:
+    """Cheap stamp for credit-spend caching.
+
+    When an ``archive/`` directory exists (production scale: 100k+ archived task files),
+    key on ``archive/`` mtime alone so frequent writes to active tasks do not bust the
+    120-second archive-spend cache every few seconds. On small/fixture directories without
+    ``archive/``, include ``tasks_dir`` mtime so test writes invalidate immediately.
+    """
+    archive_dir = tasks_dir / "archive"
+    try:
+        archive_mtime = os.stat(archive_dir).st_mtime_ns
+    except OSError:
+        archive_mtime = 0
+    if archive_mtime:
+        return 0, archive_mtime
+    try:
+        root_mtime = os.stat(tasks_dir).st_mtime_ns
+    except OSError:
+        root_mtime = 0
+    return root_mtime, 0
+
+
+def _cached_api_credit_cycle_spends(
+    tasks_dir: Path,
+    starts: Mapping[tuple[str, str], date],
+    *,
+    now: datetime,
+) -> dict[tuple[str, str], tuple[float, bool]]:
+    """Cache full-archive credit spend scans for 120 s via ``state_helpers`` (cleared on ``cache_invalidate``)."""
+    if (
+        api_credit_cycle_spends is not _ORIG_API_CREDIT_CYCLE_SPENDS
+        or prepaid_status.iter_task_record_stats is not _ORIG_ITER_TASK_RECORD_STATS
+    ):
+        return api_credit_cycle_spends(tasks_dir, starts, now=now)
+    stamp = _tasks_dir_stamp(tasks_dir)
+    starts_part = ",".join(f"{p}:{a}:{d.isoformat()}" for (p, a), d in sorted(starts.items()))
+    cache_key = f"credit-cycle-spends:{os.fspath(tasks_dir)}:{stamp[0]}:{stamp[1]}:{starts_part}"
+    result = state_helpers.cache_get_or_compute(
+        cache_key,
+        _CREDIT_SPEND_CACHE_TTL_S,
+        lambda: api_credit_cycle_spends(tasks_dir, starts, now=now),
+    )
+    return dict(result)
 
 from . import account_logins
 from .subscription_usage import (
@@ -1309,7 +1359,8 @@ def credit_pool_statuses(
     spends: dict[tuple[str, str], tuple[float, bool]] = {}
     if starts:
         try:
-            spends = api_credit_cycle_spends(default_tasks_dir() if tasks is None else tasks, starts, now=now)
+            resolved_tasks = default_tasks_dir() if tasks is None else tasks
+            spends = _cached_api_credit_cycle_spends(resolved_tasks, starts, now=now)
         except Exception as exc:  # an unreadable store leaves the pools unmeasured, never breaks the pool view
             logging.getLogger(__name__).warning("credit pool spend unreadable: %s", type(exc).__name__)
     return {pool: credit_pool_status(

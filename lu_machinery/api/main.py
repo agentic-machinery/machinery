@@ -131,6 +131,20 @@ from .rules_router import router as rules_router
 from .runtime_router import router as runtime_router
 from .session_router import router as session_router
 from .session_streams_router import router as session_streams_router
+from .snapshot_collector import CollectorSubprocess
+from .snapshot_store import (
+    METRICS_LOCAL_KEY,
+    METRICS_PUBLIC_KEY,
+    CollectorLaunchMode,
+    SnapshotMode,
+    SnapshotServeMiddleware,
+    get_snapshot_reader,
+    mark_context_snapshot_mode,
+    resolve_collector_launch_mode,
+    resolve_snapshot_mode,
+    snapshot_db_path,
+    visibility_is_current,
+)
 from .state_helpers import Demand, PeriodicSnapshot, cache_get, cache_invalidate, cache_set, ctx_cache_scope
 from .state_router import router as state_router
 from .state_router import schedule_state_scan_warmup, wait_for_routing_budget_startup
@@ -177,11 +191,15 @@ async def _lifespan(_app: FastAPI):
     """
     ctx = _app.state.ctx
     product: ProductContribution = _app.state.product
+    mode: SnapshotMode = getattr(_app.state, "snapshot_mode", "legacy")
+    collector_mode: CollectorLaunchMode = getattr(_app.state, "collector_mode", "off")
+    disable_loops: bool = bool(getattr(_app.state, "disable_background_loops", False))
     panel_refresh_task = None
     pull_requests_refresh_task = None
     repo_leftovers_refresh_task = None
     orient_refresh_task = None
     steering_refresh_task = None
+    collector_proc: CollectorSubprocess | None = None
     try:
         # Reuse assert_component_supported; do not add a second allow-list.
         # ControlPlaneUnsupportedComponentError names the store and authority
@@ -196,36 +214,45 @@ async def _lifespan(_app: FastAPI):
             handoff_root=ctx.roots.live_repo_root,
             ctx=ctx,
         )
-        # Warm the first routing-budget snapshot before launching background
-        # warmers (steering/model-stats, CodexBar) so they
-        # cannot hold _TASK_SCAN_LOCK or starve the GIL during startup. A saved
-        # snapshot restored at startup is servable at once, so it skips the wait.
-        try:
-            schedule_state_scan_warmup(ctx, product.warmup)
-        except Exception as exc:
-            logger.warning("State scan warmup schedule on startup failed: %s", exc)
-        await wait_for_routing_budget_startup(ctx)
-        warm_ai_accounts(ctx)
-        warm_panel_metrics(ctx)
-        warm_pull_requests(ctx)
-        try:
-            isa.schedule_refresh(force=False)
-        except Exception as exc:
-            logger.warning("Issue stream audit refresh schedule on startup failed: %s", exc)
-        panel_refresh_task = asyncio.create_task(refresh_panel_metrics_periodically(ctx), name="comms-metrics-refresh")
-        pull_requests_refresh_task = asyncio.create_task(
-            refresh_pull_requests_periodically(ctx), name="pull-requests-refresh"
-        )
-        repo_leftovers_refresh_task = asyncio.create_task(
-            refresh_repo_leftovers_periodically(ctx), name="repo-leftovers-refresh"
-        )
-        orient_refresh_task = asyncio.create_task(refresh_orient_periodically(ctx, product), name="orient-refresh")
-        steering_refresh_task = asyncio.create_task(
-            refresh_steering_caches_periodically(ctx), name="steering-refresh"
-        )
-        start_periodic_refresh()
+        if mode == "snapshot":
+            if collector_mode == "embedded":
+                collector_proc = CollectorSubprocess(ctx)
+                _app.state.collector_subprocess = collector_proc
+                await collector_proc.start()
+        elif not disable_loops:
+            # Warm the first routing-budget snapshot before launching background
+            # warmers (steering/model-stats, CodexBar) so they
+            # cannot hold _TASK_SCAN_LOCK or starve the GIL during startup. A saved
+            # snapshot restored at startup is servable at once, so it skips the wait.
+            try:
+                schedule_state_scan_warmup(ctx, product.warmup)
+            except Exception as exc:
+                logger.warning("State scan warmup schedule on startup failed: %s", exc)
+            await wait_for_routing_budget_startup(ctx)
+            warm_ai_accounts(ctx)
+            warm_panel_metrics(ctx)
+            warm_pull_requests(ctx)
+            try:
+                isa.schedule_refresh(force=False)
+            except Exception as exc:
+                logger.warning("Issue stream audit refresh schedule on startup failed: %s", exc)
+            panel_refresh_task = asyncio.create_task(refresh_panel_metrics_periodically(ctx), name="comms-metrics-refresh")
+            pull_requests_refresh_task = asyncio.create_task(
+                refresh_pull_requests_periodically(ctx), name="pull-requests-refresh"
+            )
+            repo_leftovers_refresh_task = asyncio.create_task(
+                refresh_repo_leftovers_periodically(ctx), name="repo-leftovers-refresh"
+            )
+            orient_refresh_task = asyncio.create_task(refresh_orient_periodically(ctx, product), name="orient-refresh")
+            steering_refresh_task = asyncio.create_task(
+                refresh_steering_caches_periodically(ctx), name="steering-refresh"
+            )
+            start_periodic_refresh()
         yield
     finally:
+        if collector_proc is not None:
+            await collector_proc.stop()
+            _app.state.collector_subprocess = None
         if steering_refresh_task is not None:
             steering_refresh_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -247,7 +274,8 @@ async def _lifespan(_app: FastAPI):
             with suppress(asyncio.CancelledError):
                 await panel_refresh_task
         try:
-            stop_periodic_refresh()
+            if mode != "snapshot" and not disable_loops:
+                stop_periodic_refresh()
         finally:
             await ctx.runtime.close_resources()
 
@@ -1557,6 +1585,36 @@ async def api_index():
     return RedirectResponse(url="/docs", status_code=307)
 
 
+def _snapshot_health_summary(request: Request, ctx: MonitorContext) -> dict[str, Any]:
+    mode: SnapshotMode = getattr(request.app.state, "snapshot_mode", "legacy")
+    collector_mode: CollectorLaunchMode = getattr(request.app.state, "collector_mode", "off")
+    db_file = snapshot_db_path(ctx)
+    summary: dict[str, Any] = {
+        "mode": mode,
+        "collector_mode": collector_mode,
+        "store_present": db_file.is_file(),
+    }
+    if mode != "snapshot":
+        return summary
+    reader = get_snapshot_reader(ctx)
+    hb = reader.read_heartbeat()
+    proc: CollectorSubprocess | None = getattr(request.app.state, "collector_subprocess", None)
+    summary["embedded_pid"] = proc.pid if proc is not None else None
+    summary["embedded_restarts"] = proc.restarts if proc is not None else 0
+    if hb is not None:
+        summary["collector_heartbeat"] = {
+            "pid": hb.pid,
+            "age_s": round(max(0.0, time.time() - hb.heartbeat_at), 2),
+            "cycle_count": hb.cycle_count,
+            "rss_bytes": hb.rss_bytes,
+            "cpu_seconds": round(hb.cpu_seconds, 2),
+            "last_write_error": hb.last_write_error,
+        }
+    else:
+        summary["collector_heartbeat"] = None
+    return summary
+
+
 @core_router.get("/api/health")
 def health_check(request: Request, ctx: MonitorContext = Depends(get_ctx)):
     """Root health check — returns server status, API and lu-machinery versions, uptime."""
@@ -1572,6 +1630,7 @@ def health_check(request: Request, ctx: MonitorContext = Depends(get_ctx)):
         "instance": _health_instance_identity(ctx),
         "resilience": get_resilience_snapshot(),
         "codexbar": scheduler_status(),
+        "snapshots": _snapshot_health_summary(request, ctx),
     }
 
 
@@ -2249,11 +2308,35 @@ class _MetricsSnapshot(NamedTuple):
     local_registry: CollectorRegistry
 
 
+def _filter_prometheus_text(payload: bytes, names: Sequence[str]) -> bytes:
+    """Keep only Prometheus exposition lines whose metric family matches ``names``."""
+    allowed = set(names)
+    kept: list[bytes] = []
+    for line in payload.splitlines(keepends=True):
+        if line.startswith((b"# HELP ", b"# TYPE ")):
+            parts = line.split(b" ", 3)
+            if len(parts) >= 3 and parts[2].decode("ascii", errors="ignore") in allowed:
+                kept.append(line)
+            continue
+        if not line or line.startswith(b"#"):
+            continue
+        metric_token = line.split(b"{", 1)[0].split(b" ", 1)[0].decode("ascii", errors="ignore")
+        if metric_token in allowed or any(
+            metric_token.startswith(f"{name}_")
+            and metric_token[len(name) + 1 :] in {"total", "bucket", "count", "sum", "created"}
+            for name in allowed
+        ):
+            kept.append(line)
+    return b"".join(kept)
+
+
 class PrometheusMetricsMiddleware:
     """Record request totals, latency, and 5xx responses, and serve GET /metrics.
 
-    The lifespan refreshes the Prometheus text 0.0.4 exposition off-loop.
-    The route label is the full matched template (router prefix included).
+    The lifespan refreshes the Prometheus text 0.0.4 exposition off-loop in
+    legacy mode. In snapshot mode, heavy collector families come from the
+    read-only SQLite WAL snapshot store and are combined with live in-process
+    HTTP and process metrics without running heavy collectors on the server.
 
     ``METRICS_PATH`` is the path the route inventory records with FastAPI's
     framework routes. Those paths are served and are outside the OpenAPI
@@ -2262,7 +2345,9 @@ class PrometheusMetricsMiddleware:
 
     METRICS_PATH = "/metrics"
 
-    def __init__(self, context: MonitorContext) -> None:
+    def __init__(self, context: MonitorContext, *, snapshot_mode: SnapshotMode = "legacy") -> None:
+        self._context = context
+        self._snapshot_mode = snapshot_mode
         self._requests = Counter(
             "monitor_http_requests_total",
             "HTTP requests handled by the Monitor API.",
@@ -2299,6 +2384,36 @@ class PrometheusMetricsMiddleware:
             self._collectors += ((goatcounter, True),)
         self.snapshot = PeriodicSnapshot(self._collect_snapshot, _METRICS_REFRESH_S, dormant_wait_s=0)
 
+    def _scrape_snapshot_mode(self, scope: Scope) -> Response:
+        local = runtime_api.local_body_read_access_refusal(Request(scope)) is None
+        live_reg = CollectorRegistry()
+        for collector in (self._requests, self._errors, self._latency):
+            live_reg.register(_CollectedMetrics(tuple(collector.collect()), True))
+        if local:
+            process_metrics = tuple(metric for metric in _PROCESS_COLLECTOR.collect() if metric.name in _PROCESS_METRICS)
+            live_reg.register(_CollectedMetrics(process_metrics, True))
+        query = scope.get("query_string", b"")
+        names = parse_qs(query.decode("utf-8")).get("name[]") if query else None
+        live_body = generate_latest(live_reg.restricted_registry(names) if names else live_reg)
+        stored = get_snapshot_reader(self._context).read_snapshot(METRICS_LOCAL_KEY if local else METRICS_PUBLIC_KEY)
+        now = time.time()
+        if stored is not None and not local:
+            stored_age = max(0.0, now - stored.collected_at)
+            if not visibility_is_current(stored, stored_age, now=now):
+                stored = None
+        if stored is not None:
+            stored_body = _filter_prometheus_text(stored.body, names) if names else stored.body
+            body = stored_body + live_body
+            age_header = f"{max(0.0, now - stored.collected_at):.3f}"
+        else:
+            body = live_body
+            age_header = "unknown"
+        return Response(body, headers={
+            "Content-Type": CONTENT_TYPE_PLAIN_0_0_4,
+            "X-Snapshot-Age-S": age_header,
+            "Cache-Control": "no-store",
+        })
+
     def _collect_snapshot(self) -> _MetricsSnapshot:
         registry = CollectorRegistry()
         local_registry = CollectorRegistry()
@@ -2316,6 +2431,8 @@ class PrometheusMetricsMiddleware:
         return _MetricsSnapshot(generate_latest(registry), registry, generate_latest(local_registry), local_registry)
 
     def _scrape(self, scope: Scope) -> Response:
+        if self._snapshot_mode == "snapshot":
+            return self._scrape_snapshot_mode(scope)
         try:
             snapshot, age = self.snapshot.read()
         except HTTPException as exc:
@@ -2484,6 +2601,9 @@ def create_app(
     *,
     lifespan: Any = None,
     product: ProductContribution | None = None,
+    snapshot_mode: SnapshotMode | None = None,
+    collector_mode: CollectorLaunchMode | None = None,
+    disable_background_loops: bool = False,
 ) -> FastAPI:
     """Build a fresh Ops API app bound to one context.
 
@@ -2493,12 +2613,19 @@ def create_app(
 
     A supplied ``lifespan`` replaces the default, including metrics collection.
     """
-    metrics = PrometheusMetricsMiddleware(context)
+    resolved_mode = resolve_snapshot_mode(context, explicit=snapshot_mode)
+    resolved_collector = resolve_collector_launch_mode(resolved_mode, explicit=collector_mode)
+    mark_context_snapshot_mode(context, resolved_mode)
+    metrics = PrometheusMetricsMiddleware(context, snapshot_mode=resolved_mode)
 
     @asynccontextmanager
     async def lifespan_with_metrics(app: FastAPI):
-        async with _lifespan(app) as state, app.state.metrics_snapshot.lifespan():
-            yield state
+        if resolved_mode == "snapshot" or disable_background_loops:
+            async with _lifespan(app) as state:
+                yield state
+        else:
+            async with _lifespan(app) as state, app.state.metrics_snapshot.lifespan():
+                yield state
 
     product = load_product(context) if product is None else checked_product(product)
     app_version = _machinery_version() or "unversioned"
@@ -2521,9 +2648,20 @@ def create_app(
     factory_app.state.ctx = context
     factory_app.state.product = product
     factory_app.state.metrics_snapshot = metrics.snapshot
+    factory_app.state.snapshot_mode = resolved_mode
+    factory_app.state.collector_mode = resolved_collector
+    factory_app.state.disable_background_loops = disable_background_loops
+    factory_app.state.collector_subprocess = None
     install_providers(product)
-    # Added first, so it runs innermost: every route, product routes included,
-    # reads its body through this bound, and its 413s still pass the metrics.
+    # Added first, so it runs innermost: in snapshot mode, read-only SQLite WAL
+    # serving sits directly ahead of the router, inside every security/OPSEC/metrics layer.
+    if resolved_mode == "snapshot":
+        factory_app.add_middleware(
+            SnapshotServeMiddleware,
+            ctx=context,
+            local_access_refusal=runtime_api.local_body_read_access_refusal,
+            local_refusal_response=runtime_api.local_body_read_refusal_response,
+        )
     factory_app.add_middleware(MonitorRequestBodyLimitMiddleware)
     factory_app.add_middleware(MonitorBrowserRequestMiddleware)
     factory_app.middleware("http")(resilience_middleware)
