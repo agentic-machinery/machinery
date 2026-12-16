@@ -1310,3 +1310,303 @@ def test_sync_findings_db_holds_watermark_for_pre_merge_lesson_and_advances_for_
     wm_after = json.loads((state_dir / "credits" / "public.watermarks.json").read_text(encoding="utf-8"))
     assert wm_after["findings_db/a1"] == 2
     assert check_repo(repo).ok is True
+
+
+def test_sync_publications_ledger_author_fallback_does_not_crash_or_merge_comments(tmp_path: Path) -> None:
+    """Defect class (F13): ledger-supplied author_models triggers UnboundLocalError or merges PR-comment authors."""
+    repo = _init_minimal_daily_repo(tmp_path)
+    state_dir = tmp_path / "state"
+    pack = repo / "src" / "data" / "daily" / "ledger-author.ts"
+    pack.parent.mkdir(parents=True)
+    pack.write_bytes(b"export const x = 1;\n")
+    _git(repo, "add", str(pack.relative_to(repo)))
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat: add ledger-author (#613)")
+    commit_sha = _git(repo, "rev-parse", "HEAD")
+
+    model_stats_rows.record_publications(
+        state_dir,
+        [
+            model_stats_rows.publication(
+                task_id="rv-613-1",
+                repository="kube-dojo/kube-dojo.github.io",
+                pr=613,
+                head=commit_sha,
+                verdict="APPROVED",
+                published_at="2026-12-09T17:00:00Z",
+                reviewer_model="claude-opus-5-5",
+                reviewer_family="anthropic",
+                author_models=["gpt-6.2-sol"],
+            )
+        ],
+    )
+
+    # First exercise CLI --no-github --only-page (the exact F13 reproducer).
+    rc = credits_cli_main([
+        "sync",
+        "--repo",
+        "kube-dojo",
+        "--repo-root",
+        str(repo),
+        "--batch-state",
+        str(state_dir),
+        "--no-github",
+        "--only-page",
+        "daily-pack/ledger-author",
+    ])
+    assert rc == 0
+    summary = json.loads((repo / "credits" / "summary.json").read_text(encoding="utf-8"))
+    assert summary["pages"]["daily-pack/ledger-author"]["writer"] == "gpt-6.2-sol"
+    assert summary["pages"]["daily-pack/ledger-author"]["checkers"] == ["claude-opus-5-5"]
+    assert summary["pages"]["daily-pack/ledger-author"]["incomplete"] is False
+
+    # Second: verify online sync does NOT merge conflicting comment authors when ledger already supplied author_models.
+    repo2 = _init_minimal_daily_repo(tmp_path, name="repo_f13_online")
+    p2 = repo2 / "src" / "data" / "daily" / "ledger-author.ts"
+    p2.parent.mkdir(parents=True)
+    p2.write_bytes(b"export const x = 1;\n")
+    _git(repo2, "add", str(p2.relative_to(repo2)))
+    _git(repo2, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat: add ledger-author (#613)")
+    c2 = _git(repo2, "rev-parse", "HEAD")
+    state2 = tmp_path / "state2"
+    model_stats_rows.record_publications(
+        state2,
+        [
+            model_stats_rows.publication(
+                task_id="rv-613-2",
+                repository="kube-dojo/kube-dojo.github.io",
+                pr=613,
+                head=c2,
+                verdict="APPROVED",
+                published_at="2026-12-09T17:00:00Z",
+                reviewer_model="claude-opus-5-5",
+                reviewer_family="anthropic",
+                author_models=["gpt-6.2-sol"],
+            )
+        ],
+    )
+    comments = [
+        {
+            "created_at": "2026-12-09T17:01:00Z",
+            "updated_at": "2026-12-09T17:01:00Z",
+            "author_association": "OWNER",
+            "html_url": "https://github.com/kube-dojo/kube-dojo.github.io/pull/613#issuecomment-6131",
+            "body": (
+                "### Cross-family review\n"
+                f"head: {c2}\n"
+                "VERDICT: APPROVED\n"
+                "Reviewer model: claude-opus-5-5\n"
+                "Authored by: gpt-6.2-sol, claude-sonnet-5-5\n"
+                "Task id: rv-613-2\n"
+            ),
+        }
+    ]
+    sync_repo(
+        repo2,
+        repo_slug="kube-dojo/kube-dojo.github.io",
+        repo_key="kube-dojo",
+        batch_state_dir=state2,
+        pr_comments_fetcher=lambda _slug, _pr: comments,
+        github_blob_fetcher=lambda *_args: None,
+    )
+    summary2 = json.loads((repo2 / "credits" / "summary.json").read_text(encoding="utf-8"))
+    assert summary2["pages"]["daily-pack/ledger-author"]["writer"] == "gpt-6.2-sol"
+    assert summary2["pages"]["daily-pack/ledger-author"]["incomplete"] is False
+
+
+def test_sync_discarded_worktree_unchanged_summary_and_since_do_not_skip_off_git_rows(tmp_path: Path) -> None:
+    """Defect class (F10): unchanged-summary second review or --since run in discarded worktree skips off-Git rows in main checkout."""
+    import shutil
+
+    repo = _init_minimal_daily_repo(
+        tmp_path,
+        extra_surfaces=[
+            {
+                "surface": "a1-lesson",
+                "page_pattern": r"^site/a1/(?P<page>[^/]+/[0-9]+)\.mdx$",
+                "record_dir": "credits/a1",
+                "findings_level": "a1",
+            }
+        ],
+    )
+    state_dir = tmp_path / "shared_state"
+    lesson = repo / "site" / "a1" / "intro" / "1.mdx"
+    lesson.parent.mkdir(parents=True)
+    lesson_bytes = b"# Intro\n"
+    lesson.write_bytes(lesson_bytes)
+    _git(repo, "add", str(lesson.relative_to(repo)))
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat: intro")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    manifest_bytes = f"kind: lesson\ninputs:\n  lesson:\n    sha256: {sha256_bytes(lesson_bytes)}\n".encode()
+    manifest_sha = sha256_bytes(manifest_bytes)
+    for rev_id in ("rev-a", "rev-b", "rev-c"):
+        mfile = state_dir / "review-receipts" / rev_id / "manifest.yaml"
+        mfile.parent.mkdir(parents=True, exist_ok=True)
+        mfile.write_bytes(manifest_bytes)
+
+    db_file = state_dir / "review-findings" / "a1.sqlite"
+    conn = findings_db.connect(db_file)
+    try:
+        with findings_db.transaction(conn):
+            findings_db.insert_attempt(
+                conn,
+                {
+                    "review_id": "rev-a",
+                    "attempt_id": "att-1",
+                    "kind": "lesson",
+                    "level": "a1",
+                    "slug": "intro",
+                    "lesson_n": 1,
+                    "manifest_sha256": manifest_sha,
+                    "reviewer_model": "claude-opus-5-5",
+                    "reviewer_family": "anthropic",
+                    "harness": "claude",
+                    "verdict": "APPROVE",
+                    "validated_at": "2026-12-09T10:00:00Z",
+                    "task_id": "a1-rev-a",
+                },
+            )
+    finally:
+        conn.close()
+
+    # Initial committed sync on repo (records rev-a).
+    sync_repo(repo, repo_slug="learn-ukrainian/learn-ukrainian.github.io", repo_key="public", batch_state_dir=state_dir, use_github=False)
+
+    # Case 1: Second approving review by the SAME model leaves summary.json identical, synced in disposable wt1 then discarded.
+    conn = findings_db.connect(db_file)
+    try:
+        with findings_db.transaction(conn):
+            findings_db.insert_attempt(
+                conn,
+                {
+                    "review_id": "rev-b",
+                    "attempt_id": "att-1",
+                    "kind": "lesson",
+                    "level": "a1",
+                    "slug": "intro",
+                    "lesson_n": 1,
+                    "manifest_sha256": manifest_sha,
+                    "reviewer_model": "claude-opus-5-5",
+                    "reviewer_family": "anthropic",
+                    "harness": "claude",
+                    "verdict": "APPROVE",
+                    "validated_at": "2026-12-09T11:00:00Z",
+                    "task_id": "a1-rev-b",
+                },
+            )
+    finally:
+        conn.close()
+
+    wt1 = tmp_path / "wt1"
+    shutil.copytree(repo, wt1)
+    r_wt1 = sync_repo(wt1, repo_slug="learn-ukrainian/learn-ukrainian.github.io", repo_key="public", batch_state_dir=state_dir, use_github=False)
+    assert r_wt1.rows_appended == 1 and r_wt1.summary_changed is False
+    shutil.rmtree(wt1)
+
+    # Original checkout MUST still append rev-b because its rows_sha256 does not match wt1's!
+    r_orig = sync_repo(repo, repo_slug="learn-ukrainian/learn-ukrainian.github.io", repo_key="public", batch_state_dir=state_dir, use_github=False)
+    assert r_orig.rows_appended == 1
+
+    # Case 2: --since HEAD run in disposable wt2 for rev-c must NOT advance shared watermark on repo!
+    conn = findings_db.connect(db_file)
+    try:
+        with findings_db.transaction(conn):
+            findings_db.insert_attempt(
+                conn,
+                {
+                    "review_id": "rev-c",
+                    "attempt_id": "att-1",
+                    "kind": "lesson",
+                    "level": "a1",
+                    "slug": "intro",
+                    "lesson_n": 1,
+                    "manifest_sha256": manifest_sha,
+                    "reviewer_model": "gemini-4-neon-high",
+                    "reviewer_family": "google",
+                    "harness": "agy",
+                    "verdict": "APPROVE",
+                    "validated_at": "2026-12-09T12:00:00Z",
+                    "task_id": "a1-rev-c",
+                },
+            )
+    finally:
+        conn.close()
+
+    wt2 = tmp_path / "wt2"
+    shutil.copytree(repo, wt2)
+    r_wt2 = sync_repo(
+        wt2,
+        repo_slug="learn-ukrainian/learn-ukrainian.github.io",
+        repo_key="public",
+        since_commit=head_sha,
+        batch_state_dir=state_dir,
+        use_github=False,
+    )
+    assert r_wt2.rows_appended == 1
+    shutil.rmtree(wt2)
+
+    r_orig2 = sync_repo(repo, repo_slug="learn-ukrainian/learn-ukrainian.github.io", repo_key="public", batch_state_dir=state_dir, use_github=False)
+    assert r_orig2.rows_appended == 1
+    summary = json.loads((repo / "credits" / "summary.json").read_text(encoding="utf-8"))
+    assert summary["pages"]["a1-lesson/intro/1"]["checkers"] == ["claude-opus-5-5", "gemini-4-neon"]
+    assert check_repo(repo).ok is True
+
+
+def test_sync_offline_then_online_upgrades_not_recorded_writer_in_summary(tmp_path: Path) -> None:
+    """Defect class (F14): page first synced with --no-github keeps writer null after a later online sync resolves it."""
+    repo = _init_minimal_daily_repo(tmp_path)
+    state_dir = tmp_path / "state"
+    pack = repo / "src" / "data" / "daily" / "offline-first.ts"
+    pack.parent.mkdir(parents=True)
+    pack.write_bytes(b"export const x = 1;\n")
+    _git(repo, "add", str(pack.relative_to(repo)))
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat: add offline-first (#614)")
+    commit_sha = _git(repo, "rev-parse", "HEAD")
+
+    r_off = sync_repo(repo, repo_slug="kube-dojo/kube-dojo.github.io", repo_key="kube-dojo", batch_state_dir=state_dir, use_github=False)
+    assert r_off.rows_appended == 1
+    s_off = json.loads((repo / "credits" / "summary.json").read_text(encoding="utf-8"))
+    assert s_off["pages"]["daily-pack/offline-first"]["writer"] is None
+    assert s_off["pages"]["daily-pack/offline-first"]["incomplete"] is True
+
+    comments = [
+        {
+            "created_at": "2026-12-09T18:00:00Z",
+            "updated_at": "2026-12-09T18:00:00Z",
+            "author_association": "OWNER",
+            "html_url": "https://github.com/kube-dojo/kube-dojo.github.io/pull/614#issuecomment-6141",
+            "body": (
+                "### Cross-family review\n"
+                f"head: {commit_sha}\n"
+                "VERDICT: APPROVED\n"
+                "Reviewer model: claude-opus-5-5\n"
+                "Authored by: gpt-6.2-sol\n"
+                "Task id: rv-614-1\n"
+            ),
+        }
+    ]
+    r_on = sync_repo(
+        repo,
+        repo_slug="kube-dojo/kube-dojo.github.io",
+        repo_key="kube-dojo",
+        batch_state_dir=state_dir,
+        pr_comments_fetcher=lambda _slug, _pr: comments,
+        github_blob_fetcher=lambda *_args: None,
+    )
+    assert r_on.rows_appended == 2
+    s_on = json.loads((repo / "credits" / "summary.json").read_text(encoding="utf-8"))
+    assert s_on["pages"]["daily-pack/offline-first"]["writer"] == "gpt-6.2-sol"
+    assert s_on["pages"]["daily-pack/offline-first"]["checkers"] == ["claude-opus-5-5"]
+    assert s_on["pages"]["daily-pack/offline-first"]["incomplete"] is False
+
+    # Third sync must be a complete no-op.
+    r_third = sync_repo(
+        repo,
+        repo_slug="kube-dojo/kube-dojo.github.io",
+        repo_key="kube-dojo",
+        batch_state_dir=state_dir,
+        pr_comments_fetcher=lambda _slug, _pr: comments,
+        github_blob_fetcher=lambda *_args: None,
+    )
+    assert r_third.rows_appended == 0
+    assert check_repo(repo).ok is True

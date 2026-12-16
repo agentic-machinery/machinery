@@ -334,6 +334,16 @@ def _watermarks_path(batch_state_dir: Path | None, repo_key: str) -> Path | None
     return batch_state_dir / "credits" / f"{safe}.watermarks.json"
 
 
+def _rows_digest(lines_by_page: Mapping[tuple[str, str], Sequence[str]]) -> str:
+    """Canonical SHA-256 of every row file currently present in the checkout (F10)."""
+    payload = "\n".join(
+        f"{surf}/{pid}\n" + "\n".join(lines)
+        for (surf, pid), lines in sorted(lines_by_page.items())
+        if lines
+    )
+    return sha256_bytes(payload.encode("utf-8"))
+
+
 def _load_watermarks(path: Path | None) -> dict[str, int | str]:
     if path is None or not path.is_file():
         return {}
@@ -348,7 +358,7 @@ def _load_watermarks(path: Path | None) -> dict[str, int | str]:
         if not isinstance(k, str):
             continue
         if (type(v) is int and v >= 0) or (
-            k == "summary_sha256" and isinstance(v, str) and _SHA256_RE.fullmatch(v)
+            k == "rows_sha256" and isinstance(v, str) and _SHA256_RE.fullmatch(v)
         ):
             out[k] = v
     return out
@@ -1219,14 +1229,12 @@ def sync_repo(
 
     summary_path = root / surface_map.summary_file
     current_summary_text = summary_path.read_text(encoding="utf-8") if summary_path.is_file() else None
-    current_summary_sha = sha256_bytes(current_summary_text.encode("utf-8")) if current_summary_text is not None else None
+    current_rows_sha = _rows_digest(lines_by_page)
 
     wm_path = _watermarks_path(batch_state_dir, repo_key or repo_slug)
     watermarks = _load_watermarks(wm_path)
-    # Trust off-Git watermarks only when this checkout holds the exact summary they were written for (F10).
-    watermarks_valid_for_checkout = (
-        current_summary_sha is not None and watermarks.get("summary_sha256") == current_summary_sha
-    )
+    # Trust off-Git watermarks only when this checkout holds the exact row files they were saved with (F10).
+    watermarks_valid_for_checkout = watermarks.get("rows_sha256") == current_rows_sha
     updated_watermarks: dict[str, int | str] = dict(watermarks) if watermarks_valid_for_checkout else {}
 
     # Always walk from start unless --since is explicitly given; F11 semantic dedup keeps re-walks idempotent (F10).
@@ -1479,15 +1487,7 @@ def sync_repo(
                                     },
                                 ))
                         if not pub_authors:
-                            pr_comments_already_recorded = any(
-                            r["role"] == "reviewer"
-                            and r.get("pr") == pr_number
-                            and r.get("commit") == commit_sha
-                            and isinstance(r.get("evidence"), Mapping)
-                            and r["evidence"].get("kind") == "pr_comment"
-                            for r in parsed_by_page.get((surface.surface, page_id), ())
-                        )
-                        for comment in (() if pr_comments_already_recorded else get_pr_comments(pr_number)):
+                            for comment in get_pr_comments(pr_number):
                                 comment_url = comment.get("url")
                                 ev_ref = (
                                     {"kind": "pr_comment", "url": comment_url}
@@ -1907,10 +1907,11 @@ def sync_repo(
             tmp_summary = summary_path.with_suffix(".tmp")
             tmp_summary.write_text(expected_summary_text, encoding="utf-8")
             os.replace(tmp_summary, summary_path)
-        if only_page is None and since_commit is None and updated_watermarks:
-            updated_watermarks["summary_sha256"] = sha256_bytes(expected_summary_text.encode("utf-8"))
-        if updated_watermarks != watermarks:
-            _save_watermarks(wm_path, updated_watermarks)
+        if only_page is None and since_commit is None:
+            if updated_watermarks:
+                updated_watermarks["rows_sha256"] = _rows_digest(lines_by_page)
+            if updated_watermarks != watermarks:
+                _save_watermarks(wm_path, updated_watermarks)
 
     return SyncResult(
         repo=repo_slug,

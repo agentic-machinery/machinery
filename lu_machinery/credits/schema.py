@@ -471,13 +471,27 @@ def reduce_page_summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     last_any_sha: str | None = None
     incomplete = False
 
+    resolved_writer_commits = {
+        (r.get("commit"), r.get("pr"))
+        for r in rows
+        if r["role"] == "writer" and r["model"] is not None and r.get("commit") is not None
+    }
+
     for row in rows:
         model = row["model"]
         role = row["role"]
         if model is None:
-            incomplete = True
-            if role == "writer":
-                writer_ambiguous = True
+            if (
+                role == "writer"
+                and row.get("unknown_reason") == "not_recorded"
+                and row.get("commit") is not None
+                and (row.get("commit"), row.get("pr")) in resolved_writer_commits
+            ):
+                pass
+            else:
+                incomplete = True
+                if role == "writer":
+                    writer_ambiguous = True
         elif role == "writer":
             if model not in writer_models:
                 writer_models.append(model)
