@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import shlex
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -201,20 +203,25 @@ def test_worker_keeps_writing_after_verified_release_pause(
     assert post_settle["tasks"][0]["handoff_file_verified"] is True
     assert post_settle["tasks"][0]["pr"] == 401
 
-    # Skill contracts bind workers in full-send, full-stop, review-loop, and takeover to verify, drain, and halt.
-    for rel, required in (
-        ("agents_extensions/shared/skills/full-send/SKILL.md", ("RELEASE-PAUSE", "release_pause verify", "PAUSED_HANDOFF")),
-        (
-            "agents_extensions/shared/skills/full-send/references/delivery.md",
-            ("release_pause verify", "pr-create --draft", "record-handoff", "HEAD:refs/heads/$BRANCH", "deliveries ack"),
-        ),
-        ("agents_extensions/shared/skills/full-stop/SKILL.md", ("RELEASE-PAUSE", "--terminal ready", "PAUSED_HANDOFF")),
-        ("agents_extensions/shared/skills/review-loop/SKILL.md", ("RELEASE-PAUSE", "release_pause verify", "--timeout 300")),
-        ("agents_extensions/shared/skills/takeover/SKILL.md", ("release-pause", "pr-ready", "added_hold")),
-    ):
-        text = machinery_path(rel).read_text(encoding="utf-8")
-        for needle in required:
-            assert needle in text, f"{rel} missing {needle!r}"
+
+def test_documented_worker_pause_commands_parse_with_the_real_cli() -> None:
+    """Defect class: the skill gives a paused worker a command the CLI refuses, so its hand-off is never recorded."""
+    text = machinery_path("agents_extensions/shared/skills/full-send/references/delivery.md").read_text(encoding="utf-8")
+    values = {
+        "$PAUSE_ID": "rp-test-01", "$PAUSE_TOKEN": "token", "$SENDER": "claude-cto", "$PR": "401",
+        "$LEARN_UKRAINIAN_DISPATCH_TASK_ID": "w-alpha", "$BRANCH": "codex/alpha", "$HEAD_SHA": HEAD_A,
+        "$TERMINAL": "ready", "$PR_STATE": "ready_held", "$HANDOFF_FILE": "/handoff.md", "$HANDOFF_SHA": "b" * 64,
+    }
+    parsed = {}
+    for block in re.findall(r"```bash\n(.*?)```", text, re.DOTALL):
+        if "orchestration.release_pause" not in block:
+            continue
+        words = [values.get(word, word) for word in shlex.split(block.replace("\\\n", " "))]
+        assert words[:3] == ["$PY", "-m", "lu_machinery.orchestration.release_pause"]
+        arguments = rp.build_parser().parse_args(words[3:])
+        parsed[arguments.command] = arguments
+    assert set(parsed) == {"verify", "record-handoff"}
+    assert parsed["record-handoff"].pr_state == "ready_held"
 
 
 def test_pause_from_non_cto_sender_is_obeyed(

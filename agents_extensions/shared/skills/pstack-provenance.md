@@ -1,20 +1,20 @@
-# Ported skill provenance
+# Where our delivery skills come from
 
-Issue #10040 Item G adapts these public pstack sources at revision
-`ccb5507cec1546dc88135c1139c811e6c59115ba`:
+The text of these skills is our own. We compared them with two public sources and took over ideas, not
+wording.
 
-- [correct](https://github.com/cursor/plugins/blob/ccb5507cec1546dc88135c1139c811e6c59115ba/pstack/skills/correct/SKILL.md)
-- [blast-radius](https://github.com/cursor/plugins/blob/ccb5507cec1546dc88135c1139c811e6c59115ba/pstack/skills/blast-radius/SKILL.md)
-- [benchmark-checklist](https://github.com/cursor/plugins/blob/ccb5507cec1546dc88135c1139c811e6c59115ba/pstack/skills/benchmark-checklist/SKILL.md)
-- [principle-prove-it-works](https://github.com/cursor/plugins/blob/ccb5507cec1546dc88135c1139c811e6c59115ba/pstack/skills/principle-prove-it-works/SKILL.md)
+| Source | Compared commit | Skills it informed |
+| --- | --- | --- |
+| [tstack](https://github.com/t3dotgg/tstack/tree/b4260d887cf22bd26617cdf86847138577d46414/skills) (Theo Browne) | `b4260d887cf22bd26617cdf86847138577d46414` | `full-send` (with `babysit-pr` and `file-pr`), `full-stop`, `modernize`, `pr-comments` (`leaving-pr-comments`), `review-loop` (`sol-loop`), `takeover`, and the council in the decision report |
+| [pstack](https://github.com/cursor/plugins/tree/aa9d1dfec8a1e0a24e6cd71fb4f85d8ce66e75cb/pstack) (Lauren Tan) | `aa9d1dfec8a1e0a24e6cd71fb4f85d8ce66e75cb` | `correct`, `blast-radius`, `benchmark-checklist`, with `principle-prove-it-works` in all three |
 
-The adaptations are model-neutral and provider-agnostic. Upstream orchestration,
-companion-skill dependencies and automatic broad changes are replaced by the
-repository's existing ownership, scope, escalation and review boundaries.
-The prove-it-works principle is incorporated into all three entrypoints.
-Private material and host-specific paths are excluded.
+Their orchestration, companion skills and merge permissions are not adopted: our ownership, review, approval
+and landing rules apply.
 
-## Upstream license notice
+Both sources are MIT-licensed. The first pstack port (#10040) used revision
+`ccb5507cec1546dc88135c1139c811e6c59115ba`, so its notice stays here.
+
+## pstack license notice
 
 From [pstack/LICENSE](https://github.com/cursor/plugins/blob/ccb5507cec1546dc88135c1139c811e6c59115ba/pstack/LICENSE):
 

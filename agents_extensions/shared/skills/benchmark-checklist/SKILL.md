@@ -5,43 +5,25 @@ description: Check performance claims against a comparable baseline and reproduc
 
 # Benchmark checklist
 
-Vet a performance claim with evidence. Preserve worker ownership: reviewers
-remain read-only and send harness or implementation defects to the authoring
-worker. Execute only measurements permitted by the task and seat; this skill
-does not authorize production load, paid runs or unrelated tuning.
+Vet a performance number before anyone acts on it. Run only what the task permits: no production load or paid runs.
 
-- **Claim and baseline:** define the acceptance criterion, metric, unit, workload
-  denominator and threshold before running. Identify baseline and candidate
-  revisions, dependencies, input fingerprint and measurement script. Without a
-  comparable baseline, report the comparison as inconclusive.
-- **Comparable conditions:** keep hardware class, runtime, build mode, input,
-  concurrency, cache state and equivalent tuning comparable. Record relevant
-  differences using sanitized metadata. Do not pick an implementation winner
-  when one side is untuned; distinguish configuration comparisons explicitly.
-- **Reproducible method:** provide exact commands, seed where relevant, setup,
-  warmup, repetitions and aggregation. Repeat both sides and interleave their
-  order to expose drift. Retain individual samples in an allowed evidence
-  location and report median, spread and run count. A single exploratory run
-  cannot establish a speedup or regression.
-- **Correctness and work:** verify outputs against acceptance criteria, count
-  failures, timeouts and retries, and demonstrate that the intended work
-  completed inside the timed region. Fast failures, unused lazy results and
-  no-ops are not improvements.
-- **Limiter and relevance:** identify the limiting resource with separate
-  diagnostic runs; exclude profiler overhead from reported measurements. Check
-  physical and workload bounds. Measure the user-visible end-to-end path before
-  generalizing a microbenchmark, and report its share of the whole.
-- **Verdict:** report faster, slower, no measurable difference or inconclusive
-  with baseline and candidate values, uncertainty and reproduction evidence.
-  If variation masks the effect or correctness, comparability or limiter
-  evidence is missing, name the gap rather than selecting a winner.
+**Before you run,** write the claim in the words you would ship, with metric, unit, workload and threshold. Read the
+script for what it times and ignores, and check whether the host is busy. Without a comparable baseline the answer is
+*inconclusive*.
 
-**Prove it works** means observable behaviour against acceptance criteria with
-test evidence, alongside timing results. Passing a timing threshold alone is
-insufficient. Name unverified criteria and residual owners; send material
-measurement defects or scope changes to the accountable driver. Benchmark
-evidence does not replace independent exact-head cross-family review or
-current-head CI under `agents_extensions/shared/rules/workflow.md`.
+1. **Did the work happen?** Show that it completed inside the timed region and that its result was used.
+2. **Did it fail?** Count errors, timeouts and retries, and check that outputs are right. Fast failures look like
+   speedups.
+3. **Is it fair?** Both sides have the same data, dependencies, build mode, concurrency, cache state and tuning. If
+   one side is untuned, you compared settings: pick no winner.
+4. **Does it repeat?** At least five runs a side, interleaved. Report median, range and run count. A gap smaller than
+   the spread is no measurable difference.
+5. **What is the limiter?** Find it in a separate profiled run. If you cannot name it, the result is inconclusive.
+6. **Is it possible?** Check the number against bandwidth, cores and the share of time the changed part took.
+7. **Does it matter?** Measure the path a user waits on and give the micro result as a share of it.
 
-Adapted from pstack. Source provenance and license (repository-relative):
-`agents_extensions/shared/skills/pstack-provenance.md`.
+Report the verdict first: faster, slower, no measurable difference or inconclusive. Then both values with range and run
+count, the limiter, the exact commands and revisions, and any question you could not answer. A quick ballpark may be one
+run if you say so and answer 1 and 2.
+
+[Credit](../pstack-provenance.md).

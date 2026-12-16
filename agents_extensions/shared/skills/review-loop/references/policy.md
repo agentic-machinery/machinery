@@ -1,231 +1,145 @@
 # Review policy v2.2 (single source)
 
-Approved plan REVIEW-GO-1128 (superseding C-4836 / v2.1). Rules and skills that mention
-review tiers, findings or rounds point here; do not restate them.
+Approved plan REVIEW-GO-1128. Other files point here and do not restate it.
 
 ## 1. Decide whether to build it
 
-Before a brief: would the operator miss this if it never landed? If not, do not dispatch. A
-simpler manual procedure beats new tooling.
+If the operator would not miss it, do not dispatch it. A simple manual procedure beats new tooling.
 
 ## 2. Risk tier is set by the change
 
-| Tier | Changes | Review before merge |
+| Tier | Changes | Review before merge, besides green required CI |
 | --- | --- | --- |
-| Trivial | Root documentation for people (README, CHANGELOG, LICENSE, SECURITY); the product's lock bump adopting a new lu-machinery release | Required CI green only; no review of record, no review-loop |
-| Low | Deletions of unused code, test-only, data, `docs/**` | Required CI green + one quick red-team pass: one exact-head APPROVE from a qualified non-author reviewer (any family), `--risk low` |
-| Medium | Ordinary code changes | Required CI + one cross-family review |
-| High | CI workflows, launchers, publishing/merge gates, secrets/credential handling, security tooling, installers, dependency files, code that deletes or renames durable stored data | Required CI + one exact-head cross-family review. Resolve at `--risk high`. Security paths raise the risk to `critical`. |
-| Ukrainian content | Learner-facing Ukrainian text | Independent reviewers with Sources, seated by the [Ukrainian profile](ukrainian.md); deletions of learner-facing content keep this tier |
+| Trivial | Root documentation for people; the product's `lu-machinery` lock bump | None |
+| Low | Deleted unused code, test-only, data, `docs/**` | One quick red-team pass: an exact-head APPROVE from any qualified non-author, any family, `--risk low`, reporting only break-it findings that meet §3 and rule 6 test findings |
+| Medium | Ordinary code | One exact-head cross-family review |
+| High | CI workflows, launchers, publishing and merge gates, credentials, security tooling, installers, dependency files, code that deletes or renames durable data | One exact-head cross-family review at `--risk high` |
+| Ukrainian content | Learner-facing Ukrainian, deletions included | The [Ukrainian seats](ukrainian.md), with Sources |
 
-The tier comes from the files changed, never from the author. The path-to-tier table lives in
-one place, `lu_machinery/config/review_tiers.yaml`, and `lu_machinery/review/tiers.py` applies
-it for the publisher's merge gate, the merge-queue keeper, the integration sweep, the queue's CI
-review gate and the recorder's Low rule (`python -m lu_machinery.review.tiers` prints it). A PR spanning tiers takes the highest tier it touches, so one non-Trivial file makes the
-whole PR non-Trivial. Deleting a High-tier path, learner-facing content or a Trivial doc keeps
-that path's tier; only deletions of other unused code are Low.
-
-**Trivial, exactly.** Every file is one of:
-
-- a root `README`, `CHANGELOG.md`, `LICENSE` or `SECURITY.md` (the table's `trivial` list).
-  Everything under `docs/` and every other text keeps its tier: code and agents read it as input
-  or procedure (the review protocol, session handoffs, epics, the release procedure, the
-  workstream registry, rules, skills and prompts), so no list of model-facing docs is complete;
-- `requirements-machinery.lock` whose patch is one hunk from line 1 that replaces only the
-  `lu-machinery==` line and its hashes, with a raised version. Any other line, a lowered version
-  or a missing patch keeps the path's tier. CI installing the hash-pinned wheel proves the
-  release exists. Machinery's post-release version bump (`pyproject.toml`, `package*.json`) is
-  not Trivial: a patch cannot prove TOML or JSON scope.
-
-Code comments are not Trivial; they keep their file's tier. A line that reads as a comment can
-sit inside a string or a prompt, and only a full-file tokenizer could tell them apart. A recorded
-rejection still blocks a Trivial head. A security-sensitive path, or anything the product deploy
-policy calls learner content, is never Trivial.
-
-**Low is one quick red-team pass.** The reviewer reports only break-it findings that meet
-[§3](#3-findings), plus §3 rule 6 test findings. When §3's approval conditions hold, the reviewer gives APPROVE. Landing requires a recorded
-APPROVE and the other merge gates.
-
-The reviewer's risk is the `--risk` passed to the resolver: `high` or `critical` for a High-tier
-change. Seat order and eligibility follow the review rotation in
-[model-assignment](../../../rules/model-assignment.md). The rotation includes Sol, Opus, native
-AGY Neon at every risk, including critical and security sign-off. Attested native
-Grok joins that rotation when `review_scheduler.endpoints.grok.formal_review_eligible` is enabled.
-The switch is currently false (#2133). For `code` and `infra` reviews the
-security-path classifier (`lu_machinery/review/security_paths.py`) is a floor: a change touching
-one of its paths, either name of a rename or a deletion included, is reviewed at `critical`
-whatever risk was passed. Nothing lowers that floor.
-
-One exact-head cross-family review per change (owner decision C-5345, 2026-11-12).
+- The files set the tier, never the author, and the highest tier touched wins
+  (`lu_machinery/config/review_tiers.yaml`, applied at every gate). Deleting a High-tier path, learner content or
+  a Trivial document keeps that path's tier.
+- **Trivial is exact**: a root `README`, `CHANGELOG.md`, `LICENSE` or `SECURITY.md`, or a one-hunk
+  `requirements-machinery.lock` patch that only raises the `lu-machinery==` line and its hashes. Agents read
+  everything else, `docs/` and code comments included. Security-sensitive paths and learner content are never
+  Trivial, and a recorded rejection still blocks a Trivial head.
+- **Security floor:** a code or infra change touching a `lu_machinery/review/security_paths.py` path
+  (renames and deletions included) is reviewed at `critical`, whatever risk was passed. Nothing lowers it.
+- The resolver seats reviewers under [model-assignment](../../../rules/model-assignment.md).
 
 ## 3. Findings
 
-1. A finding blocks only when the reviewer shows at the reviewed head who or what reaches the trigger through a supported entry point in normal use and what material consequence follows. Normal use includes evidenced retries, interrupted writes, concurrency and recovery. Trace the supported producer to the failure. A location or a hand-built value alone cannot show reachability for malformed state written only by our own writers, values the upstream API never sends, or a hostile environment no actor can influence. Sub-millisecond display-only races, wider but successful reruns and wrong diagnostic text alone are immaterial. A supported operation that fails or reports the wrong outcome, a false CI pass and a red real job are material. Every P0-P2 finding states that trace as its `trigger`: the `actor`, the `entry_point` (an existing caller, config or data path; for learner content, the page's own instructions on its stated setup), the `producer` of the concrete input or state, and the `consequence`. Judge the trigger, not the fields: a finding with no reachable trigger is P3, a note that does not block, even with every field filled. So is a finding whose trigger is a hand-built value, a future author or caller, or an unnamed concurrent writer, unless the card is about that threat. When the card is about a feature that is off by default, that feature's own fault model is reachable. Security findings (rule 2), language blockers (rule 5) and test findings (rule 6) keep their own rules.
-2. P0, P1 and security findings meet rule 1 too. A demonstrated security defect on untrusted data, ordering or state crossing a trust boundary blocks at any priority. Cite the less-trusted actor, input, consumer, failed control and impact. Only for these security findings must an author claiming exclusion cite the contract and the exact-head control that prevents the actor from influencing the input. Scope labels and assertions cannot prove exclusion. The critical review floor and independent review of material threat-model changes still apply.
-3. Tag findings New or Pre-existing. Every P0-P2 finding states its `origin`: `new`, `exposed` or `worsened` when this diff introduces, exposes or worsens the defect, else `pre_existing`. An evidenced pre-existing defect outside the frozen obligation becomes an owned follow-up when the PR does not change its code and neither exposes nor worsens it: unless it is a security finding, rate it P3 and give the evidence as `outside_obligation`. A pre-existing defect blocks only when a frozen acceptance criterion requires its fix: leave `outside_obligation` null and name the criterion in `why_wrong`. Style advice stays out of findings. A frozen-scope breach goes to the coordinator for escalation to `claude-cto`. Name the boundary in the explanation, outside the defect list. A demonstrated regression from the same edit still qualifies.
-4. Start the sweep from a demonstrated defect, trace its affected paths and group every evidenced occurrence under one stable ID for its root cause and violated invariant.
-5. Approve when the acceptance criteria are verified and only eligible follow-ups or [carried findings](#4-convergence) remain. If required evidence is unavailable for a demonstrated path and potentially material consequence, name the evidence gap in a `BLOCKED` reply. A language blocker cites the Sources evidence for a learner-visible error or the applicable binding pedagogy contract and its demonstrated breach.
-6. **Test findings.** A test the PR adds that does not name, in its name or docstring, the
-   defect class it can fail for (`docs/best-practices/test-quality.md`) is a New P2 finding. So is a test the PR adds or changes that falls in a
-   [test-prune category](../../test-prune/references/categories.md). Both apply in every round
-   and at every tier, Low included. The missing class or the category is the evidence: rule 1's
-   reachability trace does not apply. Cite the test and the missing class or the category slug.
-   The author names the class, drops the test or rewrites it to assert behaviour; it is never carried. A test the PR leaves untouched is
-   out of scope (the weekly test-prune run owns it). The categories, each with an example:
-   - `subsumed-by-coverage`: a test that runs only code and assertions an existing test already covers. Cite that test.
-   - `config-echo`: `assert DEFAULT_TIMEOUT == 30`.
-   - `lint-duplicate`: asserting an import works, a type, or a field the schema already requires.
-   - `prose-pinning`: asserting the exact words, headings or line count of a Markdown file, skill, rule or message.
-   - `mock-tautology`: asserting a fake returns what the test told it to return, or that a mock got the arguments the test passed.
-   - `library-behaviour`: testing that `json.loads` or a pytest feature works.
-   - `structure-pinning`: pinning HTML, JSON key order or snapshot text that no consumer reads.
-   - `duplicate-parametrization`: extra cases that take the same path with no new branch or boundary.
-   - `dead-code`: a test of a symbol no production path calls. Cite the `git grep`.
-   - `slow-duplicate-integration`: a slow end-to-end test whose assertions a unit test already makes. Name that unit test.
-   - `timing-flaky`: a test that depends on a sleep, the wall clock or an ordering race.
+1. **A finding needs a reachable trigger.** It blocks only when the reviewer shows, at the reviewed head,
+   who or what reaches it through a supported entry point in normal use, and what material consequence
+   follows. Normal use includes evidenced retries, interrupted writes, concurrency and recovery. Every P0-P2
+   finding states this as its `trigger`: the `actor`; the `entry_point` (an existing caller, config or data
+   path, or a learner page's own instructions on its stated setup); the `producer` of the concrete input
+   or state; and the `consequence`. Judge the trigger, not the filled-in fields.
+   - Without a reachable trigger it is a P3 note: a hand-built value, a future caller, a second writer nothing
+     starts, malformed state our own writers never produce, a value the upstream API never sends, or an
+     environment no actor can influence. Exception: the card is about that threat, or about an off-by-default
+     feature with that fault model.
+   - Material: a supported operation fails or reports the wrong outcome, a false CI pass, a red real job.
+     Immaterial: sub-millisecond display races, wider reruns that succeed, wrong diagnostic text alone.
+2. **Security.** These findings need a real trigger too. A demonstrated security defect on untrusted data,
+   ordering or state that crosses a trust boundary blocks at any priority: cite the less-trusted actor, input,
+   consumer, failed control and impact. To exclude one, the author cites the contract and the exact-head control
+   that stops the actor, not labels or assertions. A material threat-model change still needs independent review.
+3. **Origin.** Every P0-P2 finding states its `origin`: `new`, `exposed` or `worsened` by this diff, else
+   `pre_existing`. A pre-existing defect blocks only when a frozen acceptance criterion requires its fix:
+   name the criterion in `why_wrong` and leave `outside_obligation` null. Any other, unless it is a security
+   finding, is a P3 follow-up with an owner and its evidence in `outside_obligation`. Style advice is not a
+   finding. A frozen-scope breach goes in the explanation and to `claude-cto`.
+4. **One root cause, one ID.** Start from a demonstrated defect, trace its affected paths and group every
+   occurrence under one stable ID.
+5. **Approve** when the criteria are verified and only follow-ups or carried findings remain. If evidence
+   for a demonstrated, potentially material path is missing, reply `BLOCKED` and name the gap. A language blocker
+   cites Sources evidence, or the binding pedagogy contract and its breach.
+6. **Test findings.** A New P2, at every tier and in every round, with no trigger needed: a test the PR adds
+   that does not name, in its name or docstring, the defect class it can fail for; or one it adds or changes
+   in a [test-prune category](../../test-prune/references/categories.md). Cite the test and the missing class or
+   the category slug, with the covering test, `git grep` or quoted line that shows it. The author names the
+   class, rewrites the test or drops it; it is never carried. Untouched tests are out of scope.
 
-   PR review judges from the diff and the checkout: cite the covering test, the `git grep` or the
-   quoted line. A category you cannot show that way is not a finding; the measured evidence in
-   [evidence](../../test-prune/references/evidence.md#decision-rules) governs deleting existing
-   tests, not this rule.
+**What blocks and what carries** (code and infra, every round):
 
-**Severity calibration.** Every reviewer model applies the same rules. List the findings that
-block first, then the carried P2s, follow-ups, and P3 notes. For code and infra reviews
-(decision C-10586 part 1), only P0, P1, security findings (rule 2, at any priority), test
-findings (rule 6, category `tests`, without a trigger), and P2 findings on `security_paths.py`
-paths block. Non-security, non-rule-6 P2 findings outside `security_paths.py` carry in every
-round and become follow-up tickets filed by `claude-cto`. The recorder also enforces rules 1
-and 3: a blocking-rated P0-P2 finding blocks only when it gives all four `trigger` fields and
-an `origin`, and that origin is not `pre_existing` with `outside_obligation` evidence; any
-other P0-P2 finding is a follow-up that blocks nothing. A complete code or infra rejection
-whose findings are all carried P2s, follow-ups, or non-security P3s is published as an
-approval with them as residuals when the approval gates pass.
+| Blocks | Carries: listed in the approval, ticketed by `claude-cto` | Note or follow-up |
+| --- | --- | --- |
+| P0, P1, any security finding, rule 6 test findings, P2 on a `security_paths.py` path | Any other P2 | P3; a P0-P2 without all four trigger fields or an origin; `pre_existing` with `outside_obligation` evidence |
 
-- P1 or `security_paths.py` P2, blocks: a supported command fails on state our own writer leaves after an interrupted
-  write. P3: the same reader fails on a record built by hand with a field our writer never emits.
-- P1, blocks: a gate passes when GitHub reports a required check as `cancelled`. P3: the gate mishandles
-  a status value the GitHub API never sends.
-- P2 outside `security_paths.py`, carries in any round: a reachable non-security medium defect in ordinary code
-  (including one the diff exposes) is listed in the approval's residuals and ticketed by `claude-cto`. P3: an old
-  defect elsewhere in a touched file whose code the diff does not change, reach or worsen, and that no criterion
-  covers (`pre_existing`).
-- P1 or `security_paths.py` P2, blocks: two writers that exist in the code update the same file without a lock.
-  P3: a race that needs a second writer nothing starts.
-- P2 outside `security_paths.py`, carries (P1 if it breaks a gate): a rule or skill tells the agent that loads
-  it to run a wrong command. P3: hardening for an input that no existing caller, config or data path produces
-  ("fails if a future caller passes `None`").
-- Two follow-ups from real reviews, each first raised as a blocker. A request reader should
-  classify a GraphQL rate-limit reply, but no caller of that reader sends GraphQL (machinery
-  #2042 F1). A release-pause reader should validate the types of every task-record field and
-  refuse an empty `run_nonce`, but only the dispatcher writes those records and it never writes
-  such values (machinery #1720 F10). Neither names a real actor, entry point and producer.
+The recorder applies this table, and publishes a complete rejection holding only the last two columns as an
+APPROVE with those residuals when the approval gates pass. Security and test findings block without the
+fields. List findings in column order.
+
+**Calibration:**
+
+| Finding | Same area, only a P3 |
+| --- | --- |
+| P1: a command fails on state our own writer leaves after an interrupted write | It fails on a hand-built record our writer never emits |
+| P1: a gate passes when GitHub reports a required check as `cancelled` | It mishandles a status GitHub never sends |
+| P2, carries: a skill gives a wrong command (P1 if that breaks a gate) | Hardening for an input no caller produces |
 
 ## 4. Convergence
 
-The default cap is three charged rounds per PR at every tier that requires review.
-Repository overrides live in `review_budget_policy.yaml`. Only a review of record charges a
-round: a dispatch that names its PR or review settings (`--pr`, `--review-profile`, `--risk`,
-`--review-mode`, `--require-review-verdict` and the like) reserves a round at its head. A dispatch
-typed only by `--review-author-model`, as an editorial or audit pin that picks a cross-family
-reader, charges and reserves none and the budget never refuses it. A recognized
-verdict charges that head before publication. A completed review with a nonempty reply also charges its head, including
-when its verdict cannot be parsed. A settled attempt releases its reservation when the record
-shows it yielded no verdict or completed review. Active attempts and unverifiable results keep
-their reservation. The clean base merge, the repair round and the capability failure under
-[Recording the verdict](#recording-the-verdict) do not count against the cap.
-Scope closes after round 1. Later rounds check only open finding IDs, `not_applicable` evidence,
-and fix-diff regressions against the frozen contract; newly noticed pre-existing findings that
-the PR and fix neither introduce, expose, nor worsen become owned follow-ups, while P0, P1,
-security findings, §3 rule 6 test findings (including on tests the fix adds or changes), and
-P2 findings on `security_paths.py` paths still block. In every round, if every acceptance
-criterion is verified and no P0, P1, security finding (current or inherited), §3 rule 6 test
-finding, P2 finding on a `security_paths.py` path, or blocking P0/P1/security uncertainty
-([§3](#3-findings)) remains open, the reviewer issues APPROVE and names each carried P2 ID
-(and the recorder publishes a complete code or infra rejection containing only carried P2s,
-follow-ups, or P3s as APPROVED with them as residuals); on `security_paths.py` PRs, approval
-still requires an explicit exact-head `SECURITY_VERDICT: PASS` line from the qualified critical
-reviewer. Escalate to `claude-cto` if any P0, P1, security finding, rule 6 test finding,
-`security_paths.py` P2, blocking uncertainty, or unmet acceptance criterion remains at the cap.
-When the cap prevents the next required round, send the findings ledger, rounds used, and full
-PR head SHA to `claude-cto`. Name every unresolved blocker and its owner. The CTO may grant one
-additional charged round on that open PR. From the CTO launcher session, run
+- **Three charged rounds per PR** at every tier with a review (`review_budget_policy.yaml` holds repository
+  overrides). A dispatch with the PR or review settings reserves a round at its head; a recognized verdict or any
+  completed nonempty reply charges it, and an attempt that settles with neither releases it. A dispatch typed only
+  by `--review-author-model` charges nothing.
+- **Not charged:** a clean base merge; one repair round per lineage for a CI fix or conflict resolution after
+  approval, whose APPROVE carries `REPAIR_VERIFIED: <delta_sha256>`; and one
+  [capability failure](#recording-the-verdict).
+- **Scope closes after round 1.** Later rounds check open finding IDs, `not_applicable` evidence and
+  regressions in the fix diff. A newly noticed defect the PR neither introduces, exposes nor worsens is an owned
+  follow-up. Anything else in the Blocks column still blocks.
+- **Fixes must not grow the change.** When they clearly do (a new mechanism or helper layer, files outside the
+  card's change, a diff well beyond round 1), stop before the next push and
+  [ask the CTO](../../full-send/SKILL.md#ask-the-cto-and-wait-for-the-answer), with the finding, both diff
+  sizes and the smallest fix inside scope.
+- **At the cap** with an open blocker, blocking uncertainty or unmet criterion, send `claude-cto` the ledger,
+  rounds used, full head SHA and each blocker with its owner. The CTO may add one round on that PR, from the
+  CTO session; repeating the command returns the same receipt:
 
-```bash
-"$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict extend-budget \
-  --repository owner/name --pr 42 --reason 'Verify the fix for F2'
-```
+  ```bash
+  "$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict extend-budget \
+    --repository owner/name --pr 42 --reason 'Verify the fix for F2'
+  ```
 
-The command records the actor, time, reason, and one additional round in a PR comment. Repeating
-the command with the same reason returns the original receipt. The worker reruns `budget-check`
-on the same PR and carries the grant receipt and open findings into the next delta review. If
-that round also reaches the cap with open blockers, the CTO records what the work is waiting for
-or why it ends on the parent issue or ordered brief.
-
-Each PR starts with its own budget. A `Supersedes #N` reference preserves history. If the CTO
-orders a successor for another reason, carry forward its unresolved findings and require review
-and CI on the successor's own head.
+  The worker then reruns `budget-check`. If blockers stay open after that round, the CTO records on the parent
+  issue what the work waits for or why it ends.
+- Each PR has its own budget, so a capped PR continues as that PR. Only a CTO order opens a successor, which
+  carries the open findings (`Supersedes #N`), not the rounds.
 
 ## 5. Recovery over gates
 
-After a mistake: revert or fix forward and fix the cause at the source (code, test, lint rule or
-one line in a skill). Do not add a new refusal check, wrapper or ritual for a single slip. The
-mistake ledger's "escalate the control" ladder is retired.
+After a mistake, revert or fix forward, and fix the cause at its source. Do not add a refusal check, wrapper or
+ritual for a single slip.
 
 ## 6. Measures (weekly, CTO)
 
-Rounds to pass (mean, share at 1 round), cost per landed PR by pool, revert rate. If reverts
-rise, tighten the tier for that path; otherwise loosen with evidence.
+Rounds to pass (mean, share at one round), cost per landed PR by pool, and revert rate. If reverts rise,
+tighten that path's tier; otherwise loosen with evidence.
 
 ## Recording the verdict
 
-Resolve `PY` with the [review-loop setup](../SKILL.md#review-loop). Use `-I` to
-keep the worktree off Python's import path and load the installed recorder.
-
-- **The verdict of record** is the reviewer's reply at the exact pushed head, recorded on the
-  PR with `"$PY" -I -m lu_machinery.review.record_cf_verdict --task-id "$REVIEW_TASK" --pr "$PR"`. The live resolver picks the
-  reviewer. A moved head voids the verdict. For a separable mixed-family pair (#10712), both
-  scoped seats must APPROVE the same head. The pair counts as one round. If complete attribution
-  shows that a commit has multiple author families and prevents that partition (#2088), one
-  qualified reviewer outside all author families reviews the whole diff. The recorder attests
-  the shared commit on the unscoped approval. That approval satisfies the pair gate even when
-  legacy pair tokens are present. A trusted same-head rejection still blocks.
-- **Ask before each round:** The recorder's `budget-check` subcommand admits or refuses it
-  and writes nothing. Use the command in [review-loop step 6](../SKILL.md#steps). The dispatcher and the recorder refuse a
-  round past the budget. A head that only merges the base cleanly costs no round, and one CI
-  fix or conflict resolution after approval gets one repair round, whose APPROVE carries
-  `REPAIR_VERIFIED: <delta_sha256>`. A repository with its own budget declares `review_rounds`
-  in `lu_machinery/config/review_budget_policy.yaml`.
-- **Findings** use the `code-review-findings.v1` object. Each keeps a stable id (`F1`, `F2`, …)
-  across rounds; the PR body ledger lists id, New or Pre-existing, blocking or not, and state.
-  Blocking thresholds follow [§3](#3-findings). The recorder preserves the sealed reply. A
-  complete code or infra rejection whose findings are all eligible carried P2s, follow-ups, or
-  non-security P3s ([severity calibration](#3-findings)) is published as an approval with those
-  IDs and priorities as residuals when the reply clears the approval gates. Otherwise the
-  rejection stands, and its outcome requirement lists only the findings that block. Open P0,
-  P1, security findings, §3 rule 6 test findings, P2 findings on `security_paths.py` paths, or
-  a blocked review prevent approval.
-- **Carried findings.** In every round, an APPROVE (including an upgraded code or infra reply
-  above) carries eligible non-security P3s and eligible non-security P2s outside
-  `security_paths.py` ([§3](#3-findings), [§4](#4-convergence)), never a security finding, a
-  §3 rule 6 test finding, or a P2 on a `security_paths.py` path. Set each carried
-  ID's state in the PR ledger for the approved head to `carried, ticket pending (claude-cto)`.
-  The PR can land as soon as it meets the other landing gates. In its cycle after merge,
-  and before the next release, `claude-cto` files an owned `known-issue` ticket for each
-  carried ID and names the PR and ID in the ticket.
-- **A recorded rejection** (`CHANGES_REQUESTED` or `BLOCKED`) is cleared only by an APPROVE at
-  a new head.
-- **Pending CI is not a verdict.** Review runs in parallel with PR CI. A `BLOCKED` reply with no
-  findings whose only reason is a named check still pending on the reviewed head is never
-  recorded: a recorded `BLOCKED` could not be cleared at that head. Wait for those checks to
-  finish on the head (`gh pr checks`), then use the one same-head rerun below, with the finished
-  CI evidence inlined in the brief. The `BLOCKED` verdict still counts against the round budget.
-  A second such reply escalates to the CTO.
-- **A failed execution** (timeout, error, malformed reply, `BLOCKED`) is never approval. Rerun
-  it once at the same head; a second failure escalates to the CTO. When a `BLOCKED` reply has
-  zero findings and only a missing capability caused it, the CTO may record a capability
-  failure instead of a verdict, which charges no round once per lineage:
+- **The verdict of record** is the reviewer's reply at the exact pushed head, published by
+  `record_cf_verdict`. A moved head voids it. On `security_paths.py` PRs, approval needs
+  `SECURITY_VERDICT: PASS` from the qualified critical reviewer.
+- **Mixed author families.** If the resolver returns a scoped pair, both seats APPROVE the same head, as one
+  round. If one commit has several families, one qualified reviewer outside all of them reviews the whole diff. A
+  trusted same-head rejection still blocks.
+- **A recorded rejection** (`CHANGES_REQUESTED` or `BLOCKED`) is cleared only by an APPROVE at a new head.
+- **The PR ledger** lists each finding's stable ID (`F1`, `F2`, …), origin, blocking or not, and state.
+- **Carried findings** are marked `carried, ticket pending (claude-cto)` for the approved head, and the PR may
+  land. Before the next release, `claude-cto` files one owned `known-issue` ticket per ID, naming the PR.
+- **Pending CI is not a verdict.** Never record a `BLOCKED` reply without findings whose only reason is a check
+  still running. Wait for the check, then rerun once at the same head with its result in the brief. The reply
+  still counts as a round, and a second one goes to the CTO.
+- **A failed execution** (timeout, error, malformed reply, `BLOCKED`) is never approval. Rerun it once at the
+  same head; a second failure goes to the CTO. If only a missing capability caused a `BLOCKED` without
+  findings, the CTO may record that instead of a verdict, free once per lineage and only while the reply is
+  unpublished; the same seat then reruns with the missing evidence inline:
 
   ```bash
-  "$PY" -I -m lu_machinery.review.record_cf_verdict capability-failure --task-id "$REVIEW_TASK" --pr "$PR" \
+  "$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict capability-failure --task-id "$REVIEW_TASK" --pr "$PR" \
     --capability <sources-mcp|test-execution|shell|browser|checkout-data|ci-logs> --authority claude-cto
   ```
