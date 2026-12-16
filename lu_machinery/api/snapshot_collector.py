@@ -26,7 +26,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from datetime import UTC
 from functools import partial
 from pathlib import Path
@@ -402,7 +402,20 @@ class SnapshotCollector:
                     20.0,
                 ),
             ])
+            if "orient:full" in keys or "orient:lean" in keys:
+                jobs.append(("prep:orient", self._prep_orient, 20.0))
         return jobs
+
+    def _prep_orient(self) -> None:
+        """Warm cold or expired orient sections before snapshotting orient:full / orient:lean."""
+        from lu_machinery.api.main import (  # noqa: PLC0415  # break main <-> collector cycle
+            warm_orient_for_collector,
+        )
+
+        app = self._ensure_app()
+        product = getattr(getattr(app, "state", None), "product", None)
+        if product is not None:
+            warm_orient_for_collector(self.ctx, product)
 
     def _prep_pull_requests(self) -> None:
         """Synchronously refresh the shared GitHub PR visibility reading for the current wave."""
@@ -661,6 +674,11 @@ class SnapshotCollector:
 
             observed_at = parse_observed_at_epoch(parsed)
             content_type = _header_ci(headers, "content-type") or "application/json"
+            collected_at = started_epoch
+            if spec.key.startswith("telemetry:") and not spec.key.endswith(":public"):
+                wave_loaded = telemetry_router.wave_read_loaded_at()
+                if wave_loaded is not None:
+                    collected_at = min(collected_at, wave_loaded)
             vis_observed_at: float | None = None
             if spec.visibility_gated:
                 vis_evidence_after = _capture_visibility_evidence_epoch(self.ctx)
@@ -675,7 +693,7 @@ class SnapshotCollector:
                 status_code=status_code,
                 content_type=content_type.split(";", 1)[0].strip(),
                 body=body,
-                collected_at=started_epoch,
+                collected_at=collected_at,
                 observed_at=observed_at,
                 stale_after_s=spec.stale_after_s,
                 unavailable=unavailable,
@@ -840,7 +858,13 @@ class SnapshotCollector:
             for spec in wave_specs:
                 self._next_due[spec.key] = wave_started + spec.interval_s
             await self._run_prep_wave(wave, {s.key for s in wave_specs}, blocking_history=True)
-            await asyncio.gather(*(_guarded(spec) for spec in wave_specs))
+            wave_cm = (
+                telemetry_router.reuse_wave_reads()
+                if self._job_runner is None and wave == 1
+                else nullcontext()
+            )
+            with wave_cm:
+                await asyncio.gather(*(_guarded(spec) for spec in wave_specs))
         if self._job_runner is None:
             maint_started = time.monotonic()
             self._next_host_load_due = maint_started + _HOST_LOAD_INTERVAL_S
@@ -884,7 +908,13 @@ class SnapshotCollector:
                         async with sem:
                             await self.collect_one(spec)
 
-                    await asyncio.gather(*(_run_due(spec) for spec in batch))
+                    wave_cm = (
+                        telemetry_router.reuse_wave_reads()
+                        if self._job_runner is None and wave == 1
+                        else nullcontext()
+                    )
+                    with wave_cm:
+                        await asyncio.gather(*(_run_due(spec) for spec in batch))
                     finished = time.monotonic()
                     for spec in batch:
                         if self._next_due.get(spec.key, 0.0) <= finished:
@@ -983,6 +1013,7 @@ class CollectorSubprocess:
         env[SNAPSHOT_MODE_ENV] = "legacy"
         env[SNAPSHOT_COLLECTOR_ENV] = "off"
         env[SNAPSHOT_DB_ENV] = str(self.db_path)
+        env["AGENT_NO_TELEMETRY_FOOTER"] = "1"
         env.setdefault("GIT_OPTIONAL_LOCKS", "0")
         cmd = [sys.executable, "-m", "lu_machinery.api.snapshot_collector", "--db", str(self.db_path)]
         # Fixed argv targeting this package's own module with the active interpreter.

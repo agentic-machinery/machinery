@@ -1840,7 +1840,7 @@ def fleet_requests(
     limit: int = Query(default=DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
     offset: int = Query(default=0, ge=0),
     ctx: MonitorContext = Depends(get_ctx),
-) -> dict[str, Any]:
+) -> JSONResponse:
     """Queued, in-flight, and terminal request projection without request bodies."""
     since_value = _normalize_time(since, "since")
     until_value = _normalize_time(until, "until")
@@ -1855,12 +1855,14 @@ def fleet_requests(
     }
     with _read_connection(ctx) as (connection, availability):
         if connection is None:
-            return _empty_collection(
-                "requests", limit=limit, offset=offset, availability=availability, filters=filters
+            return _fleet_panel(
+                _empty_collection("requests", limit=limit, offset=offset, availability=availability, filters=filters),
+                unavailable=True,
             )
         if not _table_exists(connection, "requests"):
-            return _empty_collection(
-                "requests", limit=limit, offset=offset, availability="table_missing", filters=filters
+            return _fleet_panel(
+                _empty_collection("requests", limit=limit, offset=offset, availability="table_missing", filters=filters),
+                unavailable=True,
             )
         has_messages = _table_exists(connection, "comms_messages")
         has_conversations = _table_exists(connection, "conversations")
@@ -1871,19 +1873,19 @@ def fleet_requests(
             "NULL AS conversation_source",
             "NULL AS authority_provenance_json",
         ]
-        from_sql = " FROM requests AS request"
+        join_sql = ""
         if has_messages:
             select_extras[:2] = [
                 "message.conversation_id AS conversation_id",
                 "message.sender AS sender",
             ]
-            from_sql += " LEFT JOIN comms_messages AS message ON message.message_id = request.request_message_id"
+            join_sql += " LEFT JOIN comms_messages AS message ON message.message_id = request.request_message_id"
         if has_messages and has_conversations:
             select_extras[2] = "conversation.source AS conversation_source"
-            from_sql += " LEFT JOIN conversations AS conversation ON conversation.conversation_id = message.conversation_id"
+            join_sql += " LEFT JOIN conversations AS conversation ON conversation.conversation_id = message.conversation_id"
         if has_messages and has_authority_metadata:
             select_extras[3] = "authority_meta.provenance_json AS authority_provenance_json"
-            from_sql += (
+            join_sql += (
                 " LEFT JOIN authority_message_metadata AS authority_meta"
                 " ON authority_meta.message_id = message.message_id"
             )
@@ -1933,24 +1935,58 @@ def fleet_requests(
             clauses=clauses,
             params=params,
         )
-        return _paged_query(
+        select_sql = (
+            "SELECT request.request_id, request.request_message_id, request.requested_recipient, "
+            "request.resolved_recipient, request.state, request.expires_at, request.completion_state, "
+            "request.invocation_spec_json, request.created_at, request.updated_at, "
+            + ", ".join(select_extras)
+        )
+        order_sql = "request.created_at DESC, request.request_id ASC"
+        needs_joined_filter = any(val is not None for val in (kind, agent, source, conversation))
+        if not needs_joined_filter:
+            where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+            try:
+                total_row = connection.execute(
+                    f"SELECT COUNT(*) FROM requests AS request{where_sql}", params
+                ).fetchone()
+                total = int(total_row[0]) if total_row is not None else 0
+                page_sql = (
+                    f"{select_sql} FROM ("
+                    f"SELECT request.* FROM requests AS request{where_sql}"
+                    f" ORDER BY {order_sql} LIMIT ? OFFSET ?"
+                    f") AS request{join_sql} ORDER BY {order_sql}"
+                )
+                rows = connection.execute(page_sql, [*params, limit, offset]).fetchall()
+            except sqlite3.Error:
+                logger.warning("Fleet observer query failed")
+                return _fleet_panel(
+                    _empty_collection("requests", limit=limit, offset=offset, availability="db_unavailable", filters=filters),
+                    unavailable=True,
+                )
+            payload = _collection(
+                "requests",
+                [_request_item(row) for row in rows],
+                total=total,
+                limit=limit,
+                offset=offset,
+                availability="available" if total else "empty",
+                filters=filters,
+            )
+            return _fleet_panel(payload, unavailable=False)
+        payload = _paged_query(
             connection,
             key="requests",
-            select_sql=(
-                "SELECT request.request_id, request.request_message_id, request.requested_recipient, "
-                "request.resolved_recipient, request.state, request.expires_at, request.completion_state, "
-                "request.invocation_spec_json, request.created_at, request.updated_at, "
-                + ", ".join(select_extras)
-            ),
-            from_sql=from_sql,
+            select_sql=select_sql,
+            from_sql=" FROM requests AS request" + join_sql,
             clauses=clauses,
             params=params,
-            order_sql="request.created_at DESC, request.request_id ASC",
+            order_sql=order_sql,
             limit=limit,
             offset=offset,
             filters=filters,
             transform=_request_item,
         )
+        return _fleet_panel(payload, unavailable=payload.get("availability") not in {"available", "empty"})
 
 
 def _authority_job_item(row: sqlite3.Row) -> dict[str, Any]:

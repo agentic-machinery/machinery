@@ -16,10 +16,12 @@ import math
 import os
 import re
 import sqlite3
+import threading
 import time
 from collections import defaultdict
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -325,6 +327,93 @@ _NO_STORE = {"Cache-Control": "no-store"}
 _query_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="telemetry-query")
 _REVISION_TTL_S = 60.0
 _revision_cache: dict[str, tuple[float, str | None]] = {}
+@dataclass
+class _TrustedWaveCache:
+    """Per-wave cache and single-flight state owned exclusively by one Wave 1 trusted pass."""
+
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    reads: dict[Path, tuple[telemetry_query._Read, float]] = field(default_factory=dict)
+    inflight: dict[Path, threading.Event] = field(default_factory=dict)
+    active: bool = True
+
+
+_wave_cache_lock = threading.Lock()
+_active_trusted_wave: _TrustedWaveCache | None = None
+_active_trusted_wave_depth: int = 0
+
+
+@contextmanager
+def reuse_wave_reads() -> Iterator[None]:
+    """Share materialized trusted ``_Read`` instances across one Wave 1 pass, then discard that wave's cache."""
+    global _active_trusted_wave, _active_trusted_wave_depth
+    with _wave_cache_lock:
+        if _active_trusted_wave is None:
+            _active_trusted_wave = _TrustedWaveCache()
+        wave = _active_trusted_wave
+        _active_trusted_wave_depth += 1
+    try:
+        yield
+    finally:
+        with _wave_cache_lock:
+            _active_trusted_wave_depth = max(0, _active_trusted_wave_depth - 1)
+            if _active_trusted_wave_depth == 0 and _active_trusted_wave is wave:
+                _active_trusted_wave = None
+                with wave.lock:
+                    wave.active = False
+                    wave.reads.clear()
+
+
+def wave_read_loaded_at() -> float | None:
+    """Earliest load timestamp for the currently active trusted wave cache, if any."""
+    with _wave_cache_lock:
+        wave = _active_trusted_wave
+    if wave is None:
+        return None
+    with wave.lock:
+        return min((loaded_at for _, loaded_at in wave.reads.values()), default=None)
+
+
+def _open_read_for_query(
+    batch_state: Path,
+    caller: telemetry_query.Caller,
+    host_id: str | None,
+) -> telemetry_query._Read:
+    # Public reads never share across specs: every public spec opens its own read
+    # strictly after snapshot_collector records its visibility digest.
+    if host_id is not None or caller.name != telemetry_query.TRUSTED_CALLER.name:
+        return telemetry_query.open_read(batch_state, caller, host_id=host_id)
+    with _wave_cache_lock:
+        wave = _active_trusted_wave
+    if wave is None:
+        return telemetry_query.open_read(batch_state, caller, host_id=None)
+    while True:
+        with wave.lock:
+            if not wave.active:
+                return telemetry_query.open_read(batch_state, caller, host_id=None)
+            cached = wave.reads.get(batch_state)
+            if cached is not None:
+                return cached[0]
+            waiter = wave.inflight.get(batch_state)
+            if waiter is None:
+                event = threading.Event()
+                wave.inflight[batch_state] = event
+                break
+        # Wait outside the wave lock; another wave has its own _TrustedWaveCache instance.
+        waiter.wait()
+    try:
+        loaded_at = time.time()
+        read = telemetry_query.open_read(batch_state, caller, host_id=None)
+        _ = read.all_events
+        _ = read.events
+        _ = read.stage_events
+        with wave.lock:
+            if wave.active:
+                wave.reads[batch_state] = (read, loaded_at)
+        return read
+    finally:
+        with wave.lock:
+            wave.inflight.pop(batch_state, None)
+        event.set()
 
 
 def _caller(request: Request) -> telemetry_query.Caller:
@@ -359,7 +448,7 @@ async def _answer(request: Request, ctx: MonitorContext, run: Any, *, host_id: s
 
 def _run_query(batch_state: Path, caller: telemetry_query.Caller, run: Any, host_id: str | None) -> JSONResponse:
     try:
-        body = run(telemetry_query.open_read(batch_state, caller, host_id=host_id))
+        body = run(_open_read_for_query(batch_state, caller, host_id))
     except telemetry_query.NotFound:
         return JSONResponse(status_code=404, content={"detail": "not_found"}, headers=_NO_STORE)
     except telemetry_query.QueryError as exc:

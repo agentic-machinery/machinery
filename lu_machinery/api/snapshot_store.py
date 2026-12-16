@@ -13,6 +13,7 @@ age; it is never presented as fresh, zero or green.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -44,6 +45,7 @@ from lu_machinery.orchestration.fleet_repos import (
     load_fleet_repos,
     resolve_active_fleet_repo,
 )
+from lu_machinery.orientation_packet import PACKET_MAX_BYTES, json_bytes
 
 if TYPE_CHECKING:
     from lu_machinery.api.state_helpers import PeriodicSnapshot
@@ -78,6 +80,8 @@ _WRITE_BUSY_TIMEOUT_MS = 2000
 _PROCESS_REPORT_REFRESH_S = 120.0
 _ROUTING_STALE_AFTER_S = 90.0
 _MODEL_STATS_WINDOWS: tuple[str, ...] = ("24h", "7d", "30d", "90d", "all")
+TELEMETRY_ERRORS_HOURS: tuple[int, ...] = (6, 24, 168, 336)
+_FLEET_REQUESTS_SNAPSHOT_LIMIT = 100
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -959,6 +963,10 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
             "fleet:deliveries:running", "/api/fleet/deliveries", query="limit=1&state=running&since=all",
             interval_s=45.0, stale_after_s=150.0, wave=0,
         ),
+        SnapshotSpec(
+            "fleet:requests", "/api/fleet/requests", query=f"limit={_FLEET_REQUESTS_SNAPSHOT_LIMIT}",
+            interval_s=45.0, stale_after_s=150.0, wave=0,
+        ),
         SnapshotSpec("comms:dead-letters", "/api/comms/v1/dead-letters", interval_s=60.0, stale_after_s=180.0, wave=0),
         SnapshotSpec(
             "comms:dead-letters:delivery:25", "/api/comms/v1/dead-letters",
@@ -1055,6 +1063,23 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
             "telemetry:errors:monitor:trusted", "/api/telemetry/v1/errors", query="view=monitor", scope="caller_scoped",
             interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
         ),
+        *(
+            spec
+            for hours in TELEMETRY_ERRORS_HOURS
+            if hours != 24
+            for spec in (
+                SnapshotSpec(
+                    f"telemetry:errors:{hours}h:trusted", "/api/telemetry/v1/errors",
+                    query=f"hours={hours}", scope="caller_scoped",
+                    interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
+                ),
+                SnapshotSpec(
+                    f"telemetry:errors:{hours}h:monitor:trusted", "/api/telemetry/v1/errors",
+                    query=f"hours={hours}&view=monitor", scope="caller_scoped",
+                    interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
+                ),
+            )
+        ),
         SnapshotSpec(
             "telemetry:capacity:trusted", "/api/telemetry/v1/capacity", scope="caller_scoped",
             interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
@@ -1085,6 +1110,25 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
         SnapshotSpec(
             "telemetry:errors:monitor:public", "/api/telemetry/v1/errors", query="view=monitor", scope="caller_scoped",
             interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=3, visibility_gated=True,
+        ),
+        *(
+            spec
+            for hours in TELEMETRY_ERRORS_HOURS
+            if hours != 24
+            for spec in (
+                SnapshotSpec(
+                    f"telemetry:errors:{hours}h:public", "/api/telemetry/v1/errors",
+                    query=f"hours={hours}", scope="caller_scoped",
+                    interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0,
+                    wave=3, visibility_gated=True,
+                ),
+                SnapshotSpec(
+                    f"telemetry:errors:{hours}h:monitor:public", "/api/telemetry/v1/errors",
+                    query=f"hours={hours}&view=monitor", scope="caller_scoped",
+                    interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0,
+                    wave=3, visibility_gated=True,
+                ),
+            )
         ),
         SnapshotSpec(
             "telemetry:capacity:public", "/api/telemetry/v1/capacity", scope="caller_scoped",
@@ -1136,6 +1180,14 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
         SnapshotSpec(
             "orient:steering", "/api/orient", query="lean=true&view=steering&cache_only=true", scope="local_only",
             interval_s=60.0, stale_after_s=180.0, timeout_s=15.0, wave=4,
+        ),
+        SnapshotSpec(
+            "orient:full", "/api/orient",
+            interval_s=60.0, stale_after_s=180.0, timeout_s=15.0, aging_kind="orient", wave=4,
+        ),
+        SnapshotSpec(
+            "orient:lean", "/api/orient", query="lean=true",
+            interval_s=60.0, stale_after_s=180.0, timeout_s=15.0, aging_kind="orient", wave=4,
         ),
     ]
     for window in _MODEL_STATS_WINDOWS:
@@ -1333,6 +1385,21 @@ def resolve_request_snapshot(
             return SNAPSHOT_SPECS_BY_KEY["fleet:deliveries:running"], {}
         return None
 
+    if path == "/api/fleet/requests":
+        if set(params) - {"limit", "offset"}:
+            return None
+        ok_l, lim_raw = _single_param(params, "limit", "50")
+        ok_o, off_raw = _single_param(params, "offset", "0")
+        if not (ok_l and ok_o and off_raw == "0" and lim_raw is not None):
+            return None
+        try:
+            limit = int(lim_raw)
+        except ValueError:
+            return None
+        if not 1 <= limit <= _FLEET_REQUESTS_SNAPSHOT_LIMIT:
+            return None
+        return SNAPSHOT_SPECS_BY_KEY["fleet:requests"], {"slice_requests_limit": limit}
+
     if path == "/api/state/owner-waits/v1":
         if set(params) - {"view"}:
             return None
@@ -1346,18 +1413,21 @@ def resolve_request_snapshot(
         return None
 
     if path == "/api/journal":
-        if not params:
+        allowed = {"since", "limit", "offset", "view"}
+        if set(params) - allowed:
+            return None
+        ok_s, since = _single_param(params, "since", "7d")
+        ok_l, lim = _single_param(params, "limit", "50")
+        ok_o, off = _single_param(params, "offset", "0")
+        ok_v, view = _single_param(params, "view")
+        if not (ok_s and ok_l and ok_o and ok_v and off == "0"):
+            return None
+        if view is None and since == "7d" and lim == "50":
             return SNAPSHOT_SPECS_BY_KEY["journal:default"], {}
-        if set(params) == {"view"}:
-            ok_v, view = _single_param(params, "view")
-            if ok_v and view == "monitor":
-                return SNAPSHOT_SPECS_BY_KEY["journal:monitor"], {}
-        if set(params) == {"since", "limit", "view"}:
-            ok_s, since = _single_param(params, "since")
-            ok_l, lim = _single_param(params, "limit")
-            ok_v, view = _single_param(params, "view")
-            if ok_s and ok_l and ok_v and since == "24h" and lim == "100" and view == "monitor":
-                return SNAPSHOT_SPECS_BY_KEY["journal:monitor:24h:100"], {}
+        if view == "monitor" and since == "7d" and lim == "50":
+            return SNAPSHOT_SPECS_BY_KEY["journal:monitor"], {}
+        if view == "monitor" and since == "24h" and lim == "100":
+            return SNAPSHOT_SPECS_BY_KEY["journal:monitor:24h:100"], {}
         return None
 
     if path == "/api/git/pull-requests":
@@ -1447,14 +1517,21 @@ def resolve_request_snapshot(
     if path == "/api/telemetry/v1/errors":
         if set(params) - {"view", "hours"}:
             return None
-        ok_h, hours = _single_param(params, "hours", "24")
+        ok_h, hours_raw = _single_param(params, "hours", "24")
         ok_v, view = _single_param(params, "view")
-        if not (ok_h and ok_v and hours == "24"):
+        if not (ok_h and ok_v and hours_raw is not None):
             return None
+        try:
+            hours_val = int(hours_raw)
+        except ValueError:
+            return None
+        if hours_val not in TELEMETRY_ERRORS_HOURS:
+            return None
+        suffix = "" if hours_val == 24 else f":{hours_val}h"
         if view is None:
-            return SNAPSHOT_SPECS_BY_KEY[f"telemetry:errors:{trust_suffix}"], {}
+            return SNAPSHOT_SPECS_BY_KEY[f"telemetry:errors{suffix}:{trust_suffix}"], {}
         if view == "monitor":
-            return SNAPSHOT_SPECS_BY_KEY[f"telemetry:errors:monitor:{trust_suffix}"], {}
+            return SNAPSHOT_SPECS_BY_KEY[f"telemetry:errors{suffix}:monitor:{trust_suffix}"], {}
         return None
 
     if path == "/api/orient":
@@ -1466,7 +1543,23 @@ def resolve_request_snapshot(
             ok_cb, cache_only = _bool_param(c_raw, False)
             if ok_l and ok_lb and lean and ok_v and view == "steering" and ok_c and ok_cb and cache_only:
                 return SNAPSHOT_SPECS_BY_KEY["orient:steering"], {}
-        return None
+        allowed = {"lean", "view", "fresh", "cache_only", "session"}
+        if set(params) - allowed:
+            return None
+        ok_l, l_raw = _single_param(params, "lean")
+        ok_lb, lean = _bool_param(l_raw, False)
+        ok_f, f_raw = _single_param(params, "fresh")
+        ok_fb, fresh = _bool_param(f_raw, False)
+        ok_c, c_raw = _single_param(params, "cache_only")
+        ok_cb, cache_only = _bool_param(c_raw, False)
+        ok_v, view = _single_param(params, "view", "default")
+        ok_s, _session = _single_param(params, "session")
+        if not (ok_l and ok_lb and ok_f and ok_fb and ok_c and ok_cb and ok_v and ok_s):
+            return None
+        if fresh or cache_only or view != "default":
+            return None
+        spec_key = "orient:lean" if lean else "orient:full"
+        return SNAPSHOT_SPECS_BY_KEY[spec_key], {"orient_lean": lean}
 
     return None
 
@@ -1581,6 +1674,17 @@ def _apply_dynamic_aging(
             body = json.dumps(sliced, separators=(",", ":")).encode("utf-8")
             return body, compute_etag(body), False
 
+    slice_requests = options.get("slice_requests_limit")
+    if isinstance(slice_requests, int) and slice_requests < _FLEET_REQUESTS_SNAPSHOT_LIMIT:
+        data = _load_json_dict(record.body)
+        if data is not None and isinstance(data.get("requests"), list):
+            items = data["requests"][:slice_requests]
+            total = data.get("total")
+            next_offset = len(items) if type(total) is int and len(items) < total else None
+            sliced_req = {**data, "requests": items, "limit": slice_requests, "next_offset": next_offset}
+            body = json.dumps(sliced_req, separators=(",", ":")).encode("utf-8")
+            return body, compute_etag(body), False
+
     if spec.aging_kind is None:
         return record.body, record.etag, False
 
@@ -1642,6 +1746,36 @@ def _apply_dynamic_aging(
             body = json.dumps(data, separators=(",", ":")).encode("utf-8")
             return body, compute_etag(body), True
         return record.body, record.etag, True
+
+    if spec.aging_kind == "orient":
+        is_stale = age_s > spec.stale_after_s
+        telemetry_opt = options.get("orient_telemetry")
+        telemetry_enabled = False
+        telemetry_payload: Any = None
+        if isinstance(telemetry_opt, tuple) and len(telemetry_opt) == 2 and bool(telemetry_opt[0]):
+            telemetry_enabled = True
+            telemetry_payload = telemetry_opt[1]
+        has_stray_telemetry = not telemetry_enabled and b'"_telemetry"' in record.body
+        if not is_stale and not telemetry_enabled and not has_stray_telemetry:
+            return record.body, record.etag, False
+        data = _load_json_dict(record.body)
+        if data is None:
+            return record.body, record.etag, is_stale
+        if is_stale and isinstance(data.get("meta"), dict):
+            data["meta"] = {
+                sec_key: ({**sec_meta, "stale": True} if isinstance(sec_meta, dict) else sec_meta)
+                for sec_key, sec_meta in data["meta"].items()
+            }
+        if telemetry_enabled and telemetry_payload is not None:
+            data["_telemetry"] = telemetry_payload
+        else:
+            data.pop("_telemetry", None)
+        body = json_bytes(data)
+        cap_fn = options.get("cap_lean_orient")
+        if options.get("orient_lean") and telemetry_enabled and callable(cap_fn) and len(body) > PACKET_MAX_BYTES:
+            data = cap_fn(data)
+            body = json_bytes(data)
+        return body, compute_etag(body), is_stale
 
     return record.body, record.etag, False
 
@@ -1736,6 +1870,18 @@ class _SnapshotRouteLabel:
     path: str
 
 
+async def _resolve_orient_session_telemetry(request: Request) -> tuple[bool, dict[str, Any] | None]:
+    """Compute only the session-dependent ``_telemetry`` block on the request path."""
+    # Break snapshot_store <-> observer_presence cycle.
+    from lu_machinery.api.telemetry import response as telemetry_response  # noqa: PLC0415
+
+    if not telemetry_response.telemetry_footer_enabled():
+        return False, None
+    session_id = telemetry_response.session_id_from_request(request)
+    payload = await asyncio.to_thread(telemetry_response.build_telemetry_payload, session_id)
+    return True, payload
+
+
 class SnapshotServeMiddleware:
     """Innermost ASGI middleware serving snapshotted GET routes from the SQLite WAL store.
 
@@ -1755,11 +1901,13 @@ class SnapshotServeMiddleware:
         ctx: MonitorContext,
         local_access_refusal: Callable[[Request], str | None],
         local_refusal_response: Callable[[Request], JSONResponse | None],
+        cap_lean_orient: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         self.app = app
         self._ctx = ctx
         self._local_access_refusal = local_access_refusal
         self._local_refusal_response = local_refusal_response
+        self._cap_lean_orient = cap_lean_orient
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") != "http" or scope.get("method") != "GET":
@@ -1787,9 +1935,20 @@ class SnapshotServeMiddleware:
         if record is None:
             response = build_warming_response(spec)
         else:
-            if record.content_type == "application/json" or record.content_type.endswith("+json"):
+            extra_options = dict(options)
+            injected_telemetry = False
+            if spec.aging_kind == "orient":
+                orient_telemetry = await _resolve_orient_session_telemetry(request)
+                extra_options["orient_telemetry"] = orient_telemetry
+                if self._cap_lean_orient is not None:
+                    extra_options["cap_lean_orient"] = self._cap_lean_orient
+                injected_telemetry = orient_telemetry[0] and orient_telemetry[1] is not None
+            if (
+                not injected_telemetry
+                and (record.content_type == "application/json" or record.content_type.endswith("+json"))
+            ):
                 request.state.snapshot_json_prevalidated = True
-            response = build_snapshot_response(request, spec, record, options=options)
+            response = build_snapshot_response(request, spec, record, options=extra_options)
         await response(scope, receive, send)
 
 
