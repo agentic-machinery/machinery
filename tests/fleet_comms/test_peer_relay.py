@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import shutil
 import subprocess
 import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -57,23 +61,28 @@ def serve(raw, body=b""):
 
 
 @pytest.fixture
-def ssh(monkeypatch):
+def ssh(monkeypatch, tmp_path):
     """The peer's ssh to main's forced command; records every argv it was given."""
     calls = []
     real = subprocess.run  # the module is shared: main's own git calls keep the real one
+    config = tmp_path / "ssh_config"
+    config.write_text(f"Host {ALIAS}\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n", encoding="utf-8")
+    config.chmod(0o600)
 
     def run(argv, **kwargs):
         if argv[:1] != ["ssh"]:
             return real(argv, **kwargs)
         input = kwargs["input"]
         calls.append(argv)
-        assert argv[:4] == ["ssh", "-T", "-o", "BatchMode=yes"] and argv[-3:-1] == ["--", ALIAS]
+        assert argv[:6] == ["ssh", "-F", str(config), "-T", "-o", "BatchMode=yes"]
+        assert argv[-3:-1] == ["--", ALIAS]
         code, out, err = serve(argv[-1], input or b"")
         monkeypatch.setenv(peer_relay.RELAY_ENV, ALIAS)  # main's half drops it from this shared process
         return subprocess.CompletedProcess(argv, code, out.encode(), err.encode())
 
     monkeypatch.setattr(peer_relay.subprocess, "run", run)
     monkeypatch.setenv(peer_relay.RELAY_ENV, ALIAS)
+    monkeypatch.setenv(peer_relay.SSH_CONFIG_ENV, str(config))
     monkeypatch.delenv("LU_WRITE_BOUNDARY_BROKER", raising=False)  # a placed write worker runs outside a boundary
     return calls
 
@@ -254,3 +263,302 @@ def test_relay_reply_is_sent_after_the_task_lock_is_released(plane, tasks, monke
     monkeypatch.undo()
     assert code == EXIT_OK and json.loads(peer.getvalue())["delivery"]["body"] == "reply"
     assert seen and set(seen) == {"free"}
+
+
+def test_ssh_uses_per_user_config_via_dash_F_even_when_sandbox_changes_home(tmp_path, monkeypatch):
+    """Defect class: peer_relay invokes ssh without -F, so ssh reads system-wide /etc/ssh/ssh_config
+    (which fails under unprivileged user namespaces where root-owned files appear as nobody) or fails
+    to locate the user's relay config when a sandbox overrides HOME."""
+    real_home = tmp_path / "passwd-home"
+    ssh_dir = real_home / ".ssh"
+    ssh_dir.mkdir(parents=True, mode=0o700)
+    config = ssh_dir / "config"
+    config.write_text(f"Host {ALIAS}\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n", encoding="utf-8")
+    config.chmod(0o600)
+    sandbox_home = tmp_path / "sandbox-home"
+    sandbox_home.mkdir()
+
+    monkeypatch.delenv(peer_relay.SSH_CONFIG_ENV, raising=False)
+    monkeypatch.setenv("HOME", str(sandbox_home))
+    monkeypatch.setattr(peer_relay.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(real_home)))
+    recorded = []
+
+    def fake_run(argv, **kwargs):
+        recorded.append(argv)
+        return subprocess.CompletedProcess(argv, 0, b'{"delivery": null}\n', b"")
+
+    monkeypatch.setattr(peer_relay.subprocess, "run", fake_run)
+    done = peer_relay._ssh(ALIAS, {"verb": "receive", "task": TASK}, None)
+    assert done.returncode == 0
+    assert recorded == [[
+        "ssh", "-F", str(config), "-T", "-o", "BatchMode=yes", "-n", "--",
+        ALIAS, json.dumps({"task": TASK, "verb": "receive"}, separators=(",", ":"), sort_keys=True),
+    ]]
+
+
+def test_missing_default_ssh_config_calls_ssh_without_dash_F(tmp_path, monkeypatch):
+    """Defect class: when the user has no ~/.ssh/config (e.g. a clean machine or test harness with a
+    fake ssh), refusing before invoking ssh breaks existing callers instead of passing ssh through."""
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    monkeypatch.delenv(peer_relay.SSH_CONFIG_ENV, raising=False)
+    monkeypatch.setattr(peer_relay.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(empty_home)))
+    recorded = []
+
+    def fake_run(argv, **kwargs):
+        recorded.append(argv)
+        return subprocess.CompletedProcess(argv, 0, b'{"delivery": null}\n', b"")
+
+    monkeypatch.setattr(peer_relay.subprocess, "run", fake_run)
+    done = peer_relay._ssh(ALIAS, {"verb": "receive", "task": TASK}, None)
+    assert done.returncode == 0
+    assert recorded == [[
+        "ssh", "-T", "-o", "BatchMode=yes", "-n", "--",
+        ALIAS, json.dumps({"task": TASK, "verb": "receive"}, separators=(",", ":"), sort_keys=True),
+    ]]
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    ("", "relay_ssh_config_invalid"),
+    ("none", "relay_ssh_config_invalid"),
+    ("relative/config", "relay_ssh_config_invalid"),
+    ("/nonexistent/peer-relay-ssh-config", "relay_ssh_config_missing"),
+])
+def test_explicit_invalid_or_missing_ssh_config_override_fails_closed(tmp_path, monkeypatch, capsys, value, expected):
+    """Defect class: an explicit LU_FLEET_COMMS_SSH_CONFIG override that is empty, relative, 'none'
+    or missing silently falls back to system config instead of refusing fail-closed."""
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    monkeypatch.setattr(peer_relay.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(empty_home)))
+    monkeypatch.setenv(peer_relay.SSH_CONFIG_ENV, value)
+    monkeypatch.setattr(peer_relay.subprocess, "run", lambda *a, **k: pytest.fail("ssh must not start"))
+
+    code = peer_relay.forward(ALIAS, {"verb": "receive", "task": TASK})
+    out = capsys.readouterr()
+    assert code == EXIT_ERROR
+    assert json.loads(out.out) == {"error": expected, "content_included": False}
+    assert expected in out.err
+    with pytest.raises(ValueError, match=expected):
+        peer_relay.task_scope(ALIAS, TASK)
+    monkeypatch.setenv(peer_relay.RELAY_ENV, ALIAS)
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", TASK)
+    with pytest.raises(ValueError, match=expected):
+        peer_relay.review_call("review-budget", {"repo": "example/machinery", "pr": 1, "head": "a" * 40})
+
+
+def test_ssh_exit_255_preserves_ssh_stderr_message_across_relay_callers(tmp_path, monkeypatch, capsys):
+    """Defect class: task_scope and review_call discard ssh's own stderr message on exit 255, hiding
+    permission, key or host-key failures behind bare unreachable errors."""
+    config = tmp_path / "ssh_config"
+    config.write_text("", encoding="utf-8")
+    config.chmod(0o600)
+    monkeypatch.setenv(peer_relay.SSH_CONFIG_ENV, str(config))
+    monkeypatch.setenv(peer_relay.RELAY_ENV, ALIAS)
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", TASK)
+    ssh_err = b"Bad owner or permissions on /tmp/example-config\r\n"
+    monkeypatch.setattr(
+        peer_relay.subprocess, "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 255, b"", ssh_err),
+    )
+
+    assert peer_relay.forward(ALIAS, {"verb": "receive", "task": TASK}) == EXIT_ERROR
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"error": "relay_unreachable", "content_included": False}
+    assert "Bad owner or permissions on /tmp/example-config" in captured.err
+
+    with pytest.raises(ValueError, match=r"relay_unreachable: Bad owner or permissions on /tmp/example-config"):
+        peer_relay.task_scope(ALIAS, TASK)
+
+    monkeypatch.setattr(peer_relay, "task_scope", lambda *_: {"run_nonce": "a" * 32})
+    with pytest.raises(ValueError, match=r"relay_review_unreachable: Bad owner or permissions on /tmp/example-config"):
+        peer_relay.review_call("review-budget", {"repo": "example/machinery", "pr": 1, "head": "a" * 40})
+
+
+def test_real_ssh_under_user_namespace_skips_nobody_system_config_and_keeps_user_mode_check(tmp_path, monkeypatch):
+    """Defect class: under a user namespace where root-owned /etc/ssh/ssh_config.d/* files appear as
+    nobody, ssh without -F fails with 'Bad owner or permissions' while peer_relay._ssh with -F skips
+    the system config and still enforces strict permissions on the per-user config, without network."""
+    ssh_bin = shutil.which("ssh")
+    if ssh_bin is None:
+        pytest.skip("ssh client not installed")
+    system_conf_dir = Path("/etc/ssh/ssh_config.d")
+    if not system_conf_dir.is_dir() or not any(system_conf_dir.glob("*.conf")):
+        pytest.skip("no /etc/ssh/ssh_config.d/*.conf present to exercise root-owned include")
+
+    config = tmp_path / "relay_ssh_config"
+    config.write_text(
+        f"Host {ALIAS}\n"
+        "  HostName 127.0.0.1\n"
+        "  IdentitiesOnly yes\n"
+        "  StrictHostKeyChecking yes\n"
+        "  ProxyCommand /bin/false\n",
+        encoding="utf-8",
+    )
+    config.chmod(0o600)
+
+    # Check if we are already inside a user namespace (root-owned files appear as nobody) or can launch bwrap.
+    sample_conf = next(system_conf_dir.glob("*.conf"))
+    already_unmapped_root = os.stat(sample_conf).st_uid not in (0, os.getuid())
+    prefix: list[str] = []
+    if not already_unmapped_root:
+        bwrap = shutil.which("bwrap")
+        if bwrap is None:
+            pytest.skip("neither in a user namespace nor is bubblewrap installed")
+        probe = subprocess.run(
+            [bwrap, "--dev-bind", "/", "/", "--unshare-user", "--", "/bin/true"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        if probe.returncode != 0:
+            pytest.skip(f"bubblewrap --unshare-user unavailable: {probe.stderr.strip()}")
+        prefix = [bwrap, "--dev-bind", "/", "/", "--unshare-user", "--"]
+
+    # Before (without -F): ssh reads /etc/ssh/ssh_config and rejects root-owned include shown as nobody.
+    without_f = subprocess.run(
+        [*prefix, ssh_bin, "-T", "-o", "BatchMode=yes", "-n", "--", ALIAS, "true"],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert without_f.returncode == 255
+    assert "Bad owner or permissions on /etc/ssh/" in without_f.stderr
+
+    # After (peer_relay._ssh with -F): skips system-wide config and executes our alias's ProxyCommand.
+    if prefix:
+        env = {**os.environ, peer_relay.SSH_CONFIG_ENV: str(config)}
+        after = subprocess.run(
+            [*prefix, sys.executable, "-c",
+             "from lu_machinery.fleet_comms import peer_relay; "
+             f"r = peer_relay._ssh({ALIAS!r}, {{'verb': 'receive', 'task': {TASK!r}}}, None); "
+             "import sys; sys.stderr.write(r.stderr.decode('utf-8', 'replace')); raise SystemExit(r.returncode)"],
+            env=env, capture_output=True, text=True, timeout=15, check=False,
+        )
+        after_rc, after_err = after.returncode, after.stderr
+    else:
+        monkeypatch.setenv(peer_relay.SSH_CONFIG_ENV, str(config))
+        after_done = peer_relay._ssh(ALIAS, {"verb": "receive", "task": TASK}, None)
+        after_rc, after_err = after_done.returncode, after_done.stderr.decode("utf-8", "replace")
+    assert after_rc == 255  # ProxyCommand /bin/false closes before SSH banner (no network)
+    assert "Bad owner or permissions" not in after_err
+
+    # OpenSSH skips SSHCONF_CHECKPERM on a top-level -F file, so peer_relay itself must refuse a
+    # group/world-writable config file before invoking ssh.
+    config.chmod(0o666)
+    monkeypatch.setenv(peer_relay.SSH_CONFIG_ENV, str(config))
+    with pytest.raises(ValueError, match="relay_ssh_config_invalid"):
+        peer_relay._ssh(ALIAS, {"verb": "receive", "task": TASK}, None)
+
+
+@pytest.mark.parametrize(("exit_code", "stderr_text", "expected"), [
+    (
+        3,
+        "❌ dispatch admission deferred for a read-only worker: meter claude:b: live write workers 0/16 "
+        "(effective cap 16, telemetry=fresh), launch interval 30s, subscription_meter_defer=cadence "
+        "(retry in 24.31s). Retry when the subscription meter has room.\n",
+        {"error": "subscription_capacity", "defer": "cadence", "retry_after_s": 25, "content_included": False},
+    ),
+    (
+        3,
+        "❌ dispatch admission deferred for a read-only worker: meter claude:a: subscription_meter_defer=cap.\n",
+        {"error": "subscription_capacity", "defer": "cap", "content_included": False},
+    ),
+    (
+        3,
+        "❌ dispatch admission deferred for a read-only worker: load_defer=above_limit: load 1.8 per CPU.\n",
+        {"error": "host_capacity", "defer": "above_limit", "content_included": False},
+    ),
+    (
+        3,
+        "❌ dispatch admission refused for a read-only worker: release_hold_active: a release contract canary "
+        "at deadbeef1234 holds new non-release launches for 30s more; running workers are not affected.\n",
+        {"error": "release_hold_active", "retry_after_s": 30, "content_included": False},
+    ),
+    (
+        3,
+        "❌ release_pause_active: active release pause pause-123 blocks new dispatches\n",
+        {"error": "release_paused", "content_included": False},
+    ),
+    (
+        3,
+        "❌ dispatch admission refused for a read-only worker: release_pause_active: pause-1; "
+        "meter claude:b: subscription_meter_defer=cadence (retry in 10.00s).\n",
+        {"error": "release_paused", "content_included": False},
+    ),
+    (
+        4,
+        "❌ dispatch admission refused for a read-only worker: disk 92% full.\n",
+        {"error": "disk_pressure", "content_included": False},
+    ),
+    (
+        3,
+        "codex/gpt-6.2-sol rate limited: rate_limited 15s ago (3 events in last 5min)\n",
+        {"error": "rate_limited", "retry_after_s": 75, "content_included": False},
+    ),
+    (
+        2,
+        "dispatcher: CLAUDE_ACCOUNT_REFUSED: credit_exhausted\n",
+        {"error": "credit_exhausted", "content_included": False},
+    ),
+    (
+        2,
+        "dispatcher: CLAUDE_ACCOUNT_REFUSED: claude_account_unverified (account b)\n",
+        {"error": "claude_account_refused", "content_included": False},
+    ),
+    (
+        2,
+        "dispatcher: agy_account_pool_held\n",
+        {"error": "agy_account_pool_held", "content_included": False},
+    ),
+    (
+        2,
+        "dispatcher: REVIEW_BUDGET_EXHAUSTED: PR already used 3/3 rounds\n",
+        {"error": "REVIEW_BUDGET_EXHAUSTED", "content_included": False},
+    ),
+    (
+        2,
+        "dispatcher: REVIEW_REQUIRED_CHECK_FAILED: example/repo#1 head abcdef123456 has failed checks\n",
+        {"error": "review_ci_failed", "content_included": False},
+    ),
+    (
+        2,
+        "dispatcher: REVIEW_REQUIRED_CHECK_UNVERIFIABLE: incoherent check rows; other checks still running\n",
+        {"error": "review_ci_incoherent", "content_included": False},
+    ),
+    (
+        2,
+        "dispatcher: SELF_REVIEW_DETECTED: reviewer task equals a branch author task\n",
+        {"error": "review_self", "content_included": False},
+    ),
+    (
+        2,
+        "dispatcher: unexpected OSError on /home/ops/.secret/host_capacity/account-b\n",
+        {"error": "relay_review_dispatch_refused", "content_included": False},
+    ),
+])
+def test_relayed_review_dispatch_returns_registered_reason_and_deferral_wait_only(
+    tasks, monkeypatch, capsys, exit_code, stderr_text, expected,
+):
+    """Defect class: main collapses every non-headroom review dispatch refusal or cadence deferral into
+    opaque relay_review_dispatch_refused, or leaks unchecked stderr text, host paths or account labels."""
+    from lu_machinery.dispatcher import cli as dispatcher_cli
+    from lu_machinery.orchestration import fleet_repos, pr_ownership
+
+    nonce, head, branch, repo = "a" * 32, "b" * 40, "agy/placed-writer", "example/machinery"
+    tasks(TASK, run_nonce=nonce, repo="machinery", repository=repo, worktree_branch=branch, model="gemini-4-neon-high")
+    pr = {"number": 17, "headRefOid": head, "headRefName": branch, "state": "OPEN", "isCrossRepository": False}
+    monkeypatch.setattr(pr_ownership, "_gh_pr", lambda *a, **k: dict(pr))
+    monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda _: SimpleNamespace(active_github=repo))
+
+    def fake_dispatch_main(argv, **kwargs):
+        sys.stderr.write(stderr_text)
+        return exit_code
+
+    monkeypatch.setattr(dispatcher_cli, "main", fake_dispatch_main)
+    request = {
+        "verb": "review-dispatch", "task": TASK, "nonce": nonce, "pr": 17, "head": head,
+        "repo": "machinery", "branch": branch, "agent": "claude", "model": "claude-opus-5-5",
+        "effort": "high", "profile": "infra", "risk": "critical",
+    }
+    code = peer_relay.serve(PEER, json.dumps(request), io.BytesIO(b"Review brief"))
+    raw_out = capsys.readouterr().out
+    assert code == EXIT_ERROR
+    assert json.loads(raw_out) == expected
+    for forbidden in ("/home/", "claude:b", "claude:a", "account b", "account-b", ".secret", "deadbeef1234"):
+        assert forbidden not in raw_out

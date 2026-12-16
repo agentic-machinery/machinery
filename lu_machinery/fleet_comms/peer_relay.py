@@ -30,7 +30,9 @@ the peer sees that command's output and exit status unchanged. A refusal prints
 
 The peer half is :func:`forward` (and :func:`task_scope`). The Fleet Comms CLI calls it for ``channel publish``,
 ``deliveries receive`` and ``deliveries ack`` when ``LU_FLEET_COMMS_RELAY`` names the ssh host alias of main; the
-peer's ssh configuration holds the key and main's pinned host key under that alias.
+peer's per-user ssh configuration (``LU_FLEET_COMMS_SSH_CONFIG``, else ``<pw_dir>/.ssh/config``, passed via ``-F``
+so system-wide ``/etc/ssh/ssh_config`` is ignored inside user namespaces) holds the key and main's pinned host key
+under that alias.
 """
 
 from __future__ import annotations
@@ -39,10 +41,13 @@ import argparse
 import hashlib
 import io
 import json
+import math
 import os
+import pwd
 import re
 import select
 import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -54,6 +59,7 @@ from typing import Any, BinaryIO
 from lu_machinery.common import json_depth
 
 RELAY_ENV = "LU_FLEET_COMMS_RELAY"
+SSH_CONFIG_ENV = "LU_FLEET_COMMS_SSH_CONFIG"
 REQUEST_MAX_BYTES = 4096
 BODY_MAX_BYTES = 64 << 10
 BODY_READ_TIMEOUT_S = 60.0
@@ -101,6 +107,15 @@ _GRANT_FIELDS = ("grant_id", "task_id", "run_nonce", "owned_paths")  # what ``ow
 
 
 class Refused(Exception):
+    def __init__(self, code: str, **details: Any) -> None:
+        super().__init__(code)
+        self.code = code
+        self.details = {key: value for key, value in details.items() if value is not None}
+
+
+class _ConfigRefused(ValueError):
+    """Peer-side SSH configuration refusal with a typed code for structured JSON and ValueError callers."""
+
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
@@ -289,8 +304,10 @@ def _read_body(stdin: BinaryIO, timeout: float = BODY_READ_TIMEOUT_S) -> str:
         raise Refused("relay_body_invalid") from None
 
 
-def _refusal(code: str) -> int:
-    sys.stdout.write(json.dumps({"error": code, "content_included": False}) + "\n")
+def _refusal(code: str, **details: Any) -> int:
+    payload: dict[str, Any] = {"error": code, "content_included": False}
+    payload.update({key: value for key, value in details.items() if value is not None})
+    sys.stdout.write(json.dumps(payload) + "\n")
     return EXIT_REFUSED
 
 
@@ -546,7 +563,7 @@ def local_review_main(argv: Sequence[str]) -> int:
             emit.check_traceparent(os.environ, record)
             return _review_operation(request, record, "", local_brief=local_brief)
     except Refused as exc:
-        return _refusal(exc.code)
+        return _refusal(exc.code, **exc.details)
     except (OSError, ValueError, subprocess.SubprocessError, SystemExit):
         return _refusal("relay_review_operation_unavailable")
 
@@ -575,10 +592,8 @@ def _dispatch_review(
     with redirect_stdout(out), redirect_stderr(err):
         code = cli.main(argv, initialize_process=True)
     if code != 0:
-        reason = re.search(r"\b(?:MODEL_(?:HEADROOM_MONITOR_UNAVAILABLE|HEADROOM_USAGE_UNKNOWN|HEADROOM|PAUSED)"
-                           r"|REVIEW_BUDGET_EXHAUSTED)\b",
-                           err.getvalue())
-        raise Refused(reason[0] if reason else "relay_review_dispatch_refused")
+        reason, details = _classify_dispatch_refusal(code, err.getvalue())
+        raise Refused(reason, **details)
     if request.get("dry_run"):
         plan = json_depth.loads(out.getvalue(), max_depth=32)
         if not isinstance(plan, dict) or plan.get("start_sha") != head:
@@ -587,6 +602,140 @@ def _dispatch_review(
     else:
         print(out.getvalue(), end="")
     return 0
+
+
+_MAX_RETRY_AFTER_S = 86_400
+_UPPER_DISPATCH_REFUSALS = re.compile(
+    r"\b("
+    r"MODEL_(?:HEADROOM_MONITOR_UNAVAILABLE|HEADROOM_USAGE_UNKNOWN|HEADROOM|PAUSED"
+    r"|ROLE_(?:POLICY_INVALID|REQUIRED|BANNED|TRIAL_SHADOW_REQUIRED|TRIAL_REFUSED))"
+    r"|REVIEW_BUDGET_EXHAUSTED"
+    r"|UKRAINIAN_REVIEW_SEAT_REFUSED"
+    r")\b"
+)
+_REGISTERED_DISPATCH_REFUSALS = frozenset({
+    "agy_account_ambient_conflict",
+    "agy_account_mode_unsupported",
+    "agy_account_not_logged_in",
+    "agy_account_pool_held",
+    "agy_account_projected_state",
+    "agy_account_review_unsupported",
+    "agy_account_seat_unsupported",
+    "agy_account_unbound",
+    "agy_account_unknown",
+    "agy_account_write_unavailable",
+    "codex_account_ambient_conflict",
+    "codex_account_seat_unsupported",
+    "codex_account_unbound",
+    "codex_account_unknown",
+    "placement_class_unsupported",
+    "placement_disabled",
+    "placement_repo_private_unsupported",
+    "placement_requires_main",
+    "placement_server_ineligible",
+    "placement_settings_invalid",
+})
+
+
+def _bounded_wait_seconds(raw: str) -> int | None:
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(value) or value < 0 or value > _MAX_RETRY_AFTER_S:
+        return None
+    return max(1, math.ceil(value))
+
+
+def _classify_dispatch_refusal(code: int, stderr: str) -> tuple[str, dict[str, Any]]:
+    """Map main's dispatcher refusal onto registered reason codes and deferral waits only.
+
+    Never echoes unchecked stderr text, host paths or account labels.
+    """
+    from lu_machinery.agent_runtime import usage
+    from lu_machinery.dispatcher.store import REFUSAL_REASONS_BY_CODE, RefusalReason
+    from lu_machinery.orchestration import dispatch_admission
+
+    if code == 4:
+        return RefusalReason.DISK_PRESSURE.value, {}
+    if code == 3:
+        if re.search(r"\brelease_pause_(?:active|unreadable)\b", stderr):
+            return RefusalReason.RELEASE_PAUSED.value, {}
+        hold_match = re.search(
+            rf"\b({re.escape(dispatch_admission.RELEASE_HOLD_ACTIVE)}"
+            rf"|{re.escape(dispatch_admission.RELEASE_HOLD_UNREADABLE)})\b",
+            stderr,
+        )
+        if hold_match is not None:
+            details: dict[str, Any] = {}
+            wait_match = re.search(r"\bfor ([0-9]+(?:\.[0-9]+)?)s more\b", stderr)
+            if wait_match is not None and (wait := _bounded_wait_seconds(wait_match.group(1))) is not None:
+                details["retry_after_s"] = wait
+            return hold_match.group(1), details
+        meter_match = re.search(r"\bsubscription_meter_defer=([a-z_]+)\b", stderr)
+        if meter_match is not None and meter_match.group(1) in {m.value for m in dispatch_admission.MeterDefer}:
+            defer = meter_match.group(1)
+            details = {"defer": defer}
+            if defer == dispatch_admission.MeterDefer.CADENCE.value:
+                retry_match = re.search(r"\(retry in ([0-9]+(?:\.[0-9]+)?)s\)", stderr)
+                if retry_match is not None and (wait := _bounded_wait_seconds(retry_match.group(1))) is not None:
+                    details["retry_after_s"] = wait
+            return RefusalReason.SUBSCRIPTION_CAPACITY.value, details
+        load_match = re.search(r"\bload_defer=([a-z_]+)\b", stderr)
+        if load_match is not None and load_match.group(1) in {d.value for d in dispatch_admission.LoadDefer}:
+            return RefusalReason.HOST_CAPACITY.value, {"defer": load_match.group(1)}
+        if re.search(r"\brate limited\b", stderr):
+            age_match = re.search(r"\brate_limited ([0-9]+)s ago\b", stderr)
+            details = {}
+            if age_match is not None:
+                remaining = usage._RECENCY_BLOCK_THRESHOLD_S - int(age_match.group(1))
+                if 0 < remaining <= _MAX_RETRY_AFTER_S:
+                    details["retry_after_s"] = max(1, remaining)
+            return "rate_limited", details
+        if "dispatch admission lock unavailable" in stderr:
+            return RefusalReason.ADMISSION_LOCK.value, {}
+        if "dispatch admission deferred" in stderr or "dispatch admission refused" in stderr:
+            return RefusalReason.HOST_CAPACITY.value, {}
+    if (upper := _UPPER_DISPATCH_REFUSALS.search(stderr)) is not None:
+        return upper.group(1), {}
+    if "REVIEW_REQUIRED_CHECK_FAILED" in stderr:
+        return RefusalReason.REVIEW_CI_FAILED.value, {}
+    if "REVIEW_REQUIRED_CHECK_UNVERIFIABLE" in stderr:
+        if "other checks still running" in stderr:
+            return RefusalReason.REVIEW_CI_INCOHERENT.value, {}
+        if "could not read checks" in stderr:
+            return RefusalReason.REVIEW_CI_UNAVAILABLE.value, {}
+        return RefusalReason.REVIEW_CI_UNVERIFIABLE.value, {}
+    if "SELF_REVIEW_DETECTED" in stderr:
+        return RefusalReason.REVIEW_SELF.value, {}
+    if "AUTHOR_IDENTITY_UNRESOLVED" in stderr or "AUTHOR_UNRESOLVED" in stderr:
+        return RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE.value, {}
+    if "RED_TEAM_REFUSED" in stderr:
+        return RefusalReason.REVIEW_REVIEWER_INELIGIBLE.value, {}
+    if "invalid dispatch admission threshold" in stderr:
+        return RefusalReason.ADMISSION_CONFIG.value, {}
+    if "could not publish the admission hold" in stderr:
+        return RefusalReason.SLOT_RESERVATION.value, {}
+    if (claude := re.search(r"\bCLAUDE_ACCOUNT_REFUSED:\s*([a-z][a-z0-9_]{1,63})\b", stderr)) is not None:
+        token = claude.group(1)
+        return (token if token in REFUSAL_REASONS_BY_CODE else "claude_account_refused"), {}
+    if "CLAUDE_ACCOUNT_REFUSED" in stderr:
+        return "claude_account_refused", {}
+    for line in stderr.splitlines():
+        lead = re.match(r"^\s*(?:dispatcher:\s*|❌\s*)?([a-z][a-z0-9_]{1,63})(?:$|\s|:)", line)
+        if lead is not None:
+            token = lead.group(1)
+            if token in REFUSAL_REASONS_BY_CODE or token in _REGISTERED_DISPATCH_REFUSALS:
+                return token, {}
+    if "review independence" in stderr:
+        return RefusalReason.REVIEW_INDEPENDENCE.value, {}
+    if "review admission:" in stderr:
+        return RefusalReason.REVIEW_REVIEWER_INELIGIBLE.value, {}
+    if "subject exclusion" in stderr:
+        return RefusalReason.REVIEW_SUBJECT_INVALID.value, {}
+    if "review dispatch refused:" in stderr:
+        return RefusalReason.REVIEW_BUDGET_UNAVAILABLE.value, {}
+    return "relay_review_dispatch_refused", {}
 
 
 def _review_reply(child: dict[str, Any]) -> int:
@@ -629,7 +778,7 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
         body = _read_body(stdin) if request["verb"] in {"publish", "review-dispatch", "review-finding"} else ""
         _placed_record(request["task"], server)  # an unknown task never creates a lock file
     except Refused as exc:
-        return _refusal(exc.code)
+        return _refusal(exc.code, **exc.details)
     os.environ.pop(RELAY_ENV, None)  # this process is the authority's side: it never forwards again
     # The reply is collected under the lock and sent after it is released: a peer that stops reading must not
     # hold the lock settlement waits on.
@@ -639,7 +788,7 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
             record = _placed_record(request["task"], server)
             _authorize(request, record)
         except Refused as exc:
-            code = _refusal(exc.code)
+            code = _refusal(exc.code, **exc.details)
         else:
             if request["verb"] == "scope":
                 sys.stdout.write(json.dumps({"scope": _scope(record), "content_included": False}) + "\n")
@@ -652,7 +801,7 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
                 try:
                     code = _review_operation(request, record, body)
                 except Refused as exc:
-                    code = _refusal(exc.code)
+                    code = _refusal(exc.code, **exc.details)
                 except (OSError, ValueError, subprocess.SubprocessError, SystemExit):
                     code = _refusal("relay_review_operation_unavailable")
                 finally:
@@ -671,14 +820,68 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
     return code
 
 
+def _validate_ssh_config(path: Path, *, required: bool) -> Path | None:
+    """Enforce OpenSSH's own ~/.ssh/config owner/mode check before passing ``-F``.
+
+    OpenSSH skips its ``SSHCONF_CHECKPERM`` check on a top-level ``-F`` file, so we keep the
+    exact same boundary here: regular file, owned by the caller or root, and neither group- nor
+    world-writable. When ``required`` is False, a missing default file returns ``None``.
+    """
+    try:
+        info = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        if required:
+            raise _ConfigRefused("relay_ssh_config_missing") from None
+        return None
+    except OSError:
+        raise _ConfigRefused("relay_ssh_config_invalid") from None
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.getuid())
+            or (info.st_mode & 0o022) != 0):
+        raise _ConfigRefused("relay_ssh_config_invalid")
+    return path
+
+
+def _ssh_config_path() -> Path | None:
+    """The per-user ssh configuration file holding the relay alias, or ``None`` when absent.
+
+    When ``LU_FLEET_COMMS_SSH_CONFIG`` is set, that explicit absolute path is used exclusively
+    (failing closed if invalid, missing, or writable by group/others). Otherwise, resolve
+    ``<pw_dir>/.ssh/config`` from the user's passwd entry (matching ssh(1)) rather than ``$HOME``,
+    so a sandbox that changes ``HOME`` still finds the user's relay config; if that default file
+    does not exist, return ``None`` and let ``ssh`` run without ``-F``.
+    """
+    raw = os.environ.get(SSH_CONFIG_ENV)
+    if raw is not None:
+        if not raw or not raw.startswith("/") or "\x00" in raw or any(not ch.isprintable() for ch in raw):
+            raise _ConfigRefused("relay_ssh_config_invalid")
+        return _validate_ssh_config(Path(raw), required=True)
+    try:
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        return None
+    if not pw_dir or not pw_dir.startswith("/"):
+        return None
+    return _validate_ssh_config(Path(pw_dir) / ".ssh" / "config", required=False)
+
+
+def _ssh_stderr_summary(stderr: bytes) -> str:
+    lines = [line.strip() for line in stderr.decode("utf-8", "replace").splitlines() if line.strip()]
+    return "; ".join(lines)
+
+
 def _ssh(alias: str, request: Mapping[str, Any], body: str | None) -> subprocess.CompletedProcess[bytes]:
-    """One request to main's relay over ``ssh <alias>``; raises ``OSError`` or ``TimeoutExpired``."""
+    """One request to main's relay over ``ssh [-F <config>] <alias>``; raises ``OSError`` or ``TimeoutExpired``."""
     if not _ALIAS.fullmatch(alias):
         raise ValueError(f"{RELAY_ENV} must name an ssh host alias")
+    config = _ssh_config_path()
     text = json.dumps(dict(request), separators=(",", ":"), sort_keys=True)
-    # One argument after "--": ssh sends it as the session's command, which main's forced command receives as
-    # SSH_ORIGINAL_COMMAND; "-n" keeps a reply-only verb from reading the caller's stdin.
-    argv = ["ssh", "-T", "-o", "BatchMode=yes", *(() if body is not None else ("-n",)), "--", alias, text]
+    # When the per-user config exists, "-F <config>" skips /etc/ssh/ssh_config (ssh(1)), which fails permission
+    # checks inside user namespaces where root-owned files appear as nobody. One argument after "--": ssh sends
+    # it as SSH_ORIGINAL_COMMAND; "-n" keeps a reply-only verb from reading the caller's stdin.
+    argv = [
+        "ssh", *(() if config is None else ("-F", str(config))), "-T", "-o", "BatchMode=yes",
+        *(() if body is not None else ("-n",)), "--", alias, text,
+    ]
     return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
         argv, input=body.encode("utf-8") if body is not None else None, capture_output=True,
         timeout=SSH_TIMEOUT_S, check=False)
@@ -688,6 +891,10 @@ def forward(alias: str, request: Mapping[str, Any], body: str | None = None) -> 
     """The peer's half: send one request to main's relay and pass its reply and exit status through."""
     try:
         done = _ssh(alias, request, body)
+    except _ConfigRefused as exc:
+        sys.stdout.write(json.dumps({"error": exc.code, "content_included": False}) + "\n")
+        sys.stderr.write(f"{exc.code}\n")
+        return EXIT_REFUSED
     except ValueError as exc:
         sys.stderr.write(f"{exc}\n")
         return EXIT_REFUSED
@@ -710,6 +917,9 @@ def task_scope(alias: str, task: str) -> dict[str, Any]:
         done = _ssh(alias, {"verb": "scope", "task": task}, None)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError(f"relay_unreachable: {type(exc).__name__}") from None
+    if done.returncode == 255:
+        detail = _ssh_stderr_summary(done.stderr)
+        raise ValueError(f"relay_unreachable: {detail}" if detail else "relay_unreachable")
     if done.returncode != 0 or len(done.stdout) > REPLY_MAX_BYTES:
         raise ValueError("relay_scope_refused")
     reply = json_depth.loads(done.stdout, max_depth=16)
@@ -772,7 +982,8 @@ def review_call(verb: str, fields: Mapping[str, Any], body: str | None = None, *
                 raise ValueError("relay_review_unreachable") from None
             code, output = response.returncode, response.stdout
             if code == 255:
-                raise ValueError("relay_review_unreachable")
+                detail = _ssh_stderr_summary(response.stderr)
+                raise ValueError(f"relay_review_unreachable: {detail}" if detail else "relay_review_unreachable")
         if len(output) > REPLY_MAX_BYTES:
             raise ValueError("relay_review_reply_too_large")
         if verb != "review-wait" or code != 124 or (deadline is not None and time.monotonic() >= deadline):
