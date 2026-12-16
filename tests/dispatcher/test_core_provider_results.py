@@ -80,11 +80,10 @@ def test_cursor_v2_record_never_attests_a_model_the_runtime_did_not_report(sandb
     executable.chmod(0o755)
     sandbox.env["PATH"] = str(binary_dir) + os.pathsep + os.defpath
     sandbox.env["CURSOR_API_KEY"] = "stub-process-key"
-    # A read-only --branch dispatch is a review (C-2902 F10): it needs a reviewed commit outside its family.
-    # Only a typed PR review dispatch records a verdict (#2404), so the read-only run carries its review mode.
-    source = sandbox.review_target("grok-4.7-high")[-1] if mode == "read-only" else "HEAD"
-    run_git(sandbox.repo, "branch", "review-source", source)
-    run_git(sandbox.repo, "push", "origin", "review-source")
+    # Exercise runtime attribution without requesting a review from a route without a review profile.
+    if mode == "workspace-write":
+        run_git(sandbox.repo, "branch", "review-source", "HEAD")
+        run_git(sandbox.repo, "push", "origin", "review-source")
     dispatched = sandbox.cli(
         "dispatch",
         "--agent",
@@ -95,9 +94,7 @@ def test_cursor_v2_record_never_attests_a_model_the_runtime_did_not_report(sandb
         "The prompt claims Grok 4.7 256K High",
         "--mode",
         mode,
-        "--branch",
-        "review-source",
-        *(("--review-mode", "cross_family") if mode == "read-only" else ()),
+        *(("--branch", "review-source") if mode == "workspace-write" else ()),
     )
     record = sandbox.settle(dispatched.stdout.splitlines(), expected=0 if mode == "read-only" else 1)
     known = len(models) == 1
@@ -114,6 +111,9 @@ def test_cursor_v2_record_never_attests_a_model_the_runtime_did_not_report(sandb
         monkeypatch.setattr(recorder, "_pr", stop_before_forge)
         reason = "^reviewer model unknown$" if known else "^Cursor reviewer model unknown$"
         with pytest.raises(recorder.RecordError, match=reason):
+            recorder.reviewer_identity(record)
+        assert not recorder.is_pr_review_dispatch(record)
+        with pytest.raises(recorder.RecordError, match="review was not branch-pinned"):
             recorder.record(record["task_id"], task_root=sandbox.tasks, lock_root=sandbox.tasks / "locks")
 
 

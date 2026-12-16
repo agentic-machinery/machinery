@@ -9,7 +9,10 @@ import subprocess
 import sys
 from copy import deepcopy
 from functools import partial
+
 import pytest
+
+from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.fleet import credit_lane
 from lu_machinery.review.model_catalog import (
     ModelCatalogError,
@@ -19,9 +22,16 @@ from lu_machinery.review.model_catalog import (
     retired_model_refusal,
     validate_catalog,
 )
-from lu_machinery.review.reviewer_resolver import REVIEW_CANDIDATES, ResolverInputs, evaluate_candidate, resolve_reviewer
+from lu_machinery.review.reviewer_resolver import (
+    REVIEW_CANDIDATES,
+    ResolverInputs,
+    evaluate_candidate,
+    resolve_reviewer,
+)
 from lu_machinery.review.role_resolution import expanded_legacy_view
 from tests.claude_route_accounts import HOST_ACCOUNT
+from tests.helpers import current_sol
+from tests.review.conftest import _replace_review_candidate
 from tests.review.test_model_catalog import (
     CURRENT_BASELINE as APPROVED_BASELINE,
 )
@@ -29,20 +39,18 @@ from tests.review.test_model_catalog import (
     CURRENT_BASELINE as BASELINE,
 )
 from tests.review.test_model_catalog import (
-    CURRENT_INPUTS as APPROVED_INPUTS,
-)
-from tests.review.test_model_catalog import (
     CURRENT_CATALOG_REVIEW_DATE,
     FIXED_NOW,
+    approved_dispatcher_spelling,
     assert_frozen_surfaces,
     encode,
     observed,
-    approved_dispatcher_spelling,
     with_advisory_roles,
     without_advisory_roles,
 )
-from lu_machinery.common.repo_root import machinery_path
-from tests.helpers import current_sol
+from tests.review.test_model_catalog import (
+    CURRENT_INPUTS as APPROVED_INPUTS,
+)
 
 CURRENT_SOL = current_sol()
 
@@ -391,7 +399,7 @@ def test_wire_ids_belong_to_identity_and_transport_and_opus_has_native_and_agy_p
         "native_claude": "claude-opus-5-5",
         "agy": "claude-opus-5-5-high",
     }
-    # #2356: the shipped catalog keeps Neon off formal code and infra review and on Ukrainian review.
+    # #2356 AC-03 restores the default route without disturbing language review.
     # (The expanded review_candidates rows are compared in full by assert_frozen_surfaces.)
     neon = REVIEW_CANDIDATES["gemini-4-neon-high"]
     for profile in ("code", "infra", "ukrainian"):
@@ -399,10 +407,7 @@ def test_wire_ids_belong_to_identity_and_transport_and_opus_has_native_and_agy_p
             author_model=CURRENT_SOL, review_profile=profile, domain=profile, risk="medium",
             routing_snapshot={}, claude_account=HOST_ACCOUNT,
         ))
-        if profile == "ukrainian":
-            assert result.status == "eligible", result.reason
-        else:
-            assert result.status == "excluded" and result.reason.startswith("review profile exclusion"), result.reason
+        assert result.status == "eligible", result.reason
 
 
 def test_launch_explicitly_pins_current_review_models():
@@ -521,13 +526,16 @@ _NEON_FRESH = {"freshness": "fresh", "age_s": 60.0}
 @pytest.mark.parametrize("profile", ["code", "infra"])
 @pytest.mark.parametrize("risk", ["medium", "critical"])
 @pytest.mark.parametrize("author", [CURRENT_SOL, "claude-opus-5-5"])
-def test_neon_reviews_code_and_infra_only_on_agy_account_b(profile, risk, author):
-    """Defect classes (#2356 AC-04): the account a pause lifted before the Gemini reset; the account b seat losing its
-    ``--agy-account b`` pin; the account b seat judged on account a's Gemini pool instead of its own."""
+def test_profile_exclusion_on_one_route_cannot_borrow_the_other_routes_eligibility(
+    profile, risk, author, monkeypatch,
+):
+    """A pinned seat must retain its own meter and eligibility when another seat loses a profile."""
     from dataclasses import replace
 
     from lu_machinery.review.role_resolution import invocation_agy_account
 
+    default = REVIEW_CANDIDATES["gemini-4-neon-high"]
+    _replace_review_candidate(monkeypatch, replace(default, review_profiles=frozenset({"ukrainian"})))
     neon = {name: seat for name, seat in REVIEW_CANDIDATES.items() if seat.concrete_model == "gemini-4-neon"}
     assert {name: invocation_agy_account(seat.invocation) for name, seat in neon.items()} == {
         "gemini-4-neon-high": "a", "gemini-4-neon-high-b": "b",

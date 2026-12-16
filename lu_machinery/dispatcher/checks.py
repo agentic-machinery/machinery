@@ -245,16 +245,35 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
         typed = {key: value for key, value in options.items()
                  if key not in _REPEATABLE_SELECTORS or value not in ([], "[]")}
         typed["language_lane"] = language_lane_enabled(typed.get("language_lane"))
-        reviewed = identity is not None and "review" in dispatch_roles(typed)
+        reviewed = identity is not None and (
+            "review" in dispatch_roles(typed) or (mode == "read-only" and bool(typed.get("branch")))
+        )
         role_model = model if agent == "agy" else identity
         if reviewed and (refusal := activity_role_refusal(role_model, REVIEW_ACTIVITY, catalog)):
             raise ValueError(refusal)
+        if reviewed:
+            # Provider rechecks can receive the caller's alias rather than the CLI's resolved route.
+            from lu_machinery.config_layer.agent_defaults import agent_aliases
+
+            agent = agent_aliases().get(agent, agent)
         if reviewed and is_ukrainian_review(typed) and not any(
             candidate["route"] == agent and candidate["model_id"] == identity
             and "ukrainian" in candidate["review_profiles"]
             for candidate in catalog["review_candidates"].values()
         ):
             raise ValueError("UKRAINIAN_REVIEW_SEAT_REFUSED: select an eligible Sources-enabled Ukrainian reviewer")
+        if reviewed and mode == "read-only" and not is_ukrainian_review(typed):
+            # Use the recorder's account-aware lookup. Two routes for the same model
+            # need not have the same profiles, even on the same harness.
+            from lu_machinery.review.record_cf_verdict import _review_candidates
+
+            profile = str(typed.get("review_profile") or "code").strip().casefold()
+            candidates = _review_candidates({**typed, "agent": agent}, normalized_model)
+            if not any(profile in candidate.review_profiles for candidate in candidates):
+                raise RefusalError(
+                    RefusalReason.REVIEW_REVIEWER_INELIGIBLE,
+                    f"review_profile_refused: review profile exclusion for {agent}/{identity} ({profile})",
+                )
         if identity == SAVANT_MODEL or options.get("provider") == SAVANT_PROVIDER:
             _check_savant_route(agent, model, identity, mode, options)
         elif any(options.get(field) is not None for field in ("data_class", "max_tokens")):

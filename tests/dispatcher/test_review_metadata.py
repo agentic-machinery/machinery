@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -16,7 +17,7 @@ from lu_machinery.review import record_cf_verdict as cf
 from lu_machinery.review.subject_seat import classify_owned_path
 from tests.helpers import current_sol
 from tests.helpers.product_tree import configured_roots  # noqa: F401
-from tests.review.conftest import neon_code_review_on  # noqa: F401  (Neon's code/infra review outside the #2356 pause)
+from tests.review.conftest import neon_code_review_on  # noqa: F401  (single-seat rotation for frozen receipts)
 
 CURRENT_SOL = current_sol()
 
@@ -149,7 +150,14 @@ def test_review_metadata_loss_round_trip_enforces_risk_and_subjects(dispatch, mo
     ("sol", CURRENT_SOL, "--owned-path", "lu_machinery/dispatcher/providers/codex.py"),
     ("cursor", "grok-4.7-high", "--owned-path", "lu_machinery/dispatcher/providers/cursor.py"),
 ])
-def test_subject_self_review_effective_identity_or_unknown_refused_before_launch(dispatch, capsys, agent, model, flag, value):
+def test_subject_self_review_effective_identity_or_unknown_refused_before_launch(
+    dispatch, capsys, monkeypatch, agent, model, flag, value,
+):
+    if model == "grok-4.7-high":
+        # Isolate subject exclusion from the earlier seat check for these synthetic transports.
+        route = cli.ALIASES.get(agent, agent)
+        seat = replace(cf.REVIEW_CANDIDATES["grok-4.7-native"], route=route)
+        monkeypatch.setitem(cf.REVIEW_CANDIDATES, "fixture-route", seat)
     refusal = "review_setup_refusal"
     if agent == "cursor" and model in (CURRENT_SOL, "auto"):
         refusal = "route_eligibility"
@@ -278,6 +286,7 @@ SOL = ("sol", CURRENT_SOL)
         ((f"codex/{CURRENT_SOL}",), ("--branch", "review/target"), SOL, "['openai']"),
     ],
 )
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_reviewer_excludes_every_branch_author_family(dispatch, monkeypatch, tmp_path, capsys, trailers, flags,
                                                       reviewer, refusal):
     repo, origin = tmp_path / "repo", tmp_path / "origin.git"
@@ -486,6 +495,7 @@ def test_mislabelled_review_dispatch_cannot_avoid_the_critical_floor(dispatch, m
         assert refusal in capsys.readouterr().err
 
 
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_mixed_family_head_requires_pair_only_when_separable(dispatch, monkeypatch, tmp_path, capsys):
     """Defect class: dispatch treats a shared commit like a separable branch."""
     repo, origin = tmp_path / "repo", tmp_path / "origin.git"
@@ -520,14 +530,15 @@ def test_mixed_family_head_requires_pair_only_when_separable(dispatch, monkeypat
         f"shared\n\nX-Agent: claude/claude-opus-5-5\nX-Agent: codex/{CURRENT_SOL}\nX-Agent: agy/gemini-4-neon-high",
     )
     head = run("rev-parse", "HEAD")
+    # Attribute an eligible fourth-family route so the mixed-commit decision is exercised.
+    seat = replace(cf.REVIEW_CANDIDATES["grok-4.7-native"], route="cursor")
+    monkeypatch.setitem(cf.REVIEW_CANDIDATES, "fixture-route", seat)
     record = dispatch(*review, agent="cursor", model="grok-4.7-high")
     assert record["pinned_head"] == head
 
 
 def test_medium_pr_refuses_unqualified_agy_account_before_launch(dispatch, monkeypatch, capsys):
     """A formal review must not borrow another account's qualification for the same model."""
-    from dataclasses import replace
-
     head, base = "a" * 40, "b" * 40
     path = "lu_machinery/common/example.py"
     rows = [{"filename": path, "status": "modified"}]
@@ -546,7 +557,7 @@ def test_medium_pr_refuses_unqualified_agy_account_before_launch(dispatch, monke
     monkeypatch.setattr(cf, "collect_branch_review_facts", lambda **_: facts)
     monkeypatch.setattr(checks, "check_branch_author_families", BRANCH_AUTHOR_FAMILIES)
     model = "gemini-4-neon-high"
-    # Keep account a ineligible even after the temporary catalog pause ends.
+    # Make the default route ineligible independently of the shipped profile set.
     seat = cf.REVIEW_CANDIDATES[model]
     monkeypatch.setitem(cf.REVIEW_CANDIDATES, model, replace(seat, review_profiles=frozenset({"ukrainian"})))
     dispatch("--mode", "read-only", "--repo", "public", "--pr", "42", "--risk", "medium",

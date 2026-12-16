@@ -57,14 +57,19 @@ def test_model_catalog_override_updates_resolve_reviewer_and_restores_on_removal
     override_dir = _make_override_dir(tmp_path)
     monkeypatch.setenv(CONFIG_DIR_ENV, str(override_dir))
 
-    # Packaged default: google_bounded (gemini-4-neon-high) is paused for code/infra review ([ukrainian]).
-    assert "code" not in REVIEW_CANDIDATES["gemini-4-neon-high"].review_profiles
+    # Exercise both a profile removal and a restore while the same resolver stays warm.
+    inputs = ResolverInputs(
+        author_model="claude-opus-5-5", review_profile="code", risk="high", structural=True,
+        claude_account=ClaudeAccount("a", "builtin"),
+    )
+    native = "gemini-4-neon-high"
+    assert "code" in REVIEW_CANDIDATES[native].review_profiles
+    baseline = resolve_reviewer(inputs, recent_review_counts={})
+    assert baseline.selected is not None
 
-    # Override: disable codex and grok endpoints and re-enable gemini-4-neon-high for code review.
-    override_path = _write_override(
-        override_dir,
-        "model_catalog.yaml",
-        (
+    def override(profiles: str) -> Path:
+        return _write_override(
+            override_dir, "model_catalog.yaml",
             "review_scheduler:\n"
             "  endpoints:\n"
             "    codex:\n"
@@ -75,43 +80,29 @@ def test_model_catalog_override_updates_resolve_reviewer_and_restores_on_removal
             "  google_bounded:\n"
             "    routes:\n"
             "      native:\n"
-            "        review_profiles: [code, infra, ukrainian]\n"
-        ),
-    )
+            f"        review_profiles: [{profiles}]\n",
+        )
 
-    assert "code" in REVIEW_CANDIDATES["gemini-4-neon-high"].review_profiles
+    override("ukrainian")
+    assert "code" not in REVIEW_CANDIDATES[native].review_profiles
     assert REVIEW_CANDIDATES["openai_frontier"].formal_review_eligible is False
+    excluded = resolve_reviewer(inputs, recent_review_counts={})
+    assert excluded.selected is not None and excluded.selected.name == "gemini-4-neon-high-b"
+    with pytest.raises(ValueError, match="review_profile_refused"):
+        checks.check_model_admission("agy", native, "read-only", {"review_profile": "code"}, b"Review")
 
-    res = resolve_reviewer(
-        ResolverInputs(
-            author_model="claude-opus-5-5",
-            review_profile="code",
-            risk="high",
-            structural=True,
-            claude_account=ClaudeAccount("a", "builtin"),
-        ),
-        recent_review_counts={},
-    )
-    assert res.selected is not None
-    assert res.selected.name == "gemini-4-neon-high"
+    override_path = override("code, infra, ukrainian")
+    res = resolve_reviewer(inputs, recent_review_counts={})
+    assert res.selected is not None and res.selected.name == native
     assert res.selected.concrete_model == "gemini-4-neon"
+    checks.check_model_admission("agy", native, "read-only", {"review_profile": "code"}, b"Review")
 
-    # Removing the override restores the packaged defaults live with no restart.
+    override("ukrainian")
     override_path.unlink()
-    assert "code" not in REVIEW_CANDIDATES["gemini-4-neon-high"].review_profiles
+    assert "code" in REVIEW_CANDIDATES[native].review_profiles
     assert REVIEW_CANDIDATES["openai_frontier"].formal_review_eligible is True
-    restored = resolve_reviewer(
-        ResolverInputs(
-            author_model="claude-opus-5-5",
-            review_profile="code",
-            risk="high",
-            structural=True,
-            claude_account=ClaudeAccount("a", "builtin"),
-        ),
-        recent_review_counts={},
-    )
-    assert restored.selected is not None
-    assert restored.selected.name != "gemini-4-neon-high"
+    restored = resolve_reviewer(inputs, recent_review_counts={})
+    assert restored.selected is not None and restored.selected.name == baseline.selected.name
 
 
 def test_model_catalog_override_updates_agy_wire_model_and_model_families(

@@ -94,6 +94,16 @@ def _no_non_finite(text: str) -> str:
     return text
 
 
+class _AccountPin(argparse.Action):
+    """Argparse normally drops earlier pins, including --flag=value and abbreviated spellings."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        previous = getattr(namespace, self.dest)
+        if previous is not None and previous != values:
+            namespace.conflicting_account = True
+        setattr(namespace, self.dest, values)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run provider CLIs in detached dispatch worktrees.\nUse for new tasks; legacy tasks retain their supervisor.",
@@ -128,7 +138,11 @@ def build_parser() -> argparse.ArgumentParser:
         "  Muse task JSON records the effective contributor_mode. --dry-run prints a plan and creates nothing.\n"
         "Exit codes: 0 task started or plan printed, 1 hold publication failed, 2 invalid/refused request,\n"
         "  3 host admission refused (retryable), 4 worktree disk full.\n"
-        "Related: docs/design/dispatch-v2.md.",
+        "Write briefs: use Card: or X-Agent: and name Delivery: PR, Full-send, Full-stop or --branch.\n"
+        "  Repeat --owned-path for each literal path. Declare intentional additions with New path: PATH,\n"
+        "  removals with Delete path: PATH and test edits with Test path: PATH (one per line).\n"
+        "  The dispatcher supplies standard clauses. --dry-run shows clause names or all brief errors.\n"
+        "Related: docs/design/dispatch-v2.md, docs/runbooks/write-worker-boundary.md.",
     )
     for flag, default, help_text in (
         ("agent", None, "Provider or alias, e.g. sol; Grok is grok with --model grok-4.7 (required)"),
@@ -167,8 +181,8 @@ def build_parser() -> argparse.ArgumentParser:
         ("research-track", None, "Research track metadata (default: none)"),
         ("initiator", None, "Caller label (default: none)"),
         ("language-lane", None, "Language context label (default: none)"),
-        ("review-profile", None, "Review context label (default: none)"),
-        ("risk", None, "Review risk label (default: none)"),
+        ("review-profile", None, "Review profile: code, infra or ukrainian (review default: code)"),
+        ("risk", None, "Review risk: low, medium, high or critical (default: none)"),
         ("review-mode", None, "Review mode label (default: none)"),
         ("advisory-task", None, "Finished advisor task admitting this bounded worker, e.g. advice-42 (default: none)"),
         ("advisory-role", None, "Catalog advisory_roles decision this read-only task records, e.g. "
@@ -179,7 +193,9 @@ def build_parser() -> argparse.ArgumentParser:
         ("trial-role", None, "Shadow trial role, e.g. review; read-only, with --trial-qualified-task and --pinned-head (default: none)"),
         ("trial-qualified-task", None, "Successful qualified non-trial task on the same input, head and role, e.g. qualified-42 (default: none)"),
     ):
-        if flag in {"max-budget-usd", "max-tokens"}:
+        if flag in {"claude-account", "codex-account", "agy-account"}:
+            dispatch.add_argument(f"--{flag}", default=default, help=help_text, action=_AccountPin)
+        elif flag in {"max-budget-usd", "max-tokens"}:
             dispatch.add_argument(f"--{flag}", default=default, help=help_text, type=_no_non_finite)
         else:
             dispatch.add_argument(f"--{flag}", default=default, required=flag in {"agent", "model"}, help=help_text)
@@ -721,6 +737,37 @@ def choose_account(args, agent: str, requested_mode: str | None = None) -> dict 
     return record
 
 
+def _write_plan(args, repo, info, agent, task_id):
+    """Plan a write once, whether its brief needs to inspect the tree early or not."""
+    from lu_machinery.common.git_context import validate_plain_branch_name
+    from lu_machinery.dispatcher import git
+
+    # Settlement can verify only an origin/<branch> base, and only when that branch
+    # is not the publish branch. Refuse either case before a workspace-write task
+    # is created, so it does not run and then settle no_deliverable (#12420, #12667).
+    try:
+        origin_base = git.verifiable_origin_base(args.base)
+    except git.OriginBaseRequired:
+        raise ValueError(
+            "workspace_write_base_unverified: settlement cannot verify this --base; "
+            "use --base origin/main --branch <PR head branch>, with the PR's files as owned paths"
+        ) from None
+    if args.branch is not None and origin_base.removeprefix("origin/") == args.branch:
+        raise ValueError(
+            "workspace_write_base_equals_branch: --base names the same branch as --branch; "
+            "use --base origin/main --branch <PR head branch>, with the PR's files as owned paths"
+        )
+    start = args.pinned_head or args.base
+    remote = None
+    if args.branch is not None:
+        args.branch = validate_plain_branch_name(args.branch, repo_root=repo)
+        if not args.pinned_head:
+            # Never resolve a potentially stale local branch, including in a dry run.
+            start, remote = git.publish_start(repo, info, args.branch, task_id)
+    exact = {"exact": True} if remote is not None else {}
+    return git.worktree_plan(repo, agent, task_id, start, args.cwd, args.worktree, **exact), remote
+
+
 def _dispatch(args) -> int:
     # One trace identity per dispatch, minted before anything of it exists: every refusal record, the admission hold,
     # the task record, the supervisor and a provider launched from ``child_env`` carry it. A dispatch started inside a traced run joins that trace
@@ -735,6 +782,7 @@ def _dispatch(args) -> int:
     from lu_machinery.common.git_credentials import active_slug, repository_registry
     from lu_machinery.dispatcher import (
         admission,
+        brief_gate,
         checks,
         git,
         headroom,
@@ -792,10 +840,6 @@ def _dispatch(args) -> int:
             raise ValueError("attempt_manifest_hash_mismatch: the manifest changed during admission")
     if args.require_review_verdict and args.mode != "read-only":
         raise ValueError("--require-review-verdict requires --mode read-only")
-    from lu_machinery.guardrails.delegate_ownership import owned_path_matcher
-
-    if any(owned_path_matcher(path) is None for path in (args.owned_path or ())):
-        raise ValueError("invalid owned path")
     if (args.prompt is None) == (args.prompt_file is None):
         raise ValueError("provide exactly one of --prompt or --prompt-file")
     source = args.prompt if args.prompt is not None else args.prompt_file
@@ -804,7 +848,10 @@ def _dispatch(args) -> int:
         if source == "-"
         else (args.prompt.encode() if args.prompt is not None else Path(source).read_bytes())
     )
-    brief = prompt.decode("utf-8")
+    try:
+        brief = prompt.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("brief_text_invalid: prompt must be UTF-8") from None
     # Every worker and review seat needs the rules core: without it nothing is dispatched, and this
     # runs before any check, worktree or task record.
     from lu_machinery.lib import rules_core
@@ -873,9 +920,40 @@ def _dispatch(args) -> int:
             raise ValueError("expected_head_requires_branch: --expected-head requires --branch")
         if args.cwd or args.pinned_head:
             raise ValueError("expected_head_conflict: --expected-head cannot be combined with --cwd or --pinned-head")
+    task_id = args.task_id or uuid.uuid4().hex
+    path = store.record_path(task_id)
+    args.owned_path = list(dict.fromkeys(args.owned_path))
+    report = brief_gate.inspect(args, brief, agent, path, mounts=frozenset(item["mount"] for item in bound_inputs))
+    # A structured write needs the same immutable tree for admission and launch.
+    # Resolve it once, before operational checks can mask defects or publish a refusal record.
+    planned_write = None
+    target = None
+    publish_remote = None
+    if report.structured_write and args.owned_path and not args.print_advisory_binding:
+        target = git.resolve_repo(args.repo)
+        repo, info = target
+        planned_write, publish_remote = _write_plan(args, repo, info, agent, task_id)
+        brief_gate.check_scope(report, args, repo, planned_write[2])
+        for output in scope.with_generated_outputs(args.owned_path, info.get("key"))[1]:
+            report.refuse("brief_scope_incomplete", f"missing --owned-path {output}")
+        if args.pr is not None and args.branch:
+            from lu_machinery.review.record_cf_verdict import RecordError, _pr
+
+            slug = active_slug(info)[0] if info.get("alternate_github") is not None else info["github"]
+            try:
+                pr = _pr(slug, args.branch, args.pr)
+            except RecordError:
+                report.refuse("brief_delivery_missing", "cannot verify the open publish PR")
+            else:
+                if (pr.get("headRefName"), pr.get("headRefOid")) != (args.branch, planned_write[2]):
+                    report.refuse("brief_delivery_missing", "publish branch and start must match the open PR head")
+    report.require_valid()
+    prompt = report.prompt.encode()
     with record_refusal(args, agent, StartRefusal.ACCOUNT):
         account_choice = choose_account(args, agent, "orchestrator" if orchestrator_requested else None)
         account_fields = admission.claude_account(agent, args.claude_account)
+        if agent != "claude" and args.claude_account is not None:
+            raise ValueError("brief_account_refused: claude_account_seat_unsupported")
         args.claude_account = account_fields.get("claude_account", args.claude_account)
         budget = admission.claude_budget(args.claude_account, args.max_budget_usd)
         account_fields.update(admission.codex_account(agent, args.codex_account))
@@ -894,7 +972,7 @@ def _dispatch(args) -> int:
     args.agy_account = account_fields.get("agy_account")
     if args.print_advisory_binding and (not args.task_id or source == "-"):
         raise ValueError("--print-advisory-binding requires --task-id and a non-stdin prompt")
-    repo, info = git.resolve_repo(args.repo)
+    repo, info = target or git.resolve_repo(args.repo)
     raw_owned_paths = list(args.owned_path or ())
     # The same repository-scoped paths feed advisory binding, bounded admission, the sparse checkout
     # and the task record. Hooks and settlement read them from the record.
@@ -908,8 +986,6 @@ def _dispatch(args) -> int:
         return 0
     from lu_machinery.orchestration import task_record_store
 
-    task_id = args.task_id or uuid.uuid4().hex
-    path = store.record_path(task_id)
     if task_record_store._is_dispatcher_sidecar(path):
         raise ValueError("task_id_refused: --task-id ends like a dispatcher sidecar file name")
     from lu_machinery.orchestration import dispatch_admission as _dispatch_admission
@@ -973,6 +1049,8 @@ def _dispatch(args) -> int:
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         github: str = active_slug(info)[0] if info.get("alternate_github") is not None else info.get("github", "")
         server = getattr(args, "server", None)
+        if report.staged_inputs and server is None:
+            server = placement.MAIN
         public = (info.get("visibility") or str(info.get("role", "")).partition("-")[0]) == "public"
         public = public and not info.get("private")
         if server not in (None, placement.MAIN) and not public:
@@ -1054,8 +1132,14 @@ def _dispatch(args) -> int:
         except headroom.model_pause.ModelPausedRefused as exc:
             raise host_admission.Refused(f"❌ {exc}", 2) from None
         host_admission.check_credit(agent, args.model, args.codex_account)
-    with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
+    try:
         checks.check_model_admission(agent, args.model, args.mode, vars(args), prompt)
+    except ValueError as exc:
+        # Keep the recorder's specific review eligibility diagnostic on an early profile refusal.
+        reason = exc.refusal_reason.bucket if isinstance(exc, RefusalError) else StartRefusal.ELIGIBILITY
+        with record_refusal(args, agent, reason):
+            raise
+    with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         advisory_fields = checks.check_bounded_advisory(args, args.model, repo, prompt)
         advisory_fields.update(checks.check_advisory_role(args, agent, args.model))
     force_reason = args.force_admission
@@ -1063,7 +1147,7 @@ def _dispatch(args) -> int:
         force_reason = str(force_reason).strip()
         if not force_reason:
             raise host_admission.Refused("❌ --force-admission requires a non-empty reason", 2)
-    if args.branch is not None:
+    if args.branch is not None and args.mode == "read-only":
         args.branch = validate_plain_branch_name(args.branch, repo_root=repo)
     review_pr = None
     if args.mode == "read-only" and args.pr is not None:
@@ -1086,24 +1170,7 @@ def _dispatch(args) -> int:
                 raise RefusalError(RefusalReason.REVIEW_BRANCH_MISMATCH,
                                    "review admission: --branch does not match the PR head branch")
             args.branch = pr_branch
-    # Settlement can verify only an origin/<branch> base, and only when that branch
-    # is not the publish branch. Refuse either case before a workspace-write task
-    # is created, so it does not run and then settle no_deliverable (#12420, #12667).
-    if args.mode == "workspace-write":
-        try:
-            origin_base = git.verifiable_origin_base(args.base)
-        except git.OriginBaseRequired:
-            raise ValueError(
-                "workspace_write_base_unverified: settlement cannot verify this --base; "
-                "use --base origin/main --branch <PR head branch>, with the PR's files as owned paths"
-            ) from None
-        if args.branch is not None and origin_base.removeprefix("origin/") == args.branch:
-            raise ValueError(
-                "workspace_write_base_equals_branch: --base names the same branch as --branch; "
-                "use --base origin/main --branch <PR head branch>, with the PR's files as owned paths"
-            )
     start = args.pinned_head or args.branch or args.base
-    publish_remote = None
     exact = False
     expected_refusal = (
         record_refusal(args, agent, StartRefusal.SETUP, task_id=task_id)
@@ -1122,11 +1189,10 @@ def _dispatch(args) -> int:
         and args.base in {"origin/main", "refs/remotes/origin/main"}
     )
     with expected_refusal:
-        if args.mode == "workspace-write" and args.branch and not args.pinned_head:
-            # A dry-run resolves the same start as the real run: worktree_plan would otherwise
-            # rev-parse a local refs/heads/<branch> that may be absent or stale (#12468).
-            start, publish_remote = git.publish_start(repo, info, args.branch, task_id)
-            exact = True
+        if args.mode == "workspace-write":
+            if planned_write is None:
+                planned_write, publish_remote = _write_plan(args, repo, info, agent, task_id)
+            exact = publish_remote is not None
         elif args.mode == "read-only" and args.branch and not args.cwd and (review_pr is not None or not args.pinned_head):
             # A branch-pinned review runs at the branch's remote head, never at a possibly
             # stale local refs/heads/<branch> that worktree_plan would resolve (#12441).
@@ -1147,7 +1213,9 @@ def _dispatch(args) -> int:
                 probe_ro_env = child_env(probe_spec)
             except Exception:
                 probe_ro_env = None
-        if probe_ro_env is not None:
+        if planned_write is not None:
+            worktree, branch, sha = planned_write
+        elif probe_ro_env is not None:
             from concurrent.futures import ThreadPoolExecutor
 
             with ThreadPoolExecutor(max_workers=1) as ro_pool:
@@ -1374,6 +1442,7 @@ def _dispatch(args) -> int:
 
             argv = runtime_context.build(spec, _spec_env()).argv
         plan = dict(worktree=str(worktree), start_sha=sha, argv=argv, record_path=str(path), **gate_fields)
+        plan["brief_gate"] = {"refusals": [], "appended_clauses": report.appended}
         if spec.claude_account is not None:
             plan["claude_account"] = spec.claude_account
             if "claude_account_source" in account_fields:
@@ -1598,6 +1667,8 @@ def _dispatch(args) -> int:
             # The record is terminal: preserve the account/placement port's no-relaunch refusal.
             print(f"dispatcher: failed to spawn worker for {task_id!r}: {exc}", file=sys.stderr)
             return 1
+    if account_choice is not None and account_choice["source"] == "explicit":
+        print(f"dispatcher: --{agent}-account honoured ({account_choice['chosen']})", file=sys.stderr)
     print(task_id, record["run_nonce"], sep="\n")
     return 0
 

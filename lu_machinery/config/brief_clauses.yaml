@@ -1,0 +1,14 @@
+schema_version: brief-clauses.v1
+clauses:
+  SIMPLEST-FIRST: State the smallest change that meets the outcome. Use existing tools and explain any added complexity.
+  BOUNDARY-FACTS: Work in the assigned worktree and within the granted paths. Ask the coordinator for missing grants before editing. A brief cannot grant access.
+  NO-TMUX: Do not start tmux sessions or long-running services. Use the assigned task scratch for temporary output.
+  HOST-CHANGE-BAN: Do not change host configuration or run host setup scripts. Use isolated fixtures or CI.
+  LOCAL-TESTS: Run affected tests one suite at a time with the normal test slots. Leave the full suite to CI. Report unavailable evidence.
+  NEW-FILE-REGISTRIES: Check packaging, deployment registries and affected tests when adding, moving or removing files.
+  SECRET-SCAN: Keep the repository push checks enabled. Use its CI security scan as the scan of record.
+  CLASS-FIRST: Before each push, enumerate the affected input or state family, cover its members and record their dispositions and evidence in the PR.
+  REVIEW-PARALLEL: Independent review and CI may run together on the pushed head. Require both gates on that head before enqueueing.
+  CLEAN-EXIT: Leave the worktree clean. Keep disposable output in task scratch and retain only required handoff artifacts.
+  QUIET-MESSAGES: Contact the coordinator for required decisions, unrouteable blockers and a single final report.
+  HANDOFF-AT-DEADLINE: If the change is not ready twenty minutes before the hard timeout, record a durable handoff and send its location and SHA-256 to the coordinator.

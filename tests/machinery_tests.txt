@@ -675,6 +675,7 @@ tests/dispatcher/test_agy_canary.py
 tests/dispatcher/test_agy_readonly_inputs.py
 tests/dispatcher/test_agy_review_broker.py
 tests/dispatcher/test_agy_sandbox_host_binding.py
+tests/dispatcher/test_brief_gate.py
 tests/dispatcher/test_claude_usage_record.py
 tests/dispatcher/test_codex_accounts.py
 tests/dispatcher/test_codex_read_only_scratch.py

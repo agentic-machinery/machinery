@@ -17,6 +17,46 @@ with that interpreter, for example `"$LEARN_UKRAINIAN_PYTHON" -m pytest -q <test
 Write worktrees leave `.venv` unlinked because a worktree-local install could modify the shared
 project environment.
 
+## Check a worker brief before dispatch
+
+Run the intended `dispatch` command with `--dry-run`. Exit 2 lists the brief defects together.
+On success the plan shows the start commit, account choice and `brief_gate.appended_clauses`.
+Neither result starts a worker or creates a task. Remove the flag to launch the same request.
+
+Use a separate line for each field. Keep instructions outside fenced examples and
+leave a blank line after a blockquote so Markdown ends the quote before the next field.
+For example, a write with `--task-id example`,
+`--agent codex` and ownership of both files and the test manifest might say
+
+```text
+Card: #42
+X-Agent: codex/example
+Full-send. Fix the reader and cover the malformed record.
+New path: tests/test_reader.py
+Test path: tests/test_reader.py
+```
+
+* Give every file or directory as a literal repository-relative `--owned-path`. Declare
+  additions with `New path` and removals with `Delete path`. A rename takes both. The
+  dispatcher checks the planned Git tree, including symlinks and submodules. Include
+  matching tests, generated outputs, the test manifest for test additions or removals,
+  and the packaging and release registries for shared resources. Tracked route names
+  with brackets are literal. A declaration never grants ownership.
+* Use `Full-send`, `Full-stop`, a `Delivery` field or a publish branch. Continuing a PR
+  requires its branch. For read-only file requests specify inline delivery in the reply
+  or a task artifact destination. Findings and file references can use the normal reply.
+  Stage inputs in the receiving task's `.inputs` directory on the main server.
+  In an Inputs section, prefix API paths with the uppercase HTTP method, such as
+  `GET /api/orient`, to distinguish them from host files. Isolated attempts use their
+  own input contract.
+* Use the resolver's profile and risk names in review instructions. A review dispatch
+  must qualify on its actual route and account. A read-only `--branch` names a change
+  for review. Use `--pinned-head` without `--branch` for advisory or reconnaissance
+  work at a commit. A pin stays explicit or admission refuses it.
+* Omit standard clauses. Dispatch appends them from `brief_clauses.yaml` before hashing
+  a structured write. Changed or repeated markers are errors. Legacy free-form prompts
+  keep their existing delivery and scope conventions.
+
 ## Run the machinery mypy ratchet offline
 
 From the root of a machinery write worktree, run this command in Bash. It uses the same
@@ -471,7 +511,7 @@ canonical receipt using `contract_canary.record`:
 | --- | --- | --- |
 | Codex | `gpt-6.2-sol` | `b-sub` (account b) |
 | Claude | `claude-sonnet-5-5` | `b` |
-| AGY | `gemini-4-neon-high` | Existing host binding |
+| AGY | `gemini-4-neon-high` | Code-review seat pinned in `contract_canary_accounts.yaml` |
 
 Native Grok is absent from the canary plan while `review_scheduler.endpoints.grok.formal_review_eligible`
 is false. See [Grok review routing](grok-formal-cf-isolation.md).
