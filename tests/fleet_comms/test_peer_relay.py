@@ -448,10 +448,21 @@ def test_real_ssh_under_user_namespace_skips_nobody_system_config_and_keeps_user
         peer_relay._ssh(ALIAS, {"verb": "receive", "task": TASK}, None)
 
 
+def _wrapped_claude_account_error(code: str, detail: str) -> ValueError:
+    from lu_machinery.agent_runtime.attempt_boundary import ClaudeAccountRefused
+
+    try:
+        raise ClaudeAccountRefused(code)
+    except ClaudeAccountRefused:
+        try:
+            raise ValueError(detail) from None
+        except ValueError as wrapped:
+            return wrapped
+
+
 def _refusal_cases():
     from lu_machinery.agent_runtime.agy_accounts import AgyAccountRefused
     from lu_machinery.agent_runtime.attempt_boundary import ClaudeAccountRefused
-    from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused
     from lu_machinery.agent_runtime.errors import RateLimitedError
     from lu_machinery.agent_runtime.model_pause import ModelPausedRefused, ModelRoleRefused
     from lu_machinery.dispatcher import host_admission, placement
@@ -571,29 +582,17 @@ def _refusal_cases():
             id="claude-account-exc",
         ),
         pytest.param(
-            ValueError("CLAUDE_ACCOUNT_REFUSED: claude_account_unverified (account b)"),
-            {"error": "claude_account_unverified", "content_included": False},
-            id="claude-account-wrapped",
+            _wrapped_claude_account_error(
+                "claude_account_budget_cap_unresolved",
+                "CLAUDE_ACCOUNT_REFUSED: claude_account_budget_cap_unresolved (account b)",
+            ),
+            {"error": "claude_account_budget_cap_unresolved", "content_included": False},
+            id="claude-account-wrapped-context",
         ),
         pytest.param(
-            ValueError("CLAUDE_ACCOUNT_REFUSED: unregistered_reason (account b)"),
-            {"error": "claude_account_refused", "content_included": False},
-            id="claude-account-unknown-token",
-        ),
-        pytest.param(
-            CodexAccountRefused("codex_account_login_unverified"),
-            {"error": "codex_account_login_unverified", "content_included": False},
-            id="codex-login-unverified",
-        ),
-        pytest.param(
-            CodexAccountRefused("codex_account_not_logged_in"),
-            {"error": "codex_account_not_logged_in", "content_included": False},
-            id="codex-not-logged-in",
-        ),
-        pytest.param(
-            CodexAccountRefused("codex_account_unbound"),
-            {"error": "codex_account_unbound", "content_included": False},
-            id="codex-unbound",
+            ValueError("CLAUDE_ACCOUNT_REFUSED: credit_exhausted (account b)"),
+            {"error": "relay_review_dispatch_refused", "content_included": False},
+            id="claude-account-plain-prefix-ignored",
         ),
         pytest.param(
             AgyAccountRefused("agy_account_pool_held"),

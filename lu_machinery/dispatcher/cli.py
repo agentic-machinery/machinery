@@ -1685,7 +1685,7 @@ def _dispatch(args) -> int:
         except admission.LaunchRefused as exc:
             # The record is terminal: preserve the account/placement port's no-relaunch refusal.
             print(f"dispatcher: failed to spawn worker for {task_id!r}: {exc}", file=sys.stderr)
-            return 1
+            raise _LaunchRefusalExit(exc) from None
     if account_choice is not None and account_choice["source"] == "explicit":
         print(f"dispatcher: --{agent}-account honoured ({account_choice['chosen']})", file=sys.stderr)
     print(task_id, record["run_nonce"], sep="\n")
@@ -1883,6 +1883,14 @@ def _relay_review_dispatch(args, *, broker: str | None = None) -> int:
     return peer_relay.print_review_call("review-dispatch", fields, raw.decode("utf-8"))
 
 
+class _LaunchRefusalExit(Exception):
+    """Carry a printed ``admission.LaunchRefused`` from ``_dispatch`` to ``main`` for typed exit handling."""
+
+    def __init__(self, refusal: Exception) -> None:
+        super().__init__(str(refusal))
+        self.refusal = refusal
+
+
 @dataclass(frozen=True, slots=True)
 class DispatchRefusal:
     """Typed, value-free refusal summary handed from ``cli.main`` to in-process callers such as ``peer_relay``."""
@@ -2024,11 +2032,13 @@ def _classify_dispatch_exception(exc: BaseException) -> DispatchRefusal | None:
     from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused
     from lu_machinery.agent_runtime.errors import RateLimitedError
     from lu_machinery.agent_runtime.model_pause import ModelPausedRefused
-    from lu_machinery.dispatcher import host_admission, placement
-    from lu_machinery.dispatcher.store import REFUSAL_REASONS_BY_CODE, RefusalError
+    from lu_machinery.dispatcher import admission, host_admission, placement
+    from lu_machinery.dispatcher.store import RefusalError
 
     if isinstance(exc, host_admission.Refused):
         return _classify_host_refusal(exc)
+    if isinstance(exc, admission.LaunchRefused):
+        return DispatchRefusal("worker_launch_refused")
     if isinstance(exc, RefusalError):
         return DispatchRefusal(exc.refusal_reason.value)
     if isinstance(exc, RateLimitedError):
@@ -2041,10 +2051,17 @@ def _classify_dispatch_exception(exc: BaseException) -> DispatchRefusal | None:
     if isinstance(exc, AgyAccountRefused):
         code = exc.code if isinstance(exc.code, str) and _SAFE_LOWER_CODE.fullmatch(exc.code) else "agy_account_refused"
         return DispatchRefusal(code)
-    if isinstance(exc, ClaudeAccountRefused):
+    claude_exc = (
+        exc
+        if isinstance(exc, ClaudeAccountRefused)
+        else exc.__context__
+        if isinstance(exc, ValueError) and isinstance(exc.__context__, ClaudeAccountRefused)
+        else None
+    )
+    if claude_exc is not None:
         code = (
-            exc.code
-            if isinstance(exc.code, str) and exc.code in CLAUDE_ACCOUNT_REFUSAL_CODES
+            claude_exc.code
+            if isinstance(claude_exc.code, str) and claude_exc.code in CLAUDE_ACCOUNT_REFUSAL_CODES
             else "claude_account_refused"
         )
         return DispatchRefusal(code)
@@ -2054,12 +2071,6 @@ def _classify_dispatch_exception(exc: BaseException) -> DispatchRefusal | None:
     if isinstance(exc, ValueError):
         text = str(exc)
         first_line = text.splitlines()[0].strip() if text else ""
-        if first_line == "CLAUDE_ACCOUNT_REFUSED" or first_line.startswith("CLAUDE_ACCOUNT_REFUSED:"):
-            rest = first_line.partition(":")[2].strip()
-            token = rest.split(None, 1)[0] if rest else ""
-            if token in CLAUDE_ACCOUNT_REFUSAL_CODES or token in REFUSAL_REASONS_BY_CODE:
-                return DispatchRefusal(token)
-            return DispatchRefusal("claude_account_refused")
         lead = first_line.partition(":")[0].strip()
         if lead in _EXACT_VALUE_ERROR_CODES:
             return DispatchRefusal(lead)
@@ -2076,7 +2087,7 @@ def main(
     import subprocess
 
     from lu_machinery.agent_runtime.errors import RateLimitedError
-    from lu_machinery.dispatcher import host_admission, store, worker
+    from lu_machinery.dispatcher import admission, host_admission, store, worker
     from lu_machinery.fleet_comms import peer_relay
 
     try:
@@ -2141,6 +2152,15 @@ def main(
             result = worker._observe(store.read(args.task_id, args.run_nonce))
         print(json.dumps(result, indent=2))
         return code
+    except _LaunchRefusalExit:
+        if refusal_out is not None:
+            refusal_out.append(DispatchRefusal("worker_launch_refused"))
+        return 1
+    except admission.LaunchRefused as exc:
+        if refusal_out is not None:
+            refusal_out.append(DispatchRefusal("worker_launch_refused"))
+        print(f"dispatcher: failed to spawn worker: {exc}", file=sys.stderr)
+        return 1
     except host_admission.Refused as exc:
         if refusal_out is not None and (typed := _classify_dispatch_exception(exc)) is not None:
             refusal_out.append(typed)

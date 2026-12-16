@@ -433,6 +433,24 @@ def test_review_dispatch_codex_b_sub_under_ssh_short_path_and_typed_refusals(tmp
     assert json.loads(raw_out) == {"admitted": True, "start_sha": HEAD, "pr": 17}
     assert os.environ["PATH"] == short_path
 
+    # 1b. Unset PATH preserves os.defpath (so system git remains resolvable) and restores unset PATH on exit.
+    seen_git: list[str | None] = []
+
+    def check_git_on_path(*a, **k):
+        seen_git.append(shutil.which("git"))
+        return SimpleNamespace(argv=[str(codex_bin)])
+
+    monkeypatch.delenv("PATH", raising=False)
+    monkeypatch.setattr(runtime_context, "build", check_git_on_path)
+    code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Review brief."))
+    raw_out = capsys.readouterr().out
+    assert code == 0, raw_out
+    assert json.loads(raw_out) == {"admitted": True, "start_sha": HEAD, "pr": 17}
+    assert seen_git == [shutil.which("git", path=os.defpath)] and seen_git[0] is not None
+    assert "PATH" not in os.environ
+    monkeypatch.setenv("PATH", short_path)
+    monkeypatch.setattr(runtime_context, "build", lambda *a, **k: SimpleNamespace(argv=[str(codex_bin)]))
+
     # 2. Logged-out b-sub surfaces codex_account_not_logged_in without leaking paths or account labels.
     codex_bin.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
     codex_bin.chmod(0o755)
@@ -471,12 +489,16 @@ def test_review_dispatch_codex_b_sub_under_ssh_short_path_and_typed_refusals(tmp
     ("model_paused", {"error": "MODEL_PAUSED", "content_included": False}),
     ("credit_period", {"error": "CREDIT_PERIOD_MODEL_REFUSED", "content_included": False}),
     ("rate_limited", {"error": "rate_limited", "retry_after_s": 75, "content_included": False}),
+    ("launch_refused", {"error": "worker_launch_refused", "content_included": False}),
 ])
 def test_review_dispatch_preserves_typed_refusal_through_cli_dispatch_wrappers(
     tmp_path, monkeypatch, capsys, stage, expected,
 ):
     """Defect class: cli._dispatch re-wraps ModelPausedRefused, check_credit and RateLimitedError into
-    host_admission.Refused, losing their typed refusal codes or deferral wait before cli.main catches them."""
+    host_admission.Refused, or swallows admission.LaunchRefused, losing their typed refusal codes or deferral
+    wait before cli.main catches them."""
+    from contextlib import nullcontext
+
     from lu_machinery.agent_runtime.errors import RateLimitedError
     from lu_machinery.agent_runtime.model_pause import ModelPausedRefused
     from lu_machinery.dispatcher import admission, agy_sandbox, checks, headroom, host_admission, providers
@@ -528,13 +550,32 @@ def test_review_dispatch_preserves_typed_refusal_through_cli_dispatch_wrappers(
             ),
         )
         monkeypatch.setattr(headroom, "check_runtime", lambda *a, **k: None)
-    else:
+    elif stage == "rate_limited":
         monkeypatch.setattr(headroom, "check_plan", lambda *a, **k: None)
         monkeypatch.setattr(host_admission, "check_credit", lambda *a, **k: None)
         monkeypatch.setattr(
             headroom, "check_runtime",
             lambda *a, **k: (_ for _ in ()).throw(
                 RateLimitedError("codex", model, "rate_limited 15s ago (3 events in last 5min)"),
+            ),
+        )
+    else:
+        monkeypatch.setattr(headroom, "check_plan", lambda *a, **k: None)
+        monkeypatch.setattr(host_admission, "check_credit", lambda *a, **k: None)
+        monkeypatch.setattr(headroom, "check_runtime", lambda *a, **k: None)
+        monkeypatch.setattr(checks, "check_review_required_checks", lambda *a, **k: None)
+        monkeypatch.setattr(checks, "check_review_budget", lambda *a, **k: None)
+        monkeypatch.setattr(git, "review_budget_lock", lambda *a, **k: nullcontext(None))
+        monkeypatch.setattr(git, "registry_path", lambda *a, **k: None)
+        monkeypatch.setattr(git, "create_worktree", lambda *a, **k: None)
+        monkeypatch.setattr(host_admission, "reserve", lambda *a, **k: nullcontext(None))
+        monkeypatch.setattr(
+            worker, "start",
+            lambda *a, **k: (_ for _ in ()).throw(
+                admission.LaunchRefused(
+                    "Popen failed: OSError: /home/ops/.secret",
+                    {"status": "failed", "error": "worker_spawn_failed: /home/ops/.secret"},
+                ),
             ),
         )
 
@@ -547,4 +588,5 @@ def test_review_dispatch_preserves_typed_refusal_through_cli_dispatch_wrappers(
     raw_out = capsys.readouterr().out
     assert code == 3
     assert json.loads(raw_out) == expected
-    assert "codex:b" not in raw_out
+    for forbidden in ("codex:b", "/home/", ".secret"):
+        assert forbidden not in raw_out

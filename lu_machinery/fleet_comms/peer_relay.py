@@ -356,7 +356,7 @@ def _login_bin_path() -> Iterator[None]:
     from lu_machinery.agent_runtime.binary_resolve import augment_path_for_login_bins
 
     previous = os.environ.get("PATH")
-    os.environ["PATH"] = augment_path_for_login_bins(previous)
+    os.environ["PATH"] = augment_path_for_login_bins(os.defpath if previous is None else previous)
     try:
         yield
     finally:
