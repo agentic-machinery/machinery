@@ -25,6 +25,7 @@ import os
 import re
 import stat
 import sys
+import threading
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
@@ -128,6 +129,25 @@ def _event_time(event: Mapping[str, Any]) -> datetime:
     return _parse_ts(_event_timestamp(event))
 
 
+class _CIAttempts:
+    """Keep the caller's CI report order and all evidence for each exact test lookup."""
+
+    def __init__(self, events: Sequence[dict[str, Any]]) -> None:
+        self.ci_events: list[dict[str, Any]] = []
+        self.by_run: dict[tuple[str, int], dict[int | None, list[dict[str, Any]]]] = {}
+        for event in events:
+            if event["event_type"] == emit.CI_EVENT:
+                # The report counts even an unbound CI observation. Merge
+                # groups contribute test evidence but never enter that count.
+                self.ci_events.append(event)
+            elif event["event_type"] != emit.MERGE_GROUP_EVENT:
+                continue
+            run_id = event.get("run_id")
+            if run_id is not None:
+                attempts = self.by_run.setdefault((event["repo"], run_id), {})
+                attempts.setdefault(event.get("run_attempt"), []).append(event)
+
+
 class _Read:
     """The validated events one caller may see, loaded after argument validation."""
 
@@ -140,6 +160,17 @@ class _Read:
         self.host_id = host_id
         self._source = (repos, limits, today)
         self.counters: dict[str, Any] = {}
+        self._ci_lock = threading.Lock()
+        self._ci_attempts: _CIAttempts | None = None
+
+    @property
+    def ci_attempts(self) -> _CIAttempts:
+        # A trusted collection wave can share this read between query workers.
+        # Index only after scope, host and as-of filtering, never across reads.
+        with self._ci_lock:
+            if self._ci_attempts is None:
+                self._ci_attempts = _CIAttempts(self.events)
+            return self._ci_attempts
 
     @cached_property
     def all_events(self) -> list[dict[str, Any]]:
@@ -1565,11 +1596,10 @@ def tests(read: _Read, repo: str, run_id: int, *, run_attempt: int | None = None
         raise QueryError("run_id is malformed")
     if run_attempt is not None and (type(run_attempt) is not int or not 1 <= run_attempt <= emit.MAX_RUN_ATTEMPT):
         raise QueryError("run_attempt is malformed")
-    runs = [event for event in read.events if event["event_type"] in {emit.CI_EVENT, emit.MERGE_GROUP_EVENT}
-            and event["repo"] == repo and event.get("run_id") == run_id]
-    attempts = sorted({event["run_attempt"] for event in runs if event.get("run_attempt")})
+    runs = read.ci_attempts.by_run.get((repo, run_id), {})
+    attempts = sorted(attempt for attempt in runs if attempt)
     chosen = run_attempt if run_attempt is not None else (attempts[-1] if attempts else None)
-    selected = [event for event in runs if event.get("run_attempt") == chosen]
+    selected = runs.get(chosen, [])
     if not selected:
         raise NotFound(f"{repo}:{run_id}")
     exact_events = [event for event in selected if _exact_attempt(event)]

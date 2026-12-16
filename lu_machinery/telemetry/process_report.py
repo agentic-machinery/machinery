@@ -255,8 +255,7 @@ def _failure_kind(read: query._Read, event: Mapping[str, Any], junit: Path) -> t
 
 def _ci_failures(read: query._Read, window: tuple[datetime, datetime], share: float, junit: Path,
                  settings: ReportSettings) -> dict[str, Any]:
-    attempts = [event for event in read.events
-                if event["event_type"] == emit.CI_EVENT and _in(_ts(event["ts"]), window)]
+    attempts = [event for event in read.ci_attempts.ci_events if _in(_ts(event["ts"]), window)]
     outcomes = [query._outcome(event) for event in attempts]
     failed = [event for event, outcome in zip(attempts, outcomes, strict=True) if outcome == "failed"]
     known = sum(1 for outcome in outcomes if outcome in {"ok", "failed"})

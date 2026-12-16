@@ -435,3 +435,32 @@ def test_balanced_peers_flagged() -> None:
 
     assert rate_outliers([("a", 40, 50), ("b", 42, 50), ("c", 38, 50)]) == []
     assert rate_outliers([("a", 40, 50), ("b", 40, 50)]) == []
+
+
+def test_ci_failure_queries_do_not_rescan_the_event_log_per_attempt(batch_state: Path) -> None:
+    """Catch quadratic report scans and collisions between attempts or repositories with the same run id."""
+    read = query.open_read(batch_state, query.TRUSTED_CALLER, repos=REPOS, today=NOW)
+    events = read.events
+    original = next(row for row in events if row.get("run_id") == 9300 and row["event_type"] == emit_mod.CI_EVENT)
+    later = {**original, "run_attempt": 2, "conclusion": "success"}
+    other = {**original, "repo": "priv", "run_attempt": 3, "conclusion": "cancelled"}
+    group = {**original, "event_type": emit_mod.MERGE_GROUP_EVENT, "run_id": 9400}
+
+    class CountedEvents(list):
+        passes = 0
+
+        def __iter__(self):
+            self.passes += 1
+            return super().__iter__()
+
+    counted = CountedEvents([*events, later, other, group])
+    read.events = counted
+    junit = query.junit_root(batch_state)
+    for end in (NOW, NOW - WEEK_AGO):
+        process_report._ci_failures(read, (end - WEEK_AGO, end), 1.0, junit, process_report.DEFAULT_SETTINGS)
+    first = query.tests(read, "pub", 9300, run_attempt=1, junit=junit)["result"]
+    latest = query.tests(read, "pub", 9300, junit=junit)["result"]
+    assert first["conclusion"] == "failure" and first["recorded_attempts"] == [1, 2]
+    assert latest["run_attempt"] == 2 and latest["conclusion"] == "success"
+    assert query.tests(read, "pub", 9400, junit=junit)["result"]["run_attempt"] == 1
+    assert counted.passes == 1
