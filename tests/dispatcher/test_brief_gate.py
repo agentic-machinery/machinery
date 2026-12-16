@@ -206,11 +206,14 @@ def test_standing_issue_and_continuation_words_do_not_select_a_branch_or_require
     flags = ("--prompt", BRIEF + "Adopt the best parts of #12 and #13.\n", "--owned-path", SOURCE,
              "--owned-path", SOURCE, "--codex-account=sub", "--account-reason", "pinned")
     assert admission_dispatch.dispatch(*flags, "--dry-run") == 0
-    plan = json.loads(capsys.readouterr().out)
+    dry_run = capsys.readouterr()
+    assert "honoured" not in dry_run.err
+    plan = json.loads(dry_run.out)
     assert plan["account_choice"]["source"] == "explicit" and plan["codex_account"] == "sub"
     assert "NO-TMUX" in plan["brief_gate"]["appended_clauses"]
     assert not admission_dispatch.spawned and not list(admission_dispatch.tasks.glob("*.json"))
     assert admission_dispatch.dispatch(*flags) == 0
+    assert "--codex-account honoured (sub)" in capsys.readouterr().err
     record, = admission_dispatch.spawned
     assert record["owned_paths"] == [SOURCE]
     prompt = Path(record["prompt_file"]).read_bytes()

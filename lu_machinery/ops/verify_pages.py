@@ -20,7 +20,7 @@ import json
 import math
 import os
 import re
-import select
+import selectors
 import shutil
 import signal
 import socket
@@ -882,9 +882,10 @@ class _LoopbackWebSocket:
         remaining = min(deadline - time.monotonic(), MAX_BUDGET_S)
         if remaining <= 0:
             raise TimeoutError("deadline expired")
-        ready, _, _ = select.select([self._sock], [], [], remaining)
-        if not ready:
-            raise TimeoutError("deadline expired")
+        with selectors.DefaultSelector() as selector:
+            selector.register(self._sock, selectors.EVENT_READ)
+            if not selector.select(remaining):
+                raise TimeoutError("deadline expired")
         chunk = self._sock.recv(65536)
         if not chunk:
             raise EOFError("DevTools connection closed")
@@ -1227,10 +1228,11 @@ class ChromeCdpAdapter:
             if remaining <= 0:
                 timed_out = True
                 break
-            ready, _, _ = select.select([fd], [], [], remaining)
-            if not ready:
-                timed_out = True
-                break
+            with selectors.DefaultSelector() as selector:
+                selector.register(fd, selectors.EVENT_READ)
+                if not selector.select(remaining):
+                    timed_out = True
+                    break
             chunk = os.read(fd, 4096)
             if not chunk:
                 break

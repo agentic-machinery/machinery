@@ -966,8 +966,6 @@ def _dispatch(args) -> int:
             # The recorded label after alias resolution, e.g. b-sub for --codex-account b.
             account_choice["chosen"] = account_fields.get(f"{agent}_account", account_choice["chosen"])
             account_fields["account_choice"] = account_choice
-            if account_choice["source"] == "explicit":
-                print(f"dispatcher: --{agent}-account honoured ({account_choice['chosen']})", file=sys.stderr)
     if budget is None and args.max_budget_usd is not None:
         raise ValueError("--max-budget-usd applies only to a Claude API-key account")
     args.codex_account = account_fields.get("codex_account")
@@ -1669,6 +1667,8 @@ def _dispatch(args) -> int:
             # The record is terminal: preserve the account/placement port's no-relaunch refusal.
             print(f"dispatcher: failed to spawn worker for {task_id!r}: {exc}", file=sys.stderr)
             return 1
+    if account_choice is not None and account_choice["source"] == "explicit":
+        print(f"dispatcher: --{agent}-account honoured ({account_choice['chosen']})", file=sys.stderr)
     print(task_id, record["run_nonce"], sep="\n")
     return 0
 

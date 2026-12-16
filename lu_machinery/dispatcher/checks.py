@@ -251,6 +251,11 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
         role_model = model if agent == "agy" else identity
         if reviewed and (refusal := activity_role_refusal(role_model, REVIEW_ACTIVITY, catalog)):
             raise ValueError(refusal)
+        if reviewed:
+            # Provider rechecks can receive the caller's alias rather than the CLI's resolved route.
+            from lu_machinery.config_layer.agent_defaults import agent_aliases
+
+            agent = agent_aliases().get(agent, agent)
         if reviewed and is_ukrainian_review(typed) and not any(
             candidate["route"] == agent and candidate["model_id"] == identity
             and "ukrainian" in candidate["review_profiles"]

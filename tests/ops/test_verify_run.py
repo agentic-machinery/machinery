@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import dataclasses
+import fcntl
 import hashlib
 import json
 import os
+import resource
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -15,6 +18,7 @@ import zipfile
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -543,6 +547,36 @@ class _HomeFixtureServer:
             self._server.server_close()
         if self._thread is not None:
             self._thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("stream", ["announcement", "websocket"])
+def test_pages_devtools_reads_above_select_descriptor_limit(stream: str) -> None:
+    """A crowded process must still read both the startup pipe and the DevTools socket."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY and hard <= 1024:
+        pytest.skip("hard descriptor limit does not permit a descriptor above 1023")
+    raised = soft != resource.RLIM_INFINITY and soft <= 1024
+    try:
+        if raised:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (1025, hard))
+        reader, writer = socket.socketpair()
+        with reader, writer, socket.socket(fileno=fcntl.fcntl(reader, fcntl.F_DUPFD_CLOEXEC, 1024)) as high:
+            url = "ws://127.0.0.1:1234/devtools/browser/demo"
+            writer.sendall(f"DevTools listening on {url}\n".encode())
+            deadline = time.monotonic() + 2
+            if stream == "announcement":
+                adapter = object.__new__(verify_pages.ChromeCdpAdapter)
+                adapter._proc = SimpleNamespace(stderr=high)
+                assert adapter._read_devtools_url(deadline) == url
+            else:
+                ws = object.__new__(verify_pages._LoopbackWebSocket)
+                ws._sock = high
+                ws._buf = bytearray()
+                ws._fill(deadline)
+                assert url.encode() in ws._buf
+    finally:
+        if raised:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 def test_pages_cli_passes_both_fixture_homes_with_valid_zero_and_safe_diagnostics(
