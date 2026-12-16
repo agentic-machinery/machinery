@@ -625,8 +625,14 @@ def _task_summary(path: Path, task: dict[str, Any]) -> dict[str, Any]:
 
 
 def _task_summary_row(
-    summary: dict[str, Any], status: str, alive: bool, mtime: float,
+    summary: dict[str, Any], status: str, alive: bool, mtime: float, source: Path | None = None,
 ) -> dict[str, Any]:
+    if source is not None:
+        # A collector match points into the inventory until page selection.
+        # Apply the same allowlist as the legacy scan before spreading any fields.
+        if status != "running":
+            alive = _pid_alive(summary.get("pid"))
+        summary = _task_summary(source, summary)
     return {
         **summary,
         **recorded_model_accounting_fields(summary),
@@ -647,7 +653,7 @@ def _sort_public_task_rows(rows: list[dict[str, Any]], limit: int | None = None)
     return [_public_task_metadata(row) for row in islice(rows, limit)]
 
 
-_TaskMatch = tuple[dict[str, Any], str, bool, float]
+_TaskMatch = tuple[dict[str, Any], str, bool, float, Path | None]
 
 
 def _newest_public_rows(matches: list[_TaskMatch], limit: int | None) -> list[dict[str, Any]]:
@@ -695,13 +701,16 @@ def _registered_repo_name(claimed: Any, catalog: Callable[[], dict[str, FleetRep
 def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = None) -> dict[str, Any]:
     """Read hot records without waiting for the history scan or writing its cache."""
     tasks_dir = _tasks_dir(ctx)
+    batch = collector_task_batch(tasks_dir)
+    collecting = batch is not None
+    inventory = batch.directories()[tasks_dir].files if batch is not None else None
     catalog = cache(_fleet_catalog)
     rows = []
     claims: list[tuple[str | None, list[str]]] = []
     # Keep a fingerprint for settled files until the history index sees them.
     # A cold or idle history index must not make active polls retain full bodies
     # or decode the same terminal files every time.
-    prior_settled: dict[str, _TaskFileFingerprint] = ctx.runtime.get_or_create_derived(
+    prior_settled: dict[str, _TaskFileFingerprint] = {} if collecting else ctx.runtime.get_or_create_derived(
         "delegate-active-settled", dict,
     )
     settled: dict[str, _TaskFileFingerprint] = {}
@@ -724,11 +733,17 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
     for path, listed in iter_task_record_stats(
         tasks_dir, include_archive=False, on_error=mark_incomplete,
     ):
+        if inventory is not None:
+            # Invalid statuses and parse failures must still mark live counts incomplete.
+            data = inventory[path].data
+            if (isinstance(data, dict) and isinstance(recorded := data.get("status"), str)
+                    and recorded and recorded not in ACTIVE_TASK_STATUSES):
+                continue
         path_str = str(path)
         try:
             file_stat = listed or path.stat()
             fingerprint = _task_file_fingerprint(path.name, file_stat)
-            entry = _TASK_STATE_CACHE.get(path_str)
+            entry = None if collecting else _TASK_STATE_CACHE.get(path_str)
             # The history scan's cache skips only an unchanged record it parsed (it has a summary)
             # with a settled status. Foreign files and damaged records are both cached without a
             # summary, and every other record is read again (served per file version by the record
@@ -746,7 +761,8 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
             if not isinstance(recorded, str) or not recorded:
                 raise ValueError(f"task record {path} has no status")
             if recorded not in ACTIVE_TASK_STATUSES:
-                settled[path_str] = fingerprint
+                if not collecting:
+                    settled[path_str] = fingerprint
                 continue
             status, alive = _derived_task_status(task)
             if status not in ACTIVE_TASK_STATUSES:
@@ -828,7 +844,8 @@ def _delegate_task_rows_locked(
     persist_cache = tasks_dir is None
     resolved = resolve_context(ctx) if persist_cache else ctx
     tasks_dir = _tasks_dir(resolved) if tasks_dir is None else tasks_dir
-    collecting = collector_task_batch(tasks_dir) is not None
+    batch = collector_task_batch(tasks_dir)
+    collecting = batch is not None
     if collecting:
         # The collector owns an in-memory projection. Don't deserialize a
         # second copy from SQLite or submit writes to the live task directory.
@@ -843,7 +860,9 @@ def _delegate_task_rows_locked(
     # It still reuses summaries it parsed itself, and it may read the
     # persistent cache without writing either store.
     directory_cache: dict[str, _TaskCacheEntry] | None = None
-    if persist_cache:
+    if collecting:
+        write_cache = {}  # No persistent or directory overlay beside CollectorTaskIndex.
+    elif persist_cache:
         write_cache = _TASK_STATE_CACHE
     else:
         for stale_dir in [key for key in _DIRECTORY_TASK_STATE_CACHE if not os.path.isdir(key)]:
@@ -854,7 +873,7 @@ def _delegate_task_rows_locked(
             _DIRECTORY_TASK_STATE_CACHE[tasks_dir_str] = directory_cache
             # The app can reuse an existing index on its first routing read.
             # A missing or older index leaves the task files as the source.
-            if not collecting and resolved is not None and tasks_dir_str != _LAST_TASKS_DIR_STR:
+            if resolved is not None and tasks_dir_str != _LAST_TASKS_DIR_STR:
                 directory_cache.update(_load_task_cache_from_db(tasks_dir_str, resolved))
         # Sparse overlay over _TASK_STATE_CACHE: avoids copying all persisted
         # summaries on every directory-only scan while keeping SQLite untouched.
@@ -892,13 +911,15 @@ def _delegate_task_rows_locked(
     dirty_records: list[tuple] = []
     seen_paths: set[str] = set()
 
+    inventory = batch.directories() if batch is not None else None
     for path, listed in iter_task_record_stats(
         tasks_dir,
         include_archive=include_archive,
         on_error=_mark_generation_incomplete if task_generation is not None else None,
     ):
         path_str = str(path)
-        seen_paths.add(path_str)
+        if not collecting:
+            seen_paths.add(path_str)
 
         try:
             file_stat = listed or os.stat(path_str)
@@ -910,14 +931,26 @@ def _delegate_task_rows_locked(
             gen_stamps.append(fingerprint)
             gen_newest_mtime_ns = max(gen_newest_mtime_ns, file_stat.st_mtime_ns)
 
+        cached = None
         if persist_cache:
             cached = _TASK_STATE_CACHE.get(path_str)
-        else:
-            cached = write_cache.get(path_str)
-            if cached is None:
-                cached = _TASK_STATE_CACHE.get(path_str)
+        elif inventory is None:
+            cached = write_cache.get(path_str) or _TASK_STATE_CACHE.get(path_str)
 
-        if cached is not None and cached[0] == fingerprint:
+        summary: dict[str, Any] | None
+        if inventory is not None:
+            data = inventory[path.parent].files[path].data
+            if not isinstance(data, dict):
+                continue
+            derived_status = str(data.get("status") or "")
+            alive = False
+            if derived_status == "running":
+                derived_status, alive = _derived_task_status(data)
+            if statuses is not None and derived_status not in statuses:
+                continue
+            claimed_repo = _authoritative_task_repository(data)
+            summary = data
+        elif cached is not None and cached[0] == fingerprint:
             _, summary, derived_status, alive, claimed_repo, pid = cached
             if summary is None:
                 continue
@@ -1005,7 +1038,7 @@ def _delegate_task_rows_locked(
         ):
             continue
 
-        match = (summary, derived_status, alive, file_stat.st_mtime)
+        match = (summary, derived_status, alive, file_stat.st_mtime, path if collecting else None)
         if raw_matches is not None:
             raw_matches.append((match, claimed_repo))
         else:

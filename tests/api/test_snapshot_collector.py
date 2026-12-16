@@ -918,11 +918,11 @@ def test_collector_wave_reuses_telemetry_read_across_error_windows(
 
 
 @pytest.mark.usefixtures("public_registry")
-def test_public_wave_never_shares_telemetry_read_across_specs(
+def test_public_wave_does_not_rescan_windows_or_reuse_trusted_reads(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defect class: public visibility-gated telemetry specs sharing a wave read instead of opening fresh per spec."""
+    """Defect class: public windows exhausting the query pool or borrowing a trusted read."""
     from lu_machinery.api import telemetry_router
     from lu_machinery.telemetry import query as telemetry_query
 
@@ -945,7 +945,7 @@ def test_public_wave_never_shares_telemetry_read_across_specs(
     try:
         results = asyncio.run(collector.run_once())
         assert all(results.values()), f"expected both public error snapshots to succeed: {results}"
-        assert open_calls == 2, f"public specs must never share reads, expected 2 opens, got {open_calls}"
+        assert open_calls == 1, f"expected one confirmed public read, got {open_calls}"
     finally:
         collector.close()
 
@@ -1011,12 +1011,18 @@ def test_trusted_wave_cache_is_isolated_per_wave_from_late_loads(
     assert telemetry_router._active_trusted_wave is None
 
 
-def test_ending_trusted_wave_releases_query_worker_while_loader_is_stalled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("public", [False, True], ids=["trusted", "public"])
+def test_ending_wave_releases_query_worker_while_loader_is_stalled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, public: bool,
 ) -> None:
     """Defect class: a timed-out telemetry load strands both query workers after wave exit."""
+    from contextvars import copy_context
+
+    from lu_machinery.api.snapshot_store import VisibilityProof
     from lu_machinery.telemetry import query
 
+    proof = VisibilityProof(frozenset(), frozenset(), time.time())
+    caller = query.PUBLIC_CALLER if public else query.TRUSTED_CALLER
     started = threading.Event()
     waiting = threading.Event()
     release = threading.Event()
@@ -1030,17 +1036,17 @@ def test_ending_trusted_wave_releases_query_worker_while_loader_is_stalled(
         return SimpleNamespace(all_events=(), events=(), stage_events=())
 
     def request() -> Any:
-        return telemetry_router._run_query(tmp_path, query.TRUSTED_CALLER, lambda _: {}, None, wave)
+        return telemetry_router._run_query(tmp_path, caller, lambda _: {}, None, wave)
 
     monkeypatch.setattr(query, "open_read", stalled_load)
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         try:
-            with telemetry_router.reuse_wave_reads():
-                wave = telemetry_router._active_trusted_wave
+            with telemetry_router.reuse_public_wave_reads(proof) if public else telemetry_router.reuse_wave_reads():
+                wave = telemetry_router._public_wave.get() if public else telemetry_router._active_trusted_wave
                 assert wave is not None
-                loader = pool.submit(request)
+                loader = pool.submit(copy_context().run, request)
                 assert started.wait(timeout=3)
-                signal = wave.inflight[tmp_path]
+                signal = wave.inflight[(tmp_path, proof.digest) if public else tmp_path]
                 wait = signal.wait
 
                 def observe_wait() -> bool:
@@ -1048,20 +1054,20 @@ def test_ending_trusted_wave_releases_query_worker_while_loader_is_stalled(
                     return wait(timeout=8)
 
                 monkeypatch.setattr(signal, "wait", observe_wait)
-                follower = pool.submit(request)
+                follower = pool.submit(copy_context().run, request)
                 assert waiting.wait(timeout=3)
             response = follower.result(timeout=3)
             assert response.status_code == 503
             assert json.loads(response.body) == {"detail": "telemetry_unavailable"}
             assert not loader.done()
             # A request queued against the old owner cannot claim the new wave either.
-            with telemetry_router.reuse_wave_reads():
-                assert pool.submit(request).result(timeout=3).status_code == 503
+            with telemetry_router.reuse_public_wave_reads(proof) if public else telemetry_router.reuse_wave_reads():
+                assert pool.submit(copy_context().run, request).result(timeout=3).status_code == 503
                 assert telemetry_router.wave_read_loaded_at() is None
             assert loads == 1
         finally:
             release.set()
-        assert loader.result(timeout=3).status_code == 200
+        assert loader.result(timeout=3).status_code == (503 if public else 200)
 
 
 def test_collector_clamps_telemetry_snapshot_collected_at_to_wave_read_load_time(
@@ -1108,6 +1114,7 @@ def test_real_jobs_do_not_rescan_or_serve_replaced_task_versions(tmp_path, monke
     from collections import Counter
 
     from lu_machinery.api import fleet_workers_collect, lane_health, project_state_router
+    from lu_machinery.common import task_store_paths
     from lu_machinery.fleet import prepaid_status
     from lu_machinery.orchestration import task_record_store
 
@@ -1218,6 +1225,11 @@ def test_real_jobs_do_not_rescan_or_serve_replaced_task_versions(tmp_path, monke
                 assert scans == {root: 1, archive: 1}
                 cold = model == record["model"]
                 assert parses == ({changed: 1, stable: 1, historical: 1} if cold else {changed: 1})
+                assert str(root) not in delegate_router._DIRECTORY_TASK_STATE_CACHE
+                assert str(root) not in fleet_workers_collect._SETTLED_TASK_STAMPS
+                for path in (changed, stable, historical):
+                    assert str(path) not in delegate_router._TASK_STATE_CACHE
+                    assert str(path) not in task_store_paths._record_cache
                 snapshot = reader.read_snapshot("delegate:tasks:all:500")
                 assert snapshot is not None
                 assert snapshot.collected_at <= scan_times[-1]  # later waves cannot redate old data
@@ -1678,7 +1690,14 @@ def test_public_renders_drop_revoked_tasks_links_and_model_samples_before_aggreg
     keys = ("delegate:active", "delegate:active:monitor", "delegate:recent", "delegate:tasks:all:500",
             "model-stats:7d:page", "model-stats:7d:full", "model-stats:7d:samples")
     specs = tuple(SNAPSHOT_SPECS_BY_KEY[f"{key}:public"] for key in keys)
-    collector = SnapshotCollector(ctx, specs=specs, include_metrics=False)
+    # Exercise the actual handlers against the patched in-memory checkout catalog.
+    # A separate spawn test below uses a real profile visible in the new interpreter.
+    app = create_app(ctx, snapshot_mode="legacy", collector_mode="off", disable_background_loops=True)
+
+    async def fixture_job(spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
+        return await snapshot_collector.invoke_asgi_get(app, spec.request_target, trusted=not spec.visibility_gated)
+
+    collector = SnapshotCollector(ctx, specs=specs, include_metrics=False, job_runner=fixture_job)
     reader = SnapshotStoreReader(snapshot_db_path(ctx))
 
     async def render() -> dict[str, bytes]:
@@ -1715,3 +1734,296 @@ def test_public_renders_drop_revoked_tasks_links_and_model_samples_before_aggreg
         reader.close()
         collector.close()
         rows.refresh_fleet_readings()
+
+
+def test_analytics_child_isolates_public_and_trusted_reports_and_honors_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Catch in-process heaps, fallback roots, public 504s, and private or unconfirmed events in public reports."""
+    import logging
+    import os
+
+    from lu_machinery.telemetry import emit
+
+    ctx = fixture_context(tmp_path).with_roots(batch_state_dir=tmp_path / "custom-batch")
+    from lu_machinery import host_context
+
+    # A spawned interpreter has no pytest monkeypatches. Bind it to scratch
+    # state, deliberately different from the explicit batch root above.
+    isolated = tmp_path / "state"
+    isolated.mkdir(mode=0o700)
+    binding = tmp_path / "fixture.json"
+    binding.write_text(json.dumps({"schema": "machinery.sandbox-state.v1", "state_root": str(isolated)}))
+    monkeypatch.setenv("LU_HOST_CONTEXT", str(binding))
+    for name in host_context._state_assertions(isolated):
+        monkeypatch.delenv(name, raising=False)
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({
+        "schema": "lu-machinery.profile", "version": 1, "profile_id": "test", "github_slug": "org/open",
+        "config": {"fleet_repos": "repos.yaml"},
+    }))
+    (tmp_path / "repos.yaml").write_text(json.dumps({"repos": {
+        key: {"github": f"org/{key}", "local_name": key, "role": f"{scope}-labs", "default": key == "open"}
+        for key, scope in (("open", "public"), ("changed", "public"), ("closed", "private"))
+    }}))
+    monkeypatch.setenv("LU_PROFILE_PATH", str(profile))
+    reading = _public_reading()
+    for repo in reading["repositories"]:
+        repo["private"] = repo["key"] == "changed"
+    state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(ctx), reading)
+    state = ctx.roots.batch_state_dir
+    state.mkdir()
+    now = datetime.now(UTC)
+    for repo in ("open", "changed", "closed"):
+        event = emit.settlement_event(
+            {"task_id": f"work-{repo}", "run_nonce": "nonce", "repo": repo, "status": "done"}, now=now,
+        )
+        assert emit.append_event(state, event, now=now) == "written"
+    paths = {f"/api/telemetry/v1/{name}" for name in ("tasks", "errors", "capacity", "process-report")}
+    specs = [s for s in SNAPSHOT_SPECS_BY_KEY.values() if s.path in paths | {"/api/fleet/model-stats"}]
+    assert sum(s.path == "/api/fleet/model-stats" for s in specs) == 30
+    collector = SnapshotCollector(ctx, specs=specs, include_metrics=False)
+    reader = SnapshotStoreReader(collector.db_path)
+    caplog.set_level(logging.INFO, logger=snapshot_collector.__name__)
+    try:
+        results = asyncio.run(collector.run_once())
+        assert results == {s.key: True for s in specs}
+        children = [r.args[0] for r in caplog.records if r.msg.startswith("analytics child pid=")]
+        assert len(children) == 2 and os.getpid() not in children
+        for spec in specs:
+            stored = reader.read_snapshot(spec.key)
+            assert stored and stored.status_code == 200 and not stored.unavailable, spec.key
+            if spec.visibility_gated:
+                assert visibility_is_current(stored, 0)
+                assert b"work-changed" not in stored.body and b"work-closed" not in stored.body
+            if spec.key.startswith("telemetry:process-report:"):
+                body = json.loads(stored.body)
+                assert body["scopes"] == (["public"] if spec.visibility_gated else ["public", "private"])
+                assert body["denominators"]["events_considered"] == (1 if spec.visibility_gated else 3)
+                assert ("model_stats_read_at" in body["freshness"]) != spec.visibility_gated
+        assert telemetry_router.stored_public_failures(ctx)["events_considered"] == 1
+        from lu_machinery.api import model_stats_router
+        from lu_machinery.telemetry import reader as event_reader
+
+        with snapshot_collector.CollectorTaskBatch(collector._task_index).use():
+            assert set(model_stats_router.cached_snapshot(ctx)[0]) == {"worker_allowance"}
+            proof = reader.current_visibility()
+            assert proof is not None
+            with event_reader.public_visibility(proof.confirmed):
+                assert set(model_stats_router.cached_snapshot(ctx, public_only=True)[0]) == {"metrics"}
+            with event_reader.public_visibility(frozenset()):
+                assert model_stats_router.cached_snapshot(ctx, public_only=True) is None
+        with TestClient(create_app(ctx, snapshot_mode="snapshot", collector_mode="external"),
+                        client=("198.51.100.1", 50000)) as client:
+            response = client.get("/api/telemetry/v1/process-report")
+            assert response.status_code == 200
+            assert response.headers["X-Snapshot-Source"] == "store"
+            assert response.json()["scopes"] == ["public"]
+        reading["status"] = "unknown"
+        assert collector._visibility() is None
+        assert telemetry_router.stored_public_failures(ctx) is None
+    finally:
+        reader.close()
+        collector.close()
+
+
+@pytest.mark.usefixtures("public_registry")
+def test_analytics_child_rejects_missing_changed_or_expired_proof_before_reading(tmp_path: Path) -> None:
+    """A missing or withdrawn proof must never downgrade an analytics job to a trusted or registry-only read."""
+    from dataclasses import replace
+
+    from lu_machinery.api.snapshot_store import VisibilityProof
+
+    registry = registry_public_pairs()
+    assert registry
+    ctx = fixture_context(tmp_path)
+    database = snapshot_db_path(ctx)
+    writer = SnapshotStoreWriter(database)
+    reader = SnapshotStoreReader(database)
+    proof = VisibilityProof(registry, registry, time.time())
+    writer.publish_visibility(proof)
+    try:
+        for key in ("telemetry:process-report:public", "model-stats:7d:page:public"):
+            batch = snapshot_collector._AnalyticsBatch({}, tmp_path, database, (key,), proof, None)
+            batch.check(reader)
+            for refused in (None, replace(proof, confirmed=frozenset()), replace(proof, observed_at=1.0)):
+                with pytest.raises(snapshot_collector.VisibilityUnconfirmed):
+                    replace(batch, proof=refused).check(reader)
+        writer.publish_visibility(None)
+        with pytest.raises(snapshot_collector.VisibilityUnconfirmed):
+            batch.check(reader)
+    finally:
+        reader.close()
+        writer.close()
+
+
+def test_collector_bounds_arenas_and_trims_even_when_libc_has_no_trim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catch inherited unbounded arenas, skipped checkpoints and libc lookup failures aborting a pass."""
+    import os
+    from unittest.mock import patch
+
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setenv("MALLOC_ARENA_MAX", "64")
+    with patch.object(snapshot_collector.subprocess, "Popen") as popen:
+        CollectorSubprocess(ctx)._spawn()
+        assert popen.call_args.kwargs["env"]["MALLOC_ARENA_MAX"] == "2"
+        assert os.environ["MALLOC_ARENA_MAX"] == "64"
+    monkeypatch.setattr(snapshot_collector.sys, "platform", "linux")
+    async def unused_runner(_spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
+        raise AssertionError("no jobs in a checkpoint-only pass")
+
+    collector = SnapshotCollector(ctx, specs=(), job_runner=unused_runner, include_metrics=False)
+    try:
+        with patch.object(snapshot_collector.ctypes, "CDLL") as libc:
+            asyncio.run(collector.run_once())
+            libc.return_value.malloc_trim.assert_called_once_with(0)
+            libc.return_value = object()
+            snapshot_collector._trim_heap()
+            libc.side_effect = OSError("no libc.so.6")
+            snapshot_collector._trim_heap()
+            monkeypatch.setattr(snapshot_collector.sys, "platform", "darwin")
+            libc.reset_mock()
+            snapshot_collector._trim_heap()
+            libc.assert_not_called()
+    finally:
+        collector.close()
+
+
+def test_collector_full_detail_read_does_not_retain_raw_records(tmp_path: Path) -> None:
+    """A full-detail lookup inside a batch must not populate a second raw JSON LRU, even for damaged rows."""
+    from lu_machinery.common import task_store_paths as paths
+
+    path = tmp_path / "detail.json"
+    path.write_text('{"task_id":"detail","status":"done","prompt":"full detail"}')
+    index = paths.CollectorTaskIndex(tmp_path, snapshot_collector._project_task)
+    with paths.CollectorTaskBatch(index).use():
+        full = paths.read_cached_task_record(path, tasks_dir=tmp_path)
+        assert full and full["prompt"] == "full detail"
+        assert str(path) not in paths._record_cache
+        path.write_text("{")
+        with pytest.raises(ValueError):
+            paths.read_cached_task_record(path, tasks_dir=tmp_path)
+        assert str(path) not in paths._record_cache
+
+
+def test_public_wave_classifies_once_including_tasks_report_and_failures_and_rejects_revocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Detect hidden as-of re-reads, executor contention, cross-audience hits and digest reuse on revocation."""
+    from collections import Counter
+
+    from lu_machinery.telemetry import emit, query, reader
+
+    ctx = fixture_context(tmp_path)
+    reading = _reading(ctx, monkeypatch)
+    batch = ctx.roots.batch_state_dir
+    batch.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(UTC)
+    for repo in ("open", "changed"):
+        event = emit.settlement_event({"task_id": f"job-{repo}", "run_nonce": "a", "repo": repo,
+                                       "status": "done"}, now=now)
+        assert emit.append_event(batch, event, now=now) == "written"
+    opened: Counter[str] = Counter()
+    scopes: Counter[str] = Counter()
+    original_open = query.open_read
+    original_events = reader.events
+
+    def counted_open(path: Path, caller: query.Caller, **kwargs: Any) -> Any:
+        opened[caller.name] += 1
+        return original_open(path, caller, **kwargs)
+
+    def counted_events(path: Path, scope: str, **kwargs: Any) -> Any:
+        scopes[scope] += 1
+        return original_events(path, scope, **kwargs)
+
+    monkeypatch.setattr(query, "open_read", counted_open)
+    monkeypatch.setattr(reader, "events", counted_events)
+    proof = snapshot_collector._capture_visibility(ctx)
+    assert proof
+    app = create_app(ctx, snapshot_mode="legacy", collector_mode="off", disable_background_loops=True)
+    with telemetry_router.reuse_wave_reads(), telemetry_router.reuse_public_wave_reads(proof):
+        telemetry_router.prepare_public_report(ctx)
+        for spec in SNAPSHOT_SPECS_BY_KEY.values():
+            if spec.visibility_gated and snapshot_collector._event_window(spec.key):
+                status, _, body = asyncio.run(snapshot_collector.invoke_asgi_get(app, spec.request_target, trusted=False))
+                assert status == 200 and json.loads(body)["scopes"] == ["public"], spec.key
+        assert telemetry_router._public_failures(ctx)["events_considered"] == 2
+        public = telemetry_router._open_read_for_query(batch, query.PUBLIC_CALLER, None)
+        assert scopes == {"public": 1}
+        owner = telemetry_router._public_wave.get()
+        from dataclasses import replace
+
+        registry_change = replace(proof, registry=proof.registry | {("extra", "org/extra")})
+        with telemetry_router.reuse_public_wave_reads(registry_change), pytest.raises(query.Unavailable):
+            telemetry_router._open_read_for_query(batch, query.PUBLIC_CALLER, None, owner)
+        trusted = telemetry_router._open_read_for_query(batch, query.TRUSTED_CALLER, None)
+        assert public is not trusted and opened == {query.PUBLIC_CALLER.name: 1, query.TRUSTED_CALLER.name: 1}
+        reading["repositories"][1]["private"] = True
+        changed = snapshot_collector._capture_visibility(ctx)
+        assert changed and changed.digest != proof.digest
+        with reader.public_visibility(changed.confirmed), pytest.raises(query.Unavailable):
+            telemetry_router._open_read_for_query(batch, query.PUBLIC_CALLER, None)
+    with telemetry_router.reuse_public_wave_reads(changed):
+        fresh = telemetry_router._open_read_for_query(batch, query.PUBLIC_CALLER, None)
+        assert fresh is not public and [e["repo"] for e in fresh.events] == ["open"]
+    assert telemetry_router._public_wave.get() is None
+    assert opened[query.PUBLIC_CALLER.name] == 2
+
+
+def _blocked_child(pipe: Any) -> None:
+    with pipe:
+        pipe.recv()
+        pipe.recv()  # No second message. Only termination can unblock this job.
+
+
+def test_hung_analytics_child_is_reaped_without_erasing_last_good_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catch a wedged worker surviving its deadline or replacing a previously healthy report."""
+    import multiprocessing
+
+    spec = SNAPSHOT_SPECS_BY_KEY["telemetry:process-report:trusted"]
+    collector = SnapshotCollector(fixture_context(tmp_path), specs=[spec], include_metrics=False)
+    reader = SnapshotStoreReader(collector.db_path)
+    collector.writer.write_snapshot(
+        key=spec.key, status_code=200, content_type="application/json", body=b'{"previous":true}',
+        collected_at=time.time(), stale_after_s=spec.stale_after_s,
+    )
+    monkeypatch.setattr(snapshot_collector, "_analytics_child", _blocked_child)
+    monkeypatch.setattr(snapshot_collector, "_EVENT_BATCH_SECONDS", 0.3)
+    try:
+        assert not asyncio.run(collector.collect_one(spec))
+        assert not any(child.name == "monitor-analytics" for child in multiprocessing.active_children())
+        assert not collector._in_flight
+        assert reader.read_snapshot(spec.key).body == b'{"previous":true}'
+        assert {s.key: s.state for s in reader.read_statuses()}[spec.key] == "timeout"
+    finally:
+        reader.close()
+        collector.close()
+
+
+def test_public_wave_pagination_preserves_superseded_settlement_before_cutoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later settlement must neither hide the original on an earlier page nor trigger a second log scan."""
+    from lu_machinery.telemetry import emit, query, reader
+
+    ctx = fixture_context(tmp_path)
+    _reading(ctx, monkeypatch)
+    proof = snapshot_collector._capture_visibility(ctx)
+    assert proof
+    batch = ctx.roots.batch_state_dir
+    batch.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(UTC).replace(microsecond=0)
+    before = now - timedelta(seconds=5)
+    for status, at in (("failed", before), ("done", now)):
+        event = emit.settlement_event({"task_id": "job", "run_nonce": "a", "repo": "open", "status": status}, now=at)
+        assert emit.append_event(batch, event, now=at) == "written"
+    with telemetry_router.reuse_public_wave_reads(proof):
+        read = telemetry_router._open_read_for_query(batch, query.PUBLIC_CALLER, None)
+        assert [e["status"] for e in read.events] == ["done"]
+        monkeypatch.setattr(reader, "events", lambda *_a, **_kw: pytest.fail("as-of page re-opened the log"))
+        assert [e["status"] for e in read.as_of(before).events] == ["failed"]
+        assert [e["status"] for e in read.as_of(now).events] == ["done"]

@@ -1095,7 +1095,7 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
             "coordinators:trusted", "/api/session-streams/v1/coordinators", scope="caller_scoped",
             interval_s=45.0, stale_after_s=150.0, wave=0,
         ),
-        # Wave 1: task-store, routing-budget, worktrees, trusted telemetry, ACP
+        # Wave 1: task-store, routing-budget, worktrees, server health, ACP
         SnapshotSpec(
             "routing-budget:dispatch", "/api/state/routing-budget",
             interval_s=60.0, stale_after_s=ROUTING_BUDGET_MAX_AGE_S, timeout_s=45.0,
@@ -1131,17 +1131,18 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
             aging_kind="runtime_routing", wave=1,
         ),
         SnapshotSpec("worktrees", "/api/worktrees", interval_s=120.0, stale_after_s=300.0, timeout_s=30.0, wave=1),
+        # Event windows travel with the trusted report so the child opens the log only once.
         SnapshotSpec(
             "telemetry:tasks:trusted", "/api/telemetry/v1/tasks", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
+            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=2,
         ),
         SnapshotSpec(
             "telemetry:errors:trusted", "/api/telemetry/v1/errors", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
+            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=2,
         ),
         SnapshotSpec(
             "telemetry:errors:monitor:trusted", "/api/telemetry/v1/errors", query="view=monitor", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
+            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=2,
         ),
         *(
             spec
@@ -1151,18 +1152,18 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
                 SnapshotSpec(
                     f"telemetry:errors:{hours}h:trusted", "/api/telemetry/v1/errors",
                     query=f"hours={hours}", scope="caller_scoped",
-                    interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
+                    interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=2,
                 ),
                 SnapshotSpec(
                     f"telemetry:errors:{hours}h:monitor:trusted", "/api/telemetry/v1/errors",
                     query=f"hours={hours}&view=monitor", scope="caller_scoped",
-                    interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
+                    interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=2,
                 ),
             )
         ),
         SnapshotSpec(
             "telemetry:capacity:trusted", "/api/telemetry/v1/capacity", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
+            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=2,
         ),
         SnapshotSpec(
             "telemetry:servers:trusted", "/api/telemetry/v1/servers", scope="caller_scoped",

@@ -194,3 +194,19 @@ def test_visibility_change_removes_warm_events_and_settlement_times_only_from_pu
         assert not list(reader.events(batch_state, "public", today=NOW))
         assert len(list(reader.events(batch_state, "public", today=NOW, trusted=True))) == 1
     assert len(list(reader.events(batch_state, "public", today=NOW))) == 1
+
+
+def test_metrics_only_rollover_releases_vanished_segments_without_evicting_private_rows(
+    batch_state: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A long-lived metrics reader kept yesterday's decoded log after event queries moved to children."""
+    segments = reader._SegmentCache()
+    monkeypatch.setattr(reader, "_SEGMENTS", segments)
+    _emit(batch_state, "old", "n1")
+    _emit(batch_state, "private", "n2", repo="priv")
+    assert len(list(reader.events(batch_state, "public", today=NOW))) == 1
+    assert len(list(reader.events(batch_state, "private", today=NOW, trusted=True))) == 1
+    assert len(segments._entries) == 2
+    _public_segment(batch_state).rename(_public_segment(batch_state).with_suffix(".rotated"))
+    assert reader.public_snapshot(batch_state, today=NOW + timedelta(days=1)).events_last_ts is None
+    assert [key[1] for key in segments._entries] == ["private"]

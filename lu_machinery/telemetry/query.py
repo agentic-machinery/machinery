@@ -160,6 +160,7 @@ class _Read:
         self.host_id = host_id
         self._source = (repos, limits, today)
         self.counters: dict[str, Any] = {}
+        self._wave_events: list[dict[str, Any]] | None = None
         self._ci_lock = threading.Lock()
         self._ci_attempts: _CIAttempts | None = None
 
@@ -193,7 +194,16 @@ class _Read:
         """Pin the read before deduplication, so an append cannot replace a row on a later page."""
         repos, limits, today = self._source
         snapshot = _Read(self.batch_state, self.caller, repos=repos, limits=limits, today=today, host_id=self.host_id)
-        snapshot.all_events = snapshot._load(until=until)
+        if self._wave_events is None:
+            snapshot.all_events = snapshot._load(until=until)
+        else:
+            # The latest version may post-date the page cutoff. Filter the
+            # original classified sequence before choosing each winner.
+            snapshot.counters = self.counters.copy()
+            if all(_parse_ts(event["ts"]) <= until for event in self._wave_events):
+                snapshot.all_events = self.all_events
+            else:
+                snapshot.all_events = self._ordered(self._wave_events, until)
         return snapshot
 
     def _load(self, *, until: datetime | None = None) -> list[dict[str, Any]]:
@@ -206,6 +216,12 @@ class _Read:
             except OSError as exc:
                 raise Unavailable(f"telemetry scope {scope} is unreadable") from exc
             self.counters[scope] = reader.scope_counters(self.batch_state, scope)
+        if self._wave_events is not None:
+            self._wave_events = found
+        return self._ordered(found, until)
+
+    @staticmethod
+    def _ordered(found: list[dict[str, Any]], until: datetime | None) -> list[dict[str, Any]]:
         # A snapshot's visibility cutoff and log freshness use emission time.
         events = _dedupe(found if until is None else (event for event in found if _parse_ts(event["ts"]) <= until))
         events.sort(key=lambda event: _parse_ts(event["ts"]))
