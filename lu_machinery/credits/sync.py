@@ -57,7 +57,11 @@ _PR_SUFFIX_RE = re.compile(r"\(#([1-9][0-9]*)\)\s*$")
 _X_AGENT_RE = re.compile(r"(?m)^X-Agent:[^\r\n]*")
 _TASK_ID_RE = re.compile(r"[a-z0-9._-]{1,120}\Z")
 _SHA1_RE = re.compile(r"[0-9a-f]{40}\Z")
+_HEAD_SHORT_RE = re.compile(r"[0-9a-f]{7,40}\Z")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+_PR_COMMENT_URL_RE = re.compile(
+    r"https://github\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}/pull/[1-9][0-9]*#issuecomment-[1-9][0-9]*\Z"
+)
 _DATE_PREFIX_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 _ARCHIVE_AGENT_MODEL_RE = re.compile(r"\(([^)]+)\)")
 _COMMENT_FIELDS: dict[str, re.Pattern[str]] = {
@@ -129,6 +133,23 @@ def _git_rev_parse(repo_root: Path, rev: str) -> str | None:
     return sha if proc.returncode == 0 and _SHA1_RE.fullmatch(sha) else None
 
 
+def _git_is_ancestor(repo_root: Path, ancestor: str, descendant: str) -> bool:
+    proc = _git_text(repo_root, "merge-base", "--is-ancestor", ancestor, descendant, check=False)
+    return proc.returncode == 0
+
+
+def _git_last_commit_for_path(repo_root: Path, head_sha: str, rel_path: str, fallback_date: str) -> tuple[str, str]:
+    proc = _git_text(repo_root, "log", "-1", "--format=%H%x1f%cs", head_sha, "--", rel_path, check=False)
+    if proc.returncode == 0:
+        line = proc.stdout.strip()
+        if "\x1f" in line:
+            sha, commit_date = line.split("\x1f", 1)
+            sha = sha.strip()
+            if _SHA1_RE.fullmatch(sha):
+                return sha, _extract_date(commit_date, fallback_date)
+    return head_sha, fallback_date
+
+
 def _gh_run(args: Sequence[str], *, text: bool = True) -> subprocess.CompletedProcess[Any]:
     """Run a read-only GitHub API call through the shared ``github_client``."""
     return cast(
@@ -156,7 +177,7 @@ def _is_github_status(proc: subprocess.CompletedProcess[Any], statuses: tuple[in
 
 
 def _default_pr_comments_fetcher(repo_slug: str, pr_number: int) -> list[dict[str, Any]]:
-    """Fetch PR comments via ``github_client`` REST pagination, projecting only review-comment fields (no logins)."""
+    """Fetch PR comments via ``github_client`` REST pagination, dropping untrusted/edited comments and logins."""
     proc = _gh_run(
         [
             "api",
@@ -175,12 +196,22 @@ def _default_pr_comments_fetcher(repo_slug: str, pr_number: int) -> list[dict[st
         raise CreditsError("source_unavailable", f"github_comments: PR #{pr_number} expected JSON list")
     out: list[dict[str, Any]] = []
     for item in raw:
-        if isinstance(item, dict):
-            out.append({
-                "body": item.get("body"),
-                "created_at": item.get("created_at"),
-                "html_url": item.get("html_url"),
-            })
+        if not isinstance(item, dict):
+            continue
+        association = item.get("author_association")
+        if association not in record_cf_verdict.TRUSTED_ASSOCIATIONS:
+            continue
+        created_at = item.get("created_at")
+        updated_at = item.get("updated_at")
+        if updated_at is not None and updated_at != created_at:
+            continue
+        out.append({
+            "body": item.get("body"),
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "author_association": association,
+            "html_url": item.get("html_url"),
+        })
     return out
 
 
@@ -301,27 +332,6 @@ def _load_existing_rows(
     return lines_by_page, parsed_by_page
 
 
-def _newest_recorded_commit(
-    repo_root: Path,
-    parsed_by_page: Mapping[tuple[str, str], Sequence[Mapping[str, Any]]],
-) -> str | None:
-    commits = {
-        row["commit"]
-        for rows in parsed_by_page.values()
-        for row in rows
-        if isinstance(row.get("commit"), str) and _SHA1_RE.fullmatch(row["commit"])
-    }
-    if not commits:
-        return None
-    proc = _git_text(repo_root, "log", "--first-parent", "--format=%H", "HEAD", check=False)
-    if proc.returncode != 0:
-        return None
-    for sha in proc.stdout.splitlines():
-        if sha in commits:
-            return sha
-    return None
-
-
 def _watermarks_path(batch_state_dir: Path | None, repo_key: str) -> Path | None:
     if batch_state_dir is None:
         return None
@@ -329,7 +339,7 @@ def _watermarks_path(batch_state_dir: Path | None, repo_key: str) -> Path | None
     return batch_state_dir / "credits" / f"{safe}.watermarks.json"
 
 
-def _load_watermarks(path: Path | None) -> dict[str, int]:
+def _load_watermarks(path: Path | None) -> dict[str, int | str]:
     if path is None or not path.is_file():
         return {}
     try:
@@ -338,10 +348,18 @@ def _load_watermarks(path: Path | None) -> dict[str, int]:
         return {}
     if not isinstance(data, dict):
         return {}
-    return {str(k): int(v) for k, v in data.items() if isinstance(k, str) and type(v) is int and v >= 0}
+    out: dict[str, int | str] = {}
+    for k, v in data.items():
+        if not isinstance(k, str):
+            continue
+        if (type(v) is int and v >= 0) or (
+            k == "last_full_sync_commit" and isinstance(v, str) and _SHA1_RE.fullmatch(v)
+        ):
+            out[k] = v
+    return out
 
 
-def _save_watermarks(path: Path | None, watermarks: Mapping[str, int]) -> None:
+def _save_watermarks(path: Path | None, watermarks: Mapping[str, int | str]) -> None:
     if path is None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -351,7 +369,13 @@ def _save_watermarks(path: Path | None, watermarks: Mapping[str, int]) -> None:
 
 
 def _parse_review_comment(comment: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Parse one verdict recorder PR comment without reading any user login."""
+    """Parse one trusted, unedited verdict recorder PR comment without reading any user login."""
+    if comment.get("author_association") not in record_cf_verdict.TRUSTED_ASSOCIATIONS:
+        return None
+    created_at = comment.get("created_at")
+    updated_at = comment.get("updated_at")
+    if updated_at is not None and updated_at != created_at:
+        return None
     body = comment.get("body")
     if not isinstance(body, str):
         return None
@@ -368,25 +392,28 @@ def _parse_review_comment(comment: Mapping[str, Any]) -> dict[str, Any] | None:
         match = pattern.search(prefix)
         extracted[key] = match.group(1).strip() if match else None
 
-    head = marker["sha"] if marker and "sha" in marker else extracted["head"]
+    raw_head = marker["sha"] if marker and "sha" in marker else extracted["head"]
+    head = raw_head if isinstance(raw_head, str) and _HEAD_SHORT_RE.fullmatch(raw_head) else None
     verdict_raw = marker["verdict"] if marker and "verdict" in marker else extracted["verdict"]
-    verdict = _VERDICT_ALIASES.get(verdict_raw or "", verdict_raw) if verdict_raw else None
+    verdict = _VERDICT_ALIASES.get(verdict_raw) if isinstance(verdict_raw, str) else None
+    if verdict is None:
+        return None
     reviewer = marker["model"] if marker and "model" in marker else extracted["reviewer"]
     task = marker["task"] if marker and "task" in marker else extracted["task"]
     authors: list[str] = []
     if extracted["author"]:
         authors = list(dict.fromkeys(part.strip() for part in extracted["author"].split(",") if part.strip()))
 
-    if verdict is None:
-        return None
+    raw_url = comment.get("html_url")
+    safe_url = raw_url if isinstance(raw_url, str) and _PR_COMMENT_URL_RE.fullmatch(raw_url) else None
     return {
         "head": head,
         "verdict": verdict,
         "reviewer": reviewer,
         "authors": authors,
         "task": _normalize_task_id(task),
-        "url": comment.get("html_url") if isinstance(comment.get("html_url"), str) else None,
-        "created_at": comment.get("created_at") if isinstance(comment.get("created_at"), str) else None,
+        "url": safe_url,
+        "created_at": created_at if isinstance(created_at, str) else None,
     }
 
 
@@ -707,9 +734,9 @@ def _derive_archived_dispatch_rows(
         meta_files = sorted(f for f in all_files if f.startswith(prefix) and f.endswith("-meta.json"))
         if not meta_files:
             continue
-        writes: list[tuple[str, str, str]] = []  # (raw_model, path, date)
-        revisers: list[tuple[str, str, str]] = []
-        reviews: list[tuple[str, str, str]] = []
+        writes: list[tuple[str, str, str, str]] = []  # (raw_model, path, date, meta_commit)
+        revisers: list[tuple[str, str, str, str]] = []
+        reviews: list[tuple[str, str, str, str]] = []
         for meta_rel in meta_files:
             blob = _git_blob(repo_root, head_sha, meta_rel)
             if not blob:
@@ -727,18 +754,19 @@ def _derive_archived_dispatch_rows(
             if not model_match or model_match.group(1).strip().lower() == "auto":
                 continue
             raw_model = model_match.group(1).strip()
-            meta_date = _extract_date(meta.get("finished_at") or meta.get("started_at"), head_date)
+            meta_commit, meta_commit_date = _git_last_commit_for_path(repo_root, head_sha, meta_rel, head_date)
+            meta_date = _extract_date(meta.get("finished_at") or meta.get("started_at"), meta_commit_date)
             phase = meta.get("phase")
             if phase == "write":
-                writes.append((raw_model, meta_rel, meta_date))
+                writes.append((raw_model, meta_rel, meta_date, meta_commit))
             elif phase in {"write-fix", "section-rewrite"}:
-                revisers.append((raw_model, meta_rel, meta_date))
+                revisers.append((raw_model, meta_rel, meta_date, meta_commit))
             elif phase == "review":
-                reviews.append((raw_model, meta_rel, meta_date))
+                reviews.append((raw_model, meta_rel, meta_date, meta_commit))
 
-        distinct_write_models = list(dict.fromkeys(m for m, _, _ in writes))
+        distinct_write_models = list(dict.fromkeys(m for m, _, _, _ in writes))
         if len(distinct_write_models) == 1:
-            raw_model, meta_rel, meta_date = writes[0]
+            raw_model, meta_rel, meta_date, meta_commit = writes[0]
             model, family, unknown = resolve_model_identity(raw_model, catalog=catalog)
             derived.append((
                 (surface.surface, page_id),
@@ -753,17 +781,17 @@ def _derive_archived_dispatch_rows(
                     round_num=0,
                     task=None,
                     pr=None,
-                    commit=head_sha,
+                    commit=meta_commit,
                     row_date=meta_date,
                     page_sha256=None,
                     checked_head=None,
                     checked_sha256=None,
                     checked_unknown_reason=None,
-                    evidence={"kind": "git", "path": meta_rel, "commit": head_sha},
+                    evidence={"kind": "git", "path": meta_rel, "commit": meta_commit},
                 ),
             ))
         elif len(distinct_write_models) > 1:
-            _, meta_rel, meta_date = writes[0]
+            _, meta_rel, meta_date, meta_commit = writes[0]
             derived.append((
                 (surface.surface, page_id),
                 _build_row(
@@ -777,17 +805,17 @@ def _derive_archived_dispatch_rows(
                     round_num=0,
                     task=None,
                     pr=None,
-                    commit=head_sha,
+                    commit=meta_commit,
                     row_date=meta_date,
                     page_sha256=None,
                     checked_head=None,
                     checked_sha256=None,
                     checked_unknown_reason=None,
-                    evidence={"kind": "git", "path": meta_rel, "commit": head_sha},
+                    evidence={"kind": "git", "path": meta_rel, "commit": meta_commit},
                 ),
             ))
 
-        for raw_model, meta_rel, meta_date in revisers:
+        for raw_model, meta_rel, meta_date, meta_commit in revisers:
             model, family, unknown = resolve_model_identity(raw_model, catalog=catalog)
             derived.append((
                 (surface.surface, page_id),
@@ -802,17 +830,17 @@ def _derive_archived_dispatch_rows(
                     round_num=0,
                     task=None,
                     pr=None,
-                    commit=head_sha,
+                    commit=meta_commit,
                     row_date=meta_date,
                     page_sha256=None,
                     checked_head=None,
                     checked_sha256=None,
                     checked_unknown_reason=None,
-                    evidence={"kind": "git", "path": meta_rel, "commit": head_sha},
+                    evidence={"kind": "git", "path": meta_rel, "commit": meta_commit},
                 ),
             ))
 
-        for idx, (raw_model, meta_rel, meta_date) in enumerate(reviews, 1):
+        for idx, (raw_model, meta_rel, meta_date, meta_commit) in enumerate(reviews, 1):
             model, family, unknown = resolve_model_identity(raw_model, catalog=catalog)
             derived.append((
                 (surface.surface, page_id),
@@ -827,16 +855,83 @@ def _derive_archived_dispatch_rows(
                     round_num=idx,
                     task=None,
                     pr=None,
-                    commit=head_sha,
+                    commit=meta_commit,
                     row_date=meta_date,
                     page_sha256=None,
                     checked_head=None,
                     checked_sha256=None,
                     checked_unknown_reason="not_recorded",
-                    evidence={"kind": "git", "path": meta_rel, "commit": head_sha},
+                    evidence={"kind": "git", "path": meta_rel, "commit": meta_commit},
                 ),
             ))
     return derived
+
+
+def _resolve_manifest_lesson_sha(
+    manifest_sha: str,
+    *,
+    task_id: str | None,
+    review_id: str,
+    attempt_id: str,
+    task_root: Path | None,
+    batch_state_dir: Path | None,
+    manifest_pins: Mapping[str, str],
+) -> tuple[str | None, str | None]:
+    """Resolve ``inputs.lesson.sha256`` for *manifest_sha* after verifying the manifest digest.
+
+    Returns ``(checked_sha256, checked_unknown_reason)``.
+    """
+    if manifest_sha in manifest_pins:
+        pin = manifest_pins[manifest_sha]
+        if isinstance(pin, str) and _SHA256_RE.fullmatch(pin):
+            return pin, None
+        return None, "not_recorded"
+
+    candidates: list[Path] = []
+    if task_id is not None:
+        task_dict = _read_task_record_dict(task_root, task_id)
+        if isinstance(task_dict, dict):
+            opts = task_dict.get("options")
+            if isinstance(opts, Mapping) and isinstance(opts.get("review_attempt"), str):
+                candidates.append(Path(opts["review_attempt"]))
+            contract = task_dict.get("review_contract")
+            if isinstance(contract, Mapping) and isinstance(contract.get("manifest_path"), str):
+                candidates.append(Path(contract["manifest_path"]))
+            attempt_meta = task_dict.get("review_attempt")
+            if isinstance(attempt_meta, Mapping) and isinstance(attempt_meta.get("manifest_path"), str):
+                candidates.append(Path(attempt_meta["manifest_path"]))
+        if task_root is not None:
+            candidates.append(task_root / f"{task_id}.inputs" / "manifest.yaml")
+    if batch_state_dir is not None:
+        candidates.extend([
+            batch_state_dir / "review-receipts" / review_id / "manifest.yaml",
+            batch_state_dir / "review-receipts" / review_id / f"{attempt_id}.manifest.yaml",
+            batch_state_dir / "review-findings" / "manifests" / f"{manifest_sha}.yaml",
+        ])
+
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        if sha256_bytes(raw) != manifest_sha:
+            continue
+        try:
+            parsed = yaml.safe_load(raw)
+        except yaml.YAMLError:
+            continue
+        if not isinstance(parsed, Mapping):
+            return None, "not_recorded"
+        inputs = parsed.get("inputs")
+        lesson = inputs.get("lesson") if isinstance(inputs, Mapping) else None
+        lesson_sha = lesson.get("sha256") if isinstance(lesson, Mapping) else None
+        if isinstance(lesson_sha, str) and _SHA256_RE.fullmatch(lesson_sha):
+            return lesson_sha, None
+        return None, "not_recorded"
+
+    return None, "manifest_unavailable"
 
 
 def _derive_findings_db_rows(
@@ -847,7 +942,10 @@ def _derive_findings_db_rows(
     catalog: Mapping[str, Any],
     manifest_pins: Mapping[str, str],
     only_page: tuple[str, str] | None,
-    existing_counts: Mapping[str, int] | None = None,
+    task_root: Path | None = None,
+    batch_state_dir: Path | None = None,
+    valid_pages: set[tuple[str, str]] | None = None,
+    existing_rows_by_page: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> tuple[list[tuple[tuple[str, str], dict[str, Any]]], int]:
     """Read new lesson-review attempts from ``findings_db`` read-only above ``since_seq``."""
     try:
@@ -865,35 +963,83 @@ def _derive_findings_db_rows(
     finally:
         conn.close()
 
-    max_seq = since_seq
-    rounds_by_page: dict[str, int] = dict(existing_counts or {})
+    watermark_seq = since_seq
+    advance_wm = True
+    # Track existing findings_db attempts by evidence key so unadvanced watermarks stay idempotent.
+    existing_round_by_key: dict[tuple[str, str], int] = {}
+    existing_resolved_keys: set[tuple[str, str]] = set()
+    rounds_by_page: dict[str, int] = {}
+    for pid, page_rows in (existing_rows_by_page or {}).items():
+        seen_keys_for_page: set[str] = set()
+        for existing_row in page_rows:
+            ev = existing_row.get("evidence")
+            if not isinstance(ev, Mapping) or ev.get("store") != "findings_db":
+                continue
+            ev_key = ev.get("key")
+            if isinstance(ev_key, str):
+                seen_keys_for_page.add(ev_key)
+                existing_round_by_key.setdefault((pid, ev_key), int(existing_row.get("round") or 1))
+                if existing_row.get("checked_sha256") is not None:
+                    existing_resolved_keys.add((pid, ev_key))
+        rounds_by_page[pid] = len(seen_keys_for_page)
+
     derived: list[tuple[tuple[str, str], dict[str, Any]]] = []
     for row in rows:
         attempt = dict(row)
         seq = attempt.get("seq")
-        if isinstance(seq, int) and seq > max_seq:
-            max_seq = seq
         slug = attempt.get("slug")
         lesson_n = attempt.get("lesson_n")
         if not isinstance(slug, str) or type(lesson_n) is not int or lesson_n < 1:
+            if advance_wm and isinstance(seq, int) and seq > watermark_seq:
+                watermark_seq = seq
             continue
         page_id = f"{slug}/{lesson_n}"
         if not is_valid_page_id(page_id):
+            if advance_wm and isinstance(seq, int) and seq > watermark_seq:
+                watermark_seq = seq
+            continue
+        if valid_pages is not None and (surface.surface, page_id) not in valid_pages:
+            if advance_wm and isinstance(seq, int) and seq > watermark_seq:
+                watermark_seq = seq
             continue
         if only_page is not None and only_page != (surface.surface, page_id):
             continue
-        rounds_by_page[page_id] = rounds_by_page.get(page_id, 0) + 1
+        level = attempt.get("level") or surface.findings_level
+        ev_key = f"{level}/{attempt['review_id']}/{attempt['attempt_id']}"
+        if (page_id, ev_key) in existing_resolved_keys:
+            if advance_wm and isinstance(seq, int) and seq > watermark_seq:
+                watermark_seq = seq
+            continue
+        if (page_id, ev_key) in existing_round_by_key:
+            round_num = existing_round_by_key[(page_id, ev_key)]
+        else:
+            rounds_by_page[page_id] = rounds_by_page.get(page_id, 0) + 1
+            round_num = rounds_by_page[page_id]
+            existing_round_by_key[(page_id, ev_key)] = round_num
         model, family, unknown = resolve_model_identity(attempt.get("reviewer_model"), catalog=catalog)
+        task_id = _normalize_task_id(attempt.get("task_id"))
         manifest_sha = attempt.get("manifest_sha256")
         checked_head = manifest_sha if isinstance(manifest_sha, str) and _SHA256_RE.fullmatch(manifest_sha) else None
-        checked_sha = manifest_pins.get(checked_head) if checked_head is not None else None
-        if checked_sha is not None and not _SHA256_RE.fullmatch(checked_sha):
-            checked_sha = None
-        level = attempt.get("level") or surface.findings_level
+        if checked_head is not None:
+            checked_sha, checked_unknown = _resolve_manifest_lesson_sha(
+                checked_head,
+                task_id=task_id,
+                review_id=str(attempt.get("review_id") or ""),
+                attempt_id=str(attempt.get("attempt_id") or ""),
+                task_root=task_root,
+                batch_state_dir=batch_state_dir,
+                manifest_pins=manifest_pins,
+            )
+        else:
+            checked_sha, checked_unknown = None, "not_recorded"
+        if checked_unknown == "manifest_unavailable":
+            advance_wm = False
+        elif advance_wm and isinstance(seq, int) and seq > watermark_seq:
+            watermark_seq = seq
         evidence = {
             "kind": "store",
             "store": "findings_db",
-            "key": f"{level}/{attempt['review_id']}/{attempt['attempt_id']}",
+            "key": ev_key,
             "sha256": findings_attempt_digest(attempt),
         }
         verdict = attempt.get("verdict")
@@ -908,19 +1054,19 @@ def _derive_findings_db_rows(
                 family=family,
                 unknown_reason=unknown,
                 verdict=verdict_str,
-                round_num=rounds_by_page[page_id],
-                task=_normalize_task_id(attempt.get("task_id")),
+                round_num=round_num,
+                task=task_id,
                 pr=None,
                 commit=None,
                 row_date=_extract_date(attempt.get("validated_at"), "1970-01-01"),
                 page_sha256=None,
                 checked_head=checked_head,
                 checked_sha256=checked_sha,
-                checked_unknown_reason="not_recorded" if checked_sha is None else None,
+                checked_unknown_reason=checked_unknown if checked_sha is None else None,
                 evidence=evidence,
             ),
         ))
-    return derived, max_seq
+    return derived, watermark_seq
 
 
 def _walk_commits(
@@ -1018,11 +1164,80 @@ def sync_repo(
         parsed_by_page.setdefault(key, []).append(parse_canonical_row(line, catalog=source_catalog))
         pending_by_page.setdefault(key, []).append(line)
 
-    commit_scope = {only_page: parsed_by_page[only_page]} if (only_page is not None and only_page in parsed_by_page) else (
-        {} if only_page is not None else parsed_by_page
-    )
-    effective_since = since_commit if since_commit is not None else _newest_recorded_commit(root, commit_scope)
+    head_sha = _git_rev_parse(root, "HEAD")
+    head_date_proc = _git_text(root, "show", "-s", "--format=%cs", "HEAD", check=False)
+    head_date = _extract_date(head_date_proc.stdout, "1970-01-01")
+
+    pages_at_head: dict[tuple[str, str], str] = {}
+    if head_sha is not None:
+        head_tree_proc = _git_text(root, "ls-tree", "-r", "--name-only", head_sha, check=False)
+        if head_tree_proc.returncode == 0:
+            for rel in head_tree_proc.stdout.splitlines():
+                if not rel or surface_map.is_under_credits_dir(rel):
+                    continue
+                matched_head = surface_map.match_page(rel)
+                if matched_head is not None:
+                    pages_at_head[(matched_head[0].surface, matched_head[1])] = rel
+
+    wm_path = _watermarks_path(batch_state_dir, repo_key or repo_slug)
+    watermarks = _load_watermarks(wm_path)
+    updated_watermarks: dict[str, int | str] = dict(watermarks)
+
+    if since_commit is not None:
+        effective_since: str | None = since_commit
+    elif (
+        only_page is None
+        and head_sha is not None
+        and isinstance(watermarks.get("last_full_sync_commit"), str)
+        and _git_is_ancestor(root, str(watermarks["last_full_sync_commit"]), head_sha)
+    ):
+        effective_since = str(watermarks["last_full_sync_commit"])
+    else:
+        effective_since = None
+
     commits = _walk_commits(root, effective_since)
+
+    # Resolve deleted and renamed pages against HEAD so backfill never emits orphaned row files (F5).
+    commit_target_map: dict[tuple[str, tuple[str, str]], tuple[str, str]] = {}
+    record_path_live: dict[str, dict[tuple[str, str], tuple[str, str]]] = {}
+    has_record_paths = any(s.record_paths for s in surface_map.surfaces)
+    live: dict[tuple[str, str], tuple[str, str]] = {key: key for key in pages_at_head}
+    for commit_sha, _cdate, _subj, _body, changes in reversed(commits):
+        touches_record_path = False
+        for status, path_a, path_b in changes:
+            if status == "D":
+                continue
+            tpath = path_b if status.startswith("R") and path_b is not None else path_a
+            matched_p = surface_map.match_page(tpath)
+            if matched_p is not None:
+                orig_key = (matched_p[0].surface, matched_p[1])
+                dest_key = live.get(orig_key)
+                if dest_key is not None:
+                    commit_target_map[(commit_sha, orig_key)] = dest_key
+            if has_record_paths and not touches_record_path:
+                for surf_c in surface_map.surfaces:
+                    if any(rule.match(tpath) for rule in surf_c.record_paths):
+                        touches_record_path = True
+                        break
+        if touches_record_path:
+            record_path_live[commit_sha] = dict(live)
+        # Step live map backward to the tree immediately before this commit.
+        next_live = dict(live)
+        for status, path_a, path_b in changes:
+            if status.startswith("R") and path_b is not None:
+                old_m = surface_map.match_page(path_a)
+                new_m = surface_map.match_page(path_b)
+                if new_m is not None:
+                    new_key = (new_m[0].surface, new_m[1])
+                    dest = live.get(new_key)
+                    next_live.pop(new_key, None)
+                    if old_m is not None and dest is not None:
+                        next_live[(old_m[0].surface, old_m[1])] = dest
+            elif status == "A":
+                add_m = surface_map.match_page(path_a)
+                if add_m is not None:
+                    next_live.pop((add_m[0].surface, add_m[1]), None)
+        live = next_live
 
     # Index local publications.jsonl for this repository.
     repo_id = repository_identity(repo_slug)
@@ -1081,7 +1296,8 @@ def sync_repo(
         return None
 
     # Track PR -> (surface, page_id, page_rel, commit_sha, page_sha) for off-Git late publication imports.
-    pages_by_pr: dict[int, list[tuple[SurfaceConfig, str, str, str, str | None]]] = {}
+    surfaces_by_name = surface_map.by_name()
+    pages_by_pr: dict[int, list[tuple[SurfaceConfig, str, str | None, str | None, str | None]]] = {}
 
     for commit_sha, commit_date, subject, body, changes in commits:
         pr_match = _PR_SUFFIX_RE.search(subject)
@@ -1095,7 +1311,12 @@ def sync_repo(
             # 1. Direct page file changes (A, M, R).
             matched_page = surface_map.match_page(target_path)
             if matched_page is not None:
-                surface, page_id = matched_page
+                orig_surface, orig_page_id = matched_page
+                final_key = commit_target_map.get((commit_sha, (orig_surface.surface, orig_page_id)))
+                if final_key is None:
+                    continue
+                final_surface_name, page_id = final_key
+                surface = surfaces_by_name[final_surface_name]
                 if only_page is None or only_page == (surface.surface, page_id):
                     page_blob = _git_blob(root, commit_sha, target_path)
                     page_sha = sha256_bytes(page_blob) if page_blob is not None else None
@@ -1121,7 +1342,32 @@ def sync_repo(
                         except record_cf_verdict.RecordError:
                             attributions = ()
 
-                        if is_add and len(attributions) > 1:
+                        # Deduplicate resolved models first so repeated trailers from one author in a squash commit stay unambiguous (F7).
+                        distinct_resolved: dict[
+                            tuple[str | None, str, str | None],
+                            tuple[str | None, dict[str, Any]],
+                        ] = {}
+                        for attr in attributions:
+                            raw_model = attr.author_models[0] if attr.author_models else None
+                            task_id = _normalize_task_id(attr.task_store_id or attr.record_task_id or attr.task_id)
+                            if raw_model is None:
+                                # Archived/missing task record: allow fallback to publications/PR comments first.
+                                unresolved_trailer_task = unresolved_trailer_task or task_id
+                                continue
+                            model, family, unknown = resolve_model_identity(raw_model, catalog=source_catalog)
+                            task_dict = _read_task_record_dict(effective_task_root, task_id) if task_id else None
+                            if task_dict is not None and task_id is not None:
+                                ev: dict[str, Any] = {
+                                    "kind": "store",
+                                    "store": "task_record",
+                                    "key": task_id,
+                                    "sha256": task_record_digest(task_dict),
+                                }
+                            else:
+                                ev = {"kind": "git", "path": target_path, "commit": commit_sha}
+                            distinct_resolved.setdefault((model, family, unknown), (task_id, ev))
+
+                        if is_add and len(distinct_resolved) > 1:
                             author_rows.append(
                                 _build_row(
                                     surface=surface.surface,
@@ -1144,24 +1390,7 @@ def sync_repo(
                                 )
                             )
                         else:
-                            for attr in attributions:
-                                raw_model = attr.author_models[0] if attr.author_models else None
-                                task_id = _normalize_task_id(attr.task_store_id or attr.record_task_id or attr.task_id)
-                                if raw_model is None:
-                                    # Archived/missing task record: allow fallback to publications/PR comments first.
-                                    unresolved_trailer_task = unresolved_trailer_task or task_id
-                                    continue
-                                model, family, unknown = resolve_model_identity(raw_model, catalog=source_catalog)
-                                task_dict = _read_task_record_dict(effective_task_root, task_id) if task_id else None
-                                if task_dict is not None and task_id is not None:
-                                    ev: dict[str, Any] = {
-                                        "kind": "store",
-                                        "store": "task_record",
-                                        "key": task_id,
-                                        "sha256": task_record_digest(task_dict),
-                                    }
-                                else:
-                                    ev = {"kind": "git", "path": target_path, "commit": commit_sha}
+                            for (model, family, unknown), (task_id, ev) in distinct_resolved.items():
                                 author_rows.append(
                                     _build_row(
                                         surface=surface.surface,
@@ -1210,9 +1439,12 @@ def sync_repo(
                                 for am in comment.get("authors") or ():
                                     pub_authors.append((am, ev_ref))
 
-                        dedup_authors: dict[str, dict[str, Any]] = {}
+                        dedup_authors: dict[tuple[str | None, str, str | None], dict[str, Any]] = {}
                         for raw_am, ev_ref in pub_authors:
-                            dedup_authors.setdefault(raw_am, ev_ref)
+                            dedup_authors.setdefault(
+                                resolve_model_identity(raw_am, catalog=source_catalog),
+                                ev_ref,
+                            )
                         if is_add and len(dedup_authors) > 1:
                             first_ev = next(iter(dedup_authors.values()))
                             author_rows.append(
@@ -1237,8 +1469,7 @@ def sync_repo(
                                 )
                             )
                         else:
-                            for raw_am, ev_ref in dedup_authors.items():
-                                model, family, unknown = resolve_model_identity(raw_am, catalog=source_catalog)
+                            for (model, family, unknown), ev_ref in dedup_authors.items():
                                 author_rows.append(
                                     _build_row(
                                         surface=surface.surface,
@@ -1355,19 +1586,25 @@ def sync_repo(
                                     page_sha256=page_sha,
                                     checked_head=checked_head,
                                     checked_sha256=checked_sha,
-                                    checked_unknown_reason="not_recorded" if checked_sha is None else None,
+                                    checked_unknown_reason=(
+                                        None
+                                        if checked_sha is not None
+                                        else ("object_unavailable" if checked_head is not None else "not_recorded")
+                                    ),
                                     evidence=item["evidence"],
                                 ),
                             )
 
             # 2. Record-path changes (e.g. receipt-only acceptance commits).
+            live_for_commit = record_path_live.get(commit_sha)
             for surface in surface_map.surfaces:
                 for rule in surface.record_paths:
                     matched_rule = rule.match(target_path)
                     if not matched_rule:
                         continue
+                    derived_rp: list[tuple[tuple[str, str], dict[str, Any]]] = []
                     if rule.resolver == "kubedojo_ledger":
-                        for key, row in _derive_kubedojo_ledger_rows(
+                        derived_rp = _derive_kubedojo_ledger_rows(
                             repo_root=root,
                             surface=surface,
                             ledger_rel=target_path,
@@ -1375,11 +1612,10 @@ def sync_repo(
                             commit_date=commit_date,
                             pr_number=pr_number,
                             catalog=source_catalog,
-                            only_page=only_page,
-                        ):
-                            queue_row(key, row)
+                            only_page=None,
+                        )
                     elif rule.resolver == "kubedojo_rebind":
-                        for key, row in _derive_kubedojo_rebind_rows(
+                        derived_rp = _derive_kubedojo_rebind_rows(
                             repo_root=root,
                             surface=surface,
                             rebind_rel=target_path,
@@ -1388,19 +1624,20 @@ def sync_repo(
                             commit_date=commit_date,
                             pr_number=pr_number,
                             catalog=source_catalog,
-                            only_page=only_page,
-                        ):
-                            queue_row(key, row)
+                            only_page=None,
+                        )
                     elif rule.resolver == "a1_lesson_state":
                         has_writer = False
                         if isinstance(matched_rule, re.Match):
                             g = matched_rule.groupdict()
                             pid = g.get("page") or (f"{g.get('slug')}/{g.get('lesson')}" if g.get("slug") and g.get("lesson") else None)
                             if pid:
-                                has_writer = any(
-                                    r["role"] == "writer" for r in parsed_by_page.get((surface.surface, pid), ())
-                                )
-                        for key, row in _derive_a1_lesson_state_rows(
+                                resolved_key = (live_for_commit.get((surface.surface, pid)) if live_for_commit is not None else (surface.surface, pid))
+                                if resolved_key is not None:
+                                    has_writer = any(
+                                        r["role"] == "writer" for r in parsed_by_page.get(resolved_key, ())
+                                    )
+                        derived_rp = _derive_a1_lesson_state_rows(
                             repo_root=root,
                             surface=surface,
                             state_rel=target_path,
@@ -1409,15 +1646,22 @@ def sync_repo(
                             commit_date=commit_date,
                             pr_number=pr_number,
                             catalog=source_catalog,
-                            only_page=only_page,
+                            only_page=None,
                             existing_has_writer=has_writer,
-                        ):
-                            queue_row(key, row)
+                        )
+                    for orig_key, row in derived_rp:
+                        dest_key = live_for_commit.get(orig_key) if live_for_commit is not None else (
+                            orig_key if orig_key in pages_at_head else None
+                        )
+                        if dest_key is None:
+                            continue
+                        if only_page is not None and only_page != dest_key:
+                            continue
+                        if dest_key != orig_key:
+                            row = dict(row, surface=dest_key[0], page=dest_key[1])
+                        queue_row(dest_key, row)
 
     # 3. Archived dispatch adapter (only on backfill or when configured surfaces exist).
-    head_sha = _git_rev_parse(root, "HEAD")
-    head_date_proc = _git_text(root, "show", "-s", "--format=%cs", "HEAD", check=False)
-    head_date = _extract_date(head_date_proc.stdout, "1970-01-01")
     if head_sha is not None:
         for surface in surface_map.surfaces:
             if surface.archive_adapter is not None:
@@ -1429,13 +1673,11 @@ def sync_repo(
                     catalog=source_catalog,
                     only_page=only_page,
                 ):
-                    queue_row(key, row)
+                    if key in pages_at_head:
+                        queue_row(key, row)
 
     # 4. Off-Git sources via host-local watermarks (findings_db and late publications.jsonl imports).
-    wm_path = _watermarks_path(batch_state_dir, repo_key or repo_slug)
-    watermarks = _load_watermarks(wm_path)
-    updated_watermarks = dict(watermarks)
-
+    head_page_set = set(pages_at_head) if head_sha is not None else None
     for surface in surface_map.surfaces:
         if surface.findings_level is None:
             continue
@@ -1450,9 +1692,10 @@ def sync_repo(
         if db_file is None:
             continue
         wm_key = f"findings_db/{level}"
-        since_seq = 0 if only_page is not None else watermarks.get(wm_key, 0)
-        existing_findings_counts = {
-            pid: sum(1 for r in rows if r["evidence"].get("store") == "findings_db")
+        raw_wm = watermarks.get(wm_key, 0)
+        since_seq = 0 if only_page is not None else (raw_wm if type(raw_wm) is int else 0)
+        existing_findings_rows = {
+            pid: rows
             for (surf_name, pid), rows in parsed_by_page.items()
             if surf_name == surface.surface
         }
@@ -1463,7 +1706,10 @@ def sync_repo(
             catalog=source_catalog,
             manifest_pins=manifest_pins or {},
             only_page=only_page,
-            existing_counts=existing_findings_counts,
+            task_root=effective_task_root,
+            batch_state_dir=batch_state_dir,
+            valid_pages=head_page_set,
+            existing_rows_by_page=existing_findings_rows,
         )
         for key, row in new_attempts:
             queue_row(key, row)
@@ -1471,27 +1717,39 @@ def sync_repo(
             updated_watermarks[wm_key] = max_seq
 
     # Late publications.jsonl imports past local line watermark.
-    ledger_wm = 0 if only_page is not None else watermarks.get("verdict_ledger", 0)
+    raw_ledger_wm = watermarks.get("verdict_ledger", 0)
+    ledger_wm = 0 if only_page is not None else (raw_ledger_wm if type(raw_ledger_wm) is int else 0)
     if len(pub_lines) > ledger_wm:
-        # Map existing PRs on disk so late imports attach even when no new Git commit landed.
-        existing_pr_pages: dict[int, list[tuple[SurfaceConfig, str, str | None, str | None]]] = {}
-        surfaces_by_name = surface_map.by_name()
+        # Combine PR targets from the current walk and pre-existing rows on disk (with page_rel for checked_sha256, F9).
+        pr_targets: dict[int, list[tuple[SurfaceConfig, str, str | None, str | None, str | None]]] = {
+            pr_num: list(items) for pr_num, items in pages_by_pr.items()
+        }
         for (surf_name, page_id), rows in parsed_by_page.items():
+            if head_page_set is not None and (surf_name, page_id) not in head_page_set:
+                continue
             surf_cfg = surfaces_by_name.get(surf_name)
             if surf_cfg is None:
                 continue
+            page_rel_head = pages_at_head.get((surf_name, page_id))
             for r in rows:
                 if isinstance(r.get("pr"), int):
-                    existing_pr_pages.setdefault(r["pr"], [])
-                    entry_tuple = (surf_cfg, page_id, r.get("commit"), r.get("page_sha256"))
-                    if entry_tuple not in existing_pr_pages[r["pr"]]:
-                        existing_pr_pages[r["pr"]].append(entry_tuple)
+                    pr_targets.setdefault(r["pr"], [])
+                    row_ev = r.get("evidence")
+                    ev_path = row_ev.get("path") if isinstance(row_ev, Mapping) and row_ev.get("kind") == "git" else None
+                    page_rel_candidate = (
+                        ev_path
+                        if isinstance(ev_path, str) and surf_cfg.page_id_for_path(ev_path) is not None
+                        else page_rel_head
+                    )
+                    entry_tuple = (surf_cfg, page_id, page_rel_candidate, r.get("commit"), r.get("page_sha256"))
+                    if entry_tuple not in pr_targets[r["pr"]]:
+                        pr_targets[r["pr"]].append(entry_tuple)
 
         for pub in pub_lines[ledger_wm:]:
             if repository_identity(pub["repository"]) != repo_id or not pub.get("reviewer_model"):
                 continue
-            targets = existing_pr_pages.get(pub["pr"], ())
-            for surf_cfg, page_id, target_commit_sha, target_page_sha in targets:
+            targets = pr_targets.get(pub["pr"], ())
+            for surf_cfg, page_id, target_page_rel, target_commit_sha, target_page_sha in targets:
                 if only_page is not None and only_page != (surf_cfg.surface, page_id):
                     continue
                 existing_rows = parsed_by_page.get((surf_cfg.surface, page_id), ())
@@ -1511,6 +1769,16 @@ def sync_repo(
                     for r in existing_rows
                     if r["role"] == "reviewer" and r.get("pr") == pub["pr"]
                 )
+                checked_sha = (
+                    resolve_checked_sha(pub["head"], target_page_rel, target_commit_sha or "", target_page_sha)
+                    if target_page_rel is not None
+                    else (target_page_sha if pub["head"] == target_commit_sha else None)
+                )
+                checked_unknown = (
+                    None
+                    if checked_sha is not None
+                    else ("object_unavailable" if target_page_rel is not None else "not_recorded")
+                )
                 queue_row(
                     (surf_cfg.surface, page_id),
                     _build_row(
@@ -1528,8 +1796,8 @@ def sync_repo(
                         row_date=_extract_date(pub.get("published_at"), head_date),
                         page_sha256=target_page_sha,
                         checked_head=pub["head"],
-                        checked_sha256=target_page_sha if pub["head"] == target_commit_sha else None,
-                        checked_unknown_reason=None if (pub["head"] == target_commit_sha and target_page_sha) else "not_recorded",
+                        checked_sha256=checked_sha,
+                        checked_unknown_reason=checked_unknown,
                         evidence={
                             "kind": "verdict",
                             "repository": pub["repository"],
@@ -1542,18 +1810,17 @@ def sync_repo(
         if only_page is None:
             updated_watermarks["verdict_ledger"] = len(pub_lines)
 
-    # 5. Recompute summary purely from all rows and write files atomically (unless dry_run).
+    # 5. Recompute summary purely from non-orphaned rows and write files atomically (unless dry_run).
     summary_rows_by_key = {
         f"{surf}/{pid}": rows
         for (surf, pid), rows in parsed_by_page.items()
-        if rows
+        if rows and (head_page_set is None or (surf, pid) in head_page_set)
     }
     expected_summary_text = format_summary_json(reduce_summary(summary_rows_by_key))
     summary_path = root / surface_map.summary_file
     current_summary_text = summary_path.read_text(encoding="utf-8") if summary_path.is_file() else None
     summary_changed = current_summary_text != expected_summary_text
 
-    surfaces_by_name = surface_map.by_name()
     rows_appended = sum(len(new_lines) for new_lines in pending_by_page.values())
     pages_updated = tuple(sorted(f"{surf}/{pid}" for surf, pid in pending_by_page))
 
@@ -1561,14 +1828,19 @@ def sync_repo(
         for (surf, pid), new_lines in sorted(pending_by_page.items()):
             row_path = root / surfaces_by_name[surf].row_file_rel(pid)
             row_path.parent.mkdir(parents=True, exist_ok=True)
-            with row_path.open("a", encoding="utf-8") as handle:
-                for line in new_lines:
-                    handle.write(line + "\n")
+            existing_text = row_path.read_text(encoding="utf-8") if row_path.is_file() else ""
+            if existing_text and not existing_text.endswith("\n"):
+                existing_text += "\n"
+            tmp_row = row_path.with_suffix(".jsonl.tmp")
+            tmp_row.write_text(existing_text + "".join(line + "\n" for line in new_lines), encoding="utf-8")
+            os.replace(tmp_row, row_path)
         if summary_changed:
             summary_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_summary = summary_path.with_suffix(".tmp")
             tmp_summary.write_text(expected_summary_text, encoding="utf-8")
             os.replace(tmp_summary, summary_path)
+        if only_page is None and since_commit is None and head_sha is not None:
+            updated_watermarks["last_full_sync_commit"] = head_sha
         if updated_watermarks != watermarks:
             _save_watermarks(wm_path, updated_watermarks)
 

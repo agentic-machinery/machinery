@@ -153,6 +153,8 @@ def test_sync_idempotent_on_fixture_product_with_all_sources(tmp_path: Path) -> 
         102: [
             {
                 "created_at": "2026-12-08T11:00:00Z",
+                "updated_at": "2026-12-08T11:00:00Z",
+                "author_association": "OWNER",
                 "html_url": f"https://github.com/{repo_slug}/pull/102#issuecomment-1001",
                 "body": (
                     "### Cross-family review\n"
@@ -165,6 +167,8 @@ def test_sync_idempotent_on_fixture_product_with_all_sources(tmp_path: Path) -> 
             },
             {
                 "created_at": "2026-12-08T12:00:00Z",
+                "updated_at": "2026-12-08T12:00:00Z",
+                "author_association": "OWNER",
                 "html_url": f"https://github.com/{repo_slug}/pull/102#issuecomment-1002",
                 "body": (
                     "### Cross-family review\n"
@@ -255,9 +259,15 @@ def test_sync_idempotent_on_fixture_product_with_all_sources(tmp_path: Path) -> 
     _git(repo, "add", str(a1v1_page.relative_to(repo)), str(arch_dir.relative_to(repo)))
     _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "archive a1-v1")
 
-    # Seed fixture A1 findings DB.
+    # Seed fixture A1 findings DB + real on-disk manifest YAML (no injected manifest_pins).
     db_file = batch_state / "review-findings" / "a1.sqlite"
-    manifest_sha = "d" * 64
+    manifest_file = batch_state / "review-receipts" / "rev-1" / "manifest.yaml"
+    manifest_file.parent.mkdir(parents=True, exist_ok=True)
+    manifest_bytes = f"kind: lesson\ninputs:\n  lesson:\n    sha256: {a1_sha}\n".encode()
+    manifest_file.write_bytes(manifest_bytes)
+    manifest_sha = sha256_bytes(manifest_bytes)
+    (batch_state / "review-receipts" / "rev-2").mkdir(parents=True, exist_ok=True)
+    (batch_state / "review-receipts" / "rev-2" / "manifest.yaml").write_bytes(manifest_bytes)
     conn = findings_db.connect(db_file)
     try:
         with findings_db.transaction(conn):
@@ -288,7 +298,6 @@ def test_sync_idempotent_on_fixture_product_with_all_sources(tmp_path: Path) -> 
         repo_slug=repo_slug,
         repo_key="kube-dojo",
         batch_state_dir=batch_state,
-        manifest_pins={manifest_sha: a1_sha},
         pr_comments_fetcher=lambda _slug, pr: fake_comments.get(pr, []),
         github_blob_fetcher=lambda _slug, ref, _path: pack_v1 if ref == earlier_head else None,
     )
@@ -340,7 +349,6 @@ def test_sync_idempotent_on_fixture_product_with_all_sources(tmp_path: Path) -> 
         repo_slug=repo_slug,
         repo_key="kube-dojo",
         batch_state_dir=batch_state,
-        manifest_pins={manifest_sha: a1_sha},
         pr_comments_fetcher=lambda _slug, pr: fake_comments.get(pr, []),
         github_blob_fetcher=lambda _slug, ref, _path: pack_v1 if ref == earlier_head else None,
     )
@@ -378,7 +386,6 @@ def test_sync_idempotent_on_fixture_product_with_all_sources(tmp_path: Path) -> 
         repo_slug=repo_slug,
         repo_key="kube-dojo",
         batch_state_dir=batch_state,
-        manifest_pins={manifest_sha: a1_sha},
         use_github=False,
     )
     assert third.commits_walked == 0
@@ -406,7 +413,7 @@ def test_recorder_publication_includes_model_fields_and_legacy_rows_stay_valid(t
     assert reason == "" and entry is not None
     assert entry["reviewer_model"] == "claude-opus-5-5"
     assert entry["reviewer_family"] == "anthropic"
-    assert entry["author_models"] == ["gemini-4-neon-high", "gpt-6.2-sol"]
+    assert entry["author_models"] == ["gemini-4-neon", "gpt-6.2-sol"]
 
     legacy = model_stats_rows.publication(
         task_id="rv-pub-legacy",
@@ -495,6 +502,8 @@ def test_sync_falls_back_to_pr_comment_author_when_trailer_task_record_missing(t
     comments = [
         {
             "created_at": "2026-12-08T10:00:00Z",
+            "updated_at": "2026-12-08T10:00:00Z",
+            "author_association": "OWNER",
             "html_url": f"https://github.com/{repo_slug}/pull/501#issuecomment-50101",
             "body": (
                 "### Cross-family review\n"
@@ -537,9 +546,27 @@ def test_github_fetchers_use_shared_client_and_fail_closed_on_rate_limit(monkeyp
                 {
                     "body": "### Cross-family review\nVERDICT: APPROVED",
                     "created_at": "2026-12-10T00:00:00Z",
+                    "updated_at": "2026-12-10T00:00:00Z",
+                    "author_association": "OWNER",
                     "html_url": "https://github.com/org/repo/pull/1#issuecomment-1",
                     "user": {"login": "should-never-be-kept"},
-                }
+                },
+                {
+                    "body": "### Cross-family review\nVERDICT: APPROVED",
+                    "created_at": "2026-12-10T00:00:00Z",
+                    "updated_at": "2026-12-10T00:00:00Z",
+                    "author_association": "NONE",
+                    "html_url": "https://github.com/org/repo/pull/1#issuecomment-2",
+                    "user": {"login": "stranger"},
+                },
+                {
+                    "body": "### Cross-family review\nVERDICT: APPROVED",
+                    "created_at": "2026-12-10T00:00:00Z",
+                    "updated_at": "2026-12-10T00:05:00Z",
+                    "author_association": "OWNER",
+                    "html_url": "https://github.com/org/repo/pull/1#issuecomment-3",
+                    "user": {"login": "edited-owner"},
+                },
             ])
             return subprocess.CompletedProcess(args, 0, payload, "")
         if "missing.yaml" in endpoint:
@@ -557,6 +584,8 @@ def test_github_fetchers_use_shared_client_and_fail_closed_on_rate_limit(monkeyp
         {
             "body": "### Cross-family review\nVERDICT: APPROVED",
             "created_at": "2026-12-10T00:00:00Z",
+            "updated_at": "2026-12-10T00:00:00Z",
+            "author_association": "OWNER",
             "html_url": "https://github.com/org/repo/pull/1#issuecomment-1",
         }
     ]
@@ -567,3 +596,426 @@ def test_github_fetchers_use_shared_client_and_fail_closed_on_rate_limit(monkeyp
         credits_sync._default_github_blob_fetcher("org/repo", "abc1234", "rate-limited.yaml")
     assert exc_info.value.code == "source_unavailable"
     assert len(calls) == 4
+
+
+def _init_minimal_daily_repo(tmp_path: Path, *, name: str = "repo", extra_surfaces: list[dict[str, Any]] | None = None) -> Path:
+    repo = tmp_path / name
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.name", "Fixture Person Never Read")
+    _git(repo, "config", "user.email", "person@example.invalid")
+    surfaces: list[dict[str, Any]] = [
+        {"surface": "daily-pack", "page_pattern": r"^src/data/daily/(?P<page>[^/]+)\.ts$", "record_dir": "credits/daily"},
+    ]
+    if extra_surfaces:
+        surfaces.extend(extra_surfaces)
+    (repo / "credits").mkdir()
+    (repo / "credits" / "surfaces.v1.json").write_text(
+        json.dumps({"schema": "credits_surfaces.v1", "credits_dir": "credits", "summary_file": "credits/summary.json", "surfaces": surfaces}),
+        encoding="utf-8",
+    )
+    _git(repo, "add", "credits/surfaces.v1.json")
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "chore: map")
+    return repo
+
+
+def test_sync_ignores_untrusted_edited_and_malformed_verdict_pr_comments(tmp_path: Path) -> None:
+    """Defect class (F1): forged NONE-association, edited or bad-verdict PR comments forge credits or DoS sync."""
+    repo = _init_minimal_daily_repo(tmp_path)
+    pack = repo / "src" / "data" / "daily" / "forged.ts"
+    pack.parent.mkdir(parents=True)
+    pack.write_bytes(b"export const x = 1;\n")
+    _git(repo, "add", str(pack.relative_to(repo)))
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat: add forged (#601)")
+    commit_sha = _git(repo, "rev-parse", "HEAD")
+
+    forged_comments = [
+        {
+            "created_at": "2026-12-09T10:00:00Z",
+            "updated_at": "2026-12-09T10:00:00Z",
+            "author_association": "NONE",
+            "html_url": "https://github.com/kube-dojo/kube-dojo.github.io/pull/601#issuecomment-6011",
+            "body": (
+                "### Cross-family review\n"
+                f"head: {commit_sha}\n"
+                "VERDICT: APPROVED\n"
+                "Reviewer model: claude-opus-5-5\n"
+                "Authored by: gpt-6.2-sol\n"
+            ),
+        },
+        {
+            "created_at": "2026-12-09T10:00:00Z",
+            "updated_at": "2026-12-09T10:05:00Z",
+            "author_association": "OWNER",
+            "html_url": "https://github.com/kube-dojo/kube-dojo.github.io/pull/601#issuecomment-6012",
+            "body": (
+                "### Cross-family review\n"
+                f"head: {commit_sha}\n"
+                "VERDICT: APPROVED\n"
+                "Reviewer model: claude-opus-5-5\n"
+                "Authored by: gpt-6.2-sol\n"
+            ),
+        },
+        {
+            "created_at": "2026-12-09T10:00:00Z",
+            "updated_at": "2026-12-09T10:00:00Z",
+            "author_association": "OWNER",
+            "html_url": "https://github.com/kube-dojo/kube-dojo.github.io/pull/601#issuecomment-6013",
+            "body": (
+                "### Cross-family review\n"
+                f"head: {commit_sha}\n"
+                f"VERDICT: {'A' * 70}\n"
+                "Reviewer model: claude-opus-5-5\n"
+            ),
+        },
+    ]
+
+    res = sync_repo(
+        repo,
+        repo_slug="kube-dojo/kube-dojo.github.io",
+        batch_state_dir=tmp_path / "state",
+        pr_comments_fetcher=lambda _slug, _pr: forged_comments,
+        github_blob_fetcher=lambda *_args: None,
+    )
+    assert res.rows_appended == 1
+    summary = json.loads((repo / "credits" / "summary.json").read_text(encoding="utf-8"))
+    assert summary["pages"]["daily-pack/forged"]["writer"] is None
+    assert summary["pages"]["daily-pack/forged"]["checkers"] == []
+    assert summary["pages"]["daily-pack/forged"]["incomplete"] is True
+    assert check_repo(repo).ok is True
+
+
+def test_sync_only_page_and_interrupted_append_do_not_skip_other_pages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (F2): --only-page or an interrupted row write advances cursor and permanently skips other pages."""
+    repo = _init_minimal_daily_repo(tmp_path)
+    state_dir = tmp_path / "state"
+    task_root = state_dir / "tasks"
+    _write_task(task_root, task_id="w-f2", agent="codex", model="gpt-6.2-sol", repository="kube-dojo/kube-dojo.github.io")
+
+    (repo / "src" / "data" / "daily").mkdir(parents=True)
+    (repo / "src" / "data" / "daily" / "one.ts").write_bytes(b"export const a = 1;\n")
+    (repo / "src" / "data" / "daily" / "two.ts").write_bytes(b"export const b = 2;\n")
+    _git(repo, "add", "src/data/daily/one.ts", "src/data/daily/two.ts")
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat: add one and two (#602)\n\nX-Agent: codex/w-f2")
+
+    # Case 1: --only-page followed by full sync must still credit page one.
+    partial = sync_repo(
+        repo,
+        repo_slug="kube-dojo/kube-dojo.github.io",
+        repo_key="kube-dojo",
+        batch_state_dir=state_dir,
+        only_page=("daily-pack", "two"),
+        use_github=False,
+    )
+    assert partial.pages_updated == ("daily-pack/two",)
+    full = sync_repo(
+        repo,
+        repo_slug="kube-dojo/kube-dojo.github.io",
+        repo_key="kube-dojo",
+        batch_state_dir=state_dir,
+        use_github=False,
+    )
+    assert full.pages_updated == ("daily-pack/one",)
+    assert check_repo(repo).ok is True
+
+    # Case 2: simulated ENOSPC while writing the second row file must not lose it on retry.
+    repo2 = _init_minimal_daily_repo(tmp_path, name="repo2")
+    state2 = tmp_path / "state2"
+    _write_task(state2 / "tasks", task_id="w-f2b", agent="codex", model="gpt-6.2-sol", repository="kube-dojo/kube-dojo.github.io")
+    (repo2 / "src" / "data" / "daily").mkdir(parents=True)
+    (repo2 / "src" / "data" / "daily" / "aaa.ts").write_bytes(b"export const a = 1;\n")
+    (repo2 / "src" / "data" / "daily" / "bbb.ts").write_bytes(b"export const b = 2;\n")
+    _git(repo2, "add", "src/data/daily/aaa.ts", "src/data/daily/bbb.ts")
+    _git(repo2, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat: add aaa and bbb (#603)\n\nX-Agent: codex/w-f2b")
+
+    real_replace = Path.write_text
+    calls = {"n": 0}
+
+    def fail_second_row(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        if self.name.endswith(".jsonl.tmp"):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError(28, "No space left on device")
+        return real_replace(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", fail_second_row)
+    with pytest.raises(OSError):
+        sync_repo(repo2, repo_slug="kube-dojo/kube-dojo.github.io", repo_key="kube-dojo", batch_state_dir=state2, use_github=False)
+    monkeypatch.undo()
+
+    retry = sync_repo(repo2, repo_slug="kube-dojo/kube-dojo.github.io", repo_key="kube-dojo", batch_state_dir=state2, use_github=False)
+    assert retry.pages_updated == ("daily-pack/bbb",)
+    summary2 = json.loads((repo2 / "credits" / "summary.json").read_text(encoding="utf-8"))
+    assert sorted(summary2["pages"]) == ["daily-pack/aaa", "daily-pack/bbb"]
+    assert check_repo(repo2).ok is True
+
+
+def test_sync_archived_dispatch_idempotent_across_moving_head(tmp_path: Path) -> None:
+    """Defect class (F3): archived_dispatch rows re-append whenever HEAD moves because commit/evidence used head_sha."""
+    repo = _init_minimal_daily_repo(
+        tmp_path,
+        extra_surfaces=[
+            {
+                "surface": "a1-v1-lesson",
+                "page_pattern": r"^site/a1-v1/(?P<page>[^/]+)\.mdx$",
+                "record_dir": "credits/a1-v1",
+                "archive_adapter": {"kind": "archived_dispatch", "path_template": "archive/{page}/dispatch"},
+            }
+        ],
+    )
+    page = repo / "site" / "a1-v1" / "greetings.mdx"
+    page.parent.mkdir(parents=True)
+    page.write_bytes(b"# Greetings\n")
+    meta = repo / "archive" / "greetings" / "dispatch" / "01-write-meta.json"
+    meta.parent.mkdir(parents=True)
+    meta.write_text(json.dumps({"phase": "write", "agent": "codex (gpt-6.2-sol)", "ok": True, "finished_at": "2026-04-01T00:00:00Z"}), encoding="utf-8")
+    _git(repo, "add", str(page.relative_to(repo)), str(meta.relative_to(repo)))
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "archive greetings")
+
+    state_dir = tmp_path / "state"
+    r1 = sync_repo(repo, repo_slug="learn-ukrainian/learn-ukrainian.github.io", repo_key="public", batch_state_dir=state_dir, use_github=False)
+    assert r1.rows_appended == 1
+    _git(repo, "add", "credits/")
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "chore: commit credits 1")
+
+    r2 = sync_repo(repo, repo_slug="learn-ukrainian/learn-ukrainian.github.io", repo_key="public", batch_state_dir=state_dir, use_github=False)
+    assert r2.rows_appended == 0
+    assert r2.summary_changed is False
+
+    # Move HEAD again with an unrelated commit and sync from scratch (no watermark).
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "docs: readme")
+    r3 = sync_repo(repo, repo_slug="learn-ukrainian/learn-ukrainian.github.io", repo_key="public", batch_state_dir=tmp_path / "fresh_state", use_github=False)
+    assert r3.rows_appended == 0
+    assert check_repo(repo).ok is True
+
+
+def test_cli_sync_resolves_findings_db_manifest_pin_and_holds_watermark_when_missing(tmp_path: Path, capsys) -> None:
+    """Defect class (F4): CLI sync never resolves findings_db manifest pins and permanently loses checkers."""
+    repo = _init_minimal_daily_repo(
+        tmp_path,
+        extra_surfaces=[
+            {
+                "surface": "a1-lesson",
+                "page_pattern": r"^site/a1/(?P<page>[^/]+/[0-9]+)\.mdx$",
+                "record_dir": "credits/a1",
+                "findings_level": "a1",
+            }
+        ],
+    )
+    lesson = repo / "site" / "a1" / "intro" / "1.mdx"
+    lesson.parent.mkdir(parents=True)
+    lesson_bytes = b"# Intro 1\n"
+    lesson_sha = sha256_bytes(lesson_bytes)
+    lesson.write_bytes(lesson_bytes)
+    _git(repo, "add", str(lesson.relative_to(repo)))
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat: intro lesson")
+
+    state_dir = tmp_path / "batch_state"
+    db_file = state_dir / "review-findings" / "a1.sqlite"
+    manifest_path = tmp_path / "manifests" / "att-1.yaml"
+    manifest_bytes = f"kind: lesson\ninputs:\n  lesson:\n    sha256: {lesson_sha}\n".encode()
+    manifest_sha = sha256_bytes(manifest_bytes)
+    task_root = state_dir / "tasks"
+    task_root.mkdir(parents=True, exist_ok=True)
+    (task_root / "a1-rev-cli.json").write_text(
+        json.dumps({"task_id": "a1-rev-cli", "options": {"review_attempt": str(manifest_path)}}),
+        encoding="utf-8",
+    )
+
+    conn = findings_db.connect(db_file)
+    try:
+        with findings_db.transaction(conn):
+            findings_db.insert_attempt(
+                conn,
+                {
+                    "review_id": "rev-cli",
+                    "attempt_id": "att-1",
+                    "kind": "lesson",
+                    "level": "a1",
+                    "slug": "intro",
+                    "lesson_n": 1,
+                    "manifest_sha256": manifest_sha,
+                    "reviewer_model": "claude-opus-5-5",
+                    "reviewer_family": "anthropic",
+                    "harness": "claude",
+                    "verdict": "APPROVE",
+                    "validated_at": "2026-12-09T12:00:00Z",
+                    "task_id": "a1-rev-cli",
+                },
+            )
+    finally:
+        conn.close()
+
+    # Run 1 through CLI main(): manifest missing -> manifest_unavailable and watermark stays at 0.
+    rc1 = credits_cli_main(["sync", "--repo", "public", "--repo-root", str(repo), "--batch-state", str(state_dir), "--no-github"])
+    assert rc1 == 0
+    capsys.readouterr()
+    rows1 = [json.loads(line) for line in (repo / "credits" / "a1" / "intro" / "1.jsonl").read_text().splitlines()]
+    ver1 = [r for r in rows1 if r["role"] == "verifier"]
+    assert len(ver1) == 1 and ver1[0]["checked_unknown_reason"] == "manifest_unavailable"
+    wm1 = json.loads((state_dir / "credits" / "public.watermarks.json").read_text(encoding="utf-8"))
+    assert wm1["findings_db/a1"] == 0
+
+    # Run 2 while manifest is STILL missing -> must stay idempotent (0 rows appended).
+    rc2 = credits_cli_main(["sync", "--repo", "public", "--repo-root", str(repo), "--batch-state", str(state_dir), "--no-github"])
+    assert rc2 == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["rows_appended"] == 0
+
+    # Now restore the manifest file on disk; Run 3 through CLI main() resolves inputs.lesson.sha256 and advances watermark!
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_bytes(manifest_bytes)
+    rc3 = credits_cli_main(["sync", "--repo", "public", "--repo-root", str(repo), "--batch-state", str(state_dir), "--no-github"])
+    assert rc3 == 0
+    capsys.readouterr()
+    summary = json.loads((repo / "credits" / "summary.json").read_text(encoding="utf-8"))
+    assert summary["pages"]["a1-lesson/intro/1"]["checkers"] == ["claude-opus-5-5"]
+    wm3 = json.loads((state_dir / "credits" / "public.watermarks.json").read_text(encoding="utf-8"))
+    assert wm3["findings_db/a1"] == 1
+    assert check_repo(repo).ok is True
+
+
+def test_sync_backfill_over_deleted_and_renamed_pages_passes_check(tmp_path: Path) -> None:
+    """Defect class (F5): backfill writes orphaned row files for deleted/renamed pages and loses renamed page's writer."""
+    repo = _init_minimal_daily_repo(tmp_path)
+    state_dir = tmp_path / "state"
+    _write_task(state_dir / "tasks", task_id="w-f5", agent="codex", model="gpt-6.2-sol", repository="kube-dojo/kube-dojo.github.io")
+    _write_task(state_dir / "tasks", task_id="r-f5", agent="claude", model="claude-opus-5-5", repository="kube-dojo/kube-dojo.github.io")
+
+    daily = repo / "src" / "data" / "daily"
+    daily.mkdir(parents=True)
+    for stem in ("one", "old", "ren"):
+        (daily / f"{stem}.ts").write_bytes(f"export const {stem} = 1;\n".encode())
+    _git(repo, "add", "src/data/daily/")
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat: add one, old, ren (#605)\n\nX-Agent: codex/w-f5")
+
+    _git(repo, "rm", "-q", "src/data/daily/old.ts")
+    _git(repo, "mv", "src/data/daily/ren.ts", "src/data/daily/new.ts")
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "refactor: drop old and rename ren (#606)\n\nX-Agent: claude/r-f5")
+
+    sync_repo(repo, repo_slug="kube-dojo/kube-dojo.github.io", repo_key="kube-dojo", batch_state_dir=state_dir, use_github=False)
+    assert not (repo / "credits" / "daily" / "old.jsonl").exists()
+    assert not (repo / "credits" / "daily" / "ren.jsonl").exists()
+    assert (repo / "credits" / "daily" / "new.jsonl").is_file()
+
+    summary = json.loads((repo / "credits" / "summary.json").read_text(encoding="utf-8"))
+    assert sorted(summary["pages"]) == ["daily-pack/new", "daily-pack/one"]
+    assert summary["pages"]["daily-pack/new"]["writer"] == "gpt-6.2-sol"
+    assert summary["pages"]["daily-pack/new"]["revisers"] == ["claude-opus-5-5"]
+    chk = check_repo(repo)
+    assert chk.ok is True, chk.errors
+
+
+def test_publication_of_normalizes_context_suffixed_author_model_and_never_drops_verdict() -> None:
+    """Defect class (F6): context-suffixed author model like claude-opus-5-5[1m] causes publication_of to return None."""
+    head_sha = "b" * 40
+    body = record_cf_verdict.build_comment(
+        sha=head_sha,
+        task_id="rv-ctx-1",
+        started="2026-12-09T10:00:00.000000+00:00",
+        verdict="CHANGES_REQUESTED",
+        model="gpt-6.2-sol",
+        family="openai",
+        reply="needs fix",
+        author_models=("claude-opus-5-5[1m]",),
+        effort="high",
+    )
+    comment = {"created_at": "2026-12-09T10:05:00Z", "body": body}
+    entry, reason = record_cf_verdict.publication_of("agentic-machinery/machinery", 999, comment)
+    assert entry is not None, reason
+    assert entry["author_models"] == ["claude-opus-5-5"]
+    assert entry["reviewer_model"] == "gpt-6.2-sol"
+
+    # Unnormalizable author token must omit author_models rather than dropping the publication entry!
+    bad_body = record_cf_verdict.build_comment(
+        sha=head_sha,
+        task_id="rv-ctx-2",
+        started="2026-12-09T10:00:00.000000+00:00",
+        verdict="CHANGES_REQUESTED",
+        model="gpt-6.2-sol",
+        family="openai",
+        reply="needs fix",
+        author_models=("custom-model[200k]",),
+        effort="high",
+    )
+    bad_comment = {"created_at": "2026-12-09T10:05:00Z", "body": bad_body}
+    entry2, reason2 = record_cf_verdict.publication_of("agentic-machinery/machinery", 999, bad_comment)
+    assert entry2 is not None, reason2
+    assert "author_models" not in entry2
+
+
+def test_sync_squash_commit_with_repeated_same_author_trailer_preserves_writer(tmp_path: Path) -> None:
+    """Defect class (F7): squash commit repeating the same X-Agent trailer falsely triggers ambiguous_record."""
+    repo = _init_minimal_daily_repo(tmp_path)
+    state_dir = tmp_path / "state"
+    _write_task(state_dir / "tasks", task_id="w-sq", agent="codex", model="gpt-6.2-sol", repository="kube-dojo/kube-dojo.github.io")
+
+    pack = repo / "src" / "data" / "daily" / "squashed.ts"
+    pack.parent.mkdir(parents=True)
+    pack.write_bytes(b"export const sq = 1;\n")
+    _git(repo, "add", str(pack.relative_to(repo)))
+    _git(
+        repo,
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        "feat: squashed (#607)\n\n* commit 1\nX-Agent: codex/w-sq\n\n* commit 2\nX-Agent: codex/w-sq",
+    )
+
+    sync_repo(repo, repo_slug="kube-dojo/kube-dojo.github.io", repo_key="kube-dojo", batch_state_dir=state_dir, use_github=False)
+    summary = json.loads((repo / "credits" / "summary.json").read_text(encoding="utf-8"))
+    assert summary["pages"]["daily-pack/squashed"]["writer"] == "gpt-6.2-sol"
+    assert summary["pages"]["daily-pack/squashed"]["incomplete"] is False
+
+
+def test_sync_late_publication_import_resolves_checked_sha256_at_pr_head(tmp_path: Path) -> None:
+    """Defect class (F9): late publications.jsonl import leaves checked_sha256 null when PR head differs from squash SHA."""
+    repo = _init_minimal_daily_repo(tmp_path)
+    state_dir = tmp_path / "state"
+    _write_task(state_dir / "tasks", task_id="w-f9", agent="codex", model="gpt-6.2-sol", repository="kube-dojo/kube-dojo.github.io")
+
+    pack = repo / "src" / "data" / "daily" / "late.ts"
+    pack.parent.mkdir(parents=True)
+    pack_bytes = b"export const late = 1;\n"
+    pack.write_bytes(pack_bytes)
+    _git(repo, "add", str(pack.relative_to(repo)))
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat: add late (#609)\n\nX-Agent: codex/w-f9")
+
+    # Initial sync before publication exists.
+    sync_repo(repo, repo_slug="kube-dojo/kube-dojo.github.io", repo_key="kube-dojo", batch_state_dir=state_dir, use_github=False)
+
+    # Late publication recorded with the PR head SHA (distinct from squash commit SHA).
+    pr_head = "f" * 40
+    model_stats_rows.record_publications(
+        state_dir,
+        [
+            model_stats_rows.publication(
+                task_id="rv-late-1",
+                repository="kube-dojo/kube-dojo.github.io",
+                pr=609,
+                head=pr_head,
+                verdict="APPROVED",
+                published_at="2026-12-09T14:00:00Z",
+                reviewer_model="claude-opus-5-5",
+                reviewer_family="anthropic",
+                author_models=["gpt-6.2-sol"],
+            )
+        ],
+    )
+
+    res = sync_repo(
+        repo,
+        repo_slug="kube-dojo/kube-dojo.github.io",
+        repo_key="kube-dojo",
+        batch_state_dir=state_dir,
+        pr_comments_fetcher=lambda _slug, _pr: [],
+        github_blob_fetcher=lambda _slug, ref, _rel: pack_bytes if ref == pr_head else None,
+    )
+    assert res.rows_appended == 1
+    summary = json.loads((repo / "credits" / "summary.json").read_text(encoding="utf-8"))
+    assert summary["pages"]["daily-pack/late"]["checkers"] == ["claude-opus-5-5"]
+    assert check_repo(repo).ok is True

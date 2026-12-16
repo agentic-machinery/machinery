@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 
 from lu_machinery.api.monitor_context import MonitorContext, get_ctx
 from lu_machinery.common import json_depth
+from lu_machinery.credits.check import list_checkout_files
 from lu_machinery.credits.schema import (
     CreditsError,
     SurfaceMap,
@@ -84,19 +85,25 @@ def _resolve_repo_checkout(fleet_repo: FleetRepo, ctx: MonitorContext) -> Path |
 
 
 def _checkout_page_paths(checkout: Path, surface_map: SurfaceMap) -> dict[tuple[str, str], Path]:
-    """Map ``(surface, page_id)`` to the checkout's current page file path."""
-    resolved_root = checkout.resolve()
+    """Map ``(surface, page_id)`` to the checkout's current page file path using ``git ls-files``."""
     out: dict[tuple[str, str], Path] = {}
-    for path in sorted(resolved_root.rglob("*")):
-        if ".git" in path.parts or not path.is_file() or path.is_symlink():
-            continue
-        rel = path.relative_to(resolved_root).as_posix()
+    for rel in list_checkout_files(checkout, include_untracked=False):
         if surface_map.is_under_credits_dir(rel):
             continue
         matched = surface_map.match_page(rel)
         if matched is not None:
-            out[(matched[0].surface, matched[1])] = path
+            safe = _safe_child_file(checkout, rel)
+            if safe is not None:
+                out[(matched[0].surface, matched[1])] = safe
     return out
+
+
+def _resolve_single_page_path(checkout: Path, surface_cfg: Any, page_id: str) -> Path | None:
+    """Resolve one page's file path inside *checkout* without walking unrelated surfaces."""
+    for rel in list_checkout_files(checkout, include_untracked=False):
+        if surface_cfg.page_id_for_path(rel) == page_id:
+            return _safe_child_file(checkout, rel)
+    return None
 
 
 def _resolve_store_evidence(evidence: Mapping[str, Any], *, batch_state_dir: Path) -> dict[str, Any]:
@@ -230,9 +237,8 @@ def get_credits(
     except (CreditsError, OSError, ValueError, RecursionError):
         return _json_error(422, "summary_invalid", repo=fleet_repo.github)
 
-    page_paths = _checkout_page_paths(checkout, surface_map)
-
     if page is None:
+        page_paths = _checkout_page_paths(checkout, surface_map)
         surfaces_out: dict[str, dict[str, int]] = {}
         pages_map = summary["pages"]
         for surface in surface_map.surfaces:
@@ -308,7 +314,7 @@ def get_credits(
         return _json_error(422, "credits_row_invalid", repo=fleet_repo.github)
 
     summary_entry = summary["pages"].get(page)
-    page_file = page_paths.get((surface_name, page_id))
+    page_file = _resolve_single_page_path(checkout, surface_cfg, page_id)
     is_stale = True
     if page_file is not None and isinstance(summary_entry, Mapping) and summary_entry.get("page_sha256"):
         try:

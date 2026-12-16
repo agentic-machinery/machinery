@@ -274,3 +274,38 @@ def test_credits_api_serves_counts_page_rows_store_resolution_and_refusals(tmp_p
     bad_page = client.get("/api/credits", params={"repo": "kube-dojo", "page": "daily-pack/../summary"})
     assert bad_page.status_code == 400
     assert bad_page.json()["error"] == "invalid_page"
+
+
+def test_list_checkout_files_uses_git_ls_files_ignoring_worktrees_and_node_modules(tmp_path: Path) -> None:
+    """Defect class (F8): rglob("*") walks .worktrees and node_modules on every Monitor read or offline check."""
+    import subprocess
+
+    from lu_machinery.common.git_context import sanitized_git_env
+    from lu_machinery.credits.check import list_checkout_files
+
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True, env=sanitized_git_env(), timeout=30)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Fixture"], check=True, env=sanitized_git_env(), timeout=30)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "f@example.invalid"], check=True, env=sanitized_git_env(), timeout=30)
+    (repo / ".gitignore").write_text(".worktrees/\nnode_modules/\n", encoding="utf-8")
+    (repo / "src" / "data" / "daily").mkdir(parents=True)
+    (repo / "src" / "data" / "daily" / "tracked.ts").write_text("export const x = 1;\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", ".gitignore", "src/data/daily/tracked.ts"], check=True, env=sanitized_git_env(), timeout=30)
+    subprocess.run(["git", "-C", str(repo), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], check=True, env=sanitized_git_env(), timeout=30)
+
+    # Ignored heavy directories that would slow down rglob("*").
+    wt = repo / ".worktrees" / "dispatch" / "worker" / "src" / "data" / "daily"
+    wt.mkdir(parents=True)
+    (wt / "copy.ts").write_text("x", encoding="utf-8")
+    nm = repo / "node_modules" / "pkg"
+    nm.mkdir(parents=True)
+    (nm / "index.js").write_text("x", encoding="utf-8")
+
+    tracked_only = list_checkout_files(repo, include_untracked=False)
+    assert "src/data/daily/tracked.ts" in tracked_only
+    assert not any(p.startswith((".worktrees/", "node_modules/")) for p in tracked_only)
+
+    with_untracked = list_checkout_files(repo, include_untracked=True)
+    assert "src/data/daily/tracked.ts" in with_untracked
+    assert not any(p.startswith((".worktrees/", "node_modules/")) for p in with_untracked)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -63,15 +64,48 @@ def _git_read_text(repo_root: Path, rev: str, rel_path: str) -> str | None:
     return proc.stdout
 
 
-def _worktree_files(repo_root: Path) -> list[str]:
-    files: list[str] = []
+_IGNORED_WALK_DIRS = frozenset({".git", ".worktrees", "node_modules", ".venv", "__pycache__", "dist", "build"})
+
+
+def list_checkout_files(repo_root: Path, *, include_untracked: bool = True) -> list[str]:
+    """List repo-relative regular non-symlink files via ``git ls-files`` (pruned walk fallback outside Git)."""
     root = repo_root.resolve()
-    for path in sorted(root.rglob("*")):
-        if ".git" in path.parts:
-            continue
-        if path.is_file() and not path.is_symlink():
-            files.append(path.relative_to(root).as_posix())
-    return files
+    args = ["ls-files", "-z", "--cached"]
+    if include_untracked:
+        args.extend(["--others", "--exclude-standard"])
+    try:
+        proc = _git(root, *args, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        proc = None
+    if proc is not None and proc.returncode == 0:
+        files: list[str] = []
+        for rel in sorted(set(proc.stdout.split("\x00"))):
+            if not rel:
+                continue
+            candidate = root / rel
+            if candidate.is_symlink():
+                continue
+            try:
+                resolved = candidate.resolve()
+            except (OSError, RuntimeError):
+                continue
+            if resolved.is_relative_to(root) and resolved.is_file():
+                files.append(rel)
+        return files
+
+    fallback: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_WALK_DIRS and not (Path(dirpath) / d).is_symlink())
+        for filename in sorted(filenames):
+            path = Path(dirpath) / filename
+            if path.is_symlink() or not path.is_file():
+                continue
+            fallback.append(path.relative_to(root).as_posix())
+    return fallback
+
+
+def _worktree_files(repo_root: Path) -> list[str]:
+    return list_checkout_files(repo_root, include_untracked=True)
 
 
 def _read_text(repo_root: Path, rev: str | None, rel_path: str) -> str | None:
