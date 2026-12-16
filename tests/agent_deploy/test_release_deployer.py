@@ -17,8 +17,10 @@ from pathlib import Path
 
 import pytest
 
+from lu_machinery import host_context
 from lu_machinery.agent_deploy import plan
 from lu_machinery.agent_deploy.__main__ import main
+from lu_machinery.agent_runtime.agy_hook_config import check_hook_config
 from tests.host_context.conftest import host_layout as host_layout
 
 CORE = b"# Fleet core\n"
@@ -1013,6 +1015,97 @@ def test_installed_deploy_outputs_verified_by_check_are_not_untracked_inputs(dep
     manifest, error = gate_verdict(gate, deployed)
     assert error is None
     assert manifest == hashlib.sha256((deployed / plan.STATE).read_bytes()).hexdigest()
+
+
+def test_pinned_push_verifies_stable_hooks_and_refuses_real_drift(deployed, host_layout, tmp_path, monkeypatch):
+    """A release switch must neither strand a worker's push nor excuse a rewritten native command."""
+    old = tmp_path / "99.1.0-aaaaaaaaaaaa"
+    host_layout.python.parent.parent.rename(old)
+    pointer = tmp_path / "current"
+    pointer.symlink_to(old)
+    entry = pointer / "bin/python"
+    host_layout.data["runtime"]["python"] = str(entry)
+    host_layout.data["products"]["public"]["python"] = str(entry)
+    host_layout.write()
+    host = {**host_layout.env, "HOME": str(tmp_path), "PATH": os.defpath, "LU_PYTHON": str(entry),
+            "LU_STATE_ROOT": host_layout.data["state_root"]}
+    monkeypatch.setattr(os, "environ", host)
+    monkeypatch.setattr(sys, "executable", str(entry))
+    gate = load_gate(monkeypatch)
+    workspace = Path(host_layout.data["cto"]["workspace"])
+    claude = "agents_extensions/claude/settings.json"
+    write(workspace, claude, (deployed / claude).read_bytes())
+    sources = {"claude": {"path": "agents_extensions/claude", "required": True}}
+    descriptor(workspace, providers=["claude", "codex"], codex_cto=True, sources=sources, preserve=[])
+    deploy_cli(workspace, "--workspace")
+
+    events = {}
+    for requirement in release_inventory()["required_hooks"]["codex"][".codex/hooks.json"]:
+        events.setdefault(requirement["path"][-1], []).append({**requirement["group"], "hooks": requirement["hooks"]})
+    write(deployed, "agents_extensions/codex/hooks.json", json.dumps({"hooks": events}))
+    guard = {"type": "command", "command": "lu-machinery-hook-v2 agy-secret-print", "timeout": 10}
+    write(deployed, "agents_extensions/agy/hooks.json", json.dumps({
+        "shell-secret-print-guard": {"PreToolUse": [{"matcher": "run_command", "hooks": [guard]}]},
+    }))
+    for provider in ("codex", "agy"):
+        sources[provider] = {"path": f"agents_extensions/{provider}", "required": True}
+    descriptor(deployed, sources=sources, preserve=[])
+    commit_all(deployed, "enable all three providers")
+    deploy_cli(deployed)
+    settings = [deployed / name for name in (".claude/settings.json", ".codex/hooks.json", ".agents/hooks.json")]
+    assert all(str(entry) in path.read_text() for path in settings)
+    manifest = hashlib.sha256((deployed / plan.STATE).read_bytes()).hexdigest()
+    assert gate_verdict(gate, deployed) == (manifest, None)
+
+    # A read-only sandbox has a state projection, never registration authority.
+    state = host_context.project_sandbox_state(tmp_path, env=host)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=deployed, env=host, text=True, timeout=10).strip()
+    for root, options in ((deployed, []), (deployed, ["--check"]), (deployed, ["--check", "--inputs-commit", head]),
+                          (workspace, ["--workspace", "--check"])):
+        result = subprocess.run(
+            [sys.executable, "-I", "-m", "lu_machinery.agent_deploy", "--project-root", str(root), *options],
+            env={**host, "LU_HOST_CONTEXT": str(state.path)}, capture_output=True, text=True, check=False, timeout=60,
+        )
+        assert result.returncode == 2 and "requires a full host binding" in result.stderr, result.stderr
+
+    worker = {**host, "LEARN_UKRAINIAN_DISPATCH_AGENT": "codex", "LEARN_UKRAINIAN_DISPATCH_TASK_ID": "push",
+              "LU_TASK_SCRATCH": str(tmp_path)}
+    host_context.project_worker_hook_context(worker)
+
+    def check_worker():
+        monkeypatch.setattr(os, "environ", worker)
+        monkeypatch.setattr(sys, "executable", str(entry))
+        child = host_context.worker_hook_environment()
+        assert child["LU_PYTHON"] == str(old / "bin/python")
+        monkeypatch.setattr(os, "environ", child)
+        monkeypatch.setattr(sys, "executable", child["LU_PYTHON"])
+        actual, error = gate_verdict(gate, deployed)
+        assert error is None, error.detail
+        assert actual == manifest
+        deploy_cli(deployed, "--check")
+        deploy_cli(workspace, "--workspace", "--check")
+        assert check_hook_config((settings[2],)).passed
+        return child
+
+    check_worker()
+    new = tmp_path / "99.2.0-bbbbbbbbbbbb"
+    shutil.copytree(old, new, symlinks=True)
+    pointer.unlink()
+    pointer.symlink_to(new)
+    host_layout.data["runtime"].update(lu_machinery="99.2.0", wheel_sha256="b" * 64)
+    host_layout.write()
+    child = check_worker()
+    deploy_cli(deployed)
+    assert hashlib.sha256((deployed / plan.STATE).read_bytes()).hexdigest() == manifest
+    for path, replacement in ((settings[0], str(old / "bin/python")), (settings[2], "other-command")):
+        original = path.read_text()
+        path.write_text(original.replace(str(entry), replacement))
+        for env in (host, child):
+            monkeypatch.setattr(os, "environ", env)
+            monkeypatch.setattr(sys, "executable", env["LU_PYTHON"])
+            _, error = gate_verdict(gate, deployed)
+            assert error.reason == "untracked_inputs" and f"output drift: {path.relative_to(deployed)}" in error.detail
+        path.write_text(original)
 
 
 @pytest.mark.parametrize("change", ["product-copy", "source-committed-after-deploy",

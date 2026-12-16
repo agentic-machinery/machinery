@@ -68,6 +68,8 @@ class Runtime:
     python: Path
     lu_machinery: str
     wheel_sha256: str
+    # Only a worker projection carries the original, unresolved hook entry.
+    registration_python: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -340,6 +342,8 @@ def _parse(raw: Any) -> HostContext:
             _path(runtime["python"], "runtime.python"),
             _text(runtime["lu_machinery"], "runtime.lu_machinery"),
             _digest(runtime["wheel_sha256"], "runtime.wheel_sha256"),
+            _path(runtime["registration_python"], "runtime.registration_python")
+            if "registration_python" in runtime else None,
         ),
         repos=MappingProxyType(repos),
         products=MappingProxyType(products),
@@ -635,11 +639,25 @@ def load_host_context(
 
 
 def hook_interpreter() -> Path:
-    """Return the interpreter from the full host binding for hook registration."""
+    """Render the host entry even when the deploy check runs on an admitted release."""
     context = load_host_context(role="state")
     if isinstance(context, SandboxStateContext):
         raise HostContextError("invalid_role", "hook registration requires a full host binding")
-    return context.runtime.python
+    env = os.environ
+    projected = _HOOK_CONTEXT in env and env.get(CONTEXT_ENV) == env[_HOOK_CONTEXT]
+    if not projected:
+        if context.runtime.registration_python is not None:
+            raise HostContextError("untrusted_context", "only a worker hook projection can carry a registration entry")
+        return context.runtime.python
+    if context.runtime.registration_python is None:
+        raise HostContextError("untrusted_context", "worker hook registration entry is missing")
+    # A digest alone cannot authorize a different command. Recheck the admitted
+    # entry against the original binding, including after a runtime switch.
+    _worker_hook_path(env)
+    source, override = _original_hook_binding(env)
+    live = _parse(_read(source, env, override=override))
+    _check_worker_binding(live, context)
+    return live.runtime.python
 
 
 def project_worker_hook_context(env: dict[str, str]) -> None:
@@ -662,6 +680,7 @@ def project_worker_hook_context(env: dict[str, str]) -> None:
     _check_python(pinned, context.runtime.lu_machinery)
     if pinned == python:
         return
+    raw["runtime"]["registration_python"] = str(python)
     raw["runtime"]["python"] = str(pinned)
     content = json.dumps(raw, ensure_ascii=False, separators=(",", ":")).encode()
     if len(content) > _MAX_BYTES:
@@ -696,39 +715,57 @@ def _check_hook_release(entry: Path, pinned: Runtime) -> None:
         raise HostContextError("untrusted_context", "hook interpreter is outside the bound releases")
 
 
+def _worker_hook_path(env: Mapping[str, str]) -> Path:
+    if (env.get("LEARN_UKRAINIAN_DISPATCH_AGENT") not in {"agy", "claude", "codex"}
+            or not env.get("LEARN_UKRAINIAN_DISPATCH_TASK_ID")):
+        raise HostContextError("untrusted_context", "worker hook binding requires a dispatched worker")
+    path = _path(env.get(_HOOK_CONTEXT), _HOOK_CONTEXT)
+    if path.parent != _path(env.get("LU_TASK_SCRATCH"), "LU_TASK_SCRATCH"):
+        raise HostContextError("untrusted_context", "Worker hook binding is outside task scratch")
+    return path
+
+
+def _original_hook_binding(env: Mapping[str, str]) -> tuple[Path, bool]:
+    if _HOOK_ORIGIN not in env:
+        raise HostContextError("untrusted_context", "hook entry must start with the host binding")
+    original = env[_HOOK_ORIGIN]
+    source, override = (_path(original, _HOOK_ORIGIN), True) if original else (DEFAULT_PATH, False)
+    if str(source) == env[_HOOK_CONTEXT]:
+        raise HostContextError("untrusted_context", "hook projection cannot be the original binding")
+    return source, override
+
+
+def _check_worker_binding(live: HostContext, pinned: HostContext) -> None:
+    # Older projections lack the registration entry. They still need to run
+    # their admitted hooks when a newer bootstrap takes over.
+    registration = pinned.runtime.registration_python
+    if (replace(pinned, runtime=live.runtime) != live
+            or (registration is not None and registration != live.runtime.python)):
+        raise HostContextError("interpreter_binding_mismatch", "Worker hook host binding changed since admission")
+    _check_hook_release(live.runtime.python, pinned.runtime)
+
+
 def worker_hook_environment() -> dict[str, str] | None:
     """Check the deployed entry and the admission snapshot before switching to the pinned release."""
     env = os.environ.copy()
     if _HOOK_CONTEXT not in env and _HOOK_DIGEST not in env:
         return None
-    if (env.get("LEARN_UKRAINIAN_DISPATCH_AGENT") not in {"agy", "claude", "codex"}
-            or not env.get("LEARN_UKRAINIAN_DISPATCH_TASK_ID")):
-        raise HostContextError("untrusted_context", "worker hook binding requires a dispatched worker")
+    path = _worker_hook_path(env)
     source, override = _binding_source(env)
-    path = _path(env.get(_HOOK_CONTEXT), _HOOK_CONTEXT)
-    if path.parent != _path(env.get("LU_TASK_SCRATCH"), "LU_TASK_SCRATCH"):
-        raise HostContextError("untrusted_context", "Worker hook binding is outside task scratch")
     entry = Path(sys.executable)
     if source == path:
         # A physical child validates its projection in load_hook_context. A nested Git
         # delegator instead starts on the host pointer with its parent's exports.
         if entry.parent.resolve(strict=True) == entry.parent:
             return None
-        if _HOOK_ORIGIN not in env:
-            raise HostContextError("untrusted_context", "hook entry must start with the host binding")
-        original = env[_HOOK_ORIGIN]
-        source, override = (_path(original, _HOOK_ORIGIN), True) if original else (DEFAULT_PATH, False)
-        if source == path:
-            raise HostContextError("untrusted_context", "hook projection cannot be the original binding")
+        source, override = _original_hook_binding(env)
         # Validate inherited aliases against the projection before restoring the entry's
         # aliases. The same host, digest and release checks below apply at every depth.
         _load_binding(_read(path, env, override=True), env)
         env.update(LU_PYTHON=str(entry), LEARN_UKRAINIAN_PYTHON=str(entry))
     live, _ = _load_binding(_read(source, env, override=override), env, running_python=entry)
     pinned = _parse(_read(path, env, override=True))
-    if replace(pinned, runtime=live.runtime) != live:
-        raise HostContextError("interpreter_binding_mismatch", "Worker hook host binding changed since admission")
-    _check_hook_release(live.runtime.python, pinned.runtime)
+    _check_worker_binding(live, pinned)
     python = str(pinned.runtime.python)
     env[_HOOK_ORIGIN] = str(source) if override else ""
     env[CONTEXT_ENV] = str(path)
