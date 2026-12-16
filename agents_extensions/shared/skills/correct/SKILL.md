@@ -5,34 +5,28 @@ description: Make a targeted correction to an identified defect or repeated mist
 
 # Correct
 
-Correct the reported behaviour with the smallest adequate change. This skill
-authorizes no unrelated edits or expansion of the task's owned paths.
+Fix the mistake, then make it hard to repeat. Stay within the owned paths; a reviewer returns the finding and
+its reproduction to the author instead.
 
-1. Identify the defect, affected acceptance criterion, reproducible input and
-   expected result. For a repeated mistake, inspect relevant commits or findings
-   to establish the common cause; do not mine unrelated or private history.
-2. Confirm the authoring worker and owned paths. Reviewers remain read-only:
-   return the finding and reproduction to the owner. Preserve other workers'
-   changes. Scope conflicts or a required new architecture or policy decision
-   go to the accountable driver for the applicable approval, before that work.
-3. Fix the root cause using existing supported patterns. Prefer an existing
-   ownership boundary, type constraint or actionable lint over another prose
-   warning when it prevents the defect within approved scope. Do not weaken or
-   delete tests, rewrite agent rules, or start a broad refactor to silence it.
-4. **Prove it works:** exercise observable behaviour against the acceptance
-   criteria. Run a regression test or reproduction that detects the original
-   failure, then the corrected case and affected consumer tests. For a new
-   guard, demonstrate rejection of the bad input and acceptance of valid input.
-   Record the exact commands, revision, results and remaining unverified cases.
-   Compilation or a clean diff alone does not prove the correction.
-5. Inspect the final diff for scope and preserve the independent exact-head
-   cross-family review and current-head CI gates in
-   `agents_extensions/shared/rules/workflow.md`. A changed head needs fresh gates;
-   this skill neither approves nor lands work. Escalate unresolved material
-   findings through the driver under the repository's stopping policy.
+1. **Name the mistake** with a reproducible input and the expected result. Search recent commits, reverts and
+   review findings for the same cause. Twice is a repeat, and so is breaking a rule that was already written
+   down.
+2. **Fix this case** at its root cause, with the smallest change. Never weaken a test or a rule to silence it.
+3. **Turn a repeat into a check**, at the highest level that works:
+   1. remove the chance: one owner for the state, one supported way, one list instead of two kept in sync;
+   2. a type or schema that cannot hold the bad value;
+   3. a lint or CI check whose message names what to use instead. If the pattern is already common, fail only
+      new uses;
+   4. a test of the behaviour;
+   5. a sentence in a rule or skill, only for a judgement call. Nothing fails when an agent skips it.
 
-Return the cause, changed paths, acceptance-criterion test evidence and any
-residual with its owner. Distinguish a pushed correction from verified delivery.
+   A single slip gets the fix and no new gate
+   ([policy §5](../review-loop/references/policy.md#5-recovery-over-gates)). A check outside your paths, or new
+   policy, goes to the CTO as a proposal with its evidence.
+4. **Prove both.** The original failure now passes. The new check rejects the real past mistake and accepts valid
+   input. Give commands, revision and output.
 
-Adapted from pstack. Source provenance and license (repository-relative):
-`agents_extensions/shared/skills/pstack-provenance.md`.
+Report each mistake with its evidence, the level you chose, why a higher one did not work, and the residual's
+owner. This skill approves and lands nothing.
+
+[Credit](../pstack-provenance.md).

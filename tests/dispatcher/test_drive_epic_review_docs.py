@@ -36,15 +36,10 @@ REPO_ROOT = REFERENCE.parents[5]
 HEAD = "a" * 40
 NONCE = "run-nonce-fixture"
 
-# Delivery recipes. A target checkout's .venv is not the machinery runtime.
+# The two files that set PY. The delivery skills point to the first one.
 _DELIVERY_RECIPE_SITES = (
-    "agents_extensions/shared/skills/review-loop/SKILL.md",
-    "agents_extensions/shared/skills/full-send/SKILL.md",
-    "agents_extensions/shared/skills/full-stop/SKILL.md",
     "agents_extensions/shared/skills/full-send/references/delivery.md",
     "agents_extensions/shared/skills/drive-epic/references/review-merge-cleanup.md",
-    "agents_extensions/shared/skills/takeover/SKILL.md",
-    "agents_extensions/shared/skills/pr-comments/SKILL.md",
 )
 
 

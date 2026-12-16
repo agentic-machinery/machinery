@@ -1,88 +1,64 @@
 ---
 name: modernize
-description: Decide whether an old PR or branch still belongs on today's base and bring it up to date, or scope one bounded modernization of an area. Use when asked to modernize, refresh or rebase old work; it ends in a hand-off record for full-send or full-stop.
+description: Decide whether an old PR or branch still belongs on today's base and bring it up to date, or scope one bounded modernization. Use when asked to modernize, refresh or rebase old work, before full-send or full-stop.
 argument-hint: "<pr <number> | branch <name> | area <paths> <outcome>> [then full-send|full-stop]"
 ---
 
 # Modernize
 
-Modernize the idea, not only the branch. A clean rebase does not prove the change still
-belongs in the product, and "no conflicts" is never proof that it is current.
+Modernize the idea, not only the branch. A clean rebase does not prove that the change still belongs.
 
-**Who may run it.** A driver, or a worker under a brief that names the target. Modernizing
-authorizes rebasing and updating this task's branch. It does not authorize closing, changing
-the base branch or widening scope. The worker runs the whole chain itself (rules core P1): it
-lands the result through `full-send`, or stops at ready through `full-stop` when the brief
-says so. Closing a superseded PR is a driver act.
+For a driver, or a worker whose brief names the target. It authorizes rebasing and updating this task's
+branch, not closing a PR, changing its base or widening scope. `modernize <target> then full-send` (or
+`full-stop`) continues into delivery; without a chain, stop after the hand-off record. Work in a dispatch
+worktree, and leave another worktree's changes to their owner.
 
-**Chain.** `modernize branch codex/x then full-send`, `modernize area scripts/foo then
-full-stop`. Without a chain, stop after the verdict and the hand-off record.
+## An old PR or branch
 
-Use a dispatch worktree; treat changes already in another worktree as their owner's.
-
-## Input A — an old PR or branch
-
-1. **Record the starting point** after fetching the base and the head:
+1. **Record the starting point.** Use these SHAs from here on, not `origin/$BASE`, which can move:
 
    ```bash
    git fetch origin
    BASE_SHA="$(git rev-parse "origin/$BASE")"
    OLD_HEAD="$(git rev-parse "origin/$BRANCH")"
-   gh pr view "$PR" --json state,title,body,baseRefName,headRefName,headRefOid,mergeable,statusCheckRollup,reviews,closingIssuesReferences
    MERGE_BASE="$(git merge-base "$BASE_SHA" "$OLD_HEAD")"
    ```
-
-   The base and branch names are known before that fetch. `BASE_SHA` and `OLD_HEAD` are
-   taken immediately after it, before any other command. Use those SHAs for the later log
-   and range-diff; do not read `origin/$BASE` again. Record state, head, merge-base, checks
-   and reviews.
-2. **State the original goal in one sentence**, from the title, body, linked issue, commits,
-   review threads and the full diff.
-3. **Inspect what changed on the base since it diverged**, beyond overlapping lines:
+2. **State the original goal in one sentence**, from the PR, issue, reviews and full diff.
+3. **Read what the base did since**, beyond overlapping lines:
 
    ```bash
-   git diff --name-only "$MERGE_BASE" "$OLD_HEAD"
    git log --oneline "$MERGE_BASE..$BASE_SHA" -- $(git diff --name-only "$MERGE_BASE" "$OLD_HEAD")
    gh pr list --state all --search "<symptom or path>"
    ```
 
-   Ask: was the same problem solved elsewhere? Did APIs, schemas or ownership boundaries move?
-   Was the touched code deleted or simplified on purpose? Would landing it restore old
-   behaviour or create a second way to do the same thing? Is the benefit still worth its cost?
-4. **Choose one verdict before pushing anything:**
-   - **MODERNIZE** — the goal is still useful and the shape is right. Rebase onto `$BASE_SHA`
-     in a fresh branch at the recorded head, resolving conflicts by the current intent and
-     the base's newer invariants. If a conflict exposes a design disagreement, stop and
-     reconsider the verdict.
-   - **REWORK** — the goal is valid but the shape is wrong. Write the smallest credible rework
-     plan. A new design or contract goes to designated approval (rules core P6) first.
-   - **SUPERSEDED** — obsolete, solved elsewhere, or not worth its cost. Cite the evidence and
-     recommend closing; the driver or CTO decides. Do not rebase an obsolete branch.
-5. **For MODERNIZE, prove no intent was lost**, then push with a lease bound to the head you
-   recorded:
+   Was it solved elsewhere? Did APIs, schemas or ownership move? Was the code deleted or simplified on
+   purpose? Would landing this restore old behaviour or add a second way to do one thing?
+4. **Choose one verdict before you push:**
+   - **MODERNIZE**: goal and shape still fit. Rebase onto `$BASE_SHA`, keeping the intent and the base's newer
+     invariants. If a conflict exposes a design disagreement, reconsider.
+   - **REWORK**: the goal holds, the shape does not. Write the smallest credible plan. A new design or
+     contract needs designated approval first (rules core P6).
+   - **SUPERSEDED**: solved, obsolete or not worth its cost. Cite the evidence and recommend closing; the
+     driver or CTO decides. Do not rebase it.
+5. **For MODERNIZE, show that no intent was lost**, run the focused checks, separate new failures from old
+   ones, then push against the recorded head:
 
    ```bash
    git range-diff "$MERGE_BASE..$OLD_HEAD" "$BASE_SHA..HEAD"
    git push --force-with-lease="refs/heads/$BRANCH:$OLD_HEAD" origin "HEAD:refs/heads/$BRANCH"
    ```
 
-   Run the focused checks for the touched area and separate real failures from pre-existing
-   ones. If the lease fails, someone pushed: fetch and reassess, never overwrite. The rebased
-   head needs a `review-loop` delta and fresh CI.
+   If the lease fails, someone pushed: fetch and reassess, never overwrite.
 
-## Input B — a bounded area
+## A bounded area
 
-For owned paths plus one modernization outcome (never an open-ended cleanup campaign): state
-the outcome and the owned paths, check the current callers and requirements of those paths on
-the fetched base (`git grep`, the linked issue, the rules that govern them), name the non-goals,
-and write the hand-off record directly. No divergent branch is needed.
+Owned paths and one outcome, never an open-ended cleanup. Check the paths' callers and rules on the fetched
+base, name the non-goals and write the hand-off record.
 
 ## Hand-off and report
 
-On MODERNIZE or REWORK, write the hand-off record
-([delivery](../full-send/references/delivery.md#hand-off-record)) and start the chained
-delivery skill. Lead the report with the verdict and the reason, then: meaningful base
-changes, conceptual conflicts (or that none were found), the rebase and push result, checks
-run, and the remaining decision. Keep observed facts apart from judgement.
+On MODERNIZE or REWORK, write the [hand-off record](../full-send/references/delivery.md#hand-off-record).
+Report the verdict and reason first, then base changes that matter, conceptual conflicts or "none found", checks
+and the open decision.
 
-Learned from tstack's `modernize` skill (MIT, Theo Browne); the text is our own.
+[Credit](../pstack-provenance.md).
