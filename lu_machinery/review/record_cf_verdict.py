@@ -573,6 +573,7 @@ def _critical_review_seat(task: Mapping[str, Any], model: str) -> bool:
 def _inherited_security_reviews(
     comments: Sequence[Mapping[str, Any]], login: str, *, task_root: Path, task_id: str, started: str,
     repository: str, number: int, branch: str,
+    pr_view: Mapping[str, Any] | None = None,
 ) -> tuple[str, ...]:
     """The other reviews of this PR whose sealed reply has an open security signal, or cannot be read.
 
@@ -590,7 +591,7 @@ def _inherited_security_reviews(
     from lu_machinery.review.review_lineage import lineage_runs
 
     found: list[str] = []
-    for run in lineage_runs(task_root, repository=repository, number=number, branch=branch):
+    for run in lineage_runs(task_root, repository=repository, number=number, branch=branch, pr_view=pr_view):
         if run.record.get("status") != "done" or (run.task_id, _normalized_started(run.record)) == (task_id, started):
             continue
         if run.reply is None:
@@ -2724,7 +2725,7 @@ def _pr(repository: str, branch: str, number: int | None) -> dict[str, Any]:
             "--repo",
             repository,
             "--json",
-            "number,headRefOid,headRefName,state,labels,closingIssuesReferences,body",
+            "number,headRefOid,headRefName,state,labels,closingIssuesReferences,body,createdAt",
         ]
     )
     if not isinstance(data, dict) or data.get("state") != "OPEN":
@@ -3299,21 +3300,15 @@ def review_role_excluded(record: Mapping[str, Any]) -> bool:
 
 
 def review_dispatch_typed(record: Mapping[str, Any]) -> bool:
-    """Whether a task record's own review flags type it as a review dispatch, never its text or research metadata.
+    """A PR number or reviewed branch identifies the target. A review setting establishes intent.
 
-    The flags are each one the dispatcher stores for a review (``pr``, ``require_review_verdict``,
-    ``review_profile``, ``review_author_model``, ``review_risk``, ``review_attempt``, ``review_mode``,
-    ``language_lane``, ``review_subject_seats``, ``review_subject_families``), the flags ``dispatcher.cli``
-    types a review by, and the legacy ``type`` review. A bare ``--branch`` is not one of them. The
-    recorder (:func:`is_pr_review_dispatch`) and the lineage ledger's selector
-    (``review_lineage._is_review_task``) share this one test, so a run the recorder can publish is always
-    a run the lineage gate reads (#2404).
+    The branch is a target even without a PR number: an in-flight branch review must reserve
+    its head. Routing hints (language, author and subject selectors) never establish intent.
     """
-    from lu_machinery.dispatcher.admission import review_typed
-
-    return review_typed(dict(record)) or record.get("type") == "review" or any(
-        record.get(name) not in (None, False, "", [])
-        for name in ("review_mode", "language_lane", "review_subject_seats", "review_subject_families")
+    return bool(record.get("pr") or record.get("review_branch")) and any(
+        record.get(name) for name in (
+            "require_review_verdict", "review_profile", "review_risk", "review_attempt", "review_mode",
+        )
     )
 
 
@@ -3323,25 +3318,14 @@ SEAT_ONLY_REVIEW_FLAGS = frozenset({"review_author_model"})
 
 
 def is_pr_review_dispatch(record: Mapping[str, Any]) -> bool:
-    """Whether a review task record is a PR review dispatch, which charges or reserves a PR review round.
+    """Only a targeted review dispatch may spend a round or publish a verdict.
 
-    The role is the dispatch's own review typing (:func:`review_dispatch_typed`), never its text: a version 2
-    record (the dispatcher's) stores each review flag it was given (#2404). A version 2 run typed as a review
-    by research metadata alone (``research_role`` reviewer, as a lesson check dispatched against a PR head)
-    is not a PR review round (#2400), and neither is one typed only by a seat-choosing flag
-    (:data:`SEAT_ONLY_REVIEW_FLAGS`), as an editorial pin on an unpushed head (#2493). A review of record
-    names its PR or review settings (``pr``, ``review_profile``, ``review_mode``, ``require_review_verdict``
-    and the others :func:`review_dispatch_typed` reads). A run whose explicit role is not a review
-    (:func:`review_role_excluded`) is not one at any version, whatever flags it carries, because the lineage
-    ledger never selects it. A record of any other version cannot prove it lacks a role, so it stays a round
-    (fail closed). :func:`record` publishes no verdict for a run that is not one, so such a run never becomes
-    a review of record and the lineage gate may skip it while nothing of its own is published (#2404).
+    Explicit non-review roles are excluded at every version. Older records lack the complete
+    dispatch settings of version 2, so keep legacy review candidates counted when uncertain.
     """
     if review_role_excluded(record):
         return False
-    if record.get("schema_version") != 2:
-        return True
-    return review_dispatch_typed({name: value for name, value in record.items() if name not in SEAT_ONLY_REVIEW_FLAGS})
+    return record.get("schema_version") != 2 or review_dispatch_typed(record)
 
 
 def _budget_review_records(task_root: Path, repository: str) -> list[tuple[Path, dict[str, Any]]]:
@@ -3408,6 +3392,7 @@ def _charging(
     comments: Sequence[Mapping[str, Any]],
     login: str,
     sha: str,
+    pr_view: Mapping[str, Any] | None = None,
 ) -> _Charging:
     """Heads other than ``sha`` charged or reserved by review runs on record, with their task ids.
 
@@ -3426,7 +3411,8 @@ def _charging(
 
     with task_archive_lock(task_root):
         records = _budget_review_records(task_root, repository)
-        runs = lineage_runs(task_root, repository=repository, number=number, branch=branch, records=records)
+        runs = lineage_runs(task_root, repository=repository, number=number, branch=branch, records=records,
+                            pr_view=pr_view)
     key = capability_exemption(runs=runs, comments=comments, login=login)
     exemption = None
     if key is not None:
@@ -3502,6 +3488,7 @@ def budget_admission(
     task_root: Path,
     review_root: Path,
     fetch: bool = True,
+    pr_view: Mapping[str, Any] | None = None,
     charging: Callable[[], _Charging] | None = None,
     recording_run: tuple[str, str] | None = None,
     recording_seat: tuple[str, str] | None = None,
@@ -3514,6 +3501,7 @@ def budget_admission(
     """
     rounds = charging or cache(partial(
         _charging,
+        pr_view=pr_view,
         task_root=task_root,
         repository=repository,
         number=number,
@@ -5166,8 +5154,8 @@ def record(
     if not is_pr_review_dispatch(task):
         # The lineage gate skips such a run while it has nothing published (review_lineage._pr_review_runs).
         raise RecordError(
-            f"{NOT_A_PR_REVIEW_DISPATCH}: task {task_id} was not dispatched as a PR review (no PR or review "
-            "flag other than the author model on its version 2 record); only a PR review dispatch records a verdict"
+            f"{NOT_A_PR_REVIEW_DISPATCH}: task {task_id} was not dispatched as a PR review; "
+            "a version 2 dispatch needs a PR or review branch and review settings"
         )
     review_mode = review_mode if review_mode is not None else task.get("review_mode", "cross_family")
     if not isinstance(review_mode, str) or review_mode not in {"cross_family", "red_team"}:
@@ -5217,6 +5205,10 @@ def record(
     number = pr.get("number")
     if not isinstance(number, int) or number < 1:
         raise RecordError("PR number unavailable")
+    from lu_machinery.review.review_lineage import lineage_member
+
+    if not lineage_member(task, number=number, branch=branch, created_at=pr.get("createdAt")):
+        raise RecordError("review belongs to a different PR or predates this PR")
     # Task records and SHA locks stay in the provenance checkout. Git facts
     # and citations belong to the task's registered target repository.
     review_root = _review_repository_root(repository, root or _repo_root())
@@ -5343,6 +5335,7 @@ def record(
             login=login,
             task_root=task_root,
             review_root=review_root,
+            pr_view=pr,
             recording_run=(task_id, task["run_nonce"]) if isinstance(task.get("run_nonce"), str) else None,
             recording_seat=(family, "ukrainian" if ukrainian else "code"),
         )
@@ -5412,7 +5405,7 @@ def record(
                     critical_seat=_critical_review_seat(task, model),
                     inherited=_inherited_security_reviews(
                         comments, login, task_root=task_root, task_id=task_id, started=started,
-                        repository=repository, number=number, branch=branch,
+                        repository=repository, number=number, branch=branch, pr_view=pr,
                     ),
                 )
                 if repaired is not None:
@@ -5603,7 +5596,7 @@ def budget_check(
     github = _review_github(repository)
     repository = github.stored
     pr = _run_json(["gh", "pr", "view", str(number), "--repo", github.active, "--json",
-                    "number,headRefOid,headRefName,state"])
+                    "number,headRefOid,headRefName,state,createdAt"])
     if not isinstance(pr, dict) or pr.get("state") != "OPEN":
         raise RecordError(f"PR #{number} is not open")
     sha, branch = pr.get("headRefOid"), pr.get("headRefName")
@@ -5625,6 +5618,7 @@ def budget_check(
     charging = cache(
         partial(
             _charging,
+            pr_view=pr,
             task_root=task_root,
             repository=repository,
             number=number,
@@ -5727,11 +5721,14 @@ def dispatch_budget_check(
 
     with task_archive_lock(task_root):
         records = _budget_review_records(task_root, repository)
+        pr_view = None
         if records and number is None and branch is not None:
             number = _open_pr_number(_review_github(repository).active, branch)
         elif records and number is not None and branch is None:
-            branch = _pr(_review_github(repository).active, "", number)["headRefName"]
-        runs = lineage_runs(task_root, repository=repository, number=number, branch=branch, records=records)
+            pr_view = _pr(_review_github(repository).active, "", number)
+            branch = pr_view["headRefName"]
+        runs = lineage_runs(task_root, repository=repository, number=number, branch=branch, records=records,
+                            pr_view=pr_view)
     if number is not None:
         try:
             requirements, _ = model_stats_rows.read_verdict_outcomes(task_root.parent)

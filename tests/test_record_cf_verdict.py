@@ -7,26 +7,31 @@ import json
 import os
 import subprocess
 import sys
-from pathlib import Path
-import pytest
-from lu_machinery.review import record_cf_verdict as recorder
-from lu_machinery.review import repair_round
-from tests.review.record_support import write_task as write_task
 import time
+from pathlib import Path
+
+import pytest
+
 from lu_machinery.orchestration import integration_sweep as sweep
 from lu_machinery.orchestration import merge_queue_keeper as keeper
+from lu_machinery.review import record_cf_verdict as recorder
+from lu_machinery.review import repair_round
 from lu_machinery.review.ukrainian_seats import (
     NO_INDEPENDENT_UKRAINIAN_SEAT,
     attested_author_families,
     ukrainian_quorum,
     ukrainian_quorum_refusal,
 )
-from tests.review.record_support import SHA as SHA, setup_record as _setup_record
-from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.agent_runtime.product_roots import agent_runtime_roots as agent_runtime_roots
-from tests.review.conftest import grok_review_on as grok_review_on  # the catalog with its Grok review switch on (#2133)
-from tests.review.conftest import neon_code_review_on as neon_code_review_on  # Neon's code/infra review outside the #2356 pause
 from tests.helpers import current_sol
+from tests.helpers.product_tree import configured_roots as configured_roots
+from tests.review.conftest import grok_review_on as grok_review_on  # the catalog with its Grok review switch on (#2133)
+from tests.review.conftest import (
+    neon_code_review_on as neon_code_review_on,  # Neon's code/infra review outside the #2356 pause
+)
+from tests.review.record_support import SHA as SHA
+from tests.review.record_support import setup_record as _setup_record
+from tests.review.record_support import write_task as write_task
 
 CURRENT_SOL = current_sol()
 
@@ -1180,6 +1185,8 @@ def test_superseding_pr_starts_with_fresh_rounds_on_same_branch(monkeypatch, tmp
     for index, head in enumerate(EXTENSION_ROUNDS, start=1):
         task_id = f"prior-{index}"
         write_task(tasks, task_id=task_id, pr=41, worktree_base_sha=head)
+        write_task(tasks, task_id=f"branch-{index}", review_branch=BRANCH, review_mode="cross_family",
+                   started_at="2026-09-23T12:59:59+01:00", worktree_base_sha=head)
         prior_comments.append(recorded_verdict(head, "CHANGES_REQUESTED", task_id=task_id))
 
     run_json = recorder._run_json
@@ -1188,7 +1195,7 @@ def test_superseding_pr_starts_with_fresh_rounds_on_same_branch(monkeypatch, tmp
         if isinstance(request, list) and request[:3] == ["gh", "pr", "view"]:
             if request[3] == "41":
                 return {"number": 41, "headRefName": BRANCH, "state": "CLOSED"}
-            return {**run_json(request, **kwargs), "body": "Supersedes #41"}
+            return {**run_json(request, **kwargs), "createdAt": "2026-09-23T12:00:00Z"}
         return run_json(request, **kwargs)
 
     monkeypatch.setattr(recorder, "_run_json", pr_with_predecessor)
@@ -1201,6 +1208,50 @@ def test_superseding_pr_starts_with_fresh_rounds_on_same_branch(monkeypatch, tmp
     assert recorder.dispatch_budget_check(REPOSITORY, number=42, branch=BRANCH, head=SHA, task_root=tasks) is None
     verdict = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert verdict["verdict"] == "APPROVED" and verdict["head"] == SHA
+
+
+@pytest.mark.parametrize("creation", ["2026-09-23T12:00:00Z", None, "malformed"])
+def test_branch_dispatch_cannot_dodge_current_pr_reservations(monkeypatch, tmp_path, creation):
+    """Branch-only dispatch must see the same exhausted PR, even with ambiguous legacy timing."""
+    from tests.review.record_support import BRANCH, REPOSITORY
+
+    tasks, _, _ = setup_record(monkeypatch, tmp_path)
+    run_json = recorder._run_json
+
+    def view(request, **kwargs):
+        response = run_json(request, **kwargs)
+        if isinstance(request, list) and request[:3] == ["gh", "pr", "view"]:
+            return {**response, "createdAt": creation}
+        return response
+
+    monkeypatch.setattr(recorder, "_run_json", view)
+    for index, (head, binding) in enumerate(zip(EXTENSION_ROUNDS, (
+        {"pr": 42, "started_at": "2026-09-20T00:00:00Z"},
+        {"started_at": "2026-09-23T12:00:00Z"},
+        {"started_at": None},
+    ), strict=True)):
+        write_task(tasks, task_id=f"current-{index}", schema_version=2, mode="read-only",
+                   worktree_base_sha=head, review_branch=BRANCH, require_review_verdict=True,
+                   status="running", reply="", **binding)
+    for number in (None, 42):
+        with pytest.raises(recorder.ReviewBudgetExhausted, match="3 heads"):
+            recorder.dispatch_budget_check(REPOSITORY, number=number, branch=BRANCH, head=SHA, task_root=tasks)
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
+@pytest.mark.parametrize("prior", [{"pr": 41}, {"started_at": "2026-09-23T11:59:59Z"}])
+def test_predecessor_approval_cannot_be_recorded_on_reused_branch_and_head(monkeypatch, tmp_path, prior):
+    """A predecessor's identical branch and SHA must not supply a successor's approval."""
+    from tests.review.record_support import BRANCH
+
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    write_task(tasks, schema_version=2, review_branch=BRANCH, review_profile="code", **prior)
+    monkeypatch.setattr(recorder, "_pr", lambda *_: {
+        "number": 42, "headRefName": BRANCH, "headRefOid": SHA, "createdAt": "2026-09-23T12:00:00Z",
+    })
+    with pytest.raises(recorder.RecordError, match=r"different PR|predates"):
+        recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert not comments and calls == {"posts": 0, "statuses": 0}
 
 
 def test_dispatched_worker_cannot_grant_round_even_with_cto_seat_in_environment(monkeypatch, capsys):
@@ -2136,10 +2187,10 @@ def test_unwritable_publication_marker_never_undoes_the_publication(monkeypatch,
 @pytest.mark.usefixtures("configured_roots")
 def test_import_publications_keeps_only_trusted_unedited_verdicts_of_record(tmp_path, monkeypatch):
     """The history import preserves trusted verdicts, skips voids and second reviews, and tolerates a rate limit."""
-    from lu_machinery.common.github_client import GitHubRateLimited
     from datetime import UTC, datetime
 
     from lu_machinery.api import model_stats_rows
+    from lu_machinery.common.github_client import GitHubRateLimited
     from lu_machinery.orchestration.fleet_repos import FleetRepo
     from tests.review.record_support import REPOSITORY, recorded_verdict
 
@@ -2913,10 +2964,14 @@ def test_edited_skeleton_cannot_reconcile(scanned_recorder, tmp_path):
     # Defect class (#2404): a PR-linked verification probe records a verdict the lineage cannot see.
     ({"schema_version": 2, "review_branch": "codex/42", "pinned_head": SHA, "pr": 42, "research_role": "verification"},
      True),
-    # A subject selector or a language lane is a review flag the dispatcher types a review by (#2404).
-    ({"schema_version": 2, "review_branch": "codex/42", "pinned_head": SHA, "review_subject_seats": ["codex"]}, False),
+    # Routing alone cannot turn a lesson check into an approval, even with Sources evidence.
+    ({"schema_version": 2, "review_branch": "codex/42", "pinned_head": SHA, "review_subject_seats": ["codex"]}, True),
     ({"schema_version": 2, "review_branch": "codex/42", "pinned_head": SHA, "language_lane": "ukrainian",
-      "sources_mcp_call_count": 3}, False),
+      "sources_mcp_call_count": 3}, True),
+    ({"schema_version": 2, "review_branch": "codex/42", "pr": 42, "review_author_model": CURRENT_SOL,
+      "language_lane": "ukrainian", "sources_mcp_call_count": 3}, True),
+    ({"schema_version": 2, "review_branch": "codex/42", "pr": 42, "review_profile": "ukrainian",
+      "language_lane": "ukrainian", "sources_mcp_call_count": 3}, False),
     ({"worktree_branch": None, "review_branch": "codex/42", "pinned_head": SHA}, False),
     ({}, False),  # Legacy attached record has no review_branch field.
     ({"review_branch": "codex/42"}, False),
@@ -2974,7 +3029,7 @@ def test_bad_branch_identity_refuses_before_network(monkeypatch, tmp_path, ident
 ])
 @pytest.mark.parametrize("checkout", [
     {"worktree_branch": None},
-    {"schema_version": 2, "worktree_branch": "claude/private-review", "pr": 42},
+    {"schema_version": 2, "worktree_branch": "claude/private-review", "pr": 42, "review_profile": "code"},
 ])
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_detached_review_refuses_wrong_pr_identity(monkeypatch, tmp_path, pr, reason, checkout):
@@ -3037,7 +3092,7 @@ def test_gemini_verdict_records_and_gate_accepts_exact_head(monkeypatch, tmp_pat
 def test_gemini_code_verdict_refused_before_publication(monkeypatch, tmp_path, risk, path):
     from tests.review.record_support import facts_for
 
-    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    tasks, _comments, calls = setup_record(monkeypatch, tmp_path)
     monkeypatch.setattr(recorder, "pr_review_facts", lambda *_args, **_kwargs: facts_for({"anthropic"}, changed_paths=(path,)))
     # NEON-SOLTIER-1120: native AGY Gemini 4 Neon High is admitted at critical and on security paths.
     write_task(tasks, agent="agy", model="gemini-4-neon-high", review_profile="code", review_risk=risk,
@@ -3775,8 +3830,7 @@ def test_recorded_round_stores_score_with_reviewer_and_author_models(scanned_rec
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_quote_mismatch_voids_chunk_coverage(monkeypatch, tmp_path):
     """A quote that is not a literal substring of the frozen item does not count as coverage."""
-    from lu_machinery.review.review_contract import build_item_packet
-    from lu_machinery.review.review_contract import render_item_packet
+    from lu_machinery.review.review_contract import build_item_packet, render_item_packet
 
     tasks, comments, _ = setup_record(monkeypatch, tmp_path)
     captured_source_trace(tasks)
@@ -3942,8 +3996,7 @@ def test_block_only_ukrainian_reply_records_full_coverage(monkeypatch, tmp_path)
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_item_judgments_unknown_verdict_leaves_coverage_incomplete(monkeypatch, tmp_path):
     """An item with verdict 'unknown' is unreviewed and does not count as coverage."""
-    from lu_machinery.review.review_contract import build_item_packet
-    from lu_machinery.review.review_contract import render_item_packet
+    from lu_machinery.review.review_contract import build_item_packet, render_item_packet
 
     tasks, comments, _ = setup_record(monkeypatch, tmp_path)
     captured_source_trace(tasks)
@@ -3996,9 +4049,7 @@ def test_item_judgments_unknown_verdict_leaves_coverage_incomplete(monkeypatch, 
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_code_review_with_evidence_yields_reviewer_bookkeeping_empty_coverage():
     """Code profile rejects evidence in item judgments as reviewer bookkeeping, returning empty coverage."""
-    from lu_machinery.review.review_contract import VOID_REVIEWER_BOOKKEEPING
-    from lu_machinery.review.review_contract import build_item_packet
-    from lu_machinery.review.review_contract import judge_item_reply
+    from lu_machinery.review.review_contract import VOID_REVIEWER_BOOKKEEPING, build_item_packet, judge_item_reply
 
     packet = build_item_packet([{"id": "item-1", "text": "def test(): pass"}])
     reply = (
@@ -4053,8 +4104,7 @@ def test_unbound_ukrainian_source_claims_refused_before_publication(
     monkeypatch, tmp_path, claim, output, placement, reply_format,
 ):
     """An unbound review must not publish a source assertion missing from its own outputs."""
-    from lu_machinery.review.review_contract import build_item_packet
-    from lu_machinery.review.review_contract import render_item_packet
+    from lu_machinery.review.review_contract import build_item_packet, render_item_packet
 
     tasks, comments, calls = setup_record(monkeypatch, tmp_path)
     packet = build_item_packet([{"id": "item-a", "text": "example"}])
@@ -4366,8 +4416,7 @@ def test_only_completed_sources_calls_support_unbound_claims(monkeypatch, tmp_pa
     its structured content and with arguments too deep to decode. MCP JSON text too deep or with too long a
     number to decode might be an error result, so it is not captured, and it never aborts the recorder.
     """
-    from lu_machinery.review.review_contract import build_item_packet
-    from lu_machinery.review.review_contract import render_item_packet
+    from lu_machinery.review.review_contract import build_item_packet, render_item_packet
     from tests.helpers.codex_exec_stream import completed_stream, item_started, jsonl, mcp_call
 
     tasks, comments, calls = setup_record(monkeypatch, tmp_path)
@@ -4405,7 +4454,9 @@ def test_only_completed_sources_calls_support_unbound_claims(monkeypatch, tmp_pa
             "tool_info": {"name": "call_mcp_tool", "parameters": {
                 "ServerName": "sources", "ToolName": "search_style_guide", "Arguments": arguments}, **info}}}]
 
-    def rollout(*results, raw_arguments=json.dumps(arguments)):
+    encoded_arguments = json.dumps(arguments)
+
+    def rollout(*results, raw_arguments=encoded_arguments):
         call = {"type": "response_item", "payload": {
             "type": "function_call", "name": "search_style_guide", "namespace": "mcp__sources",
             "arguments": raw_arguments, "call_id": "call_9"}}
@@ -4603,8 +4654,7 @@ def test_mixed_family_head_needs_both_family_approvals(tmp_path, monkeypatch):
     ))
     with pytest.raises(recorder.RecordError, match="SELF_REVIEW_DETECTED"):
         recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
-    from lu_machinery.agent_runtime.target_admission import ReviewAdmissionRefused
-    from lu_machinery.agent_runtime.target_admission import resolve_and_admit
+    from lu_machinery.agent_runtime.target_admission import ReviewAdmissionRefused, resolve_and_admit
     from tests.claude_route_accounts import HOST_ACCOUNT
 
     with pytest.raises(ReviewAdmissionRefused, match="SELF_REVIEW_DETECTED"):
@@ -4771,8 +4821,8 @@ def test_single_family_branch_resolution_unchanged(tmp_path, monkeypatch):
     from dataclasses import asdict, replace
 
     from lu_machinery.review.reviewer_resolver import resolve_reviewer
-    from tests.claude_route_accounts import HOST_ACCOUNT
     from tests.agent_runtime.test_authoring_review_feasibility import OPUS, REPOSITORY, SOL, mini_repo
+    from tests.claude_route_accounts import HOST_ACCOUNT
 
     for trailer, model, expected in ((OPUS, "claude-opus-5-5", "openai"), (SOL, CURRENT_SOL, "anthropic")):
         directory = tmp_path / expected

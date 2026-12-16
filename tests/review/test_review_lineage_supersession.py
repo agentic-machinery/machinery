@@ -335,18 +335,18 @@ def test_a_later_same_seat_approve_supersedes_an_unpublished_rejection_and_keeps
     "typing,admitted",
     [
         pytest.param({}, True, id="unpublished-lesson-check-blocks-the-lineage-gate"),
-        pytest.param({"pr": 978}, False, id="role-exclusion-swallows-an-unpublished-v2-pr-review-dispatch"),
+        pytest.param({"pr": 978}, True, id="pr-target-alone"),
+        pytest.param({"language_lane": "ukrainian"}, True, id="language-routing-alone"),
+        pytest.param({"pr": 978, "review_profile": "ukrainian"}, False, id="unpublished-pr-review"),
+        pytest.param({"require_review_verdict": True}, False, id="unpublished-branch-review"),
         pytest.param(
-            {"research_role": None, "research_task_family": None, "review_subject_seats": ["codex"]}, False,
-            id="ledger-selector-drops-an-unpublished-subject-only-v2-branch-review",
+            {"research_role": None, "research_task_family": None, "review_subject_seats": ["codex"]}, True,
+            id="subject-routing-alone",
         ),
     ],
 )
-def test_only_an_unpublished_run_of_another_role_leaves_the_lineage(typing, admitted, tmp_path):
-    """Defect classes (#2404): an unpublished lesson check (version 2, ``research_role`` reviewer, no PR-review
-    typing) on the PR branch blocks the lineage gate; the role exclusion swallows an unpublished version 2 PR
-    review dispatch; the ledger's review selector drops an unpublished version 2 branch review typed only by
-    a subject selector, which the recorder can publish."""
+def test_only_an_unpublished_run_of_another_role_leaves_the_lineage(typing, admitted, tmp_path, monkeypatch):
+    """Lesson checks must not block landing, while genuine unpublished reviews must still block."""
     from tests.review.record_support import write_task
 
     tasks = tmp_path / "tasks"
@@ -358,6 +358,8 @@ def test_only_an_unpublished_run_of_another_role_leaves_the_lineage(typing, admi
     )
     fields.update(typing)
     write_task(tasks, task_id=check.task_id, reply=ORPHAN_REJECTION, **fields)
+    monkeypatch.setattr(recorder, "_run_json", lambda *_: {"number": 978, "headRefName": "codex/topic",
+                                                          "createdAt": "2026-10-27T00:00:00Z"})
     runs = lineage_runs(tasks, repository="org/repo", number=978, branch="codex/topic")
     assert [run.task_id for run in runs] == ["lesson-check"]
     approval = review("sol-r2", APPROVED, "VERDICT: APPROVE", minute=2)
@@ -616,6 +618,22 @@ def test_a_missing_reply_without_proof_the_provider_never_ran_is_still_refused(s
     missing = _crashed("missing-reply", provider_pgid=provider_pgid, result_sha256=result_sha256, status=status)
     with pytest.raises(LineageRefused, match=rf"review task missing-reply \({status}\) has no reply on record"):
         lineage(approve, (missing, None))
+
+
+def test_branch_only_history_does_not_follow_the_branch_into_a_successor(tmp_path, monkeypatch):
+    """Without any numbered records, only the previous PR's dated branch reviews should disappear."""
+    from tests.review.record_support import BRANCH, REPOSITORY, write_task
+
+    def view(args):
+        assert args[:4] == ["gh", "pr", "view", "42"] and "createdAt" in args[-1]
+        return {"number": 42, "headRefName": BRANCH, "createdAt": started(2)}
+
+    monkeypatch.setattr(recorder, "_run_json", view)
+    for minute in (1, 2, 3):
+        write_task(tmp_path, task_id=f"run-{minute}", schema_version=2, review_branch=BRANCH,
+                   review_profile="code", started_at=started(minute), status="running" if minute == 3 else "done")
+    runs = lineage_runs(tmp_path, repository=REPOSITORY, number=42, branch=BRANCH)
+    assert [run.task_id for run in runs] == ["run-2", "run-3"]
 
 
 def test_a_run_recorded_for_another_pr_on_the_same_branch_is_not_this_prs_lineage(tmp_path):

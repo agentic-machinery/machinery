@@ -311,6 +311,8 @@ def test_the_dispatcher_defers_an_exempt_only_head_to_the_full_check(monkeypatch
     (tasks / "r3.json").write_text(json.dumps(r3_record(reply)))
     (tasks / "r3.result").write_text(reply)
     deferred = []
+    monkeypatch.setattr(recorder, "_run_json", lambda *_: {"number": 42, "headRefName": BRANCH,
+                                                          "createdAt": "2026-09-22T00:00:00Z"})
     monkeypatch.setattr(recorder, "budget_check", lambda *_a, **kwargs: deferred.append(kwargs["head"]) or {})
     assert recorder.dispatch_budget_check(REPOSITORY, number=42, branch=BRANCH, head=H2, task_root=tasks) is None
     assert deferred == []
@@ -327,7 +329,8 @@ def crash_budget(monkeypatch, tmp_path):
                    review_mode="cross_family", started_at=f"2026-09-23T09:0{minute}:00+00:00")
     comments = [recorded_verdict(H1, "CHANGES_REQUESTED", task_id="round-1"),
                 recorded_verdict(H2, "CHANGES_REQUESTED", task_id="round-2")]
-    pr = {"headRefOid": NEXT, "headRefName": BRANCH, "state": "OPEN"}
+    pr = {"number": 42, "headRefOid": NEXT, "headRefName": BRANCH, "state": "OPEN",
+          "createdAt": "2026-09-23T09:00:00Z"}
     monkeypatch.setattr(recorder, "GitHubAdapter", lambda _: SimpleNamespace(
         identity=lambda: "fleet", comments=lambda *_: comments,
     ))
@@ -537,6 +540,36 @@ def test_editorial_pins_on_unpushed_heads_leave_the_review_of_record_its_budget(
     monkeypatch.setattr(recorder, "_run_json", lambda *_: [])
     assert recorder.dispatch_budget_check(REPOSITORY, number=None, branch=BRANCH, head="6" * 40,
                                           task_root=tasks) is None
+
+
+@pytest.mark.parametrize("target", [{}, {"review_branch": BRANCH}, {"pr": 42, "review_branch": BRANCH}])
+@pytest.mark.parametrize("seat", [{}, {"review_author_model": CURRENT_SOL, "review_subject_families": ["xai"]}])
+def test_language_trial_neither_reserves_nor_charges_a_review(crash_budget, tmp_path, target, seat):
+    """Routing a lesson trial to a Ukrainian reader must not spend the third round."""
+    for status in ("running", "done"):
+        trial = r3_record("VERDICT: APPROVE", status=status, language_lane="ukrainian", **seat)
+        for key in ("pr", "review_branch", "review_mode"):
+            trial.pop(key)
+        trial.update(target)
+        write_task(tmp_path / "tasks", reply="VERDICT: APPROVE", **trial)
+        assert not recorder.review_dispatch_typed(trial)
+        assert dispatched_rounds(runs=[ReviewRun("r3", trial, "VERDICT: APPROVE")], comments=[], login="") == {}
+        assert crash_budget.check(NEXT)["rounds_used"] == 2
+        assert crash_budget.admit(NEXT) is None
+
+
+@pytest.mark.parametrize("setting", [
+    {"review_profile": "ukrainian"}, {"require_review_verdict": True}, {"review_mode": "cross_family"},
+    {"review_risk": "high"}, {"review_attempt": {"review_id": "r3"}},
+])
+@pytest.mark.parametrize("status", ["running", "done"])
+def test_ukrainian_review_still_enforces_the_cap(crash_budget, tmp_path, setting, status):
+    """A language lane cannot mask a genuine third review dispatch or its verdict."""
+    write_task(tmp_path / "tasks", task_id="third", schema_version=2, pr=42, review_branch=BRANCH,
+               worktree_base_sha=H3, status=status, language_lane="ukrainian", **setting)
+    for check in (crash_budget.check, crash_budget.admit):
+        with pytest.raises(recorder.ReviewBudgetExhausted):
+            check(NEXT)
 
 
 @pytest.mark.parametrize("research_role", [None, "reviewer"])
