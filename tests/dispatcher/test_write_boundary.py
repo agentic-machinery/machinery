@@ -73,6 +73,25 @@ def _run(primary, script: str, *extra: str) -> tuple[int, dict]:
     return code, json.loads(receipt.read_text())
 
 
+def test_placed_opencode_without_inputs_or_outputs_keeps_an_empty_read_only_task_view(primary, tmp_path):
+    """Without any child mounts, masking peer state used to hide the launch directory itself."""
+    repo, _, _ = primary
+    peer = tmp_path / "hands"
+    run = peer / "runs" / ("a" * 24)
+    view = run / "launches" / "1" / "out" / ".task"
+    view.mkdir(parents=True)
+    checkout = run / "checkout"
+    _git(repo, "worktree", "add", "-q", "-b", "peer", str(checkout), "HEAD")
+    (view / "task.json").write_text(json.dumps({
+        "task_id": "wb-test", "agent": "opencode", "mode": "read-only", "run_nonce": "a" * 32,
+    }))
+    script = (f'view={shlex.quote(str(view))}; test -d "$view" && test "$(stat -c %a "$view")" = 700'
+              ' && entries=$(ls -A "$view") && test -z "$entries" && ! touch "$view/new"')
+    code, receipt = _run((repo, checkout, view / "receipt.json"), script, "--placement-launch", "1",
+                         "--placement-state", str(peer), "--placement-github-network", _GITHUB_RANGE)
+    assert code == 0 and receipt["status"] == "ran", receipt
+
+
 def test_review_runs_named_pytest_with_a_real_shared_slot_and_task_local_interpreter(
     primary, tmp_path, monkeypatch, capfd, host_layout,
 ):
