@@ -388,7 +388,6 @@ def test_sync_idempotent_on_fixture_product_with_all_sources(tmp_path: Path) -> 
         batch_state_dir=batch_state,
         use_github=False,
     )
-    assert third.commits_walked == 0
     assert third.rows_appended == 1
     assert third.pages_updated == ("a1-lesson/who-am-i/1",)
     assert check_repo(repo).ok is True
@@ -1018,4 +1017,296 @@ def test_sync_late_publication_import_resolves_checked_sha256_at_pr_head(tmp_pat
     assert res.rows_appended == 1
     summary = json.loads((repo / "credits" / "summary.json").read_text(encoding="utf-8"))
     assert summary["pages"]["daily-pack/late"]["checkers"] == ["claude-opus-5-5"]
+    assert check_repo(repo).ok is True
+
+
+def test_sync_discarded_worktree_and_no_github_do_not_skip_history_in_fresh_checkout(tmp_path: Path) -> None:
+    """Defect class (F10): host-local watermarks advance on uncommitted or --no-github output so another worktree loses rows."""
+    import shutil
+
+    repo = _init_minimal_daily_repo(
+        tmp_path,
+        extra_surfaces=[
+            {
+                "surface": "a1-lesson",
+                "page_pattern": r"^site/a1/(?P<page>[^/]+/[0-9]+)\.mdx$",
+                "record_dir": "credits/a1",
+                "findings_level": "a1",
+            }
+        ],
+    )
+    state_dir = tmp_path / "shared_state"
+    _write_task(state_dir / "tasks", task_id="w-f10", agent="codex", model="gpt-6.2-sol", repository="kube-dojo/kube-dojo.github.io")
+
+    pack = repo / "src" / "data" / "daily" / "pack-a.ts"
+    pack.parent.mkdir(parents=True)
+    pack_bytes = b"export const a = 1;\n"
+    pack.write_bytes(pack_bytes)
+    lesson = repo / "site" / "a1" / "greet" / "1.mdx"
+    lesson.parent.mkdir(parents=True)
+    lesson_bytes = b"# Greet\n"
+    lesson.write_bytes(lesson_bytes)
+    _git(repo, "add", str(pack.relative_to(repo)), str(lesson.relative_to(repo)))
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat: add pack-a and greet (#610)\n\nX-Agent: codex/w-f10")
+    commit_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Seed findings_db + manifest for greet/1 so off-Git watermarks are also exercised across discarded worktree.
+    manifest_bytes = f"kind: lesson\ninputs:\n  lesson:\n    sha256: {sha256_bytes(lesson_bytes)}\n".encode()
+    manifest_sha = sha256_bytes(manifest_bytes)
+    mfile = state_dir / "review-receipts" / "rev-f10" / "manifest.yaml"
+    mfile.parent.mkdir(parents=True, exist_ok=True)
+    mfile.write_bytes(manifest_bytes)
+    conn = findings_db.connect(state_dir / "review-findings" / "a1.sqlite")
+    try:
+        with findings_db.transaction(conn):
+            findings_db.insert_attempt(
+                conn,
+                {
+                    "review_id": "rev-f10",
+                    "attempt_id": "att-1",
+                    "kind": "lesson",
+                    "level": "a1",
+                    "slug": "greet",
+                    "lesson_n": 1,
+                    "manifest_sha256": manifest_sha,
+                    "reviewer_model": "claude-opus-5-5",
+                    "reviewer_family": "anthropic",
+                    "harness": "claude",
+                    "verdict": "APPROVE",
+                    "validated_at": "2026-12-09T15:00:00Z",
+                    "task_id": "a1-f10-1",
+                },
+            )
+    finally:
+        conn.close()
+
+    # Case 1: Sync into disposable worktree copy 1 (--no-github), then discard copy 1.
+    wt1 = tmp_path / "wt1"
+    shutil.copytree(repo, wt1)
+    r_wt1 = sync_repo(wt1, repo_slug="kube-dojo/kube-dojo.github.io", repo_key="kube-dojo", batch_state_dir=state_dir, use_github=False)
+    assert r_wt1.rows_appended == 3
+    shutil.rmtree(wt1)
+
+    # Syncing the clean original checkout with the SAME shared state_dir must still derive all rows!
+    r_orig = sync_repo(repo, repo_slug="kube-dojo/kube-dojo.github.io", repo_key="kube-dojo", batch_state_dir=state_dir, use_github=False)
+    assert r_orig.rows_appended == 3
+    summary1 = json.loads((repo / "credits" / "summary.json").read_text(encoding="utf-8"))
+    assert summary1["pages"]["daily-pack/pack-a"]["writer"] == "gpt-6.2-sol"
+    assert summary1["pages"]["a1-lesson/greet/1"]["checkers"] == ["claude-opus-5-5"]
+
+    # Case 2: Following --no-github sync with an online sync (GitHub enabled) must still pick up PR comment reviewers!
+    comments = [
+        {
+            "created_at": "2026-12-09T15:10:00Z",
+            "updated_at": "2026-12-09T15:10:00Z",
+            "author_association": "OWNER",
+            "html_url": "https://github.com/kube-dojo/kube-dojo.github.io/pull/610#issuecomment-6101",
+            "body": (
+                "### Cross-family review\n"
+                f"head: {commit_sha}\n"
+                "VERDICT: APPROVED\n"
+                "Reviewer model: claude-opus-5-5\n"
+                "Authored by: gpt-6.2-sol\n"
+                "Task id: rv-610-1\n"
+            ),
+        }
+    ]
+    r_online = sync_repo(
+        repo,
+        repo_slug="kube-dojo/kube-dojo.github.io",
+        repo_key="kube-dojo",
+        batch_state_dir=state_dir,
+        pr_comments_fetcher=lambda _slug, _pr: comments,
+        github_blob_fetcher=lambda *_args: None,
+    )
+    assert r_online.rows_appended == 2  # reviewer row for pack-a and greet/1 from PR #610
+    summary2 = json.loads((repo / "credits" / "summary.json").read_text(encoding="utf-8"))
+    assert summary2["pages"]["daily-pack/pack-a"]["checkers"] == ["claude-opus-5-5"]
+    assert check_repo(repo).ok is True
+
+
+def test_sync_rewalk_after_expired_task_or_ledger_shift_preserves_writer_and_avoids_duplicate_reviewer(tmp_path: Path) -> None:
+    """Defect class (F11): re-walking history after task expiry or evidence source shift appends duplicate/null rows and erases writer."""
+    repo = _init_minimal_daily_repo(tmp_path)
+    state_dir = tmp_path / "state"
+    task_root = state_dir / "tasks"
+    _write_task(task_root, task_id="w-f11", agent="codex", model="gpt-6.2-sol", repository="kube-dojo/kube-dojo.github.io")
+
+    pack = repo / "src" / "data" / "daily" / "one.ts"
+    pack.parent.mkdir(parents=True)
+    pack.write_bytes(b"export const one = 1;\n")
+    _git(repo, "add", str(pack.relative_to(repo)))
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat: add one (#611)\n\nX-Agent: codex/w-f11")
+    commit_sha = _git(repo, "rev-parse", "HEAD")
+
+    comments = [
+        {
+            "created_at": "2026-12-09T16:00:00Z",
+            "updated_at": "2026-12-09T16:00:00Z",
+            "author_association": "OWNER",
+            "html_url": "https://github.com/kube-dojo/kube-dojo.github.io/pull/611#issuecomment-6111",
+            "body": (
+                "### Cross-family review\n"
+                f"head: {commit_sha}\n"
+                "VERDICT: APPROVED\n"
+                "Reviewer model: claude-opus-5-5\n"
+                "Authored by: gpt-6.2-sol\n"
+                "Task id: rv-611-1\n"
+            ),
+        }
+    ]
+    r1 = sync_repo(
+        repo,
+        repo_slug="kube-dojo/kube-dojo.github.io",
+        repo_key="kube-dojo",
+        batch_state_dir=state_dir,
+        pr_comments_fetcher=lambda _slug, _pr: comments,
+        github_blob_fetcher=lambda *_args: None,
+    )
+    assert r1.rows_appended == 2
+    _git(repo, "add", "credits/")
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "chore: commit credits")
+
+    # Expire the author task record AND record the same review in publications.jsonl (evidence shifts pr_comment -> verdict).
+    (task_root / "w-f11.json").unlink()
+    model_stats_rows.record_publications(
+        state_dir,
+        [
+            model_stats_rows.publication(
+                task_id="rv-611-1",
+                repository="kube-dojo/kube-dojo.github.io",
+                pr=611,
+                head=commit_sha,
+                verdict="APPROVED",
+                published_at="2026-12-09T16:00:00Z",
+                reviewer_model="claude-opus-5-5",
+                reviewer_family="anthropic",
+                author_models=["gpt-6.2-sol"],
+            )
+        ],
+    )
+
+    # Probe 1: --only-page re-walk must append 0 rows and preserve writer & single reviewer.
+    r_only = sync_repo(
+        repo,
+        repo_slug="kube-dojo/kube-dojo.github.io",
+        repo_key="kube-dojo",
+        batch_state_dir=state_dir,
+        only_page=("daily-pack", "one"),
+        pr_comments_fetcher=lambda _slug, _pr: comments,
+        github_blob_fetcher=lambda *_args: None,
+    )
+    assert r_only.rows_appended == 0
+
+    # Probe 2: full sync with a fresh empty state directory (no tasks, no watermarks) must append 0 rows and preserve writer!
+    r_fresh = sync_repo(
+        repo,
+        repo_slug="kube-dojo/kube-dojo.github.io",
+        repo_key="kube-dojo",
+        batch_state_dir=tmp_path / "fresh_state",
+        use_github=False,
+    )
+    assert r_fresh.rows_appended == 0
+    summary = json.loads((repo / "credits" / "summary.json").read_text(encoding="utf-8"))
+    assert summary["pages"]["daily-pack/one"]["writer"] == "gpt-6.2-sol"
+    assert summary["pages"]["daily-pack/one"]["checkers"] == ["claude-opus-5-5"]
+    assert summary["pages"]["daily-pack/one"]["incomplete"] is False
+    assert check_repo(repo).ok is True
+
+
+def test_sync_findings_db_holds_watermark_for_pre_merge_lesson_and_advances_for_deleted_lesson(tmp_path: Path) -> None:
+    """Defect class (F12): findings_db watermark skips pre-merge lesson reviews recorded before the lesson lands in Git."""
+    repo = _init_minimal_daily_repo(
+        tmp_path,
+        extra_surfaces=[
+            {
+                "surface": "a1-lesson",
+                "page_pattern": r"^site/a1/(?P<page>[^/]+/[0-9]+)\.mdx$",
+                "record_dir": "credits/a1",
+                "findings_level": "a1",
+            }
+        ],
+    )
+    state_dir = tmp_path / "state"
+
+    # Add and delete an old lesson so Git history proves it once existed and was deleted.
+    gone = repo / "site" / "a1" / "removed" / "1.mdx"
+    gone.parent.mkdir(parents=True)
+    gone.write_bytes(b"# Removed\n")
+    _git(repo, "add", str(gone.relative_to(repo)))
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat: add removed")
+    _git(repo, "rm", "-q", str(gone.relative_to(repo)))
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "chore: delete removed")
+
+    # Seed attempt 1 for the deleted lesson AND attempt 2 for an upcoming pre-merge lesson not yet in Git.
+    future_bytes = b"# Upcoming lesson\n"
+    future_manifest = f"kind: lesson\ninputs:\n  lesson:\n    sha256: {sha256_bytes(future_bytes)}\n".encode()
+    future_manifest_sha = sha256_bytes(future_manifest)
+    mfile = state_dir / "review-receipts" / "rev-future" / "manifest.yaml"
+    mfile.parent.mkdir(parents=True, exist_ok=True)
+    mfile.write_bytes(future_manifest)
+
+    db_file = state_dir / "review-findings" / "a1.sqlite"
+    conn = findings_db.connect(db_file)
+    try:
+        with findings_db.transaction(conn):
+            findings_db.insert_attempt(
+                conn,
+                {
+                    "review_id": "rev-gone",
+                    "attempt_id": "att-1",
+                    "kind": "lesson",
+                    "level": "a1",
+                    "slug": "removed",
+                    "lesson_n": 1,
+                    "manifest_sha256": "a" * 64,
+                    "reviewer_model": "claude-opus-5-5",
+                    "reviewer_family": "anthropic",
+                    "harness": "claude",
+                    "verdict": "APPROVE",
+                    "validated_at": "2026-12-09T10:00:00Z",
+                    "task_id": "a1-gone-1",
+                },
+            )
+            findings_db.insert_attempt(
+                conn,
+                {
+                    "review_id": "rev-future",
+                    "attempt_id": "att-1",
+                    "kind": "lesson",
+                    "level": "a1",
+                    "slug": "upcoming",
+                    "lesson_n": 1,
+                    "manifest_sha256": future_manifest_sha,
+                    "reviewer_model": "claude-opus-5-5",
+                    "reviewer_family": "anthropic",
+                    "harness": "claude",
+                    "verdict": "APPROVE",
+                    "validated_at": "2026-12-09T11:00:00Z",
+                    "task_id": "a1-future-1",
+                },
+            )
+    finally:
+        conn.close()
+
+    # Sync before upcoming/1 lands: advances past deleted removed/1 (seq 1) but holds BEFORE upcoming/1 (seq 2)!
+    r_before = sync_repo(repo, repo_slug="learn-ukrainian/learn-ukrainian.github.io", repo_key="public", batch_state_dir=state_dir, use_github=False)
+    assert r_before.rows_appended == 0
+    wm_before = json.loads((state_dir / "credits" / "public.watermarks.json").read_text(encoding="utf-8"))
+    assert wm_before["findings_db/a1"] == 1
+    assert check_repo(repo).ok is True
+
+    # Now upcoming/1 lands with the exact reviewed bytes; next sync must credit claude-opus-5-5 and advance watermark to 2!
+    upcoming = repo / "site" / "a1" / "upcoming" / "1.mdx"
+    upcoming.parent.mkdir(parents=True)
+    upcoming.write_bytes(future_bytes)
+    _git(repo, "add", str(upcoming.relative_to(repo)))
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat: land upcoming lesson")
+
+    r_after = sync_repo(repo, repo_slug="learn-ukrainian/learn-ukrainian.github.io", repo_key="public", batch_state_dir=state_dir, use_github=False)
+    assert r_after.rows_appended == 2  # writer(not_recorded) + verifier(claude-opus-5-5)
+    summary = json.loads((repo / "credits" / "summary.json").read_text(encoding="utf-8"))
+    assert summary["pages"]["a1-lesson/upcoming/1"]["checkers"] == ["claude-opus-5-5"]
+    wm_after = json.loads((state_dir / "credits" / "public.watermarks.json").read_text(encoding="utf-8"))
+    assert wm_after["findings_db/a1"] == 2
     assert check_repo(repo).ok is True

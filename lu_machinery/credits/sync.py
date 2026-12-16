@@ -133,11 +133,6 @@ def _git_rev_parse(repo_root: Path, rev: str) -> str | None:
     return sha if proc.returncode == 0 and _SHA1_RE.fullmatch(sha) else None
 
 
-def _git_is_ancestor(repo_root: Path, ancestor: str, descendant: str) -> bool:
-    proc = _git_text(repo_root, "merge-base", "--is-ancestor", ancestor, descendant, check=False)
-    return proc.returncode == 0
-
-
 def _git_last_commit_for_path(repo_root: Path, head_sha: str, rel_path: str, fallback_date: str) -> tuple[str, str]:
     proc = _git_text(repo_root, "log", "-1", "--format=%H%x1f%cs", head_sha, "--", rel_path, check=False)
     if proc.returncode == 0:
@@ -353,7 +348,7 @@ def _load_watermarks(path: Path | None) -> dict[str, int | str]:
         if not isinstance(k, str):
             continue
         if (type(v) is int and v >= 0) or (
-            k == "last_full_sync_commit" and isinstance(v, str) and _SHA1_RE.fullmatch(v)
+            k == "summary_sha256" and isinstance(v, str) and _SHA256_RE.fullmatch(v)
         ):
             out[k] = v
     return out
@@ -945,6 +940,7 @@ def _derive_findings_db_rows(
     task_root: Path | None = None,
     batch_state_dir: Path | None = None,
     valid_pages: set[tuple[str, str]] | None = None,
+    deleted_pages: set[tuple[str, str]] | None = None,
     existing_rows_by_page: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> tuple[list[tuple[tuple[str, str], dict[str, Any]]], int]:
     """Read new lesson-review attempts from ``findings_db`` read-only above ``since_seq``."""
@@ -999,8 +995,12 @@ def _derive_findings_db_rows(
                 watermark_seq = seq
             continue
         if valid_pages is not None and (surface.surface, page_id) not in valid_pages:
-            if advance_wm and isinstance(seq, int) and seq > watermark_seq:
-                watermark_seq = seq
+            # Advance past lessons deleted from Git history; hold watermark for pre-merge lessons not yet landed (F12).
+            if deleted_pages is not None and (surface.surface, page_id) in deleted_pages:
+                if advance_wm and isinstance(seq, int) and seq > watermark_seq:
+                    watermark_seq = seq
+            else:
+                advance_wm = False
             continue
         if only_page is not None and only_page != (surface.surface, page_id):
             continue
@@ -1159,6 +1159,44 @@ def sync_repo(
         seen = seen_lines_by_page.setdefault(key, set())
         if line in seen:
             return
+        # Semantic deduplication so re-walking history after expired tasks or source shifts stays idempotent (F11).
+        existing_rows = parsed_by_page.get(key, ())
+        role = row["role"]
+        if role in ("writer", "reviser") and row.get("commit") is not None:
+            row_commit = row["commit"]
+            row_pr = row.get("pr")
+            row_model = row.get("model")
+            matching = [
+                r
+                for r in existing_rows
+                if r["role"] == role and r.get("commit") == row_commit and r.get("pr") == row_pr
+            ]
+            if matching:
+                if role == "writer":
+                    if (
+                        row_model is None
+                        or any(r.get("model") is not None for r in matching)
+                    ):
+                        return
+                else:
+                    if row_model is None or any(r.get("model") == row_model for r in matching):
+                        return
+        elif role == "reviewer" and row.get("pr") is not None:
+            row_pr = row["pr"]
+            row_head = row.get("checked_head")
+            row_task = row.get("task")
+            row_verdict = row.get("verdict")
+            row_checked_sha = row.get("checked_sha256")
+            for r in existing_rows:
+                if (
+                    r["role"] == "reviewer"
+                    and r.get("pr") == row_pr
+                    and r.get("checked_head") == row_head
+                    and r.get("task") == row_task
+                    and r.get("verdict") == row_verdict
+                    and (r.get("checked_sha256") is not None or row_checked_sha is None)
+                ):
+                    return
         seen.add(line)
         lines_by_page.setdefault(key, []).append(line)
         parsed_by_page.setdefault(key, []).append(parse_canonical_row(line, catalog=source_catalog))
@@ -1179,32 +1217,35 @@ def sync_repo(
                 if matched_head is not None:
                     pages_at_head[(matched_head[0].surface, matched_head[1])] = rel
 
+    summary_path = root / surface_map.summary_file
+    current_summary_text = summary_path.read_text(encoding="utf-8") if summary_path.is_file() else None
+    current_summary_sha = sha256_bytes(current_summary_text.encode("utf-8")) if current_summary_text is not None else None
+
     wm_path = _watermarks_path(batch_state_dir, repo_key or repo_slug)
     watermarks = _load_watermarks(wm_path)
-    updated_watermarks: dict[str, int | str] = dict(watermarks)
+    # Trust off-Git watermarks only when this checkout holds the exact summary they were written for (F10).
+    watermarks_valid_for_checkout = (
+        current_summary_sha is not None and watermarks.get("summary_sha256") == current_summary_sha
+    )
+    updated_watermarks: dict[str, int | str] = dict(watermarks) if watermarks_valid_for_checkout else {}
 
-    if since_commit is not None:
-        effective_since: str | None = since_commit
-    elif (
-        only_page is None
-        and head_sha is not None
-        and isinstance(watermarks.get("last_full_sync_commit"), str)
-        and _git_is_ancestor(root, str(watermarks["last_full_sync_commit"]), head_sha)
-    ):
-        effective_since = str(watermarks["last_full_sync_commit"])
-    else:
-        effective_since = None
-
-    commits = _walk_commits(root, effective_since)
+    # Always walk from start unless --since is explicitly given; F11 semantic dedup keeps re-walks idempotent (F10).
+    commits = _walk_commits(root, since_commit)
 
     # Resolve deleted and renamed pages against HEAD so backfill never emits orphaned row files (F5).
     commit_target_map: dict[tuple[str, tuple[str, str]], tuple[str, str]] = {}
     record_path_live: dict[str, dict[tuple[str, str], tuple[str, str]]] = {}
+    ever_existed_pages: set[tuple[str, str]] = set(pages_at_head)
     has_record_paths = any(s.record_paths for s in surface_map.surfaces)
     live: dict[tuple[str, str], tuple[str, str]] = {key: key for key in pages_at_head}
     for commit_sha, _cdate, _subj, _body, changes in reversed(commits):
         touches_record_path = False
         for status, path_a, path_b in changes:
+            for candidate_path in (path_a, path_b):
+                if candidate_path:
+                    seen_m = surface_map.match_page(candidate_path)
+                    if seen_m is not None:
+                        ever_existed_pages.add((seen_m[0].surface, seen_m[1]))
             if status == "D":
                 continue
             tpath = path_b if status.startswith("R") and path_b is not None else path_a
@@ -1326,10 +1367,19 @@ def sync_repo(
                             (surface, page_id, target_path, commit_sha, page_sha)
                         )
 
-                    # 1a. Author (writer / reviser) rows.
+                    # 1a. Author (writer / reviser) rows (skip if already credited on disk for this commit, F11).
+                    author_role = "writer" if is_add else "reviser"
+                    existing_page_rows = parsed_by_page.get((surface.surface, page_id), ())
+                    author_already_credited = any(
+                        r["role"] == author_role
+                        and r.get("commit") == commit_sha
+                        and r.get("pr") == pr_number
+                        and r.get("model") is not None
+                        for r in existing_page_rows
+                    )
                     author_rows: list[dict[str, Any]] = []
                     unresolved_trailer_task: str | None = None
-                    if _X_AGENT_RE.search(body):
+                    if not author_already_credited and _X_AGENT_RE.search(body):
                         entry = {"sha": commit_sha, "commit": {"message": body}, "parents": []}
                         try:
                             attributions = record_cf_verdict.attribute_commit_authors(
@@ -1414,7 +1464,7 @@ def sync_repo(
                                 )
 
                     # Fallback author lookup from publications ledger or PR review comments.
-                    if not author_rows and pr_number is not None:
+                    if not author_already_credited and not author_rows and pr_number is not None:
                         pub_authors: list[tuple[str, dict[str, Any]]] = []
                         for pub in pubs_by_pr.get(pr_number, ()):
                             for am in pub.get("author_models") or ():
@@ -1429,7 +1479,15 @@ def sync_repo(
                                     },
                                 ))
                         if not pub_authors:
-                            for comment in get_pr_comments(pr_number):
+                            pr_comments_already_recorded = any(
+                            r["role"] == "reviewer"
+                            and r.get("pr") == pr_number
+                            and r.get("commit") == commit_sha
+                            and isinstance(r.get("evidence"), Mapping)
+                            and r["evidence"].get("kind") == "pr_comment"
+                            for r in parsed_by_page.get((surface.surface, page_id), ())
+                        )
+                        for comment in (() if pr_comments_already_recorded else get_pr_comments(pr_number)):
                                 comment_url = comment.get("url")
                                 ev_ref = (
                                     {"kind": "pr_comment", "url": comment_url}
@@ -1493,7 +1551,7 @@ def sync_repo(
                                 )
 
                     # Never drop an unattributed merged change unless archived_dispatch owns creation.
-                    if not author_rows and not (is_add and surface.archive_adapter is not None):
+                    if not author_already_credited and not author_rows and not (is_add and surface.archive_adapter is not None):
                         author_rows.append(
                             _build_row(
                                 surface=surface.surface,
@@ -1545,7 +1603,15 @@ def sync_repo(
                                     "task": pub["task_id"],
                                 },
                             })
-                        for comment in get_pr_comments(pr_number):
+                        pr_comments_already_recorded = any(
+                            r["role"] == "reviewer"
+                            and r.get("pr") == pr_number
+                            and r.get("commit") == commit_sha
+                            and isinstance(r.get("evidence"), Mapping)
+                            and r["evidence"].get("kind") == "pr_comment"
+                            for r in parsed_by_page.get((surface.surface, page_id), ())
+                        )
+                        for comment in (() if pr_comments_already_recorded else get_pr_comments(pr_number)):
                             full_head = resolve_full_head(comment.get("head"))
                             rkey = (full_head, comment.get("task"), comment["verdict"])
                             if rkey in seen_round_keys:
@@ -1635,7 +1701,8 @@ def sync_repo(
                                 resolved_key = (live_for_commit.get((surface.surface, pid)) if live_for_commit is not None else (surface.surface, pid))
                                 if resolved_key is not None:
                                     has_writer = any(
-                                        r["role"] == "writer" for r in parsed_by_page.get(resolved_key, ())
+                                        r["role"] == "writer" and r.get("commit") != commit_sha
+                                        for r in parsed_by_page.get(resolved_key, ())
                                     )
                         derived_rp = _derive_a1_lesson_state_rows(
                             repo_root=root,
@@ -1678,6 +1745,7 @@ def sync_repo(
 
     # 4. Off-Git sources via host-local watermarks (findings_db and late publications.jsonl imports).
     head_page_set = set(pages_at_head) if head_sha is not None else None
+    deleted_page_set = (ever_existed_pages - set(pages_at_head)) if (head_sha is not None and since_commit is None) else set()
     for surface in surface_map.surfaces:
         if surface.findings_level is None:
             continue
@@ -1692,7 +1760,7 @@ def sync_repo(
         if db_file is None:
             continue
         wm_key = f"findings_db/{level}"
-        raw_wm = watermarks.get(wm_key, 0)
+        raw_wm = watermarks.get(wm_key, 0) if watermarks_valid_for_checkout else 0
         since_seq = 0 if only_page is not None else (raw_wm if type(raw_wm) is int else 0)
         existing_findings_rows = {
             pid: rows
@@ -1709,6 +1777,7 @@ def sync_repo(
             task_root=effective_task_root,
             batch_state_dir=batch_state_dir,
             valid_pages=head_page_set,
+            deleted_pages=deleted_page_set,
             existing_rows_by_page=existing_findings_rows,
         )
         for key, row in new_attempts:
@@ -1717,7 +1786,7 @@ def sync_repo(
             updated_watermarks[wm_key] = max_seq
 
     # Late publications.jsonl imports past local line watermark.
-    raw_ledger_wm = watermarks.get("verdict_ledger", 0)
+    raw_ledger_wm = watermarks.get("verdict_ledger", 0) if watermarks_valid_for_checkout else 0
     ledger_wm = 0 if only_page is not None else (raw_ledger_wm if type(raw_ledger_wm) is int else 0)
     if len(pub_lines) > ledger_wm:
         # Combine PR targets from the current walk and pre-existing rows on disk (with page_rel for checked_sha256, F9).
@@ -1759,6 +1828,7 @@ def sync_repo(
                     and r.get("checked_head") == pub["head"]
                     and r.get("task") == _normalize_task_id(pub["task_id"])
                     and r.get("verdict") == pub["verdict"]
+                    and r.get("checked_sha256") is not None
                     for r in existing_rows
                 )
                 if already_recorded:
@@ -1807,7 +1877,7 @@ def sync_repo(
                         },
                     ),
                 )
-        if only_page is None:
+        if only_page is None and use_github:
             updated_watermarks["verdict_ledger"] = len(pub_lines)
 
     # 5. Recompute summary purely from non-orphaned rows and write files atomically (unless dry_run).
@@ -1817,8 +1887,6 @@ def sync_repo(
         if rows and (head_page_set is None or (surf, pid) in head_page_set)
     }
     expected_summary_text = format_summary_json(reduce_summary(summary_rows_by_key))
-    summary_path = root / surface_map.summary_file
-    current_summary_text = summary_path.read_text(encoding="utf-8") if summary_path.is_file() else None
     summary_changed = current_summary_text != expected_summary_text
 
     rows_appended = sum(len(new_lines) for new_lines in pending_by_page.values())
@@ -1839,8 +1907,8 @@ def sync_repo(
             tmp_summary = summary_path.with_suffix(".tmp")
             tmp_summary.write_text(expected_summary_text, encoding="utf-8")
             os.replace(tmp_summary, summary_path)
-        if only_page is None and since_commit is None and head_sha is not None:
-            updated_watermarks["last_full_sync_commit"] = head_sha
+        if only_page is None and since_commit is None and updated_watermarks:
+            updated_watermarks["summary_sha256"] = sha256_bytes(expected_summary_text.encode("utf-8"))
         if updated_watermarks != watermarks:
             _save_watermarks(wm_path, updated_watermarks)
 
