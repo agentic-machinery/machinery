@@ -45,6 +45,9 @@ _PAGE_READ_URLS: tuple[str, ...] = (
     "/api/ops/v1/alerts",
     "/api/ops/v1/disk",
     "/api/session-streams/v1/coordinators",
+    "/api/session-streams/v1/coordinators/cto",
+    "/api/session-streams/v1/coordinators/epic:1",
+    "/api/session-streams/v1/coordinators/epic:2",
     "/api/state/owner-waits/v1?view=monitor",
     "/api/fleet/seats",
     "/api/fleet/deliveries",
@@ -108,7 +111,19 @@ def test_page_reads_perform_zero_scans_or_subprocesses_in_snapshot_mode(
     now = time.time()
     vis_digest = seed_public_proof(writer, now)
     for spec in SNAPSHOT_SPECS:
-        body = json.dumps({"status": "ok", "key": spec.key, "total": 0, "tasks": []}).encode("utf-8")
+        if spec.key.startswith("coordinators:details:"):
+            raw = {
+                "schema_version": "coordinator-details.v1",
+                "audience": "owner" if spec.key.endswith(":trusted") else "public",
+                "details": {
+                    "cto": {"schema_version": "coordinator-detail.v1", "coordinator": {"id": "cto"}},
+                    "epic:1": {"schema_version": "coordinator-detail.v1", "coordinator": {"id": "epic:1"}},
+                },
+                "aliases": {"epic:2": "epic:1"},
+            }
+        else:
+            raw = {"status": "ok", "key": spec.key, "total": 0, "tasks": []}
+        body = json.dumps(raw).encode("utf-8")
         writer.write_snapshot(
             key=spec.key,
             status_code=200,
@@ -337,3 +352,64 @@ def test_credit_spend_cache_avoids_repeated_full_archive_scans(
             state_router._ORIG_CODEX_API_CREDIT_ESTIMATE,
         )
     assert scans == codex_first_scans, f"expected cached codex scan across repeat calls, got {scans} vs {codex_first_scans}"
+
+
+def test_coordinator_reads_use_stored_inventory_without_walking_tasks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: coordinator roster or detail endpoint walks batch_state/tasks on HTTP requests."""
+    from lu_machinery.api import delegate_router
+    from lu_machinery.api import session_streams_router as coordinators
+
+    now = datetime.now(UTC)
+    started = now.isoformat()
+    ctx = fixture_context(tmp_path)
+    turn = {
+        "task_id": "turn-cost-1", "run_nonce": "nc-cost-1", "agent": "codex", "status": "running", "liveness": "alive",
+        "started_at": started, "orchestrator": {"stream": "epic:1"}, "repository": "agentic-machinery/machinery",
+    }
+    worker = {
+        "task_id": "w-cost-1", "run_nonce": "nw-cost-1", "agent": "agy", "status": "running", "liveness": "alive",
+        "mode": "workspace-write", "started_at": started, "parent_task_id": "turn-cost-1",
+        "parent_run_nonce": "nc-cost-1", "parent_stream": "epic:1", "repository": "agentic-machinery/machinery",
+    }
+    now_mono = state_helpers._ttl_clock()
+    delegate_router.active_snapshot(ctx)._entry = (now_mono, {
+        "total": 2, "tasks": [], "live_by_repository": {}, "live_by_server": {},
+        "coordinator_active": [turn, worker], "coordinator_incomplete": False, "coordinator_unreadable": 0,
+    })
+    delegate_router.recent_snapshot(ctx)._entry = (now_mono, {
+        "total": 2, "tasks": [],
+        "coordinator_inventory": {"records": [turn, worker], "incomplete": False, "unreadable": 0},
+    })
+
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: {"epic:1": {"name": "Cost", "repository": "machinery", "stream_ids": ["epic:1"], "silence_minutes": 60}})
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_store", lambda _ctx: SimpleNamespace(list_remote_projections=lambda: [
+        {"stream_id": "epic:1", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "turn-cost-1", "holder_instance_id": "nc-cost-1", "expires_at": "2099-01-01T00:00:00Z", "state": "active"},
+    ]))
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda _seats, _ctx: {"cto": "epic:99"})
+    monkeypatch.setattr(coordinators, "_last_report", lambda _ctx, _turn, _now: (started, None))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda _ctx: ({"machinery": "agentic-machinery/machinery"}, [], True))
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda _ctx: {"availability": "available", "items": []})
+
+    walks = 0
+
+    def forbid_walk(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal walks
+        walks += 1
+        raise AssertionError("coordinator read attempted to walk task files")
+
+    app = create_app(ctx, snapshot_mode="legacy", disable_background_loops=True)
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        monkeypatch.setattr(os, "scandir", forbid_walk)
+        monkeypatch.setattr(os, "walk", forbid_walk)
+        monkeypatch.setattr(Path, "glob", forbid_walk)
+        monkeypatch.setattr(Path, "rglob", forbid_walk)
+        monkeypatch.setattr(task_record_store, "iter_task_record_stats", forbid_walk)
+        r_roster = client.get("/api/session-streams/v1/coordinators")
+        r_detail = client.get("/api/session-streams/v1/coordinators/epic:1")
+        assert r_roster.status_code == 200 and r_detail.status_code == 200
+        assert len(r_detail.json()["team"]) == 1
+    assert walks == 0

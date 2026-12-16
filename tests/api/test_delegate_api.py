@@ -1458,3 +1458,24 @@ def test_delegate_active_projects_registered_repo_name_only(tmp_path, monkeypatc
     legacy = delegate_router.list_delegate_tasks(status="running", limit=50)
     _assert_legacy_summary_shape(legacy["tasks"])
     assert all("repo" not in row for row in legacy["tasks"])
+
+
+def test_coordinator_task_liveness_distinguishes_dead_local_from_remote_and_partial(monkeypatch):
+    """Defect class: placed/remote or partially identified tasks are treated as verified dead."""
+    from lu_machinery.orchestration import dead_worker_state, dispatch_admission
+
+    now = datetime.now(UTC)
+    monkeypatch.setattr(dispatch_admission, "process_alive", lambda pid: pid == 101)
+    monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda task, *, pid_alive: (
+        None if not task.get("pid_namespace") else bool(pid_alive(task["pid"]))
+    ))
+
+    live_local = {"task_id": "t-live", "status": "running", "pid": 101, "pid_namespace": "pid:[1]"}
+    dead_local = {"task_id": "t-dead", "status": "running", "pid": 202, "pid_namespace": "pid:[1]"}
+    placed_remote = {"task_id": "t-remote", "status": "running", "pid": 202, "pid_namespace": "pid:[1]", "placement": {"server": "worker-b"}}
+    partial_id = {"task_id": "t-partial", "status": "running", "pid": 202}
+
+    assert delegate_router._coordinator_task_liveness(live_local, now=now) == "alive"
+    assert delegate_router._coordinator_task_liveness(dead_local, now=now) == "dead"
+    assert delegate_router._coordinator_task_liveness(placed_remote, now=now) == "unknown"
+    assert delegate_router._coordinator_task_liveness(partial_id, now=now) == "unknown"

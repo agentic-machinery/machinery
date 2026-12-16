@@ -1016,3 +1016,59 @@ def test_revoked_filtered_delegate_result_cannot_escape_after_a_long_scan(tmp_pa
             assert "revoked-marker" not in response.text
     finally:
         writer.close()
+
+
+@pytest.mark.usefixtures("public_registry")
+def test_coordinator_detail_served_from_details_snapshot_with_visibility_gate(tmp_path: Path) -> None:
+    """Defect class: coordinator detail bypasses snapshot store, breaks aliases, or ignores public visibility gate."""
+    ctx = fixture_context(tmp_path)
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    now = time.time()
+    vis_digest = seed_public_proof(writer, now)
+    trusted_bundle = {
+        "schema_version": "coordinator-details.v1",
+        "audience": "owner",
+        "details": {"epic:1": {"schema_version": "coordinator-detail.v1", "audience": "owner", "coordinator": {"id": "epic:1", "task": "SECRET_OWNER_ONLY"}}},
+        "aliases": {"epic:10": "epic:1"},
+    }
+    public_bundle = {
+        "schema_version": "coordinator-details.v1",
+        "audience": "public",
+        "details": {"epic:1": {"schema_version": "coordinator-detail.v1", "audience": "public", "coordinator": {"id": "epic:1", "task": None}}},
+        "aliases": {"epic:10": "epic:1"},
+    }
+    for key, payload, gated in (
+        ("coordinators:details:trusted", trusted_bundle, False),
+        ("coordinators:details:public", public_bundle, True),
+    ):
+        spec = SNAPSHOT_SPECS_BY_KEY[key]
+        writer.write_snapshot(
+            key=key, status_code=200, content_type="application/json",
+            body=json.dumps(payload).encode("utf-8"), collected_at=now, stale_after_s=spec.stale_after_s,
+            headers={"Cache-Control": "no-store"},
+            visibility_digest=vis_digest if gated else None,
+            visibility_observed_at=now if gated else None,
+        )
+    app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+    try:
+        with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as local:
+            r1 = local.get("/api/session-streams/v1/coordinators/epic:1")
+            r_alias = local.get("/api/session-streams/v1/coordinators/epic:10")
+            assert r1.status_code == 200 and r1.headers["X-Snapshot-Source"] == "store"
+            assert r1.json()["coordinator"]["task"] == "SECRET_OWNER_ONLY"
+            assert r_alias.status_code == 200 and r_alias.json()["coordinator"]["id"] == "epic:1"
+            assert local.get("/api/session-streams/v1/coordinators/epic:1", headers={"If-None-Match": r1.headers["ETag"]}).status_code == 304
+            assert local.get("/api/session-streams/v1/coordinators/epic:999").status_code == 404
+
+        with TestClient(app, client=("198.51.100.1", 50000)) as public:
+            pub = public.get("/api/session-streams/v1/coordinators/epic:1")
+            assert pub.status_code == 200 and pub.headers["X-Snapshot-Source"] == "store"
+            assert "SECRET_OWNER_ONLY" not in pub.text
+            assert pub.json()["audience"] == "public"
+
+            # Revoking visibility proof must block public detail with 503 visibility_unconfirmed.
+            writer.publish_visibility(None)
+            blocked = public.get("/api/session-streams/v1/coordinators/epic:1")
+            assert blocked.status_code == 503 and blocked.json()["reason"] == "visibility_unconfirmed"
+    finally:
+        writer.close()

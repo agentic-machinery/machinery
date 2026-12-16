@@ -32,6 +32,7 @@ from lu_machinery.common.task_store_paths import collector_task_batch, read_cach
 from lu_machinery.dispatcher.host_admission import TURN_LEASE_KEY
 from lu_machinery.dispatcher.ownership import effective_scope
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection
+from lu_machinery.orchestration import dead_worker_state, dispatch_admission
 from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, load_fleet_repos, parse_ascii_positive_int
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME as TASK_ARCHIVE_DIR_NAME
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats
@@ -60,7 +61,10 @@ def active_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[str, Any]]:
 def recent_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[str, Any]]:
     snapshot: PeriodicSnapshot[dict[str, Any]] = ctx.runtime.get_or_create_derived(
         "delegate-recent-snapshot",
-        lambda: PeriodicSnapshot(lambda: recent_finished_tasks(ctx=ctx), RECENT_SNAPSHOT_INTERVAL_S),
+        lambda: PeriodicSnapshot(
+            lambda: {**recent_finished_tasks(ctx=ctx), "coordinator_inventory": _collect_coordinator_inventory(ctx)},
+            RECENT_SNAPSHOT_INTERVAL_S,
+        ),
     )
     return snapshot
 
@@ -698,6 +702,41 @@ def _registered_repo_name(claimed: Any, catalog: Callable[[], dict[str, FleetRep
     return None
 
 
+_COORDINATOR_FIELDS = frozenset({"schema_version", "task_id", "run_nonce", "agent", "model", "resolved_model", "observed_model", "status", "mode", "started_at", "finished_at", "duration_s", "hard_timeout", "last_output_at", "parent_task_id", "parent_run_nonce", "parent_stream", "initiator", "orchestrator", "orchestrator_handoff_receipt", "provider_session_id", "research_role", "review_profile", "review_risk", "review_author_model", "require_review_verdict", "claude_account", "codex_account", "agy_account", "repo", "repository", "repository_id", "ticket", "ticket_source_private", "data_class", "delivery_pr", "delivery_prs", "delivery_merge_sha", "worktree_base_ref", "usage"})
+
+
+def _coordinator_task_liveness(task: dict[str, Any], *, now: datetime) -> str:
+    if dispatch_admission.is_placed(task):
+        return "unknown"
+    if task.get("status") == "spawning" and _task_pid(task.get("pid")) is None:
+        return "dead" if dispatch_admission.is_orphaned_pidless_record(task) else ("alive" if dispatch_admission.pidless_spawning_holds_slot(task, now=now, task_id=str(task.get("task_id") or ""), pid_alive=dispatch_admission.process_alive) else "unknown")
+    alive = dead_worker_state.worker_liveness(task, pid_alive=dispatch_admission.process_alive)
+    return "alive" if alive is True else "dead" if alive is False else "unknown"
+
+
+def _collect_coordinator_inventory(ctx: MonitorContext | None) -> dict[str, Any]:
+    tasks_dir, cutoff, records, incomplete = _tasks_dir(ctx), time.time() - 48 * 3600.0, [], False
+    errs: list[Any] = []
+    if (batch := collector_task_batch(tasks_dir)) is not None:
+        for directory, listing in batch.directories().items():
+            incomplete = incomplete or (directory in listing.failures)
+            errs.extend(listing.failures)
+            for v in listing.files.values():
+                if isinstance(v.data, str):
+                    incomplete = True
+                    errs.append(v.data)
+                elif isinstance(d := v.data, dict) and (d.get("status") in ACTIVE_TASK_STATUSES or "orchestrator" in d or d.get("delivery_pr") or d.get("delivery_prs") or v.info.st_mtime >= cutoff):
+                    records.append({k: x for k, x in d.items() if k in _COORDINATOR_FIELDS})
+    elif tasks_dir.exists():
+        for path, listed in iter_task_record_stats(tasks_dir, include_archive=True, on_error=lambda _p, _e: errs.append(1)):
+            try:
+                if (path.parent == tasks_dir or (listed or path.stat()).st_mtime >= cutoff) and isinstance(d := _read_task_state(str(path), tasks_dir=tasks_dir, raise_read_errors=True, retain=False), dict):
+                    records.append({k: x for k, x in d.items() if k in _COORDINATOR_FIELDS})
+            except (OSError, ValueError):
+                errs.append(1)
+    return {"records": records, "incomplete": incomplete or bool(errs), "unreadable": len(errs)}
+
+
 def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = None) -> dict[str, Any]:
     """Read hot records without waiting for the history scan or writing its cache."""
     tasks_dir = _tasks_dir(ctx)
@@ -723,7 +762,10 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
     # writer-declared non-live state, not unknown. A foreign file is no record.
     live_by_repository: dict[str, int] = {}
     live_by_server: dict[str, int] = {}
+    coordinator_active: list[dict[str, Any]] = []
+    now = datetime.now(UTC)
     incomplete = False
+    unreadable = 0
 
     def mark_incomplete(_path: Path, _error: OSError) -> None:
         nonlocal incomplete
@@ -764,6 +806,8 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
                 if not collecting:
                     settled[path_str] = fingerprint
                 continue
+            if allowed is None:
+                coordinator_active.append({**{k: v for k, v in task.items() if k in _COORDINATOR_FIELDS}, "liveness": _coordinator_task_liveness(task, now=now)})
             status, alive = _derived_task_status(task)
             if status not in ACTIVE_TASK_STATUSES:
                 continue
@@ -772,9 +816,11 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
             claims.append((None, []))
             if not isinstance(exc, FileNotFoundError):  # a record removed during the scan is no worker
                 incomplete = True
+                unreadable += 1
             continue
         except (ValueError, TypeError):  # a damaged or uninterpretable record: it may be a live worker
             incomplete = True
+            unreadable += 1
             continue
         claimed = (_authoritative_task_repository(task) if task else None) or ""
         if allowed is not None and claimed.lower() not in allowed:
@@ -802,6 +848,9 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
         "total": len(rows), "tasks": _sort_public_task_rows(rows), "planning_claims": claims,
         "live_by_repository": live_by_repository if store_readable and not incomplete else None,
         "live_by_server": live_by_server if store_readable and not incomplete else None,
+        "coordinator_active": coordinator_active if allowed is None else None,
+        "coordinator_incomplete": (not store_readable) or incomplete,
+        "coordinator_unreadable": unreadable,
     }
 
 

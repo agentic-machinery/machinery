@@ -94,7 +94,11 @@ def test_coordinator_status_joins_only_the_current_run_and_orders_missing_and_ov
     assert present["model"] == "gpt-6.2-sol"
     assert present["task"] == "Waiting on CI."
     assert present["report_state"] == "overdue"
-    assert present["workers"] == [{"agent": "claude", "state": "running"}]
+    assert len(present["workers"]) == 1
+    assert present["workers"][0]["agent"] == "claude"
+    assert present["workers"][0]["state"] == "running"
+    assert present["workers"][0]["depth"] == 1
+    assert present["workers"][0]["role"] == "unknown"
     assert present["pull_requests"][0]["url"].endswith("/pull/7")
     assert present["pull_requests_complete"] is True
     assert present["milestone"]["url"].endswith("/issues/1")
@@ -437,3 +441,459 @@ def test_status_and_digest_serve_the_epics_safe_projection(monkeypatch) -> None:
     for bad in ("epic:abc", "epic:7178x", "epic:"):
         assert client.get(f"/api/session-streams/v1/status/{bad}").status_code == 400, bad
         assert client.get(f"/api/session-streams/v1/digest/{bad}").status_code == 400, bad
+
+
+def _seed_coordinator_snapshots(
+    ctx: MonitorContext,
+    *,
+    active: list[dict[str, object]],
+    inventory: list[dict[str, object]] | None,
+    active_incomplete: bool = False,
+    active_unreadable: int = 0,
+    inv_incomplete: bool = False,
+    inv_unreadable: int = 0,
+) -> None:
+    from lu_machinery.api import delegate_router, state_helpers
+
+    now_mono = state_helpers._ttl_clock()
+    delegate_router.active_snapshot(ctx)._entry = (now_mono, {
+        "total": len(active),
+        "tasks": [],
+        "live_by_repository": {},
+        "live_by_server": {},
+        "coordinator_active": active,
+        "coordinator_incomplete": active_incomplete,
+        "coordinator_unreadable": active_unreadable,
+    })
+    if inventory is not None:
+        delegate_router.recent_snapshot(ctx)._entry = (now_mono, {
+            "total": len(inventory),
+            "tasks": [],
+            "coordinator_inventory": {
+                "records": inventory,
+                "incomplete": inv_incomplete,
+                "unreadable": inv_unreadable,
+            },
+        })
+
+
+def test_coordinator_roster_and_detail_nested_reviewers_roster_states_and_anti_forgery(monkeypatch, tmp_path):
+    """Defect class: nested reviewers dropped, roster states collapsed, or forged/mismatched parents crediting a team."""
+    now = datetime.now(UTC)
+    started = (now - timedelta(minutes=30)).isoformat()
+    later_started = (now - timedelta(minutes=5)).isoformat()
+    expires = (now + timedelta(hours=1)).isoformat()
+    specs = {
+        "epic:1": {"name": "Alpha", "milestone": "Alpha MS", "repository": "machinery", "stream_ids": ["epic:1", "epic:10"], "silence_minutes": 60},
+        "epic:2": {"name": "Beta", "repository": "machinery", "stream_ids": ["epic:2"]},
+        "epic:3": {"name": "Gamma", "repository": "machinery", "stream_ids": ["epic:3"]},
+        "epic:4": {"name": "Delta", "repository": "machinery", "stream_ids": ["epic:4"]},
+        "epic:5": {"name": "Epsilon", "repository": "machinery", "stream_ids": ["epic:5"]},
+    }
+    turn_alpha = {
+        "task_id": "turn-alpha-1", "run_nonce": "nonce-a1", "agent": "codex", "codex_account": "a-sub",
+        "model": "gpt-6.2-sol", "resolved_model": "gpt-6.2-sol", "status": "running", "liveness": "alive",
+        "started_at": started, "hard_timeout": 3600, "last_output_at": (now - timedelta(minutes=2)).isoformat(),
+        "orchestrator": {"stream": "epic:1"}, "repository": "agentic-machinery/machinery", "ticket": "agentic-machinery/machinery#2886",
+    }
+    turn_beta_done = {
+        "task_id": "turn-beta-1", "run_nonce": "nonce-b1", "agent": "claude", "status": "done",
+        "started_at": (now - timedelta(hours=3)).isoformat(), "finished_at": (now - timedelta(hours=1)).isoformat(),
+        "orchestrator": {"stream": "epic:2"}, "repository": "agentic-machinery/machinery",
+    }
+    turn_gamma_old = {
+        "task_id": "turn-gamma-1", "run_nonce": "nonce-g1", "agent": "agy", "status": "done",
+        "started_at": (now - timedelta(hours=4)).isoformat(), "finished_at": (now - timedelta(hours=2)).isoformat(),
+        "orchestrator": {"stream": "epic:3"}, "orchestrator_handoff_receipt": {"outcome": "handoff"},
+        "repository": "agentic-machinery/machinery",
+    }
+    turn_gamma_new = {
+        "task_id": "turn-gamma-2", "run_nonce": "nonce-g2", "agent": "agy", "status": "done",
+        "started_at": later_started, "finished_at": later_started,
+        "orchestrator": {"stream": "epic:3"}, "repository": "agentic-machinery/machinery",
+    }
+    direct_worker = {
+        "task_id": "w-alpha-1", "run_nonce": "wn-1", "agent": "agy", "agy_account": "a",
+        "model": "gemini-4-neon-high", "status": "running", "liveness": "alive", "mode": "workspace-write",
+        "started_at": (now - timedelta(minutes=10)).isoformat(), "parent_task_id": "turn-alpha-1",
+        "parent_run_nonce": "nonce-a1", "parent_stream": "epic:1", "repository": "agentic-machinery/machinery",
+        "ticket": "agentic-machinery/machinery#2886",  # missing initiator is normal
+    }
+    nested_reviewer = {
+        "task_id": "rev-alpha-1", "run_nonce": "rn-1", "agent": "codex", "codex_account": "b-sub",
+        "model": "gpt-6.2-sol", "status": "running", "liveness": "alive", "mode": "read-only",
+        "review_profile": "infra", "review_risk": "critical", "require_review_verdict": True,
+        "started_at": (now - timedelta(minutes=4)).isoformat(), "parent_task_id": "w-alpha-1",
+        "parent_run_nonce": "wn-1", "parent_stream": "epic:1", "repository": "agentic-machinery/machinery",
+    }
+    forged_initiator = {
+        "task_id": "forged-init", "run_nonce": "fi-1", "agent": "claude", "status": "running", "liveness": "alive",
+        "initiator": "turn-alpha-1", "repository": "agentic-machinery/machinery",
+    }
+    wrong_nonce = {
+        "task_id": "wrong-nonce", "run_nonce": "wn-bad", "agent": "claude", "status": "running", "liveness": "alive",
+        "parent_task_id": "turn-alpha-1", "parent_run_nonce": "wrong-nonce", "parent_stream": "epic:1",
+        "repository": "agentic-machinery/machinery",
+    }
+    wrong_stream = {
+        "task_id": "wrong-stream", "run_nonce": "ws-bad", "agent": "claude", "status": "running", "liveness": "alive",
+        "parent_task_id": "w-alpha-1", "parent_run_nonce": "wn-1", "parent_stream": "epic:2",
+        "repository": "agentic-machinery/machinery",
+    }
+    missing_ancestor = {
+        "task_id": "orphan-rev", "run_nonce": "or-1", "agent": "codex", "status": "running", "liveness": "alive",
+        "parent_task_id": "missing-parent", "parent_run_nonce": "mp-1", "parent_stream": "epic:1",
+        "repository": "agentic-machinery/machinery",
+    }
+    leases = [
+        {"stream_id": "epic:1", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "turn-alpha-1", "holder_instance_id": "nonce-a1", "expires_at": expires, "state": "active"},
+        {"stream_id": "epic:2", "holder_harness": "dispatch-turn", "holder_agent": "claude", "holder_task_id": "turn-beta-1", "holder_instance_id": "nonce-b1", "expires_at": expires, "state": "released"},
+        {"stream_id": "epic:3", "holder_harness": "dispatch-turn", "holder_agent": "agy", "holder_task_id": "turn-gamma-1", "holder_instance_id": "nonce-g1", "expires_at": expires, "state": "released"},
+        {"stream_id": "epic:5", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "unreadable-turn", "holder_instance_id": "u-nonce", "expires_at": expires, "state": "active"},
+    ]
+
+    ctx = fixture_context(tmp_path)
+    active = [turn_alpha, direct_worker, nested_reviewer, forged_initiator, wrong_nonce, wrong_stream, missing_ancestor]
+    _seed_coordinator_snapshots(ctx, active=active, inventory=[*active, turn_beta_done, turn_gamma_old, turn_gamma_new])
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: specs)
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_store", lambda ctx: SimpleNamespace(list_remote_projections=lambda: leases))
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda seats, ctx: {"cto": "epic:99"})
+    monkeypatch.setattr(coordinators, "_last_report", lambda ctx, turn, now: (started, None))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda ctx: ({"machinery": "agentic-machinery/machinery"}, [], True))
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda ctx: {"availability": "available", "items": []})
+
+    app = _client(ctx).app
+    local = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    roster_resp = local.get("/api/session-streams/v1/coordinators")
+    assert roster_resp.status_code == 200
+    body = roster_resp.json()
+    by_id = {row["id"]: row for row in body["coordinators"]}
+
+    assert by_id["epic:1"]["roster_state"] == "assigned"
+    assert by_id["epic:2"]["roster_state"] == "ended"
+    assert by_id["epic:3"]["roster_state"] == "succeeded_by"
+    assert by_id["epic:3"]["succeeded_by_started_at"] is not None
+    assert by_id["epic:4"]["roster_state"] == "resting"
+    assert by_id["epic:5"]["roster_state"] == "unreadable"
+
+    alpha = by_id["epic:1"]
+    assert alpha["account"] == "sub"
+    assert alpha["planned_end_at"] is not None
+    assert alpha["last_output_at"] is not None
+    assert alpha["goal"]["ticket"] == "agentic-machinery/machinery#2886"
+    assert [(w["agent"], w["role"], w["depth"], w["model"]) for w in alpha["workers"]] == [
+        ("agy", "worker", 1, "gemini-4-neon"),
+        ("codex", "reviewer", 2, "gpt-6.2-sol"),
+    ]
+    assert all(w["running_s"] is not None and w["running_s"] >= 0 for w in alpha["workers"])
+    assert alpha["workers_complete"] is False
+    assert body["attribution_summary"]["ambiguous_live_tasks"] == 3  # wrong_nonce, wrong_stream, missing_ancestor
+    assert body["attribution_summary"]["complete"] is False
+    assert "nonce-a1" not in roster_resp.text and "w-alpha-1" not in roster_resp.text
+
+    # Detail endpoint supports canonical ID, stream alias, cto, 400 on bad ID, and 404 on unknown ID.
+    detail_resp = local.get("/api/session-streams/v1/coordinators/epic:1")
+    alias_resp = local.get("/api/session-streams/v1/coordinators/epic:10")
+    assert detail_resp.status_code == 200 and alias_resp.status_code == 200
+    assert detail_resp.json()["schema_version"] == "coordinator-detail.v1"
+    assert detail_resp.json()["coordinator"]["id"] == "epic:1"
+    assert alias_resp.json()["coordinator"]["id"] == "epic:1"
+    assert len(detail_resp.json()["team"]) == 2
+    assert local.get("/api/session-streams/v1/coordinators/cto").status_code == 200
+    assert local.get("/api/session-streams/v1/coordinators/not-valid").status_code == 400
+    assert local.get("/api/session-streams/v1/coordinators/epic:999999").status_code == 404
+
+
+def test_coordinator_24h_succession_results_dedupe_and_prior_turn_open_prs(monkeypatch, tmp_path):
+    """Defect class: 24h results drop prior turns, double-count PRs, miss prior-turn open PRs, or credit unrelated branches."""
+    now = datetime.now(UTC)
+    sha = "a" * 40
+    specs = {
+        "epic:1": {"name": "StreamOne", "repository": "machinery", "stream_ids": ["epic:1"], "silence_minutes": 60},
+        "epic:2": {"name": "StreamTwo", "repository": "machinery", "stream_ids": ["epic:2"]},
+    }
+    t_prev = {
+        "task_id": "turn-prev", "run_nonce": "np-1", "agent": "codex", "status": "done",
+        "started_at": (now - timedelta(hours=10)).isoformat(), "finished_at": (now - timedelta(hours=5)).isoformat(),
+        "orchestrator": {"stream": "epic:1"}, "repository": "agentic-machinery/machinery",
+    }
+    t_curr = {
+        "task_id": "turn-curr", "run_nonce": "nc-1", "agent": "codex", "status": "running", "liveness": "alive",
+        "started_at": (now - timedelta(hours=2)).isoformat(), "orchestrator": {"stream": "epic:1"},
+        "repository": "agentic-machinery/machinery",
+    }
+    prev_merged = {
+        "task_id": "job-prev-1", "run_nonce": "jp-1", "agent": "agy", "status": "done", "mode": "workspace-write",
+        "started_at": (now - timedelta(hours=8)).isoformat(), "finished_at": (now - timedelta(hours=7)).isoformat(),
+        "parent_task_id": "turn-prev", "parent_run_nonce": "np-1", "parent_stream": "epic:1",
+        "repository": "agentic-machinery/machinery", "delivery_pr": "agentic-machinery/machinery#101",
+        "delivery_merge_sha": sha, "worktree_base_ref": "origin/main",
+    }
+    curr_dup_pr = {
+        "task_id": "job-curr-1", "run_nonce": "jc-1", "agent": "codex", "status": "done", "mode": "workspace-write",
+        "started_at": (now - timedelta(hours=1)).isoformat(), "finished_at": (now - timedelta(minutes=30)).isoformat(),
+        "parent_task_id": "turn-curr", "parent_run_nonce": "nc-1", "parent_stream": "epic:1",
+        "repository": "agentic-machinery/machinery", "delivery_prs": ["agentic-machinery/machinery#101", "agentic-machinery/machinery#102"],
+        "delivery_merge_sha": sha, "worktree_base_ref": "origin/main",
+    }
+    curr_failed = {
+        "task_id": "job-curr-fail", "run_nonce": "jf-1", "agent": "claude", "status": "failed", "mode": "workspace-write",
+        "started_at": (now - timedelta(hours=1)).isoformat(), "finished_at": (now - timedelta(minutes=20)).isoformat(),
+        "parent_task_id": "turn-curr", "parent_run_nonce": "nc-1", "parent_stream": "epic:1",
+        "repository": "agentic-machinery/machinery", "delivery_pr": "agentic-machinery/machinery#103",
+    }
+    closed_unmerged = {
+        "task_id": "job-unmerged", "run_nonce": "ju-1", "agent": "codex", "status": "done", "mode": "workspace-write",
+        "started_at": (now - timedelta(hours=3)).isoformat(), "finished_at": (now - timedelta(hours=2)).isoformat(),
+        "parent_task_id": "turn-prev", "parent_run_nonce": "np-1", "parent_stream": "epic:1",
+        "repository": "agentic-machinery/machinery", "delivery_pr": "agentic-machinery/machinery#104",
+    }
+    stale_30h = {
+        "task_id": "job-old", "run_nonce": "jo-1", "agent": "codex", "status": "done", "mode": "workspace-write",
+        "started_at": (now - timedelta(hours=31)).isoformat(), "finished_at": (now - timedelta(hours=30)).isoformat(),
+        "parent_task_id": "turn-prev", "parent_run_nonce": "np-1", "parent_stream": "epic:1",
+        "repository": "agentic-machinery/machinery", "delivery_pr": "agentic-machinery/machinery#99",
+        "delivery_merge_sha": sha,
+    }
+    # Held-out prior-turn task whose PR is still open after turn succession, plus an equal-looking unrelated task.
+    heldout_prior_open = {
+        "task_id": "job-prev-open", "run_nonce": "jpo-1", "agent": "agy", "status": "done",
+        "parent_task_id": "turn-prev", "parent_run_nonce": "np-1", "parent_stream": "epic:1",
+        "repository": "agentic-machinery/machinery", "delivery_pr": "agentic-machinery/machinery#205",
+    }
+    unrelated_similar = {
+        "task_id": "agy-epic-1-lookalike", "run_nonce": "ul-1", "agent": "agy", "status": "done",
+        "repository": "agentic-machinery/machinery", "delivery_pr": "agentic-machinery/machinery#206",
+    }
+    leases = [{
+        "stream_id": "epic:1", "holder_harness": "dispatch-turn", "holder_agent": "codex",
+        "holder_task_id": "turn-curr", "holder_instance_id": "nc-1",
+        "expires_at": (now + timedelta(hours=1)).isoformat(), "state": "active",
+    }]
+    open_prs = [
+        (heldout_prior_open, {"name": "PR #205", "url": "https://github.com/agentic-machinery/machinery/pull/205", "_dedupe": ("agentic-machinery/machinery", 205)}),
+        (heldout_prior_open, {"name": "PR #205", "url": "https://github.com/agentic-machinery/machinery/pull/205", "_dedupe": ("agentic-machinery/machinery", 205)}),
+        (unrelated_similar, {"name": "PR #206", "url": "https://github.com/agentic-machinery/machinery/pull/206", "_dedupe": ("agentic-machinery/machinery", 206)}),
+    ]
+
+    ctx = fixture_context(tmp_path)
+    _seed_coordinator_snapshots(
+        ctx, active=[t_curr],
+        inventory=[t_prev, t_curr, prev_merged, curr_dup_pr, curr_failed, closed_unmerged, stale_30h, heldout_prior_open, unrelated_similar],
+    )
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: specs)
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_store", lambda ctx: SimpleNamespace(list_remote_projections=lambda: leases))
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda seats, ctx: {"cto": "epic:99"})
+    monkeypatch.setattr(coordinators, "_last_report", lambda ctx, turn, now: (now.isoformat(), None))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda ctx: ({"machinery": "agentic-machinery/machinery"}, open_prs, True))
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda ctx: {"availability": "available", "items": []})
+
+    local = TestClient(_client(ctx).app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    detail = local.get("/api/session-streams/v1/coordinators/epic:1").json()
+    res = detail["history_24h"]
+    assert res["status"] == "ok" and res["complete"] is True
+    assert res["finished_jobs"] == 3  # prev_merged + curr_dup_pr + closed_unmerged (stale_30h excluded)
+    assert res["failed_jobs"] == 1
+    assert res["merged_prs_count"] == 2  # #101 counted once + #102; #103 failed, #104 unmerged, #99 stale
+    assert [p["name"] for p in res["merged_prs"]] == ["PR #101", "PR #102"]
+    assert detail["coordinator"]["pull_requests"] == [
+        {"name": "PR #205", "url": "https://github.com/agentic-machinery/machinery/pull/205"},
+    ]
+    assert len(detail["turns"]) == 2
+
+    # Incomplete inventory read must mark results_24h partial, not ok.
+    _seed_coordinator_snapshots(ctx, active=[t_curr], inventory=[t_curr, curr_dup_pr], inv_incomplete=True, inv_unreadable=1)
+    partial = local.get("/api/session-streams/v1/coordinators/epic:1").json()
+    assert partial["history_24h"]["status"] == "partial"
+    assert partial["history_24h"]["complete"] is False
+
+
+def test_coordinator_waits_dead_supervisor_before_lease_expiry_and_unknown_liveness(monkeypatch, tmp_path):
+    """Defect class: dead expected coordinator stays green until lease expiry, or remote-unknown liveness is called dead."""
+    now = datetime.now(UTC)
+    started = (now - timedelta(minutes=20)).isoformat()
+    future = (now + timedelta(hours=2)).isoformat()
+    specs = {
+        "epic:1": {"name": "DeadLocal", "repository": "machinery", "stream_ids": ["epic:1"], "silence_minutes": 60},
+        "epic:2": {"name": "RemoteUnknown", "repository": "machinery", "stream_ids": ["epic:2"], "silence_minutes": 60},
+        "epic:3": {"name": "WaitingLive", "repository": "machinery", "stream_ids": ["epic:3"], "silence_minutes": 60},
+    }
+    t_dead = {"task_id": "t-dead", "run_nonce": "nd-1", "agent": "codex", "status": "running", "liveness": "dead", "started_at": started, "orchestrator": {"stream": "epic:1"}}
+    t_rem = {"task_id": "t-rem", "run_nonce": "nr-1", "agent": "codex", "status": "running", "liveness": "unknown", "started_at": started, "orchestrator": {"stream": "epic:2"}}
+    t_wait = {"task_id": "t-wait", "run_nonce": "nw-1", "agent": "codex", "status": "running", "liveness": "alive", "started_at": started, "orchestrator": {"stream": "epic:3"}}
+    w_wait = {"task_id": "w-wait", "run_nonce": "ww-1", "agent": "agy", "status": "running", "liveness": "alive", "parent_task_id": "t-wait", "parent_run_nonce": "nw-1", "parent_stream": "epic:3"}
+
+    class ReadOnlyLeases:
+        def list_remote_projections(self):
+            return [
+                {"stream_id": "epic:1", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "t-dead", "holder_instance_id": "nd-1", "expires_at": future, "state": "active"},
+                {"stream_id": "epic:2", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "t-rem", "holder_instance_id": "nr-1", "expires_at": future, "state": "active"},
+                {"stream_id": "epic:3", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "t-wait", "holder_instance_id": "nw-1", "expires_at": future, "state": "active"},
+            ]
+
+    ctx = fixture_context(tmp_path)
+    _seed_coordinator_snapshots(ctx, active=[t_dead, t_rem, t_wait, w_wait], inventory=[t_dead, t_rem, t_wait, w_wait])
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: specs)
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_store", lambda ctx: ReadOnlyLeases())
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda seats, ctx: {"cto": "epic:99"})
+    monkeypatch.setattr(coordinators, "_last_report", lambda ctx, turn, now: (started, {"landed": "", "moving": "Waiting on CTO review.", "stuck": "", "need": "Need CTO decision"} if turn["task_id"] == "t-wait" else None))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda ctx: (
+        {"machinery": "agentic-machinery/machinery"},
+        [(w_wait, {"name": "PR #55", "url": "https://github.com/agentic-machinery/machinery/pull/55", "ci": "pending", "created_at": started, "_dedupe": ("agentic-machinery/machinery", 55)})],
+        True,
+    ))
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda ctx: {
+        "availability": "available",
+        "items": [{"id": "ow-1", "lane": "machinery", "since": started, "what": "Approve release", "blocks": {"public": [{"number": 3}]}}],
+    })
+
+    local = TestClient(_client(ctx).app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    rows = {r["id"]: r for r in local.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+
+    assert rows["epic:1"]["state"] == "missing"
+    assert rows["epic:1"]["attention"] is True
+    assert rows["epic:1"]["liveness"] == "dead"
+    assert rows["epic:1"]["attention_reason"] == "supervisor_dead"
+
+    assert rows["epic:2"]["state"] == "unknown"
+    assert rows["epic:2"]["liveness"] == "unknown"
+    assert rows["epic:2"]["attention"] is False
+
+    assert rows["epic:3"]["state"] == "waiting"
+    assert rows["epic:3"]["waits_state"] == "waiting"
+    wait_sources = {(w["source"], w["on"]) for w in rows["epic:3"]["waits"]}
+    assert wait_sources == {("owner_wait", "owner"), ("report", "cto"), ("pull_request", "check")}
+    assert all(w["since"] is not None for w in rows["epic:3"]["waits"])
+
+
+def test_coordinator_24h_usage_missing_share_zero_and_unavailable_denominators(monkeypatch, tmp_path):
+    """Defect class: usage fabricates tokens for missing records or divides by zero/unavailable denominators."""
+    now = datetime.now(UTC)
+    fin = (now - timedelta(hours=1)).isoformat()
+    specs = {
+        "epic:1": {"name": "Partial", "repository": "machinery", "stream_ids": ["epic:1"]},
+        "epic:2": {"name": "AllMissing", "repository": "machinery", "stream_ids": ["epic:2"]},
+        "epic:3": {"name": "ZeroJobs", "repository": "machinery", "stream_ids": ["epic:3"]},
+    }
+    turns = [
+        {"task_id": "t1", "run_nonce": "n1", "status": "done", "started_at": fin, "orchestrator": {"stream": "epic:1"}},
+        {"task_id": "t2", "run_nonce": "n2", "status": "done", "started_at": fin, "orchestrator": {"stream": "epic:2"}},
+        {"task_id": "t3", "run_nonce": "n3", "status": "done", "started_at": fin, "orchestrator": {"stream": "epic:3"}},
+    ]
+    jobs = [
+        {"task_id": "j1", "run_nonce": "jn1", "status": "done", "finished_at": fin, "parent_task_id": "t1", "parent_run_nonce": "n1", "parent_stream": "epic:1", "usage": {"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 60}},
+        {"task_id": "j2", "run_nonce": "jn2", "status": "done", "finished_at": fin, "parent_task_id": "t1", "parent_run_nonce": "n1", "parent_stream": "epic:1", "usage": {"input_tokens": 50, "output_tokens": 50}},
+        {"task_id": "j3", "run_nonce": "jn3", "status": "failed", "finished_at": fin, "parent_task_id": "t1", "parent_run_nonce": "n1", "parent_stream": "epic:1"},
+        {"task_id": "j4", "run_nonce": "jn4", "status": "done", "finished_at": fin, "parent_task_id": "t2", "parent_run_nonce": "n2", "parent_stream": "epic:2"},
+    ]
+
+    ctx = fixture_context(tmp_path)
+    _seed_coordinator_snapshots(ctx, active=[], inventory=[*turns, *jobs])
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: specs)
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_store", lambda ctx: SimpleNamespace(list_remote_projections=lambda: []))
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda seats, ctx: {"cto": "epic:99"})
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda ctx: ({"machinery": "agentic-machinery/machinery"}, [], True))
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda ctx: {"availability": "available", "items": []})
+
+    local = TestClient(_client(ctx).app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    rows = {r["id"]: r["usage_24h"] for r in local.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+
+    assert rows["epic:1"] == {
+        "status": "partial", "complete": False, "jobs_total": 3, "jobs_with_usage": 2, "jobs_missing_usage": 1,
+        "missing_usage_share": 0.3333, "total_tokens": 260, "fresh_input_tokens": 110, "cached_input_tokens": 40, "output_tokens": 110,
+    }
+    assert rows["epic:2"]["jobs_total"] == 1 and rows["epic:2"]["jobs_missing_usage"] == 1
+    assert rows["epic:2"]["missing_usage_share"] == 1.0 and rows["epic:2"]["total_tokens"] is None
+    assert rows["epic:3"]["status"] == "ok" and rows["epic:3"]["jobs_total"] == 0
+    assert rows["epic:3"]["missing_usage_share"] is None and rows["epic:3"]["total_tokens"] == 0
+
+    # Unavailable inventory yields unknown usage with None denominator.
+    ctx_unavail = fixture_context(tmp_path / "u")
+    _seed_coordinator_snapshots(ctx_unavail, active=[], inventory=None)
+    u_rows = {r["id"]: r["usage_24h"] for r in TestClient(_client(ctx_unavail).app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152)).get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+    assert u_rows["epic:1"]["status"] == "unknown" and u_rows["epic:1"]["jobs_total"] is None and u_rows["epic:1"]["total_tokens"] is None
+
+
+def test_coordinator_owner_vs_public_privacy_boundary_and_unknown_visibility(monkeypatch, tmp_path):
+    """Defect class: synthetic private PR, title, URL, code, or free text leaks to public roster/detail or unknown visibility fails open."""
+    now = datetime.now(UTC)
+    started = (now - timedelta(minutes=15)).isoformat()
+    future = (now + timedelta(hours=1)).isoformat()
+    sha = "b" * 40
+    specs = {"epic:1": {"name": "PublicStream", "repository": "machinery", "stream_ids": ["epic:1"], "silence_minutes": 60}}
+    turn = {
+        "task_id": "turn-priv-test", "run_nonce": "nonce-priv-999", "agent": "codex", "status": "running", "liveness": "alive",
+        "started_at": started, "orchestrator": {"stream": "epic:1"}, "repository": "agentic-machinery/machinery",
+    }
+    priv_worker = {
+        "task_id": "priv-worker-1", "run_nonce": "pwn-1", "agent": "claude", "status": "running", "liveness": "alive",
+        "mode": "workspace-write", "started_at": started, "parent_task_id": "turn-priv-test",
+        "parent_run_nonce": "nonce-priv-999", "parent_stream": "epic:1", "data_class": "private",
+        "repository": "secret-org/private-repo", "ticket": "secret-org/private-repo#777",
+        "summary": "SECRET_CANARY_TITLE SECRET_CANARY_CODE_42",
+    }
+    priv_done = {
+        **priv_worker, "task_id": "priv-done-1", "run_nonce": "pdn-1", "status": "done", "finished_at": started,
+        "delivery_pr": "secret-org/private-repo#777", "delivery_merge_sha": sha,
+        "usage": {"input_tokens": 500, "output_tokens": 100},
+    }
+    pub_done = {
+        "task_id": "pub-done-1", "run_nonce": "pubn-1", "agent": "agy", "status": "done", "finished_at": started,
+        "mode": "workspace-write", "parent_task_id": "turn-priv-test", "parent_run_nonce": "nonce-priv-999",
+        "parent_stream": "epic:1", "repository": "agentic-machinery/machinery",
+        "delivery_pr": "agentic-machinery/machinery#888", "delivery_merge_sha": sha,
+        "usage": {"input_tokens": 100, "output_tokens": 50},
+    }
+    leases = [{"stream_id": "epic:1", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "turn-priv-test", "holder_instance_id": "nonce-priv-999", "expires_at": future, "state": "active"}]
+
+    ctx = fixture_context(tmp_path)
+    _seed_coordinator_snapshots(ctx, active=[turn, priv_worker], inventory=[turn, priv_worker, priv_done, pub_done])
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: specs)
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_store", lambda ctx: SimpleNamespace(list_remote_projections=lambda: leases))
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda seats, ctx: {"cto": "epic:99"})
+    monkeypatch.setattr(coordinators, "_last_report", lambda ctx, t, now: (started, {"landed": "SECRET_LANDED", "moving": "Waiting on owner SECRET_REPORT_TEXT", "stuck": "SECRET_STUCK", "need": "SECRET_NEED"}))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda ctx: (
+        {"machinery": "agentic-machinery/machinery"},
+        [(pub_done, {"name": "PR #888", "url": "https://github.com/agentic-machinery/machinery/pull/888", "_dedupe": ("agentic-machinery/machinery", 888)})],
+        True,
+    ))
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda ctx: {
+        "availability": "available",
+        "items": [{"id": "ow-priv", "lane": "machinery", "since": started, "what": "SECRET_WAIT_TEXT", "blocks": {"public": [{"number": 1}]}}],
+    })
+
+    app = _client(ctx).app
+    owner_client = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    public_client = TestClient(app)
+
+    sentinels = ("secret-org", "private-repo", "777", "SECRET_CANARY_TITLE", "SECRET_CANARY_CODE_42",
+                 "SECRET_REPORT_TEXT", "SECRET_WAIT_TEXT", "SECRET_LANDED", "SECRET_STUCK", "SECRET_NEED",
+                 "nonce-priv-999", "priv-worker-1")
+    for path in ("/api/session-streams/v1/coordinators", "/api/session-streams/v1/coordinators/epic:1"):
+        pub_resp = public_client.get(path)
+        own_resp = owner_client.get(path)
+        assert pub_resp.status_code == 200 and own_resp.status_code == 200
+        assert pub_resp.json()["audience"] == "public" and own_resp.json()["audience"] == "owner"
+        for marker in sentinels:
+            assert marker not in pub_resp.text, f"Public {path} leaked {marker}"
+
+    own_detail = owner_client.get("/api/session-streams/v1/coordinators/epic:1").json()
+    pub_detail = public_client.get("/api/session-streams/v1/coordinators/epic:1").json()
+    assert own_detail["coordinator"]["task"] == "Waiting on owner SECRET_REPORT_TEXT"
+    assert pub_detail["coordinator"]["task"] is None
+    assert len(own_detail["team"]) == 1 and pub_detail["team"] == []
+    assert own_detail["history_24h"]["finished_jobs"] == 2 and pub_detail["history_24h"]["finished_jobs"] == 1
+    assert own_detail["history_24h"]["merged_prs_count"] == 2 and pub_detail["history_24h"]["merged_prs_count"] == 1
+
+    # Unknown visibility (no confirmed public slugs) must fail closed on public view.
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda ctx: ({}, [], False))
+    unk_pub = public_client.get("/api/session-streams/v1/coordinators/epic:1").json()
+    assert unk_pub["team"] is None
+    assert unk_pub["turns"] is None
+    assert unk_pub["history_24h"]["status"] == "unknown"
+    assert unk_pub["history_24h"]["usage"]["status"] == "unknown"

@@ -155,7 +155,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "http",
         "Read-only coordinator roster with current work, worker states, reports and public links.",
         "Issue-stream registry, session leases, delegate records, Fleet status reports and the stored pull-request projection.",
-        "Reads a current lease, a fresh active-task snapshot and the latest valid report for its exact turn. "
+        "Reads stored snapshots and observations without walking task files per request. "
         "Freshness headers reflect the active-task snapshot. Incomplete public PR reads are marked as such. "
         "Unavailable inputs remain unknown. Report summaries use the local Monitor body-read guard.",
         ("index.html", "operators"),
@@ -163,6 +163,19 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "medium if an unavailable source is mistaken for a missing coordinator",
         "keep",
         response_schema_version="coordinator-status.v1",
+    ),
+    RouteContract(
+        "/api/session-streams/v1/coordinators/{coordinator_id}",
+        "exact",
+        "http",
+        "Read-only detail for one coordinator ('cto' or 'epic:<N>'): live team with nested reviewers, turns, 24h jobs, merged PRs, usage and waits.",
+        "Stored coordinator inventory, session leases, Fleet status reports, stored owner waits and stored pull-request projection.",
+        "Served from stored snapshots without per-request task scans, reusing the /v1/coordinators local/public and visibility policies.",
+        ("operators", "agents"),
+        "Detail view paired with /api/session-streams/v1/coordinators; 400 on invalid IDs, 404 when absent.",
+        "medium if incomplete history or unknown liveness is treated as complete or dead",
+        "keep",
+        response_schema_version="coordinator-detail.v1",
     ),
     RouteContract(
         "/api/session-streams",

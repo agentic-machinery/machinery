@@ -130,9 +130,10 @@ _TASK_FIELDS = (
     "duration_s", "returncode", "run_nonce", "cli_version", "substitution", "requested_selector",
     "observed_model", "observed_model_source", "observed_model_provenance", "identity_state", "model_identity",
     "head_sha", "remote_head_sha", "push_state", "commits_ahead", "worktree_dirty_on_exit", "delivery_pr",
-    "worktree_branch", "publish_branch", "worktree_path",
+    "delivery_prs", "delivery_merge_sha", "worktree_base_ref", "worktree_branch", "publish_branch", "worktree_path",
     "repo", "repository", "repository_id", "ticket", "ticket_source_private", "data_class", "mode", "provider",
     "claude_account", "codex_account", "agy_account", "claude_account_source", "parent_task_id",
+    "parent_run_nonce", "parent_stream", "initiator", "hard_timeout", "last_output_at", "provider_session_id",
     "research_role", "requested_task_id", "never_started_reason", "refusal_reason", "provider_terminal_failure",
     "provider_terminal_status", "provider_terminal_error_code", "provider_terminal_error", "error", "stderr_excerpt",
     "resolved_model", "resolved_model_known", "review_language_lane", "language_lane", "research_task_family",
@@ -146,6 +147,7 @@ _NESTED_FIELDS = {
     "options": ("repo", "repository", "repository_id", "data_class"),
     "dor_preflight": ("issues", "issue_repositories"),
     "account_choice": ("source", "default_source"),
+    "orchestrator_handoff_receipt": ("outcome", "recorded_at"),
     "admission": (
         "admitted", "forced", "meter", "meter_defer", "live_write_workers", "max_live_write_workers",
         "orchestrator_cap_refused", "min_mem_available_gib", "mem_available_gib", "load_per_cpu",
@@ -168,6 +170,12 @@ def _project_task(record: dict[str, Any]) -> dict[str, Any]:
         value = record.get(key)
         if isinstance(value, dict):
             result[key] = {field: value[field] for field in fields if field in value}
+    if "orchestrator" in record:
+        orch = record["orchestrator"]
+        result["orchestrator"] = {"stream": orch.get("stream")} if isinstance(orch, dict) else None
+    usage = record.get("usage")
+    if isinstance(usage, dict) and len(usage) <= 16:
+        result["usage"] = usage
     agent = record.get("agent")
     pools = CREDIT_POOL_ACCOUNTS.get(agent, {}) if isinstance(agent, str) else {}
     account = record.get(f"{agent}_account") if pools else None
@@ -572,7 +580,9 @@ class SnapshotCollector:
                 jobs.append(("prep:fleet:workers", lambda: fleet_workers_router.workers_snapshot(self.ctx).refresh(), 20.0))
         elif wave == 1:
             load_pushed_reports(self.ctx, self.ctx.stores.report_store, report_cls=StoredReport)
-            if "delegate:recent" in keys:
+            if any(k.startswith("coordinators:") for k in keys) and delegate_router.active_snapshot(self.ctx).read_stored(wake=False) is None:
+                jobs.append(("prep:delegate:active", lambda: delegate_router.active_snapshot(self.ctx).refresh(), 20.0))
+            if any(k == "delegate:recent" or k.startswith("coordinators:") for k in keys):
                 jobs.append(("prep:delegate:recent", lambda: delegate_router.recent_snapshot(self.ctx).refresh(), 30.0))
             if "ai-accounts:v1" in keys:
                 jobs.append((
@@ -619,6 +629,11 @@ class SnapshotCollector:
 
                 jobs.append(("prep:routing-budget:acp", _warm_rb_acp, 45.0))
         elif wave == 3:
+            if any(k.startswith("coordinators:") for k in keys):
+                if delegate_router.active_snapshot(self.ctx).read_stored(wake=False) is None:
+                    jobs.append(("prep:delegate:active", lambda: delegate_router.active_snapshot(self.ctx).refresh(), 20.0))
+                if delegate_router.recent_snapshot(self.ctx).read_stored(wake=False) is None:
+                    jobs.append(("prep:delegate:recent", lambda: delegate_router.recent_snapshot(self.ctx).refresh(), 30.0))
             if any(k.startswith("model-stats:planning") for k in keys):
                 jobs.append(("prep:planning", self._prep_planning, 30.0))
             if any(k.startswith("milestones:") for k in keys):
@@ -950,7 +965,7 @@ class SnapshotCollector:
             collected_at = started_epoch
             if spec.key.startswith((
                 "delegate:", "fleet:workers", "runtime:routing", "routing-budget:", "ai-accounts:",
-                "worktrees", "git:pull-requests", "orient:", "monitor:brief:",
+                "worktrees", "git:pull-requests", "orient:", "monitor:brief:", "coordinators:",
             )):
                 collected_at = self._task_observed_at(started_epoch)
             if loaded_at is None and _event_window(spec.key):
