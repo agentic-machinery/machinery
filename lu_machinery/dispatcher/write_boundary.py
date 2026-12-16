@@ -2515,6 +2515,15 @@ class _Boundary:
         self.receipt["status"] = "ran"
         returncode = process.wait()
         self.receipt["returncode"] = returncode
+        if agy_home is not None and state_dir is not None and self.args.sources_mcp == "agy":
+            # AGY can leave a completed step's body only in its temporary home. Export it before cleanup.
+            from lu_machinery.agent_runtime.adapters.agy import export_saved_step_outputs
+
+            app = agy_home / ".gemini" / "antigravity-cli"
+            if any(path.is_symlink() for path in (agy_home, app.parent, app)):
+                raise Refused("placement_agy_home_invalid")
+            payload = {"schema": "agy-tool-results.v1", "calls": export_saved_step_outputs(app)}
+            _write_private(agy_sandbox.tool_results_file(state_dir / "final"), json.dumps(payload).encode())
         if logins:  # the sandbox has stopped: what its copy holds now is final
             from lu_machinery.dispatcher.providers import grok
 

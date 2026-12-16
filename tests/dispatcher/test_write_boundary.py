@@ -92,7 +92,7 @@ def test_placed_opencode_without_inputs_or_outputs_keeps_an_empty_read_only_task
     assert code == 0 and receipt["status"] == "ran", receipt
 
 
-@pytest.mark.parametrize("route", ["codex", "claude", "agy", "missing", "disabled", "mismatched", "unrequested"])
+@pytest.mark.parametrize("route", ["codex", "claude", "agy", "agy-link", "missing", "disabled", "mismatched", "unrequested"])
 def test_placed_sources_cannot_bypass_projection_or_call_a_writer(primary, tmp_path, monkeypatch, capfd, route):
     """Run the actual sandbox and stdio proxy. Only an admitted reader may reach the peer tunnel or count."""
     from lu_machinery.agent_runtime import review_mcp, sources_read_only
@@ -105,7 +105,7 @@ def test_placed_sources_cannot_bypass_projection_or_call_a_writer(primary, tmp_p
     view.mkdir(parents=True)
     checkout = run / "checkout"
     _git(repo, "worktree", "add", "-q", "-b", "peer", str(checkout), "HEAD")
-    agent = route if route in ("codex", "agy") else "claude"
+    agent = {"codex": "codex", "agy": "agy", "agy-link": "agy"}.get(route, "claude")
     record = dict(task_id="wb-test", agent=agent, mode="read-only", run_nonce="a" * 32,
                   options={} if route == "unrequested" else {"research_track": "l2-uk-a1"})
     extra = ["--placement-launch", "1", "--placement-state", str(peer), "--placement-github-network", _GITHUB_RANGE]
@@ -138,10 +138,19 @@ def test_placed_sources_cannot_bypass_projection_or_call_a_writer(primary, tmp_p
                     for i, name in enumerate(("persist", "unknown", "read"), 2))
     script = "printf '%s\\n' " + shlex.join(list(map(json.dumps, requests))) + " | " + shlex.join(write_boundary.sources_command())
     if agent == "agy":
+        conversation = str(uuid.uuid4())
         script = ('grep -q sources.sock "$HOME/.gemini/config/mcp_config.json" && '
-                  'grep -q persist "$HOME/.gemini/antigravity-cli/settings.json" && ' + script)
+                  'grep -q persist "$HOME/.gemini/antigravity-cli/settings.json" && '
+                  f'steps="$HOME/.gemini/antigravity-cli/brain/{conversation}/.system_generated/steps" && '
+                  'mkdir -p "$steps/4" && printf "saved reader body" > "$steps/4/output.txt" && ' + script)
+        if route == "agy-link":
+            script = 'mv "$HOME/.gemini" "$HOME/moved" && ln -s moved "$HOME/.gemini"'
     code, receipt = _run((repo, checkout, view / "receipt.json"), script, *extra)
     output = capfd.readouterr()
+    if route == "agy-link":
+        assert code == write_boundary.REFUSED and receipt["reason"] == "placement_agy_home_invalid"
+        assert not list(view.glob("*.tool-results.json"))
+        return
     if route in ("missing", "disabled", "mismatched", "unrequested"):
         assert code == write_boundary.REFUSED and not calls and not output.out
         reason = "sources_mcp_required" if route in ("missing", "disabled") else "placement_sources_projection_invalid"
@@ -157,6 +166,19 @@ def test_placed_sources_cannot_bypass_projection_or_call_a_writer(primary, tmp_p
     if agent == "claude":
         capture = write_boundary.sources_capture_path(view, "wb-test", record["run_nonce"]).read_bytes()
         assert hashlib.sha256(capture).hexdigest() == receipt["sources"]["capture_sha256"]
+    if agent == "agy":
+        # A completion count alone cannot support a claim once AGY's saved body disappears with its home.
+        from lu_machinery.dispatcher import agy_sandbox
+        from lu_machinery.review.review_contract import captured_sources_events
+
+        stdout = view.parent / "stdout"
+        step = dict(conversation_id=conversation, state="DONE", step_index=4, tool_name="call_mcp_tool",
+                    tool_info={"name": "call_mcp_tool", "parameters": {"ServerName": "sources", "ToolName": "read"}})
+        stdout.write_text("\n".join(json.dumps({"step_update": {**step, "step_index": i}}) for i in (4, 5)))
+        assert agy_sandbox.tool_results_file(view / "final").is_file()
+        assert agy_sandbox.apply_tool_results(stdout, view / "final", "wb-test", placed=True) == (1, 1)
+        assert [event["result"] for event in captured_sources_events(stdout.read_text())] == ["saved reader body", None]
+        assert not agy_sandbox.tool_results_file(view / "final").exists()
 
 
 def test_review_runs_named_pytest_with_a_real_shared_slot_and_task_local_interpreter(

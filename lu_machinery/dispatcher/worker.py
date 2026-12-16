@@ -2874,6 +2874,9 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 if child.returncode is None:
                     _end_lingering(child, spec)
     finally:
+        if needs_sources and spec.mode == "read-only" and spec.agent == "agy":
+            # Retain matching Sources bodies in the provider stream before the peer seals it.
+            agy_sandbox.apply_tool_results(run_dir / "stdout", spec.final_file, task_id, placed=True)
         if needs_sources and spec.mode == "read-only" and spec.agent == "claude":
             capture = write_boundary.sources_capture_path(state_dir, task_id, run_nonce)
             if capture.is_file():

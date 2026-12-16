@@ -1285,7 +1285,7 @@ def discard(task_id: str) -> str | None:
     return None
 
 
-def apply_tool_results(stdout_path: Path, final_file: Path, task_id: str) -> tuple[int, int]:
+def apply_tool_results(stdout_path: Path, final_file: Path, task_id: str, *, placed: bool = False) -> tuple[int, int]:
     """Write exported Sources bodies onto the retained stream, then drop the export.
 
     If the launcher could not export before deleting the scratch, read the files
@@ -1306,7 +1306,7 @@ def apply_tool_results(stdout_path: Path, final_file: Path, task_id: str) -> tup
             and isinstance(payload.get("calls"), list)
         ):
             saved = payload["calls"]
-    if not saved:
+    if not saved and not placed:  # peer launches have private exports and never consult a local task's scratch
         app = scratch(task_id) / "runtime" / "home" / ".gemini" / "antigravity-cli"
         if app.is_dir():
             saved = export_saved_step_outputs(app)
