@@ -64,7 +64,7 @@ At every step boundary, and while you wait, drain your inbox for a
    `headRefOid` must equal the head of the APPROVE and of the green CI. Keep `isMergeQueueEnabled` as
    `$QUEUE`; anything but `true` or `false` means stop.
 8. **Drain the inbox, then land** that head. First tick each acceptance criterion, with its evidence, on
-   the card the PR closes (`publish issue-edit --body-file`): the merge closes it. Skip the command if
+   the card the PR closes (`publish issue-edit --body-file`): the merge closes it. Skip `pr-merge` if
    `isInMergeQueue` shows that the keeper already queued the PR.
 
    ```bash

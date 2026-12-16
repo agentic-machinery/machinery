@@ -31,9 +31,10 @@ When you pick up an open PR: first [ownership](#owner-changes), settled before y
 
 ## Failing CI
 
-Ask telemetry first ([recipes](../../../../../docs/runbooks/agent-telemetry.md#recipes)): `trace <task-id>`
-for the stage, `tests --run-id <id>` for the failing tests, `triggers --repo <key> --pr "$PR"` for the runs. An empty,
-partial or unknown answer never shows that nothing failed: read the job log or JUnit artifact (drive-epic
+Ask telemetry first, with `"$PY" -m lu_machinery.telemetry.query`
+([recipes](../../../../../docs/runbooks/agent-telemetry.md#recipes)): `trace <task-id>` for the stage,
+`--scope all tests --repo <key> --run-id <id>` for the failing tests, `triggers --repo <key> --pr "$PR"` for the
+runs. An empty, partial or unknown answer never shows that nothing failed: read the job log or JUnit artifact (drive-epic
 §7). `test_counts.failed` or `test_counts.error` above zero is a failing test even when `failing_tests` is
 empty. Classify every failed job before you act:
 
@@ -41,7 +42,7 @@ empty. Classify every failed job before you act:
 | --- | --- | --- |
 | **Failing test node** | A JUnit failure or error, or a pytest `FAILED` or `ERROR` line, whatever the diff touches | Never infrastructure: never rerun, re-enqueue or quarantine it. Fix the test or the code, or delete the test with the reason in the commit and a note on its issue. Outside your owned paths, ask the CTO for a grant or a fix owner, with run and node IDs. |
 | **The change's own checks** (a failing test node counts) | The job log | Fix it in the authoring lane. A second such failure on this PR means stop and report; fix commits and new owners do not reset the count. |
-| **Infrastructure** | No failing test node, and a cause in the log that rules core P4 names, such as a lost runner. A cancelled job alone proves nothing. | Post [the evidence](../../../../../docs/runbooks/ci-gate.md) on the PR, then one `"$PY" -m lu_machinery.publish run-rerun`, or one re-enqueue after an ejection, per unchanged approved head. Another failure on that head goes to the CTO. |
+| **Infrastructure** | No failing test node, and a cause in the log that rules core P4 names, such as a lost runner. A cancelled job alone proves nothing. | Post [the evidence](../../../../../docs/runbooks/ci-gate.md) on the PR, then one `"$PY" -m lu_machinery.publish run-rerun --number <run-id>`, or one re-enqueue after an ejection, per unchanged approved head. Another failure on that head goes to the CTO. |
 | **Unknown** | Anything else | Stop and report. |
 
 Nothing waives a required check. After a base-branch fix, refresh with
