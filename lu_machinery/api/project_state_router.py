@@ -36,6 +36,7 @@ from lu_machinery.api.project_state_store import (
 )
 from lu_machinery.api.snapshot_store import mirror_pushed_reports
 from lu_machinery.common import json_depth
+from lu_machinery.common.task_store_paths import bind_collector_batch
 
 router = APIRouter(prefix="/projects/v1", tags=["fleet-projects"])
 
@@ -168,7 +169,7 @@ def _schedule_local_document_refresh(host_id: str) -> None:
         if backoff_until is not None and now_mono < backoff_until:
             return
         thread = threading.Thread(
-            target=_refresh_local_document,
+            target=bind_collector_batch(_refresh_local_document),
             args=(host_id, _LOCAL_DOCUMENT_GENERATION),
             daemon=True,
             name=f"project-state-refresh-{host_id}",

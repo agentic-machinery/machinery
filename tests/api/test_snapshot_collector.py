@@ -1002,6 +1002,59 @@ def test_trusted_wave_cache_is_isolated_per_wave_from_late_loads(
     assert telemetry_router._active_trusted_wave is None
 
 
+def test_ending_trusted_wave_releases_query_worker_while_loader_is_stalled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: a timed-out telemetry load strands both query workers after wave exit."""
+    from lu_machinery.telemetry import query
+
+    started = threading.Event()
+    waiting = threading.Event()
+    release = threading.Event()
+    loads = 0
+
+    def stalled_load(*args: Any, **kwargs: Any) -> Any:
+        nonlocal loads
+        loads += 1
+        started.set()
+        assert release.wait(timeout=10)
+        return SimpleNamespace(all_events=(), events=(), stage_events=())
+
+    def request() -> Any:
+        return telemetry_router._run_query(tmp_path, query.TRUSTED_CALLER, lambda _: {}, None, wave)
+
+    monkeypatch.setattr(query, "open_read", stalled_load)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            with telemetry_router.reuse_wave_reads():
+                wave = telemetry_router._active_trusted_wave
+                assert wave is not None
+                loader = pool.submit(request)
+                assert started.wait(timeout=3)
+                signal = wave.inflight[tmp_path]
+                wait = signal.wait
+
+                def observe_wait() -> bool:
+                    waiting.set()
+                    return wait(timeout=8)
+
+                monkeypatch.setattr(signal, "wait", observe_wait)
+                follower = pool.submit(request)
+                assert waiting.wait(timeout=3)
+            response = follower.result(timeout=3)
+            assert response.status_code == 503
+            assert json.loads(response.body) == {"detail": "telemetry_unavailable"}
+            assert not loader.done()
+            # A request queued against the old owner cannot claim the new wave either.
+            with telemetry_router.reuse_wave_reads():
+                assert pool.submit(request).result(timeout=3).status_code == 503
+                assert telemetry_router.wave_read_loaded_at() is None
+            assert loads == 1
+        finally:
+            release.set()
+        assert loader.result(timeout=3).status_code == 200
+
+
 def test_collector_clamps_telemetry_snapshot_collected_at_to_wave_read_load_time(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1038,3 +1091,315 @@ def test_collector_clamps_telemetry_snapshot_collected_at_to_wave_read_load_time
             reader.close()
     finally:
         collector.close()
+
+
+def test_real_jobs_do_not_rescan_or_serve_replaced_task_versions(tmp_path, monkeypatch):
+    """Catch private full scans, warm re-parses and stale answers after same-size task replacement."""
+    import os
+    from collections import Counter
+
+    from lu_machinery.api import fleet_workers_collect, lane_health, project_state_router
+    from lu_machinery.fleet import prepaid_status
+    from lu_machinery.orchestration import task_record_store
+
+    ctx = fixture_context(tmp_path)
+    root = ctx.roots.batch_state_dir / "tasks"
+    archive = root / task_record_store.ARCHIVE_DIR_NAME
+    archive.mkdir(parents=True)
+    now = datetime.now(UTC)
+    record = dict(schema_version=2, status="done", agent="codex", mode="read-only", repository="org/repo",
+                  model="gpt-6.2-sol", started_at=now.isoformat(), finished_at=now.isoformat())
+    changed = root / "changed.json"
+    stable = root / "stable.json"
+    historical = archive / "historical.json"
+    for path in (changed, stable, historical):
+        path.write_text(json.dumps({**record, "task_id": path.stem}))
+    (root / "stable.write-boundary.json").write_text("{}")
+    directories = {p.stat().st_ino: p for p in (root, archive)}
+    scans, parses = Counter(), Counter()
+    scan_times = []
+    scandir, listdir, parse = os.scandir, os.listdir, task_record_store.parse_task_record
+
+    def count_listing(path):
+        if isinstance(path, int):
+            directory = directories.get(os.fstat(path).st_ino)
+        else:
+            directory = Path(path) if isinstance(path, (str, Path)) else None
+        if directory in (root, archive):
+            scans[directory] += 1
+            if directory == root:
+                scan_times.append(time.time())
+
+    def counted_scandir(path="."):
+        count_listing(path)
+        return scandir(path)
+
+    def counted_listdir(path="."):
+        count_listing(path)
+        return listdir(path)
+
+    def counted_parse(path, *args, **kwargs):
+        if path.parent in (root, archive):
+            parses[path] += 1
+        return parse(path, *args, **kwargs)
+
+    def local_document(_host):
+        return {"workers": fleet_workers_collect.collect_local_workers_for_reporter(tasks_dir=root)}
+
+    monkeypatch.setattr(project_state_router, "collect_local_document", local_document)
+    monkeypatch.setattr(project_state_router, "_LOCAL_DOCUMENT_CACHE", {})
+
+    def git_read():
+        runs = git_hygiene_router._task_runs(root, {"changed"})
+        assert runs["changed"][0]["repository"] == "org/repo"
+        return git_hygiene_router._recorded_task_reference(root, "stable", frozenset({"org/repo"}))
+
+    async def additional_readers():
+        # The detached orient and reporter jobs start native threads. A lost
+        # context there can silently do thousands of reads outside the pass.
+        state = api_main._OrientState()
+        for key, read in (
+            ("delegate", lambda: api_main._collect_delegate_orient_data(ctx)),
+            ("capacity", lambda: lane_health.scan_lane_health(root, now=now)),
+        ):
+            worker = api_main._schedule_detached_orient_refresh(key, read, state, collect_slot=False)
+            worker.join(timeout=5)
+            assert not worker.is_alive() and not state.errors
+        assert state.values["capacity"][0].observed
+        assert len(state.values["delegate"][0]["recent"]) == 3
+        project_state_router._schedule_local_document_refresh("fixture")
+        with project_state_router._LOCAL_DOCUMENT_LOCK:
+            reporter = project_state_router._LOCAL_DOCUMENT_REFRESH_THREADS.get("fixture")
+        if reporter:
+            reporter.join(timeout=5)
+            assert not reporter.is_alive()
+        assert project_state_router._LOCAL_DOCUMENT_CACHE.pop("fixture").document == {"workers": []}
+        key = f"git-{root}"
+        state_helpers.cache_invalidate(key)
+        assert state_helpers.cache_get_or_refresh(key, 1, git_read, wait_s=5) == ("stable", 0.0)
+        prepaid_status.api_credit_cycle_spends(root, {("codex", "api"): now.date()}, now=now)
+        prepaid_status.codex_api_credit_estimate(root, now=now, environ={})
+
+    async def skip_host_sample():
+        pass
+
+    keys = ("delegate:active", "fleet:workers", "delegate:recent", "delegate:tasks:all:500", "runtime:routing")
+    collector = SnapshotCollector(ctx, specs=[SNAPSHOT_SPECS_BY_KEY[key] for key in keys], include_metrics=False)
+    reader = SnapshotStoreReader(collector.db_path)
+    monkeypatch.setattr(collector, "_run_repo_leftovers_refresh", additional_readers)
+    monkeypatch.setattr(collector, "_run_host_load_sample", skip_host_sample)
+    monkeypatch.setattr(os, "scandir", counted_scandir)
+    monkeypatch.setattr(os, "listdir", counted_listdir)
+    monkeypatch.setattr(task_record_store, "parse_task_record", counted_parse)
+
+    async def collect():
+        try:
+            for model in ("gpt-6.2-sol", "gpt-6.1-sol"):
+                if scans:
+                    old = changed.stat()
+                    replacement = root / "replacement.tmp"
+                    replacement.write_text(json.dumps({**record, "task_id": changed.stem, "model": model}))
+                    os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+                    assert replacement.stat().st_size == old.st_size
+                    replacement.replace(changed)
+                    scans.clear()
+                    parses.clear()
+                result = await collector.run_once()
+                assert all(result[key] for key in keys), result
+                assert scans == {root: 1, archive: 1}
+                cold = model == record["model"]
+                assert parses == ({changed: 1, stable: 1, historical: 1} if cold else {changed: 1})
+                snapshot = reader.read_snapshot("delegate:tasks:all:500")
+                assert snapshot is not None
+                assert snapshot.collected_at <= scan_times[-1]  # later waves cannot redate old data
+                tasks = {item["task_id"]: item["model"] for item in json.loads(snapshot.body)["tasks"]}
+                assert tasks == {"changed": model, "stable": record["model"], "historical": record["model"]}
+        finally:
+            reader.close()
+            collector.close()
+            await ctx.runtime.close_resources()
+
+    asyncio.run(collect())
+
+
+def test_inventory_refuses_link_escape_and_mid_read_replacement(tmp_path, monkeypatch):
+    """A symlink or a changed inode must never yield a foreign, mixed or previously cached record."""
+    import os
+
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex, read_monitor_task
+
+    root = tmp_path / "tasks"
+    root.mkdir()
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"task_id":"outside","status":"running"}')
+    link = root / "outside.json"
+    link.symlink_to(outside)
+    victim = root / "victim.json"
+    victim.write_text('{"task_id":"victim","status":"running"}')
+    replacement = tmp_path / "replacement"
+    replacement.write_text('{"task_id":"victim","status":"done"}')
+    original = victim.stat().st_ino
+    fstat = os.fstat
+
+    def switch_inode(fd):
+        info = fstat(fd)
+        if info.st_ino == original and replacement.exists():
+            replacement.replace(victim)
+        return info
+
+    monkeypatch.setattr(os, "fstat", switch_inode)
+    index = CollectorTaskIndex(root, snapshot_collector._project_task)
+    for cycle in range(2):
+        batch = CollectorTaskBatch(index)
+        with batch.use():
+            listing = batch.directories()[root]
+            assert link in listing.failures
+            with pytest.raises(OSError):
+                read_monitor_task(link, tasks_dir=root)
+            if cycle == 0:
+                assert victim in listing.failures
+                with pytest.raises(OSError):
+                    read_monitor_task(victim, tasks_dir=root)
+            else:
+                assert read_monitor_task(victim, tasks_dir=root)["status"] == "done"
+
+
+def test_inventory_stalled_or_failed_leader_does_not_poison_next_cycle(tmp_path):
+    """A stuck leader must not strand followers or pin failed state into the next batch."""
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+
+    index = CollectorTaskIndex(tmp_path, snapshot_collector._project_task)
+    batch = CollectorTaskBatch(index)
+    entered, release = threading.Event(), threading.Event()
+
+    def stalled():
+        entered.set()
+        assert release.wait(5)
+        raise OSError("listing failed")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        leader = pool.submit(batch.once, "tasks", stalled)
+        try:
+            assert entered.wait(3)
+            with pytest.raises(TimeoutError):
+                batch.once("tasks", index.refresh, timeout=0.01)
+        finally:
+            release.set()
+        with pytest.raises(OSError, match="listing failed"):
+            leader.result(timeout=3)
+    with pytest.raises(OSError, match="listing failed"):
+        batch.directories()
+    assert not CollectorTaskBatch(index).directories()[tmp_path].failures
+
+
+def test_task_projection_preserves_privacy_admission_and_billing_evidence(tmp_path):
+    """Trimming task payloads must not publish a private ticket, alter a refusal or lose a metered run."""
+    from lu_machinery.api import runtime_router
+    from lu_machinery.fleet import prepaid_status
+
+    now = datetime.now(UTC)
+    repos = {"open": SimpleNamespace(slugs=("org/open",), authorized_visibility="public")}
+    base = {
+        "schema_version": 2, "task_id": "metered", "agent": "codex", "mode": "workspace-write",
+        "model": "gpt-6.2-sol", "started_at": now.isoformat(), "finished_at": now.isoformat(),
+        "status": "done", "repo": "open", "ticket": "org/open#123", "codex_account": "api",
+        "usage": {"input_tokens": 1000, "cached_input_tokens": 100, "output_tokens": 300},
+        "prompt": "not for the index", "options": {"command": "not for the index"},
+        "admission": {"admitted": True, "meter": "codex:a", "failures": ["not for the index"]},
+    }
+    source = tmp_path / "metered.json"
+    assert prepaid_status._codex_api_run_cost(base) is not None
+    for changes in (
+        {}, {"options": {"data_class": "private"}}, {"ticket_source_private": True},
+        {"options": {"repository": "org/unknown"}}, {"require_review_verdict": True, "review_risk": "critical"},
+        {"status": "failed", "never_started_reason": "admission_capacity", "requested_task_id": "requested",
+         "launch_mode": "subprocess", "admission": {"admitted": False, "meter_defer": "cadence"}},
+    ):
+        full = {**base, **changes}
+        compact = snapshot_collector._project_task(full)
+        assert "not for the index" not in json.dumps(compact)
+        assert delegate_router._task_summary(source, compact) == delegate_router._task_summary(source, full)
+        assert prepaid_status._credit_run(source, compact) == prepaid_status._credit_run(source, full)
+        actual = runtime_router._routing_decision(compact, now=now, repos=repos)
+        assert actual == runtime_router._routing_decision(full, now=now, repos=repos)
+        if "options" in changes or "ticket_source_private" in changes:
+            assert actual["ticket"] is None
+
+
+def test_detached_cache_refresh_keeps_its_batch_without_leaking_into_regular_reads(tmp_path):
+    """Catch dropped, cross-cycle or leaked context when a pool reuses a detached refresh worker."""
+    from contextvars import ContextVar
+
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex, read_monitor_task
+
+    task = tmp_path / "example.json"
+    task.write_text('{"task_id":"example","status":"running","prompt":"original"}')
+    request_context = ContextVar("request_context", default="none")
+    index = CollectorTaskIndex(tmp_path, snapshot_collector._project_task)
+    first, second = CollectorTaskBatch(index), CollectorTaskBatch(index)
+    ready, release = threading.Event(), threading.Event()
+
+    def read():
+        ready.set()
+        assert release.wait(5)
+        return read_monitor_task(task, tasks_dir=tmp_path), request_context.get()
+
+    def refresh(key):
+        result = concurrent.futures.Future()
+
+        def run():
+            try:
+                result.set_result(read())
+            except BaseException as exc:
+                result.set_exception(exc)
+            return True
+
+        state_helpers._queue_swr_refresh(f"{tmp_path}/{key}", 0, run)
+        return result
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(state_helpers, "_swr_refresh_executor", pool)
+        try:
+            with first.use(), request_context.set("private"):
+                first.directories()
+                detached = refresh("first")
+                assert ready.wait(5)
+            task.write_text('{"task_id":"example","status":"done","prompt":"updated"}')
+            with second.use():
+                assert read_monitor_task(task, tasks_dir=tmp_path)["status"] == "done"
+                # A by-id reader still sees the complete document inside the batch.
+                assert delegate_router._read_task_state(str(task), tasks_dir=tmp_path)["prompt"] == "updated"
+        finally:
+            release.set()
+        assert detached.result(timeout=5) == ({"task_id": "example", "status": "running"}, "none")
+        with request_context.set("unrelated"):
+            assert refresh("ordinary").result(timeout=5) == (json.loads(task.read_text()), "none")
+
+
+def test_acp_health_cannot_mutate_the_shared_dispatch_budget(tmp_path, monkeypatch):
+    """A first ACP reader must not leak eligibility mutations to dispatch or trigger a second load."""
+    from lu_machinery.api import state_router
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+
+    ctx = fixture_context(tmp_path)
+    root = ctx.roots.batch_state_dir / "tasks"
+    loads = []
+
+    def compute(**kwargs):
+        loads.append(kwargs["transport"])
+        kwargs["task_generation"].append("version")
+        return {"transport": kwargs["transport"], "agents": {"codex": {"eligible": True}}}
+
+    def health(value, *_args):
+        value["agents"]["codex"]["eligible"] = False
+        return value
+
+    monkeypatch.setattr(state_router, "compute_routing_budget", compute)
+    monkeypatch.setattr(state_router, "_persist_routing_budget", lambda *_: None)
+    monkeypatch.setattr(state_router, "_apply_acp_health", health)
+    with CollectorTaskBatch(CollectorTaskIndex(root, snapshot_collector._project_task)).use():
+        _, acp = state_router._routing_budget_compute(ctx, "acp", False)()
+        _, dispatch = state_router._routing_budget_compute(ctx, "dispatch", False)()
+    assert loads == ["dispatch"]
+    assert acp == {"transport": "acp", "agents": {"codex": {"eligible": False}}}
+    assert dispatch == {"transport": "dispatch", "agents": {"codex": {"eligible": True}}}

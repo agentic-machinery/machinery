@@ -361,6 +361,11 @@ def reuse_wave_reads() -> Iterator[None]:
                 with wave.lock:
                     wave.active = False
                     wave.reads.clear()
+                    # The loader can outlive its timed-out request. Release the
+                    # other query worker without waiting for that loader's I/O.
+                    for waiter in wave.inflight.values():
+                        waiter.set()
+                    wave.inflight.clear()
 
 
 def wave_read_loaded_at() -> float | None:
@@ -377,19 +382,21 @@ def _open_read_for_query(
     batch_state: Path,
     caller: telemetry_query.Caller,
     host_id: str | None,
+    wave: _TrustedWaveCache | None = None,
 ) -> telemetry_query._Read:
     # Public reads never share across specs: every public spec opens its own read
     # strictly after snapshot_collector records its visibility digest.
     if host_id is not None or caller.name != telemetry_query.TRUSTED_CALLER.name:
         return telemetry_query.open_read(batch_state, caller, host_id=host_id)
-    with _wave_cache_lock:
-        wave = _active_trusted_wave
+    if wave is None:
+        with _wave_cache_lock:
+            wave = _active_trusted_wave
     if wave is None:
         return telemetry_query.open_read(batch_state, caller, host_id=None)
     while True:
         with wave.lock:
             if not wave.active:
-                return telemetry_query.open_read(batch_state, caller, host_id=None)
+                raise telemetry_query.Unavailable("trusted telemetry wave ended")
             cached = wave.reads.get(batch_state)
             if cached is not None:
                 return cached[0]
@@ -442,13 +449,21 @@ def live_revision(ctx: MonitorContext) -> str | None:
 
 
 async def _answer(request: Request, ctx: MonitorContext, run: Any, *, host_id: str | None = None) -> JSONResponse:
+    # A queued spec may first reach a worker *after* its wave has ended.
+    # Capture the owner before submission so it cannot load into a later wave.
+    with _wave_cache_lock:
+        wave = _active_trusted_wave
     return await asyncio.get_running_loop().run_in_executor(
-        _query_executor, _run_query, ctx.roots.batch_state_dir, _caller(request), run, host_id)
+        _query_executor, _run_query, ctx.roots.batch_state_dir, _caller(request), run, host_id, wave)
 
 
-def _run_query(batch_state: Path, caller: telemetry_query.Caller, run: Any, host_id: str | None) -> JSONResponse:
+def _run_query(
+    batch_state: Path, caller: telemetry_query.Caller, run: Any, host_id: str | None, wave: _TrustedWaveCache | None,
+) -> JSONResponse:
     try:
-        body = run(_open_read_for_query(batch_state, caller, host_id))
+        read = (telemetry_query.open_read(batch_state, caller, host_id=host_id) if wave is None
+                else _open_read_for_query(batch_state, caller, host_id, wave))
+        body = run(read)
     except telemetry_query.NotFound:
         return JSONResponse(status_code=404, content={"detail": "not_found"}, headers=_NO_STORE)
     except telemetry_query.QueryError as exc:

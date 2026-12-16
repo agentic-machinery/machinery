@@ -44,7 +44,7 @@ from lu_machinery.agent_runtime.codex_accounts import (
 from lu_machinery.api.state_helpers import cache_get_with_age, cache_invalidate, cache_set
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import MachineryConfigError, primary_root, state_root
-from lu_machinery.common.task_store_paths import tasks_dir
+from lu_machinery.common.task_store_paths import CollectorTaskBatch, tasks_dir
 from lu_machinery.fleet.credit_lane import SUBSCRIPTION_NEAR_CAP_USED_PCT
 from lu_machinery.fleet.prepaid_status import codex_api_credit_estimate
 from lu_machinery.orchestration.backup_failure_alert import AlertError, fleet_comms_publisher
@@ -2439,16 +2439,19 @@ def _check_codex_api_credit() -> None:
         logging.getLogger(__name__).warning("Codex API-credit warning skipped: Monitor roots unavailable")
 
 
-def _periodic_loop(interval_s: float, run_immediately: bool) -> None:
-    if run_immediately:
-        _check_codex_api_credit()
-        _run_all_refreshes()
-    while not _scheduler_stop.wait(timeout=interval_s):
-        _check_codex_api_credit()
+def _periodic_loop(
+    interval_s: float, run_immediately: bool, credit_batch: Callable[[], CollectorTaskBatch] | None = None,
+) -> None:
+    while run_immediately or not _scheduler_stop.wait(timeout=interval_s):
+        run_immediately = False
+        with credit_batch().use() if credit_batch else contextlib.nullcontext():
+            _check_codex_api_credit()
         _run_all_refreshes()
 
 
-def start_periodic_refresh(*, run_immediately: bool = True) -> None:
+def start_periodic_refresh(
+    *, run_immediately: bool = True, task_batch: CollectorTaskBatch | None = None,
+) -> None:
     """Keep CodexBar snapshots warm on a 12-minute timer.
 
     The account loop owns every Claude account. The independent lane loop
@@ -2464,9 +2467,18 @@ def start_periodic_refresh(*, run_immediately: bool = True) -> None:
         _scheduler_stop.clear()
         _claude_account_startup_pending = run_immediately
         interval_s = _codexbar_refresh_interval_s()
+        # A plain Thread does not inherit the collector's ContextVar. Hand
+        # over the first batch once, without pinning its rows for the thread's life.
+        def credit_batch() -> CollectorTaskBatch:
+            nonlocal task_batch
+            assert task_batch is not None
+            current = task_batch
+            task_batch = CollectorTaskBatch(current.index)
+            return current
+
         _scheduler_thread = threading.Thread(
             target=_periodic_loop,
-            args=(interval_s, run_immediately),
+            args=(interval_s, run_immediately, credit_batch if task_batch is not None else None),
             name="codexbar-scheduler",
             daemon=True,
         )

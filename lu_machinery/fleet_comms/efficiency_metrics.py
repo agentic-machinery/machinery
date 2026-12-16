@@ -26,7 +26,7 @@ from typing import Any
 from lu_machinery import state_paths
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import MachineryConfigError
-from lu_machinery.common.task_store_paths import TaskRecordReadRefusal, read_cached_task_record
+from lu_machinery.common.task_store_paths import CollectorTaskBatch, TaskRecordReadRefusal, read_cached_task_record
 from lu_machinery.control_plane.storage import (
     Authority,
     ControlPlaneError,
@@ -630,6 +630,7 @@ def collect_dead_letter_events_authority(
     recipients: Collection[str] | None = None,
     exclude_recipients: Collection[str] | None = None,
     expected_event_set_version: str | None = None,
+    batch: CollectorTaskBatch | None = None,
     limit: int = RECENT_DEAD_LETTERS_LIMIT,
     offset: int = 0,
 ) -> dict[str, Any]:
@@ -699,7 +700,18 @@ def collect_dead_letter_events_authority(
         excluded_by_reason: dict[str, int] = dict.fromkeys(EXPECTED_CLEANUP_REASONS, 0)
         undated_excluded = 0
         min_dt = datetime.min.replace(tzinfo=UTC)
-        for row in conn.execute(query):
+        def dated_rows() -> Iterator[tuple[Any, datetime | None]]:
+            # Keep undated rows for each filter's own coverage count. Discard
+            # old history before the body-free projection enters the batch.
+            for item in conn.execute(query):
+                at = _parse_timestamp(item["event_time"])
+                if at is None or ((cutoff is None or at >= cutoff) and at <= observed_at):
+                    yield item, at
+
+        candidates = dated_rows() if batch is None else batch.once(
+            ("dead-letter-rows", plane_db, cutoff, observed_at, query), lambda: tuple(dated_rows()),
+        )
+        for row, event_time in candidates:
             reason_code = str(row["reason_code"])
             is_cleanup = reason_code in _EXPECTED_CLEANUP_SET
             is_job = row["job_id"] is not None
@@ -711,15 +723,9 @@ def collect_dead_letter_events_authority(
                 continue
             if subject_kind is not None and row_subject_kind != subject_kind:
                 continue
-            event_time = _parse_timestamp(row["event_time"])
-            if cutoff is not None:
-                if event_time is None:
-                    if not is_cleanup or include_cleanup:
-                        undated_excluded += 1
-                    continue
-                if not (cutoff <= event_time <= observed_at):
-                    continue
-            elif event_time is not None and event_time > observed_at:
+            if cutoff is not None and event_time is None:
+                if not is_cleanup or include_cleanup:
+                    undated_excluded += 1
                 continue
             if is_cleanup:
                 excluded_total += 1

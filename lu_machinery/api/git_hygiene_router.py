@@ -34,7 +34,7 @@ from pydantic import AfterValidator, BaseModel
 from lu_machinery.api.config import monitor_projects
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.git_context import sanitized_git_env
-from lu_machinery.common.task_store_paths import read_cached_task_record
+from lu_machinery.common.task_store_paths import bind_collector_batch, collector_task_batch, read_monitor_task
 from lu_machinery.common.task_store_paths import tasks_dir as default_tasks_dir
 from lu_machinery.orchestration.fleet_repos import (
     FleetRepo,
@@ -428,7 +428,7 @@ def _task_run(path: Path, tasks_dir: Path, repos: dict[str, FleetRepo] | None = 
     is the telemetry visibility rule (:func:`emit.record_visibility`) against ``repos``, False without them.
     """
     try:
-        payload = read_cached_task_record(path, tasks_dir=tasks_dir, retain=False)
+        payload = read_monitor_task(path, tasks_dir=tasks_dir, retain=False)
     except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(payload, dict):
@@ -450,6 +450,10 @@ def _task_run(path: Path, tasks_dir: Path, repos: dict[str, FleetRepo] | None = 
 def _task_record_names(tasks_dir: Path) -> list[str] | None:
     """The sorted ``*.json`` names in the task store, or ``None`` when it cannot be listed."""
     try:
+        batch = collector_task_batch(tasks_dir)
+        if batch is not None:
+            listing = batch.directories()[tasks_dir]
+            return None if tasks_dir in listing.failures else [path.name for path in listing.files]
         return sorted(name for name in os.listdir(tasks_dir) if name.endswith(".json"))
     except OSError:
         return None
@@ -580,7 +584,7 @@ def compute_git_cleanup(project_root: Path | None = None, *, tasks_dir: Path | N
     computed_at = _isoformat_z(datetime.now(UTC))
     # Worktrees, their protection and the ``main`` commit read independently of the branch list.
     with ThreadPoolExecutor(max_workers=2) as pool:
-        worktree_future = pool.submit(_list_worktrees_and_active_ids, project_root, records)
+        worktree_future = pool.submit(bind_collector_batch(_list_worktrees_and_active_ids), project_root, records)
         main_future = pool.submit(_resolve_main, project_root)
         branches = _list_local_branches(project_root)
         main_sha = main_future.result()
@@ -928,7 +932,7 @@ def _pr_view(slug: str, cwd: Path) -> dict[str, Any]:
             index.filling = True
         refresh = index.ready and not index.filling and refresh_due and index.lock.acquire(blocking=False)
     if start_fill:
-        threading.Thread(target=fill_pr_index, args=(slug, cwd), name="git-pr-index-fill", daemon=True).start()
+        threading.Thread(target=bind_collector_batch(fill_pr_index), args=(slug, cwd), name="git-pr-index-fill", daemon=True).start()
     if refresh:
         try:
             _refresh_pr_index(index, slug, cwd)
@@ -1412,7 +1416,7 @@ def _recorded_task_reference(tasks_dir: Path, candidate: object, slugs: frozense
     if path is None:
         return None
     try:
-        record = read_cached_task_record(path, tasks_dir=tasks_dir, retain=False)
+        record = read_monitor_task(path, tasks_dir=tasks_dir, retain=False)
     except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(record, dict) or record.get("task_id") != token:

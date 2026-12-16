@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 import stat
 import threading
+import time
 from collections import OrderedDict, deque
+from collections.abc import Callable, Hashable, Iterator
+from concurrent.futures import Future
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from lu_machinery import state_paths
 from lu_machinery.common.repo_root import MachineryConfigError, configured_host_state_root, state_root
@@ -39,6 +46,203 @@ def _record_stamp(info: os.stat_result) -> _RecordStamp:
 
 class TaskRecordReadRefusal(ValueError):
     """Typed regular-file or byte-limit refusal for bounded collectors."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Version:
+    info: os.stat_result
+    data: dict[str, Any] | str | None  # projected record, parse error, or foreign file
+
+
+class NonRegularTaskFile(OSError):
+    """Distinguish a rejected entry from an actual stat or directory read error."""
+
+
+@dataclass(slots=True)
+class _Directory:
+    files: dict[Path, _Version] = field(default_factory=dict)
+    failures: dict[Path, OSError] = field(default_factory=dict)
+
+
+class CollectorTaskIndex:
+    """One collector's last complete inventory. Never used by admission or by-id reads."""
+
+    def __init__(self, root: Path, project: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+        self.root = root
+        self._project = project
+        self._refresh_lock = threading.Lock()
+        self._previous: dict[Path, _Directory] = {}
+
+    def _read_version(self, directory_fd: int, path: Path, info: os.stat_result) -> _Version:
+        from lu_machinery.orchestration.task_record_store import parse_task_record
+
+        # Only a single name obtained from scandir on this same open directory
+        # reaches openat. Neither a link swap nor an archive rename can redirect it.
+        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory_fd)
+        stamp = _record_stamp(info)
+        with os.fdopen(fd, "rb") as stream:
+            if _record_stamp(os.fstat(fd)) != stamp:
+                raise OSError("task changed before read")
+            raw = stream.read()
+            if (_record_stamp(os.fstat(fd)) != stamp
+                    or _record_stamp(os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)) != stamp):
+                raise OSError("task changed during read")
+        try:
+            record = parse_task_record(path, raw, display_unknown_schema=True)
+        except ValueError as exc:
+            return _Version(info, str(exc))  # never retain the document or exception traceback
+        return _Version(info, self._project(record) if record is not None else None)
+
+    def _scan(self, directory: Path, fd: int) -> _Directory:
+        from lu_machinery.orchestration.task_record_store import _DISPATCHER_SIDECAR_SUFFIXES
+
+        previous = self._previous.get(directory, _Directory()).files
+        result = _Directory()
+        with os.scandir(fd) as entries:
+            names = sorted(e.name for e in entries if e.name.endswith(".json")
+                           and not e.name.endswith(_DISPATCHER_SIDECAR_SUFFIXES))
+        for name in names:
+            path = directory / name
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
+                    raise NonRegularTaskFile(errno.EINVAL, "not a regular task file", str(path))
+                prior = previous.get(path)
+                if prior is not None and _record_stamp(prior.info) == _record_stamp(info):
+                    result.files[path] = prior
+                else:
+                    result.files[path] = self._read_version(fd, path, info)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                result.failures[path] = exc.with_traceback(None)
+        return result
+
+    def refresh(self) -> dict[Path, _Directory]:
+        from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME, _flush_foreign_reports
+
+        # Overlapping batches serialize publication, never mutate an older batch.
+        # A stalled filesystem must not consume another worker indefinitely.
+        if not self._refresh_lock.acquire(timeout=15):
+            raise TimeoutError("collector task inventory busy")
+        try:
+            archive = self.root / ARCHIVE_DIR_NAME
+            result = {self.root: _Directory(), archive: _Directory()}
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            try:
+                root_fd = os.open(self.root, flags)
+                try:
+                    result[self.root] = self._scan(self.root, root_fd)
+                    try:
+                        archive_fd = os.open(ARCHIVE_DIR_NAME, flags, dir_fd=root_fd)
+                        try:
+                            result[archive] = self._scan(archive, archive_fd)
+                        finally:
+                            os.close(archive_fd)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        result[archive].failures[archive] = exc.with_traceback(None)
+                finally:
+                    os.close(root_fd)
+            except OSError as exc:
+                result[self.root].failures[self.root] = exc.with_traceback(None)
+            self._previous = result
+            return result
+        finally:
+            self._refresh_lock.release()
+            _flush_foreign_reports()
+
+
+class CollectorTaskBatch:
+    """Lazy single flight shared by the jobs scheduled together, including to_thread calls."""
+
+    def __init__(self, index: CollectorTaskIndex) -> None:
+        self.index = index
+        self._lock = threading.Lock()
+        self._flights: dict[Hashable, Future[Any]] = {}
+        self.started_at: float | None = None
+
+    @contextmanager
+    def use(self) -> Iterator[None]:
+        token = _collector_batch.set(self)
+        try:
+            yield
+        finally:
+            _collector_batch.reset(token)
+
+    def once[T](self, key: Hashable, load: Callable[[], T], *, timeout: float = 15) -> T:
+        with self._lock:
+            leader = key not in self._flights
+            if leader:
+                self._flights[key] = Future()
+            flight = self._flights[key]
+        if leader:
+            try:
+                flight.set_result(load())
+            except BaseException as exc:
+                flight.set_exception(exc)
+                raise
+        return cast(T, flight.result(timeout=timeout))
+
+    def directories(self) -> dict[Path, _Directory]:
+        def load() -> dict[Path, _Directory]:
+            self.started_at = time.time()
+            return self.index.refresh()
+
+        return self.once("tasks", load)
+
+    def matching(self, statuses: frozenset[str], *, archive: bool) -> Iterator[tuple[Path, dict[str, Any]]]:
+        for directory, listing in self.directories().items():
+            if directory != self.index.root and not archive:
+                continue
+            for path, version in listing.files.items():
+                record = version.data
+                if isinstance(record, dict) and isinstance(status := record.get("status"), str) and status in statuses:
+                    yield path, dict(record)
+
+
+_collector_batch: ContextVar[CollectorTaskBatch | None] = ContextVar("collector_task_batch", default=None)
+
+
+def collector_task_batch(root: Path) -> CollectorTaskBatch | None:
+    batch = _collector_batch.get()
+    return batch if batch is not None and batch.index.root == root else None
+
+
+def bind_collector_batch[**P, T](fn: Callable[P, T]) -> Callable[P, T]:
+    """Carry just the collector batch into a native worker, never unrelated request context."""
+    batch = _collector_batch.get()
+    if batch is None:
+        return fn
+
+    def bound(*args: P.args, **kwargs: P.kwargs) -> T:
+        with batch.use():
+            return fn(*args, **kwargs)
+
+    return bound
+
+
+def read_monitor_task(
+    path: Path, *, tasks_dir: Path, display_unknown_schema: bool = False, retain: bool = True,
+) -> dict[str, Any] | None:
+    """Only bulk Monitor jobs opt into projections. Other readers keep their full contract."""
+    batch = collector_task_batch(tasks_dir)
+    if batch is None:
+        return read_cached_task_record(path, tasks_dir=tasks_dir, display_unknown_schema=display_unknown_schema,
+                                       retain=retain)
+    directory = batch.directories().get(path.parent)
+    entry = directory.files.get(path) if directory is not None else None
+    if entry is None:
+        if directory is not None and path in directory.failures:
+            raise OSError(str(directory.failures[path]))
+        raise FileNotFoundError(path)
+    data = entry.data
+    if isinstance(data, str):
+        raise ValueError(data)
+    if data is not None and data.get("schema_version", 1) > 2 and not display_unknown_schema:
+        raise ValueError(f"task record {path} has invalid schema_version")
+    return None if data is None else dict(data)
 
 
 def read_cached_task_record(

@@ -61,6 +61,7 @@ from fastapi.responses import JSONResponse
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, Metric
 
 from lu_machinery.common.git_context import sanitized_git_env
+from lu_machinery.common.task_store_paths import bind_collector_batch, collector_task_batch
 from lu_machinery.dispatcher.types import NEVER_STARTED, StartRefusal
 from lu_machinery.orchestration.agent_ledger import TASK_FAMILIES
 from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, load_fleet_repos, resolve_fleet_repo
@@ -2714,7 +2715,10 @@ def collect(batch_state_dir: Path, primary_root: Path, now: datetime | None = No
 def _collect_pinned(batch_state_dir: Path, primary_root: Path, now: datetime | None = None, *,
                     landing: Landing | None = None, public_only: bool = False) -> dict[str, Any]:
     until = now or datetime.now(UTC)
-    raw_rows, row_counts = read_rows(batch_state_dir)
+    if public_only and collector_task_batch(batch_state_dir / "tasks") is not None:
+        raw_rows, row_counts = read_rows(batch_state_dir, independent=True)
+    else:
+        raw_rows, row_counts = read_rows(batch_state_dir)
     publications, publication_counts = read_publications(batch_state_dir)
     try:
         labels, contests, outcome_counts = read_finding_outcomes(batch_state_dir)
@@ -3195,7 +3199,8 @@ def _ensure_flight(
     assert flight is not None
     try:
         threading.Thread(
-            target=_run_flight, args=(key, flight, compute),
+            target=_run_flight if scope == "public" else bind_collector_batch(_run_flight),
+            args=(key, flight, compute),
             name="model-stats-refresh", daemon=True,
         ).start()
     except Exception as exc:

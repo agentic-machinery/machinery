@@ -17,7 +17,7 @@ from typing import Any, cast
 
 from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused, load_codex_account_binding
 from lu_machinery.common.repo_root import machinery_path
-from lu_machinery.common.task_store_paths import read_cached_task_record
+from lu_machinery.common.task_store_paths import collector_task_batch, read_monitor_task
 from lu_machinery.dispatcher.store import TERMINAL, parse_utc_timestamp
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats
 
@@ -289,7 +289,7 @@ def _estimate_spend(
             if known is not None and known[0] == stamp:
                 metered = known[1]
             else:
-                metered = run_of(path, read_cached_task_record(path, tasks_dir=tasks_dir))
+                metered = run_of(path, read_monitor_task(path, tasks_dir=tasks_dir))
         except (OSError, ValueError):
             read_errors += 1
             continue
@@ -469,6 +469,9 @@ def _active_records(tasks_dir: Path) -> Iterable[tuple[Path, Mapping[str, Any]]]
     """The live task records admission counts (spawning or running), however long ago each was written."""
     from lu_machinery.orchestration.dispatch_admission import iter_active_records
 
+    batch = collector_task_batch(tasks_dir)
+    if batch is not None:
+        return batch.matching(frozenset({"spawning", "running"}), archive=False)
     return iter_active_records(tasks_dir)
 
 
@@ -657,7 +660,7 @@ def api_credit_cycle_spends(
             stamp = (info.st_mtime_ns, info.st_size, info.st_ctime_ns, info.st_dev, info.st_ino)
             known = previous.get(key)
             credit_run = known[1] if known is not None and known[0] == stamp else _credit_run(
-                path, read_cached_task_record(path, tasks_dir=tasks_dir))
+                path, read_monitor_task(path, tasks_dir=tasks_dir))
         except (OSError, ValueError):
             read_errors += 1
             continue
