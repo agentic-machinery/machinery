@@ -204,11 +204,19 @@ def test_local_only_and_caller_scoped_privacy_guards_enforced_in_snapshot_mode(t
         key="coordinators:public",
         status_code=200,
         content_type="application/json",
-        body=json.dumps({"coordinators": [{"name": "CTO", "task": None}]}).encode("utf-8"),
+        body=json.dumps({"coordinators": [{"name": "CTO", "state": "resting"}]}).encode("utf-8"),
         collected_at=now,
         stale_after_s=60.0,
         visibility_digest=seed_public_proof(writer, now),
         visibility_observed_at=now,
+    )
+    writer.write_snapshot(
+        key="coordinators:details:trusted",
+        status_code=200,
+        content_type="application/json",
+        body=json.dumps({"schema_version": "coordinator-details.v1", "details": {"cto": {"schema_version": "coordinator-detail.v1", "coordinator": {"id": "cto", "name": "CTO"}}}, "aliases": {}}).encode("utf-8"),
+        collected_at=now,
+        stale_after_s=60.0,
     )
     writer.close()
 
@@ -222,6 +230,9 @@ def test_local_only_and_caller_scoped_privacy_guards_enforced_in_snapshot_mode(t
         assert public_client.get("/api/cto/retros").status_code == 403
         assert trusted_client.get("/api/cto/retros", headers={"X-Forwarded-For": "10.0.0.1"}).status_code == 403
         assert public_client.get("/api/monitor/brief/v1").status_code == 403
+        assert trusted_client.get("/api/session-streams/v1/coordinators/cto").status_code == 200
+        assert public_client.get("/api/session-streams/v1/coordinators/cto").status_code == 403
+        assert public_client.get("/api/session-streams/v1/coordinators?view=details").status_code == 403
 
         # Caller-scoped routes never serve trusted snapshot to public callers.
         trusted_coord = trusted_client.get("/api/session-streams/v1/coordinators")
@@ -229,7 +240,7 @@ def test_local_only_and_caller_scoped_privacy_guards_enforced_in_snapshot_mode(t
         assert trusted_coord.status_code == 200
         assert public_coord.status_code == 200
         assert trusted_coord.json()["coordinators"][0]["task"] == "SECRET_LOCAL_TASK"
-        assert public_coord.json()["coordinators"][0]["task"] is None
+        assert public_coord.json()["coordinators"][0] == {"name": "CTO", "state": "resting"}
 
 
 def test_hung_and_crashing_collector_jobs_isolated_and_preserve_last_good(tmp_path: Path) -> None:
@@ -2027,3 +2038,122 @@ def test_public_wave_pagination_preserves_superseded_settlement_before_cutoff(
         monkeypatch.setattr(reader, "events", lambda *_a, **_kw: pytest.fail("as-of page re-opened the log"))
         assert [e["status"] for e in read.as_of(before).events] == ["failed"]
         assert [e["status"] for e in read.as_of(now).events] == ["done"]
+
+
+def test_collector_end_to_end_serves_coordinator_delivery_projection_writer_attribution_and_two_field_public(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: B-02/B-03/A-COLLECTOR-DELIVERY-PROJECTION — collector drops delivery_pr_merged_at or malformed status breaks snapshot serving."""
+    import os
+
+    from lu_machinery.api import session_streams_router
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
+    from lu_machinery.telemetry import emit as telemetry_emit
+
+    state_helpers.cache_invalidate()
+    pub_repo = "synth-org/synth-pub"
+    catalog = {"pub": FleetRepo("pub", pub_repo, "pub", "public-pub", visibility="public")}
+    monkeypatch.setattr(delegate_router, "load_fleet_repos", lambda: catalog)
+    monkeypatch.setattr(git_hygiene_router, "load_fleet_repos", lambda: catalog)
+    monkeypatch.setattr(git_hygiene_router, "_UNKNOWN_SINCE", {})
+    monkeypatch.setattr(session_streams_router, "load_fleet_repos", lambda: catalog)
+    monkeypatch.setattr("lu_machinery.api.snapshot_store.load_fleet_repos", lambda: catalog)
+
+    ctx = fixture_context(tmp_path)
+    tasks_dir = ctx.roots.batch_state_dir / "tasks"
+    archive_dir = tasks_dir / "archive"
+    archive_dir.mkdir(parents=True)
+    now = datetime.now(UTC).replace(microsecond=0)
+    in_win = (now - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    out_win = (now - timedelta(hours=30)).isoformat().replace("+00:00", "Z")
+    expires = (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    sha1, sha2 = "1" * 40, "2" * 40
+
+    (tasks_dir / "turn-a.json").write_text(json.dumps({
+        "schema_version": 2, "task_id": "turn-a", "run_nonce": "na", "status": "running", "pid": os.getpid(),
+        "agent": "codex", "model": "gpt-6.2-sol", "orchestrator": {"stream": "epic:1"},
+        "started_at": in_win, "repository": pub_repo,
+    }))
+    (tasks_dir / "writer-open.json").write_text(json.dumps({
+        "schema_version": 2, "task_id": "writer-open", "run_nonce": "wo", "status": "done", "mode": "workspace-write",
+        "agent": "agy", "model": "gemini-4-neon-high", "worktree_branch": "agy/writer-open",
+        "started_at": in_win, "finished_at": in_win, "parent_task_id": "turn-a", "parent_run_nonce": "na",
+        "parent_stream": "epic:1", "repository": pub_repo, "usage": {"input_tokens": 300, "output_tokens": 100},
+    }))
+    (tasks_dir / "writer-split.json").write_text(json.dumps({
+        "schema_version": 2, "task_id": "writer-split", "run_nonce": "ws", "status": "done", "mode": "workspace-write",
+        "agent": "codex", "model": "gpt-6.2-sol", "head_sha": sha1, "delivery_pr": f"{pub_repo}#20",
+        "delivery_prs": [f"{pub_repo}#20", f"{pub_repo}#21"], "delivery_merge_sha": sha2,
+        "delivery_merged_at": in_win, "delivery_pr_merged_at": {f"{pub_repo}#20": in_win, f"{pub_repo}#21": out_win},
+        "started_at": in_win, "finished_at": in_win, "parent_task_id": "turn-a", "parent_run_nonce": "na",
+        "parent_stream": "epic:1", "repository": pub_repo, "usage": {"input_tokens": 400, "output_tokens": 200},
+    }))
+    (tasks_dir / "reviewer-lookalike.json").write_text(json.dumps({
+        "schema_version": 2, "task_id": "reviewer-lookalike", "run_nonce": "rl", "status": "done", "mode": "read-only",
+        "pr": 22, "head_sha": sha1, "review_profile": "infra", "started_at": in_win, "finished_at": in_win,
+        "parent_task_id": "turn-a", "parent_run_nonce": "na", "parent_stream": "epic:1", "repository": pub_repo,
+    }))
+    # Malformed status in archive exercises CollectorTaskBatch without crashing.
+    (archive_dir / "malformed.json").write_text(json.dumps({
+        "schema_version": 2, "task_id": "malformed", "run_nonce": "mf", "status": ["done"], "repository": pub_repo,
+    }))
+    ev = telemetry_emit.pr_landed_event(repo="pub", visibility=telemetry_emit.PUBLIC, pr=22, head_sha=sha1, merged_at=in_win, timeline=[], attempts=[], now=now)
+    assert telemetry_emit.append_event(ctx.roots.batch_state_dir, ev, now=now) == "written"
+
+    specs_map = {"epic:1": {"name": "StreamOne", "milestone": "Ship", "repository": "pub", "stream_ids": ["epic:1"]}}
+    leases = [{"stream_id": "epic:1", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "turn-a", "holder_instance_id": "na", "expires_at": expires, "state": "active"}]
+    monkeypatch.setattr(session_streams_router, "_coordinator_roster", lambda: specs_map)
+    monkeypatch.setattr(session_streams_router, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(session_streams_router, "_store", lambda _c: SimpleNamespace(list_remote_projections=lambda: leases))
+    monkeypatch.setattr(session_streams_router, "_seat_streams", lambda _s, _c: {"cto": "epic:99"})
+    monkeypatch.setattr(session_streams_router, "stored_owner_waits", lambda _c: {"availability": "available", "items": []})
+    monkeypatch.setattr(delegate_router, "_coordinator_task_liveness", lambda _t, now: "alive")
+
+    pr_nodes = [
+        {"number": 30, "title": "Same repo PR", "isDraft": False, "createdAt": in_win, "headRefName": "agy/writer-open", "isCrossRepository": False, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "commits": {"nodes": []}},
+        {"number": 31, "title": "Fork spoof PR", "isDraft": False, "createdAt": in_win, "headRefName": "agy/writer-open", "isCrossRepository": True, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "commits": {"nodes": []}},
+    ]
+    monkeypatch.setattr(git_hygiene_router.github_client, "run", lambda *_a, **_k: SimpleNamespace(returncode=0, stdout=json.dumps({"data": {"r0": {"nameWithOwner": pub_repo, "isPrivate": False, "pullRequests": {"totalCount": 2, "nodes": pr_nodes}}}}), stderr=""))
+
+    async def _noop() -> None:
+        return None
+
+    specs = [
+        SNAPSHOT_SPECS_BY_KEY["git:pull-requests"],
+        SNAPSHOT_SPECS_BY_KEY["coordinators:trusted"],
+        SNAPSHOT_SPECS_BY_KEY["coordinators:details:trusted"],
+        SNAPSHOT_SPECS_BY_KEY["coordinators:public"],
+    ]
+    collector = SnapshotCollector(ctx, specs=specs, include_metrics=False)
+    monkeypatch.setattr(collector, "_run_repo_leftovers_refresh", _noop)
+    monkeypatch.setattr(collector, "_run_host_load_sample", _noop)
+    try:
+        assert asyncio.run(collector.run_once()) == {s.key: True for s in specs}
+    finally:
+        collector.close()
+
+    app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+    with (
+        TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as trusted,
+        TestClient(app, base_url="http://127.0.0.1:8765", client=("198.51.100.1", 50000)) as public,
+    ):
+        r_roster = trusted.get("/api/session-streams/v1/coordinators")
+        r_detail = trusted.get("/api/session-streams/v1/coordinators/epic:1")
+        r_pub = public.get("/api/session-streams/v1/coordinators")
+        assert r_roster.status_code == 200 and r_roster.headers.get("X-Snapshot-Source") == "store"
+        assert r_detail.status_code == 200 and r_detail.headers.get("X-Snapshot-Source") == "store"
+        assert r_pub.status_code == 200 and r_pub.headers.get("X-Snapshot-Source") == "store"
+        assert public.get("/api/session-streams/v1/coordinators/epic:1").status_code == 403
+
+        # Public roster strictly has name + live/resting.
+        assert r_pub.json()["coordinators"] == [{"name": "CTO", "state": "resting"}, {"name": "StreamOne", "state": "live"}]
+        # Trusted detail reflects per-PR Forge timestamps (#20 in-window, #21 >24h excluded), #22 credited once to writer,
+        # only same-repo PR #30 (fork #31 excluded), and explicit unreadable count for malformed archive status.
+        s1 = r_detail.json()["coordinator"]
+        assert s1["pull_requests"] == [{"name": "PR #30", "url": f"https://github.com/{pub_repo}/pull/30"}]
+        assert s1["results_24h"]["merged_prs_count"] == 2
+        assert {p["name"] for p in s1["results_24h"]["merged_prs"]} == {"PR #20", "PR #22"}
+        assert s1["results_24h"]["unverifiable_merged_prs"] == 0
+        assert r_detail.json()["attribution_summary"]["unreadable_tasks"] == 1
+        assert s1["usage_24h"]["total_tokens"] == 1000
+    state_helpers.cache_invalidate()

@@ -1016,3 +1016,47 @@ def test_revoked_filtered_delegate_result_cannot_escape_after_a_long_scan(tmp_pa
             assert "revoked-marker" not in response.text
     finally:
         writer.close()
+
+
+def test_coordinator_detail_snapshot_serves_canonical_aliases_etag_404_and_refuses_public(tmp_path: Path) -> None:
+    """Defect class: B-03/B-04 — coordinator detail bypasses snapshot store, drops canonical precedence, or leaks to public."""
+    ctx = fixture_context(tmp_path)
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    now = time.time()
+    details_doc = {
+        "schema_version": "coordinator-details.v1",
+        "details": {
+            "cto": {"schema_version": "coordinator-detail.v1", "coordinator": {"id": "cto", "name": "CTO"}},
+            "epic:1": {"schema_version": "coordinator-detail.v1", "coordinator": {"id": "epic:1", "name": "Primary"}},
+            "epic:2": {"schema_version": "coordinator-detail.v1", "coordinator": {"id": "epic:2", "name": "CanonicalTwo"}},
+        },
+        "aliases": {"epic:10": "epic:1", "epic:2": "epic:1"},
+    }
+    writer.write_snapshot(
+        key="coordinators:details:trusted",
+        status_code=200,
+        content_type="application/json",
+        body=json.dumps(details_doc).encode("utf-8"),
+        collected_at=now,
+        stale_after_s=150.0,
+        headers={"Cache-Control": "no-store"},
+    )
+    writer.close()
+
+    app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+    with (
+        TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as trusted,
+        TestClient(app, base_url="http://127.0.0.1:8765", client=("198.51.100.1", 50000)) as public,
+    ):
+        r1 = trusted.get("/api/session-streams/v1/coordinators/epic:1")
+        r_alias = trusted.get("/api/session-streams/v1/coordinators/epic:10")
+        r_canon = trusted.get("/api/session-streams/v1/coordinators/epic:2")
+        assert r1.status_code == 200 and r1.headers.get("X-Snapshot-Source") == "store"
+        assert r_alias.status_code == 200 and r_alias.json() == r1.json()
+        assert r_canon.status_code == 200 and r_canon.json()["coordinator"]["name"] == "CanonicalTwo"
+        assert trusted.get("/api/session-streams/v1/coordinators/epic:1", headers={"If-None-Match": r1.headers["ETag"]}).status_code == 304
+        assert trusted.get("/api/session-streams/v1/coordinators/epic:9999").status_code == 404
+        assert trusted.get("/api/session-streams/v1/coordinators/not-valid").status_code == 400
+        assert public.get("/api/session-streams/v1/coordinators/epic:1").status_code == 403
+        assert public.get("/api/session-streams/v1/coordinators/not-valid").status_code == 403
+        assert public.get("/api/session-streams/v1/coordinators?view=details").status_code == 403

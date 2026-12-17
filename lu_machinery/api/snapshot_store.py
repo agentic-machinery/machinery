@@ -19,6 +19,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import stat
 import sys
@@ -77,8 +78,8 @@ STORE_DB_NAME = "snapshots.sqlite3"
 PUSHED_REPORTS_FILE = "pushed-reports.json"
 PUSHED_PRESENCE_FILE = "pushed-presence.json"
 
-# v2 invalidates pre-upgrade rendered snapshots written before record-v5 visibility and same-repo PR attribution.
-SNAPSHOT_SCHEMA_VERSION = 2
+# v3 invalidates pre-upgrade snapshots written before the two-field public coordinator roster and detail snapshot.
+SNAPSHOT_SCHEMA_VERSION = 3
 _READ_BUSY_TIMEOUT_MS = 50
 _WRITE_BUSY_TIMEOUT_MS = 2000
 _PROCESS_REPORT_REFRESH_S = 120.0
@@ -1022,6 +1023,8 @@ class SnapshotSpec:
 _AUDIENCE_PATHS = frozenset({
     "/api/delegate/active", "/api/delegate/recent", "/api/delegate/tasks", "/api/fleet/model-stats",
 })
+_COORDINATOR_DETAIL_PREFIX = "/api/session-streams/v1/coordinators/"
+_COORDINATOR_ID_RE = re.compile(r"^(?:cto|epic:[1-9][0-9]*)$")
 
 
 def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
@@ -1092,11 +1095,12 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
             interval_s=30.0, stale_after_s=90.0, wave=0,
         ),
         SnapshotSpec("fleet:workers", "/api/fleet/workers/v1", interval_s=30.0, stale_after_s=90.0, wave=0),
+        # Wave 1: task-store, routing-budget, worktrees, server health, ACP
         SnapshotSpec(
             "coordinators:trusted", "/api/session-streams/v1/coordinators", scope="caller_scoped",
-            interval_s=45.0, stale_after_s=150.0, wave=0,
+            interval_s=45.0, stale_after_s=150.0, wave=3,
         ),
-        # Wave 1: task-store, routing-budget, worktrees, server health, ACP
+        SnapshotSpec("coordinators:details:trusted", "/api/session-streams/v1/coordinators", query="view=details", scope="local_only", interval_s=45.0, stale_after_s=150.0, wave=3),
         SnapshotSpec(
             "routing-budget:dispatch", "/api/state/routing-budget",
             interval_s=60.0, stale_after_s=ROUTING_BUDGET_MAX_AGE_S, timeout_s=45.0,
@@ -1340,6 +1344,9 @@ def resolve_request_snapshot(
 ) -> tuple[SnapshotSpec, dict[str, Any]] | None:
     """Map an incoming GET request to its ``SnapshotSpec`` and extra serving options, or ``None``."""
     path = request.url.path
+    if path.startswith(_COORDINATOR_DETAIL_PREFIX):
+        coord_id = path.removeprefix(_COORDINATOR_DETAIL_PREFIX)
+        return None if _normalized_query(request) or not _COORDINATOR_ID_RE.fullmatch(coord_id) else (SNAPSHOT_SPECS_BY_KEY["coordinators:details:trusted"], {"coordinator_detail_id": coord_id})
     if path not in SNAPSHOTTED_PATHS:
         return None
     params = _normalized_query(request)
@@ -1380,7 +1387,7 @@ def resolve_request_snapshot(
         return SNAPSHOT_SPECS_BY_KEY[key_map[path]], {}
 
     if path == "/api/session-streams/v1/coordinators":
-        return None if params else (SNAPSHOT_SPECS_BY_KEY[f"coordinators:{trust_suffix}"], {})
+        return (SNAPSHOT_SPECS_BY_KEY[f"coordinators:{trust_suffix}"], {}) if not params else (SNAPSHOT_SPECS_BY_KEY["coordinators:details:trusted"], {}) if params == {"view": ["details"]} else None
 
     if path == "/api/comms/v1/metrics":
         if set(params) - {"include_agent_success"}:
@@ -1905,7 +1912,17 @@ def build_snapshot_response(
     age_s = _true_age_s(record, current)
     if spec.visibility_gated and not visibility_is_current(record, age_s, now=current):
         return build_warming_response(spec, reason="visibility_unconfirmed")
-    body, etag, force_stale = _apply_dynamic_aging(spec, record, age_s, options or {})
+    if isinstance(coord_id := (options or {}).get("coordinator_detail_id"), str):
+        data = _load_json_dict(record.body) or {}
+        aliases = raw_a if isinstance(raw_a := data.get("aliases"), dict) else {}
+        details = data.get("details")
+        detail = (details.get(coord_id) or (details.get(aliases[coord_id]) if isinstance(aliases.get(coord_id), str) else None)) if isinstance(details, dict) else None
+        if not isinstance(detail, dict):
+            return JSONResponse(status_code=404, content={"detail": "coordinator not found"}, headers={"Cache-Control": "no-store", "X-Snapshot-Source": "store"})
+        body, force_stale = json.dumps(detail, separators=(",", ":")).encode("utf-8"), False
+        etag = compute_etag(body)
+    else:
+        body, etag, force_stale = _apply_dynamic_aging(spec, record, age_s, options or {})
     freshness = panel_values.snapshot_headers(
         None if record.unavailable else age_s,
         record.stale_after_s,
@@ -2003,7 +2020,8 @@ class SnapshotServeMiddleware:
         if scope.get("type") != "http" or scope.get("method") != "GET":
             await self.app(scope, receive, send)
             return
-        if scope.get("path") not in SNAPSHOTTED_PATHS:
+        path = scope.get("path") or ""
+        if path not in SNAPSHOTTED_PATHS and not path.startswith(_COORDINATOR_DETAIL_PREFIX):
             await self.app(scope, receive, send)
             return
         request = Request(scope, receive=receive)
@@ -2035,7 +2053,7 @@ class SnapshotServeMiddleware:
             await self.app(scope, receive, send)
             return
         spec, options = matched
-        scope["route"] = _SnapshotRouteLabel(spec.path)
+        scope["route"] = _SnapshotRouteLabel("/api/session-streams/v1/coordinators/{coordinator_id}" if "coordinator_detail_id" in options else spec.path)
         if spec.scope == "local_only":
             refusal = self._local_refusal_response(request)
             if refusal is not None:

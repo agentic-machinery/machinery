@@ -32,6 +32,7 @@ from lu_machinery.common.task_store_paths import collector_task_batch, read_cach
 from lu_machinery.dispatcher.host_admission import TURN_LEASE_KEY
 from lu_machinery.dispatcher.ownership import effective_scope
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection
+from lu_machinery.orchestration import dead_worker_state, dispatch_admission
 from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, load_fleet_repos, parse_ascii_positive_int
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME as TASK_ARCHIVE_DIR_NAME
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats
@@ -59,9 +60,13 @@ def active_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[str, Any]]:
 
 
 def recent_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[str, Any]]:
+    def _collect() -> dict[str, Any]:
+        catalog = cache(_fleet_catalog)
+        return {**recent_finished_tasks(ctx=ctx, _catalog=catalog), "coordinator_inventory": _collect_coordinator_inventory(ctx, _catalog=catalog)}
+
     snapshot: PeriodicSnapshot[dict[str, Any]] = ctx.runtime.get_or_create_derived(
         "delegate-recent-snapshot",
-        lambda: PeriodicSnapshot(lambda: recent_finished_tasks(ctx=ctx), RECENT_SNAPSHOT_INTERVAL_S),
+        lambda: PeriodicSnapshot(_collect, RECENT_SNAPSHOT_INTERVAL_S),
     )
     return snapshot
 
@@ -722,6 +727,72 @@ def _has_visibility_evidence(vis: Any) -> bool:
             and isinstance(vis["options"], dict) and "data_class" in vis["options"])
 
 
+_COORDINATOR_FIELDS = frozenset({
+    "schema_version", "task_id", "run_nonce", "agent", "model", "resolved_model", "observed_model", "status", "mode",
+    "started_at", "finished_at", "duration_s", "hard_timeout", "last_output_at", "parent_task_id", "parent_run_nonce",
+    "parent_stream", "initiator", "orchestrator", "orchestrator_handoff_receipt", "provider_session_id", "research_role",
+    "review_profile", "review_risk", "review_author_model", "require_review_verdict", "review_attempt", "claude_account",
+    "codex_account", "agy_account", "repo", "repository", "repository_id", "ticket", "ticket_source_private", "data_class",
+    "delivery_pr", "delivery_prs", "delivery_merge_sha", "delivery_merged_at", "delivery_pr_merged_at", "worktree_base_ref",
+    "worktree_branch", "publish_branch", "head_sha", "remote_head_sha", "pr", "usage",
+})
+
+
+def _coord_rec(task: dict[str, Any], repos: dict[str, FleetRepo], *, liveness: str | None = None) -> dict[str, Any]:
+    rec = {k: v for k, v in task.items() if k in _COORDINATOR_FIELDS}
+    if isinstance(opts := task.get("options"), dict):
+        rec["options"] = {k: opts[k] for k in ("data_class", "repo", "repository", "repository_id") if k in opts}
+    return {**rec, "record_visibility": telemetry_emit.record_visibility(task, repos=repos), **({"liveness": liveness} if liveness is not None else {})}
+
+
+def _coordinator_task_liveness(task: dict[str, Any], *, now: datetime) -> str:
+    if dispatch_admission.is_placed(task):
+        return "unknown"
+    if task.get("status") == "spawning" and _task_pid(task.get("pid")) is None:
+        return "dead" if dispatch_admission.is_orphaned_pidless_record(task) else ("alive" if dispatch_admission.pidless_spawning_holds_slot(task, now=now, task_id=str(task.get("task_id") or ""), pid_alive=dispatch_admission.process_alive) else "unknown")
+    alive = dead_worker_state.worker_liveness(task, pid_alive=dispatch_admission.process_alive)
+    return "alive" if alive is True else "dead" if alive is False else "unknown"
+
+
+def _collect_coordinator_inventory(ctx: MonitorContext | None, *, _catalog: Callable[[], dict[str, FleetRepo]] | None = None) -> dict[str, Any]:
+    tasks_dir, cutoff, repos = _tasks_dir(ctx), time.time() - 48 * 3600.0, (_catalog() if _catalog is not None else _fleet_catalog())
+    records: list[dict[str, Any]] = []
+    errs: list[Any] = []
+    incomplete, available = False, True
+    if (batch := collector_task_batch(tasks_dir)) is not None:
+        dirs = batch.directories()
+        available = tasks_dir in dirs and tasks_dir not in dirs[tasks_dir].failures
+        for directory, listing in dirs.items():
+            incomplete = incomplete or (directory in listing.failures)
+            errs.extend(listing.failures)
+            for v in listing.files.values():
+                if isinstance(v.data, str) or (isinstance(d := v.data, dict) and (not isinstance(raw_st := d.get("status"), str) or not raw_st)):
+                    incomplete = True
+                    errs.append(v.data if isinstance(v.data, str) else "invalid_status")
+                elif isinstance(d := v.data, dict) and (raw_st in ACTIVE_TASK_STATUSES or "orchestrator" in d or d.get("delivery_pr") or d.get("delivery_prs") or v.info.st_mtime >= cutoff):
+                    records.append(_coord_rec(d, repos))
+    elif tasks_dir.is_dir() and os.access(tasks_dir, os.R_OK | os.X_OK):
+        for path, listed in iter_task_record_stats(tasks_dir, include_archive=True, on_error=lambda _p, _e: errs.append(1)):
+            try:
+                if (path.parent == tasks_dir or (listed or path.stat()).st_mtime >= cutoff) and isinstance(d := _read_task_state(str(path), tasks_dir=tasks_dir, raise_read_errors=True, retain=False), dict):
+                    if not isinstance(raw_st := d.get("status"), str) or not raw_st:
+                        errs.append("invalid_status")
+                    else:
+                        records.append(_coord_rec(d, repos))
+            except (OSError, ValueError):
+                errs.append(1)
+    else:
+        available = False
+    ev_root = telemetry_emit.events_root(tasks_dir.parent)
+    landed, landed_ok = [], ev_root.is_dir() and os.access(ev_root, os.R_OK | os.X_OK) and any(ev_root.joinpath(s).is_dir() for s in telemetry_emit.SCOPES)
+    if landed_ok:
+        try:
+            landed = [{"repo": e.get("repo"), "pr": e.get("pr"), "head_sha": e.get("head_sha"), "merged_at": e.get("merged_at"), "visibility": e.get("visibility")} for s in telemetry_emit.SCOPES for e in telemetry_reader.events(tasks_dir.parent, s, trusted=True) if e.get("event_type") == telemetry_emit.LANDING_EVENT]
+        except (OSError, ValueError, RuntimeError):
+            landed_ok = False
+    return {"records": records if available else None, "incomplete": (not available) or incomplete or bool(errs), "unreadable": len(errs), "landed_prs": landed, "landed_coverage_ok": landed_ok}
+
+
 def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = None) -> dict[str, Any]:
     """Read hot records without waiting for the history scan or writing its cache."""
     tasks_dir = _tasks_dir(ctx)
@@ -747,7 +818,8 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
     # writer-declared non-live state, not unknown. A foreign file is no record.
     live_by_repository: dict[str, int] = {}
     live_by_server: dict[str, int] = {}
-    incomplete = False
+    coordinator_active: list[dict[str, Any]] = []
+    now, incomplete, unreadable = datetime.now(UTC), False, 0
 
     def mark_incomplete(_path: Path, _error: OSError) -> None:
         nonlocal incomplete
@@ -788,6 +860,8 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
                 if not collecting:
                     settled[path_str] = fingerprint
                 continue
+            if allowed is None:
+                coordinator_active.append(_coord_rec(task, catalog(), liveness=_coordinator_task_liveness(task, now=now)))
             status, alive = _derived_task_status(task)
             if status not in ACTIVE_TASK_STATUSES:
                 continue
@@ -796,9 +870,11 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
             claims.append((None, []))
             if not isinstance(exc, FileNotFoundError):  # a record removed during the scan is no worker
                 incomplete = True
+                unreadable += 1
             continue
         except (ValueError, TypeError):  # a damaged or uninterpretable record: it may be a live worker
             incomplete = True
+            unreadable += 1
             continue
         claimed = (_authoritative_task_repository(task) if task else None) or ""
         if allowed is not None and (
@@ -830,6 +906,9 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
         "total": len(rows), "tasks": _sort_public_task_rows(rows), "planning_claims": claims,
         "live_by_repository": live_by_repository if store_readable and not incomplete else None,
         "live_by_server": live_by_server if store_readable and not incomplete else None,
+        "coordinator_active": coordinator_active if allowed is None else None,
+        "coordinator_incomplete": (not store_readable) or incomplete,
+        "coordinator_unreadable": unreadable,
     }
 
 

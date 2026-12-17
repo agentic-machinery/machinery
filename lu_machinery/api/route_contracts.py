@@ -153,9 +153,9 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/session-streams/v1/coordinators",
         "exact",
         "http",
-        "Read-only coordinator roster with current work, worker states, reports and public links.",
-        "Issue-stream registry, session leases, delegate records, Fleet status reports and the stored pull-request projection.",
-        "Reads a current lease, a fresh active-task snapshot and the latest valid report for its exact turn. "
+        "Read-only coordinator roster: goal, team, 24h results, usage and waits for trusted callers; name and live/resting/unknown state only publicly.",
+        "Issue-stream registry, session leases, stored coordinator inventory, Fleet status reports, stored owner waits and stored pull-request projection.",
+        "Reads stored snapshots and observations without walking task files per request. "
         "Freshness headers reflect the active-task snapshot. Incomplete public PR reads are marked as such. "
         "Unavailable inputs remain unknown. Report summaries use the local Monitor body-read guard.",
         ("index.html", "operators"),
@@ -163,6 +163,19 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "medium if an unavailable source is mistaken for a missing coordinator",
         "keep",
         response_schema_version="coordinator-status.v1",
+    ),
+    RouteContract(
+        "/api/session-streams/v1/coordinators/{coordinator_id}",
+        "exact",
+        "http",
+        "Trusted Monitor detail for one coordinator ('cto' or 'epic:<N>'): live team with nested reviewers, turns, 24h jobs, merged PRs, usage and waits.",
+        "Stored coordinator inventory, session leases, Fleet status reports, stored owner waits and stored pull-request projection.",
+        "Loopback-only (shared body-read guard), served from stored snapshots without per-request task scans; 400 on invalid IDs, 404 when absent.",
+        ("operators", "agents"),
+        "Detail view paired with /api/session-streams/v1/coordinators; refuses untrusted callers with 403.",
+        "medium if incomplete history or unknown liveness is treated as complete or dead",
+        "keep",
+        response_schema_version="coordinator-detail.v1",
     ),
     RouteContract(
         "/api/session-streams",
