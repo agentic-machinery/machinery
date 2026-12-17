@@ -1884,6 +1884,15 @@ Related:
 """
 
 
+class _AuthorModel(argparse.Action):
+    """Keep a repeated flag from silently replacing the first author's family."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if namespace.author_model is not None:
+            parser.error("pass --author-model only once. Use a verified commit range for multiple authors.")
+        namespace.author_model = values
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=f".venv/bin/python {_ENTRY}",
@@ -2055,8 +2064,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_reviewer.add_argument(
         "--author-model",
+        action=_AuthorModel,
         help=(
-            "Concrete seat/model id, or '<ambiguous-harness>:<concrete-model>' "
+            "Supply once. Concrete seat/model id, or '<ambiguous-harness>:<concrete-model>' "
             "(e.g. 'cursor:claude-opus-5-5') to disambiguate a multi-model harness session. "
             "Required unless --author-family automation is supplied."
         ),

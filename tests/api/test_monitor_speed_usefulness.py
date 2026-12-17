@@ -1641,6 +1641,18 @@ const budget = {
   api_accounts: {},
 };
 const logins = {state: 'ok', accounts: [{account: 'Codex a', logged_in: true}, {account: 'AGY', logged_in: true}]};
+// Do not turn a missed reading into a provider omission or a measured zero.
+function claudeSession(extra) {
+  const account = freshRow("Claude b", extra);
+  const data = {...subs, providers: [{provider: "claude", accounts: [account]}]};
+  return stripTags(renderUsage(data, budget, logins));
+}
+const omitted = {status: "unknown", reason_code: "not_reported"};
+assert.match(claudeSession({session: omitted}), /Not reported by the provider/);
+assert.match(claudeSession({session: {status: "ok", left_pct: 0}}), /0% left · reset not reported/);
+const aged = claudeSession({reading: {status: "stale", age_s: 901}, session: omitted});
+assert.match(aged, /stale/i);
+assert.doesNotMatch(aged, /Not reported by the provider/);
 const html = renderUsage(subs, budget, logins);
 const plain = stripTags(html);
 

@@ -27,8 +27,8 @@ whether it lasts to the reset or when it runs out), the 5-hour session
 window, the scoped windows (for example Fable only), credits and banked
 resets. Where CodexBar reports no pace for a weekly window (AGY), the pace is
 computed with the same algorithm (``compute_usage_pace``, a port of CodexBar's)
-and marked ``source: computed``. Claude and Codex report no real 5-hour window,
-so theirs is always ``unknown`` with reason ``not_reported``, never a number.
+and marked ``source: computed``. Only a measured Claude session from the bound Monitor
+probe is shown. A missing session is ``unknown`` with reason ``not_reported``.
 Free text from the cache that looks like an email address is dropped.
 
 Each section carries a ``status``: ``ok``, ``none`` (the provider has no such
@@ -166,8 +166,8 @@ NO_MONITOR_READING = "no_monitor_reading"
 GROK_USAGE_HTTP_503 = "grok_usage_http_503"
 # A pool with quota groups: each account reads its group's titled "<group> weekly" and "<group> 5-hour" windows.
 _CACHE_GROUPS = {"AGY Gemini": "Gemini", "AGY Claude/GPT": "Claude/GPT"}
-# Providers without a real 5-hour window (CodexBar 0.69's "Session" mirrored the weekly percent).
-_NO_SESSION_PROVIDERS = frozenset({"claude", "codex"})
+# The external cache can mirror the weekly percent in its session slot (CodexBar 0.69).
+_NO_CACHE_SESSION_PROVIDERS = frozenset({"claude", "codex"})
 _ACCOUNT_NOTES = {
     "AGY Gemini": "Neon draws on the AGY pools.",
     "Codex a": "The Codex API credits belong to this account and renew with its monthly turnover.",
@@ -412,8 +412,8 @@ def _cache_usage(entry: Mapping[str, Any], read_at: datetime, now: datetime, *, 
         return window_from(_text(labels.get(key)) or key, windows[key])
 
     def shown(raw: Mapping[str, Any]) -> bool:
-        """Claude and Codex have no real 5-hour window: none of their 300-minute windows is published."""
-        return not (provider in _NO_SESSION_PROVIDERS and _number(raw.get("windowMinutes")) == _SESSION_MINUTES)
+        """The external cache can mirror the weekly value into the session slot."""
+        return not (provider in _NO_CACHE_SESSION_PROVIDERS and _number(raw.get("windowMinutes")) == _SESSION_MINUTES)
 
     titled = {}
     for extra in _items(usage.get("extraRateWindows")):
@@ -432,7 +432,7 @@ def _cache_usage(entry: Mapping[str, Any], read_at: datetime, now: datetime, *, 
         session_key = next((k for k in ("primary", "secondary", "tertiary")
                             if windows.get(k, {}).get("windowMinutes") == _SESSION_MINUTES), None)
         result["weekly"] = window(weekly_key) if weekly_key else _unknown("no_weekly_window")
-        if provider in _NO_SESSION_PROVIDERS:
+        if provider in _NO_CACHE_SESSION_PROVIDERS:
             result["session"] = _unknown("not_reported")
         else:
             result["session"] = window(session_key) if session_key else {"status": "none"}
@@ -557,8 +557,10 @@ def _monitor_account(record: Mapping[str, Any] | None, now: datetime, *, provide
     found = {raw.get("window_minutes"): raw for raw in windows.values() if isinstance(raw, dict)}
     weekly_raw, session_raw = found.get(_WEEKLY_MINUTES), found.get(_SESSION_MINUTES)
     result["weekly"] = _monitor_window("Weekly", weekly_raw, read_at, now)
-    result["session"] = (_unknown("not_reported") if provider in _NO_SESSION_PROVIDERS else
-                         _monitor_window("Session", session_raw, read_at, now) if session_raw else {"status": "none"})
+    if provider == "codex" or (provider == "claude" and (not session_raw or session_raw.get("used_pct") is None)):
+        result["session"] = _unknown("not_reported")
+    else:
+        result["session"] = _monitor_window("Session", session_raw, read_at, now) if session_raw else {"status": "none"}
     fable = _dict(record.get("fable_weekly"))
     if provider == "claude" and _number(fable.get("used_pct")) is not None:
         result["extra_windows"] = [_monitor_window("Fable only", fable, read_at, now)]
