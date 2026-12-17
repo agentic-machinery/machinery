@@ -31,6 +31,7 @@ from lu_machinery.orchestration.task_record_store import (
     TaskIdentityMismatch,
     archived_task_record_path,
     bounded_record_json,
+    candidate_task_record_names,
     is_identical_copy,
     iter_task_records,
     locate_task_record,  # noqa: F401 - re-exported: dispatcher.checks reads store.locate_task_record
@@ -946,6 +947,13 @@ def read(task_id: str, nonce: str | None = None, *, missing_ok=False, tasks_root
         if missing_ok:
             return None
         raise ValueError("task not found")
+    record = _read_path(path)
+    if nonce is not None and record.get("run_nonce") != nonce:
+        raise ValueError("run nonce mismatch")
+    return record
+
+
+def _read_path(path: Path) -> dict:
     try:
         text = _read_record_text(path)  # a non-regular entry since the lookup is an OSError too
     except OSError as exc:  # access denied, or moved since the lookup: its content was never seen
@@ -958,10 +966,48 @@ def read(task_id: str, nonce: str | None = None, *, missing_ok=False, tasks_root
             raise ValueError("not an object")
     except (ValueError, RecursionError) as exc:
         raise TaskRecordError("TASK_RECORD_DAMAGED") from exc
-    if nonce is not None and record.get("run_nonce") != nonce:
-        raise ValueError("run nonce mismatch")
     record["result_file"] = relocated_result_file(path, record.get("result_file"))
     return record
+
+
+def read_for_wait(task_id: str, nonce: str | None) -> dict | None:
+    """Only wait may follow a nonce into superseded history. Writers must never mutate it."""
+    try:
+        return read(task_id, nonce)
+    except ValueError as exc:
+        moved = isinstance(exc, TaskRecordError) and isinstance(exc.__cause__, FileNotFoundError)
+        if nonce is None or not (moved or str(exc) in {"task not found", "run nonce mismatch"}):
+            raise
+        # A relaunch links the stamped name before unlinking the hot one. Serialize the
+        # fallback scan with archive/restore and preserve the original error on a miss.
+        record = _wait_history(task_id, nonce)
+        if record is not None:
+            return record
+        raise
+
+
+def _wait_history(task_id: str, nonce: str) -> dict | None:
+    root = record_path(task_id).parent
+    try:
+        with task_archive_lock(root):
+            for directory in (root, root / ARCHIVE_DIR_NAME):
+                try:
+                    names = os.listdir(directory)
+                except FileNotFoundError:
+                    if _proven_absent(directory):
+                        continue
+                    raise
+                for name in candidate_task_record_names(task_id, names):
+                    record = _read_path(directory / name)
+                    if record.get("task_id") != task_id or record.get("run_nonce") != nonce:
+                        continue
+                    status = record.get("status")
+                    if not isinstance(status, str) or status not in TERMINAL:
+                        raise TaskRecordError("TASK_RECORD_DAMAGED")
+                    return record
+    except OSError as exc:
+        raise TaskRecordError("TASK_RECORD_UNREADABLE") from exc
+    return None
 
 
 def replace(record: dict, path: Path | None = None, *, require_existing: bool = False,

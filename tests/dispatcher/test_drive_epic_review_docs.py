@@ -14,27 +14,103 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
+
 import pytest
+
 from lu_machinery.ai_agent_bridge import _cli
 from lu_machinery.ai_agent_bridge import _dispatch_wrappers as wrappers
+from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.dispatcher import cli as dispatch_cli
-from tests.review.record_support import APPROVAL_REPLY
 from lu_machinery.dispatcher import git as dispatch_git
 from lu_machinery.dispatcher import store, worker
 from lu_machinery.review import record_cf_verdict as recorder
-from lu_machinery.common.repo_root import machinery_path
 from tests.helpers.product_tree import configured_roots  # noqa: F401
-
-
-
-
-
+from tests.review.record_support import APPROVAL_REPLY
 
 REFERENCE = machinery_path("agents_extensions/shared/skills/drive-epic/references/review-merge-cleanup.md")
 REPO_ROOT = REFERENCE.parents[5]
 
 HEAD = "a" * 40
 NONCE = "run-nonce-fixture"
+
+
+@pytest.mark.parametrize("window", ["after_hold", "before_open", "after_relaunch"])
+def test_pinned_wait_reports_setup_refusal_across_relaunch(tmp_path, monkeypatch, window):
+    """A superseded hold must not become a projected crash, a read error or its successor."""
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    task = "review-fixture"
+    hot = store.record_path(task)
+    run = dict(task_id=task, schema_version=2, run_nonce=NONCE, pid=None)
+    hot.write_text(json.dumps(dict(run, status="spawning", admission_hold={"run_nonce": NONCE})))
+    failed = dict(run, status="failed", requested_task_id=task, never_started_reason="setup_refusal")
+
+    def retire():
+        hot.write_text(json.dumps(failed))
+        store.archive_superseded(hot)
+
+    def relaunch():
+        hot.write_text(json.dumps(dict(run, status="done", run_nonce="next")))
+
+    if window == "after_hold":
+        def finish_hold(*_args):
+            retire()
+            relaunch()
+
+        monkeypatch.setattr("lu_machinery.dispatcher.host_admission.heal_dead", finish_hold)
+    elif window == "before_open":
+        read = store._read_record_text
+
+        def move_before_open(path):
+            if path == hot and hot.exists():
+                retire()
+            return read(path)
+
+        monkeypatch.setattr(store, "_read_record_text", move_before_open)
+    else:
+        retire()
+        relaunch()
+        assert worker.wait(task, "next")[1] == 0
+        assert worker.wait(task)[0]["run_nonce"] == "next"
+        with pytest.raises(ValueError, match="run nonce mismatch"):
+            store.read(task, NONCE)  # writers must still see only the current run
+
+    record, rc = worker.wait(task, NONCE, timeout=1)
+    assert rc == 1
+    assert (record["run_nonce"], record["status"]) == (NONCE, "failed")
+    assert record["never_started_reason"] == "setup_refusal"
+
+
+def test_pinned_wait_checks_both_id_and_nonce_in_archived_collision_names(tmp_path, monkeypatch):
+    """A stamped basename can itself be another task id, and a newer run can share its prefix."""
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    hot = store.record_path("review-fixture")
+    cold = tmp_path / store.ARCHIVE_DIR_NAME
+    cold.mkdir()
+    collision = tmp_path / f"{hot.stem}.20260101T000000Z.archived.json"
+    collision.write_text(json.dumps(dict(task_id=collision.stem, run_nonce=NONCE, status="done")))
+    hot.write_text(json.dumps(dict(task_id=hot.stem, run_nonce="other", status="done")))
+    stamped = cold / f"{hot.stem}.20260102T000000Z.42.archived.json"
+    stamped.write_text(json.dumps(dict(task_id=hot.stem, run_nonce=NONCE, status="failed")))
+    assert worker.wait(hot.stem, NONCE)[0]["status"] == "failed"
+
+
+@pytest.mark.parametrize("bad", ["hot", "stamped", "damaged"])
+def test_pinned_wait_never_reports_unreadable_history_as_absent(tmp_path, monkeypatch, bad):
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    hot = store.record_path("review-fixture")
+    hot.write_text(json.dumps(dict(task_id=hot.stem, run_nonce=NONCE, status="failed")))
+    stamped = store.archive_superseded(hot)
+    if bad == "hot":
+        hot.mkdir()
+    elif bad == "stamped":
+        stamped.unlink()
+        stamped.mkdir()
+    else:
+        stamped.write_bytes(b"\\xff")
+    code = "TASK_RECORD_DAMAGED" if bad == "damaged" else "TASK_RECORD_UNREADABLE"
+    with pytest.raises(store.TaskRecordError, match=code):
+        worker.wait(hot.stem, NONCE)
+
 
 # The two files that set PY. The delivery skills point to the first one.
 _DELIVERY_RECIPE_SITES = (
@@ -386,6 +462,7 @@ def read_task(task, requested_nonce=None):
         raise ValueError('run nonce mismatch')
     return state
 store.read = read_task
+store.tasks_dir = lambda: path.parent / 'tasks'
 worker._observe = lambda record: record
 worker.time.monotonic = lambda: clock[0]
 worker.time.sleep = lambda seconds: clock.__setitem__(0, args.timeout + 1)
