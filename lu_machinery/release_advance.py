@@ -466,15 +466,15 @@ def _select_release_pr(
     branch: str,
     expected_title: str,
 ) -> PullRequestInfo | None:
+    same_repo = [pr for pr in prs if pr.cross_repository is False]
     matching = [
-        pr for pr in prs
+        pr for pr in same_repo
         if pr.head_ref_name == branch
         and pr.title == expected_title
         and pr.base_ref_name == "main"
-        and pr.cross_repository is False
     ]
     if not matching:
-        if prs:
+        if same_repo:
             raise AdvanceStopError(
                 f"{kind}_pr",
                 f"pull request on {branch} does not match expected release title or base",
@@ -735,11 +735,6 @@ def _advance_pr(
             f"{step_prefix}_review",
             f"PR {repository}#{pr.number} has unreadable review verdict ({verdict.reason})",
         )
-    if verdict.state == "CF-stale":
-        raise AdvanceStopError(
-            f"{step_prefix}_review",
-            f"PR {repository}#{pr.number} has stale review verdict for an earlier head",
-        )
 
     if verdict.state != "APPROVED" and tier != "trivial":
         return _advance_pr_review(
@@ -755,6 +750,7 @@ def _advance_pr(
             branch=branch,
             pr_number=pr.number,
             head_sha=head_sha,
+            stale_verdict=(verdict.state == "CF-stale"),
         )
 
     bound, get_json = ports.pr_checks_rollup(repository, pr.number)
@@ -794,24 +790,70 @@ def _advance_pr(
             version=version,
         )
 
-    if qstatus.merge_state_status == "UNKNOWN":
+    # Re-read queue_status after the CI rollup is confirmed green so a check that
+    # completed between the initial probe and the rollup cannot halt a healthy PR.
+    fresh_qstatus = ports.queue_status(repository, pr.number, "main")
+    if fresh_qstatus.head_sha.strip().lower() != head_sha:
+        raise AdvanceStopError(
+            f"{step_prefix}_head",
+            f"PR {repository}#{pr.number} head moved during queue readiness check",
+        )
+    if fresh_qstatus.merged or fresh_qstatus.state == "MERGED":
+        return None
+    if fresh_qstatus.state != "OPEN":
+        raise AdvanceStopError(f"{step_prefix}_pr", f"PR {repository}#{pr.number} is {fresh_qstatus.state}")
+    if fresh_qstatus.in_merge_queue:
+        if pr_state.get("queued_head") != head_sha:
+            pr_state["queued_head"] = head_sha
+            _save_state(state_dir, state)
+        return AdvanceReport(
+            status="waiting",
+            step=f"{step_prefix}_merge_queue",
+            detail=f"PR {repository}#{pr.number}@{head_sha[:12]} is in merge queue",
+            version=version,
+        )
+    if type(fresh_qstatus.merge_queue_enabled) is not bool:
+        raise AdvanceStopError(
+            f"{step_prefix}_queue",
+            f"merge queue mode unknown for {repository}#{pr.number}",
+        )
+
+    if fresh_qstatus.merge_state_status == "UNKNOWN":
         return AdvanceReport(
             status="waiting",
             step=f"{step_prefix}_ci",
             detail=f"merge state UNKNOWN on {repository}#{pr.number}@{head_sha[:12]}",
             version=version,
         )
-    if qstatus.merge_state_status not in _READY_MERGE_STATES:
+    if fresh_qstatus.merge_state_status in {"BLOCKED", "UNSTABLE"}:
+        if pr_state.get("merge_state_waiting_head") != head_sha:
+            pr_state["merge_state_waiting_head"] = head_sha
+            _save_state(state_dir, state)
+            return AdvanceReport(
+                status="waiting",
+                step=f"{step_prefix}_ci",
+                detail=(
+                    f"merge state {fresh_qstatus.merge_state_status} on "
+                    f"{repository}#{pr.number}@{head_sha[:12]}; rechecking next tick"
+                ),
+                version=version,
+            )
         raise AdvanceStopError(
             f"{step_prefix}_queue",
-            f"PR {repository}#{pr.number} merge state is {qstatus.merge_state_status}",
+            f"PR {repository}#{pr.number} merge state is {fresh_qstatus.merge_state_status}",
+        )
+    if fresh_qstatus.merge_state_status not in _READY_MERGE_STATES:
+        raise AdvanceStopError(
+            f"{step_prefix}_queue",
+            f"PR {repository}#{pr.number} merge state is {fresh_qstatus.merge_state_status}",
         )
 
-    expect_queue = bool(qstatus.merge_queue_enabled)
+    expect_queue = bool(fresh_qstatus.merge_queue_enabled)
     try:
         ports.queue_pr(repository, pr.number, head_sha, expect_queue=expect_queue)
     except AdvanceStopError as exc:
         raise AdvanceStopError(f"{step_prefix}_queue", exc.reason) from None
+    pr_state.pop("merge_state_waiting_head", None)
     pr_state["queued_head"] = head_sha
     _save_state(state_dir, state)
     return AdvanceReport(
@@ -839,6 +881,7 @@ def _advance_pr_review(
     branch: str,
     pr_number: int,
     head_sha: str,
+    stale_verdict: bool = False,
 ) -> AdvanceReport:
     from lu_machinery.orchestration.integration_sweep import REJECTED
 
@@ -848,6 +891,11 @@ def _advance_pr_review(
         raise AdvanceStopError(f"{step_prefix}_review", exc.reason) from None
     runs = [run for run in raw_runs if _is_code_review_run(run)]
     if not runs:
+        if stale_verdict:
+            raise AdvanceStopError(
+                f"{step_prefix}_review",
+                f"PR {repository}#{pr_number} has stale review verdict for an earlier head",
+            )
         if pr_state.get("review_dispatched_head") == head_sha:
             raise AdvanceStopError(
                 f"{step_prefix}_review",
@@ -1009,7 +1057,15 @@ def advance_release(
         halted = rel_state.get("halted")
         if isinstance(halted, dict):
             if resume:
+                halted_step = str(halted.get("step") or "")
                 rel_state["halted"] = None
+                for stage_key in ("adopt", "post_release"):
+                    stage_state = rel_state.get(stage_key)
+                    if isinstance(stage_state, dict):
+                        for head_key in ("head", "review_dispatched_head", "queued_head", "merge_state_waiting_head"):
+                            stage_state.pop(head_key, None)
+                if halted_step == "post_release_start" and isinstance(rel_state.get("post_release"), dict):
+                    rel_state["post_release"].pop("started", None)
                 _save_state(resolved_state_dir, state)
             else:
                 notified = False

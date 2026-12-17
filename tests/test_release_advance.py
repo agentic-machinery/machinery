@@ -1002,3 +1002,144 @@ def test_live_ports_list_review_runs_reads_real_task_store_records(tmp_path: Pat
     assert runs[0].task_id == "relrev-public-pr14041-2a662543"
     assert runs[0].reply is not None
     assert REL_134_ADOPT_HEAD in runs[0].reply
+
+
+def test_resume_recovers_after_rejection_and_fix_push_with_recorded_or_unrecorded_review(tmp_path: Path) -> None:
+    """Defect class: --resume failing to clear old head tracking or blocking CF-stale with a valid new-head review."""
+    env = {release_advance.CONFIG_ENV: str(tmp_path / "missing-config.json")}
+    rel = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+    )
+    branch = "release/lu-machinery-0.1.134"
+    new_head = "b" * 40
+
+    # Scenario 1: rejected at head A, fix pushed as head B with recorded APPROVE + green CI -> --resume queues head B.
+    s1 = tmp_path / "state-resume-1"
+    p1 = ReplayPorts(task_root=tmp_path / "tasks-resume-1", release=rel)
+    p1.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD)]
+    p1.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD)
+    p1.comments[(PRODUCT_REPO, 14041)] = [
+        _approved_comment(sha=REL_134_ADOPT_HEAD, task="rev-a", verdict="CHANGES_REQUESTED")
+    ]
+    r_stop = release_advance.advance_release(p1, state_dir=s1, environ=env)
+    assert r_stop.status == "stopped" and len(p1.messages) == 1
+
+    # Push fix commit as new_head with recorded APPROVE and green CI.
+    p1.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, new_head)]
+    p1.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(new_head)
+    p1.comments[(PRODUCT_REPO, 14041)].append(_approved_comment(sha=new_head, task="rev-b", verdict="APPROVED"))
+    p1.rollups[(PRODUCT_REPO, 14041)] = _green_rollup(new_head)
+    r_resumed = release_advance.advance_release(p1, state_dir=s1, environ=env, resume=True)
+    assert (r_resumed.status, r_resumed.step) == ("advanced", "adopt_queue")
+    assert len(p1.messages) == 1
+
+    # Scenario 2: rejected at head A (CF-stale on GitHub), fix pushed as head B with settled unrecorded APPROVE ->
+    # --resume records head B review, then next tick queues head B.
+    s2 = tmp_path / "state-resume-2"
+    t2 = tmp_path / "tasks-resume-2"
+    p2 = ReplayPorts(task_root=t2, release=rel)
+    p2.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD)]
+    p2.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD)
+    p2.comments[(PRODUCT_REPO, 14041)] = [
+        _approved_comment(sha=REL_134_ADOPT_HEAD, task="rev-a", verdict="CHANGES_REQUESTED")
+    ]
+    assert release_advance.advance_release(p2, state_dir=s2, environ=env).status == "stopped"
+
+    p2.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, new_head)]
+    p2.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(new_head)
+    p2.rollups[(PRODUCT_REPO, 14041)] = _green_rollup(new_head)
+    p2.runs[(PRODUCT_REPO, 14041, branch)] = [
+        _write_review_task(
+            t2, task_id="rev-b", repository=PRODUCT_REPO,
+            pr_number=14041, branch=branch, head=new_head, status="done", verdict="APPROVE",
+        )
+    ]
+    r_rec = release_advance.advance_release(p2, state_dir=s2, environ=env, resume=True)
+    assert (r_rec.status, r_rec.step) == ("advanced", "adopt_record_review")
+    r_q = release_advance.advance_release(p2, state_dir=s2, environ=env)
+    assert (r_q.status, r_q.step) == ("advanced", "adopt_queue")
+
+    # Scenario 3: CF-stale on GitHub with NO review run for the new head still stops cleanly.
+    s3 = tmp_path / "state-stale-only"
+    p3 = ReplayPorts(task_root=tmp_path / "tasks-stale-only", release=rel)
+    p3.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, new_head)]
+    p3.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(new_head)
+    p3.comments[(PRODUCT_REPO, 14041)] = [
+        _approved_comment(sha=REL_134_ADOPT_HEAD, task="rev-a", verdict="APPROVED")
+    ]
+    r_stale = release_advance.advance_release(p3, state_dir=s3, environ=env)
+    assert (r_stale.status, r_stale.step) == ("stopped", "adopt_review")
+    assert "stale review verdict" in r_stale.detail
+
+
+def test_merge_state_reread_after_ci_rollup_avoids_halting_healthy_release(tmp_path: Path) -> None:
+    """Defect class: stale BLOCKED merge_state_status read before CI finishes permanently halting a green PR."""
+    env = {release_advance.CONFIG_ENV: str(tmp_path / "missing-config.json")}
+    rel = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+    )
+    branch = "release/lu-machinery-0.1.134"
+
+    # Case A: CI Gate finishes between initial queue_status (BLOCKED) and post-rollup re-read (CLEAN) -> queues cleanly.
+    class RacingPorts(ReplayPorts):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.q_calls = 0
+
+        def queue_status(self, repository: str, pr_number: int, branch_name: str) -> release_advance.QueueStatus:
+            self.q_calls += 1
+            if self.q_calls == 1:
+                return _qstatus(REL_134_ADOPT_HEAD, merge_state="BLOCKED")
+            return _qstatus(REL_134_ADOPT_HEAD, merge_state="CLEAN")
+
+    p_race = RacingPorts(task_root=tmp_path / "tasks-race", release=rel)
+    p_race.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD)]
+    p_race.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD, merge_state="CLEAN")
+    p_race.comments[(PRODUCT_REPO, 14041)] = [_approved_comment(sha=REL_134_ADOPT_HEAD, task="rev-ok")]
+    p_race.rollups[(PRODUCT_REPO, 14041)] = _green_rollup(REL_134_ADOPT_HEAD)
+
+    r_race = release_advance.advance_release(p_race, state_dir=tmp_path / "state-race", environ=env)
+    assert (r_race.status, r_race.step) == ("advanced", "adopt_queue")
+    assert p_race.messages == []
+
+    # Case B: BLOCKED persists across two ticks -> first waits, second stops with one message.
+    s_persist = tmp_path / "state-persist"
+    p_persist = ReplayPorts(task_root=tmp_path / "tasks-persist", release=rel)
+    p_persist.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD)]
+    p_persist.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD, merge_state="BLOCKED")
+    p_persist.comments[(PRODUCT_REPO, 14041)] = [_approved_comment(sha=REL_134_ADOPT_HEAD, task="rev-ok")]
+    p_persist.rollups[(PRODUCT_REPO, 14041)] = _green_rollup(REL_134_ADOPT_HEAD)
+
+    r_first = release_advance.advance_release(p_persist, state_dir=s_persist, environ=env)
+    assert (r_first.status, r_first.step) == ("waiting", "adopt_ci")
+    assert p_persist.messages == []
+    r_second = release_advance.advance_release(p_persist, state_dir=s_persist, environ=env)
+    assert (r_second.status, r_second.step, r_second.notified) == ("stopped", "adopt_queue", True)
+    assert len(p_persist.messages) == 1
+
+
+def test_fork_pr_using_release_branch_name_does_not_block_post_release(tmp_path: Path) -> None:
+    """Defect class: unrelated cross-repository fork PR on release branch name blocking start_post_release."""
+    env = {release_advance.CONFIG_ENV: str(tmp_path / "missing-config.json")}
+    rel = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+    )
+    ports = ReplayPorts(task_root=tmp_path / "tasks-fork", release=rel)
+    ports.prs[(PRODUCT_REPO, "release/lu-machinery-0.1.134")] = [
+        _adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD, state="MERGED")
+    ]
+    ports.prs[(MACHINERY_REPO, "release/start-0.1.135")] = [
+        release_advance.PullRequestInfo(
+            number=9999,
+            title="unrelated fork PR",
+            state="CLOSED",
+            draft=False,
+            head_ref_name="release/start-0.1.135",
+            head_sha="c" * 40,
+            base_ref_name="main",
+            cross_repository=True,
+        )
+    ]
+    report = release_advance.advance_release(ports, state_dir=tmp_path / "state-fork", environ=env)
+    assert (report.status, report.step) == ("advanced", "post_release_start")
+    assert ports.events == [("start_post_release", "claude/claude-opus-5-5")]
