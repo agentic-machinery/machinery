@@ -42,7 +42,7 @@ import tomllib
 import zipfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import Literal
@@ -142,10 +142,10 @@ DEFAULT_REVIEW_DECISION_OWNER = ALERT_RECIPIENT
 RELEASE_PR_KINDS = ("adopt", "post-release", "rehearsal-pin")
 _RELEASE_REVIEW_PROFILES = ("infra", "code")
 _RISK_ORDER: Mapping[str, int] = {"low": 0, "medium": 1, "high": 2, "critical": 3}
-_DISPATCH_REVIEWER_FLAGS = frozenset({
-    "--agent", "--model", "--effort", "--codex-account", "--claude-account", "--agy-account",
-    "--provider", "--contributor-mode",
-})
+_DISPATCH_ACCOUNT_FLAGS = frozenset({"--codex-account", "--claude-account", "--agy-account"})
+_DISPATCH_REVIEWER_FLAGS = _DISPATCH_ACCOUNT_FLAGS | {
+    "--agent", "--model", "--effort", "--provider", "--contributor-mode",
+}
 _DISPATCH_FORBIDDEN_FLAGS = frozenset({
     "--force-admission", "--admin", "--auto", "--delete-branch", "--expect-queue",
 })
@@ -174,6 +174,7 @@ class ReleasePrReviewOutcome:
     reviewer_agent: str | None = None
     reviewer_model: str | None = None
     reviewer_family: str | None = None
+    verdict: str | None = None
 
 
 def _opt_str(value: object) -> str | None:
@@ -875,6 +876,8 @@ def _build_release_review_dispatch_argv(
         "--review-mode", "cross_family",
         "--require-review-verdict",
     ]
+    if _DISPATCH_ACCOUNT_FLAGS.intersection(reviewer_flags[::2]):
+        argv.extend(["--account-reason", "Release review resolver selected this account for the eligible reviewer seat"])
     if requires_silence_timeout:
         argv.extend(["--silence-timeout", str(DEFAULT_SILENCE_TIMEOUT_S)])
     forbidden = _DISPATCH_FORBIDDEN_FLAGS.intersection(str(part) for part in argv)
@@ -3214,13 +3217,14 @@ class Cut:
         reason: str | None = None,
         ownership_path: Path | None = None,
         task_root: Path | None = None,
+        resume: tuple[str, str] | None = None,
     ) -> ReleasePrReviewOutcome:
         """Record owner custody and start one resolver-picked review of record for a ready release PR.
 
         Fails closed on closed, draft, fork or unreadable PRs, budget refusals, resolver failures and
         dispatch refusals. Deduplicates per immutable head (re-invocation on an unchanged head returns
-        the existing run; a moved head dispatches a fresh review). Never alters any review tier or
-        landing gate.
+        the existing run). Only an explicit dispatch can start a fresh review on a moved adoption
+        head. Resume requires the original task and nonce and never starts a reviewer.
         """
         from lu_machinery.common.git_context import UnsafeBranchNameError, validate_plain_branch_name
         from lu_machinery.common.task_store_paths import tasks_dir
@@ -3231,6 +3235,8 @@ class Cut:
         resolved_kind = kind or _default_release_pr_kind(fleet_repo)
         if resolved_kind not in RELEASE_PR_KINDS:
             raise CutError(f"RELEASE_REVIEW_KIND_REFUSED: unsupported release PR kind {resolved_kind!r}")
+        if resume is not None and (resolved_kind != "adopt" or fleet_repo != "public"):
+            raise CutError("RELEASE_REVIEW_RESUME_REFUSED: expected a product adoption PR")
         custody_reason = (reason or f"release-cut {resolved_kind} PR awaiting review").strip()
 
         raw_pr = self.run(
@@ -3262,6 +3268,10 @@ class Cut:
         title = str(pr.get("title") or f"PR #{pr_number}").strip()
         if not _SHA40.fullmatch(head_sha):
             raise CutError(f"RELEASE_REVIEW_HEAD_UNREADABLE: PR {repository}#{pr_number} has invalid head SHA")
+        if pr.get("number") != pr_number or type(pr.get("number")) is not int:
+            raise CutError("RELEASE_REVIEW_PR_UNREADABLE: unexpected PR number")
+        if resolved_kind == "adopt" and self.adopt_head and head_sha != self.adopt_head:
+            raise CutError("RELEASE_REVIEW_HEAD_MOVED: PR no longer points at the adoption commit")
         if not raw_branch or not raw_base_branch:
             raise CutError(f"RELEASE_REVIEW_PR_UNREADABLE: PR {repository}#{pr_number} missing branch metadata")
         try:
@@ -3298,6 +3308,8 @@ class Cut:
         tier = str(tier_data.get("tier") or "").strip()
         risk = _opt_str(tier_data.get("risk"))
         if tier == "trivial":
+            if resume is not None:
+                raise CutError("RELEASE_REVIEW_RESUME_REFUSED: trivial PR has no required review")
             return ReleasePrReviewOutcome(
                 repository=repository, fleet_repo=fleet_repo, pr=pr_number, kind=resolved_kind,
                 branch=branch, head=head_sha, base=base_branch, tier=tier, risk=None,
@@ -3310,7 +3322,7 @@ class Cut:
             )
 
         self._last_pr_verdict_context = None
-        if self._pr_head_approved(repository, pr_number, head_sha, tier=tier, repo_root=repo_root):
+        if self._pr_head_approved(repository, pr_number, head_sha, tier=tier, repo_root=repo_root) and resume is None:
             return ReleasePrReviewOutcome(
                 repository=repository, fleet_repo=fleet_repo, pr=pr_number, kind=resolved_kind,
                 branch=branch, head=head_sha, base=base_branch, tier=tier, risk=risk,
@@ -3347,6 +3359,10 @@ class Cut:
             comments=verdict_comments,
             login=verdict_login,
         )
+        if resume is not None and (existing is None or existing[1:3] != resume):
+            raise CutError("RELEASE_REVIEW_RESUME_REFUSED: no matching recordable task and nonce at this head")
+        if resolved_kind == "adopt" and self.adopt_head and prior_attempts and existing is None:
+            raise CutError("RELEASE_REVIEW_RETRY_REQUIRED: inspect prior adoption attempts before dispatch-review")
         if existing is not None:
             status, existing_task, existing_nonce, existing_agent, existing_model, existing_family = existing
             existing_outcome = ReleasePrReviewOutcome(
@@ -3595,6 +3611,8 @@ class Cut:
         )
         dispatched = self.run(dispatch_argv, cwd=repo_root, timeout=180)
         dispatched_task_id, run_nonce = _parse_dispatch_output(dispatched.stdout)
+        if dispatched_task_id != task_id:
+            raise CutError("RELEASE_REVIEW_DISPATCH_REFUSED: unexpected task id")
         outcome = ReleasePrReviewOutcome(
             repository=repository,
             fleet_repo=fleet_repo,
@@ -3616,6 +3634,57 @@ class Cut:
             reviewer_family=reviewer_family,
         )
         return outcome
+
+    def complete_adoption_review(self, outcome: ReleasePrReviewOutcome) -> ReleasePrReviewOutcome:
+        """Join only this run and let the normal recorder decide and publish its verdict."""
+        from lu_machinery.dispatcher import store, worker
+        from lu_machinery.dispatcher.watchdog import DEFAULT_HARD_TIMEOUT_S
+        from lu_machinery.orchestration.fleet_repos import same_repository
+        from lu_machinery.orchestration.integration_sweep import REJECTED
+
+        task, nonce = outcome.task_id, outcome.run_nonce
+        if (outcome.kind != "adopt" or outcome.review_status not in ("dispatched", "already_in_flight", "already_completed")
+                or not task or not nonce):
+            raise CutError("RELEASE_REVIEW_IDENTITY_REFUSED: missing adoption review dispatch receipt")
+        try:
+            settled, code = worker.wait(task, nonce, timeout=DEFAULT_HARD_TIMEOUT_S)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise CutError(f"RELEASE_REVIEW_NOT_DONE: {task} wait refused ({type(exc).__name__})") from None
+        if code or settled.get("status") != "done":
+            raise CutError(f"RELEASE_REVIEW_NOT_DONE: {task} wait exited {code} ({settled.get('status')})")
+
+        # wait can follow an old nonce into superseded history. The recorder reads by task id,
+        # so fence the current run against relaunch from this comparison through publication.
+        with store.task_state_lock(store.record_path(task)):
+            digest = settled.get("result_sha256")
+            if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                raise CutError(f"RELEASE_REVIEW_IDENTITY_REFUSED: {task} lacks a sealed result")
+            expected = {
+                "task_id": task, "run_nonce": nonce, "status": "done", "result_sha256": digest,
+                "review_branch": outcome.branch, "pinned_head": outcome.head, "worktree_base_sha": outcome.head,
+                "mode": "read-only", "review_mode": "cross_family", "review_profile": outcome.review_profile,
+            }
+            for record in (settled, store.read(task, nonce)):
+                if (not record or any(record.get(k) != v for k, v in expected.items())
+                        or not same_repository(record.get("repository"), outcome.repository)
+                        or type(record.get("pr")) is not int or record["pr"] != outcome.pr
+                        or record.get("require_review_verdict") is not True):
+                    raise CutError(f"RELEASE_REVIEW_IDENTITY_REFUSED: {task} does not match the adoption review")
+            argv, env = self._module_invocation(
+                "lu_machinery.review.record_cf_verdict", "--task-id", task, "--pr", str(outcome.pr),
+                "--review-mode", "cross_family",
+            )
+            result = self.run(argv, cwd=self.primary, env=env, timeout=600, check=False)
+        if result.returncode:
+            raise CutError(f"RELEASE_REVIEW_RECORD_REFUSED: {task} recorder exited {result.returncode}")
+        receipt = json_depth.loads(result.stdout, max_depth=128)
+        if (not isinstance(receipt, dict) or receipt.get("task") != task or receipt.get("head") != outcome.head
+                or type(receipt.get("pr")) is not int or receipt["pr"] != outcome.pr
+                or receipt.get("review_mode") != "cross_family" or receipt.get("comment") not in ("posted", "existing")
+                or receipt.get("status") != "posted" or receipt.get("publication_marker") != "stored"
+                or receipt.get("verdict") not in ("APPROVED", *REJECTED)):
+            raise CutError(f"RELEASE_REVIEW_RECORD_REFUSED: {task} missing or mismatched publication receipt")
+        return replace(outcome, review_status="recorded", verdict=receipt["verdict"])
 
     def _dispatch_cut_pr_review(self, *, repo_spec: str, pr_number: int, kind: str) -> None:
         """Start review + custody for a PR just created/readied by the cut without aborting publication."""
@@ -4047,12 +4116,23 @@ def execute(cut: Cut) -> int:
     cut.promote(release_body(cut, section, files, consumer_lock, ci, acceptance))
     post = cut.post_release(section, product_commit=product_commit)
 
+    cut.step = "record adoption review"
+    adoption = cut.review_outcomes.get("adopt")
+    if isinstance(adoption, ReleasePrReviewOutcome) and adoption.review_status not in ("already_approved", "trivial_skipped"):
+        try:
+            adoption = cut.complete_adoption_review(adoption)
+        except (CutError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
+            detail = (str(exc) or type(exc).__name__).splitlines()[0][:512]
+            adoption = replace(adoption, review_status=f"FAILED: {detail}", verdict=None)
+        cut.review_outcomes["adopt"] = adoption
+
     def _review_summary(kind: str) -> str:
         entry = cut.review_outcomes.get(kind)
         if isinstance(entry, ReleasePrReviewOutcome):
             if entry.task_id:
+                verdict = f" {entry.verdict}" if entry.verdict else ""
                 return (
-                    f"review {entry.review_status} ({entry.task_id}, "
+                    f"review {entry.review_status}{verdict} ({entry.task_id}, "
                     f"{entry.reviewer_agent}/{entry.reviewer_model}, custody={entry.custody_status})"
                 )
             return f"review {entry.review_status} (custody={entry.custody_status})"
@@ -4060,13 +4140,21 @@ def execute(cut: Cut) -> int:
             return f"review {entry}"
         return "review not dispatched"
 
+    accepted = isinstance(adoption, ReleasePrReviewOutcome) and (
+        adoption.review_status in ("already_approved", "trivial_skipped")
+        or (adoption.review_status == "recorded" and adoption.verdict == "APPROVED")
+    )
+    notice = "release-cut" if accepted else "release-cut FAILED at adoption review after publication"
     cut.alert_cto(
-        f"release-cut: lu-machinery {cut.version} released from {cut.head}. "
+        f"{notice}: lu-machinery {cut.version} released from {cut.head}. "
         f"Adopt PR {cut.product_repo}#{cut.adopt_pr} ({_review_summary('adopt')}); "
         f"post-release PR {cut.machinery_repo}#{post} ({_review_summary('post-release')}). "
         "Landing still requires recorded exact-head approval and a green CI Gate.",
         f"release-cut-{cut.version}-released",
     )
+    if not accepted:
+        cut.say(f"FAILED after publication: adoption PR #{cut.adopt_pr} {_review_summary('adopt')}")
+        return 1
     cut.remove_rebuildable_scratch()
     cut.say(f"done: v{cut.version} released in {int(time.monotonic() - cut.started)} s")
     return 0
@@ -4175,10 +4263,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         "Record owner custody and dispatch one resolver-picked review of record for an open, ready release PR "
         "(adopt, post-release or rehearsal-pin)"
     )
-    review_cmd = sub.add_parser("dispatch-review", help=review_text, description=review_text)
+    review_cmd = sub.add_parser(
+        "dispatch-review", help=review_text, description=review_text + ". Use --resume to finish an adoption review.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Examples:\n"
+        "  .venv/bin/python -I -m lu_machinery.release_cut dispatch-review --repo infra-private --pr 42\n"
+        "  .venv/bin/python -I -m lu_machinery.release_cut dispatch-review --repo public --pr 42 --resume TASK NONCE\n"
+        "Outputs: JSON custody and dispatch receipt. Resume also publishes the verdict and commit status.\n"
+        "Exit codes: 0 dispatched, reused, skipped or resumed approval, 1 refusal or resumed non-approval, 2 invalid input.\n"
+        "Related: docs/release.md#cut-a-release.",
+    )
     review_cmd.add_argument("--repo", required=True,
                             help="Fleet repo key (public, machinery, infra-private) or active GitHub owner/name")
     review_cmd.add_argument("--pr", type=int, required=True, help="Open, non-draft pull request number")
+    review_cmd.add_argument("--resume", nargs=2, metavar=("TASK", "NONCE"),
+                            help="Wait for and record this exact adoption review, without dispatching a new one")
     review_cmd.add_argument("--kind", choices=RELEASE_PR_KINDS, default=None,
                             help="Release PR kind (default: inferred from fleet repo)")
     review_cmd.add_argument("--x-agent", default=None,
@@ -4371,12 +4470,15 @@ def _dispatch_review(args: argparse.Namespace) -> int:
                 decision_owner=args.decision_owner,
                 review_profile=args.review_profile,
                 reason=args.reason,
+                resume=tuple(args.resume) if args.resume is not None else None,
             )
+            if args.resume is not None:
+                outcome = cut.complete_adoption_review(outcome)
         except (CutError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
             print(f"dispatch-review failed: {exc}", file=sys.stderr)
             return 1
         print(json.dumps(asdict(outcome), sort_keys=True))
-        return 0
+        return int(args.resume is not None and outcome.verdict != "APPROVED")
 
     if args.work is not None:
         return _run_in(args.work.absolute())

@@ -637,8 +637,9 @@ does these steps in order:
     Acceptance notes and sets the full release as Latest. The cut marks the
     adopt PR ready for review only after GitHub's `releases/latest` returns
     the new tag, and immediately starts its resolver-picked review of record
-    in parallel with CI (using the host's persistent machinery runtime, never
-    the ephemeral `$WORK/accept` venv).
+    in parallel with CI using the host's persistent machinery runtime. For
+    each release PR, an explicit account pin carries a fixed reason identifying
+    the review resolver as the source of the selection.
 12. **Post-release PR.** One machinery PR, titled
     `chore(release): record $V and start <next>`, records the changelog
     section, moves the version files to the next patch version, and updates
@@ -647,11 +648,16 @@ does these steps in order:
     updated project version passes locked CI, then records `claude-cto`
     decision custody in `pr_ownership` and immediately starts its
     resolver-picked review of record in parallel with CI.
-13. **Notice.** One Fleet message tells `claude-cto` that both PRs are open,
-    reporting each PR's custody and review dispatch task (or any dispatch
-    refusal so `claude-cto` can intervene). Automated dispatch grants no
-    landing authority: landing still requires recorded exact-head approval and
-    a green CI Gate.
+13. **Record adoption and notify.** With both PRs open, the cut waits up to
+    the dispatcher's default hard timeout for the adoption review. Only a
+    successful `done` run with a sealed result for that task, nonce, repository,
+    PR and head goes to `record_cf_verdict`. The recorder publishes approvals
+    and non-approvals alike. The post-release review continues independently.
+    One Fleet message reports both PRs' custody, the adoption verdict and the
+    post-release dispatch, including any refusal. A non-approval or missing
+    recording proof exits 1 and leaves the published release and both PRs in
+    place. Trivial PRs and existing exact-head approvals retain their skips.
+    Landing still requires the applicable review gate and a green CI Gate.
 
 `dispatch-review` exposes the same owner-custody and review-dispatch path for
 rehearsal-pin PRs (`infra-private`), retries, and moved heads across all three
@@ -670,6 +676,22 @@ completed review dispatches nothing); and starts a fresh review with updated
 custody when the PR head moves. Without `--x-agent`, it derives the author
 model from the PR's committed branch facts. It prints one JSON receipt on
 stdout and exits 0 on success or 1 on refusal.
+
+To finish an interrupted adoption review, use the task ID and run nonce
+from the original dispatch in `cut.log` or the dispatch receipt. Run the
+release's version of the command, as for `post-release` below.
+
+```bash
+"$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut dispatch-review \
+  --repo public --pr "$ADOPT_PR" --resume "$TASK" "$NONCE"
+```
+
+`--resume` waits for that exact run on the current head and records its
+verdict. The recorder reuses an existing comment if publication was
+interrupted. A recorded non-approval prints its JSON receipt and exits 1.
+A stale nonce, moved head or unavailable result also exits 1. Resume never
+dispatches a replacement. Use plain `dispatch-review` for an authorized retry
+or a new head.
 
 If a step fails before the tag push, nothing is published. If a step fails
 after the tag push, the command first reads what GitHub holds: the tag, the
