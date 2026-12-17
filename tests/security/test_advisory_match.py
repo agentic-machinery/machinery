@@ -746,3 +746,154 @@ def test_ubuntu_priority_takes_precedence_over_higher_cvss_but_kev_still_urgent(
     by_key_kev = {m["event_key"]: m for m in with_kev["matches"]}
     assert by_key_kev["CVE-2023-33053"]["in_kev"] is True
     assert by_key_kev["CVE-2023-33053"]["urgency"] == "urgent"
+
+
+def test_real_usn_cves_map_severity_and_unknown_dsa_notice_ranking():
+    """Defect class: live USN affected[].database_specific.cves_map priority or unknown-severity DSA notice is misranked as dropped."""
+    exposed_ssh = am.PackageRecord("Ubuntu:24.04", "openssh", "1:9.6p1-3ubuntu13", "fleet", "inventory", exposed=True)
+    internal_ssh = am.PackageRecord("Ubuntu:24.04", "openssh", "1:9.6p1-3ubuntu13", "fleet", "inventory", exposed=False)
+    kernel_pkg = am.PackageRecord("Ubuntu:26.04", "linux", "7.0.0-10", "fleet", "inventory:kernel", kernel=True, abi_only=True)
+    internal_deb = am.PackageRecord("Debian:12", "php-phpseclib", "3.0.19-1", "fleet", "inventory", exposed=False)
+
+    vulns = {
+        "USN-6859-1": {
+            "id": "USN-6859-1",
+            "upstream": ["CVE-2024-6387"],
+            "summary": "OpenSSH vulnerability",
+            "affected": [
+                {
+                    "package": {"ecosystem": "Ubuntu:24.04:LTS", "name": "openssh"},
+                    "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1:9.6p1-3ubuntu13.3"}]}],
+                    "database_specific": {
+                        "cves_map": {
+                            "ecosystem": "Ubuntu:24.04:LTS",
+                            "cves": [
+                                {
+                                    "id": "CVE-2024-6387",
+                                    "severity": [
+                                        {"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H"},
+                                        {"type": "Ubuntu", "score": "high"},
+                                    ],
+                                }
+                            ],
+                        }
+                    },
+                }
+            ],
+        },
+        "USN-9766-1": {
+            "id": "USN-9766-1",
+            "upstream": ["CVE-2026-99270", "CVE-2026-99271"],
+            "summary": "Linux kernel vulnerabilities",
+            "affected": [
+                {
+                    "package": {"ecosystem": "Ubuntu:26.04:LTS", "name": "linux"},
+                    "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "7.0.0-48.48"}]}],
+                    "database_specific": {
+                        "cves_map": {
+                            "ecosystem": "Ubuntu:26.04:LTS",
+                            "cves": [
+                                {
+                                    "id": "CVE-2026-99270",
+                                    "severity": [{"type": "Ubuntu", "score": "high"}],
+                                },
+                                {
+                                    "id": "CVE-2026-99271",
+                                    "severity": [
+                                        {"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"},
+                                        {"type": "Ubuntu", "score": "low"},
+                                    ],
+                                },
+                            ],
+                        }
+                    },
+                }
+            ],
+        },
+        "USN-7050-1": {
+            "id": "USN-7050-1",
+            "upstream": ["CVE-2026-5050"],
+            "summary": "Low-priority Ubuntu notice with higher upstream CVSS",
+            "affected": [
+                {
+                    "package": {"ecosystem": "Ubuntu:26.04:LTS", "name": "linux"},
+                    "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "7.0.0-48.48"}]}],
+                    "database_specific": {
+                        "cves_map": {
+                            "ecosystem": "Ubuntu:26.04:LTS",
+                            "cves": [
+                                {
+                                    "id": "CVE-2026-5050",
+                                    "severity": [
+                                        {"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"},
+                                        {"type": "Ubuntu", "score": "low"},
+                                    ],
+                                }
+                            ],
+                        }
+                    },
+                }
+            ],
+        },
+        "DSA-5600-1": {
+            "id": "DSA-5600-1",
+            "upstream": ["CVE-2024-27354"],
+            "summary": "Debian advisory with no severity field",
+            "affected": [
+                {
+                    "package": {"ecosystem": "Debian:12", "name": "php-phpseclib"},
+                    "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "3.0.19-1+deb12u1"}]}],
+                }
+            ],
+        },
+    }
+    osv_by_pkg = {
+        ("Ubuntu:24.04", "openssh", "1:9.6p1-3ubuntu13"): [{"id": "USN-6859-1"}],
+        ("Ubuntu:26.04", "linux", "7.0.0-10"): [{"id": "USN-9766-1"}, {"id": "USN-7050-1"}],
+        ("Debian:12", "php-phpseclib", "3.0.19-1"): [{"id": "DSA-5600-1"}],
+    }
+
+    exposed_report = am.run_match(packages=[exposed_ssh, kernel_pkg, internal_deb], fetcher=_fake_fetcher(osv_by_pkg, vulns, []))
+    by_key = {m["event_key"]: m for m in exposed_report["matches"]}
+    assert by_key["CVE-2024-6387"]["severity"] == "high"
+    assert by_key["CVE-2024-6387"]["urgency"] == "urgent"
+    assert by_key["USN-9766-1"]["severity"] == "high"
+    assert by_key["USN-9766-1"]["urgency"] == "urgent"
+    # Explicit Ubuntu low priority in cves_map must still take precedence over higher CVSS.
+    assert by_key["CVE-2026-5050"]["severity"] == "low"
+    assert by_key["CVE-2026-5050"]["urgency"] == "dropped"
+    # Unknown-severity published Debian DSA on an ordinary package ranks daily, not dropped.
+    assert by_key["CVE-2024-27354"]["severity"] == "unknown"
+    assert by_key["CVE-2024-27354"]["urgency"] == "daily"
+
+    internal_report = am.run_match(packages=[internal_ssh], fetcher=_fake_fetcher(osv_by_pkg, vulns, []))
+    assert internal_report["matches"][0]["severity"] == "high"
+    assert internal_report["matches"][0]["urgency"] == "daily"
+
+
+def test_cvss4_only_pysec_advisory_scores_accurately():
+    """Defect class: CVSS v4.0-only PYSEC advisory without CVSS v3 or database_specific severity falls to unknown/dropped."""
+    pkg = am.PackageRecord("PyPI", "cryptography", "41.0.1", "machinery", "uv.lock")
+    vulns = {
+        "PYSEC-2026-3553": {
+            "id": "PYSEC-2026-3553",
+            "aliases": ["CVE-2026-69249"],
+            "summary": "Exponential certificate path-building DoS",
+            "severity": [{"type": "CVSS_V4", "score": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N"}],
+            "affected": [{"package": {"ecosystem": "PyPI", "name": "cryptography"}, "versions": ["41.0.1"]}],
+        },
+        "PYSEC-2026-3554": {
+            "id": "PYSEC-2026-3554",
+            "aliases": ["CVE-2026-69248"],
+            "summary": "Wildcard DNS SAN escape from permittedSubtrees",
+            "severity": [{"type": "CVSS_V4", "score": "CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:N/VC:L/VI:H/VA:N/SC:N/SI:N/SA:N/E:P"}],
+            "affected": [{"package": {"ecosystem": "PyPI", "name": "cryptography"}, "versions": ["41.0.1"]}],
+        },
+    }
+    osv_by_pkg = {("PyPI", "cryptography", "41.0.1"): [{"id": "PYSEC-2026-3553"}, {"id": "PYSEC-2026-3554"}]}
+    report = am.run_match(packages=[pkg], fetcher=_fake_fetcher(osv_by_pkg, vulns, []))
+    by_key = {m["event_key"]: m for m in report["matches"]}
+    assert by_key["CVE-2026-69249"]["severity"] == "high"
+    assert by_key["CVE-2026-69249"]["urgency"] == "daily"
+    assert by_key["CVE-2026-69248"]["severity"] == "medium"
+    assert by_key["CVE-2026-69248"]["urgency"] == "dropped"
