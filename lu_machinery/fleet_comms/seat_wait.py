@@ -96,7 +96,9 @@ class RoutineMailRule:
     body_prefix: str | None
     json_exact_keys: frozenset[str]
     json_string_fields: tuple[str, ...]
+    json_string_or_list_fields: tuple[str, ...]
     json_equals: tuple[tuple[str, str], ...]
+    json_empty_fields: tuple[str, ...]
     journal_project: str
     journal_type: str
 
@@ -237,7 +239,9 @@ def load_seat_wait_config() -> SeatWaitConfig:
                 body_prefix=str(item["body_prefix"]) if item.get("body_prefix") is not None else None,
                 json_exact_keys=frozenset(str(k) for k in (item.get("json_exact_keys") or ())),
                 json_string_fields=tuple(str(f) for f in (item.get("json_string_fields") or ())),
+                json_string_or_list_fields=tuple(str(f) for f in (item.get("json_string_or_list_fields") or ())),
                 json_equals=tuple((str(k), str(v)) for k, v in equals_raw.items()),
+                json_empty_fields=tuple(str(f) for f in (item.get("json_empty_fields") or ())),
                 journal_project=str(item.get("journal_project") or default_project),
                 journal_type=str(item.get("journal_type") or default_type),
             )
@@ -371,7 +375,26 @@ def _match_routine_rule(
                 continue
             if any(not isinstance(parsed.get(field), str) for field in rule.json_string_fields):
                 continue
+            if any(
+                not (
+                    isinstance(parsed.get(field), str)
+                    or (
+                        isinstance(parsed.get(field), list)
+                        and all(isinstance(elem, str) for elem in parsed[field])
+                    )
+                )
+                for field in rule.json_string_or_list_fields
+            ):
+                continue
             if any(not isinstance(parsed.get(key), str) or parsed.get(key) != expected for key, expected in rule.json_equals):
+                continue
+            if any(
+                not (
+                    (isinstance(parsed.get(field), str) and parsed.get(field) == "")
+                    or (isinstance(parsed.get(field), list) and len(parsed[field]) == 0)
+                )
+                for field in rule.json_empty_fields
+            ):
                 continue
             return rule, parsed
         if rule.body_format == "text":
@@ -399,9 +422,14 @@ def _build_journal_record(
         )
         parts = [f"sender: {candidate.sender}", f"message_id: {candidate.message_id}"]
         for key in sorted(parsed_json):
-            if key == "schema":
+            raw_val = parsed_json[key]
+            if key == "schema" or raw_val in ("", []):
                 continue
-            val = _clean_single_line(str(parsed_json[key]), 400) if str(parsed_json[key]).strip() else ""
+            if isinstance(raw_val, list):
+                items = [_clean_single_line(str(elem), 200) for elem in raw_val if str(elem).strip()]
+                val = _clean_single_line("; ".join(items), 400) if items else ""
+            else:
+                val = _clean_single_line(str(raw_val), 400) if str(raw_val).strip() else ""
             if val:
                 parts.append(f"{key}: {val}")
         body = _clean_multiline("\n".join(parts), _JOURNAL_BODY_MAX)
@@ -698,6 +726,7 @@ class _WorkerWatcher:
     def poll_ended(self) -> list[dict[str, str]]:
         """Discover new active workers and return unreported terminal workers, persisting reported ones."""
         with FileLock(str(self._lock_path), timeout=5.0):
+            self._load_persisted()
             hot_records = self._scan_hot()
             hot_by_key: dict[tuple[str, str], dict[str, Any]] = {}
             ended: dict[tuple[str, str], str] = {}

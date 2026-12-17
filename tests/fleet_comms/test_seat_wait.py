@@ -123,7 +123,9 @@ def _delivery_row(plane: Path, delivery_id: str) -> dict[str, Any]:
         return {"state": d.state, "attempt_count": d.attempt_count, "lease_owner": d.lease_owner, "effect": effect}
 
 
-def _coord_report(*, landed: str = "PR merged.", moving: str = "Waiting on CI.", stuck: str = "", need: Any = "") -> str:
+def _coord_report(
+    *, landed: Any = "PR merged.", moving: Any = "Waiting on CI.", stuck: Any = "", need: Any = ""
+) -> str:
     return json.dumps(
         {"schema": "coordinator-report.v1", "landed": landed, "moving": moving, "stuck": stuck, "need": need},
         separators=(",", ":"),
@@ -661,7 +663,13 @@ def test_cleared_keeper_alert_and_start_notice_filed_while_live_alerts_wake(
         ("nonempty_prose_need", "turn-0aaa-words2", "status", None, _coord_report(need="No decision needed.")),
         ("whitespace_need", "turn-0aaa-words2", "status", None, _coord_report(need=" ")),
         ("list_need", "turn-0aaa-words2", "status", None, _coord_report(need=["Item"])),
+        ("list_with_empty_string_need", "turn-0aaa-words2", "status", None, _coord_report(need=[""])),
         ("null_need", "turn-0aaa-words2", "status", None, _coord_report(need=None)),
+        ("missing_need_key", "turn-0aaa-words2", "status", None, json.dumps({
+            "schema": "coordinator-report.v1", "landed": "", "moving": "", "stuck": "",
+        })),
+        ("dict_need", "turn-0aaa-words2", "status", None, _coord_report(need={})),
+        ("non_string_list_item_landed", "turn-0aaa-words2", "status", None, _coord_report(landed=[123], need=[])),
         ("extra_json_key", "turn-0aaa-words2", "status", None, json.dumps({
             "schema": "coordinator-report.v1", "landed": "", "moving": "", "stuck": "", "need": "", "extra": "x",
         })),
@@ -783,6 +791,55 @@ def test_ac04_unreadable_body_and_failed_journal_write_wake_seat_without_ack(
     assert row2["attempt_count"] == 0
 
 
+@pytest.mark.parametrize(
+    ("report_body", "expected_landed"),
+    [
+        (_coord_report(landed="PR merged.", moving="Waiting on CI.", stuck="", need=[]), "landed: PR merged."),
+        (
+            _coord_report(landed=["PR #1 merged", "PR #2 merged"], moving=["CI running"], stuck=[], need=[]),
+            "landed: PR #1 merged; PR #2 merged",
+        ),
+    ],
+)
+def test_hourly_report_with_empty_list_need_is_filed_like_empty_string(
+    isolated_env: tuple[Path, Path, Path],
+    report_body: str,
+    expected_landed: str,
+) -> None:
+    """Defect class: hourly coordinator report with need: [] or list[str] sections wakes seat instead of being filed."""
+    plane, tasks, config_dir = isolated_env
+    (config_dir / "fleet_communications.yaml").write_text("seat_wait:\n  min_ack_delay_seconds: 0\n", encoding="utf-8")
+    _write_task(tasks, "turn-0aaa-words2", status="running", run_nonce="9" * 32, orchestrator_stream_id="epic:7994")
+    msg = _publish(plane, sender="turn-0aaa-words2", kind="status", body=report_body)
+    journal_entries: list[JournalRecord] = []
+
+    def fake_journal(record: JournalRecord) -> int:
+        journal_entries.append(record)
+        return 55
+
+    clock = FakeClock()
+    payload, ok = run_seat_wait(
+        recipient="claude-cto",
+        timeout=0.0,
+        root=plane,
+        tasks_dir=tasks,
+        journal_writer=fake_journal,
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+        utc_now=clock.utc_now,
+    )
+    assert ok is True
+    assert payload["event"] == "timeout"
+    assert payload["filed_count"] == 1
+    assert len(journal_entries) == 1
+    assert expected_landed in journal_entries[0].body
+    assert "need:" not in journal_entries[0].body
+    assert "stuck:" not in journal_entries[0].body
+    final_row = _delivery_row(plane, msg.delivery_ids[0])
+    assert final_row["state"] == "acknowledged"
+    assert isinstance(final_row["effect"], str) and len(final_row["effect"]) == 64
+
+
 def test_ac05_config_switch_disables_routine_filing_and_deliveries_wait_keeps_working(
     isolated_env: tuple[Path, Path, Path],
     capsys: pytest.CaptureFixture[str],
@@ -837,6 +894,30 @@ def test_ac05_config_switch_disables_routine_filing_and_deliveries_wait_keeps_wo
             "      known_sender: exact\n      kinds: [status]\n      body_format: json\n"
             "      json_exact_keys: [schema]\n      json_equals: {need: ''}\n",
             "seat_wait.routine_mail_rules[0].json_equals.need",
+        ),
+        (
+            "seat_wait:\n  routine_mail_rules:\n    - name: bad\n      senders: [a]\n"
+            "      known_sender: exact\n      kinds: [status]\n      body_format: json\n"
+            "      json_exact_keys: [schema]\n      json_empty_fields: [need]\n",
+            "seat_wait.routine_mail_rules[0].json_empty_fields",
+        ),
+        (
+            "seat_wait:\n  routine_mail_rules:\n    - name: bad\n      senders: [a]\n"
+            "      known_sender: exact\n      kinds: [status]\n      body_format: text\n"
+            "      json_empty_fields: [need]\n",
+            "seat_wait.routine_mail_rules[0].json_empty_fields",
+        ),
+        (
+            "seat_wait:\n  routine_mail_rules:\n    - name: bad\n      senders: [a]\n"
+            "      known_sender: exact\n      kinds: [status]\n      body_format: json\n"
+            "      json_exact_keys: [schema]\n      json_string_or_list_fields: [landed]\n",
+            "seat_wait.routine_mail_rules[0].json_string_or_list_fields",
+        ),
+        (
+            "seat_wait:\n  routine_mail_rules:\n    - name: bad\n      senders: [a]\n"
+            "      known_sender: exact\n      kinds: [status]\n      body_format: text\n"
+            "      json_string_or_list_fields: [landed]\n",
+            "seat_wait.routine_mail_rules[0].json_string_or_list_fields",
         ),
     ],
 )

@@ -858,7 +858,9 @@ def _validate_seat_wait(value: Any, file_path: Path) -> None:
                 "body_prefix",
                 "json_exact_keys",
                 "json_string_fields",
+                "json_string_or_list_fields",
                 "json_equals",
+                "json_empty_fields",
                 "journal_project",
                 "journal_type",
             }),
@@ -901,6 +903,19 @@ def _validate_seat_wait(value: Any, file_path: Path) -> None:
                 ):
                     if field_name not in exact_keys:
                         _fail(file_path, f"{prefix}.json_string_fields", f"field {field_name!r} not in json_exact_keys")
+            if "json_string_or_list_fields" in rule:
+                for field_name in _require_str_list(
+                    rule["json_string_or_list_fields"],
+                    file_path,
+                    f"{prefix}.json_string_or_list_fields",
+                    allow_empty_list=True,
+                ):
+                    if field_name not in exact_keys:
+                        _fail(
+                            file_path,
+                            f"{prefix}.json_string_or_list_fields",
+                            f"field {field_name!r} not in json_exact_keys",
+                        )
             if "json_equals" in rule:
                 equals = _require_dict(rule["json_equals"], file_path, f"{prefix}.json_equals")
                 for eq_key, eq_val in equals.items():
@@ -908,8 +923,20 @@ def _validate_seat_wait(value: Any, file_path: Path) -> None:
                     if key_str not in exact_keys:
                         _fail(file_path, f"{prefix}.json_equals.{key_str}", "key not in json_exact_keys")
                     _require_str(eq_val, file_path, f"{prefix}.json_equals.{key_str}", allow_empty=True)
+            if "json_empty_fields" in rule:
+                for field_name in _require_str_list(
+                    rule["json_empty_fields"], file_path, f"{prefix}.json_empty_fields",
+                ):
+                    if field_name not in exact_keys:
+                        _fail(file_path, f"{prefix}.json_empty_fields", f"field {field_name!r} not in json_exact_keys")
         else:
-            for json_key in ("json_exact_keys", "json_string_fields", "json_equals"):
+            for json_key in (
+                "json_exact_keys",
+                "json_string_fields",
+                "json_string_or_list_fields",
+                "json_equals",
+                "json_empty_fields",
+            ):
                 if json_key in rule:
                     _fail(file_path, f"{prefix}.{json_key}", "not allowed when body_format is 'text'")
             if "body_prefix" in rule:
