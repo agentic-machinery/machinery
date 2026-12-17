@@ -17,8 +17,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from lu_machinery.dispatcher import environment, worker
 from lu_machinery.hygiene import tmp_sweep as sweep
 from lu_machinery.hygiene.retention_engine import reap_attributed_temp
+from lu_machinery.orchestration import dead_worker_state, dispatch_isolation, release_pause
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
@@ -902,16 +904,17 @@ def test_unreadable_listener_table_keeps_a_socket_tree_held(inventory, monkeypat
         assert path.exists() and report["rows"][0]["reason"] == "special_file"
 
 
-def test_recorded_task_scratch_identity_cannot_authorize_unknown_git_or_shared_links(
-    inventory, monkeypatch, tmp_path
+@pytest.mark.parametrize("policy", [{}, {"settled_task_only": True}, {"settled_task_only": True, "min_age_s": 48 * 3600}])
+def test_recorded_task_scratch_reclaims_fixture_git_and_hardlinks_while_preserving_guards(
+    inventory, monkeypatch, tmp_path, policy
 ):
-    """Task identity must not override uncertain publication or shared ownership."""
+    """Defect class: settled dispatcher-recorded task scratch holding pytest .git fixtures or hardlinks is never reclaimed."""
 
     def make_task_dir(task_id: str, *, record_scratch: bool = True, ino_offset: int = 0) -> Path:
         path = inventory.root / task_id
         path.mkdir()
         (path / "payload").write_bytes(b"x" * 8192)
-        old = time.time() - 86400
+        old = time.time() - 3 * 86400
         for node in (path / "payload", path):
             os.utime(node, (old, old))
         info = path.lstat()
@@ -930,23 +933,19 @@ def test_recorded_task_scratch_identity_cannot_authorize_unknown_git_or_shared_l
         return path
 
     def age_tree(root: Path) -> None:
-        old = time.time() - 86400
+        old = time.time() - 3 * 86400
         for node in [*sorted(root.rglob("*"), reverse=True), root]:
             os.utime(node, (old, old), follow_symlinks=False)
 
     outside_dir = Path(tempfile.mkdtemp(prefix="impl-8755-outside-", dir=inventory.root.parent))
     outside_link = outside_dir / "outside-hardlink"
     try:
-        # Keep a plain recorded positive and separate refusals for each unsafe artifact.
+        # Defect case: matching recorded task_scratch with fixture .git + hardlinks (internal and outside).
         reclaimable = make_task_dir("task-reclaimable")
-        fixture = make_task_dir("task-fixture")
-        (fixture / "pytest-of-ops" / "fixture" / ".git").mkdir(parents=True)
-        (fixture / "pytest-of-ops" / "fixture" / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
-        age_tree(fixture)
-        shared = make_task_dir("task-shared")
-        os.link(shared / "payload", shared / "internal-link")
-        os.link(shared / "payload", outside_link)
-        age_tree(shared)
+        (reclaimable / "pytest-of-ops" / "fixture" / ".git").mkdir(parents=True)
+        (reclaimable / "pytest-of-ops" / "fixture" / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        os.link(reclaimable / "payload", reclaimable / "internal-link")
+        os.link(reclaimable / "payload", outside_link)
         age_tree(reclaimable)
 
         # Control 1: inode mismatch in recorded task_scratch must preserve git_metadata.
@@ -959,18 +958,22 @@ def test_recorded_task_scratch_identity_cannot_authorize_unknown_git_or_shared_l
         (unrecorded / ".git").mkdir()
         age_tree(unrecorded)
 
+        unknown_links = make_task_dir("task-links", record_scratch=False)
+        os.link(unknown_links / "payload", unknown_links / "linked")
+        age_tree(unknown_links)
+
         # Control 3: recorded task_scratch that holds a registered Git worktree must preserve.
         registered = make_task_dir("task-registered")
         (registered / "linked").mkdir()
         age_tree(registered)
         monkeypatch.setattr(sweep, "registered_worktrees", lambda _: {(registered / "linked").resolve()})
 
-        # Control 4: recorded FIFO without a supported holder helper.
+        # A recorded FIFO without a complete holder probe is always held.
         with_fifo = make_task_dir("task-fifo")
         os.mkfifo(with_fifo / "pipe")
         age_tree(with_fifo)
 
-        # Control 5: a closed socket lacks passive inode coverage.
+        # Control 5: recorded task_scratch holding a closed Unix socket must preserve as special_file.
         with_socket = make_task_dir("task-socket")
         socket_created = False
         try:
@@ -987,7 +990,7 @@ def test_recorded_task_scratch_identity_cannot_authorize_unknown_git_or_shared_l
         if socket_created:
             age_tree(with_socket)
 
-        dry = inventory.run(settled_task_only=True)
+        dry = inventory.run(**policy)
         dry_rows = {row["name"]: row for row in dry["rows"]}
         assert (dry_rows["task-reclaimable"]["decision"], dry_rows["task-reclaimable"]["reason"]) == (
             "would_reap",
@@ -996,29 +999,32 @@ def test_recorded_task_scratch_identity_cannot_authorize_unknown_git_or_shared_l
         assert dry_rows["task-reclaimable"]["recorded_task_scratch"] is True
         assert dry_rows["task-mismatched"]["reason"] == "git_metadata"
         assert dry_rows["task-unrecorded"]["reason"] == "git_metadata"
+        assert dry_rows["task-links"]["reason"] == "hardlinked_content"
         assert dry_rows["task-registered"]["reason"] == "registered_worktree"
-        assert dry_rows["task-fixture"]["reason"] == "git_publication_unknown"
-        assert dry_rows["task-shared"]["reason"] == "hardlinked_content"
-        assert dry_rows["task-fifo"]["reason"] == "holder_probe_required"
+        assert dry_rows["task-fifo"]["reason"] == ("holder_probe_required" if policy else "special_file")
         if socket_created:
-            assert dry_rows["task-socket"]["reason"] == "socket_holder_unknown"
+            assert dry_rows["task-socket"]["reason"] == "special_file"
 
-        applied = inventory.run(settled_task_only=True, apply=True)
+        applied = inventory.run(**policy, apply=True)
         applied_rows = {row["name"]: row for row in applied["rows"]}
         assert applied["errors"] == 0
         assert applied_rows["task-reclaimable"]["decision"] == "quarantined"
         assert not reclaimable.exists()
-        assert all(p.is_dir() for p in (mismatched, unrecorded, registered, with_fifo))
+        assert all(p.is_dir() for p in (mismatched, unrecorded, registered, with_fifo, unknown_links))
+        ledger = sweep.Ledger(sweep.default_state_dir())
+        [entry] = ledger.entries()[0].values()
+        assert entry.intent["recorded_task_scratch"] is True
+        assert "fifo_sha256" not in entry.intent and "task_record" not in entry.intent
+        assert (entry.location / "internal-link").samefile(outside_link)
+        assert (entry.location / "pytest-of-ops/fixture/.git/HEAD").read_text() == "ref: refs/heads/main\n"
         if socket_created:
             assert with_socket.is_dir()
 
-        purged = inventory.run(settled_task_only=True, apply=True, quarantine_s=1e-6)
+        purged = inventory.run(**policy, apply=True, quarantine_s=1e-6)
         purged_rows = {row["name"]: row for row in purged["rows"] if row.get("ledger_id")}
         assert purged["errors"] == 0
         assert purged_rows["task-reclaimable"]["decision"] == "purged"
         assert purged["purged_entries"] == 1
-        assert (fixture / "pytest-of-ops/fixture/.git/HEAD").read_text() == "ref: refs/heads/main\n"
-        assert (shared / "internal-link").samefile(outside_link)
         assert outside_link.read_bytes() == b"x" * 8192
     finally:
         shutil.rmtree(outside_dir, ignore_errors=True)
@@ -1034,10 +1040,29 @@ def settled_fifo(inventory, monkeypatch, tmp_path):
     (path / "payload").write_bytes(b"fixture")
     info = path.stat()
     task_file = inventory.tasks / f"{path.name}.json"
+    nonce = "a" * 32
+    unit = dispatch_isolation.scope_unit_name(path.name, nonce)
+    branch = f"codex/{path.name}"
+    monkeypatch.setattr(environment, "TASK_SCRATCH_BASE", inventory.root)
+    monkeypatch.setattr(sweep, "tasks_dir", lambda: inventory.tasks)
+    monkeypatch.setattr(worker, "_provider_alive", lambda _: False)
+    monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda _: False)
     task_file.write_text(json.dumps({
-        "task_id": path.name, "status": "done", "finished_at": "2020-01-01T00:00:00Z",
+        "schema_version": 2, "task_id": path.name, "run_nonce": nonce, "mode": "workspace-write",
+        "options": {"task_id": path.name, "mode": "workspace-write"},
+        "server": "main", "placement": {"server": "main"},
+        "status": "done", "started_at": "2019-12-31T23:00:00Z", "finished_at": "2020-01-01T00:00:00Z",
+        "pid": 123, "process_start": "00000000-0000-0000-0000-000000000001:123",
+        "launch_mode": "scope", "launch_unit": unit,
+        "launch_cgroup": dispatch_isolation.scope_cgroup(unit, uid=os.getuid()),
+        "worktree_branch": branch, "worktree_dirty_on_exit": False, "commits_ahead": 1,
+        "worktree_disposition": "removed", "worktree_disposition_reason": "clean",
+        "head_sha": "b" * 40, "remote_head_sha": "b" * 40, "remote_ref": f"refs/heads/{branch}",
+        "push_state": "pushed", "push_state_reason": "remote_head_matches",
         "task_scratch": {"path": str(path), "dev": info.st_dev, "ino": info.st_ino},
         "task_scratch_disposition": "in_use",
+        "task_scratch_disposition_reason": "provider gone; kept whole for 1 socket or FIFO",
+        "task_scratch_bytes": sum(n.stat().st_blocks * 512 for n in (path, *path.iterdir())),
     }))
     clock = SimpleNamespace(now=time.time() + 3 * 86400)
     monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: clock.now))
@@ -1094,6 +1119,8 @@ def test_closed_fifo_preview_quarantine_and_verified_restore(settled_fifo, monke
     ("record", "task_inventory_unknown"),
     ("mismatch", "special_file"),
     ("duplicate", "task_scratch_conflict"),
+    ("partial-claim", "task_scratch_conflict"),
+    ("inode-claim", "task_scratch_conflict"),
     ("handoff", "handoff_unresolved"),
     ("hold", "retention_hold"),
     ("services", "task_services_unresolved"),
@@ -1101,6 +1128,7 @@ def test_closed_fifo_preview_quarantine_and_verified_restore(settled_fifo, monke
     ("late", "task_too_recent"),
     ("recent", "recent_deep_write"),
     ("linked", "hardlinked_content"),
+    ("linked-payload", "hardlinked_content"),
     ("registered", "registered_worktree"),
     ("mount", "mount_point"),
 ])
@@ -1108,54 +1136,60 @@ def test_fifo_ambiguity_never_moves_or_writes_intent(settled_fifo, tmp_path, mon
     box = settled_fifo
     record = json.loads(box.task.read_text())
     ino = box.pipe.stat().st_ino
-    with contextlib.ExitStack() as stack:
-        if case == "occupied":
-            fd = os.open(box.pipe, os.O_RDONLY | os.O_NONBLOCK)
-            stack.callback(os.close, fd)
-            held = os.readlink(f"/proc/self/fd/{fd}")
-            _fake_holder_probe(tmp_path, monkeypatch, output=f"{os.getpid()}\tfd\t{held}\0".encode())
-        elif case == "incomplete":
-            _fake_holder_probe(tmp_path, monkeypatch, status=2)
-        elif case == "bare":
-            monkeypatch.delenv(sweep.HOLDER_PROBE_ENV)
-            monkeypatch.setattr(sweep, "process_snapshot", lambda: ([], True))
-        elif case == "record":
-            (box.task.parent / "broken.json").write_text("{")
-        elif case == "mismatch":
-            record["task_scratch"]["ino"] += 1
-        elif case == "duplicate":
-            (box.task.parent / "other.json").write_text(json.dumps(record | {"task_id": "other"}))
-        elif case == "handoff":
-            record["orchestrator_handoff_receipt"] = {"outcome": "handoff"}
-        elif case == "hold":
-            record["worktree_retention_hold"] = True
-        elif case == "services":
-            record["task_service_stops"] = [{"postcondition": "unknown"}]
-        elif case == "disposition":
-            record["task_scratch_disposition"] = "removed"
-        elif case == "late":
-            record["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(box.clock.now - 3600))
-        elif case == "recent":
-            box.clock.now = time.time() + 47 * 3600
-            for node in (box.pipe, box.path / "payload", box.path):
-                os.utime(node, (1_600_000_000, 1_600_000_000))
-        elif case == "linked":
-            os.link(box.pipe, box.path.parent / "alias")
-        elif case == "registered":
-            monkeypatch.setattr(sweep, "registered_worktrees", lambda _: {box.path / "nested"})
-        elif case == "mount":
-            monkeypatch.setattr(sweep, "mount_points", lambda: {str(box.pipe)})
-        box.task.write_text(json.dumps(record))
-        report = box.run(apply=True)
-        assert sweep.summarize(report)["by_reason"] == {reason: 1}
-        assert report["rows"][0]["decision"] == "preserve" and not report["bytes_reclaimed"]
-        assert box.pipe.stat().st_ino == ino and box.ledger.read() == ([], 0)
+    if case == "occupied":
+        held = str(box.pipe)
+        _fake_holder_probe(tmp_path, monkeypatch, output=f"{os.getpid()}\tfd\t{held}\0".encode())
+    elif case == "incomplete":
+        _fake_holder_probe(tmp_path, monkeypatch, status=2)
+    elif case == "bare":
+        monkeypatch.delenv(sweep.HOLDER_PROBE_ENV)
+        monkeypatch.setattr(sweep, "process_snapshot", lambda: ([], True))
+    elif case == "record":
+        (box.task.parent / "broken.json").write_text("{")
+    elif case == "mismatch":
+        record["task_scratch"]["ino"] += 1
+    elif case in {"duplicate", "partial-claim", "inode-claim"}:
+        other = record | {"task_id": "other"}
+        if case == "partial-claim":
+            other["task_scratch"] = {"path": str(box.path)}
+        elif case == "inode-claim":
+            other["task_scratch"] = {key: record["task_scratch"][key] for key in ("dev", "ino")}
+        (box.task.parent / "other.json").write_text(json.dumps(other))
+    elif case == "handoff":
+        record["orchestrator_handoff_receipt"] = {"outcome": "handoff"}
+    elif case == "hold":
+        record["worktree_retention_hold"] = True
+    elif case == "services":
+        record["task_service_stops"] = [{"postcondition": "unknown"}]
+    elif case == "disposition":
+        record["task_scratch_disposition"] = "removed"
+    elif case == "late":
+        record["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(box.clock.now - 3600))
+    elif case == "recent":
+        box.clock.now = time.time() + 47 * 3600
+        for node in (box.pipe, box.path / "payload", box.path):
+            os.utime(node, (1_600_000_000, 1_600_000_000))
+    elif case == "linked":
+        os.link(box.pipe, box.path.parent / "alias")
+    elif case == "linked-payload":
+        os.link(box.path / "payload", box.path / "alias")
+    elif case == "registered":
+        monkeypatch.setattr(sweep, "registered_worktrees", lambda _: {box.path / "nested"})
+    elif case == "mount":
+        monkeypatch.setattr(sweep, "mount_points", lambda: {str(box.pipe)})
+    box.task.write_text(json.dumps(record))
+    report = box.run(apply=True)
+    assert sweep.summarize(report)["by_reason"] == {reason: 1}
+    assert report["rows"][0]["decision"] == "preserve" and not report["bytes_reclaimed"]
+    assert box.pipe.stat().st_ino == ino and box.ledger.read() == ([], 0)
 
 
 @pytest.mark.parametrize(("change", "reason"), [
     ("holder", "quarantine_live_process"),
     ("unknown", "quarantine_liveness_unknown"),
     ("replaced", "quarantine_write"),
+    ("pause", "quarantine_handoff_unresolved"),
+    ("provider", "quarantine_task_liveness_unproven"),
 ])
 def test_fifo_rename_race_returns_tree_with_durable_reason(settled_fifo, monkeypatch, tmp_path, change, reason):
     box = settled_fifo
@@ -1171,6 +1205,10 @@ def test_fifo_rename_race_returns_tree_with_durable_reason(settled_fifo, monkeyp
             _fake_holder_probe(tmp_path, monkeypatch, output=f"123\tfd\t{pipe}\0".encode())
         elif change == "unknown":
             _fake_holder_probe(tmp_path, monkeypatch, status=2)
+        elif change == "pause":
+            _pause_target(box)
+        elif change == "provider":
+            monkeypatch.setattr(worker, "_provider_alive", lambda _: True)
         else:
             pipe.rename(entry.location / "previous")
             os.mkfifo(pipe)
@@ -1268,3 +1306,96 @@ def test_fifo_short_age_policy_does_not_opt_in(inventory, settled_fifo):
     report = inventory.run(settled_task_only=True, apply=True)
     assert report["rows"][0]["reason"] == "fifo_requires_48h_policy"
     assert settled_fifo.pipe.is_fifo() and settled_fifo.ledger.read() == ([], 0)
+
+
+@pytest.mark.parametrize("changes", [
+    {"schema_version": 1}, {"run_nonce": None}, {"run_nonce": "c" * 32}, {"mode": "read-only"},
+    {"orchestrator": {"stream": "epic:1"}}, {"orchestrator": None}, {"turn_lease": {}},
+    {"options": {"mode": "workspace-write", "task_id": "settled-pipe", "orchestrator_stream": "epic:1"}},
+    {"admission_hold": {}}, {"placement": {"server": "other"}}, {"status": "no_deliverable"},
+    {"worktree_disposition": "retained"}, {"worktree_disposition_reason": "provider_liveness_unknown"},
+    {"worktree_dirty_on_exit": True}, {"push_state": "unpushed"}, {"remote_head_sha": "d" * 40},
+    {"remote_ref": "refs/heads/unrelated"}, {"head_sha": None, "remote_head_sha": None},
+    {"commits_ahead": False}, {"task_scratch_disposition": "kept"}, {"task_scratch_disposition": None},
+    {"task_scratch_disposition_reason": "the provider is not proven gone"}, {"launch_mode": "popen-fallback"},
+    {"task_scratch_disposition_reason": "provider gone; kept whole for 2 socket or FIFO"},
+    {"launch_cgroup": "other"}, {"pid": None}, {"process_start": None}, {"fallback_survivors": {"42": "live"}},
+    {"task_services": ["pending"]}, {"task_services": {}}, {"task_service_alert": {}},
+    {"task_service_stops": [{"unit": "other", "postcondition": "true"}]},
+    {"started_at": "2021-01-01T00:00:00Z"}, {"process_start": "malformed"}, {"error": "failed"},
+    {"orphaned_child_tasks": ["unfinished"]}, {"worktree_retention_hold": 0},
+])
+def test_fifo_rejects_legacy_incomplete_and_contradictory_settlement(settled_fifo, changes):
+    """Neither a matching inode nor a terminal status establishes a published, closed current run."""
+    box = settled_fifo
+    box.task.write_text(json.dumps(json.loads(box.task.read_text()) | changes))
+    [row] = box.run(apply=True)["rows"]
+    assert row["decision"] == "preserve" and box.pipe.is_fifo()
+    assert box.ledger.read() == ([], 0)
+
+
+def _pause_target(box, *, state="active"):
+    record = json.loads(box.task.read_text())
+    root = box.task.parent / release_pause.PAUSE_DIR_NAME / "rp-fixture"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "pause.json").write_text(json.dumps({
+        "schema_version": release_pause.SCHEMA_VERSION, "pause_id": root.name, "state": state,
+        "targets": {box.path.name: {"task_id": box.path.name, "run_nonce": record["run_nonce"], "owned_paths": []}},
+    }))
+
+
+@pytest.mark.parametrize("case", ["pause", "broken-pause", "supervisor", "provider", "base", "store", "service", "service-pipe"])
+def test_fifo_checks_external_lifecycle_even_with_cached_record(settled_fifo, monkeypatch, case):
+    """A fresh hold outside the task JSON must invalidate a previous positive preview."""
+    box = settled_fifo
+    assert box.run()["rows"][0]["decision"] == "would_reap"
+    if case in {"pause", "broken-pause"}:
+        _pause_target(box, state="active" if case == "pause" else "invalid")
+    elif case == "supervisor":
+        monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda _: True)
+    elif case == "provider":
+        monkeypatch.setattr(worker, "_provider_alive", lambda _: None)
+    elif case == "base":
+        monkeypatch.setattr(environment, "TASK_SCRATCH_BASE", box.path / "elsewhere")
+    elif case == "store":
+        monkeypatch.setattr(sweep, "tasks_dir", lambda: box.task.parent.parent)
+    elif case == "service":
+        (box.path / "task-services.txt").write_text("pending\n")
+    else:
+        os.mkfifo(box.path / "task-services.txt")
+        record = json.loads(box.task.read_text())
+        record["task_scratch_disposition_reason"] = "provider gone; kept whole for 2 socket or FIFO"
+        box.task.write_text(json.dumps(record))
+        real_open = os.open
+
+        def guard(name, *args, **kwargs):
+            assert Path(name).name != "task-services.txt"
+            return real_open(name, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", guard)
+    [row] = box.run(apply=True)["rows"]
+    assert row["decision"] == "preserve" and box.pipe.is_fifo()
+    assert box.ledger.read() == ([], 0)
+
+
+def test_fifo_services_need_matching_closure_for_both_lists_through_expiry(settled_fifo):
+    """A stop for a record-listed service cannot cover a different unit in the scratch file."""
+    box = settled_fifo
+    prefix = f"lu-task-{hashlib.sha256(box.path.name.encode()).hexdigest()}-"
+    first, second = prefix + "11111111", prefix + "22222222"
+    (box.path / "task-services.txt").write_text(second + "\n")
+    record = json.loads(box.task.read_text())
+    stopped = {"unit": first, "result": "stopped", "postcondition": "true", "state": "inactive"}
+    record.update(task_services=[first], task_service_stops=[stopped])
+    box.task.write_text(json.dumps(record))
+    assert box.run()["rows"][0]["reason"] == "task_services_unresolved"
+    record["task_service_stops"].append(stopped | {"unit": second})
+    box.task.write_text(json.dumps(record))
+    _pause_target(box, state="closed")
+    assert box.run(apply=True)["quarantined_entries"] == 1
+    [entry] = box.ledger.entries()[0].values()
+    box.clock.now += 8 * 86400
+    assert box.run()["purgeable_entries"] == 1
+    _pause_target(box)
+    assert box.run(apply=True)["rows"][0]["reason"] == "purge_handoff_unresolved"
+    assert (entry.location / "events").is_fifo()
