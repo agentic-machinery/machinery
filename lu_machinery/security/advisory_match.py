@@ -31,11 +31,12 @@ from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_re
 
 MATCH_SCHEMA_VERSION = "advisory-match.v1"
 OSV_QUERYBATCH_URL = "https://api.osv.dev/v1/querybatch"
+OSV_QUERY_URL = "https://api.osv.dev/v1/query"
 OSV_VULN_URL_TEMPLATE = "https://api.osv.dev/v1/vulns/{vuln_id}"
 CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 DEFAULT_OS_ECOSYSTEM = "Ubuntu:26.04"
-_DEFAULT_TIMEOUT_S, _BATCH_SIZE, _JSON_MAX_DEPTH, _MAX_FEED_BYTES = 20.0, 500, 32, 20 * 1024 * 1024
-_MAX_OSV_PAGES, _MAX_DETAIL_FETCHES, _DETAIL_WORKERS = 20, 5000, 8
+_DEFAULT_TIMEOUT_S, _BATCH_SIZE, _JSON_MAX_DEPTH, _MAX_FEED_BYTES = 20.0, 500, 32, 64 * 1024 * 1024
+_MAX_OSV_PAGES, _MAX_DETAIL_FETCHES, _DETAIL_WORKERS, _QUERY_SWITCH_THRESHOLD = 100, 25_000, 8, 100
 
 _CVE_RE = re.compile(r"^CVE-[0-9]{4}-[0-9]{4,}\Z", re.IGNORECASE)
 _PREFIXED_CVE_RE = re.compile(r"^(?:UBUNTU|DEBIAN)-(CVE-[0-9]{4}-[0-9]{4,})\Z", re.IGNORECASE)
@@ -472,6 +473,29 @@ def _parse_severity_entry(entry: Mapping[str, Any]) -> str:
 
 
 def _extract_severity(advisory: Mapping[str, Any], pkg: PackageRecord | None = None) -> str:
+    if pkg is not None and pkg.ecosystem.lower().startswith("ubuntu"):
+        ubuntu_best = "unknown"
+
+        def consider_ubuntu(candidate: str) -> None:
+            nonlocal ubuntu_best
+            if _SEVERITY_ORDER.get(candidate, 0) > _SEVERITY_ORDER[ubuntu_best]:
+                ubuntu_best = candidate
+
+        def scan_ubuntu(container: Mapping[str, Any]) -> None:
+            eco_box = container.get("ecosystem_specific")
+            if isinstance(eco_box, Mapping):
+                consider_ubuntu(_parse_severity_word(eco_box.get("ubuntu_priority")))
+            for entry in container.get("severity") or ():
+                if isinstance(entry, Mapping) and str(entry.get("type") or "").strip().lower() == "ubuntu":
+                    consider_ubuntu(_parse_severity_word(entry.get("score")))
+
+        scan_ubuntu(advisory)
+        for aff in advisory.get("affected") or ():
+            if isinstance(aff, Mapping) and _affected_entry_matches_pkg(aff, pkg):
+                scan_ubuntu(aff)
+        if ubuntu_best != "unknown":
+            return ubuntu_best
+
     best = "unknown"
 
     def consider(candidate: str) -> None:
@@ -521,6 +545,46 @@ def _fetch_cisa_kev(fetcher: HttpFetcher, url: str, timeout: float) -> set[str]:
     }
 
 
+def _fetch_osv_full_query(
+    key: tuple[str, str, str],
+    fetcher: HttpFetcher,
+    query_url: str,
+    timeout: float,
+    *,
+    max_pages: int,
+    detail_cache: dict[str, dict[str, Any]],
+) -> list[str]:
+    eco, name, ver = key
+    adv_ids: list[str] = []
+    seen: set[str] = set()
+    token: str | None = None
+    for _ in range(max_pages):
+        req_body: dict[str, Any] = {"package": {"name": name, "ecosystem": eco}, "version": ver}
+        if token is not None:
+            req_body["page_token"] = token
+        payload = _parse_json_bytes(fetcher(query_url, json.dumps(req_body).encode("utf-8"), timeout))
+        if not isinstance(payload, Mapping):
+            raise FeedReadError("invalid_schema")
+        vulns = payload.get("vulns")
+        if vulns is not None and not isinstance(vulns, list):
+            raise FeedReadError("invalid_schema")
+        for vuln in vulns or ():
+            if not isinstance(vuln, Mapping) or not isinstance(vuln.get("id"), str) or not vuln["id"].strip():
+                raise FeedReadError("invalid_schema")
+            adv_id = vuln["id"].strip()
+            detail_cache[adv_id] = dict(vuln)
+            if adv_id not in seen:
+                seen.add(adv_id)
+                adv_ids.append(adv_id)
+        raw_tok = payload.get("next_page_token")
+        if raw_tok is None:
+            return adv_ids
+        if not isinstance(raw_tok, str) or not raw_tok.strip():
+            raise FeedReadError("invalid_schema")
+        token = raw_tok.strip()
+    raise FeedReadError("pagination_limit_exceeded")
+
+
 def _fetch_osv_matches(
     packages: Sequence[PackageRecord],
     fetcher: HttpFetcher,
@@ -528,6 +592,7 @@ def _fetch_osv_matches(
     vuln_url_template: str,
     timeout: float,
     *,
+    query_url: str | None = OSV_QUERY_URL,
     max_pages: int = _MAX_OSV_PAGES,
     max_detail_fetches: int = _MAX_DETAIL_FETCHES,
 ) -> list[tuple[PackageRecord, dict[str, Any]]]:
@@ -538,8 +603,8 @@ def _fetch_osv_matches(
     detail_cache: dict[str, dict[str, Any]] = {}
     key_adv_ids: dict[tuple[str, str, str], list[str]] = {key: [] for key in by_pkg_key}
     seen_per_key: dict[tuple[str, str, str], set[str]] = {key: set() for key in by_pkg_key}
-    missing_ids: list[str] = []
-    missing_seen: set[str] = set()
+    full_query_keys: list[tuple[str, str, str]] = []
+    full_query_seen: set[tuple[str, str, str]] = set()
 
     page_round = 0
     while pending:
@@ -565,24 +630,45 @@ def _fetch_osv_matches(
                 vulns = res.get("vulns")
                 if vulns is not None and not isinstance(vulns, list):
                     raise FeedReadError("invalid_schema")
+                uncached_count = 0
                 for stub in vulns or ():
                     if not isinstance(stub, Mapping) or not isinstance(stub.get("id"), str) or not stub["id"].strip():
                         raise FeedReadError("invalid_schema")
                     adv_id = stub["id"].strip()
                     if "affected" in stub or "summary" in stub or "severity" in stub:
                         detail_cache[adv_id] = dict(stub)
-                    elif adv_id not in detail_cache and adv_id not in missing_seen:
-                        missing_seen.add(adv_id)
-                        missing_ids.append(adv_id)
+                    elif adv_id not in detail_cache:
+                        uncached_count += 1
                     if adv_id not in seen_per_key[key]:
                         seen_per_key[key].add(adv_id)
                         key_adv_ids[key].append(adv_id)
+                if query_url is not None and uncached_count >= _QUERY_SWITCH_THRESHOLD:
+                    if key not in full_query_seen:
+                        full_query_seen.add(key)
+                        full_query_keys.append(key)
+                    key_adv_ids[key] = []
+                    seen_per_key[key] = set()
+                    continue
                 if "next_page_token" in res and res["next_page_token"] is not None:
                     raw_tok = res["next_page_token"]
                     if not isinstance(raw_tok, str) or not raw_tok.strip():
                         raise FeedReadError("invalid_schema")
                     next_pending.append((key, raw_tok.strip()))
         pending = next_pending
+
+    if query_url is not None:
+        for key in full_query_keys:
+            key_adv_ids[key] = _fetch_osv_full_query(
+                key, fetcher, query_url, timeout, max_pages=max_pages, detail_cache=detail_cache
+            )
+
+    missing_ids: list[str] = []
+    missing_seen: set[str] = set()
+    for adv_list in key_adv_ids.values():
+        for adv_id in adv_list:
+            if adv_id not in detail_cache and adv_id not in missing_seen:
+                missing_seen.add(adv_id)
+                missing_ids.append(adv_id)
 
     if len(missing_ids) > max_detail_fetches:
         raise FeedReadError("detail_fetch_limit_exceeded")
@@ -615,6 +701,7 @@ def run_match(
     packages: Sequence[PackageRecord],
     fetcher: HttpFetcher | None = None,
     osv_querybatch_url: str = OSV_QUERYBATCH_URL,
+    osv_query_url: str | None = OSV_QUERY_URL,
     osv_vuln_url_template: str = OSV_VULN_URL_TEMPLATE,
     cisa_kev_url: str = CISA_KEV_URL,
     timeout: float = _DEFAULT_TIMEOUT_S,
@@ -637,7 +724,7 @@ def run_match(
     try:
         hits = _fetch_osv_matches(
             packages, active_fetcher, osv_querybatch_url, osv_vuln_url_template, timeout,
-            max_pages=max_pages, max_detail_fetches=max_detail_fetches,
+            query_url=osv_query_url, max_pages=max_pages, max_detail_fetches=max_detail_fetches,
         )
         feeds["osv"] = {"status": "ok", "error": None}
     except FeedReadError as exc:
@@ -752,6 +839,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-repos", action="store_true", help="Skip scanning fleet repository lockfiles")
     parser.add_argument("--write-db", action="store_true", help="Store matches in driver_state.news_items")
     parser.add_argument("--json", action="store_true", help="Emit advisory-match.v1 JSON")
+    parser.add_argument("--cisa-kev-url", default=CISA_KEV_URL, help="Override CISA KEV JSON feed URL")
     parser.add_argument("--timeout", type=float, default=_DEFAULT_TIMEOUT_S, help="Feed HTTP timeout in seconds")
     args = parser.parse_args(argv)
     try:
@@ -765,7 +853,9 @@ def main(argv: list[str] | None = None) -> int:
             packages.extend(repo_pkgs)
         if args.inventory is not None:
             packages.extend(load_inventory_file(args.inventory))
-        report = run_match(packages=packages, timeout=args.timeout, scanned_repos=scanned, missing_repos=missing)
+        report = run_match(
+            packages=packages, cisa_kev_url=args.cisa_kev_url, timeout=args.timeout, scanned_repos=scanned, missing_repos=missing
+        )
         if args.write_db and report["matches"] and report["status"] != "unknown":
             try:
                 import psycopg
