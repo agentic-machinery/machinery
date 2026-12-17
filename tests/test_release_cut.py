@@ -6077,7 +6077,20 @@ def test_consumer_checks_refuses_missing_empty_or_corrupt_junit_and_invalid_pin(
     with pytest.raises(CutError, match=r"0 case\(s\) reported"):
         cut.consumer_checks(Path(sys.executable), product, ("node", "npm"))
 
-    # 3. Corrupt JUnit XML raises CutError instead of leaking ElementTree.ParseError.
+    # 3. Exit 0 with skipped-only cases for a pinned guard file fails closed.
+    def write_skipped(argv, **_kw):
+        junit.write_text(
+            '<testsuite><testcase classname="tests.test_a" name="test_guard" file="tests/test_a.py">'
+            '<skipped message="not run"/></testcase></testsuite>',
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    cut._sandboxed = write_skipped
+    with pytest.raises(CutError, match=r"no passing case for pinned guard file\(s\): tests/test_a\.py"):
+        cut.consumer_checks(Path(sys.executable), product, ("node", "npm"))
+
+    # 4. Corrupt JUnit XML raises CutError instead of leaking ElementTree.ParseError.
     def write_corrupt(argv, **_kw):
         junit.write_text("<testsuite><testcase", encoding="utf-8")
         return subprocess.CompletedProcess(argv, 1, "", "")

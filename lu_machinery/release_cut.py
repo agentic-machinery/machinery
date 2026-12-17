@@ -3109,12 +3109,24 @@ class Cut:
                             f"{len(failed)} product key test node(s) failed with the candidate: "
                             + ", ".join(failed[:junit_results.SUMMARY_ROW_CAP]) + more
                         )
+                    passed_files = {
+                        case.node_id.split("::", 1)[0]
+                        for case in cases
+                        if case.outcome == "passed"
+                    }
+                    unpassed = [path for path in tests if path not in passed_files]
                     if result.returncode or not cases:
                         failure = ("product runtime sandbox could not start"
                                    if result.stderr.startswith("bwrap:") else f"{name} failed")
                         raise CutError(
                             f"{failure} (exit {result.returncode}, {len(cases)} case(s) reported, no failing node); "
                             "see cut.log"
+                        )
+                    if unpassed:
+                        raise CutError(
+                            "product key tests reported no passing case for pinned guard file(s): "
+                            + ", ".join(unpassed)
+                            + f" ({len(cases)} case(s) reported); see cut.log"
                         )
                     self.say(f"{name} passed with the candidate wheel ({len(cases)} case(s))")
                     continue
