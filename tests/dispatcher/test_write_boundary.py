@@ -22,6 +22,7 @@ import pytest
 from lu_machinery import host_context
 from lu_machinery.common import test_slots
 from lu_machinery.dispatcher import write_boundary
+from tests.dispatcher.test_placement_dispatch import protocol_server as protocol_server
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.host_context.conftest import host_layout as host_layout
 from tests.opsec.test_git_push_scan import push_sandbox  # noqa: F401
@@ -92,11 +93,16 @@ def test_placed_opencode_without_inputs_or_outputs_keeps_an_empty_read_only_task
     assert code == 0 and receipt["status"] == "ran", receipt
 
 
-@pytest.mark.parametrize("route", ["codex", "claude", "agy", "agy-link", "missing", "disabled", "mismatched", "unrequested"])
-def test_placed_sources_cannot_bypass_projection_or_call_a_writer(primary, tmp_path, monkeypatch, capfd, route):
+@pytest.mark.parametrize("route", ["codex", "claude", "agy", "agy-link", "missing", "disabled", "mismatched",
+                                   "unrequested", "claude-denied", "codex-denied"])
+def test_placed_sources_cannot_bypass_projection_or_call_a_writer(
+    primary, tmp_path, monkeypatch, capfd, route, configured_roots, protocol_server,
+):
     """Run the actual sandbox and stdio proxy. Only an admitted reader may reach the peer tunnel or count."""
-    from lu_machinery.agent_runtime import review_mcp, sources_read_only
-    from lu_machinery.ops import verify_run
+    from lu_machinery.agent_runtime import review_mcp
+    from lu_machinery.dispatcher import providers
+    from lu_machinery.dispatcher.types import TaskSpec
+    from tests.dispatcher.conftest import CURRENT_SOL
 
     repo, _, _ = primary
     peer = tmp_path / "hands"
@@ -105,7 +111,7 @@ def test_placed_sources_cannot_bypass_projection_or_call_a_writer(primary, tmp_p
     view.mkdir(parents=True)
     checkout = run / "checkout"
     _git(repo, "worktree", "add", "-q", "-b", "peer", str(checkout), "HEAD")
-    agent = {"codex": "codex", "agy": "agy", "agy-link": "agy"}.get(route, "claude")
+    agent = {"codex": "codex", "agy": "agy"}.get(route.split("-")[0], "claude")
     record = dict(task_id="wb-test", agent=agent, mode="read-only", run_nonce="a" * 32,
                   options={} if route == "unrequested" else {"research_track": "l2-uk-a1"})
     extra = ["--placement-launch", "1", "--placement-state", str(peer), "--placement-github-network", _GITHUB_RANGE]
@@ -123,30 +129,56 @@ def test_placed_sources_cannot_bypass_projection_or_call_a_writer(primary, tmp_p
         token.write_bytes(b"fixture")
         monkeypatch.setattr(review_mcp, "_real_agy_token", lambda: token)
     (view / "task.json").write_text(json.dumps(record))
-    monkeypatch.setattr(sources_read_only, "sources_tool_sets", lambda: (("read",), ("persist",)))
-    calls = []
-
-    def exchange(url, *, method, body, **kwargs):
-        request = json.loads(body)
-        calls.append((url, method, request["id"]))
-        result = {"tools": [{"name": "read"}, {"name": "persist"}]} if request["id"] == 1 else {"content": []}
-        return 200, json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode(), 0.1, ""
-
-    monkeypatch.setattr(verify_run, "_exchange", exchange)
-    requests = [{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}]
+    calls = protocol_server.calls
+    requests = [
+        {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": agent, "version": "1"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+    ]
     requests.extend({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": name}}
-                    for i, name in enumerate(("persist", "unknown", "read"), 2))
-    script = "printf '%s\\n' " + shlex.join(list(map(json.dumps, requests))) + " | " + shlex.join(write_boundary.sources_command())
+                    for i, name in enumerate(("query_wikipedia", "unknown", "verify_word"), 2))
+    command = write_boundary.sources_command()
+    if route in ("claude", "codex", "claude-denied", "codex-denied"):
+        prompt = view / "prompt"
+        prompt.write_text("Check a lesson.")
+        monkeypatch.setenv(write_boundary.PLACEMENT_HOST_CONTEXT_ENV, "fixture")
+        spec = TaskSpec("wb-test", agent, CURRENT_SOL if agent == "codex" else "claude-opus-5-5", "high",
+                        "read-only", checkout, prompt, view / "final", options=record["options"])
+        argv = providers.load(agent).build(spec, {}).argv
+        if agent == "claude":
+            assert "--strict-mcp-config" in argv and "mcp__sources__query_wikipedia" in argv[argv.index("--disallowedTools") + 1]
+            config = json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["sources"]
+            command = [config["command"], *config["args"]]
+        else:
+            flag = next(arg for arg in argv if arg.startswith("mcp_servers.sources.enabled_tools="))
+            readers = json.loads(flag.split("=", 1)[1])
+            assert "verify_word" in readers and "query_wikipedia" not in readers
+            # Execute exactly the command projected inside the sandbox.
+            command = [command[0], "-I", "-c",
+                       'import os,tomllib,pathlib; p=pathlib.Path(os.environ["CODEX_HOME"])/"config.toml"; '
+                       's=tomllib.loads(p.read_text())["mcp_servers"]["sources"]; '
+                       'os.execv(s["command"],[s["command"], *s["args"]])']
+    if route.endswith("-denied"):
+        protocol_server.faults = [403]
+    script = "printf '%s\\n' " + shlex.join(list(map(json.dumps, requests))) + " | " + shlex.join(command)
+    if route.endswith("-denied"):
+        script += "; printf fallback"
     if agent == "agy":
         conversation = str(uuid.uuid4())
         script = ('grep -q sources.sock "$HOME/.gemini/config/mcp_config.json" && '
-                  'grep -q persist "$HOME/.gemini/antigravity-cli/settings.json" && '
+                  'grep -q query_wikipedia "$HOME/.gemini/antigravity-cli/settings.json" && '
                   f'steps="$HOME/.gemini/antigravity-cli/brain/{conversation}/.system_generated/steps" && '
                   'mkdir -p "$steps/4" && printf "saved reader body" > "$steps/4/output.txt" && ' + script)
         if route == "agy-link":
             script = 'mv "$HOME/.gemini" "$HOME/moved" && ln -s moved "$HOME/.gemini"'
     code, receipt = _run((repo, checkout, view / "receipt.json"), script, *extra)
     output = capfd.readouterr()
+    if route.endswith("-denied"):
+        assert code == write_boundary.REFUSED and receipt["reason"] == "placement_sources_initialize_http_403", receipt
+        assert receipt["sources"]["completed"] == 0 and len(calls) == 1
+        assert not output.out and "PRIVATE-DIAGNOSTIC" not in json.dumps(receipt)
+        return
     if route == "agy-link":
         assert code == write_boundary.REFUSED and receipt["reason"] == "placement_agy_home_invalid"
         assert not list(view.glob("*.tool-results.json"))
@@ -157,12 +189,13 @@ def test_placed_sources_cannot_bypass_projection_or_call_a_writer(primary, tmp_p
         assert receipt["reason"].startswith(reason), receipt
         return
     assert code == 0, (receipt, output.err)
-    assert calls == [(verify_run.DEFAULT_SOURCES + "/mcp", "POST", i) for i in (1, 4)]
-    replies = [json.loads(line) for line in output.out.splitlines()]
-    assert replies[0]["result"]["tools"] == [{"name": "read"}]
+    assert calls == [("/mcp", requests[i]) for i in (0, 1, 2, 5)]
+    init, *replies = [json.loads(line) for line in output.out.splitlines()]
+    assert init["id"] == 0 and receipt["sources"]["initialized"] == 1
+    assert replies[0]["result"]["tools"] == [{"name": "verify_word", "inputSchema": {"type": "object"}}]
     assert [reply["error"]["code"] for reply in replies[1:3]] == [-32601, -32601]
     assert replies[3]["id"] == 4 and receipt["sources"]["completed"] == 1
-    assert receipt["sources"]["tools"] == {"read": 1}
+    assert receipt["sources"]["tools"] == {"verify_word": 1}
     if agent == "claude":
         capture = write_boundary.sources_capture_path(view, "wb-test", record["run_nonce"]).read_bytes()
         assert hashlib.sha256(capture).hexdigest() == receipt["sources"]["capture_sha256"]

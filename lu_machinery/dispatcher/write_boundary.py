@@ -2414,9 +2414,12 @@ class _Boundary:
                 env = {name: os.environ[name] for name in ("PATH", "HOME", "LANG", "TMPDIR") if name in os.environ}
                 capture = {"capture": self.sources_capture} if self.sources_capture is not None else {}
                 self.relay = agy_sandbox.SourcesRelay(boundary / "sources.sock", frozenset(readers), env,
-                                                      placed=state_dir is not None, **capture)
+                                                      placed=state_dir is not None,
+                                                      on_failure=self._stop_for_sources if state_dir is not None else None,
+                                                      **capture)
         except Exception as exc:
-            self.receipt["sources"] = {"status": "unavailable", "reason": f"{type(exc).__name__}: {exc}"[:200]}
+            reason = "relay_setup" if state_dir is not None else f"{type(exc).__name__}: {exc}"[:200]
+            self.receipt["sources"] = {"status": "unavailable", "reason": reason}
             if sources_required:
                 raise Refused("sources_mcp_unavailable: the Ukrainian review's Sources relay could not start") from exc
         argv += ["--cap-drop", "ALL", "--chdir", SNAPSHOT_INSIDE if snapshot_only else str(self.worktree)]
@@ -2515,6 +2518,8 @@ class _Boundary:
         self.receipt["status"] = "ran"
         returncode = process.wait()
         self.receipt["returncode"] = returncode
+        if state_dir is not None and self.relay is not None and self.relay.placed_failure:
+            raise Refused(f"placement_sources_{self.relay.placed_failure}")
         if agy_home is not None and state_dir is not None and self.args.sources_mcp == "agy":
             # AGY can leave a completed step's body only in its temporary home. Export it before cleanup.
             from lu_machinery.agent_runtime.adapters.agy import export_saved_step_outputs
@@ -2565,6 +2570,12 @@ class _Boundary:
             finally:
                 os.close(init)
         return returncode
+
+    def _stop_for_sources(self) -> None:
+        # A client can treat a failed server as optional. Stop this sandbox before
+        # returning EOF to it, even if the earlier stateless probe succeeded.
+        if self.process is not None:
+            self.process.kill()
 
     def _sandbox_init(self, descriptor: int, launcher: int) -> int:
         """A pidfd of the sandbox's PID-namespace init, from bubblewrap's first ``--json-status-fd`` document.

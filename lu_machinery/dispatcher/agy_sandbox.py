@@ -80,7 +80,7 @@ from lu_machinery.common.repo_root import (
 from lu_machinery.common.scratch import ensure_scratch_root
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from typing import BinaryIO
 
     from lu_machinery.orchestration.fleet_repos import FleetRepo
@@ -111,9 +111,8 @@ _HOST_SECRETS = (
 # The Monitor API and the Sources HTTP service listen on the host's loopback.
 _CONTROL_PORTS = (8765, 8766)
 _CONTROL_SOCKETS = ("/var/run/docker.sock", "/run/docker.sock", "/run/podman/podman.sock", "/run/dbus/system_bus_socket")
-_SOURCES_METHODS = frozenset(
-    {"initialize", "notifications/initialized", "notifications/cancelled", "ping", "tools/list", "tools/call"}
-)
+_SOURCES_PHASE = {"initialize": "initialize", "notifications/initialized": "initialized",
+                  "notifications/cancelled": "cancel", "tools/list": "list", "tools/call": "read", "ping": "ping"}
 _MAX_LINE = 8 << 20
 _CANARY_TIMEOUT = 60
 _GIT_TIMEOUT = 120
@@ -1519,6 +1518,97 @@ def _input_state(worktree: Path) -> dict:
 
 _SOURCES_START_FAILURE_LIMIT = 16
 _SOURCES_ERROR_LIMIT = 4096
+_SOURCES_PROTOCOL = "2025-06-18"  # the product's stateless Streamable HTTP contract
+# mcp-types 2.2.0 HANDSHAKE_PROTOCOL_VERSIONS. The provider negotiates its own version.
+_HANDSHAKE_VERSIONS = ("2024-11-05", "2025-03-26", _SOURCES_PROTOCOL, "2025-11-25")
+
+
+def _placed_post(message: dict, *, deadline: float, readers: frozenset[str]) -> tuple[dict | None, str, int]:
+    """One admitted message. Only an audited tool read can replay, before any response byte."""
+    from lu_machinery.ops import verify_run
+
+    method = message["method"]
+    body = json.dumps(message, separators=(",", ":")).encode()
+    retry = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, "timeout", retry
+        status, data, elapsed, detail = verify_run._exchange(
+            verify_run.DEFAULT_SOURCES + "/mcp", method="POST", timeout=remaining, guarded=True,
+            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+            body=body, read_limit=_MAX_LINE,
+        )
+        if status is not None and status not in ((200,) if "id" in message else (200, 202, 204)):
+            return None, f"http_{status}", retry
+        if elapsed >= remaining or time.monotonic() >= deadline or detail == "timed out":
+            return None, "timeout", retry
+        if (not retry and status is None and detail == "no response bytes" and method == "tools/call"
+                and message.get("jsonrpc") == "2.0" and "id" in message and message["params"]["name"] in readers):
+            retry = 1
+            continue
+        if status is None or detail:
+            return None, "transport", retry
+        break
+    if "id" not in message:
+        return None, "protocol" if data.strip() else "", retry
+    try:
+        reply = json_depth.loads(data.decode("utf-8"), max_depth=512)
+    except (ValueError, RecursionError):
+        return None, "protocol", retry
+    if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0" or "method" in reply
+            or type(reply.get("id")) is not type(message["id"]) or reply["id"] != message["id"]
+            or ("result" in reply) == ("error" in reply)):
+        return None, "protocol", retry
+    if "error" in reply:
+        return reply, "rpc", retry
+    result = reply["result"]
+    if not isinstance(result, dict):
+        return None, "protocol", retry
+    if method == "initialize":
+        caps, info = result.get("capabilities"), result.get("serverInfo")
+        if (not isinstance(caps, dict) or not isinstance(caps.get("tools"), dict)
+                or not isinstance(info, dict) or not isinstance(info.get("name"), str)
+                or not isinstance(info.get("version"), str)  # the product SDK defaults this to ""
+                or result.get("protocolVersion") not in _HANDSHAKE_VERSIONS):
+            return None, "protocol", retry
+    if method == "tools/list":
+        tools = result.get("tools")
+        if not isinstance(tools, list) or not all(
+            isinstance(tool, dict) and isinstance(tool.get("name"), str) for tool in tools
+        ):
+            return None, "protocol", retry
+    return reply, "", retry
+
+
+def placed_sources_probe(readers: frozenset[str]) -> str | None:
+    """Negotiate and discover an approved reader without creating any provider call evidence."""
+    from lu_machinery.ops import verify_run
+
+    if "verify_word" not in readers:
+        return "list_policy"
+    deadline = time.monotonic() + verify_run.TOOL_TIMEOUT_S
+    requests: tuple[dict, ...] = (
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": _SOURCES_PROTOCOL, "capabilities": {}, "clientInfo": {"name": "placement", "version": "1"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    )
+    for request in requests:
+        reply, failure, _ = _placed_post(request, deadline=deadline, readers=readers)
+        if failure:
+            return f"{_SOURCES_PHASE[request['method']]}_{failure}"
+        if reply is None:  # accepted notification
+            continue
+        if request["method"] == "initialize" and reply["result"]["protocolVersion"] != _SOURCES_PROTOCOL:
+            return "initialize_protocol"
+        if request["method"] == "tools/list" and not any(
+            tool["name"] == "verify_word" and isinstance(tool.get("inputSchema"), dict)
+            and tool["inputSchema"].get("type") == "object"
+            for tool in reply["result"]["tools"]
+        ):
+            return "list_protocol"
+    return None
 
 
 class SourcesRelay:
@@ -1552,11 +1642,14 @@ class SourcesRelay:
 
     def __init__(
         self, endpoint: Path, readers: frozenset[str], env: dict[str, str], *, capture: BinaryIO | None = None,
-        placed: bool = False,
+        placed: bool = False, on_failure: Callable[[], None] | None = None,
     ):
         if not placed:
             self._local_server()
         self.placed = placed
+        self.on_failure = on_failure
+        self.initialized = self.retries = self.in_flight = 0
+        self.placed_failure: str | None = None
         self.readers, self.env = readers, env
         self.capture = capture
         self.capture_digest = hashlib.sha256()
@@ -1588,6 +1681,10 @@ class SourcesRelay:
                        "start_failure_overflow_count": self.start_failure_overflow_count}
             if self.capture is not None:
                 receipt["capture_sha256"] = None if self.capture_failed else self.capture_digest.hexdigest()
+            if self.placed:
+                receipt.update(initialized=self.initialized, retries=self.retries)
+                if self.placed_failure or self.in_flight:
+                    receipt["failure"] = self.placed_failure or "pending"
             return receipt
 
     def _accept(self) -> None:
@@ -1604,11 +1701,12 @@ class SourcesRelay:
             threading.Thread(target=serve, args=(connection,), daemon=True).start()
 
     def _serve_placed(self, connection: socket.socket) -> None:
-        """One stateless JSON POST per admitted message, using the same filter and evidence as stdio."""
+        """Only the actual client handshake and settled reads enter the launch receipt."""
         from lu_machinery.ops import verify_run
 
         pending: dict[str, tuple[str, str | None, object]] = {}
         pending_lock = threading.Lock()
+        negotiated = initialized = False
 
         def reply(message: dict) -> None:
             connection.sendall(json.dumps(message, separators=(",", ":")).encode() + b"\n")
@@ -1623,21 +1721,36 @@ class SourcesRelay:
                         return
                     if not self._admit(message, pending, pending_lock, reply):
                         continue
-                    status, data, _, detail = verify_run._exchange(
-                        verify_run.DEFAULT_SOURCES + "/mcp", method="POST", timeout=verify_run.TOOL_TIMEOUT_S,
-                        headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
-                        body=json.dumps(message, separators=(",", ":")).encode(), read_limit=_MAX_LINE,
-                    )
-                    if "id" not in message and status in (200, 202, 204):
-                        continue
-                    if status != 200 or detail:
+                    method = message["method"]
+                    with self.lock:
+                        if self.stopped:
+                            return
+                        self.in_flight += 1
+                    response, failure, retries = _placed_post(
+                        message, deadline=time.monotonic() + verify_run.TOOL_TIMEOUT_S, readers=self.readers)
+                    with self.lock:
+                        self.in_flight -= 1
+                        self.retries += retries
+                        if failure and (failure != "rpc" or method != "tools/call"):
+                            self.placed_failure = self.placed_failure or f"{_SOURCES_PHASE[method]}_{failure}"
+                        elif method == "initialize":
+                            negotiated = response is not None
+                        elif method == "notifications/initialized" and negotiated and "id" not in message:
+                            initialized = True
+                            self.initialized += 1
+                        elif method == "tools/call" and not initialized:
+                            self.placed_failure = self.placed_failure or "read_uninitialized"
+                        stop = self.placed_failure is not None and not self.stopped
+                    if stop and self.on_failure is not None:
+                        self.on_failure()
+                    if response is None:
+                        if not failure:
+                            continue
                         return
-                    response = json_depth.loads(data, max_depth=512)
-                    if (not isinstance(response, dict) or "method" in response
-                            or (result := self._settle(response, pending, pending_lock)) is None):
+                    if (result := self._settle(response, pending, pending_lock)) is None:
                         return
                     reply(result)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return
 
     def _serve(self, connection: socket.socket) -> None:
@@ -1744,7 +1857,7 @@ class SourcesRelay:
             params = {}
         name = params.get("name") if method == "tools/call" else None
         request_id = message.get("id")
-        allowed = (isinstance(method, str) and method in _SOURCES_METHODS
+        allowed = (isinstance(method, str) and method in _SOURCES_PHASE
                    and (method != "tools/call" or (isinstance(name, str) and name in self.readers)))
         if allowed and "id" in message:
             key = json.dumps(request_id)
@@ -1757,6 +1870,8 @@ class SourcesRelay:
             allowed = False  # a call without an id could never be matched to its result
         if not allowed:
             label = f"tools/call:{name}" if method == "tools/call" else str(method)[:64]
+            if self.placed:
+                label = "tool" if method == "tools/call" else "method"
             with self.lock:
                 self.refused[label] = self.refused.get(label, 0) + 1
             if "id" in message:
