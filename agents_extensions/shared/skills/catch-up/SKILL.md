@@ -19,13 +19,14 @@ always answer the last question.
   this work serves that one.
 - **Is there a newer decision?** Read the latest comments, the reason for any hold and the tracker.
 - **Does the problem still exist on today's main?** For a pull request or branch, follow
-  [modernize](../modernize/SKILL.md) up to its verdict, but do not rebase yet. For an issue or task, reproduce
-  the problem.
-- **Who ordered it?** Search by subject, because an order rarely names a pull request:
+  [modernize](../modernize/SKILL.md) up to its verdict, without rebasing yet. Otherwise reproduce the problem.
+- **Who ordered it?** Search the orders and goals by subject, because they rarely name a pull request. Open each
+  hit and its parent with `lu-driver-state show <id>`. An empty or failed search does not prove that nobody did.
 
   ```bash
-  lu-driver-state list --kind operator_order --all --json |
-    jq -r --arg topic "<subject>" '.[] | select(.statement | test($topic; "i")) | "\(.id) \(.status) \(.statement)"'
+  lu-driver-state list --all --json > '<private scratch path>/tracker.json' &&
+    jq -r --arg topic '<subject>' '.[] | select((.kind | test("order|goal")) and (.statement | test($topic; "i")))
+      | "\(.id) \(.kind) \(.status) parent=\(.parent_id)"' '<private scratch path>/tracker.json'
   ```
 
 ## 2. Drop it, or continue?
@@ -33,14 +34,15 @@ always answer the last question.
 Say **DROP** only with proof that others can open: the merged change, the removed code, the closed issue or the
 newer decision. Age, a hold or a red check proves nothing. If you doubt, say **CONTINUE**.
 
-- **Agents started it themselves:** the CTO or the stream's coordinator closes it with one
-  [comment](../pr-comments/SKILL.md) that gives the reason and the proof, and sends the CTO one line for the
-  morning report. An issue goes to the CTO to close. A worker writes the verdict and closes nothing.
+- **Agents started it themselves**, and its issue or task shows that: the CTO or the stream's coordinator closes
+  it with one [comment](../pr-comments/SKILL.md) that gives the reason and the proof, and sends the CTO one line
+  for the morning report. An issue goes to the CTO to close. A worker writes the verdict and closes nothing.
 - **The operator ordered it, or you cannot tell:** nobody drops it. List it as an open question for the
   operator, with your recommendation, and write the four lines below.
 
-Whoever closes it also cleans up, one recorded handle at a time: the task ID, the PID after reading its command
-line, the branch, the worktree. Never clean up by pattern. Leave shared data and other people's files alone.
+Whoever closes it also cleans up, one recorded handle at a time and never by pattern: the task ID, the PID after
+reading its command line, the worktree, the local branch. An unmerged branch stays on GitHub, and a worktree stays
+until `workflow.md` § Post-merge cleanup allows its removal. Leave shared data and other people's files alone.
 
 ## 3. Continue
 

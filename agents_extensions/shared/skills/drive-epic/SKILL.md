@@ -71,14 +71,14 @@ needs evidence, dropped needs an operator reference): [handoff](references/hando
    `curl -sS "http://127.0.0.1:8765/api/orient?lean=true"`. A Claude driver's SessionStart (and
    every compaction) also injects the Monitor steering snapshot; re-read it with
    `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.api.orient_steering --seat driver`.
-   When you take over a stream, run [catch-up](../catch-up/SKILL.md) on its open pull requests and tasks
-   before any new work.
 2. **§0a Inbox drain.** A CTO demand (an URGENT order or blocker-report request) outranks all
    lane work. Answer within its deadline (default 10 minutes), one blocker line per named
    deliverable ([lane-report](references/lane-report.md)). Then work the named deliverables and
    their blockers first, until they land or the CTO releases them: fix any blocker you can, name
    the owner of any you cannot, and let other ready work fill only the worker slots the demanded
    deliverables cannot use. Report again on every change.
+   When you take over a stream, next run [catch-up](../catch-up/SKILL.md) on its open pull requests and
+   tasks, before any new work.
 3. **§0c / §0d Epic-specific rules.** Hramatka (#4542) and the core fresh build (#7994) add
    binding rules: [epic-specific](references/epic-specific.md).
 4. **§1 Topology and metrics.** Query the metrics, backlog and dead-letter commands in
