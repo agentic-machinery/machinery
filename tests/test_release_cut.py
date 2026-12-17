@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -3695,8 +3697,8 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
 
     # Create a real committed rehearsal-pin branch in infra_checkout with an X-Agent trailer
     # so dispatch-review proves author derivation from committed history when --x-agent is omitted.
-    base_sha = _git(infra_checkout, "rev-parse", "HEAD")
-    _git(infra_checkout, "update-ref", "refs/remotes/origin/main", base_sha)
+    infra_base_sha = _git(infra_checkout, "rev-parse", "HEAD")
+    _git(infra_checkout, "update-ref", "refs/remotes/origin/main", infra_base_sha)
     _git(infra_checkout, "switch", "--quiet", "-c", "release/rehearsal-pin-0.1.98")
     (infra_checkout / "pins.yml").write_text("lu_machinery: 0.1.98\n", encoding="utf-8")
     _git(infra_checkout, "add", "pins.yml")
@@ -3712,16 +3714,6 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
         "-m", "fix(rehearsal): record wheel digest\n\nX-Agent: claude/claude-opus-5-5",
     )
     infra_head_2 = _git(infra_checkout, "rev-parse", "HEAD")
-
-    repo_map = {
-        "public": ("public", public_repo, public_checkout),
-        public_repo: ("public", public_repo, public_checkout),
-        "machinery": ("machinery", machinery_repo, machinery_checkout),
-        machinery_repo: ("machinery", machinery_repo, machinery_checkout),
-        "infra-private": ("infra-private", infra_repo, infra_checkout),
-        infra_repo: ("infra-private", infra_repo, infra_checkout),
-    }
-    monkeypatch.setattr(release_cut, "_resolve_release_review_repo", lambda spec: repo_map[spec])
 
     # Prepare product & machinery clones for a Cut exercising open_adopt_pr -> promote -> post_release.
     product_seed = tmp_path / "product-seed"
@@ -3758,6 +3750,18 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     machinery = work / "machinery"
     _bare_checkout(product_seed, tmp_path / "product.git", product)
     _bare_checkout(machinery_seed, tmp_path / "machinery.git", machinery)
+    product_base_sha = _git(product, "rev-parse", "HEAD")
+    machinery_base_sha = _git(machinery, "rev-parse", "HEAD")
+
+    repo_map = {
+        "public": ("public", public_repo, product),
+        public_repo: ("public", public_repo, product),
+        "machinery": ("machinery", machinery_repo, machinery),
+        machinery_repo: ("machinery", machinery_repo, machinery),
+        "infra-private": ("infra-private", infra_repo, infra_checkout),
+        infra_repo: ("infra-private", infra_repo, infra_checkout),
+    }
+    monkeypatch.setattr(release_cut, "_resolve_release_review_repo", lambda spec: repo_map[spec])
 
     cut = Cut(
         work=work, dry_run=False, machinery_remote=str(tmp_path / "machinery.git"),
@@ -3785,6 +3789,7 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
         if verb == "pr-create":
             number = 13702 if repo == public_repo else 2145
             head_sha = cut.git(product if repo == public_repo else machinery, "rev-parse", "HEAD")
+            repo_base = product_base_sha if repo == public_repo else machinery_base_sha
             pr_table[(repo, number)] = {
                 "number": number,
                 "state": "OPEN",
@@ -3792,7 +3797,7 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
                 "headRefName": args[args.index("--head") + 1],
                 "headRefOid": head_sha,
                 "baseRefName": "main",
-                "baseRefOid": base_sha,
+                "baseRefOid": repo_base,
                 "title": args[args.index("--title") + 1],
                 "url": f"https://github.com/{repo}/pull/{number}",
                 "isCrossRepository": False,
@@ -3828,7 +3833,7 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
                     pr_row = pr_table[(repo, number)]
                     return subprocess.CompletedProcess(
                         cmd, 0, json.dumps({
-                            "mode": "pr", "base_sha": base_sha, "head_sha": pr_row["headRefOid"],
+                            "mode": "pr", "base_sha": pr_row["baseRefOid"], "head_sha": pr_row["headRefOid"],
                             "changed_paths": ["pyproject.toml", "uv.lock"], "non_test_loc": 10,
                             "clean_tree": False, "description": f"PR #{number}", "base_ref_name": "main",
                         }), "",
@@ -3937,7 +3942,7 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     pr_table[(infra_repo, 42)] = {
         "number": 42, "state": "OPEN", "isDraft": True,
         "headRefName": "release/rehearsal-pin-0.1.98", "headRefOid": infra_head_1,
-        "baseRefName": "main", "baseRefOid": base_sha,
+        "baseRefName": "main", "baseRefOid": infra_base_sha,
         "title": "chore(rehearsal): pin lu-machinery 0.1.98",
         "url": f"https://github.com/{infra_repo}/pull/42", "isCrossRepository": False,
     }
@@ -3996,6 +4001,15 @@ def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypat
 
     repo_root = tmp_path / "machinery"
     _init_repo(repo_root)
+    base_sha = _git(repo_root, "rev-parse", "HEAD")
+    _git(repo_root, "update-ref", "refs/remotes/origin/main", base_sha)
+    _git(repo_root, "switch", "--quiet", "-c", "release/start-0.1.99")
+    (repo_root / "pyproject.toml").write_text('[project]\nversion = "0.1.99"\n', encoding="utf-8")
+    _git(repo_root, "add", "pyproject.toml")
+    _git(
+        repo_root, "-c", "core.hooksPath=/dev/null", "commit", "--quiet",
+        "-m", "chore(release): record 0.1.98 and start 0.1.99\n\nX-Agent: claude/claude-opus-5-5",
+    )
     head_sha = _git(repo_root, "rev-parse", "HEAD")
     machinery_repo = "agentic-machinery/machinery"
 
@@ -4067,7 +4081,7 @@ def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypat
 
     pr_payload: dict[str, object] = {
         "number": 99, "state": "CLOSED", "isDraft": False, "headRefName": "release/start-0.1.99",
-        "headRefOid": head_sha, "baseRefName": "main", "baseRefOid": "a" * 40,
+        "headRefOid": head_sha, "baseRefName": "main", "baseRefOid": base_sha,
         "title": "chore(release): record 0.1.98 and start 0.1.99", "isCrossRepository": False,
     }
     tiers_payload: dict[str, object] = {"tier": "high", "risk": "high", "review": "cf"}
@@ -4088,7 +4102,7 @@ def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypat
             if mod == "lu_machinery.review.closeout_cli":
                 if "target" in cmd:
                     return subprocess.CompletedProcess(cmd, 0, json.dumps({
-                        "mode": "pr", "base_sha": "a" * 40, "head_sha": head_sha,
+                        "mode": "pr", "base_sha": base_sha, "head_sha": head_sha,
                         "changed_paths": ["pyproject.toml"], "non_test_loc": 2,
                         "clean_tree": False, "description": "PR #99", "base_ref_name": "main",
                     }), "")
@@ -5144,3 +5158,253 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
             brief_content = brief_file.read_text(encoding="utf-8")
             assert "SECURITY_VERDICT: PASS" in brief_content
             assert "prior-withheld-task" in brief_content
+
+
+def test_adopt_review_binds_committed_author_provenance_and_refuses_conflicts(tmp_path, monkeypatch):
+    """Defect class (#2639): adopt review skips committed branch-facts verification when --x-agent is set,
+    omits --task-root or runs resolve-reviewer in the machinery primary on default production calls, admits
+    model-less --x-agent trailers at parse time, or fails to refuse conflicting/wrong-repo author provenance."""
+    from lu_machinery.review import closeout_cli, record_cf_verdict
+
+    # Clear placed-worker relay env so real closeout_cli resolve-reviewer runs against the local fixture.
+    for env_key in ("LU_PLACED_WORKTREE", "LU_PLACED_LAUNCH", "LU_FLEET_COMMS_RELAY"):
+        monkeypatch.delenv(env_key, raising=False)
+
+    state = tmp_path / "state"
+    tasks = state / "batch_state" / "tasks"
+    tasks.mkdir(parents=True)
+    ownership_path = state / "batch_state" / "pr_ownership" / "state.json"
+    snapshot_path = tmp_path / "routing-snapshot.json"
+    snapshot_path.write_text(json.dumps(_healthy_review_routing_snapshot()), encoding="utf-8")
+    monkeypatch.setenv("LU_STATE_ROOT", str(state))
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+
+    # 1. CLI parse refuses model-less trailers (e.g. cursor/auto) before cutting a release.
+    with pytest.raises(argparse.ArgumentTypeError, match="must resolve to an author family"):
+        release_cut.x_agent_value("cursor/auto", command="cut")
+
+    public_repo = "learn-ukrainian/learn-ukrainian.github.io"
+    machinery_repo = "agentic-machinery/machinery"
+    primary = tmp_path / "machinery"
+    _init_repo(primary)
+
+    product = tmp_path / "product"
+    _init_repo(product)
+    (product / "pyproject.toml").write_text(
+        '[project]\nname = "product"\nversion = "0.1.0"\ndependencies = ["lu-machinery==0.1.119"]\n'
+        f'[tool.uv.sources]\nlu-machinery = {{ url = "https://github.com/{machinery_repo}/releases/download/v0.1.119/lu_machinery-0.1.119-py3-none-any.whl" }}\n',
+        encoding="utf-8",
+    )
+    (product / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    _git(product, "add", ".")
+    _git(product, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "initial product")
+    base_sha = _git(product, "rev-parse", "HEAD")
+    _git(product, "update-ref", "refs/remotes/origin/main", base_sha)
+
+    monkeypatch.setattr(release_cut, "_resolve_release_review_repo", lambda _s: ("public", public_repo, product))
+    monkeypatch.setattr("lu_machinery.orchestration.pr_ownership.state_path", lambda: ownership_path)
+
+    # 2. Real promote() -> _dispatch_cut_pr_review() -> start_release_pr_review() with task_root omitted:
+    #    resolver must receive --task-root and run with cwd=repo_root, and succeed for both claude and codex authors.
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "home").mkdir()
+    (work / "tmp").mkdir()
+
+    def _run_adopt_flow(*, x_agent: str, version: str, pr_num: int, commit_trailer: str | None = None):
+        _git(product, "switch", "--quiet", "main")
+        _git(product, "reset", "--hard", base_sha)
+        cut = Cut(
+            work=work, dry_run=False, machinery_remote="", product_remote="",
+            machinery_repo=machinery_repo, product_repo=public_repo,
+            host_python=Path(sys.executable), runtime_python=Path(sys.executable),
+            primary=primary, alert=False, x_agent=x_agent,
+            version=version, previous="0.1.118", baseline="0.1.118",
+            git_identity=("-c", "user.name=Release Cut", "-c", "user.email=release-cut@example.invalid"),
+        )
+        _stub_adopt_input_refresh(cut, monkeypatch)
+        cut.release_duplicate_conflicts = lambda *_a: []
+        pr_state: dict[str, object] = {}
+        resolver_invocations: list[tuple[list[str], Path]] = []
+        dispatched: list[list[str]] = []
+
+        def fake_publisher(*args):
+            if args[0] == "pr-create":
+                pr_state.update({
+                    "number": pr_num, "state": "OPEN", "isDraft": "--draft" in args,
+                    "headRefName": args[args.index("--head") + 1],
+                    "headRefOid": _git(product, "rev-parse", "HEAD"),
+                    "baseRefName": "main", "baseRefOid": base_sha,
+                    "title": args[args.index("--title") + 1],
+                    "url": f"https://github.com/{public_repo}/pull/{pr_num}",
+                    "isCrossRepository": False,
+                })
+                return f"https://github.com/{public_repo}/pull/{pr_num}\n"
+            if args[0] == "pr-ready":
+                pr_state["isDraft"] = False
+                return ""
+            return ""
+
+        real_run = cut.run
+
+        def fake_run(argv, **kwargs):
+            cmd = [str(part) for part in argv]
+            if cmd[:2] == ["git", "-C"] and ("push" in cmd or "fetch" in cmd):
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[:3] == ["gh", "api", f"repos/{machinery_repo}/releases/latest"]:
+                return subprocess.CompletedProcess(cmd, 0, f"v{version}\n", "")
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(pr_state), "")
+            if "-m" in cmd:
+                mod = cmd[cmd.index("-m") + 1]
+                if mod == "lu_machinery.review.tiers":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"tier": "high", "risk": "high", "review": "cf"}), "")
+                if mod == "lu_machinery.review.closeout_cli":
+                    state_arg = Path(cmd[cmd.index("--state-file") + 1])
+                    if "target" in cmd:
+                        target_obj = {
+                            "mode": "pr", "base_sha": base_sha, "head_sha": pr_state["headRefOid"],
+                            "changed_paths": ["pyproject.toml", "uv.lock"], "non_test_loc": 4,
+                            "clean_tree": False, "description": f"PR #{pr_num}", "base_ref_name": "main",
+                        }
+                        state_arg.write_text(json.dumps({
+                            "target": target_obj,
+                            "target_args": {"repo_root": str(product), "mode": "pr", "pr": pr_num, "base": "main"},
+                            "baseline": None, "behavior_proof": {}, "cycle_outstanding_counts": [], "findings": [],
+                        }), encoding="utf-8")
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps(target_obj), "")
+                    if "resolve-reviewer" in cmd:
+                        resolver_invocations.append((cmd, Path(kwargs["cwd"])))
+                        cli_args = [
+                            *cmd[cmd.index("lu_machinery.review.closeout_cli") + 1:],
+                            "--routing-snapshot-file", str(snapshot_path),
+                        ]
+                        out_lines: list[str] = []
+                        with monkeypatch.context() as mp:
+                            mp.setattr("builtins.print", lambda *a, **_k: out_lines.append(" ".join(str(x) for x in a)))
+                            code = closeout_cli.main(cli_args)
+                        return subprocess.CompletedProcess(cmd, code, "\n".join(out_lines), "")
+                if mod == "lu_machinery.review.record_cf_verdict" and "budget-check" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps({"admitted": True, "rounds_used": 0, "budget": 3, "final_round": False}), "",
+                    )
+                if mod == "lu_machinery.dispatch" and "dispatch" in cmd:
+                    dispatched.append(cmd)
+                    tid = cmd[cmd.index("--task-id") + 1]
+                    return subprocess.CompletedProcess(cmd, 0, f"{tid}\nnonce-{pr_num}\n", "")
+            return real_run(argv, **kwargs)
+
+        cut.publisher = fake_publisher
+        cut.run = fake_run
+        monkeypatch.setattr(cut, "_pr_head_approved", lambda *_a, **_k: False)
+        cut.open_adopt_pr(product, prepared_snapshot=None)
+        if commit_trailer is not None:
+            _git(product, "-c", "core.hooksPath=/dev/null", "commit", "--amend", "--quiet", "-m",
+                 f"chore(deps): adopt lu-machinery {version}\n\nX-Agent: {commit_trailer}")
+            new_head = _git(product, "rev-parse", "HEAD")
+            cut.adopt_head = new_head
+            pr_state["headRefOid"] = new_head
+        cut.promote("release notes\n")
+        return cut, pr_state, resolver_invocations, dispatched
+
+    # Valid literal authors (Anthropic + OpenAI) and repository-bound product task record.
+    (tasks / "prod-adopt-task.json").write_text(json.dumps({
+        "schema_version": 2, "task_id": "prod-adopt-task", "agent": "codex",
+        "model": "gpt-6.2-sol", "repository": public_repo, "status": "running",
+    }), encoding="utf-8")
+    for x_agent, version, pr_num, expected_model in (
+        ("claude/claude-opus-5-5", "0.1.120", 13895, "claude-opus-5-5"),
+        ("codex/gpt-6.2-sol", "0.1.121", 13896, "gpt-6.2-sol"),
+        ("codex/prod-adopt-task", "0.1.122", 13897, "gpt-6.2-sol"),
+    ):
+        cut, pr_state, resolver_calls, dispatched = _run_adopt_flow(
+            x_agent=x_agent, version=version, pr_num=pr_num,
+        )
+        outcome = cut.review_outcomes["adopt"]
+        assert isinstance(outcome, release_cut.ReleasePrReviewOutcome), f"{x_agent}: got {outcome}"
+        assert outcome.review_status == "dispatched"
+        assert len(resolver_calls) == 1
+        res_cmd, res_cwd = resolver_calls[0]
+        assert res_cwd == product
+        assert "--task-root" in res_cmd and res_cmd[res_cmd.index("--task-root") + 1] == str(tasks)
+        assert res_cmd[res_cmd.index("--author-model") + 1] == expected_model
+        assert len(dispatched) == 1
+        assert dispatched[0][dispatched[0].index("--review-author-model") + 1] == expected_model
+        verdict = record_cf_verdict._task_verdict({
+            "schema_version": 2, "task_id": outcome.task_id, "run_nonce": outcome.run_nonce,
+            "status": "done", "agent": outcome.reviewer_agent, "model": outcome.reviewer_model,
+            "mode": "read-only", "repository": public_repo, "pr": pr_num,
+            "review_branch": pr_state["headRefName"], "pinned_head": pr_state["headRefOid"],
+            "worktree_base_sha": pr_state["headRefOid"], "started_at": "2026-12-17T06:00:00+00:00",
+            "require_review_verdict": True, "review_mode": "cross_family", "review_profile": "infra",
+            "review_risk": outcome.risk, "review_author_model": expected_model,
+        }, _approved_structured_reply())
+        assert verdict.verdict == "APPROVED" and verdict.sha == pr_state["headRefOid"]
+
+    # 3. Conflicting, wrong-repository, and opaque-task provenance each fail closed with zero dispatches.
+    (tasks / "mach-only-task.json").write_text(json.dumps({
+        "schema_version": 2, "task_id": "mach-only-task", "agent": "claude",
+        "model": "claude-opus-5-5", "repository": machinery_repo, "status": "done",
+    }), encoding="utf-8")
+    for idx, (label, commit_trailer, expected_pattern) in enumerate((
+        ("conflicting-author", "codex/gpt-6.2-sol", r"RELEASE_REVIEW_AUTHOR_REFUSED:.*conflicts with committed PR author"),
+        ("wrong-repo-task", "claude/mach-only-task", r"RELEASE_REVIEW_AUTHOR_REFUSED:.*conflicts with commit trailer"),
+        ("opaque-task", "claude/cto-opaque-missing", r"RELEASE_REVIEW_AUTHOR_REFUSED:.*AUTHOR_UNRESOLVED"),
+    ), start=123):
+        cut, _pr_state, resolver_calls, dispatched = _run_adopt_flow(
+            x_agent="claude/claude-opus-5-5", version=f"0.1.{idx}",
+            pr_num=13900 + idx, commit_trailer=commit_trailer,
+        )
+        outcome = cut.review_outcomes["adopt"]
+        assert isinstance(outcome, str) and re.search(expected_pattern, outcome), f"{label}: {outcome}"
+        assert resolver_calls == []
+        assert dispatched == []
+
+    # 4. Same-head retry rejects a same-family in-flight task missing review_author_model, respects a valid one,
+    #    and a moved head cannot reuse the prior head's verdict.
+    _git(product, "switch", "--quiet", "main")
+    _git(product, "reset", "--hard", base_sha)
+    _git(product, "switch", "--quiet", "-c", "release/lu-machinery-0.1.126")
+    (product / "pyproject.toml").write_text("# 0.1.126\n", encoding="utf-8")
+    _git(product, "add", "pyproject.toml")
+    _git(product, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m",
+         "chore(deps): adopt lu-machinery 0.1.126\n\nX-Agent: claude/claude-opus-5-5")
+    head_1 = _git(product, "rev-parse", "HEAD")
+    same_family_tid = release_cut._release_review_task_id("public", 13901, head_1, attempt=1)
+    retry_tasks = tmp_path / "retry-tasks"
+    retry_tasks.mkdir()
+    (retry_tasks / f"{same_family_tid}.json").write_text(json.dumps({
+        "schema_version": 2, "task_id": same_family_tid, "run_nonce": "nonce-same-fam",
+        "status": "running", "agent": "claude", "model": "claude-opus-5-5",
+        "mode": "read-only", "repository": public_repo, "pr": 13901,
+        "review_branch": "release/lu-machinery-0.1.126", "pinned_head": head_1,
+        "require_review_verdict": True, "review_mode": "cross_family", "review_profile": "infra",
+    }), encoding="utf-8")
+    existing_same, _ = release_cut._existing_head_review(
+        retry_tasks, repository=public_repo, pr_number=13901, branch="release/lu-machinery-0.1.126",
+        head=head_1, review_profile="infra", risk="high", tier="high", author_model="claude-opus-5-5",
+    )
+    assert existing_same is None
+    # A valid outside-family running review on head_1 IS reused, and moving to head_2 sees no existing run.
+    (retry_tasks / f"{same_family_tid}.json").write_text(json.dumps({
+        "schema_version": 2, "task_id": same_family_tid, "run_nonce": "nonce-outside",
+        "status": "running", "agent": "codex", "model": "gpt-6.2-sol",
+        "mode": "read-only", "repository": public_repo, "pr": 13901,
+        "review_branch": "release/lu-machinery-0.1.126", "pinned_head": head_1,
+        "require_review_verdict": True, "review_mode": "cross_family", "review_profile": "infra",
+    }), encoding="utf-8")
+    existing_valid, _ = release_cut._existing_head_review(
+        retry_tasks, repository=public_repo, pr_number=13901, branch="release/lu-machinery-0.1.126",
+        head=head_1, review_profile="infra", risk="high", tier="high", author_model="claude-opus-5-5",
+    )
+    assert existing_valid is not None and existing_valid[0] == "already_in_flight"
+    (product / "pyproject.toml").write_text("# 0.1.126 amended\n", encoding="utf-8")
+    _git(product, "add", "pyproject.toml")
+    _git(product, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m",
+         "chore(deps): adopt lu-machinery 0.1.126 fix\n\nX-Agent: claude/claude-opus-5-5")
+    head_2 = _git(product, "rev-parse", "HEAD")
+    existing_moved, _ = release_cut._existing_head_review(
+        retry_tasks, repository=public_repo, pr_number=13901, branch="release/lu-machinery-0.1.126",
+        head=head_2, review_profile="infra", risk="high", tier="high", author_model="claude-opus-5-5",
+    )
+    assert existing_moved is None

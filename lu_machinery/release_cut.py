@@ -893,7 +893,8 @@ def _resolve_pr_author_model(
     head_sha: str,
     task_root: Path,
 ) -> str:
-    """Resolve the branch author model for review independence from ``--x-agent`` or committed branch facts."""
+    """Resolve and verify the branch author model from committed branch facts and optional ``--x-agent``."""
+    from lu_machinery.review.model_catalog import resolve_catalog_model_id
     from lu_machinery.review.record_cf_verdict import (
         BranchFactsError,
         RecordError,
@@ -902,16 +903,8 @@ def _resolve_pr_author_model(
         collect_branch_review_facts,
         require_resolved_branch_authors,
     )
-    from lu_machinery.review.reviewer_resolver import UNKNOWN_AUTHOR_FAMILY
+    from lu_machinery.review.reviewer_resolver import UNRESOLVED_AUTHOR_FAMILIES
 
-    if x_agent:
-        try:
-            attribution = _attribute_trailer(None, x_agent, repository=repository, task_root=task_root)
-        except RecordError as exc:
-            raise CutError(f"RELEASE_REVIEW_AUTHOR_REFUSED: {exc}") from None
-        if attribution.family == UNKNOWN_AUTHOR_FAMILY or not attribution.author_models:
-            raise CutError(f"RELEASE_REVIEW_AUTHOR_REFUSED: unresolved author model for {x_agent!r}")
-        return attribution.author_models[-1]
     try:
         exclude = authorship_exclude_sha(repo_root, base_branch=base_branch)
         facts = collect_branch_review_facts(
@@ -928,7 +921,41 @@ def _resolve_pr_author_model(
     models = [model for commit in facts.commits for model in commit.author_models if model]
     if not models:
         raise CutError("RELEASE_REVIEW_AUTHOR_REFUSED: PR commits declare no resolvable author model")
+    if x_agent:
+        try:
+            attribution = _attribute_trailer(None, x_agent, repository=repository, task_root=task_root)
+        except RecordError as exc:
+            raise CutError(f"RELEASE_REVIEW_AUTHOR_REFUSED: {exc}") from None
+        if attribution.family in UNRESOLVED_AUTHOR_FAMILIES or not attribution.author_models:
+            raise CutError(f"RELEASE_REVIEW_AUTHOR_REFUSED: unresolved author model for {x_agent!r}")
+        x_model = attribution.author_models[-1]
+        committed_families = {commit.family for commit in facts.commits if commit.family}
+        committed_canonical = {resolve_catalog_model_id(model) or model for model in models}
+        x_canonical = resolve_catalog_model_id(x_model) or x_model
+        if attribution.family not in committed_families or x_canonical not in committed_canonical:
+            committed_list = ", ".join(dict.fromkeys(models))
+            raise CutError(
+                f"RELEASE_REVIEW_AUTHOR_REFUSED: --x-agent {x_agent!r} ({x_model}) conflicts with "
+                f"committed PR author(s) {committed_list}"
+            )
+        return x_model
     return models[-1]
+
+
+def _x_agent_author_hint(x_agent: str | None, *, repository: str, task_root: Path) -> str | None:
+    """Best-effort author model hint from ``--x-agent`` for existing-run checks; never suppresses strict validation."""
+    if not x_agent:
+        return None
+    from lu_machinery.review.record_cf_verdict import RecordError, _attribute_trailer
+    from lu_machinery.review.reviewer_resolver import UNRESOLVED_AUTHOR_FAMILIES
+
+    try:
+        attribution = _attribute_trailer(None, x_agent, repository=repository, task_root=task_root)
+    except (RecordError, OSError, ValueError):
+        return None
+    if attribution.family in UNRESOLVED_AUTHOR_FAMILIES or not attribution.author_models:
+        return None
+    return attribution.author_models[-1]
 
 
 def record_release_pr_custody(
@@ -1071,7 +1098,7 @@ def x_agent_value(value: str, *, command: str) -> str:
         load_fleet_repos,
     )
     from lu_machinery.review.record_cf_verdict import RecordError, _attribute_trailer
-    from lu_machinery.review.reviewer_resolver import UNKNOWN_AUTHOR_FAMILY
+    from lu_machinery.review.reviewer_resolver import UNRESOLVED_AUTHOR_FAMILIES
 
     error = f"{value!r} must resolve to an author family for review. Use a value such as {_X_AGENT_EXAMPLE}."
     try:
@@ -1087,7 +1114,7 @@ def x_agent_value(value: str, *, command: str) -> str:
             destinations.append(configured_github_slug() or repos[default_repo_key(repos)].github)
         for repository in destinations:
             attribution = _attribute_trailer(None, value, repository=repository, task_root=task_root)
-            if attribution.family == UNKNOWN_AUTHOR_FAMILY:
+            if attribution.family in UNRESOLVED_AUTHOR_FAMILIES or not attribution.author_models:
                 raise argparse.ArgumentTypeError(f"{error} Unresolved in {repository}.")
     except (FleetRepoError, MachineryConfigError, OSError, RecordError) as exc:
         raise argparse.ArgumentTypeError(f"{error} {exc}") from exc
@@ -3288,6 +3315,7 @@ class Cut:
             resolved_task_root = task_root or tasks_dir()
         except (OSError, RuntimeError, ValueError) as exc:
             raise CutError(f"RELEASE_REVIEW_STATE_REFUSED: {exc}") from None
+        author_hint = _x_agent_author_hint(self.x_agent or None, repository=repository, task_root=resolved_task_root)
         existing, prior_attempts = _existing_head_review(
             resolved_task_root,
             repository=repository,
@@ -3297,6 +3325,7 @@ class Cut:
             review_profile=review_profile,
             risk=risk,
             tier=tier,
+            author_model=author_hint,
             comments=verdict_comments,
             login=verdict_login,
         )
@@ -3429,15 +3458,14 @@ class Cut:
             "--review-profile", review_profile,
             "--domain", review_profile,
             "--risk", dispatch_risk,
+            "--task-root", resolved_task_root,
         ]
-        if task_root is not None:
-            resolver_args.extend(["--task-root", resolved_task_root])
         resolver_argv, resolver_env = self._module_invocation(
             "lu_machinery.review.closeout_cli", *resolver_args,
         )
         resolver_proc = self.run(
             resolver_argv,
-            cwd=self.primary,
+            cwd=repo_root,
             env=resolver_env,
             timeout=120,
             check=False,
@@ -3452,10 +3480,12 @@ class Cut:
             or resolved.get("fail_closed_reason")
             or not isinstance(resolved.get("selected"), dict)
         ):
+            reason_code = _opt_str(resolved.get("reason_code")) if isinstance(resolved, dict) else None
             reason_text = (
                 resolved.get("fail_closed_reason") if isinstance(resolved, dict) else None
             ) or (resolver_proc.stderr or resolver_proc.stdout).strip()[:200]
-            raise CutError(f"RELEASE_REVIEW_RESOLVER_REFUSED: {reason_text}")
+            code_prefix = f"{reason_code}: " if reason_code and reason_code not in str(reason_text) else ""
+            raise CutError(f"RELEASE_REVIEW_RESOLVER_REFUSED: {code_prefix}{reason_text}")
         selected = resolved["selected"]
         reviewer_flags = _parse_reviewer_invocation(str(selected.get("invocation") or ""))
         raw_resolved_risk = _opt_str(resolved.get("resolved_risk"))
