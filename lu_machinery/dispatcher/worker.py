@@ -3223,6 +3223,8 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             count = _verified_sources_count(boundary)
         else:
             count = parsed.sources_mcp_call_count
+            if type(count) is int and count >= 0:
+                record["sources_mcp_call_count"] = count
         if any(f["server"] == "sources" for f in parsed.mcp_failures):
             run.fail("placement_sources_client_failed")
             return

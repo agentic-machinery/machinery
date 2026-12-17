@@ -778,6 +778,51 @@ def test_placed_writer_cannot_publish_after_denied_initialization(world, local_o
     assert len(protocol_server.calls) == 1 and not world.messages and not Path(record["result_file"]).exists()
 
 
+@pytest.mark.parametrize("completed", [2, 0])
+def test_placed_writer_settles_with_the_client_count_used_for_admission(
+    world, local_origin, protocol_server, sources_product, tmp_path, monkeypatch, completed,
+):
+    """A placed writer lost its verified count at settlement. A successful probe alone counts for zero."""
+    world.enable(("codex:workspace-write",))
+    world.hands.capabilities["sources_available"] = True
+    world.hands.expect_sources = True
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", scratch)
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    monkeypatch.setattr(git, "_require_public_push", lambda *_: None)  # disposable local origin
+    original = subprocess.Popen
+
+    def provider(argv, **kwargs):
+        if argv[:1] != [sys.executable]:
+            return original(argv, **kwargs)
+        cwd = kwargs["cwd"]
+        (cwd / "placed.txt").write_text("placed change")
+        run_git(cwd, "add", "placed.txt")
+        run_git(cwd, "-c", "user.name=Peer", "-c", "user.email=peer@example.invalid", "commit", "-q", "-m",
+                f"Placed change\n\nX-Agent: codex/{TASK}")
+        Path(argv[1]).write_text("Placed write complete.")
+        for i in range(completed):
+            item = {"type": "mcp_tool_call", "id": str(i), "server": "sources", "tool": "verify_word", "status": "completed"}
+            kwargs["stdout"].write((json.dumps({"type": "item.completed", "item": item}) + "\n").encode())
+        kwargs["stdout"].write(b'{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":3}}\n')
+        return SimpleNamespace(returncode=0)
+
+    world.hands.write = provider
+    code, output = world.dispatch("--mode", "workspace-write", "--research-task-family", "ukrainian-authoring",
+                                  "--base", "origin/main", "--server", PEER, "--owned-path", "placed.txt")
+    assert code == 0, output.err
+    record = world.supervise()
+    assert [request["method"] for _, request in protocol_server.calls] == [
+        "initialize", "notifications/initialized", "tools/list"]
+    if completed:
+        assert record["status"] == "done", record["error"]
+    else:
+        assert (record["status"], record["error"]) == ("failed", "placement_sources_read_unproven")
+        assert not Path(record["result_file"]).exists()
+    assert record["sources_mcp_call_count"] == completed
+
+
 def test_placed_client_startup_failure_overrides_apparent_tool_success(world, protocol_server):
     """Success on another connection cannot clear the provider's recorded startup failure."""
     world.enable()
