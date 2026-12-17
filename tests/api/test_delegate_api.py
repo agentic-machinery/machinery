@@ -1585,3 +1585,53 @@ def test_history_refresh_fleet_catalog_reads_are_constant_not_per_task(tmp_path,
 
     assert counts[("trusted_snapshot", 10)] == counts[("trusted_snapshot", 60)]
     assert counts[("public_recent", 10)] == counts[("public_recent", 60)]
+
+
+def test_coordinator_task_liveness_and_inventory_events_root_and_malformed_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: B-01/B-02/A-COLLECTOR-STATUS-TYPE — remote liveness called dead, wrong events path, or TypeError on unhashable status."""
+    from lu_machinery.api import snapshot_collector
+    from lu_machinery.api.monitor_context import fixture_context
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+    from lu_machinery.orchestration import dead_worker_state, dispatch_admission
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda rec, **_kw: False if rec.get("pid") == 999 else True if rec.get("pid") == 111 else None)
+    assert delegate_router._coordinator_task_liveness({"status": "running", "pid": 999}, now=now) == "dead"
+    assert delegate_router._coordinator_task_liveness({"status": "running", "pid": 111}, now=now) == "alive"
+    assert delegate_router._coordinator_task_liveness({"status": "running", "pid": 999, "placement": {"server": "remote-worker"}}, now=now) == "unknown"
+    assert delegate_router._coordinator_task_liveness({"status": "running", "pid": 555}, now=now) == "unknown"
+    monkeypatch.setattr(dispatch_admission, "is_orphaned_pidless_record", lambda rec: rec.get("task_id") == "orph")
+    assert delegate_router._coordinator_task_liveness({"task_id": "orph", "status": "spawning"}, now=now) == "dead"
+
+    pub_repo = "synth-org/synth-pub"
+    catalog = {"pub": FleetRepo("pub", pub_repo, "pub", "public-pub", visibility="public")}
+    monkeypatch.setattr(delegate_router, "_fleet_catalog", lambda: catalog)
+    batch_dir = tmp_path / "batch_state"
+    tasks_dir = batch_dir / "tasks"
+    tasks_dir.mkdir(parents=True)
+    ctx = fixture_context(tmp_path).with_roots(batch_state_dir=batch_dir)
+
+    # Absent tasks_dir fails closed with records=None.
+    missing_ctx = fixture_context(tmp_path).with_roots(batch_state_dir=tmp_path / "missing_batch")
+    missing_inv = delegate_router._collect_coordinator_inventory(missing_ctx)
+    assert missing_inv["records"] is None and missing_inv["incomplete"] is True
+
+    # Write one valid split delivery + one malformed-status task.
+    merged_at = now.isoformat().replace("+00:00", "Z")
+    (tasks_dir / "good.json").write_text(json.dumps({
+        "schema_version": 2, "task_id": "good", "run_nonce": "n1", "status": "done", "mode": "workspace-write",
+        "repository": pub_repo, "delivery_pr": f"{pub_repo}#7", "delivery_prs": [f"{pub_repo}#7"],
+        "delivery_merge_sha": "a" * 40, "delivery_merged_at": merged_at, "delivery_pr_merged_at": {f"{pub_repo}#7": merged_at},
+    }))
+    (tasks_dir / "bad.json").write_text(json.dumps({"schema_version": 2, "task_id": "bad", "run_nonce": "n2", "status": ["running"], "repository": pub_repo}))
+
+    # Both CollectorTaskBatch and direct scan handle malformed status without TypeError and preserve delivery_pr_merged_at.
+    with CollectorTaskBatch(CollectorTaskIndex(tasks_dir, snapshot_collector._project_task)).use():
+        inv_batch = delegate_router._collect_coordinator_inventory(ctx)
+    inv_direct = delegate_router._collect_coordinator_inventory(ctx)
+    for inv in (inv_batch, inv_direct):
+        assert inv["incomplete"] is True and inv["unreadable"] == 1
+        assert len(inv["records"]) == 1 and inv["records"][0]["delivery_pr_merged_at"] == {f"{pub_repo}#7": merged_at}

@@ -45,6 +45,7 @@ _PAGE_READ_URLS: tuple[str, ...] = (
     "/api/ops/v1/alerts",
     "/api/ops/v1/disk",
     "/api/session-streams/v1/coordinators",
+    "/api/session-streams/v1/coordinators/cto",
     "/api/state/owner-waits/v1?view=monitor",
     "/api/fleet/seats",
     "/api/fleet/deliveries",
@@ -108,7 +109,10 @@ def test_page_reads_perform_zero_scans_or_subprocesses_in_snapshot_mode(
     now = time.time()
     vis_digest = seed_public_proof(writer, now)
     for spec in SNAPSHOT_SPECS:
-        body = json.dumps({"status": "ok", "key": spec.key, "total": 0, "tasks": []}).encode("utf-8")
+        payload: dict[str, Any] = {"status": "ok", "key": spec.key, "total": 0, "tasks": []}
+        if spec.key == "coordinators:details:trusted":
+            payload = {"schema_version": "coordinator-details.v1", "details": {"cto": {"schema_version": "coordinator-detail.v1", "coordinator": {"id": "cto", "name": "CTO"}}}, "aliases": {}}
+        body = json.dumps(payload).encode("utf-8")
         writer.write_snapshot(
             key=spec.key,
             status_code=200,
@@ -498,4 +502,90 @@ def test_snapshot_schema_v2_rejects_pre_upgrade_renders_and_serves_fresh_candida
         assert recent_new.status_code == 200 and recent_new.headers.get("X-Snapshot-Source") == "store"
         assert [row["task_id"] for row in recent_new.json()["tasks"]] == ["pub-task"]
         assert "priv-task" not in recent_new.text and "_vis" not in recent_new.text
+    state_helpers.cache_invalidate()
+
+
+def test_snapshot_upgrade_rejects_historical_v2_public_coordinators_and_recovers_fresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: B-03/A-SNAPSHOT-HISTORICAL-SEED — pre-upgrade schema_version=2 public coordinator snapshot leaks legacy fields after upgrade."""
+    import asyncio
+
+    from lu_machinery.api import delegate_router, git_hygiene_router, session_streams_router
+    from lu_machinery.api.snapshot_collector import SnapshotCollector
+    from lu_machinery.api.snapshot_store import _VISIBILITY_KEY, SNAPSHOT_SPECS_BY_KEY, VisibilityProof
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
+
+    state_helpers.cache_invalidate()
+    synth_pub = "synth-org/synth-pub"
+    catalog = {"synth": FleetRepo("synth", synth_pub, "synth", "public-synth", visibility="public")}
+    monkeypatch.setattr(delegate_router, "load_fleet_repos", lambda: catalog)
+    monkeypatch.setattr(git_hygiene_router, "load_fleet_repos", lambda: catalog)
+    monkeypatch.setattr(git_hygiene_router, "_UNKNOWN_SINCE", {})
+    monkeypatch.setattr(session_streams_router, "load_fleet_repos", lambda: catalog)
+    monkeypatch.setattr("lu_machinery.api.snapshot_store.load_fleet_repos", lambda: catalog)
+
+    ctx = fixture_context(tmp_path)
+    (ctx.roots.batch_state_dir / "tasks").mkdir(parents=True)
+    monkeypatch.setattr(session_streams_router, "_coordinator_roster", lambda: {"epic:1": {"name": "Stream", "repository": "synth", "stream_ids": ["epic:1"]}})
+    monkeypatch.setattr(session_streams_router, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(session_streams_router, "_store", lambda _c: SimpleNamespace(list_remote_projections=list))
+    monkeypatch.setattr(session_streams_router, "_seat_streams", lambda _s, _c: {"cto": "epic:99"})
+    monkeypatch.setattr(session_streams_router, "stored_owner_waits", lambda _c: {"availability": "available", "items": []})
+
+    # Seed literal historical schema_version=2 snapshots from merged Foundation A (before two-field public coordinators).
+    now = time.time()
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    proof = VisibilityProof(registry=frozenset({("synth", synth_pub)}), confirmed=frozenset({("synth", synth_pub)}), observed_at=now)
+    writer.write_snapshot(key=_VISIBILITY_KEY, status_code=200, content_type="text/plain", body=proof.digest.encode("utf-8"), collected_at=now, observed_at=now, stale_after_s=210.0, schema_version=2)
+    writer.write_snapshot(
+        key="coordinators:public", status_code=200, content_type="application/json",
+        body=json.dumps({"schema_version": "coordinator-status.v1", "coordinators": [{"name": "Stream", "state": "running", "last_report_at": "2026-12-16T00:00:00Z", "workers": [{"agent": "codex"}], "attention": True}]}).encode("utf-8"),
+        collected_at=now, observed_at=now, stale_after_s=210.0, headers={"Cache-Control": "no-store"},
+        visibility_digest=proof.digest, visibility_observed_at=now, schema_version=2,
+    )
+    writer.write_snapshot(
+        key="coordinators:trusted", status_code=200, content_type="application/json",
+        body=json.dumps({"schema_version": "coordinator-status.v1", "coordinators": [{"name": "Stream", "state": "missing"}]}).encode("utf-8"),
+        collected_at=now, observed_at=now, stale_after_s=150.0, headers={"Cache-Control": "no-store"}, schema_version=2,
+    )
+    writer.close()
+
+    # Pre-upgrade v2 snapshots must fail closed (503) and never serve legacy public fields.
+    app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("192.0.2.10", 50000)) as pub_client:
+        stale_pub = pub_client.get("/api/session-streams/v1/coordinators")
+        assert stale_pub.status_code == 503
+        assert "last_report_at" not in stale_pub.text and "workers" not in stale_pub.text
+
+    # Normal fresh recovery via real SnapshotCollector.run_once().
+    monkeypatch.setattr(git_hygiene_router.github_client, "run", lambda *_a, **_k: SimpleNamespace(returncode=0, stdout=json.dumps({"data": {"r0": {"nameWithOwner": synth_pub, "isPrivate": False, "pullRequests": {"totalCount": 0, "nodes": []}}}}), stderr=""))
+
+    async def _noop() -> None:
+        return None
+
+    specs = [
+        SNAPSHOT_SPECS_BY_KEY["git:pull-requests"],
+        SNAPSHOT_SPECS_BY_KEY["coordinators:trusted"],
+        SNAPSHOT_SPECS_BY_KEY["coordinators:details:trusted"],
+        SNAPSHOT_SPECS_BY_KEY["coordinators:public"],
+    ]
+    collector = SnapshotCollector(ctx, specs=specs, include_metrics=False)
+    monkeypatch.setattr(collector, "_run_repo_leftovers_refresh", _noop)
+    monkeypatch.setattr(collector, "_run_host_load_sample", _noop)
+    assert asyncio.run(collector.run_once()) == {s.key: True for s in specs}
+    collector.close()
+
+    with (
+        TestClient(app, base_url="http://127.0.0.1:8765", client=("192.0.2.10", 50000)) as pub_client,
+        TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as trusted_client,
+    ):
+        fresh_pub = pub_client.get("/api/session-streams/v1/coordinators")
+        assert fresh_pub.status_code == 200 and fresh_pub.headers.get("X-Snapshot-Source") == "store"
+        assert fresh_pub.json()["coordinators"] == [{"name": "CTO", "state": "resting"}, {"name": "Stream", "state": "resting"}]
+        assert pub_client.get("/api/session-streams/v1/coordinators/epic:1").status_code == 403
+        fresh_trusted = trusted_client.get("/api/session-streams/v1/coordinators/epic:1")
+        assert fresh_trusted.status_code == 200 and fresh_trusted.headers.get("X-Snapshot-Source") == "store"
+        assert fresh_trusted.json()["coordinator"]["roster_state"] == "resting"
     state_helpers.cache_invalidate()

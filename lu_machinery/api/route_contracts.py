@@ -153,7 +153,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/session-streams/v1/coordinators",
         "exact",
         "http",
-        "Read-only coordinator roster with current work, worker states, reports and public links.",
+        "Read-only coordinator roster: goal, team, 24h results and waits for trusted callers; name and live/resting state only publicly.",
         "Issue-stream registry, session leases, delegate records, Fleet status reports and the stored pull-request projection.",
         "Reads a current lease, a fresh active-task snapshot and the latest valid report for its exact turn. "
         "Freshness headers reflect the active-task snapshot. Incomplete public PR reads are marked as such. "
@@ -164,6 +164,13 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "keep",
         response_schema_version="coordinator-status.v1",
     ),
+    RouteContract("/api/session-streams/v1/coordinators/{coordinator_id}", "exact", "http",
+                  "Trusted Monitor detail for one coordinator ('cto' or 'epic:<N>'): goal, live team, 24h results and waits.",
+                  "Stored coordinator inventory, leases, Fleet status reports, owner waits and pull-request projection.",
+                  "Loopback-only (body-read guard), served from stored snapshots without per-request task scans; 400/404/403.",
+                  ("operators", "agents"), "Detail view paired with /api/session-streams/v1/coordinators.",
+                  "medium if incomplete history or unknown liveness is treated as complete or dead", "keep",
+                  response_schema_version="coordinator-detail.v1"),
     RouteContract(
         "/api/session-streams",
         "prefix",

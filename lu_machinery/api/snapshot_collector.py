@@ -130,9 +130,11 @@ _TASK_FIELDS = (
     "duration_s", "returncode", "run_nonce", "cli_version", "substitution", "requested_selector",
     "observed_model", "observed_model_source", "observed_model_provenance", "identity_state", "model_identity",
     "head_sha", "remote_head_sha", "push_state", "commits_ahead", "worktree_dirty_on_exit", "delivery_pr",
+    "delivery_prs", "delivery_merge_sha", "delivery_merged_at", "delivery_pr_merged_at",
     "worktree_branch", "publish_branch", "worktree_path",
     "repo", "repository", "repository_id", "ticket", "ticket_source_private", "data_class", "mode", "provider",
     "claude_account", "codex_account", "agy_account", "claude_account_source", "parent_task_id",
+    "parent_run_nonce", "parent_stream", "initiator", "provider_session_id",
     "research_role", "requested_task_id", "never_started_reason", "refusal_reason", "provider_terminal_failure",
     "provider_terminal_status", "provider_terminal_error_code", "provider_terminal_error", "error", "stderr_excerpt",
     "resolved_model", "resolved_model_known", "review_language_lane", "language_lane", "research_task_family",
@@ -168,6 +170,9 @@ def _project_task(record: dict[str, Any]) -> dict[str, Any]:
         value = record.get(key)
         if isinstance(value, dict):
             result[key] = {field: value[field] for field in fields if field in value}
+    if "orchestrator" in record:
+        orch = record["orchestrator"]
+        result["orchestrator"] = {"stream": orch.get("stream")} if isinstance(orch, dict) else None
     agent = record.get("agent")
     pools = CREDIT_POOL_ACCOUNTS.get(agent, {}) if isinstance(agent, str) else {}
     account = record.get(f"{agent}_account") if pools else None
@@ -619,6 +624,12 @@ class SnapshotCollector:
 
                 jobs.append(("prep:routing-budget:acp", _warm_rb_acp, 45.0))
         elif wave == 3:
+            if any(k.startswith("coordinators:") for k in keys):
+                for name, snap, timeout in (("prep:delegate:active", delegate_router.active_snapshot(self.ctx), 20.0), ("prep:delegate:recent", delegate_router.recent_snapshot(self.ctx), 30.0)):
+                    if snap.read_stored(wake=False) is None:
+                        jobs.append((name, snap.refresh, timeout))
+                if any(k in {"coordinators:trusted", "coordinators:details:trusted"} for k in keys):
+                    jobs.append(("prep:owner-waits", lambda: journal_router.warm_owner_waits(self.ctx), 20.0))
             if any(k.startswith("model-stats:planning") for k in keys):
                 jobs.append(("prep:planning", self._prep_planning, 30.0))
             if any(k.startswith("milestones:") for k in keys):
@@ -936,7 +947,7 @@ class SnapshotCollector:
                 self._in_flight.discard(spec.key)
                 return False
 
-            if unavailable and self.writer.has_good_snapshot(spec.key):
+            if unavailable and spec.key != "coordinators:public" and self.writer.has_good_snapshot(spec.key):
                 # Never overwrite a good snapshot with a transient failure; let it age honestly.
                 self._record_status_safe(
                     key=spec.key, attempt_at=started_epoch, state="error",
@@ -950,7 +961,7 @@ class SnapshotCollector:
             collected_at = started_epoch
             if spec.key.startswith((
                 "delegate:", "fleet:workers", "runtime:routing", "routing-budget:", "ai-accounts:",
-                "worktrees", "git:pull-requests", "orient:", "monitor:brief:",
+                "worktrees", "git:pull-requests", "orient:", "monitor:brief:", "coordinators:",
             )):
                 collected_at = self._task_observed_at(started_epoch)
             if loaded_at is None and _event_window(spec.key):
