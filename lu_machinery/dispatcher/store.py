@@ -503,6 +503,17 @@ def _write(path: Path, record: dict, exclusive: bool = False, *, grant: dict | N
                 raise TaskRecordError("TASK_RECORD_REPLACED: run nonce mismatch")
             if "owned_path_grants" in current:
                 record["owned_path_grants"] = current["owned_path_grants"]
+            if (cur_dc := current.get("data_class")) is not None and (
+                record.get("data_class") is None
+                or (str(cur_dc).startswith("private-") and not str(record["data_class"]).startswith("private-"))
+            ):
+                record["data_class"] = cur_dc
+            if isinstance(current.get("task_inputs"), list):
+                merged = list(record["task_inputs"]) if isinstance(record.get("task_inputs"), list) else []
+                seen = {(r.get("source_task_id"), r.get("source_run_nonce")) for r in merged if isinstance(r, dict)}
+                merged.extend(r for r in current["task_inputs"]
+                              if not isinstance(r, dict) or (r.get("source_task_id"), r.get("source_run_nonce")) not in seen)
+                record["task_inputs"] = merged
             if HANDOFF_RECEIPT_KEY in current:
                 # Written once by the turn itself (record_handoff_receipt); no stale copy drops it.
                 record[HANDOFF_RECEIPT_KEY] = current[HANDOFF_RECEIPT_KEY]

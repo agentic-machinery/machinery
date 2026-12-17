@@ -1217,73 +1217,97 @@ def _full_host_bindings() -> set[Path]:
     return {configured.resolve(), host_context.DEFAULT_PATH.resolve()}
 
 
-def _bind_one(index: int, raw: str, root: Path, home: Path) -> dict:
+def read_validated_input(
+    raw: str | Path,
+    *,
+    repo_root: Path | None,
+    home: Path | None = None,
+    refusal_prefix: str = "agy_input_refused",
+) -> tuple[Path, bytes, str]:
+    """Validate and read one regular, single-link, size-bounded input file outside credentials and checkout.
+
+    Returns ``(resolved_path, raw_bytes, sha256_hex)`` or raises ``ValueError`` prefixed with ``refusal_prefix``.
+    """
+    resolved_home = Path.home().resolve() if home is None else home
+    resolved_root = None if repo_root is None else repo_root.resolve()
     candidate = Path(raw).expanduser()
     if not candidate.is_absolute():
         candidate = Path.cwd() / candidate
     candidate = Path(os.path.abspath(candidate))
     if candidate.is_symlink():
-        raise ValueError("agy_input_refused: symlink")
+        raise ValueError(f"{refusal_prefix}: symlink")
     try:
         descriptor = os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
-            raise ValueError("agy_input_refused: symlink") from exc
-        raise ValueError("agy_input_refused: not a readable regular file") from exc
+            raise ValueError(f"{refusal_prefix}: symlink") from exc
+        raise ValueError(f"{refusal_prefix}: not a readable regular file") from exc
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
-            raise ValueError("agy_input_refused: not a regular file")
+            raise ValueError(f"{refusal_prefix}: not a regular file")
         if info.st_nlink > 1:
-            raise ValueError("agy_input_refused: hard link")
+            raise ValueError(f"{refusal_prefix}: hard link")
         try:
             resolved = candidate.resolve(strict=True)
         except OSError as exc:
-            raise ValueError("agy_input_refused: not a readable regular file") from exc
+            raise ValueError(f"{refusal_prefix}: not a readable regular file") from exc
         if resolved != candidate:
-            raise ValueError("agy_input_refused: symlink")
+            raise ValueError(f"{refusal_prefix}: symlink")
         if resolved in _full_host_bindings():
-            raise ValueError("agy_input_refused: host binding is private")
+            raise ValueError(f"{refusal_prefix}: host binding is private")
         if info.st_size > MAX_INPUT_BYTES:
-            raise ValueError(f"agy_input_refused: larger than {MAX_INPUT_BYTES} bytes")
-        if _under_credential(resolved, home):
-            raise ValueError("agy_input_refused: path is under a credential directory")
-        if resolved == root or resolved.is_relative_to(root):
-            raise ValueError("agy_input_refused: path is inside the primary checkout")
+            raise ValueError(f"{refusal_prefix}: larger than {MAX_INPUT_BYTES} bytes")
+        if _under_credential(resolved, resolved_home):
+            raise ValueError(f"{refusal_prefix}: path is under a credential directory")
+        if resolved_root is not None and (resolved == resolved_root or resolved.is_relative_to(resolved_root)):
+            raise ValueError(f"{refusal_prefix}: path is inside the primary checkout")
         # The policy checks name `resolved`. The bytes come from the descriptor. Refuse when
         # those are not the same file, which a parent-directory swap between the two can cause.
         try:
             checked = os.stat(resolved)
         except OSError as exc:
-            raise ValueError("agy_input_refused: not a readable regular file") from exc
+            raise ValueError(f"{refusal_prefix}: not a readable regular file") from exc
         if (checked.st_dev, checked.st_ino) != (info.st_dev, info.st_ino):
-            raise ValueError("agy_input_refused: path changed before read")
+            raise ValueError(f"{refusal_prefix}: path changed before read")
         # `stat` looks the caller's path up again, so a later parent swap can make it
         # name the descriptor's file while `resolved` still names a different path.
         # The descriptor's own kernel path is the file the bytes come from.
         try:
             linked = os.readlink(f"/proc/self/fd/{descriptor}")
         except OSError as exc:
-            raise ValueError("agy_input_refused: not a readable regular file") from exc
+            raise ValueError(f"{refusal_prefix}: not a readable regular file") from exc
         fd_path = Path(linked)
         if not fd_path.is_absolute() or linked.endswith(" (deleted)"):
-            raise ValueError("agy_input_refused: path changed before read")
-        if _under_credential(fd_path, home):
-            raise ValueError("agy_input_refused: path is under a credential directory")
-        if fd_path == root or fd_path.is_relative_to(root):
-            raise ValueError("agy_input_refused: path is inside the primary checkout")
+            raise ValueError(f"{refusal_prefix}: path changed before read")
+        if _under_credential(fd_path, resolved_home):
+            raise ValueError(f"{refusal_prefix}: path is under a credential directory")
+        if resolved_root is not None and (fd_path == resolved_root or fd_path.is_relative_to(resolved_root)):
+            raise ValueError(f"{refusal_prefix}: path is inside the primary checkout")
         if fd_path != resolved:
-            raise ValueError("agy_input_refused: path changed before read")
-        data = _read_exact(descriptor, info.st_size)
+            raise ValueError(f"{refusal_prefix}: path changed before read")
+        try:
+            data = _read_exact(descriptor, info.st_size)
+        except ValueError as exc:
+            if refusal_prefix != "agy_input_refused" and str(exc).startswith("agy_input_refused:"):
+                raise ValueError(f"{refusal_prefix}:{str(exc).partition(':')[2]}") from exc
+            raise
         if os.fstat(descriptor).st_nlink > 1:
-            raise ValueError("agy_input_refused: hard link")
+            raise ValueError(f"{refusal_prefix}: hard link")
     finally:
         os.close(descriptor)
     if len(data) > MAX_INPUT_BYTES:
-        raise ValueError("agy_input_refused: not a readable regular file")
+        raise ValueError(f"{refusal_prefix}: not a readable regular file")
+    return resolved, data, hashlib.sha256(data).hexdigest()
+
+
+def _bind_one(index: int, raw: str, root: Path, home: Path) -> dict:
+    resolved, data, digest = read_validated_input(
+        raw, repo_root=root, home=home, refusal_prefix="agy_input_refused",
+    )
     return {
         "bytes": len(data), "data": data, "index": index, "mount": f"{INPUT_MOUNT}/{index}",
-        "path": str(resolved), "sha256": hashlib.sha256(data).hexdigest(),
+        "path": str(resolved), "sha256": digest,
     }
 
 

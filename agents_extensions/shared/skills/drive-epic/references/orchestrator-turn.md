@@ -59,10 +59,32 @@ are in `lu_machinery/config/coordinator_reporting.yaml`.
 
 ## What a turn may and may not do
 
-- May: dispatch workers (each owns its chain, rules core P1) and write one `lu-driver-state`
-  handoff note for its lane.
+- May: dispatch workers (each owns its chain, rules core P1), stage sealed results of its own
+  finished children into its own or its children's `.inputs` folders, and write one
+  `lu-driver-state` handoff note for its lane.
 - May not: change the product. `done` requires the turn's tree clean and still at its start commit.
   A merged PR never stands in.
+
+## Hand sealed task results by name
+
+Use the dispatcher's own staging commands instead of copying files between task folders:
+
+```bash
+.venv/bin/python -m lu_machinery.dispatch stage-result <child-task-id> --run-nonce <nonce> \
+  --to "$LEARN_UKRAINIAN_DISPATCH_TASK_ID"
+.venv/bin/python -m lu_machinery.dispatch dispatch --agent <agent> --model <model> \
+  --input-from-task <child-task-id>:<nonce> --prompt-file <brief.md> --worktree
+```
+
+- `stage-result` checks the source task record's `done` status, run nonce and `result_sha256`,
+  and writes a read-only (`0400`) copy at
+  `$LU_TASKS_DIR/<target-task-id>.inputs/<source-task-id>.<nonce>.result`. A coordinator may do
+  this for its own children (into itself or another live child it started); the CTO seat for any
+  finished task. Repeating the same call leaves the file unchanged and succeeds.
+- `--input-from-task <task-id>:<run-nonce>` (repeatable) stages the same digest-checked result
+  into the new task's `.inputs` folder before launch and lists the path in the prompt. It applies
+  to new orchestrator turns and read-only or write dispatches alike (except isolated review
+  attempts, Muse and Savant).
 
 ## Handoff receipt and outcomes
 

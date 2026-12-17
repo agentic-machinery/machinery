@@ -24,7 +24,7 @@ _EXECUTION_MODULES = {
     name: f"lu_machinery.dispatcher.{name}"
     for name in (
         "admission", "agy_sandbox", "checks", "git", "headroom", "host_admission", "ownership", "pool_selector",
-        "providers", "review_attempt", "runtime_context", "scope", "store", "worker",
+        "providers", "review_attempt", "runtime_context", "scope", "store", "task_inputs", "worker",
     )
 } | {"cto_safe_mode": "lu_machinery.cto_safe_mode"}
 
@@ -35,6 +35,7 @@ _SPARSE_EXCLUDE_DEFAULT = (
     "registry/lexicon/source-inventory-review-decisions", "registry/projects", "site/src/content", "site/src/data", "wiki",
 )  # git.SPARSE_EXCLUDE_DEFAULT, sorted
 _HANDOFF_RECEIPT_SCHEMA = "lu.dispatch.orchestrator-handoff-receipt.v1"  # store.HANDOFF_RECEIPT_SCHEMA
+_STAGED_RESULT_SCHEMA = "lu.dispatch.staged-task-result.v1"  # task_inputs.SCHEMA
 _REVIEW_ACCESS = ("isolated", "full")  # types.ReviewAccess
 _SILENCE_TIMEOUT_S = 3600  # watchdog.DEFAULT_SILENCE_TIMEOUT_S
 _INITIAL_RESPONSE_TIMEOUT_S = 600  # watchdog.DEFAULT_INITIAL_RESPONSE_TIMEOUT_S
@@ -242,6 +243,14 @@ def build_parser() -> argparse.ArgumentParser:
              "checkout, paths changed before read, invalid input records, and missing "
              "digests or digests changed before start.",
     )
+    # Absent unless given (SUPPRESS), so every other dispatch's advisory binding stays unchanged.
+    dispatch.add_argument(
+        "--input-from-task", action="append", default=argparse.SUPPRESS, metavar="TASK_ID:RUN_NONCE",
+        help="Finished task result to stage read-only in this task's .inputs folder, "
+             "e.g. child-1:0123abcd...; verified against the source task record's digest "
+             "(repeatable, at most 8 inputs total, each at most 8 MiB; requires the CTO seat "
+             "or the source task's running starter; default: none).",
+    )
     dispatch.add_argument(
         "--read-path", action="append", metavar="PATH", default=argparse.SUPPRESS,
         help="Repository file or directory, e.g. lu_machinery/config, that a public Savant run's read-only tools "
@@ -318,6 +327,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     for flag in ("owned-path", "research-owned-path"):
         dispatch.add_argument(f"--{flag}", action="append", default=[], help="Path label (repeatable; default: empty)")
+    stage = subs.add_parser(
+        "stage-result",
+        help="Stage a finished task's sealed result into a running task's .inputs folder",
+        description="Stage one finished task's sealed result read-only into a running task's .inputs folder.\n"
+        "A coordinator may stage results of its own children; the CTO seat may stage any finished task.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"Examples:\n  .venv/bin/python {_DISPATCH} stage-result child-42 --run-nonce NONCE "
+        "--to \"$LEARN_UKRAINIAN_DISPATCH_TASK_ID\"\n"
+        f"  .venv/bin/python {_DISPATCH} stage-result child-42 --run-nonce NONCE --to turn-1\n"
+        f"Outputs: JSON receipt (schema {_STAGED_RESULT_SCHEMA}) with status (staged or unchanged),\n"
+        "  source and target task identities, relative_path, path, bytes and sha256.\n"
+        "Side effects: writes a read-only (0400) copy inside <live-task-id>.inputs/; repeating the same\n"
+        "  call leaves the file unchanged and succeeds.\n"
+        "Exit codes: 0 staged or unchanged; 2 invalid or refused request (wrong nonce, digest mismatch,\n"
+        "  unfinished source, unauthorized caller, unsupported/unmounted target, or input-limit violation).\n"
+        "Related: dispatch --input-from-task; docs/runbooks/write-worker-boundary.md.",
+    )
+    stage.add_argument("task_id", help="Finished source task ID, e.g. child-42")
+    stage.add_argument("--run-nonce", required=True, help="Exact run nonce of the finished source task")
+    stage.add_argument("--to", dest="target_task_id", required=True, metavar="LIVE_TASK_ID",
+                       help="Running destination task ID whose .inputs folder receives the result, e.g. turn-42")
+    stage.add_argument("--initiator", default=None,
+                       help="Optional CTO caller label when SESSION_SEAT is unset, e.g. claude-cto "
+                            "(default: none; ignored inside dispatched tasks)")
     grant = subs.add_parser(
         "grant-paths", help="Grant exact additional owned paths to a running task",
         description="Append an attributable owned-path grant to a running write task.\n"
@@ -909,6 +942,22 @@ def _dispatch(args) -> int:
         from lu_machinery.dispatcher.agy_sandbox import bind_inputs
 
         bound_inputs = bind_inputs(args.input, repo_root=git.resolve_repo(args.repo)[0])
+    raw_task_inputs = getattr(args, "input_from_task", [])
+    verified_task_inputs = []
+    has_private_task_input = False
+    if raw_task_inputs:
+        from lu_machinery.dispatcher import task_inputs
+
+        task_inputs.check_target_provider_eligible(agent=agent, provider=args.provider, review_attempt=binding)
+        verified_task_inputs = task_inputs.verify_sources(
+            raw_task_inputs,
+            env=os.environ,
+            initiator=args.initiator,
+            repo_root=git.resolve_repo(args.repo)[0],
+            existing_count=len(bound_inputs),
+        )
+        task_inputs.check_target_visibility(agent, verified_task_inputs)
+        has_private_task_input = any(task_inputs.source_is_private(item.record) for item in verified_task_inputs)
     with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.READ_ONLY_BOUNDARY):
         if args.mode == "read-only" and (refusal := providers.read_only_refusal(agent)):
             raise RefusalError(RefusalReason.READ_ONLY_BOUNDARY, refusal)
@@ -927,8 +976,16 @@ def _dispatch(args) -> int:
             raise ValueError("expected_head_conflict: --expected-head cannot be combined with --cwd or --pinned-head")
     task_id = args.task_id or uuid.uuid4().hex
     path = store.record_path(task_id)
+    if verified_task_inputs and any(item.source_task_id == task_id for item in verified_task_inputs):
+        raise ValueError(f"{task_inputs.REFUSAL_PREFIX}: source_and_target_same_task")
     args.owned_path = list(dict.fromkeys(args.owned_path))
     report = brief_gate.inspect(args, brief, agent, path, mounts=frozenset(item["mount"] for item in bound_inputs))
+    if verified_task_inputs:
+        planned_inputs = {item.filename for item in verified_task_inputs} | {"empty or unavailable staging directory"}
+        report.refusals = [
+            (code, detail) for code, detail in report.refusals
+            if not (code == "brief_input_unreadable" and detail in planned_inputs)
+        ]
     # A structured write needs the same immutable tree for admission and launch.
     # Resolve it once, before operational checks can mask defects or publish a refusal record.
     planned_write = None
@@ -959,7 +1016,11 @@ def _dispatch(args) -> int:
                 and any(code in {"brief_input_unreadable", "brief_path_invalid"} for code, _ in report.refusals)):
             raise placement.PlacementError("placement_request_invalid", str(exc)) from exc
         raise
-    prompt = report.prompt.encode()
+    prompt_text = report.prompt
+    if verified_task_inputs:
+        manifest = task_inputs.format_prompt_manifest(task_id, verified_task_inputs)
+        prompt_text = prompt_text.rstrip("\r\n") + "\n\n" + manifest
+    prompt = prompt_text.encode()
     with record_refusal(args, agent, StartRefusal.ACCOUNT):
         account_choice = choose_account(args, agent, "orchestrator" if orchestrator_requested else None)
         account_fields = admission.claude_account(agent, args.claude_account)
@@ -1092,10 +1153,15 @@ def _dispatch(args) -> int:
     def check_upload(staged: dict[str, bytes]) -> None:
         # The nonce is allocated with the hold. Price its fixed-width wire value before choosing a host.
         nonlocal staged_digest
-        staged_digest = placement.inputs_digest(staged)
-        if report.staged_inputs and not staged:
+        merged = dict(staged)
+        for item in verified_task_inputs:
+            if item.filename in merged and merged[item.filename] != item.data:
+                raise ValueError(f"{task_inputs.REFUSAL_PREFIX}: destination_conflict")
+            merged[item.filename] = item.data
+        staged_digest = placement.inputs_digest(merged)
+        if report.staged_inputs and not merged:
             raise placement.PlacementError("placement_request_invalid", "missing staged .inputs")
-        if not staged and not args.owned_path:
+        if not merged and not args.owned_path:
             return
         preview = {k: str(v) for k, v in vars(args).items() if v is not None and k in placement.PLACED_OPTIONS}
         preview.update(launch_bindings())
@@ -1103,13 +1169,15 @@ def _dispatch(args) -> int:
                          options=preview, effort=args.effort, **fields)
         record = dict(linkage, initiator=args.initiator, owned_paths=args.owned_path, repo=info["key"], run_nonce="0" * 32)
         record.update(zip(("hard_timeout", "silence_timeout", "initial_response_timeout"), deadlines(vars(args)), strict=True))
-        placement.pack_launch(probe, record, staged, placement_config.settings.upload_budget_bytes)
+        placement.pack_launch(probe, record, merged, placement_config.settings.upload_budget_bytes)
 
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         github: str = active_slug(info)[0] if info.get("alternate_github") is not None else info.get("github", "")
         server = getattr(args, "server", None)
         public = (info.get("visibility") or str(info.get("role", "")).partition("-")[0]) == "public"
         public = public and not info.get("private")
+        if has_private_task_input:
+            public = False
         if server not in (None, placement.MAIN) and not public:
             raise placement.PlacementError("placement_repo_private_unsupported")
         # The content classifier covers Ukrainian reviews, language lanes and curriculum tracks.
@@ -1329,7 +1397,7 @@ def _dispatch(args) -> int:
     if review_pr is not None and args.pinned_head:
         args.pinned_head = args.pinned_head.lower()
     options = {key: str(value) for key, value in vars(args).items()
-               if value is not None and key not in {"prompt", "input", "read_path"}}
+               if value is not None and key not in {"prompt", "input", "input_from_task", "read_path"}}
     turn_run_nonce = uuid.uuid4().hex if orchestrator is not None else None
     if orchestrator is not None and turn_run_nonce is not None:
         options["orchestrator_stream"] = orchestrator["stream"]
@@ -1530,6 +1598,10 @@ def _dispatch(args) -> int:
             plan.update(review_attempt=binding, review_access=args.review_access or "isolated")
         if orchestrator is not None:
             plan["orchestrator"] = orchestrator
+        if verified_task_inputs:
+            plan["task_inputs"] = [item.metadata(task_id, tasks_root=path.parent) for item in verified_task_inputs]
+            if has_private_task_input and plan.get("data_class") is None:
+                plan["data_class"] = task_inputs.PRIVATE_INPUT_DATA_CLASS
         if previous is not None:
             # The real run settles this earlier run's tree and moves its record aside before its own hold.
             plan["relaunch_of"] = dict(
@@ -1680,6 +1752,10 @@ def _dispatch(args) -> int:
             if agent == "muse":
                 record["requested_contributor_mode"] = args.contributor_mode or "off"
                 record["contributor_mode"] = "off"
+            if verified_task_inputs:
+                record["task_inputs"] = [item.metadata(task_id) for item in verified_task_inputs]
+                if has_private_task_input and record.get("data_class") is None:
+                    record["data_class"] = task_inputs.PRIVATE_INPUT_DATA_CLASS
         try:
             # Attach to a borrowed worktree under the per-worktree lock its settlement removes it under,
             # so an active record names it before any removal can start without blocking other worktrees.
@@ -1707,13 +1783,27 @@ def _dispatch(args) -> int:
                     if orchestrator is not None and (refusal := host_admission.turn_launch_refusal(
                             record[host_admission.TURN_LEASE_KEY], turn_runtime_s)):
                         raise ValueError(refusal)
+                    staged_task_rows: list = []
+                    staged_created_dir = False
+                    if verified_task_inputs:
+                        staged_task_rows, staged_created_dir = task_inputs.stage_into_inputs(
+                            task_id, verified_task_inputs, tasks_root=path.parent, create_dir=True, repo_root=repo,
+                            extra_existing=len(bound_inputs),
+                        )
                 # Only a turn's lease release reads the launch progress (host_admission.reserve).
-                if orchestrator is None:
-                    worker.start(spec, record, prompt, args.hard_timeout)
-                else:
-                    start_by = host_admission.turn_start_deadline(record[host_admission.TURN_LEASE_KEY], turn_runtime_s)
-                    worker.start(spec, record, prompt, args.hard_timeout, progress=launch, scope_limits=(
-                        turn_runtime_s, host_admission.TURN_STOP_TIMEOUT_S, start_by or 0.0))
+                try:
+                    if orchestrator is None:
+                        worker.start(spec, record, prompt, args.hard_timeout)
+                    else:
+                        start_by = host_admission.turn_start_deadline(record[host_admission.TURN_LEASE_KEY], turn_runtime_s)
+                        worker.start(spec, record, prompt, args.hard_timeout, progress=launch, scope_limits=(
+                            turn_runtime_s, host_admission.TURN_STOP_TIMEOUT_S, start_by or 0.0))
+                except BaseException:
+                    if staged_task_rows or staged_created_dir:
+                        task_inputs.rollback_staged(
+                            task_id, staged_task_rows, created_dir=staged_created_dir, tasks_root=path.parent,
+                        )
+                    raise
         except admission.LaunchRefused as exc:
             # The record is terminal: preserve the account/placement port's no-relaunch refusal.
             print(f"dispatcher: failed to spawn worker for {task_id!r}: {exc}", file=sys.stderr)
@@ -2140,6 +2230,18 @@ def main(
             return _dispatch(args)
         if args.command == "retain-worktree":
             print(json.dumps(_retain_worktree(args.task_id, hold=args.set), indent=2))
+            return 0
+        if args.command == "stage-result":
+            from lu_machinery.dispatcher import task_inputs
+
+            staged_receipt = task_inputs.stage_result(
+                args.task_id,
+                args.run_nonce,
+                args.target_task_id,
+                env=os.environ,
+                initiator=args.initiator,
+            )
+            print(json.dumps(staged_receipt, indent=2))
             return 0
         if args.command == "grant-paths":
             try:

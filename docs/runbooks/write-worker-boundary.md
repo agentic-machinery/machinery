@@ -45,7 +45,14 @@ Test path: tests/test_reader.py
 * Use `Full-send`, `Full-stop`, a `Delivery` field or a publish branch. Continuing a PR
   requires its branch. For read-only file requests specify inline delivery in the reply
   or a task artifact destination. Findings and file references can use the normal reply.
-  Stage inputs in the receiving task's `.inputs` directory on the main server.
+  Stage inputs in the receiving task's `.inputs` directory on the main server. To hand a finished
+  task's sealed result by name instead of copying files by hand, pass
+  `--input-from-task <task-id>:<run-nonce>` on `dispatch` or run
+  `dispatch stage-result <task-id> --run-nonce <nonce> --to <live-task-id>` for a running task.
+  Both verify `done` status, exact run nonce, `result_sha256`, caller authority (CTO seat or the
+  source task's running starter) and the input size, link and credential-path limits, then stage
+  a read-only (`0400`) copy at `<target>.inputs/<source>.<nonce>.result`. Repeating the same call
+  leaves the file unchanged and succeeds.
   In an Inputs section, prefix API paths with the uppercase HTTP method, such as
   `GET /api/orient`, to distinguish them from host files. Isolated attempts use their
   own input contract.
