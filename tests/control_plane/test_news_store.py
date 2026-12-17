@@ -7,7 +7,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -73,7 +72,8 @@ def news_pg_dsn(tmp_path, monkeypatch):
             pytest.skip("Isolated Postgres test requires LEARN_UKRAINIAN_CP_PG_DSN or local Linux postgres binaries")
         bindir = Path(initdb).parent
         local_cluster = tmp_path / "pgdata"
-        sock_dir = tempfile.TemporaryDirectory(prefix="news-pg-", dir="/tmp")
+        sock_dir = tmp_path.parent / f"pgs-{uuid4().hex[:6]}"
+        sock_dir.mkdir(parents=True, exist_ok=True)
         log = tmp_path / "pg.log"
         subprocess.run(
             [str(bindir / "initdb"), "-D", str(local_cluster), "-A", "trust", "-U", "fixture", "--no-locale", "--encoding=UTF8"],
@@ -84,13 +84,13 @@ def news_pg_dsn(tmp_path, monkeypatch):
         subprocess.run(
             [
                 str(bindir / "pg_ctl"), "-D", str(local_cluster), "-l", str(log),
-                "-o", f"-F -k {sock_dir.name} -c listen_addresses=''", "-w", "start",
+                "-o", f"-F -k {sock_dir} -c listen_addresses=''", "-w", "start",
             ],
             check=True,
             capture_output=True,
             timeout=30,
         )
-        base_dsn = make_conninfo(host=sock_dir.name, dbname="postgres", user="fixture")
+        base_dsn = make_conninfo(host=str(sock_dir), dbname="postgres", user="fixture")
 
     suffix = uuid4().hex[:12]
     db_name = f"news_test_{suffix}"
@@ -127,7 +127,7 @@ def news_pg_dsn(tmp_path, monkeypatch):
                 timeout=30,
             )
         if sock_dir is not None:
-            sock_dir.cleanup()
+            shutil.rmtree(sock_dir, ignore_errors=True)
 
 
 def _run_cli(capsys, *argv: str) -> dict:
@@ -259,6 +259,36 @@ def test_cleaning_prunes_by_retention_and_keeps_acted_items(news_pg_dsn, tmp_pat
     remaining = _run_cli(capsys, "list", "--json")
     kept_keys = {entry["event_key"] for entry in remaining["entries"]}
     assert kept_keys == {"drop-fresh", "other-fresh", "sec-mid", "has-issue", "has-decision", "pinned-forever"}
+
+
+def test_add_news_recovers_when_cleanup_deletes_row_after_conflict(news_pg_dsn):
+    """Defect class: concurrent clean_news deleting an expired row between conflict and FOR UPDATE fails add_news."""
+    with news_store.connect() as conn:
+        first = news_store.add_news(
+            conn, event_key="RACE-2026-1", title="Original", link="https://a.example/1",
+            source="osv", topic="security", projects=["machinery"],
+        )
+        real_execute = conn.execute
+        deleted_once = False
+
+        class _ProxyConn:
+            def __getattr__(self, name):
+                return getattr(conn, name)
+
+            def execute(self, query, params=None):
+                nonlocal deleted_once
+                if isinstance(query, str) and "FOR UPDATE" in query and not deleted_once:
+                    deleted_once = True
+                    real_execute("DELETE FROM driver_state.news_items WHERE event_key = %s", ("RACE-2026-1",))
+                return real_execute(query, params)
+
+        recovered = news_store.add_news(
+            _ProxyConn(), event_key="RACE-2026-1", title="Rediscovered", link="https://b.example/2",
+            source="osv", topic="security", projects=["machinery"],
+        )
+        assert recovered["created"] is True
+        assert recovered["item"]["id"] != first["item"]["id"]
+        assert recovered["item"]["title"] == "Rediscovered"
 
 
 @pytest.mark.parametrize(

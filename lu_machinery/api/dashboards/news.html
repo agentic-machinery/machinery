@@ -100,6 +100,13 @@ function newsNotice(sentence) {
   syncControls(null);
   return `<p class="error">${escapeHtml(sentence)}</p><p><button type="button" class="retry" data-retry-panel="news" aria-label="Retry News">Retry</button></p>`;
 }
+function pageHref(offset) {
+  const params = newsQuery();
+  if (offset > 0) params.set("offset", String(offset));
+  else params.delete("offset");
+  const text = params.toString();
+  return text ? `?${text}` : "?";
+}
 function renderLinks(primary, extras) {
   const urls = [primary, ...(Array.isArray(extras) ? extras : [])], links = [];
   for (let i = 0; i < urls.length; i += 1) {
@@ -140,8 +147,8 @@ function renderNews(payload) {
   const next = Number.isInteger(payload.next_offset) && payload.next_offset > offset ? payload.next_offset : null;
   const pagerItems = [
     entries.length && !partial ? `<span>${offset + 1}–${offset + entries.length} of ${payload.total}</span>` : "",
-    prev !== null ? `<a href="?offset=${prev}" data-news-page="${prev}">Previous</a>` : "",
-    next !== null ? `<a href="?offset=${next}" data-news-page="${next}">Next</a>` : "",
+    prev !== null ? `<a href="${escapeHtml(pageHref(prev))}" data-news-page="${prev}">Previous</a>` : "",
+    next !== null ? `<a href="${escapeHtml(pageHref(next))}" data-news-page="${next}">Next</a>` : "",
   ].filter(Boolean);
   const pager = pagerItems.length ? `<p class="pager">${pagerItems.join(" ")}</p>` : "";
   const notice = Machinery.monitorCatalogNotice(payload.monitor) + (partial ? '<p class="muted">Showing public items in this page. The visible total is unavailable.</p>' : "");

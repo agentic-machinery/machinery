@@ -223,23 +223,26 @@ def add_news(
         judged_by=judged_by, disposition=disposition,
     )
     _set_tx_mode(conn, psycopg.IsolationLevel.READ_COMMITTED)
-    inserted = conn.execute(
-        "INSERT INTO driver_state.news_items "
-        "(event_key, title, link, extra_links, source, published_at, summary, archived_quote, archived_at, "
-        "topic, projects, urgency, judged_by, disposition, keep_forever) "
-        "VALUES (%s,%s,%s,%s,%s,COALESCE(%s,now()),%s,%s,CASE WHEN %s<>'' THEN now() END,%s,%s,%s,%s,%s,%s) "
-        "ON CONFLICT (event_key) DO NOTHING RETURNING *",
-        (
-            f["event_key"], f["title"], f["link"], Jsonb(f["extra_links"]), f["source"], published_at,
-            f["summary"], f["archived_quote"], f["archived_quote"], f["topic"], f["projects"],
-            f["urgency"], f["judged_by"], f["disposition"], bool(keep_forever),
-        ),
-    ).fetchone()
-    if inserted is not None:
-        return {"created": True, "item": _serialize_row(dict(inserted))}
-    existing = conn.execute("SELECT * FROM driver_state.news_items WHERE event_key=%s FOR UPDATE", (f["event_key"],)).fetchone()
-    if existing is None:
-        raise ValueError("news item disappeared during upsert")
+    for _ in range(3):
+        inserted = conn.execute(
+            "INSERT INTO driver_state.news_items "
+            "(event_key, title, link, extra_links, source, published_at, summary, archived_quote, archived_at, "
+            "topic, projects, urgency, judged_by, disposition, keep_forever) "
+            "VALUES (%s,%s,%s,%s,%s,COALESCE(%s,now()),%s,%s,CASE WHEN %s<>'' THEN now() END,%s,%s,%s,%s,%s,%s) "
+            "ON CONFLICT (event_key) DO NOTHING RETURNING *",
+            (
+                f["event_key"], f["title"], f["link"], Jsonb(f["extra_links"]), f["source"], published_at,
+                f["summary"], f["archived_quote"], f["archived_quote"], f["topic"], f["projects"],
+                f["urgency"], f["judged_by"], f["disposition"], bool(keep_forever),
+            ),
+        ).fetchone()
+        if inserted is not None:
+            return {"created": True, "item": _serialize_row(dict(inserted))}
+        existing = conn.execute("SELECT * FROM driver_state.news_items WHERE event_key=%s FOR UPDATE", (f["event_key"],)).fetchone()
+        if existing is not None:
+            break
+    else:
+        raise ValueError("news item raced with concurrent cleanup; retry add")
     merged_links = _merge_extra_links(cast(str, existing["link"]), list(existing["extra_links"] or []), [f["link"], *f["extra_links"]])
     merged_projects = list(dict.fromkeys([*list(existing["projects"]), *f["projects"]]))
     cur_urg = cast(str, existing["urgency"])
@@ -314,6 +317,8 @@ def list_news(
     since: datetime | None = None,
     limit: int = 50,
     offset: int = 0,
+    visible_projects: Sequence[str] | None = None,
+    visible_issue_repos: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Read newest-first news items in one repeatable-read snapshot."""
     from psycopg import IsolationLevel
@@ -327,9 +332,18 @@ def list_news(
     if not 1 <= limit <= 100 or not 0 <= offset <= _MAX_BIGINT:
         raise ValueError("--limit must be 1..100 and --offset a nonnegative bigint")
     _set_tx_mode(conn, IsolationLevel.REPEATABLE_READ, read_only=True)
-    pairs = [("%s = ANY(projects)", project), ("topic = %s", topic), ("urgency = %s", urgency), ("published_at >= %s", since)]
+    pairs: list[tuple[str, Any]] = [
+        ("%s = ANY(projects)", project), ("topic = %s", topic), ("urgency = %s", urgency), ("published_at >= %s", since),
+    ]
     conds = [c for c, v in pairs if v is not None]
     params: list[Any] = [v for _, v in pairs if v is not None]
+    if visible_projects is not None:
+        clean_vis = validate_projects(visible_projects) if visible_projects else []
+        conds.append("projects <@ %s::text[]")
+        params.append(clean_vis)
+        allowed_issue_repos = [r.lower() for r in (visible_issue_repos or ()) if r]
+        conds.append("(disposition NOT LIKE 'issue:%%' OR lower(split_part(substring(disposition FROM 7), '#', 1)) = ANY(%s::text[]))")
+        params.append(allowed_issue_repos)
     where = " WHERE " + " AND ".join(conds) if conds else ""
     counts = conn.execute("SELECT count(*) AS total, max(id) AS latest_id FROM driver_state.news_items" + where, params).fetchone()
     assert counts is not None
@@ -427,6 +441,9 @@ def _build_parser() -> argparse.ArgumentParser:
     list_p.add_argument("--since")
     list_p.add_argument("--limit", type=int, default=50)
     list_p.add_argument("--offset", type=int, default=0)
+    list_p.add_argument("--visible-only", action="store_true")
+    list_p.add_argument("--visible-project", action="append", default=[])
+    list_p.add_argument("--visible-issue-repo", action="append", default=[])
 
     clean_p = subs.add_parser("clean", help="Prune expired items while keeping acted items.", allow_abbrev=False)
     clean_p.add_argument("--dry-run", action="store_true")
@@ -473,10 +490,15 @@ def main(argv: list[str] | None = None) -> int:
                 validate_projects([args.project])
             if not 1 <= args.limit <= 100 or not 0 <= args.offset <= _MAX_BIGINT:
                 raise ValueError("invalid pagination parameter")
+            vis_projects = args.visible_project if args.visible_only else None
+            vis_issue_repos = args.visible_issue_repo if args.visible_only else None
+            if vis_projects:
+                validate_projects(vis_projects)
             with connect() as conn:
                 res = list_news(
                     conn, project=args.project, topic=args.topic, urgency=args.urgency,
                     since=since_dt, limit=args.limit, offset=args.offset,
+                    visible_projects=vis_projects, visible_issue_repos=vis_issue_repos,
                 )
         else:
             now_dt = journal_timestamp(args.now) if args.now else None

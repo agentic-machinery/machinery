@@ -135,10 +135,18 @@ def _parse_cli_payload(stdout: str) -> tuple[int, int | None, list[dict[str, Any
     return total, latest_id, entries
 
 
+def _issue_repo_allowed(disposition: str, allowed_repos: frozenset[str]) -> bool:
+    if not disposition.startswith("issue:"):
+        return True
+    repo_part = disposition[6:].partition("#")[0].lower()
+    return repo_part in allowed_repos
+
+
 def _news_response(
     *, availability: str, observed_at: str, total: int | None, latest_id: int | None, limit: int, offset: int,
     filters: dict[str, Any], projects: list[dict[str, Any]], entries: list[dict[str, Any]],
     monitor: MonitorProjects | None, visible: dict[str, dict[str, Any]] | None,
+    allowed_issue_repos: frozenset[str] = frozenset(),
 ) -> JSONResponse:
     unavailable = availability != "available"
     if unavailable:
@@ -157,16 +165,18 @@ def _news_response(
         shown = [
             {**entry, "projects": [visible[k]["key"] for k in entry["projects"]]}
             for entry in entries
-            if (scoped is None or scoped in entry["projects"]) and all(k in visible for k in entry["projects"])
+            if (scoped is None or scoped in entry["projects"])
+            and all(k in visible for k in entry["projects"])
+            and _issue_repo_allowed(entry["disposition"], allowed_issue_repos)
         ]
-        partial = not unavailable and (
-            len(shown) != len(entries) or (scoped is None and total != 0 and len(visible) != len(projects))
-        )
+        # The CLI filters before counting/paginating; partial is true only if defense-in-depth dropped a row.
+        partial = not unavailable and len(shown) != len(entries)
         payload.update({
             "monitor": monitor.catalog(), "projects": list(visible.values()), "entries": shown,
             "filters": {**filters, "project": visible[scoped]["key"] if scoped in visible else None},
             "coverage_partial": partial, "total": None if partial else total,
             "latest_id": max((e["id"] for e in shown), default=None) if partial else latest_id,
+            "next_offset": None if partial else next_offset,
         })
     return JSONResponse(
         content=payload,
@@ -191,12 +201,21 @@ def get_news(
     for param in ("project", "topic", "urgency", "since", "limit", "offset", "view"):
         if len(request.query_params.getlist(param)) > 1:
             return JSONResponse(status_code=422, content={"detail": f"duplicate_{param}"}, headers=_NO_STORE_HEADERS)
+    if view is not None and view != "monitor":
+        return JSONResponse(status_code=422, content={"detail": "unknown_view"}, headers=_NO_STORE_HEADERS)
 
     projects = _project_catalog()
     monitor = monitor_projects() if view == "monitor" else None
     visible = _monitor_journal_projects(
         projects, monitor, confirmed_public_by_key(ctx) if (ctx := getattr(request.app.state, "ctx", None)) is not None else frozenset()
     ) if monitor is not None else None
+    allowed_issue_repos = frozenset(
+        token.lower()
+        for k in (visible or ())
+        if k != "fleet"
+        for token in (k, monitor.active_slugs.get(k) if monitor is not None else None)
+        if token
+    )
     allowed = {r["key"]: k for k, r in visible.items()} if visible is not None else {i["key"]: i["key"] for i in projects}
 
     canonical_project = allowed.get(project) if project is not None else None
@@ -236,6 +255,7 @@ def get_news(
         return _news_response(
             availability=reason, observed_at=observed_at, total=None, latest_id=None, limit=parsed_limit,
             offset=parsed_offset, filters=filters, projects=projects, entries=[], monitor=monitor, visible=visible,
+            allowed_issue_repos=allowed_issue_repos,
         )
 
     cli = _resolve_news_cli()
@@ -245,6 +265,12 @@ def get_news(
     for flag, val in (("--project", canonical_project), ("--topic", canonical_topic), ("--urgency", canonical_urgency), ("--since", since_arg)):
         if val is not None:
             cmd.extend([flag, val])
+    if visible is not None:
+        cmd.append("--visible-only")
+        for key in visible:
+            cmd.extend(["--visible-project", key])
+        for repo_ref in sorted(allowed_issue_repos):
+            cmd.extend(["--visible-issue-repo", repo_ref])
     try:
         completed = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=NEWS_CLI_TIMEOUT_S, check=False)  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
     except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -260,4 +286,5 @@ def get_news(
     return _news_response(
         availability="available", observed_at=observed_at, total=total, latest_id=latest_id, limit=parsed_limit,
         offset=parsed_offset, filters=filters, projects=projects, entries=entries, monitor=monitor, visible=visible,
+        allowed_issue_repos=allowed_issue_repos,
     )

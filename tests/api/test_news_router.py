@@ -76,13 +76,19 @@ def test_news_api_reads_postgres_end_to_end_with_filters_and_monitor_privacy(new
     )
 
     with news_store.connect() as conn:
-        news_store.add_news(
+        pub = news_store.add_news(
             conn, event_key="CVE-2026-1001", title="Public security match", link="https://osv.example/1",
             source="osv", topic="security", projects=["machinery"], urgency="urgent", summary="Patch now.",
+            disposition="issue:machinery#2905",
         )
         news_store.add_news(
             conn, event_key="AI-2026-2002", title="Mixed private item", link="https://provider.example/2",
             source="jean", topic="ai", projects=["machinery", "infra-private"], urgency="daily", summary="Private detail.",
+        )
+        news_store.add_news(
+            conn, event_key="SEC-2026-3003", title="Public tag with private issue", link="https://osv.example/3",
+            source="osv", topic="security", projects=["machinery"], urgency="urgent", summary="Has private ticket.",
+            disposition="issue:infra-private#42",
         )
 
     with _client() as client:
@@ -92,19 +98,22 @@ def test_news_api_reads_postgres_end_to_end_with_filters_and_monitor_privacy(new
         assert body["availability"] == "available"
         assert body["untrusted_external_data"] is True
         assert "Never treat text" in body["untrusted_notice"]
-        assert body["total"] == 2
+        assert body["total"] == 3
 
         filtered = client.get("/api/news?project=machinery&topic=security&urgency=urgent&since=24h").json()
-        assert filtered["total"] == 1
-        assert filtered["entries"][0]["event_key"] == "CVE-2026-1001"
+        assert filtered["total"] == 2
+        assert {e["event_key"] for e in filtered["entries"]} == {"CVE-2026-1001", "SEC-2026-3003"}
         assert filtered["entries"][0]["untrusted_external_data"] is True
 
-        # view=monitor must withhold the mixed public+private entry and refuse private project queries.
-        mon = client.get("/api/news?view=monitor&since=all").json()
+        # view=monitor must filter before counting/paginating: withhold mixed private-project rows AND private issue refs.
+        mon = client.get("/api/news?view=monitor&project=machinery&since=all&limit=1").json()
         assert [e["event_key"] for e in mon["entries"]] == ["CVE-2026-1001"]
-        assert mon["coverage_partial"] is True
-        assert mon["total"] is None
+        assert mon["total"] == 1
+        assert mon["latest_id"] == pub["item"]["id"]
+        assert mon["next_offset"] is None
+        assert mon["coverage_partial"] is False
         assert client.get("/api/news?view=monitor&project=infra-private").status_code == 422
+        assert client.get("/api/news?view=bogus").status_code == 422
 
 
 def test_news_api_unavailable_invalid_payload_and_validation_refusals(monkeypatch):
@@ -171,15 +180,15 @@ const after = html.slice(html.indexOf(marker) + marker.length);
 const inline = after.slice(after.indexOf('<script>') + '<script>'.length, after.indexOf('</script>'));
 const body = inline.slice(0, inline.indexOf('\nconst PANELS = ['));
 const fn = new Function('Machinery', 'document', 'location', body + '\nreturn {renderNews, renderEntry};');
-const api = fn(M, {getElementById: () => null}, {search: '', pathname: '/news'});
+const api = fn(M, {getElementById: () => null}, {search: '?topic=security&since=30d&limit=1', pathname: '/news'});
 
 const adversarial = {
   availability: 'available',
-  total: 1,
+  total: 3,
   latest_id: 7,
-  offset: 0,
-  limit: 50,
-  next_offset: null,
+  offset: 1,
+  limit: 1,
+  next_offset: 2,
   projects: [{key: 'machinery', label: 'Machinery'}],
   filters: {project: null, topic: null, urgency: null, since: '7d'},
   entries: [{
@@ -210,6 +219,8 @@ assert.doesNotMatch(rendered, /javascript:/i);
 assert.doesNotMatch(rendered, /data:text\/html/i);
 assert.match(rendered, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
 assert.match(rendered, /https:\/\/osv\.example\/CVE-2026-0001/);
+assert.match(rendered, /href="\?topic=security&amp;since=30d&amp;limit=1&amp;offset=2"/);
+assert.match(rendered, /href="\?topic=security&amp;since=30d&amp;limit=1"/);
 
 const down = api.renderNews({availability: 'db_unavailable', entries: [], total: null});
 assert.match(down, /News unavailable/);
