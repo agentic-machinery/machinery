@@ -18,6 +18,12 @@ leaves its path. ``restore <ledger-id>`` puts an entry back; the purge pass
 at the start of a later run deletes it only once the window (7 days by
 default) has passed and the same checks still hold.
 
+In settled-task-only mode with a 48-hour or longer quiet period, singly
+linked FIFOs in exact recorded task scratch may follow the same recoverable
+path. This needs the supported holder probe even if the local scan succeeds.
+A path-only probe cannot prove socket closure, and the task record provides
+no independent publication evidence for an embedded Git repository.
+
 Privileged holder probe (TMPSWEEP-PRIVILEGE-1116): an unprivileged process
 scan cannot read root's or non-dumpable processes, so it is never complete on
 a normal host. When ``LU_TMP_SWEEP_HOLDER_PROBE`` names a command (the unit
@@ -126,6 +132,7 @@ SYSTEM_TEMP_AREAS = (Path("/tmp"), Path("/private/tmp"), Path("/var/tmp"))
 # The sweep's own per-run holding directories. The leading dot already keeps
 # them out of candidacy; recovery, not the main scan, reports their entries.
 QUARANTINE_PREFIX = ".lu-tmp-sweep-quarantine-"
+_FIFO_MIN_AGE_S = 48 * 3600
 _RENAME_NOREPLACE = 1
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
@@ -572,15 +579,28 @@ def _absorb_task_file(root: Path, name: str, build: _TaskBuild, *, listed: bool)
         build.failed.add(stem)
         return
     entry_record: dict[str, Any] = {
-        "status": data.get("status"),
+        "status": data.get("status") if isinstance(data.get("status"), str) else None,
         "finished_at": data.get("finished_at"),
         "record_sha256": hashlib.sha256(raw).hexdigest(),
     }
     recorded_scratch = _parse_task_scratch(data.get("task_scratch"))
     if recorded_scratch is not None:
         entry_record["task_scratch"] = recorded_scratch
+        # A filename can identify a legacy record, but cannot authorize a FIFO.
+        if data.get("task_id") != stem:
+            entry_record["scratch_hold"] = "task_identity_unknown"
+        elif data.get("worktree_retention_hold", False) is not False:
+            entry_record["scratch_hold"] = "retention_hold"
+        elif any(key in data for key in ("handoff", "open_handoff", "orchestrator_handoff_receipt", "release_pause")):
+            entry_record["scratch_hold"] = "handoff_unresolved"
+        elif "task_scratch_disposition" in data and data["task_scratch_disposition"] not in ("in_use", "kept"):
+            entry_record["scratch_hold"] = "scratch_disposition_unresolved"
+        elif not isinstance(data.get("task_service_stops", []), list) or any(
+            not isinstance(stop, dict) or stop.get("postcondition") != "true" for stop in data.get("task_service_stops", [])
+        ):
+            entry_record["scratch_hold"] = "task_services_unresolved"
     build.records[stem] = entry_record
-    if data.get("status") not in REAPABLE_STATES:
+    if entry_record["status"] not in REAPABLE_STATES:
         record_refs = set(_absolute_paths(data))
         if record_refs:
             build.contrib[stem] = record_refs
@@ -952,19 +972,21 @@ def registered_worktrees(repo_root: Path) -> set[Path] | None:
             check=False,
             timeout=15,
         )
-        if result.returncode:
+        if result.returncode or not result.stdout.endswith(b"\0\0"):
             return None
-        return {
-            Path(os.fsdecode(field[9:])).resolve()
-            for field in result.stdout.split(b"\0")
-            if field.startswith(b"worktree ")
-        }
+        worktrees = set()
+        for block in result.stdout[:-2].split(b"\0\0"):
+            field = block.partition(b"\0")[0]
+            if not field.startswith(b"worktree /"):
+                return None
+            worktrees.add(Path(os.fsdecode(field[9:])).resolve())
+        return worktrees
     except (OSError, subprocess.SubprocessError):
         return None
 
 
 def tree_facts(
-    path: Path, *, run_contents: bool = False, task_scratch: bool = False
+    path: Path, *, run_contents: bool = False, fifos: dict[str, tuple[int, int, int]] | None = None
 ) -> tuple[int, float, float, str | None]:
     """Allocated bytes, latest write and latest change; refuse Git metadata, foreign owners and mounts.
 
@@ -977,17 +999,15 @@ def tree_facts(
     run the latest change is the latest ctime alone: every write and every
     ``utime`` sets ctime to now, and nothing can set it later, whereas a test
     fixture that dates a file into the future would keep its run young forever.
-    ``task_scratch`` marks a directory whose canonical path, device and inode
-    match a task record's dispatcher-created ``task_scratch``: pytest/fixture
-    Git metadata and hard links inside it keep nothing, while foreign owners,
-    mounts and special files (sockets/FIFOs) still preserve.
+    Only the settled scratch proof supplies ``fifos``. Record FIFO identities
+    without opening them. The caller must prove absence of holders separately.
+    Task identity alone proves neither Git publication nor exclusive links.
     """
     allocated = 0
     newest = 0.0
     changed = 0.0
     reason = None
     listeners: frozenset[str] | None = None
-    allow_scratch_artifacts = run_contents or task_scratch
     try:
         mounts = mount_points()
         if mounts is None:
@@ -1005,33 +1025,50 @@ def tree_facts(
             if identity not in seen:
                 allocated += info.st_blocks * 512
                 seen.add(identity)
-            if not allow_scratch_artifacts and not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1:
+            if not run_contents and not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1:
                 reason = reason or "hardlinked_content"
             if not run_contents and not (
                 stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
             ):
-                # Socket descriptors name kernel inodes, not filesystem paths;
-                # a cwd/FD-path scan cannot prove such an endpoint unused. Every
-                # special file keeps the tree, but a socket bound by a live
-                # listener (read from /proc/net/unix) says so; an unreadable
-                # listener table keeps the plain reason, never a clear answer.
-                if stat.S_ISSOCK(info.st_mode):
+                if stat.S_ISFIFO(info.st_mode) and fifos is not None and node != path:
+                    fifos[str(node.relative_to(path))] = (*identity, info.st_ctime_ns)
+                elif stat.S_ISSOCK(info.st_mode):
+                    # FD paths miss bound sockets, and the listener table cannot
+                    # rule out datagrams, renamed endpoints or other namespaces.
                     listeners = listening_socket_paths() if listeners is None else listeners
                     if listeners and socket_node_listening(node, listeners):
                         reason = reason or "live_socket"
-                reason = reason or "special_file"
+                    else:
+                        reason = reason or ("socket_holder_unknown" if fifos is not None else "special_file")
+                else:
+                    reason = reason or "special_file"
             if info.st_uid != os.geteuid():
                 reason = reason or "foreign_tree_owner"
-            if not allow_scratch_artifacts and node.name == ".git":
-                reason = reason or "git_metadata"
+            if not run_contents and node.name == ".git":
+                reason = reason or ("git_publication_unknown" if fifos is not None else "git_metadata")
             if info.st_dev != device or str(node) in mounts:
                 reason = reason or "mount_point"
                 continue
             if stat.S_ISDIR(info.st_mode):
-                pending.extend(node.iterdir())
+                children = list(node.iterdir())
+                # A bare repository or separate Git directory need not be named .git.
+                if not run_contents and {"HEAD", "objects", "refs"} <= {child.name for child in children}:
+                    reason = reason or ("git_publication_unknown" if fifos is not None else "git_metadata")
+                pending.extend(children)
     except OSError:
         return allocated, newest, changed, "tree_unknown"
     return allocated, newest, changed, reason
+
+
+def _conflicting_scratch(records: dict[str, dict[str, Any]], origin: Path, info: os.stat_result) -> bool:
+    """Another settled record claiming the same name or inode contradicts sole ownership."""
+    for task, record in records.items():
+        other = record.get("task_scratch")
+        if task != origin.name and other and (
+            other["path"] == str(origin) or (other["dev"], other["ino"]) == (info.st_dev, info.st_ino)
+        ):
+            return True
+    return False
 
 
 def protected_roots() -> set[Path]:
@@ -1056,6 +1093,8 @@ def classify_path(
     min_age_s: float,
     scratch: ScratchPolicy | None = None,
     batch_state: bool = False,
+    settled_task_only: bool = False,
+    holder_complete: bool = False,
 ) -> dict[str, Any]:
     """Return a privacy-safe inventory row and the proof used by the apply recheck.
 
@@ -1102,9 +1141,13 @@ def classify_path(
     else:
         matches = []
         recorded_scratch = False
+    fifos: dict[str, tuple[int, int, int]] = {}
     row["bytes"], newest, changed, tree_reason = (
-        tree_facts(path, task_scratch=True) if recorded_scratch else tree_facts(path)
+        tree_facts(path, fifos=fifos) if recorded_scratch and settled_task_only else tree_facts(path)
     )
+    if fifos:
+        row["fifo_count"] = len(fifos)
+        row["fifo_sha256"] = plan_digest({"fifos": fifos})
     row["newest_mtime"] = newest
     row["newest_change"] = changed
     row["age_hours"] = round(max(0, now - newest) / 3600, 2)
@@ -1146,6 +1189,16 @@ def classify_path(
         reason = "task_reference"
     elif not process_complete:
         reason = "liveness_unknown"
+    elif fifos and info.st_dev != path.parent.stat().st_dev:
+        reason = "mount_point"
+    elif fifos and not holder_complete:
+        reason = "holder_probe_required"
+    elif fifos and not tasks.complete:
+        reason = "task_inventory_unknown"
+    elif fifos and records[path.name].get("scratch_hold"):
+        reason = records[path.name]["scratch_hold"]
+    elif fifos and _conflicting_scratch(records, resolved, info):
+        reason = "task_scratch_conflict"
     elif not matches and scratch is None:
         reason = "unattributed"
     elif not matches:
@@ -1160,6 +1213,10 @@ def classify_path(
             row["decision"] = "would_reap"
     elif records[matches[0]]["status"] not in REAPABLE_STATES:
         reason = "task_not_settled"
+    elif fifos and min_age_s < _FIFO_MIN_AGE_S:
+        reason = "fifo_requires_48h_policy"
+    elif fifos and now - changed < min_age_s:
+        reason = "recent_deep_write"
     elif now - newest < min_age_s:
         reason = "too_young"
     else:
@@ -1170,7 +1227,9 @@ def classify_path(
         except ValueError:
             reason = "task_completion_unknown"
         else:
-            if tasks.complete:
+            if fifos and now - finished.timestamp() < min_age_s:
+                reason = "task_too_recent"
+            elif tasks.complete:
                 reason = "expired_scratch" if batch_state else "dead_attributed_task"
                 row["decision"] = "would_reap"
             else:
@@ -1404,6 +1463,10 @@ def _is_recorded_task_scratch_entry(entry: Entry) -> bool:
     )
 
 
+def _fifo_entry(entry: Entry) -> bool:
+    return _is_recorded_task_scratch_entry(entry) and "fifo_sha256" in entry.intent
+
+
 def verify_restored(entry: Entry, path: Path) -> dict[str, Any]:
     """Compare ``path`` with the entry's recorded manifest, at the digest limit it was recorded with.
 
@@ -1418,6 +1481,7 @@ def verify_restored(entry: Entry, path: Path) -> dict[str, Any]:
             path,
             digest_limit=entry.intent["digest_limit_bytes"],
             allow_unreadable_owner_files=_is_recorded_task_scratch_entry(entry),
+            allow_fifos=_fifo_entry(entry),
         )
     except OSError as error:
         return {"verified": False, "verification": "unreadable", "verify_error": _errno_name(error)}
@@ -1556,8 +1620,44 @@ def recover_quarantines(
     return rows, restored, errors
 
 
+def _fifo_problem(
+    location: Path, origin: Path, proof: dict[str, Any], inventory: TaskInventory,
+    probe: HolderProbe, worktree_root: Path | None,
+) -> str | None:
+    """Re-establish the FIFO exception at the new location and again before purge."""
+    if probe.outcome != "complete":
+        return "holder_probe_required"
+    if worktree_root is None:
+        return "fifo_policy_required"
+    record = inventory.records.get(origin.name)
+    try:
+        info = location.lstat()
+        if (
+            not record or proof.get("task") != origin.name or record != proof.get("task_record")
+            or record["status"] not in REAPABLE_STATES or record.get("scratch_hold")
+            or not _matches_recorded_task_scratch(origin, info, record)
+            or _conflicting_scratch(inventory.records, origin, info)
+        ):
+            return "task_owner_changed"
+        try:
+            origin.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            return "origin_reused"
+        worktrees = registered_worktrees(worktree_root)
+        if worktrees is None:
+            return "git_registration_unknown"
+        if any(w.is_relative_to(p) or p.is_relative_to(w) for p in (origin, location) for w in worktrees):
+            return "registered_worktree"
+    except (OSError, ValueError):
+        return "identity_unknown"
+    return None
+
+
 def quarantined_problem(
-    quarantined: Path, origin: Path, row: dict[str, Any], before: dict[str, tuple[Any, ...]], task_root: Path
+    quarantined: Path, origin: Path, row: dict[str, Any], before: dict[str, tuple[Any, ...]], task_root: Path,
+    worktree_root: Path | None = None,
 ) -> str | None:
     """Re-prove the renamed entry; return a preserve reason, or ``None`` when retaining it is safe.
 
@@ -1583,6 +1683,14 @@ def quarantined_problem(
         return "quarantine_live_process"
     if not complete:
         return "quarantine_liveness_unknown"
+    if "fifo_sha256" in row:
+        if _pid_index_for(references).pids_under(origin):
+            return "quarantine_live_process"
+        if problem := _fifo_problem(quarantined, origin, row, inventory, _probe, worktree_root):
+            return f"quarantine_{problem}"
+        _, _, _, problem = tree_facts(quarantined, fifos={})
+        if problem:
+            return f"quarantine_{problem}"
     if tree_fingerprint(quarantined) != before:
         return "quarantine_write"
     return None
@@ -1599,6 +1707,7 @@ def quarantine_entry(
     ledger: Ledger,
     run_id: str,
     digest_limit: int,
+    worktree_root: Path | None = None,
     recheck: Callable[[Path], str | None] | None = None,
 ) -> dict[str, Any]:
     """Ledger, rename, re-verify, then retain or return one proven candidate; return its final row.
@@ -1615,10 +1724,21 @@ def quarantine_entry(
         and row.get("reason") == "dead_attributed_task"
         and row.get("kind") == "directory"
     )
+    fifo_proof = recorded_scratch and "fifo_sha256" in row
     try:
-        facts = build_manifest(path, digest_limit=digest_limit, allow_unreadable_owner_files=recorded_scratch)
+        facts = build_manifest(
+            path, digest_limit=digest_limit, allow_unreadable_owner_files=recorded_scratch, allow_fifos=fifo_proof,
+        )
     except OSError:
         return row | {"decision": "preserve", "reason": "manifest_unknown"}
+    if fifo_proof:
+        nodes = {
+            item["path"]: (item["dev"], item["ino"], item["fifo_ctime_ns"])
+            for item in facts["manifest"] if item["type"] == "fifo"
+        }
+        if not nodes or plan_digest({"fifos": nodes}) != row["fifo_sha256"]:
+            return row | {"decision": "preserve", "reason": "proof_changed"}
+        facts.update(fifo_sha256=row["fifo_sha256"], task_record=row["task_record"])
     entry_id = new_id()
     ledger.append(
         {
@@ -1647,7 +1767,7 @@ def quarantine_entry(
         return row | marks | {"decision": "preserve", "reason": "quarantine_failed", "error": _errno_name(error)}
     # Durable before anything is recorded about it; a failed sync stops the run with the entry pending.
     _sync_rename(root_fd, quarantine.fd)
-    reason = quarantined_problem(quarantined, path, row, before, task_root)
+    reason = quarantined_problem(quarantined, path, row, before, task_root, worktree_root)
     if reason is None and recheck is not None:
         reason = recheck(quarantined)
     if reason is None:
@@ -1667,7 +1787,7 @@ def quarantine_entry(
     return row | marks | {"decision": "preserve", "reason": reason}
 
 
-def purge_problem(entry: Entry, task_root: Path) -> str | None:
+def purge_problem(entry: Entry, task_root: Path, worktree_root: Path | None = None) -> str | None:
     """Re-check a retained entry past its window; return a keep reason, or ``None`` when deletion is safe.
 
     The same predicates as the quarantine boundary, against the quarantined
@@ -1697,8 +1817,13 @@ def purge_problem(entry: Entry, task_root: Path) -> str | None:
     if not complete:
         return "purge_liveness_unknown"
     recorded_scratch = _is_recorded_task_scratch_entry(entry)
+    if _fifo_entry(entry):
+        if _pid_index_for(references).pids_under(entry.original):
+            return "purge_live_process"
+        if problem := _fifo_problem(location, entry.original, entry.intent, inventory, _probe, worktree_root):
+            return f"purge_{problem}"
     _allocated, _newest, changed, tree_reason = (
-        tree_facts(location, task_scratch=True) if recorded_scratch else tree_facts(location)
+        tree_facts(location, fifos={}) if _fifo_entry(entry) else tree_facts(location)
     )
     if entry.state == "purging" and tree_reason == "tree_unknown":
         # An interrupted purge's tree that cannot be read cannot be proven untouched.
@@ -1719,6 +1844,7 @@ def purge_problem(entry: Entry, task_root: Path) -> str | None:
             digest_limit=entry.intent["digest_limit_bytes"],
             ctime=True,
             allow_unreadable_owner_files=recorded_scratch,
+            allow_fifos=_fifo_entry(entry),
         )
     except OSError:
         return "purge_manifest_changed"
@@ -1746,6 +1872,7 @@ def purge_retry_problem(entry: Entry, confirmed: float) -> str | None:
             digest_limit=entry.intent["digest_limit_bytes"],
             ctime=True,
             allow_unreadable_owner_files=_is_recorded_task_scratch_entry(entry),
+            allow_fifos=_fifo_entry(entry),
         )
     except OSError:
         return "purge_kept_ambiguous"
@@ -1763,6 +1890,7 @@ def purge_quarantine(
     quarantine_s: float,
     task_root: Path,
     repo_root: Path,
+    worktree_root: Path | None = None,
     apply: bool,
 ) -> tuple[list[dict[str, Any]], int]:
     """Delete retained entries past the window that pass ``purge_problem``; returns ``(rows, errors)``.
@@ -1791,7 +1919,7 @@ def purge_quarantine(
             rows.append(_entry_row(entry, "preserve", "purge_kept_ambiguous"))
             errors += 1
             continue
-        reason = purge_problem(entry, task_root)
+        reason = purge_problem(entry, task_root, worktree_root)
         if reason == "purge_kept_ambiguous":
             if apply:
                 ledger.append(_event(entry.ledger_id, run_id, "purge_kept_ambiguous"))
@@ -1966,6 +2094,7 @@ def _sweep_locked(
             quarantine_s=quarantine_s,
             task_root=tasks,
             repo_root=repo_root,
+            worktree_root=worktree_root if settled_task_only and min_age_s >= _FIFO_MIN_AGE_S else None,
             apply=apply,
         )
         rows += purged
@@ -1991,6 +2120,8 @@ def _sweep_locked(
                     min_age_s=min_age_s,
                     scratch=scratch,
                     batch_state=batch_state,
+                    settled_task_only=settled_task_only,
+                    holder_complete=probe.outcome == "complete",
                 )
                 if apply and row["decision"] == "would_reap":
                     # The pre-rename snapshot is taken before the fresh proof, so
@@ -2008,6 +2139,8 @@ def _sweep_locked(
                         min_age_s=min_age_s,
                         scratch=scratch,
                         batch_state=batch_state,
+                        settled_task_only=settled_task_only,
+                        holder_complete=_probe.outcome == "complete",
                     )
                     if before is None or fresh["decision"] != "would_reap" or proof_digest(fresh) != proof_digest(row):
                         row = fresh | {"decision": "preserve", "reason": "proof_changed"}
@@ -2023,6 +2156,7 @@ def _sweep_locked(
                             ledger=ledger,
                             run_id=run_id,
                             digest_limit=digest_limit,
+                            worktree_root=worktree_root,
                         )
                         if row["reason"] == "restore_blocked":
                             errors += 1
@@ -2414,7 +2548,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--settled-task-only", action="store_true",
-        help="Limit quarantine and purge to settled-task entries and skip the separate pytest pass (default off).",
+        help="Limit quarantine and purge to settled-task entries and skip the separate pytest pass (default off). "
+        "Recorded scratch with FIFOs requires a complete holder helper and --min-age-hours of at least 48.",
     )
     parser.add_argument(
         "--task-root",

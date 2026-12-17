@@ -643,6 +643,9 @@ def test_registration_probe_preserves_on_failure(monkeypatch, tmp_path):
         lambda *a, **kw: SimpleNamespace(returncode=0, stdout=b"worktree /generic/fixture\0HEAD abc\0\0"),
     )
     assert sweep.registered_worktrees(tmp_path) == {Path("/generic/fixture")}
+    for truncated in (b"", b"worktree /generic/fixture\0", b"worktree relative\0\0"):
+        monkeypatch.setattr(subprocess, "run", lambda *a, out=truncated, **kw: SimpleNamespace(returncode=0, stdout=out))
+        assert sweep.registered_worktrees(tmp_path) is None
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=1))
     assert sweep.registered_worktrees(tmp_path) is None
 
@@ -899,10 +902,10 @@ def test_unreadable_listener_table_keeps_a_socket_tree_held(inventory, monkeypat
         assert path.exists() and report["rows"][0]["reason"] == "special_file"
 
 
-def test_recorded_task_scratch_reclaims_fixture_git_and_hardlinks_while_preserving_guards(
+def test_recorded_task_scratch_identity_cannot_authorize_unknown_git_or_shared_links(
     inventory, monkeypatch, tmp_path
 ):
-    """Defect class: settled dispatcher-recorded task scratch holding pytest .git fixtures or hardlinks is never reclaimed."""
+    """Task identity must not override uncertain publication or shared ownership."""
 
     def make_task_dir(task_id: str, *, record_scratch: bool = True, ino_offset: int = 0) -> Path:
         path = inventory.root / task_id
@@ -934,12 +937,16 @@ def test_recorded_task_scratch_reclaims_fixture_git_and_hardlinks_while_preservi
     outside_dir = Path(tempfile.mkdtemp(prefix="impl-8755-outside-", dir=inventory.root.parent))
     outside_link = outside_dir / "outside-hardlink"
     try:
-        # Defect case: matching recorded task_scratch with fixture .git + hardlinks (internal and outside).
+        # Keep a plain recorded positive and separate refusals for each unsafe artifact.
         reclaimable = make_task_dir("task-reclaimable")
-        (reclaimable / "pytest-of-ops" / "fixture" / ".git").mkdir(parents=True)
-        (reclaimable / "pytest-of-ops" / "fixture" / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
-        os.link(reclaimable / "payload", reclaimable / "internal-link")
-        os.link(reclaimable / "payload", outside_link)
+        fixture = make_task_dir("task-fixture")
+        (fixture / "pytest-of-ops" / "fixture" / ".git").mkdir(parents=True)
+        (fixture / "pytest-of-ops" / "fixture" / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        age_tree(fixture)
+        shared = make_task_dir("task-shared")
+        os.link(shared / "payload", shared / "internal-link")
+        os.link(shared / "payload", outside_link)
+        age_tree(shared)
         age_tree(reclaimable)
 
         # Control 1: inode mismatch in recorded task_scratch must preserve git_metadata.
@@ -958,12 +965,12 @@ def test_recorded_task_scratch_reclaims_fixture_git_and_hardlinks_while_preservi
         age_tree(registered)
         monkeypatch.setattr(sweep, "registered_worktrees", lambda _: {(registered / "linked").resolve()})
 
-        # Control 4: recorded task_scratch holding a FIFO must preserve as special_file.
+        # Control 4: recorded FIFO without a supported holder helper.
         with_fifo = make_task_dir("task-fifo")
         os.mkfifo(with_fifo / "pipe")
         age_tree(with_fifo)
 
-        # Control 5: recorded task_scratch holding a closed Unix socket must preserve as special_file.
+        # Control 5: a closed socket lacks passive inode coverage.
         with_socket = make_task_dir("task-socket")
         socket_created = False
         try:
@@ -990,9 +997,11 @@ def test_recorded_task_scratch_reclaims_fixture_git_and_hardlinks_while_preservi
         assert dry_rows["task-mismatched"]["reason"] == "git_metadata"
         assert dry_rows["task-unrecorded"]["reason"] == "git_metadata"
         assert dry_rows["task-registered"]["reason"] == "registered_worktree"
-        assert dry_rows["task-fifo"]["reason"] == "special_file"
+        assert dry_rows["task-fixture"]["reason"] == "git_publication_unknown"
+        assert dry_rows["task-shared"]["reason"] == "hardlinked_content"
+        assert dry_rows["task-fifo"]["reason"] == "holder_probe_required"
         if socket_created:
-            assert dry_rows["task-socket"]["reason"] == "special_file"
+            assert dry_rows["task-socket"]["reason"] == "socket_holder_unknown"
 
         applied = inventory.run(settled_task_only=True, apply=True)
         applied_rows = {row["name"]: row for row in applied["rows"]}
@@ -1008,6 +1017,254 @@ def test_recorded_task_scratch_reclaims_fixture_git_and_hardlinks_while_preservi
         assert purged["errors"] == 0
         assert purged_rows["task-reclaimable"]["decision"] == "purged"
         assert purged["purged_entries"] == 1
+        assert (fixture / "pytest-of-ops/fixture/.git/HEAD").read_text() == "ref: refs/heads/main\n"
+        assert (shared / "internal-link").samefile(outside_link)
         assert outside_link.read_bytes() == b"x" * 8192
     finally:
         shutil.rmtree(outside_dir, ignore_errors=True)
+
+
+@pytest.fixture
+def settled_fifo(inventory, monkeypatch, tmp_path):
+    """Real named pipe, task file, holder protocol, sweep and recoverable ledger."""
+    path = inventory.root / "settled-pipe"
+    path.mkdir(mode=0o700)
+    pipe = path / "events"
+    os.mkfifo(pipe)
+    (path / "payload").write_bytes(b"fixture")
+    info = path.stat()
+    task_file = inventory.tasks / f"{path.name}.json"
+    task_file.write_text(json.dumps({
+        "task_id": path.name, "status": "done", "finished_at": "2020-01-01T00:00:00Z",
+        "task_scratch": {"path": str(path), "dev": info.st_dev, "ino": info.st_ino},
+        "task_scratch_disposition": "in_use",
+    }))
+    clock = SimpleNamespace(now=time.time() + 3 * 86400)
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: clock.now))
+    monkeypatch.setattr(sweep, "process_snapshot", lambda: ([], False))
+    _fake_holder_probe(tmp_path, monkeypatch, output=b"1\troot\t/\0")
+
+    def run(**kwargs):
+        return inventory.run(settled_task_only=True, min_age_s=48 * 3600, **kwargs)
+
+    return SimpleNamespace(
+        path=path, pipe=pipe, task=task_file, clock=clock, run=run, ledger=sweep.Ledger(sweep.default_state_dir()),
+    )
+
+
+def test_closed_fifo_preview_quarantine_and_verified_restore(settled_fifo, monkeypatch):
+    """A closed FIFO must survive quarantine and restore by identity, without opening it."""
+    box = settled_fifo
+    ino = box.pipe.stat().st_ino
+    real_open = os.open
+
+    def guard(path, *args, **kwargs):
+        assert Path(path).name != box.pipe.name
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", guard)
+    with pytest.raises(OSError):
+        sweep.build_manifest(box.path)
+    preview = box.run()
+    [candidate] = preview["rows"]
+    assert candidate["decision"] == "would_reap" and candidate["fifo_count"] == 1
+    assert preview["holder_probe"]["outcome"] == "complete" and preview["task_inventory_complete"]
+    assert box.pipe.is_fifo() and box.ledger.read() == ([], 0)
+    report = box.run(apply=True)
+    [row] = report["rows"]
+    assert row["decision"] == "quarantined" and not box.path.exists()
+    assert report["bytes_quarantined"] == preview["bytes_reclaimable"] > 0
+    assert report["bytes_reclaimed"] == 0 and report["errors"] == 0
+    entry = box.ledger.entries()[0][row["ledger_id"]]
+    assert entry.intent["fifo_sha256"] == candidate["fifo_sha256"]
+    assert (entry.location / "events").is_fifo()
+    [node] = [item for item in entry.intent["manifest"] if item["type"] == "fifo"]
+    assert node["path"] == "events" and node["ino"] == ino
+    assert box.run()["purgeable_entries"] == 0
+    restored = sweep.restore(box.ledger, entry.ledger_id)
+    assert restored["verified"] and box.pipe.stat().st_ino == ino
+    assert (box.path / "payload").read_bytes() == b"fixture"
+    assert [r["event"] for r in box.ledger.read()[0]] == ["quarantine", "quarantined", "restore", "restored"]
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("occupied", "live_process"),
+    ("incomplete", "liveness_unknown"),
+    ("bare", "holder_probe_required"),
+    ("record", "task_inventory_unknown"),
+    ("mismatch", "special_file"),
+    ("duplicate", "task_scratch_conflict"),
+    ("handoff", "handoff_unresolved"),
+    ("hold", "retention_hold"),
+    ("services", "task_services_unresolved"),
+    ("disposition", "scratch_disposition_unresolved"),
+    ("late", "task_too_recent"),
+    ("recent", "recent_deep_write"),
+    ("linked", "hardlinked_content"),
+    ("registered", "registered_worktree"),
+    ("mount", "mount_point"),
+])
+def test_fifo_ambiguity_never_moves_or_writes_intent(settled_fifo, tmp_path, monkeypatch, case, reason):
+    box = settled_fifo
+    record = json.loads(box.task.read_text())
+    ino = box.pipe.stat().st_ino
+    with contextlib.ExitStack() as stack:
+        if case == "occupied":
+            fd = os.open(box.pipe, os.O_RDONLY | os.O_NONBLOCK)
+            stack.callback(os.close, fd)
+            held = os.readlink(f"/proc/self/fd/{fd}")
+            _fake_holder_probe(tmp_path, monkeypatch, output=f"{os.getpid()}\tfd\t{held}\0".encode())
+        elif case == "incomplete":
+            _fake_holder_probe(tmp_path, monkeypatch, status=2)
+        elif case == "bare":
+            monkeypatch.delenv(sweep.HOLDER_PROBE_ENV)
+            monkeypatch.setattr(sweep, "process_snapshot", lambda: ([], True))
+        elif case == "record":
+            (box.task.parent / "broken.json").write_text("{")
+        elif case == "mismatch":
+            record["task_scratch"]["ino"] += 1
+        elif case == "duplicate":
+            (box.task.parent / "other.json").write_text(json.dumps(record | {"task_id": "other"}))
+        elif case == "handoff":
+            record["orchestrator_handoff_receipt"] = {"outcome": "handoff"}
+        elif case == "hold":
+            record["worktree_retention_hold"] = True
+        elif case == "services":
+            record["task_service_stops"] = [{"postcondition": "unknown"}]
+        elif case == "disposition":
+            record["task_scratch_disposition"] = "removed"
+        elif case == "late":
+            record["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(box.clock.now - 3600))
+        elif case == "recent":
+            box.clock.now = time.time() + 47 * 3600
+            for node in (box.pipe, box.path / "payload", box.path):
+                os.utime(node, (1_600_000_000, 1_600_000_000))
+        elif case == "linked":
+            os.link(box.pipe, box.path.parent / "alias")
+        elif case == "registered":
+            monkeypatch.setattr(sweep, "registered_worktrees", lambda _: {box.path / "nested"})
+        elif case == "mount":
+            monkeypatch.setattr(sweep, "mount_points", lambda: {str(box.pipe)})
+        box.task.write_text(json.dumps(record))
+        report = box.run(apply=True)
+        assert sweep.summarize(report)["by_reason"] == {reason: 1}
+        assert report["rows"][0]["decision"] == "preserve" and not report["bytes_reclaimed"]
+        assert box.pipe.stat().st_ino == ino and box.ledger.read() == ([], 0)
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ("holder", "quarantine_live_process"),
+    ("unknown", "quarantine_liveness_unknown"),
+    ("replaced", "quarantine_write"),
+])
+def test_fifo_rename_race_returns_tree_with_durable_reason(settled_fifo, monkeypatch, tmp_path, change, reason):
+    box = settled_fifo
+    rename = sweep.rename_noreplace
+
+    def race(src_fd, src, dst_fd, dst):
+        rename(src_fd, src, dst_fd, dst)
+        if box.path.exists():
+            return
+        [entry] = box.ledger.entries()[0].values()
+        pipe = entry.location / "events"
+        if change == "holder":
+            _fake_holder_probe(tmp_path, monkeypatch, output=f"123\tfd\t{pipe}\0".encode())
+        elif change == "unknown":
+            _fake_holder_probe(tmp_path, monkeypatch, status=2)
+        else:
+            pipe.rename(entry.location / "previous")
+            os.mkfifo(pipe)
+
+    monkeypatch.setattr(sweep, "rename_noreplace", race)
+    [row] = box.run(apply=True)["rows"]
+    assert (row["decision"], row["reason"]) == ("preserve", reason)
+    assert box.pipe.is_fifo() and (box.path / "payload").read_bytes() == b"fixture"
+    [intent, result] = box.ledger.read()[0]
+    assert intent["ledger_id"] == result["ledger_id"] == row["ledger_id"]
+    assert result["event"] == "returned" and result["found"] == reason
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ("none", "quarantine_expired"),
+    ("owner", "purge_task_owner_changed"),
+    ("holder", "purge_live_process"),
+    ("missing", "purge_holder_probe_required"),
+    ("registration", "purge_registered_worktree"),
+])
+def test_fifo_expiry_reproves_holders_and_record_before_reclaim(inventory, settled_fifo, tmp_path, monkeypatch, change, reason):
+    box = settled_fifo
+    applied = box.run(apply=True)
+    [entry] = box.ledger.entries()[0].values()
+    box.clock.now += 8 * 86400
+    if change == "none":
+        scheduled = inventory.run(settled_task_only=True, apply=True)
+        assert scheduled["rows"][0]["reason"] == "purge_fifo_policy_required"
+        assert (entry.location / "events").is_fifo()
+    if change == "owner":
+        record = json.loads(box.task.read_text())
+        record["run_nonce"] = "replacement"
+        box.task.write_text(json.dumps(record))
+    elif change == "holder":
+        _fake_holder_probe(tmp_path, monkeypatch, output=f"123\tfd\t{entry.location}/events\0".encode())
+    elif change == "missing":
+        monkeypatch.delenv(sweep.HOLDER_PROBE_ENV)
+        monkeypatch.setattr(sweep, "process_snapshot", lambda: ([], True))
+    elif change == "registration":
+        monkeypatch.setattr(sweep, "registered_worktrees", lambda _: {entry.original})
+    preview = box.run()
+    assert preview["rows"][0]["reason"] == reason and (entry.location / "events").is_fifo()
+    report = box.run(apply=True)
+    [row] = report["rows"]
+    assert row["reason"] == reason and row["ledger_id"] == entry.ledger_id
+    if change == "none":
+        assert preview["purgeable_entries"] == report["purged_entries"] == 1
+        assert report["bytes_reclaimed"] == applied["bytes_quarantined"] > 0
+        assert not entry.location.exists() and box.ledger.read()[0][-1]["event"] == "purged"
+    else:
+        assert row["decision"] == "preserve" and report["bytes_reclaimed"] == 0
+        assert (entry.location / "events").is_fifo() and box.ledger.read()[0][-1]["event"] == "quarantined"
+
+
+@pytest.mark.parametrize("case", ["bare", "unpushed", "dirty", "mirrored"])
+def test_fifo_cannot_authorize_embedded_git_without_independent_publication(settled_fifo, tmp_path, case):
+    """Neither exact scratch ownership nor a local tracking ref proves publication."""
+    box = settled_fifo
+    repo = box.path / "example"
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], check=True, stdout=subprocess.PIPE, timeout=10,
+        ).stdout
+
+    repo.mkdir()
+    git("init", "--initial-branch=fixture-branch", *(["--bare"] if case == "bare" else []))
+    if case != "bare":
+        (repo / "data").write_text("committed")
+        git("add", "data")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "fixture")
+        remote = tmp_path / "remote.git"
+        # A local bare copy can advertise the exact head without being an
+        # independent durable publication target. Keep the fixture offline.
+        git("clone", "--bare", "--no-local", str(repo), str(remote))
+        git("remote", "add", "origin", str(remote))
+        git("fetch", "origin")
+        if case == "unpushed":
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "--allow-empty", "-m", "local")
+            assert git("rev-parse", "origin/fixture-branch") != git("rev-parse", "HEAD")
+        else:
+            assert git("ls-remote", "--heads", "origin", "fixture-branch").split()[0] == git("rev-parse", "HEAD").strip()
+        if case == "dirty":
+            (repo / "data").write_text("local edits")
+    before = sweep.tree_fingerprint(box.path)
+    report = box.run(apply=True)
+    [row] = report["rows"]
+    assert (row["decision"], row["reason"]) == ("preserve", "git_publication_unknown")
+    assert before and sweep.tree_fingerprint(box.path) == before
+    assert report["bytes_reclaimed"] == 0 and box.ledger.read() == ([], 0)
+
+
+def test_fifo_short_age_policy_does_not_opt_in(inventory, settled_fifo):
+    """An ordinary scheduled pass cannot start quarantining FIFOs."""
+    report = inventory.run(settled_task_only=True, apply=True)
+    assert report["rows"][0]["reason"] == "fifo_requires_48h_policy"
+    assert settled_fifo.pipe.is_fifo() and settled_fifo.ledger.read() == ([], 0)
