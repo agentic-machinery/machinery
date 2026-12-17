@@ -1719,7 +1719,7 @@ class SourcesRelay:
                     message = json_depth.loads(line, max_depth=512)
                     if not isinstance(message, dict):
                         return
-                    if not self._admit(message, pending, pending_lock, reply):
+                    if not self._admit(message, pending, pending_lock, reply, initialized=initialized):
                         continue
                     method = message["method"]
                     with self.lock:
@@ -1738,8 +1738,6 @@ class SourcesRelay:
                         elif method == "notifications/initialized" and negotiated and "id" not in message:
                             initialized = True
                             self.initialized += 1
-                        elif method == "tools/call" and not initialized:
-                            self.placed_failure = self.placed_failure or "read_uninitialized"
                         stop = self.placed_failure is not None and not self.stopped
                     if stop and self.on_failure is not None:
                         self.on_failure()
@@ -1848,7 +1846,8 @@ class SourcesRelay:
                 connection.shutdown(socket.SHUT_RDWR)
             connection.close()
 
-    def _admit(self, message: dict, pending: dict, pending_lock: threading.Lock, reply) -> bool:
+    def _admit(self, message: dict, pending: dict, pending_lock: threading.Lock, reply, *,
+               initialized: bool = False) -> bool:
         method = message.get("method")
         if method is None:
             return False  # the server sends no requests, so the client has nothing to answer
@@ -1857,8 +1856,9 @@ class SourcesRelay:
             params = {}
         name = params.get("name") if method == "tools/call" else None
         request_id = message.get("id")
-        allowed = (isinstance(method, str) and method in _SOURCES_PHASE
-                   and (method != "tools/call" or (isinstance(name, str) and name in self.readers)))
+        allowed = isinstance(method, str) and method in _SOURCES_PHASE
+        if method == "tools/call":
+            allowed = allowed and (not self.placed or initialized) and isinstance(name, str) and name in self.readers
         if allowed and "id" in message:
             key = json.dumps(request_id)
             with pending_lock:
