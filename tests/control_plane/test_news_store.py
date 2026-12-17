@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -55,6 +56,30 @@ CREATE INDEX IF NOT EXISTS news_items_cleanup_idx
 """
 
 
+_SESSION_PG_SOCKET_ROOT: Path | None = Path(_raw) if (_raw := os.environ.get("LU_SCRATCH_ROOT")) else None
+
+
+def _create_short_pg_socket_dir(tmp_path: Path) -> Path:
+    """Create a private PostgreSQL Unix socket dir whose socket path fits within 103 bytes."""
+    socket_tail = ".s.PGSQL.65535"
+    candidates: list[Path] = []
+    if _SESSION_PG_SOCKET_ROOT is not None:
+        candidates.append(_SESSION_PG_SOCKET_ROOT)
+    if scratch_root := os.environ.get("LU_SCRATCH_ROOT"):
+        candidates.append(Path(scratch_root))
+    candidates.extend([tmp_path.parent, Path(tempfile.gettempdir()), Path(f"/run/user/{os.getuid()}")])
+    for parent in candidates:
+        probe = parent / f"pg-{uuid4().hex[:6]}"
+        if len(os.fsencode(probe / socket_tail)) > 103:
+            continue
+        try:
+            probe.mkdir(parents=True, mode=0o700, exist_ok=True)
+        except OSError:
+            continue
+        return probe
+    raise RuntimeError("No writable private directory fits the 103-byte Unix socket limit")
+
+
 @pytest.fixture
 def news_pg_dsn(tmp_path, monkeypatch):
     """Provide an isolated Postgres database with driver_state.news_items and restricted role."""
@@ -74,10 +99,7 @@ def news_pg_dsn(tmp_path, monkeypatch):
             pytest.skip("Isolated Postgres test requires LEARN_UKRAINIAN_CP_PG_DSN or local Linux postgres binaries")
         bindir = Path(initdb).parent
         local_cluster = tmp_path / "pgdata"
-        scratch_root = os.environ.get("LU_SCRATCH_ROOT")
-        sock_parent = Path(scratch_root) if scratch_root and Path(scratch_root).is_dir() else tmp_path.parent
-        sock_dir = sock_parent / f"pg-{uuid4().hex[:6]}"
-        sock_dir.mkdir(parents=True, exist_ok=True)
+        sock_dir = _create_short_pg_socket_dir(tmp_path)
         log = tmp_path / "pg.log"
         base_dsn_created = True
         base_dsn = make_conninfo(host=str(sock_dir), dbname="postgres", user="fixture")
