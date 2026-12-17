@@ -93,8 +93,8 @@ def test_finds_planted_lockfile_and_kernel_vulns_and_stays_quiet_on_fixed(tmp_pa
                 }
             ],
         },
-        "UBUNTU-CVE-2026-3333": {
-            "id": "UBUNTU-CVE-2026-3333",
+        "USN-7001-1": {
+            "id": "USN-7001-1",
             "upstream": ["CVE-2026-3333"],
             "summary": "Planted kernel privilege escalation",
             "severity": [{"type": "Ubuntu", "score": "high"}],
@@ -106,8 +106,8 @@ def test_finds_planted_lockfile_and_kernel_vulns_and_stays_quiet_on_fixed(tmp_pa
                 }
             ],
         },
-        "UBUNTU-CVE-2026-4444": {
-            "id": "UBUNTU-CVE-2026-4444",
+        "USN-7002-1": {
+            "id": "USN-7002-1",
             "upstream": ["CVE-2026-4444"],
             "summary": "Not affected curl advisory",
             "severity": [{"type": "Ubuntu", "score": "high"}],
@@ -135,8 +135,8 @@ def test_finds_planted_lockfile_and_kernel_vulns_and_stays_quiet_on_fixed(tmp_pa
     osv_by_pkg = {
         ("PyPI", "cryptography", "41.0.1"): [{"id": "GHSA-crypto-0001"}],
         ("PyPI", "requests", "2.32.4"): [{"id": "GHSA-req-fixed"}],
-        ("Ubuntu:26.04", "linux", "6.8.0-45"): [{"id": "UBUNTU-CVE-2026-3333"}],
-        ("Ubuntu:26.04", "curl", "8.5.0-2ubuntu10.6"): [{"id": "UBUNTU-CVE-2026-4444"}],
+        ("Ubuntu:26.04", "linux", "6.8.0-45"): [{"id": "USN-7001-1"}],
+        ("Ubuntu:26.04", "curl", "8.5.0-2ubuntu10.6"): [{"id": "USN-7002-1"}],
         ("npm", "minimatch", "3.0.4"): [{"id": "GHSA-npm-kev"}],
     }
     report = am.run_match(
@@ -162,7 +162,7 @@ def test_finds_planted_lockfile_and_kernel_vulns_and_stays_quiet_on_fixed(tmp_pa
     fixed_kernel = [am.PackageRecord("Ubuntu:26.04", "linux", "6.8.0-50.50", "fleet", "inventory:kernel", kernel=True)]
     fixed_report = am.run_match(
         packages=fixed_kernel,
-        fetcher=_fake_fetcher({("Ubuntu:26.04", "linux", "6.8.0-50.50"): [{"id": "UBUNTU-CVE-2026-3333"}]}, vulns, []),
+        fetcher=_fake_fetcher({("Ubuntu:26.04", "linux", "6.8.0-50.50"): [{"id": "USN-7001-1"}]}, vulns, []),
     )
     assert fixed_report["status"] == "clean"
     assert fixed_report["matches"] == []
@@ -214,8 +214,8 @@ def test_dedup_across_ecosystems_and_write_matches_to_postgres(news_pg_dsn):
             "references": [{"url": "https://ghsa.example/GHSA-shared-0001"}],
             "affected": [{"package": {"ecosystem": "PyPI", "name": "openssl-wrap"}, "versions": ["1.0.0"]}],
         },
-        "UBUNTU-CVE-2026-7777": {
-            "id": "UBUNTU-CVE-2026-7777",
+        "USN-7777-1": {
+            "id": "USN-7777-1",
             "upstream": ["CVE-2026-7777"],
             "summary": "\x00\x07",  # Control-only summary must fall back cleanly, never crash.
             "severity": [{"type": "Ubuntu", "score": "high"}],
@@ -225,7 +225,7 @@ def test_dedup_across_ecosystems_and_write_matches_to_postgres(news_pg_dsn):
     }
     osv_by_pkg = {
         ("PyPI", "openssl-wrap", "1.0.0"): [{"id": "GHSA-shared-0001"}],
-        ("Ubuntu:26.04", "openssl", "3.0.13-0ubuntu3.1"): [{"id": "UBUNTU-CVE-2026-7777"}],
+        ("Ubuntu:26.04", "openssl", "3.0.13-0ubuntu3.1"): [{"id": "USN-7777-1"}],
     }
     report = am.run_match(packages=pkgs, fetcher=_fake_fetcher(osv_by_pkg, vulns, kev_cves=[]))
     assert report["status"] == "matches_found"
@@ -288,8 +288,8 @@ def test_real_ubuntu_upstream_cvss_vector_and_unknown_exposed_ranking():
             "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}],
             "affected": [{"package": {"ecosystem": "PyPI", "name": "pysec-pkg"}, "versions": ["1.0.0"]}],
         },
-        "UBUNTU-CVE-2025-9999": {
-            "id": "UBUNTU-CVE-2025-9999",
+        "USN-7009-1": {
+            "id": "USN-7009-1",
             "upstream": ["CVE-2025-9999"],
             "summary": "Exposed package without severity",
             "affected": [{"package": {"ecosystem": "Ubuntu:26.04", "name": "openssl"}, "versions": ["3.0.13-0ubuntu3.1"]}],
@@ -305,7 +305,7 @@ def test_real_ubuntu_upstream_cvss_vector_and_unknown_exposed_ranking():
     osv_by_pkg = {
         ("Ubuntu:26.04", "linux", "6.8.0-45"): [{"id": "UBUNTU-CVE-2024-53104"}],
         ("PyPI", "pysec-pkg", "1.0.0"): [{"id": "PYSEC-2024-60"}],
-        ("Ubuntu:26.04", "openssl", "3.0.13-0ubuntu3.1"): [{"id": "UBUNTU-CVE-2025-9999"}],
+        ("Ubuntu:26.04", "openssl", "3.0.13-0ubuntu3.1"): [{"id": "USN-7009-1"}],
         ("Ubuntu:26.04", "nginx", "1.24.0-2ubuntu7"): [{"id": "USN-7000-1"}],
     }
     report = am.run_match(
@@ -328,7 +328,7 @@ def test_osv_pagination_follows_next_page_token_and_fails_closed_on_cap():
     """Defect class: OSV next_page_token ignored so empty first page reports clean or truncated results hide vulns."""
     pkg = am.PackageRecord("Ubuntu:26.04", "linux", "6.8.0-45", "fleet", "inventory:kernel", kernel=True, abi_only=True)
     vuln = {
-        "id": "UBUNTU-CVE-2024-53104",
+        "id": "USN-7004-1",
         "upstream": ["CVE-2024-53104"],
         "severity": [{"type": "Ubuntu", "score": "high"}],
         "affected": [{"package": {"ecosystem": "Ubuntu:26.04", "name": "linux"}, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "6.8.0-55.57"}]}]}],
@@ -342,7 +342,7 @@ def test_osv_pagination_follows_next_page_token_and_fails_closed_on_cap():
             if q.get("page_token") is None:
                 return json.dumps({"results": [{"next_page_token": "page-2"}]}).encode("utf-8")
             assert q["page_token"] == "page-2"
-            return json.dumps({"results": [{"vulns": [{"id": "UBUNTU-CVE-2024-53104"}]}]}).encode("utf-8")
+            return json.dumps({"results": [{"vulns": [{"id": "USN-7004-1"}]}]}).encode("utf-8")
         return json.dumps(vuln).encode("utf-8")
 
     report = am.run_match(packages=[pkg], fetcher=paged_fetch)
@@ -481,74 +481,244 @@ def test_malformed_osv_stub_and_incomplete_read_report_unknown(monkeypatch):
     assert trunc_report["feeds"]["cisa_kev"]["error"] == "http_protocol_error"
 
 
-def test_large_kernel_advisory_volume_switches_to_paginated_query_over_9300_ids():
-    """Defect class: >5,000 Ubuntu kernel advisories trip detail_fetch_limit_exceeded and return unknown with 0 matches."""
-    assert am._MAX_DETAIL_FETCHES >= 25_000
-    pkg = am.PackageRecord("Ubuntu:26.04", "linux", "7.0.0-10", "fleet", "inventory:kernel", kernel=True, abi_only=True)
-    vuln_calls: list[str] = []
-    query_pages = 0
+def test_os_unexploited_tracker_stubs_are_counted_not_loaded_and_never_clean():
+    """Defect class: thousands of unexploited OS tracker stubs either blow detail limits or get reported as clean."""
+    kernel_pkg = am.PackageRecord("Ubuntu:26.04", "linux", "7.0.0-48", "fleet", "inventory:kernel", kernel=True, abi_only=True)
+    pypi_pkg = am.PackageRecord("PyPI", "urllib3", "2.0.0", "machinery", "uv.lock")
+    loaded_urls: list[str] = []
 
-    def large_kernel_fetch(url: str, body: bytes | None, timeout: float) -> bytes:
-        nonlocal query_pages
+    def paged_tracker_fetch(url: str, body: bytes | None, timeout: float) -> bytes:
         if url == am.CISA_KEV_URL:
-            return json.dumps({"vulnerabilities": [{"cveID": "CVE-2026-9500"}]}).encode("utf-8")
+            return json.dumps({"vulnerabilities": [{"cveID": "CVE-2021-9999"}]}).encode("utf-8")
         if url == am.OSV_QUERYBATCH_URL:
-            stubs = [{"id": f"UBUNTU-CVE-2020-{i:05d}"} for i in range(1000)]
-            return json.dumps({"results": [{"vulns": stubs, "next_page_token": "batch-p2"}]}).encode("utf-8")
-        if url == am.OSV_QUERY_URL:
             req = json.loads((body or b"{}").decode("utf-8"))
-            page_idx = int(req.get("page_token") or "0")
-            query_pages += 1
-            base = page_idx * 950
-            # Emit 9,500 full advisory records across 10 pages: 9,498 fixed, 2 active on 7.0.0-10.
-            vulns = [
-                {
-                    "id": f"UBUNTU-CVE-2020-{base + j:05d}",
-                    "upstream": [f"CVE-2020-{base + j:05d}"],
-                    "severity": [{"type": "Ubuntu", "score": "low"}],
-                    "affected": [{"package": {"ecosystem": "Ubuntu:26.04", "name": "linux"}, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "6.8.0-1.1"}]}]}],
-                }
-                for j in range(950)
-            ]
-            if page_idx == 9:
-                vulns[-1] = {
-                    "id": "UBUNTU-CVE-2026-9500",
-                    "upstream": ["CVE-2026-9500"],
-                    "severity": [{"type": "Ubuntu", "score": "high"}],
-                    "affected": [{"package": {"ecosystem": "Ubuntu:26.04", "name": "linux"}, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "7.0.0-48.48"}]}]}],
-                }
-                return json.dumps({"vulns": vulns}).encode("utf-8")
-            return json.dumps({"vulns": vulns, "next_page_token": str(page_idx + 1)}).encode("utf-8")
-        vuln_calls.append(url)
-        raise AssertionError(f"unexpected per-advisory detail fetch: {url}")
+            results = []
+            for q in req["queries"]:
+                if q["package"]["ecosystem"] == "PyPI":
+                    results.append({"vulns": [{"id": "GHSA-pypi-old", "modified": "2020-01-01T00:00:00Z"}]})
+                    continue
+                page = int(q.get("page_token") or "0")
+                base = page * 1000
+                count = 1000 if page < 9 else 300
+                stubs = [{"id": f"UBUNTU-CVE-2020-{base + i:05d}", "modified": "2026-12-15T00:00:00Z"} for i in range(count)]
+                entry: dict[str, object] = {"vulns": stubs}
+                if page < 9:
+                    entry["next_page_token"] = str(page + 1)
+                results.append(entry)
+            return json.dumps({"results": results}).encode("utf-8")
+        loaded_urls.append(url)
+        if url.endswith("/GHSA-pypi-old"):
+            return json.dumps({
+                "id": "GHSA-pypi-old",
+                "aliases": ["CVE-2020-8888"],
+                "summary": "Fixed PyPI advisory",
+                "database_specific": {"severity": "HIGH"},
+                "affected": [{"package": {"ecosystem": "PyPI", "name": "urllib3"}, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2.0.0"}]}]}],
+            }).encode("utf-8")
+        raise AssertionError(f"unexploited tracker record must not be loaded: {url}")
 
-    report = am.run_match(packages=[pkg], fetcher=large_kernel_fetch)
+    report = am.run_match(packages=[kernel_pkg, pypi_pkg], fetcher=paged_tracker_fetch)
+    # Lockfile PyPI advisory is loaded completely; all 9,300 OS tracker stubs are skipped without HTTP detail fetches.
+    assert loaded_urls == [am.OSV_VULN_URL_TEMPLATE.format(vuln_id="GHSA-pypi-old")]
+    assert report["matches"] == []
+    assert report["status"] == "filtered_no_matches"
+    assert report["status"] != "clean"
+    assert report["os_advisory_summary"] == {
+        "total_identifiers": 9300,
+        "loaded_identifiers": 0,
+        "skipped_identifiers": 9300,
+        "skipped_reason": am._OS_SKIP_REASON,
+        "kev_checked": True,
+    }
+    assert len(report["os_packages"]) == 1
+    assert report["os_packages"][0]["status"] == "filtered_no_matches"
+    assert report["os_packages"][0]["total_identifiers"] == 9300
+    assert report["os_packages"][0]["loaded_identifiers"] == 0
+    assert report["os_packages"][0]["skipped_identifiers"] == 9300
+    assert report["os_packages"][0]["skipped_reason"] == am._OS_SKIP_REASON
+
+
+def test_os_loads_exploited_tracker_and_all_distro_notices_regardless_of_age():
+    """Defect class: old exploited tracker CVE or old unapplied USN/LSN/DSA/DLA notice is skipped instead of matched."""
+    ubuntu_kernel = am.PackageRecord("Ubuntu:26.04", "linux", "7.0.0-10", "fleet", "inventory:kernel", kernel=True, abi_only=True)
+    debian_pkg = am.PackageRecord("Debian:12", "openssl", "3.0.11-1~deb12u1", "fleet", "inventory", exposed=True)
+    loaded_ids: list[str] = []
+
+    vulns = {
+        "UBUNTU-CVE-2021-3156": {
+            "id": "UBUNTU-CVE-2021-3156",
+            "upstream": ["CVE-2021-3156"],
+            "summary": "Old exploited kernel CVE on CISA KEV",
+            "severity": [{"type": "Ubuntu", "score": "low"}],
+            "affected": [{"package": {"ecosystem": "Ubuntu:26.04", "name": "linux"}, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "7.0.0-48.48"}]}]}],
+        },
+        "USN-8370-1": {
+            "id": "USN-8370-1",
+            "upstream": ["CVE-2024-10001", "CVE-2024-10002"],
+            "summary": "Old unapplied Ubuntu kernel notice",
+            "affected": [{"package": {"ecosystem": "Ubuntu:26.04", "name": "linux"}, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "7.0.0-20.20"}]}]}],
+        },
+        "LSN-0121-1": {
+            "id": "LSN-0121-1",
+            "upstream": ["CVE-2024-10003"],
+            "summary": "Recent Ubuntu livepatch notice",
+            "affected": [{"package": {"ecosystem": "Ubuntu:26.04", "name": "linux"}, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "7.0.0-48.48"}]}]}],
+        },
+        "DSA-5600-1": {
+            "id": "DSA-5600-1",
+            "upstream": ["CVE-2024-20001"],
+            "summary": "Old unapplied Debian security advisory",
+            "affected": [{"package": {"ecosystem": "Debian:12", "name": "openssl"}, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "3.0.11-1~deb12u2"}]}]}],
+        },
+        "DLA-3700-1": {
+            "id": "DLA-3700-1",
+            "upstream": ["CVE-2024-20002"],
+            "summary": "Already fixed Debian LTS advisory",
+            "affected": [{"package": {"ecosystem": "Debian:12", "name": "openssl"}, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "3.0.11-1~deb12u1"}]}]}],
+        },
+    }
+    osv_by_pkg = {
+        ("Ubuntu:26.04", "linux", "7.0.0-10"): [
+            {"id": "UBUNTU-CVE-2021-3156", "modified": "2022-01-01T00:00:00Z"},
+            {"id": "UBUNTU-CVE-2026-00001", "modified": "2026-12-17T00:00:00Z"},
+            {"id": "USN-8370-1", "modified": "2025-01-01T00:00:00Z"},
+            {"id": "LSN-0121-1", "modified": "2026-12-16T00:00:00Z"},
+        ],
+        ("Debian:12", "openssl", "3.0.11-1~deb12u1"): [
+            {"id": "DEBIAN-CVE-2026-00002", "modified": "2026-12-17T00:00:00Z"},
+            {"id": "DSA-5600-1", "modified": "2024-06-01T00:00:00Z"},
+            {"id": "DLA-3700-1", "modified": "2024-05-01T00:00:00Z"},
+        ],
+    }
+
+    base_fetch = _fake_fetcher(osv_by_pkg, vulns, kev_cves=["CVE-2021-3156"])
+
+    def tracking_fetch(url: str, body: bytes | None, timeout: float) -> bytes:
+        if url.startswith("https://api.osv.dev/v1/vulns/"):
+            loaded_ids.append(url.rsplit("/", 1)[-1])
+        return base_fetch(url, body, timeout)
+
+    report = am.run_match(packages=[ubuntu_kernel, debian_pkg], fetcher=tracking_fetch)
     assert report["status"] == "matches_found"
-    assert query_pages == 10
-    assert vuln_calls == []
-    assert [m["event_key"] for m in report["matches"]] == ["CVE-2026-9500"]
-    assert report["matches"][0]["urgency"] == "urgent"
-    assert report["matches"][0]["in_kev"] is True
+    assert set(loaded_ids) == {"UBUNTU-CVE-2021-3156", "USN-8370-1", "LSN-0121-1", "DSA-5600-1", "DLA-3700-1"}
+    by_key = {m["event_key"]: m for m in report["matches"]}
+    assert set(by_key) == {"CVE-2021-3156", "USN-8370-1", "CVE-2024-10003", "CVE-2024-20001"}
+    assert by_key["CVE-2021-3156"]["in_kev"] is True
+    assert by_key["CVE-2021-3156"]["urgency"] == "urgent"
+    assert by_key["USN-8370-1"]["urgency"] == "daily"
+    assert by_key["CVE-2024-10003"]["urgency"] == "daily"
+    assert by_key["CVE-2024-20001"]["urgency"] == "daily"
+    assert report["os_advisory_summary"]["total_identifiers"] == 7
+    assert report["os_advisory_summary"]["loaded_identifiers"] == 5
+    assert report["os_advisory_summary"]["skipped_identifiers"] == 2
 
-    # Exceeding max_detail_fetches when /v1/query is disabled still fails closed as unknown.
+
+def test_cisa_kev_unreadable_marks_os_package_unknown_while_showing_notices(tmp_path, monkeypatch, capsys):
+    """Defect class: unreadable CISA KEV either hides published OS notices or falsely marks OS packages clean."""
+    inv = tmp_path / "inv.json"
+    inv.write_text(json.dumps({"os_ecosystem": "Ubuntu:26.04", "kernel": "7.0.0-10-generic"}), encoding="utf-8")
+    usn = {
+        "id": "USN-9766-1",
+        "upstream": ["CVE-2026-1111", "CVE-2026-2222"],
+        "summary": "Linux kernel security update",
+        "affected": [{"package": {"ecosystem": "Ubuntu:26.04:LTS", "name": "linux"}, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "7.0.0-48.48"}]}]}],
+    }
+
+    def kev_403_fetch(url: str, body: bytes | None, timeout: float) -> bytes:
+        if url == am.CISA_KEV_URL:
+            raise am.FeedReadError("http_403")
+        if url == am.OSV_QUERYBATCH_URL:
+            return json.dumps({
+                "results": [{"vulns": [{"id": "USN-9766-1"}, {"id": "UBUNTU-CVE-2021-3156"}, {"id": "UBUNTU-CVE-2026-00001"}]}]
+            }).encode("utf-8")
+        if url.endswith("/USN-9766-1"):
+            return json.dumps(usn).encode("utf-8")
+        raise AssertionError(f"tracker record must not be loaded when KEV is unreadable: {url}")
+
+    monkeypatch.setattr(am, "_default_http_fetch", kev_403_fetch)
+    code = am.main(["--no-repos", "--inventory", str(inv), "--json"])
+    out, err = capsys.readouterr()
+    assert code == 3
+    assert err == ""
+    report = json.loads(out)
+    assert report["status"] == "unknown"
+    assert report["feeds"]["cisa_kev"] == {"status": "unknown", "error": "http_403"}
+    assert report["feeds"]["osv"]["status"] == "ok"
+    assert [m["event_key"] for m in report["matches"]] == ["USN-9766-1"]
+    assert report["os_packages"][0]["status"] == "unknown"
+    assert report["os_packages"][0]["kev_checked"] is False
+    assert report["os_packages"][0]["total_identifiers"] == 3
+    assert report["os_packages"][0]["loaded_identifiers"] == 1
+    assert report["os_packages"][0]["skipped_identifiers"] == 2
+    assert "CISA KEV" in report["os_packages"][0]["skipped_reason"]
+
+
+def test_hard_limits_fail_closed_for_detail_count_and_http_response_bytes(monkeypatch):
+    """Defect class: exceeding detail fetch count or HTTP byte cap silently truncates or OOMs instead of failing closed."""
+    pkg = am.PackageRecord("Ubuntu:26.04", "linux", "7.0.0-10", "fleet", "inventory:kernel", kernel=True, abi_only=True)
     capped = am.run_match(
         packages=[pkg],
         fetcher=lambda u, b, t: json.dumps({"vulnerabilities": []}).encode("utf-8")
         if u == am.CISA_KEV_URL
-        else json.dumps({"results": [{"vulns": [{"id": f"GHSA-{i}"} for i in range(6)]}]}).encode("utf-8"),
-        osv_query_url=None,
+        else json.dumps({"results": [{"vulns": [{"id": f"USN-{9000 + i}-1"} for i in range(6)]}]}).encode("utf-8"),
         max_detail_fetches=5,
     )
     assert capped["status"] == "unknown"
     assert capped["feeds"]["osv"]["error"] == "detail_fetch_limit_exceeded"
+
+    class _OversizedResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def read(self, n: int = -1) -> bytes:
+            return b"x" * (n if n > 0 else 1024)
+
+    monkeypatch.setattr(am, "_MAX_FEED_BYTES", 64)
+    monkeypatch.setattr(am.urllib.request, "urlopen", lambda *_a, **_kw: _OversizedResp())
+    with pytest.raises(am.FeedReadError, match="response_too_large"):
+        am._default_http_fetch("https://api.osv.dev/v1/vulns/USN-1-1", None, 5.0)
+    oversized_report = am.run_match(packages=[pkg])
+    assert oversized_report["status"] == "unknown"
+    assert oversized_report["feeds"]["osv"]["error"] == "response_too_large"
+    assert oversized_report["feeds"]["cisa_kev"]["error"] == "response_too_large"
+
+
+def test_compact_advisory_empty_filtered_affected_stays_not_affected():
+    """Defect class: stripping unrelated affected entries collapses to empty list and triggers empty-affected True branch."""
+    pkg = am.PackageRecord("Ubuntu:26.04", "linux", "7.0.0-10", "fleet", "inventory:kernel", kernel=True, abi_only=True)
+    vulns = {
+        "USN-9999-1": {
+            "id": "USN-9999-1",
+            "upstream": ["CVE-2026-9999"],
+            "summary": "Only affects Ubuntu 24.04",
+            "details": "x" * 10_000,
+            "affected": [
+                {
+                    "package": {"ecosystem": "Ubuntu:24.04:LTS", "name": "linux"},
+                    "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "6.8.0-99.99"}]}],
+                }
+            ],
+        }
+    }
+    report = am.run_match(
+        packages=[pkg],
+        fetcher=_fake_fetcher({("Ubuntu:26.04", "linux", "7.0.0-10"): [{"id": "USN-9999-1"}]}, vulns, []),
+    )
+    assert report["status"] == "clean"
+    assert report["matches"] == []
 
 
 def test_ubuntu_priority_takes_precedence_over_higher_cvss_but_kev_still_urgent():
     """Defect class: upstream CVSS vector inflates Ubuntu low-priority kernel advisories to urgent noise."""
     pkg = am.PackageRecord("Ubuntu:26.04", "linux", "7.0.0-48", "fleet", "inventory:kernel", kernel=True, abi_only=True)
     vulns = {
-        "UBUNTU-CVE-2023-33053": {
-            "id": "UBUNTU-CVE-2023-33053",
+        "USN-7033-1": {
+            "id": "USN-7033-1",
             "upstream": ["CVE-2023-33053"],
             "severity": [
                 {"type": "Ubuntu", "score": "low"},
@@ -556,14 +726,14 @@ def test_ubuntu_priority_takes_precedence_over_higher_cvss_but_kev_still_urgent(
             ],
             "affected": [{"package": {"ecosystem": "Ubuntu:26.04", "name": "linux"}, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "7.0.0-50.50"}]}]}],
         },
-        "UBUNTU-CVE-2026-9901": {
-            "id": "UBUNTU-CVE-2026-9901",
+        "USN-7099-1": {
+            "id": "USN-7099-1",
             "upstream": ["CVE-2026-9901"],
             "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}],
             "affected": [{"package": {"ecosystem": "Ubuntu:26.04", "name": "linux"}, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "7.0.0-50.50"}]}]}],
         },
     }
-    osv_by_pkg = {("Ubuntu:26.04", "linux", "7.0.0-48"): [{"id": "UBUNTU-CVE-2023-33053"}, {"id": "UBUNTU-CVE-2026-9901"}]}
+    osv_by_pkg = {("Ubuntu:26.04", "linux", "7.0.0-48"): [{"id": "USN-7033-1"}, {"id": "USN-7099-1"}]}
 
     no_kev = am.run_match(packages=[pkg], fetcher=_fake_fetcher(osv_by_pkg, vulns, kev_cves=[]))
     by_key = {m["event_key"]: m for m in no_kev["matches"]}

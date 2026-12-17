@@ -31,15 +31,23 @@ from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_re
 
 MATCH_SCHEMA_VERSION = "advisory-match.v1"
 OSV_QUERYBATCH_URL = "https://api.osv.dev/v1/querybatch"
-OSV_QUERY_URL = "https://api.osv.dev/v1/query"
 OSV_VULN_URL_TEMPLATE = "https://api.osv.dev/v1/vulns/{vuln_id}"
 CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 DEFAULT_OS_ECOSYSTEM = "Ubuntu:26.04"
-_DEFAULT_TIMEOUT_S, _BATCH_SIZE, _JSON_MAX_DEPTH, _MAX_FEED_BYTES = 20.0, 500, 32, 64 * 1024 * 1024
-_MAX_OSV_PAGES, _MAX_DETAIL_FETCHES, _DETAIL_WORKERS, _QUERY_SWITCH_THRESHOLD = 100, 25_000, 8, 100
+_DEFAULT_TIMEOUT_S, _BATCH_SIZE, _JSON_MAX_DEPTH, _MAX_FEED_BYTES = 20.0, 500, 32, 20 * 1024 * 1024
+_MAX_OSV_PAGES, _MAX_DETAIL_FETCHES, _DETAIL_WORKERS = 50, 5_000, 8
 
 _CVE_RE = re.compile(r"^CVE-[0-9]{4}-[0-9]{4,}\Z", re.IGNORECASE)
-_PREFIXED_CVE_RE = re.compile(r"^(?:UBUNTU|DEBIAN)-(CVE-[0-9]{4}-[0-9]{4,})\Z", re.IGNORECASE)
+_PREFIXED_CVE_RE = re.compile(r"^[A-Z][A-Z0-9_]*-(CVE-[0-9]{4}-[0-9]{4,})\Z", re.IGNORECASE)
+_OS_NOTICE_RE = re.compile(r"^(?:USN|LSN|DSA|DLA)-[A-Za-z0-9._-]+\Z", re.IGNORECASE)
+_OS_ECOSYSTEM_PREFIXES = (
+    "ubuntu", "debian", "alpine", "red hat", "almalinux", "rocky",
+    "suse", "opensuse", "centos", "oracle", "wolfi", "chainguard", "photon",
+)
+_OS_SKIP_REASON = "tracker records not known to be exploited; covered by the automatic updates of the server"
+_OS_SKIP_REASON_KEV_UNAVAILABLE = "tracker records not loaded; CISA KEV list unavailable so known exploitation is unknown"
+_COMPACT_ADVISORY_KEYS = ("id", "aliases", "upstream", "severity", "summary", "references", "database_specific", "ecosystem_specific")
+_COMPACT_AFFECTED_KEYS = ("package", "ecosystem_specific", "database_specific", "severity", "versions", "ranges")
 _REQ_PIN_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*==\s*([A-Za-z0-9._+!-]+)")
 _DEB_VER_RE = re.compile(r"^(?:([0-9]+):)?([A-Za-z0-9.+~:-]+?)(?:-([A-Za-z0-9.+~]+))?\Z")
 _SEMVER_RE = re.compile(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?\Z")
@@ -227,6 +235,8 @@ def _affected_entry_matches_pkg(entry: Mapping[str, Any], pkg: PackageRecord) ->
 
 def advisory_affects_package(advisory: Mapping[str, Any], pkg: PackageRecord) -> bool:
     """Verify whether an OSV advisory affects pkg (False on fixed or not-affected versions)."""
+    if advisory.get("_affected_filtered_empty"):
+        return False
     affected_list = advisory.get("affected")
     if not isinstance(affected_list, list) or not affected_list:
         return True
@@ -545,44 +555,54 @@ def _fetch_cisa_kev(fetcher: HttpFetcher, url: str, timeout: float) -> set[str]:
     }
 
 
-def _fetch_osv_full_query(
-    key: tuple[str, str, str],
-    fetcher: HttpFetcher,
-    query_url: str,
-    timeout: float,
-    *,
-    max_pages: int,
-    detail_cache: dict[str, dict[str, Any]],
-) -> list[str]:
-    eco, name, ver = key
-    adv_ids: list[str] = []
-    seen: set[str] = set()
-    token: str | None = None
-    for _ in range(max_pages):
-        req_body: dict[str, Any] = {"package": {"name": name, "ecosystem": eco}, "version": ver}
-        if token is not None:
-            req_body["page_token"] = token
-        payload = _parse_json_bytes(fetcher(query_url, json.dumps(req_body).encode("utf-8"), timeout))
-        if not isinstance(payload, Mapping):
-            raise FeedReadError("invalid_schema")
-        vulns = payload.get("vulns")
-        if vulns is not None and not isinstance(vulns, list):
-            raise FeedReadError("invalid_schema")
-        for vuln in vulns or ():
-            if not isinstance(vuln, Mapping) or not isinstance(vuln.get("id"), str) or not vuln["id"].strip():
-                raise FeedReadError("invalid_schema")
-            adv_id = vuln["id"].strip()
-            detail_cache[adv_id] = dict(vuln)
-            if adv_id not in seen:
-                seen.add(adv_id)
-                adv_ids.append(adv_id)
-        raw_tok = payload.get("next_page_token")
-        if raw_tok is None:
-            return adv_ids
-        if not isinstance(raw_tok, str) or not raw_tok.strip():
-            raise FeedReadError("invalid_schema")
-        token = raw_tok.strip()
-    raise FeedReadError("pagination_limit_exceeded")
+def _is_os_package(pkg: PackageRecord) -> bool:
+    eco = pkg.ecosystem.strip().lower()
+    if eco.startswith(_OS_ECOSYSTEM_PREFIXES):
+        return True
+    return pkg.kernel or (pkg.source_file in {"inventory", "inventory:kernel"} and eco not in {"pypi", "npm"})
+
+
+def _stub_cve_id(adv_id: str) -> str | None:
+    raw = adv_id.strip()
+    if _CVE_RE.fullmatch(raw):
+        return raw.upper()
+    if match := _PREFIXED_CVE_RE.fullmatch(raw):
+        return match.group(1).upper()
+    return None
+
+
+def _should_load_os_stub(adv_id: str, kev_set: set[str], *, kev_available: bool) -> bool:
+    if _OS_NOTICE_RE.fullmatch(adv_id):
+        return True
+    if not kev_available:
+        return False
+    if adv_id.upper() in kev_set:
+        return True
+    stub_cve = _stub_cve_id(adv_id)
+    return stub_cve is not None and stub_cve in kev_set
+
+
+def _compact_advisory(detail: Mapping[str, Any], target_pkgs: Sequence[PackageRecord]) -> dict[str, Any]:
+    """Retain only fields and matching affected entries needed for matching and ranking."""
+    compact: dict[str, Any] = {k: detail[k] for k in _COMPACT_ADVISORY_KEYS if k in detail}
+    raw_affected = detail.get("affected")
+    if isinstance(raw_affected, list) and raw_affected:
+        filtered = [
+            {k: entry[k] for k in _COMPACT_AFFECTED_KEYS if k in entry}
+            for entry in raw_affected
+            if isinstance(entry, Mapping) and any(_affected_entry_matches_pkg(entry, pkg) for pkg in target_pkgs)
+        ]
+        compact["affected"] = filtered
+        if not filtered:
+            compact["_affected_filtered_empty"] = True
+    return compact
+
+
+@dataclass(frozen=True)
+class _OsPackageFilterStats:
+    total_identifiers: int
+    loaded_identifiers: int
+    skipped_identifiers: int
 
 
 def _fetch_osv_matches(
@@ -592,19 +612,19 @@ def _fetch_osv_matches(
     vuln_url_template: str,
     timeout: float,
     *,
-    query_url: str | None = OSV_QUERY_URL,
+    kev_set: set[str],
+    kev_available: bool,
     max_pages: int = _MAX_OSV_PAGES,
     max_detail_fetches: int = _MAX_DETAIL_FETCHES,
-) -> list[tuple[PackageRecord, dict[str, Any]]]:
+) -> tuple[list[tuple[PackageRecord, dict[str, Any]]], dict[tuple[str, str, str], _OsPackageFilterStats]]:
     by_pkg_key: dict[tuple[str, str, str], list[PackageRecord]] = {}
     for pkg in packages:
         by_pkg_key.setdefault((pkg.ecosystem, pkg.name, pkg.version), []).append(pkg)
+    key_is_os = {key: all(_is_os_package(p) for p in pkgs) for key, pkgs in by_pkg_key.items()}
     pending: list[tuple[tuple[str, str, str], str | None]] = [(key, None) for key in by_pkg_key]
     detail_cache: dict[str, dict[str, Any]] = {}
-    key_adv_ids: dict[tuple[str, str, str], list[str]] = {key: [] for key in by_pkg_key}
+    key_all_ids: dict[tuple[str, str, str], list[str]] = {key: [] for key in by_pkg_key}
     seen_per_key: dict[tuple[str, str, str], set[str]] = {key: set() for key in by_pkg_key}
-    full_query_keys: list[tuple[str, str, str]] = []
-    full_query_seen: set[tuple[str, str, str]] = set()
 
     page_round = 0
     while pending:
@@ -630,25 +650,15 @@ def _fetch_osv_matches(
                 vulns = res.get("vulns")
                 if vulns is not None and not isinstance(vulns, list):
                     raise FeedReadError("invalid_schema")
-                uncached_count = 0
                 for stub in vulns or ():
                     if not isinstance(stub, Mapping) or not isinstance(stub.get("id"), str) or not stub["id"].strip():
                         raise FeedReadError("invalid_schema")
                     adv_id = stub["id"].strip()
                     if "affected" in stub or "summary" in stub or "severity" in stub:
-                        detail_cache[adv_id] = dict(stub)
-                    elif adv_id not in detail_cache:
-                        uncached_count += 1
+                        detail_cache[adv_id] = _compact_advisory(stub, packages)
                     if adv_id not in seen_per_key[key]:
                         seen_per_key[key].add(adv_id)
-                        key_adv_ids[key].append(adv_id)
-                if query_url is not None and uncached_count >= _QUERY_SWITCH_THRESHOLD:
-                    if key not in full_query_seen:
-                        full_query_seen.add(key)
-                        full_query_keys.append(key)
-                    key_adv_ids[key] = []
-                    seen_per_key[key] = set()
-                    continue
+                        key_all_ids[key].append(adv_id)
                 if "next_page_token" in res and res["next_page_token"] is not None:
                     raw_tok = res["next_page_token"]
                     if not isinstance(raw_tok, str) or not raw_tok.strip():
@@ -656,15 +666,23 @@ def _fetch_osv_matches(
                     next_pending.append((key, raw_tok.strip()))
         pending = next_pending
 
-    if query_url is not None:
-        for key in full_query_keys:
-            key_adv_ids[key] = _fetch_osv_full_query(
-                key, fetcher, query_url, timeout, max_pages=max_pages, detail_cache=detail_cache
+    key_load_ids: dict[tuple[str, str, str], list[str]] = {}
+    os_stats: dict[tuple[str, str, str], _OsPackageFilterStats] = {}
+    for key, all_ids in key_all_ids.items():
+        if key_is_os[key]:
+            load_ids = [adv_id for adv_id in all_ids if _should_load_os_stub(adv_id, kev_set, kev_available=kev_available)]
+            key_load_ids[key] = load_ids
+            os_stats[key] = _OsPackageFilterStats(
+                total_identifiers=len(all_ids),
+                loaded_identifiers=len(load_ids),
+                skipped_identifiers=len(all_ids) - len(load_ids),
             )
+        else:
+            key_load_ids[key] = all_ids
 
     missing_ids: list[str] = []
     missing_seen: set[str] = set()
-    for adv_list in key_adv_ids.values():
+    for adv_list in key_load_ids.values():
         for adv_id in adv_list:
             if adv_id not in detail_cache and adv_id not in missing_seen:
                 missing_seen.add(adv_id)
@@ -677,7 +695,7 @@ def _fetch_osv_matches(
         detail = _parse_json_bytes(fetcher(vuln_url_template.format(vuln_id=quote(adv_id, safe="")), None, timeout))
         if not isinstance(detail, Mapping):
             raise FeedReadError("invalid_schema")
-        return adv_id, dict(detail)
+        return adv_id, _compact_advisory(detail, packages)
 
     if missing_ids:
         if fetcher is _default_http_fetch and len(missing_ids) > 1:
@@ -688,12 +706,13 @@ def _fetch_osv_matches(
             for adv_id in missing_ids:
                 _, detail_cache[adv_id] = _load_detail(adv_id)
 
-    return [
+    hits = [
         (pkg, detail_cache[adv_id])
         for key, pkgs in by_pkg_key.items()
-        for adv_id in key_adv_ids[key]
+        for adv_id in key_load_ids[key]
         for pkg in pkgs
     ]
+    return hits, os_stats
 
 
 def run_match(
@@ -701,7 +720,6 @@ def run_match(
     packages: Sequence[PackageRecord],
     fetcher: HttpFetcher | None = None,
     osv_querybatch_url: str = OSV_QUERYBATCH_URL,
-    osv_query_url: str | None = OSV_QUERY_URL,
     osv_vuln_url_template: str = OSV_VULN_URL_TEMPLATE,
     cisa_kev_url: str = CISA_KEV_URL,
     timeout: float = _DEFAULT_TIMEOUT_S,
@@ -715,28 +733,33 @@ def run_match(
     observed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     feeds: dict[str, dict[str, Any]] = {"osv": {"status": "unknown", "error": None}, "cisa_kev": {"status": "unknown", "error": None}}
     kev_set: set[str] = set()
+    kev_available = False
     try:
         kev_set = _fetch_cisa_kev(active_fetcher, cisa_kev_url, timeout)
+        kev_available = True
         feeds["cisa_kev"] = {"status": "ok", "error": None, "count": len(kev_set)}
     except FeedReadError as exc:
         feeds["cisa_kev"] = {"status": "unknown", "error": exc.category}
     hits: list[tuple[PackageRecord, dict[str, Any]]] = []
+    os_stats: dict[tuple[str, str, str], _OsPackageFilterStats] = {}
     try:
-        hits = _fetch_osv_matches(
+        hits, os_stats = _fetch_osv_matches(
             packages, active_fetcher, osv_querybatch_url, osv_vuln_url_template, timeout,
-            query_url=osv_query_url, max_pages=max_pages, max_detail_fetches=max_detail_fetches,
+            kev_set=kev_set, kev_available=kev_available, max_pages=max_pages, max_detail_fetches=max_detail_fetches,
         )
         feeds["osv"] = {"status": "ok", "error": None}
     except FeedReadError as exc:
         feeds["osv"] = {"status": "unknown", "error": exc.category}
 
     by_event: dict[str, dict[str, Any]] = {}
+    matched_pkg_keys: set[tuple[str, str, str]] = set()
     for pkg, adv in hits:
         if not advisory_affects_package(adv, pkg):
             continue
         adv_id = str(adv.get("id") or "").strip()
         if not adv_id:
             continue
+        matched_pkg_keys.add((pkg.ecosystem, pkg.name, pkg.version))
         cves = _extract_cves(adv_id, adv)
         candidate_key = cves[0] if len(cves) == 1 else adv_id
         event_key = re.sub(r"[^A-Za-z0-9._:/-]+", "-", candidate_key).strip("-")[:200] or "advisory"
@@ -792,14 +815,62 @@ def run_match(
         by_event.values(),
         key=lambda m: (-_URGENCY_ORDER[m["urgency"]], -int(m["in_kev"]), -_SEVERITY_ORDER[m["severity"]], m["event_key"]),
     )
+    osv_ok = feeds["osv"]["status"] == "ok"
+    skip_reason = _OS_SKIP_REASON if kev_available else _OS_SKIP_REASON_KEV_UNAVAILABLE
+    os_packages: list[dict[str, Any]] = []
+    seen_os_pkg: set[tuple[str, str, str, str]] = set()
+    for pkg in packages:
+        if not _is_os_package(pkg):
+            continue
+        dedup_key = (pkg.ecosystem, pkg.name, pkg.version, pkg.project)
+        if dedup_key in seen_os_pkg:
+            continue
+        seen_os_pkg.add(dedup_key)
+        key = (pkg.ecosystem, pkg.name, pkg.version)
+        stat = os_stats.get(key)
+        total_ids = stat.total_identifiers if stat is not None else None
+        loaded_ids = stat.loaded_identifiers if stat is not None else None
+        skipped_ids = stat.skipped_identifiers if stat is not None else None
+        if not osv_ok or not kev_available:
+            pkg_status = "unknown"
+        elif key in matched_pkg_keys:
+            pkg_status = "matches_found"
+        elif skipped_ids and skipped_ids > 0:
+            pkg_status = "filtered_no_matches"
+        else:
+            pkg_status = "clean"
+        os_packages.append({
+            "ecosystem": pkg.ecosystem,
+            "name": pkg.name,
+            "version": pkg.version,
+            "project": pkg.project,
+            "is_kernel": pkg.kernel,
+            "status": pkg_status,
+            "kev_checked": kev_available,
+            "total_identifiers": total_ids,
+            "loaded_identifiers": loaded_ids,
+            "skipped_identifiers": skipped_ids,
+            "skipped_reason": skip_reason if (skipped_ids and skipped_ids > 0) else None,
+        })
+    total_os_skipped = sum(stat.skipped_identifiers for stat in os_stats.values())
+    total_os_loaded = sum(stat.loaded_identifiers for stat in os_stats.values())
+    total_os_ids = sum(stat.total_identifiers for stat in os_stats.values())
+    os_summary = {
+        "total_identifiers": total_os_ids if osv_ok else None,
+        "loaded_identifiers": total_os_loaded if osv_ok else None,
+        "skipped_identifiers": total_os_skipped if osv_ok else None,
+        "skipped_reason": skip_reason if (osv_ok and total_os_skipped > 0) else None,
+        "kev_checked": kev_available,
+    }
     status = (
         "unknown"
         if any(f["status"] != "ok" for f in feeds.values()) or (not packages and bool(missing_repos))
-        else ("matches_found" if matches else "clean")
+        else ("matches_found" if matches else ("filtered_no_matches" if total_os_skipped > 0 else "clean"))
     )
     return {
         "schema": MATCH_SCHEMA_VERSION, "observed_at": observed_at, "status": status, "feeds": feeds,
-        "checked_packages": len(packages), "scanned_repos": list(scanned_repos), "missing_repos": list(missing_repos), "matches": matches,
+        "checked_packages": len(packages), "scanned_repos": list(scanned_repos), "missing_repos": list(missing_repos),
+        "os_advisory_summary": os_summary, "os_packages": os_packages, "matches": matches,
     }
 
 
