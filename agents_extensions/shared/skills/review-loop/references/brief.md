@@ -28,16 +28,21 @@ Ukrainian: [with an item packet](ukrainian.md#ukrainian-review-with-a-frozen-ite
 
 ### Code or infra
 
+Include these reply rules in the brief sent to the reviewer.
+
 One object matching the
 [review findings schema](../../../../../lu_machinery/schemas/code-review-findings.v1.schema.json):
 
 - `overall.correctness` is `correct` to approve (carried findings allowed), `incorrect` for blocking findings,
   `uncertain` for `BLOCKED`. Approval also needs `overall.review_complete: true`.
 - Each P0-P2 finding fills `trigger` and `origin`. A field without evidence is `null`, never a placeholder.
-- A critical review, or an approval after a security finding, opens `overall.explanation` with
-  `SECURITY_VERDICT: PASS` on its own line. Nothing else is a security sign-off.
-- If evidence or a capability is missing, use `uncertain` with no findings and name the gap, in
-  `missing_capabilities` where the schema has it.
+- Approval of a critical review or approval after a security finding requires a security sign-off.
+  Only when giving that sign-off, put `SECURITY_VERDICT: PASS` exactly once, alone on the first line
+  of `overall.explanation`. Never repeat or mention the label elsewhere in the reply, even in quotes
+  or parentheses or with spaces or hyphens in place of the underscore.
+- A `BLOCKED` reply omits the label entirely. Use `uncertain` with no findings and name the missing
+  capability or evidence in `overall.explanation`. If the schema lists the missing capability, include
+  its name in `missing_capabilities`.
 
 ## Delta rounds (round 2 and later)
 

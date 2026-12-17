@@ -651,6 +651,11 @@ def _require_security_approval(
             "SECURITY_APPROVAL_REFUSED: the reply carries a security finding: " + ", ".join(signals.security_findings)
         )
     if signals.open:
+        if signals.declarations > 1:
+            raise RecordError(
+                "SECURITY_APPROVAL_REFUSED: at least one of multiple SECURITY_VERDICT declarations is not PASS. "
+                "Mentions in prose count as declarations."
+            )
         raise RecordError("SECURITY_APPROVAL_REFUSED: the reply carries a security verdict that is not PASS")
     if not critical and not inherited:
         return

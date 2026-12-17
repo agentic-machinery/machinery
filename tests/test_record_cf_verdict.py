@@ -2632,10 +2632,16 @@ def test_correct_reply_with_security_finding_records_rejection_withheld(monkeypa
 @pytest.mark.parametrize("reply, refusal", [
     (approve_envelope(attested_payload(findings=(security_finding("P3"),))), r"verdict line|SECURITY_APPROVAL_REFUSED"),
     (approve_envelope(attested_payload(attestation="SECURITY_VERDICT: FAIL")), r"verdict line|SECURITY_APPROVAL_REFUSED"),
-    (attested_approval(attestation="SECURITY_VERDICT: FAIL"), "SECURITY_APPROVAL_REFUSED"),
+    (attested_approval(attestation="SECURITY_VERDICT: FAIL"),
+     r"^SECURITY_APPROVAL_REFUSED: the reply carries a security verdict that is not PASS$"),
+    # A parenthesized repeat must be identified without echoing any surrounding reply text.
+    (attested_approval("Private evidence in example/report.txt (SECURITY_VERDICT: PASS)."),
+     r"^SECURITY_APPROVAL_REFUSED: at least one of multiple SECURITY_VERDICT declarations is not PASS\. "
+     r"Mentions in prose count as declarations\.$"),
     # A prose approval carries no findings object, so the completion check refuses it first.
     ("VERDICT: APPROVE\n\nSECURITY_VERDICT: FAIL\n", "COMPLETION_ATTESTATION_REFUSED"),
-], ids=["envelope-with-security-finding", "envelope-security-fail", "sealed-security-fail", "prose-security-fail"])
+], ids=["envelope-with-security-finding", "envelope-security-fail", "sealed-security-fail",
+        "parenthesized-repeat", "prose-security-fail"])
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_approve_header_with_open_security_signal_is_refused(monkeypatch, tmp_path, reply, refusal):
     """Defect class: security finding approved under an explicit APPROVE header; nothing is posted."""
