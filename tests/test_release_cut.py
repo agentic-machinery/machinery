@@ -5894,7 +5894,7 @@ def test_consumer_checks_names_failing_whole_wheel_guard_node_and_blocks_publish
     _git(machinery_seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "feat(release): add release_advance (#2917)")
     head = _git(machinery_seed, "rev-parse", "HEAD")
     bare_machinery = tmp_path / "machinery.git"
-    subprocess.run(["git", "clone", "--quiet", "--bare", str(machinery_seed), str(bare_machinery)], check=True)
+    subprocess.run(["git", "clone", "--quiet", "--bare", str(machinery_seed), str(bare_machinery)], check=True, timeout=30)
 
     wheel = tmp_path / "lu_machinery-0.1.22-py3-none-any.whl"
     with zipfile.ZipFile(wheel, "w") as archive:

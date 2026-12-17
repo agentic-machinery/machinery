@@ -3053,9 +3053,7 @@ class Cut:
         self, python: Path, product: Path, node_tools: tuple[str, str],
     ) -> None:
         """Run the installed-wheel CI test selection and the product's deployment entry point."""
-        from xml.etree import ElementTree
-
-        from lu_machinery.ci.junit_results import SUMMARY_ROW_CAP, parse_junit
+        from lu_machinery.ci import junit_results
 
         self.step = "product key tests"
         pin = self.work / "src/.github/workflows/product-consumer.pin"
@@ -3093,8 +3091,8 @@ class Cut:
                 result = self._sandboxed(argv, cwd=product, env=command_env, timeout=300)
                 if name == "product key tests":
                     try:
-                        cases = parse_junit([junit]) if junit.is_file() else []
-                    except (ElementTree.ParseError, ValueError) as exc:
+                        cases = junit_results.parse_junit([junit]) if junit.is_file() else []
+                    except (junit_results.ElementTree.ParseError, ValueError) as exc:
                         failure = ("product runtime sandbox could not start"
                                    if result.stderr.startswith("bwrap:") else f"{name} failed")
                         raise CutError(
@@ -3102,10 +3100,14 @@ class Cut:
                         ) from exc
                     failed = [case.node_id for case in cases if case.outcome in {"failed", "error"}]
                     if failed:
-                        more = f"; {len(failed) - SUMMARY_ROW_CAP} more in {junit}" if len(failed) > SUMMARY_ROW_CAP else ""
+                        more = (
+                            f"; {len(failed) - junit_results.SUMMARY_ROW_CAP} more in {junit}"
+                            if len(failed) > junit_results.SUMMARY_ROW_CAP
+                            else ""
+                        )
                         raise CutError(
                             f"{len(failed)} product key test node(s) failed with the candidate: "
-                            + ", ".join(failed[:SUMMARY_ROW_CAP]) + more
+                            + ", ".join(failed[:junit_results.SUMMARY_ROW_CAP]) + more
                         )
                     if result.returncode or not cases:
                         failure = ("product runtime sandbox could not start"
