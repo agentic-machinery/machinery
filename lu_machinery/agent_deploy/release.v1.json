@@ -722,7 +722,17 @@
         ]
       }
     },
+    "rules/reviewer.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {}
+    },
     "rules/short-rules.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {}
+    },
+    "rules/start-map.md": {
       "mode": 420,
       "owner": "fleet",
       "targets": {}

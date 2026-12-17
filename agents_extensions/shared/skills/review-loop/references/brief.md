@@ -3,6 +3,9 @@
 Fill the [template](../../drive-epic/references/review-merge-cleanup.md#review-brief-template-10665). The
 reviewer gets the brief, [policy §3](policy.md#3-findings) and the reply schema.
 
+With [reviewer starts](../../../rules/start-map.md) enabled, the dispatcher supplies
+[the reviewer page](../../../rules/reviewer.md). Keep the brief focused on this change and its reply format.
+
 ## Required brief contents (round 1)
 
 The template sets the sections. Make sure they hold:

@@ -64,7 +64,8 @@ _SHELL = f"{_MACHINERY}/lib/{Path(__file__).stem}.sh"
 _ROUTER = f"{_MACHINERY}/api/rules_router.py"
 
 CORE_REL = f"{RULES_DIR_REL}/core.md"
-# A dispatch-only resource. Never register it in SEATS (launcher, environment and API).
+# Dispatch-only resources. Never register these in SEATS (launcher, environment and API).
+REVIEWER_REL = f"{RULES_DIR_REL}/reviewer.md"
 SHORT_REL = f"{RULES_DIR_REL}/short-rules.md"
 SHORT_SHA256 = "d8b15fb24ab8972419653cfeea348086f0024e1a0afef979940b07adabb3d4d8"
 CONTENT_ADDENDUM_REL = f"{RULES_DIR_REL}/core-curriculum.md"
@@ -234,6 +235,35 @@ def core_block(seat: str = "core", root: Path | None = None) -> str:
 def _block(seat: str, text: str) -> str:
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
     return f'{BLOCK_OPEN} seat="{seat}" sha256="{digest}">\n{text}{BLOCK_CLOSE}'
+
+
+def start_pages_enabled() -> bool:
+    """One rollout switch for dispatch and the product's bound prompt renderer."""
+    from lu_machinery.common import user_config
+
+    return user_config.config_path("start-pages").is_file()
+
+
+# Only registered roles participate. A role can have several ordered pages.
+_START_PAGES = {"reviewer": (REVIEWER_REL,)}
+
+
+def start_page(role: str, seat: str) -> str | None:
+    if role not in _START_PAGES or not start_pages_enabled():
+        return None
+    return role + "-content" if seat == "content" else role
+
+
+def page_sources(page: str) -> tuple[str, ...]:
+    """Keep the product addendum on content seats, including bound attempts."""
+    role = page.removesuffix("-content")
+    if role not in _START_PAGES:
+        raise RulesCoreError(f"unknown start page {page!r}")
+    return (*_START_PAGES[role], CONTENT_ADDENDUM_REL) if role != page else _START_PAGES[role]
+
+
+def page_block(page: str) -> str:
+    return _block(page, assemble(page_sources(page)))
 
 
 def dispatch_short_block() -> str:

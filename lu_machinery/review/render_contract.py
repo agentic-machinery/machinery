@@ -65,10 +65,13 @@ def rules_core_context(*, seat: str | None = None) -> tuple[str, dict[str, Any]]
     """Load machinery rules independently of learner pins and template-produced text."""
     try:
         seat = rules_core.resolve_seat(seat)
-        relative_paths = rules_core.seat_sources(seat)
+        # Keep the runtime seat identity. The named sources and block hash bind the
+        # exact page, including a content seat's product-specific requirements.
+        page = rules_core.start_page("reviewer", seat)
+        relative_paths = rules_core.page_sources(page) if page else rules_core.seat_sources(seat)
         paths = [rules_core.source_path(rel).resolve() for rel in relative_paths]
         before = [path.read_bytes() for path in paths]
-        block = rules_core.core_block(seat)
+        block = rules_core.page_block(page) if page else rules_core.core_block(seat)
         if before != [path.read_bytes() for path in paths]:
             raise ReviewContractError("review_rules_core_changed: rules changed during rendering; " + _RERENDER)
     except (rules_core.RulesCoreError, OSError, UnicodeError) as exc:

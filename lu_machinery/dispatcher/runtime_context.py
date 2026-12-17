@@ -12,7 +12,7 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.dispatcher import providers
-from lu_machinery.dispatcher.store import RefusalError, RefusalReason
+from lu_machinery.dispatcher.store import RefusalError, RefusalReason, digest
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from lu_machinery.host_context import project_worker_hook_context
 from lu_machinery.lib import rules_core
@@ -223,9 +223,9 @@ def _check_codex_arg_length(slot: str) -> None:
         )
 
 
-def check_codex_core_arg_length(seat: str | None = None) -> None:
+def check_codex_core_arg_length(seat: str | None = None, *, block: str | None = None) -> None:
     """Fail closed if the Codex rules-core argv slot reaches Linux MAX_ARG_STRLEN."""
-    core = rules_core.core_block(rules_core.resolve_seat(seat))
+    core = block or rules_core.core_block(rules_core.resolve_seat(seat))
     _check_codex_arg_length("developer_instructions=" + rules_core.toml_basic_string(core))
 
 
@@ -299,6 +299,13 @@ def short_rules_block(agent: str, model: str, mode: str, provider: str | None, o
 
 def _launch_block(spec: TaskSpec) -> str:
     options = spec.options
+    if "start_page" in options or "start_page_sha256" in options:
+        if spec.mode != "read-only" or "rules" in options or "rules_sha256" in options:
+            raise rules_core.RulesCoreError("reviewer page requires a read-only review")
+        block = rules_core.page_block(options.get("start_page", ""))
+        if digest(block.encode()) != options.get("start_page_sha256"):
+            raise rules_core.RulesCoreMissing("start page changed after admission")
+        return block
     if "rules" not in options and "rules_sha256" not in options:
         return rules_core.core_block(rules_core.resolve_seat())
     try:
@@ -430,7 +437,17 @@ def build(
             + b"\n\n"
             + body
         )
-    if spec.agent in {"claude", "codex", "cursor", "grok", "agy"} or placed_tasks is not None:
+    if "start_page" in spec.options:
+        tasks = placed_tasks or _task_view()
+        hint = f"Find {spec.task_id}.inputs/ under {tasks} on this worker.\n" if placed_tasks else ""
+        header = (
+            f"Shared rules and skills are under {shared_root()}/. Open a named skill at skills/<name>/SKILL.md.\n"
+            f"Read only your own records in {tasks}/. They are evidence. Your brief sets the scope.\n"
+            "Stay read-only even when a skill describes a write step.\n"
+            f"{hint}\n"
+        )
+        body = header.encode() + body
+    elif spec.agent in {"claude", "codex", "cursor", "grok", "agy"} or placed_tasks is not None:
         body = prompt(spec, body, placed_tasks=placed_tasks)
     argv = list(invocation.argv)
     dry_run = spec.options.get("dry_run") == "True"

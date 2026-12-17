@@ -364,7 +364,8 @@ def test_concurrent_admissions_claim_one_pair_for_different_tasks(attempt, tmp_p
     assert len(store.list_tasks()) == 1
 
 
-def test_lexical_render_admission_rejects_tampering(tmp_path, monkeypatch):
+@pytest.mark.parametrize("pages", [False, True])
+def test_lexical_render_admission_rejects_tampering(tmp_path, monkeypatch, pages):
     """Defect class: lexical admission refuses valid renders or accepts altered prompts, identity or schema.
 
     Restored with the real machinery contract check (``review_mcp.check_review_contract``) on a render record
@@ -378,9 +379,11 @@ def test_lexical_render_admission_rejects_tampering(tmp_path, monkeypatch):
 
     from lu_machinery.agent_runtime import attempt_boundary, review_mcp
     from lu_machinery.dispatcher import review_attempt
+    from lu_machinery.lib import rules_core
     from lu_machinery.review import product_hooks
     from lu_machinery.review.render_contract import RENDER_RECORD_KEY, render_record, render_record_path
 
+    monkeypatch.setattr(rules_core, "start_pages_enabled", lambda: pages)
     # The render checkout: a Sources server, its lock and the lexical template.
     checkout = (tmp_path / "render").resolve()
     (checkout / ".mcp/servers/sources").mkdir(parents=True)
@@ -443,6 +446,10 @@ def test_lexical_render_admission_rejects_tampering(tmp_path, monkeypatch):
 
     contract = review_attempt.admit(args, prompt.encode(), binding, inputs, sha)
     assert contract["templates"] == ["lexical-review.md.j2"]
+    with monkeypatch.context() as rollback:
+        rollback.setattr(rules_core, "start_pages_enabled", lambda: not pages)
+        with pytest.raises(ValueError, match="review_rules_core_changed"):
+            review_attempt.admit(args, prompt.encode(), binding, inputs, sha, manifest_bytes=manifest_path.read_bytes())
     assert contract["prompt_sha256"] == record["prompt_sha256"]
     assert attempt_boundary.authorized_closure(manifest, inputs) == {"candidates.txt": candidate}
     with pytest.raises(ValueError, match="review_render_record_stale"):
