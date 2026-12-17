@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -55,6 +56,30 @@ CREATE INDEX IF NOT EXISTS news_items_cleanup_idx
 """
 
 
+_SESSION_PG_SOCKET_ROOT: Path | None = Path(_raw) if (_raw := os.environ.get("LU_SCRATCH_ROOT")) else None
+
+
+def _create_short_pg_socket_dir(tmp_path: Path) -> Path:
+    """Create a private PostgreSQL Unix socket dir whose socket path fits within 103 bytes."""
+    socket_tail = ".s.PGSQL.65535"
+    candidates: list[Path] = []
+    if _SESSION_PG_SOCKET_ROOT is not None:
+        candidates.append(_SESSION_PG_SOCKET_ROOT)
+    if scratch_root := os.environ.get("LU_SCRATCH_ROOT"):
+        candidates.append(Path(scratch_root))
+    candidates.extend([tmp_path.parent, Path(tempfile.gettempdir()), Path(f"/run/user/{os.getuid()}")])
+    for parent in candidates:
+        probe = parent / f"pg-{uuid4().hex[:6]}"
+        if len(os.fsencode(probe / socket_tail)) > 103:
+            continue
+        try:
+            probe.mkdir(parents=True, mode=0o700, exist_ok=True)
+        except OSError:
+            continue
+        return probe
+    raise RuntimeError("No writable private directory fits the 103-byte Unix socket limit")
+
+
 @pytest.fixture
 def news_pg_dsn(tmp_path, monkeypatch):
     """Provide an isolated Postgres database with driver_state.news_items and restricted role."""
@@ -62,6 +87,8 @@ def news_pg_dsn(tmp_path, monkeypatch):
     local_cluster = None
     bindir = None
     sock_dir = None
+    started = False
+    base_dsn_created = False
 
     if not base_dsn:
         initdb = shutil.which("initdb")
@@ -72,24 +99,9 @@ def news_pg_dsn(tmp_path, monkeypatch):
             pytest.skip("Isolated Postgres test requires LEARN_UKRAINIAN_CP_PG_DSN or local Linux postgres binaries")
         bindir = Path(initdb).parent
         local_cluster = tmp_path / "pgdata"
-        sock_dir = tmp_path.parent / f"pgs-{uuid4().hex[:6]}"
-        sock_dir.mkdir(parents=True, exist_ok=True)
+        sock_dir = _create_short_pg_socket_dir(tmp_path)
         log = tmp_path / "pg.log"
-        subprocess.run(
-            [str(bindir / "initdb"), "-D", str(local_cluster), "-A", "trust", "-U", "fixture", "--no-locale", "--encoding=UTF8"],
-            check=True,
-            capture_output=True,
-            timeout=30,
-        )
-        subprocess.run(
-            [
-                str(bindir / "pg_ctl"), "-D", str(local_cluster), "-l", str(log),
-                "-o", f"-F -k {sock_dir} -c listen_addresses=''", "-w", "start",
-            ],
-            check=True,
-            capture_output=True,
-            timeout=30,
-        )
+        base_dsn_created = True
         base_dsn = make_conninfo(host=str(sock_dir), dbname="postgres", user="fixture")
 
     suffix = uuid4().hex[:12]
@@ -97,6 +109,23 @@ def news_pg_dsn(tmp_path, monkeypatch):
     role_name = f"news_role_{suffix}"
     dsn = make_conninfo(base_dsn, dbname=db_name)
     try:
+        if base_dsn_created and bindir is not None and local_cluster is not None and sock_dir is not None:
+            subprocess.run(
+                [str(bindir / "initdb"), "-D", str(local_cluster), "-A", "trust", "-U", "fixture", "--no-locale", "--encoding=UTF8"],
+                check=True,
+                capture_output=True,
+                timeout=30,
+            )
+            subprocess.run(
+                [
+                    str(bindir / "pg_ctl"), "-D", str(local_cluster), "-l", str(log),
+                    "-o", f"-F -k {sock_dir} -c listen_addresses=''", "-w", "start",
+                ],
+                check=True,
+                capture_output=True,
+                timeout=30,
+            )
+            started = True
         with psycopg.connect(base_dsn, autocommit=True) as admin:
             admin.execute(sql.SQL("CREATE ROLE {}").format(sql.Identifier(role_name)))
             admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
@@ -116,10 +145,11 @@ def news_pg_dsn(tmp_path, monkeypatch):
         monkeypatch.setenv("LU_INBOX_WORKER", "fixture-judge")
         yield role_dsn, dsn
     finally:
-        with psycopg.connect(base_dsn, autocommit=True) as admin:
-            admin.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(db_name)))
-            admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role_name)))
-        if local_cluster is not None and bindir is not None:
+        if not base_dsn_created or started:
+            with psycopg.connect(base_dsn, autocommit=True) as admin:
+                admin.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(db_name)))
+                admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role_name)))
+        if started and local_cluster is not None and bindir is not None:
             subprocess.run(
                 [str(bindir / "pg_ctl"), "-D", str(local_cluster), "-m", "immediate", "-w", "stop"],
                 check=False,
@@ -259,6 +289,27 @@ def test_cleaning_prunes_by_retention_and_keeps_acted_items(news_pg_dsn, tmp_pat
     remaining = _run_cli(capsys, "list", "--json")
     kept_keys = {entry["event_key"] for entry in remaining["entries"]}
     assert kept_keys == {"drop-fresh", "other-fresh", "sec-mid", "has-issue", "has-decision", "pinned-forever"}
+
+
+def test_repeat_add_keeps_judged_dropped_urgency(news_pg_dsn):
+    """Defect class: repeat add escalates urgency on a row explicitly judged as dropped (N2)."""
+    with news_store.connect() as conn:
+        news_store.add_news(
+            conn, event_key="DROP-2026-1", title="Noisy advisory", link="https://a.example/drop1",
+            source="osv", topic="security", projects=["machinery"], urgency="daily",
+        )
+        judged = news_store.judge_news(
+            conn, event_key="DROP-2026-1", disposition="dropped", judged_by="eggbot", urgency="dropped",
+        )
+        assert judged["urgency"] == "dropped"
+        readded = news_store.add_news(
+            conn, event_key="DROP-2026-1", title="Noisy advisory repeat", link="https://b.example/drop2",
+            source="osv", topic="security", projects=["fleet"], urgency="urgent",
+        )
+        assert readded["created"] is False
+        assert readded["item"]["urgency"] == "dropped"
+        assert readded["item"]["disposition"] == "dropped"
+        assert readded["item"]["extra_links"] == ["https://b.example/drop2"]
 
 
 def test_add_news_recovers_when_cleanup_deletes_row_after_conflict(news_pg_dsn):

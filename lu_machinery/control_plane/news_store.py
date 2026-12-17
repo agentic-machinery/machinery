@@ -246,7 +246,14 @@ def add_news(
     merged_links = _merge_extra_links(cast(str, existing["link"]), list(existing["extra_links"] or []), [f["link"], *f["extra_links"]])
     merged_projects = list(dict.fromkeys([*list(existing["projects"]), *f["projects"]]))
     cur_urg = cast(str, existing["urgency"])
-    next_urg = f["urgency"] if _URGENCY_RANK[f["urgency"]] > _URGENCY_RANK[cur_urg] else cur_urg
+    keep_dropped = existing["disposition"] == "dropped" or (
+        existing["judged_by"] is not None and cur_urg == "dropped"
+    )
+    next_urg = (
+        cur_urg
+        if keep_dropped
+        else (f["urgency"] if _URGENCY_RANK[f["urgency"]] > _URGENCY_RANK[cur_urg] else cur_urg)
+    )
     next_quote = existing["archived_quote"] or f["archived_quote"]
     updated = conn.execute(
         "UPDATE driver_state.news_items SET extra_links=%s, projects=%s, urgency=%s, summary=%s, "
