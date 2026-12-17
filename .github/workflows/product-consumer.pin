@@ -12,9 +12,8 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-15. Includes product PR #13952 (removed Work API imports),
-# PR #13953 (CTO service launcher tests for machinery #2840), and PR #13956
-# (dropped Work API assertions from test_app_factory for machinery #2824).
+# Pinned 2026-12-16 (machinery PR #2877). Product PR #13998
+# (`test(api): exercise local caller contracts over loopback HTTP`).
 commit f97e85a074588d94e283e55cbcacc306bbd27846
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.

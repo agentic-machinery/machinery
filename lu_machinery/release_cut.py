@@ -765,7 +765,7 @@ def _render_release_review_brief(
         "post-release": (
             "AC-01: `CHANGELOG.md` records the released version section with anchor and compare links while leaving `Unreleased` empty.",
             "AC-02: `pyproject.toml`, `package.json`, `package-lock.json` and `uv.lock` advance consistently to the next patch version.",
-            "AC-03: Any `.github/workflows/product-consumer.pin` update advances only the commit pin to the cut's verified product base.",
+            "AC-03: Any `.github/workflows/product-consumer.pin` update advances the commit pin and refreshes its `# Pinned` provenance comment to the cut's verified product base while preserving the consumer test list.",
         ),
         "rehearsal-pin": (
             "AC-01: Rehearsal inventory pins match the published release wheel, requirements and manifest SHA-256 values.",
@@ -3753,8 +3753,9 @@ class Cut:
         self.fetch_public_main(clone, self.machinery_remote)
         self.git(clone, "switch", "--quiet", "-c", branch, "refs/remotes/origin/main")
         changelog = clone / "CHANGELOG.md"
+        today = utc_date()
         updated_changelog, post_fold = _record_changelog_with_fold(
-            changelog.read_text(encoding="utf-8"), version=self.version, previous=self.previous, date=utc_date(),
+            changelog.read_text(encoding="utf-8"), version=self.version, previous=self.previous, date=today,
             notes=section, repo=self.machinery_repo, yanked=yanked, since=self.baseline,
         )
         changelog.write_text(updated_changelog, encoding="utf-8")
@@ -3771,13 +3772,19 @@ class Cut:
             current = pin.read_text(encoding="utf-8")
             original = self.git(clone, "show", f"{self.head}:{pin_name}")
             if current.strip() == original:
-                updated, count = re.subn(r"(?m)^commit [a-f0-9]{40}$", f"commit {product_commit}", current)
-                if count != 1:
-                    raise CutError(f"{pin_name} must contain exactly one full commit pin")
+                updated = update_product_consumer_pin(
+                    current,
+                    product_commit=product_commit,
+                    date=today,
+                    version=self.version,
+                    product_repo=self.product_repo,
+                    adopt_pr=self.adopt_pr,
+                )
                 pin.write_text(updated, encoding="utf-8")
                 version_files.append(pin_name)
+                adopt_note = f" (adoption PR {self.product_repo}#{self.adopt_pr})" if self.adopt_pr is not None else ""
                 post_text += (
-                    f"\nPins product main at `{product_commit}`, the base of the adoption commit tested by the cut.\n"
+                    f"\nPins product main at `{product_commit}`, the base of the adoption commit tested by the cut{adopt_note}.\n"
                 )
             else:
                 self.say("product consumer pin changed on machinery main during the cut; retaining the reviewed pin")
@@ -3836,6 +3843,55 @@ class Cut:
 def sha256(path: Path) -> str:
     with path.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def update_product_consumer_pin(
+    text: str,
+    *,
+    product_commit: str,
+    date: str,
+    version: str,
+    product_repo: str,
+    adopt_pr: int | None = None,
+) -> str:
+    """Advance the operative ``commit`` pin and refresh its dated ``# Pinned`` provenance block.
+
+    Replaces any contiguous ``# Pinned`` comment paragraph immediately preceding the single
+    ``commit <40-hex>`` line with one dated line derived from the cut's verified inputs, and
+    preserves general header comments and all ``test`` lines unchanged.
+    """
+    pin_name = ".github/workflows/product-consumer.pin"
+    if not _SHA40.fullmatch(product_commit):
+        raise CutError(f"{pin_name} requires a full 40-char commit SHA, got {product_commit!r}")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        raise CutError(f"{pin_name} date must be YYYY-MM-DD, got {date!r}")
+    if not _VERSION.fullmatch(version):
+        raise CutError(f"{pin_name} release version is invalid: {version!r}")
+    if not product_repo.strip() or any(ch in product_repo for ch in ("\n", "\r")):
+        raise CutError(f"{pin_name} product repository must be a single non-empty line, got {product_repo!r}")
+    if adopt_pr is not None and (type(adopt_pr) is not int or adopt_pr <= 0):
+        raise CutError(f"{pin_name} adoption PR number must be a positive integer, got {adopt_pr!r}")
+    source_ref = f"{product_repo}#{adopt_pr}" if adopt_pr is not None else product_repo
+    provenance = f"# Pinned {date} by release cut v{version} (verified product base for {source_ref})."
+    has_trailing_newline = text.endswith("\n")
+    lines = text.splitlines()
+    commit_indices = [idx for idx, line in enumerate(lines) if re.fullmatch(r"commit [a-f0-9]{40}", line)]
+    if len(commit_indices) != 1:
+        raise CutError(f"{pin_name} must contain exactly one full commit pin")
+    commit_idx = commit_indices[0]
+    para_start = commit_idx
+    while para_start > 0:
+        prev = lines[para_start - 1]
+        if not prev.startswith("#") or prev.rstrip() == "#":
+            break
+        para_start -= 1
+    pinned_idx = next(
+        (idx for idx in range(para_start, commit_idx) if lines[idx].startswith("# Pinned")),
+        None,
+    )
+    replace_start = pinned_idx if pinned_idx is not None else commit_idx
+    updated_lines = [*lines[:replace_start], provenance, f"commit {product_commit}", *lines[commit_idx + 1:]]
+    return "\n".join(updated_lines) + ("\n" if has_trailing_newline else "")
 
 
 def utc_date() -> str:

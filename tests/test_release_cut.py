@@ -795,7 +795,11 @@ def test_created_commit_message_declares_x_agent_and_x_verified(tmp_path, monkey
     assert cut.git(product, "rev-parse", "origin/main") != product_main
     accepted_base = cut.git(product, "rev-parse", "--verify", "HEAD^1^{commit}")
     assert cut.post_release("### Changed\n\n- Note\n", product_commit=accepted_base) == 633
-    assert cut.git(machinery, "show", f"HEAD:{pin_name}") == f"commit {product_main}\ntest tests/test_hooks.py"
+    assert cut.git(machinery, "show", f"HEAD:{pin_name}") == (
+        f"# Pinned {release_cut.utc_date()} by release cut v0.1.22 "
+        "(verified product base for learn-ukrainian/learn-ukrainian).\n"
+        f"commit {product_main}\ntest tests/test_hooks.py"
+    )
     assert product_main != _git(product, "rev-parse", "HEAD")
     _git(product, "switch", "main")
     post = subprocess.run(
@@ -5408,3 +5412,164 @@ def test_adopt_review_binds_committed_author_provenance_and_refuses_conflicts(tm
         head=head_2, review_profile="infra", risk="high", tier="high", author_model="claude-opus-5-5",
     )
     assert existing_moved is None
+
+
+def test_post_release_refreshes_product_pin_provenance_and_retains_unchanged_or_concurrent_pins(
+    tmp_path, monkeypatch, capsys,
+):
+    """Defect class (#2528): post-release pin advancement leaves stale dated provenance comments above the new commit,
+    or fails to preserve existing pin/provenance on no-product-commit and concurrent-edit paths."""
+    pin_name = ".github/workflows/product-consumer.pin"
+    initial_pin_text = (
+        "# General header describing CI Gate consumer checks.\n"
+        "#\n"
+        "# Pinned 2026-12-15. Includes product PR #13952 (removed Work API imports),\n"
+        "# PR #13953 (CTO service launcher tests for machinery #2840), and PR #13956\n"
+        "# (dropped Work API assertions from test_app_factory for machinery #2824).\n"
+        f"commit {'a' * 40}\n"
+        "# Key consumer tests: product tests that run the installed lu-machinery.\n"
+        "test tests/api/test_installed_monitor_drill_routes.py\n"
+        "test tests/test_launcher_installed_helper_chain.py\n"
+        "test tests/review/test_product_hooks.py\n"
+    )
+    verified_commit_1 = "1" * 40
+    verified_commit_2 = "2" * 40
+
+    # 1. Pure pin writer: clears multi-line stale provenance, preserves header and consumer test list,
+    #    is idempotent across consecutive advances, and fails closed on invalid inputs.
+    advanced_1 = release_cut.update_product_consumer_pin(
+        initial_pin_text,
+        product_commit=verified_commit_1,
+        date="2026-12-17",
+        version="0.1.132",
+        product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        adopt_pr=14010,
+    )
+    assert "2026-12-15" not in advanced_1
+    assert "#13952" not in advanced_1
+    assert "# General header describing CI Gate consumer checks.\n#\n" in advanced_1
+    assert (
+        "# Pinned 2026-12-17 by release cut v0.1.132 "
+        "(verified product base for learn-ukrainian/learn-ukrainian.github.io#14010).\n"
+        f"commit {verified_commit_1}\n"
+    ) in advanced_1
+    assert advanced_1.endswith(
+        "# Key consumer tests: product tests that run the installed lu-machinery.\n"
+        "test tests/api/test_installed_monitor_drill_routes.py\n"
+        "test tests/test_launcher_installed_helper_chain.py\n"
+        "test tests/review/test_product_hooks.py\n"
+    )
+    assert len([line for line in advanced_1.splitlines() if line.startswith("# Pinned")]) == 1
+
+    advanced_2 = release_cut.update_product_consumer_pin(
+        advanced_1,
+        product_commit=verified_commit_2,
+        date="2026-12-18",
+        version="0.1.133",
+        product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        adopt_pr=14015,
+    )
+    assert "v0.1.132" not in advanced_2 and "#14010" not in advanced_2
+    assert len([line for line in advanced_2.splitlines() if line.startswith("# Pinned")]) == 1
+    assert f"commit {verified_commit_2}\n" in advanced_2
+
+    with pytest.raises(CutError, match="40-char commit SHA"):
+        release_cut.update_product_consumer_pin(
+            initial_pin_text, product_commit="short", date="2026-12-17",
+            version="0.1.132", product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        )
+    with pytest.raises(CutError, match="exactly one full commit pin"):
+        release_cut.update_product_consumer_pin(
+            "# no commit line\ntest tests/test_a.py\n", product_commit=verified_commit_1,
+            date="2026-12-17", version="0.1.132", product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        )
+
+    # Reconciled post-release review brief AC-03 authorizes the refreshed provenance comment.
+    brief = release_cut._render_release_review_brief(
+        kind="post-release", repository="agentic-machinery/machinery", pr_number=2899,
+        title="chore(release): record 0.1.132 and start 0.1.133",
+        branch="release/start-0.1.133", base_branch="main", base_sha="a" * 40, head_sha="b" * 40,
+        tier="high", risk="critical", review_profile="infra", author_model="claude-opus-5-5",
+        changed_paths=["CHANGELOG.md", pin_name], round_number=1, budget=3, final_round=False,
+    )
+    assert "refreshes its `# Pinned` provenance comment" in brief
+    assert "preserving the consumer test list" in brief
+
+    # 2. Full Cut.post_release() generator cases: verified advance, no product commit, concurrent edit retention.
+    def _run_post_release_case(*, case: str, product_commit: str | None, concurrent_pin_text: str | None = None):
+        case_root = tmp_path / case
+        case_root.mkdir()
+        seed = case_root / "seed"
+        _init_repo(seed)
+        (seed / "CHANGELOG.md").write_text(
+            "# Changelog\n\n## [Unreleased]\n\n"
+            "[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.131...HEAD\n",
+            encoding="utf-8",
+        )
+        (seed / "pyproject.toml").write_text('[project]\nname = "lu-machinery"\nversion = "0.1.132"\n', encoding="utf-8")
+        (seed / "package.json").write_text(json.dumps({"name": "lu-machinery-acp", "version": "0.1.132"}, indent=2) + "\n", encoding="utf-8")
+        (seed / "package-lock.json").write_text(
+            json.dumps({"name": "lu-machinery-acp", "version": "0.1.132", "packages": {"": {"version": "0.1.132"}}}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        pin_file = seed / pin_name
+        pin_file.parent.mkdir(parents=True)
+        pin_file.write_text(initial_pin_text, encoding="utf-8")
+        _git(seed, "add", ".")
+        _git(seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "v0.1.132 head")
+        cut_head = _git(seed, "rev-parse", "HEAD")
+
+        if concurrent_pin_text is not None:
+            pin_file.write_text(concurrent_pin_text, encoding="utf-8")
+            _git(seed, "add", pin_name)
+            _git(seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "concurrent pin update")
+
+        bare = case_root / "machinery.git"
+        work = case_root / "work"
+        work.mkdir(parents=True)
+        (work / "home").mkdir()
+        (work / "tmp").mkdir()
+        clone = work / "machinery"
+        _bare_checkout(seed, bare, clone)
+
+        cut = Cut(
+            work=work, dry_run=False, machinery_remote=str(bare), product_remote="",
+            machinery_repo="agentic-machinery/machinery",
+            product_repo="learn-ukrainian/learn-ukrainian.github.io",
+            host_python=Path(sys.executable), primary=case_root, alert=False,
+            x_agent="claude/claude-opus-5-5", version="0.1.132", previous="0.1.131",
+            baseline="0.1.131", head=cut_head, adopt_pr=14010,
+            git_identity=("-c", "user.name=Release Cut", "-c", "user.email=release-cut@example.invalid"),
+        )
+        real_run = cut.run
+        cut.run = lambda argv, **kw: (
+            subprocess.CompletedProcess(argv, 0, "", "")
+            if "push" in [str(part) for part in argv]
+            else real_run(argv, **kw)
+        )
+        cut.release_duplicate_conflicts = lambda *_a: []
+        cut.publisher = lambda *_a: "https://github.com/agentic-machinery/machinery/pull/2899\n"
+        monkeypatch.setattr(cut, "_dispatch_cut_pr_review", lambda **_k: None)
+        assert cut.post_release("### Fixed\n\n- Pin provenance\n", product_commit=product_commit) == 2899
+        return (clone / pin_name).read_text(encoding="utf-8"), (work / "post-release-body.md").read_text(encoding="utf-8")
+
+    # Case A: verified pin advance
+    monkeypatch.setattr(release_cut, "utc_date", lambda: "2026-12-17")
+    pin_a, body_a = _run_post_release_case(case="advance", product_commit=verified_commit_1)
+    assert pin_a == advanced_1
+    assert verified_commit_1 in body_a and "learn-ukrainian/learn-ukrainian.github.io#14010" in body_a
+
+    # Case B: no verified product commit (e.g. open_post_release or yanked cut)
+    pin_b, body_b = _run_post_release_case(case="no-product-commit", product_commit=None)
+    assert pin_b == initial_pin_text
+    assert "Pins product main at" not in body_b
+
+    # Case C: concurrent pin edit on machinery main during the cut -> retained unchanged
+    concurrent_text = initial_pin_text.replace("2026-12-15", "2026-12-16").replace("a" * 40, "c" * 40)
+    capsys.readouterr()
+    pin_c, body_c = _run_post_release_case(
+        case="concurrent-edit", product_commit=verified_commit_1, concurrent_pin_text=concurrent_text,
+    )
+    assert pin_c == concurrent_text
+    assert "retaining the reviewed pin" in capsys.readouterr().out
+    assert "Pins product main at" not in body_c
