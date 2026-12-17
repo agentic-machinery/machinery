@@ -27,12 +27,25 @@ from lu_machinery.common.safe_unit_install import InstallError, open_unit_dir
 # Deepest JSON this module reads (json_depth): the Monitor routing-budget response and its own sample lines.
 _JSON_MAX_DEPTH = 128
 
-SLOTS = ("codex", "codex:a", "codex:b", "claude:a", "claude:b", "grok", "antigravity", "agy:claude_gpt")
+SLOTS = (
+    "codex", "codex:a", "codex:b", "claude:a", "claude:b", "grok",
+    "antigravity", "agy:gemini:b", "agy:claude_gpt", "agy:claude_gpt:b",
+)
 SLOT_PROVIDER = {slot: slot.split(":")[0] for slot in SLOTS}
 # The recorded (slot, window) series, in write order.
-SERIES = (*((slot, "weekly") for slot in SLOTS), ("agy:claude_gpt", "five_hour"))
-# The AGY Claude/GPT row of the subscriptions snapshot (``subscriptions.POOL_IDS``) and the block each window reads.
+SERIES = (
+    *((slot, "weekly") for slot in SLOTS),
+    ("agy:claude_gpt", "five_hour"),
+    ("agy:claude_gpt:b", "five_hour"),
+)
+# The AGY Claude/GPT rows of the subscriptions snapshot (``subscriptions.POOL_IDS``) and the block each window reads.
 AGY_CLAUDE_GPT_ACCOUNT = "AGY Claude/GPT"
+AGY_B_GEMINI_ACCOUNT = "AGY b Gemini"
+AGY_B_CLAUDE_GPT_ACCOUNT = "AGY b Claude/GPT"
+_SUBSCRIPTION_ACCOUNT_BY_SLOT = {
+    "agy:claude_gpt": AGY_CLAUDE_GPT_ACCOUNT,
+    "agy:claude_gpt:b": AGY_B_CLAUDE_GPT_ACCOUNT,
+}
 SUBSCRIPTION_WINDOW_BLOCK = {"weekly": "weekly", "five_hour": "session"}
 STATUSES = ("known", "stale", "unknown")
 # Fixed codes only: exception text and payload values are never persisted or printed.
@@ -166,8 +179,8 @@ def _slot_fields(slot: str, window: str, payload: dict[str, Any], observed: dt.d
     has no value.
     """
     threshold, snapshot_expired = _snapshot_bounds(payload)
-    if slot == "agy:claude_gpt":
-        row = _subscription_account(payload, AGY_CLAUDE_GPT_ACCOUNT)
+    if slot in _SUBSCRIPTION_ACCOUNT_BY_SLOT:
+        row = _subscription_account(payload, _SUBSCRIPTION_ACCOUNT_BY_SLOT[slot])
         if row is None:
             return _fields("unknown", "row_missing")
         reading = _node(row, "reading") or {}
@@ -176,6 +189,24 @@ def _slot_fields(slot: str, window: str, payload: dict[str, Any], observed: dt.d
         source, resets = reading.get("read_at"), block.get("resets_at")
         label = reading.get("status")
         stale_flag = {"fresh": False, "stale": True}.get(label) if isinstance(label, str) else None
+        snapshot_expired = False
+    elif slot == "agy:gemini:b":
+        row = _node(payload, "agy_accounts", slot)
+        account_meta = _node(row, "codexbar") if row is not None else None
+        if account_meta is not None:
+            used = _pct(account_meta.get("weekly_used_pct"))
+            source, resets = account_meta.get("fetched_at"), account_meta.get("weekly_resets_at")
+            label, stale_flag = account_meta.get("freshness"), account_meta.get("stale")
+        else:
+            sub_row = _subscription_account(payload, AGY_B_GEMINI_ACCOUNT)
+            if sub_row is None:
+                return _fields("unknown", "row_missing")
+            reading = _node(sub_row, "reading") or {}
+            block = _node(sub_row, SUBSCRIPTION_WINDOW_BLOCK[window]) or {}
+            used = _pct(block.get("used_pct")) if block.get("status") == "ok" else None
+            source, resets = reading.get("read_at"), block.get("resets_at")
+            label = reading.get("status")
+            stale_flag = {"fresh": False, "stale": True}.get(label) if isinstance(label, str) else None
         snapshot_expired = False
     elif slot.startswith("claude:") or slot.startswith("codex:"):
         family = slot.split(":", 1)[0]

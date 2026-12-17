@@ -120,10 +120,14 @@ def test_five_slots_map_to_observed_fields_and_nested_identity_is_dropped() -> N
         "claude:b",
         "grok",
         "antigravity",
+        "agy:gemini:b",
         "agy:claude_gpt",
+        "agy:claude_gpt:b",
     ]
-    # Nor does it carry the subscriptions snapshot, so the AGY Claude/GPT slot is an explicit unknown.
+    # Nor does it carry the subscriptions snapshot or agy_accounts, so the AGY sub-pools stay explicit unknowns.
+    assert _status(rows["agy:gemini:b"]) == ("unknown", "row_missing")
     assert _status(rows["agy:claude_gpt"]) == ("unknown", "row_missing")
+    assert _status(rows["agy:claude_gpt:b"]) == ("unknown", "row_missing")
     # The legacy payload has no ``codex_accounts`` map, so the new slots stay explicit unknowns.
     assert (rows["codex:a"]["status"], rows["codex:a"]["reason"]) == ("unknown", "row_missing")
     assert (rows["codex:b"]["status"], rows["codex:b"]["reason"]) == ("unknown", "row_missing")
@@ -210,6 +214,62 @@ def test_exhausted_agy_claude_gpt_window_is_recorded_known_and_never_compared_ac
     )
     report = qh.analyze([qh._validate(row) for row in rows], 0)
     assert report["events"] == [] and report["slots"]["agy:claude_gpt/five_hour"]["known"] == 1
+
+
+def test_quota_history_records_agy_account_b_gemini_and_claude_gpt() -> None:
+    """Defect class: AGY account b Gemini and Claude/GPT pools were missing from quota history,
+    leaving no trailing burn curve before reset and hiding account b five-hour exhaustion."""
+    payload = _payload()
+    payload["agy_accounts"] = {
+        "agy:gemini:b": {
+            "codexbar": {
+                "weekly_used_pct": 96.4,
+                "weekly_resets_at": "2026-10-20T09:00:00Z",
+                "fetched_at": "2026-10-20T07:58:00Z",
+                "stale": False,
+                "freshness": "fresh",
+                "identity": SENTINELS[0],
+            }
+        }
+    }
+    payload["subscriptions"] = {
+        "providers": [
+            {
+                "provider": "agy",
+                "accounts": [
+                    {
+                        "account": "AGY b Claude/GPT",
+                        "reading": {"status": "fresh", "read_at": "2026-10-20T07:58:00Z", "age_s": 120},
+                        "weekly": {"status": "ok", "used_pct": 88.0, "resets_at": "2026-10-21T06:00:00Z"},
+                        "session": {"status": "ok", "used_pct": 100.0, "resets_at": "2026-10-20T11:30:00Z"},
+                    }
+                ],
+            }
+        ]
+    }
+    rows = _collect_from_payload(payload)
+    series = {(row["slot"], row["window"]): row for row in rows}
+    gem_b = series[("agy:gemini:b", "weekly")]
+    assert (gem_b["provider"], _status(gem_b), gem_b["used_percent"]) == ("agy", ("known", None), 96.4)
+    assert gem_b["resets_at"] == "2026-10-20T09:00:00Z"
+    assert SENTINELS[0] not in json.dumps(gem_b)
+    cg_w, cg_5h = series[("agy:claude_gpt:b", "weekly")], series[("agy:claude_gpt:b", "five_hour")]
+    assert (_status(cg_w), cg_w["used_percent"]) == (("known", None), 88.0)
+    assert (_status(cg_5h), cg_5h["used_percent"]) == (("known", None), 100.0)
+    # Fallback to subscriptions snapshot when agy_accounts is absent.
+    fallback_payload = _payload()
+    fallback_payload["subscriptions"] = {
+        "providers": [{
+            "provider": "agy",
+            "accounts": [{
+                "account": "AGY b Gemini",
+                "reading": {"status": "fresh", "read_at": "2026-10-20T07:58:00Z"},
+                "weekly": {"status": "ok", "used_pct": 72.5, "resets_at": "2026-10-22T00:00:00Z"},
+            }],
+        }]
+    }
+    fb_rows = _by_slot(_collect_from_payload(fallback_payload))
+    assert (_status(fb_rows["agy:gemini:b"]), fb_rows["agy:gemini:b"]["used_percent"]) == (("known", None), 72.5)
 
 
 def _collect_from_payload(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -515,7 +575,9 @@ def test_expired_snapshot_marks_agent_rows_stale_but_keeps_live_account_rows() -
         "claude:b": "known",
         "grok": "stale",
         "antigravity": "stale",
+        "agy:gemini:b": "unknown",
         "agy:claude_gpt": "unknown",
+        "agy:claude_gpt:b": "unknown",
     }
     assert _status(rows["codex"]) == ("stale", "source_stale") and rows["codex"]["used_percent"] is None
     assert rows["claude:a"]["used_percent"] == 30.0

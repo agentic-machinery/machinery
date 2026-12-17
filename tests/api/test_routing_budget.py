@@ -1512,10 +1512,14 @@ def test_token_estimate_reading_requires_a_usd_amount_a_known_route_and_a_midnig
 
 
 @pytest.mark.parametrize(("used", "seconds", "lasts", "elapsed", "expected"), [
-    (45.25, 72 * 3600, True, 0, ("red", 10, "unspent_urgent")),
-    (45.2, 72 * 3600 + 1, True, 0, ("amber", 10, "unspent_headroom")),
-    (45.2, 72 * 3600 + 1, True, 1, ("red", 10, "unspent_urgent")),
-    (45.3, 72 * 3600, True, 0, ("green", 9, "on_pace")),
+    (47.6, 72 * 3600, True, 0, ("red", 5, "unspent_urgent")),
+    (47.6, 72 * 3600 + 1, True, 0, ("amber", 5, "unspent_headroom")),
+    (47.6, 72 * 3600 + 1, True, 1, ("red", 5, "unspent_urgent")),
+    (47.8, 72 * 3600, True, 0, ("green", 4, "on_pace")),
+    # Final-day (<= 24h) threshold catches 2%-4% unspent headroom that was previously shown green.
+    (48.2, 24 * 3600, True, 0, ("red", 4, "unspent_urgent")),
+    (49.0, 3600, True, 0, ("red", 2, "unspent_urgent")),
+    (49.6, 3600, True, 0, ("green", 1, "on_pace")),
     (55, 60, False, 0, ("runs_out", 0, "runs_out_before_reset")),
     (45, 59, True, 60, ("unknown", None, "reset_passed")),
     (45, None, True, 0, ("unknown", 10, "reset_unknown")),
@@ -1523,7 +1527,8 @@ def test_token_estimate_reading_requires_a_usd_amount_a_known_route_and_a_midnig
     (None, 60, True, 0, ("unknown", None, "leftover_unknown")),
 ])
 def test_unspent_headroom_uses_display_rounding_and_current_reset(used, seconds, lasts, elapsed, expected):
-    """Defect class: warning drift at the rounding or urgency boundary, or a stale reset shown as green."""
+    """Defect class: warning drift at the rounding or urgency boundary, final-day 2-4% leftover hidden
+    as green, or a stale reset shown as green."""
     now = datetime.now(UTC)
     row = {
         "reading": {"status": "fresh", "age_s": 0, "read_at": now.isoformat()},
@@ -1540,7 +1545,7 @@ def test_unspent_headroom_withdraws_stale_and_unconfigured_warnings(tmp_path):
     now = datetime.now(UTC)
     row = {
         "reading": {"status": "fresh", "age_s": 900, "read_at": (now - timedelta(seconds=900)).isoformat()},
-        "weekly": {"status": "ok", "used_pct": 49, "resets_in_s": 3600},
+        "weekly": {"status": "ok", "used_pct": 49.6, "resets_in_s": 3600},
         "pace": {"status": "ok", "expected_used_pct": 50, "lasts_to_reset": True},
     }
     config = subscriptions.read_pace_config()
@@ -1551,12 +1556,33 @@ def test_unspent_headroom_withdraws_stale_and_unconfigured_warnings(tmp_path):
     assert subscriptions.unspent_headroom({**row, "weekly": {}}, thresholds, now=now)["reason"] == "no_weekly"
     path = tmp_path / "pool_pace.yaml"
     path.write_text(subscriptions.PACE_CONFIG_PATH.read_text(encoding="utf-8").replace(
-        "material_leftover_pct: 10", "material_leftover_pct: false"), encoding="utf-8")
+        "material_leftover_pct: 5", "material_leftover_pct: false"), encoding="utf-8")
     invalid_warning = subscriptions.read_pace_config(path)
     assert invalid_warning == {**config, "unspent_headroom": None}
     assert subscriptions.unspent_headroom(row, None, now=now)["reason"] == "headroom_config_unavailable"
     with pytest.raises(ConfigOverrideError, match=r"unspent_headroom\.material_leftover_pct"):
         validate_config(path.name, yaml.safe_load(path.read_text(encoding="utf-8")), path)
+    # Unknown keys in unspent_headroom are still refused by schema validation.
+    bad_key_data = yaml.safe_load(subscriptions.PACE_CONFIG_PATH.read_text(encoding="utf-8"))
+    bad_key_data["unspent_headroom"]["unknown_threshold_key"] = 1
+    with pytest.raises(ConfigOverrideError, match=r"unspent_headroom"):
+        validate_config(path.name, bad_key_data, path)
+
+
+def test_projected_leftover_three_point_six_percent_marks_pool_behind():
+    """Defect class: _MIN_PROJECTED_UNSPENT_PCT = 5.0 classified a 3.6% expiring leftover as on_target."""
+    now = datetime(2026, 12, 17, 13, 0, tzinfo=UTC)
+    reset = now + timedelta(hours=1)
+    reading = {
+        "freshness": "fresh",
+        "fetched_at": now.isoformat(),
+        "windows": {"weekly": {"used_pct": 96.4, "resets_at": reset.isoformat(), "window_minutes": 10080}},
+    }
+    row = subscriptions._monitor_account(reading, now, provider="agy")
+    verdict = subscriptions.pool_status(row, pool="agy:gemini:b", now=now)
+    assert verdict["projected_left_at_target_pct"] is not None
+    assert 2.0 < verdict["projected_left_at_target_pct"] < 5.0
+    assert verdict["target_verdict"] == "behind"
 
 
 def test_two_token_estimate_pools_on_one_route_are_refused(tmp_path):

@@ -9,6 +9,18 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.134"></a>
+## [0.1.134] - 2026-12-17
+
+### Changed
+
+- Prioritize ULIF and VESUM by language facet ([#2896](https://github.com/agentic-machinery/machinery/pull/2896))
+
+### Fixed
+
+- Restore bound Claude weekly capacity in snapshot mode ([#2898](https://github.com/agentic-machinery/machinery/pull/2898))
+- Require Sources readiness for placed Ukrainian jobs ([#2900](https://github.com/agentic-machinery/machinery/pull/2900))
+
 <a id="v0.1.133"></a>
 ## [0.1.133] - 2026-12-17
 
@@ -3117,7 +3129,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.133...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.134...HEAD
+[0.1.134]: https://github.com/agentic-machinery/machinery/compare/v0.1.133...v0.1.134
 [0.1.133]: https://github.com/agentic-machinery/machinery/compare/v0.1.132...v0.1.133
 [0.1.132]: https://github.com/agentic-machinery/machinery/compare/v0.1.131...v0.1.132
 [0.1.131]: https://github.com/agentic-machinery/machinery/compare/v0.1.130...v0.1.131

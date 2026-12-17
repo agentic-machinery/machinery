@@ -725,7 +725,7 @@ POOL_PACE_REASONS = frozenset({
 })
 _EXHAUSTED_USED_PCT = credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT  # the one routing near-cap line (#2216)
 _EARLY_RUNOUT_TOLERANCE_S = 3600
-_MIN_PROJECTED_UNSPENT_PCT = 5.0
+_MIN_PROJECTED_UNSPENT_PCT = 2.0
 _LEGACY_DRAIN_KEYS = {account: POOL_IDS[account] for account in ("Codex a", "Codex b")}
 _DRAIN_PLAN_FIELDS = {"after", "deadline", "window_resets_at", "conserve", "cto_reserve_pct"}
 # Only the Claude accounts carry the CTO seat, so only their entries may hold a reserve for it.
@@ -925,6 +925,15 @@ def unspent_headroom(
         return _headroom("unknown", "reset_unknown", leftover)
     if thresholds is None:
         return _headroom("unknown", "headroom_config_unavailable", leftover, resets)
+    final_hours = thresholds.get("final_day_hours")
+    final_leftover = thresholds.get("final_day_leftover_pct")
+    if (
+        final_hours is not None
+        and final_leftover is not None
+        and resets <= final_hours * 3600
+        and leftover >= final_leftover
+    ):
+        return _headroom("red", "unspent_urgent", leftover, resets)
     if leftover < thresholds["material_leftover_pct"]:
         return _headroom("green", "on_pace", leftover, resets)
     if resets <= thresholds["urgent_reset_hours"] * 3600:
@@ -1049,7 +1058,7 @@ def _config_hours(raw: Any, *, required: bool, limit: float = _MAX_WINDOW_HOURS)
 
 
 def _subscription_model(pool: Any, raw: Any) -> dict[str, Any]:
-    keys = {"route", "reset_model", "window_hours", "deplete_within_hours"}
+    keys = {"route", "reset_model", "window_hours", "deplete_within_hours", "owner_reserve_pct"}
     if (pool not in POOL_IDS.values() or not isinstance(raw, dict) or raw.keys() - keys
             or raw.get("reset_model") not in RESET_MODELS):
         raise PaceConfigError("pace_config_invalid")
@@ -1057,13 +1066,38 @@ def _subscription_model(pool: Any, raw: Any) -> dict[str, Any]:
     route = _config_route(raw.get("route"))
     if route is None or window is None:
         raise PaceConfigError("pace_config_invalid")
-    return {"route": route, "reset_model": raw["reset_model"], "window_hours": window,
-            "deplete_within_hours": _config_hours(raw.get("deplete_within_hours"), required=False, limit=window)}
+    owner_reserve = None
+    if raw.get("owner_reserve_pct") is not None:
+        owner_reserve = _number(raw["owner_reserve_pct"])
+        if owner_reserve is None or not 0.0 <= owner_reserve < 100.0:
+            raise PaceConfigError("pace_config_invalid")
+    return {
+        "route": route, "reset_model": raw["reset_model"], "window_hours": window,
+        "deplete_within_hours": _config_hours(raw.get("deplete_within_hours"), required=False, limit=window),
+        "owner_reserve_pct": owner_reserve,
+    }
+
+
+def _credit_auto_drain(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    keys = {"enabled", "daily_usd_cap", "owner_approval_ref"}
+    if not isinstance(raw, dict) or raw.keys() != keys:
+        raise PaceConfigError("pace_config_invalid")
+    if type(raw["enabled"]) is not bool:
+        raise PaceConfigError("pace_config_invalid")
+    cap = _number(raw["daily_usd_cap"])
+    ref = raw["owner_approval_ref"]
+    if cap is None or cap <= 0 or not isinstance(ref, str) or not ref.strip():
+        raise PaceConfigError("pace_config_invalid")
+    return {"enabled": raw["enabled"], "daily_usd_cap": cap, "owner_approval_ref": ref.strip()}
 
 
 def _credit_model(pool: Any, raw: Any) -> dict[str, Any]:
-    keys = {"account", "use", "route", "enabled", "amount", "unit", "reading", "renewal_anchor"}
-    if (not is_credit_pool_id(pool) or not isinstance(raw, dict) or raw.keys() != keys
+    required_keys = {"account", "use", "route", "enabled", "amount", "unit", "reading", "renewal_anchor"}
+    allowed_keys = required_keys | {"credit_auto_drain"}
+    if (not is_credit_pool_id(pool) or not isinstance(raw, dict)
+            or not required_keys <= raw.keys() or raw.keys() - allowed_keys
             or not isinstance(raw["account"], str) or raw["account"] not in POOL_IDS or raw["use"] not in CREDIT_USES or type(raw["enabled"]) is not bool or raw["unit"] not in CREDIT_UNITS
             or (raw["reading"] is not None and raw["reading"] not in CREDIT_READINGS)):
         raise PaceConfigError("pace_config_invalid")
@@ -1085,18 +1119,38 @@ def _credit_model(pool: Any, raw: Any) -> dict[str, Any]:
     anchor = raw["renewal_anchor"]
     if anchor is not None and (not isinstance(anchor, str) or _moment(anchor) is None):
         raise PaceConfigError("pace_config_invalid")
-    return {"account": raw["account"], "use": raw["use"], "route": route, "enabled": raw["enabled"],
-            "amount": amount, "unit": raw["unit"], "reading": raw["reading"], "renewal_anchor": anchor}
+    return {
+        "account": raw["account"], "use": raw["use"], "route": route, "enabled": raw["enabled"],
+        "amount": amount, "unit": raw["unit"], "reading": raw["reading"], "renewal_anchor": anchor,
+        "credit_auto_drain": _credit_auto_drain(raw.get("credit_auto_drain")),
+    }
 
 
 def _headroom_thresholds(raw: Any) -> dict[str, float] | None:
-    if not isinstance(raw, dict) or raw.keys() != {"material_leftover_pct", "urgent_reset_hours"}:
+    required = {"material_leftover_pct", "urgent_reset_hours"}
+    optional = {"final_day_hours", "final_day_leftover_pct"}
+    if not isinstance(raw, dict) or not required <= raw.keys() or raw.keys() - (required | optional):
         return None
     material = _number(raw["material_leftover_pct"])
     urgent = _number(raw["urgent_reset_hours"])
     if material is None or not 0 < material <= 100 or urgent is None or not 0 < urgent <= _MAX_WINDOW_HOURS:
         return None
-    return {"material_leftover_pct": material, "urgent_reset_hours": urgent}
+    result: dict[str, float] = {"material_leftover_pct": material, "urgent_reset_hours": urgent}
+    has_final_hours = "final_day_hours" in raw and raw["final_day_hours"] is not None
+    has_final_leftover = "final_day_leftover_pct" in raw and raw["final_day_leftover_pct"] is not None
+    if has_final_hours or has_final_leftover:
+        if not (has_final_hours and has_final_leftover):
+            return None
+        final_hours = _number(raw["final_day_hours"])
+        final_leftover = _number(raw["final_day_leftover_pct"])
+        if (
+            final_hours is None or not 0 < final_hours <= _MAX_WINDOW_HOURS
+            or final_leftover is None or not 0 < final_leftover <= 100
+        ):
+            return None
+        result["final_day_hours"] = final_hours
+        result["final_day_leftover_pct"] = final_leftover
+    return result
 
 
 def read_pace_config(path: Path | None = None) -> dict[str, Any]:
@@ -1108,10 +1162,18 @@ def read_pace_config(path: Path | None = None) -> dict[str, Any]:
     return parse_pace_config(data)
 
 
+def _account_watch_config(raw: Any) -> dict[str, bool]:
+    if raw is None:
+        return {"enabled": True}
+    if not isinstance(raw, dict) or raw.keys() != {"enabled"} or type(raw["enabled"]) is not bool:
+        raise PaceConfigError("pace_config_invalid", field="account_watch")
+    return {"enabled": raw["enabled"]}
+
+
 def parse_pace_config(data: Any) -> dict[str, Any]:
     """Validate pool decisions before an edited document becomes the last good version."""
     if (not isinstance(data, dict) or data.get("schema_version") != PACE_CONFIG_SCHEMA
-            or data.keys() - {"schema_version", "subscription_pools", "credit_pools", "unspent_headroom"}):
+            or data.keys() - {"schema_version", "subscription_pools", "credit_pools", "unspent_headroom", "account_watch"}):
         raise PaceConfigError("pace_config_invalid")
     # An absent or empty (null) section is an empty map; any other non-mapping value is invalid.
     subscriptions_raw = {} if data.get("subscription_pools") is None else data["subscription_pools"]
@@ -1140,6 +1202,7 @@ def parse_pace_config(data: Any) -> dict[str, Any]:
         "credit_pools": credit_pools,
         # A bad display threshold withholds the warning without changing any routing model.
         "unspent_headroom": _headroom_thresholds(data.get("unspent_headroom")),
+        "account_watch": _account_watch_config(data.get("account_watch")),
     }
 
 
@@ -1508,6 +1571,7 @@ def pool_status(
         plan_window_resets_at=(plan_reset.astimezone(UTC).isoformat().replace("+00:00", "Z")
                                if plan_reset is not None else None),
         target_reason=target_reason, target_verdict="unknown", conserve=conserve, cto_reserve_pct=reserve,
+        owner_reserve_pct=model.get("owner_reserve_pct") if model is not None else None,
         spend_allowed=False, required_burn_pct_per_hour=None, projected_left_at_target_pct=None,
         burn_pct_per_hour=None, target_used_pct=None, headroom_pct=None,
     )
@@ -1725,6 +1789,12 @@ class PoolPaceCollector:
         yield from numbers.values()
         yield unmeasured
         yield credit_deficit
+        try:
+            from lu_machinery.fleet.account_watch import prometheus_metrics  # noqa: PLC0415  # lazy-ok: import cycle
+
+            yield from prometheus_metrics()
+        except Exception:
+            logging.getLogger(__name__).debug("account watch metrics unavailable", exc_info=True)
 
 
 # --- console ------------------------------------------------------------------------------------------

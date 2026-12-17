@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import shlex
+import socket
 import subprocess
 import sys
 import threading
@@ -91,6 +92,31 @@ def test_placed_opencode_without_inputs_or_outputs_keeps_an_empty_read_only_task
     code, receipt = _run((repo, checkout, view / "receipt.json"), script, "--placement-launch", "1",
                          "--placement-state", str(peer), "--placement-github-network", _GITHUB_RANGE)
     assert code == 0 and receipt["status"] == "ran", receipt
+
+
+def test_placed_sources_handshake_order(tmp_path, protocol_server):
+    """Check handshake order with the same approved read and request id throughout."""
+    from lu_machinery.dispatcher import agy_sandbox
+
+    initialize = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fixture", "version": "1"}}}
+    initialized = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    read = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "verify_word"}}
+    relay = agy_sandbox.SourcesRelay(tmp_path / "relay.sock", frozenset({"verify_word"}), {}, placed=True)
+    try:
+        client, server = socket.socketpair()
+        with client, server, client.makefile("rb") as replies:
+            for message in (read, initialize, read, initialized, read):
+                client.sendall(json.dumps(message).encode() + b"\n")
+            client.shutdown(socket.SHUT_WR)
+            relay._serve_placed(server)
+            assert [request for _, request in protocol_server.calls] == [initialize, initialized, read]
+            first, _, second, admitted = map(json.loads, replies)
+            assert first["error"]["code"] == second["error"]["code"] == -32601
+            assert admitted["id"] == read["id"] and "result" in admitted
+            assert relay.evidence()["completed"] == 1
+    finally:
+        relay.cleanup()
 
 
 @pytest.mark.parametrize("route", ["codex", "claude", "agy", "agy-link", "missing", "disabled", "mismatched",

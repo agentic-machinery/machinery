@@ -393,6 +393,7 @@ tests/curriculum/test_claude_account_route_key.py
 tests/curriculum/test_delegate_check_budget.py
 tests/dispatcher/test_snapshot_hidden_changes.py
 tests/driver_blockers/test_driver_blockers.py
+tests/fleet/test_account_watch.py
 tests/fleet/test_capacity_pick.py
 tests/fleet/test_capacity_pick_resource_policy.py
 tests/fleet/test_capacity_pick_root.py
