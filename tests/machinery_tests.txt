@@ -43,6 +43,8 @@ tests/test_driver_state_stop_hook.py
 tests/test_driver_tracker.py
 tests/test_driver_tracker_connect.py
 tests/test_driver_tracker_journal.py
+tests/api/test_news_router.py
+tests/control_plane/test_news_store.py
 tests/test_installed_shell_product_roots.py
 tests/repo_contracts/test_catalog_retirement_11327.py
 tests/repo_contracts/test_deploy_codex_home.py

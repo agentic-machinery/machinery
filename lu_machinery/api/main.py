@@ -102,6 +102,7 @@ from .model_stats_router import ModelStatsCollector
 from .model_stats_router import cached_snapshot as model_stats_cached_snapshot
 from .model_stats_router import router as model_stats_router
 from .monitor_context import MonitorContext, get_ctx, production_context, resolve_context
+from .news_router import router as news_router
 from .observer_presence import router as observer_presence_router
 from .occupancy import router as occupancy_router
 from .occupancy_local import resolve_launcher_host_id
@@ -2766,6 +2767,7 @@ def create_app(
     factory_app.include_router(ops_router, prefix="/api/ops", tags=["ops"])
     factory_app.include_router(issues_router, prefix="/api/issues", tags=["issues"])
     factory_app.include_router(journal_router, prefix="/api/journal", tags=["journal"])
+    factory_app.include_router(news_router, prefix="/api/news", tags=["news"])
     factory_app.include_router(releases_router)
     factory_app.include_router(owner_waits_router, prefix="/api/state/owner-waits/v1", tags=["state"])
     factory_app.include_router(knowledge_router, prefix="/api/knowledge", tags=["knowledge"])

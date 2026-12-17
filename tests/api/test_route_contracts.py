@@ -455,6 +455,7 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
         "routing.html": {"/api/runtime/routing"},
         "model-stats.html": {"/api/fleet/model-stats"},
         "journal.html": {"/api/journal"},
+        "news.html": {"/api/news"},
         "retros.html": {"/api/cto/retros"},
         "releases.html": {"/api/releases/v1"},
         "telemetry.html": {

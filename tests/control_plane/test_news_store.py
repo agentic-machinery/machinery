@@ -1,0 +1,283 @@
+"""Tests for driver_state.news_items store, CLI validation, deduplication, and retention cleaning."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import uuid4
+
+import psycopg
+import pytest
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
+
+from lu_machinery.control_plane import news_store
+
+NEWS_DDL = """
+CREATE SCHEMA IF NOT EXISTS driver_state;
+CREATE TABLE IF NOT EXISTS driver_state.news_items (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    event_key text NOT NULL UNIQUE,
+    title text NOT NULL,
+    link text NOT NULL,
+    extra_links jsonb NOT NULL DEFAULT '[]'::jsonb,
+    source text NOT NULL,
+    published_at timestamptz NOT NULL DEFAULT now(),
+    fetched_at timestamptz NOT NULL DEFAULT now(),
+    summary text NOT NULL DEFAULT '',
+    archived_quote text NOT NULL DEFAULT '',
+    archived_at timestamptz,
+    topic text NOT NULL CHECK (topic IN ('security', 'ai', 'kubedojo', 'servers', 'ukrainian', 'weekly')),
+    projects text[] NOT NULL CHECK (cardinality(projects) >= 1),
+    urgency text NOT NULL DEFAULT 'daily' CHECK (urgency IN ('urgent', 'daily', 'weekly', 'dropped')),
+    judged_by text,
+    disposition text NOT NULL DEFAULT 'pending' CHECK (
+        disposition IN ('pending', 'nothing', 'dropped')
+        OR disposition ~ '^issue:[a-z0-9][a-z0-9._/-]{0,120}#[1-9][0-9]{0,9}$'
+        OR disposition ~ '^decision:[A-Za-z0-9][A-Za-z0-9._:/-]{0,120}$'
+    ),
+    keep_forever boolean NOT NULL DEFAULT false,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS news_items_published_id_idx
+    ON driver_state.news_items (published_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS news_items_projects_gin_idx
+    ON driver_state.news_items USING gin (projects);
+CREATE INDEX IF NOT EXISTS news_items_topic_urgency_idx
+    ON driver_state.news_items (topic, urgency);
+CREATE INDEX IF NOT EXISTS news_items_cleanup_idx
+    ON driver_state.news_items (fetched_at) WHERE NOT keep_forever;
+"""
+
+
+@pytest.fixture
+def news_pg_dsn(tmp_path, monkeypatch):
+    """Provide an isolated Postgres database with driver_state.news_items and restricted role."""
+    base_dsn = os.environ.get("LEARN_UKRAINIAN_CP_PG_DSN")
+    local_cluster = None
+    bindir = None
+    sock_dir = None
+
+    if not base_dsn:
+        initdb = shutil.which("initdb")
+        if initdb is None:
+            cands = sorted(Path("/usr/lib/postgresql").glob("*/bin/initdb"))
+            initdb = str(cands[-1]) if cands else None
+        if initdb is None or os.geteuid() == 0 or sys.platform != "linux":
+            pytest.skip("Isolated Postgres test requires LEARN_UKRAINIAN_CP_PG_DSN or local Linux postgres binaries")
+        bindir = Path(initdb).parent
+        local_cluster = tmp_path / "pgdata"
+        sock_dir = tempfile.TemporaryDirectory(prefix="news-pg-", dir="/tmp")
+        log = tmp_path / "pg.log"
+        subprocess.run(
+            [str(bindir / "initdb"), "-D", str(local_cluster), "-A", "trust", "-U", "fixture", "--no-locale", "--encoding=UTF8"],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+        subprocess.run(
+            [
+                str(bindir / "pg_ctl"), "-D", str(local_cluster), "-l", str(log),
+                "-o", f"-F -k {sock_dir.name} -c listen_addresses=''", "-w", "start",
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+        base_dsn = make_conninfo(host=sock_dir.name, dbname="postgres", user="fixture")
+
+    suffix = uuid4().hex[:12]
+    db_name = f"news_test_{suffix}"
+    role_name = f"news_role_{suffix}"
+    dsn = make_conninfo(base_dsn, dbname=db_name)
+    try:
+        with psycopg.connect(base_dsn, autocommit=True) as admin:
+            admin.execute(sql.SQL("CREATE ROLE {}").format(sql.Identifier(role_name)))
+            admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
+        with psycopg.connect(dsn) as setup:
+            setup.execute(NEWS_DDL)
+            setup.execute(sql.SQL("GRANT USAGE ON SCHEMA driver_state TO {}").format(sql.Identifier(role_name)))
+            setup.execute(
+                sql.SQL("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA driver_state TO {}").format(
+                    sql.Identifier(role_name)
+                )
+            )
+            setup.execute(
+                sql.SQL("GRANT USAGE ON ALL SEQUENCES IN SCHEMA driver_state TO {}").format(sql.Identifier(role_name))
+            )
+        role_dsn = make_conninfo(dsn, options=f"-c role={role_name}")
+        monkeypatch.setenv("LU_DRIVER_STATE_DSN", role_dsn)
+        monkeypatch.setenv("LU_INBOX_WORKER", "fixture-judge")
+        yield role_dsn, dsn
+    finally:
+        with psycopg.connect(base_dsn, autocommit=True) as admin:
+            admin.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(db_name)))
+            admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role_name)))
+        if local_cluster is not None and bindir is not None:
+            subprocess.run(
+                [str(bindir / "pg_ctl"), "-D", str(local_cluster), "-m", "immediate", "-w", "stop"],
+                check=False,
+                capture_output=True,
+                timeout=30,
+            )
+        if sock_dir is not None:
+            sock_dir.cleanup()
+
+
+def _run_cli(capsys, *argv: str) -> dict:
+    code = news_store.main(list(argv))
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    assert err == ""
+    return json.loads(out)
+
+
+def test_same_event_from_three_sources_makes_one_row_and_judges_end_to_end(news_pg_dsn, capsys):
+    """Defect class: duplicate event_key inserts create multiple rows or drop links/projects/judgments."""
+    first = _run_cli(
+        capsys, "add",
+        "--event-key", "CVE-2026-9901",
+        "--title", "OpenSSL fix \x1b[31mred\x1b[0m \u202ealert",
+        "--link", "https://osv.example/CVE-2026-9901",
+        "--source", "osv",
+        "--topic", "security",
+        "--project", "machinery",
+        "--urgency", "daily",
+        "--summary", "Affects TLS handshake.\x00",
+        "--archived-quote", "Patch released today.",
+        "--published-at", "2026-12-17T10:00:00Z",
+    )
+    assert first["created"] is True
+    assert first["item"]["title"] == "OpenSSL fix red alert"
+    assert first["item"]["summary"] == "Affects TLS handshake."
+    assert first["item"]["archived_at"] is not None
+    assert first["item"]["untrusted_external_data"] is True
+
+    second = _run_cli(
+        capsys, "add",
+        "--event-key", "CVE-2026-9901",
+        "--title", "Ubuntu USN duplicate",
+        "--link", "https://ubuntu.example/USN-9901-1",
+        "--source", "ubuntu-osv",
+        "--topic", "security",
+        "--project", "fleet",
+        "--urgency", "urgent",
+    )
+    assert second["created"] is False
+    assert second["item"]["id"] == first["item"]["id"]
+
+    third = _run_cli(
+        capsys, "add",
+        "--event-key", "CVE-2026-9901",
+        "--title", "CISA KEV duplicate",
+        "--link", "https://cisa.example/kev/CVE-2026-9901",
+        "--source", "cisa-kev",
+        "--topic", "security",
+        "--project", "machinery",
+        "--urgency", "daily",
+    )
+    assert third["created"] is False
+    assert third["item"]["id"] == first["item"]["id"]
+    assert third["item"]["link"] == "https://osv.example/CVE-2026-9901"
+    assert third["item"]["extra_links"] == [
+        "https://ubuntu.example/USN-9901-1",
+        "https://cisa.example/kev/CVE-2026-9901",
+    ]
+    assert third["item"]["projects"] == ["machinery", "fleet"]
+    assert third["item"]["urgency"] == "urgent"
+
+    judged = _run_cli(
+        capsys, "judge",
+        "--event-key", "CVE-2026-9901",
+        "--disposition", "issue:machinery#2905",
+        "--judged-by", "eggbot",
+    )
+    assert judged["disposition"] == "issue:machinery#2905"
+    assert judged["judged_by"] == "eggbot"
+
+    listed = _run_cli(capsys, "list", "--json", "--project", "fleet", "--topic", "security", "--urgency", "urgent")
+    assert listed["schema"] == "news.v1"
+    assert listed["untrusted_external_data"] is True
+    assert listed["total"] == 1
+    assert listed["latest_id"] == first["item"]["id"]
+    assert len(listed["entries"]) == 1
+    assert listed["entries"][0]["extra_links"] == third["item"]["extra_links"]
+
+
+def test_cleaning_prunes_by_retention_and_keeps_acted_items(news_pg_dsn, tmp_path, capsys):
+    """Defect class: cleaner deletes items with issues/decisions/keep_forever or fails 14/90/180d windows."""
+    _, admin_dsn = news_pg_dsn
+    now = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
+
+    fixtures = [
+        ("drop-old", "ai", "dropped", "dropped", False, 15),
+        ("drop-fresh", "ai", "dropped", "dropped", False, 10),
+        ("other-old", "ai", "daily", "nothing", False, 91),
+        ("other-fresh", "ai", "daily", "nothing", False, 85),
+        ("sec-old", "security", "daily", "nothing", False, 181),
+        ("sec-mid", "security", "daily", "nothing", False, 150),
+        ("has-issue", "security", "dropped", "issue:machinery#2905", False, 400),
+        ("has-decision", "ai", "dropped", "decision:C-0001", False, 400),
+        ("pinned-forever", "weekly", "dropped", "nothing", True, 400),
+    ]
+    for key, topic, urgency, disposition, keep, age_days in fixtures:
+        res = _run_cli(
+            capsys, "add",
+            "--event-key", key,
+            "--title", f"Title {key}",
+            "--link", f"https://example.test/{key}",
+            "--source", "fixture",
+            "--topic", topic,
+            "--project", "fleet",
+            "--urgency", urgency,
+            "--disposition", disposition,
+            *(["--keep-forever"] if keep else []),
+        )
+        with psycopg.connect(admin_dsn) as conn:
+            conn.execute(
+                "UPDATE driver_state.news_items SET fetched_at = %s WHERE id = %s",
+                (now - timedelta(days=age_days), res["item"]["id"]),
+            )
+
+    dry = _run_cli(capsys, "clean", "--dry-run", "--now", "2026-12-17T12:00:00Z")
+    assert dry["dry_run"] is True
+    assert dry["deleted_by_bucket"] == {"dropped": 1, "security": 1, "other": 1}
+    assert dry["deleted_total"] == 3
+    assert dry["kept_total"] == 6
+
+    cleaned = _run_cli(capsys, "clean", "--now", "2026-12-17T12:00:00Z")
+    assert cleaned["deleted_by_bucket"] == {"dropped": 1, "security": 1, "other": 1}
+    assert cleaned["deleted_total"] == 3
+    assert cleaned["kept_total"] == 6
+
+    remaining = _run_cli(capsys, "list", "--json")
+    kept_keys = {entry["event_key"] for entry in remaining["entries"]}
+    assert kept_keys == {"drop-fresh", "other-fresh", "sec-mid", "has-issue", "has-decision", "pinned-forever"}
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["add", "--event-key", "bad key", "--title", "t", "--link", "https://a.test", "--source", "s", "--topic", "ai", "--project", "fleet"], "event_key"),
+        (["add", "--event-key", "k1", "--title", "\x00\x07", "--link", "https://a.test", "--source", "s", "--topic", "ai", "--project", "fleet"], "title must not be empty"),
+        (["add", "--event-key", "k1", "--title", "t", "--link", "javascript:alert(1)", "--source", "s", "--topic", "ai", "--project", "fleet"], "HTTP(S) URL"),
+        (["add", "--event-key", "k1", "--title", "t", "--link", "https://a.test", "--source", "s", "--topic", "ai", "--project", "unknown-repo"], "repository key"),
+        (["add", "--event-key", "k1", "--title", "t", "--link", "https://a.test", "--source", "s", "--topic", "ai", "--project", "fleet", "--disposition", "bad"], "disposition"),
+        (["judge", "--event-key", "k1", "--disposition", "invalid", "--judged-by", "jean"], "disposition"),
+        (["list", "--json", "--limit", "500"], "pagination"),
+    ],
+)
+def test_invalid_inputs_refuse_before_connecting(monkeypatch, capsys, argv, expected):
+    """Defect class: invalid or unsafe CLI fields bypass validation and reach the database."""
+    monkeypatch.delenv("LU_DRIVER_STATE_DSN", raising=False)
+    code = news_store.main(argv)
+    out, err = capsys.readouterr()
+    assert code == 2
+    assert out == ""
+    assert expected in err
