@@ -18,14 +18,6 @@ leaves its path. ``restore <ledger-id>`` puts an entry back; the purge pass
 at the start of a later run deletes it only once the window (7 days by
 default) has passed and the same checks still hold.
 
-In settled-task-only mode with a 48-hour or longer quiet period, singly
-linked FIFOs in exact recorded task scratch may follow the same recoverable
-path. Only current, cleanly published ordinary write runs with a closed
-supervisor, scope and task services qualify. Legacy or conflicting records,
-turns, holds, open release pauses, fallback launches, missing holder proof,
-shared links, embedded Git and other special objects keep the tree. The
-ordinary recorded-scratch rule for fixture Git and hard links is unchanged.
-
 Privileged holder probe (TMPSWEEP-PRIVILEGE-1116): an unprivileged process
 scan cannot read root's or non-dumpable processes, so it is never complete on
 a normal host. When ``LU_TMP_SWEEP_HOLDER_PROBE`` names a command (the unit
@@ -66,7 +58,6 @@ from typing import Any
 from lu_machinery import state_paths
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import MachineryConfigError, main_checkout_root, product_root, state_root
-from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.common.scratch import (
     DEFAULT_SCRATCH_ROOT,
     fallback_scratch_root,
@@ -74,6 +65,7 @@ from lu_machinery.common.scratch import (
 )
 from lu_machinery.common.task_scratch import TaskScratchError, mount_points
 from lu_machinery.common.task_store_paths import tasks_dir
+from lu_machinery.common.user_config import absent
 from lu_machinery.hygiene import batch_state_retention
 from lu_machinery.hygiene.batch_state_retention import (
     EXCLUDED,
@@ -105,6 +97,7 @@ from lu_machinery.orchestration.task_record_store import (
     _is_dispatcher_sidecar,
     classify_task_object,
     parse_task_record,
+    read_regular_bytes,
     task_record_path,
 )
 from lu_machinery.orchestration.tmp_leak_sweep import (
@@ -554,7 +547,7 @@ def _absorb_task_file(root: Path, name: str, build: _TaskBuild, *, listed: bool)
     try:
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("not a regular task record")
-        raw = path.read_bytes()
+        raw = read_regular_bytes(path)
         # The shared reader validates every file first, so record-shaped damage under
         # a receipt name (unknown schema, misnamed v2 record) still fails closed, and a
         # record-shaped file under a receipt name meets the identity check below.
@@ -591,8 +584,7 @@ def _absorb_task_file(root: Path, name: str, build: _TaskBuild, *, listed: bool)
     if recorded_scratch is not None:
         entry_record["task_scratch"] = recorded_scratch
     elif isinstance(claim, dict):
-        # A partial claim can contradict another run's ownership, never prove
-        # its own. Keep it separate from the ordinary recorded-scratch rule.
+        # Partial claims can contradict another run's ownership, never prove their own.
         if isinstance(claimed := claim.get("path"), str) and os.path.isabs(claimed):
             entry_record["claimed_path_digest"] = plan_digest({"path": os.path.normpath(claimed)})
         if type(claim.get("dev")) is int and type(claim.get("ino")) is int:
@@ -972,13 +964,13 @@ def registered_worktrees(repo_root: Path) -> set[Path] | None:
         )
         if result.returncode or not result.stdout.endswith(b"\0\0"):
             return None
-        worktrees = set()
-        for block in result.stdout[:-2].split(b"\0\0"):
-            field = block.partition(b"\0")[0]
-            if not field.startswith(b"worktree /"):
-                return None
-            worktrees.add(Path(os.fsdecode(field[9:])).resolve())
-        return worktrees
+        if not all(block.startswith(b"worktree /") for block in result.stdout[:-2].split(b"\0\0")):
+            return None
+        return {
+            Path(os.fsdecode(field[9:])).resolve()
+            for field in result.stdout.split(b"\0")
+            if field.startswith(b"worktree ")
+        }
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -998,18 +990,18 @@ def tree_facts(
     run the latest change is the latest ctime alone: every write and every
     ``utime`` sets ctime to now, and nothing can set it later, whereas a test
     fixture that dates a file into the future would keep its run young forever.
-    Only the settled scratch proof supplies ``fifos``. Record FIFO identities
-    without opening them. The caller must prove absence of holders separately.
-    Ordinary recorded task scratch permits fixture Git and hard links. Defer
-    those two checks until we know whether the tree contains a FIFO, so scan
-    order cannot grant that exception to a mixed tree.
+    ``task_scratch`` marks a directory whose canonical path, device and inode
+    match a task record's dispatcher-created ``task_scratch``: pytest/fixture
+    Git metadata and hard links inside it keep nothing, while foreign owners,
+    mounts and special files (sockets/FIFOs) still preserve.
+    A separate strict pass with ``fifos`` records pipe identities without opening them.
     """
     allocated = 0
     newest = 0.0
     changed = 0.0
     reason = None
-    artifact = None
     listeners: frozenset[str] | None = None
+    allow_scratch_artifacts = run_contents or task_scratch
     try:
         mounts = mount_points()
         if mounts is None:
@@ -1027,199 +1019,38 @@ def tree_facts(
             if identity not in seen:
                 allocated += info.st_blocks * 512
                 seen.add(identity)
-            if not run_contents and not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1:
-                artifact = artifact or "hardlinked_content"
-            if not run_contents and not (
+            if not allow_scratch_artifacts and not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1:
+                reason = reason or "hardlinked_content"
+            if fifos is not None and stat.S_ISFIFO(info.st_mode) and node != path:
+                fifos[str(node.relative_to(path))] = (*identity, info.st_ctime_ns)
+            elif not run_contents and not (
                 stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
             ):
-                if stat.S_ISFIFO(info.st_mode) and fifos is not None and node != path:
-                    fifos[str(node.relative_to(path))] = (*identity, info.st_ctime_ns)
-                elif stat.S_ISSOCK(info.st_mode):
-                    # FD paths miss bound sockets, and the listener table cannot
-                    # rule out datagrams, renamed endpoints or other namespaces.
+                # Socket descriptors name kernel inodes, not filesystem paths;
+                # a cwd/FD-path scan cannot prove such an endpoint unused. Every
+                # special file keeps the tree, but a socket bound by a live
+                # listener (read from /proc/net/unix) says so; an unreadable
+                # listener table keeps the plain reason, never a clear answer.
+                if stat.S_ISSOCK(info.st_mode):
                     listeners = listening_socket_paths() if listeners is None else listeners
                     if listeners and socket_node_listening(node, listeners):
                         reason = reason or "live_socket"
-                    else:
-                        reason = reason or "special_file"
-                else:
-                    reason = reason or "special_file"
+                reason = reason or "special_file"
             if info.st_uid != os.geteuid():
                 reason = reason or "foreign_tree_owner"
-            if not run_contents and node.name == ".git":
-                artifact = artifact or "git_metadata"
+            if not allow_scratch_artifacts and node.name == ".git":
+                reason = reason or "git_metadata"
             if info.st_dev != device or str(node) in mounts:
                 reason = reason or "mount_point"
                 continue
             if stat.S_ISDIR(info.st_mode):
                 children = list(node.iterdir())
-                # A bare repository or separate Git directory need not be named .git.
                 if fifos is not None and {"HEAD", "objects", "refs"} <= {child.name for child in children}:
-                    artifact = artifact or "git_metadata"
+                    reason = reason or "git_metadata"
                 pending.extend(children)
     except OSError:
         return allocated, newest, changed, "tree_unknown"
-    if fifos and artifact == "git_metadata":
-        artifact = "git_publication_unknown"
-    if not task_scratch or fifos:
-        reason = reason or artifact
     return allocated, newest, changed, reason
-
-
-def _fifo_services_closed(data: dict[str, Any], location: Path) -> bool:
-    """Match both dispatcher service lists to verified stops, including after the directory moves."""
-    from lu_machinery.orchestration import dispatch_isolation
-
-    listed = data.get("task_services", [])
-    stops = data.get("task_service_stops", [])
-    if ("task_service_alert" in data or not isinstance(stops, list)
-            or not isinstance(listed, list) or not all(isinstance(item, str) for item in listed)):
-        return False
-    names = set(listed)
-    # listed_task_services reads only the original scratch name. In quarantine
-    # that path must be absent. Read the same list at the proven inode instead,
-    # refusing non-regular entries and a list the dispatcher could have truncated.
-    path = location / "task-services.txt"
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        pass
-    else:
-        if not stat.S_ISREG(info.st_mode):
-            return False
-        directory = os.open(location, _DIR_FLAGS)
-        try:
-            with os.fdopen(safe_open_below(directory, path.name, os.O_RDONLY), "rb") as stream:
-                raw = stream.read(1_000_001)
-        finally:
-            os.close(directory)
-        if len(raw) > 1_000_000:
-            return False
-        names.update(line.strip() for line in raw.decode().splitlines() if line.strip())
-    stopped = set()
-    for stop in stops:
-        if (not isinstance(stop, dict) or stop.get("postcondition") != "true" or stop.get("result") != "stopped"
-                or "error" in stop or not isinstance(stop.get("state"), str) or stop["state"] not in dispatch_isolation._SERVICE_GONE
-                or not isinstance(stop.get("unit"), str)
-                or not dispatch_isolation._service_stem(stop["unit"], task_id=data["task_id"])):
-            return False
-        stopped.add(stop["unit"])
-    return names == stopped
-
-
-def _fifo_published(data: dict[str, Any]) -> bool:
-    """Require the dispatcher's clean write settlement and matching published tip."""
-    head = data.get("head_sha")
-    ahead = data.get("commits_ahead")
-    branches = (data.get("worktree_branch"), data.get("publish_branch"))
-    return (
-        data.get("status") == "done" and data.get("mode") == "workspace-write"
-        and data.get("error") is None and data.get("no_deliverable_reason") is None
-        and data.get("worktree_disposition") == "removed" and data.get("worktree_disposition_reason") == "clean"
-        and data.get("worktree_dirty_on_exit") is False and data.get("worktree_untracked_only_on_exit", False) is False
-        and type(ahead) is int and ahead > 0
-        and data.get("push_state") == "pushed" and data.get("push_state_reason") == "remote_head_matches"
-        and isinstance(head, str) and re.fullmatch("[0-9a-f]{40}", head) is not None
-        and data.get("remote_head_sha") == head
-        and any(isinstance(b, str) and b and data.get("remote_ref") == f"refs/heads/{b}" for b in branches)
-    )
-
-
-def _fifo_processes_closed(data: dict[str, Any]) -> bool:
-    """Only a run-bound scope can cover descendants that left the provider group."""
-    from lu_machinery.dispatcher import worker
-    from lu_machinery.orchestration import dead_worker_state, dispatch_isolation
-
-    unit = data.get("launch_unit")
-    return (
-        data.get("launch_mode") == "scope" and isinstance(unit, str)
-        and dispatch_isolation.scope_unit_matches(unit, task_id=data["task_id"], run_nonce=data["run_nonce"])
-        and data.get("launch_cgroup") == dispatch_isolation.scope_cgroup(unit, uid=os.getuid())
-        and type(data.get("pid")) is int and 0 < data["pid"] < 2**31
-        and isinstance(data.get("process_start"), str)
-        and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}:[0-9]+", data["process_start"]) is not None
-        and data.get("fallback_survivors", {}) == {}
-        and all(data.get(k, []) == [] for k in ("orphaned_child_tasks", "unknown_child_tasks", "unreadable_child_records"))
-        and dead_worker_state.worker_liveness(data) is False and worker._provider_alive(data) is False
-    )
-
-
-def _fifo_lifecycle_problem(
-    task_root: Path | None, origin: Path, location: Path, record: dict[str, Any], fifo_count: int,
-) -> str | None:
-    """Read the exact current run again. Neither external pauses nor process state is cached by load_tasks."""
-    from lu_machinery.dispatcher import environment
-    from lu_machinery.orchestration import release_pause
-
-    task_id = origin.name
-    try:
-        if task_root is None or not task_root.samefile(tasks_dir()) or environment.task_scratch_path(task_id) != origin:
-            return "task_identity_unknown"
-        path = task_record_path(task_root, task_id)
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
-            return "task_identity_unknown"
-        directory = os.open(task_root, _DIR_FLAGS)
-        try:
-            with os.fdopen(safe_open_below(directory, path.name, os.O_RDONLY), "rb") as stream:
-                raw = stream.read()
-        finally:
-            os.close(directory)
-        if hashlib.sha256(raw).hexdigest() != record["record_sha256"]:
-            return "task_owner_changed"
-        data = parse_task_record(path, raw)
-        if not data or data.get("schema_version") != 2 or data.get("task_id") != task_id:
-            return "task_identity_unknown"
-        nonce, options = data.get("run_nonce"), data.get("options")
-        placement = data.get("placement", {})
-        if (not isinstance(nonce, str) or not re.fullmatch("[0-9a-f]{32}", nonce)
-                or not isinstance(options, dict) or options.get("task_id") != task_id
-                or options.get("mode") != "workspace-write" or data.get("server") != "main"
-                or not isinstance(placement, dict) or ("placement" in data and placement.get("server") != "main")
-                or "admission_hold" in data or data.get("never_started_reason") is not None):
-            return "task_identity_unknown"
-        if data.get("worktree_retention_hold", False) is not False:
-            return "retention_hold"
-        if (any(key.startswith(("orchestrator", "turn_lease")) for key in data)
-                or any(key in data for key in ("handoff", "open_handoff", "release_pause"))
-                or "orchestrator_stream" in options or "orchestrator_run_nonce" in options
-                or any(task_id in pause["targets"] for pause in release_pause.inspect_active_pauses(task_root))):
-            return "handoff_unresolved"
-        if not _fifo_published(data):
-            return "task_publication_unknown"
-        started = datetime.fromisoformat(data["started_at"])
-        finished = datetime.fromisoformat(data["finished_at"])
-        if started.tzinfo is None or finished.tzinfo is None or not 0 < started.timestamp() <= finished.timestamp():
-            return "task_completion_unknown"
-        # Sockets are refused by tree_facts, so every rendezvous entry
-        # counted at settlement must be accounted for by a FIFO.
-        if (type(fifo_count) is not int or fifo_count <= 0 or data.get("task_scratch_disposition") != "in_use"
-                or type(data.get("task_scratch_bytes")) is not int or data["task_scratch_bytes"] < 0
-                or data.get("task_scratch_disposition_reason") != f"provider gone; kept whole for {fifo_count} socket or FIFO"):
-            return "scratch_disposition_unresolved"
-        if not _fifo_processes_closed(data):
-            return "task_liveness_unproven"
-        if not _fifo_services_closed(data, location):
-            return "task_services_unresolved"
-    except (OSError, ValueError, TypeError, KeyError, OverflowError, release_pause.ReleasePauseError):
-        return "task_lifecycle_unknown"
-    return None
-
-
-def _conflicting_scratch(records: dict[str, dict[str, Any]], origin: Path, info: os.stat_result) -> bool:
-    """Another settled record claiming the same name or inode contradicts sole ownership."""
-    digest = plan_digest({"path": str(origin)})
-    for task, record in records.items():
-        if task == origin.name:
-            continue
-        if record.get("claimed_path_digest") == digest or record.get("claimed_inode") == [info.st_dev, info.st_ino]:
-            return True
-        other = record.get("task_scratch")
-        if other and (
-            other["path"] == str(origin) or (other["dev"], other["ino"]) == (info.st_dev, info.st_ino)
-        ):
-            return True
-    return False
 
 
 def protected_roots() -> set[Path]:
@@ -1293,14 +1124,16 @@ def classify_path(
     else:
         matches = []
         recorded_scratch = False
-    fifos: dict[str, tuple[int, int, int]] = {}
     row["bytes"], newest, changed, tree_reason = (
-        tree_facts(path, task_scratch=True, fifos=fifos if settled_task_only else None)
-        if recorded_scratch else tree_facts(path)
+        tree_facts(path, task_scratch=True) if recorded_scratch else tree_facts(path)
     )
-    if fifos:
-        row["fifo_count"] = len(fifos)
-        row["fifo_sha256"] = plan_digest({"fifos": fifos})
+    fifos: dict[str, tuple[int, int, int]] = {}
+    if settled_task_only and recorded_scratch and tree_reason == "special_file":
+        # Strict pass: FIFO trees never inherit the fixture Git or hard-link exception.
+        allocated, modified, latest, problem = tree_facts(path, fifos=fifos)
+        if fifos:
+            row.update(bytes=allocated, fifo_count=len(fifos), fifo_sha256=plan_digest({"fifos": fifos}))
+            newest, changed, tree_reason = modified, latest, problem
     row["newest_mtime"] = newest
     row["newest_change"] = changed
     row["age_hours"] = round(max(0, now - newest) / 3600, 2)
@@ -1342,14 +1175,8 @@ def classify_path(
         reason = "task_reference"
     elif not process_complete:
         reason = "liveness_unknown"
-    elif fifos and info.st_dev != path.parent.stat().st_dev:
-        reason = "mount_point"
-    elif fifos and not holder_complete:
-        reason = "holder_probe_required"
-    elif fifos and not tasks.complete:
-        reason = "task_inventory_unknown"
-    elif fifos and _conflicting_scratch(records, resolved, info):
-        reason = "task_scratch_conflict"
+    elif fifos and not (holder_complete and tasks.complete):
+        reason = "holder_probe_required" if not holder_complete else "task_inventory_unknown"
     elif not matches and scratch is None:
         reason = "unattributed"
     elif not matches:
@@ -1380,7 +1207,7 @@ def classify_path(
         else:
             if fifos and now - finished.timestamp() < min_age_s:
                 reason = "task_too_recent"
-            elif fifos and (problem := _fifo_lifecycle_problem(task_root, resolved, resolved, records[path.name], len(fifos))):
+            elif fifos and (problem := _fifo_problem(resolved, resolved, row, tasks, task_root)):
                 reason = problem
             elif tasks.complete:
                 reason = "expired_scratch" if batch_state else "dead_attributed_task"
@@ -1774,39 +1601,98 @@ def recover_quarantines(
 
 
 def _fifo_problem(
-    location: Path, origin: Path, proof: dict[str, Any], inventory: TaskInventory,
-    probe: HolderProbe, worktree_root: Path | None, task_root: Path,
+    location: Path, origin: Path, proof: dict[str, Any], inventory: TaskInventory, task_root: Path | None,
+    probe: HolderProbe | None = None, worktree_root: Path | None = None,
 ) -> str | None:
-    """Re-establish the FIFO exception at the new location and again before purge."""
-    if probe.outcome != "complete":
-        return "holder_probe_required"
-    if worktree_root is None:
-        return "fifo_policy_required"
-    record = inventory.records.get(origin.name)
+    """Prove the same ordinary, service-free run at classification, after rename and before purge."""
+    from lu_machinery.dispatcher import environment, worker
+    from lu_machinery.orchestration import dead_worker_state, dispatch_isolation, release_pause
+
+    task = origin.name
     try:
+        if location != origin:
+            if probe is None or probe.outcome != "complete":
+                return "holder_probe_required"
+            if worktree_root is None:
+                return "fifo_policy_required"
+            if not absent(origin):
+                return "origin_reused"
+            worktrees = registered_worktrees(worktree_root)
+            if worktrees is None:
+                return "git_registration_unknown"
+            if any(w.is_relative_to(p) or p.is_relative_to(w) for p in (origin, location) for w in worktrees):
+                return "registered_worktree"
+        record = inventory.records.get(task)
         info = location.lstat()
-        if (
-            not record or proof.get("task") != origin.name or record != proof.get("task_record")
-            or record["status"] not in REAPABLE_STATES or info.st_dev != origin.parent.stat().st_dev
-            or not _matches_recorded_task_scratch(origin, info, record)
-            or _conflicting_scratch(inventory.records, origin, info)
-        ):
+        if (not record or record != proof.get("task_record") or proof.get("task") != task
+                or info.st_dev != origin.parent.stat().st_dev or not _matches_recorded_task_scratch(origin, info, record)):
             return "task_owner_changed"
-        try:
-            origin.lstat()
-        except FileNotFoundError:
-            pass
-        else:
-            return "origin_reused"
-        if problem := _fifo_lifecycle_problem(task_root, origin, location, record, proof.get("fifo_count", 0)):
-            return problem
-        worktrees = registered_worktrees(worktree_root)
-        if worktrees is None:
-            return "git_registration_unknown"
-        if any(w.is_relative_to(p) or p.is_relative_to(w) for p in (origin, location) for w in worktrees):
-            return "registered_worktree"
-    except (OSError, ValueError):
-        return "identity_unknown"
+        digest = plan_digest({"path": str(origin)})
+        for name, other in inventory.records.items():
+            claim = other.get("task_scratch", {})
+            if name != task and (other.get("claimed_path_digest") == digest or claim.get("path") == str(origin)
+                    or other.get("claimed_inode") == [info.st_dev, info.st_ino]
+                    or (claim.get("dev"), claim.get("ino")) == (info.st_dev, info.st_ino)):
+                return "task_scratch_conflict"
+        if task_root is None or not task_root.samefile(tasks_dir()) or environment.task_scratch_path(task) != origin:
+            return "task_identity_unknown"
+        path = task_record_path(task_root, task)
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+            return "task_identity_unknown"
+        raw = read_regular_bytes(path)
+        if not os.path.samestat(info, path.lstat()) or hashlib.sha256(raw).hexdigest() != record["record_sha256"]:
+            return "task_owner_changed"
+        data = parse_task_record(path, raw)
+        if not data or data.get("schema_version") != 2 or data.get("task_id") != task:
+            return "task_identity_unknown"
+        # Even a successful stop is outside this rule. Never read a service list or follow a link at its name.
+        if (not absent(location / "task-services.txt") or "task_service_alert" in data
+                or data.get("task_services", []) != [] or data.get("task_service_stops", []) != []):
+            return "task_services_present"
+        options, nonce = data["options"], data["run_nonce"]
+        if (not isinstance(options, dict) or options.get("task_id") != task or options.get("mode") != "workspace-write"
+                or not re.fullmatch("[0-9a-f]{32}", nonce) or data["server"] != "main" or data["placement"]["server"] != "main"
+                or options.get("server", "main") != "main" or "stream" in options
+                or "admission_hold" in data or data.get("never_started_reason") is not None):
+            return "task_identity_unknown"
+        if data.get("worktree_retention_hold", False) is not False:
+            return "retention_hold"
+        if (any(k.startswith(("orchestrator", "turn_lease")) for k in (*data, *options))
+                or data.keys() & {"handoff", "open_handoff", "release_pause"}
+                or any(task in pause["targets"] for pause in release_pause.inspect_active_pauses(task_root))):
+            return "handoff_unresolved"
+        head, ahead = data["head_sha"], data["commits_ahead"]
+        branches = (data["worktree_branch"], data.get("publish_branch"))
+        if (data["status"] != "done" or data["mode"] != "workspace-write" or data.get("error") is not None
+                or type(data["returncode"]) is not int or data["returncode"] != 0 or "launch_fallback_reason" in data
+                or data.get("no_deliverable_reason") is not None or data["worktree_disposition"] != "removed"
+                or data["worktree_disposition_reason"] != "clean" or data["worktree_dirty_on_exit"] is not False
+                or data.get("worktree_untracked_only_on_exit", False) is not False or type(ahead) is not int or ahead <= 0
+                or data["push_state"] != "pushed" or data["push_state_reason"] != "remote_head_matches"
+                or not re.fullmatch("[0-9a-f]{40}", head) or data["remote_head_sha"] != head
+                or not any(isinstance(b, str) and b and data["remote_ref"] == f"refs/heads/{b}" for b in branches)):
+            return "task_publication_unknown"
+        started, finished = (datetime.fromisoformat(data[k]) for k in ("started_at", "finished_at"))
+        if not started.tzinfo or not finished.tzinfo or not 0 < started.timestamp() <= finished.timestamp():
+            return "task_completion_unknown"
+        count = proof["fifo_count"]
+        if (type(count) is not int or count <= 0 or data["task_scratch_disposition"] != "in_use"
+                or type(data["task_scratch_bytes"]) is not int or data["task_scratch_bytes"] < 0
+                or data["task_scratch_disposition_reason"] != f"provider gone; kept whole for {count} socket or FIFO"):
+            return "scratch_disposition_unresolved"
+        unit = data["launch_unit"]
+        if (data["launch_mode"] != "scope" or not isinstance(unit, str)
+                or not dispatch_isolation.scope_unit_matches(unit, task_id=task, run_nonce=nonce)
+                or data["launch_cgroup"] != dispatch_isolation.scope_cgroup(unit, uid=os.getuid())
+                or type(data["pid"]) is not int or not 0 < data["pid"] < 2**31
+                or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}:[0-9]+", data["process_start"])
+                or data.get("fallback_survivors", {}) != {}
+                or any(data.get(k, []) != [] for k in ("orphaned_child_tasks", "unknown_child_tasks", "unreadable_child_records"))
+                or dead_worker_state.worker_liveness(data) is not False or worker._provider_alive(data) is not False):
+            return "task_liveness_unproven"
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, release_pause.ReleasePauseError):
+        return "task_lifecycle_unknown"
     return None
 
 
@@ -1841,10 +1727,8 @@ def quarantined_problem(
     if "fifo_sha256" in row:
         if _pid_index_for(references).pids_under(origin):
             return "quarantine_live_process"
-        if problem := _fifo_problem(quarantined, origin, row, inventory, _probe, worktree_root, task_root):
-            return f"quarantine_{problem}"
-        _, _, _, problem = tree_facts(quarantined, fifos={})
-        if problem:
+        problem = _fifo_problem(quarantined, origin, row, inventory, task_root, _probe, worktree_root)
+        if problem := problem or tree_facts(quarantined, fifos={})[3]:
             return f"quarantine_{problem}"
     if tree_fingerprint(quarantined) != before:
         return "quarantine_write"
@@ -1887,10 +1771,8 @@ def quarantine_entry(
     except OSError:
         return row | {"decision": "preserve", "reason": "manifest_unknown"}
     if fifo_proof:
-        nodes = {
-            item["path"]: (item["dev"], item["ino"], item["fifo_ctime_ns"])
-            for item in facts["manifest"] if item["type"] == "fifo"
-        }
+        nodes = {item["path"]: (item["dev"], item["ino"], item["fifo_ctime_ns"])
+                 for item in facts["manifest"] if item["type"] == "fifo"}
         if not nodes or plan_digest({"fifos": nodes}) != row["fifo_sha256"]:
             return row | {"decision": "preserve", "reason": "proof_changed"}
         facts.update(fifo_sha256=row["fifo_sha256"], fifo_count=len(nodes), task_record=row["task_record"])
@@ -1975,7 +1857,7 @@ def purge_problem(entry: Entry, task_root: Path, worktree_root: Path | None = No
     if _fifo_entry(entry):
         if _pid_index_for(references).pids_under(entry.original):
             return "purge_live_process"
-        if problem := _fifo_problem(location, entry.original, entry.intent, inventory, _probe, worktree_root, task_root):
+        if problem := _fifo_problem(location, entry.original, entry.intent, inventory, task_root, _probe, worktree_root):
             return f"purge_{problem}"
     _allocated, _newest, changed, tree_reason = (
         tree_facts(location, fifos={}) if _fifo_entry(entry) else tree_facts(location, task_scratch=recorded_scratch)
@@ -2275,9 +2157,7 @@ def _sweep_locked(
                     min_age_s=min_age_s,
                     scratch=scratch,
                     batch_state=batch_state,
-                    settled_task_only=settled_task_only,
-                    holder_complete=probe.outcome == "complete",
-                    task_root=tasks,
+                    settled_task_only=settled_task_only, holder_complete=probe.outcome == "complete", task_root=tasks,
                 )
                 if apply and row["decision"] == "would_reap":
                     # The pre-rename snapshot is taken before the fresh proof, so
@@ -2295,9 +2175,7 @@ def _sweep_locked(
                         min_age_s=min_age_s,
                         scratch=scratch,
                         batch_state=batch_state,
-                        settled_task_only=settled_task_only,
-                        holder_complete=_probe.outcome == "complete",
-                        task_root=tasks,
+                        settled_task_only=settled_task_only, holder_complete=_probe.outcome == "complete", task_root=tasks,
                     )
                     if before is None or fresh["decision"] != "would_reap" or proof_digest(fresh) != proof_digest(row):
                         row = fresh | {"decision": "preserve", "reason": "proof_changed"}
@@ -2681,7 +2559,7 @@ def build_parser() -> argparse.ArgumentParser:
             f"  .venv/bin/python -m {_mod('hygiene', 'tmp_sweep')} --json\n"
             f"  .venv/bin/python -m {_mod('hygiene', 'tmp_sweep')} --unattributed-scratch --summary\n"
             f"  .venv/bin/python -m {_mod('hygiene', 'tmp_sweep')} --unattributed-scratch --apply --summary\n"
-            f"  .venv/bin/python -m {_mod('hygiene', 'tmp_sweep')} --temp-root /var/tmp --settled-task-only --summary\n"
+            f"  .venv/bin/python -m {_mod('hygiene', 'tmp_sweep')} --temp-root /var/tmp --settled-task-only --min-age-hours 48 --summary\n"
             f"  .venv/bin/python -m {_mod('hygiene', 'tmp_sweep')} --batch-state --summary\n"
             f"  .venv/bin/python -m {_mod('hygiene', 'tmp_sweep')} restore <ledger-id>\n"
             "Outputs: stdout inventory (or --summary counts) with ledger location, quarantine and purge totals; "
@@ -2706,8 +2584,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--settled-task-only", action="store_true",
         help="Limit quarantine and purge to settled-task entries and skip the separate pytest pass (default off). "
-        "FIFOs require current published write scratch, closed processes and services, a complete holder helper "
-        "and --min-age-hours of at least 48. Turns, pauses, embedded Git, shared links and sockets keep FIFO trees.",
+        "FIFOs require current published write scratch, closed processes, no service declarations or records, "
+        "a complete holder helper and --min-age-hours of at least 48.",
     )
     parser.add_argument(
         "--task-root",
