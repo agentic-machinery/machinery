@@ -88,8 +88,10 @@ def stream_lane(stream: str) -> str:
     return stream_key
 
 
-def orchestrator_identity(stream: str, *, agent: str, model: str | None = None) -> OrchestratorIdentity:
-    """Resolve lane, SESSION_EPIC and registered slot for an orchestrator turn; fail closed if unregistered."""
+def orchestrator_identity(
+    stream: str, *, agent: str, model: str | None = None, already_admitted: bool = False,
+) -> OrchestratorIdentity:
+    """New turns must use the launcher's lease key. Existing turns keep their recorded stream."""
     from lu_machinery.orchestration import handoff_slot_registry
     from lu_machinery.orchestration.fleet_taxonomy import FleetTaxonomyError, load_fleet_taxonomy, resolve_area
     from lu_machinery.orchestration.issue_stream_audit import load_registry
@@ -100,6 +102,9 @@ def orchestrator_identity(stream: str, *, agent: str, model: str | None = None) 
     epic_number = int(stream[5:])
     registry = load_registry()
     stream_key = next(key for key, epics in registry.items() if epic_number in epics)
+    anchor = f"epic:{registry[stream_key][0]}"
+    if not already_admitted and stream != anchor:
+        raise ValueError(f"orchestrator_stream_not_anchor: {stream} belongs to {stream_key}; use {anchor}")
     bindings = load_launcher_bindings()
     matched_lanes = {lane for mapped_stream, lane in bindings.values() if mapped_stream == stream_key}
     slot_lane = next(iter(matched_lanes)) if len(matched_lanes) == 1 else session_epic
@@ -370,7 +375,7 @@ def child_env(spec: TaskSpec) -> dict[str, str]:
         run_nonce = options.get("orchestrator_run_nonce") if isinstance(options, dict) else None
         if not isinstance(run_nonce, str) or not run_nonce:
             raise ValueError("orchestrator_env_invalid: orchestrator turn requires a non-empty run nonce")
-        identity = orchestrator_identity(orch_stream, agent=spec.agent, model=spec.model)
+        identity = orchestrator_identity(orch_stream, agent=spec.agent, model=spec.model, already_admitted=True)
         env["LU_INBOX_WORKER"] = f"{spec.task_id}-{run_nonce}"
         env["SESSION_HANDOFF_AGENT"] = identity.slot
         env["SESSION_EPIC"] = identity.session_epic

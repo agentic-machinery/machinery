@@ -31,6 +31,51 @@ LOGIN_NAMES = sorted({name for names in environment._AUTH.values() for name in n
 PROVIDERS = [(agent, None) for agent in environment._AUTH] + [("opencode", "openrouter")]
 
 
+def test_overflow_epics_cannot_admit_a_second_driver_on_the_anchor_lane(tmp_path, monkeypatch):
+    """Each lane has one lease key, even when its first epic is not the smallest."""
+    from lu_machinery.dispatcher import cli, ownership
+    from lu_machinery.orchestration.issue_stream_audit import load_registry
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    for name in (ownership.TASK_ID_ENV, "LU_WRITE_BOUNDARY_BROKER", "SESSION_SEAT", "SESSION_EPIC"):
+        monkeypatch.delenv(name, raising=False)
+
+    def entry(stream):
+        args = cli.build_parser().parse_args([
+            "dispatch", "--agent", "codex", "--model", "stub", "--mode", "orchestrator", "--stream", stream,
+            "--initiator", "claude-cto", "--task-id", "turn-anchor", "--dry-run",
+        ])
+        return cli._orchestrator_entry(args, "codex", requested=True)
+
+    registry = load_registry()
+    for epics in registry.values():
+        anchor = f"epic:{epics[0]}"
+        for number in epics[1:]:
+            with pytest.raises(ValueError, match=rf"^orchestrator_stream_not_anchor: .*{anchor}$"):
+                entry(f"epic:{number}")
+    for key in ("atlas-practice", "infra-harness", "seminars-bio"):
+        anchor = f"epic:{registry[key][0]}"
+        assert entry(anchor) == {"stream": anchor}
+
+
+def test_already_admitted_overflow_turn_keeps_its_identity_and_child_linkage(tmp_path, monkeypatch):
+    from lu_machinery.dispatcher import cli, ownership
+    from lu_machinery.orchestration.issue_stream_audit import load_registry
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    stream = f"epic:{load_registry()['infra-harness'][-1]}"
+    task = "turn-existing"
+    monkeypatch.setenv(ownership.TASK_ID_ENV, task)
+    store.record_path(task).write_text(json.dumps(dict(
+        task_id=task, run_nonce="existing", status="running", orchestrator={"stream": stream},
+    )))
+    assert cli._parent_linkage("child")["parent_stream"] == stream
+    assert environment.stream_lane(stream) == "infra"  # handoff verification
+    spec = TaskSpec(task, "codex", "stub", None, "workspace-write", tmp_path, tmp_path / "p", tmp_path / "r",
+                    options={"orchestrator_stream": stream, "orchestrator_run_nonce": "existing"})
+    assert environment.child_env(spec)["SESSION_HANDOFF_AGENT"] == "codex-infra"
+
+
 @pytest.mark.parametrize(("agent", "provider"), PROVIDERS)
 def test_child_env_carries_sense_proof_dir_and_strips_logins(tmp_path, monkeypatch, agent, provider):
     monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
