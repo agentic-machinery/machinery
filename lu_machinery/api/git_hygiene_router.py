@@ -1401,7 +1401,7 @@ def _last_commit(node: dict[str, Any]) -> dict[str, Any]:
     return _mapping(_mapping(last).get("commit"))
 
 
-def _recorded_task_reference(tasks_dir: Path, candidate: object, slugs: frozenset[str]) -> str | None:
+def _recorded_task_reference(tasks_dir: Path, candidate: object, slugs: frozenset[str], *, branch: str | None = None) -> str | None:
     """Return a branch suffix only when a dispatcher record stores that same id for this repository.
 
     The suffix is contributor-controlled text. A matching character class is not
@@ -1428,6 +1428,8 @@ def _recorded_task_reference(tasks_dir: Path, candidate: object, slugs: frozense
     repo = _authoritative_task_repository(record)
     if not repo or not repo.isascii() or repo.casefold() not in slugs:
         return None
+    if branch is not None and (branches := {b for b in (record.get("publish_branch"), record.get("worktree_branch")) if isinstance(b, str) and b}) and branch not in branches:
+        return None
     recorded = record["task_id"]
     return recorded if isinstance(recorded, str) else None
 
@@ -1443,6 +1445,7 @@ def _pull_request_row(
     number = raw_number if type(raw_number) is int and 0 < raw_number < 1_000_000_000 else None
     branch = node.get("headRefName")
     task_id = branch.rsplit("/", 1)[-1] if isinstance(branch, str) and len(branch) <= 512 else None
+    task_ref = None if private else _recorded_task_reference(tasks_dir, task_id, slugs, branch=branch if isinstance(branch, str) else None)
     # A private project shows counts and states only: no PR number, title, link or creation time.
     # A public title is public GitHub text, with filesystem paths redacted as milestone titles are.
     title = node["title"]
@@ -1450,7 +1453,7 @@ def _pull_request_row(
         "number": None if private else number,
         "title": None if private or len(title) > PR_TITLE_MAX else sanitize_text(title),
         "url": f"https://github.com/{repository}/pull/{number}" if number is not None and not private else None,
-        "task_reference": None if private else _recorded_task_reference(tasks_dir, task_id, slugs),
+        "task_reference": task_ref,
         "draft": node.get("isDraft") is True,
         "created_at": None if private else panel_values.timestamp(node.get("createdAt")),
         "merge_state": panel_values.choice(_lower(node.get("mergeStateStatus")), {
@@ -1462,6 +1465,7 @@ def _pull_request_row(
             "position": panel_values.number(queue.get("position")),
             "state": panel_values.choice(_lower(queue.get("state")), _QUEUE_STATES, "unknown"),
         } if queue else None,
+        **({"_head_branch": branch} if task_ref is not None and isinstance(branch, str) and len(branch) <= 512 else {}),
     }
 
 
@@ -1862,7 +1866,7 @@ def _withhold_repository_row(row: dict[str, Any]) -> dict[str, Any]:
     return {
         **row, "private": True, "pin": {"state": "withheld", "version": None},
         "pull_requests": [
-            {**pr, "number": None, "title": None, "url": None, "task_reference": None, "created_at": None}
+            {**{k: v for k, v in pr.items() if k != "_head_branch"}, "number": None, "title": None, "url": None, "task_reference": None, "created_at": None}
             if isinstance(pr, dict) else pr
             for pr in (row.get("pull_requests") or [])
         ],
@@ -1961,6 +1965,8 @@ async def pull_requests(ctx: MonitorContext = Depends(get_ctx), view: str | None
     stored = await asyncio.to_thread(stored_pull_requests, ctx)
     payload = stored[0] if stored is not None else _unknown_pull_requests(
         "cache_invalid", datetime.now(UTC).isoformat().replace("+00:00", "Z"))
+    if isinstance(payload.get("repositories"), list):
+        payload = {**payload, "repositories": [{**r, "pull_requests": [{k: v for k, v in p.items() if k != "_head_branch"} if isinstance(p, dict) else p for p in r["pull_requests"]]} if isinstance(r, dict) and isinstance(r.get("pull_requests"), list) else r for r in payload["repositories"]]}
     # A loaded repository is a row the panel can show. An unknown row is a gap
     # in that reading, not an empty panel, so it must not discard the other age.
     counts = await asyncio.to_thread(_live_workers, ctx)

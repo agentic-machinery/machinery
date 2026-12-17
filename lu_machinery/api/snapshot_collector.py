@@ -130,7 +130,7 @@ _TASK_FIELDS = (
     "duration_s", "returncode", "run_nonce", "cli_version", "substitution", "requested_selector",
     "observed_model", "observed_model_source", "observed_model_provenance", "identity_state", "model_identity",
     "head_sha", "remote_head_sha", "push_state", "commits_ahead", "worktree_dirty_on_exit", "delivery_pr",
-    "delivery_prs", "delivery_merge_sha", "worktree_base_ref", "worktree_branch", "publish_branch", "worktree_path",
+    "delivery_prs", "delivery_merge_sha", "delivery_merged_at", "worktree_base_ref", "worktree_branch", "publish_branch", "worktree_path",
     "repo", "repository", "repository_id", "ticket", "ticket_source_private", "data_class", "mode", "provider",
     "claude_account", "codex_account", "agy_account", "claude_account_source", "parent_task_id",
     "parent_run_nonce", "parent_stream", "initiator", "hard_timeout", "last_output_at", "provider_session_id",

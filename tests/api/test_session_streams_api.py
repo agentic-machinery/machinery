@@ -632,14 +632,14 @@ def test_coordinator_24h_succession_results_dedupe_and_prior_turn_open_prs(monke
         "started_at": (now - timedelta(hours=8)).isoformat(), "finished_at": (now - timedelta(hours=7)).isoformat(),
         "parent_task_id": "turn-prev", "parent_run_nonce": "np-1", "parent_stream": "epic:1",
         "repository": "agentic-machinery/machinery", "delivery_pr": "agentic-machinery/machinery#101",
-        "delivery_merge_sha": sha, "worktree_base_ref": "origin/main",
+        "delivery_merge_sha": sha, "delivery_merged_at": (now - timedelta(hours=7)).isoformat(), "worktree_base_ref": "origin/main",
     }
     curr_dup_pr = {
         "task_id": "job-curr-1", "run_nonce": "jc-1", "agent": "codex", "status": "done", "mode": "workspace-write",
         "started_at": (now - timedelta(hours=1)).isoformat(), "finished_at": (now - timedelta(minutes=30)).isoformat(),
         "parent_task_id": "turn-curr", "parent_run_nonce": "nc-1", "parent_stream": "epic:1",
         "repository": "agentic-machinery/machinery", "delivery_prs": ["agentic-machinery/machinery#101", "agentic-machinery/machinery#102"],
-        "delivery_merge_sha": sha, "worktree_base_ref": "origin/main",
+        "delivery_merge_sha": sha, "delivery_merged_at": (now - timedelta(minutes=30)).isoformat(), "worktree_base_ref": "origin/main",
     }
     curr_failed = {
         "task_id": "job-curr-fail", "run_nonce": "jf-1", "agent": "claude", "status": "failed", "mode": "workspace-write",
@@ -842,14 +842,14 @@ def test_coordinator_owner_vs_public_privacy_boundary_and_unknown_visibility(mon
     }
     priv_done = {
         **priv_worker, "task_id": "priv-done-1", "run_nonce": "pdn-1", "status": "done", "finished_at": started,
-        "delivery_pr": "secret-org/private-repo#777", "delivery_merge_sha": sha,
+        "delivery_pr": "secret-org/private-repo#777", "delivery_merge_sha": sha, "delivery_merged_at": started,
         "usage": {"input_tokens": 500, "output_tokens": 100},
     }
     pub_done = {
         "task_id": "pub-done-1", "run_nonce": "pubn-1", "agent": "agy", "status": "done", "finished_at": started,
         "mode": "workspace-write", "parent_task_id": "turn-priv-test", "parent_run_nonce": "nonce-priv-999",
         "parent_stream": "epic:1", "repository": "agentic-machinery/machinery",
-        "delivery_pr": "agentic-machinery/machinery#888", "delivery_merge_sha": sha,
+        "delivery_pr": "agentic-machinery/machinery#888", "delivery_merge_sha": sha, "delivery_merged_at": started,
         "usage": {"input_tokens": 100, "output_tokens": 50},
     }
     leases = [{"stream_id": "epic:1", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "turn-priv-test", "holder_instance_id": "nonce-priv-999", "expires_at": future, "state": "active"}]
@@ -967,3 +967,262 @@ def test_coordinator_review_regressions_private_options_post_settlement_merge_de
     # F3: missing merge coverage marks results_24h partial.
     _seed_coordinator_snapshots(ctx, active=[t_curr], inventory=[t_curr], landed_prs=[], landed_coverage_ok=False)
     assert owner.get("/api/session-streams/v1/coordinators/epic:1").json()["history_24h"]["status"] == "partial"
+
+
+def test_public_coordinators_withhold_current_and_successor_timing_for_unconfirmed_work(monkeypatch, tmp_path):
+    """Defect class: public coordinator roster/detail reveals current-turn or successor timestamps from unconfirmed work."""
+    now = datetime.now(UTC).replace(microsecond=0)
+    priv_start = (now - timedelta(hours=3, minutes=17)).isoformat()
+    priv_out = (now - timedelta(minutes=11)).isoformat()
+    pub_start = (now - timedelta(hours=4, minutes=23)).isoformat()
+    pub_end = (now - timedelta(hours=2, minutes=19)).isoformat()
+    priv_succ_start = (now - timedelta(minutes=37)).isoformat()
+    specs = {
+        "epic:1": {"name": "PrivCurrent", "repository": "machinery", "stream_ids": ["epic:1"], "silence_minutes": 60},
+        "epic:2": {"name": "PubWithPrivSucc", "repository": "machinery", "stream_ids": ["epic:2"], "silence_minutes": 60},
+    }
+    t_priv_curr = {
+        "task_id": "t-priv-1", "run_nonce": "np-1", "agent": "codex", "codex_account": "a-sub", "status": "running",
+        "liveness": "alive", "started_at": priv_start, "hard_timeout": 3600, "last_output_at": priv_out,
+        "orchestrator": {"stream": "epic:1"}, "repository": "agentic-machinery/machinery", "data_class": "private",
+    }
+    t_priv_later = {
+        "task_id": "t-priv-2", "run_nonce": "np-2", "agent": "codex", "status": "done",
+        "started_at": priv_succ_start, "finished_at": priv_succ_start,
+        "orchestrator": {"stream": "epic:1"}, "repository": "agentic-machinery/machinery", "data_class": "private",
+    }
+    t_pub_ended = {
+        "task_id": "t-pub-1", "run_nonce": "npub-1", "agent": "agy", "status": "done",
+        "started_at": pub_start, "finished_at": pub_end,
+        "orchestrator": {"stream": "epic:2"}, "repository": "agentic-machinery/machinery",
+    }
+    t_unconf_succ = {
+        "task_id": "t-unconf-2", "run_nonce": "nun-2", "agent": "agy", "status": "running", "liveness": "alive",
+        "started_at": priv_succ_start, "orchestrator": {"stream": "epic:2"}, "repository": "secret-org/private-repo",
+    }
+    leases = [
+        {"stream_id": "epic:1", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "t-priv-1", "holder_instance_id": "np-1", "expires_at": (now + timedelta(hours=1)).isoformat(), "state": "active"},
+        {"stream_id": "epic:2", "holder_harness": "dispatch-turn", "holder_agent": "agy", "holder_task_id": "t-pub-1", "holder_instance_id": "npub-1", "expires_at": (now + timedelta(hours=1)).isoformat(), "state": "released"},
+    ]
+    ctx = fixture_context(tmp_path)
+    _seed_coordinator_snapshots(ctx, active=[t_priv_curr, t_unconf_succ], inventory=[t_priv_curr, t_priv_later, t_pub_ended, t_unconf_succ])
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: specs)
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_store", lambda _c: SimpleNamespace(list_remote_projections=lambda: leases))
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda _s, _c: {"cto": "epic:99"})
+    monkeypatch.setattr(coordinators, "_last_report", lambda _c, _t, _n: (priv_out, None))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda _c: ({"machinery": "agentic-machinery/machinery"}, [], True))
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda _c: {"availability": "available", "items": []})
+
+    app = _client(ctx).app
+    owner = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    public = TestClient(app)
+
+    pub_roster_resp = public.get("/api/session-streams/v1/coordinators")
+    assert pub_roster_resp.status_code == 200
+    pub_by_id = {r["id"]: r for r in pub_roster_resp.json()["coordinators"]}
+    for ts in (priv_start.replace("+00:00", "Z"), priv_out.replace("+00:00", "Z"), priv_succ_start.replace("+00:00", "Z")):
+        assert ts not in pub_roster_resp.text
+    assert pub_by_id["epic:1"]["started_at"] is None
+    assert pub_by_id["epic:1"]["planned_end_at"] is None
+    assert pub_by_id["epic:1"]["last_output_at"] is None
+    assert pub_by_id["epic:1"]["succeeded_by_started_at"] is None
+    assert pub_by_id["epic:2"]["succeeded_by_started_at"] is None
+    assert pub_by_id["epic:2"]["roster_state"] == "ended"
+
+    pub_detail_e2 = public.get("/api/session-streams/v1/coordinators/epic:2")
+    assert pub_detail_e2.status_code == 200
+    assert priv_succ_start.replace("+00:00", "Z") not in pub_detail_e2.text
+    assert len(pub_detail_e2.json()["turns"]) == 1
+    assert pub_detail_e2.json()["turns"][0]["succeeded_by_started_at"] is None
+    assert pub_detail_e2.json()["turns"][0]["roster_state"] == "ended"
+
+    # Owner view retains full current-turn and successor timing.
+    own_by_id = {r["id"]: r for r in owner.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+    assert own_by_id["epic:1"]["started_at"] == priv_start.replace("+00:00", "Z")
+    assert own_by_id["epic:1"]["planned_end_at"] is not None
+    assert own_by_id["epic:2"]["roster_state"] == "succeeded_by"
+    assert own_by_id["epic:2"]["succeeded_by_started_at"] == priv_succ_start.replace("+00:00", "Z")
+
+
+def test_delivery_fallback_uses_forge_merge_time_and_distinguishes_boundary_from_unverifiable(monkeypatch, tmp_path):
+    """Defect class: delivery fallback uses task settlement time instead of Forge merge time or conflates boundary with unverifiable timestamps."""
+    now = datetime.now(UTC).replace(microsecond=0)
+    sha = "e" * 40
+    specs = {
+        "epic:1": {"name": "MergedInWindow", "repository": "machinery", "stream_ids": ["epic:1"]},
+        "epic:2": {"name": "BoundaryOld", "repository": "machinery", "stream_ids": ["epic:2"]},
+        "epic:3": {"name": "Unverifiable", "repository": "machinery", "stream_ids": ["epic:3"]},
+        "epic:4": {"name": "LandedBoundary", "repository": "machinery", "stream_ids": ["epic:4"]},
+    }
+    turns = [
+        {"task_id": f"t-{i}", "run_nonce": f"n-{i}", "agent": "codex", "status": "done", "started_at": (now - timedelta(hours=30)).isoformat(), "finished_at": (now - timedelta(hours=28)).isoformat(), "orchestrator": {"stream": f"epic:{i}"}, "repository": "agentic-machinery/machinery"}
+        for i in range(1, 5)
+    ]
+    # 1: settled 26h ago, Forge merged 2h ago -> counted in 24h merged_prs with status=ok.
+    j_in_win = {
+        "task_id": "j-in", "run_nonce": "jn-1", "agent": "agy", "status": "done", "mode": "workspace-write",
+        "started_at": (now - timedelta(hours=27)).isoformat(), "finished_at": (now - timedelta(hours=26)).isoformat(),
+        "parent_task_id": "t-1", "parent_run_nonce": "n-1", "parent_stream": "epic:1",
+        "repository": "agentic-machinery/machinery", "delivery_pr": "agentic-machinery/machinery#401",
+        "delivery_merge_sha": sha, "delivery_merged_at": (now - timedelta(hours=2)).isoformat(),
+    }
+    # 2: settled 1h ago, Forge merged 25h ago -> excluded (boundary), status stays ok/complete.
+    j_boundary = {
+        "task_id": "j-old", "run_nonce": "jn-2", "agent": "agy", "status": "done", "mode": "workspace-write",
+        "started_at": (now - timedelta(hours=2)).isoformat(), "finished_at": (now - timedelta(hours=1)).isoformat(),
+        "parent_task_id": "t-2", "parent_run_nonce": "n-2", "parent_stream": "epic:2",
+        "repository": "agentic-machinery/machinery", "delivery_pr": "agentic-machinery/machinery#402",
+        "delivery_merge_sha": sha, "delivery_merged_at": (now - timedelta(hours=25)).isoformat(),
+    }
+    # 3: settled 1h ago, delivery_merge_sha set but delivery_merged_at missing -> unverifiable -> excluded + partial.
+    j_unverif = {
+        "task_id": "j-unv", "run_nonce": "jn-3", "agent": "agy", "status": "done", "mode": "workspace-write",
+        "started_at": (now - timedelta(hours=2)).isoformat(), "finished_at": (now - timedelta(hours=1)).isoformat(),
+        "parent_task_id": "t-3", "parent_run_nonce": "n-3", "parent_stream": "epic:3",
+        "repository": "agentic-machinery/machinery", "delivery_pr": "agentic-machinery/machinery#403",
+        "delivery_merge_sha": sha,
+    }
+    # 4: settled 1h ago, delivery_merged_at missing on task, but pr.landed proves merged_at was 25h ago -> boundary ok.
+    j_landed_old = {
+        "task_id": "j-lold", "run_nonce": "jn-4", "agent": "agy", "status": "done", "mode": "workspace-write",
+        "started_at": (now - timedelta(hours=2)).isoformat(), "finished_at": (now - timedelta(hours=1)).isoformat(),
+        "parent_task_id": "t-4", "parent_run_nonce": "n-4", "parent_stream": "epic:4",
+        "repository": "agentic-machinery/machinery", "delivery_pr": "agentic-machinery/machinery#404",
+        "delivery_merge_sha": sha,
+    }
+    landed = [{"repo": "agentic-machinery/machinery", "pr": 404, "head_sha": sha, "merged_at": (now - timedelta(hours=25)).isoformat(), "visibility": "public"}]
+
+    ctx = fixture_context(tmp_path)
+    _seed_coordinator_snapshots(ctx, active=[], inventory=[*turns, j_in_win, j_boundary, j_unverif, j_landed_old], landed_prs=landed, landed_coverage_ok=True)
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: specs)
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_store", lambda _c: SimpleNamespace(list_remote_projections=lambda: []))
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda _s, _c: {"cto": "epic:99"})
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda _c: ({"machinery": "agentic-machinery/machinery"}, [], True))
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda _c: {"availability": "available", "items": []})
+
+    owner = TestClient(_client(ctx).app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    rows = {r["id"]: r["results_24h"] for r in owner.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+
+    assert rows["epic:1"]["merged_prs_count"] == 1 and rows["epic:1"]["status"] == "ok" and rows["epic:1"]["complete"] is True
+    assert rows["epic:1"]["merged_prs"][0]["merged_at"] == (now - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    assert rows["epic:2"]["merged_prs_count"] == 0 and rows["epic:2"]["status"] == "ok" and rows["epic:2"]["complete"] is True
+    assert rows["epic:3"]["merged_prs_count"] == 0 and rows["epic:3"]["status"] == "partial" and rows["epic:3"]["complete"] is False
+    assert rows["epic:4"]["merged_prs_count"] == 0 and rows["epic:4"]["status"] == "ok" and rows["epic:4"]["complete"] is True
+
+
+def test_older_open_pr_attribution_preserves_exact_branch_match_and_rejects_lookalike(monkeypatch, tmp_path):
+    """Defect class: stored pull requests lose branch identity so older open PRs without delivery_pr are dropped or suffix lookalikes match."""
+    from lu_machinery.api import git_hygiene_router, state_helpers
+
+    state_helpers.cache_invalidate()
+    now = datetime.now(UTC).replace(microsecond=0)
+    ctx = fixture_context(tmp_path)
+    tasks_dir = ctx.roots.batch_state_dir / "tasks"
+    tasks_dir.mkdir(parents=True)
+    slug = "agentic-machinery/machinery"
+    t_prev = {
+        "schema_version": 2, "task_id": "turn-prev-br", "run_nonce": "npb-1", "agent": "codex", "status": "done",
+        "started_at": (now - timedelta(hours=6)).isoformat(), "finished_at": (now - timedelta(hours=3)).isoformat(),
+        "orchestrator": {"stream": "epic:1"}, "repository": slug,
+    }
+    t_curr = {
+        "schema_version": 2, "task_id": "turn-curr-br", "run_nonce": "ncb-1", "agent": "codex", "status": "running",
+        "liveness": "alive", "started_at": (now - timedelta(hours=1)).isoformat(), "orchestrator": {"stream": "epic:1"},
+        "repository": slug,
+    }
+    # Older worker from predecessor turn: PR still open, so no delivery_pr yet — only worktree_branch.
+    w_prev = {
+        "schema_version": 2, "task_id": "worker-prev-42", "run_nonce": "wpb-42", "agent": "agy", "status": "done",
+        "started_at": (now - timedelta(hours=5)).isoformat(), "finished_at": (now - timedelta(hours=4)).isoformat(),
+        "parent_task_id": "turn-prev-br", "parent_run_nonce": "npb-1", "parent_stream": "epic:1",
+        "repository": slug, "worktree_branch": "agy/worker-prev-42",
+    }
+    for rec in (t_prev, t_curr, w_prev):
+        (tasks_dir / f"{rec['task_id']}.json").write_text(json.dumps(rec), encoding="utf-8")
+
+    catalog = {"machinery": FleetRepo("machinery", slug, "machinery", "public-machinery", visibility="public")}
+    pr_nodes = [
+        {"number": 501, "title": "Real older PR", "isDraft": False, "createdAt": (now - timedelta(hours=4)).isoformat().replace("+00:00", "Z"), "headRefName": "agy/worker-prev-42", "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}, "status": {"context": {"state": "SUCCESS"}}}}]}},
+        {"number": 502, "title": "Held-out lookalike PR", "isDraft": False, "createdAt": (now - timedelta(hours=2)).isoformat().replace("+00:00", "Z"), "headRefName": "unrelated-fork/worker-prev-42", "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}, "status": {"context": {"state": "SUCCESS"}}}}]}},
+    ]
+    gql = json.dumps({"data": {"r0": {"nameWithOwner": slug, "isPrivate": False, "defaultBranchRef": {"target": {"statusCheckRollup": {"state": "SUCCESS"}}}, "pullRequests": {"totalCount": 2, "nodes": pr_nodes}}}})
+    monkeypatch.setattr(git_hygiene_router, "load_fleet_repos", lambda: catalog)
+    monkeypatch.setattr(coordinators, "load_fleet_repos", lambda: catalog)
+    monkeypatch.setattr(git_hygiene_router.github_client, "run", lambda *_a, **_k: SimpleNamespace(returncode=0, stdout=gql, stderr=""))
+
+    computed = git_hygiene_router.compute_pull_requests(ctx.roots.project_root, tasks_dir=tasks_dir)
+    state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(ctx), computed)
+
+    _seed_coordinator_snapshots(ctx, active=[t_curr], inventory=[t_prev, t_curr, w_prev])
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: {"epic:1": {"name": "BranchMatch", "repository": "machinery", "stream_ids": ["epic:1"], "silence_minutes": 60}})
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_store", lambda _c: SimpleNamespace(list_remote_projections=lambda: [
+        {"stream_id": "epic:1", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "turn-curr-br", "holder_instance_id": "ncb-1", "expires_at": (now + timedelta(hours=1)).isoformat(), "state": "active"},
+    ]))
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda _s, _c: {"cto": "epic:99"})
+    monkeypatch.setattr(coordinators, "_last_report", lambda _c, _t, _n: (now.isoformat(), None))
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda _c: {"availability": "available", "items": []})
+
+    app = FastAPI()
+    app.state.ctx = ctx
+    app.include_router(router, prefix="/api/session-streams")
+    app.include_router(git_hygiene_router.router, prefix="/api/git")
+    owner = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+
+    # Real PR #501 attributed via exact branch match; lookalike PR #502 rejected.
+    detail = owner.get("/api/session-streams/v1/coordinators/epic:1").json()
+    assert [p["name"] for p in detail["coordinator"]["pull_requests"]] == ["PR #501"]
+
+    # Public /api/git/pull-requests still does not leak internal _head_branch or branch prefix.
+    pr_http = TestClient(app).get("/api/git/pull-requests")
+    assert pr_http.status_code == 200
+    assert "_head_branch" not in pr_http.text and "agy/" not in pr_http.text
+    state_helpers.cache_invalidate()
+
+
+def test_stale_cached_snapshots_unknown_liveness_and_false_attribution_fail_closed(monkeypatch, tmp_path):
+    """Defect class: stale cached active/history snapshots appear fresh/complete, unknown liveness is treated as dead, or false attribution credits a team."""
+    from lu_machinery.api import delegate_router, state_helpers
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    started = (now - timedelta(minutes=25)).isoformat()
+    expires = (now + timedelta(hours=1)).isoformat()
+    specs = {"epic:1": {"name": "HeldOutStream", "repository": "machinery", "stream_ids": ["epic:1"], "silence_minutes": 60}}
+    t_live = {
+        "task_id": "turn-held-1", "run_nonce": "nh-1", "agent": "codex", "status": "running", "liveness": "unknown",
+        "started_at": started, "orchestrator": {"stream": "epic:1"}, "repository": "agentic-machinery/machinery",
+    }
+    false_attr = {
+        "task_id": "w-fake-1", "run_nonce": "wf-1", "agent": "agy", "status": "running", "liveness": "alive",
+        "started_at": started, "parent_task_id": "turn-held-1", "parent_run_nonce": "wrong-nonce",
+        "parent_stream": "epic:1", "initiator": "turn-held-1", "repository": "agentic-machinery/machinery",
+    }
+    leases = [{"stream_id": "epic:1", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "turn-held-1", "holder_instance_id": "nh-1", "expires_at": expires, "state": "active"}]
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: specs)
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_store", lambda _c: SimpleNamespace(list_remote_projections=lambda: leases))
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda _s, _c: {"cto": "epic:99"})
+    monkeypatch.setattr(coordinators, "_last_report", lambda _c, _t, _n: (started, None))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda _c: ({"machinery": "agentic-machinery/machinery"}, [], True))
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda _c: {"availability": "available", "items": []})
+
+    # Fresh snapshot with unknown liveness and false attribution: never dead, never credits false worker.
+    _seed_coordinator_snapshots(ctx, active=[t_live, false_attr], inventory=[t_live, false_attr])
+    owner = TestClient(_client(ctx).app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    fresh = owner.get("/api/session-streams/v1/coordinators/epic:1").json()
+    assert fresh["coordinator"]["state"] == "unknown" and fresh["coordinator"]["liveness"] == "unknown"
+    assert fresh["coordinator"]["attention"] is False
+    assert fresh["team"] == [] and fresh["coordinator"]["workers_complete"] is False
+    assert fresh["attribution_summary"]["ambiguous_live_tasks"] == 1
+
+    # Stale active (>60s) and stale recent inventory (>180s) must degrade to unreadable/unknown, never serve stale counts.
+    stale_mono = state_helpers._ttl_clock() - 240.0
+    delegate_router.active_snapshot(ctx)._entry = (stale_mono, delegate_router.active_snapshot(ctx)._entry[1])
+    delegate_router.recent_snapshot(ctx)._entry = (stale_mono, delegate_router.recent_snapshot(ctx)._entry[1])
+    stale = owner.get("/api/session-streams/v1/coordinators/epic:1").json()
+    assert stale["coordinator"]["roster_state"] == "unreadable"
+    assert stale["team"] is None and stale["turns"] is None
+    assert stale["history_24h"]["status"] == "unknown" and stale["history_24h"]["usage"]["status"] == "unknown"
