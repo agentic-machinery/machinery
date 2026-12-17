@@ -190,6 +190,97 @@ def test_additional_task_prs_recover_split_branch_delivery(
     assert calls == [78, 79]
 
 
+def test_merged_delivery_records_authoritative_per_pr_forge_timestamps(merged_delivery_world):
+    """Defect class: merged delivery records drop per-PR Forge merge timestamps or fabricate them from settlement time."""
+    from lu_machinery.orchestration import pr_ownership
+    from lu_machinery.telemetry import emit as telemetry_emit
+
+    world = merged_delivery_world
+    world.record["commits_ahead"] = 2
+    world.record["finished_at"] = "2026-10-29T12:00:00Z"
+    world.listed = [{"number": 78, "isCrossRepository": False, "headRefName": "claude/merge-probe"}]
+    world.prs[78] = {**MERGED, "headRefOid": world.record["head_sha"], "mergedAt": "2026-10-29T08:42:11Z"}
+    world.files[78] = ["docs/owned.md"]
+    worker._enforce_delivery(world.record)
+    assert (world.record["status"], world.record["error"]) == ("done", None)
+    assert world.record["delivery_pr"] == "org/repo#78"
+    assert world.record["delivery_merged_at"] == "2026-10-29T08:42:11Z"
+    assert world.record["delivery_pr_merged_at"] == {"org/repo#78": "2026-10-29T08:42:11Z"}
+    assert worker.delivery_merge_timestamps(world.record) == {"org/repo#78": "2026-10-29T08:42:11Z"}
+    # Existing ownership and telemetry readers still parse the enriched record cleanly.
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
+
+    repos = {"synth": FleetRepo("synth", "org/repo", "synth", "public-synth", visibility="public")}
+    assert pr_ownership._parse_pr_ref(world.record["delivery_pr"], "delivery_pr") == ("org/repo", 78)
+    assert telemetry_emit._delivery_numbers(world.record["delivery_prs"], "synth", repos) == [78]
+
+    # Split delivery: each verified PR keeps its own distinct normalized UTC Forge merge timestamp.
+    split_record = {**world.record, "status": "done", "error": None}
+    for k in ("delivery_pr", "delivery_prs", "delivery_merge_sha", "delivery_merged_at", "delivery_pr_merged_at"):
+        split_record.pop(k, None)
+    split_record["owned_paths"] = ["docs/owned.md", "docs/second.md"]
+    world.record = split_record
+    world.listed = [
+        {"number": 78, "isCrossRepository": False, "headRefName": "claude/merge-probe-a"},
+        {"number": 79, "isCrossRepository": False, "headRefName": "claude/merge-probe-b"},
+    ]
+    world.prs = {
+        78: {**MERGED, "mergedAt": "2026-10-29T08:15:00Z"},
+        79: {**MERGED, "headRefOid": split_record["head_sha"], "mergedAt": "2026-10-29T11:30:00+02:00"},
+    }
+    world.files = {78: ["docs/owned.md"], 79: ["docs/second.md"]}
+    world.accept(78, 79)
+    worker._enforce_delivery(split_record)
+    assert (split_record["status"], split_record["error"]) == ("done", None)
+    assert split_record["delivery_pr"] == "org/repo#79"
+    assert split_record["delivery_merged_at"] == "2026-10-29T09:30:00Z"
+    assert split_record["delivery_prs"] == ["org/repo#78", "org/repo#79"]
+    assert split_record["delivery_pr_merged_at"] == {
+        "org/repo#78": "2026-10-29T08:15:00Z",
+        "org/repo#79": "2026-10-29T09:30:00Z",
+    }
+    assert worker.delivery_merge_timestamps(split_record) == {
+        "org/repo#78": "2026-10-29T08:15:00Z",
+        "org/repo#79": "2026-10-29T09:30:00Z",
+    }
+
+    # Older record without timestamp evidence reports unknown (None), never finished_at.
+    older = {
+        "delivery_pr": "org/repo#78",
+        "delivery_prs": ["org/repo#78", "org/repo#79"],
+        "finished_at": "2026-10-29T12:00:00Z",
+    }
+    assert worker.delivery_merge_timestamps(older) == {"org/repo#78": None, "org/repo#79": None}
+
+    # Unknown / malformed / naive timestamps stay None and primary timestamp never leaks onto another split PR.
+    partial_only_primary = {
+        "delivery_pr": "org/repo#79",
+        "delivery_prs": ["org/repo#78", "org/repo#79"],
+        "delivery_merged_at": "2026-10-29T09:30:00Z",
+        "finished_at": "2026-10-29T12:00:00Z",
+    }
+    assert worker.delivery_merge_timestamps(partial_only_primary) == {
+        "org/repo#78": None,
+        "org/repo#79": "2026-10-29T09:30:00Z",
+    }
+    malformed_rec: dict = {"finished_at": "2026-10-29T12:00:00Z"}
+    worker._record_delivery(malformed_rec, {
+        "repo": "org/repo", "number": 81, "merge_sha": "f" * 40, "merged_at": "2026-10-29T09:00:00",  # naive -> unknown
+        "pull_requests": [
+            {"repo": "org/repo", "number": 80, "merge_sha": "e" * 40, "merged_at": "2026-10-29T08:45:00Z"},
+            {"repo": "org/repo", "number": 81, "merge_sha": "f" * 40, "merged_at": "2026-10-29T09:00:00"},
+            {"repo": "org/repo", "number": 82, "merge_sha": "1" * 40, "merged_at": None},
+        ],
+    })
+    assert malformed_rec["delivery_merged_at"] is None
+    assert malformed_rec["delivery_pr_merged_at"] == {
+        "org/repo#80": "2026-10-29T08:45:00Z",
+        "org/repo#81": None,
+        "org/repo#82": None,
+    }
+    assert worker.delivery_merge_timestamps(malformed_rec) == malformed_rec["delivery_pr_merged_at"]
+
+
 @pytest.mark.parametrize("fault", ["outside-path", "reverted-outside-path", "foreign-trailer", "branch-collision", "invalid-branch-page", "mixed-trailers", "own-exact-with-mixed-successor"])
 def test_split_delivery_checks_every_owned_path(merged_delivery_world, monkeypatch, fault):
     """Defect class: accepting the first merged PR hides an unowned path or credits another task's PR."""

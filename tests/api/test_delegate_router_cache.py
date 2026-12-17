@@ -607,3 +607,71 @@ def test_recent_endpoint_withholds_private_and_hidden_repository_local_names(tmp
         attn_by_id = {row["task_id"]: row for row in payload["needs_attention"]["tasks"]}
         assert attn_by_id["priv-attn"]["repo"] is None
         assert attn_by_id["priv-attn"]["project"] == "Private project"
+
+
+def test_sqlite_cache_v4_to_v5_upgrade_rebuilds_visibility_evidence_and_strips_internal_key(tmp_path, monkeypatch):
+    """Defect class: pre-upgrade record-v4 SQLite rows survive upgrade without visibility evidence or leak _vis."""
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
+    from lu_machinery.telemetry import reader as telemetry_reader
+
+    monkeypatch.setattr(delegate_router, "_TASK_STATE_CACHE", {})
+    monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
+    ctx = fixture_context(tmp_path)
+    tasks_dir = ctx.roots.batch_state_dir / "tasks"
+    tasks_dir.mkdir(parents=True)
+    pub_repo = "synth-org/synth-pub"
+    pub = tasks_dir / "pub-upgrade.json"
+    priv = tasks_dir / "priv-upgrade.json"
+    pub.write_text(json.dumps({"schema_version": 2, "task_id": "pub-upgrade", "status": "done", "repository": pub_repo}))
+    priv.write_text(json.dumps({
+        "schema_version": 2, "task_id": "priv-upgrade", "status": "done", "repository": pub_repo,
+        "options": {"data_class": "private_docs"},
+    }))
+
+    # Seed an authentic pre-upgrade record-v4 cache (no _vis in observations).
+    delegate_router.list_delegate_tasks(ctx=ctx)
+    delegate_router._TASK_CACHE_WRITER.submit(lambda: None).result(timeout=5)
+    db_path = tasks_dir / ".task_cache.sqlite3"
+    with sqlite3.connect(db_path) as db:
+        for path_str, fp_raw in db.execute("SELECT path, fingerprint FROM task_cache").fetchall():
+            fp = json.loads(fp_raw)
+            assert fp[0].startswith("record-v5:")
+            fp[0] = fp[0].replace("record-v5:", "record-v4:")
+            db.execute("UPDATE task_cache SET fingerprint=?, observations=? WHERE path=?",
+                       (json.dumps(fp), json.dumps({"schema_version": 2}), path_str))
+
+    # Restart under public visibility: pre-upgrade rows must be rejected, re-read, upgraded to v5, and _vis stripped.
+    delegate_router._TASK_STATE_CACHE.clear()
+    monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
+    monkeypatch.setattr(delegate_router, "load_fleet_repos", lambda: {
+        "synth": FleetRepo("synth", pub_repo, "synth", "public-synth", visibility="public"),
+    })
+    reads: list[str] = []
+    real_read = delegate_router._read_task_state
+
+    def spy_read(*args, **kwargs):
+        reads.append(args[0])
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(delegate_router, "_read_task_state", spy_read)
+    with telemetry_reader.public_visibility(frozenset({("synth", pub_repo)})):
+        upgraded = delegate_router.list_delegate_tasks(ctx=ctx)
+    assert [row["task_id"] for row in upgraded["tasks"]] == ["pub-upgrade"]
+    assert "_vis" not in upgraded["tasks"][0]
+    assert set(reads) == {str(pub), str(priv)}
+
+    delegate_router._TASK_CACHE_WRITER.submit(lambda: None).result(timeout=5)
+    with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True) as db:
+        stored = db.execute("SELECT fingerprint, observations FROM task_cache").fetchall()
+    assert len(stored) == 2
+    assert all(json.loads(fp)[0].startswith("record-v5:") and "_vis" in json.loads(obs) for fp, obs in stored)
+
+    # Second restart uses upgraded v5 SQLite rows with zero disk reads while keeping privacy enforcement intact.
+    reads.clear()
+    delegate_router._TASK_STATE_CACHE.clear()
+    monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
+    with telemetry_reader.public_visibility(frozenset({("synth", pub_repo)})):
+        reloaded = delegate_router.list_delegate_tasks(ctx=ctx)
+    assert [row["task_id"] for row in reloaded["tasks"]] == ["pub-upgrade"]
+    assert "_vis" not in reloaded["tasks"][0]
+    assert reads == []

@@ -32,10 +32,12 @@ from lu_machinery.common.task_store_paths import collector_task_batch, read_cach
 from lu_machinery.dispatcher.host_admission import TURN_LEASE_KEY
 from lu_machinery.dispatcher.ownership import effective_scope
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection
+from lu_machinery.orchestration import dead_worker_state, dispatch_admission
 from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, load_fleet_repos, parse_ascii_positive_int
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME as TASK_ARCHIVE_DIR_NAME
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats
 from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES
+from lu_machinery.telemetry import emit as telemetry_emit
 from lu_machinery.telemetry import reader as telemetry_reader
 from lu_machinery.telemetry.emit import record_server
 from lu_machinery.work.sources_public import public_repository_id
@@ -57,10 +59,15 @@ def active_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[str, Any]]:
     return snapshot
 
 
+def _recent_snapshot_payload(ctx: MonitorContext) -> dict[str, Any]:
+    catalog = cache(_fleet_catalog)
+    return {**recent_finished_tasks(ctx=ctx, _catalog=catalog), "coordinator_inventory": _collect_coordinator_inventory(ctx, _catalog=catalog)}
+
+
 def recent_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[str, Any]]:
     snapshot: PeriodicSnapshot[dict[str, Any]] = ctx.runtime.get_or_create_derived(
         "delegate-recent-snapshot",
-        lambda: PeriodicSnapshot(lambda: recent_finished_tasks(ctx=ctx), RECENT_SNAPSHOT_INTERVAL_S),
+        lambda: PeriodicSnapshot(lambda: _recent_snapshot_payload(ctx), RECENT_SNAPSHOT_INTERVAL_S),
     )
     return snapshot
 
@@ -409,7 +416,7 @@ def _load_task_cache_from_db(
                 observations = json_depth.loads(observations_raw, max_depth=512)
             except (json.JSONDecodeError, TypeError):
                 continue
-            if not isinstance(model_accounting, dict) or not isinstance(observations, dict):
+            if not isinstance(model_accounting, dict) or not isinstance(observations, dict) or not _has_visibility_evidence(vis := observations.get("_vis")):
                 continue
             subst = None
             if subst_str:
@@ -429,6 +436,7 @@ def _load_task_cache_from_db(
                 "started_at": started_at,
                 "duration_s": duration_s,
                 "run_nonce": run_nonce,
+                "_vis": vis,
                 **_task_observations(observations),
             }
             linked_issues = _decode_linked_issues(linked_issues_raw)
@@ -547,6 +555,7 @@ def _delegate_task_rows(
     row_limit: int | None = None,
     active_matches: list[_TaskMatch] | None = None,
     raw_matches: list[tuple[_TaskMatch, str | None]] | None = None,
+    _catalog: Callable[[], dict[str, FleetRepo]] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """Return the matching count and public-safe task summaries in start order.
 
@@ -570,7 +579,7 @@ def _delegate_task_rows(
     with _TASK_SCAN_LOCK:
         return _delegate_task_rows_locked(
             statuses, repository=repository, ctx=ctx, task_generation=task_generation, tasks_dir=tasks_dir,
-            row_limit=row_limit, active_matches=active_matches, raw_matches=raw_matches,
+            row_limit=row_limit, active_matches=active_matches, raw_matches=raw_matches, _catalog=_catalog,
         )
 
 
@@ -578,7 +587,8 @@ def _task_file_fingerprint(name: str, st: os.stat_result) -> _TaskFileFingerprin
     # Discard summaries cached before task-record classification.
     # v3 invalidates persisted pre-observation summaries and repository-bearing PR references.
     # v4 invalidates persisted summaries that omitted allowlisted agy_account attribution.
-    return f"record-v4:{name}", st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino
+    # v5 invalidates persisted summaries that omitted current visibility evidence.
+    return f"record-v5:{name}", st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino
 
 
 def _raise_scan_error(_path: Path, exc: OSError) -> None:
@@ -633,7 +643,7 @@ def _task_summary_row(
         if status != "running":
             alive = _pid_alive(summary.get("pid"))
         summary = _task_summary(source, summary)
-    return {
+    return {k: v for k, v in {
         **summary,
         **recorded_model_accounting_fields(summary),
         **_task_observations(summary),
@@ -641,7 +651,7 @@ def _task_summary_row(
         "age_s": _task_age_seconds(summary.get("started_at")),
         "updated_at": datetime.fromtimestamp(mtime, UTC).isoformat().replace("+00:00", "Z"),
         "alive": alive,
-    }
+    }.items() if k != "_vis"}
 
 
 def _sort_public_task_rows(rows: list[dict[str, Any]], limit: int | None = None) -> list[dict[str, Any]]:
@@ -698,6 +708,111 @@ def _registered_repo_name(claimed: Any, catalog: Callable[[], dict[str, FleetRep
     return None
 
 
+_VIS_KEYS = frozenset({"ticket_source_private", "data_class", "ticket", "repo", "repository", "repository_id", "options"})
+
+
+def _visibility_evidence(task: dict[str, Any]) -> dict[str, Any]:
+    opts = raw_o if isinstance(raw_o := task.get("options"), dict) else {}
+    return {
+        "ticket_source_private": task.get("ticket_source_private") is True,
+        "data_class": None if task.get("data_class") is None else "set",
+        "ticket": telemetry_emit.ticket_reference(task.get("ticket")),
+        "repo": task.get("repo"), "repository": task.get("repository"), "repository_id": task.get("repository_id"),
+        "options": {"data_class": None if opts.get("data_class") is None else "set",
+                    **{k: opts[k] for k in ("repo", "repository", "repository_id") if k in opts}},
+    }
+
+
+def _has_visibility_evidence(vis: Any) -> bool:
+    return (isinstance(vis, dict) and _VIS_KEYS.issubset(vis) and type(vis["ticket_source_private"]) is bool
+            and isinstance(vis["options"], dict) and "data_class" in vis["options"])
+
+
+_COORDINATOR_FIELDS = frozenset({
+    "schema_version", "task_id", "run_nonce", "agent", "model", "resolved_model", "observed_model",
+    "status", "mode", "started_at", "finished_at", "duration_s", "hard_timeout", "last_output_at",
+    "parent_task_id", "parent_run_nonce", "parent_stream", "initiator", "orchestrator",
+    "orchestrator_handoff_receipt", "provider_session_id", "research_role", "review_profile",
+    "review_risk", "review_author_model", "require_review_verdict", "claude_account",
+    "codex_account", "agy_account", "repo", "repository", "repository_id", "ticket",
+    "ticket_source_private", "data_class", "delivery_pr", "delivery_prs", "delivery_merge_sha",
+    "delivery_merged_at", "delivery_pr_merged_at", "worktree_base_ref", "worktree_branch",
+    "publish_branch", "head_sha", "remote_head_sha", "pr", "usage",
+})
+
+
+def _coord_rec(task: dict[str, Any], repos: dict[str, FleetRepo], *, liveness: str | None = None) -> dict[str, Any]:
+    return {**{k: v for k, v in task.items() if k in _COORDINATOR_FIELDS},
+            "record_visibility": telemetry_emit.record_visibility(task, repos=repos),
+            **({"liveness": liveness} if liveness is not None else {})}
+
+
+def _coordinator_task_liveness(task: dict[str, Any], *, now: datetime) -> str:
+    if dispatch_admission.is_placed(task):
+        return "unknown"
+    if task.get("status") == "spawning" and _task_pid(task.get("pid")) is None:
+        if dispatch_admission.is_orphaned_pidless_record(task):
+            return "dead"
+        holds = dispatch_admission.pidless_spawning_holds_slot(
+            task, now=now, task_id=str(task.get("task_id") or ""), pid_alive=dispatch_admission.process_alive,
+        )
+        return "alive" if holds else "unknown"
+    alive = dead_worker_state.worker_liveness(task, pid_alive=dispatch_admission.process_alive)
+    return "alive" if alive is True else "dead" if alive is False else "unknown"
+
+
+def _collect_coordinator_inventory(
+    ctx: MonitorContext | None, *, _catalog: Callable[[], dict[str, FleetRepo]] | None = None,
+) -> dict[str, Any]:
+    tasks_dir, cutoff, records, incomplete = _tasks_dir(ctx), time.time() - 48 * 3600.0, [], False
+    repos, available = (_catalog if _catalog is not None else cache(_fleet_catalog))(), True
+    errs: list[Any] = []
+    if (batch := collector_task_batch(tasks_dir)) is not None:
+        dirs = batch.directories()
+        available = tasks_dir in dirs and tasks_dir not in dirs[tasks_dir].failures
+        for directory, listing in dirs.items():
+            incomplete = incomplete or (directory in listing.failures)
+            errs.extend(listing.failures)
+            for v in listing.files.values():
+                if isinstance(v.data, str):
+                    incomplete = True
+                    errs.append(v.data)
+                elif isinstance(d := v.data, dict) and (
+                    d.get("status") in ACTIVE_TASK_STATUSES or "orchestrator" in d
+                    or d.get("delivery_pr") or d.get("delivery_prs") or v.info.st_mtime >= cutoff
+                ):
+                    records.append(_coord_rec(d, repos))
+    elif tasks_dir.is_dir() and os.access(tasks_dir, os.R_OK | os.X_OK):
+        for path, listed in iter_task_record_stats(tasks_dir, include_archive=True, on_error=lambda _p, _e: errs.append(1)):
+            try:
+                if (path.parent == tasks_dir or (listed or path.stat()).st_mtime >= cutoff) and isinstance(
+                    d := _read_task_state(str(path), tasks_dir=tasks_dir, raise_read_errors=True, retain=False), dict,
+                ):
+                    records.append(_coord_rec(d, repos))
+            except (OSError, ValueError):
+                errs.append(1)
+    else:
+        available = False
+    ev_root = telemetry_emit.events_root(tasks_dir.parent)
+    landed: list[dict[str, Any]] = []
+    landed_ok = ev_root.is_dir() and os.access(ev_root, os.R_OK | os.X_OK) and any(
+        ev_root.joinpath(s).is_dir() for s in telemetry_emit.SCOPES
+    )
+    if landed_ok:
+        try:
+            landed = [
+                {"repo": e.get("repo"), "pr": e.get("pr"), "head_sha": e.get("head_sha"),
+                 "merged_at": e.get("merged_at"), "visibility": e.get("visibility")}
+                for s in telemetry_emit.SCOPES
+                for e in telemetry_reader.events(tasks_dir.parent, s, trusted=True)
+                if e.get("event_type") == telemetry_emit.LANDING_EVENT
+            ]
+        except (OSError, ValueError, RuntimeError):
+            landed_ok = False
+    return {"records": records if available else None, "incomplete": (not available) or incomplete or bool(errs),
+            "unreadable": len(errs), "landed_prs": landed, "landed_coverage_ok": landed_ok}
+
+
 def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = None) -> dict[str, Any]:
     """Read hot records without waiting for the history scan or writing its cache."""
     tasks_dir = _tasks_dir(ctx)
@@ -723,7 +838,10 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
     # writer-declared non-live state, not unknown. A foreign file is no record.
     live_by_repository: dict[str, int] = {}
     live_by_server: dict[str, int] = {}
+    coordinator_active: list[dict[str, Any]] = []
+    now = datetime.now(UTC)
     incomplete = False
+    unreadable = 0
 
     def mark_incomplete(_path: Path, _error: OSError) -> None:
         nonlocal incomplete
@@ -764,6 +882,10 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
                 if not collecting:
                     settled[path_str] = fingerprint
                 continue
+            if allowed is None:
+                coordinator_active.append(
+                    _coord_rec(task, catalog(), liveness=_coordinator_task_liveness(task, now=now))
+                )
             status, alive = _derived_task_status(task)
             if status not in ACTIVE_TASK_STATUSES:
                 continue
@@ -772,12 +894,18 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
             claims.append((None, []))
             if not isinstance(exc, FileNotFoundError):  # a record removed during the scan is no worker
                 incomplete = True
+                unreadable += 1
             continue
         except (ValueError, TypeError):  # a damaged or uninterpretable record: it may be a live worker
             incomplete = True
+            unreadable += 1
             continue
         claimed = (_authoritative_task_repository(task) if task else None) or ""
-        if allowed is not None and claimed.lower() not in allowed:
+        if allowed is not None and (
+            claimed.lower() not in allowed
+            or task is None
+            or telemetry_emit.record_visibility(task, repos=catalog()) != telemetry_emit.PUBLIC
+        ):
             continue
         row = _task_summary_row(summary, status, alive, file_stat.st_mtime)
         repo_name = _registered_repo_name(claimed, catalog)
@@ -802,6 +930,9 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
         "total": len(rows), "tasks": _sort_public_task_rows(rows), "planning_claims": claims,
         "live_by_repository": live_by_repository if store_readable and not incomplete else None,
         "live_by_server": live_by_server if store_readable and not incomplete else None,
+        "coordinator_active": coordinator_active if allowed is None else None,
+        "coordinator_incomplete": (not store_readable) or incomplete,
+        "coordinator_unreadable": unreadable,
     }
 
 
@@ -836,6 +967,7 @@ def _delegate_task_rows_locked(
     row_limit: int | None = None,
     active_matches: list[_TaskMatch] | None = None,
     raw_matches: list[tuple[_TaskMatch, str | None]] | None = None,
+    _catalog: Callable[[], dict[str, FleetRepo]] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     global _TASK_STATE_CACHE, _LAST_TASKS_DIR_STR
 
@@ -881,6 +1013,7 @@ def _delegate_task_rows_locked(
 
     repo_predicate = _normalize_repository_predicate(repository)
     allowed = _confirmed_slugs()
+    catalog = _catalog if _catalog is not None else cache(_fleet_catalog)
 
     rows: list[_TaskMatch] = []
     if not tasks_dir.exists():
@@ -985,6 +1118,7 @@ def _delegate_task_rows_locked(
             pid = task.get("pid")
             pid_int = _task_pid(pid)
             summary = _task_summary(path, task)
+            summary["_vis"] = _visibility_evidence(task)
             subst = summary["substitution"]
             linked_issues = summary.get("linked_issues")
             cached_tuple = (
@@ -1023,7 +1157,7 @@ def _delegate_task_rows_locked(
                         json.dumps(linked_issues) if linked_issues is not None else None,
                         json.dumps(recorded_model_accounting_fields(summary)),
                         json.dumps(fingerprint),
-                        json.dumps(_task_observations(summary)),
+                        json.dumps({**_task_observations(summary), "_vis": summary["_vis"]}),
                     )
                 )
 
@@ -1031,7 +1165,14 @@ def _delegate_task_rows_locked(
             continue
 
         # Scope applies on raw task state only — never re-emit repository identity.
-        if allowed is not None and (claimed_repo is None or claimed_repo.lower() not in allowed):
+        if allowed is not None and (
+            claimed_repo is None
+            or claimed_repo.lower() not in allowed
+            or (inventory is None and not _has_visibility_evidence(summary.get("_vis")))
+            or telemetry_emit.record_visibility(
+                summary if inventory is not None else summary["_vis"], repos=catalog(),
+            ) != telemetry_emit.PUBLIC
+        ):
             continue
         if repo_predicate is not None and (
             claimed_repo is None or claimed_repo != repo_predicate
@@ -1117,7 +1258,7 @@ def _public_task_metadata(task: dict[str, Any]) -> dict[str, Any]:
     at any depth: a dispatch turn's envelope (``TURN_LEASE_KEY``), and any receipt that copied a lease, would let a
     loopback reader of this route renew or release that lease (machinery-infra#1659). The record keeps them.
     """
-    private = {"substitution", "requested_selector", TURN_LEASE_KEY}
+    private = {"substitution", "requested_selector", TURN_LEASE_KEY, "_vis"}
     public: dict[str, Any] = _without_lease_ids({key: value for key, value in task.items() if key not in private})
     if (allowed := _confirmed_slugs()) is not None:
         # A confirmed task can also mention a foreign issue or include diagnostic prose.
@@ -1221,13 +1362,18 @@ def _recent_public_row(
     return row
 
 
-def recent_finished_tasks(*, ctx: MonitorContext | None = None, limit: int = RECENT_FINISHED_LIMIT) -> dict[str, Any]:
+def recent_finished_tasks(
+    *,
+    ctx: MonitorContext | None = None,
+    limit: int = RECENT_FINISHED_LIMIT,
+    _catalog: Callable[[], dict[str, FleetRepo]] | None = None,
+) -> dict[str, Any]:
     """The last ``limit`` tasks that are no longer active, newest finish first."""
     # Select only the top ``limit`` rows before formatting public metadata so
     # historical scans never OPSEC-redact tens of thousands of discarded rows.
+    catalog = _catalog if _catalog is not None else cache(_fleet_catalog)
     raw_matches: list[tuple[_TaskMatch, str | None]] = []
-    _delegate_task_rows(None, ctx=ctx, raw_matches=raw_matches)
-    catalog = cache(_fleet_catalog)
+    _delegate_task_rows(None, ctx=ctx, raw_matches=raw_matches, _catalog=catalog)
     projects = config.monitor_projects()
     epoch_min = datetime.min.replace(tzinfo=UTC)
     finished = [item for item in raw_matches if item[0][1] in RELEASED_TASK_STATUSES]

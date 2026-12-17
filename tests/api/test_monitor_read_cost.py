@@ -337,3 +337,54 @@ def test_credit_spend_cache_avoids_repeated_full_archive_scans(
             state_router._ORIG_CODEX_API_CREDIT_ESTIMATE,
         )
     assert scans == codex_first_scans, f"expected cached codex scan across repeat calls, got {scans} vs {codex_first_scans}"
+
+
+def test_recent_history_refresh_keeps_catalog_reads_constant_and_strips_internal_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: Monitor history refresh scales catalog reads with task count or exposes internal cache/inventory keys on HTTP routes."""
+    from lu_machinery.api import delegate_router
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
+
+    repo_slug = "synth-org/synth-pub"
+    catalog = {"synth": FleetRepo("synth", repo_slug, "synth", "public-synth", visibility="public")}
+    counts: list[int] = []
+    for n in (10, 50):
+        batch = tmp_path / f"batch-{n}"
+        tasks_dir = batch / "tasks"
+        tasks_dir.mkdir(parents=True)
+        for idx in range(n):
+            (tasks_dir / f"t-{idx}.json").write_text(json.dumps({
+                "schema_version": 2, "task_id": f"t-{idx}", "status": "done",
+                "repository": repo_slug, "started_at": "2026-12-16T00:00:00Z", "finished_at": "2026-12-16T00:01:00Z",
+            }))
+        ctx = fixture_context(tmp_path).with_roots(batch_state_dir=batch)
+        calls = 0
+
+        def spy_catalog():
+            nonlocal calls
+            calls += 1
+            return catalog
+
+        monkeypatch.setattr(delegate_router, "_fleet_catalog", spy_catalog)
+        delegate_router._TASK_STATE_CACHE.clear()
+        monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
+        recent_snap = delegate_router.recent_snapshot(ctx)
+        recent_snap.refresh()
+        snap, _ = recent_snap.read()
+        counts.append(calls)
+        assert "coordinator_inventory" in snap
+        delegate_router.active_snapshot(ctx).refresh()
+
+        app = create_app(ctx, snapshot_mode="legacy", disable_background_loops=True)
+        with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+            for route in ("/api/delegate/recent", "/api/delegate/active"):
+                resp = client.get(route)
+                assert resp.status_code == 200
+                body = resp.json()
+                for internal in ("coordinator_inventory", "coordinator_active", "coordinator_incomplete", "coordinator_unreadable"):
+                    assert internal not in body
+                assert "_vis" not in resp.text
+
+    assert counts[0] == counts[1] <= 1, f"expected constant O(1) catalog reads across 10 vs 50 tasks, got {counts}"
