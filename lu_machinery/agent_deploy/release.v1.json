@@ -832,6 +832,25 @@
         ]
       }
     },
+    "skills/catch-up/SKILL.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {
+        "agy": [
+          ".agent/skills/catch-up/SKILL.md",
+          ".agents/skills/catch-up/SKILL.md"
+        ],
+        "claude": [
+          ".claude/skills/catch-up/SKILL.md"
+        ],
+        "codex": [
+          ".agents/skills/catch-up/SKILL.md"
+        ],
+        "cursor": [
+          ".cursor/skills/catch-up/SKILL.md"
+        ]
+      }
+    },
     "skills/caveman/SKILL.md": {
       "mode": 420,
       "owner": "fleet",
