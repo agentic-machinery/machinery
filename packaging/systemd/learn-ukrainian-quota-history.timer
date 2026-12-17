@@ -1,8 +1,8 @@
 [Unit]
-Description=Learn Ukrainian hourly quota-history sample timer
+Description=Learn Ukrainian quota-history and account-watch timer (every 10 minutes)
 
 [Timer]
-OnCalendar=hourly
+OnCalendar=*:0/10
 AccuracySec=1min
 Persistent=true
 Unit=learn-ukrainian-quota-history.service
