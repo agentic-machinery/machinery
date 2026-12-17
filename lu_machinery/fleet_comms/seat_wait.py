@@ -865,6 +865,8 @@ def _claim_exact_routine_delivery(
         ).fetchone()
         if row is None or str(row["recipient"]) != recipient:
             return None
+        if service._stored_kimi_delivery(row):
+            return None
         if int(row["attempt_count"]) >= _DEFAULT_MAX_ATTEMPTS:
             return None
         if row["deadline_at"] is not None and str(row["deadline_at"]) <= now_iso:
