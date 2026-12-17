@@ -1,5 +1,5 @@
 [Unit]
-Description=Learn Ukrainian reconciliation sweep (marks dead-pid tasks crashed, releases stale claims)
+Description=Learn Ukrainian reconciliation sweep and release advancement
 After=network.target
 
 [Service]
@@ -7,6 +7,7 @@ Type=oneshot
 WorkingDirectory=@REPO_ROOT@
 Environment=PYTHONUNBUFFERED=1
 ExecStart=@REPO_ROOT@/.venv/bin/python -m lu_machinery.orchestration.reconcile_sweep --apply
+ExecStartPost=-@REPO_ROOT@/.venv/bin/python -I -m lu_machinery.release_cut advance
 
 [Install]
 WantedBy=default.target
