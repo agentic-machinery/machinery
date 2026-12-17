@@ -2697,6 +2697,169 @@ def test_inherited_security_finding_omitted_from_the_latest_reply_blocks(monkeyp
     assert result["verdict"] == "APPROVED" and statuses[-1]["state"] == "success"
 
 
+def _security_rounds(monkeypatch, tmp_path, *, author="google"):
+    """A security finding on an earlier head, followed by a separately published critical review."""
+    from tests.review.record_support import BRANCH, OTHER, recorded_verdict
+
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path, families={author})
+    statuses = _recording_statuses(monkeypatch)
+    prior = recorded_verdict(OTHER, "CHANGES_REQUESTED", task_id="origin-review")
+    comments.append(prior)
+    common = dict(schema_version=2, pr=42, review_branch=BRANCH, review_mode="cross_family",
+                  mode="read-only", agent="claude", model="claude-opus-5-5", review_profile="infra")
+    finding = security_reply("incorrect")
+    write_task(tasks, task_id="origin-review", **common, worktree_base_sha=OTHER, pinned_head=OTHER,
+               reply=finding, result_sha256=hashlib.sha256(finding.encode()).hexdigest(), run_nonce="1" * 32,
+               started_at="2026-09-23T11:00:00.000001+00:00", finished_at="2026-09-23T11:25:00Z")
+    approval = attested_approval()
+    write_task(tasks, task_id="critical-review", **common, review_risk="critical", pinned_head=SHA,
+               reply=approval, result_sha256=hashlib.sha256(approval.encode()).hexdigest(), run_nonce="2" * 32,
+               started_at="2026-09-23T11:40:00.000001+00:00", finished_at="2026-09-23T11:50:00Z")
+    recorder.record("critical-review", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert "Withheld findings: 0" in comments[-1]["body"]
+    excerpt = 'VESUM fixture tag: "example".'
+    captured_source_trace(tasks, output=excerpt)
+    reply = "VERDICT: APPROVE\n\n```json\n" + json.dumps({"sources": excerpt}) + "\n```\n"
+    write_task(tasks, reply=reply, review_profile="ukrainian", sources_mcp_call_count=3)
+    return tasks, comments, calls, statuses
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("archived", [False, True])
+def test_inherited_signal_does_not_force_ukrainian_reviewer_to_repeat_security_signoff(monkeypatch, tmp_path, archived):
+    tasks, comments, calls, statuses = _security_rounds(monkeypatch, tmp_path)
+    if archived:
+        for ext in ("json", "result"):
+            (tasks / f"critical-review.{ext}").rename(tasks / f"critical-review.20260923T115500Z.archived.{ext}")
+    result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert result["verdict"] == "APPROVED" and result["publication_marker"] == "stored"
+    assert calls["posts"] == 2 and statuses[-1]["state"] == "success"
+    assert statuses[-1]["head_sha"] == SHA
+    marker = sweep.parse_marker(comments[-1]["body"])
+    assert marker["review_profile"] == "ukrainian" and marker["sources_calls"] == 3
+    assert sweep.lookup_verdict(comments, SHA, "fleet").ukrainian_seats == ("openai",)
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_critical_signoff_does_not_fill_a_missing_ukrainian_seat(monkeypatch, tmp_path):
+    tasks, comments, _, statuses = _security_rounds(monkeypatch, tmp_path, author="xai")
+    recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert statuses[-1]["state"] == "pending"
+    assert sweep.lookup_verdict(comments, SHA, "fleet").state == sweep.NEEDS_SEAT
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("changes, refusal", [
+    ({"pr": 43}, "SECURITY_APPROVAL_REFUSED"),
+    ({"repository": "other/repo"}, "SECURITY_APPROVAL_REFUSED"),
+    ({"review_branch": "codex/other"}, "SECURITY_APPROVAL_REFUSED"),
+    ({"started_at": "2026-09-23T11:41:00Z"}, "SECURITY_APPROVAL_REFUSED"),
+    ({"finished_at": None}, "SECURITY_APPROVAL_REFUSED"),
+    ({"finished_at": "2026-09-23T11:39:59Z"}, "SECURITY_APPROVAL_REFUSED"),
+    ({"pinned_head": "b" * 40}, "SECURITY_APPROVAL_REFUSED"),
+    ({"agent": "codex", "model": CURRENT_SOL}, "SECURITY_APPROVAL_REFUSED"),
+    ({"run_nonce": None}, "SECURITY_APPROVAL_REFUSED"),
+    ({"result_sha256": None}, "SECURITY_APPROVAL_REFUSED"),
+    ({"review_subject_families": ["anthropic"]}, "subject exclusion"),
+    ({"review_subject_seats": ["unknown-seat"]}, "unknown subject seat"),
+], ids=["wrong-pr", "wrong-repository", "wrong-branch", "wrong-start", "missing-finish", "reversed-clock",
+        "wrong-pin", "wrong-model", "missing-nonce", "unsealed", "subject-family", "unknown-subject"])
+def test_split_approval_requires_bound_eligible_signer(monkeypatch, tmp_path, changes, refusal):
+    tasks, _, calls, statuses = _security_rounds(monkeypatch, tmp_path)
+    path = tasks / "critical-review.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **changes}))
+    with pytest.raises(recorder.RecordError, match=refusal):
+        recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert calls["posts"] == 1 and len(statuses) == 1
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("case", [
+    "older-head", "noncritical", "author-family", "edited", "external", "unpublished", "missing", "unreadable",
+    "tampered", "unsigned", "repeated", "contradictory", "overlap", "equal", "later-unpublished",
+    "unknown-origin-end", "premature",
+])
+def test_split_approval_never_substitutes_for_either_required_review(monkeypatch, tmp_path, case):
+    """Defect class: a stale or unbound security approval, or a tainted language review, permits publication."""
+    from tests.review.record_support import OTHER
+
+    tasks, comments, calls, statuses = _security_rounds(monkeypatch, tmp_path)
+    marker = comments[-1]
+    path = tasks / "critical-review.json"
+    result = path.with_suffix(".result")
+    task = json.loads(path.read_text())
+    refusal = "SECURITY_APPROVAL_REFUSED"
+    if case == "older-head":
+        marker["body"] = marker["body"].replace(SHA, OTHER)
+        task.update(worktree_base_sha=OTHER, pinned_head=OTHER)
+    elif case == "premature":
+        marker["created_at"] = marker["updated_at"] = "2026-09-23T11:49:59Z"
+    elif case in {"noncritical", "author-family"}:
+        agent, model, family = (("claude", "claude-sonnet-5-5", "anthropic") if case == "noncritical"
+                                else ("agy", "gemini-4-neon-high", "google"))
+        marker["body"] = marker["body"].replace(task["model"], model).replace("anthropic", family)
+        task.update(agent=agent, model=model)
+        refusal = "SECURITY_APPROVAL_REFUSED|not qualified|APPROVE_REFUSED"
+    elif case == "edited":
+        marker["updated_at"] = "2026-09-23T13:05:00Z"
+        refusal = "APPROVE_REFUSED.*edited"
+    elif case == "external":
+        marker["user"]["login"] = "outside"
+        refusal = "SECURITY_APPROVAL_REFUSED|APPROVE_REFUSED"
+    elif case == "unpublished":
+        comments.pop()
+    elif case == "missing":
+        result.unlink()
+    elif case == "unreadable":
+        result.write_bytes(b"\xff")
+        task["result_sha256"] = hashlib.sha256(result.read_bytes()).hexdigest()
+        refusal = "not UTF-8"
+    elif case == "tampered":
+        result.write_text(attested_approval("A different reply."))
+        refusal = "recorded digest"
+    elif case in {"unsigned", "repeated", "contradictory"}:
+        result.write_text({
+            "unsigned": attested_approval(attestation=None),
+            "repeated": attested_approval("SECURITY_VERDICT: PASS"),
+            "contradictory": attested_approval("SECURITY_VERDICT: FAIL"),
+        }[case])
+        task["result_sha256"] = hashlib.sha256(result.read_bytes()).hexdigest()
+    elif case in {"overlap", "equal", "unknown-origin-end"}:
+        origin = tasks / "origin-review.json"
+        earlier = json.loads(origin.read_text())
+        earlier["finished_at"] = {
+            "overlap": "2026-09-23T11:42:00Z", "equal": task["started_at"], "unknown-origin-end": None,
+        }[case]
+        origin.write_text(json.dumps(earlier))
+    elif case == "later-unpublished":
+        write_task(tasks, task_id="other-finding", pr=42, review_profile="code", worktree_base_sha=OTHER,
+                   reply=security_reply("incorrect"), started_at="2026-09-23T11:35:00Z",
+                   finished_at="2026-09-23T13:45:00+02:00")
+    else:
+        pytest.fail(case)
+    path.write_text(json.dumps(task))
+    with pytest.raises(recorder.RecordError, match=refusal):
+        recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert calls["posts"] == 1 and len(statuses) == 1
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("changes, refusal", [
+    (dict(review_profile="code", agent="claude", model="claude-opus-5-5"), "SECURITY_APPROVAL_REFUSED"),
+    (dict(sources_mcp_call_count=0), "zero Sources MCP calls"),
+    (dict(reply=approve_envelope(attested_payload(attestation=None, findings=(security_finding(),)))),
+     "contradicting a verdict line|SECURITY_APPROVAL_REFUSED"),
+    (dict(reply=attested_approval()), "SECURITY_APPROVAL_REFUSED"),
+    (dict(reply=attested_approval(attestation="SECURITY_VERDICT: FAIL")), "SECURITY_APPROVAL_REFUSED"),
+], ids=["ordinary-code", "no-sources", "own-finding", "own-pass", "own-fail"])
+def test_security_signoff_cannot_authorize_other_profiles_or_tainted_approvals(monkeypatch, tmp_path, changes, refusal):
+    tasks, _, calls, statuses = _security_rounds(monkeypatch, tmp_path)
+    write_task(tasks, **{"review_profile": "ukrainian", "sources_mcp_call_count": 3, **changes})
+    with pytest.raises(recorder.RecordError, match=refusal):
+        recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert calls["posts"] == 1 and len(statuses) == 1
+
+
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
 @pytest.mark.parametrize("critical", [
     {"path": "lu_machinery/review/record_cf_verdict.py"},

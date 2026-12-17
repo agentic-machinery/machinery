@@ -575,6 +575,18 @@ def _inherited_security_reviews(
     repository: str, number: int, branch: str,
     pr_view: Mapping[str, Any] | None = None,
 ) -> tuple[str, ...]:
+    """Names for release checks, which never use another review's security sign-off."""
+    from lu_machinery.review.review_lineage import lineage_runs
+
+    runs = lineage_runs(task_root, repository=repository, number=number, branch=branch, pr_view=pr_view)
+    inherited = _open_security_reviews(comments, login, runs, task_root=task_root, task_id=task_id, started=started)
+    return tuple(dict.fromkeys(name for name, _ in inherited))
+
+
+def _open_security_reviews(
+    comments: Sequence[Mapping[str, Any]], login: str, runs: Sequence[ReviewRun], *,
+    task_root: Path, task_id: str, started: str, bind_ends: bool = False,
+) -> Iterator[tuple[str, datetime | None]]:
     """The other reviews of this PR whose sealed reply has an open security signal, or cannot be read.
 
     A later reply that omits such a finding has not resolved it: only a security sign-off does. Two sources are
@@ -586,20 +598,26 @@ def _inherited_security_reviews(
       without one, from the unedited comment when it publishes the whole reply. A review with neither
       counts, because nothing shows it was clean.
 
-    A task ledger that cannot be read refuses (``LineageRefused``).
+    Only a decidable signal from a timed run has a proven end. A published reply alone cannot date it.
     """
-    from lu_machinery.review.review_lineage import lineage_runs
-
-    found: list[str] = []
-    for run in lineage_runs(task_root, repository=repository, number=number, branch=branch, pr_view=pr_view):
-        if run.record.get("status") != "done" or (run.task_id, _normalized_started(run.record)) == (task_id, started):
+    seen = set()
+    for run in runs:
+        run_start = _normalized_started(run.record)
+        if run.record.get("status") != "done" or (run.task_id, run_start) == (task_id, started):
             continue
         if run.reply is None:
-            found.append(f"{run.task_id} (reply unavailable)")
-        elif _security_signals(run.reply).open:
-            found.append(run.task_id)
+            yield f"{run.task_id} (reply unavailable)", None
+            continue
+        if bind_ends:
+            # A timestamped archive need not be reachable by the bare task id. A newer run of the
+            # same name must never supply its reply or clock. Other profiles retain their marker scan.
+            seen.add((run.task_id, run_start, run.record.get("worktree_base_sha")))
+        if (signals := _security_signals(run.reply)).open:
+            yield run.task_id, _review_end(run) if bind_ends and signals.texts is not None else None
     for index, marker in _trusted_markers(comments, login):
         if (marker["task"], marker["started"]) == (task_id, started):
+            continue
+        if (marker["task"], marker["started"], marker["sha"]) in seen:
             continue
         prior: str | None = None
         try:
@@ -612,10 +630,85 @@ def _inherited_security_reviews(
         if prior is None:
             prior = _published_reply(comments[index])
         if prior is None:
-            found.append(f"{marker['task']} (reply unavailable)")
+            yield f"{marker['task']} (reply unavailable)", None
         elif _security_signals(prior).open:
-            found.append(marker["task"])
-    return tuple(dict.fromkeys(found))
+            yield marker["task"], None
+
+
+def _review_end(run: ReviewRun) -> datetime | None:
+    begin = integration_sweep._timestamp(run.record.get("started_at"))
+    end = integration_sweep._timestamp(run.record.get("finished_at"))
+    return end if begin is not None and end is not None and begin <= end else None
+
+
+def _require_independent_signoff(
+    comments: Sequence[Mapping[str, Any]], login: str, runs: Sequence[ReviewRun], *,
+    repository: str, number: int, branch: str, facts: BranchReviewFacts, after: datetime,
+) -> None:
+    """Bind a published whole-head approval to one sealed critical-seat run, even for a withheld reply."""
+    from lu_machinery.review.capability_failure import require_unclassified
+    from lu_machinery.review.review_lineage import _supervised_review_binding
+
+    for index, marker in _trusted_markers(comments, login, reject_malformed=True):
+        comment = comments[index]
+        if (
+            marker["sha"] != facts.head_sha or marker["verdict"] != "APPROVED"
+            or comment["created_at"] != comment["updated_at"]
+            or is_ukrainian_review(marker) or is_second_review(marker)
+            or marker.get("review_mode", "cross_family") != "cross_family"
+            or marker.get("scope_commits") or marker.get("denominator")
+        ):
+            continue
+        matches = [
+            run for run in runs if run.task_id == marker["task"] and _normalized_started(run.record) == marker["started"]
+        ]
+        if len(matches) != 1:
+            continue
+        run = matches[0]
+        record, sealed = run.record, run.reply
+        begin = integration_sweep._timestamp(record.get("started_at"))
+        end = _review_end(run)
+        published = integration_sweep._timestamp(comment["created_at"])
+        if (
+            begin is None or begin <= after or end is None
+            or published is None or published < end.replace(microsecond=0)
+            or not _supervised_review_binding(run) or not is_pr_review_dispatch(record)
+            or record.get("status") != "done" or sealed is None or not record.get("result_sha256")
+            or record.get("pr") != number or not same_repository(record.get("repository"), repository)
+            or record.get("review_mode", "cross_family") != "cross_family" or is_ukrainian_review(record)
+        ):
+            continue
+        if not _security_signals(sealed).declarations:
+            continue
+        task = dict(record)
+        review = _task_verdict(task, sealed)
+        if (
+            review.branch != branch or review.sha != facts.head_sha or review.verdict != "APPROVED"
+            or (review.model, review.family) != (marker["model"], marker["family"])
+            or review.family in facts.excluded_families
+            or marker.get("effort", review.effort) != review.effort
+            or marker.get("sources_calls") != review.sources_count
+            or _completion_refusal(sealed, carry_p2=_carry_p2_profile(record)) is not None
+        ):
+            continue
+        require_unclassified(comments, login, task=run.task_id, started=review.started)
+        # The signer's dispatch may exclude additional seats beyond the head's path-derived subjects.
+        subject = prepare_subject_exclusion(
+            subject_seats=frozenset(_task_flag_values(task, "review_subject_seats")),
+            subject_families=frozenset(_task_flag_values(task, "review_subject_families")),
+        )
+        if subject.fail_closed_reason:
+            raise RecordError(f"SECURITY_APPROVAL_REFUSED: {subject.fail_closed_reason}")
+        _require_qualified_reviewer(
+            replace(facts, subject_seats=facts.subject_seats | subject.seats,
+                    subject_families=facts.subject_families | subject.families),
+            task={**task, "review_risk": "critical"}, model=review.model, family=review.family,
+        )
+        _require_security_approval(
+            sealed, critical=True, critical_seat=_critical_review_seat(record, review.model), inherited=(),
+        )
+        return
+    raise RecordError("SECURITY_APPROVAL_REFUSED: no independent exact-head security sign-off after all findings")
 
 
 _PUBLISHED_REPLY = re.compile(
@@ -5199,6 +5292,9 @@ def record(
         raise RecordError(f"{COMPLETION_REFUSED}: {completion_refusal}")
     if ukrainian and verdict == "APPROVED":
         _require_ukrainian_claim_support(task, reply, task_id, task_root)
+        signals = _security_signals(reply)
+        if signals.open or signals.declarations:
+            raise RecordError("SECURITY_APPROVAL_REFUSED: Ukrainian approval carries a security signal")
     # Local records, locks and lineage use the registry slug; GitHub is read and written at the active slug.
     github = _review_github(repository)
     repository = github.stored
@@ -5349,7 +5445,7 @@ def record(
             record_admission,
             require_repair_verified,
         )
-        from lu_machinery.review.review_lineage import LineageRefused
+        from lu_machinery.review.review_lineage import LineageRefused, lineage_runs
 
         repair = budget_receipt.get("repair_round")
         repaired = repair or receipt_at(
@@ -5404,15 +5500,23 @@ def record(
             # Check inherited security under the PR lock so a finding just posted still binds.
             try:
                 require_no_same_head_rejection(comments, sha, login, "APPROVED")
-                _require_security_approval(
-                    reply,
-                    critical=_critical_review(task, facts),
-                    critical_seat=_critical_review_seat(task, model),
-                    inherited=_inherited_security_reviews(
-                        comments, login, task_root=task_root, task_id=task_id, started=started,
-                        repository=repository, number=number, branch=branch, pr_view=pr,
-                    ),
-                )
+                runs = lineage_runs(task_root, repository=repository, number=number, branch=branch, pr_view=pr)
+                inherited = list(_open_security_reviews(
+                    comments, login, runs, task_root=task_root, task_id=task_id, started=started, bind_ends=ukrainian,
+                ))
+                if ukrainian and inherited:
+                    ends = [end for _, end in inherited if end is not None]
+                    if len(ends) != len(inherited):
+                        raise RecordError("SECURITY_APPROVAL_REFUSED: inherited signal or end time unclear")
+                    _require_independent_signoff(
+                        comments, login, runs, repository=repository, number=number, branch=branch,
+                        facts=facts, after=max(ends),
+                    )
+                else:
+                    _require_security_approval(
+                        reply, critical=_critical_review(task, facts), critical_seat=_critical_review_seat(task, model),
+                        inherited=tuple(dict.fromkeys(name for name, _ in inherited)),
+                    )
                 if repaired is not None:
                     require_repair_verified(reply, repaired)
             except RecordError as exc:
