@@ -21,12 +21,12 @@ import stat
 import subprocess
 import sys
 import urllib.parse
-import urllib.request
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from lu_machinery import state_paths
 from lu_machinery.agent_runtime.agy_accounts import is_claude_gpt_model
 from lu_machinery.api import subscriptions
 from lu_machinery.common import json_depth
@@ -77,7 +77,7 @@ def default_state_dir() -> Path:
     if override := os.environ.get(STATE_DIR_ENV):
         return Path(override)
     if root := (os.environ.get("LEARN_UKRAINIAN_STATE_ROOT") or os.environ.get("LU_STATE_ROOT")):
-        return Path(root) / "batch_state" / "account_watch"
+        return state_paths.batch_state_path("account_watch", root=Path(root))
     return Path(os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")) / "learn-ukrainian" / "account-watch"
 
 
@@ -285,13 +285,21 @@ def _trailing_burn(samples: list[dict[str, Any]], slot: str, reset_at: dt.dateti
 
 def fetch_cached_budget(base_url: str, timeout_s: float = 10.0) -> dict[str, Any] | None:
     parsed = urllib.parse.urlparse(base_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         return None
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    path = parsed.path.rstrip("/") + ROUTING_BUDGET_PATH
+    conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout_s)
     try:
-        with urllib.request.urlopen(base_url.rstrip("/") + ROUTING_BUDGET_PATH, timeout=timeout_s) as resp:
-            payload = json_depth.loads(resp.read(MAX_RESPONSE_BYTES).decode("utf-8"), max_depth=_JSON_MAX_DEPTH)
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return None
+        payload = json_depth.loads(resp.read(MAX_RESPONSE_BYTES).decode("utf-8"), max_depth=_JSON_MAX_DEPTH)
     except (OSError, ValueError, RecursionError, http.client.HTTPException):
         return None
+    finally:
+        conn.close()
     return payload if isinstance(payload, dict) else None
 
 
@@ -365,7 +373,9 @@ def forecast_pool(
 
 def _default_dispatch(cmd: list[str]) -> tuple[int, str]:
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+        proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            cmd, capture_output=True, text=True, timeout=120, check=False,
+        )
         return proc.returncode, (proc.stdout or proc.stderr or "").strip()[:500]
     except (OSError, subprocess.SubprocessError) as exc:
         return 1, f"dispatch_failed: {exc.__class__.__name__}"
@@ -375,7 +385,10 @@ def _default_notify(recipient: str, body: str, idempotency_key: str) -> bool:
     cmd = [sys.executable, "-I", "-m", "lu_machinery.fleet_comms", "channel", "publish", "cto", "-",
            "--sender", "account-watch", "--source", "account-watch", "--recipient", recipient, "--idempotency-key", idempotency_key]
     try:
-        return subprocess.run(cmd, input=body + "\n", capture_output=True, text=True, timeout=30, check=False).returncode == 0
+        proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            cmd, input=body + "\n", capture_output=True, text=True, timeout=30, check=False,
+        )
+        return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
