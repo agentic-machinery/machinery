@@ -763,3 +763,32 @@ def test_unknown_pace_is_never_treated_as_a_preference():
         assert record["candidates"]["b"]["deficit_pct_per_hour"] == 1.5
     for snapshot, reason in ((None, "budget_unreadable"), (budget(pool("a"), now - timedelta(hours=1)), "budget_stale")):
         assert (choose(snapshot)["chosen"], choose(snapshot)["reason"]) == ("a", reason)
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("content", "language"), ("missing", "binding"), ("abbreviation", None), ("advisory-service", "advisory"),
+])
+def test_short_rules_never_skip_content_or_verification(tmp_path, monkeypatch, capsys, case, reason):
+    """Trial selection cannot override the content seat or survive missing release evidence."""
+    tasks = _refuse_side_effects(monkeypatch, tmp_path)
+    argv = ["dispatch", "--agent", "codex", "--model", "gpt-6.3-astra", "--mode", "workspace-write",
+            "--research-role", "author", "--research-task-family", "code", "--owned-path", "parser.py",
+            "--prompt", "Full-send. Repair the parser."]
+    if case == "abbreviation":
+        with pytest.raises(SystemExit) as exc:
+            cli.main([*argv, "--rul", "short"])
+        assert exc.value.code == 2 and "spell --rules short explicitly" in capsys.readouterr().err
+        return
+    if case == "content":
+        monkeypatch.setenv("LU_RULES_SEAT", "content")
+    if case == "missing":
+        monkeypatch.setattr(rules_core, "machinery_path", lambda _: tmp_path / "absent")
+    if case == "advisory-service":
+        argv.append("--print-advisory-binding")
+    assert cli.main([*argv, "--rules", "short"]) == 2
+    assert "short_rules_" + reason in capsys.readouterr().err
+    if case == "advisory-service":
+        assert not list(tasks.glob("*.json"))
+    else:
+        record, = tasks.glob("*.json")
+        assert json.loads(record.read_text())["refusal_reason"] == "short_rules_" + reason

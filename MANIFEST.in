@@ -61,6 +61,7 @@ include agents_extensions/shared/rules/fleet-role-scorecard.md
 include agents_extensions/shared/rules/fleet-shared-doctrine.md
 include agents_extensions/shared/rules/model-assignment.md
 include agents_extensions/shared/rules/operator-expectations.md
+include agents_extensions/shared/rules/short-rules.md
 include agents_extensions/shared/rules/storage-topology.md
 include agents_extensions/shared/rules/task-scoped-reading.md
 include agents_extensions/shared/rules/workflow.md

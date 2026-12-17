@@ -719,6 +719,17 @@ class RefusalReason(StrEnum):
     ADMISSION_LOCK = ("admission_lock", RefusalStage.DISPATCH_CAPACITY, True, "Check the dispatch admission lock before retrying.")
     SLOT_RESERVATION = ("slot_reservation", RefusalStage.DISPATCH_CAPACITY, False, "Inspect the admission hold and its prerequisites.")
 
+    SHORT_PROVIDER = ("short_rules_provider", RefusalStage.DISPATCH_BOUNDARY, False, "Use native Codex with the exact gpt-6.3-astra model.")
+    SHORT_MODE = ("short_rules_mode", RefusalStage.DISPATCH_BOUNDARY, False, "Only ordinary workspace-write workers may use short rules.")
+    SHORT_REVIEW = ("short_rules_review", RefusalStage.DISPATCH_BOUNDARY, False, "Review tasks require the full rules.")
+    SHORT_ADVISORY = ("short_rules_advisory", RefusalStage.DISPATCH_BOUNDARY, False, "Advisory tasks require the full rules.")
+    SHORT_LANGUAGE = ("short_rules_language", RefusalStage.DISPATCH_BOUNDARY, False, "Language and curriculum work require the full rules.")
+    SHORT_CLASSIFICATION = ("short_rules_classification", RefusalStage.DISPATCH_BOUNDARY, False, "Declare --research-role author and --research-task-family code.")
+    SHORT_SCOPE = ("short_rules_scope", RefusalStage.DISPATCH_BOUNDARY, False, "Declare literal owned source files covering the whole task.")
+    SHORT_SECURITY = ("short_rules_security", RefusalStage.DISPATCH_BOUNDARY, False, "Security-sensitive scope requires the full rules.")
+    SHORT_CONTENT = ("short_rules_content", RefusalStage.DISPATCH_BOUNDARY, False, "Content paths require the full rules.")
+    SHORT_BINDING = ("short_rules_binding", RefusalStage.DISPATCH_BOUNDARY, False, "Restore the verified short rules and their dispatch binding.")
+
     READ_ONLY_BOUNDARY = ("read_only_boundary", RefusalStage.DISPATCH_BOUNDARY, False, "Restore the required read-only boundary or choose an eligible route.")
     WORKSPACE_SOURCES_BOUNDARY = ("workspace_sources_boundary", RefusalStage.DISPATCH_BOUNDARY, False, "Restore the required Sources boundary for the workspace.")
     NATIVE_BOUNDARY = ("native_boundary", RefusalStage.DISPATCH_BOUNDARY, False, "Restore the required native filesystem boundary.")
@@ -833,6 +844,8 @@ def record_admission_refusal(
     record: dict[str, Any] = {name: metadata.get(name) for name in (
         "model", "effort", "mode", "repo", "pr", "pinned_head", "research_task_family", "data_class",
     )}
+    if metadata.get("rules") == "short":
+        record["requested_rules"] = "short"
     record.update(
         schema_version=2, task_id=refusal_id, requested_task_id=requested_task_id,
         agent=agent, run_nonce=uuid.uuid4().hex, status="failed", never_started_reason=reason,
@@ -1160,6 +1173,8 @@ def _grant_worktree(record: dict) -> Path:
     sealed = ("review_attempt", "advisory_envelope", "advisory_binding_sha256", "advisory_binding",
               "advisory_role", "advisory_task", "driver_brief", "bounded", "bounded_implementation")
     options = record.get("options") or {}
+    if record.get("rules_seat") == "short" or options.get("rules") == "short":
+        raise RefusalError(RefusalReason.SHORT_SCOPE, "short_rules_scope: the admitted scope is sealed")
     if "orchestrator" in record:
         raise ValueError("grants are refused for orchestrator turns, which write no product paths")
     if (record.get("mode") != "workspace-write"

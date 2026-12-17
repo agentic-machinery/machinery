@@ -4,6 +4,7 @@ import json
 import os
 import tomllib
 from dataclasses import replace
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
@@ -11,6 +12,7 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.dispatcher import providers
+from lu_machinery.dispatcher.store import RefusalError, RefusalReason
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from lu_machinery.host_context import project_worker_hook_context
 from lu_machinery.lib import rules_core
@@ -227,6 +229,85 @@ def check_codex_core_arg_length(seat: str | None = None) -> None:
     _check_codex_arg_length("developer_instructions=" + rules_core.toml_basic_string(core))
 
 
+def _refuse(reason: RefusalReason) -> RefusalError:
+    return RefusalError(reason, f"{reason}: {reason.message}")
+
+
+def check_short_scope(paths: list[str]) -> None:
+    """A positive source-file classification is required even for a not-yet-created file."""
+    from lu_machinery.dispatcher import brief_gate, git
+    from lu_machinery.fleet.claude_account_lane import no_claude_account
+    from lu_machinery.review.model_catalog import load_model_catalog
+    from lu_machinery.review.reviewer_resolver import ResolverInputs, is_ukrainian_content_change
+    from lu_machinery.review.security_paths import is_security_sensitive_change
+
+    if not isinstance(paths, list) or not paths or any(
+        not isinstance(path, str) or not brief_gate._literal(path) or "[" in path or "]" in path for path in paths
+    ):
+        raise _refuse(RefusalReason.SHORT_SCOPE)
+    if is_security_sensitive_change((), paths):
+        raise _refuse(RefusalReason.SHORT_SECURITY)
+    inputs = ResolverInputs(author_model="gpt-6.3-astra", claude_account=no_claude_account(), owned_paths=tuple(paths))
+    if is_ukrainian_content_change(inputs):
+        raise _refuse(RefusalReason.SHORT_CONTENT)
+    # Unlike lesson-only review routing, a single content path in a mixed scope excludes a worker.
+    lessons = load_model_catalog()["review_scheduler"].get("lesson_content_paths", {})
+    excluded = tuple(root + "/" for root in git.SPARSE_EXCLUDE_DEFAULT)
+    for path in paths:
+        if (set(Path(path).parts) & {"curriculum", "wiki", "content", "lessons", "plans"}
+                or path.startswith(excluded)
+                or any(fnmatchcase(path, glob) for globs in lessons.values() for glob in globs)):
+            raise _refuse(RefusalReason.SHORT_CONTENT)
+        if Path(path).suffix not in {".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".astro", ".css", ".sh"}:
+            raise _refuse(RefusalReason.SHORT_SCOPE)
+
+
+def short_rules_block(agent: str, model: str, mode: str, provider: str | None, options: dict,
+                      paths: list[str]) -> str:
+    """Check both the submitted request and the effective launch, including a peer's reconstructed spec."""
+    from lu_machinery.agent_runtime.model_pause import dispatch_roles
+
+    if options.get("rules") != "short" or options.get("rules_sha256") != rules_core.SHORT_SHA256:
+        raise _refuse(RefusalReason.SHORT_BINDING)
+    if (agent, model, provider) != ("codex", "gpt-6.3-astra", None):
+        raise _refuse(RefusalReason.SHORT_PROVIDER)
+    if providers.is_ukrainian_content_task(options) or rules_core.resolve_seat() == "content":
+        raise _refuse(RefusalReason.SHORT_LANGUAGE)
+    # Repeatable empty CLI selectors become "[]" in a supervisor's string-valued options.
+    typed = {key: value for key, value in options.items()
+             if key not in {"subject_seat", "subject_family"} or value != "[]"}
+    if "review" in dispatch_roles(typed) or any(options.get(key) is not None for key in (
+        "review_id", "attempt_id", "review_attempt", "review_access", "trial_role", "trial_qualified_task",
+    )):
+        raise _refuse(RefusalReason.SHORT_REVIEW)
+    if any(options.get(key) is not None for key in ("advisor", "advisory_role", "advisory_binding", "advisory_task")) or (
+        options.get("print_advisory_binding") in (True, "True")
+    ):
+        raise _refuse(RefusalReason.SHORT_ADVISORY)
+    if mode != "workspace-write" or any(key in options for key in ("stream", "orchestrator_stream", "orchestrator")):
+        raise _refuse(RefusalReason.SHORT_MODE)
+    if (options.get("research_role") != "author" or options.get("research_task_family") != "code"
+            or options.get("research_track") not in (None, "ordinary")
+            or options.get("data_class") not in (None, "public-code", "private-code")):
+        raise _refuse(RefusalReason.SHORT_CLASSIFICATION)
+    check_short_scope(paths)
+    try:
+        return rules_core.dispatch_short_block()
+    except rules_core.RulesCoreMissing as exc:
+        raise _refuse(RefusalReason.SHORT_BINDING) from exc
+
+
+def _launch_block(spec: TaskSpec) -> str:
+    options = spec.options
+    if "rules" not in options and "rules_sha256" not in options:
+        return rules_core.core_block(rules_core.resolve_seat())
+    try:
+        paths = json_depth.loads(options.get("owned_path", "[]"), max_depth=2)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise _refuse(RefusalReason.SHORT_SCOPE) from exc
+    return short_rules_block(spec.agent, spec.model, spec.mode, spec.provider, options, paths)
+
+
 def _inject_codex_developer_instructions(argv: list[str], core: str) -> list[str]:
     """Keep the rules core first in Codex developer_instructions (ruling C, #1559 sibling).
 
@@ -319,7 +400,7 @@ def build(
 ) -> Invocation:
     """Prepare the worker at the common launch boundary, preserving each CLI's wire format."""
     # Read before adapter construction, which may write a schema or context file.
-    core = rules_core.core_block(rules_core.resolve_seat())
+    core = _launch_block(spec)
     if spec.agent == "opencode" and spec.provider == SAVANT_PROVIDER:
         from lu_machinery.dispatcher.providers import opencode
 

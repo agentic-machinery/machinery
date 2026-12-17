@@ -1903,3 +1903,77 @@ def test_dispatcher_agy_admission_refuses_sonnet_while_admitting_opus_and_hydrog
 
 
 pytestmark = pytest.mark.usefixtures("sources_product_root")
+
+
+@pytest.mark.parametrize(("changes", "reason"), [
+    ({"agent": "claude"}, "provider"),
+    ({"agent": "sol"}, "provider"),
+    ({"model": CURRENT_SOL}, "provider"),
+    ({"provider": "openrouter"}, "provider"),
+    ({"mode": "read-only"}, "mode"),
+    ({"mode": "orchestrator"}, "mode"),
+    ({"stream": "epic:1"}, "mode"),
+    ({"review-profile": "code"}, "review"),
+    ({"review-mode": "cross_family"}, "review"),
+    ({"review-id": "r", "attempt-id": "a", "review-attempt": "manifest"}, "review"),
+    ({"mode": "read-only", "require-review-verdict": True}, "review"),
+    ({"risk": "critical"}, "review"),
+    ({"subject-family": "google"}, "review"),
+    ({"advisory-role": "bounded_advisory_envelope"}, "advisory"),
+    ({"advisory-task": "advice"}, "advisory"),
+    ({"advisory-binding": "sealed"}, "advisory"),
+    ({"research-role": None}, "classification"),
+    ({"research-role": "other"}, "classification"),
+    ({"research-role": "driver"}, "classification"),
+    ({"research-task-family": None}, "classification"),
+    ({"research-task-family": "unknown"}, "classification"),
+    ({"data-class": "public-docs"}, "classification"),
+    ({"language-lane": "ukrainian"}, "language"),
+    ({"review-profile": " Ukrainian "}, "language"),
+    ({"research-track": "L2-UK-A1"}, "language"),
+    ({"research-track": "unknown"}, "classification"),
+    ({"owned-path": "src/data/daily/code.js"}, "content"),
+    ({"research-task-family": "ukrainian-authoring"}, "language"),
+    ({"research-task-family": "ukrainian-review"}, "language"),
+    ({"owned-path": None}, "scope"),
+    ({"owned-path": "src/*.py"}, "scope"),
+    ({"owned-path": "src/[ab].py"}, "scope"),
+    ({"owned-path": "src/../other.py"}, "scope"),
+    ({"owned-path": "src"}, "scope"),
+    ({"owned-path": "docs/guide.md"}, "scope"),
+    ({"research-owned-path": "other.py"}, "scope"),
+    ({"owned-path": "curriculum/lesson.py"}, "content"),
+    ({"owned-path": "wiki/index.py"}, "content"),
+    ({"owned-path": "src/content/docs/code.ts"}, "content"),
+    ({"owned-path": "site/src/data/text.ts"}, "content"),
+    ({"owned-path": "scripts/verification/stress_fix.py"}, "content"),
+    ({"owned-path": "scripts/dispatcher/new.py"}, "security"),
+    ({"owned-path": "lu_machinery/hooks/example.py"}, "security"),
+    ({"research-owned-path": ".github/workflows/test.yml"}, "security"),
+])
+def test_short_rules_refusal_is_attributed_before_any_launch(tmp_path, monkeypatch, capsys, changes, reason):
+    """Unknown and conflicting task metadata must not become short-rule provider requests."""
+    from lu_machinery.dispatcher import cli
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
+    monkeypatch.delenv(worker.ownership.PLACED_WORKTREE_ENV, raising=False)
+    monkeypatch.setattr(worker, "start", lambda *_a, **_kw: pytest.fail("worker started"))
+    monkeypatch.setattr(providers, "load", lambda *_a: pytest.fail("provider loaded"))
+    flags = {"task-id": "short-refused", "agent": "codex", "model": "gpt-6.3-astra", "mode": "workspace-write",
+             "rules": "short", "research-role": "author", "research-task-family": "code", "owned-path": "src/x.py",
+             "prompt": "Full-send. Write code.", **changes}
+    argv = ["dispatch"]
+    for key, value in flags.items():
+        if value is not None:
+            argv.append(f"--{key}")
+            if value is not True:
+                argv.append(value)
+    refusal = []
+    assert cli.main(argv, refusal_out=refusal) == 2
+    code = "short_rules_" + reason
+    assert code in capsys.readouterr().err
+    assert [item.code for item in refusal] == [code]
+    record = _admission_refusal("short-refused")
+    _assert_pre_start_refusal(record, "boundary_refusal")
+    assert record["refusal_reason"] == code and record["requested_rules"] == "short"
+    assert record["model"] == flags["model"] and record["run_nonce"]

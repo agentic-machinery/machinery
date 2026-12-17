@@ -2327,3 +2327,46 @@ def test_r1_f1_a_fenced_terminate_records_its_quiet_launch_so_a_later_cancel_set
         assert world.record()["launches"]["2"]["state"] == "started"  # the cancel won the lock: no stale write
     assert (world.record()["status"], world.record()["error"]) == ("cancelled", None)
     assert not world.run.import_root.exists()
+
+
+@pytest.mark.parametrize(("field", "value", "code"), [
+    ("rules", None, "binding"),
+    ("rules_sha256", "0" * 64, "binding"),
+    ("research_role", None, "classification"),
+    ("research_task_family", "unknown", "classification"),
+    ("research_track", "l2-uk-a1", "language"),
+    ("review_profile", "code", "review"),
+    ("mode", "read-only", "mode"),
+    ("model", "gpt-6.2-sol", "provider"),
+    ("agent", "claude", "provider"),
+    ("provider", "openrouter", "provider"),
+    ("owned_paths", None, "scope"),
+    ("owned_paths", ["x.py", "scripts/hooks/new.py"], "security"),
+    ("owned_paths", ["x.py", "scripts/curriculum/unit.py"], "content"),
+])
+def test_peer_short_rules_recheck_effective_request_before_provider_setup(launch, tmp_path, field, value, code):
+    """Missing or conflicting wire evidence must fail before peer state or a provider invocation."""
+    from dataclasses import replace
+
+    from lu_machinery.dispatcher import worker
+    from lu_machinery.lib import rules_core
+
+    spec, record = launch
+    record["owned_paths"] = ["x.py"]
+    spec = replace(spec, model="gpt-6.3-astra", options=dict(
+        rules="short", rules_sha256=rules_core.SHORT_SHA256, research_role="author",
+        research_task_family="code", owned_path=json.dumps(record["owned_paths"])))
+    blobs = pl.launch_blobs(spec, record)
+    request = json.loads(blobs["spec"])
+    target = request if field in request else request["options"]
+    if value is None:
+        del target[field]
+    else:
+        target[field] = value
+    out = tmp_path / "out"
+    out.mkdir()
+    with pytest.raises(pl.PlacementError) as error:
+        worker.run_placed_provider(task_id=TASK, run_nonce=NONCE, launch_number=1, worktree=tmp_path / "repo",
+                                   run_dir=out, peer_state=tmp_path, blobs={**blobs, "spec": json.dumps(request).encode()})
+    assert error.value.code == "short_rules_" + code
+    assert not (out / ".task").exists()

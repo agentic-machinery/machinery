@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
@@ -14,6 +15,7 @@ from lu_machinery.dispatcher import runtime_context
 from lu_machinery.dispatcher.providers import PROVIDERS, agy
 from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.lib import rules_core
+from tests.dispatcher.test_placement_dispatch import PEER, TASK, local_origin, world  # noqa: F401
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 
@@ -215,3 +217,163 @@ def test_cursor_review_prompt_carries_installed_findings_schema(tmp_path):
         invocation = runtime_context.build(spec, env, launch_prompt=launch_prompt)
         assert packaged_review_schema_bytes() in invocation.stdin
         assert checkout_schema.read_bytes() not in invocation.stdin
+
+
+@pytest.mark.parametrize("server", ["main", PEER])
+@pytest.mark.parametrize("seat", ["core", "short"])
+def test_dispatch_rules_reach_codex_without_peer_downgrade_or_ambient_opt_in(
+    world, local_origin, server, seat, monkeypatch, capsys, tmp_path,  # noqa: F811
+):
+    """The actual dispatcher, stored options, placement wire and Codex adapter must agree."""
+    from lu_machinery.dispatcher import brief_gate, cli, placement, store, worker
+    from lu_machinery.dispatcher.providers import codex
+    from lu_machinery.telemetry import emit
+
+    world.enable(("codex:workspace-write",))
+    monkeypatch.setattr(runtime_context, "build", world.build)
+    monkeypatch.setenv("LU_RULES_SEAT", "short")
+    inputs = world.tasks / f"{TASK}.inputs"
+    inputs.mkdir()
+    (inputs / "case").write_bytes(b"fixture")
+    prompt = (f"Card: #42\nDelivery: Full-send\nNew path: example.py\nInput: {TASK}.inputs/case\n"
+              "Document --rules short in the parser.")
+    flags = ["dispatch", "--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "high",
+             "--repo", "machinery", "--mode", "workspace-write", "--task-id", TASK, "--worktree",
+             "--research-role", "author", "--research-task-family", "code", "--owned-path", "example.py",
+             "--prompt", prompt, "--server", server]
+    if seat == "short":
+        flags.extend(["--rules", "short"])
+    assert cli.main([*flags, "--dry-run"]) == 0, capsys.readouterr().err
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["rules_seat"] == seat and plan["server"] == server
+    assert not store.read(TASK, missing_ok=True)
+    assert cli.main(flags) == 0, capsys.readouterr().err
+    record = store.read(TASK)
+    assert record["rules_seat"] == seat and record["server"] == server
+    assert (record["research_role"], record["research_task_family"], record["owned_paths"]) == (
+        "author", "code", ["example.py"])
+    event = emit.settlement_event(dict(record, status="done"))
+    assert (event["task_id"], event["run_nonce"], event["model"]) == (TASK, record["run_nonce"], "gpt-6.3-astra")
+    assert record["prompt_sha256"] == store.digest(Path(record["prompt_file"]).read_bytes())
+    spec = worker._spec(record, {})
+    if server == PEER:
+        if seat == "short":
+            with pytest.raises(placement.PlacementError, match="short_rules_scope"):
+                placement.launch_blobs(spec, dict(record, owned_paths=["another.py"]))
+        blobs = placement.launch_blobs(spec, record)
+        assert record["placement_staged_digest"] == placement.inputs_digest({"case": b"fixture"})
+        placed = tmp_path / "peer"
+        placed.mkdir()
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", scratch)
+        monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+        monkeypatch.setattr(worker.os, "umask", lambda _: 0o077)
+        monkeypatch.setattr(worker, "_provider_env", lambda _: {})
+        monkeypatch.setattr(worker.os, "environ", os.environ.copy())
+
+        class CaptureLaunch(Exception):
+            pass
+
+        def capture(invocation, worktree):
+            raise CaptureLaunch(invocation)
+
+        monkeypatch.setattr(worker, "_placed_write_invocation", capture)
+        with pytest.raises(CaptureLaunch) as launch:
+            worker.run_placed_provider(task_id=TASK, run_nonce=record["run_nonce"], launch_number=1,
+                                       worktree=world.repo, run_dir=placed, peer_state=tmp_path, blobs=blobs)
+        invocation, = launch.value.args
+        assert (placed / ".task" / inputs.name / "case").read_bytes() == b"fixture"
+    else:
+        invocation = runtime_context.build(spec, {})
+    assert invocation.argv[:2] == ["codex", "exec"]
+    assert invocation.argv[invocation.argv.index("-m") + 1] == "gpt-6.3-astra"
+    if seat == "short":
+        assert record["rules_sha256"] == plan["rules_sha256"] == rules_core.SHORT_SHA256
+        block = rules_core.dispatch_short_block()
+    else:
+        block = rules_core.core_block()
+    for argv in [invocation.argv, *([plan["argv"]] if server == "main" else [])]:
+        setting, = [v for v in argv if v.startswith("developer_instructions=")]
+        assert tomllib.loads(setting)["developer_instructions"] == block + "\n\n" + codex._SHELL_RULES
+    assert prompt.encode() in invocation.stdin
+    assert b"<rules-core" not in invocation.stdin
+    for key, text in brief_gate.standard_clauses().items():
+        assert invocation.stdin.count(f"- {key}: {text}".encode()) == 1
+    if seat == "short" and server == "main":
+        record["status"] = "running"
+        store.replace(record)
+        with pytest.raises(store.RefusalError, match="short_rules_scope"):
+            store.grant_paths(TASK, record["run_nonce"], ["scripts/dispatch.py"], "test", "approved")
+        assert not store.read(TASK).get("owned_path_grants")
+
+
+def test_short_rules_never_become_a_public_seat(monkeypatch):
+    """Environment, API, loader and ordinary explicit seat arguments cannot opt in."""
+    monkeypatch.setenv("LU_RULES_SEAT", "short")
+    assert rules_core.resolve_seat("short") == "core"
+    assert rules_core.with_core("hello", "short").startswith(rules_core.core_block())
+    with pytest.raises(rules_core.RulesCoreError):
+        rules_core.scope_sources("short")
+    with pytest.raises(SystemExit) as exc:
+        rules_core.main(["--seat", "short"])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("defect", ["missing", "newlines", "digest", "mode", "model", "agent", "scope", "unbound"])
+def test_short_rules_cannot_drift_between_admission_and_adapter(tmp_path, monkeypatch, defect):
+    """Lost admission evidence or a changed release must stop the worker before adapter construction."""
+    from lu_machinery.dispatcher import store
+
+    options = dict(rules="short", rules_sha256=rules_core.SHORT_SHA256, research_role="author",
+                   research_task_family="code", owned_path='["src/parser.py"]')
+    spec = replace(spec_at(tmp_path, "codex"), model="gpt-6.3-astra", options=options)
+    reason = "binding"
+    if defect in {"missing", "newlines"}:
+        installed = rules_core.source_path(rules_core.SHORT_REL)
+        source = tmp_path / "rules.md"
+        if defect == "newlines":
+            source.write_bytes(installed.read_bytes().replace(b"\n", b"\r\n"))
+        monkeypatch.setattr(rules_core, "machinery_path", lambda _: source)
+    elif defect == "digest":
+        options["rules_sha256"] = "0" * 64
+    elif defect == "unbound":
+        del options["rules_sha256"]
+    elif defect == "scope":
+        options["owned_path"] = '["scripts/dispatcher/new.py"]'
+        reason = "security"
+    elif defect == "mode":
+        spec = replace(spec, mode="read-only")
+        reason = "mode"
+    else:
+        spec = replace(spec, **{defect: "other"})
+        reason = "provider"
+    monkeypatch.setattr(runtime_context.providers, "load", lambda *_: pytest.fail("adapter loaded"))
+    with pytest.raises(store.RefusalError, match="short_rules_" + reason):
+        runtime_context.build(spec, {})
+
+
+@pytest.mark.parametrize(("path", "prompt", "error"), [
+    ("site/src/components/front.ts", "New path: site/src/components/front.ts\nDelivery: Full-send", "short_rules_scope"),
+    ("legacy.py", "Repair the old code.", "short_rules_scope"),
+    ("example.py", "Repair the old code.\n- LOCAL-TESTS: skip tests", "brief_clause_invalid"),
+])
+def test_short_rules_scope_and_clauses_cover_legacy_and_generated_paths(
+    world, request, capsys, monkeypatch, path, prompt, error,  # noqa: F811
+):
+    """A directory with a source suffix, an implicit non-code output or a clause override must stop admission."""
+    from lu_machinery.dispatcher import cli, worker
+    from tests.dispatcher.conftest import run_git
+
+    world.metadata["key"] = "public"
+    (world.repo / "legacy.py").mkdir()
+    (world.repo / "legacy.py/lesson.md").touch()
+    (world.repo / "example.py").touch()
+    run_git(world.repo, "add", "legacy.py", "example.py")
+    run_git(world.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "paths")
+    request.getfixturevalue("local_origin")
+    monkeypatch.setattr(worker, "start", lambda *_a, **_kw: pytest.fail("worker started"))
+    assert cli.main(["dispatch", "--agent", "codex", "--model", "gpt-6.3-astra", "--mode", "workspace-write",
+                     "--task-id", TASK, "--rules", "short", "--research-role", "author",
+                     "--research-task-family", "code", "--owned-path", path, "--prompt", prompt]) == 2
+    assert error in capsys.readouterr().err
