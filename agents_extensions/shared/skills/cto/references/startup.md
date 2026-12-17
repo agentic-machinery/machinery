@@ -90,5 +90,7 @@ Restore the work from its sources before your first dispatch.
    none, and find out why before you dispatch that work again.
 4. Open the issue behind each next action and each `Parked:` line, and read the latest notes on the top
    operator order.
+5. When you take over the seat, run [catch-up](../../catch-up/SKILL.md) on its open pull requests and tasks
+   before any new work.
 
 Then run the first [cycle](cycle.md). Its step 4 covers the PRs the note names.

@@ -68,6 +68,7 @@ include agents_extensions/shared/rules/workflow.md
 include agents_extensions/shared/skills/benchmark-checklist/SKILL.md
 include agents_extensions/shared/skills/blast-radius/SKILL.md
 include agents_extensions/shared/skills/build-monitoring/SKILL.md
+include agents_extensions/shared/skills/catch-up/SKILL.md
 include agents_extensions/shared/skills/caveman/SKILL.md
 include agents_extensions/shared/skills/correct/SKILL.md
 include agents_extensions/shared/skills/cto/SKILL.md

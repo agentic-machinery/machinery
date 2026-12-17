@@ -5,8 +5,8 @@ wording.
 
 | Source | Compared commit | Skills it informed |
 | --- | --- | --- |
-| [tstack](https://github.com/t3dotgg/tstack/tree/b4260d887cf22bd26617cdf86847138577d46414/skills) (Theo Browne) | `b4260d887cf22bd26617cdf86847138577d46414` | `full-send` (with `babysit-pr` and `file-pr`), `full-stop`, `modernize`, `pr-comments` (`leaving-pr-comments`), `review-loop` (`sol-loop`), `takeover`, and the council in the decision report |
-| [pstack](https://github.com/cursor/plugins/tree/aa9d1dfec8a1e0a24e6cd71fb4f85d8ce66e75cb/pstack) (Lauren Tan) | `aa9d1dfec8a1e0a24e6cd71fb4f85d8ce66e75cb` | `correct`, `blast-radius`, `benchmark-checklist`, with `principle-prove-it-works` in all three |
+| [tstack](https://github.com/t3dotgg/tstack/tree/b4260d887cf22bd26617cdf86847138577d46414/skills) (Theo Browne) | `b4260d887cf22bd26617cdf86847138577d46414` | `catch-up`, `full-send` (with `babysit-pr` and `file-pr`), `full-stop`, `modernize`, `pr-comments` (`leaving-pr-comments`), `review-loop` (`sol-loop`), `takeover`, and the council in the decision report |
+| [pstack](https://github.com/cursor/plugins/tree/aa9d1dfec8a1e0a24e6cd71fb4f85d8ce66e75cb/pstack) (Lauren Tan) | `aa9d1dfec8a1e0a24e6cd71fb4f85d8ce66e75cb` | `correct`, `blast-radius`, `benchmark-checklist`, with `principle-prove-it-works` in all three, and the morning report in `cto` (`ketchup`) |
 
 Their orchestration, companion skills and merge permissions are not adopted: our ownership, review, approval
 and landing rules apply.

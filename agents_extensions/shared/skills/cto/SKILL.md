@@ -73,6 +73,17 @@ The rules call the owner the operator.
 - Send only the rendered body, and keep its evidence in private scratch. To send through a bot,
   use the CTO helper in the private operations doc, which fires the wake.
 
+### Morning report
+
+The owner must be able to decide from the message alone, without opening a link.
+
+1. **Open decisions first.** For each one, give the question, your recommendation, what it changes and its risk,
+   even when the risk is low. Include the open questions from [catch-up](../catch-up/SKILL.md). If nothing
+   waits, say so.
+2. **What changed for the owner**, in at most 100 words: what works now, what failed and what still runs.
+3. **What was dropped**, in one line: each piece of work with its reason, or "nothing".
+4. **What a standing order asks for**, one line each.
+
 ## Decisions
 
 Follow core P6 and operator-expectations item 12 for approval and escalation. While a decision

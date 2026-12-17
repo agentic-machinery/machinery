@@ -77,6 +77,8 @@ needs evidence, dropped needs an operator reference): [handoff](references/hando
    their blockers first, until they land or the CTO releases them: fix any blocker you can, name
    the owner of any you cannot, and let other ready work fill only the worker slots the demanded
    deliverables cannot use. Report again on every change.
+   When you take over a stream, next run [catch-up](../catch-up/SKILL.md) on its open pull requests and
+   tasks, before any new work.
 3. **§0c / §0d Epic-specific rules.** Hramatka (#4542) and the core fresh build (#7994) add
    binding rules: [epic-specific](references/epic-specific.md).
 4. **§1 Topology and metrics.** Query the metrics, backlog and dead-letter commands in
