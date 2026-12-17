@@ -4192,6 +4192,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"  .venv/bin/python -I -m lu_machinery.release_cut cut --x-agent {_X_AGENT_EXAMPLE}\n"
         f"  .venv/bin/python -I -m lu_machinery.release_cut cut --dry-run --x-agent {_X_AGENT_EXAMPLE}\n"
         f"  .venv/bin/python -I -m lu_machinery.release_cut post-release --x-agent {_X_AGENT_EXAMPLE}\n"
+        "  .venv/bin/python -I -m lu_machinery.release_cut advance\n"
         "  .venv/bin/python -I -m lu_machinery.release_cut dispatch-review --repo infra-private --pr 42\n"
         "  accept/bin/python -I -m lu_machinery.release_cut consumer-collection --python accept/bin/python \\\n"
         "      --product product --product-python product-venv/bin/python --version 0.1.24\n"
@@ -4290,7 +4291,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                             help="Review profile passed to resolver and dispatch (default: infra)")
     review_cmd.add_argument("--work", type=Path, default=None,
                             help="Scratch directory for closeout state and review brief (default: temporary directory)")
+    from lu_machinery import release_advance
+
+    release_advance.register_subparser(sub)
     args = parser.parse_args(argv)
+    if args.command == "advance":
+        return release_advance.run_cli(args)
     if args.command == "consumer-selection":
         return _consumer_selection(args)
     if args.command == "check-changelog":

@@ -1,0 +1,1004 @@
+"""Replay and acceptance tests for lu_machinery.release_advance (#2915)."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from lu_machinery import release_advance, release_cut
+from lu_machinery.orchestration.integration_sweep import MARKER_PREFIX
+from lu_machinery.review.review_lineage import ReviewRun
+
+PRODUCT_REPO = "learn-ukrainian/learn-ukrainian.github.io"
+MACHINERY_REPO = "agentic-machinery/machinery"
+FLEET_LOGIN = "fleet-bot"
+
+# Real recorded release metadata for 0.1.133 and 0.1.134.
+REL_133_COMMIT = "7c7d61d3f049d38bb6b5726fd7023b877645a3c6"
+REL_133_WHEEL = "e3d77608005754b3959e98e38d07d8213d9f7030aa56c266da283245c15afe63"
+REL_133_SDIST = "d99c57d968bba54591fc9eefb78d095143fcaf18aefb9df3b23e5ea68e454f9a"
+REL_133_SUMS = "2b1a7445ded0f6f608adb27115e89277f1e4925e9197cd0c22f0687a7f76ffdb"
+REL_133_ADOPT_HEAD = "fc7ed23cfee3dfd5c2fcab52bb5ae4fd0d3ac8ae"
+REL_133_POST_HEAD = "2f85af05d8e35c48988ea1f8ae88199a03ca2bf4"
+
+REL_134_COMMIT = "fbe95454778ecb461434514c74c1ea9eee45852e"
+REL_134_WHEEL = "016354aa1c34bcbde69da90279f9252e10b81900d2799d1946c4032f121d2ea9"
+REL_134_SDIST = "1d82b2b9353153b50112b3cd551455cafc587580ae4c2453e96c2e8d68f7f1d8"
+REL_134_SUMS = "6e4d9a28f716ef2430fc471534e3aaca1fab706ff4895fc556d71247a31a0bfb"
+REL_134_ADOPT_HEAD = "2a66254324c426802467591bb288c7da17a661ed"
+REL_134_POST_HEAD = "759fb78fa66d649117c89b28adbb298e1a292c02"
+
+
+def _make_release(
+    version: str,
+    *,
+    commit: str,
+    wheel: str,
+    sdist: str,
+    sums: str,
+    prerelease: bool = False,
+    draft: bool = False,
+    notes_wheel_override: str | None = None,
+) -> release_advance.ReleaseInfo:
+    body = (
+        f"## Build\n\n- Commit: `{commit}`\n\n## Identity\n\n```text\n"
+        f"{notes_wheel_override or wheel}  lu_machinery-{version}-py3-none-any.whl\n"
+        f"{sdist}  lu_machinery-{version}.tar.gz\n```\n"
+    )
+    return release_advance.ReleaseInfo(
+        version=version,
+        tag=f"v{version}",
+        is_prerelease=prerelease,
+        is_draft=draft,
+        body=body,
+        assets=(
+            release_advance.ReleaseAsset(f"lu_machinery-{version}-py3-none-any.whl", f"sha256:{wheel}"),
+            release_advance.ReleaseAsset(f"lu_machinery-{version}.tar.gz", f"sha256:{sdist}"),
+            release_advance.ReleaseAsset("SHA256SUMS", f"sha256:{sums}"),
+        ),
+    )
+
+
+def _approved_comment(
+    *,
+    sha: str,
+    task: str,
+    model: str = "gpt-6.2-sol",
+    family: str = "openai",
+    verdict: str = "APPROVED",
+    started: str = "2026-12-17T11:13:06.516939+00:00",
+) -> dict[str, Any]:
+    body = (
+        "### Cross-family review\n"
+        "Sources MCP calls: 0\n"
+        f"head: {sha}\n"
+        f"Reviewer family: {family}\n"
+        f"VERDICT: {verdict}\n"
+        f"Reviewer model: {model}\n"
+        "Reviewer effort: high\n"
+        "Authored by: claude-opus-5-5\n"
+        f"Task id: {task}\n\n"
+        f"{MARKER_PREFIX} v1 sha={sha} task={task} started={started} verdict={verdict} "
+        f"model={model} family={family} sources_calls=0 effort=high -->"
+    )
+    return {
+        "id": 1001,
+        "user": {"login": FLEET_LOGIN},
+        "author_association": "MEMBER",
+        "created_at": "2026-12-17T12:02:39Z",
+        "updated_at": "2026-12-17T12:02:39Z",
+        "body": body,
+    }
+
+
+def _review_reply(*, head: str, verdict: str = "APPROVE") -> str:
+    if verdict == "APPROVE":
+        payload = {
+            "schema_version": "code-review-findings.v1",
+            "overall": {
+                "correctness": "correct",
+                "explanation": f"APPROVE at {head}. All release checks verified.",
+                "confidence": 0.99,
+                "review_complete": True,
+            },
+            "findings": [],
+        }
+    else:
+        payload = {
+            "schema_version": "code-review-findings.v1",
+            "overall": {
+                "correctness": "incorrect",
+                "explanation": f"REQUEST_CHANGES at {head}. Found blocking release defect.",
+                "confidence": 0.95,
+                "review_complete": True,
+            },
+            "findings": [
+                {
+                    "id": "F1",
+                    "title": "Pin mismatch",
+                    "body": "Wheel digest does not match the release asset.",
+                    "priority": "P1",
+                    "confidence": 0.95,
+                    "category": "correctness",
+                    "location": {"path": "uv.lock", "start_line": 1, "end_line": 1, "claim_type": "present"},
+                    "verbatim": "lu-machinery==0.1.134",
+                    "why_wrong": "Lock digest disagrees with published SHA256SUMS.",
+                    "smallest_fix": "Regenerate uv.lock from the published wheel.",
+                    "sources": ["none"],
+                    "origin": {"kind": "new"},
+                    "trigger": {
+                        "actor": "An operator",
+                        "entry_point": "release_cut advance",
+                        "producer": "A mismatched adoption lockfile",
+                        "consequence": "Install refuses the wheel hash.",
+                    },
+                }
+            ],
+        }
+    return json.dumps(payload)
+
+
+def _write_review_task(
+    task_root: Path,
+    *,
+    task_id: str,
+    repository: str,
+    pr_number: int,
+    branch: str,
+    head: str,
+    status: str = "done",
+    agent: str = "codex",
+    model: str = "gpt-6.2-sol",
+    verdict: str = "APPROVE",
+    nonce: str = "nonce-abc123",
+    pinned_head: str | None = None,
+    worktree_base_sha: str | None = None,
+    include_digest: bool = True,
+    reply_override: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> ReviewRun:
+    task_root.mkdir(parents=True, exist_ok=True)
+    reply = reply_override if reply_override is not None else (_review_reply(head=head, verdict=verdict) if status == "done" else "")
+    reply_file = task_root / f"{task_id}.result"
+    if reply:
+        reply_file.write_text(reply, encoding="utf-8")
+    record: dict[str, Any] = {
+        "schema_version": 2,
+        "task_id": task_id,
+        "run_nonce": nonce,
+        "status": status,
+        "mode": "read-only",
+        "agent": agent,
+        "model": model,
+        "effort": "high",
+        "repository": repository,
+        "pr": pr_number,
+        "review_branch": branch,
+        "pinned_head": pinned_head if pinned_head is not None else head,
+        "worktree_base_sha": worktree_base_sha if worktree_base_sha is not None else head,
+        "review_mode": "cross_family",
+        "review_profile": "infra",
+        "review_author_model": "claude-opus-5-5",
+        "require_review_verdict": True,
+        "started_at": "2026-12-17T11:13:06.516939+00:00",
+    }
+    if include_digest and status == "done" and reply:
+        record["result_sha256"] = hashlib.sha256(reply.encode("utf-8")).hexdigest()
+        record["result_file"] = str(reply_file)
+    if extra:
+        record.update(extra)
+    (task_root / f"{task_id}.json").write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+    return ReviewRun(task_id=task_id, record=record, reply=reply or None)
+
+
+def _green_rollup(head: str) -> dict[str, Any]:
+    return {
+        "headRefOid": head,
+        "statusCheckRollup": [
+            {
+                "__typename": "CheckRun",
+                "name": "CI Gate",
+                "workflowName": "CI Gate",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "completedAt": "2026-12-17T12:05:00Z",
+            }
+        ],
+    }
+
+
+def _pending_rollup(head: str) -> dict[str, Any]:
+    return {
+        "headRefOid": head,
+        "statusCheckRollup": [
+            {
+                "__typename": "CheckRun",
+                "name": "CI Gate",
+                "workflowName": "CI Gate",
+                "status": "IN_PROGRESS",
+                "conclusion": "",
+            }
+        ],
+    }
+
+
+def _failing_rollup(head: str) -> dict[str, Any]:
+    return {
+        "headRefOid": head,
+        "statusCheckRollup": [
+            {
+                "__typename": "CheckRun",
+                "name": "CI Gate",
+                "workflowName": "CI Gate",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "completedAt": "2026-12-17T12:05:00Z",
+            }
+        ],
+    }
+
+
+class ReplayPorts:
+    """In-memory replay harness backed by real on-disk review records and real gate functions."""
+
+    def __init__(self, *, task_root: Path, release: release_advance.ReleaseInfo | None, installed: str = "0.1.132") -> None:
+        self.machinery_repo = MACHINERY_REPO
+        self.product_repo = PRODUCT_REPO
+        self.task_root = task_root
+        self.release = release
+        self.installed = installed
+        self.cut_busy = False
+        self.prs: dict[tuple[str, str], list[release_advance.PullRequestInfo]] = {}
+        self.qstatus: dict[tuple[str, int], release_advance.QueueStatus] = {}
+        self.tiers: dict[tuple[str, int], str] = {}
+        self.comments: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self.runs: dict[tuple[str, int, str], list[ReviewRun]] = {}
+        self.rollups: dict[tuple[str, int], dict[str, Any]] = {}
+        self.on_start_post_release: Callable[[str], None] | None = None
+        self.on_dispatch_review: Callable[[str, int, str], None] | None = None
+        self.fail_notify = False
+        self.events: list[tuple[str, Any]] = []
+        self.messages: list[tuple[str, str]] = []
+
+    def release_cut_busy(self) -> bool:
+        return self.cut_busy
+
+    def installed_version(self) -> str | None:
+        return self.installed
+
+    def latest_release(self, machinery_repo: str) -> release_advance.ReleaseInfo | None:
+        assert machinery_repo == self.machinery_repo
+        return self.release
+
+    def list_prs(self, repository: str, branch: str) -> list[release_advance.PullRequestInfo]:
+        return list(self.prs.get((repository, branch), []))
+
+    def queue_status(self, repository: str, pr_number: int, branch: str) -> release_advance.QueueStatus:
+        return self.qstatus[(repository, pr_number)]
+
+    def review_tier(self, repository: str, pr_number: int) -> str:
+        return self.tiers.get((repository, pr_number), "high")
+
+    def pr_comments(self, repository: str, pr_number: int) -> tuple[str, list[dict[str, Any]]]:
+        return FLEET_LOGIN, list(self.comments.get((repository, pr_number), []))
+
+    def list_review_runs(self, repository: str, pr_number: int, branch: str) -> list[ReviewRun]:
+        return list(self.runs.get((repository, pr_number, branch), []))
+
+    def dispatch_review(self, fleet_repo: str, pr_number: int, kind: str) -> None:
+        self.events.append(("dispatch_review", (fleet_repo, pr_number, kind)))
+        if self.on_dispatch_review is not None:
+            self.on_dispatch_review(fleet_repo, pr_number, kind)
+
+    def record_verdict(
+        self,
+        task_id: str,
+        run_nonce: str | None,
+        pr_number: int,
+        repository: str,
+        head_sha: str,
+        branch: str,
+        result_sha256: str | None,
+    ) -> dict[str, Any]:
+        self.events.append(("record_verdict", (task_id, pr_number, repository, head_sha)))
+        matching = [r for r in self.runs.get((repository, pr_number, branch), []) if r.task_id == task_id]
+        assert len(matching) == 1
+        run = matching[0]
+        reply = run.reply or ""
+        verdict = "CHANGES_REQUESTED" if "REQUEST_CHANGES" in reply else "APPROVED"
+        self.comments.setdefault((repository, pr_number), []).append(
+            _approved_comment(sha=head_sha, task=task_id, verdict=verdict)
+        )
+        return {
+            "task": task_id,
+            "pr": pr_number,
+            "head": head_sha,
+            "review_mode": "cross_family",
+            "comment": "posted",
+            "status": "posted",
+            "publication_marker": "stored",
+            "verdict": verdict,
+        }
+
+    def pr_checks_rollup(self, repository: str, pr_number: int) -> tuple[dict[str, Any], Callable[[str], object]]:
+        return self.rollups[(repository, pr_number)], lambda _endpoint: None
+
+    def queue_pr(self, repository: str, pr_number: int, head_sha: str, *, expect_queue: bool) -> None:
+        self.events.append(("queue_pr", (repository, pr_number, head_sha, expect_queue)))
+        old = self.qstatus[(repository, pr_number)]
+        self.qstatus[(repository, pr_number)] = release_advance.QueueStatus(
+            state=old.state,
+            merged=old.merged,
+            head_sha=old.head_sha,
+            is_in_merge_queue=True,
+            is_merge_queue_enabled=old.is_merge_queue_enabled,
+            merge_state_status=old.merge_state_status,
+        )
+
+    def start_post_release(self, x_agent: str) -> None:
+        self.events.append(("start_post_release", x_agent))
+        if self.on_start_post_release is not None:
+            self.on_start_post_release(x_agent)
+
+    def notify(self, body: str, idempotency_key: str) -> None:
+        if self.fail_notify:
+            raise release_advance.AdvanceProbeError("transient Fleet Comms error")
+        self.events.append(("notify", idempotency_key))
+        self.messages.append((idempotency_key, body))
+
+
+def _adopt_pr(
+    version: str,
+    number: int,
+    head: str,
+    *,
+    state: str = "OPEN",
+    is_draft: bool = False,
+    labels: tuple[str, ...] = (),
+    commit_bodies: tuple[str, ...] = ("X-Agent: claude/claude-opus-5-5\nX-Verified: cut",),
+) -> release_advance.PullRequestInfo:
+    return release_advance.PullRequestInfo(
+        number=number,
+        title=f"chore(deps): adopt lu-machinery {version}",
+        state=state,
+        is_draft=is_draft,
+        head_ref_name=f"release/lu-machinery-{version}",
+        head_sha=head,
+        base_ref_name="main",
+        is_cross_repository=False,
+        labels=labels,
+        commit_bodies=commit_bodies,
+    )
+
+
+def _post_pr(
+    version: str,
+    number: int,
+    head: str,
+    *,
+    state: str = "OPEN",
+    is_draft: bool = False,
+) -> release_advance.PullRequestInfo:
+    upcoming = release_cut.next_version(version)
+    return release_advance.PullRequestInfo(
+        number=number,
+        title=release_cut.BUMP_TITLE.format(released=version, next=upcoming),
+        state=state,
+        is_draft=is_draft,
+        head_ref_name=f"release/start-{upcoming}",
+        head_sha=head,
+        base_ref_name="main",
+        is_cross_repository=False,
+    )
+
+
+def _qstatus(
+    head: str,
+    *,
+    state: str = "OPEN",
+    merged: bool = False,
+    in_queue: bool = False,
+    queue_enabled: bool | None = True,
+    merge_state: str = "CLEAN",
+) -> release_advance.QueueStatus:
+    return release_advance.QueueStatus(
+        state=state,
+        merged=merged,
+        head_sha=head,
+        is_in_merge_queue=in_queue,
+        is_merge_queue_enabled=queue_enabled,
+        merge_state_status=merge_state,
+    )
+
+
+def test_replay_release_0_1_133_matches_manual_order_with_one_ready_message(tmp_path: Path) -> None:
+    """Defect class: out-of-order steps, duplicate mutations, or missing digests during a full 0.1.133 replay."""
+    state_dir = tmp_path / "state"
+    task_root = tmp_path / "tasks"
+    env = {release_advance.CONFIG_ENV: str(tmp_path / "missing-config.json")}
+    rel = _make_release(
+        "0.1.133", commit=REL_133_COMMIT, wheel=REL_133_WHEEL, sdist=REL_133_SDIST, sums=REL_133_SUMS,
+    )
+    ports = ReplayPorts(task_root=task_root, release=rel, installed="0.1.132")
+    adopt_branch = "release/lu-machinery-0.1.133"
+    post_branch = "release/start-0.1.134"
+    ports.prs[(PRODUCT_REPO, adopt_branch)] = [_adopt_pr("0.1.133", 14037, REL_133_ADOPT_HEAD)]
+    ports.qstatus[(PRODUCT_REPO, 14037)] = _qstatus(REL_133_ADOPT_HEAD)
+    ports.rollups[(PRODUCT_REPO, 14037)] = _pending_rollup(REL_133_ADOPT_HEAD)
+
+    # 1. Adopt review still running -> waiting, no post-release started, no message.
+    running_adopt = _write_review_task(
+        task_root, task_id="relrev-public-pr14037-fc7ed23c", repository=PRODUCT_REPO,
+        pr_number=14037, branch=adopt_branch, head=REL_133_ADOPT_HEAD, status="running",
+    )
+    ports.runs[(PRODUCT_REPO, 14037, adopt_branch)] = [running_adopt]
+    r1 = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r1.status, r1.step) == ("waiting", "adopt_review")
+    assert ports.events == []
+
+    # 2. Adopt review settles -> records verdict via record_cf_verdict.
+    done_adopt = _write_review_task(
+        task_root, task_id="relrev-public-pr14037-fc7ed23c", repository=PRODUCT_REPO,
+        pr_number=14037, branch=adopt_branch, head=REL_133_ADOPT_HEAD, status="done",
+    )
+    ports.runs[(PRODUCT_REPO, 14037, adopt_branch)] = [done_adopt]
+    r2 = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r2.status, r2.step) == ("advanced", "adopt_record_review")
+
+    # 3. CI still pending on adopt PR -> waits, does not queue.
+    r3 = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r3.status, r3.step) == ("waiting", "adopt_ci")
+
+    # 4. CI turns green on adopt PR -> queues adopt PR with --match-head and --expect-queue=true.
+    ports.rollups[(PRODUCT_REPO, 14037)] = _green_rollup(REL_133_ADOPT_HEAD)
+    r4 = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r4.status, r4.step) == ("advanced", "adopt_queue")
+
+    # 5. Adopt PR is in merge queue -> waits, does not re-queue or start post-release.
+    r5 = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r5.status, r5.step) == ("waiting", "adopt_merge_queue")
+    assert all(kind != "start_post_release" for kind, _ in ports.events)
+
+    # 6. Adopt PR merges -> starts post-release PR using adopt commit's X-Agent.
+    ports.prs[(PRODUCT_REPO, adopt_branch)] = [_adopt_pr("0.1.133", 14037, REL_133_ADOPT_HEAD, state="MERGED")]
+
+    def _create_post(_x_agent: str) -> None:
+        ports.prs[(MACHINERY_REPO, post_branch)] = [_post_pr("0.1.133", 2899, REL_133_POST_HEAD)]
+        ports.qstatus[(MACHINERY_REPO, 2899)] = _qstatus(REL_133_POST_HEAD)
+        ports.rollups[(MACHINERY_REPO, 2899)] = _green_rollup(REL_133_POST_HEAD)
+        running_post = _write_review_task(
+            task_root, task_id="review-cc28-2899-rebind", repository=MACHINERY_REPO,
+            pr_number=2899, branch=post_branch, head=REL_133_POST_HEAD, status="running",
+        )
+        ports.runs[(MACHINERY_REPO, 2899, post_branch)] = [running_post]
+
+    ports.on_start_post_release = _create_post
+    r6 = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r6.status, r6.step) == ("advanced", "post_release_start")
+
+    # 7. Post-release review still running -> waits, never starts a second post-release PR.
+    r7 = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r7.status, r7.step) == ("waiting", "post_release_review")
+
+    # 8. Post-release review settles -> records verdict.
+    done_post = _write_review_task(
+        task_root, task_id="review-cc28-2899-rebind", repository=MACHINERY_REPO,
+        pr_number=2899, branch=post_branch, head=REL_133_POST_HEAD, status="done",
+    )
+    ports.runs[(MACHINERY_REPO, 2899, post_branch)] = [done_post]
+    r8 = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r8.status, r8.step) == ("advanced", "post_release_record_review")
+
+    # 9. Post-release approved + green CI -> queues post-release PR.
+    r9 = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r9.status, r9.step) == ("advanced", "post_release_queue")
+
+    # 10. Post-release merges -> sends ONE ready-to-install message with version and digests.
+    ports.prs[(MACHINERY_REPO, post_branch)] = [_post_pr("0.1.133", 2899, REL_133_POST_HEAD, state="MERGED")]
+    r10 = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r10.status, r10.step, r10.notified) == ("ready", "ready_to_install", True)
+    assert len(ports.messages) == 1
+    _key, body = ports.messages[0]
+    assert "ready to install lu-machinery 0.1.133" in body
+    assert REL_133_COMMIT in body
+    assert REL_133_WHEEL in body
+    assert REL_133_SDIST in body
+    assert REL_133_SUMS in body
+
+    # 11. Exact order of side effects matches manual release sequence.
+    assert ports.events == [
+        ("record_verdict", ("relrev-public-pr14037-fc7ed23c", 14037, PRODUCT_REPO, REL_133_ADOPT_HEAD)),
+        ("queue_pr", (PRODUCT_REPO, 14037, REL_133_ADOPT_HEAD, True)),
+        ("start_post_release", "claude/claude-opus-5-5"),
+        ("record_verdict", ("review-cc28-2899-rebind", 2899, MACHINERY_REPO, REL_133_POST_HEAD)),
+        ("queue_pr", (MACHINERY_REPO, 2899, REL_133_POST_HEAD, True)),
+        ("notify", ports.messages[0][0]),
+    ]
+
+    # 12. Repeated runs after ready do nothing and send no second message.
+    r11 = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r11.status, r11.step, r11.notified) == ("idle", "already_ready", False)
+    assert len(ports.messages) == 1
+
+
+def test_replay_release_0_1_134_with_preopened_post_release_waits_for_adopt_merge(tmp_path: Path) -> None:
+    """Defect class: touching post-release PR before adopt merges or opening a duplicate PR in 0.1.134 replay."""
+    state_dir = tmp_path / "state"
+    task_root = tmp_path / "tasks"
+    env = {release_advance.CONFIG_ENV: str(tmp_path / "missing-config.json")}
+    rel = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+    )
+    ports = ReplayPorts(task_root=task_root, release=rel, installed="0.1.133")
+    adopt_branch = "release/lu-machinery-0.1.134"
+    post_branch = "release/start-0.1.135"
+
+    # Both PRs already exist (matching how release_cut opened #14041 and #2904 for 0.1.134).
+    ports.prs[(PRODUCT_REPO, adopt_branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD)]
+    ports.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD)
+    ports.rollups[(PRODUCT_REPO, 14041)] = _green_rollup(REL_134_ADOPT_HEAD)
+    ports.runs[(PRODUCT_REPO, 14041, adopt_branch)] = [
+        _write_review_task(
+            task_root, task_id="relrev-public-pr14041-2a662543", repository=PRODUCT_REPO,
+            pr_number=14041, branch=adopt_branch, head=REL_134_ADOPT_HEAD, status="done",
+        )
+    ]
+
+    ports.prs[(MACHINERY_REPO, post_branch)] = [_post_pr("0.1.134", 2904, REL_134_POST_HEAD)]
+    ports.qstatus[(MACHINERY_REPO, 2904)] = _qstatus(REL_134_POST_HEAD)
+    ports.rollups[(MACHINERY_REPO, 2904)] = _green_rollup(REL_134_POST_HEAD)
+    ports.runs[(MACHINERY_REPO, 2904, post_branch)] = [
+        _write_review_task(
+            task_root, task_id="relrev-machinery-pr2904-759fb78f", repository=MACHINERY_REPO,
+            pr_number=2904, branch=post_branch, head=REL_134_POST_HEAD, status="done",
+        )
+    ]
+
+    # Adopt review recorded, then adopt queued; post-release untouched while adopt is not merged.
+    assert release_advance.advance_release(ports, state_dir=state_dir, environ=env).step == "adopt_record_review"
+    assert release_advance.advance_release(ports, state_dir=state_dir, environ=env).step == "adopt_queue"
+    assert release_advance.advance_release(ports, state_dir=state_dir, environ=env).step == "adopt_merge_queue"
+    assert all(ev[1][1] != 2904 for ev in ports.events if ev[0] in ("record_verdict", "queue_pr"))
+
+    # Adopt merges -> advances existing #2904 without calling start_post_release.
+    ports.prs[(PRODUCT_REPO, adopt_branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD, state="MERGED")]
+    assert release_advance.advance_release(ports, state_dir=state_dir, environ=env).step == "post_release_record_review"
+    assert release_advance.advance_release(ports, state_dir=state_dir, environ=env).step == "post_release_queue"
+    ports.prs[(MACHINERY_REPO, post_branch)] = [_post_pr("0.1.134", 2904, REL_134_POST_HEAD, state="MERGED")]
+    ready = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (ready.status, ready.step, ready.notified) == ("ready", "ready_to_install", True)
+    assert all(kind != "start_post_release" for kind, _ in ports.events)
+    assert len(ports.messages) == 1
+    assert REL_134_WHEEL in ports.messages[0][1]
+    assert REL_134_SDIST in ports.messages[0][1]
+    assert REL_134_SUMS in ports.messages[0][1]
+
+
+def test_ac01_stale_head_missing_attestation_and_rejection_stop_with_one_message(tmp_path: Path) -> None:
+    """Defect class: AC-01 violation recording stale/unattested reviews or continuing past rejection."""
+    env = {release_advance.CONFIG_ENV: str(tmp_path / "missing-config.json")}
+    rel = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+    )
+    branch = "release/lu-machinery-0.1.134"
+    stale_sha = "1" * 40
+
+    # Case A: stale review head -> never calls record_verdict, stops once.
+    s_stale = tmp_path / "state-stale"
+    p_stale = ReplayPorts(task_root=tmp_path / "tasks-stale", release=rel)
+    p_stale.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD)]
+    p_stale.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD)
+    p_stale.runs[(PRODUCT_REPO, 14041, branch)] = [
+        _write_review_task(
+            tmp_path / "tasks-stale", task_id="rev-stale", repository=PRODUCT_REPO,
+            pr_number=14041, branch=branch, head=stale_sha, status="done",
+        )
+    ]
+    r_stale = release_advance.advance_release(p_stale, state_dir=s_stale, environ=env)
+    assert r_stale.status == "stopped" and r_stale.notified is True
+    assert "stale review head" in r_stale.detail
+    assert all(kind != "record_verdict" for kind, _ in p_stale.events)
+    assert len(p_stale.messages) == 1
+    # Second tick does not send a second message.
+    r_stale_2 = release_advance.advance_release(p_stale, state_dir=s_stale, environ=env)
+    assert r_stale_2.status == "stopped" and r_stale_2.notified is False
+    assert len(p_stale.messages) == 1
+
+    # Case B: missing result_sha256 attestation -> never calls record_verdict, stops once.
+    s_unatt = tmp_path / "state-unatt"
+    p_unatt = ReplayPorts(task_root=tmp_path / "tasks-unatt", release=rel)
+    p_unatt.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD)]
+    p_unatt.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD)
+    p_unatt.runs[(PRODUCT_REPO, 14041, branch)] = [
+        _write_review_task(
+            tmp_path / "tasks-unatt", task_id="rev-unatt", repository=PRODUCT_REPO,
+            pr_number=14041, branch=branch, head=REL_134_ADOPT_HEAD, status="done", include_digest=False,
+        )
+    ]
+    r_unatt = release_advance.advance_release(p_unatt, state_dir=s_unatt, environ=env)
+    assert r_unatt.status == "stopped" and r_unatt.notified is True
+    assert "result_sha256" in r_unatt.detail
+    assert all(kind != "record_verdict" for kind, _ in p_unatt.events)
+    assert len(p_unatt.messages) == 1
+
+    # Case C: unattested model (unknown family) -> never calls record_verdict, stops once.
+    s_badmod = tmp_path / "state-badmod"
+    p_badmod = ReplayPorts(task_root=tmp_path / "tasks-badmod", release=rel)
+    p_badmod.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD)]
+    p_badmod.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD)
+    p_badmod.runs[(PRODUCT_REPO, 14041, branch)] = [
+        _write_review_task(
+            tmp_path / "tasks-badmod", task_id="rev-badmod", repository=PRODUCT_REPO,
+            pr_number=14041, branch=branch, head=REL_134_ADOPT_HEAD, status="done", model="mystery-model-9",
+        )
+    ]
+    r_badmod = release_advance.advance_release(p_badmod, state_dir=s_badmod, environ=env)
+    assert r_badmod.status == "stopped" and r_badmod.notified is True
+    assert all(kind != "record_verdict" for kind, _ in p_badmod.events)
+    assert len(p_badmod.messages) == 1
+
+    # Case D: unreadable / malformed review reply -> never calls record_verdict, stops once.
+    s_unrd = tmp_path / "state-unrd"
+    p_unrd = ReplayPorts(task_root=tmp_path / "tasks-unrd", release=rel)
+    p_unrd.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD)]
+    p_unrd.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD)
+    p_unrd.runs[(PRODUCT_REPO, 14041, branch)] = [
+        _write_review_task(
+            tmp_path / "tasks-unrd", task_id="rev-unrd", repository=PRODUCT_REPO,
+            pr_number=14041, branch=branch, head=REL_134_ADOPT_HEAD, status="done",
+            reply_override="not valid structured review json",
+        )
+    ]
+    r_unrd = release_advance.advance_release(p_unrd, state_dir=s_unrd, environ=env)
+    assert r_unrd.status == "stopped" and r_unrd.notified is True
+    assert "unreadable or unattested" in r_unrd.detail
+    assert all(kind != "record_verdict" for kind, _ in p_unrd.events)
+    assert len(p_unrd.messages) == 1
+
+    # Case E: settled attested rejection -> records rejection, stops once, never queues.
+    s_rej = tmp_path / "state-rej"
+    p_rej = ReplayPorts(task_root=tmp_path / "tasks-rej", release=rel)
+    p_rej.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD)]
+    p_rej.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD)
+    p_rej.rollups[(PRODUCT_REPO, 14041)] = _green_rollup(REL_134_ADOPT_HEAD)
+    p_rej.runs[(PRODUCT_REPO, 14041, branch)] = [
+        _write_review_task(
+            tmp_path / "tasks-rej", task_id="rev-rej", repository=PRODUCT_REPO,
+            pr_number=14041, branch=branch, head=REL_134_ADOPT_HEAD, status="done", verdict="REQUEST_CHANGES",
+        )
+    ]
+    r_rej = release_advance.advance_release(p_rej, state_dir=s_rej, environ=env)
+    assert r_rej.status == "stopped" and r_rej.notified is True
+    assert "CHANGES_REQUESTED" in r_rej.detail
+    assert any(kind == "record_verdict" for kind, _ in p_rej.events)
+    assert all(kind != "queue_pr" for kind, _ in p_rej.events)
+    assert len(p_rej.messages) == 1
+    assert "stopped on lu-machinery 0.1.134" in p_rej.messages[0][1]
+
+
+def test_ac02_red_check_moved_head_and_queue_ejection_refuse_and_stop_once(tmp_path: Path) -> None:
+    """Defect class: AC-02 violation queueing on red CI, moved head, or re-enqueueing after ejection."""
+    env = {release_advance.CONFIG_ENV: str(tmp_path / "missing-config.json")}
+    rel = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+    )
+    branch = "release/lu-machinery-0.1.134"
+
+    # Case A: approved PR with red CI check -> never queues, stops once.
+    s_red = tmp_path / "state-red"
+    p_red = ReplayPorts(task_root=tmp_path / "tasks-red", release=rel)
+    p_red.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD)]
+    p_red.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD)
+    p_red.comments[(PRODUCT_REPO, 14041)] = [_approved_comment(sha=REL_134_ADOPT_HEAD, task="rev-ok")]
+    p_red.rollups[(PRODUCT_REPO, 14041)] = _failing_rollup(REL_134_ADOPT_HEAD)
+    r_red = release_advance.advance_release(p_red, state_dir=s_red, environ=env)
+    assert (r_red.status, r_red.step, r_red.notified) == ("stopped", "adopt_ci", True)
+    assert "CI Gate" in r_red.detail
+    assert all(kind != "queue_pr" for kind, _ in p_red.events)
+    assert len(p_red.messages) == 1
+
+    # Case B: head moved between ticks -> stops once, never queues.
+    s_moved = tmp_path / "state-moved"
+    p_moved = ReplayPorts(task_root=tmp_path / "tasks-moved", release=rel)
+    p_moved.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD)]
+    p_moved.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD)
+    p_moved.comments[(PRODUCT_REPO, 14041)] = [_approved_comment(sha=REL_134_ADOPT_HEAD, task="rev-ok")]
+    p_moved.rollups[(PRODUCT_REPO, 14041)] = _pending_rollup(REL_134_ADOPT_HEAD)
+    assert release_advance.advance_release(p_moved, state_dir=s_moved, environ=env).status == "waiting"
+
+    moved_sha = "b" * 40
+    p_moved.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, moved_sha)]
+    p_moved.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(moved_sha)
+    p_moved.rollups[(PRODUCT_REPO, 14041)] = _green_rollup(moved_sha)
+    r_moved = release_advance.advance_release(p_moved, state_dir=s_moved, environ=env)
+    assert (r_moved.status, r_moved.step, r_moved.notified) == ("stopped", "adopt_head", True)
+    assert "head moved" in r_moved.detail
+    assert all(kind != "queue_pr" for kind, _ in p_moved.events)
+
+    # Case D: non-gate check green while required CI Gate has not reported yet -> waits, does not halt or queue.
+    s_wait = tmp_path / "state-wait-gate"
+    p_wait = ReplayPorts(task_root=tmp_path / "tasks-wait-gate", release=rel)
+    p_wait.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD)]
+    p_wait.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD, merge_state="BLOCKED")
+    p_wait.comments[(PRODUCT_REPO, 14041)] = [_approved_comment(sha=REL_134_ADOPT_HEAD, task="rev-ok")]
+    p_wait.rollups[(PRODUCT_REPO, 14041)] = {
+        "headRefOid": REL_134_ADOPT_HEAD,
+        "statusCheckRollup": [
+            {
+                "__typename": "CheckRun",
+                "name": "pr-lifecycle",
+                "workflowName": "pr-lifecycle",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "completedAt": "2026-12-17T12:05:00Z",
+            }
+        ],
+    }
+    r_wait = release_advance.advance_release(p_wait, state_dir=s_wait, environ=env)
+    assert (r_wait.status, r_wait.step) == ("waiting", "adopt_ci")
+    assert "CI Gate" in r_wait.detail
+    assert p_wait.events == []
+
+    # Case E: ejected from merge queue -> stops once, never re-enqueues.
+    s_eject = tmp_path / "state-eject"
+    p_eject = ReplayPorts(task_root=tmp_path / "tasks-eject", release=rel)
+    p_eject.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD)]
+    p_eject.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD)
+    p_eject.comments[(PRODUCT_REPO, 14041)] = [_approved_comment(sha=REL_134_ADOPT_HEAD, task="rev-ok")]
+    p_eject.rollups[(PRODUCT_REPO, 14041)] = _green_rollup(REL_134_ADOPT_HEAD)
+    assert release_advance.advance_release(p_eject, state_dir=s_eject, environ=env).step == "adopt_queue"
+
+    # Simulate ejection (no longer in merge queue, still OPEN).
+    p_eject.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD, in_queue=False)
+    r_eject = release_advance.advance_release(p_eject, state_dir=s_eject, environ=env)
+    assert (r_eject.status, r_eject.step, r_eject.notified) == ("stopped", "adopt_merge_queue", True)
+    assert "ejected" in r_eject.detail
+    assert sum(1 for kind, _ in p_eject.events if kind == "queue_pr") == 1
+
+
+def test_ac04_concurrency_lock_and_crash_restart_prevent_duplicate_pr_review_or_message(tmp_path: Path) -> None:
+    """Defect class: AC-04 violation from concurrent runs or restarts creating duplicate PRs, reviews, or messages."""
+    state_dir = tmp_path / "state"
+    env = {release_advance.CONFIG_ENV: str(tmp_path / "missing-config.json")}
+    rel = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+    )
+    branch = "release/lu-machinery-0.1.134"
+    ports = ReplayPorts(task_root=tmp_path / "tasks", release=rel)
+    ports.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD)]
+    ports.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD)
+
+    # 1. Held release-advance.lock makes a concurrent run return busy with zero mutations.
+    state_dir.mkdir(mode=0o700)
+    lock_file = state_dir / "release-advance.lock"
+    with lock_file.open("wb") as held:
+        lock_file.chmod(0o600)
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        busy = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+        assert (busy.status, busy.step) == ("busy", "lock")
+        assert ports.events == []
+        fcntl.flock(held, fcntl.LOCK_UN)
+
+    # 2. Active release_cut lock returns busy with zero mutations.
+    ports.cut_busy = True
+    busy_cut = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (busy_cut.status, busy_cut.step) == ("busy", "release_cut_lock")
+    assert ports.events == []
+    ports.cut_busy = False
+
+    # 3. Missing review dispatches ONCE; restart before task appears refuses instead of dispatching a second review.
+    r_disp = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r_disp.status, r_disp.step) == ("advanced", "adopt_dispatch_review")
+    r_dup_rev = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert r_dup_rev.status == "stopped"
+    assert sum(1 for kind, _ in ports.events if kind == "dispatch_review") == 1
+
+    # 4. Restart after post-release start crash (no PR created) never starts a second post-release PR.
+    state_dir_2 = tmp_path / "state-post"
+    ports_2 = ReplayPorts(task_root=tmp_path / "tasks-post", release=rel)
+    ports_2.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD, state="MERGED")]
+    # First call starts post-release, but simulate crash where no PR appeared on GitHub.
+    r_start = release_advance.advance_release(ports_2, state_dir=state_dir_2, environ=env)
+    assert (r_start.status, r_start.step) == ("advanced", "post_release_start")
+    r_retry = release_advance.advance_release(ports_2, state_dir=state_dir_2, environ=env)
+    assert (r_retry.status, r_retry.step) == ("stopped", "post_release_start")
+    assert sum(1 for kind, _ in ports_2.events if kind == "start_post_release") == 1
+
+    # 5. Transient Fleet Comms failure on stop retries ONLY notification without redoing mutations.
+    state_dir_3 = tmp_path / "state-notify"
+    ports_3 = ReplayPorts(task_root=tmp_path / "tasks-notify", release=rel)
+    ports_3.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD, is_draft=True)]
+    ports_3.fail_notify = True
+    r_fail_n = release_advance.advance_release(ports_3, state_dir=state_dir_3, environ=env)
+    assert (r_fail_n.status, r_fail_n.notified) == ("stopped", False)
+    assert ports_3.messages == []
+    ports_3.fail_notify = False
+    r_ok_n = release_advance.advance_release(ports_3, state_dir=state_dir_3, environ=env)
+    assert (r_ok_n.status, r_ok_n.notified) == ("stopped", True)
+    assert len(ports_3.messages) == 1
+    r_again = release_advance.advance_release(ports_3, state_dir=state_dir_3, environ=env)
+    assert (r_again.status, r_again.notified) == ("stopped", False)
+    assert len(ports_3.messages) == 1
+
+
+def test_ac05_kill_switch_disables_next_run_and_malformed_config_fails_closed(tmp_path: Path) -> None:
+    """Defect class: AC-05 kill switch ignored or malformed config silently defaulting to enabled."""
+    cfg = tmp_path / "release_advance.json"
+    cfg.write_text(json.dumps({"enabled": False}), encoding="utf-8")
+    env = {release_advance.CONFIG_ENV: str(cfg)}
+
+    rel = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+    )
+    ports = ReplayPorts(task_root=tmp_path / "tasks", release=rel)
+    report = release_advance.advance_release(ports, state_dir=tmp_path / "state", environ=env)
+    assert (report.status, report.step) == ("disabled", "disabled")
+    assert ports.events == []
+
+    # Non-boolean enabled fails closed.
+    cfg.write_text(json.dumps({"enabled": "false"}), encoding="utf-8")
+    with pytest.raises(release_advance.AdvanceConfigError):
+        release_advance.advance_release(ports, state_dir=tmp_path / "state", environ=env)
+
+    # Unknown keys fail closed.
+    cfg.write_text(json.dumps({"enabled": True, "bogus": 1}), encoding="utf-8")
+    with pytest.raises(release_advance.AdvanceConfigError):
+        release_advance.advance_release(ports, state_dir=tmp_path / "state", environ=env)
+
+
+def test_already_installed_and_mismatched_release_digests_behave_safely(tmp_path: Path) -> None:
+    """Defect class: notifying ready for an already-installed release or shipping mismatched asset digests."""
+    env = {release_advance.CONFIG_ENV: str(tmp_path / "missing-config.json")}
+    rel_ok = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+    )
+    ports_inst = ReplayPorts(task_root=tmp_path / "tasks-inst", release=rel_ok, installed="0.1.134")
+    r_inst = release_advance.advance_release(ports_inst, state_dir=tmp_path / "state-inst", environ=env)
+    assert (r_inst.status, r_inst.step) == ("idle", "already_installed")
+    assert ports_inst.messages == []
+
+    # Mismatched wheel digest between release asset and release notes -> stops once, never says ready.
+    rel_bad = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+        notes_wheel_override="0" * 64,
+    )
+    ports_bad = ReplayPorts(task_root=tmp_path / "tasks-bad", release=rel_bad, installed="0.1.133")
+    ports_bad.prs[(PRODUCT_REPO, "release/lu-machinery-0.1.134")] = [
+        _adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD, state="MERGED")
+    ]
+    ports_bad.prs[(MACHINERY_REPO, "release/start-0.1.135")] = [
+        _post_pr("0.1.134", 2904, REL_134_POST_HEAD, state="MERGED")
+    ]
+    r_bad = release_advance.advance_release(ports_bad, state_dir=tmp_path / "state-bad", environ=env)
+    assert (r_bad.status, r_bad.step, r_bad.notified) == ("stopped", "ready_to_install", True)
+    assert "does not match" in r_bad.detail
+    assert len(ports_bad.messages) == 1
+    assert "stopped on lu-machinery 0.1.134" in ports_bad.messages[0][1]
+
+
+def test_live_ports_invoke_existing_recorder_publisher_post_release_and_comms_from_public_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: wrong cwd or wrong flags passed to record_cf_verdict, publish pr-merge, or post-release."""
+    primary = tmp_path / "public-checkout"
+    primary.mkdir()
+    machinery_checkout = tmp_path / "machinery-checkout"
+    machinery_checkout.mkdir()
+    task_root = tmp_path / "tasks"
+    branch = "release/lu-machinery-0.1.134"
+    run = _write_review_task(
+        task_root, task_id="relrev-public-pr14041-2a662543", repository=PRODUCT_REPO,
+        pr_number=14041, branch=branch, head=REL_134_ADOPT_HEAD, status="done",
+    )
+    runtime_py = tmp_path / "venv" / "bin" / "python"
+    ports = release_advance.LiveAdvancePorts(
+        machinery_repo=MACHINERY_REPO,
+        product_repo=PRODUCT_REPO,
+        machinery_checkout=machinery_checkout,
+        primary=primary,
+        runtime_python=runtime_py,
+        task_root=task_root,
+        alert=True,
+    )
+
+    calls: list[tuple[list[str], Path | None, str | None]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append((cmd, kwargs.get("cwd"), kwargs.get("input")))
+        if "lu_machinery.review.record_cf_verdict" in cmd:
+            out = json.dumps({
+                "task": run.task_id, "pr": 14041, "head": REL_134_ADOPT_HEAD,
+                "review_mode": "cross_family", "comment": "posted", "status": "posted",
+                "publication_marker": "stored", "verdict": "APPROVED",
+            })
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    receipt = ports.record_verdict(
+        run.task_id, run.record["run_nonce"], 14041, PRODUCT_REPO,
+        REL_134_ADOPT_HEAD, branch, run.record["result_sha256"],
+    )
+    assert receipt["verdict"] == "APPROVED"
+    ports.queue_pr(PRODUCT_REPO, 14041, REL_134_ADOPT_HEAD, expect_queue=True)
+    ports.start_post_release("claude/claude-opus-5-5")
+    ports.notify("release-advance: ready to install lu-machinery 0.1.134", "key-1")
+
+    assert calls[0][0] == [
+        str(runtime_py), "-I", "-m", "lu_machinery.review.record_cf_verdict",
+        "--task-id", run.task_id, "--pr", "14041", "--review-mode", "cross_family",
+    ]
+    assert calls[0][1] == primary
+    assert calls[1][0] == [
+        str(runtime_py), "-I", "-m", "lu_machinery.publish",
+        "pr-merge", "--repo", PRODUCT_REPO, "--number", "14041",
+        "--match-head", REL_134_ADOPT_HEAD, "--expect-queue", "true",
+    ]
+    assert calls[1][1] == primary
+    assert calls[2][0] == [
+        str(runtime_py), "-I", "-m", "lu_machinery.release_cut",
+        "post-release", "--x-agent", "claude/claude-opus-5-5", "--no-alert",
+    ]
+    assert calls[2][1] == primary
+    assert calls[3][0] == [
+        str(runtime_py), "-I", "-m", "lu_machinery.fleet_comms",
+        "channel", "publish", "cto", "-",
+        "--sender", "release-advance", "--source", "release",
+        "--recipient", "claude-cto", "--idempotency-key", "key-1",
+    ]
+    assert calls[3][2] == "release-advance: ready to install lu-machinery 0.1.134"
+
+
+def test_reconcile_service_unit_wires_release_cut_advance_and_cli_respects_worker_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: missing systemd timer wiring or release_cut advance CLI regression."""
+    unit = Path(__file__).resolve().parents[1] / "packaging" / "systemd" / "learn-ukrainian-reconcile.service"
+    lines = unit.read_text(encoding="utf-8").splitlines()
+    assert "ExecStartPost=-@REPO_ROOT@/.venv/bin/python -I -m lu_machinery.release_cut advance" in lines
+
+    # Refuses running inside a dispatched worker.
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "worker-task")
+    assert release_cut.main(["advance"]) == 2
+    assert "outside a dispatched worker" in capsys.readouterr().err
+
+    # Disabled setting exits 0 cleanly through release_cut advance CLI.
+    monkeypatch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", raising=False)
+    cfg = tmp_path / "release_advance.json"
+    cfg.write_text(json.dumps({"enabled": False}), encoding="utf-8")
+    monkeypatch.setenv(release_advance.CONFIG_ENV, str(cfg))
+    assert release_cut.main(["advance", "--json"]) == 0
+    out = capsys.readouterr().out
+    assert "status=disabled" in out
+
+
+def test_live_ports_list_review_runs_reads_real_task_store_records(tmp_path: Path) -> None:
+    """Defect class: LiveAdvancePorts.list_review_runs failing to load real review records from task_root."""
+    task_root = tmp_path / "tasks"
+    branch = "release/lu-machinery-0.1.134"
+    _write_review_task(
+        task_root, task_id="relrev-public-pr14041-2a662543", repository=PRODUCT_REPO,
+        pr_number=14041, branch=branch, head=REL_134_ADOPT_HEAD, status="done",
+    )
+    ports = release_advance.LiveAdvancePorts(
+        machinery_repo=MACHINERY_REPO,
+        product_repo=PRODUCT_REPO,
+        machinery_checkout=tmp_path,
+        primary=tmp_path,
+        runtime_python=tmp_path / "venv" / "bin" / "python",
+        task_root=task_root,
+        alert=False,
+    )
+    runs = ports.list_review_runs(PRODUCT_REPO, 14041, branch)
+    assert len(runs) == 1
+    assert runs[0].task_id == "relrev-public-pr14041-2a662543"
+    assert runs[0].reply is not None
+    assert REL_134_ADOPT_HEAD in runs[0].reply

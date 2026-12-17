@@ -1,0 +1,1628 @@
+"""Advance the newest cut lu-machinery release through review, merge queue, and follow-up.
+
+One invocation inspects the newest promoted release and performs at most one due step:
+- record a settled, attested review of the exact present PR head through ``record_cf_verdict``;
+- queue an approved, green PR through ``lu_machinery.publish pr-merge --match-head --expect-queue``;
+- start ``release_cut post-release`` once the product adoption PR is merged;
+- notify ``claude-cto`` once when both release PRs are merged ("ready to install") or when
+  advancement stops on a blocking condition ("stopped").
+
+Every gate calls the existing machinery implementation rather than copying gate logic.
+Any ambiguity, moved head, rejected or unreadable review, red check, or queue ejection stops
+advancement for that release version and sends one message.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import importlib.metadata
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import sys
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from lu_machinery import release_cut, state_paths
+from lu_machinery.common import github_client, json_depth, user_config
+from lu_machinery.common.git_credentials import SelectorError, active_slug
+from lu_machinery.common.repo_root import configured_state_root, primary_root, project_interpreter
+from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
+from lu_machinery.common.safe_unit_install import InstallError, open_unit_dir
+from lu_machinery.dispatcher import store as task_store
+from lu_machinery.dispatcher.git import resolve_repo
+from lu_machinery.orchestration.fleet_repos import same_repository
+from lu_machinery.orchestration.integration_sweep import (
+    REJECTED,
+    REQUIRED_CHECKS,
+    GitHubAdapter,
+    SweepError,
+    lookup_verdict,
+)
+from lu_machinery.orchestration.task_record_store import read_task_record, task_archive_lock
+from lu_machinery.publish.merge_guard import bound_rollup_judgment
+from lu_machinery.review import record_cf_verdict
+from lu_machinery.review.language_lane import is_ukrainian_review
+from lu_machinery.review.review_lineage import (
+    UNATTESTED_FAMILIES,
+    LineageRefused,
+    ReviewRun,
+    lineage_runs,
+    review_records,
+)
+
+STATE_SCHEMA = "release-advance-state.v1"
+CONFIG_FILE_NAME = "release_advance.json"
+CONFIG_ENV = "LU_RELEASE_ADVANCE_CONFIG"
+STATE_DIR_ENV = "LU_RELEASE_ADVANCE_STATE_DIR"
+ALERT_SENDER = "release-advance"
+ALERT_SOURCE = "release"
+ALERT_RECIPIENT = release_cut.ALERT_RECIPIENT
+HOLD_LABELS = frozenset({"needs-operator-go", "hold", "do-not-merge", "blocked"})
+HOLD_TITLE_RE = re.compile(r"\[(?:needs operator go|hold)\]", re.IGNORECASE)
+
+_CONFIG_MAX_BYTES = 64 * 1024
+_STATE_MAX_BYTES = 2 * 1024 * 1024
+_JSON_MAX_DEPTH = 64
+_TAG_VERSION_RE = re.compile(r"^v((?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2})$")
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
+_COMMIT_LINE_RE = re.compile(r"(?m)^- Commit: `([0-9a-f]{40})`\s*$")
+_IDENTITY_LINE_RE = re.compile(r"(?m)^([0-9a-f]{64})  (\S+)\s*$")
+_X_AGENT_TRAILER_RE = re.compile(r"(?m)^X-Agent:\s*(\S+)\s*$")
+_ALLOWED_CONFIG_KEYS = frozenset({"enabled", "x_agent"})
+_ACTIVE_REVIEW_STATUSES = frozenset({"spawning", "running"})
+_SUPPORTED_TIERS = frozenset({"trivial", "low", "medium", "high", "critical"})
+_READY_MERGE_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
+_REQUIRED_ENV_CHECK = "LEARN_UKRAINIAN_DISPATCH_TASK_ID"
+
+
+class AdvanceError(RuntimeError):
+    """Base error for release advancement."""
+
+
+class AdvanceConfigError(AdvanceError):
+    """Configuration file is unreadable or invalid (fail closed)."""
+
+
+class AdvanceStateError(AdvanceError):
+    """Durable advancement state or lock failed safety/integrity checks."""
+
+
+class AdvanceProbeError(AdvanceError):
+    """Transient or environmental read error; caller should retry on the next tick."""
+
+
+class AdvanceStopError(AdvanceError):
+    """Blocking release condition: halt this version and notify the seat once."""
+
+    def __init__(self, step: str, reason: str) -> None:
+        super().__init__(f"{step}: {reason}")
+        self.step = step
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class AdvanceSettings:
+    enabled: bool = True
+    x_agent: str | None = None
+
+
+@dataclass(frozen=True)
+class ReleaseAsset:
+    name: str
+    digest: str
+    state: str = "uploaded"
+
+
+@dataclass(frozen=True)
+class ReleaseInfo:
+    version: str
+    tag: str
+    is_prerelease: bool
+    is_draft: bool
+    body: str
+    assets: tuple[ReleaseAsset, ...]
+
+
+@dataclass(frozen=True)
+class ReleaseDigests:
+    version: str
+    commit_sha: str | None
+    wheel_sha256: str
+    sdist_sha256: str
+    sums_sha256: str
+
+
+@dataclass(frozen=True)
+class PullRequestInfo:
+    number: int
+    title: str
+    state: str
+    is_draft: bool
+    head_ref_name: str
+    head_sha: str
+    base_ref_name: str
+    is_cross_repository: bool
+    labels: tuple[str, ...] = ()
+    url: str = ""
+    commit_bodies: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class QueueStatus:
+    state: str
+    merged: bool
+    head_sha: str
+    is_in_merge_queue: bool
+    is_merge_queue_enabled: bool | None
+    merge_state_status: str
+
+
+@dataclass(frozen=True)
+class AdvanceReport:
+    status: str  # disabled | busy | idle | waiting | advanced | ready | stopped
+    step: str
+    detail: str
+    version: str | None = None
+    notified: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def summary_line(self) -> str:
+        ver = f" version={self.version}" if self.version else ""
+        note = " notified=true" if self.notified else ""
+        return f"release-advance: status={self.status} step={self.step}{ver}{note} detail={self.detail}"
+
+
+class AdvancePorts(Protocol):
+    """External reads and existing-tool mutations needed to advance one cut release."""
+
+    machinery_repo: str
+    product_repo: str
+
+    def release_cut_busy(self) -> bool: ...
+    def installed_version(self) -> str | None: ...
+    def latest_release(self, machinery_repo: str) -> ReleaseInfo | None: ...
+    def list_prs(self, repository: str, branch: str) -> list[PullRequestInfo]: ...
+    def queue_status(self, repository: str, pr_number: int, branch: str) -> QueueStatus: ...
+    def review_tier(self, repository: str, pr_number: int) -> str: ...
+    def pr_comments(self, repository: str, pr_number: int) -> tuple[str, list[dict[str, Any]]]: ...
+    def list_review_runs(self, repository: str, pr_number: int, branch: str) -> list[ReviewRun]: ...
+    def dispatch_review(self, fleet_repo: str, pr_number: int, kind: str) -> None: ...
+    def record_verdict(
+        self,
+        task_id: str,
+        run_nonce: str | None,
+        pr_number: int,
+        repository: str,
+        head_sha: str,
+        branch: str,
+        result_sha256: str | None,
+    ) -> dict[str, Any]: ...
+    def pr_checks_rollup(
+        self, repository: str, pr_number: int
+    ) -> tuple[dict[str, Any], Callable[[str], object]]: ...
+    def queue_pr(self, repository: str, pr_number: int, head_sha: str, *, expect_queue: bool) -> None: ...
+    def start_post_release(self, x_agent: str) -> None: ...
+    def notify(self, body: str, idempotency_key: str) -> None: ...
+
+
+def _single_line(text: str, limit: int = 300) -> str:
+    cleaned = " ".join((text or "").split())
+    return cleaned[:limit] if len(cleaned) > limit else cleaned
+
+
+def default_state_dir(environ: Mapping[str, str] | None = None) -> Path:
+    env = os.environ if environ is None else environ
+    if override := env.get(STATE_DIR_ENV):
+        return Path(override)
+    if (root := configured_state_root()) is not None:
+        return state_paths.batch_state_path("release_advance", root=root)
+    base = env.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "learn-ukrainian" / "release-advance"
+
+
+def _require_private(info: os.stat_result) -> None:
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        raise AdvanceStateError("unsafe state path ownership or permissions")
+
+
+def _open_state_dir(state_dir: Path) -> int:
+    try:
+        dir_fd = open_unit_dir(state_dir, create=True, directory_mode=0o700)
+    except InstallError as exc:
+        raise AdvanceStateError(f"unsafe state directory: {exc}") from None
+    if dir_fd is None:
+        raise AdvanceStateError("state directory unavailable")
+    try:
+        _require_private(os.fstat(dir_fd))
+    except Exception:
+        os.close(dir_fd)
+        raise
+    return dir_fd
+
+
+@contextlib.contextmanager
+def _advance_lock(state_dir: Path) -> Iterator[bool]:
+    """Acquire non-blocking exclusive lock for release_advance; yields False if busy."""
+    dir_fd = _open_state_dir(state_dir)
+    try:
+        lock_fd = safe_open_below(dir_fd, "release-advance.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    except UnsafeEntryError as exc:
+        raise AdvanceStateError(f"unsafe lock file: {exc}") from None
+    finally:
+        os.close(dir_fd)
+    with os.fdopen(lock_fd, "r+b") as handle:
+        _require_private(os.fstat(handle.fileno()))
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _read_bounded_regular_file(path: Path, *, max_bytes: int, error_cls: type[AdvanceError]) -> bytes:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise error_cls(f"cannot open {path.name}: {exc}") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise error_cls(f"{path.name} is not a regular file")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise error_cls(f"{path.name} exceeds {max_bytes} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def load_settings(environ: Mapping[str, str] | None = None) -> AdvanceSettings:
+    """Read the release-advance kill-switch setting; absent means enabled, malformed fails closed."""
+    env = os.environ if environ is None else environ
+    path = user_config.config_file(env, CONFIG_ENV, CONFIG_FILE_NAME)
+    if path is None:
+        return AdvanceSettings(enabled=True)
+    try:
+        raw = _read_bounded_regular_file(path, max_bytes=_CONFIG_MAX_BYTES, error_cls=AdvanceConfigError)
+    except FileNotFoundError:
+        moved = user_config.moved_entry(path, CONFIG_FILE_NAME, env)
+        if moved is not None:
+            try:
+                raw = _read_bounded_regular_file(moved, max_bytes=_CONFIG_MAX_BYTES, error_cls=AdvanceConfigError)
+            except FileNotFoundError:
+                return AdvanceSettings(enabled=True)
+        else:
+            return AdvanceSettings(enabled=True)
+    try:
+        data = json_depth.loads(raw.decode("utf-8"), max_depth=16)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise AdvanceConfigError(f"invalid JSON in {CONFIG_FILE_NAME}: {exc}") from None
+    if not isinstance(data, dict):
+        raise AdvanceConfigError(f"{CONFIG_FILE_NAME} must contain a JSON object")
+    unknown = set(data) - _ALLOWED_CONFIG_KEYS
+    if unknown:
+        raise AdvanceConfigError(f"unknown key(s) in {CONFIG_FILE_NAME}: {', '.join(sorted(unknown))}")
+    enabled = data.get("enabled", True)
+    if type(enabled) is not bool:
+        raise AdvanceConfigError(f"{CONFIG_FILE_NAME} 'enabled' must be a boolean")
+    x_agent_raw = data.get("x_agent")
+    if x_agent_raw is not None and (
+        not isinstance(x_agent_raw, str) or not release_cut._X_AGENT.fullmatch(x_agent_raw)
+    ):
+        raise AdvanceConfigError(f"{CONFIG_FILE_NAME} 'x_agent' must match <agent>/<task-or-seat>")
+    return AdvanceSettings(enabled=enabled, x_agent=x_agent_raw)
+
+
+def _load_state(state_dir: Path) -> dict[str, Any]:
+    dir_fd = _open_state_dir(state_dir)
+    try:
+        try:
+            fd = safe_open_below(dir_fd, "state.json", os.O_RDONLY)
+        except FileNotFoundError:
+            return {"schema": STATE_SCHEMA, "releases": {}}
+        except UnsafeEntryError as exc:
+            raise AdvanceStateError(f"unsafe state file: {exc}") from None
+        try:
+            info = os.fstat(fd)
+            _require_private(info)
+            if not stat.S_ISREG(info.st_mode):
+                raise AdvanceStateError("state.json is not a regular file")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _STATE_MAX_BYTES:
+                    raise AdvanceStateError("state.json exceeds maximum size")
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+    try:
+        parsed = json_depth.loads(raw.decode("utf-8"), max_depth=_JSON_MAX_DEPTH)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise AdvanceStateError(f"corrupt state.json: {exc}") from None
+    if (
+        not isinstance(parsed, dict)
+        or parsed.get("schema") != STATE_SCHEMA
+        or not isinstance(parsed.get("releases"), dict)
+    ):
+        raise AdvanceStateError("state.json has invalid schema")
+    return parsed
+
+
+def _save_state(state_dir: Path, state: Mapping[str, Any]) -> None:
+    payload = (json.dumps(state, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    tmp_name = f".state.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    dir_fd = _open_state_dir(state_dir)
+    try:
+        try:
+            fd = safe_open_below(dir_fd, tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except UnsafeEntryError as exc:
+            raise AdvanceStateError(f"unsafe temp state file: {exc}") from None
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, "state.json", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            raise
+    finally:
+        os.close(dir_fd)
+
+
+def _release_state_entry(state: dict[str, Any], version: str) -> dict[str, Any]:
+    releases = state.setdefault("releases", {})
+    entry = releases.get(version)
+    if not isinstance(entry, dict):
+        entry = {
+            "version": version,
+            "adopt": {},
+            "post_release": {},
+            "ready_notified": False,
+            "halted": None,
+        }
+        releases[version] = entry
+    entry.setdefault("adopt", {})
+    entry.setdefault("post_release", {})
+    entry.setdefault("ready_notified", False)
+    entry.setdefault("halted", None)
+    return entry
+
+
+def extract_release_digests(release: ReleaseInfo) -> ReleaseDigests:
+    """Verify wheel, sdist, and SHA256SUMS digests from release assets and cross-check release notes."""
+    expected = {
+        "wheel": f"lu_machinery-{release.version}-py3-none-any.whl",
+        "sdist": f"lu_machinery-{release.version}.tar.gz",
+        "sums": "SHA256SUMS",
+    }
+    found: dict[str, str] = {}
+    for key, filename in expected.items():
+        matches = [asset for asset in release.assets if asset.name == filename]
+        if len(matches) != 1:
+            raise AdvanceStopError("ready_to_install", f"missing or duplicate release asset {filename}")
+        asset = matches[0]
+        if asset.state != "uploaded":
+            raise AdvanceStopError("ready_to_install", f"release asset {filename} is not uploaded ({asset.state})")
+        if not asset.digest.startswith("sha256:"):
+            raise AdvanceStopError("ready_to_install", f"release asset {filename} lacks sha256 digest")
+        digest = asset.digest.removeprefix("sha256:").lower()
+        if not _SHA64_RE.fullmatch(digest):
+            raise AdvanceStopError("ready_to_install", f"release asset {filename} has invalid sha256 digest")
+        found[key] = digest
+
+    # Cross-check against ## Identity block in release notes when present.
+    _, sep, identity_tail = ("\n" + release.body).rpartition("\n## Identity\n")
+    if sep:
+        noted = {name: digest for digest, name in _IDENTITY_LINE_RE.findall(identity_tail)}
+        for key in ("wheel", "sdist"):
+            filename = expected[key]
+            if filename in noted and noted[filename].lower() != found[key]:
+                raise AdvanceStopError(
+                    "ready_to_install",
+                    f"release notes digest for {filename} does not match uploaded asset digest",
+                )
+
+    commit_match = _COMMIT_LINE_RE.search(release.body)
+    commit_sha = commit_match.group(1) if commit_match else None
+    return ReleaseDigests(
+        version=release.version,
+        commit_sha=commit_sha,
+        wheel_sha256=found["wheel"],
+        sdist_sha256=found["sdist"],
+        sums_sha256=found["sums"],
+    )
+
+
+def _extract_x_agent_from_pr(pr: PullRequestInfo) -> str | None:
+    for body in reversed(pr.commit_bodies):
+        matches = _X_AGENT_TRAILER_RE.findall(body)
+        if matches:
+            candidate = matches[-1].strip()
+            if release_cut._X_AGENT.fullmatch(candidate):
+                return candidate
+    return None
+
+
+def _select_release_pr(
+    prs: Sequence[PullRequestInfo],
+    *,
+    kind: str,
+    branch: str,
+    expected_title: str,
+) -> PullRequestInfo | None:
+    matching = [
+        pr for pr in prs
+        if pr.head_ref_name == branch
+        and pr.title == expected_title
+        and pr.base_ref_name == "main"
+        and pr.is_cross_repository is False
+    ]
+    if not matching:
+        if prs:
+            raise AdvanceStopError(
+                f"{kind}_pr",
+                f"pull request on {branch} does not match expected release title or base",
+            )
+        return None
+    open_prs = [pr for pr in matching if pr.state == "OPEN"]
+    if len(open_prs) > 1:
+        raise AdvanceStopError(f"{kind}_pr", f"multiple open pull requests found for {branch}")
+    if len(open_prs) == 1:
+        return open_prs[0]
+    merged_prs = [pr for pr in matching if pr.state == "MERGED"]
+    if merged_prs:
+        return max(merged_prs, key=lambda pr: pr.number)
+    return max(matching, key=lambda pr: pr.number)
+
+
+def _run_head(record: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    pinned = record.get("pinned_head")
+    base = record.get("worktree_base_sha")
+    pinned_s = pinned.strip().lower() if isinstance(pinned, str) and pinned.strip() else None
+    base_s = base.strip().lower() if isinstance(base, str) and base.strip() else None
+    return pinned_s, base_s
+
+
+def _is_code_review_run(run: ReviewRun) -> bool:
+    record = run.record
+    if record.get("mode") == "workspace-write":
+        return False
+    review_mode = str(record.get("review_mode") or "cross_family")
+    if review_mode not in {"cross_family", "red_team"}:
+        return False
+    return not is_ukrainian_review(record)
+
+
+def _validate_settled_review_run(
+    run: ReviewRun,
+    *,
+    repository: str,
+    pr_number: int,
+    branch: str,
+    head_sha: str,
+) -> tuple[str, str, str]:
+    """Validate one settled review task before recording. Returns ``(model, family, verdict)``."""
+    record = run.record
+    if record.get("status") != "done":
+        raise AdvanceStopError("review", f"review {run.task_id} is not done ({record.get('status')})")
+    if record.get("mode") != "read-only":
+        raise AdvanceStopError("review", f"review {run.task_id} is not read-only")
+    if not same_repository(record.get("repository"), repository):
+        raise AdvanceStopError("review", f"review {run.task_id} repository does not match {repository}")
+    pinned, base = _run_head(record)
+    if pinned != head_sha or base != head_sha:
+        raise AdvanceStopError(
+            "review",
+            f"stale review head for {run.task_id}: expected {head_sha[:12]}",
+        )
+    if record.get("schema_version") == 2:
+        if type(record.get("pr")) is not int or record["pr"] != pr_number:
+            raise AdvanceStopError("review", f"review {run.task_id} PR number does not match #{pr_number}")
+        if record.get("require_review_verdict") is not True:
+            raise AdvanceStopError("review", f"review {run.task_id} missing require_review_verdict")
+        nonce = record.get("run_nonce")
+        if not isinstance(nonce, str) or not nonce.strip():
+            raise AdvanceStopError("review", f"review {run.task_id} missing run_nonce")
+        digest = record.get("result_sha256")
+        if not isinstance(digest, str) or not _SHA64_RE.fullmatch(digest):
+            raise AdvanceStopError("review", f"review {run.task_id} lacks a sealed result_sha256")
+    if not run.reply or not run.reply.strip():
+        raise AdvanceStopError("review", f"review {run.task_id} has an empty reply")
+    try:
+        verdict = record_cf_verdict._task_verdict(dict(record), run.reply)
+    except (record_cf_verdict.RecordError, ValueError, TypeError) as exc:
+        raise AdvanceStopError("review", f"unreadable or unattested review {run.task_id}: {_single_line(str(exc))}") from None
+    if verdict.sha.lower() != head_sha:
+        raise AdvanceStopError(
+            "review",
+            f"stale review SHA for {run.task_id}: attested {verdict.sha[:12]}, PR is {head_sha[:12]}",
+        )
+    if verdict.branch != branch:
+        raise AdvanceStopError("review", f"review {run.task_id} branch {verdict.branch!r} does not match {branch!r}")
+    if verdict.family in UNATTESTED_FAMILIES:
+        raise AdvanceStopError("review", f"review {run.task_id} has unattested family {verdict.family!r}")
+    return verdict.model, verdict.family, verdict.verdict
+
+
+def _ready_message(
+    digests: ReleaseDigests,
+    *,
+    product_repo: str,
+    adopt_pr: int,
+    machinery_repo: str,
+    post_pr: int,
+) -> str:
+    lines = [f"release-advance: ready to install lu-machinery {digests.version}"]
+    if digests.commit_sha:
+        lines.append(f"release commit: {digests.commit_sha}")
+    lines.extend([
+        f"wheel sha256: {digests.wheel_sha256}",
+        f"sdist sha256: {digests.sdist_sha256}",
+        f"sums sha256: {digests.sums_sha256}",
+        f"adopt PR: {product_repo}#{adopt_pr} (merged)",
+        f"post-release PR: {machinery_repo}#{post_pr} (merged)",
+    ])
+    return "\n".join(lines)
+
+
+def _stopped_message(version: str, step: str, reason: str) -> str:
+    return "\n".join([
+        f"release-advance: stopped on lu-machinery {version}",
+        f"step: {step}",
+        f"reason: {_single_line(reason)}",
+    ])
+
+
+def _message_idempotency_key(version: str, kind: str, body: str) -> str:
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+    return f"release-advance-{version}-{kind}-{digest}"
+
+
+def _halt_and_notify(
+    ports: AdvancePorts,
+    state_dir: Path,
+    state: dict[str, Any],
+    rel_state: dict[str, Any],
+    *,
+    version: str,
+    step: str,
+    reason: str,
+) -> AdvanceReport:
+    body = _stopped_message(version, step, reason)
+    key = _message_idempotency_key(version, "stopped", body)
+    rel_state["halted"] = {
+        "step": step,
+        "reason": _single_line(reason),
+        "body": body,
+        "key": key,
+        "notified": False,
+    }
+    _save_state(state_dir, state)
+    notified = False
+    try:
+        ports.notify(body, key)
+        rel_state["halted"]["notified"] = True
+        _save_state(state_dir, state)
+        notified = True
+    except AdvanceError:
+        # Leave halted.notified=False so the next tick retries ONLY the notice without redoing steps.
+        notified = False
+    return AdvanceReport(
+        status="stopped",
+        step=step,
+        detail=_single_line(reason),
+        version=version,
+        notified=notified,
+    )
+
+
+def _advance_pr(
+    ports: AdvancePorts,
+    state_dir: Path,
+    state: dict[str, Any],
+    pr_state: dict[str, Any],
+    *,
+    version: str,
+    kind: str,
+    fleet_repo: str,
+    repository: str,
+    branch: str,
+    pr: PullRequestInfo,
+) -> AdvanceReport | None:
+    """Advance one release PR by at most one step. Returns None when the PR is MERGED."""
+    step_prefix = kind.replace("-", "_")
+    if pr.state == "MERGED":
+        pr_state["pr"] = pr.number
+        if _SHA40_RE.fullmatch(pr.head_sha.lower()):
+            pr_state["head"] = pr.head_sha.lower()
+        return None
+    if pr.state != "OPEN":
+        raise AdvanceStopError(f"{step_prefix}_pr", f"PR {repository}#{pr.number} is {pr.state} without merging")
+    if pr.is_draft:
+        raise AdvanceStopError(f"{step_prefix}_pr", f"PR {repository}#{pr.number} is still a draft")
+    held_labels = sorted(HOLD_LABELS.intersection(label.lower() for label in pr.labels))
+    if held_labels or HOLD_TITLE_RE.search(pr.title):
+        raise AdvanceStopError(f"{step_prefix}_pr", f"PR {repository}#{pr.number} is held")
+
+    head_sha = pr.head_sha.strip().lower()
+    if not _SHA40_RE.fullmatch(head_sha):
+        raise AdvanceStopError(f"{step_prefix}_head", f"PR {repository}#{pr.number} has invalid head SHA")
+    tracked_pr = pr_state.get("pr")
+    if tracked_pr is not None and tracked_pr != pr.number:
+        raise AdvanceStopError(
+            f"{step_prefix}_pr",
+            f"release PR changed from #{tracked_pr} to #{pr.number}",
+        )
+    tracked_head = pr_state.get("head")
+    if isinstance(tracked_head, str) and tracked_head != head_sha:
+        raise AdvanceStopError(
+            f"{step_prefix}_head",
+            f"PR {repository}#{pr.number} head moved from {tracked_head[:12]} to {head_sha[:12]}",
+        )
+    if pr_state.get("pr") != pr.number or pr_state.get("head") != head_sha:
+        pr_state["pr"] = pr.number
+        pr_state["head"] = head_sha
+        _save_state(state_dir, state)
+
+    qstatus = ports.queue_status(repository, pr.number, "main")
+    if qstatus.head_sha.strip().lower() != head_sha:
+        raise AdvanceStopError(
+            f"{step_prefix}_head",
+            f"PR {repository}#{pr.number} head moved during queue check",
+        )
+    if qstatus.merged or qstatus.state == "MERGED":
+        return None
+    if qstatus.state != "OPEN":
+        raise AdvanceStopError(f"{step_prefix}_pr", f"PR {repository}#{pr.number} is {qstatus.state}")
+    if qstatus.is_in_merge_queue:
+        if pr_state.get("queued_head") != head_sha:
+            pr_state["queued_head"] = head_sha
+            _save_state(state_dir, state)
+        return AdvanceReport(
+            status="waiting",
+            step=f"{step_prefix}_merge_queue",
+            detail=f"PR {repository}#{pr.number}@{head_sha[:12]} is in merge queue",
+            version=version,
+        )
+    if pr_state.get("queued_head") == head_sha:
+        raise AdvanceStopError(
+            f"{step_prefix}_merge_queue",
+            f"PR {repository}#{pr.number}@{head_sha[:12]} was ejected from the merge queue",
+        )
+    if type(qstatus.is_merge_queue_enabled) is not bool:
+        raise AdvanceStopError(
+            f"{step_prefix}_queue",
+            f"merge queue mode unknown for {repository}#{pr.number}",
+        )
+
+    tier = ports.review_tier(repository, pr.number)
+    if tier not in _SUPPORTED_TIERS:
+        raise AdvanceStopError(f"{step_prefix}_review", f"unsupported review tier {tier!r} for {repository}#{pr.number}")
+    login, comments = ports.pr_comments(repository, pr.number)
+    verdict = lookup_verdict(comments, head_sha, login, low_tier=(tier == "low"), repository=repository)
+    if verdict.state in REJECTED:
+        raise AdvanceStopError(
+            f"{step_prefix}_review",
+            f"PR {repository}#{pr.number} review rejected ({verdict.state})",
+        )
+    if verdict.state == "unknown":
+        raise AdvanceStopError(
+            f"{step_prefix}_review",
+            f"PR {repository}#{pr.number} has unreadable review verdict ({verdict.reason})",
+        )
+    if verdict.state == "CF-stale":
+        raise AdvanceStopError(
+            f"{step_prefix}_review",
+            f"PR {repository}#{pr.number} has stale review verdict for an earlier head",
+        )
+
+    if verdict.state != "APPROVED" and tier != "trivial":
+        return _advance_pr_review(
+            ports,
+            state_dir,
+            state,
+            pr_state,
+            version=version,
+            kind=kind,
+            step_prefix=step_prefix,
+            fleet_repo=fleet_repo,
+            repository=repository,
+            branch=branch,
+            pr_number=pr.number,
+            head_sha=head_sha,
+        )
+
+    bound, get_json = ports.pr_checks_rollup(repository, pr.number)
+    judged = bound_rollup_judgment(bound, head_sha, repository, get_json)
+    if judged is None:
+        raise AdvanceStopError(
+            f"{step_prefix}_ci",
+            f"CI check state unverifiable or head moved on {repository}#{pr.number}",
+        )
+    failing, pending, count = judged
+    if failing:
+        names = ", ".join(sorted(set(failing)))
+        raise AdvanceStopError(
+            f"{step_prefix}_ci",
+            f"failing CI checks on {repository}#{pr.number}@{head_sha[:12]}: {names}",
+        )
+    if pending or count == 0:
+        detail = (
+            f"CI checks pending on {repository}#{pr.number}@{head_sha[:12]}"
+            if pending
+            else f"waiting for CI checks on {repository}#{pr.number}@{head_sha[:12]}"
+        )
+        return AdvanceReport(status="waiting", step=f"{step_prefix}_ci", detail=detail, version=version)
+
+    raw_rows = bound.get("statusCheckRollup")
+    present_checks = {
+        str(row.get("name") or row.get("context") or "").strip()
+        for row in (raw_rows if isinstance(raw_rows, list) else [])
+        if isinstance(row, dict)
+    }
+    missing_required = [name for name in REQUIRED_CHECKS if name not in present_checks]
+    if missing_required:
+        return AdvanceReport(
+            status="waiting",
+            step=f"{step_prefix}_ci",
+            detail=f"waiting for required check(s) {', '.join(missing_required)} on {repository}#{pr.number}@{head_sha[:12]}",
+            version=version,
+        )
+
+    if qstatus.merge_state_status == "UNKNOWN":
+        return AdvanceReport(
+            status="waiting",
+            step=f"{step_prefix}_ci",
+            detail=f"merge state UNKNOWN on {repository}#{pr.number}@{head_sha[:12]}",
+            version=version,
+        )
+    if qstatus.merge_state_status not in _READY_MERGE_STATES:
+        raise AdvanceStopError(
+            f"{step_prefix}_queue",
+            f"PR {repository}#{pr.number} merge state is {qstatus.merge_state_status}",
+        )
+
+    try:
+        ports.queue_pr(repository, pr.number, head_sha, expect_queue=qstatus.is_merge_queue_enabled)
+    except AdvanceStopError as exc:
+        raise AdvanceStopError(f"{step_prefix}_queue", exc.reason) from None
+    pr_state["queued_head"] = head_sha
+    _save_state(state_dir, state)
+    return AdvanceReport(
+        status="advanced",
+        step=f"{step_prefix}_queue",
+        detail=(
+            f"queued {repository}#{pr.number}@{head_sha[:12]} "
+            f"(expect_queue={'true' if qstatus.is_merge_queue_enabled else 'false'})"
+        ),
+        version=version,
+    )
+
+
+def _advance_pr_review(
+    ports: AdvancePorts,
+    state_dir: Path,
+    state: dict[str, Any],
+    pr_state: dict[str, Any],
+    *,
+    version: str,
+    kind: str,
+    step_prefix: str,
+    fleet_repo: str,
+    repository: str,
+    branch: str,
+    pr_number: int,
+    head_sha: str,
+) -> AdvanceReport:
+    try:
+        raw_runs = ports.list_review_runs(repository, pr_number, branch)
+    except AdvanceStopError as exc:
+        raise AdvanceStopError(f"{step_prefix}_review", exc.reason) from None
+    runs = [run for run in raw_runs if _is_code_review_run(run)]
+    if not runs:
+        if pr_state.get("review_dispatched_head") == head_sha:
+            raise AdvanceStopError(
+                f"{step_prefix}_review",
+                f"review was already dispatched for {repository}#{pr_number}@{head_sha[:12]} but no task record exists",
+            )
+        pr_state["review_dispatched_head"] = head_sha
+        _save_state(state_dir, state)
+        ports.dispatch_review(fleet_repo, pr_number, kind)
+        return AdvanceReport(
+            status="advanced",
+            step=f"{step_prefix}_dispatch_review",
+            detail=f"dispatched review for {repository}#{pr_number}@{head_sha[:12]}",
+            version=version,
+        )
+
+    exact_runs: list[ReviewRun] = []
+    stale_runs: list[ReviewRun] = []
+    for run in runs:
+        pinned, base = _run_head(run.record)
+        if (pinned == head_sha and (base is None or base == head_sha)) or (pinned is None and base == head_sha):
+            exact_runs.append(run)
+        else:
+            stale_runs.append(run)
+
+    if not exact_runs:
+        sample = stale_runs[-1]
+        pinned, base = _run_head(sample.record)
+        observed = pinned or base or "missing"
+        raise AdvanceStopError(
+            f"{step_prefix}_review",
+            f"stale review head: {sample.task_id} targets {observed[:12]}, PR is at {head_sha[:12]}",
+        )
+
+    active = [run for run in exact_runs if run.record.get("status") in _ACTIVE_REVIEW_STATUSES]
+    if active:
+        return AdvanceReport(
+            status="waiting",
+            step=f"{step_prefix}_review",
+            detail=f"review {active[-1].task_id} is {active[-1].record.get('status')}",
+            version=version,
+        )
+
+    done_runs = [run for run in exact_runs if run.record.get("status") == "done"]
+    if not done_runs:
+        sample = exact_runs[-1]
+        raise AdvanceStopError(
+            f"{step_prefix}_review",
+            f"review {sample.task_id} ended with status {sample.record.get('status')!r}",
+        )
+
+    validated: list[tuple[ReviewRun, str, str, str]] = []
+    for run in done_runs:
+        try:
+            model, family, verdict_label = _validate_settled_review_run(
+                run, repository=repository, pr_number=pr_number, branch=branch, head_sha=head_sha,
+            )
+        except AdvanceStopError as exc:
+            raise AdvanceStopError(f"{step_prefix}_review", exc.reason) from None
+        validated.append((run, model, family, verdict_label))
+
+    # If any settled run at this head rejected, record it first so GitHub holds the rejection, then stop.
+    selected_run, model, _family, _verdict_label = next(
+        (item for item in validated if item[3] in REJECTED),
+        validated[-1],
+    )
+    try:
+        receipt = ports.record_verdict(
+            selected_run.task_id,
+            selected_run.record.get("run_nonce") if isinstance(selected_run.record.get("run_nonce"), str) else None,
+            pr_number,
+            repository,
+            head_sha,
+            branch,
+            selected_run.record.get("result_sha256")
+            if isinstance(selected_run.record.get("result_sha256"), str)
+            else None,
+        )
+    except AdvanceStopError as exc:
+        raise AdvanceStopError(f"{step_prefix}_record_review", exc.reason) from None
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get("task") != selected_run.task_id
+        or str(receipt.get("head") or "").lower() != head_sha
+        or type(receipt.get("pr")) is not int
+        or receipt["pr"] != pr_number
+        or receipt.get("review_mode") != "cross_family"
+        or receipt.get("comment") not in ("posted", "existing")
+        or receipt.get("status") != "posted"
+        or receipt.get("publication_marker") != "stored"
+        or receipt.get("verdict") not in ("APPROVED", *REJECTED)
+    ):
+        raise AdvanceStopError(
+            f"{step_prefix}_record_review",
+            f"recorder returned incomplete or mismatched receipt for {selected_run.task_id}",
+        )
+    if receipt["verdict"] != "APPROVED":
+        raise AdvanceStopError(
+            f"{step_prefix}_review",
+            f"PR {repository}#{pr_number} review rejected ({receipt['verdict']}) by {model} ({selected_run.task_id})",
+        )
+    return AdvanceReport(
+        status="advanced",
+        step=f"{step_prefix}_record_review",
+        detail=f"recorded APPROVED review {selected_run.task_id} for {repository}#{pr_number}@{head_sha[:12]}",
+        version=version,
+    )
+
+
+def advance_release(
+    ports: AdvancePorts,
+    *,
+    state_dir: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+    x_agent: str | None = None,
+    resume: bool = False,
+) -> AdvanceReport:
+    """Inspect the newest cut release and perform at most one due step."""
+    settings = load_settings(environ)
+    if not settings.enabled:
+        return AdvanceReport(status="disabled", step="disabled", detail="release_advance disabled by setting")
+
+    resolved_state_dir = state_dir or default_state_dir(environ)
+    with _advance_lock(resolved_state_dir) as acquired:
+        if not acquired:
+            return AdvanceReport(status="busy", step="lock", detail="another release_cut advance run is active")
+        if ports.release_cut_busy():
+            return AdvanceReport(status="busy", step="release_cut_lock", detail="release_cut is running")
+
+        state = _load_state(resolved_state_dir)
+        release = ports.latest_release(ports.machinery_repo)
+        if release is None:
+            return AdvanceReport(status="idle", step="no_release", detail="no published release found")
+        if release.is_prerelease or release.is_draft:
+            return AdvanceReport(
+                status="idle",
+                step="not_promoted",
+                detail=f"release v{release.version} is not a promoted full release",
+                version=release.version,
+            )
+
+        version = release.version
+        if ports.installed_version() == version:
+            return AdvanceReport(
+                status="idle",
+                step="already_installed",
+                detail=f"lu-machinery {version} is already installed",
+                version=version,
+            )
+
+        rel_state = _release_state_entry(state, version)
+        if rel_state.get("ready_notified") is True:
+            return AdvanceReport(
+                status="idle",
+                step="already_ready",
+                detail=f"lu-machinery {version} ready-to-install message already sent",
+                version=version,
+            )
+
+        halted = rel_state.get("halted")
+        if isinstance(halted, dict):
+            if resume:
+                rel_state["halted"] = None
+                _save_state(resolved_state_dir, state)
+            else:
+                notified = False
+                if not halted.get("notified") and isinstance(halted.get("body"), str) and isinstance(halted.get("key"), str):
+                    try:
+                        ports.notify(halted["body"], halted["key"])
+                        halted["notified"] = True
+                        _save_state(resolved_state_dir, state)
+                        notified = True
+                    except AdvanceError:
+                        notified = False
+                return AdvanceReport(
+                    status="stopped",
+                    step=str(halted.get("step") or "stopped"),
+                    detail=str(halted.get("reason") or "stopped"),
+                    version=version,
+                    notified=notified,
+                )
+
+        try:
+            # Stage 1: product adoption PR. Follow-up never starts before adoption is merged.
+            adopt_branch = f"release/lu-machinery-{version}"
+            adopt_title = f"chore(deps): adopt lu-machinery {version}"
+            adopt_prs = ports.list_prs(ports.product_repo, adopt_branch)
+            adopt_pr = _select_release_pr(
+                adopt_prs, kind="adopt", branch=adopt_branch, expected_title=adopt_title,
+            )
+            if adopt_pr is None:
+                raise AdvanceStopError("adopt_pr", f"no adoption PR found on {ports.product_repo} ({adopt_branch})")
+            adopt_result = _advance_pr(
+                ports,
+                resolved_state_dir,
+                state,
+                rel_state["adopt"],
+                version=version,
+                kind="adopt",
+                fleet_repo="public",
+                repository=ports.product_repo,
+                branch=adopt_branch,
+                pr=adopt_pr,
+            )
+            if adopt_result is not None:
+                return adopt_result
+
+            # Stage 2: machinery post-release PR (only after adopt PR is MERGED).
+            upcoming = release_cut.next_version(version)
+            post_branch = f"release/start-{upcoming}"
+            post_title = release_cut.BUMP_TITLE.format(released=version, next=upcoming)
+            post_prs = ports.list_prs(ports.machinery_repo, post_branch)
+            post_pr = _select_release_pr(
+                post_prs, kind="post-release", branch=post_branch, expected_title=post_title,
+            )
+            if post_pr is None:
+                post_state = rel_state["post_release"]
+                if post_state.get("started") is True:
+                    raise AdvanceStopError(
+                        "post_release_start",
+                        f"prior post-release start for {version} left no PR on {post_branch}; inspect before retrying",
+                    )
+                resolved_x_agent = x_agent or settings.x_agent or _extract_x_agent_from_pr(adopt_pr)
+                if not resolved_x_agent or not release_cut._X_AGENT.fullmatch(resolved_x_agent):
+                    raise AdvanceStopError(
+                        "post_release_start",
+                        "missing valid X-Agent trailer to start post-release PR",
+                    )
+                post_state["started"] = True
+                _save_state(resolved_state_dir, state)
+                ports.start_post_release(resolved_x_agent)
+                return AdvanceReport(
+                    status="advanced",
+                    step="post_release_start",
+                    detail=f"started post-release PR for {version} ({post_branch})",
+                    version=version,
+                )
+
+            post_result = _advance_pr(
+                ports,
+                resolved_state_dir,
+                state,
+                rel_state["post_release"],
+                version=version,
+                kind="post-release",
+                fleet_repo="machinery",
+                repository=ports.machinery_repo,
+                branch=post_branch,
+                pr=post_pr,
+            )
+            if post_result is not None:
+                return post_result
+
+            # Stage 3: both adopt and post-release PRs are MERGED -> send one ready-to-install message.
+            digests = extract_release_digests(release)
+            body = _ready_message(
+                digests,
+                product_repo=ports.product_repo,
+                adopt_pr=adopt_pr.number,
+                machinery_repo=ports.machinery_repo,
+                post_pr=post_pr.number,
+            )
+            key = _message_idempotency_key(version, "ready", body)
+            ports.notify(body, key)
+            rel_state["ready_notified"] = True
+            _save_state(resolved_state_dir, state)
+            return AdvanceReport(
+                status="ready",
+                step="ready_to_install",
+                detail=f"ready to install lu-machinery {version}",
+                version=version,
+                notified=True,
+            )
+        except AdvanceStopError as exc:
+            return _halt_and_notify(
+                ports,
+                resolved_state_dir,
+                state,
+                rel_state,
+                version=version,
+                step=exc.step,
+                reason=exc.reason,
+            )
+
+
+class LiveAdvancePorts:
+    """Production implementation backed by the existing release, review, publish, and Fleet CLIs."""
+
+    def __init__(
+        self,
+        *,
+        machinery_repo: str,
+        product_repo: str,
+        machinery_checkout: Path,
+        primary: Path,
+        runtime_python: Path,
+        task_root: Path,
+        alert: bool = True,
+    ) -> None:
+        self.machinery_repo = machinery_repo
+        self.product_repo = product_repo
+        self.machinery_checkout = machinery_checkout
+        self.primary = primary
+        self.runtime_python = runtime_python
+        self.task_root = task_root
+        self.alert = alert
+
+    def _run(
+        self,
+        argv: Sequence[str | Path],
+        *,
+        cwd: Path | None = None,
+        env: Mapping[str, str] | None = None,
+        input_bytes: bytes | None = None,
+        timeout: int = 120,
+    ) -> subprocess.CompletedProcess[str]:
+        cmd = [str(part) for part in argv]
+        try:
+            return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                cmd,
+                cwd=cwd or self.primary,
+                env=dict(env) if env is not None else None,
+                input=input_bytes.decode("utf-8") if input_bytes is not None else None,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise AdvanceProbeError(f"command failed ({cmd[0]}): {_single_line(str(exc))}") from None
+
+    def release_cut_busy(self) -> bool:
+        proc = self._run(
+            ["git", "-C", self.machinery_checkout, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            env=release_cut.sanitized_git_env(),
+            timeout=30,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return False
+        lock_path = Path(proc.stdout.strip()) / "release-cut.lock"
+        if not lock_path.exists():
+            return False
+        try:
+            with lock_path.open("a") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                fcntl.flock(handle, fcntl.LOCK_UN)
+        except OSError:
+            return False
+        return False
+
+    def installed_version(self) -> str | None:
+        try:
+            return importlib.metadata.version("lu-machinery")
+        except importlib.metadata.PackageNotFoundError:
+            return None
+
+    def latest_release(self, machinery_repo: str) -> ReleaseInfo | None:
+        proc = self._run(
+            [
+                "gh", "release", "view", "--repo", machinery_repo,
+                "--json", "tagName,isPrerelease,isDraft,assets,body",
+            ],
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            if "release not found" in (proc.stderr or "").lower():
+                return None
+            raise AdvanceProbeError(f"gh release view failed: {_single_line(proc.stderr or proc.stdout)}")
+        try:
+            data = json_depth.loads(proc.stdout, max_depth=128)
+        except ValueError as exc:
+            raise AdvanceProbeError(f"invalid release JSON: {exc}") from None
+        if not isinstance(data, dict):
+            raise AdvanceProbeError("release payload must be a JSON object")
+        tag = str(data.get("tagName") or "")
+        match = _TAG_VERSION_RE.fullmatch(tag)
+        if match is None:
+            raise AdvanceStopError("release", f"latest release tag {tag!r} is not a semantic version")
+        raw_assets = data.get("assets")
+        if not isinstance(raw_assets, list):
+            raise AdvanceProbeError("release assets field is not a list")
+        assets: list[ReleaseAsset] = []
+        for item in raw_assets:
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                assets.append(
+                    ReleaseAsset(
+                        name=item["name"],
+                        digest=str(item.get("digest") or ""),
+                        state=str(item.get("state") or ""),
+                    )
+                )
+        return ReleaseInfo(
+            version=match.group(1),
+            tag=tag,
+            is_prerelease=bool(data.get("isPrerelease")),
+            is_draft=bool(data.get("isDraft")),
+            body=str(data.get("body") or ""),
+            assets=tuple(assets),
+        )
+
+    def list_prs(self, repository: str, branch: str) -> list[PullRequestInfo]:
+        proc = self._run(
+            [
+                "gh", "pr", "list", "--repo", repository, "--head", branch, "--state", "all",
+                "--json", "number,title,state,isDraft,headRefName,headRefOid,baseRefName,isCrossRepository,labels,url,commits",
+            ],
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            raise AdvanceProbeError(f"gh pr list failed for {repository}: {_single_line(proc.stderr or proc.stdout)}")
+        try:
+            rows = json_depth.loads(proc.stdout, max_depth=256)
+        except ValueError as exc:
+            raise AdvanceProbeError(f"invalid PR list JSON: {exc}") from None
+        if not isinstance(rows, list):
+            raise AdvanceProbeError("PR list payload is not a list")
+        result: list[PullRequestInfo] = []
+        for row in rows:
+            if not isinstance(row, dict) or type(row.get("number")) is not int:
+                continue
+            labels = tuple(
+                str(item["name"])
+                for item in (row.get("labels") or [])
+                if isinstance(item, dict) and isinstance(item.get("name"), str)
+            )
+            commits = tuple(
+                str(item.get("messageBody") or "")
+                for item in (row.get("commits") or [])
+                if isinstance(item, dict)
+            )
+            result.append(
+                PullRequestInfo(
+                    number=row["number"],
+                    title=str(row.get("title") or ""),
+                    state=str(row.get("state") or ""),
+                    is_draft=bool(row.get("isDraft")),
+                    head_ref_name=str(row.get("headRefName") or ""),
+                    head_sha=str(row.get("headRefOid") or ""),
+                    base_ref_name=str(row.get("baseRefName") or ""),
+                    is_cross_repository=bool(row.get("isCrossRepository")),
+                    labels=labels,
+                    url=str(row.get("url") or ""),
+                    commit_bodies=commits,
+                )
+            )
+        return result
+
+    def queue_status(self, repository: str, pr_number: int, branch: str) -> QueueStatus:
+        proc = self._run(
+            [
+                self.runtime_python, "-I", "-m", "lu_machinery.publish",
+                "read", "queue-status", "--repo", repository, "--number", str(pr_number), "--branch", branch,
+            ],
+            cwd=self.primary,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            raise AdvanceProbeError(
+                f"queue-status failed for {repository}#{pr_number}: {_single_line(proc.stderr or proc.stdout)}"
+            )
+        try:
+            doc = github_client.parse_graphql_envelope(proc.stdout)
+            pr = doc["data"]["repository"]["pullRequest"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise AdvanceProbeError(f"unreadable queue-status for {repository}#{pr_number}: {exc}") from None
+        if not isinstance(pr, dict):
+            raise AdvanceProbeError(f"missing pullRequest in queue-status for {repository}#{pr_number}")
+        raw_enabled = pr.get("isMergeQueueEnabled")
+        return QueueStatus(
+            state=str(pr.get("state") or ""),
+            merged=bool(pr.get("merged")),
+            head_sha=str(pr.get("headRefOid") or ""),
+            is_in_merge_queue=bool(pr.get("isInMergeQueue")),
+            is_merge_queue_enabled=raw_enabled if type(raw_enabled) is bool else None,
+            merge_state_status=str(pr.get("mergeStateStatus") or ""),
+        )
+
+    def review_tier(self, repository: str, pr_number: int) -> str:
+        proc = self._run(
+            [
+                self.runtime_python, "-I", "-m", "lu_machinery.review.tiers",
+                "--repository", repository, "--pr", str(pr_number),
+            ],
+            cwd=self.primary,
+            timeout=120,
+        )
+        if proc.returncode != 0:
+            raise AdvanceProbeError(
+                f"review.tiers failed for {repository}#{pr_number}: {_single_line(proc.stderr or proc.stdout)}"
+            )
+        try:
+            data = json_depth.loads(proc.stdout, max_depth=64)
+        except ValueError as exc:
+            raise AdvanceProbeError(f"invalid review.tiers JSON: {exc}") from None
+        if not isinstance(data, dict) or not isinstance(data.get("tier"), str):
+            raise AdvanceProbeError("review.tiers returned malformed payload")
+        return data["tier"].strip()
+
+    def pr_comments(self, repository: str, pr_number: int) -> tuple[str, list[dict[str, Any]]]:
+        try:
+            adapter = GitHubAdapter(self.primary)
+            login = adapter.identity()
+            comments = adapter.comments(repository, pr_number)
+        except (SweepError, OSError, RuntimeError, ValueError) as exc:
+            raise AdvanceProbeError(f"comment lookup failed for {repository}#{pr_number}: {exc}") from None
+        return login, [dict(item) for item in comments]
+
+    def list_review_runs(self, repository: str, pr_number: int, branch: str) -> list[ReviewRun]:
+        if not self.task_root.is_dir():
+            return []
+        try:
+            with task_archive_lock(self.task_root):
+                records = review_records(self.task_root, repository=repository)
+                runs = lineage_runs(
+                    self.task_root,
+                    repository=repository,
+                    number=pr_number,
+                    branch=branch,
+                    records=records,
+                )
+        except (LineageRefused, record_cf_verdict.RecordError, OSError, RuntimeError, ValueError) as exc:
+            raise AdvanceStopError("review", f"review lineage check failed: {_single_line(str(exc))}") from None
+        return list(runs)
+
+    def dispatch_review(self, fleet_repo: str, pr_number: int, kind: str) -> None:
+        proc = self._run(
+            [
+                self.runtime_python, "-I", "-m", "lu_machinery.release_cut",
+                "dispatch-review", "--repo", fleet_repo, "--pr", str(pr_number), "--kind", kind,
+            ],
+            cwd=self.primary,
+            timeout=300,
+        )
+        if proc.returncode != 0:
+            raise AdvanceStopError(
+                f"{kind.replace('-', '_')}_dispatch_review",
+                f"dispatch-review refused: {_single_line(proc.stderr or proc.stdout)}",
+            )
+
+    def record_verdict(
+        self,
+        task_id: str,
+        run_nonce: str | None,
+        pr_number: int,
+        repository: str,
+        head_sha: str,
+        branch: str,
+        result_sha256: str | None,
+    ) -> dict[str, Any]:
+        record_file = self.task_root / f"{task_id}.json"
+        with task_store.task_state_lock(record_file):
+            if run_nonce is not None:
+                try:
+                    live = read_task_record(record_file)
+                except (OSError, ValueError):
+                    live = None
+                if (
+                    not isinstance(live, dict)
+                    or live.get("status") != "done"
+                    or live.get("run_nonce") != run_nonce
+                    or (result_sha256 is not None and live.get("result_sha256") != result_sha256)
+                    or str(live.get("pinned_head") or "").lower() != head_sha
+                    or live.get("review_branch") != branch
+                    or not same_repository(live.get("repository"), repository)
+                ):
+                    raise AdvanceStopError(
+                        "record_review",
+                        f"task {task_id} changed or no longer matches exact review identity under lock",
+                    )
+            proc = self._run(
+                [
+                    self.runtime_python, "-I", "-m", "lu_machinery.review.record_cf_verdict",
+                    "--task-id", task_id, "--pr", str(pr_number), "--review-mode", "cross_family",
+                ],
+                cwd=self.primary,
+                timeout=600,
+            )
+        if proc.returncode != 0:
+            raise AdvanceStopError(
+                "record_review",
+                f"record_cf_verdict refused {task_id}: {_single_line(proc.stderr or proc.stdout)}",
+            )
+        try:
+            receipt = json_depth.loads(proc.stdout, max_depth=128)
+        except ValueError as exc:
+            raise AdvanceStopError("record_review", f"invalid recorder JSON for {task_id}: {exc}") from None
+        if not isinstance(receipt, dict):
+            raise AdvanceStopError("record_review", f"recorder output for {task_id} is not a JSON object")
+        return receipt
+
+    def pr_checks_rollup(
+        self, repository: str, pr_number: int
+    ) -> tuple[dict[str, Any], Callable[[str], object]]:
+        proc = self._run(
+            [
+                "gh", "pr", "view", str(pr_number), "--repo", repository,
+                "--json", "headRefOid,statusCheckRollup",
+            ],
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            raise AdvanceProbeError(
+                f"gh pr view checks failed for {repository}#{pr_number}: {_single_line(proc.stderr or proc.stdout)}"
+            )
+        try:
+            bound = json_depth.loads(proc.stdout, max_depth=256)
+        except ValueError as exc:
+            raise AdvanceProbeError(f"invalid statusCheckRollup JSON: {exc}") from None
+        if not isinstance(bound, dict):
+            raise AdvanceProbeError("statusCheckRollup payload is not a JSON object")
+
+        def get_json(endpoint: str) -> object:
+            api = self._run(["gh", "api", "--method", "GET", endpoint], timeout=60)
+            if api.returncode != 0:
+                return None
+            try:
+                return json_depth.loads(api.stdout, max_depth=256)
+            except ValueError:
+                return None
+
+        return bound, get_json
+
+    def queue_pr(self, repository: str, pr_number: int, head_sha: str, *, expect_queue: bool) -> None:
+        proc = self._run(
+            [
+                self.runtime_python, "-I", "-m", "lu_machinery.publish",
+                "pr-merge", "--repo", repository, "--number", str(pr_number),
+                "--match-head", head_sha, "--expect-queue", "true" if expect_queue else "false",
+            ],
+            cwd=self.primary,
+            timeout=120,
+        )
+        if proc.returncode != 0:
+            raise AdvanceStopError(
+                "queue",
+                f"publish pr-merge refused {repository}#{pr_number}@{head_sha[:12]}: "
+                f"{_single_line(proc.stderr or proc.stdout)}",
+            )
+
+    def start_post_release(self, x_agent: str) -> None:
+        proc = self._run(
+            [
+                self.runtime_python, "-I", "-m", "lu_machinery.release_cut",
+                "post-release", "--x-agent", x_agent, "--no-alert",
+            ],
+            cwd=self.primary,
+            timeout=900,
+        )
+        if proc.returncode != 0:
+            raise AdvanceStopError(
+                "post_release_start",
+                f"release_cut post-release failed: {_single_line(proc.stderr or proc.stdout)}",
+            )
+
+    def notify(self, body: str, idempotency_key: str) -> None:
+        if not self.alert:
+            print(f"alert suppressed (--no-alert): {body.splitlines()[0]}")
+            return
+        proc = self._run(
+            [
+                self.runtime_python, "-I", "-m", "lu_machinery.fleet_comms",
+                "channel", "publish", "cto", "-",
+                "--sender", ALERT_SENDER, "--source", ALERT_SOURCE,
+                "--recipient", ALERT_RECIPIENT, "--idempotency-key", idempotency_key,
+            ],
+            cwd=self.primary,
+            input_bytes=body.encode("utf-8"),
+            timeout=120,
+        )
+        if proc.returncode != 0:
+            raise AdvanceProbeError(
+                f"Fleet Comms publish failed: {_single_line(proc.stderr or proc.stdout)}"
+            )
+
+
+def _build_live_ports(*, alert: bool) -> LiveAdvancePorts:
+    from lu_machinery.common.task_store_paths import tasks_dir
+
+    machinery_checkout, machinery = resolve_repo("machinery")
+    _, product = resolve_repo()
+    try:
+        machinery_repo, _ = active_slug(machinery, key=machinery.get("key"))
+        product_repo, _ = active_slug(product, key=product.get("key"))
+    except (SelectorError, ValueError, OSError) as exc:
+        raise AdvanceProbeError(f"fleet repository selector failed: {exc}") from None
+    bound = release_cut._bound_interpreters()
+    runtime_python = bound[1] if bound is not None else project_interpreter()
+    return LiveAdvancePorts(
+        machinery_repo=machinery_repo,
+        product_repo=product_repo,
+        machinery_checkout=machinery_checkout,
+        primary=primary_root(),
+        runtime_python=runtime_python.absolute(),
+        task_root=tasks_dir(),
+        alert=alert,
+    )
+
+
+def register_subparser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> argparse.ArgumentParser:
+    """Attach the ``advance`` subcommand to ``release_cut``'s CLI parser."""
+    text = "Advance the newest cut release by one due step (record review, queue PR, start post-release, or notify ready)"
+    cmd = subparsers.add_parser(
+        "advance",
+        help=text,
+        description=text + ".\nDisable via ~/.config/machinery/release_advance.json with {\"enabled\": false}.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  .venv/bin/python -I -m lu_machinery.release_cut advance\n"
+            "  .venv/bin/python -I -m lu_machinery.release_cut advance --json\n"
+            "  .venv/bin/python -I -m lu_machinery.release_cut advance --resume\n\n"
+            "Outputs: one summary line on stdout (plus JSON with --json).\n"
+            "Exit codes: 0 idle, waiting, disabled, busy, advanced, or ready; 1 stopped or error; 2 invalid input.\n"
+            "Related: docs/runbooks/release-advance.md."
+        ),
+    )
+    cmd.add_argument(
+        "--x-agent",
+        default=None,
+        help="Optional <agent>/<task-or-seat> trailer used when starting post-release (default: adopt PR trailer)",
+    )
+    cmd.add_argument(
+        "--state-dir",
+        type=Path,
+        default=None,
+        help="State and lock directory (default: release_advance store under the configured state root)",
+    )
+    cmd.add_argument("--json", action="store_true", help="Print JSON report in addition to the summary line")
+    cmd.add_argument("--no-alert", action="store_true", help="Print instead of publishing to claude-cto")
+    cmd.add_argument(
+        "--resume",
+        action="store_true",
+        help="Clear a recorded stop for the newest release after manual repair",
+    )
+    return cmd
+
+
+def run_cli(args: argparse.Namespace) -> int:
+    """Execute ``release_cut advance``."""
+    if os.environ.get(_REQUIRED_ENV_CHECK):
+        print("release_cut advance runs on the host, outside a dispatched worker", file=sys.stderr)
+        return 2
+    x_agent: str | None = args.x_agent
+    if x_agent is not None and not release_cut._X_AGENT.fullmatch(x_agent):
+        print(
+            f"release-advance failed: --x-agent {x_agent!r} must match <agent>/<task-or-seat>",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        settings = load_settings()
+        if not settings.enabled:
+            report = AdvanceReport(status="disabled", step="disabled", detail="release_advance disabled by setting")
+        else:
+            ports = _build_live_ports(alert=not args.no_alert)
+            report = advance_release(
+                ports,
+                state_dir=args.state_dir.expanduser().resolve() if args.state_dir else None,
+                x_agent=x_agent,
+                resume=bool(args.resume),
+            )
+    except (AdvanceError, release_cut.CutError, OSError, ValueError) as exc:
+        print(f"release-advance failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(report.summary_line())
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    return 1 if report.status == "stopped" else 0
