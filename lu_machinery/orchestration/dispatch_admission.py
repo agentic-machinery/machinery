@@ -609,7 +609,7 @@ class AdmissionDecision:
     live_orchestrator_ids: tuple[str, ...] = ()
     orchestrator_cap_refused: bool = False
     release_pause_refused: bool = False
-    # Every live worker of any mode (#2107), and the part of their reserves they do not use yet (#2121).
+    # Every local live worker of any mode (#2107), and the part of their reserves they do not use yet (#2121).
     live_worker_ids: tuple[str, ...] = ()
     pool_pending_bytes: int | None = None
     pool_reserve_class: str | None = None
@@ -626,6 +626,7 @@ class AdmissionDecision:
     pool_reserve_basis: str | None = None
     write_scaler: dict[str, Any] | None = None
     load_defer: LoadDefer | None = None
+    placed_write_workers: int | None = None  # Prechecks do not scan task records.
 
     @property
     def live_write_workers(self) -> int:
@@ -754,6 +755,8 @@ class AdmissionDecision:
     def refusal_line(self) -> str:
         """One line: the failed checks with value and threshold, and how to override."""
         details = "; ".join(self.failures)
+        if self.mode in WRITE_CAPABLE_MODES and self.placed_write_workers is not None:
+            details += f"; {self.live_write_workers} writers here, {self.placed_write_workers} placed elsewhere"
         if not self.meter_refused:
             details = f"{details}; {self.meter_status_clause()}"
         if self.release_pause_refused:
@@ -824,6 +827,7 @@ class AdmissionDecision:
             "force_reason": force_reason,
             "failures": list(self.failures),
             "live_write_workers": self.live_write_workers,
+            "placed_write_workers": self.placed_write_workers,
             "live_workers": len(self.live_worker_ids),
             # A non-write mode is not held to the write-worker cap (#2107).
             "max_live_write_workers": (
@@ -2996,8 +3000,9 @@ class WorkerScan:
     last_meter_launch_age_s: float | None = None
     meter_recently_rate_limited: bool = False
     live_orchestrator_ids: tuple[str, ...] = ()
-    # Every live record of any mode, write workers and orchestrator turns included (#2107).
+    # Every local live record of any mode, write workers and orchestrator turns included (#2107).
     live_workers: tuple[Mapping[str, Any], ...] = ()
+    placed_write_workers: int = 0
 
 
 def _is_orchestrator_turn(state: Mapping[str, Any]) -> bool:
@@ -3589,7 +3594,7 @@ def scan_task_records(
     meter: str | None = None,
     min_interval_s: float = 0.0,
 ) -> WorkerScan:
-    """Live workers of every mode, the write workers among them, and every active record whose owner is gone.
+    """Local workers and writers, writers placed elsewhere, and active records whose owner is gone.
 
     The owner is the worker pid, or for a pid-less worktree reservation or
     admission hold the dispatcher that wrote it (proof per
@@ -3599,6 +3604,7 @@ def scan_task_records(
     alive = pid_alive or process_alive
     clock = now or datetime.now(UTC)
     live: list[str] = []
+    placed_write_workers = 0
     live_workers: list[Mapping[str, Any]] = []
     live_orchestrators: list[str] = []
     dead: list[tuple[Path, dict[str, Any]]] = []
@@ -3639,26 +3645,23 @@ def scan_task_records(
             if is_orphaned_pidless_record(state):
                 dead.append((path, state))
                 continue
-            if pidless_spawning_holds_slot(state, now=clock, task_id=task_id, pid_alive=alive):
-                if not placed:
-                    live_workers.append(state)
-                live_on_meter += on_meter
-                if write_capable:
-                    live.append(task_id)
-                if is_orchestrator:
-                    live_orchestrators.append(task_id)
-            continue
-        worker_live = record_liveness(state) is not False if record_liveness is not None else alive(pid)
-        if worker_live:
-            if not placed:
-                live_workers.append(state)
-            live_on_meter += on_meter
+            if not pidless_spawning_holds_slot(state, now=clock, task_id=task_id, pid_alive=alive):
+                continue
+        else:
+            worker_live = record_liveness(state) is not False if record_liveness is not None else alive(pid)
+            if not worker_live:
+                dead.append((path, state))
+                continue
+        # Provider meters span servers. Only local workers consume this host's memory and write slots.
+        live_on_meter += on_meter
+        if is_orchestrator:
+            live_orchestrators.append(task_id)
+        if placed:
+            placed_write_workers += write_capable
+        else:
+            live_workers.append(state)
             if write_capable:
                 live.append(task_id)
-            if is_orchestrator:
-                live_orchestrators.append(task_id)
-        else:
-            dead.append((path, state))
     return WorkerScan(
         tuple(live),
         tuple(dead),
@@ -3667,6 +3670,7 @@ def scan_task_records(
         meter_recently_rate_limited,
         tuple(live_orchestrators),
         tuple(live_workers),
+        placed_write_workers,
     )
 
 
@@ -4261,6 +4265,7 @@ def evaluate(
         return AdmissionDecision(
             mode=mode, admitted=not failures, thresholds=limits, failures=tuple(failures), meter=meter_check,
             live_task_ids=scan.live_task_ids,
+            placed_write_workers=scan.placed_write_workers,
             dead_task_ids=tuple(task_id for task_id, _path, _state in dead_ids),
             swept_task_ids=tuple(swept_ids), live_worker_ids=_worker_ids(scan.live_workers),
         )
@@ -4296,6 +4301,7 @@ def evaluate(
             probe=probe,
             load_defer=load_defer,
             live_task_ids=scan.live_task_ids,
+            placed_write_workers=scan.placed_write_workers,
             dead_task_ids=tuple(task_id for task_id, _path, _state in dead_ids),
             swept_task_ids=tuple(swept_ids),
             failures=tuple(failures),
@@ -4367,6 +4373,7 @@ def evaluate(
         thresholds=limits,
         probe=probe,
         live_task_ids=scan.live_task_ids,
+        placed_write_workers=scan.placed_write_workers,
         dead_task_ids=tuple(task_id for task_id, _path, _state in dead_ids),
         swept_task_ids=tuple(swept_ids),
         failures=tuple(failures),

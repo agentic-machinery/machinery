@@ -72,6 +72,49 @@ def test_cap_reached_is_refused(tmp_path, probe):
     assert "--force-admission" in decision.refusal_line()
 
 
+@pytest.mark.parametrize("local_count", [3, 6])
+def test_placed_writers_use_their_meter_but_not_local_write_slots(tmp_path, probe, local_count):
+    tasks = tmp_path / "tasks"
+    local_ids = tuple(f"local-{i}" for i in range(local_count))
+    for task_id in local_ids:
+        _record(tasks, task_id, placement={"server": "main"})
+    peer = dict(placement={"server": "peer"}, agent="codex", codex_account="b-sub")
+    for i in range(3):
+        _record(tasks, f"running-{i}", **peer)
+    _record(tasks, "starting", status="spawning", **peer)
+    _record(tasks, "reserved", status="spawning", pid=None, **peer)
+    _record(tasks, "finished", status="done", **peer)
+    _record(tasks, "missing-pid", status="running", pid=None, **peer)
+    limits = replace(_LIMITS, max_live_write_workers=6, min_meter_launch_interval_s=0,
+                     max_live_write_workers_per_meter=5, max_live_write_workers_per_meter_unknown=5)
+
+    decision = adm.evaluate("workspace-write", tasks, thresholds=limits, pid_alive=lambda _: True, meter="codex:a")
+    assert decision.admitted is (local_count < 6)
+    assert decision.live_task_ids == decision.live_worker_ids == local_ids
+    record = decision.to_record()
+    assert (record["live_write_workers"], record["placed_write_workers"]) == (local_count, 5)
+    if not decision.admitted:
+        assert "live write workers 6/6 reached the cap" in decision.refusal_line()
+        assert "6 writers here, 5 placed elsewhere" in decision.refusal_line()
+
+    blocked = adm.evaluate("workspace-write", tasks, thresholds=limits, pid_alive=lambda _: True, meter="codex:b",
+                           placed=True)
+    assert blocked.meter_refused and blocked.to_record()["meter_live_write_workers"] == 5
+
+
+def test_placed_writer_cannot_trigger_a_local_scaler_increase(tmp_path, probe, monkeypatch):
+    tasks = tmp_path / "tasks"
+    _record(tasks, "reader", mode="read-only", placement={"server": "peer"})
+    _record(tasks, "writer", mode="danger", placement={"server": "peer"})
+    limits = replace(_LIMITS, write_scaler=adm.WriteScalerConfig(1, 2, 30))
+    monkeypatch.setattr(adm, "_write_scaler_signals", lambda *_: ({}, "headroom"))
+    decision = adm.evaluate("workspace-write", tasks, thresholds=limits, pid_alive=lambda _: True,
+                            update_write_limit=True)
+    assert decision.write_scaler["reason"] == "capacity_available"
+    assert decision.write_scaler["inputs"]["live_write_workers"] == 0
+    assert decision.to_record()["placed_write_workers"] == 1
+
+
 def test_fixed_meter_ceiling_defers_only_the_meter_at_its_limit(tmp_path, probe):
     """Defect class: a full meter admits another write or blocks a different account."""
     tasks = tmp_path / "tasks"
