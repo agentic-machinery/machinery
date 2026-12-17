@@ -55,8 +55,8 @@ def _make_release(
     return release_advance.ReleaseInfo(
         version=version,
         tag=f"v{version}",
-        is_prerelease=prerelease,
-        is_draft=draft,
+        prerelease=prerelease,
+        draft=draft,
         body=body,
         assets=(
             release_advance.ReleaseAsset(f"lu_machinery-{version}-py3-none-any.whl", f"sha256:{wheel}"),
@@ -337,8 +337,8 @@ class ReplayPorts:
             state=old.state,
             merged=old.merged,
             head_sha=old.head_sha,
-            is_in_merge_queue=True,
-            is_merge_queue_enabled=old.is_merge_queue_enabled,
+            in_merge_queue=True,
+            merge_queue_enabled=old.merge_queue_enabled,
             merge_state_status=old.merge_state_status,
         )
 
@@ -368,11 +368,11 @@ def _adopt_pr(
         number=number,
         title=f"chore(deps): adopt lu-machinery {version}",
         state=state,
-        is_draft=is_draft,
+        draft=is_draft,
         head_ref_name=f"release/lu-machinery-{version}",
         head_sha=head,
         base_ref_name="main",
-        is_cross_repository=False,
+        cross_repository=False,
         labels=labels,
         commit_bodies=commit_bodies,
     )
@@ -391,11 +391,11 @@ def _post_pr(
         number=number,
         title=release_cut.BUMP_TITLE.format(released=version, next=upcoming),
         state=state,
-        is_draft=is_draft,
+        draft=is_draft,
         head_ref_name=f"release/start-{upcoming}",
         head_sha=head,
         base_ref_name="main",
-        is_cross_repository=False,
+        cross_repository=False,
     )
 
 
@@ -412,8 +412,8 @@ def _qstatus(
         state=state,
         merged=merged,
         head_sha=head,
-        is_in_merge_queue=in_queue,
-        is_merge_queue_enabled=queue_enabled,
+        in_merge_queue=in_queue,
+        merge_queue_enabled=queue_enabled,
         merge_state_status=merge_state,
     )
 

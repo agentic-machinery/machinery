@@ -29,35 +29,16 @@ import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from lu_machinery import release_cut, state_paths
-from lu_machinery.common import github_client, json_depth, user_config
-from lu_machinery.common.git_credentials import SelectorError, active_slug
+from lu_machinery.common import json_depth, user_config
 from lu_machinery.common.repo_root import configured_state_root, primary_root, project_interpreter
 from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
 from lu_machinery.common.safe_unit_install import InstallError, open_unit_dir
-from lu_machinery.dispatcher import store as task_store
-from lu_machinery.dispatcher.git import resolve_repo
-from lu_machinery.orchestration.fleet_repos import same_repository
-from lu_machinery.orchestration.integration_sweep import (
-    REJECTED,
-    REQUIRED_CHECKS,
-    GitHubAdapter,
-    SweepError,
-    lookup_verdict,
-)
-from lu_machinery.orchestration.task_record_store import read_task_record, task_archive_lock
-from lu_machinery.publish.merge_guard import bound_rollup_judgment
-from lu_machinery.review import record_cf_verdict
-from lu_machinery.review.language_lane import is_ukrainian_review
-from lu_machinery.review.review_lineage import (
-    UNATTESTED_FAMILIES,
-    LineageRefused,
-    ReviewRun,
-    lineage_runs,
-    review_records,
-)
+
+if TYPE_CHECKING:
+    from lu_machinery.review.review_lineage import ReviewRun
 
 STATE_SCHEMA = "release-advance-state.v1"
 CONFIG_FILE_NAME = "release_advance.json"
@@ -127,8 +108,8 @@ class ReleaseAsset:
 class ReleaseInfo:
     version: str
     tag: str
-    is_prerelease: bool
-    is_draft: bool
+    prerelease: bool
+    draft: bool
     body: str
     assets: tuple[ReleaseAsset, ...]
 
@@ -147,11 +128,11 @@ class PullRequestInfo:
     number: int
     title: str
     state: str
-    is_draft: bool
+    draft: bool
     head_ref_name: str
     head_sha: str
     base_ref_name: str
-    is_cross_repository: bool
+    cross_repository: bool
     labels: tuple[str, ...] = ()
     url: str = ""
     commit_bodies: tuple[str, ...] = ()
@@ -162,8 +143,8 @@ class QueueStatus:
     state: str
     merged: bool
     head_sha: str
-    is_in_merge_queue: bool
-    is_merge_queue_enabled: bool | None
+    in_merge_queue: bool
+    merge_queue_enabled: bool | None
     merge_state_status: str
 
 
@@ -472,7 +453,7 @@ def _extract_x_agent_from_pr(pr: PullRequestInfo) -> str | None:
     for body in reversed(pr.commit_bodies):
         matches = _X_AGENT_TRAILER_RE.findall(body)
         if matches:
-            candidate = matches[-1].strip()
+            candidate = str(matches[-1]).strip()
             if release_cut._X_AGENT.fullmatch(candidate):
                 return candidate
     return None
@@ -490,7 +471,7 @@ def _select_release_pr(
         if pr.head_ref_name == branch
         and pr.title == expected_title
         and pr.base_ref_name == "main"
-        and pr.is_cross_repository is False
+        and pr.cross_repository is False
     ]
     if not matching:
         if prs:
@@ -519,6 +500,8 @@ def _run_head(record: Mapping[str, Any]) -> tuple[str | None, str | None]:
 
 
 def _is_code_review_run(run: ReviewRun) -> bool:
+    from lu_machinery.review.language_lane import is_ukrainian_review
+
     record = run.record
     if record.get("mode") == "workspace-write":
         return False
@@ -537,6 +520,10 @@ def _validate_settled_review_run(
     head_sha: str,
 ) -> tuple[str, str, str]:
     """Validate one settled review task before recording. Returns ``(model, family, verdict)``."""
+    from lu_machinery.orchestration.fleet_repos import same_repository
+    from lu_machinery.review import record_cf_verdict
+    from lu_machinery.review.review_lineage import UNATTESTED_FAMILIES
+
     record = run.record
     if record.get("status") != "done":
         raise AdvanceStopError("review", f"review {run.task_id} is not done ({record.get('status')})")
@@ -665,6 +652,9 @@ def _advance_pr(
     pr: PullRequestInfo,
 ) -> AdvanceReport | None:
     """Advance one release PR by at most one step. Returns None when the PR is MERGED."""
+    from lu_machinery.orchestration.integration_sweep import REJECTED, REQUIRED_CHECKS, lookup_verdict
+    from lu_machinery.publish.merge_guard import bound_rollup_judgment
+
     step_prefix = kind.replace("-", "_")
     if pr.state == "MERGED":
         pr_state["pr"] = pr.number
@@ -673,7 +663,7 @@ def _advance_pr(
         return None
     if pr.state != "OPEN":
         raise AdvanceStopError(f"{step_prefix}_pr", f"PR {repository}#{pr.number} is {pr.state} without merging")
-    if pr.is_draft:
+    if pr.draft:
         raise AdvanceStopError(f"{step_prefix}_pr", f"PR {repository}#{pr.number} is still a draft")
     held_labels = sorted(HOLD_LABELS.intersection(label.lower() for label in pr.labels))
     if held_labels or HOLD_TITLE_RE.search(pr.title):
@@ -709,7 +699,7 @@ def _advance_pr(
         return None
     if qstatus.state != "OPEN":
         raise AdvanceStopError(f"{step_prefix}_pr", f"PR {repository}#{pr.number} is {qstatus.state}")
-    if qstatus.is_in_merge_queue:
+    if qstatus.in_merge_queue:
         if pr_state.get("queued_head") != head_sha:
             pr_state["queued_head"] = head_sha
             _save_state(state_dir, state)
@@ -724,7 +714,7 @@ def _advance_pr(
             f"{step_prefix}_merge_queue",
             f"PR {repository}#{pr.number}@{head_sha[:12]} was ejected from the merge queue",
         )
-    if type(qstatus.is_merge_queue_enabled) is not bool:
+    if type(qstatus.merge_queue_enabled) is not bool:
         raise AdvanceStopError(
             f"{step_prefix}_queue",
             f"merge queue mode unknown for {repository}#{pr.number}",
@@ -817,8 +807,9 @@ def _advance_pr(
             f"PR {repository}#{pr.number} merge state is {qstatus.merge_state_status}",
         )
 
+    expect_queue = bool(qstatus.merge_queue_enabled)
     try:
-        ports.queue_pr(repository, pr.number, head_sha, expect_queue=qstatus.is_merge_queue_enabled)
+        ports.queue_pr(repository, pr.number, head_sha, expect_queue=expect_queue)
     except AdvanceStopError as exc:
         raise AdvanceStopError(f"{step_prefix}_queue", exc.reason) from None
     pr_state["queued_head"] = head_sha
@@ -828,7 +819,7 @@ def _advance_pr(
         step=f"{step_prefix}_queue",
         detail=(
             f"queued {repository}#{pr.number}@{head_sha[:12]} "
-            f"(expect_queue={'true' if qstatus.is_merge_queue_enabled else 'false'})"
+            f"(expect_queue={'true' if expect_queue else 'false'})"
         ),
         version=version,
     )
@@ -849,6 +840,8 @@ def _advance_pr_review(
     pr_number: int,
     head_sha: str,
 ) -> AdvanceReport:
+    from lu_machinery.orchestration.integration_sweep import REJECTED
+
     try:
         raw_runs = ports.list_review_runs(repository, pr_number, branch)
     except AdvanceStopError as exc:
@@ -987,7 +980,7 @@ def advance_release(
         release = ports.latest_release(ports.machinery_repo)
         if release is None:
             return AdvanceReport(status="idle", step="no_release", detail="no published release found")
-        if release.is_prerelease or release.is_draft:
+        if release.prerelease or release.draft:
             return AdvanceReport(
                 status="idle",
                 step="not_promoted",
@@ -1251,8 +1244,8 @@ class LiveAdvancePorts:
         return ReleaseInfo(
             version=match.group(1),
             tag=tag,
-            is_prerelease=bool(data.get("isPrerelease")),
-            is_draft=bool(data.get("isDraft")),
+            prerelease=bool(data.get("isPrerelease")),
+            draft=bool(data.get("isDraft")),
             body=str(data.get("body") or ""),
             assets=tuple(assets),
         )
@@ -1292,11 +1285,11 @@ class LiveAdvancePorts:
                     number=row["number"],
                     title=str(row.get("title") or ""),
                     state=str(row.get("state") or ""),
-                    is_draft=bool(row.get("isDraft")),
+                    draft=bool(row.get("isDraft")),
                     head_ref_name=str(row.get("headRefName") or ""),
                     head_sha=str(row.get("headRefOid") or ""),
                     base_ref_name=str(row.get("baseRefName") or ""),
-                    is_cross_repository=bool(row.get("isCrossRepository")),
+                    cross_repository=bool(row.get("isCrossRepository")),
                     labels=labels,
                     url=str(row.get("url") or ""),
                     commit_bodies=commits,
@@ -1305,6 +1298,8 @@ class LiveAdvancePorts:
         return result
 
     def queue_status(self, repository: str, pr_number: int, branch: str) -> QueueStatus:
+        from lu_machinery.common import github_client
+
         proc = self._run(
             [
                 self.runtime_python, "-I", "-m", "lu_machinery.publish",
@@ -1329,8 +1324,8 @@ class LiveAdvancePorts:
             state=str(pr.get("state") or ""),
             merged=bool(pr.get("merged")),
             head_sha=str(pr.get("headRefOid") or ""),
-            is_in_merge_queue=bool(pr.get("isInMergeQueue")),
-            is_merge_queue_enabled=raw_enabled if type(raw_enabled) is bool else None,
+            in_merge_queue=bool(pr.get("isInMergeQueue")),
+            merge_queue_enabled=raw_enabled if type(raw_enabled) is bool else None,
             merge_state_status=str(pr.get("mergeStateStatus") or ""),
         )
 
@@ -1351,11 +1346,16 @@ class LiveAdvancePorts:
             data = json_depth.loads(proc.stdout, max_depth=64)
         except ValueError as exc:
             raise AdvanceProbeError(f"invalid review.tiers JSON: {exc}") from None
-        if not isinstance(data, dict) or not isinstance(data.get("tier"), str):
+        if not isinstance(data, dict):
             raise AdvanceProbeError("review.tiers returned malformed payload")
-        return data["tier"].strip()
+        tier = data.get("tier")
+        if not isinstance(tier, str):
+            raise AdvanceProbeError("review.tiers returned malformed payload")
+        return tier.strip()
 
     def pr_comments(self, repository: str, pr_number: int) -> tuple[str, list[dict[str, Any]]]:
+        from lu_machinery.orchestration.integration_sweep import GitHubAdapter, SweepError
+
         try:
             adapter = GitHubAdapter(self.primary)
             login = adapter.identity()
@@ -1365,6 +1365,10 @@ class LiveAdvancePorts:
         return login, [dict(item) for item in comments]
 
     def list_review_runs(self, repository: str, pr_number: int, branch: str) -> list[ReviewRun]:
+        from lu_machinery.orchestration.task_record_store import task_archive_lock
+        from lu_machinery.review import record_cf_verdict
+        from lu_machinery.review.review_lineage import LineageRefused, lineage_runs, review_records
+
         if not self.task_root.is_dir():
             return []
         try:
@@ -1406,6 +1410,10 @@ class LiveAdvancePorts:
         branch: str,
         result_sha256: str | None,
     ) -> dict[str, Any]:
+        from lu_machinery.dispatcher import store as task_store
+        from lu_machinery.orchestration.fleet_repos import same_repository
+        from lu_machinery.orchestration.task_record_store import read_task_record
+
         record_file = self.task_root / f"{task_id}.json"
         with task_store.task_state_lock(record_file):
             if run_nonce is not None:
@@ -1533,7 +1541,9 @@ class LiveAdvancePorts:
 
 
 def _build_live_ports(*, alert: bool) -> LiveAdvancePorts:
+    from lu_machinery.common.git_credentials import SelectorError, active_slug
     from lu_machinery.common.task_store_paths import tasks_dir
+    from lu_machinery.dispatcher.git import resolve_repo
 
     machinery_checkout, machinery = resolve_repo("machinery")
     _, product = resolve_repo()
