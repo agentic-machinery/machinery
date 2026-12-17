@@ -2697,11 +2697,13 @@ def test_inherited_security_finding_omitted_from_the_latest_reply_blocks(monkeyp
     assert result["verdict"] == "APPROVED" and statuses[-1]["state"] == "success"
 
 
-def _security_rounds(monkeypatch, tmp_path, *, author="google"):
+def _security_rounds(monkeypatch, tmp_path, *, author="google", path="lu_machinery/common/unit.py"):
     """A security finding on an earlier head, followed by a separately published critical review."""
-    from tests.review.record_support import BRANCH, OTHER, recorded_verdict
+    from tests.review.record_support import BRANCH, OTHER, facts_for, recorded_verdict
 
     tasks, comments, calls = setup_record(monkeypatch, tmp_path, families={author})
+    monkeypatch.setattr(recorder, "pr_review_facts", lambda *_a, **_k: facts_for({author}, changed_paths=(path,)))
+    monkeypatch.setattr(recorder.GitHubAdapter, "pr_file_rows", lambda *_a: [{"filename": path, "status": "modified"}])
     statuses = _recording_statuses(monkeypatch)
     prior = recorded_verdict(OTHER, "CHANGES_REQUESTED", task_id="origin-review")
     comments.append(prior)
@@ -2720,14 +2722,70 @@ def _security_rounds(monkeypatch, tmp_path, *, author="google"):
     excerpt = 'VESUM fixture tag: "example".'
     captured_source_trace(tasks, output=excerpt)
     reply = "VERDICT: APPROVE\n\n```json\n" + json.dumps({"sources": excerpt}) + "\n```\n"
-    write_task(tasks, reply=reply, review_profile="ukrainian", sources_mcp_call_count=3)
+    write_task(tasks, reply=reply, review_profile="ukrainian", review_risk="medium", sources_mcp_call_count=3)
     return tasks, comments, calls, statuses
 
 
+def _check_own_signoff(monkeypatch, tmp_path, path, signed, **review):
+    from tests.review.record_support import BRANCH
+
+    tasks, _, calls, statuses = _security_rounds(monkeypatch, tmp_path, path=path)
+    reply = attested_approval(attestation=recorder.SECURITY_ATTESTATION if signed else None)
+    write_task(tasks, schema_version=2, pr=42, review_branch=BRANCH, review_mode="cross_family",
+               mode="read-only", pinned_head=SHA, run_nonce="3" * 32, sources_mcp_call_count=3,
+               reply=reply, result_sha256=hashlib.sha256(reply.encode()).hexdigest(), **review)
+    if not signed:
+        with pytest.raises(recorder.RecordError, match=r"SECURITY_APPROVAL_REFUSED: .*APPROVE needs"):
+            recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+        assert calls["posts"] == len(statuses) == 1
+        return
+    result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert result["verdict"] == "APPROVED" and calls["posts"] == len(statuses) == 2
+
+
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
-@pytest.mark.parametrize("archived", [False, True])
-def test_inherited_signal_does_not_force_ukrainian_reviewer_to_repeat_security_signoff(monkeypatch, tmp_path, archived):
+@pytest.mark.parametrize("profile", ["code", "infra", "security"])
+@pytest.mark.parametrize("metadata", [
+    {"review_language_lane": True}, {"language_lane": "ukrainian"},
+    {"research_task_family": "ukrainian-review"}, {"task_family": "ukrainian-authoring"},
+], ids=["review-lane", "lane", "research-family", "family"])
+@pytest.mark.parametrize("path", ["lu_machinery/common/unit.py", "lu_machinery/review/record_cf_verdict.py"],
+                         ids=["ordinary", "security-path"])
+@pytest.mark.parametrize("signed", [False, True], ids=["unsigned", "signed"])
+def test_language_metadata_cannot_replace_or_disallow_own_signoff(monkeypatch, tmp_path, profile, metadata, path, signed):
+    _check_own_signoff(monkeypatch, tmp_path, path, signed, review_profile=profile, **metadata)
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("signed", [False, True], ids=["unsigned", "signed"])
+def test_critical_ukrainian_review_still_requires_its_own_signoff(monkeypatch, tmp_path, signed):
+    _check_own_signoff(monkeypatch, tmp_path, "lu_machinery/common/unit.py", signed,
+                       review_profile="ukrainian", review_risk="critical")
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_language_metadata_keeps_withheld_marker_when_clean_run_was_archived(monkeypatch, tmp_path):
+    """Binding end times outside the exact profile would discard a withheld approval's unresolved marker."""
     tasks, comments, calls, statuses = _security_rounds(monkeypatch, tmp_path)
+    for ext in ("json", "result"):
+        (tasks / f"origin-review.{ext}").unlink()
+        (tasks / f"critical-review.{ext}").rename(tasks / f"critical-review.20260923T115500Z.archived.{ext}")
+    comments.pop(0)
+    write_task(tasks, review_profile="code", language_lane=True, sources_mcp_call_count=3)
+    with pytest.raises(recorder.RecordError, match=r"SECURITY_APPROVAL_REFUSED: .*critical-review \(reply unavailable\)"):
+        recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert calls["posts"] == len(statuses) == 1
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("archived,profile", [(False, "ukrainian"), (True, "ukrainian"), (False, " Ukrainian ")])
+def test_inherited_signal_does_not_force_ukrainian_reviewer_to_repeat_security_signoff(
+    monkeypatch, tmp_path, archived, profile,
+):
+    tasks, comments, calls, statuses = _security_rounds(monkeypatch, tmp_path)
+    if profile != "ukrainian":
+        path = tasks / "review-one.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "review_profile": profile}))
     if archived:
         for ext in ("json", "result"):
             (tasks / f"critical-review.{ext}").rename(tasks / f"critical-review.20260923T115500Z.archived.{ext}")

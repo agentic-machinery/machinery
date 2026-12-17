@@ -5292,9 +5292,8 @@ def record(
         raise RecordError(f"{COMPLETION_REFUSED}: {completion_refusal}")
     if ukrainian and verdict == "APPROVED":
         _require_ukrainian_claim_support(task, reply, task_id, task_root)
-        signals = _security_signals(reply)
-        if signals.open or signals.declarations:
-            raise RecordError("SECURITY_APPROVAL_REFUSED: Ukrainian approval carries a security signal")
+    # Lane and family metadata require Sources evidence but cannot change who must sign off.
+    ukrainian_profile = str(task.get("review_profile") or "").strip().casefold() == "ukrainian"
     # Local records, locks and lineage use the registry slug; GitHub is read and written at the active slug.
     github = _review_github(repository)
     repository = github.stored
@@ -5335,6 +5334,12 @@ def record(
         unknown_history=unknown_history,
         github_repository=github.active,
     )
+    critical = _critical_review(task, facts)
+    separate_signoff = ukrainian_profile and not critical
+    if separate_signoff and verdict == "APPROVED":
+        signals = _security_signals(reply)
+        if signals.open or signals.declarations:
+            raise RecordError("SECURITY_APPROVAL_REFUSED: Ukrainian approval carries a security signal")
     if facts.unknown_history:
         frozen = task.get("review_branch_facts")
         if not isinstance(frozen, dict) or frozen.get("unknown_history") != list(facts.unknown_history):
@@ -5502,9 +5507,10 @@ def record(
                 require_no_same_head_rejection(comments, sha, login, "APPROVED")
                 runs = lineage_runs(task_root, repository=repository, number=number, branch=branch, pr_view=pr)
                 inherited = list(_open_security_reviews(
-                    comments, login, runs, task_root=task_root, task_id=task_id, started=started, bind_ends=ukrainian,
+                    comments, login, runs, task_root=task_root, task_id=task_id, started=started,
+                    bind_ends=separate_signoff,
                 ))
-                if ukrainian and inherited:
+                if separate_signoff and inherited:
                     ends = [end for _, end in inherited if end is not None]
                     if len(ends) != len(inherited):
                         raise RecordError("SECURITY_APPROVAL_REFUSED: inherited signal or end time unclear")
@@ -5514,7 +5520,7 @@ def record(
                     )
                 else:
                     _require_security_approval(
-                        reply, critical=_critical_review(task, facts), critical_seat=_critical_review_seat(task, model),
+                        reply, critical=critical, critical_seat=_critical_review_seat(task, model),
                         inherited=tuple(dict.fromkeys(name for name, _ in inherited)),
                     )
                 if repaired is not None:
