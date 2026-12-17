@@ -301,10 +301,13 @@ def _launch_block(spec: TaskSpec) -> str:
     options = spec.options
     if "start_page" in options or "start_page_sha256" in options:
         if spec.mode != "read-only" or "rules" in options or "rules_sha256" in options:
-            raise rules_core.RulesCoreError("reviewer page requires a read-only review")
-        block = rules_core.page_block(options.get("start_page", ""))
+            raise ValueError("start_page_scope: reviewer page requires a read-only review")
+        try:
+            block = rules_core.page_block(options.get("start_page", ""))
+        except rules_core.RulesCoreError as exc:
+            raise ValueError("start_page_unavailable: cannot load the admitted page") from exc
         if digest(block.encode()) != options.get("start_page_sha256"):
-            raise rules_core.RulesCoreMissing("start page changed after admission")
+            raise ValueError("start_page_changed: start page changed after admission")
         return block
     if "rules" not in options and "rules_sha256" not in options:
         return rules_core.core_block(rules_core.resolve_seat())

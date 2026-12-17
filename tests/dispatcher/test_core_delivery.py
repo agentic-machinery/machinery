@@ -461,8 +461,14 @@ def test_placed_reviewer_refuses_page_drift_before_adapter(world, monkeypatch, t
     source.write_text("Another release\n")
     monkeypatch.setattr(rules_core, "machinery_path", lambda rel:
                         source if rel == rules_core.REVIEWER_REL else release_path(rel))
-    with pytest.raises(rules_core.RulesCoreMissing, match="changed after admission"):
+    with pytest.raises(ValueError, match="changed after admission") as drift:
         world.build(spec, {}, placed_tasks=tmp_path)
+    assert worker._provider_setup_refused(drift.value) == "provider_setup_refused: start_page_changed (ValueError)"
+    source.unlink()
+    with pytest.raises(ValueError, match="start_page_unavailable"):
+        world.build(spec, {}, placed_tasks=tmp_path)
+    with pytest.raises(ValueError, match="start_page_scope"):
+        world.build(replace(spec, mode="workspace-write"), {}, placed_tasks=tmp_path)
 
 
 def test_switch_back_restores_the_catalog_and_core_for_new_reviews(world, monkeypatch, tmp_path):  # noqa: F811
