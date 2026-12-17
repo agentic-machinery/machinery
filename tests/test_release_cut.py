@@ -1820,6 +1820,20 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
             assert "LU_STATE_ROOT" not in kwargs["env"]
             assert host_context.CONTEXT_ENV not in kwargs["env"]
             check = "product key tests"
+            junit = work / "product-key-tests.xml"
+            assert f"--junitxml={junit}" in consumer
+            if check == failing_check:
+                junit.write_text(
+                    '<testsuite><testcase classname="tests.test_fixture_hooks" name="test_hook" '
+                    'file="tests/test_fixture_hooks.py"><failure message="boom"/></testcase></testsuite>',
+                    encoding="utf-8",
+                )
+            else:
+                junit.write_text(
+                    '<testsuite><testcase classname="tests.test_fixture_hooks" name="test_hook" '
+                    'file="tests/test_fixture_hooks.py"/></testsuite>',
+                    encoding="utf-8",
+                )
         else:
             assert consumer[:3] == ["fixture-node", "fixture-npm", "run"]
             assert consumer[-1] == "agents:deploy"
@@ -2517,7 +2531,15 @@ def test_pretag_consumer_checks_use_fresh_disposable_overlay_and_match_adopt_com
                 (product / "pyproject.toml").read_text(encoding="utf-8"),
                 (product / "snapshot.json").read_text(encoding="utf-8"),
             )
-            if label == "agents_deploy":
+            if label == "key_tests":
+                junit = work / "product-key-tests.xml"
+                assert f"--junitxml={junit}" in inner
+                junit.write_text(
+                    '<testsuite><testcase classname="tests.test_key" name="test_key" '
+                    'file="tests/test_key.py"/></testsuite>',
+                    encoding="utf-8",
+                )
+            elif label == "agents_deploy":
                 (product / ".claude").mkdir(exist_ok=True)
                 (product / ".claude/deployed.txt").write_text("deploy artifact\n", encoding="utf-8")
             return subprocess.CompletedProcess(command, 0, "", "")
@@ -5838,3 +5860,241 @@ def test_post_release_refreshes_product_pin_provenance_and_retains_unchanged_or_
     assert pin_name not in changed_c
     assert "retaining the reviewed pin" in capsys.readouterr().out
     assert "Pins product main at" not in body_c
+
+
+def test_consumer_checks_names_failing_whole_wheel_guard_node_and_blocks_publish(monkeypatch, tmp_path):
+    """Defect class (#2201): a wheel adding an unclassified review-contract consumer publishes without naming the failing guard node."""
+    # Build a synthetic machinery history + candidate wheel that adds release_advance.py importing lookup_verdict,
+    # mirroring the 0.1.135 first adoption failure (#14049) where affected-test selection cannot see a whole-wheel rglob.
+    machinery_seed = tmp_path / "machinery-seed"
+    _init_repo(machinery_seed)
+    (machinery_seed / "CHANGELOG.md").write_text(CHANGELOG, encoding="utf-8")
+    (machinery_seed / "pyproject.toml").write_text('[project]\nname = "lu-machinery"\nversion = "0.1.22"\n', encoding="utf-8")
+    (machinery_seed / "package.json").write_text(
+        json.dumps({"name": "lu-machinery-acp", "version": "0.1.22"}, indent=2) + "\n", encoding="utf-8",
+    )
+    (machinery_seed / "package-lock.json").write_text(
+        json.dumps({"name": "lu-machinery-acp", "version": "0.1.22", "packages": {"": {"version": "0.1.22"}}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    seed_pin = machinery_seed / ".github/workflows/product-consumer.pin"
+    seed_pin.parent.mkdir(parents=True)
+    seed_pin.write_text(f"commit {HEAD}\ntest tests/test_red_team_consumer_trace.py\n", encoding="utf-8")
+    (machinery_seed / "lu_machinery").mkdir()
+    (machinery_seed / "lu_machinery/__init__.py").write_text("", encoding="utf-8")
+    (machinery_seed / "lu_machinery/release_cut.py").write_text("from lu_machinery.review import lookup_verdict\n", encoding="utf-8")
+    _git(machinery_seed, "add", ".")
+    _git(machinery_seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "v0.1.21 base")
+    _git(machinery_seed, "tag", "v0.1.21")
+
+    (machinery_seed / "lu_machinery/release_advance.py").write_text(
+        "from lu_machinery.review import lookup_verdict\n", encoding="utf-8",
+    )
+    _git(machinery_seed, "add", "lu_machinery/release_advance.py")
+    _git(machinery_seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "feat(release): add release_advance (#2917)")
+    head = _git(machinery_seed, "rev-parse", "HEAD")
+    bare_machinery = tmp_path / "machinery.git"
+    subprocess.run(["git", "clone", "--quiet", "--bare", str(machinery_seed), str(bare_machinery)], check=True, timeout=30)
+
+    wheel = tmp_path / "lu_machinery-0.1.22-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        for rel in ("lu_machinery/__init__.py", "lu_machinery/release_cut.py", "lu_machinery/release_advance.py"):
+            archive.write(machinery_seed / rel, rel)
+
+    # Installed candidate package directory checked by the whole-wheel guard.
+    candidate_pkg = tmp_path / "candidate-site" / "lu_machinery"
+    candidate_pkg.mkdir(parents=True)
+    for rel in ("__init__.py", "release_cut.py", "release_advance.py"):
+        shutil.copy2(machinery_seed / "lu_machinery" / rel, candidate_pkg / rel)
+
+    guard_rel = "tests/test_red_team_consumer_trace.py"
+    guard_node = f"{guard_rel}::test_every_marker_or_status_consumer_has_a_fixed_handling_row"
+
+    def _write_product_guard(product: Path, *, include_release_advance: bool) -> None:
+        rows = ['    "lu_machinery/release_cut.py": "accept-as-approval",']
+        if include_release_advance:
+            rows.append('    "lu_machinery/release_advance.py": "accept-as-approval",')
+        rows_text = "\n".join(rows)
+        (product / "tests").mkdir(exist_ok=True)
+        (product / "tests/test_unrelated.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+        (product / guard_rel).write_text(
+            "import ast\n"
+            "import os\n"
+            "from pathlib import Path\n"
+            "import pytest\n\n"
+            "HANDLING = {\n"
+            f"{rows_text}\n"
+            "}\n\n"
+            "@pytest.mark.repo_wide\n"
+            "def test_every_marker_or_status_consumer_has_a_fixed_handling_row():\n"
+            '    installed = Path(os.environ["CANDIDATE_LU_PKG"])\n'
+            "    consumers = {\n"
+            '        "lu_machinery/" + p.relative_to(installed).as_posix()\n'
+            '        for p in installed.rglob("*.py")\n'
+            '        if "lookup_verdict" in p.read_text(encoding="utf-8")\n'
+            "    }\n"
+            "    assert consumers == set(HANDLING)\n",
+            encoding="utf-8",
+        )
+        (product / "pytest.ini").write_text("[pytest]\nmarkers =\n    repo_wide: whole-wheel guard\n", encoding="utf-8")
+
+    def _run_cut(case_name: str, *, include_release_advance: bool):
+        work = tmp_path / case_name
+        cut, published_bodies = _wire_execute_cut(monkeypatch, tmp_path, work, bare_machinery, [head])
+        product = work / "product"
+        shutil.rmtree(product)
+        _init_repo(product)
+        _write_product_guard(product, include_release_advance=include_release_advance)
+        _git(product, "add", ".")
+        _git(product, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "product baseline")
+
+        # Ordinary affected-test selection misses the unclassified module (no literal/import edge); once
+        # HANDLING names it, text_references selects the file while _product_test_marker still excludes repo_wide.
+        targets, shipped = release_cut._wheel_targets(machinery_seed, "v0.1.21", head, wheel)
+        assert targets == {"lu_machinery/release_advance.py"}
+        selected, imports, reads = release_cut._select_product_tests(product, targets, shipped)
+        if include_release_advance:
+            assert (selected, imports, reads) == ([guard_rel], 0, 1)
+            assert "not repo_wide" in release_cut._product_test_marker()
+        else:
+            assert (selected, imports, reads) == ([], 0, 0)
+
+        pin = work / "src/.github/workflows/product-consumer.pin"
+        pin.parent.mkdir(parents=True)
+        pin.write_text(f"commit {HEAD}\ntest {guard_rel}\n", encoding="utf-8")
+
+        order: list[str] = []
+        monkeypatch.setattr(cut, "build", lambda *_a: {"sums": work / "dist/SHA256SUMS", "wheel": wheel})
+        monkeypatch.setattr(cut, "_consumer_interpreter", lambda py, *_a, **_k: py)
+        monkeypatch.setattr(cut, "install", lambda *_a: Path(sys.executable))
+        monkeypatch.setattr(cut, "consumer_collection", Cut.consumer_collection.__get__(cut, Cut))
+        real_run = cut.run
+
+        def run_with_collection(argv, **kwargs):
+            cmd = [str(part) for part in argv]
+            if len(cmd) >= 4 and cmd[1:4] == ["-m", "pytest", "--collect-only"]:
+                order.append("consumer_collection")
+                return subprocess.CompletedProcess(cmd, 0, "1 test collected\n", "")
+            return real_run(argv, **kwargs)
+
+        cut.run = run_with_collection
+
+        def sandbox_passthrough(argv, *, cwd, env, timeout, slots=None):
+            cmd = [str(part) for part in argv]
+            if cmd[1:3] == ["-m", "pytest"]:
+                order.append("product_key_tests")
+                return subprocess.run(
+                    cmd, cwd=cwd, env={**os.environ, **env, "CANDIDATE_LU_PKG": str(candidate_pkg)},
+                    capture_output=True, text=True, timeout=timeout, check=False,
+                )
+            order.append("agents_deploy")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(cut, "_sandboxed", sandbox_passthrough)
+        monkeypatch.setattr(cut, "publish", lambda _files, body: order.append("publish") or published_bodies.append(body))
+        monkeypatch.setattr(cut, "open_adopt_pr", lambda *_a, **_k: order.append("open_adopt_pr"))
+        monkeypatch.setattr(cut, "promote", lambda body: order.append("promote") or published_bodies.append(body))
+        return cut, published_bodies, order
+
+    # Case 1 (AC-01): unclassified release_advance.py -> guard executes, names the exact failing node, publisher never called.
+    cut_fail, published_fail, order_fail = _run_cut("replay-unclassified", include_release_advance=False)
+    with pytest.raises(CutError) as exc_info:
+        release_cut.execute(cut_fail)
+    assert guard_node in str(exc_info.value)
+    assert "1 product key test node(s) failed with the candidate" in str(exc_info.value)
+    assert published_fail == []
+    assert order_fail == ["consumer_collection", "product_key_tests"]
+
+    # Case 2 (AC-02): corrected handling row -> exact same guard passes and publisher order stays intact.
+    cut_pass, published_pass, order_pass = _run_cut("replay-corrected", include_release_advance=True)
+    assert release_cut.execute(cut_pass) == 0
+    assert len(published_pass) == 2
+    assert order_pass == ["consumer_collection", "product_key_tests", "agents_deploy", "publish", "open_adopt_pr", "promote"]
+
+
+def test_consumer_checks_refuses_missing_empty_or_corrupt_junit_and_invalid_pin(tmp_path):
+    """Defect class: key tests pass silently without JUnit cases, crash on corrupt XML, or accept malformed pin paths."""
+    pin = tmp_path / "product-consumer.pin"
+    for bad in (
+        f"commit {HEAD}\n",
+        f"commit {HEAD}\ntest tests/../escape.py\n",
+        f"commit {HEAD}\ntest tests//double.py\n",
+        f"commit {HEAD}\nunknown tests/test_a.py\n",
+    ):
+        pin.write_text(bad, encoding="utf-8")
+        with pytest.raises(CutError, match=r"product-consumer\.pin"):
+            release_cut._read_product_consumer_tests(pin)
+
+    # Duplicate entries are deduplicated while preserving order.
+    pin.write_text(f"commit {HEAD}\ntest tests/test_a.py\ntest tests/test_b.py\ntest tests/test_a.py\n", encoding="utf-8")
+    assert release_cut._read_product_consumer_tests(pin) == ["tests/test_a.py", "tests/test_b.py"]
+
+    # The committed product-consumer.pin parses cleanly, includes the whole-wheel guards, and survives pin advancement.
+    committed_pin = Path(__file__).resolve().parents[1] / ".github/workflows/product-consumer.pin"
+    committed_tests = release_cut._read_product_consumer_tests(committed_pin)
+    for required in (
+        "tests/test_red_team_consumer_trace.py",
+        "tests/test_fleet_routing_open_model_data_import_guard.py",
+        "tests/test_review_reviewer_resolver.py",
+    ):
+        assert required in committed_tests
+    advanced = release_cut.update_product_consumer_pin(
+        committed_pin.read_text(encoding="utf-8"),
+        product_commit="9" * 40,
+        date="2026-12-18",
+        version="0.1.136",
+        product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        adopt_pr=14099,
+    )
+    advanced_pin = tmp_path / "advanced.pin"
+    advanced_pin.write_text(advanced, encoding="utf-8")
+    assert release_cut._read_product_consumer_tests(advanced_pin) == committed_tests
+
+    # Fail-closed JUnit handling in consumer_checks: missing, empty, and corrupt XML all raise CutError.
+    work = tmp_path / "work"
+    (work / "src/.github/workflows").mkdir(parents=True)
+    (work / "src/.github/workflows/product-consumer.pin").write_text("test tests/test_a.py\n", encoding="utf-8")
+    product = work / "product"
+    product.mkdir()
+    cut = Cut(
+        work=work, dry_run=True, machinery_remote="", product_remote="", machinery_repo=REPO,
+        product_repo="example/product", host_python=Path(sys.executable), primary=tmp_path,
+        alert=False, x_agent="agy/test",
+    )
+    junit = work / "product-key-tests.xml"
+
+    # 1. Exit 0 with no JUnit report fails closed.
+    cut._sandboxed = lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "", "")
+    with pytest.raises(CutError, match=r"0 case\(s\) reported"):
+        cut.consumer_checks(Path(sys.executable), product, ("node", "npm"))
+
+    # 2. Exit 0 with empty testsuite (0 cases) fails closed.
+    def write_empty(argv, **_kw):
+        junit.write_text("<testsuite/>", encoding="utf-8")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    cut._sandboxed = write_empty
+    with pytest.raises(CutError, match=r"0 case\(s\) reported"):
+        cut.consumer_checks(Path(sys.executable), product, ("node", "npm"))
+
+    # 3. Exit 0 with skipped-only cases for a pinned guard file fails closed.
+    def write_skipped(argv, **_kw):
+        junit.write_text(
+            '<testsuite><testcase classname="tests.test_a" name="test_guard" file="tests/test_a.py">'
+            '<skipped message="not run"/></testcase></testsuite>',
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    cut._sandboxed = write_skipped
+    with pytest.raises(CutError, match=r"no passing case for pinned guard file\(s\): tests/test_a\.py"):
+        cut.consumer_checks(Path(sys.executable), product, ("node", "npm"))
+
+    # 4. Corrupt JUnit XML raises CutError instead of leaking ElementTree.ParseError.
+    def write_corrupt(argv, **_kw):
+        junit.write_text("<testsuite><testcase", encoding="utf-8")
+        return subprocess.CompletedProcess(argv, 1, "", "")
+
+    cut._sandboxed = write_corrupt
+    with pytest.raises(CutError, match="unreadable JUnit report"):
+        cut.consumer_checks(Path(sys.executable), product, ("node", "npm"))

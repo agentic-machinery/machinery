@@ -3053,17 +3053,12 @@ class Cut:
         self, python: Path, product: Path, node_tools: tuple[str, str],
     ) -> None:
         """Run the installed-wheel CI test selection and the product's deployment entry point."""
+        from lu_machinery.ci import junit_results
+
         self.step = "product key tests"
         pin = self.work / "src/.github/workflows/product-consumer.pin"
-        tests = []
-        for line in pin.read_text(encoding="utf-8").splitlines():
-            if not line or line.startswith(("#", "commit ")):
-                continue
-            if re.fullmatch(r"test tests/[A-Za-z0-9_/-]+\.py", line) is None:
-                raise CutError("product-consumer.pin contains an invalid test path")
-            tests.append(line.removeprefix("test "))
-        if not tests:
-            raise CutError("product-consumer.pin names no key test")
+        tests = _read_product_consumer_tests(pin)
+        junit = self.work / "product-key-tests.xml"
         # Product CI starts without a state binding. The collection binding would
         # hide a candidate that needs a state root before the test fixtures set one.
         env = self.scratch_env(
@@ -3073,7 +3068,8 @@ class Cut:
         )
         node, npm = node_tools
         commands: tuple[tuple[str, list[str | Path]], ...] = (
-            ("product key tests", [python, "-m", "pytest", "-q", "--maxfail=1", *tests]),
+            ("product key tests", [python, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--maxfail=1",
+                                   f"--junitxml={junit}", *tests]),
             ("Verify Agent Deployment",
              [node, npm, "run", "--silent", "--if-present=false", "--script-shell=/bin/sh", "agents:deploy"]),
         )
@@ -3081,7 +3077,9 @@ class Cut:
             for name, argv in commands:
                 self.step = name
                 command_env = env
-                if name == "Verify Agent Deployment":
+                if name == "product key tests":
+                    junit.unlink(missing_ok=True)
+                elif name == "Verify Agent Deployment":
                     # The product launcher resolves its interpreter through an explicit binding.
                     command_env = self._consumer_env(Path(scratch), python, product)
                     command_env.update(
@@ -3091,6 +3089,47 @@ class Cut:
                         npm_config_cache=str(self.work / "npm-cache"),
                     )
                 result = self._sandboxed(argv, cwd=product, env=command_env, timeout=300)
+                if name == "product key tests":
+                    try:
+                        cases = junit_results.parse_junit([junit]) if junit.is_file() else []
+                    except (junit_results.ElementTree.ParseError, ValueError) as exc:
+                        failure = ("product runtime sandbox could not start"
+                                   if result.stderr.startswith("bwrap:") else f"{name} failed")
+                        raise CutError(
+                            f"{failure} (exit {result.returncode}, unreadable JUnit report: {exc}); see cut.log"
+                        ) from exc
+                    failed = [case.node_id for case in cases if case.outcome in {"failed", "error"}]
+                    if failed:
+                        more = (
+                            f"; {len(failed) - junit_results.SUMMARY_ROW_CAP} more in {junit}"
+                            if len(failed) > junit_results.SUMMARY_ROW_CAP
+                            else ""
+                        )
+                        raise CutError(
+                            f"{len(failed)} product key test node(s) failed with the candidate: "
+                            + ", ".join(failed[:junit_results.SUMMARY_ROW_CAP]) + more
+                        )
+                    passed_files = {
+                        case.node_id.split("::", 1)[0]
+                        for case in cases
+                        if case.outcome == "passed"
+                    }
+                    unpassed = [path for path in tests if path not in passed_files]
+                    if result.returncode or not cases:
+                        failure = ("product runtime sandbox could not start"
+                                   if result.stderr.startswith("bwrap:") else f"{name} failed")
+                        raise CutError(
+                            f"{failure} (exit {result.returncode}, {len(cases)} case(s) reported, no failing node); "
+                            "see cut.log"
+                        )
+                    if unpassed:
+                        raise CutError(
+                            "product key tests reported no passing case for pinned guard file(s): "
+                            + ", ".join(unpassed)
+                            + f" ({len(cases)} case(s) reported); see cut.log"
+                        )
+                    self.say(f"{name} passed with the candidate wheel ({len(cases)} case(s))")
+                    continue
                 if result.returncode:
                     failure = "product runtime sandbox could not start" if result.stderr.startswith("bwrap:") else f"{name} failed"
                     raise CutError(f"{failure} (exit {result.returncode}); see cut.log")
@@ -3949,6 +3988,30 @@ class Cut:
 def sha256(path: Path) -> str:
     with path.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _read_product_consumer_tests(pin: Path) -> list[str]:
+    """Read the ordered, unique product consumer test paths from ``product-consumer.pin``."""
+    from lu_machinery.ci.pr_affected_tests import safe_path
+
+    tests: list[str] = []
+    seen: set[str] = set()
+    for line in pin.read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith(("#", "commit ")):
+            continue
+        if re.fullmatch(r"test tests/[A-Za-z0-9_/-]+\.py", line) is None:
+            raise CutError("product-consumer.pin contains an invalid test path")
+        path = line.removeprefix("test ")
+        try:
+            safe_path(path)
+        except ValueError as exc:
+            raise CutError("product-consumer.pin contains an invalid test path") from exc
+        if path not in seen:
+            seen.add(path)
+            tests.append(path)
+    if not tests:
+        raise CutError("product-consumer.pin names no key test")
+    return tests
 
 
 def update_product_consumer_pin(

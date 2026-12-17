@@ -12,10 +12,17 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-17 by release cut v0.1.135 (verified product base for learn-ukrainian/learn-ukrainian.github.io#14049).
-commit 9086c7b3a019a925b10cec62c0bf712347dd42c7
+# Pinned 2026-12-17 to green product main after learn-ukrainian/learn-ukrainian.github.io#14049 (lu-machinery 0.1.135 adoption with release_advance.py consumer handling row).
+commit e39b101b5624e68c0fd926a987cae3b3b229c431
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py
 test tests/test_launcher_installed_helper_chain.py
 test tests/review/test_product_hooks.py
+# Whole-wheel consumer invariants: repo_wide product guards that walk installed
+# lu_machinery directories (files("lu_machinery") or machinery_path) and are
+# excluded from affected-test selection (not repo_wide) and invisible to direct
+# import/literal matching when a new module is added.
+test tests/test_red_team_consumer_trace.py
+test tests/test_fleet_routing_open_model_data_import_guard.py
+test tests/test_review_reviewer_resolver.py
