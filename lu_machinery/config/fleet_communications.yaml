@@ -113,3 +113,44 @@ endpoints:
     concurrency_limit: 0
     formal_review_eligible: false
     model_family_resolver: canonical-reviewer-resolver
+
+# Seat-wait routine mail filing (#2907). Set file_routine_mail: false in a
+# runtime override to disable automatic filing and wake the seat on every mail.
+seat_wait:
+  file_routine_mail: true
+  min_ack_delay_seconds: 15
+  poll_interval_seconds: 1
+  max_body_bytes: 16384
+  lease_seconds: 300
+  journal:
+    project: fleet
+    type: note
+  routine_mail_rules:
+    - name: hourly_coordinator_report
+      sender_prefixes: [turn-]
+      known_sender: orchestrator_task
+      kinds: [status]
+      body_format: json
+      json_exact_keys: [schema, landed, moving, stuck, need]
+      json_string_fields: [schema, landed, moving, stuck, need]
+      json_equals:
+        schema: coordinator-report.v1
+        need: ""
+      journal_project: fleet
+      journal_type: note
+    - name: cleared_keeper_alert
+      senders: [merge-queue-keeper]
+      known_sender: exact
+      kinds: [request]
+      correlation_ids: ["pr-ownership:cleared"]
+      body_format: text
+      body_prefix: "Ownerless-PR alerts cleared."
+      journal_project: fleet
+      journal_type: note
+    - name: start_notice
+      sender_prefixes: [turn-, cto-]
+      known_sender: task_or_registered_slot
+      kinds: [start_notice]
+      body_format: text
+      journal_project: fleet
+      journal_type: started

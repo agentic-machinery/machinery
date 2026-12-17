@@ -35,10 +35,10 @@ wake path returns control to this session and generation.
 
 ## Wait without losing the work
 
-Keep a wait armed for every live worker, using its task ID and complete run nonce
-(`-m lu_machinery.dispatch wait <task-id> --run-nonce <full nonce> --timeout <seconds>`). Retain the
-command handle and what it watches. The launcher's watcher handles restart requests only. You own ordinary
-Fleet mail and worker settlement.
+The launcher's watcher handles restart requests only. You own ordinary Fleet mail and worker
+settlement. Use one `seat-wait` command for both the inbox and every live CTO worker (it discovers
+live workers from the task store, including workers started later, files configured routine mail
+to the project journal, and skips deliveries this seat already holds):
 
 When waiting is the only useful action:
 
@@ -46,15 +46,16 @@ When waiting is the only useful action:
 2. Run a bounded wait, shorter when something is due sooner:
 
    ```bash
-   "$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms deliveries wait --recipient claude-cto --timeout 60
+   "$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms seat-wait --recipient claude-cto --watch-cto-tasks --timeout 60
    ```
 
-   On `pending`, drain at once. On `timeout`, handle due work and check again. If nothing can be
-   claimed despite pending mail, reconcile the lease or hold before you wait again. A nonzero exit
-   leaves the inbox state unknown: report the reason and restore the wait.
-3. Read submitted owner input whenever control returns. Reconcile completed workers and re-arm
-   outstanding waits. Exit 124 from `dispatch wait` means the wait expired. Inspect the worker's
-   actual state.
+   On `event: "mail"`, drain at once with `deliveries receive`. On `event: "workers"`, reconcile
+   each ended worker (`task_id`, `run_nonce`, `status`). On `event: "timeout"`, handle due work and
+   check again. A nonzero exit (`event: "unknown"`) leaves the inbox, config, or task-store state
+   unknown: report the reason and restore the wait. `deliveries wait` and `dispatch wait` remain
+   available for single-target waits.
+3. Read submitted owner input whenever control returns, reconcile completed workers, and arm
+   `seat-wait` again.
 
 Avoid an unbounded foreground command that prevents you from responding to steering.
 

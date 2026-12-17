@@ -83,8 +83,9 @@ Restore the work from its sources before your first dispatch.
    Reconcile finished work with tracker history, PRs and existing receipts.
 2. If a nonce is absent or refused, [read status without a nonce](recipes.md#scoped-dispatch-status)
    to get the full current one. Task records outrank the note.
-3. Start a wait for every live worker with its full run nonce, the way your harness file says. That
-   includes a live task the note lacks. Handle a task that has already settled as a finished worker.
+3. Start `seat-wait --recipient claude-cto --watch-cto-tasks` as your harness file says so it watches
+   the inbox and every live CTO worker (including any live task the note lacks or started later).
+   Handle a task that has already settled as a finished worker.
    Record each refused nonce, missing record or unlisted task on its tracker item, adding one if it has
    none, and find out why before you dispatch that work again.
 4. Open the issue behind each next action and each `Parked:` line, and read the latest notes on the top

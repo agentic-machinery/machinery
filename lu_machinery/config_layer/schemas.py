@@ -771,6 +771,158 @@ def _validate_fleet_taxonomy(data: Any, file_path: Path) -> None:
         _fail(file_path, "areas", str(exc))
 
 
+_SEAT_WAIT_KNOWN_SENDERS = frozenset({"exact", "orchestrator_task", "task_or_registered_slot", "registered_slot"})
+_SEAT_WAIT_BODY_FORMATS = frozenset({"json", "text"})
+_SEAT_WAIT_JOURNAL_TYPES = frozenset({
+    "decision", "landed", "applied", "started", "stopped", "incident", "escalation", "correction", "note",
+})
+
+
+def _require_str_list(value: Any, file_path: Path, key: str, *, allow_empty_list: bool = False) -> list[str]:
+    items = _require_list(value, file_path, key)
+    if not allow_empty_list and not items:
+        _fail(file_path, key, "must be a non-empty list")
+    return [_require_str(item, file_path, f"{key}[{idx}]") for idx, item in enumerate(items)]
+
+
+def _validate_seat_wait(value: Any, file_path: Path) -> None:
+    section = _require_dict(value, file_path, "seat_wait")
+    _check_keys(
+        section,
+        file_path,
+        "seat_wait",
+        required=frozenset({"file_routine_mail", "min_ack_delay_seconds", "journal", "routine_mail_rules"}),
+        allowed=frozenset({
+            "file_routine_mail",
+            "min_ack_delay_seconds",
+            "poll_interval_seconds",
+            "max_body_bytes",
+            "lease_seconds",
+            "journal",
+            "routine_mail_rules",
+        }),
+    )
+    _require_bool(section["file_routine_mail"], file_path, "seat_wait.file_routine_mail")
+    min_ack = _require_number(
+        section["min_ack_delay_seconds"], file_path, "seat_wait.min_ack_delay_seconds", min_val=0, max_val=3600,
+    )
+    if "poll_interval_seconds" in section:
+        _require_number(
+            section["poll_interval_seconds"],
+            file_path,
+            "seat_wait.poll_interval_seconds",
+            exclusive_min=0,
+            max_val=60,
+        )
+    if "max_body_bytes" in section:
+        _require_int(section["max_body_bytes"], file_path, "seat_wait.max_body_bytes", min_val=64, max_val=1048576)
+    lease_seconds = 300
+    if "lease_seconds" in section:
+        lease_seconds = _require_int(
+            section["lease_seconds"], file_path, "seat_wait.lease_seconds", min_val=30, max_val=3600,
+        )
+    if lease_seconds <= min_ack:
+        _fail(file_path, "seat_wait.lease_seconds", "must be greater than min_ack_delay_seconds")
+
+    journal = _require_dict(section["journal"], file_path, "seat_wait.journal")
+    _check_keys(
+        journal,
+        file_path,
+        "seat_wait.journal",
+        required=frozenset({"project", "type"}),
+        allowed=frozenset({"project", "type"}),
+    )
+    _require_str(journal["project"], file_path, "seat_wait.journal.project")
+    journal_type = _require_str(journal["type"], file_path, "seat_wait.journal.type")
+    if journal_type not in _SEAT_WAIT_JOURNAL_TYPES:
+        _fail(file_path, "seat_wait.journal.type", f"unknown journal type {journal_type!r}")
+
+    rules = _require_list(section["routine_mail_rules"], file_path, "seat_wait.routine_mail_rules")
+    seen_names: set[str] = set()
+    for idx, raw_rule in enumerate(rules):
+        prefix = f"seat_wait.routine_mail_rules[{idx}]"
+        rule = _require_dict(raw_rule, file_path, prefix)
+        _check_keys(
+            rule,
+            file_path,
+            prefix,
+            required=frozenset({"name", "known_sender", "kinds", "body_format"}),
+            allowed=frozenset({
+                "name",
+                "senders",
+                "sender_prefixes",
+                "known_sender",
+                "kinds",
+                "correlation_ids",
+                "body_format",
+                "body_prefix",
+                "json_exact_keys",
+                "json_string_fields",
+                "json_equals",
+                "journal_project",
+                "journal_type",
+            }),
+        )
+        name = _require_str(rule["name"], file_path, f"{prefix}.name")
+        if name in seen_names:
+            _fail(file_path, f"{prefix}.name", f"duplicate rule name {name!r}")
+        seen_names.add(name)
+
+        known_sender = _require_str(rule["known_sender"], file_path, f"{prefix}.known_sender")
+        if known_sender not in _SEAT_WAIT_KNOWN_SENDERS:
+            _fail(file_path, f"{prefix}.known_sender", f"unknown known_sender mode {known_sender!r}")
+        senders = _require_str_list(rule["senders"], file_path, f"{prefix}.senders") if "senders" in rule else []
+        sender_prefixes = (
+            _require_str_list(rule["sender_prefixes"], file_path, f"{prefix}.sender_prefixes")
+            if "sender_prefixes" in rule
+            else []
+        )
+        if known_sender == "exact" and not senders:
+            _fail(file_path, f"{prefix}.senders", "required when known_sender is 'exact'")
+        if known_sender != "registered_slot" and not senders and not sender_prefixes:
+            _fail(file_path, prefix, "must specify senders or sender_prefixes")
+
+        _require_str_list(rule["kinds"], file_path, f"{prefix}.kinds")
+        if "correlation_ids" in rule:
+            _require_str_list(rule["correlation_ids"], file_path, f"{prefix}.correlation_ids")
+
+        body_format = _require_str(rule["body_format"], file_path, f"{prefix}.body_format")
+        if body_format not in _SEAT_WAIT_BODY_FORMATS:
+            _fail(file_path, f"{prefix}.body_format", f"unknown body_format {body_format!r}")
+        if body_format == "json":
+            if "body_prefix" in rule:
+                _fail(file_path, f"{prefix}.body_prefix", "not allowed when body_format is 'json'")
+            if "json_exact_keys" not in rule:
+                _fail(file_path, f"{prefix}.json_exact_keys", "required when body_format is 'json'")
+            exact_keys = set(_require_str_list(rule["json_exact_keys"], file_path, f"{prefix}.json_exact_keys"))
+            if "json_string_fields" in rule:
+                for field_name in _require_str_list(
+                    rule["json_string_fields"], file_path, f"{prefix}.json_string_fields", allow_empty_list=True,
+                ):
+                    if field_name not in exact_keys:
+                        _fail(file_path, f"{prefix}.json_string_fields", f"field {field_name!r} not in json_exact_keys")
+            if "json_equals" in rule:
+                equals = _require_dict(rule["json_equals"], file_path, f"{prefix}.json_equals")
+                for eq_key, eq_val in equals.items():
+                    key_str = _require_str(eq_key, file_path, f"{prefix}.json_equals")
+                    if key_str not in exact_keys:
+                        _fail(file_path, f"{prefix}.json_equals.{key_str}", "key not in json_exact_keys")
+                    _require_str(eq_val, file_path, f"{prefix}.json_equals.{key_str}", allow_empty=True)
+        else:
+            for json_key in ("json_exact_keys", "json_string_fields", "json_equals"):
+                if json_key in rule:
+                    _fail(file_path, f"{prefix}.{json_key}", "not allowed when body_format is 'text'")
+            if "body_prefix" in rule:
+                _require_str(rule["body_prefix"], file_path, f"{prefix}.body_prefix")
+
+        if "journal_project" in rule:
+            _require_str(rule["journal_project"], file_path, f"{prefix}.journal_project")
+        if "journal_type" in rule:
+            rule_jtype = _require_str(rule["journal_type"], file_path, f"{prefix}.journal_type")
+            if rule_jtype not in _SEAT_WAIT_JOURNAL_TYPES:
+                _fail(file_path, f"{prefix}.journal_type", f"unknown journal type {rule_jtype!r}")
+
+
 def _validate_fleet_communications(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     _check_keys(
@@ -778,7 +930,7 @@ def _validate_fleet_communications(data: Any, file_path: Path) -> None:
         file_path,
         "",
         required=frozenset({"version", "message_plane", "endpoints"}),
-        allowed=frozenset({"version", "message_plane", "formal_review_eligibility_source", "endpoints"}),
+        allowed=frozenset({"version", "message_plane", "formal_review_eligibility_source", "endpoints", "seat_wait"}),
     )
     _require_int(root["version"], file_path, "version", min_val=1)
     plane = _require_dict(root["message_plane"], file_path, "message_plane")
@@ -792,6 +944,8 @@ def _validate_fleet_communications(data: Any, file_path: Path) -> None:
         parse_endpoint_registry(root)
     except (ValueError, KeyError, TypeError) as exc:
         _fail(file_path, "endpoints", str(exc))
+    if "seat_wait" in root:
+        _validate_seat_wait(root["seat_wait"], file_path)
 
 
 def _validate_code_owners(data: Any, file_path: Path) -> None:

@@ -17,9 +17,10 @@ the owner the way your harness file says ([Claude](claude.md), [Codex](codex.md)
    ([PR body](../../full-send/references/pr-body.md#agent-facing-capabilities)), order the
    owning lane to add it.
 1. **Inbox.** [Drain](recipes.md#drain-ordinary-deliveries) `claude-cto` at cycle start, before
-   dispatch, after workers settle and before handoff, then keep the inbox and worker waits armed as
-   your harness file says. The inbox wait checks durable state on every start and counts deliveries
-   you have received but not acknowledged. A worker question waits at most one cycle. Use the
+   dispatch, after workers settle and before handoff, then keep `seat-wait` armed as your harness
+   file says. `seat-wait` checks durable state on every start, files configured routine mail to the
+   project journal, and skips deliveries this seat already holds. A worker question waits at most
+   one cycle. Use the
    [inbox recipe](recipes.md#inbox-scope-and-worker-questions) to check prior orders before
    answering and inspect dead letters and failures.
 2. **Usage.** Read the steering snapshot's `pools` line first. It shows the Monitor's

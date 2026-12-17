@@ -21,8 +21,9 @@ normal, cheap way to wait. The only turn that ends without one is the handover.
    Shell variables do not carry over between commands. Put `LU_INBOX_WORKER=<identity>` in front
    of every tracker command, and write the identity out as `--worker-id` and `--sender`: the
    shell expands `"$LU_INBOX_WORKER"` before a prefix on the same command takes effect.
-2. Your predecessor's background waits ended with its session. Start one for the inbox and one
-   for each live worker, with the task IDs and full nonces that Startup section 5 restores.
+2. Your predecessor's background waits ended with its session. Start one background `seat-wait`
+   command for the inbox and all live CTO workers (it reads the task store itself, including
+   workers started later).
 3. Take the first next action. Startup is finished when that action is under way, not when you
    have summarised the state.
 
@@ -46,31 +47,33 @@ Do end the turn when:
 
 ## Wait
 
-Run each wait in the background (`run_in_background`):
+Run one wait in the background (`run_in_background`) for both the inbox and every live CTO worker:
 
 ```bash
-"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms deliveries wait --recipient claude-cto --timeout 2700
+LU_INBOX_WORKER="<your session worker ID>" "$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms seat-wait --recipient claude-cto --watch-cto-tasks --timeout 2700
 ```
 
-```bash
-"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.dispatch wait <task-id> --run-nonce <full nonce> --timeout 2700
-```
+It discovers live CTO workers in the task store automatically (including workers started after the
+wait began), files configured routine mail (hourly coordinator reports with an empty `"need"`,
+cleared keeper alerts, and start notices) to the project journal with an effect digest, and ignores
+deliveries this seat already holds. Use a shorter timeout when something is due sooner. When it
+ends, read its small JSON result, act on it, run the [cycle](cycle.md) steps it affects, and start
+it again before the turn ends. Run the full cycle when it times out.
 
-Keep one for the inbox and one per live worker. Use a shorter timeout when something is due
-sooner. When a wait ends, read its result, act on it, run the [cycle](cycle.md) steps it affects,
-and start it again before the turn ends. Run the full cycle when a wait times out.
-From the inbox wait, `pending` means drain now, `timeout` means do what is due, and a nonzero exit
-means the inbox state is unknown: report the reason and restore the wait. Exit 124 from
-`dispatch wait` means the worker is still running.
+- `event: "mail"` — drain now with `deliveries receive` (it prints sender, kind, and message ID).
+- `event: "workers"` — reconcile each ended worker (`task_id`, `run_nonce`, `status`).
+- `event: "timeout"` — run what is due, then start `seat-wait` again.
+- Nonzero exit (`event: "unknown"`) — inbox, config, or task-store state is unknown: report the
+  reason and restore the wait.
+
+`deliveries wait` and `dispatch wait` remain available when you need a single-target wait.
 
 - **Do not loop over foreground waits.** Every return costs a model call over your whole context,
   and the owner cannot reach you until the command ends.
 - **Stay under an hour.** The prompt cache lasts an hour at most, and Claude Code may compact a
   long conversation that is left idle.
-- **If the inbox wait returns at once with nothing to claim,** it is counting a delivery you
-  received and have not acknowledged. Finish that delivery. If it must be held, run a background
-  `sleep` until the hold is due or for five minutes, whichever is shorter, and check the inbox
-  when it ends.
+- **Routine filing switch.** Set `seat_wait.file_routine_mail: false` in the runtime
+  `fleet_communications.yaml` override to turn routine filing off and wake on every mail.
 - **Use Monitor only for several events from one source.** A watch stops after 30 minutes at most,
   and each line it prints comes back to you.
 
