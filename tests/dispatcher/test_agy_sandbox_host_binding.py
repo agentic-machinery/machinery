@@ -2411,3 +2411,160 @@ def test_account_projection_overlap_matrix(
     finally:
         for fd in descriptors:
             os.close(fd)
+
+
+def _lesson_settings(path: Path) -> None:
+    path.write_text(json.dumps({
+        "settings": {"enabled": True}, "protocol_version": 1, "wheel_sha256": "a" * 64,
+        "bind_address": "10.0.0.1", "private_network_subnet_cidr": "10.0.0.0/24", "servers": {}, "classes": {},
+    }))
+    path.chmod(0o600)
+
+
+@pytest.mark.parametrize("defect", ["missing", "foreign", "writable", "malformed", "linked", "unreadable"])
+def test_account_refuses_untrusted_placement_instead_of_laundering_its_owner(tmp_path, monkeypatch, defect):
+    path = tmp_path / "placement.json"
+    if defect != "missing":
+        _lesson_settings(path)
+    if defect == "foreign":
+        st = path.stat()
+        _install_stat_simulator(monkeypatch, {(st.st_dev, st.st_ino): (os.geteuid() + 1, None)})
+    elif defect == "writable":
+        path.chmod(0o620)
+    elif defect == "malformed":
+        path.write_text("{}")
+    elif defect == "linked":
+        path.symlink_to(path.rename(tmp_path / "target"))
+    elif defect == "unreadable":
+        original = os.open
+
+        def denied(name, *args, **kwargs):
+            if name == str(path):
+                raise PermissionError
+            return original(name, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", denied)
+    with pytest.raises(agy_sandbox.Refused, match=r"^placement_settings_invalid$"):
+        agy_sandbox._host_projections({placement.SETTINGS_ENV: str(path)})
+
+
+def test_account_lesson_sees_only_pinned_settings_and_takes_one_host_slot(tmp_path, monkeypatch):
+    """The account namespace must neither hide placement nor split the pytest budget from host callers."""
+    from lu_machinery.common import test_slots
+    from lu_machinery.dispatcher.worker import _identity
+    from lu_machinery.fleet.pr_identity import supervisor_liveness
+
+    home = tmp_path / "home"
+    account = home / "other"
+    for root in (home, account):
+        (root / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    account.chmod(0o700)
+    login = account / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    login.write_bytes(b"fixture")
+    login.chmod(0o600)
+    accounts = tmp_path / "accounts.json"
+    accounts.write_text(json.dumps({"schema_version": 1, "accounts": {"b": {"agy_home": str(account)}}}))
+    accounts.chmod(0o600)
+    config = tmp_path / "config"
+    config.mkdir()
+    binding = config / "host.json"
+    binding.write_text(json.dumps({"schema": host_context.SCHEMA, "state_root": str(tmp_path / "state")}))
+    settings = config / "settings.json"
+    _lesson_settings(settings)
+    (config / "staged").touch()
+    (config / "other").touch()
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    scratch = tmp_path / "scratch"
+    monkeypatch.setattr(test_slots, "DEFAULT_SCRATCH_ROOT", scratch)
+    env = {
+        "HOME": str(home), "LU_AGY_ACCOUNTS_FILE": str(accounts), "PATH": os.defpath,
+        "PYTHONPATH": str(Path(agy_sandbox.__file__).resolve().parents[2]),
+        host_context.CONTEXT_ENV: str(binding), placement.SETTINGS_ENV: str(settings),
+        test_slots.TASK_ENV: "lesson", test_slots.ENABLE_ENV: "on", test_slots.COUNT_ENV: "1",
+        test_slots.WAIT_ENV: "0", "TMPDIR": str(tmp_path),
+    }
+    pool = test_slots.pool_dir(env)
+    with test_slots.acquire(1, kind="pytest", environ=env):
+        lock = (pool / "slot-000.lock").stat()
+    (pool / "unrelated").touch()
+    supervisor = {"status": "running", "pid": os.getpid(), "process_start": _identity(os.getpid())}
+    assert supervisor_liveness(supervisor) is True
+    (worktree / "conftest.py").write_text(f"""
+from pathlib import Path
+from lu_machinery.common import test_slots
+test_slots.DEFAULT_SCRATCH_ROOT = Path({str(scratch)!r})
+pytest_plugins = ["lu_machinery.ci.pytest_dispatch_cap"]
+""")
+    (worktree / "test_lesson.py").write_text(f"""
+import os
+from pathlib import Path
+from lu_machinery.common import test_slots
+from lu_machinery.dispatcher import host_admission, placement
+from lu_machinery.fleet.pr_identity import supervisor_liveness
+
+def test_nested():
+    assert supervisor_liveness({supervisor!r}) is None
+    config = placement.PlacementConfiguration.load()
+    decision, _ = host_admission.plan_placement(
+        None, config=config, job_class="codex:read-only", eligible=True, dry_run=True,
+        record_path=Path("fixture"), takeover=False, check_upload=lambda _: None,
+    )
+    assert decision.server == placement.MAIN
+    path = Path(config.settings_file)
+    assert os.statvfs(path).f_flag & os.ST_RDONLY and not path.with_name("other").exists()
+    pool = test_slots.pool_dir()
+    assert os.statvfs(pool).f_flag & os.ST_RDONLY and not (pool / "unrelated").exists()
+    lock = (pool / "slot-000.lock").stat()
+    assert (lock.st_dev, lock.st_ino) == ({lock.st_dev}, {lock.st_ino})
+    holders = test_slots.status()["holders"]
+    assert [(h["task_id"], h["kind"], h["slots"]) for h in holders] == [("lesson", "pytest", 1)]
+""")
+
+    def launch(*, replace=False):
+        command = [sys.executable, "-m", "pytest", "-q", "test_lesson.py::test_nested"]
+        argv, fds = agy_sandbox._account_argv("b", command, env, cwd=worktree)
+        try:
+            if replace:
+                staged = config / "staged"
+                staged.replace(settings)
+            return subprocess.run(argv, env=env, cwd=worktree, pass_fds=fds, capture_output=True, text=True, timeout=60)
+        finally:
+            for fd in fds:
+                os.close(fd)
+
+    with test_slots.acquire(1, kind="pytest", environ=env):
+        busy = launch()
+        assert busy.returncode == 4 and "test_slots_wait_timeout" in busy.stderr, busy.stdout + busy.stderr
+    ran = launch(replace=True)
+    assert ran.returncode == 0 and "1 passed" in ran.stdout, ran.stdout + ran.stderr
+    assert test_slots.status(environ=env)["slots_free"] == 1
+
+
+def test_bound_account_preserves_host_pool_limits_without_changing_default_account(tmp_path, monkeypatch):
+    from lu_machinery.common import test_slots
+    from lu_machinery.dispatcher.providers import agy
+    from lu_machinery.dispatcher.types import TaskSpec
+
+    prompt = tmp_path / "prompt"
+    prompt.write_text("fixture")
+    pool = tmp_path / "pool"
+    pool.write_text("not a directory")
+    monkeypatch.setenv(test_slots.DIR_ENV, str(pool))
+    monkeypatch.setenv(test_slots.COUNT_ENV, "3")
+    monkeypatch.setenv(test_slots.WAIT_ENV, "1")
+    monkeypatch.setenv(test_slots.HOLDER_ENV, "outer")
+    env = {"HOME": str(tmp_path), test_slots.TASK_ENV: "lesson"}
+    for label in ("a", "b"):
+        spec = TaskSpec("lesson", "agy", "gemini-4-neon-high", "high", "workspace-write",
+                        tmp_path, prompt, tmp_path / "out", agy_account=label)
+        invocation = agy.build(spec, env)
+        if label == "a":
+            assert invocation.argv[0] == "agy" and invocation.env == env
+        else:
+            assert invocation.env[test_slots.COUNT_ENV] == "3" and invocation.env[test_slots.WAIT_ENV] == "1"
+            assert test_slots.HOLDER_ENV not in invocation.env
+            with pytest.raises(agy_sandbox.Refused, match="test_slots_pool_unavailable"):
+                agy_sandbox._account_slot_args(invocation.env, ())
+            with pytest.raises(agy_sandbox.Refused, match="test_slots_pool_overlap"):
+                agy_sandbox._account_slot_args(invocation.env, (tmp_path,))

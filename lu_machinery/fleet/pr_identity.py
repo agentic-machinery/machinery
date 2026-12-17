@@ -110,6 +110,12 @@ def supervisor_liveness(record: Mapping[str, Any] | None) -> bool | None:
     pid, started = record.get("pid"), record.get("process_start")
     if not pid or not isinstance(started, str) or not started:
         return None
+    # Dispatch records name host supervisors. In a private PID namespace even an
+    # exact numeric match could be an unrelated process. Preserve custody on unknown.
+    from lu_machinery.orchestration import dead_worker_state
+
+    if dead_worker_state._pid_namespace() != dead_worker_state.INITIAL_PID_NAMESPACE:
+        return None
     try:
         stat = Path(f"/proc/{int(pid)}/stat").read_text()
     except FileNotFoundError:

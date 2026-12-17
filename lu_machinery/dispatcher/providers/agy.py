@@ -3,6 +3,7 @@
 import json
 import logging
 import math
+import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -10,7 +11,7 @@ from pathlib import Path
 
 from lu_machinery.agent_runtime.attempt_safe_read import AttemptReadError, safe_read_attempt_file
 from lu_machinery.agent_runtime.sources_read_only import sources_tool_sets
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, test_slots
 from lu_machinery.common.jsonl import jsonl_lines
 from lu_machinery.dispatcher import agy_sandbox
 from lu_machinery.dispatcher.providers import (
@@ -350,6 +351,10 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
             # A bound account's AGY state is projected over the user's own in a mount namespace around agy, so
             # no caller can launch a write on that account with the user's own login (agy_accounts.py).
             argv = agy_sandbox.account_write_launcher(spec, argv)
+            # child_env omits host slot settings. Only the launcher selects the pool. Never
+            # forward a parent's holder/session or let the sandbox choose a different budget.
+            slot_keys = (test_slots.SCRATCH_ROOT_ENV, test_slots.DIR_ENV, test_slots.COUNT_ENV, test_slots.WAIT_ENV)
+            env = {**env, **{key: os.environ[key] for key in slot_keys if key in os.environ}}
     elif spec.mode == "read-only":
         # AGY has no write lock of its own: read-only runs only inside the dispatcher's bubblewrap
         # boundary, which is the argv returned here, so no caller can launch it unwrapped (C-3027).

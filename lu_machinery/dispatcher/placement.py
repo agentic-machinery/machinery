@@ -408,6 +408,16 @@ class PlacementConfiguration:
                 location = str(root / "placement.json")
         if not location:
             return cls(PlacementSettings())
+        try:
+            return cls.validated_source(location)[0]
+        except FileNotFoundError:
+            if use_default:
+                return cls(PlacementSettings(), missing_default=location)
+            raise PlacementError("placement_settings_invalid", "FileNotFoundError") from None
+
+    @classmethod
+    def validated_source(cls, location: str) -> tuple[PlacementConfiguration, bytes]:
+        """Return the configuration and the exact bytes checked on the same descriptor."""
         if not _absolute_path(location):
             raise PlacementError("placement_settings_invalid", f"{SETTINGS_ENV} requires an absolute path")
         try:
@@ -420,12 +430,10 @@ class PlacementConfiguration:
                 data = stream.read(_SETTINGS_MAX_BYTES + 1)
             if len(data) > _SETTINGS_MAX_BYTES:
                 raise PlacementError("placement_settings_invalid", "settings exceed the size limit")
-            return replace(cls.parse(json_depth.loads(data, max_depth=8)), settings_file=location)
-        except PlacementError:
+            return replace(cls.parse(json_depth.loads(data, max_depth=8)), settings_file=location), data
+        except (PlacementError, FileNotFoundError):
             raise
         except (OSError, ValueError, TypeError, RecursionError) as exc:
-            if use_default and isinstance(exc, FileNotFoundError):
-                return cls(PlacementSettings(), missing_default=location)
             raise PlacementError("placement_settings_invalid", type(exc).__name__) from None
 
     @classmethod
