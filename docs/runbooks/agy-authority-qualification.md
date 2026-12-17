@@ -210,16 +210,15 @@ a failed pass.
 
 ### Verify language gold and negative controls
 
-Follow [Sources authority rules](../../agents_extensions/shared/rules/mcp-sources-and-dictionaries.md)
-and [linguistic rules](../../agents_extensions/shared/rules/ukrainian-linguistics.md).
+Follow [core P5](../../agents_extensions/shared/rules/core.md#p5--ukrainian-source-of-truth)
+and the [verification procedure](../../agents_extensions/shared/skills/verify-ukrainian/SKILL.md).
 Retain facet-specific receipts and source locators, not model-written gold:
 
-- Verify forms and morphology with VESUM via `verify_words`; use ULIF paradigms
-  where required. VESUM does not establish stress, meaning or cultural facts.
-- Check stress with `verify_stress` and the appropriate modern headword/paradigm
-  authority; disambiguate the intended meaning and grammatical context.
-- Check spelling with `query_pravopys`; meaning with `query_sum20` and applicable
-  contemporary authorities. Use heritage evidence in its attestation role.
+- Verify form existence and grammar with VESUM via `verify_words`. Match the
+  intended sense and grammatical reading in ULIF via `query_ulif_records`.
+- Check stress against the exact ULIF form with `verify_stress`. For short
+  meaning use the matching ULIF `sense_gloss`. Follow P5 for gaps.
+- Check spelling with `query_pravopys`. Use heritage evidence for attestation.
 - For every Russianism check use both `search_style_guide` and `search_text`
   with `source_file='antonenko-davydovych-yak-my-hovorymo'`, plus `query_r2u`
   where relevant. Check `search_heritage` before rejecting a form;
@@ -233,7 +232,7 @@ Retain facet-specific receipts and source locators, not model-written gold:
   English support as clean negative controls. Apply `IMMERSION_POLICIES` and
   `compute_immersion_band()` in [config](../../scripts/config.py); do not turn
   intended A1 scaffolding into an error. Unsupported modern meaning stays
-  unresolved. СУМ-11 is occupation-context evidence, never modern normative gold.
+  unresolved. Never use СУМ-11 as a source or check.
 
 Keep classification, source gold, expected corrections and severity keys out
 of candidate inputs. Supply enough authentic context to judge the case, with
