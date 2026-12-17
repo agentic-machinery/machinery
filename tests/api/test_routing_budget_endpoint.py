@@ -2143,10 +2143,13 @@ def test_served_gemini_api_row_withdraws_credit_after_validity_or_when_stale():
 
 def _collect_bound_budget(root: Path) -> None:
     """Collect through the production router and SQLite writer in a separate interpreter."""
+    from lu_machinery import host_context
     from lu_machinery.api.snapshot_collector import SnapshotCollector
     from lu_machinery.api.snapshot_store import SNAPSHOT_SPECS_BY_KEY
 
     with pytest.MonkeyPatch.context() as patch:
+        # Spawn inherits the fixture state root but not conftest's in-memory host isolation.
+        patch.setattr(host_context, "DEFAULT_PATH", root / "absent-host-binding" / "host.v1.json")
         _configure(patch, root, [])
         patch.setattr(claude_account_usage, "_is_probe_owner", lambda: True)
         _populate_accounts(patch, root, age_s=30)
@@ -2217,6 +2220,7 @@ def test_expired_sample_cannot_return_through_host_fallback_or_subscription_copy
     stamp = observed.isoformat().replace("+00:00", "Z")
     host = {"freshness": "fresh", "stale": False, "weekly_used_pct": 45, "fetched_at": stamp}
     copies = [{"account": name, "reading": {"status": "fresh", "read_at": stamp}} for name in ("Claude a", "Claude b")]
+    copies[1]["reading"]["read_at"] = (observed + timedelta(seconds=30)).isoformat()
     data = {
         "agents": {"claude": {"codexbar": host}},
         "claude_accounts": {"claude:a": {**account_row(55), "updated": stamp}},
@@ -2225,4 +2229,60 @@ def test_expired_sample_cannot_return_through_host_fallback_or_subscription_copy
     snapshot_store._age_stored_accounts(data, now=observed.timestamp() + 120, expired=False)
     assert account_weekly_used_pct(data, account=ClaudeAccount("a", "record")) is None
     assert copies[0]["reading"]["status"] == "stale"
+    assert copies[1]["reading"]["status"] == "fresh"
+
+
+def test_stored_lane_without_account_row_supplies_headroom_only_until_its_own_ttl(monkeypatch):
+    from lu_machinery.api import snapshot_store
+    from lu_machinery.fleet.claude_account_lane import ClaudeAccount, account_weekly_used_pct
+
+    monkeypatch.setenv("CODEXBAR_CACHE_TTL_S", "120")
+    observed = datetime.now(UTC).replace(microsecond=0)
+    probe = {"freshness": "fresh", "stale": False, "weekly_used_pct": 45, "fetched_at": observed.isoformat()}
+    data = {"agents": {"claude": {"codexbar": probe}}}
+    for elapsed, expected in ((119, 45), (120, None)):
+        snapshot_store._age_stored_accounts(data, now=observed.timestamp() + elapsed, expired=False)
+        assert probe["age_s"] == elapsed
+        assert account_weekly_used_pct(data, account=ClaudeAccount("a", "record")) == expected
+        assert account_weekly_used_pct(data, account=ClaudeAccount("b", "record")) is None
+
+
+@pytest.mark.parametrize("stamp", [None, "bad", "2026-01-01", "2099-01-01T00:00:00Z"])
+def test_stored_claude_copy_with_unusable_time_cannot_borrow_the_accounts_age(stamp):
+    from lu_machinery.api import snapshot_store
+    from tests.helpers.claude_account_fixtures import account_row
+
+    probe = {"freshness": "fresh", "stale": False, "age_s": 1, "weekly_used_pct": 45, "fetched_at": stamp}
+    reading = {"status": "fresh", "age_s": 1, "read_at": stamp}
+    data = {
+        "agents": {"claude": {"codexbar": probe}},
+        "claude_accounts": {"claude:a": account_row(55)},
+        "subscriptions": {"providers": [{"provider": "claude", "accounts": [{"account": "Claude a", "reading": reading}]}]},
+    }
+    snapshot_store._age_stored_accounts(data, now=time.time(), expired=False)
+    assert (probe["freshness"], probe["stale"], probe["age_s"]) == ("stale_last_good", True, None)
+    assert (reading["status"], reading["age_s"]) == ("stale", None)
+    assert probe["weekly_used_pct"] == 45 and probe["fetched_at"] == reading["read_at"] == stamp
+
+
+@pytest.mark.parametrize("conflict", ["account", "lane", "probe", "age"])
+def test_stored_fresh_label_cannot_override_contradictory_evidence(monkeypatch, conflict):
+    from lu_machinery.api import snapshot_store
+    from tests.helpers.claude_account_fixtures import account_row
+
+    monkeypatch.setenv("CODEXBAR_CACHE_TTL_S", "120")
+    observed = datetime.now(UTC).replace(microsecond=0)
+    stamp = observed.isoformat()
+    row = {**account_row(55), "updated": stamp.replace("+00:00", "Z"), "age_s": 0, "stale": conflict == "account"}
+    probe = {"freshness": "fresh", "stale": conflict == "probe", "fetched_at": stamp}
+    lane = {"codexbar": probe, "age_s": 120 if conflict == "age" else 0, "stale": conflict == "lane"}
+    copies = [{"account": name, "reading": {"status": "fresh", "read_at": stamp}} for name in ("Claude a", "Claude b")]
+    data = {
+        "claude_accounts": {"claude:a": row}, "agents": {"claude": lane},
+        "subscriptions": {"providers": [{"provider": "claude", "accounts": copies}]},
+    }
+    snapshot_store._age_stored_accounts(data, now=observed.timestamp() + 10, expired=False)
+    assert probe["freshness"] == lane["freshness"] == "stale_last_good"
+    assert probe["stale"] is lane["stale"] is True
+    assert copies[0]["reading"]["status"] == ("stale" if conflict == "account" else "fresh")
     assert copies[1]["reading"]["status"] == "fresh"

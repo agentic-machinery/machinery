@@ -411,22 +411,22 @@ def _rate_limited_row() -> dict:
     }
 
 
-def test_default_account_fresh_lane_is_admitted_when_its_row_is_not_a_reading(monkeypatch) -> None:
-    """A rate-limited account row is not a reading and must not hide the host lane meter."""
+def test_default_account_unusable_row_cannot_borrow_the_fresh_lane_or_its_reset(monkeypatch) -> None:
+    """A rate-limited account must not pass an active cap using a fresh host copy."""
     fresh = {"stale": False, "freshness": "fresh", "weekly_used_pct": 42.0}
     _serve(monkeypatch, {
         "agents": {"claude": {"status": "cool", "codexbar": fresh}},
         "claude_accounts": {"claude:a": _rate_limited_row()},
     })
-    assert mp.routing_budget_used_pct("claude", account=HOST_ACCOUNT) == 42.0
-    assert mp.routing_budget_used_pct("claude", account=account("a")) == 42.0
+    assert mp.routing_budget_used_pct("claude", account=HOST_ACCOUNT) is None
+    assert mp.routing_budget_used_pct("claude", account=account("a")) is None
     assert mp.routing_budget_used_pct("claude", account=account("b")) is None
     policy = {"headroom": [{"lane": "claude", "pattern": "claude-*", "max_weekly_used_pct": 87}]}
     assert (
         mp.refusal_reason("claude-opus-5-5", policy=policy, now=NOW, used_pct=mp.account_used_pct(HOST_ACCOUNT))
-        is None
+        == "MODEL_HEADROOM_USAGE_UNKNOWN: claude-opus-5-5 has no fresh plan usage reading"
     )
-    # An expired reset on the unused account row does not veto the lane's current window.
+    # A current lane window cannot revive the expired account observation.
     stale_row = _rate_limited_row()
     stale_row["stale"] = True
     stale_row["weekly"]["resets_at"] = "2020-01-01T00:00:00Z"
@@ -435,7 +435,7 @@ def test_default_account_fresh_lane_is_admitted_when_its_row_is_not_a_reading(mo
         "agents": {"claude": {"status": "cool", "codexbar": current}},
         "claude_accounts": {"claude:a": stale_row},
     })
-    assert mp.routing_budget_used_pct("claude", account=HOST_ACCOUNT) == 42.0
+    assert mp.routing_budget_used_pct("claude", account=HOST_ACCOUNT) is None
 
 
 def test_stale_lane_still_refuses_when_the_default_account_row_is_not_a_reading(monkeypatch) -> None:

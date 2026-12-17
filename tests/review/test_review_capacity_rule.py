@@ -781,6 +781,35 @@ def test_repeated_author_cannot_erase_the_first_family_before_resolution(tmp_pat
     assert not output.out and not state.exists()
 
 
+@pytest.mark.parametrize("case", ["absent", "null", "malformed", "unknown", "stale"])
+def test_unusable_default_account_cannot_inherit_fresh_lane_headroom(tmp_path, capsys, monkeypatch, case):
+    from lu_machinery.agent_runtime import model_pause
+    from tests.helpers.claude_account_fixtures import account_row
+
+    monkeypatch.setattr(model_pause, "routing_budget_used_pct", model_pause.routing_budget_used_pct.__wrapped__)
+    _default_account(tmp_path, monkeypatch, None)
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"headroom": [{"lane": "claude", "pattern": "claude-*", "max_weekly_used_pct": 80}]}))
+    monkeypatch.setenv("LU_MODEL_PAUSE_FILE", str(policy))
+    data = snapshot()
+    data["agents"]["claude"]["codexbar"].update(weekly_used_pct=46, freshness="fresh", stale=False)
+    data["claude_accounts"] = {"claude:b": account_row(90)}
+    if case != "absent":
+        data["claude_accounts"]["claude:a"] = {
+            "null": None, "malformed": account_row(101), "unknown": account_row(None, status="unknown"),
+            "stale": account_row(66, status="stale"),
+        }[case]
+    path = tmp_path / "snapshot.json"
+    path.write_text(json.dumps(data))
+    code, result = run_cli(tmp_path, capsys, "--claude-account", "a", "--routing-snapshot-file", str(path))
+    if case == "absent":
+        assert code == 0 and result["selected"]["name"] == "claude-opus-5-5"
+    else:
+        assert code == 1 and result["selected"] is None
+        opus = next(item for item in result["trace"] if item["name"] == "claude-opus-5-5")
+        assert "MODEL_HEADROOM_USAGE_UNKNOWN" in opus["reason"]
+
+
 @pytest.mark.parametrize(
     ("case", "eligible"),
     [("omitted", True), ("measured_zero", False), ("bad_session", False), ("stale", False),

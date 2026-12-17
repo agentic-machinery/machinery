@@ -907,10 +907,9 @@ def account_weekly_used_pct(payload: Any, *, account: ClaudeAccount) -> float | 
 
     A fresh ``ok`` row (within the cache TTL, ``stale`` false) with a known
     weekly ``left_pct`` takes precedence, including for the default account,
-    so it wins over a stale lane probe. The default account's lane probe
-    (``agents.claude``) is that same account's host meter. A row that is
-    absent or not itself a fresh reading does not hide that fresh lane
-    probe: a rate-limited or otherwise unknown row is not a reading.
+    so it wins over a stale lane probe. A present but unusable row makes
+    usage unknown. Only when the default account's row is absent may its
+    host meter (``agents.claude``) supply the reading.
     Another account has no lane meter. A stale, unknown or missing lane
     probe, and an unresolved account, give None.
     """
@@ -923,11 +922,7 @@ def account_weekly_used_pct(payload: Any, *, account: ClaudeAccount) -> float | 
     rows = payload.get("claude_accounts")
     row_key = f"claude:{account.label}"
     if isinstance(rows, Mapping) and row_key in rows:
-        used = _fresh_account_weekly_used_pct(rows[row_key])
-        if used is not None:
-            return used
-        if account.label != DEFAULT_CLAUDE_ACCOUNT:
-            return None
+        return _fresh_account_weekly_used_pct(rows[row_key])
     if account.label == DEFAULT_CLAUDE_ACCOUNT:
         agents = payload.get("agents")
         info = agents.get(CLAUDE_LANE) if isinstance(agents, Mapping) else None

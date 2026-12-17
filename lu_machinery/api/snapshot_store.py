@@ -1685,22 +1685,29 @@ def _etag_matches(request: Request, etag: str) -> bool:
     return False
 
 
+def _sample_age(stamp: object, now: float) -> float | None:
+    value = panel_values.timestamp(stamp)
+    source = datetime.fromisoformat(value) if value else None
+    if source is None or source.tzinfo is None or source.timestamp() > now:
+        return None
+    return now - source.timestamp()
+
+
 def _age_stored_accounts(budget: dict[str, Any], *, now: float, expired: bool) -> None:
     """Age each bound sample by its own clock, independent of the collector's task scan."""
     from lu_machinery.api import claude_account_usage, subscriptions  # noqa: PLC0415  # lazy-ok: import cycle
 
     ttl = claude_account_usage._codexbar_cache_ttl_s()
-    rows = budget["claude_accounts"]
+    rows = panel_values.mapping(budget.get("claude_accounts"))
     for key, row in rows.items():
         if not isinstance(row, dict) or row.get("status") not in ("ok", "stale"):
             continue
-        stamp = panel_values.timestamp(row.get("updated"))
+        elapsed = _sample_age(row.get("updated"), now)
         age = panel_values.number(row.get("age_s"))
-        source = datetime.fromisoformat(stamp) if stamp else None
-        if source is None or source.tzinfo is None or source.timestamp() > now or age is None or age < 0:
+        if elapsed is None or age is None or age < 0:
             row.update(status="unknown", stale=True, age_s=None, reason_code="bad_timestamp")
         else:
-            age = max(age, now - source.timestamp())
+            age = max(age, elapsed)
             row["age_s"] = round(age, 1)
             if not expired and age < ttl and row["status"] == "ok" and row.get("stale") is False:
                 continue
@@ -1708,13 +1715,42 @@ def _age_stored_accounts(budget: dict[str, Any], *, now: float, expired: bool) -
         if key == f"claude:{budget.get('preferred_claude_account')}":
             budget.update(preferred_claude_account=None, preferred_claude_account_reason="budget_stale")
 
-    # A copy cannot extend the same sample's life through the host fallback
-    # or the optional subscription table. Never apply one account's age to another.
+    # The collector can sample these projections at different instants. A matching
+    # row can veto freshness, but never supplies another observation's clock.
+    def age_copy(copy: dict[str, Any], stamp: object, row: dict[str, Any]) -> bool:
+        """Update the displayed age and report whether this copy must be stale."""
+        age = _sample_age(stamp, now)
+        prior = panel_values.number(copy.get("age_s", 0))
+        copy["age_s"] = round(age, 1) if age is not None else None
+        if expired or age is None or age >= ttl or prior is None or not 0 <= prior < ttl:
+            return True
+        same_sample = panel_values.timestamp(stamp) == panel_values.timestamp(row.get("updated"))
+        return same_sample and (row.get("status") != "ok" or row.get("stale") is not False)
+
     host = panel_values.mapping(rows.get(claude_account_usage.row_key(claude_account_usage.DEFAULT_CLAUDE_ACCOUNT)))
     lane = panel_values.mapping(panel_values.mapping(budget.get("agents")).get("claude"))
     probe = panel_values.mapping(lane.get("codexbar"))
-    if host.get("stale") and probe.get("fetched_at") == host.get("updated"):
-        probe.update(freshness="stale_last_good", stale=True, age_s=host.get("age_s"))
+    diagnostics = panel_values.mapping(budget.get("diagnostics"))
+    freshness = panel_values.mapping(diagnostics.get("codexbar_freshness"))
+    stale_sources = panel_values.mapping(diagnostics.get("codexbar_stale_sources"))
+    if probe.get("freshness") in ("fresh", "stale_last_good", "stale") or lane.get("freshness") == "fresh":
+        stale = age_copy(probe, probe.get("fetched_at"), host)
+        lane_age = panel_values.number(lane.get("age_s", 0))
+        lane["age_s"] = probe["age_s"]
+        if (
+            stale or probe.get("freshness") != "fresh" or probe.get("stale") is not False
+            or lane.get("freshness", "fresh") != "fresh" or lane.get("stale", False) is not False
+            or lane_age is None or not 0 <= lane_age < ttl
+            or freshness.get("claude", "fresh") != "fresh" or "claude" in stale_sources
+        ):
+            probe.update(freshness="stale_last_good", stale=True)
+            lane["freshness"] = "stale_last_good"
+            if "stale" in lane:
+                lane["stale"] = True
+            if "claude" in freshness:
+                freshness["claude"] = "stale_last_good"
+            if "claude" in freshness or "claude" in stale_sources:
+                diagnostics["codexbar_stale_sources"] = {**stale_sources, "claude": probe["age_s"]}
     subs = panel_values.mapping(budget.get("subscriptions"))
     for provider in panel_values.rows(subs.get("providers"), 16):
         if provider.get("provider") != "claude":
@@ -1723,8 +1759,11 @@ def _age_stored_accounts(budget: dict[str, Any], *, now: float, expired: bool) -
             name = panel_values.choice(item.get("account"), subscriptions.POOL_IDS)
             row = panel_values.mapping(rows.get(subscriptions.POOL_IDS[name])) if name else {}
             reading = panel_values.mapping(item.get("reading"))
-            if row.get("stale") and reading.get("status") == "fresh" and reading.get("read_at") == row.get("updated"):
-                reading.update(status="stale", age_s=row.get("age_s"))
+            if reading.get("status") in ("fresh", "stale"):
+                if age_copy(reading, reading.get("read_at"), row) or reading.get("stale", False) is not False:
+                    reading["status"] = "stale"
+                if "stale" in reading:
+                    reading["stale"] = reading["status"] == "stale"
 
 
 def _withdraw_stale_routing_budget(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1836,10 +1875,7 @@ def _apply_dynamic_aging(
         data = _load_json_dict(record.body)
         if data is None:
             return record.body, record.etag, expired
-        if isinstance(data.get("claude_accounts"), dict):
-            _age_stored_accounts(data, now=now, expired=expired or record.unavailable)
-        elif not expired:
-            return record.body, record.etag, False
+        _age_stored_accounts(data, now=now, expired=expired or record.unavailable or age_s > record.stale_after_s)
         if expired:
             diag = dict(data["diagnostics"]) if isinstance(data.get("diagnostics"), dict) else {}
             diag["data_age_s"] = round(age_s, 1)

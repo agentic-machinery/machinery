@@ -628,12 +628,11 @@ def _reading_window_passed(
         from lu_machinery.agent_runtime.attempt_boundary import DEFAULT_CLAUDE_ACCOUNT
 
         rows = view.get("claude_accounts")
-        row = rows.get(f"claude:{account.label}") if isinstance(rows, Mapping) else None
-        # The same row that supplies the used-% owns the reset. A present row
-        # that is not a fresh reading does not: the default account then reads
-        # the lane meter, and that meter's weekly_resets_at is the one that counts.
-        if isinstance(row, Mapping) and claude_account_lane._fresh_account_weekly_used_pct(row) is not None:
-            return _window_reset_passed(row.get("weekly"), now)
+        key = f"claude:{account.label}"
+        # Only an absent default row can use the lane's percentage and reset.
+        if isinstance(rows, Mapping) and key in rows:
+            row = rows[key]
+            return isinstance(row, Mapping) and _window_reset_passed(row.get("weekly"), now)
         if account.label != DEFAULT_CLAUDE_ACCOUNT:
             return False
         agents = view.get("agents")
