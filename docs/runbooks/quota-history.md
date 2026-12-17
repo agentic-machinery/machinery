@@ -1,20 +1,20 @@
 # Quota history
 
-An hourly, privacy-safe record of the weekly allowance for the eight quota slots (and the AGY Claude/GPT
-five-hour window), and a reader that reports where the observed used-percentage dropped or the reported reset timestamp moved, with the weekday.
+An every-ten-minute, privacy-safe record of the weekly allowance for the ten quota slots (and the AGY Claude/GPT
+five-hour windows for both AGY accounts), and a reader that reports where the observed used-percentage dropped or the reported reset timestamp moved, with the weekday. The same timer runs [Account Watch](account-watch.md) after each sample.
 
 Tracking: #11144 (stream #10844).
 
 ## What is recorded
 
-One JSON line per series (slot and window) per run, always nine lines per run: each slot's weekly window,
-and the five-hour window of `agy:claude_gpt`:
+One JSON line per series (slot and window) per run, always twelve lines per run: each slot's weekly window,
+and the five-hour windows of `agy:claude_gpt` and `agy:claude_gpt:b`:
 
 | Field | Meaning |
 | --- | --- |
 | `provider` | `codex`, `claude`, `grok`, `antigravity` or `agy` |
-| `slot` | `codex`, `codex:a`, `codex:b`, `claude:a`, `claude:b`, `grok`, `antigravity` or `agy:claude_gpt` (configured slot label, not an identity) |
-| `window` | `weekly`; `agy:claude_gpt` also writes `five_hour` |
+| `slot` | `codex`, `codex:a`, `codex:b`, `claude:a`, `claude:b`, `grok`, `antigravity`, `agy:gemini:b`, `agy:claude_gpt` or `agy:claude_gpt:b` (configured slot label, not an identity) |
+| `window` | `weekly`; `agy:claude_gpt` and `agy:claude_gpt:b` also write `five_hour` |
 | `observed_at` | UTC time the collector ran |
 | `source_observed_at` | UTC time the provider data was fetched, or null |
 | `used_percent` | 0–100 when `status` is `known`, otherwise null |
@@ -47,7 +47,7 @@ these hold; otherwise the row is an explicit `unknown` or `stale` and nothing is
   `value_invalid`.
 
 A timestamp whose UTC value falls outside the years 1 to 9999 is invalid, never a crash. One hostile value
-affects only its own slot; an unparseable Monitor document gives nine `source_unavailable` rows.
+affects only its own slot; an unparseable Monitor document gives twelve `source_unavailable` rows.
 
 ## Where it is stored
 
@@ -117,7 +117,7 @@ Verify the rendered units without installing: `systemd-analyze verify <rendered-
 
 ## Limits
 
-- A run during a Monitor outage writes nine explicit `unknown` rows with `source_unavailable`. This is
+- A run during a Monitor outage writes twelve explicit `unknown` rows with `source_unavailable`. This is
   intentional: an outage is visible history, not a gap to fill.
 - The first `known` sample of a slot is only a baseline. It never produces an event.
 - The history is only as long as the timer has run. An empty or all-unknown history cannot establish

@@ -17,8 +17,15 @@ schema_version: pool-pace.v1
 # These thresholds do not control the dispatcher's target-burn comparison below.
 # Invalid thresholds withhold the unspent warning.
 unspent_headroom:
-  material_leftover_pct: 10
+  material_leftover_pct: 5
   urgent_reset_hours: 72
+  final_day_hours: 24
+  final_day_leftover_pct: 2
+
+# Automatic watch for expiring subscription allowance (lu_machinery/fleet/account_watch.py).
+# Set enabled: false to stop all automatic starts at the next timer run.
+account_watch:
+  enabled: true
 
 # Weekly subscription windows, keyed by routing pool id (subscriptions.POOL_IDS).
 #   route            the dispatch that draws on the pool: agent and account label.
@@ -32,6 +39,8 @@ unspent_headroom:
 #   deplete_within_hours (optional) use the whole window within this many hours of its start;
 #                    after that moment the target is the reset itself, and any leftover is used
 #                    until then. Absent: the target is the reset.
+#   owner_reserve_pct (optional) weekly percent reserved for the owner; automatic watch starts
+#                    never spend below this floor.
 subscription_pools:
   "claude:a":
     route: {agent: claude, account: a}
@@ -95,6 +104,9 @@ subscription_pools:
 # credit_expiring_unspent (monitor_credit_pool_pace_deficit_pct_per_hour above 0). Burn is
 # measured from exact spend only: a spend_lower_bound pool reports its burn unmeasured.
 # A pool without a renewal date reports an unmeasured target and its alert gauge fires.
+#   credit_auto_drain (optional) explicit opt-in for automatic credit spending: requires
+#                    {enabled: true, daily_usd_cap: >0, owner_approval_ref: <non-empty>}.
+#                    Absent or disabled: paid credits are never auto-spent.
 credit_pools:
   # The API-key dispatch labels kk (Claude a), szb (Claude b), api (Codex a, shared with OpenCode
   # openai-a) and openai-b (OpenCode on Codex b's API credits, #2549) spend these credits.

@@ -67,7 +67,9 @@ _PROSE_PATH = re.compile(r"`([^`\s]+)`|(?<![\w./`-])([\w.@+-][\w.@+*/?\[\]-]*/[\
 # The scorecard publisher's pool labels (its ``_POOL_LABELS``) for each subscription pool id.
 _SCORECARD_POOLS = {
     "claude-a": "claude:a", "claude-b": "claude:b", "codex-a": "codex:a", "codex-b": "codex:b",
-    "agy": "agy:gemini", "agy-claude-gpt": "agy:claude_gpt", "grok-cursor": "grok",
+    "agy": "agy:gemini", "agy-b": "agy:gemini:b", "agy-gemini-b": "agy:gemini:b",
+    "agy-claude-gpt": "agy:claude_gpt", "agy-claude-gpt-b": "agy:claude_gpt:b",
+    "grok-cursor": "grok",
 }
 _ALLOWANCE_POOLS = {"agy:gemini": "gemini", "agy:gemini:b": "gemini:b", "agy:claude_gpt": "agy_claude",
                     "agy:claude_gpt:b": "agy_claude:b"}
@@ -737,6 +739,8 @@ def _meter_samples(rows: list[Any], *, previous: bool, now: datetime) -> dict[st
     observed_at = datetime.fromtimestamp(observed, UTC)
     meters = {}
     for label, pool in _SCORECARD_POOLS.items():
+        if pool in meters:
+            continue
         remaining, reset_days = values.get((_LEFT, label)), values.get((_RESET, label))
         burn, sustainable = values.get((_BURN, label)), values.get((_SUSTAIN, label))
         if remaining is None or not 0 <= remaining <= 100 or reset_days is None or not 0 < reset_days <= 7:

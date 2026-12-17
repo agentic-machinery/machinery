@@ -1,0 +1,713 @@
+"""Watch expiring subscription allowance and start prepared read-only work (#2906).
+
+Runs every ten minutes from the existing quota-history timer using only cached Monitor
+readings and observed ``quota_history`` samples. Never probes a provider, never touches
+paid API credits without an explicit opt-in rule in ``pool_pace.yaml``, never invents
+busywork, and never launches write tasks.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import datetime as dt
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import urllib.parse
+from collections.abc import Callable, Mapping
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from lu_machinery import state_paths
+from lu_machinery.agent_runtime.agy_accounts import is_claude_gpt_model
+from lu_machinery.api import subscriptions
+from lu_machinery.common import json_depth
+from lu_machinery.common.repo_root import configured_state_root
+from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
+from lu_machinery.common.safe_unit_install import InstallError, open_unit_dir
+from lu_machinery.fleet import credit_lane, quota_history
+
+QUEUE_SCHEMA, STATE_SCHEMA = "account-watch-queue.v1", "account-watch-state.v1"
+STATE_DIR_ENV, ROUTING_BUDGET_PATH = "LU_ACCOUNT_WATCH_STATE_DIR", "/api/state/routing-budget"
+MAX_RESPONSE_BYTES, _JSON_MAX_DEPTH = 4 * 1024 * 1024, 64
+WARN_HOURS, WARN_PROJECTED_LEFT_PCT = 48.0, 5.0
+DRAIN_HOURS, DRAIN_LEFT_PCT = 12.0, 2.0
+FINAL_WINDOW_HOURS, FINAL_LEFT_PCT, FINAL_MAX_DURATION_S = 2.0, 1.5, 1200
+STOP_MINUTES, MAX_SESSION_USED_PCT = 20.0, 85.0
+MIN_FLOOR_PCT = 100.0 - credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT
+IDLE_ZERO_BURN_HOURS, TRAILING_BURN_HOURS, MIN_BURN_SPAN_S = 2.0, 6.0, 600.0
+RESET_MATCH_TOLERANCE_S, MIN_DURATION_S, MAX_DURATION_S = 300.0, 60, 14400
+
+_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_ISSUE_REF_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[1-9][0-9]*$")
+_ALLOWED_AGENTS = frozenset({"agy", "claude", "codex", "grok"})
+_API_KEY_LABELS = frozenset({"kk", "szb", "api", "openai-a", "openai-b", "gemini-a", "gemini-b"})
+POOL_HISTORY_SLOT: dict[str, str] = {
+    "agy:gemini": "antigravity", "agy:gemini:b": "agy:gemini:b",
+    "agy:claude_gpt": "agy:claude_gpt", "agy:claude_gpt:b": "agy:claude_gpt:b",
+    "claude:a": "claude:a", "claude:b": "claude:b", "codex:a": "codex:a", "codex:b": "codex:b", "grok": "grok",
+}
+POOL_ACCOUNT_FLAGS: dict[str, tuple[str, str] | None] = {
+    "agy:gemini": ("--agy-account", "a"), "agy:gemini:b": ("--agy-account", "b"),
+    "agy:claude_gpt": ("--agy-account", "a"), "agy:claude_gpt:b": ("--agy-account", "b"),
+    "claude:a": ("--claude-account", "a"), "claude:b": ("--claude-account", "b"),
+    "codex:a": ("--codex-account", "sub"), "codex:b": ("--codex-account", "b-sub"), "grok": None,
+}
+DispatchFn = Callable[[list[str]], tuple[int, str]]
+NotifyFn = Callable[[str, str, str], bool]
+_number, _moment = quota_history._number, quota_history._moment
+def _utc(moment: dt.datetime) -> str:
+    return moment.astimezone(dt.UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+class AccountWatchError(ValueError):
+    """Raised when a standby queue entry or state path fails validation."""
+
+
+def default_state_dir() -> Path:
+    if override := os.environ.get(STATE_DIR_ENV):
+        return Path(override)
+    if (root := configured_state_root()) is not None:
+        return state_paths.batch_state_path("account_watch", root=root)
+    return Path(os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")) / "learn-ukrainian" / "account-watch"
+
+
+def _require_private(info: os.stat_result) -> None:
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        raise AccountWatchError("unsafe_state_path")
+
+
+def _open_state_dir(state_dir: Path) -> int:
+    try:
+        dir_fd = open_unit_dir(state_dir, create=True, directory_mode=0o700)
+    except InstallError:
+        raise AccountWatchError("unsafe_state_dir") from None
+    if dir_fd is None:
+        raise AccountWatchError("unsafe_state_dir")
+    try:
+        _require_private(os.fstat(dir_fd))
+    except Exception:
+        os.close(dir_fd)
+        raise
+    return dir_fd
+
+
+@contextmanager
+def _state_lock(state_dir: Path):
+    dir_fd = _open_state_dir(state_dir)
+    try:
+        lock_fd = safe_open_below(dir_fd, "account_watch.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    except UnsafeEntryError:
+        raise AccountWatchError("unsafe_state_lock") from None
+    finally:
+        os.close(dir_fd)
+    with os.fdopen(lock_fd, "r+b") as handle:
+        _require_private(os.fstat(handle.fileno()))
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _read_json(state_dir: Path, filename: str, default: dict[str, Any], *, strict: bool = False) -> dict[str, Any]:
+    try:
+        raw = (state_dir / filename).read_bytes()
+    except FileNotFoundError:
+        return copy.deepcopy(default)
+    except OSError:
+        if strict:
+            raise AccountWatchError(f"unreadable_{filename}") from None
+        return copy.deepcopy(default)
+    try:
+        data = json_depth.loads(raw.decode("utf-8"), max_depth=_JSON_MAX_DEPTH)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        if strict:
+            raise AccountWatchError(f"corrupt_{filename}")
+        return copy.deepcopy(default)
+    return data
+
+
+def _write_json(state_dir: Path, filename: str, payload: Mapping[str, Any]) -> None:
+    data, dir_fd, tmp = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"), _open_state_dir(state_dir), f".{filename}.{os.getpid()}.tmp"
+    try:
+        fd = safe_open_below(dir_fd, tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            _require_private(os.fstat(handle.fileno()))
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except UnsafeEntryError:
+        raise AccountWatchError("unsafe_state_file") from None
+    finally:
+        os.close(dir_fd)
+
+
+def sha256_file(path: Path) -> str:
+    if not path.is_absolute():
+        raise AccountWatchError("brief_path_must_be_absolute")
+    try:
+        fd = os.open(os.fspath(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise AccountWatchError(f"brief_unreadable: {exc.__class__.__name__}") from None
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise AccountWatchError("brief_not_regular_file")
+        digest = hashlib.sha256()
+        while chunk := handle.read(65536):
+            digest.update(chunk)
+        return digest.hexdigest()
+
+
+def validate_queue_item(raw: Mapping[str, Any], *, check_brief: bool = True) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise AccountWatchError("invalid_queue_item")
+    item_id, repo, agent, model = raw.get("item_id"), raw.get("repo"), raw.get("agent"), raw.get("model")
+    brief_path, brief_sha256, owner, issue_ref = raw.get("brief_path"), raw.get("brief_sha256"), raw.get("owner_coordinator"), raw.get("issue_ref")
+    max_duration_s, expires_at = raw.get("max_duration_s"), _moment(raw.get("expires_at"))
+    for ok, err in (
+        (isinstance(item_id, str) and bool(_SLUG_RE.fullmatch(item_id)), "invalid_item_id"),
+        (isinstance(repo, str) and bool(_SLUG_RE.fullmatch(repo)), "invalid_repo"),
+        (isinstance(agent, str) and agent in _ALLOWED_AGENTS, "invalid_agent"),
+        (isinstance(model, str) and bool(_MODEL_RE.fullmatch(model)), "invalid_model"),
+        (isinstance(brief_path, str) and os.path.isabs(brief_path), "invalid_brief_path"),
+        (isinstance(brief_sha256, str) and bool(_SHA256_RE.fullmatch(brief_sha256)), "invalid_brief_sha256"),
+        (isinstance(owner, str) and bool(_SLUG_RE.fullmatch(owner)), "invalid_owner_coordinator"),
+        (isinstance(issue_ref, str) and bool(_ISSUE_REF_RE.fullmatch(issue_ref)), "invalid_issue_ref"),
+        (not isinstance(max_duration_s, bool) and isinstance(max_duration_s, int) and MIN_DURATION_S <= max_duration_s <= MAX_DURATION_S, "invalid_max_duration_s"),
+        (expires_at is not None, "invalid_expires_at"),
+    ):
+        if not ok:
+            raise AccountWatchError(err)
+    assert isinstance(brief_path, str) and expires_at is not None
+    if check_brief and sha256_file(Path(brief_path)) != brief_sha256:
+        raise AccountWatchError("brief_sha256_mismatch")
+    return {
+        "item_id": item_id, "repo": repo, "agent": agent, "model": model, "brief_path": brief_path,
+        "brief_sha256": brief_sha256, "owner_coordinator": owner, "issue_ref": issue_ref, "max_duration_s": max_duration_s,
+        "expires_at": _utc(expires_at), "created_at": _utc(_moment(raw.get("created_at")) or dt.datetime.now(dt.UTC)),
+    }
+
+
+def load_queue(state_dir: Path) -> list[dict[str, Any]]:
+    items = _read_json(state_dir, "account_watch_queue.json", {"schema_version": QUEUE_SCHEMA, "items": []}).get("items")
+    return [dict(item) for item in items if isinstance(item, Mapping)] if isinstance(items, list) else []
+
+
+def enqueue_item(state_dir: Path, raw: Mapping[str, Any], *, now: dt.datetime | None = None) -> dict[str, Any]:
+    now = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC)
+    item = validate_queue_item(raw, check_brief=True)
+    if (expires := _moment(item["expires_at"])) is None or expires <= now:
+        raise AccountWatchError("item_already_expired")
+    with _state_lock(state_dir):
+        items = load_queue(state_dir)
+        if any(existing.get("item_id") == item["item_id"] for existing in items):
+            raise AccountWatchError("duplicate_item_id")
+        items.append(item)
+        _write_json(state_dir, "account_watch_queue.json", {"schema_version": QUEUE_SCHEMA, "items": items})
+    return item
+
+
+def remove_item(state_dir: Path, item_id: str) -> bool:
+    with _state_lock(state_dir):
+        items = load_queue(state_dir)
+        kept = [item for item in items if item.get("item_id") != item_id]
+        if len(kept) == len(items):
+            return False
+        _write_json(state_dir, "account_watch_queue.json", {"schema_version": QUEUE_SCHEMA, "items": kept})
+        return True
+
+
+def pool_matches_item(pool: str, item: Mapping[str, Any]) -> bool:
+    agent, model = item.get("agent"), item.get("model")
+    if not isinstance(agent, str) or not isinstance(model, str):
+        return False
+    if pool in {"agy:gemini", "agy:gemini:b"}:
+        return agent == "agy" and not is_claude_gpt_model(model)
+    if pool in {"agy:claude_gpt", "agy:claude_gpt:b"}:
+        return agent == "agy" and is_claude_gpt_model(model)
+    return (pool.startswith("claude:") and agent == "claude") or (
+        pool.startswith("codex:") and agent == "codex") or (pool == "grok" and agent == "grok")
+
+
+def credit_pool_auto_drain_allowed(pool_id: str, config: Mapping[str, Any] | None) -> tuple[bool, str]:
+    credit_pools = (config or {}).get("credit_pools")
+    if not isinstance(credit_pools, Mapping) or pool_id not in credit_pools:
+        return False, "credit_pool_not_configured"
+    entry = credit_pools[pool_id]
+    opt = entry.get("credit_auto_drain") if isinstance(entry, Mapping) else None
+    if not isinstance(opt, Mapping):
+        return False, "credit_auto_drain_missing"
+    if opt.get("enabled") is not True:
+        return False, "credit_auto_drain_disabled"
+    cap, ref = _number(opt.get("daily_usd_cap")), opt.get("owner_approval_ref")
+    if cap is None or cap <= 0:
+        return False, "credit_daily_usd_cap_invalid"
+    return (True, "opted_in") if isinstance(ref, str) and ref.strip() else (False, "credit_owner_approval_ref_missing")
+
+
+def _trailing_burn(samples: list[dict[str, Any]], slot: str, reset_at: dt.datetime, now: dt.datetime) -> tuple[float | None, bool]:
+    cutoff, points = now - dt.timedelta(hours=TRAILING_BURN_HOURS), []
+    for sample in samples:
+        if sample.get("slot") != slot or sample.get("window") != "weekly" or sample.get("status") != "known":
+            continue
+        obs, used, s_reset = _moment(sample.get("source_observed_at") or sample.get("observed_at")), _number(sample.get("used_percent")), _moment(sample.get("resets_at"))
+        if obs is None or used is None or obs < cutoff or obs > now:
+            continue
+        if s_reset is None or abs((s_reset - reset_at).total_seconds()) <= RESET_MATCH_TOLERANCE_S:
+            points.append((obs, used))
+    if len(points) < 2:
+        return None, False
+    points.sort(key=lambda pair: pair[0])
+    seg = points[max((i for i in range(1, len(points)) if points[i][1] < points[i - 1][1]), default=0):]
+    if len(seg) < 2 or (span_s := (seg[-1][0] - seg[0][0]).total_seconds()) < MIN_BURN_SPAN_S:
+        return None, False
+    delta = max(0.0, seg[-1][1] - seg[0][1])
+    recent = [pt for pt in seg if pt[0] >= now - dt.timedelta(hours=IDLE_ZERO_BURN_HOURS)]
+    flat_2h = (
+        len(recent) >= 2 and (recent[-1][0] - recent[0][0]).total_seconds() >= IDLE_ZERO_BURN_HOURS * 3600.0 - 600.0
+        and max(p[1] for p in recent) == min(p[1] for p in recent)
+    ) or (delta == 0.0 and span_s >= IDLE_ZERO_BURN_HOURS * 3600.0)
+    return delta * 3600.0 / span_s, flat_2h
+
+
+def fetch_cached_budget(base_url: str, timeout_s: float = 10.0) -> dict[str, Any] | None:
+    parsed = urllib.parse.urlparse(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    path = parsed.path.rstrip("/") + ROUTING_BUDGET_PATH
+    conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout_s)
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return None
+        payload = json_depth.loads(resp.read(MAX_RESPONSE_BYTES).decode("utf-8"), max_depth=_JSON_MAX_DEPTH)
+    except (OSError, ValueError, RecursionError, http.client.HTTPException):
+        return None
+    finally:
+        conn.close()
+    return payload if isinstance(payload, dict) else None
+
+
+def _snapshot_stale(budget: Mapping[str, Any], now: dt.datetime) -> str | None:
+    raw_diag = budget.get("diagnostics")
+    diag: Mapping[str, Any] = raw_diag if isinstance(raw_diag, Mapping) else {}
+    if diag.get("stale") is True:
+        return "diagnostics_stale"
+    threshold = _number(diag.get("stale_threshold_s")) or quota_history.ROUTING_BUDGET_MAX_AGE_S
+    threshold = threshold if threshold > 0 else quota_history.ROUTING_BUDGET_MAX_AGE_S
+    if diag.get("data_age_s") is not None and ((age := _number(diag.get("data_age_s"))) is None or age > threshold):
+        return "data_age_exceeded"
+    generated = _moment(budget.get("generated_at"))
+    return "generated_at_stale" if generated is None or not 0 <= (now - generated).total_seconds() <= threshold else None
+
+
+def forecast_pool(
+    pool: str, row: Mapping[str, Any], pool_cfg: Mapping[str, Any] | None,
+    samples: list[dict[str, Any]], *, now: dt.datetime,
+) -> dict[str, Any]:
+    raw_session, in_flight = row.get("session"), row.get("in_flight")
+    session: Mapping[str, Any] = raw_session if isinstance(raw_session, Mapping) else {}
+    base: dict[str, Any] = {
+        "pool": pool, "status": row.get("status"), "guard_reason": None, "used_pct": None, "remaining_pct": None,
+        "floor_pct": None, "spendable_pct": None, "effective_burn_pct_per_hour": None, "hours_to_target": None,
+        "projected_left_pct": None, "hours_to_drain": None, "target_at": None, "window_resets_at": None,
+        "session_used_pct": _number(session.get("used_pct")),
+        "in_flight": in_flight if isinstance(in_flight, int) and not isinstance(in_flight, bool) else None,
+    }
+    for cond, reason in (
+        (row.get("conserve") is True or row.get("pace_reason") == "conserve", "conserve"),
+        (row.get("pace_reason") == "cto_reserve", "cto_reserve"),
+        (row.get("stale") is True or row.get("status") == "unknown", "stale_or_unknown"),
+        (row.get("status") == "near_cap", str(row.get("pace_reason") or "near_cap")),
+    ):
+        if cond:
+            return {**base, "guard_reason": reason}
+    used = _number(row.get("used_pct")) if row.get("status") == "cool" else None
+    if used is None or not 0.0 <= used <= 100.0:
+        return {**base, "guard_reason": "stale_or_unknown"}
+    reset_at, target_at = _moment(row.get("weekly_resets_at") or row.get("resets_at")), _moment(row.get("target_at"))
+    target_at = target_at or reset_at
+    if target_at is None or target_at <= now:
+        return {**base, "guard_reason": "reset_unknown_or_passed"}
+
+    cto_res = _number(row.get("cto_reserve_pct")) or 0.0
+    cfg_owner = _number((pool_cfg or {}).get("owner_reserve_pct"))
+    owner_res = cfg_owner if cfg_owner is not None else (_number(row.get("owner_reserve_pct")) or 0.0)
+    floor_pct = max(MIN_FLOOR_PCT, cto_res, owner_res)
+    remaining, spendable = max(0.0, 100.0 - used), max(0.0, max(0.0, 100.0 - used) - floor_pct)
+    wb = _number(row.get("burn_pct_per_hour"))
+    wb = wb if wb is not None and wb >= 0 else None
+    tb, flat_2h = _trailing_burn(samples, POOL_HISTORY_SLOT.get(pool, pool), reset_at or target_at, now)
+    burn = 0.0 if (base["in_flight"] == 0 and flat_2h) else (
+        min(wb, tb) if wb is not None and tb is not None else (wb if wb is not None else (tb or 0.0))
+    )
+    hours = (target_at - now).total_seconds() / 3600.0
+    projected = max(0.0, spendable - burn * hours)
+    guard = None if spendable > 0.0 else (
+        "owner_reserve" if owner_res >= cto_res and owner_res > MIN_FLOOR_PCT
+        else "cto_reserve" if cto_res > MIN_FLOOR_PCT else "floor_reserve"
+    )
+    return {
+        **base, "guard_reason": guard, "used_pct": used, "remaining_pct": round(remaining, 3),
+        "floor_pct": round(floor_pct, 3), "spendable_pct": round(spendable, 3), "effective_burn_pct_per_hour": round(burn, 4),
+        "hours_to_target": round(hours, 3), "projected_left_pct": round(projected, 3),
+        "hours_to_drain": round(spendable / (2.0 if pool.startswith("codex") else 1.5), 3),
+        "target_at": _utc(target_at), "window_resets_at": _utc(reset_at or target_at),
+    }
+
+
+def _default_dispatch(cmd: list[str]) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            cmd, capture_output=True, text=True, timeout=120, check=False,
+        )
+        return proc.returncode, (proc.stdout or proc.stderr or "").strip()[:500]
+    except subprocess.TimeoutExpired:
+        return 124, "dispatch_timeout"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, f"dispatch_failed: {exc.__class__.__name__}"
+
+
+def _default_notify(recipient: str, body: str, idempotency_key: str) -> bool:
+    cmd = [sys.executable, "-I", "-m", "lu_machinery.fleet_comms", "channel", "publish", "cto", "-",
+           "--sender", "account-watch", "--source", "account-watch", "--recipient", recipient, "--idempotency-key", idempotency_key]
+    try:
+        proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            cmd, input=body + "\n", capture_output=True, text=True, timeout=30, check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _build_dispatch_command(pool: str, item: Mapping[str, Any], task_id: str, python_bin: str) -> list[str]:
+    flag_pair = POOL_ACCOUNT_FLAGS.get(pool)
+    if flag_pair is not None and flag_pair[1] in _API_KEY_LABELS:
+        raise AccountWatchError("api_key_label_refused")
+    cmd = [python_bin, "-I", "-m", "lu_machinery.dispatch", "dispatch",
+           "--agent", str(item["agent"]), "--model", str(item["model"]), "--mode", "read-only",
+           "--repo", str(item["repo"]), "--worktree", "--hard-timeout", str(item["max_duration_s"]),
+           "--task-id", task_id, "--prompt-file", str(item["brief_path"])]
+    if flag_pair is not None:
+        cmd.extend([flag_pair[0], flag_pair[1], "--account-reason", f"account-watch expiring {pool}"])
+    return cmd
+
+
+def _same_reset_window(stored_iso: object, current: dt.datetime | None) -> bool:
+    stored = _moment(stored_iso)
+    if stored is None or current is None:
+        return False
+    return abs((stored - current).total_seconds()) <= RESET_MATCH_TOLERANCE_S
+
+
+def _canonical_window_key(state: dict[str, Any], pool: str, reset_iso: str | None) -> str:
+    current = _moment(reset_iso)
+    if current is None:
+        return reset_iso or "unknown"
+    windows: dict[str, Any] = state.setdefault("windows", {})
+    prior_win = windows.get(pool)
+    if isinstance(prior_win, str) and _same_reset_window(prior_win, current):
+        return prior_win
+    prior_disp = (state.get("dispatches") or {}).get(pool)
+    if isinstance(prior_disp, Mapping) and isinstance(prior_disp.get("window_resets_at"), str) and _same_reset_window(prior_disp["window_resets_at"], current):
+        windows[pool] = prior_disp["window_resets_at"]
+        return str(prior_disp["window_resets_at"])
+    canonical = _utc(current)
+    windows[pool] = canonical
+    return canonical
+
+
+def _send_once(state: dict[str, Any], key: str, rcpts: list[str], body: str, notify: NotifyFn, *, now: dt.datetime, dry_run: bool) -> list[str]:
+    notices: dict[str, Any] = state.setdefault("notices", {})
+    if key in notices:
+        return []
+    sent = [r for r in dict.fromkeys(rcpts) if dry_run or notify(r, body, "aw-" + hashlib.sha256(f"{key}:{r}".encode()).hexdigest()[:24])]
+    if sent and not dry_run:
+        notices[key] = _utc(now)
+    return sent
+
+
+def _select_standby(pool: str, queue: list[dict[str, Any]], *, now: dt.datetime, available_s: float, short_only: bool) -> tuple[int | None, dict[str, Any] | None]:
+    for idx, item in enumerate(queue):
+        exp, dur = _moment(item.get("expires_at")), item.get("max_duration_s")
+        if not pool_matches_item(pool, item) or exp is None or exp <= now or not isinstance(dur, int) or dur > available_s:
+            continue
+        if short_only and dur > FINAL_MAX_DURATION_S:
+            continue
+        try:
+            return idx, validate_queue_item(item, check_brief=True)
+        except AccountWatchError:
+            continue
+    return None, None
+
+
+def tick(
+    *, budget: Mapping[str, Any] | None = None, base_url: str = "http://127.0.0.1:8765",
+    config: Mapping[str, Any] | None = None, config_path: Path | None = None,
+    history_path: Path | None = None, state_dir: Path | None = None, now: dt.datetime | None = None,
+    dry_run: bool = False, dispatch_fn: DispatchFn | None = None, notify_fn: NotifyFn | None = None,
+    coordinators: list[str] | None = None, python_bin: str | None = None,
+) -> dict[str, Any]:
+    """Run one account-watch evaluation cycle on cached readings."""
+    now, resolved_state = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC), state_dir or default_state_dir()
+    dispatch, notify, py = dispatch_fn or _default_dispatch, notify_fn or _default_notify, python_bin or sys.executable
+    env_coords = [c.strip() for c in os.environ.get("LU_ACCOUNT_WATCH_COORDINATORS", "").split(",") if c.strip()]
+    coord_recipients = list(coordinators) if coordinators else (env_coords or ["claude-cto"])
+    if config is None:
+        try:
+            config = subscriptions.read_pace_config(config_path)
+        except subscriptions.PaceConfigError:
+            config = None
+    watch_cfg = (config or {}).get("account_watch")
+    enabled = isinstance(watch_cfg, Mapping) and watch_cfg.get("enabled") is True and config is not None
+    budget = fetch_cached_budget(base_url) if budget is None else budget
+    samples, _ = quota_history.load(history_path or quota_history.default_path())
+    report: dict[str, Any] = {
+        "evaluated_at": _utc(now), "enabled": enabled, "dry_run": dry_run, "snapshot_error": None, "pools": {},
+        "credit_pools": {p: dict(zip(("auto_drain_allowed", "reason"), credit_pool_auto_drain_allowed(p, config), strict=True))
+                         for p in ((config or {}).get("credit_pools") or {})},
+        "dispatches": [], "notices_sent": [],
+    }
+
+    def note(state: dict[str, Any], key: str, kind: str, pool: str, rcpts: list[str], body: str) -> None:
+        if sent := _send_once(state, key, rcpts, body, notify, now=now, dry_run=dry_run):
+            report["notices_sent"].append({"kind": kind, "pool": pool, "recipients": sent})
+
+    with _state_lock(resolved_state):
+        try:
+            state = _read_json(resolved_state, "account_watch_state.json",
+                               {"schema_version": STATE_SCHEMA, "notices": {}, "dispatches": {}, "totals": {}, "last_forecasts": {}}, strict=True)
+        except AccountWatchError:
+            report["snapshot_error"] = "state_corrupt"
+            if not dry_run and notify("claude-cto", "Account watch: state file is corrupt; automatic starts paused.",
+                                      "aw-" + hashlib.sha256(f"state-corrupt:{now:%Y-%m-%d}".encode()).hexdigest()[:24]):
+                report["notices_sent"].append({"kind": "stale_reading", "pool": "state", "recipients": ["claude-cto"]})
+            return report
+
+        stale_err = "budget_unavailable" if not isinstance(budget, Mapping) else _snapshot_stale(budget, now)
+        if stale_err is not None:
+            report["snapshot_error"] = stale_err
+            note(state, f"snapshot:{stale_err}:{now:%Y-%m-%d}", "stale_reading", "snapshot", ["claude-cto"],
+                 f"Account watch: cached routing budget unavailable or stale ({stale_err}); automatic starts paused.")
+            if not dry_run:
+                _write_json(resolved_state, "account_watch_state.json", state)
+            return report
+        for key in [k for k in state.get("notices", {}) if k.startswith("snapshot:")]:
+            state["notices"].pop(key, None)
+        assert isinstance(budget, Mapping)
+        if not isinstance(pools_map := budget.get("pools"), Mapping):
+            report["snapshot_error"] = "pools_missing"
+            if not dry_run:
+                _write_json(resolved_state, "account_watch_state.json", state)
+            return report
+
+        queue, sub_cfg, queue_changed, last_forecasts = load_queue(resolved_state), (config or {}).get("subscription_pools") or {}, False, {}
+        for pool in sorted(pools_map):
+            if not isinstance(row := pools_map[pool], Mapping):
+                continue
+            fc = forecast_pool(pool, row, sub_cfg.get(pool), samples, now=now)
+            if fc["projected_left_pct"] is not None:
+                last_forecasts[pool] = fc["projected_left_pct"]
+            if fc["guard_reason"] == "stale_or_unknown":
+                note(state, f"stale:{pool}:{now:%Y-%m-%d}", "stale_reading", pool, ["claude-cto"],
+                     f"Account watch: {pool} reading is stale or unknown; automatic starts paused for this pool.")
+                report["pools"][pool] = {**fc, "action": "blocked_stale", "reason": "stale_or_unknown"}
+                continue
+            for key in [k for k in state.get("notices", {}) if k.startswith(f"stale:{pool}:")]:
+                state["notices"].pop(key, None)
+            if fc["guard_reason"] is not None:
+                report["pools"][pool] = {**fc, "action": "blocked_guard", "reason": fc["guard_reason"]}
+                continue
+
+            reset_key = _canonical_window_key(state, pool, fc["window_resets_at"])
+            reset_moment = _moment(fc["window_resets_at"])
+            hours, projected, spendable = float(fc["hours_to_target"]), float(fc["projected_left_pct"]), float(fc["spendable_pct"])
+            if hours <= WARN_HOURS and projected >= WARN_PROJECTED_LEFT_PCT:
+                note(state, f"warn48:{pool}:{reset_key}", "warn_48h", pool, ["claude-cto"],
+                     f"Account watch: {pool} is projected to leave {projected:.1f}% unspent in {hours:.1f}h (target {fc['target_at']}).")
+            short_only = False
+            prior = (state.get("dispatches") or {}).get(pool)
+            per_worker = 2.0 if pool.startswith("codex") else 1.5
+            if not enabled:
+                skip: tuple[str, str] | None = ("disabled", "account_watch_disabled")
+            elif hours <= STOP_MINUTES / 60.0:
+                skip = ("stop_window", "within_20m_stop_window")
+            elif hours <= DRAIN_HOURS and spendable >= DRAIN_LEFT_PCT and projected >= DRAIN_LEFT_PCT:
+                skip = None
+            elif hours <= FINAL_WINDOW_HOURS and spendable >= FINAL_LEFT_PCT and projected >= FINAL_LEFT_PCT:
+                skip, short_only = None, True
+            else:
+                skip = ("observe", "within_pace")
+            if skip is None:
+                if fc["session_used_pct"] is not None and fc["session_used_pct"] >= MAX_SESSION_USED_PCT:
+                    skip = ("blocked_guard", "session_near_cap")
+                elif fc["in_flight"] is None:
+                    skip = ("blocked_guard", "in_flight_unknown")
+                elif fc["in_flight"] > 0 and fc["in_flight"] * per_worker * hours >= spendable:
+                    skip = ("covered", "covered_by_in_flight")
+                elif isinstance(prior, Mapping) and (
+                    prior.get("window_resets_at") == reset_key or _same_reset_window(prior.get("window_resets_at"), reset_moment)
+                ):
+                    skip = ("already_dispatched", "one_worker_per_pool_window")
+            if skip is not None:
+                report["pools"][pool] = {**fc, "action": skip[0], "reason": skip[1]}
+                continue
+
+            idx, item = _select_standby(pool, queue, now=now, available_s=max(0.0, hours * 3600.0 - STOP_MINUTES * 60.0), short_only=short_only)
+            if item is None or idx is None:
+                owners = [i["owner_coordinator"] for i in queue if pool_matches_item(pool, i) and isinstance(i.get("owner_coordinator"), str)]
+                note(state, f"empty:{pool}:{reset_key}", "queue_empty_expiring_allowance", pool, [*coord_recipients, *owners, "claude-cto"],
+                     f"Account watch: {pool} has {projected:.1f}% projected unspent ({hours:.1f}h left), but the standby queue has no eligible read-only job.")
+                report["pools"][pool] = {**fc, "action": "queue_empty", "reason": "no_eligible_standby_job"}
+                continue
+
+            slug = re.sub(r"[^a-z0-9]+", "-", f"{pool}-{item['item_id']}".lower()).strip("-")[:36]
+            task_id = f"aw-{slug}-{now:%Y%m%d%H%M}"
+            cmd = _build_dispatch_command(pool, item, task_id, py)
+            if dry_run:
+                report["pools"][pool] = {**fc, "action": "would_dispatch", "reason": item["item_id"]}
+                report["dispatches"].append({"pool": pool, "task_id": task_id, "item_id": item["item_id"], "cmd": cmd})
+                continue
+            state.setdefault("dispatches", {})[pool] = {
+                "window_resets_at": reset_key, "task_id": task_id, "item_id": item["item_id"],
+                "issue_ref": item["issue_ref"], "status": "launching", "dispatched_at": _utc(now),
+            }
+            _write_json(resolved_state, "account_watch_state.json", state)
+            code, detail = dispatch(cmd)
+            if code == 124:
+                state["dispatches"][pool]["status"] = "timeout_uncertain"
+                _write_json(resolved_state, "account_watch_state.json", state)
+                note(state, f"fail:{pool}:{reset_key}:{item['item_id']}", "dispatch_failed", pool, ["claude-cto"],
+                     f"Account watch: launch of {task_id} ({item['issue_ref']}) on {pool} timed out; reservation kept to prevent duplicate start.")
+                report["pools"][pool] = {**fc, "action": "dispatch_timeout", "reason": detail or "dispatch_timeout"}
+                continue
+            if code != 0:
+                state["dispatches"].pop(pool, None)
+                note(state, f"fail:{pool}:{reset_key}:{item['item_id']}", "dispatch_failed", pool, ["claude-cto"],
+                     f"Account watch: launch of {task_id} ({item['issue_ref']}) on {pool} failed (exit {code}).")
+                report["pools"][pool] = {**fc, "action": "dispatch_failed", "reason": detail or f"exit_{code}"}
+                continue
+            queue.pop(idx)
+            queue_changed = True
+            state["dispatches"][pool]["status"] = "dispatched"
+            state.setdefault("totals", {})[pool] = int(state["totals"].get(pool, 0)) + 1
+            _write_json(resolved_state, "account_watch_queue.json", {"schema_version": QUEUE_SCHEMA, "items": queue})
+            _write_json(resolved_state, "account_watch_state.json", state)
+            note(state, f"start:{pool}:{reset_key}:{task_id}", "auto_start", pool, ["claude-cto", item["owner_coordinator"]],
+                 f"Account watch: started read-only job {task_id} (item {item['item_id']}, {item['issue_ref']}) on {pool} ({projected:.1f}% projected left, {hours:.1f}h to target).")
+            report["dispatches"].append({"pool": pool, "task_id": task_id, "item_id": item["item_id"]})
+            report["pools"][pool] = {**fc, "action": "dispatched", "reason": task_id}
+
+        if not dry_run:
+            state["last_forecasts"] = last_forecasts
+            if queue_changed:
+                _write_json(resolved_state, "account_watch_queue.json", {"schema_version": QUEUE_SCHEMA, "items": queue})
+            _write_json(resolved_state, "account_watch_state.json", state)
+    return report
+
+
+def prometheus_metrics(state_dir: Path | None = None, *, now: dt.datetime | None = None) -> list[Any]:
+    from prometheus_client.core import GaugeMetricFamily
+
+    resolved, now = state_dir or default_state_dir(), (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC)
+    state, queue = _read_json(resolved, "account_watch_state.json", {}), load_queue(resolved)
+    projected = GaugeMetricFamily("monitor_account_watch_projected_left_pct", "Forecasted spendable percent left at target.", labels=("pool",))
+    depth = GaugeMetricFamily("monitor_account_watch_queue_depth", "Active standby jobs matching each subscription pool.", labels=("pool",))
+    dispatched = GaugeMetricFamily("monitor_account_watch_auto_dispatched_total", "Cumulative read-only jobs started per pool.", labels=("pool",))
+    for pool, val in sorted((state.get("last_forecasts") or {}).items()):
+        if isinstance(pool, str) and (num := _number(val)) is not None:
+            projected.add_metric((pool,), num)
+    active = [i for i in queue if (exp := _moment(i.get("expires_at"))) is not None and exp > now]
+    for pool in sorted(POOL_HISTORY_SLOT):
+        depth.add_metric((pool,), float(sum(1 for i in active if pool_matches_item(pool, i))))
+    for pool, val in sorted((state.get("totals") or {}).items()):
+        if isinstance(pool, str) and (num := _number(val)) is not None:
+            dispatched.add_metric((pool,), num)
+    return [projected, depth, dispatched]
+
+
+def _parser() -> argparse.ArgumentParser:
+    entry = f"-m {__spec__.name}" if __spec__ is not None else os.fspath(__file__)
+    parser = argparse.ArgumentParser(prog=f"python {entry}", description=(__doc__ or "").split("\n")[0])
+    parser.add_argument("--state-dir", type=Path, help=f"state directory (default: ${STATE_DIR_ENV})")
+    sub = parser.add_subparsers(dest="command", required=True)
+    tk = sub.add_parser("tick", help="evaluate cached readings and act once (timer entrypoint)")
+    tk.add_argument("--monitor-url", default=os.environ.get("DELEGATE_MONITOR_API", "http://127.0.0.1:8765"))
+    for opt in ("--config", "--history-file"):
+        tk.add_argument(opt, type=Path)
+    for flag in ("--dry-run", "--json"):
+        tk.add_argument(flag, action="store_true")
+    enq = sub.add_parser("enqueue", help="add one prepared read-only job to the standby queue")
+    for flag in ("--item-id", "--repo", "--model", "--brief-path", "--owner-coordinator", "--issue-ref", "--expires-at"):
+        enq.add_argument(flag, required=True)
+    enq.add_argument("--agent", required=True, choices=sorted(_ALLOWED_AGENTS))
+    enq.add_argument("--brief-sha256")
+    enq.add_argument("--max-duration-s", type=int, required=True)
+    sub.add_parser("list", help="list standby queue items").add_argument("--json", action="store_true")
+    sub.add_parser("remove", help="remove one standby queue item by id").add_argument("--item-id", required=True)
+    sub.add_parser("status", help="show current account watch state and queue depth").add_argument("--json", action="store_true")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args, state_dir = _parser().parse_args(argv), None
+    state_dir = args.state_dir or default_state_dir()
+    if args.command == "enqueue":
+        try:
+            item = enqueue_item(state_dir, {
+                "item_id": args.item_id, "repo": args.repo, "agent": args.agent, "model": args.model,
+                "brief_path": args.brief_path, "brief_sha256": args.brief_sha256 or sha256_file(Path(args.brief_path)),
+                "owner_coordinator": args.owner_coordinator, "issue_ref": args.issue_ref,
+                "max_duration_s": args.max_duration_s, "expires_at": args.expires_at,
+            })
+        except AccountWatchError as exc:
+            print(f"account-watch: enqueue refused ({exc})", file=sys.stderr)
+            return 1
+        print(json.dumps(item, indent=2, sort_keys=True))
+        return 0
+    if args.command == "list":
+        items = load_queue(state_dir)
+        print(json.dumps(items, indent=2, sort_keys=True) if args.json else "\n".join(
+            f"{i.get('item_id')}\t{i.get('agent')}/{i.get('model')}\t{i.get('issue_ref')}\texpires={i.get('expires_at')}" for i in items
+        ))
+        return 0
+    if args.command == "remove":
+        if not remove_item(state_dir, args.item_id):
+            print(f"account-watch: item not found ({args.item_id})", file=sys.stderr)
+            return 1
+        print(f"account-watch: removed {args.item_id}")
+        return 0
+    if args.command == "status":
+        state, cfg = _read_json(state_dir, "account_watch_state.json", {}), subscriptions.pace_config_or_none()
+        print(json.dumps({
+            "enabled": bool(((cfg or {}).get("account_watch") or {}).get("enabled", False)),
+            "queue_items": len(load_queue(state_dir)), "dispatches": state.get("dispatches") or {},
+            "totals": state.get("totals") or {}, "last_forecasts": state.get("last_forecasts") or {},
+        }, indent=2, sort_keys=True))
+        return 0
+    report = tick(base_url=args.monitor_url, config_path=args.config, history_path=args.history_file, state_dir=state_dir, dry_run=args.dry_run)
+    print(json.dumps(report, indent=2, sort_keys=True) if args.json else (
+        f"account-watch: enabled={report['enabled']} dispatches={len(report['dispatches'])} "
+        f"notices={len(report['notices_sent'])} error={report['snapshot_error'] or 'none'}"
+    ))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

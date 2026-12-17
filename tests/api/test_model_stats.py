@@ -486,6 +486,44 @@ def test_planning_forecast_matches_two_meter_readings(tmp_path, monkeypatch):
     assert next(row for row in data["capacity"] if row["pool"] == "claude:a")["unused_pct"] is None
 
 
+def test_planning_scorecard_includes_agy_gemini_b_when_configured(monkeypatch):
+    """Defect class: agy:gemini:b omitted from _SCORECARD_POOLS left the second Gemini account without
+    scorecard meter forecasts when two AGY accounts are configured."""
+    now = datetime.now(UTC).replace(microsecond=0)
+    earlier = now - timedelta(hours=2)
+    reset = now + timedelta(hours=10)
+
+    def series(name: str, value: float, *, previous: bool = False, pool: str | None = None) -> dict:
+        metric = {"__name__": name, "job": "node", "instance": "localhost:9100"}
+        if previous:
+            metric["planning_sample"] = "previous"
+        if pool is not None:
+            metric["pool"] = pool
+        return {"metric": metric, "value": [now.timestamp(), str(value)]}
+
+    samples = []
+    for previous, when, left in ((False, now, 3.6), (True, earlier, 4.6)):
+        samples.extend([
+            series("lu_cto_source_ok", 1, previous=previous),
+            series("node_textfile_mtime_seconds", when.timestamp(), previous=previous),
+            series("lu_cto_pool_left_percent", left, previous=previous, pool="agy-b"),
+            series("lu_cto_pool_reset_days", round((reset - when).total_seconds() / 86400, 1),
+                   previous=previous, pool="agy-b"),
+        ])
+    monkeypatch.setattr(planning, "_prometheus", lambda: samples)
+    monkeypatch.setattr(planning.subscriptions, "agy_accounts_configured", lambda: True)
+    monkeypatch.setattr(planning.subscriptions, "subscriptions_snapshot", lambda **_: {"providers": [{
+        "accounts": [{"account": "AGY b Gemini", "reading": {"status": "fresh"},
+                      "weekly": {"status": "ok", "used_pct_exact": 96.4, "resets_at": reset.isoformat()}}],
+    }]})
+    snap = planning.collect_meters()
+    assert "agy:gemini:b" in snap.current and snap.current["agy:gemini:b"].remaining_pct == 3.6
+    rows_out = {row["pool"]: row for row in planning.forecast(snap, {"gemini:b": {"points_per_hour": 1.5, "tasks": 4}}, now=now)}
+    assert "agy:gemini:b" in rows_out
+    assert rows_out["agy:gemini:b"]["remaining_pct"] == 3.6
+    assert rows_out["agy:gemini:b"]["burn_pct_per_hour"] == 0.5
+
+
 def _review(tasks: Path, task_id: str, correctness: str, priorities: list[str], **fields) -> None:
     _record(tasks, task_id, **{"mode": "read-only", "agent": "claude", "model": "opus",
                                "resolved_model": "claude-opus-5-5", "resolved_model_known": True,
