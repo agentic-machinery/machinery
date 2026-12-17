@@ -481,10 +481,13 @@ def test_snapshot_schema_v2_rejects_pre_upgrade_renders_and_serves_fresh_candida
     )
     delegate_router._TASK_STATE_CACHE.clear()
     monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
+    async def _noop() -> None:
+        return None
+
     specs = [SNAPSHOT_SPECS_BY_KEY["git:pull-requests"], SNAPSHOT_SPECS_BY_KEY["delegate:recent:public"]]
     collector = SnapshotCollector(ctx, specs=specs, include_metrics=False)
-    monkeypatch.setattr(collector, "_run_repo_leftovers_refresh", lambda: asyncio.sleep(0))
-    monkeypatch.setattr(collector, "_run_host_load_sample", lambda: asyncio.sleep(0))
+    monkeypatch.setattr(collector, "_run_repo_leftovers_refresh", _noop)
+    monkeypatch.setattr(collector, "_run_host_load_sample", _noop)
     assert asyncio.run(collector.run_once()) == {spec.key: True for spec in specs}
     collector.close()
 
