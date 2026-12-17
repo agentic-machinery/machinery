@@ -818,6 +818,7 @@ def _dispatch(args) -> int:
     import uuid
 
     from lu_machinery import cto_safe_mode
+    from lu_machinery.agent_runtime.model_pause import dispatch_roles
     from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
     from lu_machinery.common.git_context import validate_plain_branch_name
     from lu_machinery.common.git_credentials import active_slug, repository_registry
@@ -905,16 +906,29 @@ def _dispatch(args) -> int:
         brief = prompt.decode("utf-8")
     except UnicodeDecodeError:
         raise ValueError("brief_text_invalid: prompt must be UTF-8") from None
-    # Every worker and review seat needs the rules core: without it nothing is dispatched, and this
-    # runs before any check, worktree or task record.
+    # Freeze the selection before side effects. A peer and a correction run must
+    # use the same release text even if the rollout switch has since changed.
     agent = aliases_map.get(args.agent, args.agent)
+    selectors = vars(args)
+    reviewer = (
+        args.mode == "read-only" and selectors.get("provider") != SAVANT_PROVIDER
+        and (selectors.get("branch") or "review" in dispatch_roles(selectors) or is_ukrainian_review(selectors))
+    )
+    start_binding: dict[str, str] = {}
+    block = None
     with record_refusal(args, agent, StartRefusal.SETUP):
         try:
-            seat = "short" if short else rules_core.require_core()
+            page = rules_core.start_page("reviewer", rules_core.resolve_seat()) if reviewer else None
+            if page:
+                seat = page
+                block = rules_core.page_block(page)
+                start_binding = {"start_page": seat, "start_page_sha256": store.digest(block.encode())}
+            else:
+                seat = "short" if short else rules_core.require_core()
             if agent == "codex" and not short:
                 from lu_machinery.dispatcher import runtime_context
 
-                runtime_context.check_codex_core_arg_length(seat)
+                runtime_context.check_codex_core_arg_length(seat, block=block)
         except rules_core.RulesCoreMissing as exc:
             raise ValueError(f"dispatch refused: {exc}; the rules core is required.") from None
     if args.mode == "read-only" and args.pr is not None and not args.repo:
@@ -1150,7 +1164,7 @@ def _dispatch(args) -> int:
 
     @functools.cache
     def launch_bindings() -> dict[str, str]:
-        bindings: dict[str, str] = {}
+        bindings = dict(start_binding)
         if short:
             bindings["owned_path"] = json.dumps(args.owned_path)
         if bound_inputs:
@@ -1247,6 +1261,9 @@ def _dispatch(args) -> int:
     if args.allow_open_dependency and not args.task_card:
         raise ValueError("--allow-open-dependency requires --task-card")
     gate_fields: dict[str, object] = {"ticket": _dispatch_ticket(args.task_card, brief, github)}
+    if reviewer:
+        gate_fields["rules_seat"] = seat
+        gate_fields.update(start_binding)
     if agent == "codex" and args.mode == "workspace-write":
         gate_fields["rules_seat"] = seat
         if short:
@@ -1494,6 +1511,12 @@ def _dispatch(args) -> int:
             from lu_machinery.dispatcher import review_attempt
 
             review_contract = review_attempt.admit(args, prompt, binding, repo, sha, manifest_bytes)
+            # A bound review sends the rendered file verbatim. It must match the
+            # start selected above even if the switch moved during admission.
+            if rules_core.start_page("reviewer", rules_core.resolve_seat()) != start_binding.get("start_page") or (
+                block is not None and not brief.startswith(block + "\n")
+            ):
+                raise RefusalError(RefusalReason.REVIEW_PROMPT, "review start changed during admission; re-render")
     else:
         review_contract = None
     with record_refusal(args, agent, StartRefusal.REVIEW_SETUP, refusal_reason=RefusalReason.REVIEW_TIER_UNAVAILABLE):

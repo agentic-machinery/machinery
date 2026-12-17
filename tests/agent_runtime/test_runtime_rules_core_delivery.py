@@ -186,9 +186,17 @@ def _bound_kwargs():
     return {"rules_core_delivery": runner.RulesCoreDelivery.BOUND} if hasattr(runner, "RulesCoreDelivery") else {}
 
 
-def test_admitted_bound_prompt_bytes_are_unchanged(boundary, tmp_path, monkeypatch):
+@pytest.mark.parametrize("pages", [False, True])
+def test_admitted_bound_prompt_bytes_are_unchanged(boundary, tmp_path, monkeypatch, pages):
     """Defect class: runtime reconstructs or replaces the admitted review bytes."""
+    monkeypatch.setattr(rules_core, "start_pages_enabled", lambda: pages)
     prompt, record = _admitted(tmp_path)
+    dependency = record["review_contract"]["machinery_dependencies"]["rules_core"]
+    expected = rules_core.REVIEWER_REL if pages else rules_core.CORE_REL
+    assert dependency["sources"] == [{"path": expected, "sha256": hashlib.sha256(
+        rules_core.source_path(expected).read_bytes()).hexdigest()}]
+    assert prompt.count("<rules-core") == 1
+    assert rules_core.source_path(expected).read_text() in prompt
     monkeypatch.setenv("LU_RULES_SEAT", "content")
     seat_kwargs = _kwargs(runner.invoke, ("core", "core"), monkeypatch)
     with pytest.raises(SpawnObserved):
