@@ -180,12 +180,22 @@ def _validate_pool_pace(data: Any, file_path: Path) -> None:
     if "unspent_headroom" in root:
         prefix = "unspent_headroom"
         thresholds = _require_dict(root[prefix], file_path, prefix)
-        keys = frozenset({"material_leftover_pct", "urgent_reset_hours"})
-        _check_keys(thresholds, file_path, prefix, required=keys, allowed=keys)
+        required_keys = frozenset({"material_leftover_pct", "urgent_reset_hours"})
+        allowed_keys = required_keys | frozenset({"final_day_hours", "final_day_leftover_pct"})
+        _check_keys(thresholds, file_path, prefix, required=required_keys, allowed=allowed_keys)
         _require_number(thresholds["material_leftover_pct"], file_path, f"{prefix}.material_leftover_pct",
                         exclusive_min=0, max_val=100)
         _require_number(thresholds["urgent_reset_hours"], file_path, f"{prefix}.urgent_reset_hours",
                         exclusive_min=0, max_val=24 * 31)
+        has_final_hours = thresholds.get("final_day_hours") is not None
+        has_final_leftover = thresholds.get("final_day_leftover_pct") is not None
+        if has_final_hours != has_final_leftover:
+            _fail(file_path, prefix, "final_day_hours and final_day_leftover_pct must be set together")
+        if has_final_hours:
+            _require_number(thresholds["final_day_hours"], file_path, f"{prefix}.final_day_hours",
+                            exclusive_min=0, max_val=24 * 31)
+            _require_number(thresholds["final_day_leftover_pct"], file_path, f"{prefix}.final_day_leftover_pct",
+                            exclusive_min=0, max_val=100)
     sub_pools = _require_dict(root["subscription_pools"], file_path, "subscription_pools")
     for pool_id, entry in sub_pools.items():
         prefix = f"subscription_pools.{pool_id}"

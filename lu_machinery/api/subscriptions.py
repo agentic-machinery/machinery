@@ -725,7 +725,7 @@ POOL_PACE_REASONS = frozenset({
 })
 _EXHAUSTED_USED_PCT = credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT  # the one routing near-cap line (#2216)
 _EARLY_RUNOUT_TOLERANCE_S = 3600
-_MIN_PROJECTED_UNSPENT_PCT = 5.0
+_MIN_PROJECTED_UNSPENT_PCT = 2.0
 _LEGACY_DRAIN_KEYS = {account: POOL_IDS[account] for account in ("Codex a", "Codex b")}
 _DRAIN_PLAN_FIELDS = {"after", "deadline", "window_resets_at", "conserve", "cto_reserve_pct"}
 # Only the Claude accounts carry the CTO seat, so only their entries may hold a reserve for it.
@@ -925,6 +925,15 @@ def unspent_headroom(
         return _headroom("unknown", "reset_unknown", leftover)
     if thresholds is None:
         return _headroom("unknown", "headroom_config_unavailable", leftover, resets)
+    final_hours = thresholds.get("final_day_hours")
+    final_leftover = thresholds.get("final_day_leftover_pct")
+    if (
+        final_hours is not None
+        and final_leftover is not None
+        and resets <= final_hours * 3600
+        and leftover >= final_leftover
+    ):
+        return _headroom("red", "unspent_urgent", leftover, resets)
     if leftover < thresholds["material_leftover_pct"]:
         return _headroom("green", "on_pace", leftover, resets)
     if resets <= thresholds["urgent_reset_hours"] * 3600:
@@ -1090,13 +1099,30 @@ def _credit_model(pool: Any, raw: Any) -> dict[str, Any]:
 
 
 def _headroom_thresholds(raw: Any) -> dict[str, float] | None:
-    if not isinstance(raw, dict) or raw.keys() != {"material_leftover_pct", "urgent_reset_hours"}:
+    required = {"material_leftover_pct", "urgent_reset_hours"}
+    optional = {"final_day_hours", "final_day_leftover_pct"}
+    if not isinstance(raw, dict) or not required <= raw.keys() or raw.keys() - (required | optional):
         return None
     material = _number(raw["material_leftover_pct"])
     urgent = _number(raw["urgent_reset_hours"])
     if material is None or not 0 < material <= 100 or urgent is None or not 0 < urgent <= _MAX_WINDOW_HOURS:
         return None
-    return {"material_leftover_pct": material, "urgent_reset_hours": urgent}
+    result: dict[str, float] = {"material_leftover_pct": material, "urgent_reset_hours": urgent}
+    has_final_hours = "final_day_hours" in raw and raw["final_day_hours"] is not None
+    has_final_leftover = "final_day_leftover_pct" in raw and raw["final_day_leftover_pct"] is not None
+    if has_final_hours or has_final_leftover:
+        if not (has_final_hours and has_final_leftover):
+            return None
+        final_hours = _number(raw["final_day_hours"])
+        final_leftover = _number(raw["final_day_leftover_pct"])
+        if (
+            final_hours is None or not 0 < final_hours <= _MAX_WINDOW_HOURS
+            or final_leftover is None or not 0 < final_leftover <= 100
+        ):
+            return None
+        result["final_day_hours"] = final_hours
+        result["final_day_leftover_pct"] = final_leftover
+    return result
 
 
 def read_pace_config(path: Path | None = None) -> dict[str, Any]:

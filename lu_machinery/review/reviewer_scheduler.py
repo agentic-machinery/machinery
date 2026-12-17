@@ -9,8 +9,10 @@ in-flight counts and failures after eligibility, never remaining usage or pace.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any
 
@@ -99,19 +101,72 @@ def bind_codex_review_account(candidate: Any, snapshot: Mapping[str, object] | N
     return replace(candidate, invocation=f"{candidate.invocation} --codex-account {label}")
 
 
+def _finite_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _parse_moment(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment.astimezone(UTC) if moment.tzinfo is not None else None
+
+
+def _positive_pace_deficit(pace_row: object) -> float:
+    if (
+        not isinstance(pace_row, Mapping)
+        or pace_row.get("status") != "cool"
+        or pace_row.get("stale") is True
+        or pace_row.get("conserve") is True
+    ):
+        return 0.0
+    value = _finite_number(pace_row.get("pace_deficit_pct_per_hour"))
+    return value if value is not None and value > 0.0 else 0.0
+
+
+def _future_reset(
+    pace_row: object, record: object, *, claude_gpt: bool, now: datetime
+) -> datetime | None:
+    candidates: list[object] = []
+    if isinstance(pace_row, Mapping):
+        candidates.extend((pace_row.get("weekly_resets_at"), pace_row.get("resets_at"), pace_row.get("target_at")))
+    if isinstance(record, Mapping):
+        codexbar = record.get("codexbar")
+        if claude_gpt:
+            windows = record.get("claude_gpt_windows")
+            weekly = windows.get("weekly") if isinstance(windows, Mapping) else None
+            if isinstance(weekly, Mapping):
+                candidates.append(weekly.get("resets_at"))
+            if isinstance(codexbar, Mapping):
+                candidates.append(codexbar.get("secondary_resets_at"))
+        elif isinstance(codexbar, Mapping):
+            candidates.append(codexbar.get("weekly_resets_at"))
+        candidates.append(record.get("resets_at"))
+    for raw in candidates:
+        moment = _parse_moment(raw)
+        if moment is not None and moment > now:
+            return moment
+    return None
+
+
 def bind_agy_review_account(candidate: Any, snapshot: Mapping[str, object] | None) -> Any:
-    """``candidate`` on AGY account b when b's own fresh reading has more room than account a's, else unchanged.
+    """``candidate`` on AGY account b when b ranks ahead of account a, else unchanged.
 
     Both Gemini and Claude/GPT models on an unpinned AGY route compare account b's own ``agy_accounts`` pool row
     (``agy:gemini:b`` or ``agy:claude_gpt:b``) against account a's corresponding meter (``agents.gemini`` for
     Gemini, or ``agents.gemini.claude_gpt_windows`` for Claude/GPT). The choice reads the routing-budget snapshot
     only: b needs its ``agy_accounts`` row (published only while the fleet has two AGY accounts), a fresh reading,
-    a pool its drain plan keeps open, and more remaining allowance than a's fresh reading (any when a's is
-    unknown). The bound candidate's invocation names ``--agy-account b``, so the dispatch runs where its capacity
-    was judged. This is an account choice for one seat, not a seat selection signal.
+    and an open pool that is not ``near_cap``. When both accounts have fresh readings, the ranking is:
+    (1) highest positive ``pace_deficit_pct_per_hour``, (2) earliest future reset, (3) largest remaining room
+    (any fresh b when a's reading is unknown). The bound candidate's invocation names ``--agy-account b``, so
+    the dispatch runs where its capacity was judged. This is an account choice for one seat, not a seat selection
+    signal.
     """
-    from datetime import UTC, datetime
-
     from lu_machinery.agent_runtime.agy_accounts import agy_pool, is_claude_gpt_model
     from lu_machinery.agent_runtime.model_pause import (
         AGY_B_CLAUDE_WINDOW_LANE,
@@ -127,12 +182,17 @@ def bind_agy_review_account(candidate: Any, snapshot: Mapping[str, object] | Non
             or not isinstance(snapshot, Mapping) or not isinstance(snapshot.get("agents"), Mapping)):
         return candidate
     claude_gpt = is_claude_gpt_model(candidate.concrete_model)
-    pool = agy_pool("b", candidate.concrete_model)
+    pool_b = agy_pool("b", candidate.concrete_model)
+    pool_a = agy_pool("a", candidate.concrete_model)
     accounts, pools = snapshot.get("agy_accounts"), snapshot.get("pools")
-    account_b = accounts.get(pool) if isinstance(accounts, Mapping) else None
-    pace = pools.get(pool) if isinstance(pools, Mapping) else None
-    if not isinstance(account_b, Mapping) or credit_lane.plan_closed(
-            {"pool_pace": pace if isinstance(pace, Mapping) else {}}):
+    account_b = accounts.get(pool_b) if isinstance(accounts, Mapping) else None
+    pace_b = pools.get(pool_b) if isinstance(pools, Mapping) else None
+    pace_a = pools.get(pool_a) if isinstance(pools, Mapping) else None
+    if (
+        not isinstance(account_b, Mapping)
+        or credit_lane.plan_closed({"pool_pace": pace_b if isinstance(pace_b, Mapping) else {}})
+        or (isinstance(pace_b, Mapping) and pace_b.get("status") == "near_cap")
+    ):
         return candidate
     diagnostics = snapshot.get("diagnostics")
     diagnostics = diagnostics if isinstance(diagnostics, Mapping) else None
@@ -152,9 +212,9 @@ def bind_agy_review_account(candidate: Any, snapshot: Mapping[str, object] | Non
             return max(0.0, 100.0 - used) if used is not None else None
 
         agents = snapshot.get("agents")
-        gemini_a = agents.get("gemini") if isinstance(agents, Mapping) else None
+        record_a: Mapping[str, object] | None = agents.get("gemini") if isinstance(agents, Mapping) else None
         room_b = claude_room(AGY_B_CLAUDE_WINDOW_LANE, account_b)
-        room_a = claude_room(AGY_CLAUDE_WINDOW_LANE, gemini_a) if isinstance(gemini_a, Mapping) else None
+        room_a = claude_room(AGY_CLAUDE_WINDOW_LANE, record_a) if isinstance(record_a, Mapping) else None
     else:
         def room(record: Mapping[str, object]) -> float | None:
             freshness, _ = credit_lane.observation_freshness(record, diagnostics, max_age_s)
@@ -162,10 +222,30 @@ def bind_agy_review_account(candidate: Any, snapshot: Mapping[str, object] | Non
                 return None
             return credit_lane.plan_remaining_pct(record)
 
+        record_a = _route_record(candidate, snapshot, prefer_route=True)
         room_b = room(account_b)
-        room_a = room(_route_record(candidate, snapshot, prefer_route=True))
+        room_a = room(record_a)
 
-    if room_b is None or (room_a is not None and room_b <= room_a):
+    if room_b is None:
+        return candidate
+    if room_a is None:
+        return replace(candidate, invocation=f"{candidate.invocation} --agy-account b")
+    min_room = 100.0 - credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT
+    def_b = _positive_pace_deficit(pace_b)
+    def_a = _positive_pace_deficit(pace_a)
+    if def_b != def_a:
+        if def_b > def_a and room_b > min_room:
+            return replace(candidate, invocation=f"{candidate.invocation} --agy-account b")
+        if def_a > def_b and room_a > min_room:
+            return candidate
+    reset_b = _future_reset(pace_b, account_b, claude_gpt=claude_gpt, now=now)
+    reset_a = _future_reset(pace_a, record_a, claude_gpt=claude_gpt, now=now)
+    if reset_b is not None and reset_a is not None and reset_b != reset_a:
+        if reset_b < reset_a and room_b > min_room:
+            return replace(candidate, invocation=f"{candidate.invocation} --agy-account b")
+        if reset_a < reset_b and room_a > min_room:
+            return candidate
+    if room_b <= room_a:
         return candidate
     return replace(candidate, invocation=f"{candidate.invocation} --agy-account b")
 

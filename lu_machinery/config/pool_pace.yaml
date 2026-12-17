@@ -17,8 +17,10 @@ schema_version: pool-pace.v1
 # These thresholds do not control the dispatcher's target-burn comparison below.
 # Invalid thresholds withhold the unspent warning.
 unspent_headroom:
-  material_leftover_pct: 10
+  material_leftover_pct: 5
   urgent_reset_hours: 72
+  final_day_hours: 24
+  final_day_leftover_pct: 2
 
 # Weekly subscription windows, keyed by routing pool id (subscriptions.POOL_IDS).
 #   route            the dispatch that draws on the pool: agent and account label.
