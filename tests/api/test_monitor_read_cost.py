@@ -398,13 +398,11 @@ def test_snapshot_schema_v2_rejects_pre_upgrade_renders_and_serves_fresh_candida
     from lu_machinery.api.snapshot_collector import SnapshotCollector
     from lu_machinery.api.snapshot_store import (
         _VISIBILITY_KEY,
-        SNAPSHOT_SCHEMA_VERSION,
         SNAPSHOT_SPECS_BY_KEY,
         VisibilityProof,
     )
     from lu_machinery.orchestration.fleet_repos import FleetRepo
 
-    assert SNAPSHOT_SCHEMA_VERSION >= 2
     state_helpers.cache_invalidate()
     synth_pub = "synth-org/synth-pub"
     catalog = {"synth": FleetRepo("synth", synth_pub, "synth", "public-synth", visibility="public")}
@@ -425,9 +423,8 @@ def test_snapshot_schema_v2_rejects_pre_upgrade_renders_and_serves_fresh_candida
         "ticket_source_private": True, "started_at": "2026-12-16T00:00:00Z", "finished_at": "2026-12-16T00:02:00Z",
     }))
 
-    # Seed pre-upgrade schema_version=1 persisted snapshots (stale unverified PR attribution & leaked private task).
+    # Seed literal pre-upgrade schema_version=1 persisted snapshots (stale unverified PR attribution & leaked private task).
     now = time.time()
-    pre_v = SNAPSHOT_SCHEMA_VERSION - 1
     writer = SnapshotStoreWriter(snapshot_db_path(ctx))
     proof = VisibilityProof(
         registry=frozenset({("synth", synth_pub)}),
@@ -437,21 +434,21 @@ def test_snapshot_schema_v2_rejects_pre_upgrade_renders_and_serves_fresh_candida
     writer.write_snapshot(
         key=_VISIBILITY_KEY, status_code=200, content_type="text/plain",
         body=proof.digest.encode("utf-8"), collected_at=now, observed_at=now,
-        stale_after_s=210.0, schema_version=pre_v,
+        stale_after_s=210.0, schema_version=1,
     )
     writer.write_snapshot(
         key="git:pull-requests", status_code=200, content_type="application/json",
         body=json.dumps({"status": "ok", "repositories": [{"key": "synth", "pull_requests": [{"number": 12, "task_reference": "stale-fork-ref"}]}]}).encode("utf-8"),
         collected_at=now, observed_at=now, stale_after_s=210.0,
         headers={"Cache-Control": "no-store"}, visibility_digest=proof.digest, visibility_observed_at=now,
-        schema_version=pre_v,
+        schema_version=1,
     )
     writer.write_snapshot(
         key="delegate:recent:public", status_code=200, content_type="application/json",
         body=json.dumps({"total": 1, "tasks": [{"task_id": "priv-task"}]}).encode("utf-8"),
         collected_at=now, observed_at=now, stale_after_s=210.0,
         headers={"Cache-Control": "no-store"}, visibility_digest=proof.digest, visibility_observed_at=now,
-        schema_version=pre_v,
+        schema_version=1,
     )
     writer.close()
 
