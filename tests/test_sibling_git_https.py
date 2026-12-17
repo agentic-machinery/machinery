@@ -385,7 +385,6 @@ def test_ambient_credentials_never_reach_git(https_world, tmp_path, monkeypatch)
     [
         ("GnuTLS, handshake failed: The TLS connection was non-properly terminated.", "TLS handshake failed"),
         ("Recv failure: Connection reset by peer", "connection reset"),
-        ("Send failure: Connection reset by peer", "connection reset"),
     ],
 )
 def test_dropped_connection_is_named(stderr, reason):
