@@ -18,8 +18,9 @@ always answer the last question.
 - **What became of its issue?** If it was closed as a duplicate, open the issue that took over and ask whether
   this work serves that one.
 - **Is there a newer decision?** Read the latest comments, the reason for any hold and the tracker.
-- **Does the problem still exist on today's main?** For a pull request or branch, do steps 1 to 4 of
-  [modernize](../modernize/SKILL.md), which only read. For an issue or task, reproduce the problem.
+- **Does the problem still exist on today's main?** For a pull request or branch, follow
+  [modernize](../modernize/SKILL.md) up to its verdict, but do not rebase yet. For an issue or task, reproduce
+  the problem.
 - **Who ordered it?** Search by subject, because an order rarely names a pull request:
 
   ```bash
