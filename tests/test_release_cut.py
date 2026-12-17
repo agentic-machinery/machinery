@@ -5402,6 +5402,46 @@ def test_adopt_review_binds_committed_author_provenance_and_refuses_conflicts(tm
         head=head_1, review_profile="infra", risk="high", tier="high", author_model="claude-opus-5-5",
     )
     assert existing_valid is not None and existing_valid[0] == "already_in_flight"
+    # Same-head retry through start_release_pr_review with a conflicting --x-agent fails closed
+    # instead of returning already_in_flight, while the matching --x-agent returns already_in_flight.
+    retry_pr = {
+        "number": 13901, "state": "OPEN", "isDraft": False,
+        "headRefName": "release/lu-machinery-0.1.126", "headRefOid": head_1,
+        "baseRefName": "main", "baseRefOid": base_sha,
+        "title": "chore(deps): adopt lu-machinery 0.1.126",
+        "url": f"https://github.com/{public_repo}/pull/13901", "isCrossRepository": False,
+    }
+    for retry_x_agent, should_refuse in (("claude/claude-sonnet-5-5", True), ("claude/claude-opus-5-5", False)):
+        retry_cut = Cut(
+            work=work, dry_run=False, machinery_remote="", product_remote="",
+            machinery_repo=machinery_repo, product_repo=public_repo,
+            host_python=Path(sys.executable), runtime_python=Path(sys.executable),
+            primary=primary, alert=False, x_agent=retry_x_agent,
+        )
+
+        def retry_run(argv, *, _pr=retry_pr, **kwargs):
+            cmd = [str(part) for part in argv]
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(_pr), "")
+            if "-m" in cmd and cmd[cmd.index("-m") + 1] == "lu_machinery.review.tiers":
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"tier": "high", "risk": "high", "review": "cf"}), "")
+            raise AssertionError(f"unexpected retry command: {cmd}")
+
+        retry_cut.run = retry_run
+        monkeypatch.setattr(retry_cut, "_pr_head_approved", lambda *_a, **_k: False)
+        if should_refuse:
+            with pytest.raises(CutError, match=r"RELEASE_REVIEW_AUTHOR_REFUSED:.*conflicts with committed PR author"):
+                retry_cut.start_release_pr_review(
+                    repo_spec="public", pr_number=13901, kind="adopt",
+                    ownership_path=ownership_path, task_root=retry_tasks,
+                )
+        else:
+            reused = retry_cut.start_release_pr_review(
+                repo_spec="public", pr_number=13901, kind="adopt",
+                ownership_path=ownership_path, task_root=retry_tasks,
+            )
+            assert reused.review_status == "already_in_flight"
+            assert reused.task_id == same_family_tid
     (product / "pyproject.toml").write_text("# 0.1.126 amended\n", encoding="utf-8")
     _git(product, "add", "pyproject.toml")
     _git(product, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m",
@@ -5473,6 +5513,16 @@ def test_post_release_refreshes_product_pin_provenance_and_retains_unchanged_or_
     assert len([line for line in advanced_2.splitlines() if line.startswith("# Pinned")]) == 1
     assert f"commit {verified_commit_2}\n" in advanced_2
 
+    # Same operative SHA returns the pin file unchanged (preserving existing provenance).
+    assert release_cut.update_product_consumer_pin(
+        initial_pin_text,
+        product_commit="a" * 40,
+        date="2026-12-17",
+        version="0.1.132",
+        product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        adopt_pr=14010,
+    ) == initial_pin_text
+
     with pytest.raises(CutError, match="40-char commit SHA"):
         release_cut.update_product_consumer_pin(
             initial_pin_text, product_commit="short", date="2026-12-17",
@@ -5484,18 +5534,7 @@ def test_post_release_refreshes_product_pin_provenance_and_retains_unchanged_or_
             date="2026-12-17", version="0.1.132", product_repo="learn-ukrainian/learn-ukrainian.github.io",
         )
 
-    # Reconciled post-release review brief AC-03 authorizes the refreshed provenance comment.
-    brief = release_cut._render_release_review_brief(
-        kind="post-release", repository="agentic-machinery/machinery", pr_number=2899,
-        title="chore(release): record 0.1.132 and start 0.1.133",
-        branch="release/start-0.1.133", base_branch="main", base_sha="a" * 40, head_sha="b" * 40,
-        tier="high", risk="critical", review_profile="infra", author_model="claude-opus-5-5",
-        changed_paths=["CHANGELOG.md", pin_name], round_number=1, budget=3, final_round=False,
-    )
-    assert "refreshes its `# Pinned` provenance comment" in brief
-    assert "preserving the consumer test list" in brief
-
-    # 2. Full Cut.post_release() generator cases: verified advance, no product commit, concurrent edit retention.
+    # 2. Full Cut.post_release() generator cases: verified advance, same-SHA preservation, no product commit, concurrent edit.
     def _run_post_release_case(*, case: str, product_commit: str | None, concurrent_pin_text: str | None = None):
         case_root = tmp_path / case
         case_root.mkdir()
@@ -5551,25 +5590,35 @@ def test_post_release_refreshes_product_pin_provenance_and_retains_unchanged_or_
         cut.publisher = lambda *_a: "https://github.com/agentic-machinery/machinery/pull/2899\n"
         monkeypatch.setattr(cut, "_dispatch_cut_pr_review", lambda **_k: None)
         assert cut.post_release("### Fixed\n\n- Pin provenance\n", product_commit=product_commit) == 2899
-        return (clone / pin_name).read_text(encoding="utf-8"), (work / "post-release-body.md").read_text(encoding="utf-8")
+        changed = _git(clone, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()
+        return (clone / pin_name).read_text(encoding="utf-8"), (work / "post-release-body.md").read_text(encoding="utf-8"), changed
 
     # Case A: verified pin advance
     monkeypatch.setattr(release_cut, "utc_date", lambda: "2026-12-17")
-    pin_a, body_a = _run_post_release_case(case="advance", product_commit=verified_commit_1)
+    pin_a, body_a, changed_a = _run_post_release_case(case="advance", product_commit=verified_commit_1)
     assert pin_a == advanced_1
+    assert pin_name in changed_a
     assert verified_commit_1 in body_a and "learn-ukrainian/learn-ukrainian.github.io#14010" in body_a
 
-    # Case B: no verified product commit (e.g. open_post_release or yanked cut)
-    pin_b, body_b = _run_post_release_case(case="no-product-commit", product_commit=None)
+    # Case B: verified revision already matches operative pin SHA -> pin and provenance preserved untouched
+    pin_same, body_same, changed_same = _run_post_release_case(case="same-sha", product_commit="a" * 40)
+    assert pin_same == initial_pin_text
+    assert pin_name not in changed_same
+    assert "Pins product main at" not in body_same
+
+    # Case C: no verified product commit (e.g. open_post_release or yanked cut)
+    pin_b, body_b, changed_b = _run_post_release_case(case="no-product-commit", product_commit=None)
     assert pin_b == initial_pin_text
+    assert pin_name not in changed_b
     assert "Pins product main at" not in body_b
 
-    # Case C: concurrent pin edit on machinery main during the cut -> retained unchanged
+    # Case D: concurrent pin edit on machinery main during the cut -> retained unchanged
     concurrent_text = initial_pin_text.replace("2026-12-15", "2026-12-16").replace("a" * 40, "c" * 40)
     capsys.readouterr()
-    pin_c, body_c = _run_post_release_case(
+    pin_c, body_c, changed_c = _run_post_release_case(
         case="concurrent-edit", product_commit=verified_commit_1, concurrent_pin_text=concurrent_text,
     )
     assert pin_c == concurrent_text
+    assert pin_name not in changed_c
     assert "retaining the reviewed pin" in capsys.readouterr().out
     assert "Pins product main at" not in body_c

@@ -942,20 +942,33 @@ def _resolve_pr_author_model(
     return models[-1]
 
 
-def _x_agent_author_hint(x_agent: str | None, *, repository: str, task_root: Path) -> str | None:
-    """Best-effort author model hint from ``--x-agent`` for existing-run checks; never suppresses strict validation."""
-    if not x_agent:
-        return None
+def _resolve_x_agent_model(x_agent: str, *, repository: str, task_root: Path) -> str:
+    """Resolve ``--x-agent`` to its concrete catalog author model in ``repository``, failing closed."""
     from lu_machinery.review.record_cf_verdict import RecordError, _attribute_trailer
     from lu_machinery.review.reviewer_resolver import UNRESOLVED_AUTHOR_FAMILIES
 
     try:
         attribution = _attribute_trailer(None, x_agent, repository=repository, task_root=task_root)
-    except (RecordError, OSError, ValueError):
-        return None
+    except RecordError as exc:
+        raise CutError(f"RELEASE_REVIEW_AUTHOR_REFUSED: {exc}") from None
     if attribution.family in UNRESOLVED_AUTHOR_FAMILIES or not attribution.author_models:
-        return None
+        raise CutError(f"RELEASE_REVIEW_AUTHOR_REFUSED: unresolved author model for {x_agent!r}")
     return attribution.author_models[-1]
+
+
+def _local_merge_base(repo_root: Path, base_sha: str, head_sha: str) -> str | None:
+    """Return local ``git merge-base`` when both commits are present in ``repo_root``, else ``None``."""
+    if not (_SHA40.fullmatch(base_sha) and _SHA40.fullmatch(head_sha)):
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "-c", "core.hooksPath=/dev/null", "merge-base", base_sha, head_sha],
+            capture_output=True, text=True, check=False, timeout=30, env=sanitized_git_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    sha = proc.stdout.strip().lower()
+    return sha if proc.returncode == 0 and _SHA40.fullmatch(sha) else None
 
 
 def record_release_pr_custody(
@@ -3243,6 +3256,7 @@ class Cut:
                 f"RELEASE_REVIEW_DRAFT_REFUSED: PR {repository}#{pr_number} is still a draft; mark it ready first"
             )
         head_sha = str(pr.get("headRefOid") or "").strip().lower()
+        base_ref_oid = str(pr.get("baseRefOid") or "").strip().lower()
         raw_branch = str(pr.get("headRefName") or "").strip()
         raw_base_branch = str(pr.get("baseRefName") or "").strip()
         title = str(pr.get("title") or f"PR #{pr_number}").strip()
@@ -3315,7 +3329,11 @@ class Cut:
             resolved_task_root = task_root or tasks_dir()
         except (OSError, RuntimeError, ValueError) as exc:
             raise CutError(f"RELEASE_REVIEW_STATE_REFUSED: {exc}") from None
-        author_hint = _x_agent_author_hint(self.x_agent or None, repository=repository, task_root=resolved_task_root)
+        x_agent_model = (
+            _resolve_x_agent_model(self.x_agent, repository=repository, task_root=resolved_task_root)
+            if self.x_agent
+            else None
+        )
         existing, prior_attempts = _existing_head_review(
             resolved_task_root,
             repository=repository,
@@ -3325,13 +3343,13 @@ class Cut:
             review_profile=review_profile,
             risk=risk,
             tier=tier,
-            author_model=author_hint,
+            author_model=x_agent_model,
             comments=verdict_comments,
             login=verdict_login,
         )
         if existing is not None:
             status, existing_task, existing_nonce, existing_agent, existing_model, existing_family = existing
-            return ReleasePrReviewOutcome(
+            existing_outcome = ReleasePrReviewOutcome(
                 repository=repository, fleet_repo=fleet_repo, pr=pr_number, kind=resolved_kind,
                 branch=branch, head=head_sha, base=base_branch, tier=tier, risk=risk,
                 review_profile=review_profile, decision_owner=decision_owner,
@@ -3340,6 +3358,22 @@ class Cut:
                 reviewer_agent=existing_agent, reviewer_model=existing_model,
                 reviewer_family=existing_family,
             )
+            if not self.x_agent:
+                return existing_outcome
+            local_base = _local_merge_base(repo_root, base_ref_oid, head_sha)
+            if local_base is not None:
+                _resolve_pr_author_model(
+                    x_agent=self.x_agent,
+                    repository=repository,
+                    repo_root=repo_root,
+                    base_branch=base_branch,
+                    base_sha=local_base,
+                    head_sha=head_sha,
+                    task_root=resolved_task_root,
+                )
+                return existing_outcome
+        else:
+            existing_outcome = None
 
         review_dir = self.work / "release-reviews"
         review_dir.mkdir(parents=True, exist_ok=True)
@@ -3384,12 +3418,24 @@ class Cut:
         raw_paths = target_data.get("changed_paths")
         changed_paths = [str(p) for p in raw_paths] if isinstance(raw_paths, list) else []
 
-        # Refresh the base for budget-check after target validates the checkout's origin.
+        # Refresh the base for budget-check and branch authorship checks after target validates origin.
         self.git(
             repo_root, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin",
             f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}",
             timeout=120,
         )
+
+        author_model = _resolve_pr_author_model(
+            x_agent=self.x_agent or None,
+            repository=repository,
+            repo_root=repo_root,
+            base_branch=base_branch,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            task_root=resolved_task_root,
+        )
+        if existing_outcome is not None:
+            return existing_outcome
 
         budget_argv, budget_env = self._module_invocation(
             "lu_machinery.review.record_cf_verdict",
@@ -3416,16 +3462,6 @@ class Cut:
         budget_cap = budget_data.get("budget")
         budget = budget_cap if type(budget_cap) is int and budget_cap > 0 else 3
         final_round = bool(budget_data.get("final_round", False))
-
-        author_model = _resolve_pr_author_model(
-            x_agent=self.x_agent or None,
-            repository=repository,
-            repo_root=repo_root,
-            base_branch=base_branch,
-            base_sha=base_sha,
-            head_sha=head_sha,
-            task_root=resolved_task_root,
-        )
 
         from lu_machinery.review.record_cf_verdict import RecordError, _inherited_security_reviews
         from lu_machinery.review.review_lineage import LineageRefused
@@ -3780,12 +3816,13 @@ class Cut:
                     product_repo=self.product_repo,
                     adopt_pr=self.adopt_pr,
                 )
-                pin.write_text(updated, encoding="utf-8")
-                version_files.append(pin_name)
-                adopt_note = f" (adoption PR {self.product_repo}#{self.adopt_pr})" if self.adopt_pr is not None else ""
-                post_text += (
-                    f"\nPins product main at `{product_commit}`, the base of the adoption commit tested by the cut{adopt_note}.\n"
-                )
+                if updated != current:
+                    pin.write_text(updated, encoding="utf-8")
+                    version_files.append(pin_name)
+                    adopt_note = f" (adoption PR {self.product_repo}#{self.adopt_pr})" if self.adopt_pr is not None else ""
+                    post_text += (
+                        f"\nPins product main at `{product_commit}`, the base of the adoption commit tested by the cut{adopt_note}.\n"
+                    )
             else:
                 self.say("product consumer pin changed on machinery main during the cut; retaining the reviewed pin")
         if (clone / "uv.lock").is_file():
@@ -3879,6 +3916,8 @@ def update_product_consumer_pin(
     if len(commit_indices) != 1:
         raise CutError(f"{pin_name} must contain exactly one full commit pin")
     commit_idx = commit_indices[0]
+    if lines[commit_idx] == f"commit {product_commit}":
+        return text
     para_start = commit_idx
     while para_start > 0:
         prev = lines[para_start - 1]
