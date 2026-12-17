@@ -10,9 +10,11 @@ import os
 import socket
 import ssl
 import subprocess
+import sys
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import pairwise
 from threading import Thread
 from urllib.parse import urlsplit
 
@@ -72,8 +74,10 @@ def tls_server(tmp_path, respond, *, family=socket.AF_INET):
         def handle(self):
             try:
                 self.connection.do_handshake()
-            except (ssl.SSLError, ConnectionError, TimeoutError):
+            except (ssl.SSLError, ConnectionError, TimeoutError) as exc:
                 # A peer may reject the test certificate or disconnect before HTTP.
+                # pytest shows this line only when the test fails.
+                print(f"fixture TLS handshake failed: {exc!r}", file=sys.stderr)
                 return
             super().handle()
 
@@ -312,59 +316,81 @@ def test_hostile_environment_is_excluded(https_world, tmp_path, monkeypatch):
     assert captured[0]["HOME"] == str(client.scratch)
 
 
-def test_ambient_netrc_cannot_authenticate(https_world, tmp_path, monkeypatch):
-    """An incomplete handshake must not block the isolated fetch or mask a credential leak."""
-    netrc_header = "Basic " + base64.b64encode(b"fixture:ambient").decode()
-    with tls_server(tmp_path, static_response(https_world[2], accepted=netrc_header)) as (url, ca, requests):
-        home = tmp_path / "ambient-home"
-        home.mkdir()
-        (home / ".netrc").write_text(f"machine {urlsplit(url).hostname} login fixture password ambient\n")
-        (home / ".netrc").chmod(0o600)
-        monkeypatch.setenv("HOME", str(home))
-        git(https_world[2], "update-server-info")
-        # Control: the same TLS endpoint accepts credentials from ambient HOME.
-        env = {
-            "PATH": "/usr/bin:/bin",
-            "LANG": "C",
-            "LC_ALL": "C",
-            "HOME": str(home),
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_SYSTEM": os.devnull,
-            "GIT_TERMINAL_PROMPT": "0",
-        }
-        result = subprocess.run(
-            [sg._GIT, "-c", "http.proxy=", "-c", f"http.sslCAInfo={ca}", "ls-remote", url + "/org/repo.git"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        assert result.returncode == 0
-        assert any(header == netrc_header for _, header in requests)
-        requests.clear()
-        client = runner(tmp_path, url, ca)
-        fetch_homes = []
-        original_run = subprocess.run
+def test_ambient_credentials_never_reach_git(https_world, tmp_path, monkeypatch):
+    """Defect class: the fetch inherits a home, variable or setting that lets Git find an ambient credential.
 
-        def capture(args, **kwargs):
-            if "fetch" in args:
-                fetch_homes.append(kwargs["env"]["HOME"])
-            return original_run(args, **kwargs)
+    Git finds .netrc through HOME, so its exact inputs are the proof. A live server cannot show this leak:
+    with the ambient HOME passed through, curl still sends only the explicit App header.
+    """
+    home = tmp_path / "ambient-home"
+    home.mkdir()
+    (home / ".netrc").write_text("machine github.com login fixture password ambient\n")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("NETRC", str(home / ".netrc"))
+    client = runner(tmp_path, None, None)
+    repo = resolved(https_world, client)
+    calls = []
+    original = subprocess.run
 
-        monkeypatch.setattr(sg.subprocess, "run", capture)
-        # Queue a TCP peer that sends no ClientHello ahead of Git on the same listener.
-        endpoint = urlsplit(url)
-        with (
-            socket.create_connection((endpoint.hostname, endpoint.port), timeout=5),
-            pytest.raises(sg.Refusal, match="HTTPS fetch failed") as error,
-        ):
-            sg.sync_main(resolved(https_world, client), https_world[0], client)
-        assert fetch_homes == [str(client.scratch)]
-        assert requests, str(error.value)
-        assert all(header != netrc_header for _, header in requests)
-        assert all(header == HEADER for _, header in requests)
+    def capture(args, **kwargs):
+        if "fetch" not in args:
+            return original(args, **kwargs)
+        calls.append((args, dict(kwargs["env"]), list(client.scratch.iterdir())))
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(sg.subprocess, "run", capture)
+    client.fetch(repo)
+    [(args, env, home_files)] = calls
+    assert home_files == []
+    settings = [
+        (env.pop(f"GIT_CONFIG_KEY_{index}"), env.pop(f"GIT_CONFIG_VALUE_{index}"))
+        for index in range(int(env.pop("GIT_CONFIG_COUNT")))
+    ]
+    assert env == {
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C",
+        "LC_ALL": "C",
+        "HOME": str(client.scratch),
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_ALLOW_PROTOCOL": "https",
+        "GIT_PROTOCOL_FROM_USER": "0",
+    }
+    url = "https://github.com/org/repo.git"
+    assert sorted(settings) == sorted([
+        ("remote.sibling-git-canonical.url", url),
+        ("protocol.https.allow", "always"),
+        ("transfer.credentialsInUrl", "die"),
+        ("credential.helper", ""),
+        ("credential.useHttpPath", "true"),
+        ("credential.interactive", "false"),
+        (f"http.{url}.extraHeader", f"Authorization: {HEADER}"),
+        *(
+            (f"{scope}.{key}", value)
+            for scope in ("http", f"http.{url}")
+            for key, value in (("followRedirects", "false"), ("proxy", ""), ("sslVerify", "true"))
+        ),
+    ])
+    options = [value for flag, value in pairwise(args) if flag == "-c"]
+    assert [value for value in options if value.startswith(("credential.", "http.", "url.", "remote."))] == [
+        "credential.helper=",
+        "credential.interactive=false",
+    ]
+
+
+@pytest.mark.parametrize(
+    "stderr, reason",
+    [
+        ("GnuTLS, handshake failed: The TLS connection was non-properly terminated.", "TLS handshake failed"),
+        ("Recv failure: Connection reset by peer", "connection reset"),
+        ("Send failure: Connection reset by peer", "connection reset"),
+    ],
+)
+def test_dropped_connection_is_named(stderr, reason):
+    """Defect class: a peer that drops the connection before HTTP is reported as an unclassified error."""
+    assert sg._https_failure_reason(f"fatal: unable to access 'https://host/': {stderr}") == reason
 
 
 @pytest.mark.parametrize(
