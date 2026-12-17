@@ -909,9 +909,10 @@ def _dispatch(args) -> int:
     # Freeze the selection before side effects. A peer and a correction run must
     # use the same release text even if the rollout switch has since changed.
     agent = aliases_map.get(args.agent, args.agent)
+    selectors = vars(args)
     reviewer = (
-        args.mode == "read-only" and args.provider != SAVANT_PROVIDER
-        and (args.branch or "review" in dispatch_roles(vars(args)) or is_ukrainian_review(vars(args)))
+        args.mode == "read-only" and selectors.get("provider") != SAVANT_PROVIDER
+        and (selectors.get("branch") or "review" in dispatch_roles(selectors) or is_ukrainian_review(selectors))
     )
     start_binding: dict[str, str] = {}
     block = None
