@@ -65,16 +65,17 @@ def _write_task(
     directory.mkdir(parents=True, exist_ok=True)
     record_path = directory / f"{task_id}.json"
     reply_path = directory / f"{task_id}.result"
+    digest = result_sha256
     if result_bytes is not None:
         reply_path.write_bytes(result_bytes)
-        digest = hashlib.sha256(result_bytes).hexdigest() if result_sha256 is None else result_sha256
-    else:
-        digest = result_sha256
+        if digest is None:
+            digest = hashlib.sha256(result_bytes).hexdigest()
     record: dict = {
         "schema_version": 2,
         "task_id": task_id,
         "run_nonce": run_nonce,
         "status": status,
+        "finished_at": store.now() if status == "done" else None,
         "mode": mode,
         "agent": agent,
         "provider": provider,
@@ -90,6 +91,31 @@ def _write_task(
         record.update(extra)
     record_path.write_text(json.dumps(record), encoding="utf-8")
     return record_path, reply_path
+
+
+def test_coordinator_can_stage_a_settled_child_despite_retained_grant_fence(sandbox):
+    """Defect class: the grant cutoff permanently hides a completed child's sealed result."""
+    _write_task(
+        sandbox.tasks, "turn-owner", run_nonce="1" * 32, status="running", mode="workspace-write",
+        result_bytes=None, extra={"orchestrator": {"stream": "epic:10"}},
+    )
+    sandbox.env.pop("LU_PLACEMENT_SETTINGS", None)
+    sandbox.env["LEARN_UKRAINIAN_DISPATCH_TASK_ID"] = "turn-owner"
+    sandbox.env["LU_INBOX_WORKER"] = f"turn-owner-{'1' * 32}"
+    child = sandbox.dispatch()
+    record = sandbox.settle(child)
+    assert record["status"] == "done" and record["settling_at"] and record["finished_at"]
+    args = ("stage-result", child[0], "--run-nonce", child[1], "--to", "turn-owner")
+    receipt = json.loads(sandbox.cli(*args).stdout)
+    assert receipt["status"] == "staged"
+    staged = sandbox.tasks / "turn-owner.inputs" / f"{child[0]}.{child[1]}.result"
+    data = staged.read_bytes()
+    assert data == b"literal final response"
+    assert hashlib.sha256(data).hexdigest() == receipt["sha256"] == record["result_sha256"]
+    before = staged.stat()
+    assert json.loads(sandbox.cli(*args).stdout)["status"] == "unchanged"
+    after = staged.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
 
 
 def test_source_integrity_and_state_refusals(tmp_path, monkeypatch, capsys):
@@ -130,12 +156,25 @@ def test_source_integrity_and_state_refusals(tmp_path, monkeypatch, capsys):
         assert cli.main(["stage-result", f"src-{status}", "--run-nonce", "e" * 32, "--to", "live-target"]) == 2
         assert f"task_input_refused: {expected}" in capsys.readouterr().err
 
-    _write_task(
-        tasks, "settling", run_nonce="f" * 32, status="done", result_bytes=b"ok\n",
-        extra={"settling_at": "2026-12-17T00:00:00+00:00"},
-    )
-    assert cli.main(["stage-result", "settling", "--run-nonce", "f" * 32, "--to", "live-target"]) == 2
-    assert "task_input_refused: source_task_unfinished" in capsys.readouterr().err
+    cutoff = "2026-12-17T00:00:00+00:00"
+    for fields in (
+        {"status": "running", "settling_at": cutoff},
+        {"status": "failed", "settling_at": cutoff, "finished_at": cutoff},
+        {"settling_at": cutoff, "finished_at": None},
+        {"settling_at": cutoff, "finished_at": "2026-12-16T23:59:59Z"},
+        {"settling_at": "invalid", "finished_at": cutoff},
+        {"finished_at": None},
+        {"finished_at": "2026-02-30T00:00:00Z"},
+    ):
+        _write_task(tasks, "settling", run_nonce="f" * 32, extra=fields)
+        assert cli.main(["stage-result", "settling", "--run-nonce", "f" * 32, "--to", "live-target"]) == 2, fields
+        assert "task_input_refused: source_task_unfinished" in capsys.readouterr().err
+
+    _, directory = _write_task(tasks, "not-regular", run_nonce="1" * 32)
+    directory.unlink()
+    directory.mkdir()
+    assert cli.main(["stage-result", "not-regular", "--run-nonce", "1" * 32, "--to", "live-target"]) == 2
+    assert "task_input_refused: not a regular file" in capsys.readouterr().err
 
     # Malformed --input-from-task selector.
     for bad in ("no-colon", "a:b:c", ":nonce", "task:", "../escape:12345678", "task:bad/nonce"):
@@ -459,7 +498,10 @@ def test_dispatch_input_from_task_stages_dedupes_rolls_back_and_preserves_adviso
     monkeypatch.setattr(host_admission, "check_credit", lambda *_a, **_kw: None)
 
     src_nonce = "a" * 32
-    _write_task(tasks, "finished-child", run_nonce=src_nonce, result_bytes=b"sealed answer\n")
+    _write_task(
+        tasks, "finished-child", run_nonce=src_nonce, result_bytes=b"sealed answer\n",
+        extra={"settling_at": "2026-01-01T00:00:00Z", "finished_at": "2026-01-01T00:00:00Z"},
+    )
 
     # Omitting --input-from-task must keep vars(args) free of the key (advisory binding invariant).
     base_args = cli.build_parser().parse_args([
@@ -769,6 +811,7 @@ def test_private_source_refused_for_opencode_and_propagates_across_hops(tmp_path
     hop1_bytes = b"derived summary\n"
     (tasks / "hop-1-dispatch.result").write_bytes(hop1_bytes)
     captured["record"]["status"] = "done"
+    captured["record"]["finished_at"] = store.now()
     captured["record"]["result_sha256"] = hashlib.sha256(hop1_bytes).hexdigest()
     store.replace(captured["record"], path=tasks / "hop-1-dispatch.json", require_existing=True)
 
@@ -817,6 +860,7 @@ def test_private_source_refused_for_opencode_and_propagates_across_hops(tmp_path
     live_bytes = b"live derived output\n"
     (tasks / "hop-1-live.result").write_bytes(live_bytes)
     stale_supervisor_copy["status"] = "done"
+    stale_supervisor_copy["finished_at"] = store.now()
     stale_supervisor_copy["result_sha256"] = hashlib.sha256(live_bytes).hexdigest()
     store.replace(stale_supervisor_copy, path=tasks / "hop-1-live.json", require_existing=True)
     settled = store.read("hop-1-live", tasks_root=tasks)

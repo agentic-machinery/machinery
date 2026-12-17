@@ -5,8 +5,8 @@ Every provider the dispatcher starts already reads its staged inputs from ``<tas
 workers and orchestrator turns). This module reuses that single mechanism and enforces fail-closed checks
 for:
 
-* source integrity (AC-01): exact v2 record, exact ``run_nonce``, finished ``done`` status (not active or
-  settling), valid ``result_sha256``, and exact byte-digest match of the sibling ``.result`` file under
+* source integrity (AC-01): exact v2 record, exact ``run_nonce``, terminal ``done`` with a valid finish
+  timestamp, valid ``result_sha256``, and exact byte-digest match of the sibling ``.result`` file under
   ``task_archive_lock``;
 * caller authorization (AC-02): either the CTO seat outside any dispatched task, or the live starter run
   whose ``(task_id, run_nonce)`` matches the source task's ``(parent_task_id, parent_run_nonce)`` (and, for
@@ -392,10 +392,19 @@ def verify_source(
         check_source_authorization(caller, record)
 
         status = record.get("status")
-        if (isinstance(status, str) and status in store.ACTIVE) or record.get("settling_at"):
-            raise _refuse("source_task_unfinished")
         if status != "done":
+            if (isinstance(status, str) and status in store.ACTIVE) or record.get("settling_at"):
+                raise _refuse("source_task_unfinished")
             raise _refuse("source_task_not_done")
+
+        # Settlement closes grants permanently. The worker retains that cutoff when it publishes done.
+        finished = store.parse_utc_timestamp(record.get("finished_at"))
+        if finished is None:
+            raise _refuse("source_task_unfinished")
+        if record.get("settling_at") is not None:
+            cutoff = store.parse_utc_timestamp(record["settling_at"])
+            if cutoff is None or finished < cutoff:
+                raise _refuse("source_task_unfinished")
 
         expected_sha = record.get("result_sha256")
         if not isinstance(expected_sha, str) or not _SHA256_RE.fullmatch(expected_sha):
