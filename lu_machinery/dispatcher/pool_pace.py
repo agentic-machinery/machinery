@@ -28,8 +28,9 @@ from typing import Any
 SCHEMA = "account-choice.v1"
 # The routing-budget snapshot is cached by Monitor; older than this, its pace is not current.
 MAX_BUDGET_AGE_S = 900.0
-_POOL_FIELDS = ("status", "pace_reason", "target_model", "target_at", "required_burn_pct_per_hour",
-                "burn_pct_per_hour", "pace_deficit_pct_per_hour", "in_flight", "extra_workers")
+_POOL_FIELDS = ("status", "pace_reason", "target_model", "target_at", "weekly_resets_at", "resets_at",
+                "used_pct", "required_burn_pct_per_hour", "burn_pct_per_hour",
+                "pace_deficit_pct_per_hour", "in_flight", "extra_workers")
 
 
 def _number(value: object) -> float | None:
@@ -80,6 +81,30 @@ def _pool_inputs(row: Mapping[str, Any]) -> dict[str, Any]:
     return {field: row.get(field) for field in _POOL_FIELDS if field in row}
 
 
+def _pool_reset(row: Mapping[str, Any], now: datetime) -> datetime | None:
+    for field in ("weekly_resets_at", "resets_at", "target_at"):
+        moment = _moment(row.get(field))
+        if moment is not None and moment > now:
+            return moment
+    return None
+
+
+def _pool_room(row: Mapping[str, Any]) -> float | None:
+    used = _number(row.get("used_pct"))
+    return 100.0 - used if used is not None and 0.0 <= used <= 100.0 else None
+
+
+def _rank_key(
+    deficit: float, reset: datetime | None, room: float | None,
+) -> tuple[float, tuple[int, float], tuple[int, float]]:
+    """Sort key (smaller is preferred): highest deficit, earliest future reset, highest remaining room."""
+    return (
+        -deficit,
+        (0, reset.timestamp()) if reset is not None else (1, 0.0),
+        (0, -room) if room is not None else (1, 0.0),
+    )
+
+
 def choose(
     agent: str,
     default: str,
@@ -113,12 +138,12 @@ def choose(
     if not routes:
         return keep_default("no_paced_route")
 
-    deficits: dict[str, float] = {}
+    ranked: dict[str, tuple[float, datetime | None, float | None]] = {}
     unknown: list[str] = []
     for label in sorted(routes):
         candidate: dict[str, Any] = {"pools": {}, "deficit_pct_per_hour": None, "excluded": None}
         record["candidates"][label] = candidate
-        usable: list[float] = []
+        usable: list[tuple[float, datetime | None, float | None]] = []
         pace_unknown = False
         for kind, pool, row in routes[label]:
             candidate["pools"][pool] = {"kind": kind, **_pool_inputs(row)}
@@ -126,7 +151,7 @@ def choose(
             if row.get("status") == "near_cap":
                 continue
             if row.get("status") == "cool" and deficit is not None and (kind == "credit" or row.get("target_model")):
-                usable.append(deficit)
+                usable.append((deficit, _pool_reset(row, now), _pool_room(row)))
             elif kind == "subscription":
                 pace_unknown = True  # an unmeasured credit pool adds nothing; an unknown window is unknown
         if not usable and not pace_unknown:
@@ -139,15 +164,15 @@ def choose(
             candidate["excluded"] = "pace_unknown"
             unknown.append(label)
             continue
-        candidate["deficit_pct_per_hour"] = deficits[label] = max(usable)
+        best = min(usable, key=lambda item: _rank_key(*item))
+        ranked[label] = best
+        candidate["deficit_pct_per_hour"] = best[0]
     if unknown:
         return keep_default("pace_unknown:" + ",".join(unknown))
-    behind = {label: deficit for label, deficit in deficits.items() if deficit > 0}
+    behind = {label: item for label, item in ranked.items() if item[0] > 0}
     if not behind:
         return keep_default("none_behind_pace")
-    top = max(behind.values())
-    leaders = sorted(label for label, deficit in behind.items() if deficit == top)
-    chosen = default if default in leaders else leaders[0]
+    chosen = min(behind, key=lambda label: (*_rank_key(*behind[label]), 0 if label == default else 1, label))
     record.update(chosen=chosen, source="pace", reason="largest_deficit")
     return record
 

@@ -173,19 +173,35 @@ def _validate_pool_pace(data: Any, file_path: Path) -> None:
         file_path,
         "",
         required=frozenset({"schema_version", "subscription_pools", "credit_pools"}),
-        allowed=frozenset({"schema_version", "subscription_pools", "credit_pools", "unspent_headroom"}),
+        allowed=frozenset({"schema_version", "subscription_pools", "credit_pools", "unspent_headroom", "account_watch"}),
     )
     if root["schema_version"] != "pool-pace.v1":
         _fail(file_path, "schema_version", f"must be 'pool-pace.v1', got {root['schema_version']!r}")
     if "unspent_headroom" in root:
         prefix = "unspent_headroom"
         thresholds = _require_dict(root[prefix], file_path, prefix)
-        keys = frozenset({"material_leftover_pct", "urgent_reset_hours"})
-        _check_keys(thresholds, file_path, prefix, required=keys, allowed=keys)
+        required_keys = frozenset({"material_leftover_pct", "urgent_reset_hours"})
+        allowed_keys = required_keys | frozenset({"final_day_hours", "final_day_leftover_pct"})
+        _check_keys(thresholds, file_path, prefix, required=required_keys, allowed=allowed_keys)
         _require_number(thresholds["material_leftover_pct"], file_path, f"{prefix}.material_leftover_pct",
                         exclusive_min=0, max_val=100)
         _require_number(thresholds["urgent_reset_hours"], file_path, f"{prefix}.urgent_reset_hours",
                         exclusive_min=0, max_val=24 * 31)
+        has_final_hours = thresholds.get("final_day_hours") is not None
+        has_final_leftover = thresholds.get("final_day_leftover_pct") is not None
+        if has_final_hours != has_final_leftover:
+            _fail(file_path, prefix, "final_day_hours and final_day_leftover_pct must be set together")
+        if has_final_hours:
+            _require_number(thresholds["final_day_hours"], file_path, f"{prefix}.final_day_hours",
+                            exclusive_min=0, max_val=24 * 31)
+            _require_number(thresholds["final_day_leftover_pct"], file_path, f"{prefix}.final_day_leftover_pct",
+                            exclusive_min=0, max_val=100)
+    if "account_watch" in root:
+        prefix = "account_watch"
+        watch = _require_dict(root[prefix], file_path, prefix)
+        watch_keys = frozenset({"enabled"})
+        _check_keys(watch, file_path, prefix, required=watch_keys, allowed=watch_keys)
+        _require_bool(watch["enabled"], file_path, f"{prefix}.enabled")
     sub_pools = _require_dict(root["subscription_pools"], file_path, "subscription_pools")
     for pool_id, entry in sub_pools.items():
         prefix = f"subscription_pools.{pool_id}"
@@ -195,7 +211,7 @@ def _validate_pool_pace(data: Any, file_path: Path) -> None:
             file_path,
             prefix,
             required=frozenset({"route", "reset_model", "window_hours"}),
-            allowed=frozenset({"route", "reset_model", "window_hours", "deplete_within_hours"}),
+            allowed=frozenset({"route", "reset_model", "window_hours", "deplete_within_hours", "owner_reserve_pct"}),
         )
         route = _require_dict(row["route"], file_path, f"{prefix}.route")
         _check_keys(
@@ -219,6 +235,16 @@ def _validate_pool_pace(data: Any, file_path: Path) -> None:
                 exclusive_min=0,
                 max_val=window_hours,
             )
+        if "owner_reserve_pct" in row and row["owner_reserve_pct"] is not None:
+            _require_number(
+                row["owner_reserve_pct"],
+                file_path,
+                f"{prefix}.owner_reserve_pct",
+                min_val=0,
+                max_val=100,
+            )
+            if row["owner_reserve_pct"] >= 100:
+                _fail(file_path, f"{prefix}.owner_reserve_pct", "must be < 100")
     credit_pools = _require_dict(root["credit_pools"], file_path, "credit_pools")
     for pool_id, entry in credit_pools.items():
         prefix = f"credit_pools.{pool_id}"
@@ -228,7 +254,9 @@ def _validate_pool_pace(data: Any, file_path: Path) -> None:
             file_path,
             prefix,
             required=frozenset({"account", "use", "route", "enabled", "amount", "unit", "reading", "renewal_anchor"}),
-            allowed=frozenset({"account", "use", "route", "enabled", "amount", "unit", "reading", "renewal_anchor"}),
+            allowed=frozenset({
+                "account", "use", "route", "enabled", "amount", "unit", "reading", "renewal_anchor", "credit_auto_drain",
+            }),
         )
         _require_str(row["account"], file_path, f"{prefix}.account")
         use = _require_str(row["use"], file_path, f"{prefix}.use")
@@ -244,6 +272,14 @@ def _validate_pool_pace(data: Any, file_path: Path) -> None:
         unit = _require_str(row["unit"], file_path, f"{prefix}.unit")
         if unit not in {"USD", "credits"}:
             _fail(file_path, f"{prefix}.unit", f"must be 'USD' or 'credits', got {unit!r}")
+        if "credit_auto_drain" in row and row["credit_auto_drain"] is not None:
+            drain_prefix = f"{prefix}.credit_auto_drain"
+            drain = _require_dict(row["credit_auto_drain"], file_path, drain_prefix)
+            drain_keys = frozenset({"enabled", "daily_usd_cap", "owner_approval_ref"})
+            _check_keys(drain, file_path, drain_prefix, required=drain_keys, allowed=drain_keys)
+            _require_bool(drain["enabled"], file_path, f"{drain_prefix}.enabled")
+            _require_number(drain["daily_usd_cap"], file_path, f"{drain_prefix}.daily_usd_cap", exclusive_min=0)
+            _require_str(drain["owner_approval_ref"], file_path, f"{drain_prefix}.owner_approval_ref")
 
     # Keep the API's route, reading and renewal constraints in one place. A
     # document it cannot use must never evict a previously accepted snapshot.

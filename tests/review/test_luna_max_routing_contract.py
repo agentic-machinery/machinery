@@ -1338,6 +1338,82 @@ def test_agy_review_seat_runs_on_account_b_only_when_b_has_more_room(
 
 
 @pytest.mark.usefixtures('configured_roots')
+def test_bind_agy_review_prefers_expiring_account_b_over_larger_room_a():
+    """AC-01 defect class: bind_agy_review_account sorted by remaining room instead of positive pace
+    deficit then earliest reset, routing reviews to account a (29.1% left, 56h reset) while account b
+    (3.6% left, 1h reset) expired unspent."""
+    from lu_machinery.review.reviewer_scheduler import bind_agy_review_account
+
+    now = datetime.now(UTC)
+    soon = (now + timedelta(hours=1)).isoformat()
+    later = (now + timedelta(hours=56)).isoformat()
+    a_row = {"status": "cool", "remaining_pct": 29.1, "resets_at": later, **_FRESH_PROBE}
+    b_row = {"status": "cool", "remaining_pct": 3.6, "resets_at": soon, "agy_account": "b", **_FRESH_PROBE}
+    candidate = REVIEW_CANDIDATES["gemini-4-neon-high"]
+
+    # 1. Positive pace deficit on b beats negative deficit on a even though a has far more room.
+    snap_deficit = {
+        "diagnostics": {"stale": False},
+        "agents": {"gemini": a_row},
+        "agy_accounts": {"agy:gemini:b": b_row},
+        "pools": {
+            "agy:gemini": {"status": "cool", "pace_deficit_pct_per_hour": -0.115, "weekly_resets_at": later},
+            "agy:gemini:b": {"status": "cool", "pace_deficit_pct_per_hour": 3.0, "weekly_resets_at": soon},
+        },
+    }
+    chosen = bind_agy_review_account(candidate, snap_deficit)
+    assert "--agy-account b" in chosen.invocation
+
+    # 2. Without pace deficits (tie at 0), earliest reset on b still beats larger room on a.
+    snap_reset = {
+        "diagnostics": {"stale": False},
+        "agents": {"gemini": a_row},
+        "agy_accounts": {"agy:gemini:b": b_row},
+        "pools": {
+            "agy:gemini": {"status": "cool", "weekly_resets_at": later},
+            "agy:gemini:b": {"status": "cool", "weekly_resets_at": soon},
+        },
+    }
+    assert "--agy-account b" in bind_agy_review_account(candidate, snap_reset).invocation
+
+    # 3. Account a with higher positive pace deficit stays on a even when b resets sooner.
+    snap_a_higher = {
+        "diagnostics": {"stale": False},
+        "agents": {"gemini": a_row},
+        "agy_accounts": {"agy:gemini:b": b_row},
+        "pools": {
+            "agy:gemini": {"status": "cool", "pace_deficit_pct_per_hour": 5.0, "weekly_resets_at": later},
+            "agy:gemini:b": {"status": "cool", "pace_deficit_pct_per_hour": 1.0, "weekly_resets_at": soon},
+        },
+    }
+    assert "--agy-account b" not in bind_agy_review_account(candidate, snap_a_higher).invocation
+
+    # 4. Near-cap account b is never chosen even if it resets sooner.
+    snap_b_near_cap = {
+        "diagnostics": {"stale": False},
+        "agents": {"gemini": a_row},
+        "agy_accounts": {"agy:gemini:b": b_row},
+        "pools": {
+            "agy:gemini": {"status": "cool", "weekly_resets_at": later},
+            "agy:gemini:b": {"status": "near_cap", "pace_deficit_pct_per_hour": 3.0, "weekly_resets_at": soon},
+        },
+    }
+    assert "--agy-account b" not in bind_agy_review_account(candidate, snap_b_near_cap).invocation
+
+    # 5. F4: closed or near-cap account a never beats open account b even when a resets sooner.
+    snap_a_closed = {
+        "diagnostics": {"stale": False},
+        "agents": {"gemini": {"status": "cool", "remaining_pct": 30.0, "resets_at": soon, **_FRESH_PROBE}},
+        "agy_accounts": {"agy:gemini:b": {"status": "cool", "remaining_pct": 80.0, "resets_at": later, "agy_account": "b", **_FRESH_PROBE}},
+        "pools": {
+            "agy:gemini": {"status": "near_cap", "conserve": True, "weekly_resets_at": soon},
+            "agy:gemini:b": {"status": "cool", "weekly_resets_at": later},
+        },
+    }
+    assert "--agy-account b" in bind_agy_review_account(candidate, snap_a_closed).invocation
+
+
+@pytest.mark.usefixtures('configured_roots')
 def test_every_risk_ladder_has_unique_candidates_and_a_cross_family_outcome():
     for risk, ladder in REVIEW_LADDERS.items():
         names = [candidate.name for rung in ladder for candidate in rung]
