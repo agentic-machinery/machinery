@@ -6,9 +6,13 @@ import json
 import os
 import shlex
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +22,7 @@ from lu_machinery import host_context
 from lu_machinery.dispatcher import cli, environment, git, hands_serve, placement, store, worker, write_boundary
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from lu_machinery.fleet_comms import peer_relay
+from lu_machinery.ops import verify_run
 from lu_machinery.orchestration import dispatch_admission
 from lu_machinery.review import review_lineage
 from lu_machinery.telemetry import reader
@@ -34,6 +39,75 @@ ORIGIN = f"git@github.com:{REPO}.git"
 WHEEL = "a" * 64
 pytestmark = pytest.mark.usefixtures("configured_roots")
 
+
+@pytest.fixture
+def protocol_server(monkeypatch):
+    """A stateless Sources origin. Health is always green, even when the real request fails."""
+    state = SimpleNamespace(calls=[], faults=[], health=0, release=threading.Event())
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            state.health += 1
+            self.send_response(200 if self.path == "/health" else 404)
+            self.end_headers()
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            state.calls.append((self.path, request))
+            fault = state.faults.pop(0) if state.faults else None
+            if fault == "reset":
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                return
+            if fault == "partial":
+                self.wfile.write(b"HTTP/1.1 40")
+                return
+            if fault == "stall":
+                self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+                state.release.wait(timeout=5)
+                return
+            if fault == "eof":
+                return
+            method = request["method"]
+            if method == "initialize":
+                result = {"protocolVersion": "bad" if fault == "version" else "2025-06-18",
+                          "capabilities": {"tools": {}}, "serverInfo": {"name": "fixture", "version": ""}}
+            elif method == "tools/list":
+                tools = [{"name": "query_wikipedia", "inputSchema": {"type": "object"}}]
+                if fault != "writers":
+                    tools.append({"name": "verify_word", "inputSchema": {"type": "object"}})
+                result = {"tools": tools}
+            else:
+                result = {"content": [{"type": "text", "text": "matches in VESUM"}]}
+            response = {"jsonrpc": "2.0", "id": request.get("id"), "result": result}
+            if fault == "id":
+                response["id"] = True
+            if fault == "rpc":
+                del response["result"]
+                response["error"] = {"code": -32000, "message": "PRIVATE-DIAGNOSTIC"}
+            data = json.dumps(response).encode() if "id" in request else b""
+            if fault == "invalid":
+                data = b"PRIVATE-DIAGNOSTIC"
+            if isinstance(fault, int):
+                data = b"PRIVATE-DIAGNOSTIC"
+            self.send_response(fault if isinstance(fault, int) else 200 if "id" in request else 202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data) + int(fault == "short")))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        monkeypatch.setattr(verify_run, "DEFAULT_SOURCES", f"http://127.0.0.1:{server.server_port}")
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        try:
+            yield state
+        finally:
+            state.release.set()
+            server.shutdown()
+            thread.join(timeout=5)
 
 
 def _refused_only(out: Path, line: str) -> bool:
@@ -56,6 +130,9 @@ class Hands(placement.InProcessHands):
         self.hello_calls = 0
         self.capabilities = {}
         self.expect_sources = False
+        self.exec_refusal = None
+        self.source_evidence = {"completed": 3, "initialized": 1}
+        self.client_error = b""
         self.final_text = "Placed review complete."
         self.origin = ORIGIN
         self.write = None  # a placed write run's provider: commits in the peer checkout (``write_outputs``)
@@ -120,6 +197,7 @@ class Hands(placement.InProcessHands):
             record = json.loads(receipt.with_name("task.json").read_bytes())
             assert (record["task_id"], record["run_nonce"], record["parent_task_id"]) == (task, nonce, "claude-cto")
             self.write_outputs(receipt, record, n)
+            stderr.write(self.client_error)
             stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":3}}\n')
             return SimpleNamespace(returncode=0)
 
@@ -128,6 +206,11 @@ class Hands(placement.InProcessHands):
                 from tests.conftest import HOST_BINDING_ENV_VARS
 
                 binding = build_host_layout(self.scratch / "bound-product")
+                product = Path(binding.data["repos"]["public"])
+                shutil.copytree(Path(os.environ["LU_PRODUCT_ROOT"]) / ".mcp", product / ".mcp")
+                (product / ".mcp.json").write_text(json.dumps({
+                    "mcpServers": {"sources": {"url": verify_run.DEFAULT_SOURCES + "/mcp"}},
+                }))
                 for name in HOST_BINDING_ENV_VARS:
                     monkeypatch.delenv(name, raising=False)
                 monkeypatch.setenv(host_context.CONTEXT_ENV, str(binding.file))
@@ -157,7 +240,8 @@ class Hands(placement.InProcessHands):
             monkeypatch.setattr(worker.subprocess, "Popen", popen if self.write is None else self.write)
             monkeypatch.setattr(worker, "communicate", lambda *_a, **_kw: False)
             monkeypatch.setattr(hands_serve, "_own_cgroup", lambda: "/fixture-unit")
-            monkeypatch.setattr(hands_serve, "sources_available", lambda: self.capabilities.get("sources_available", False))
+            if not self.expect_sources:
+                monkeypatch.setattr(hands_serve, "sources_available", lambda: self.capabilities.get("sources_available", False))
             monkeypatch.setenv("INVOCATION_ID", "a" * 32)
             assert peer.gate(h, n) == 0
             monkeypatch.setenv("INVOCATION_ID", "b" * 32)
@@ -168,22 +252,26 @@ class Hands(placement.InProcessHands):
             peer_prompt.write_bytes(bytes([prompt[0] ^ 1]) + prompt[1:])
             assert peer.exec(h, n) == 2 and _refused_only(out, "hands_serve: exec_input_digest_mismatch")
             peer_prompt.write_bytes(prompt)
-            assert peer.exec(h, n) == 0
-            if self.expect_sources:
+            exit_status = peer.exec(h, n)
+            assert exit_status == (2 if self.exec_refusal else 0)
+            if self.expect_sources and self.exec_refusal != "placement_sources_unavailable":
                 assert os.environ["LU_PRODUCT_ROOT"] == binding.data["repos"]["public"]
-                assert os.environ[host_context.CONTEXT_ENV] != str(binding.file)
+                assert (os.environ[host_context.CONTEXT_ENV] != str(binding.file)) is (self.write is None)
             monkeypatch.delenv("MAINPID", raising=False)
-            monkeypatch.setenv("SERVICE_RESULT", "success")
+            monkeypatch.setenv("SERVICE_RESULT", "exit-code" if exit_status else "success")
             monkeypatch.setenv("EXIT_CODE", "exited")
-            monkeypatch.setenv("EXIT_STATUS", "0")
+            monkeypatch.setenv("EXIT_STATUS", str(exit_status))
             assert peer.seal(h, n) == 0
         files = {path.name: path.read_bytes() for path in out.iterdir() if path.is_file()}
-        assert files.keys() == ({*placement.PARSER_INPUTS, placement.RECEIPT_BLOB, placement.DELIVERY_BLOB}
-                                if self.write is None else {*placement.PARSER_INPUTS, placement.COMMITS_BLOB})
+        if self.exec_refusal:
+            assert files.keys() == {"stderr"} and self.exec_refusal in files["stderr"].decode()
+        else:
+            assert files.keys() == ({*placement.PARSER_INPUTS, placement.RECEIPT_BLOB, placement.DELIVERY_BLOB}
+                                    if self.write is None else {*placement.PARSER_INPUTS, placement.COMMITS_BLOB})
         seal = json.loads((launch / "seal").read_bytes())
-        assert (seal["launch_digest"], seal["invocation_id"], seal["exit_status"]) == (digest, "a" * 32, 0)
+        assert (seal["launch_digest"], seal["invocation_id"], seal["exit_status"]) == (digest, "a" * 32, exit_status)
         assert seal["files"] == {name: {"size": len(body), "sha256": store.digest(body)} for name, body in files.items()}
-        return placement.FakeProvider(files)
+        return placement.FakeProvider(files, exit_status)
 
     def write_outputs(self, receipt, record, n):
         task, nonce = record["task_id"], record["run_nonce"]
@@ -199,7 +287,7 @@ class Hands(placement.InProcessHands):
         receipt.write_text(json.dumps({
             "schema": 1, "task_id": task, "mode": "read-only", "status": "ran", "canary": {"passed": True},
             "import": {"status": "unchanged"}, "launch_id": f"{task}:{nonce}:{n}",
-            "sources": {"completed": 3} if "--sources-mcp" in self.boundary_argv else {"status": "disabled"},
+            "sources": self.source_evidence if "--sources-mcp" in self.boundary_argv else {"status": "disabled"},
         }))
 
 
@@ -579,7 +667,7 @@ def test_unreachable_placed_run_never_falls_back_to_main(world, monkeypatch):
     ("--language-lane", "ukrainian"), ("--review-profile", "ukrainian"),
     ("--research-track", "l2-uk-a1"), ("--research-task-family", "ukrainian-review"),
 ])
-def test_ukrainian_peer_preserves_sources_requirement_and_verified_count(world, flag, value):
+def test_ukrainian_peer_preserves_sources_requirement_and_verified_count(world, protocol_server, flag, value):
     """Dropping the marker in transit disables the relay. Provider stdout alone cannot prove a call."""
     world.enable(weight="normal")
     world.hands.capabilities["sources_available"] = True
@@ -594,6 +682,135 @@ def test_ukrainian_peer_preserves_sources_requirement_and_verified_count(world, 
     argv = world.hands.boundary_argv
     assert argv[argv.index("--sources-mcp") + 1] == "codex"
     assert record["sources_mcp_call_count"] == record["write_boundary"]["sources"]["completed"] == 3
+    assert protocol_server.health == 1
+    assert [(path, req["method"]) for path, req in protocol_server.calls] == [
+        ("/mcp", "initialize"), ("/mcp", "notifications/initialized"), ("/mcp", "tools/list")]
+    assert protocol_server.calls[0][1]["params"]["protocolVersion"] == "2025-06-18"
+
+
+@pytest.mark.parametrize("faults,reason", [
+    ([403], "initialize_http_403"), (["reset"], "initialize_transport"),
+    (["invalid"], "initialize_protocol"), (["version"], "initialize_protocol"),
+    ([None, "reset"], "initialized_transport"), ([None, None, "eof"], "list_transport"),
+    (["id"], "initialize_protocol"), (["rpc"], "initialize_rpc"),
+    ([None, 403], "initialized_http_403"), ([None, None, "writers"], "list_protocol"),
+    (["stall"], "initialize_timeout"),
+])
+def test_healthy_get_does_not_authorize_unusable_sources(world, protocol_server, faults, reason, monkeypatch):
+    """A real exec refusal must survive the seal and leave no fallback, review or delivery."""
+    world.enable(weight="normal")
+    world.hands.capabilities["sources_available"] = True
+    world.hands.expect_sources = True
+    world.hands.exec_refusal = "placement_sources_" + reason
+    protocol_server.faults = list(faults)
+    if faults == ["stall"]:
+        monkeypatch.setattr(verify_run, "TOOL_TIMEOUT_S", 0.5)
+    start = time.monotonic()
+    code, output = world.dispatch("--language-lane", "ukrainian", "--server", PEER)
+    assert code == 0, output.err
+    record = world.supervise()
+    assert time.monotonic() - start < 60
+    assert protocol_server.health == 1 and len(protocol_server.calls) == len(faults)
+    assert record["status"] == "failed" and world.hands.exec_refusal in record["error"]
+    assert "PRIVATE-DIAGNOSTIC" not in json.dumps(record)
+    assert not hasattr(world.hands, "boundary_argv") and not world.messages and not record.get("result_sha256")
+    assert not Path(record["result_file"]).exists()
+
+
+def test_listener_lost_after_dispatch_yields_only_a_typed_refusal(world, monkeypatch):
+    """A stale hello cannot admit a queued launch whose socket is no longer listening."""
+    world.enable()
+    world.hands.capabilities["sources_available"] = True
+    world.hands.expect_sources = True
+    world.hands.exec_refusal = "placement_sources_unavailable"
+    with socket.socket() as unavailable:
+        unavailable.bind(("127.0.0.1", 0))
+        monkeypatch.setattr(verify_run, "DEFAULT_SOURCES", f"http://127.0.0.1:{unavailable.getsockname()[1]}")
+        start = time.monotonic()
+        code, output = world.dispatch("--language-lane", "ukrainian", "--server", PEER)
+        assert code == 0, output.err
+        record = world.supervise()
+    assert time.monotonic() - start < 60
+    assert record["status"] == "failed" and world.hands.exec_refusal in record["error"]
+    assert not hasattr(world.hands, "boundary_argv") and not world.messages and not Path(record["result_file"]).exists()
+
+
+@pytest.mark.parametrize("evidence,reason", [
+    ({"completed": 2}, "protocol_unproven"),
+    ({"initialized": True, "completed": 1}, "protocol_unproven"),
+    ({"initialized": 1, "completed": 1, "failure": "read_transport"}, "protocol_unproven"),
+    ({"initialized": 1, "completed": 0}, "read_unproven"),
+])
+def test_placed_result_needs_a_client_handshake_and_read_after_preflight(world, protocol_server, evidence, reason):
+    """Even plausible output and a deferred delivery cannot replace the actual client's evidence."""
+    world.enable()
+    world.hands.capabilities["sources_available"] = True
+    world.hands.expect_sources = True
+    world.hands.source_evidence = evidence
+    code, output = world.dispatch("--research-track", "l2-uk-a1", "--server", PEER)
+    assert code == 0, output.err
+    record = world.supervise()
+    assert (record["status"], record["error"]) == ("failed", "placement_sources_" + reason)
+    assert len(protocol_server.calls) == 3 and not world.messages and not Path(record["result_file"]).exists()
+
+
+def test_placed_writer_cannot_publish_after_denied_initialization(world, local_origin, protocol_server, sources_product):
+    """The unbounded writer must also fail before provider work, with no result or commit bundle."""
+    world.enable(("codex:workspace-write",))
+    world.hands.capabilities["sources_available"] = True
+    world.hands.expect_sources = True
+    world.hands.exec_refusal = "placement_sources_initialize_http_403"
+    protocol_server.faults = [403]
+    original = subprocess.Popen
+
+    def no_provider(argv, *args, **kwargs):
+        assert argv[0] != sys.executable
+        return original(argv, *args, **kwargs)
+
+    world.hands.write = no_provider
+    start = time.monotonic()
+    code, output = world.dispatch("--mode", "workspace-write", "--research-task-family", "ukrainian-authoring",
+                                  "--base", "origin/main", "--server", PEER)
+    assert code == 0, output.err
+    record = world.supervise()
+    assert time.monotonic() - start < 60
+    assert record["status"] == "failed" and world.hands.exec_refusal in record["error"]
+    assert len(protocol_server.calls) == 1 and not world.messages and not Path(record["result_file"]).exists()
+
+
+def test_placed_client_startup_failure_overrides_apparent_tool_success(world, protocol_server):
+    """Success on another connection cannot clear the provider's recorded startup failure."""
+    world.enable()
+    world.hands.capabilities["sources_available"] = True
+    world.hands.expect_sources = True
+    world.hands.client_error = b'WARN codex_mcp_startup: MCP server unavailable server_name="sources"\n'
+    code, output = world.dispatch("--review-profile", "ukrainian", "--server", PEER)
+    assert code == 0, output.err
+    record = world.supervise()
+    assert (record["status"], record["error"]) == ("failed", "placement_sources_client_failed")
+    assert not world.messages and not Path(record["result_file"]).exists()
+
+
+@pytest.mark.parametrize("agent", ["codex", "claude", "agy"])
+def test_placed_probe_never_covers_a_different_writer_transport(
+    protocol_server, sources_product, tmp_path, monkeypatch, agent,
+):
+    """Checking a fixed URL must not authorize a different server, command or injected headers."""
+    home = tmp_path / "home"
+    monkeypatch.setattr(worker, "_provider_env", lambda _: {"HOME": str(home)})
+    spec = TaskSpec(TASK, agent, MODEL, "high", "workspace-write", tmp_path, tmp_path / "prompt", tmp_path / "final")
+    config = home / ".gemini/config/mcp_config.json" if agent == "agy" else sources_product / ".mcp.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    url = verify_run.DEFAULT_SOURCES + "/mcp"
+    key = "serverUrl" if agent == "agy" else "url"
+    for bad in ({key: "https://example.invalid"}, {"command": "ignored"}, {key: url, "headers": {"X": "fixture"}}):
+        config.write_text(json.dumps({"mcpServers": {"sources": bad}}))
+        with pytest.raises(placement.PlacementError, match="placement_sources_binding_invalid"):
+            worker._require_placed_sources(spec)
+    assert not protocol_server.calls
+    config.write_text(json.dumps({"mcpServers": {"sources": {key: url}}}))
+    worker._require_placed_sources(spec)
+    assert len(protocol_server.calls) == 3
 
 
 @pytest.fixture

@@ -80,9 +80,9 @@ _RESERVED_OUTPUTS = frozenset({"seal", "task.json"})
 
 
 def sources_available() -> bool:
-    """Use the fixed loopback origin directly. HTTPConnection follows neither proxies nor redirects."""
+    """Cheap hello hint only. The bound Ukrainian launch must also negotiate the actual protocol."""
     status, _, elapsed, _ = verify_run._exchange(
-        verify_run.DEFAULT_SOURCES + "/health", method="GET", timeout=2.0,
+        verify_run.DEFAULT_SOURCES + "/health", method="GET", timeout=2.0, guarded=True,
     )
     return status == 200 and elapsed < 2.0
 

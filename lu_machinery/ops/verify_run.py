@@ -26,8 +26,10 @@ import json
 import math
 import os
 import re
+import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -202,30 +204,64 @@ def _exchange(
     body: bytes | None = None,
     headers: dict[str, str] | None = None,
     read_limit: int = 0,
+    guarded: bool = False,
 ) -> tuple[int | None, bytes, float, str]:
     """Return status, a capped body, elapsed seconds, and a closed detail.
 
-    ``detail`` is empty when a status line arrived. It never includes a path,
-    a body, or an exception string.
+    Guarded exchanges enforce one wall deadline and distinguish a lost connection
+    before the first response byte. Never include a path, body or exception string.
     """
     host, port, path = _require_loopback(url)
     started = time.monotonic()
     connection = http.client.HTTPConnection(host, port, timeout=timeout)
+    watchdog = None
+    status = None
+    before_answer = False
     try:
+        if guarded:
+            before_answer = True
+            connection.connect()
+            before_answer = False  # a failed send can race an early HTTP refusal
+            sock = connection.sock
+            if sock is None:
+                raise ConnectionError
+
+            def abort() -> None:
+                # Socket timeouts alone reset on every byte, including partial headers.
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+
+            watchdog = threading.Timer(max(0, timeout - (time.monotonic() - started)), abort)
+            watchdog.daemon = True
+            watchdog.start()
         connection.request(method, path, body=body, headers={**(headers or {}), **PROBE_HEADERS})
+        if guarded:
+            # getresponse() can lose even a partial status line on reset. Peek first.
+            before_answer = True
+            if not sock.recv(1, socket.MSG_PEEK):
+                raise ConnectionResetError
+            before_answer = False
         response = connection.getresponse()
         status = response.status
+        if guarded and status not in (200, 202, 204):
+            return status, b"", time.monotonic() - started, ""
         payload = response.read(read_limit + 1) if read_limit else b""
         if read_limit and len(payload) > read_limit:
             return status, b"", time.monotonic() - started, "response too large"
+        if guarded and read_limit and response.length not in (None, 0):
+            return status, b"", time.monotonic() - started, "incomplete response"
         return status, payload, time.monotonic() - started, ""
     except TimeoutError:
-        return None, b"", time.monotonic() - started, "timed out"
+        return status if guarded else None, b"", time.monotonic() - started, "timed out"
     except (OSError, http.client.HTTPException):
         elapsed = time.monotonic() - started
         detail = "timed out" if elapsed >= timeout else "connection failed"
-        return None, b"", elapsed, detail
+        if before_answer and elapsed < timeout:
+            detail = "no response bytes"
+        return status if guarded else None, b"", elapsed, detail
     finally:
+        if watchdog is not None:
+            watchdog.cancel()
         connection.close()
 
 

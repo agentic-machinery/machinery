@@ -23,6 +23,7 @@ from lu_machinery.dispatcher.runtime_context import read_roots
 from lu_machinery.dispatcher.types import ParsedResult, TaskSpec
 from lu_machinery.lib import rules_core
 from tests.agent_runtime.product_roots import agent_runtime_roots  # noqa: F401
+from tests.dispatcher.test_placement_dispatch import protocol_server as protocol_server
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 from tests.host_context.conftest import build_host_layout, installed_hook_env
 
@@ -1129,6 +1130,75 @@ def test_sources_relay_refuses_invalid_binding(tmp_path, monkeypatch, relay_layo
     with pytest.raises(agy_sandbox.Refused, match="sources_host_binding_invalid: invalid_interpreter"):
         agy_sandbox.SourcesRelay(endpoint, frozenset(), {})
     assert not endpoint.exists()
+
+
+@pytest.mark.parametrize("faults,attempts,expected", [
+    (["reset"], 2, "result"), (["eof"], 2, "result"), (["reset", "reset"], 2, "transport"),
+    ([403], 1, "http_403"), ([307], 1, "http_307"), ([503], 1, "http_503"),
+    (["partial"], 1, "transport"), (["short"], 1, "transport"), (["invalid"], 1, "protocol"),
+    (["rpc"], 1, "error"), (["id"], 1, "protocol"),
+])
+def test_placed_relay_replays_only_unanswered_admitted_reads(tmp_path, protocol_server, faults, attempts, expected):
+    """Replaying after even a partial status, or counting the same call twice, corrupts review evidence."""
+    import io
+    import socket
+
+    capture = io.BytesIO()
+    relay = agy_sandbox.SourcesRelay(tmp_path / "relay", frozenset({"verify_word"}), {}, placed=True, capture=capture)
+    try:
+        directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+        with socket.socket(socket.AF_UNIX) as connection, connection.makefile("rb") as reader:
+            connection.settimeout(5)
+            try:
+                connection.connect(f"/proc/self/fd/{directory}/relay")
+            finally:
+                os.close(directory)
+            init = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}}
+            assert _relay_exchange(connection, reader, init)["id"] == 0
+            connection.sendall(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+            call = {"jsonrpc": "2.0", "id": "read", "method": "tools/call"}
+            assert "error" in _relay_exchange(connection, reader, {**call, "params": {"name": "persist"}})
+            protocol_server.faults = list(faults)
+            request = {**call, "params": {"name": "verify_word", "arguments": {"word": "fixture"}}}
+            connection.sendall(json.dumps(request).encode() + b"\n")
+            response = reader.readline()
+            if expected in ("result", "error"):
+                assert expected in json.loads(response) and json.loads(response)["id"] == "read"
+            else:
+                assert response == b"" and relay.evidence()["failure"] == f"read_{expected}"
+    finally:
+        relay.cleanup()
+    evidence = relay.evidence()
+    assert protocol_server.calls[2:] == [("/mcp", request)] * attempts
+    assert evidence["retries"] == attempts - 1
+    assert evidence["completed"] == len(capture.getvalue().splitlines()) == int(expected == "result")
+    assert evidence["failed"] == int(expected == "error")
+    assert "PRIVATE-DIAGNOSTIC" not in json.dumps(evidence)
+
+
+def test_read_retry_cannot_restart_the_transport_deadline(monkeypatch):
+    """A reset near expiry can consume only the remainder and a late success is no answer."""
+    from types import SimpleNamespace
+
+    from lu_machinery.ops import verify_run
+
+    clock = [0.0]
+    timeouts = []
+
+    def exchange(url, *, timeout, **_kwargs):
+        timeouts.append(timeout)
+        if len(timeouts) == 1:
+            clock[0] += 19.5
+            return None, b"", 19.5, "no response bytes"
+        clock[0] += 0.6
+        return 200, b'{"jsonrpc":"2.0","id":1,"result":{"content":[]}}', 0.6, ""
+
+    monkeypatch.setattr(agy_sandbox, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(verify_run, "_exchange", exchange)
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read"}}
+    assert agy_sandbox._placed_post(request, deadline=20.0, readers=frozenset({"read"})) == (None, "timeout", 1)
+    assert timeouts == [20.0, 0.5]
 
 
 def test_agy_sources_relay_forwards_only_read_only_tools_and_counts_matched_results(tmp_path, relay_layout):

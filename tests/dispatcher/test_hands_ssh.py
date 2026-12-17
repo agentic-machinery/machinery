@@ -885,6 +885,13 @@ def test_hello_sources_never_follows_a_redirect_or_proxy_or_accepts_a_failed_pro
             assert (host, port) == (LOOPBACK, 8766)
             assert 0 < timeout <= 2
 
+        def connect(self):
+            self.sock = self
+
+        def recv(self, size, flags):
+            assert (size, flags) == (1, socket.MSG_PEEK)
+            return b"H"
+
         def request(self, method, path, **kwargs):
             calls.append((method, path))
 

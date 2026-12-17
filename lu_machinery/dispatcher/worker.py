@@ -2850,6 +2850,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
     # checkout of the start head, and publishes its own branch and pull request; its commits on that head also leave
     # as a bundle, which main lands only when the worker did not publish them (``_land_placed_commits``).
     start = _placed_write_start(worktree, requires_sources=needs_sources) if spec.mode != "read-only" else None
+    if needs_sources:
+        _require_placed_sources(spec)
     try:
         if start is not None:
             scratch.start(record, spec.task_id)  # the provider's TMPDIR, before any provider CLI runs with it
@@ -2908,6 +2910,35 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             _discard_read_only_scratch(record)
         if start is not None:
             _finish_placed_write(record, worktree, start, run_dir)
+
+
+def _require_placed_sources(spec: TaskSpec) -> None:
+    """Only prove the fixed relay origin. A different writer transport cannot inherit its proof."""
+    from lu_machinery.agent_runtime.sources_read_only import sources_tool_sets
+    from lu_machinery.ops import verify_run
+
+    try:
+        readers, _ = sources_tool_sets()
+        if spec.mode == "workspace-write":
+            url = verify_run.DEFAULT_SOURCES + "/mcp"
+            if spec.agent == "agy":
+                # AGY reads its own ambient file, unlike the product-bound Claude and Codex writers.
+                home = Path(_provider_env(spec).get("HOME", str(Path.home())))
+                config = home / ".gemini/config/mcp_config.json"
+                if config.stat().st_size > providers._SOURCES_CONFIG_MAX_BYTES:
+                    raise ValueError
+                entry = json_depth.loads(config.read_bytes(), max_depth=512)["mcpServers"]["sources"]
+                if (not isinstance(entry, dict) or entry.get("disabled") or entry.get("headers")
+                        or "command" in entry or [entry[k] for k in ("serverUrl", "url") if k in entry] != [url]):
+                    raise ValueError
+            else:
+                server = providers.load_product_sources_server(spec.agent)
+                if server is None or server.url != url or server.headers:
+                    raise ValueError
+    except (OSError, KeyError, TypeError, SyntaxError, ValueError, RecursionError, StopIteration):
+        raise placement.PlacementError("placement_sources_binding_invalid") from None
+    if failure := agy_sandbox.placed_sources_probe(frozenset(readers)):
+        raise placement.PlacementError(f"placement_sources_{failure}")
 
 
 def _placed_sources_product() -> None:
@@ -3179,6 +3210,25 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     if not text or not text.strip():
         run.abandon("no_deliverable", "provider returned no successful final response")
         return
+    if providers.is_ukrainian_content_task(spec.options):
+        # A probe is never evidence for a result. The actual provider may have failed to initialize
+        # later, or returned plausible text without any Sources read. Keep deferred delivery fenced.
+        if spec.mode == "read-only":
+            boundary = run.read()["launches"][str(n)]["boundary"]
+            evidence = boundary.get("sources")
+            initialized = evidence.get("initialized") if isinstance(evidence, dict) else None
+            if type(initialized) is not int or initialized <= 0 or "failure" in evidence:
+                run.fail("placement_sources_protocol_unproven")
+                return
+            count = _verified_sources_count(boundary)
+        else:
+            count = parsed.sources_mcp_call_count
+        if any(f["server"] == "sources" for f in parsed.mcp_failures):
+            run.fail("placement_sources_client_failed")
+            return
+        if type(count) is not int or count <= 0:
+            run.fail("placement_sources_read_unproven")
+            return
     if schema is not None and spec.agent != "agy":  # AGY validates structured_output in its parser.
         from lu_machinery.agent_runtime.adapters._output_schema import (
             has_submitted_payload,
