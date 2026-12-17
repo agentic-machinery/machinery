@@ -57,7 +57,7 @@ class PackageRecord:
     project: str
     source_file: str
     exposed: bool = False
-    is_kernel: bool = False
+    kernel: bool = False
 
 
 def _default_http_fetch(url: str, body: bytes | None, timeout: float) -> bytes:
@@ -294,7 +294,7 @@ def load_inventory_file(path: Path) -> list[PackageRecord]:
     kernel = raw.get("kernel")
     if isinstance(kernel, str) and kernel.strip():
         m = _KERNEL_RELEASE_RE.match(kernel.strip())
-        records.append(PackageRecord(default_eco, "linux", m.group(1) if m else kernel.strip(), default_project, "inventory:kernel", is_kernel=True))
+        records.append(PackageRecord(default_eco, "linux", m.group(1) if m else kernel.strip(), default_project, "inventory:kernel", kernel=True))
     elif isinstance(kernel, Mapping):
         k_pkg = str(kernel.get("package") or "linux").strip()
         k_ver = str(kernel.get("version") or "").strip()
@@ -303,7 +303,7 @@ def load_inventory_file(path: Path) -> list[PackageRecord]:
             k_ver = m.group(1) if m else kernel["release"].strip()
         if not k_pkg or not k_ver:
             raise ValueError("inventory kernel entry requires version or release")
-        records.append(PackageRecord(str(kernel.get("ecosystem") or default_eco), k_pkg, k_ver, default_project, "inventory:kernel", is_kernel=True))
+        records.append(PackageRecord(str(kernel.get("ecosystem") or default_eco), k_pkg, k_ver, default_project, "inventory:kernel", kernel=True))
     pkgs = raw.get("packages") or []
     if not isinstance(pkgs, list):
         raise ValueError("inventory packages must be a list")
@@ -315,7 +315,7 @@ def load_inventory_file(path: Path) -> list[PackageRecord]:
             str(item.get("ecosystem") or default_eco), name, str(item["version"]).strip(),
             str(item.get("project") or default_project), "inventory",
             exposed=bool(item.get("exposed", False)),
-            is_kernel=bool(item.get("is_kernel", False)) or name == "linux" or name.startswith("linux-image"),
+            kernel=bool(item.get("is_kernel", False)) or name == "linux" or name.startswith("linux-image"),
         ))
     return records
 
@@ -420,7 +420,7 @@ def run_match(
         event_key = re.sub(r"[^A-Za-z0-9._:/-]+", "-", candidate_key).strip("-")[:200] or "advisory"
         severity = _extract_severity(adv)
         in_kev = any(c in kev_set for c in cves) or adv_id.upper() in kev_set
-        urgency = "urgent" if (in_kev or (severity in {"critical", "high"} and (pkg.exposed or pkg.is_kernel))) else (
+        urgency = "urgent" if (in_kev or (severity in {"critical", "high"} and (pkg.exposed or pkg.kernel))) else (
             "daily" if (severity in {"critical", "high"} or (severity == "medium" and pkg.exposed)) else "dropped"
         )
         urls: list[str] = []
@@ -443,7 +443,7 @@ def run_match(
             f"{pkg.ecosystem} {pkg.name}=={pkg.version} ({pkg.source_file}): {title}"[: news_store.MAX_SUMMARY_LEN],
             field="summary", max_len=news_store.MAX_SUMMARY_LEN, allow_empty=True,
         )
-        pkg_hit = {"ecosystem": pkg.ecosystem, "name": pkg.name, "version": pkg.version, "project": pkg.project, "source_file": pkg.source_file, "is_kernel": pkg.is_kernel}
+        pkg_hit = {"ecosystem": pkg.ecosystem, "name": pkg.name, "version": pkg.version, "project": pkg.project, "source_file": pkg.source_file, "is_kernel": pkg.kernel}
         if (existing := by_event.get(event_key)) is None:
             by_event[event_key] = {
                 "event_key": event_key, "advisory_ids": [adv_id], "cves": cves, "title": title,
