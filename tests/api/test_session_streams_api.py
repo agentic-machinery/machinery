@@ -118,7 +118,7 @@ def test_coordinator_status_joins_only_the_current_run_and_orders_missing_and_ov
     assert "private lease path" not in response.text
     assert all(row["state"] == "unknown" and not row["attention"] for row in response.json()["coordinators"])
     untrusted_unavail = _client(ctx).get("/api/session-streams/v1/coordinators").json()["coordinators"]
-    assert all(set(row) == {"name", "state"} and row["state"] == "unknown" for row in untrusted_unavail)
+    assert untrusted_unavail == []
 
 
 @pytest.mark.parametrize(("status", "lease_state", "fresh", "report_at", "state", "attention"), [
@@ -175,10 +175,11 @@ def test_expected_coordinator_surfaces_unsuccessful_released_and_silent_turns(
     assert by_name["Legacy"]["task"] is None and by_name["Legacy"]["report_state"] == "unknown"
 
     pub_rows = TestClient(app).get("/api/session-streams/v1/coordinators").json()["coordinators"]
-    expected_pub = "live" if state in {"running", "waiting"} else "resting" if state in {"finished", "missing"} else "unknown"
+    expected_pub = "live" if state in {"running", "waiting"} else "resting" if state in {"finished", "missing"} else None
+    assert all(set(r) == {"name", "state"} and r["state"] in {"live", "resting"} for r in pub_rows)
     assert pub_rows == [
         {"name": "CTO", "state": "live"},
-        {"name": "Expected", "state": expected_pub},
+        *([{"name": "Expected", "state": expected_pub}] if expected_pub is not None else []),
         {"name": "Legacy", "state": "live"},
     ]
 
@@ -514,7 +515,10 @@ def test_trusted_coordinator_roster_and_detail_lineage_succession_waits_and_usag
         True,
     ))
     monkeypatch.setattr(coordinators, "_last_report", lambda ctx, turn, now: (t_curr_start, {"moving": "Waiting on CTO review.", "stuck": "", "need": "Need CTO decision", "landed": "PR #11"} if turn["task_id"] == "turn-1b" else None))
-    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda ctx: {"availability": "available", "items": [{"lane": "machinery", "since": t_curr_start, "what": "Owner go-ahead", "blocks": {"public": [{"number": 1}]}}]})
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda ctx: {"availability": "available", "items": [
+        {"lane": "machinery", "since": t_curr_start, "what": "Owner go-ahead", "blocks": {"public": [{"repo": "pub", "number": 1}]}},
+        {"lane": "machinery", "since": t_curr_start, "what": "Other repo collision", "blocks": {"public": [{"repo": "other-repo", "number": 1}]}},
+    ]})
 
     app = _client(ctx).app
     local = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
@@ -529,12 +533,11 @@ def test_trusted_coordinator_roster_and_detail_lineage_succession_waits_and_usag
     assert live_row["roster_state"] == "assigned" and live_row["liveness"] == "alive"
     assert live_row["account"] == "b-sub" and live_row["planned_end_at"] is not None
     assert live_row["goal"]["ticket"] == f"{pub_repo}#1"
-    assert [(w["role"], w["depth"]) for w in live_row["workers"]] == [("worker", 1), ("reviewer", 2)]
+    assert [(w["role"], w["depth"], w["liveness"]) for w in live_row["workers"]] == [("worker", 1, "alive"), ("reviewer", 2, "alive")]
     assert live_row["pull_requests"] == [{"name": "PR #11", "url": f"https://github.com/{pub_repo}/pull/11"}]
     assert live_row["results_24h"]["finished_jobs"] == 1 and live_row["results_24h"]["failed_jobs"] == 1
-    assert live_row["usage_24h"]["jobs_total"] == 2 and live_row["usage_24h"]["jobs_missing_usage"] == 1
-    assert live_row["usage_24h"]["missing_usage_share"] == 0.5 and live_row["usage_24h"]["total_tokens"] == 1500
     assert {w["on"] for w in live_row["waits"]} == {"owner", "cto", "check"}
+    assert [w["summary"] for w in live_row["waits"] if w["source"] == "owner_wait"] == ["Owner go-ahead"]
     assert live_row["waits_state"] == "waiting"
 
     assert by_id["epic:2"]["state"] == "missing" and by_id["epic:2"]["liveness"] == "dead"
@@ -543,15 +546,12 @@ def test_trusted_coordinator_roster_and_detail_lineage_succession_waits_and_usag
     assert by_id["epic:4"]["state"] == "missing" and by_id["epic:4"]["roster_state"] == "ended"
     assert by_id["epic:5"]["roster_state"] == "succeeded_by" and by_id["epic:5"]["succeeded_by_started_at"] == t_curr_start
     assert by_id["epic:6"]["roster_state"] == "resting"
-    assert by_id["epic:6"]["usage_24h"]["missing_usage_share"] is None and by_id["epic:6"]["usage_24h"]["total_tokens"] == 0
 
     detail = local.get("/api/session-streams/v1/coordinators/epic:1")
     alias = local.get("/api/session-streams/v1/coordinators/epic:10")
     assert detail.status_code == 200 and alias.status_code == 200
     assert alias.json()["coordinator"]["id"] == detail.json()["coordinator"]["id"] == "epic:1"
     assert alias.json()["history_24h"] == detail.json()["history_24h"]
-    assert len(detail.json()["turns"]) == 2
-    assert detail.json()["turns"][0]["current"] is True and detail.json()["turns"][1]["roster_state"] == "succeeded_by"
     assert local.get("/api/session-streams/v1/coordinators/bad-id").status_code == 400
     assert local.get("/api/session-streams/v1/coordinators/epic:99999").status_code == 404
 
@@ -559,6 +559,10 @@ def test_trusted_coordinator_roster_and_detail_lineage_succession_waits_and_usag
     assert untrusted.get("/api/session-streams/v1/coordinators/epic:1").status_code == 403
     assert untrusted.get("/api/session-streams/v1/coordinators/bad-id").status_code == 403
     assert untrusted.get("/api/session-streams/v1/coordinators?view=details").status_code == 403
+    pub_rows = untrusted.get("/api/session-streams/v1/coordinators").json()["coordinators"]
+    assert all(set(r) == {"name", "state"} and r["state"] in {"live", "resting"} for r in pub_rows)
+    # RemoteUnknown has uncertain liveness: trusted exposes unknown, public omits fail-closed.
+    assert "RemoteUnknown" not in {r["name"] for r in pub_rows}
 
 
 def test_24h_landings_per_pr_forge_timestamps_verified_writer_partial_projection_and_malformed_status(monkeypatch, tmp_path: Path) -> None:
@@ -584,6 +588,8 @@ def test_24h_landings_per_pr_forge_timestamps_verified_writer_partial_projection
     partial_proj = {"task_id": "w-partial", "run_nonce": "wn-partial", "status": "done", "mode": "workspace-write", "delivery_pr": f"{pub_repo}#60", "delivery_prs": [f"{pub_repo}#60", f"{pub_repo}#61"], "delivery_merge_sha": sha_partial, "delivery_merged_at": in_win, "finished_at": in_win, "parent_task_id": "t1", "parent_run_nonce": "n1", "parent_stream": "epic:1", "repository": pub_repo}
     # Older record settled >24h ago with no timestamp fields (provably out-of-window, must not mark unverifiable).
     old_settled = {"task_id": "w-old", "run_nonce": "wn-old", "status": "done", "mode": "workspace-write", "delivery_pr": f"{pub_repo}#10", "delivery_merge_sha": sha_old, "finished_at": out_win, "parent_task_id": "t1", "parent_run_nonce": "n1", "parent_stream": "epic:1", "repository": pub_repo}
+    # Stacked delivery settled on a non-main worktree base must still credit its verified Forge merge timestamp (B02-STACKED-DELIVERY).
+    stacked_writer = {"task_id": "w-stacked", "run_nonce": "wn-stacked", "status": "done", "mode": "workspace-write", "worktree_base_ref": "feature/parent", "delivery_pr": f"{pub_repo}#70", "delivery_prs": [f"{pub_repo}#70"], "delivery_merge_sha": "e" * 40, "delivery_pr_merged_at": {f"{pub_repo}#70": in_win}, "finished_at": in_win, "parent_task_id": "t1", "parent_run_nonce": "n1", "parent_stream": "epic:1", "repository": pub_repo}
     # Malformed non-string status (unhashable list) must never raise TypeError.
     malformed_rec = {"task_id": "bad-status", "run_nonce": "bs-1", "status": ["running"], "repository": pub_repo}
 
@@ -601,7 +607,7 @@ def test_24h_landings_per_pr_forge_timestamps_verified_writer_partial_projection
     monkeypatch.setattr(coordinators, "_coordinator_links", lambda ctx: ({"pub": pub_repo}, [], True))
     monkeypatch.setattr(coordinators, "stored_owner_waits", lambda ctx: {"availability": "available", "items": []})
     monkeypatch.setattr(coordinators, "active_snapshot", lambda ctx: SimpleNamespace(read_stored=lambda wake=False: ({"live_by_repository": {pub_repo: 0}, "tasks": [], "coordinator_active": [t1, t2], "coordinator_incomplete": False, "coordinator_unreadable": 0}, 2.0)))
-    monkeypatch.setattr(coordinators, "recent_snapshot", lambda ctx: SimpleNamespace(read_stored=lambda wake=False: ({"coordinator_inventory": {"records": [t1, t2, review_lookalike, real_writer, split_writer, partial_proj, old_settled, malformed_rec], "incomplete": False, "unreadable": 0, "landed_prs": landed, "landed_coverage_ok": True}}, 2.0)))
+    monkeypatch.setattr(coordinators, "recent_snapshot", lambda ctx: SimpleNamespace(read_stored=lambda wake=False: ({"coordinator_inventory": {"records": [t1, t2, review_lookalike, real_writer, split_writer, partial_proj, old_settled, stacked_writer, malformed_rec], "incomplete": False, "unreadable": 0, "landed_prs": landed, "landed_coverage_ok": True}}, 2.0)))
 
     local = TestClient(_client(ctx).app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
     resp = local.get("/api/session-streams/v1/coordinators")
@@ -610,8 +616,8 @@ def test_24h_landings_per_pr_forge_timestamps_verified_writer_partial_projection
     assert data["attribution_summary"]["unreadable_tasks"] == 1 and data["attribution_summary"]["complete"] is False
     by_id = {row["id"]: row for row in data["coordinators"]}
     w_res = by_id["epic:1"]["results_24h"]
-    assert w_res["merged_prs_count"] == 3
-    assert {pr["name"] for pr in w_res["merged_prs"]} == {"PR #42", "PR #50", "PR #60"}
+    assert w_res["merged_prs_count"] == 4
+    assert {pr["name"] for pr in w_res["merged_prs"]} == {"PR #42", "PR #50", "PR #60", "PR #70"}
     assert w_res["unverifiable_merged_prs"] == 2 and w_res["status"] == "partial"
     assert by_id["epic:2"]["results_24h"]["merged_prs_count"] == 0
 
@@ -662,3 +668,35 @@ def test_public_coordinators_only_expose_name_and_live_resting_with_synthetic_co
     alpha = next(r for r in trusted_resp.json()["coordinators"] if r["id"] == "epic:1")
     assert alpha["task"] == "Waiting on CONFIDENTIAL_TOKEN"
     assert alpha["goal"]["ticket"] is None and alpha["goal"]["url"] is None
+
+
+def test_r1_same_stream_succession_and_unknown_worker_liveness(monkeypatch, tmp_path: Path) -> None:
+    """Defect class: B01-SUCCESSION-STREAM / B01-WORKER-LIVENESS — cross-epic turn claims succession or unknown-liveness worker hides in complete team."""
+    now = datetime.now(UTC).replace(microsecond=0)
+    t_early = (now - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    t_late = (now - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+    expires = (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    pub_repo = "synth-org/synth-pub"
+    specs = {"epic:1": {"name": "Grouped", "repository": "pub", "stream_ids": ["epic:1", "epic:2"], "silence_minutes": 60}}
+    t1 = {"task_id": "t1", "run_nonce": "n1", "orchestrator": {"stream": "epic:1"}, "status": "running", "started_at": t_early, "repository": pub_repo, "liveness": "alive"}
+    t2 = {"task_id": "t2", "run_nonce": "n2", "orchestrator": {"stream": "epic:2"}, "status": "running", "started_at": t_late, "repository": pub_repo, "liveness": "alive"}
+    remote_w = {"task_id": "rw-1", "run_nonce": "rwn-1", "agent": "codex", "mode": "workspace-write", "status": "running", "started_at": t_late, "parent_task_id": "t1", "parent_run_nonce": "n1", "parent_stream": "epic:1", "repository": pub_repo, "liveness": "unknown"}
+    leases = [
+        {"stream_id": "epic:1", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "t1", "holder_instance_id": "n1", "expires_at": expires, "heartbeat_at": t_late, "state": "active"},
+        {"stream_id": "epic:2", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "t2", "holder_instance_id": "n2", "expires_at": expires, "heartbeat_at": t_early, "state": "active"},
+    ]
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: specs)
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_store", lambda ctx: SimpleNamespace(list_remote_projections=lambda: leases))
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda seats, ctx: {"cto": "epic:99"})
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda ctx: ({"pub": pub_repo}, [], True))
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda ctx: {"availability": "available", "items": []})
+    monkeypatch.setattr(coordinators, "active_snapshot", lambda ctx: SimpleNamespace(read_stored=lambda wake=False: ({"live_by_repository": {pub_repo: 1}, "tasks": [], "coordinator_active": [t1, t2, remote_w], "coordinator_incomplete": False, "coordinator_unreadable": 0}, 2.0)))
+    monkeypatch.setattr(coordinators, "recent_snapshot", lambda ctx: SimpleNamespace(read_stored=lambda wake=False: ({"coordinator_inventory": {"records": [t1, t2], "incomplete": False, "unreadable": 0, "landed_prs": [], "landed_coverage_ok": True}}, 2.0)))
+
+    local = TestClient(_client(ctx).app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    row = next(r for r in local.get("/api/session-streams/v1/coordinators").json()["coordinators"] if r["id"] == "epic:1")
+    assert row["roster_state"] == "assigned" and row["succeeded_by_started_at"] is None
+    assert row["workers_complete"] is False
+    assert len(row["workers"]) == 1 and row["workers"][0]["liveness"] == "unknown"

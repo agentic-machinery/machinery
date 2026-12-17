@@ -131,7 +131,7 @@ _TASK_FIELDS = (
     "observed_model", "observed_model_source", "observed_model_provenance", "identity_state", "model_identity",
     "head_sha", "remote_head_sha", "push_state", "commits_ahead", "worktree_dirty_on_exit", "delivery_pr",
     "delivery_prs", "delivery_merge_sha", "delivery_merged_at", "delivery_pr_merged_at",
-    "worktree_base_ref", "worktree_branch", "publish_branch", "worktree_path",
+    "worktree_branch", "publish_branch", "worktree_path",
     "repo", "repository", "repository_id", "ticket", "ticket_source_private", "data_class", "mode", "provider",
     "claude_account", "codex_account", "agy_account", "claude_account_source", "parent_task_id",
     "parent_run_nonce", "parent_stream", "initiator", "hard_timeout", "last_output_at", "provider_session_id",
@@ -174,9 +174,6 @@ def _project_task(record: dict[str, Any]) -> dict[str, Any]:
     if "orchestrator" in record:
         orch = record["orchestrator"]
         result["orchestrator"] = {"stream": orch.get("stream")} if isinstance(orch, dict) else None
-    usage = record.get("usage")
-    if isinstance(usage, dict) and len(usage) <= 16:
-        result["usage"] = usage
     agent = record.get("agent")
     pools = CREDIT_POOL_ACCOUNTS.get(agent, {}) if isinstance(agent, str) else {}
     account = record.get(f"{agent}_account") if pools else None
@@ -629,10 +626,9 @@ class SnapshotCollector:
                 jobs.append(("prep:routing-budget:acp", _warm_rb_acp, 45.0))
         elif wave == 3:
             if any(k.startswith("coordinators:") for k in keys):
-                if delegate_router.active_snapshot(self.ctx).read_stored(wake=False) is None:
-                    jobs.append(("prep:delegate:active", lambda: delegate_router.active_snapshot(self.ctx).refresh(), 20.0))
-                if delegate_router.recent_snapshot(self.ctx).read_stored(wake=False) is None:
-                    jobs.append(("prep:delegate:recent", lambda: delegate_router.recent_snapshot(self.ctx).refresh(), 30.0))
+                for name, snap, timeout in (("prep:delegate:active", delegate_router.active_snapshot(self.ctx), 20.0), ("prep:delegate:recent", delegate_router.recent_snapshot(self.ctx), 30.0)):
+                    if snap.read_stored(wake=False) is None:
+                        jobs.append((name, snap.refresh, timeout))
                 if any(k in {"coordinators:trusted", "coordinators:details:trusted"} for k in keys):
                     jobs.append(("prep:owner-waits", lambda: journal_router.warm_owner_waits(self.ctx), 20.0))
             if any(k.startswith("model-stats:planning") for k in keys):

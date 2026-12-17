@@ -2067,7 +2067,7 @@ def test_collector_end_to_end_serves_coordinator_delivery_projection_writer_attr
     in_win = (now - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
     out_win = (now - timedelta(hours=30)).isoformat().replace("+00:00", "Z")
     expires = (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
-    sha1, sha2 = "1" * 40, "2" * 40
+    sha1, sha2, sha3 = "1" * 40, "2" * 40, "3" * 40
 
     (tasks_dir / "turn-a.json").write_text(json.dumps({
         "schema_version": 2, "task_id": "turn-a", "run_nonce": "na", "status": "running", "pid": os.getpid(),
@@ -2078,7 +2078,7 @@ def test_collector_end_to_end_serves_coordinator_delivery_projection_writer_attr
         "schema_version": 2, "task_id": "writer-open", "run_nonce": "wo", "status": "done", "mode": "workspace-write",
         "agent": "agy", "model": "gemini-4-neon-high", "worktree_branch": "agy/writer-open",
         "started_at": in_win, "finished_at": in_win, "parent_task_id": "turn-a", "parent_run_nonce": "na",
-        "parent_stream": "epic:1", "repository": pub_repo, "usage": {"input_tokens": 300, "output_tokens": 100},
+        "parent_stream": "epic:1", "repository": pub_repo,
     }))
     (tasks_dir / "writer-split.json").write_text(json.dumps({
         "schema_version": 2, "task_id": "writer-split", "run_nonce": "ws", "status": "done", "mode": "workspace-write",
@@ -2086,8 +2086,18 @@ def test_collector_end_to_end_serves_coordinator_delivery_projection_writer_attr
         "delivery_prs": [f"{pub_repo}#20", f"{pub_repo}#21"], "delivery_merge_sha": sha2,
         "delivery_merged_at": in_win, "delivery_pr_merged_at": {f"{pub_repo}#20": in_win, f"{pub_repo}#21": out_win},
         "started_at": in_win, "finished_at": in_win, "parent_task_id": "turn-a", "parent_run_nonce": "na",
-        "parent_stream": "epic:1", "repository": pub_repo, "usage": {"input_tokens": 400, "output_tokens": 200},
+        "parent_stream": "epic:1", "repository": pub_repo,
     }))
+    # Aged 60h pushed writer (no delivery_pr) whose PR #23 lands within 24h (B02-DELAYED-LANDING).
+    aged_path = archive_dir / "writer-delayed.json"
+    aged_ts = (now - timedelta(hours=60)).timestamp()
+    aged_path.write_text(json.dumps({
+        "schema_version": 2, "task_id": "writer-delayed", "run_nonce": "wd", "status": "done", "mode": "workspace-write",
+        "agent": "codex", "model": "gpt-6.2-sol", "head_sha": sha3,
+        "started_at": out_win, "finished_at": out_win, "parent_task_id": "turn-a", "parent_run_nonce": "na",
+        "parent_stream": "epic:1", "repository": pub_repo,
+    }))
+    os.utime(aged_path, (aged_ts, aged_ts))
     (tasks_dir / "reviewer-lookalike.json").write_text(json.dumps({
         "schema_version": 2, "task_id": "reviewer-lookalike", "run_nonce": "rl", "status": "done", "mode": "read-only",
         "pr": 22, "head_sha": sha1, "review_profile": "infra", "started_at": in_win, "finished_at": in_win,
@@ -2097,8 +2107,9 @@ def test_collector_end_to_end_serves_coordinator_delivery_projection_writer_attr
     (archive_dir / "malformed.json").write_text(json.dumps({
         "schema_version": 2, "task_id": "malformed", "run_nonce": "mf", "status": ["done"], "repository": pub_repo,
     }))
-    ev = telemetry_emit.pr_landed_event(repo="pub", visibility=telemetry_emit.PUBLIC, pr=22, head_sha=sha1, merged_at=in_win, timeline=[], attempts=[], now=now)
-    assert telemetry_emit.append_event(ctx.roots.batch_state_dir, ev, now=now) == "written"
+    for pr_num, sha in ((22, sha1), (23, sha3)):
+        ev = telemetry_emit.pr_landed_event(repo="pub", visibility=telemetry_emit.PUBLIC, pr=pr_num, head_sha=sha, merged_at=in_win, timeline=[], attempts=[], now=now)
+        assert telemetry_emit.append_event(ctx.roots.batch_state_dir, ev, now=now) == "written"
 
     specs_map = {"epic:1": {"name": "StreamOne", "milestone": "Ship", "repository": "pub", "stream_ids": ["epic:1"]}}
     leases = [{"stream_id": "epic:1", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "turn-a", "holder_instance_id": "na", "expires_at": expires, "state": "active"}]
@@ -2129,31 +2140,47 @@ def test_collector_end_to_end_serves_coordinator_delivery_projection_writer_attr
     monkeypatch.setattr(collector, "_run_host_load_sample", _noop)
     try:
         assert asyncio.run(collector.run_once()) == {s.key: True for s in specs}
+
+        app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+        with (
+            TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as trusted,
+            TestClient(app, base_url="http://127.0.0.1:8765", client=("198.51.100.1", 50000)) as public,
+        ):
+            r_roster = trusted.get("/api/session-streams/v1/coordinators")
+            r_detail = trusted.get("/api/session-streams/v1/coordinators/epic:1")
+            r_pub = public.get("/api/session-streams/v1/coordinators")
+            assert r_roster.status_code == 200 and r_roster.headers.get("X-Snapshot-Source") == "store"
+            assert r_detail.status_code == 200 and r_detail.headers.get("X-Snapshot-Source") == "store"
+            assert r_pub.status_code == 200 and r_pub.headers.get("X-Snapshot-Source") == "store"
+            assert public.get("/api/session-streams/v1/coordinators/epic:1").status_code == 403
+
+            # Public roster strictly has name + live/resting.
+            assert r_pub.json()["coordinators"] == [{"name": "CTO", "state": "resting"}, {"name": "StreamOne", "state": "live"}]
+            # Trusted detail reflects per-PR Forge timestamps (#20 in-window, #21 >24h excluded), #22 credited once to writer,
+            # aged 60h pushed writer credited for in-window PR #23, only same-repo PR #30 (fork #31 excluded), and unreadable archive status.
+            s1 = r_detail.json()["coordinator"]
+            assert s1["pull_requests"] == [{"name": "PR #30", "url": f"https://github.com/{pub_repo}/pull/30"}]
+            assert s1["results_24h"]["merged_prs_count"] == 3
+            assert {p["name"] for p in s1["results_24h"]["merged_prs"]} == {"PR #20", "PR #22", "PR #23"}
+            assert s1["results_24h"]["unverifiable_merged_prs"] == 0
+            assert r_detail.json()["attribution_summary"]["unreadable_tasks"] == 1
+            assert s1["workers_complete"] is True
+
+            # B02-HOT-STATUS-STALE: introducing a malformed hot task must publish updated partial snapshots, not freeze stale good ones.
+            (tasks_dir / "hot-malformed.json").write_text(json.dumps({
+                "schema_version": 2, "task_id": "hot-malformed", "run_nonce": "hm", "status": ["running"], "repository": pub_repo,
+            }))
+            delegate_router.active_snapshot(ctx).refresh()
+            delegate_router.recent_snapshot(ctx).refresh()
+            assert asyncio.run(collector.run_once()) == {s.key: True for s in specs}
+
+            r_roster2 = trusted.get("/api/session-streams/v1/coordinators")
+            r_detail2 = trusted.get("/api/session-streams/v1/coordinators/epic:1")
+            assert r_roster2.status_code == 200 and r_detail2.status_code == 200
+            assert r_roster2.json()["attribution_summary"]["complete"] is False
+            assert r_roster2.json()["attribution_summary"]["unreadable_tasks"] >= 2
+            assert r_detail2.json()["attribution_summary"]["complete"] is False
+            assert r_detail2.json()["coordinator"]["workers_complete"] is False
     finally:
         collector.close()
-
-    app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
-    with (
-        TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as trusted,
-        TestClient(app, base_url="http://127.0.0.1:8765", client=("198.51.100.1", 50000)) as public,
-    ):
-        r_roster = trusted.get("/api/session-streams/v1/coordinators")
-        r_detail = trusted.get("/api/session-streams/v1/coordinators/epic:1")
-        r_pub = public.get("/api/session-streams/v1/coordinators")
-        assert r_roster.status_code == 200 and r_roster.headers.get("X-Snapshot-Source") == "store"
-        assert r_detail.status_code == 200 and r_detail.headers.get("X-Snapshot-Source") == "store"
-        assert r_pub.status_code == 200 and r_pub.headers.get("X-Snapshot-Source") == "store"
-        assert public.get("/api/session-streams/v1/coordinators/epic:1").status_code == 403
-
-        # Public roster strictly has name + live/resting.
-        assert r_pub.json()["coordinators"] == [{"name": "CTO", "state": "resting"}, {"name": "StreamOne", "state": "live"}]
-        # Trusted detail reflects per-PR Forge timestamps (#20 in-window, #21 >24h excluded), #22 credited once to writer,
-        # only same-repo PR #30 (fork #31 excluded), and explicit unreadable count for malformed archive status.
-        s1 = r_detail.json()["coordinator"]
-        assert s1["pull_requests"] == [{"name": "PR #30", "url": f"https://github.com/{pub_repo}/pull/30"}]
-        assert s1["results_24h"]["merged_prs_count"] == 2
-        assert {p["name"] for p in s1["results_24h"]["merged_prs"]} == {"PR #20", "PR #22"}
-        assert s1["results_24h"]["unverifiable_merged_prs"] == 0
-        assert r_detail.json()["attribution_summary"]["unreadable_tasks"] == 1
-        assert s1["usage_24h"]["total_tokens"] == 1000
     state_helpers.cache_invalidate()

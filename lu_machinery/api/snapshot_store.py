@@ -1095,12 +1095,12 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
             interval_s=30.0, stale_after_s=90.0, wave=0,
         ),
         SnapshotSpec("fleet:workers", "/api/fleet/workers/v1", interval_s=30.0, stale_after_s=90.0, wave=0),
-        # Wave 1: task-store, routing-budget, worktrees, server health, ACP
         SnapshotSpec(
             "coordinators:trusted", "/api/session-streams/v1/coordinators", scope="caller_scoped",
             interval_s=45.0, stale_after_s=150.0, wave=3,
         ),
         SnapshotSpec("coordinators:details:trusted", "/api/session-streams/v1/coordinators", query="view=details", scope="local_only", interval_s=45.0, stale_after_s=150.0, wave=3),
+        # Wave 1: task-store, routing-budget, worktrees, server health, ACP
         SnapshotSpec(
             "routing-budget:dispatch", "/api/state/routing-budget",
             interval_s=60.0, stale_after_s=ROUTING_BUDGET_MAX_AGE_S, timeout_s=45.0,
@@ -1914,13 +1914,11 @@ def build_snapshot_response(
         return build_warming_response(spec, reason="visibility_unconfirmed")
     if isinstance(coord_id := (options or {}).get("coordinator_detail_id"), str):
         data = _load_json_dict(record.body) or {}
-        aliases = raw_a if isinstance(raw_a := data.get("aliases"), dict) else {}
-        details = data.get("details")
-        detail = (details.get(coord_id) or (details.get(aliases[coord_id]) if isinstance(aliases.get(coord_id), str) else None)) if isinstance(details, dict) else None
+        aliases, details = data.get("aliases"), data.get("details")
+        detail = (details.get(coord_id) or (details.get(aliases[coord_id]) if isinstance(aliases, dict) and isinstance(aliases.get(coord_id), str) else None)) if isinstance(details, dict) else None
         if not isinstance(detail, dict):
             return JSONResponse(status_code=404, content={"detail": "coordinator not found"}, headers={"Cache-Control": "no-store", "X-Snapshot-Source": "store"})
-        body, force_stale = json.dumps(detail, separators=(",", ":")).encode("utf-8"), False
-        etag = compute_etag(body)
+        body, etag, force_stale = (raw := json.dumps(detail, separators=(",", ":")).encode("utf-8")), compute_etag(raw), False
     else:
         body, etag, force_stale = _apply_dynamic_aging(spec, record, age_s, options or {})
     freshness = panel_values.snapshot_headers(

@@ -727,22 +727,14 @@ def _has_visibility_evidence(vis: Any) -> bool:
             and isinstance(vis["options"], dict) and "data_class" in vis["options"])
 
 
-_COORDINATOR_FIELDS = frozenset({
-    "schema_version", "task_id", "run_nonce", "agent", "model", "resolved_model", "observed_model", "status", "mode",
-    "started_at", "finished_at", "duration_s", "hard_timeout", "last_output_at", "parent_task_id", "parent_run_nonce",
-    "parent_stream", "initiator", "orchestrator", "orchestrator_handoff_receipt", "provider_session_id", "research_role",
-    "review_profile", "review_risk", "review_author_model", "require_review_verdict", "review_attempt", "claude_account",
-    "codex_account", "agy_account", "repo", "repository", "repository_id", "ticket", "ticket_source_private", "data_class",
-    "delivery_pr", "delivery_prs", "delivery_merge_sha", "delivery_merged_at", "delivery_pr_merged_at", "worktree_base_ref",
-    "worktree_branch", "publish_branch", "head_sha", "remote_head_sha", "pr", "usage",
-})
+_COORDINATOR_FIELDS = frozenset((
+    "task_id", "run_nonce", "agent", "model", "resolved_model", "observed_model", "status", "mode", "started_at", "finished_at", "hard_timeout", "last_output_at", "parent_task_id", "parent_run_nonce", "parent_stream", "initiator", "orchestrator", "orchestrator_handoff_receipt", "provider_session_id", "research_role", "review_profile", "review_risk", "review_author_model", "require_review_verdict", "review_attempt", "claude_account", "codex_account", "agy_account", "repo", "repository", "repository_id", "ticket", "ticket_source_private", "data_class", "delivery_pr", "delivery_prs", "delivery_merge_sha", "delivery_merged_at", "delivery_pr_merged_at", "worktree_branch", "publish_branch", "head_sha", "remote_head_sha", "pr",
+))
 
 
 def _coord_rec(task: dict[str, Any], repos: dict[str, FleetRepo], *, liveness: str | None = None) -> dict[str, Any]:
-    rec = {k: v for k, v in task.items() if k in _COORDINATOR_FIELDS}
-    if isinstance(opts := task.get("options"), dict):
-        rec["options"] = {k: opts[k] for k in ("data_class", "repo", "repository", "repository_id") if k in opts}
-    return {**rec, "record_visibility": telemetry_emit.record_visibility(task, repos=repos), **({"liveness": liveness} if liveness is not None else {})}
+    opts = task.get("options")
+    return {**{k: v for k, v in task.items() if k in _COORDINATOR_FIELDS}, **({"options": {k: opts[k] for k in ("data_class", "repo", "repository", "repository_id") if k in opts}} if isinstance(opts, dict) else {}), "record_visibility": telemetry_emit.record_visibility(task, repos=repos), **({"liveness": liveness} if liveness is not None else {})}
 
 
 def _coordinator_task_liveness(task: dict[str, Any], *, now: datetime) -> str:
@@ -756,33 +748,6 @@ def _coordinator_task_liveness(task: dict[str, Any], *, now: datetime) -> str:
 
 def _collect_coordinator_inventory(ctx: MonitorContext | None, *, _catalog: Callable[[], dict[str, FleetRepo]] | None = None) -> dict[str, Any]:
     tasks_dir, cutoff, repos = _tasks_dir(ctx), time.time() - 48 * 3600.0, (_catalog() if _catalog is not None else _fleet_catalog())
-    records: list[dict[str, Any]] = []
-    errs: list[Any] = []
-    incomplete, available = False, True
-    if (batch := collector_task_batch(tasks_dir)) is not None:
-        dirs = batch.directories()
-        available = tasks_dir in dirs and tasks_dir not in dirs[tasks_dir].failures
-        for directory, listing in dirs.items():
-            incomplete = incomplete or (directory in listing.failures)
-            errs.extend(listing.failures)
-            for v in listing.files.values():
-                if isinstance(v.data, str) or (isinstance(d := v.data, dict) and (not isinstance(raw_st := d.get("status"), str) or not raw_st)):
-                    incomplete = True
-                    errs.append(v.data if isinstance(v.data, str) else "invalid_status")
-                elif isinstance(d := v.data, dict) and (raw_st in ACTIVE_TASK_STATUSES or "orchestrator" in d or d.get("delivery_pr") or d.get("delivery_prs") or v.info.st_mtime >= cutoff):
-                    records.append(_coord_rec(d, repos))
-    elif tasks_dir.is_dir() and os.access(tasks_dir, os.R_OK | os.X_OK):
-        for path, listed in iter_task_record_stats(tasks_dir, include_archive=True, on_error=lambda _p, _e: errs.append(1)):
-            try:
-                if (path.parent == tasks_dir or (listed or path.stat()).st_mtime >= cutoff) and isinstance(d := _read_task_state(str(path), tasks_dir=tasks_dir, raise_read_errors=True, retain=False), dict):
-                    if not isinstance(raw_st := d.get("status"), str) or not raw_st:
-                        errs.append("invalid_status")
-                    else:
-                        records.append(_coord_rec(d, repos))
-            except (OSError, ValueError):
-                errs.append(1)
-    else:
-        available = False
     ev_root = telemetry_emit.events_root(tasks_dir.parent)
     landed, landed_ok = [], ev_root.is_dir() and os.access(ev_root, os.R_OK | os.X_OK) and any(ev_root.joinpath(s).is_dir() for s in telemetry_emit.SCOPES)
     if landed_ok:
@@ -790,6 +755,35 @@ def _collect_coordinator_inventory(ctx: MonitorContext | None, *, _catalog: Call
             landed = [{"repo": e.get("repo"), "pr": e.get("pr"), "head_sha": e.get("head_sha"), "merged_at": e.get("merged_at"), "visibility": e.get("visibility")} for s in telemetry_emit.SCOPES for e in telemetry_reader.events(tasks_dir.parent, s, trusted=True) if e.get("event_type") == telemetry_emit.LANDING_EVENT]
         except (OSError, ValueError, RuntimeError):
             landed_ok = False
+    landed_shas = {sha for e in landed if isinstance(sha := e.get("head_sha"), str) and sha}
+    records: list[dict[str, Any]] = []
+    errs: list[Any] = []
+    incomplete, available = False, True
+    if (batch := collector_task_batch(tasks_dir)) is not None:
+        dirs = batch.directories()
+        available = tasks_dir in dirs and tasks_dir not in dirs[tasks_dir].failures
+        items: list[tuple[Any, float]] = []
+        for directory, listing in dirs.items():
+            incomplete = incomplete or (directory in listing.failures)
+            errs.extend(listing.failures)
+            items.extend((v.data, v.info.st_mtime) for v in listing.files.values())
+    elif tasks_dir.is_dir() and os.access(tasks_dir, os.R_OK | os.X_OK):
+        items = []
+        for path, listed in iter_task_record_stats(tasks_dir, include_archive=True, on_error=lambda _p, _e: errs.append(1)):
+            try:
+                mt = (listed or path.stat()).st_mtime
+                if landed_shas or path.parent == tasks_dir or mt >= cutoff:
+                    items.append((_read_task_state(str(path), tasks_dir=tasks_dir, raise_read_errors=True, retain=False), mt))
+            except (OSError, ValueError):
+                errs.append(1)
+    else:
+        available, items = False, []
+    for data, mt in items:
+        if isinstance(data, str) or (isinstance(data, dict) and (not isinstance(raw_st := data.get("status"), str) or not raw_st)):
+            incomplete = True
+            errs.append(data if isinstance(data, str) else "invalid_status")
+        elif isinstance(data, dict) and (raw_st in ACTIVE_TASK_STATUSES or "orchestrator" in data or data.get("delivery_pr") or data.get("delivery_prs") or data.get("head_sha") in landed_shas or data.get("remote_head_sha") in landed_shas or mt >= cutoff):
+            records.append(_coord_rec(data, repos))
     return {"records": records if available else None, "incomplete": (not available) or incomplete or bool(errs), "unreadable": len(errs), "landed_prs": landed, "landed_coverage_ok": landed_ok}
 
 
@@ -906,7 +900,7 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
         "total": len(rows), "tasks": _sort_public_task_rows(rows), "planning_claims": claims,
         "live_by_repository": live_by_repository if store_readable and not incomplete else None,
         "live_by_server": live_by_server if store_readable and not incomplete else None,
-        "coordinator_active": coordinator_active if allowed is None else None,
+        "coordinator_active": coordinator_active if allowed is None and store_readable else None,
         "coordinator_incomplete": (not store_readable) or incomplete,
         "coordinator_unreadable": unreadable,
     }
