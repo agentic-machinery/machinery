@@ -1099,13 +1099,16 @@ _KEPT_LONG = "k" * 64
 _KEPT_ARCHIVED = "kept-archived"
 
 
-def _open_pr(branch: str, number: int) -> dict:
-    return {
+def _open_pr(branch: str, number: int, *, is_cross_repository: bool | None = False) -> dict:
+    node = {
         "number": number, "title": f"PR {number}", "isDraft": False, "createdAt": "2030-01-01T00:00:00Z",
         "headRefName": branch, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None,
         "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"},
                                           "status": {"context": {"state": "SUCCESS"}}}}]},
     }
+    if is_cross_repository is not None:
+        node["isCrossRepository"] = is_cross_repository
+    return node
 
 
 def _graphql_repos(*repo_nodes: list[dict]) -> str:
@@ -1116,11 +1119,24 @@ def _graphql_repos(*repo_nodes: list[dict]) -> str:
     return json.dumps({"data": repos})
 
 
-def _write_task_record(tasks: Path, task_id: str, *, recorded: str | None = None,
-                       repository: str = "new-owner/machinery") -> None:
+def _write_task_record(
+    tasks: Path,
+    task_id: str,
+    *,
+    recorded: str | None = None,
+    repository: str = "new-owner/machinery",
+    worktree_branch: str | None = None,
+    publish_branch: str | None = None,
+) -> None:
     tasks.mkdir(parents=True, exist_ok=True)
-    body = {"schema_version": 2, "task_id": task_id if recorded is None else recorded, "status": "running",
-            "repository": repository}
+    body: dict[str, object] = {
+        "schema_version": 2, "task_id": task_id if recorded is None else recorded, "status": "running",
+        "repository": repository,
+    }
+    if worktree_branch is not None:
+        body["worktree_branch"] = worktree_branch
+    if publish_branch is not None:
+        body["publish_branch"] = publish_branch
     (tasks / f"{task_id}.json").write_text(json.dumps(body), encoding="utf-8")
 
 
@@ -1190,24 +1206,25 @@ def test_identifier_routes_keep_a_recorded_task_id(tmp_path, monkeypatch):
         "r2": {"isPrivate": False, "pullRequests": {"totalCount": 0, "nodes": []}},
     }
     client, tasks = _identifier_client(tmp_path, monkeypatch, json.dumps({"data": _canonical(repos)}), payload)
-    _write_task_record(tasks, _KEPT, repository="New-Owner/MACHINERY")  # slugs compare casefolded
-    _write_task_record(tasks, _KEPT_LONG)
-    _write_task_record(tasks / "archive", _KEPT_ARCHIVED)
+    _write_task_record(tasks, _KEPT, repository="New-Owner/MACHINERY", worktree_branch=f"cursor/{_KEPT}")  # slugs compare casefolded
+    _write_task_record(tasks, _KEPT_LONG, worktree_branch=f"cursor/{_KEPT_LONG}")
+    _write_task_record(tasks / "archive", _KEPT_ARCHIVED, worktree_branch=f"cursor/{_KEPT_ARCHIVED}")
 
     pulls = client.get("/api/git/pull-requests")
     assert pulls.status_code == 200
     public, hidden, empty = pulls.json()["repositories"]
     assert [row["task_reference"] for row in public["pull_requests"]] == list(kept)
+    assert all("_head_branch" not in row for row in public["pull_requests"])
     assert hidden["pull_requests"][0]["task_reference"] is None
     assert empty["pull_requests"] == []
     assert "cursor/" not in pulls.text
     assert _KEPT not in json.dumps(hidden)
     # A record of another project's task never gives this project's PR its reference.
-    _write_task_record(tasks, _KEPT, repository="old-owner/product.pages")
+    _write_task_record(tasks, _KEPT, repository="old-owner/product.pages", worktree_branch=f"cursor/{_KEPT}")
     state_helpers.cache_invalidate()
     moved = client.get("/api/git/pull-requests").json()["repositories"][0]["pull_requests"]
     assert [row["task_reference"] for row in moved] == [None, _KEPT_LONG, _KEPT_ARCHIVED]
-    _write_task_record(tasks, _KEPT)
+    _write_task_record(tasks, _KEPT, worktree_branch=f"cursor/{_KEPT}")
     state_helpers.cache_invalidate()
     # The route reads the context task store, not the empty project default.
     missed = git_hygiene_router.compute_pull_requests(tmp_path)
@@ -1442,4 +1459,94 @@ def test_pull_requests_periodic_refresher_renews_cache_before_freshness_bound(mo
     asyncio.run(exercise_lifespan())
     assert started.is_set()
     assert cancelled is True
+    state_helpers.cache_invalidate()
+
+
+def test_pr_attribution_requires_verified_same_repo_and_exact_branch_match(tmp_path: Path, monkeypatch) -> None:
+    """Defect class: fork lookalike PRs, suffix-only branch collisions, or absent head-repo provenance claim dispatcher task attribution."""
+    state_helpers.cache_invalidate()
+    synth_pub = "synth-org/synth-pub"
+    synth_priv = "synth-org/synth-priv"
+    catalog = {
+        "synth-pub": FleetRepo("synth-pub", synth_pub, "synth-pub", "public-synth", visibility="public"),
+        "synth-priv": FleetRepo("synth-priv", synth_priv, "synth-priv", "private-synth", visibility="private"),
+    }
+    monkeypatch.setattr(git_hygiene_router, "load_fleet_repos", lambda: catalog)
+    monkeypatch.setattr(git_hygiene_router, "_UNKNOWN_SINCE", {})
+
+    store = tmp_path / "synth-store"
+    tasks = store / "tasks"
+    _write_task_record(tasks, "task-same", repository=synth_pub, worktree_branch="agy/task-same")
+    _write_task_record(tasks, "task-pub", repository=synth_pub, worktree_branch="agy/other", publish_branch="codex/task-pub")
+    _write_task_record(tasks, "task-nobranches", repository=synth_pub)
+
+    nodes = [
+        _open_pr("agy/task-same", 10, is_cross_repository=False),       # verified same-repo + exact worktree_branch
+        _open_pr("codex/task-pub", 11, is_cross_repository=False),      # verified same-repo + exact publish_branch
+        _open_pr("agy/task-same", 12, is_cross_repository=True),        # held-out fork lookalike with exact same branch name
+        _open_pr("other/task-same", 13, is_cross_repository=False),     # same-repo suffix-only lookalike
+        _open_pr("agy/task-same", 14, is_cross_repository=None),        # absent head-repo provenance
+        _open_pr("agy/task-nobranches", 15, is_cross_repository=False), # absent branch provenance on task record
+    ]
+    priv_nodes = [_open_pr("agy/task-same", 16, is_cross_repository=False)]
+    queries: list[str] = []
+
+    def fake_run(args, **_kwargs):
+        queries.append(args[-1])
+        data = {
+            "r0": {"nameWithOwner": synth_pub, "isPrivate": False, "pullRequests": {"totalCount": len(nodes), "nodes": nodes}},
+            "r1": {"nameWithOwner": synth_priv, "isPrivate": True, "pullRequests": {"totalCount": 1, "nodes": priv_nodes}},
+        }
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"data": data}), stderr="")
+
+    monkeypatch.setattr(git_hygiene_router.github_client, "run", fake_run)
+    computed = git_hygiene_router.compute_pull_requests(tmp_path, tasks_dir=tasks)
+    assert "isCrossRepository" in queries[0]
+    pub_row, priv_row = computed["repositories"]
+    assert pub_row["status"] == "ok" and priv_row["status"] == "ok"
+    prs = {pr["number"]: pr for pr in pub_row["pull_requests"]}
+    assert prs[10]["task_reference"] == "task-same" and prs[10]["_head_branch"] == "agy/task-same"
+    assert prs[11]["task_reference"] == "task-pub" and prs[11]["_head_branch"] == "codex/task-pub"
+    for rejected in (12, 13, 14, 15):
+        assert prs[rejected]["task_reference"] is None, rejected
+        assert "_head_branch" not in prs[rejected], rejected
+        assert prs[rejected]["title"] == f"PR {rejected}"  # protected view still renders the PR row
+    assert priv_row["pull_requests"][0]["task_reference"] is None
+    assert "_head_branch" not in priv_row["pull_requests"][0]
+
+    # Official HTTP route preserves protected view and strips internal _head_branch; redaction strips it too.
+    ctx = fixture_context(tmp_path).with_roots(batch_state_dir=store)
+    panel = FastAPI()
+    panel.state.ctx = ctx
+    panel.include_router(git_hygiene_router.router, prefix="/api/git")
+    http_resp = TestClient(panel).get("/api/git/pull-requests")
+    assert http_resp.status_code == 200
+    http_prs = {pr["number"]: pr for pr in http_resp.json()["repositories"][0]["pull_requests"]}
+    assert http_prs[10]["task_reference"] == "task-same" and "_head_branch" not in http_prs[10]
+    assert http_prs[12]["task_reference"] is None and http_prs[14]["task_reference"] is None
+    assert "agy/" not in http_resp.text and "codex/" not in http_resp.text
+
+    redacted = git_hygiene_router.redact_unconfirmed(computed, frozenset())
+    assert all(
+        pr["task_reference"] is None and "_head_branch" not in pr and pr["number"] is None
+        for pr in redacted["repositories"][0]["pull_requests"]
+    )
+
+    # Direct helper inputs with absent/false same-repo provenance fail closed.
+    assert git_hygiene_router._recorded_task_reference(tasks, "task-same", frozenset({synth_pub}), branch="agy/task-same") is None
+    assert git_hygiene_router._recorded_task_reference(tasks, "task-same", frozenset({synth_pub}), branch="agy/task-same", same_repository=False) is None
+    assert git_hygiene_router._recorded_task_reference(tasks, "task-same", frozenset({synth_pub}), branch="agy/task-same", same_repository=True) == "task-same"
+
+    # Non-bool isCrossRepository in GraphQL response is rejected as invalid response (fail closed).
+    for bad in (None, "false", 0, 1):
+        bad_node = {**_open_pr("agy/task-same", 10, is_cross_repository=False), "isCrossRepository": bad}
+        monkeypatch.setattr(
+            git_hygiene_router.github_client, "run",
+            lambda *_a, _n=bad_node, **_k: SimpleNamespace(returncode=0, stdout=json.dumps({"data": {
+                "r0": {"nameWithOwner": synth_pub, "isPrivate": False, "pullRequests": {"totalCount": 1, "nodes": [_n]}},
+                "r1": {"nameWithOwner": synth_priv, "isPrivate": True, "pullRequests": {"totalCount": 0, "nodes": []}},
+            }}), stderr=""),
+        )
+        res = git_hygiene_router.compute_pull_requests(tmp_path, tasks_dir=tasks)["repositories"][0]
+        assert (res["status"], res["reason"], res["pull_requests"]) == ("unknown", "github_invalid_response", []), bad
     state_helpers.cache_invalidate()

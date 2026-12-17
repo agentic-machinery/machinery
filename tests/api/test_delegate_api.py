@@ -866,7 +866,7 @@ def test_accounting_projection_survives_task_cache_restart_and_upgrade(tmp_path,
     conn = delegate_router._init_task_cache_db(delegate_router._task_cache_db_path(str(tasks_dir)), ctx)
     for path, fingerprint in conn.execute("SELECT path, fingerprint FROM task_cache").fetchall():
         old = json.loads(fingerprint)
-        old[0] = old[0].replace("record-v4:", "record-v3:")
+        old[0] = old[0].replace("record-v5:", "record-v3:")
         conn.execute("UPDATE task_cache SET fingerprint=?, observations=? WHERE path=?",
                      (json.dumps(old), '{"schema_version": 2}', path))
     conn.commit()
@@ -925,7 +925,7 @@ def test_agy_account_allowlisted_on_task_list_and_rebuilt_from_v3_index(tmp_path
     conn = delegate_router._init_task_cache_db(delegate_router._task_cache_db_path(str(tasks_dir)), ctx)
     for path, fingerprint in conn.execute("SELECT path, fingerprint FROM task_cache").fetchall():
         old = json.loads(fingerprint)
-        old[0] = old[0].replace("record-v4:", "record-v3:")
+        old[0] = old[0].replace("record-v5:", "record-v3:")
         conn.execute(
             "UPDATE task_cache SET fingerprint=?, observations=? WHERE path=?",
             (json.dumps(old), '{"finished_at": "2026-12-11T10:05:00Z"}', path),
@@ -1458,3 +1458,130 @@ def test_delegate_active_projects_registered_repo_name_only(tmp_path, monkeypatc
     legacy = delegate_router.list_delegate_tasks(status="running", limit=50)
     _assert_legacy_summary_shape(legacy["tasks"])
     assert all("repo" not in row for row in legacy["tasks"])
+
+
+def test_public_delegate_suppresses_private_classified_tasks(tmp_path, monkeypatch):
+    """Defect class: private-classified tasks leak on public /active or /recent."""
+    from lu_machinery.api.monitor_context import fixture_context
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
+    from lu_machinery.telemetry import reader as telemetry_reader
+
+    ctx = fixture_context(tmp_path)
+    tasks_dir = ctx.roots.batch_state_dir / "tasks"
+    tasks_dir.mkdir(parents=True)
+    now = datetime.now(UTC)
+    public_repo = "synth-org/synth-pub"
+    _write_task(tasks_dir / "priv-rev-live.json", _task_payload("priv-rev-live", status="running", pid=333, started_at=_iso(now), repository=public_repo, ticket_source_private=True))
+    _write_task(tasks_dir / "priv-rev-done.json", _task_payload("priv-rev-done", status="done", started_at=_iso(now - timedelta(minutes=2)), finished_at=_iso(now - timedelta(minutes=1)), repository=public_repo, ticket_source_private=True))
+    _write_task(tasks_dir / "pub-live.json", _task_payload("pub-live", status="running", pid=334, started_at=_iso(now), repository=public_repo))
+    _write_task(tasks_dir / "pub-done.json", _task_payload("pub-done", status="done", started_at=_iso(now - timedelta(minutes=2)), finished_at=_iso(now - timedelta(minutes=1)), repository=public_repo))
+    monkeypatch.setattr(delegate_router.os, "kill", lambda pid, sig: None)
+    monkeypatch.setattr(delegate_router, "load_fleet_repos", lambda: {
+        "synth": FleetRepo("synth", public_repo, "synth", "public-synth", visibility="public"),
+    })
+    with telemetry_reader.public_visibility(frozenset({("synth", public_repo)})):
+        active_pub = delegate_router._active_snapshot_tasks(ctx, allowed={public_repo})
+        recent_pub = delegate_router.recent_finished_tasks(ctx=ctx)
+    assert [t["task_id"] for t in active_pub["tasks"]] == ["pub-live"]
+    assert [t["task_id"] for t in recent_pub["tasks"]] == ["pub-done"]
+    assert "priv-rev-live" not in json.dumps(active_pub)
+    assert "priv-rev-done" not in json.dumps(recent_pub)
+
+
+def test_pre_upgrade_sqlite_cache_cannot_certify_public_inclusion_without_visibility_evidence(tmp_path, monkeypatch):
+    """Defect class: pre-upgrade SQLite cache rows without visibility evidence certify private tasks on public delegate endpoints."""
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
+    from lu_machinery.telemetry import reader as telemetry_reader
+
+    tasks_dir = tmp_path / "tasks"
+    ctx = _pin_tasks_dir(monkeypatch, tasks_dir)
+    now = datetime.now(UTC)
+    public_repo = "synth-org/synth-pub"
+    pub_path = tasks_dir / "pub-cached.json"
+    priv_opt_path = tasks_dir / "priv-opt-cached.json"
+    priv_tkt_path = tasks_dir / "priv-tkt-cached.json"
+    _write_task(pub_path, _task_payload("pub-cached", status="done", started_at=_iso(now - timedelta(minutes=3)), finished_at=_iso(now - timedelta(minutes=1)), repository=public_repo))
+    _write_task(priv_opt_path, _task_payload("priv-opt-cached", status="done", started_at=_iso(now - timedelta(minutes=3)), finished_at=_iso(now - timedelta(minutes=1)), repository=public_repo, options={"data_class": "private_docs"}))
+    _write_task(priv_tkt_path, _task_payload("priv-tkt-cached", status="done", started_at=_iso(now - timedelta(minutes=3)), finished_at=_iso(now - timedelta(minutes=1)), repository=public_repo, ticket_source_private=True))
+
+    delegate_router.recent_finished_tasks(ctx=ctx)
+    delegate_router._TASK_CACHE_WRITER.submit(lambda: None).result(timeout=5)
+    conn = delegate_router._init_task_cache_db(delegate_router._task_cache_db_path(str(tasks_dir)), ctx)
+    assert conn is not None
+    for path_str, fp_raw in conn.execute("SELECT path, fingerprint FROM task_cache").fetchall():
+        fp = json.loads(fp_raw)
+        assert fp[0].startswith("record-v5:")
+        fp[0] = "record-v4:" + fp[0].split(":", 1)[1]
+        conn.execute("UPDATE task_cache SET fingerprint=?, observations=? WHERE path=?", (json.dumps(fp), json.dumps({"schema_version": 2, "finished_at": _iso(now - timedelta(minutes=1))}), path_str))
+    conn.commit()
+    conn.close()
+
+    delegate_router._TASK_STATE_CACHE.clear()
+    monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
+    catalog = {"synth": FleetRepo("synth", public_repo, "synth", "public-synth", visibility="public")}
+    monkeypatch.setattr(delegate_router, "load_fleet_repos", lambda: catalog)
+
+    with telemetry_reader.public_visibility(frozenset({("synth", public_repo)})):
+        recent_pub = delegate_router.recent_finished_tasks(ctx=ctx)
+        _, listed_pub = delegate_router._delegate_task_rows(ctx=ctx)
+    assert [t["task_id"] for t in recent_pub["tasks"]] == ["pub-cached"]
+    assert [t["task_id"] for t in listed_pub] == ["pub-cached"]
+    assert "_vis" not in json.dumps(recent_pub)
+    assert "priv-opt-cached" not in json.dumps(recent_pub)
+    assert "priv-tkt-cached" not in json.dumps(recent_pub)
+
+    # Defense-in-depth: an in-memory cache entry lacking visibility evidence fails closed on public reads.
+    fp_pub = delegate_router._task_file_fingerprint(pub_path.name, pub_path.stat())
+    delegate_router._TASK_STATE_CACHE[str(pub_path)] = (fp_pub, {"task_id": "pub-cached", "status": "done"}, "done", False, public_repo, None)
+    with telemetry_reader.public_visibility(frozenset({("synth", public_repo)})):
+        assert delegate_router.recent_finished_tasks(ctx=ctx)["tasks"] == []
+
+    # Re-warm with full evidence, then reclassify repository private -> immediately excluded without file change.
+    delegate_router._TASK_STATE_CACHE.clear()
+    monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
+    delegate_router.recent_finished_tasks(ctx=ctx)
+    catalog["synth"] = FleetRepo("synth", public_repo, "synth", "private-synth", visibility="private")
+    with telemetry_reader.public_visibility(frozenset({("synth", public_repo)})):
+        assert delegate_router.recent_finished_tasks(ctx=ctx)["tasks"] == []
+
+
+def test_history_refresh_fleet_catalog_reads_are_constant_not_per_task(tmp_path, monkeypatch):
+    """Defect class: real history refresh scales _fleet_catalog() reads with task count instead of O(1)."""
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
+    from lu_machinery.telemetry import reader as telemetry_reader
+
+    public_repo = "synth-org/synth-pub"
+    catalog = {"synth": FleetRepo("synth", public_repo, "synth", "public-synth", visibility="public")}
+    counts: dict[tuple[str, int], int] = {}
+
+    for task_count in (10, 60):
+        tasks_dir = tmp_path / f"tasks-{task_count}" / "tasks"
+        ctx = _pin_tasks_dir(monkeypatch, tasks_dir)
+        for idx in range(task_count):
+            _write_task(tasks_dir / f"hist-{idx}.json", _task_payload(f"hist-{idx}", status="done", repository=public_repo))
+
+        calls = 0
+
+        def spy_catalog():
+            nonlocal calls
+            calls += 1
+            return catalog
+
+        monkeypatch.setattr(delegate_router, "_fleet_catalog", spy_catalog)
+        delegate_router._TASK_STATE_CACHE.clear()
+        monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
+        delegate_router.recent_snapshot(ctx).refresh()
+        counts[("trusted_snapshot", task_count)] = calls
+        assert calls <= 1, f"trusted recent_snapshot reloaded fleet catalog {calls} times for {task_count} tasks"
+
+        calls = 0
+        delegate_router._TASK_STATE_CACHE.clear()
+        monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
+        with telemetry_reader.public_visibility(frozenset({("synth", public_repo)})):
+            pub = delegate_router.recent_finished_tasks(ctx=ctx)
+        counts[("public_recent", task_count)] = calls
+        assert len(pub["tasks"]) == min(20, task_count)
+        assert calls <= 1, f"public recent_finished_tasks reloaded fleet catalog {calls} times for {task_count} tasks"
+
+    assert counts[("trusted_snapshot", 10)] == counts[("trusted_snapshot", 60)]
+    assert counts[("public_recent", 10)] == counts[("public_recent", 60)]

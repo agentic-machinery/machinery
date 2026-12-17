@@ -77,7 +77,8 @@ STORE_DB_NAME = "snapshots.sqlite3"
 PUSHED_REPORTS_FILE = "pushed-reports.json"
 PUSHED_PRESENCE_FILE = "pushed-presence.json"
 
-SNAPSHOT_SCHEMA_VERSION = 1
+# v2 invalidates pre-upgrade rendered snapshots written before record-v5 visibility and same-repo PR attribution.
+SNAPSHOT_SCHEMA_VERSION = 2
 _READ_BUSY_TIMEOUT_MS = 50
 _WRITE_BUSY_TIMEOUT_MS = 2000
 _PROCESS_REPORT_REFRESH_S = 120.0

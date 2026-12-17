@@ -1357,7 +1357,7 @@ LIVE_WORKERS_MAX_AGE_S = 60.0
 # restart starts it again.
 _UNKNOWN_SINCE: dict[str, str] = {}
 _PR_FIELDS = (
-    "number title isDraft createdAt headRefName mergeStateStatus"
+    "number title isDraft createdAt headRefName isCrossRepository mergeStateStatus"
     " mergeQueueEntry { position state }"
     " commits(last: 1) { nodes { commit { statusCheckRollup { state }"
     f' status {{ context(name: "{REVIEW_STATUS_CONTEXT}") {{ state }} }} }} }} }}'
@@ -1401,14 +1401,26 @@ def _last_commit(node: dict[str, Any]) -> dict[str, Any]:
     return _mapping(_mapping(last).get("commit"))
 
 
-def _recorded_task_reference(tasks_dir: Path, candidate: object, slugs: frozenset[str]) -> str | None:
+def _recorded_task_reference(
+    tasks_dir: Path,
+    candidate: object,
+    slugs: frozenset[str],
+    *,
+    branch: str | None = None,
+    same_repository: bool | None = None,
+) -> str | None:
     """Return a branch suffix only when a dispatcher record stores that same id for this repository.
 
     The suffix is contributor-controlled text. A matching character class is not
     enough: the value is withheld unless the record's own task id equals it and the
     record's authoritative repository is one of this project's registry slugs
     (casefolded), so a PR in another project never takes a worker's reference.
+    When ``branch`` is supplied, attribution also requires verified same-repository
+    head provenance (``same_repository is True``) and an exact match against the
+    record's recorded ``publish_branch`` or ``worktree_branch``.
     """
+    if same_repository is False or (branch is not None and same_repository is not True):
+        return None
     token = panel_values.task_reference(candidate)
     if token is None:
         return None
@@ -1428,6 +1440,10 @@ def _recorded_task_reference(tasks_dir: Path, candidate: object, slugs: frozense
     repo = _authoritative_task_repository(record)
     if not repo or not repo.isascii() or repo.casefold() not in slugs:
         return None
+    if branch is not None:
+        branches = {b for b in (record.get("publish_branch"), record.get("worktree_branch")) if isinstance(b, str) and b}
+        if not branches or branch not in branches:
+            return None
     recorded = record["task_id"]
     return recorded if isinstance(recorded, str) else None
 
@@ -1442,7 +1458,16 @@ def _pull_request_row(
     raw_number = node.get("number")
     number = raw_number if type(raw_number) is int and 0 < raw_number < 1_000_000_000 else None
     branch = node.get("headRefName")
-    task_id = branch.rsplit("/", 1)[-1] if isinstance(branch, str) and len(branch) <= 512 else None
+    valid_branch = branch if isinstance(branch, str) and branch and len(branch) <= 512 else None
+    task_id = valid_branch.rsplit("/", 1)[-1] if valid_branch is not None else None
+    same_repository = node.get("isCrossRepository") is False
+    task_ref = (
+        None
+        if private or valid_branch is None or not same_repository
+        else _recorded_task_reference(
+            tasks_dir, task_id, slugs, branch=valid_branch, same_repository=same_repository,
+        )
+    )
     # A private project shows counts and states only: no PR number, title, link or creation time.
     # A public title is public GitHub text, with filesystem paths redacted as milestone titles are.
     title = node["title"]
@@ -1450,7 +1475,7 @@ def _pull_request_row(
         "number": None if private else number,
         "title": None if private or len(title) > PR_TITLE_MAX else sanitize_text(title),
         "url": f"https://github.com/{repository}/pull/{number}" if number is not None and not private else None,
-        "task_reference": None if private else _recorded_task_reference(tasks_dir, task_id, slugs),
+        "task_reference": task_ref,
         "draft": node.get("isDraft") is True,
         "created_at": None if private else panel_values.timestamp(node.get("createdAt")),
         "merge_state": panel_values.choice(_lower(node.get("mergeStateStatus")), {
@@ -1462,6 +1487,7 @@ def _pull_request_row(
             "position": panel_values.number(queue.get("position")),
             "state": panel_values.choice(_lower(queue.get("state")), _QUEUE_STATES, "unknown"),
         } if queue else None,
+        **({"_head_branch": valid_branch} if task_ref is not None and valid_branch is not None else {}),
     }
 
 
@@ -1592,6 +1618,7 @@ def _complete_pull_request(node: object) -> bool:
     # A malformed number would read as a private PR, and a non-boolean draft flag as ready.
     created = node["createdAt"]
     if (not _graphql_int(node["number"], 1) or node["number"] >= 1_000_000_000 or type(node["isDraft"]) is not bool
+            or ("isCrossRepository" in node and type(node["isCrossRepository"]) is not bool)
             or not isinstance(node["title"], str)
             or not isinstance(node["headRefName"], str) or not _enum(node["mergeStateStatus"], _MERGE_STATE_ENUM)
             or not isinstance(created, str) or not _DATETIME.fullmatch(created) or panel_values.timestamp(created) is None):
@@ -1862,7 +1889,10 @@ def _withhold_repository_row(row: dict[str, Any]) -> dict[str, Any]:
     return {
         **row, "private": True, "pin": {"state": "withheld", "version": None},
         "pull_requests": [
-            {**pr, "number": None, "title": None, "url": None, "task_reference": None, "created_at": None}
+            {
+                **{k: v for k, v in pr.items() if k != "_head_branch"},
+                "number": None, "title": None, "url": None, "task_reference": None, "created_at": None,
+            }
             if isinstance(pr, dict) else pr
             for pr in (row.get("pull_requests") or [])
         ],
@@ -1961,6 +1991,13 @@ async def pull_requests(ctx: MonitorContext = Depends(get_ctx), view: str | None
     stored = await asyncio.to_thread(stored_pull_requests, ctx)
     payload = stored[0] if stored is not None else _unknown_pull_requests(
         "cache_invalid", datetime.now(UTC).isoformat().replace("+00:00", "Z"))
+    if isinstance(payload.get("repositories"), list):
+        payload = {**payload, "repositories": [
+            {**r, "pull_requests": [{k: v for k, v in p.items() if k != "_head_branch"} if isinstance(p, dict) else p
+                                    for p in r["pull_requests"]]}
+            if isinstance(r, dict) and isinstance(r.get("pull_requests"), list) else r
+            for r in payload["repositories"]
+        ]}
     # A loaded repository is a row the panel can show. An unknown row is a gap
     # in that reading, not an empty panel, so it must not discard the other age.
     counts = await asyncio.to_thread(_live_workers, ctx)

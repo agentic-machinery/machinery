@@ -1459,11 +1459,29 @@ def _enforce_delivery(record: dict) -> None:
         record.update(status="no_deliverable", error=cause, no_deliverable_reason=cause)
 
 
+def _forge_merge_timestamp(value: object) -> str | None:
+    """Authoritative timezone-aware Forge merge timestamp normalized to UTC Z, or None when absent/invalid."""
+    if not isinstance(value, str) or not value or len(value) > 64 or not value.isascii() or value != value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
 def _record_delivery(record: dict, merged: dict) -> None:
     """Name the merged pull requests ``git.merged_delivery`` attributed to this task."""
+    prs = merged.get("pull_requests") or [merged]
     record["delivery_pr"] = f"{merged['repo']}#{merged['number']}"
     record["delivery_merge_sha"] = merged["merge_sha"]
-    record["delivery_prs"] = [f"{pr['repo']}#{pr['number']}" for pr in merged.get("pull_requests", [merged])]
+    record["delivery_merged_at"] = _forge_merge_timestamp(merged.get("merged_at"))
+    record["delivery_prs"] = [f"{pr['repo']}#{pr['number']}" for pr in prs]
+    record["delivery_pr_merged_at"] = {
+        f"{pr['repo']}#{pr['number']}": _forge_merge_timestamp(pr.get("merged_at")) for pr in prs
+    }
 
 
 def _answer_merged_refusal(record: dict, merged: dict) -> None:
