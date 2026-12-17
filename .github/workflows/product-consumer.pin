@@ -12,9 +12,8 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-16 (machinery PR #2877). Product PR #13998
-# (`test(api): exercise local caller contracts over loopback HTTP`).
-commit f97e85a074588d94e283e55cbcacc306bbd27846
+# Pinned 2026-12-17 by release cut v0.1.132 (verified product base for learn-ukrainian/learn-ukrainian.github.io#14023).
+commit de6d089b9daee086dc86f8e1ac3c23406703eb08
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py

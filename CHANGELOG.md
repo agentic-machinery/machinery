@@ -9,6 +9,22 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.132"></a>
+## [0.1.132] - 2026-12-17
+
+### Added
+
+- Reconcile outside review requests from one inbox ([#2882](https://github.com/agentic-machinery/machinery/pull/2882))
+- Coordinator landing timestamps, cache visibility and same-repo PR attribution ([#2889](https://github.com/agentic-machinery/machinery/pull/2889))
+
+### Fixed
+
+- Count genuine reviews within the current PR budget ([#2879](https://github.com/agentic-machinery/machinery/pull/2879))
+- Require a healthy Sources tunnel for Ukrainian peer tasks ([#2880](https://github.com/agentic-machinery/machinery/pull/2880))
+- Isolate analytics and share confirmed telemetry reads ([#2885](https://github.com/agentic-machinery/machinery/pull/2885))
+- Wait for the requested run and admit turns on lane anchors ([#2891](https://github.com/agentic-machinery/machinery/pull/2891))
+- Bind adopt PR authorship and refresh product-pin provenance ([#2892](https://github.com/agentic-machinery/machinery/pull/2892))
+
 <a id="v0.1.131"></a>
 ## [0.1.131] - 2026-12-16
 
@@ -3090,7 +3106,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.131...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.132...HEAD
+[0.1.132]: https://github.com/agentic-machinery/machinery/compare/v0.1.131...v0.1.132
 [0.1.131]: https://github.com/agentic-machinery/machinery/compare/v0.1.130...v0.1.131
 [0.1.130]: https://github.com/agentic-machinery/machinery/compare/v0.1.129...v0.1.130
 [0.1.129]: https://github.com/agentic-machinery/machinery/compare/v0.1.128...v0.1.129
