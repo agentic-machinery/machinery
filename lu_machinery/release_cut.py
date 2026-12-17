@@ -765,7 +765,7 @@ def _render_release_review_brief(
         "post-release": (
             "AC-01: `CHANGELOG.md` records the released version section with anchor and compare links while leaving `Unreleased` empty.",
             "AC-02: `pyproject.toml`, `package.json`, `package-lock.json` and `uv.lock` advance consistently to the next patch version.",
-            "AC-03: Any `.github/workflows/product-consumer.pin` update advances only the commit pin to the cut's verified product base.",
+            "AC-03: Any `.github/workflows/product-consumer.pin` update advances the commit pin and refreshes its `# Pinned` provenance comment to the cut's verified product base while preserving the consumer test list.",
         ),
         "rehearsal-pin": (
             "AC-01: Rehearsal inventory pins match the published release wheel, requirements and manifest SHA-256 values.",
@@ -893,7 +893,8 @@ def _resolve_pr_author_model(
     head_sha: str,
     task_root: Path,
 ) -> str:
-    """Resolve the branch author model for review independence from ``--x-agent`` or committed branch facts."""
+    """Resolve and verify the branch author model from committed branch facts and optional ``--x-agent``."""
+    from lu_machinery.review.model_catalog import resolve_catalog_model_id
     from lu_machinery.review.record_cf_verdict import (
         BranchFactsError,
         RecordError,
@@ -902,16 +903,8 @@ def _resolve_pr_author_model(
         collect_branch_review_facts,
         require_resolved_branch_authors,
     )
-    from lu_machinery.review.reviewer_resolver import UNKNOWN_AUTHOR_FAMILY
+    from lu_machinery.review.reviewer_resolver import UNRESOLVED_AUTHOR_FAMILIES
 
-    if x_agent:
-        try:
-            attribution = _attribute_trailer(None, x_agent, repository=repository, task_root=task_root)
-        except RecordError as exc:
-            raise CutError(f"RELEASE_REVIEW_AUTHOR_REFUSED: {exc}") from None
-        if attribution.family == UNKNOWN_AUTHOR_FAMILY or not attribution.author_models:
-            raise CutError(f"RELEASE_REVIEW_AUTHOR_REFUSED: unresolved author model for {x_agent!r}")
-        return attribution.author_models[-1]
     try:
         exclude = authorship_exclude_sha(repo_root, base_branch=base_branch)
         facts = collect_branch_review_facts(
@@ -928,7 +921,54 @@ def _resolve_pr_author_model(
     models = [model for commit in facts.commits for model in commit.author_models if model]
     if not models:
         raise CutError("RELEASE_REVIEW_AUTHOR_REFUSED: PR commits declare no resolvable author model")
+    if x_agent:
+        try:
+            attribution = _attribute_trailer(None, x_agent, repository=repository, task_root=task_root)
+        except RecordError as exc:
+            raise CutError(f"RELEASE_REVIEW_AUTHOR_REFUSED: {exc}") from None
+        if attribution.family in UNRESOLVED_AUTHOR_FAMILIES or not attribution.author_models:
+            raise CutError(f"RELEASE_REVIEW_AUTHOR_REFUSED: unresolved author model for {x_agent!r}")
+        x_model = attribution.author_models[-1]
+        committed_families = {commit.family for commit in facts.commits if commit.family}
+        committed_canonical = {resolve_catalog_model_id(model) or model for model in models}
+        x_canonical = resolve_catalog_model_id(x_model) or x_model
+        if attribution.family not in committed_families or x_canonical not in committed_canonical:
+            committed_list = ", ".join(dict.fromkeys(models))
+            raise CutError(
+                f"RELEASE_REVIEW_AUTHOR_REFUSED: --x-agent {x_agent!r} ({x_model}) conflicts with "
+                f"committed PR author(s) {committed_list}"
+            )
+        return x_model
     return models[-1]
+
+
+def _resolve_x_agent_model(x_agent: str, *, repository: str, task_root: Path) -> str:
+    """Resolve ``--x-agent`` to its concrete catalog author model in ``repository``, failing closed."""
+    from lu_machinery.review.record_cf_verdict import RecordError, _attribute_trailer
+    from lu_machinery.review.reviewer_resolver import UNRESOLVED_AUTHOR_FAMILIES
+
+    try:
+        attribution = _attribute_trailer(None, x_agent, repository=repository, task_root=task_root)
+    except RecordError as exc:
+        raise CutError(f"RELEASE_REVIEW_AUTHOR_REFUSED: {exc}") from None
+    if attribution.family in UNRESOLVED_AUTHOR_FAMILIES or not attribution.author_models:
+        raise CutError(f"RELEASE_REVIEW_AUTHOR_REFUSED: unresolved author model for {x_agent!r}")
+    return attribution.author_models[-1]
+
+
+def _local_merge_base(repo_root: Path, base_sha: str, head_sha: str) -> str | None:
+    """Return local ``git merge-base`` when both commits are present in ``repo_root``, else ``None``."""
+    if not (_SHA40.fullmatch(base_sha) and _SHA40.fullmatch(head_sha)):
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "-c", "core.hooksPath=/dev/null", "merge-base", base_sha, head_sha],
+            capture_output=True, text=True, check=False, timeout=30, env=sanitized_git_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    sha = proc.stdout.strip().lower()
+    return sha if proc.returncode == 0 and _SHA40.fullmatch(sha) else None
 
 
 def record_release_pr_custody(
@@ -1071,7 +1111,7 @@ def x_agent_value(value: str, *, command: str) -> str:
         load_fleet_repos,
     )
     from lu_machinery.review.record_cf_verdict import RecordError, _attribute_trailer
-    from lu_machinery.review.reviewer_resolver import UNKNOWN_AUTHOR_FAMILY
+    from lu_machinery.review.reviewer_resolver import UNRESOLVED_AUTHOR_FAMILIES
 
     error = f"{value!r} must resolve to an author family for review. Use a value such as {_X_AGENT_EXAMPLE}."
     try:
@@ -1087,7 +1127,7 @@ def x_agent_value(value: str, *, command: str) -> str:
             destinations.append(configured_github_slug() or repos[default_repo_key(repos)].github)
         for repository in destinations:
             attribution = _attribute_trailer(None, value, repository=repository, task_root=task_root)
-            if attribution.family == UNKNOWN_AUTHOR_FAMILY:
+            if attribution.family in UNRESOLVED_AUTHOR_FAMILIES or not attribution.author_models:
                 raise argparse.ArgumentTypeError(f"{error} Unresolved in {repository}.")
     except (FleetRepoError, MachineryConfigError, OSError, RecordError) as exc:
         raise argparse.ArgumentTypeError(f"{error} {exc}") from exc
@@ -3216,6 +3256,7 @@ class Cut:
                 f"RELEASE_REVIEW_DRAFT_REFUSED: PR {repository}#{pr_number} is still a draft; mark it ready first"
             )
         head_sha = str(pr.get("headRefOid") or "").strip().lower()
+        base_ref_oid = str(pr.get("baseRefOid") or "").strip().lower()
         raw_branch = str(pr.get("headRefName") or "").strip()
         raw_base_branch = str(pr.get("baseRefName") or "").strip()
         title = str(pr.get("title") or f"PR #{pr_number}").strip()
@@ -3288,6 +3329,11 @@ class Cut:
             resolved_task_root = task_root or tasks_dir()
         except (OSError, RuntimeError, ValueError) as exc:
             raise CutError(f"RELEASE_REVIEW_STATE_REFUSED: {exc}") from None
+        x_agent_model = (
+            _resolve_x_agent_model(self.x_agent, repository=repository, task_root=resolved_task_root)
+            if self.x_agent
+            else None
+        )
         existing, prior_attempts = _existing_head_review(
             resolved_task_root,
             repository=repository,
@@ -3297,12 +3343,13 @@ class Cut:
             review_profile=review_profile,
             risk=risk,
             tier=tier,
+            author_model=x_agent_model,
             comments=verdict_comments,
             login=verdict_login,
         )
         if existing is not None:
             status, existing_task, existing_nonce, existing_agent, existing_model, existing_family = existing
-            return ReleasePrReviewOutcome(
+            existing_outcome = ReleasePrReviewOutcome(
                 repository=repository, fleet_repo=fleet_repo, pr=pr_number, kind=resolved_kind,
                 branch=branch, head=head_sha, base=base_branch, tier=tier, risk=risk,
                 review_profile=review_profile, decision_owner=decision_owner,
@@ -3311,6 +3358,22 @@ class Cut:
                 reviewer_agent=existing_agent, reviewer_model=existing_model,
                 reviewer_family=existing_family,
             )
+            if not self.x_agent:
+                return existing_outcome
+            local_base = _local_merge_base(repo_root, base_ref_oid, head_sha)
+            if local_base is not None:
+                _resolve_pr_author_model(
+                    x_agent=self.x_agent,
+                    repository=repository,
+                    repo_root=repo_root,
+                    base_branch=base_branch,
+                    base_sha=local_base,
+                    head_sha=head_sha,
+                    task_root=resolved_task_root,
+                )
+                return existing_outcome
+        else:
+            existing_outcome = None
 
         review_dir = self.work / "release-reviews"
         review_dir.mkdir(parents=True, exist_ok=True)
@@ -3355,12 +3418,24 @@ class Cut:
         raw_paths = target_data.get("changed_paths")
         changed_paths = [str(p) for p in raw_paths] if isinstance(raw_paths, list) else []
 
-        # Refresh the base for budget-check after target validates the checkout's origin.
+        # Refresh the base for budget-check and branch authorship checks after target validates origin.
         self.git(
             repo_root, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin",
             f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}",
             timeout=120,
         )
+
+        author_model = _resolve_pr_author_model(
+            x_agent=self.x_agent or None,
+            repository=repository,
+            repo_root=repo_root,
+            base_branch=base_branch,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            task_root=resolved_task_root,
+        )
+        if existing_outcome is not None:
+            return existing_outcome
 
         budget_argv, budget_env = self._module_invocation(
             "lu_machinery.review.record_cf_verdict",
@@ -3387,16 +3462,6 @@ class Cut:
         budget_cap = budget_data.get("budget")
         budget = budget_cap if type(budget_cap) is int and budget_cap > 0 else 3
         final_round = bool(budget_data.get("final_round", False))
-
-        author_model = _resolve_pr_author_model(
-            x_agent=self.x_agent or None,
-            repository=repository,
-            repo_root=repo_root,
-            base_branch=base_branch,
-            base_sha=base_sha,
-            head_sha=head_sha,
-            task_root=resolved_task_root,
-        )
 
         from lu_machinery.review.record_cf_verdict import RecordError, _inherited_security_reviews
         from lu_machinery.review.review_lineage import LineageRefused
@@ -3429,15 +3494,14 @@ class Cut:
             "--review-profile", review_profile,
             "--domain", review_profile,
             "--risk", dispatch_risk,
+            "--task-root", resolved_task_root,
         ]
-        if task_root is not None:
-            resolver_args.extend(["--task-root", resolved_task_root])
         resolver_argv, resolver_env = self._module_invocation(
             "lu_machinery.review.closeout_cli", *resolver_args,
         )
         resolver_proc = self.run(
             resolver_argv,
-            cwd=self.primary,
+            cwd=repo_root,
             env=resolver_env,
             timeout=120,
             check=False,
@@ -3452,10 +3516,12 @@ class Cut:
             or resolved.get("fail_closed_reason")
             or not isinstance(resolved.get("selected"), dict)
         ):
+            reason_code = _opt_str(resolved.get("reason_code")) if isinstance(resolved, dict) else None
             reason_text = (
                 resolved.get("fail_closed_reason") if isinstance(resolved, dict) else None
             ) or (resolver_proc.stderr or resolver_proc.stdout).strip()[:200]
-            raise CutError(f"RELEASE_REVIEW_RESOLVER_REFUSED: {reason_text}")
+            code_prefix = f"{reason_code}: " if reason_code and reason_code not in str(reason_text) else ""
+            raise CutError(f"RELEASE_REVIEW_RESOLVER_REFUSED: {code_prefix}{reason_text}")
         selected = resolved["selected"]
         reviewer_flags = _parse_reviewer_invocation(str(selected.get("invocation") or ""))
         raw_resolved_risk = _opt_str(resolved.get("resolved_risk"))
@@ -3723,8 +3789,9 @@ class Cut:
         self.fetch_public_main(clone, self.machinery_remote)
         self.git(clone, "switch", "--quiet", "-c", branch, "refs/remotes/origin/main")
         changelog = clone / "CHANGELOG.md"
+        today = utc_date()
         updated_changelog, post_fold = _record_changelog_with_fold(
-            changelog.read_text(encoding="utf-8"), version=self.version, previous=self.previous, date=utc_date(),
+            changelog.read_text(encoding="utf-8"), version=self.version, previous=self.previous, date=today,
             notes=section, repo=self.machinery_repo, yanked=yanked, since=self.baseline,
         )
         changelog.write_text(updated_changelog, encoding="utf-8")
@@ -3741,14 +3808,21 @@ class Cut:
             current = pin.read_text(encoding="utf-8")
             original = self.git(clone, "show", f"{self.head}:{pin_name}")
             if current.strip() == original:
-                updated, count = re.subn(r"(?m)^commit [a-f0-9]{40}$", f"commit {product_commit}", current)
-                if count != 1:
-                    raise CutError(f"{pin_name} must contain exactly one full commit pin")
-                pin.write_text(updated, encoding="utf-8")
-                version_files.append(pin_name)
-                post_text += (
-                    f"\nPins product main at `{product_commit}`, the base of the adoption commit tested by the cut.\n"
+                updated = update_product_consumer_pin(
+                    current,
+                    product_commit=product_commit,
+                    date=today,
+                    version=self.version,
+                    product_repo=self.product_repo,
+                    adopt_pr=self.adopt_pr,
                 )
+                if updated != current:
+                    pin.write_text(updated, encoding="utf-8")
+                    version_files.append(pin_name)
+                    adopt_note = f" (adoption PR {self.product_repo}#{self.adopt_pr})" if self.adopt_pr is not None else ""
+                    post_text += (
+                        f"\nPins product main at `{product_commit}`, the base of the adoption commit tested by the cut{adopt_note}.\n"
+                    )
             else:
                 self.say("product consumer pin changed on machinery main during the cut; retaining the reviewed pin")
         if (clone / "uv.lock").is_file():
@@ -3806,6 +3880,57 @@ class Cut:
 def sha256(path: Path) -> str:
     with path.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def update_product_consumer_pin(
+    text: str,
+    *,
+    product_commit: str,
+    date: str,
+    version: str,
+    product_repo: str,
+    adopt_pr: int | None = None,
+) -> str:
+    """Advance the operative ``commit`` pin and refresh its dated ``# Pinned`` provenance block.
+
+    Replaces any contiguous ``# Pinned`` comment paragraph immediately preceding the single
+    ``commit <40-hex>`` line with one dated line derived from the cut's verified inputs, and
+    preserves general header comments and all ``test`` lines unchanged.
+    """
+    pin_name = ".github/workflows/product-consumer.pin"
+    if not _SHA40.fullmatch(product_commit):
+        raise CutError(f"{pin_name} requires a full 40-char commit SHA, got {product_commit!r}")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        raise CutError(f"{pin_name} date must be YYYY-MM-DD, got {date!r}")
+    if not _VERSION.fullmatch(version):
+        raise CutError(f"{pin_name} release version is invalid: {version!r}")
+    if not product_repo.strip() or any(ch in product_repo for ch in ("\n", "\r")):
+        raise CutError(f"{pin_name} product repository must be a single non-empty line, got {product_repo!r}")
+    if adopt_pr is not None and (type(adopt_pr) is not int or adopt_pr <= 0):
+        raise CutError(f"{pin_name} adoption PR number must be a positive integer, got {adopt_pr!r}")
+    source_ref = f"{product_repo}#{adopt_pr}" if adopt_pr is not None else product_repo
+    provenance = f"# Pinned {date} by release cut v{version} (verified product base for {source_ref})."
+    has_trailing_newline = text.endswith("\n")
+    lines = text.splitlines()
+    commit_indices = [idx for idx, line in enumerate(lines) if re.fullmatch(r"commit [a-f0-9]{40}", line)]
+    if len(commit_indices) != 1:
+        raise CutError(f"{pin_name} must contain exactly one full commit pin")
+    commit_idx = commit_indices[0]
+    if lines[commit_idx] == f"commit {product_commit}":
+        return text
+    para_start = commit_idx
+    while para_start > 0:
+        prev = lines[para_start - 1]
+        if not prev.startswith("#") or prev.rstrip() == "#":
+            break
+        para_start -= 1
+    pinned_idx = next(
+        (idx for idx in range(para_start, commit_idx) if lines[idx].startswith("# Pinned")),
+        None,
+    )
+    replace_start = pinned_idx if pinned_idx is not None else commit_idx
+    updated_lines = [*lines[:replace_start], provenance, f"commit {product_commit}", *lines[commit_idx + 1:]]
+    return "\n".join(updated_lines) + ("\n" if has_trailing_newline else "")
 
 
 def utc_date() -> str:
