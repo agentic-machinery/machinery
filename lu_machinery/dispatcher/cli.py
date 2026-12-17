@@ -222,6 +222,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     # Absent unless given (SUPPRESS), so every other dispatch's advisory binding stays unchanged.
     dispatch.add_argument(
+        "--rules", choices=("short",), default=argparse.SUPPRESS,
+        help="Opt in to the short trial for native Codex gpt-6.3-astra workspace-write only. "
+             "Use --research-role author --research-task-family code and literal --owned-path source files. "
+             "Default: normal core or content rules.",
+    )
+    dispatch.add_argument(
         "--stream", metavar="STREAM", default=argparse.SUPPRESS,
         help="Canonical stream whose Monitor lease an orchestrator turn claims, e.g. epic:1122; refused while any "
              "active lease (a turn's or a legacy driver's, expired or not) holds it; needs --mode orchestrator "
@@ -832,6 +838,7 @@ def _dispatch(args) -> int:
     from lu_machinery.dispatcher.store import RefusalError, RefusalReason
     from lu_machinery.dispatcher.types import StartRefusal, TaskSpec
     from lu_machinery.dispatcher.watchdog import deadlines
+    from lu_machinery.lib import rules_core
     from lu_machinery.review.language_lane import is_ukrainian_review
     from lu_machinery.telemetry import emit
 
@@ -843,6 +850,17 @@ def _dispatch(args) -> int:
     with record_refusal(args, aliases_map.get(args.agent, args.agent), StartRefusal.ELIGIBILITY):
         emit.join_inbound_trace(trace, os.environ)
     refusal_context.update(trace)
+    short = getattr(args, "rules", None) == "short"
+    if short:
+        from lu_machinery.dispatcher import runtime_context
+
+        with record_refusal(args, aliases_map.get(args.agent, args.agent), StartRefusal.BOUNDARY):
+            args.rules_sha256 = rules_core.SHORT_SHA256
+            runtime_context.short_rules_block(args.agent, args.model, args.mode, args.provider, vars(args), args.owned_path)
+            if args.research_owned_path:
+                runtime_context.check_short_scope(args.research_owned_path)
+                if set(args.research_owned_path) - set(args.owned_path):
+                    raise RefusalError(RefusalReason.SHORT_SCOPE, "short_rules_scope: uncovered research paths")
     # An orchestrator turn runs as a workspace-write task whose record names its stream; every check
     # treats it as a write task, and its own rules key on that record field (DRIVERS-1122).
     orchestrator_requested = args.mode == "orchestrator"
@@ -889,13 +907,11 @@ def _dispatch(args) -> int:
         raise ValueError("brief_text_invalid: prompt must be UTF-8") from None
     # Every worker and review seat needs the rules core: without it nothing is dispatched, and this
     # runs before any check, worktree or task record.
-    from lu_machinery.lib import rules_core
-
     agent = aliases_map.get(args.agent, args.agent)
     with record_refusal(args, agent, StartRefusal.SETUP):
         try:
-            seat = rules_core.require_core()
-            if agent == "codex":
+            seat = "short" if short else rules_core.require_core()
+            if agent == "codex" and not short:
                 from lu_machinery.dispatcher import runtime_context
 
                 runtime_context.check_codex_core_arg_length(seat)
@@ -991,12 +1007,16 @@ def _dispatch(args) -> int:
     planned_write = None
     target = None
     publish_remote = None
-    if report.structured_write and args.owned_path and not args.print_advisory_binding:
+    if (report.structured_write or short) and args.owned_path and not args.print_advisory_binding:
         target = git.resolve_repo(args.repo)
         repo, info = target
         planned_write, publish_remote = _write_plan(args, repo, info, agent, task_id)
-        brief_gate.check_scope(report, args, repo, planned_write[2])
-        for output in scope.with_generated_outputs(args.owned_path, info.get("key"))[1]:
+        with record_refusal(args, agent, StartRefusal.BOUNDARY) if short else contextlib.nullcontext():
+            brief_gate.check_scope(report, args, repo, planned_write[2])
+            expanded, companions = scope.with_generated_outputs(args.owned_path, info.get("key"))
+            if short and companions:
+                runtime_context.check_short_scope(expanded)
+        for output in companions:
             report.refuse("brief_scope_incomplete", f"missing --owned-path {output}")
         if args.pr is not None and args.branch:
             from lu_machinery.review.record_cf_verdict import RecordError, _pr
@@ -1131,6 +1151,8 @@ def _dispatch(args) -> int:
     @functools.cache
     def launch_bindings() -> dict[str, str]:
         bindings: dict[str, str] = {}
+        if short:
+            bindings["owned_path"] = json.dumps(args.owned_path)
         if bound_inputs:
             bindings["inputs"] = json.dumps(bound_inputs, separators=(",", ":"), sort_keys=True)
         review_findings_schema = False
@@ -1225,6 +1247,10 @@ def _dispatch(args) -> int:
     if args.allow_open_dependency and not args.task_card:
         raise ValueError("--allow-open-dependency requires --task-card")
     gate_fields: dict[str, object] = {"ticket": _dispatch_ticket(args.task_card, brief, github)}
+    if agent == "codex" and args.mode == "workspace-write":
+        gate_fields["rules_seat"] = seat
+        if short:
+            gate_fields["rules_sha256"] = rules_core.SHORT_SHA256
     # The server the task runs on: the placement decision, else main (placement off runs everything on main).
     gate_fields["server"] = placement_decision.server if placement_decision is not None else placement.MAIN
     if placement_decision is not None:
@@ -2203,7 +2229,11 @@ def main(
     argv=None, *, initialize_process: bool = False, refusal_out: list[DispatchRefusal] | None = None,
 ) -> int:
     """Run one dispatcher command; ``initialize_process`` is the executable entry's (``dispatch.py``)."""
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    words = sys.argv[1:] if argv is None else list(argv)
+    args = parser.parse_args(words)
+    if hasattr(args, "rules") and not any(word.partition("=")[0] == "--rules" for word in words):
+        parser.error("spell --rules short explicitly")
     # Loaded after parsing, so help and a usage error never pay for them, and before the ``try``, whose handlers name them.
     import json
     import subprocess

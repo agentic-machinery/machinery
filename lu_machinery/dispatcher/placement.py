@@ -76,7 +76,8 @@ PLACED_AGENTS = frozenset({"agy", "claude", "codex", "cursor", "grok", "opencode
 PLACED_WRITE_AGENTS = frozenset({"agy", "claude", "codex"})
 PLACED_MODES = ("read-only", "workspace-write")
 _SOURCES_OPTIONS = frozenset({"language_lane", "research_task_family", "research_track"})
-PLACED_OPTIONS = _SOURCES_OPTIONS | frozenset({
+_SHORT_OPTIONS = frozenset({"rules", "rules_sha256", "research_role"})
+PLACED_OPTIONS = _SOURCES_OPTIONS | _SHORT_OPTIONS | frozenset({
     "data_class", "max_budget_usd", "max_tokens", "pr", "require_review_verdict", "review_profile",
     "review_mode", "review_author_model", "risk", "placement_github_networks"})
 # Why an uncommitted run's imported delivery was never published, by the status it settled with.
@@ -902,7 +903,12 @@ def pack_launch(spec, record: Mapping[str, Any], staged: dict[str, bytes], budge
     request.update({name: record[name] for name in ("run_nonce", "hard_timeout", "silence_timeout", "initial_response_timeout")})
     options = {name: value for name, value in spec.options.items() if name in PLACED_OPTIONS}
     # Legacy peers enforce an exact option allowlist. Keep their wire format for ordinary work.
-    if not providers.is_ukrainian_content_task(options):
+    if "rules" in options or "rules_sha256" in options:
+        if spec.options.get("owned_path") != json.dumps(_owned_paths(record)):
+            raise PlacementError("short_rules_scope")
+    else:
+        options.pop("research_role", None)
+    if "rules" not in options and not providers.is_ukrainian_content_task(options):
         for key in _SOURCES_OPTIONS:
             options.pop(key, None)
     # The existing shared client runs on main. The peer receives the public egress policy data, not a login.
@@ -1022,6 +1028,18 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
     if (request["options"].get("data_class", "").startswith("private-")
             or request["provider"] == write_boundary.SAVANT_PROVIDER):
         raise PlacementError("placement_request_invalid", "provider input needs local handling")
+    if _SHORT_OPTIONS.intersection(request["options"]):
+        from lu_machinery.dispatcher import runtime_context
+        from lu_machinery.dispatcher.store import RefusalError
+
+        options = request["options"]
+        paths = _owned_paths(request)
+        try:
+            runtime_context.short_rules_block(request["agent"], request["model"], request["mode"],
+                                              request["provider"], options, paths)
+        except RefusalError as exc:
+            raise PlacementError(exc.refusal_reason.value) from exc
+        options["owned_path"] = json.dumps(paths)
     return request
 
 

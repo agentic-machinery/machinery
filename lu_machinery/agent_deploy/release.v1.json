@@ -722,6 +722,11 @@
         ]
       }
     },
+    "rules/short-rules.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {}
+    },
     "rules/storage-topology.md": {
       "mode": 420,
       "owner": "fleet",

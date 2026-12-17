@@ -64,6 +64,9 @@ _SHELL = f"{_MACHINERY}/lib/{Path(__file__).stem}.sh"
 _ROUTER = f"{_MACHINERY}/api/rules_router.py"
 
 CORE_REL = f"{RULES_DIR_REL}/core.md"
+# A dispatch-only resource. Never register it in SEATS (launcher, environment and API).
+SHORT_REL = f"{RULES_DIR_REL}/short-rules.md"
+SHORT_SHA256 = "d8b15fb24ab8972419653cfeea348086f0024e1a0afef979940b07adabb3d4d8"
 CONTENT_ADDENDUM_REL = f"{RULES_DIR_REL}/core-curriculum.md"
 SEATS = ("core", "content")
 SEAT_ENV = "LU_RULES_SEAT"
@@ -225,9 +228,23 @@ def core_text(seat: str = "core", root: Path | None = None) -> str:
 
 def core_block(seat: str = "core", root: Path | None = None) -> str:
     """The core framed for injection into a prompt or system prompt."""
-    text = core_text(seat, root)
+    return _block(seat, core_text(seat, root))
+
+
+def _block(seat: str, text: str) -> str:
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
     return f'{BLOCK_OPEN} seat="{seat}" sha256="{digest}">\n{text}{BLOCK_CLOSE}'
+
+
+def dispatch_short_block() -> str:
+    """Verify the exact installed bytes before decoding, including the final newline."""
+    try:
+        raw = source_path(SHORT_REL).read_bytes()
+    except OSError as exc:
+        raise RulesCoreMissing(f"rules source unavailable: {SHORT_REL}") from exc
+    if hashlib.sha256(raw).hexdigest() != SHORT_SHA256:
+        raise RulesCoreMissing(f"rules source digest mismatch: {SHORT_REL}")
+    return _block("short", raw.decode("utf-8"))
 
 
 def require_core(seat: str | None = None, root: Path | None = None) -> str:

@@ -238,6 +238,7 @@ def inspect(args: Namespace, brief: str, agent: str, record_path: Path, *,
             result.refuse("brief_delivery_missing", "a write to an existing PR needs its publish branch")
         if not (args.branch or full or any(fields.get("delivery", []))):
             result.refuse("brief_delivery_missing", "specify Delivery, Full-send, Full-stop or a publish branch")
+    if result.structured_write or getattr(args, "rules", None) == "short":
         _clauses(result)
     # Legacy single account failures retain their operational refusal audit record.
     if result.structured_write or result.refusals:
@@ -296,6 +297,12 @@ def check_scope(result: Result, args: Namespace, repo: Path, sha: str) -> None:
         result.refuse("brief_base_unreadable", "cannot inspect the planned Git tree")
         return
     modes = {row.split("\t", 1)[1]: row.split(" ", 1)[0] for row in rows.split("\0") if row}
+    if getattr(args, "rules", None) == "short":
+        # A literal ownership claim also covers descendants. Even a name ending in .py can be a tree.
+        from lu_machinery.dispatcher.store import RefusalError, RefusalReason
+
+        if paths != owned or any(modes.get(path) not in {None, "100644", "100755"} for path in owned):
+            raise RefusalError(RefusalReason.SHORT_SCOPE, "short_rules_scope: own each source file explicitly")
     for path in sorted(paths):
         if (modes.get(path) in {"120000", "160000"}
                 or any(modes.get(str(p), "040000") != "040000" for p in PurePosixPath(path).parents)):

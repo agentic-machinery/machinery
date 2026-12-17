@@ -112,6 +112,8 @@ result["shared_without_product"] = str(r.source_path("agents_extensions/shared")
 os.environ["LU_PRODUCT_ROOT"] = sys.argv[1]
 result["shared_with_product"] = str(r.source_path("agents_extensions/shared").resolve())
 result["core_with_product"] = r.core_text()
+result["short_block"] = r.dispatch_short_block()
+result["short_source"] = str(r.source_path(r.SHORT_REL).resolve())
 result["shell"] = str(__import__("pathlib").Path(r.__file__).with_suffix(".sh"))
 # The shell no-print guard runs from the release even though this product has no hooks copy.
 from lu_machinery.agent_runtime import secret_print_hook as guard
@@ -157,6 +159,13 @@ print(json.dumps(result))
     assert data["shared_with_product"] == data["shared_without_product"]
     assert Path(data["shared_without_product"]).is_relative_to(executable.parent.parent)
     assert data["core_with_product"] == core
+    short = Path(data["short_source"])
+    assert short.is_relative_to(executable.parent.parent)
+    digest = "d8b15fb24ab8972419653cfeea348086f0024e1a0afef979940b07adabb3d4d8"
+    assert hashlib.sha256(short.read_bytes()).hexdigest() == digest
+    assert data["short_block"] == f'<rules-core seat="short" sha256="{digest}">\n{short.read_text()}</rules-core>'
+    inventory = json.loads(machinery_path("agent_deploy/release.v1.json").read_text())
+    assert inventory["files"]["rules/short-rules.md"]["targets"] == {}
     assert not (product / SHARED / "hooks").exists()
     assert Path(data["guard"]).is_relative_to(executable.parent.parent)
     assert Path(data["guard"]).read_bytes() == (REPO / SHARED / "hooks/guard-secret-print.py").read_bytes()
