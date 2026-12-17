@@ -184,9 +184,22 @@ def _stored_inventory(ctx: MonitorContext, *, wake: bool = False) -> tuple[list[
     return ([r for r in inv["records"] if isinstance(r, dict)], not bool(inv.get("incomplete")), int(inv.get("unreadable") or 0)) if isinstance(inv, dict) and isinstance(inv.get("records"), list) else (None, False, 0)
 
 
-def _stored_task_lookup(ctx: MonitorContext, task_id: str, nonce: str | None = None) -> dict[str, Any] | None:
+def _stored_task_candidates(ctx: MonitorContext, task_id: str, nonce: str | None = None) -> list[dict[str, Any]]:
     act = active_snapshot(ctx).read_stored()
-    return next((r for src in ((act[0]["coordinator_active"] if act and isinstance(act[0], dict) and isinstance(act[0].get("coordinator_active"), list) else ()), _stored_inventory(ctx)[0] or ()) for r in src if r.get("task_id") == task_id and (nonce is None or r.get("run_nonce") == nonce)), None)
+    sources = (act[0]["coordinator_active"] if act and isinstance(act[0], dict) and isinstance(act[0].get("coordinator_active"), list) else (), _stored_inventory(ctx)[0] or ())
+    return [r for src in sources for r in src if r.get("task_id") == task_id and (nonce is None or r.get("run_nonce") == nonce)]
+
+
+def _stored_task_lookup(ctx: MonitorContext, task_id: str, nonce: str | None = None) -> dict[str, Any] | None:
+    return next(iter(_stored_task_candidates(ctx, task_id, nonce)), None)
+
+
+def _pr_matches_task(task: Mapping[str, Any], dk: tuple[str, int], hb: object) -> bool:
+    repo = _authoritative_task_repository(dict(task))
+    return (task.get("mode") != "read-only" and not review_typed(dict(task))
+            and (repo is None or repo.lower() == dk[0])
+            and (dk in {k for k, _ in _delivery_pr_keys(task)}
+                 or (repo is not None and repo.lower() == dk[0] and isinstance(hb, str) and bool(hb) and hb in {task.get("publish_branch"), task.get("worktree_branch")})))
 
 
 def _turn_for_lease(ctx: MonitorContext, stream: str, lease: dict[str, Any]) -> dict[str, Any] | None:
@@ -242,13 +255,17 @@ def _coordinator_links(ctx: MonitorContext) -> tuple[dict[str, str], list[tuple[
             if not isinstance(task_id, str) or not pr.get("url") or type(pr.get("number")) is not int:
                 complete = False
                 continue
+            hb, dk = pr.get("head_branch") or pr.get("headRefName") or pr.get("_head_branch"), (slug.lower(), pr["number"])
             try:
-                task = _stored_task_lookup(ctx, task_id) or task_store.read(task_id, missing_ok=True, tasks_root=ctx.roots.resolved_tasks_dir)
+                cands = _stored_task_candidates(ctx, task_id)
+                task = next((c for c in cands if _pr_matches_task(c, dk, hb)), None) or task_store.read(task_id, missing_ok=True, tasks_root=ctx.roots.resolved_tasks_dir) or (cands[0] if cands else None)
             except (OSError, ValueError):
                 complete = False
                 continue
             if task and task.get("task_id") == task_id:
-                prs.append((task, {"name": f"PR #{pr['number']}", "url": pr["url"], "head_branch": pr.get("head_branch") or pr.get("headRefName") or pr.get("_head_branch"), "_dedupe": (slug.lower(), pr["number"])}))
+                prs.append((task, {"name": f"PR #{pr['number']}", "url": pr["url"], "head_branch": hb, "_dedupe": dk}))
+            else:
+                complete = False
     return confirmed, prs, complete and seen == expected
 
 
@@ -358,15 +375,16 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
     by_identity = {(tid, n): r for src in (history_records or (), (tasks or {}).values()) for r in src if isinstance(tid := r.get("task_id"), str) and tid and isinstance(n := r.get("run_nonce"), str) and n} if owner_view else {}
     slugs, owner_waits, ambig_live, ambig_24h = {s.lower() for s in repos.values()}, (stored_owner_waits(ctx) if owner_view else None), 0, 0
     malformed_turns = sum(1 for r in (history_records or ()) if not isinstance(r.get("status"), str) or not r.get("status")) if owner_view else 0
-    turns_by_stream, live_by_turn, settled_by_stream, delivery_by_stream, open_prs_by_stream = (defaultdict(list) for _ in range(5))
+    turns_by_stream, live_by_stream, settled_by_stream, delivery_by_stream, open_prs_by_stream = (defaultdict(list) for _ in range(5))
+    pr_join_complete = True
     if owner_view:
         for rec in (tasks or {}).values():
             if rec.get("liveness") != "dead" and "orchestrator" not in rec:
-                kind, _, tkey, depth = _resolve_owner(rec, by_identity, ctx=ctx)
+                kind, o_stream, _, depth = _resolve_owner(rec, by_identity, ctx=ctx)
                 ambig_live += kind == "unknown"
-                if tkey:
-                    live_by_turn[tkey].append((rec, depth))
-        for rec in by_identity.values():
+                if o_stream:
+                    live_by_stream[o_stream].append((rec, depth))
+        for rec in list(by_identity.values()):
             if "orchestrator" in rec:
                 try:
                     if (ts_id := orchestrator_stream(rec)):
@@ -384,8 +402,16 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
                     delivery_by_stream[o_stream].append((rec, fin))
         for pr_task, pr_link in open_prs:
             dk, hb = pr_link.get("_dedupe"), pr_link.get("head_branch")
-            if (dk is None or (pr_task.get("mode") != "read-only" and not review_typed(dict(pr_task)) and (dk in {k for k, _ in _delivery_pr_keys(pr_task)} or (isinstance(hb, str) and hb and hb in {pr_task.get("publish_branch"), pr_task.get("worktree_branch")})))) and (o_stream := _resolve_owner(pr_task, by_identity, ctx=ctx)[1]):
+            if dk is not None and (pr_task.get("mode") == "read-only" or review_typed(dict(pr_task))):
+                continue
+            if dk is not None and not _pr_matches_task(pr_task, dk, hb):
+                pr_join_complete = False
+                continue
+            kind, o_stream, _, _ = _resolve_owner(pr_task, by_identity, ctx=ctx)
+            if o_stream:
                 open_prs_by_stream[o_stream].append(pr_link)
+            elif kind == "unknown":
+                pr_join_complete = False
 
     rows = []
     details, raw_aliases = {}, []
@@ -444,19 +470,20 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
         coord_id, cur_key = ("cto" if anchor is None else anchor), ((turn["task_id"], turn["run_nonce"]) if turn else None)
         has_succ = bool(turn and stream and any((t.get("task_id"), t.get("run_nonce")) != cur_key and (panel_values.parse_iso_datetime(t.get("started_at")) or epoch_min) > (panel_values.parse_iso_datetime(turn.get("started_at")) or epoch_min) for t in turns_by_stream.get(stream, ()))) or lease.get("session_state") == "rolling"
         roster_state = "unreadable" if leases is None or tasks is None or state == "unknown" else "assigned" if state in {"running", "waiting"} else "succeeded_by" if has_succ else "ended" if (state == "finished" or turn is not None or lease.get("state") in {"released", "expired"}) else "resting"
+        stream_workers = [] if cto else [item for sid in spec["stream_ids"] if sid for item in live_by_stream.get(sid, ())]
         worker_rows = [
             {"agent": panel_values.choice(w.get("agent"), panel_values.AGENTS), "state": w.get("status"), "liveness": panel_values.choice(w.get("liveness"), {"alive", "dead", "unknown"}, "unknown"), "job": f"{role} ({tkt})" if tkt else role, "model": panel_values.model(w.get("resolved_model") or w.get("observed_model") or w.get("model")), "ticket": tkt, "role": role, "depth": depth, "running_s": round((now - sd).total_seconds(), 1) if (sd := panel_values.parse_iso_datetime(w.get("started_at"))) and sd <= now else None}
-            for w, depth in (live_by_turn.get(cur_key, []) if cur_key else [])
+            for w, depth in stream_workers
             for tkt in (_public_check(w, slugs)[1],)
             for role in ("reviewer" if review_typed(dict(w)) else panel_values.choice(w.get("research_role"), _WORKER_ROLES) or ("worker" if isinstance(w.get("mode"), str) and w.get("mode") in WRITE_CAPABLE_MODES else "read_only" if w.get("mode") == "read-only" else "unknown"),)
         ]
         pr_links = list({item.get("_dedupe") or item.get("url"): {"name": item["name"], "url": item["url"]} for item in ([] if cto else [i for sid in spec["stream_ids"] if sid for i in open_prs_by_stream.get(sid, ())])}.values())
-        pr_complete, hist_avail = pr_read_complete and (bool(turn or cto) or (history_records is not None and history_complete)), history_records is not None
+        pr_complete, hist_avail = pr_read_complete and pr_join_complete and not cto and (bool(turn) or (history_records is not None and history_complete)), history_records is not None
         hist_complete, fin_cnt, fail_cnt = hist_avail and history_complete and not (history_unreadable or malformed_turns or ambig_24h), 0, 0
         merged_map: dict[tuple[str, int], dict[str, Any] | None] = {}
         unv_prs: set[tuple[str, int]] = set()
-        if hist_avail:
-            for rec, fin in ([] if cto else [e for sid in spec["stream_ids"] if sid for e in delivery_by_stream.get(sid, ())]):
+        if hist_avail and not cto:
+            for rec, fin in [e for sid in spec["stream_ids"] if sid for e in delivery_by_stream.get(sid, ())]:
                 pub_rec = _public_check(rec, slugs)[0]
                 for pr_key, sl_full in _delivery_pr_keys(rec):
                     if pr_key not in merged_map:
@@ -465,11 +492,11 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
                             unv_prs.add(pr_key)
                         elif m_dt is not None and cutoff_24h <= m_dt <= now:
                             merged_map[pr_key] = {"name": f"PR #{pr_key[1]}", "url": f"https://github.com/{sl_full}/pull/{pr_key[1]}", "merged_at": panel_values.isoformat_z(m_dt)} if (pub_rec and pr_key[0] in slugs) else None
-            for rec in ([] if cto else [e for sid in spec["stream_ids"] if sid for e in settled_by_stream.get(sid, ())]):
+            for rec in [e for sid in spec["stream_ids"] if sid for e in settled_by_stream.get(sid, ())]:
                 if isinstance(st := rec.get("status"), str) and st in ("done", *_FAILED_JOB_STATUSES):
                     fin_cnt, fail_cnt = fin_cnt + (st == "done"), fail_cnt + (st != "done")
         res_comp = hist_complete and not unv_prs
-        results_24h = {"status": "ok" if res_comp else "partial", "complete": res_comp, "finished_jobs": fin_cnt, "failed_jobs": fail_cnt, "merged_prs_count": len(merged_map), "merged_prs": [v for v in merged_map.values() if v], "unverifiable_merged_prs": len(unv_prs)} if hist_avail else dict(unknown_res)
+        results_24h = {"status": "ok" if res_comp else "partial", "complete": res_comp, "finished_jobs": fin_cnt, "failed_jobs": fail_cnt, "merged_prs_count": len(merged_map), "merged_prs": [v for v in merged_map.values() if v], "unverifiable_merged_prs": len(unv_prs)} if (hist_avail and not cto) else dict(unknown_res)
         repository = spec.get("repository")
         public_repo = repos.get(repository) if isinstance(repository, str) else None
         milestone_stream = spec.get("milestone_stream", anchor)
@@ -481,7 +508,7 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
             low = wt.casefold()
             waits.append({"on": "cto" if re.search(r"\bcto\b", low) else "owner" if re.search(r"\b(owner|operator|user|human|approval|decision)\b", low) else "check" if re.search(r"\b(ci|check|checks|test|tests|review|queue|merge)\b", low) else "other_work" if re.search(r"\b(worker|stream|pr|build|dependency|task|upstream|other)\b", low) else "unknown", "since": at if at and at != "unknown" else None, "source": "report", "summary": wt})
         waits_state = ("waiting" if (cto or at != "unknown") and waits_avail else "partial") if waits else ("none" if (cto or at != "unknown") and waits_avail else "unknown")
-        m_url, t_tkt, w_vis = (f"https://github.com/{public_repo}/issues/{milestone_stream[5:]}" if public_repo and milestone_stream else None), (_public_check(turn, slugs)[1] if turn else None), tasks is not None and (turn is not None or cto)
+        m_url, t_tkt, w_vis = (f"https://github.com/{public_repo}/issues/{milestone_stream[5:]}" if public_repo and milestone_stream else None), (_public_check(turn, slugs)[1] if turn else None), tasks is not None and not cto and (turn is not None or bool(stream_workers))
         rows.append(row := {
             "name": spec["name"],
             "coordinator": panel_values.choice(lease.get("holder_agent"), panel_values.AGENTS) if live or turn else None,

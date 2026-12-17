@@ -747,7 +747,7 @@ def _collect_coordinator_inventory(ctx: MonitorContext | None, *, _catalog: Call
     tasks_dir, cutoff, repos = _tasks_dir(ctx), time.time() - 48 * 3600.0, (_catalog() if _catalog is not None else _fleet_catalog())
     records: list[dict[str, Any]] = []
     errs: list[Any] = []
-    items: list[tuple[Any, float]] = []
+    items: list[tuple[Any, float, bool]] = []
     incomplete, available = False, True
     if (batch := collector_task_batch(tasks_dir)) is not None:
         dirs = batch.directories()
@@ -755,17 +755,19 @@ def _collect_coordinator_inventory(ctx: MonitorContext | None, *, _catalog: Call
         for directory, listing in dirs.items():
             incomplete |= directory in listing.failures
             errs.extend(listing.failures)
-            items.extend((v.data, v.info.st_mtime) for v in listing.files.values())
+            items.extend((v.data, v.info.st_mtime, directory == tasks_dir) for v in listing.files.values())
     elif tasks_dir.is_dir() and os.access(tasks_dir, os.R_OK | os.X_OK):
         for path, listed in iter_task_record_stats(tasks_dir, include_archive=True, on_error=lambda _p, _e: errs.append(1)):
             try:
-                if path.parent == tasks_dir or (mt := (listed or path.stat()).st_mtime) >= cutoff:
-                    items.append((_read_task_state(str(path), tasks_dir=tasks_dir, raise_read_errors=True, retain=False), (listed or path.stat()).st_mtime))
+                mt = (listed or path.stat()).st_mtime
+                if path.parent == tasks_dir or mt >= cutoff:
+                    items.append((_read_task_state(str(path), tasks_dir=tasks_dir, raise_read_errors=True, retain=False), mt, path.parent == tasks_dir))
             except (OSError, ValueError):
                 errs.append(1)
     else:
         available = False
-    for data, mt in items:
+    items.sort(key=lambda it: (not it[2], -it[1]))
+    for data, mt, _ in items:
         if isinstance(data, str) or (isinstance(data, dict) and (not isinstance(raw_st := data.get("status"), str) or not raw_st)):
             incomplete = True
             errs.append(data if isinstance(data, str) else "invalid_status")

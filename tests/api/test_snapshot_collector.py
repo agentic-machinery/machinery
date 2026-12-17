@@ -2179,6 +2179,29 @@ def test_collector_end_to_end_serves_coordinator_delivery_projection_writer_attr
             assert r_roster2.json()["attribution_summary"]["unreadable_tasks"] >= 2
             assert r_detail2.json()["attribution_summary"]["complete"] is False
             assert r_detail2.json()["coordinator"]["workers_complete"] is False
+
+            # B03-PUBLIC-OUTAGE-REPLAY: a lease-store failure must overwrite the prior good public snapshot
+            # with an unavailable fail-closed snapshot instead of replaying stale fresh "live" rows.
+            def _lease_outage(_c: object) -> object:
+                raise FileNotFoundError("lease db unavailable")
+
+            monkeypatch.setattr(session_streams_router, "_store", _lease_outage)
+            outage_results = asyncio.run(collector.run_once())
+            assert outage_results["coordinators:public"] is False
+            r_pub_outage = public.get("/api/session-streams/v1/coordinators")
+            assert r_pub_outage.status_code == 200
+            assert r_pub_outage.headers.get("X-Snapshot-Source") == "store"
+            assert r_pub_outage.headers.get("X-Snapshot-State") == "unavailable"
+            assert r_pub_outage.headers.get("X-Snapshot-Age-S") == "unknown"
+            assert r_pub_outage.json()["coordinators"] == []
+
+            # Recovery restores fresh public liveness on the next collection pass.
+            monkeypatch.setattr(session_streams_router, "_store", lambda _c: SimpleNamespace(list_remote_projections=lambda: leases))
+            assert asyncio.run(collector.run_once()) == {s.key: True for s in specs}
+            r_pub_recovered = public.get("/api/session-streams/v1/coordinators")
+            assert r_pub_recovered.status_code == 200
+            assert r_pub_recovered.headers.get("X-Snapshot-State") == "fresh"
+            assert r_pub_recovered.json()["coordinators"] == [{"name": "CTO", "state": "resting"}, {"name": "StreamOne", "state": "live"}]
     finally:
         collector.close()
     state_helpers.cache_invalidate()

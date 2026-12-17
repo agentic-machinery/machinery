@@ -704,3 +704,87 @@ def test_r1_same_stream_succession_and_unknown_worker_liveness(monkeypatch, tmp_
     leases[0]["state"] = leases[1]["state"] = "released"
     row_done = next(r for r in local.get("/api/session-streams/v1/coordinators").json()["coordinators"] if r["id"] == "epic:1")
     assert row_done["roster_state"] == "ended"
+
+
+def test_r2_parent_recovery_succession_team_reused_pr_id_and_cto_unknown(monkeypatch, tmp_path: Path) -> None:
+    """Defect class: B01-LINEAGE-ITERATION / B01-SUCCESSION-TEAM / B01-OPEN-PR-REUSED-ID / CTO-UNKNOWN — dict-mutation crash on out-of-window parent recovery, dropped predecessor nested reviewer, retried task_id PR mismatch, or fabricated CTO zero-completeness."""
+    now = datetime.now(UTC).replace(microsecond=0)
+    t_old = (now - timedelta(hours=60)).isoformat().replace("+00:00", "Z")
+    t_prev = (now - timedelta(hours=3)).isoformat().replace("+00:00", "Z")
+    t_curr = (now - timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+    expires = (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    pub_repo = "synth-org/synth-pub"
+    catalog = {"pub": FleetRepo("pub", pub_repo, "pub", "public-pub", visibility="public")}
+    specs = {
+        "epic:1": {"name": "StreamOne", "repository": "pub", "stream_ids": ["epic:1"], "silence_minutes": 60},
+        "epic:2": {"name": "StreamTwo", "repository": "pub", "stream_ids": ["epic:2"], "silence_minutes": 60},
+    }
+    t1a = {"task_id": "t1a", "run_nonce": "n1a", "orchestrator": {"stream": "epic:1"}, "status": "done", "started_at": t_old, "finished_at": t_prev, "repository": pub_repo}
+    t1b = {"task_id": "t1b", "run_nonce": "n1b", "orchestrator": {"stream": "epic:1"}, "status": "running", "started_at": t_curr, "repository": pub_repo, "liveness": "alive"}
+    t2 = {"task_id": "t2", "run_nonce": "n2", "orchestrator": {"stream": "epic:2"}, "status": "running", "started_at": t_curr, "repository": pub_repo, "liveness": "alive"}
+    # Parent settled >48h ago is absent from history_records and recovered via task_store.read during the by_identity loop.
+    aged_parent = {"task_id": "aged-parent", "run_nonce": "ap-1", "status": "done", "mode": "workspace-write", "started_at": t_old, "finished_at": t_old, "parent_task_id": "t1a", "parent_run_nonce": "n1a", "parent_stream": "epic:1", "repository": pub_repo}
+    recent_child = {"task_id": "recent-child", "run_nonce": "rc-1", "status": "done", "mode": "workspace-write", "started_at": t_curr, "finished_at": t_curr, "parent_task_id": "aged-parent", "parent_run_nonce": "ap-1", "parent_stream": "epic:1", "repository": pub_repo}
+    # Predecessor nested reviewer (depth 2 under settled aged_parent -> settled t1a) still running after succession to t1b.
+    pred_reviewer = {"task_id": "pred-rev", "run_nonce": "pr-1", "agent": "codex", "model": "gpt-6.2-sol", "mode": "read-only", "review_profile": "infra", "status": "running", "started_at": t_curr, "parent_task_id": "aged-parent", "parent_run_nonce": "ap-1", "parent_stream": "epic:1", "repository": pub_repo, "liveness": "alive"}
+    other_worker = {"task_id": "other-w", "run_nonce": "ow-1", "agent": "claude", "mode": "workspace-write", "status": "running", "started_at": t_curr, "parent_task_id": "t2", "parent_run_nonce": "n2", "parent_stream": "epic:2", "repository": pub_repo, "liveness": "alive"}
+    # Reused task_id: archived older attempt appears BEFORE canonical hot run in inventory.
+    retry_old = {"task_id": "reused-w", "run_nonce": "rw-old", "status": "failed", "mode": "workspace-write", "publish_branch": "agy/old-branch", "started_at": t_prev, "finished_at": t_prev, "parent_task_id": "t1a", "parent_run_nonce": "n1a", "parent_stream": "epic:1", "repository": pub_repo}
+    retry_hot = {"task_id": "reused-w", "run_nonce": "rw-new", "status": "done", "mode": "workspace-write", "publish_branch": "agy/new-branch", "started_at": t_curr, "finished_at": t_curr, "parent_task_id": "t1b", "parent_run_nonce": "n1b", "parent_stream": "epic:1", "repository": pub_repo}
+    disk_tasks = {("aged-parent", "ap-1"): aged_parent, ("reused-w", None): retry_hot}
+    leases = [
+        {"stream_id": "epic:99", "holder_harness": "native", "holder_agent": "claude", "expires_at": expires, "state": "active"},
+        {"stream_id": "epic:1", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "t1b", "holder_instance_id": "n1b", "expires_at": expires, "state": "active"},
+        {"stream_id": "epic:2", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "t2", "holder_instance_id": "n2", "expires_at": expires, "state": "active"},
+    ]
+    pr_payload = {"status": "ok", "repositories": [{"key": "pub", "repository": pub_repo, "private": False, "status": "ok", "pull_requests": [
+        {"number": 88, "state": "open", "task_reference": "reused-w", "url": f"https://github.com/{pub_repo}/pull/88", "_head_branch": "agy/new-branch"},
+    ]}]}
+
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(coordinators, "load_fleet_repos", lambda: catalog)
+    monkeypatch.setattr(coordinators, "confirmed_public_by_key", lambda _c: {("pub", pub_repo)})
+    monkeypatch.setattr(coordinators, "stored_pull_requests", lambda _c, schedule_refresh=False: (pr_payload, 2.0))
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: specs)
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_store", lambda _c: SimpleNamespace(list_remote_projections=lambda: leases))
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda _s, _c: {"cto": "epic:99"})
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda _c: {"availability": "available", "items": []})
+    monkeypatch.setattr(coordinators, "_last_report", lambda _c, _t, _n: (None, None))
+    monkeypatch.setattr(coordinators.task_store, "read", lambda tid, nonce=None, **kwargs: disk_tasks.get((tid, nonce)))
+    monkeypatch.setattr(coordinators, "active_snapshot", lambda _c: SimpleNamespace(read_stored=lambda wake=False: ({"live_by_repository": {pub_repo: 2}, "tasks": [], "coordinator_active": [t1b, t2, pred_reviewer, other_worker], "coordinator_incomplete": False, "coordinator_unreadable": 0}, 2.0)))
+    monkeypatch.setattr(coordinators, "recent_snapshot", lambda _c: SimpleNamespace(read_stored=lambda wake=False: ({"coordinator_inventory": {"records": [t1a, t1b, t2, recent_child, retry_old, retry_hot], "incomplete": False, "unreadable": 0}}, 2.0)))
+
+    local = TestClient(_client(ctx).app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    roster = local.get("/api/session-streams/v1/coordinators")
+    details_all = local.get("/api/session-streams/v1/coordinators?view=details")
+    detail1 = local.get("/api/session-streams/v1/coordinators/epic:1")
+    detail_cto = local.get("/api/session-streams/v1/coordinators/cto")
+    assert roster.status_code == details_all.status_code == detail1.status_code == detail_cto.status_code == 200
+
+    by_id = {row["id"]: row for row in roster.json()["coordinators"]}
+    s1 = by_id["epic:1"]
+    # B01-LINEAGE-ITERATION: out-of-window parent recovered without RuntimeError and attributed cleanly.
+    assert s1["results_24h"]["finished_jobs"] == 2 and s1["results_24h"]["failed_jobs"] == 1
+    assert details_all.json()["details"]["epic:1"]["coordinator"]["results_24h"] == s1["results_24h"]
+    # B01-SUCCESSION-TEAM: predecessor nested reviewer stays visible on same-stream successor, epic:2 worker excluded.
+    assert [(w["role"], w["depth"], w["agent"]) for w in s1["workers"]] == [("reviewer", 2, "codex")]
+    assert detail1.json()["team"] == s1["workers"] and s1["workers_complete"] is True
+    assert [(w["role"], w["depth"], w["agent"]) for w in by_id["epic:2"]["workers"]] == [("worker", 1, "claude")]
+    # B01-OPEN-PR-REUSED-ID: PR #88 joins canonical hot run despite archived older attempt listed first.
+    assert s1["pull_requests"] == [{"name": "PR #88", "url": f"https://github.com/{pub_repo}/pull/88"}]
+    assert s1["pull_requests_complete"] is True
+    # CTO unknown-custody row: never fabricates complete zero team/PRs/24h results.
+    cto = by_id["cto"]
+    assert cto["state"] == "running" and cto["workers"] is None and cto["workers_complete"] is False
+    assert cto["pull_requests"] is None and cto["pull_requests_complete"] is False
+    assert cto["results_24h"]["status"] == "unknown" and cto["results_24h"]["complete"] is False
+    assert detail_cto.json()["team"] is None and detail_cto.json()["history_24h"]["status"] == "unknown"
+
+    # Unverifiable non-review PR branch mismatch must mark pull_requests_complete False rather than silently dropping.
+    pr_payload["repositories"][0]["pull_requests"].append(
+        {"number": 89, "state": "open", "task_reference": "reused-w", "url": f"https://github.com/{pub_repo}/pull/89", "_head_branch": "agy/unrelated-branch"}
+    )
+    s1_mismatch = next(r for r in local.get("/api/session-streams/v1/coordinators").json()["coordinators"] if r["id"] == "epic:1")
+    assert s1_mismatch["pull_requests"] == [{"name": "PR #88", "url": f"https://github.com/{pub_repo}/pull/88"}]
+    assert s1_mismatch["pull_requests_complete"] is False

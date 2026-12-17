@@ -947,7 +947,7 @@ class SnapshotCollector:
                 self._in_flight.discard(spec.key)
                 return False
 
-            if unavailable and self.writer.has_good_snapshot(spec.key):
+            if unavailable and spec.key != "coordinators:public" and self.writer.has_good_snapshot(spec.key):
                 # Never overwrite a good snapshot with a transient failure; let it age honestly.
                 self._record_status_safe(
                     key=spec.key, attempt_at=started_epoch, state="error",
