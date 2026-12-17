@@ -30,17 +30,17 @@ link may show it. So search the whole tracker except dropped and finished loose 
 ```bash
 lu-driver-state list --all --json > '<folder>/all.json' && jq -r '.[] | select(.status != "dropped" and
   (.status != "done" or .parent_id or (.kind | test("order|goal")))) | .id' '<folder>/all.json' |
-  xargs -P 4 -I{} sh -c "lu-driver-state show {} > '<folder>/{}.item'" &&
-  grep -liE '<pr>|<issue>|<branch>|<task>|<subject>' '<folder>'/*.item
+  xargs -P 4 -I{} sh -c "lu-driver-state show {} > '<folder>/{}.json' && jq -r '.. | strings' '<folder>/{}.json' > '<folder>/{}.item'" &&
+  grep -liF -e '<pr>' -e '<issue>' -e '<branch>' -e '<task>' -e '<subject>' '<folder>'/*.item
 ```
 
-Open each hit and follow `parent_id` up to the order. Exit 1 means no hit; any other failure means you cannot tell.
+Open each hit and follow `parent_id` up to the order. Exit 1 means no hit. Any other failure proves nothing.
 
 - **Agents started it and no order covers it:** the CTO or the stream's coordinator closes it with one
   [comment](../pr-comments/SKILL.md) that gives the reason and the proof, and sends the CTO one line for the
   morning report. An issue goes to the CTO to close. A worker writes the verdict and closes nothing.
-- **An order covers it, or you cannot tell:** nobody drops it. List it as an open question for the operator, with
-  your recommendation, and write the four lines below.
+- **An order covers it, or you cannot tell** because the search failed or a search word is unknown: nobody drops
+  it. List it as an open question for the operator, with your recommendation, and write the four lines below.
 
 Whoever closes it also cleans up by recorded handle, never by pattern: the task ID, or the PID after reading its
 command line. A worktree or local branch goes only as `workflow.md` § Post-merge cleanup allows, once its content
