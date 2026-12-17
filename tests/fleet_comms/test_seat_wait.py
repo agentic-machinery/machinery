@@ -14,7 +14,7 @@ import pytest
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.config_layer.loader import CONFIG_DIR_ENV, ConfigOverrideError, load_config
 from lu_machinery.fleet_comms import cli, seat_wait
-from lu_machinery.fleet_comms.authority import AuthorityService, AuthorityServiceError
+from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.fleet_comms.seat_wait import (
     JournalRecord,
     JournalWriteError,
@@ -419,40 +419,181 @@ def test_urgent_mail_wakes_during_15s_delay_and_next_wait_finishes_ack(
     assert _delivery_row(plane, routine.delivery_ids[0])["state"] == "acknowledged"
 
 
-def test_early_ack_refusal_is_retried_without_dropping_delivery(
+def test_f1_worker_ending_between_two_waits_is_reported_on_next_wait(
     isolated_env: tuple[Path, Path, Path],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defect class: an early-ack refusal from AuthorityService crashes or drops a filed routine delivery."""
+    """Defect class: a second CTO worker ending while the seat handles the first wake is silently dropped (F1)."""
     plane, tasks, _ = isolated_env
-    _write_task(tasks, "turn-0aaa-words2", status="running", run_nonce="7" * 32, orchestrator_stream_id="epic:7994")
-    msg = _publish(plane, sender="turn-0aaa-words2", kind="status", body=_coord_report(need=""))
-    real_ack = AuthorityService.acknowledge_delivery
-    attempts = 0
-
-    def flaky_ack(self, *args, **kwargs):
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise AuthorityServiceError("ack_too_soon_within_15s")
-        return real_ack(self, *args, **kwargs)
-
-    monkeypatch.setattr(AuthorityService, "acknowledge_delivery", flaky_ack)
+    _write_task(tasks, "cto-a", status="running", run_nonce="a" * 32)
+    _write_task(tasks, "cto-b", status="running", run_nonce="b" * 32)
     clock = FakeClock()
-    payload, ok = run_seat_wait(
+
+    def end_a(seconds: float) -> None:
+        clock.sleep(seconds)
+        _write_task(tasks, "cto-a", status="done", run_nonce="a" * 32)
+
+    payload1, ok1 = run_seat_wait(
         recipient="claude-cto",
-        timeout=18.0,
+        timeout=30.0,
+        watch_cto_tasks=True,
         root=plane,
         tasks_dir=tasks,
-        journal_writer=lambda _r: 11,
+        clock=clock.monotonic,
+        sleep_fn=end_a,
+        utc_now=clock.utc_now,
+    )
+    assert ok1 is True
+    assert payload1["event"] == "workers"
+    assert payload1["workers"] == [{"run_nonce": "a" * 32, "status": "done", "task_id": "cto-a"}]
+
+    # While the seat handles cto-a (between waits), cto-b fails AND a brand-new cto-c starts and fails.
+    _write_task(tasks, "cto-b", status="failed", run_nonce="b" * 32)
+    _write_task(tasks, "cto-c", status="timeout", run_nonce="c" * 32)
+
+    payload2, ok2 = run_seat_wait(
+        recipient="claude-cto",
+        timeout=2700.0,
+        watch_cto_tasks=True,
+        root=plane,
+        tasks_dir=tasks,
+        clock=clock.monotonic,
+        sleep_fn=lambda _: pytest.fail("second wait must report already-ended workers immediately"),
+        utc_now=clock.utc_now,
+    )
+    assert ok2 is True
+    assert payload2["event"] == "workers"
+    assert payload2["workers"] == [
+        {"run_nonce": "b" * 32, "status": "failed", "task_id": "cto-b"},
+        {"run_nonce": "c" * 32, "status": "timeout", "task_id": "cto-c"},
+    ]
+
+    # Third wait does not re-report already-reported workers.
+    payload3, ok3 = run_seat_wait(
+        recipient="claude-cto",
+        timeout=0.0,
+        watch_cto_tasks=True,
+        root=plane,
+        tasks_dir=tasks,
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+        utc_now=clock.utc_now,
+    )
+    assert ok3 is True
+    assert payload3["event"] == "timeout"
+
+
+def test_f1_worker_ending_on_same_poll_as_mail_is_reported_on_next_wait(
+    isolated_env: tuple[Path, Path, Path],
+) -> None:
+    """Defect class: when mail and a worker failure occur in the same poll, the worker failure is lost (F1)."""
+    plane, tasks, _ = isolated_env
+    _write_task(tasks, "cto-w", status="running", run_nonce="d" * 32)
+    clock = FakeClock()
+    sent = []
+
+    def mail_and_fail(seconds: float) -> None:
+        clock.sleep(seconds)
+        if not sent:
+            sent.append(_publish(plane, sender="cto-w", body="question: Blocked on a gate."))
+            _write_task(tasks, "cto-w", status="failed", run_nonce="d" * 32)
+
+    payload1, ok1 = run_seat_wait(
+        recipient="claude-cto",
+        timeout=30.0,
+        watch_cto_tasks=True,
+        root=plane,
+        tasks_dir=tasks,
+        clock=clock.monotonic,
+        sleep_fn=mail_and_fail,
+        utc_now=clock.utc_now,
+    )
+    assert ok1 is True
+    assert payload1["event"] == "mail"
+    assert payload1["mail"]["message_id"] == sent[0].message_id
+
+    # Seat drains and acks the mail, then re-arms seat-wait: cto-w's failure must be reported immediately.
+    with AuthorityService(root=plane) as service:
+        lease = service.claim_next_delivery("claude-cto", "claude-cto-sess1", resume_owned=True)
+        assert lease is not None
+        service.acknowledge_delivery(
+            lease.delivery.delivery_id, worker_id="claude-cto-sess1", fence_token=lease.fence_token,
+        )
+
+    payload2, ok2 = run_seat_wait(
+        recipient="claude-cto",
+        timeout=2700.0,
+        watch_cto_tasks=True,
+        root=plane,
+        tasks_dir=tasks,
+        worker_id="claude-cto-sess1",
+        clock=clock.monotonic,
+        sleep_fn=lambda _: pytest.fail("second wait must report the worker that failed during mail wake"),
+        utc_now=clock.utc_now,
+    )
+    assert ok2 is True
+    assert payload2["event"] == "workers"
+    assert payload2["workers"] == [{"run_nonce": "d" * 32, "status": "failed", "task_id": "cto-w"}]
+
+
+def test_f2_held_delivery_expiring_during_journal_write_is_not_claimed_by_seat_wait(
+    isolated_env: tuple[Path, Path, Path],
+) -> None:
+    """Defect class: filing routine mail reclaims an older held seat delivery whose lease expired during journal write (F2)."""
+    plane, tasks, config_dir = isolated_env
+    (config_dir / "fleet_communications.yaml").write_text("seat_wait:\n  min_ack_delay_seconds: 0\n", encoding="utf-8")
+    _write_task(tasks, "turn-0aaa-words2", status="running", run_nonce="7" * 32, orchestrator_stream_id="epic:7994")
+
+    now_utc = datetime.now(UTC)
+    held = _publish(
+        plane,
+        sender="cto-worker",
+        body="Hold this pending owner decision.",
+        created_at=(now_utc - timedelta(seconds=10)).isoformat().replace("+00:00", "Z"),
+    )
+    with AuthorityService(root=plane) as service:
+        # Seat holds an active lease that expires 5 seconds from now_utc.
+        held_lease = service.claim_next_delivery(
+            "claude-cto",
+            "claude-cto-sess1",
+            lease_seconds=5,
+            now=now_utc.isoformat().replace("+00:00", "Z"),
+        )
+        assert held_lease is not None and held_lease.delivery.delivery_id == held.delivery_ids[0]
+
+    routine = _publish(
+        plane,
+        sender="turn-0aaa-words2",
+        kind="status",
+        body=_coord_report(need=""),
+        created_at=(now_utc - timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
+    )
+    clock = FakeClock(start_utc=now_utc)
+
+    def slow_journal(_record: JournalRecord) -> int:
+        # Held lease expires while the journal write is in flight.
+        clock.advance(10.0)
+        return 99
+
+    payload, ok = run_seat_wait(
+        recipient="claude-cto",
+        timeout=0.0,
+        root=plane,
+        tasks_dir=tasks,
+        worker_id="claude-cto-sess1",
+        journal_writer=slow_journal,
         clock=clock.monotonic,
         sleep_fn=clock.sleep,
         utc_now=clock.utc_now,
     )
     assert ok is True
-    assert attempts == 2
+    assert payload["event"] == "timeout"
     assert payload["filed_count"] == 1
-    assert _delivery_row(plane, msg.delivery_ids[0])["state"] == "acknowledged"
+    assert _delivery_row(plane, routine.delivery_ids[0])["state"] == "acknowledged"
+    # Held delivery was NEVER claimed by seat-wait and kept its original owner and attempt count.
+    held_row = _delivery_row(plane, held.delivery_ids[0])
+    assert held_row["state"] == "running"
+    assert held_row["lease_owner"] == "claude-cto-sess1"
+    assert held_row["attempt_count"] == 1
 
 
 def test_cleared_keeper_alert_and_start_notice_filed_while_live_alerts_wake(
@@ -475,7 +616,7 @@ def test_cleared_keeper_alert_and_start_notice_filed_while_live_alerts_wake(
         plane,
         sender="turn-0aaa-mach2",
         kind="start_notice",
-        body="Machinery orchestrator turn started.",
+        body="Start notice: Machinery orchestrator turn started.",
         created_at=(base - timedelta(seconds=2)).isoformat().replace("+00:00", "Z"),
     )
     ejection = _publish(
@@ -535,7 +676,8 @@ def test_cleared_keeper_alert_and_start_notice_filed_while_live_alerts_wake(
         ("non_orchestrator_task", "turn-not-orch", "status", None, _coord_report(need="")),
         ("fake_keeper_sender", "fake-keeper", "request", "pr-ownership:cleared", "Ownerless-PR alerts cleared."),
         ("wrong_keeper_body", "merge-queue-keeper", "request", "pr-ownership:cleared", "Different text."),
-        ("unknown_start_notice_sender", "turn-untracked-spoof", "start_notice", None, "Started."),
+        ("unknown_start_notice_sender", "turn-untracked-spoof", "start_notice", None, "Start notice: Started."),
+        ("wrong_start_notice_prefix", "turn-0aaa-words2", "start_notice", None, "question: Should I start?"),
     ],
 )
 def test_ac04_doubt_cases_always_wake_seat_without_ack(

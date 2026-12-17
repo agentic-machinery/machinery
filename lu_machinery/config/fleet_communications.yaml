@@ -152,5 +152,6 @@ seat_wait:
       known_sender: task_or_registered_slot
       kinds: [start_notice]
       body_format: text
+      body_prefix: "Start notice:"
       journal_project: fleet
       journal_type: started

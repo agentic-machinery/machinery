@@ -29,10 +29,13 @@ import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any
+
+from filelock import FileLock
+from filelock import Timeout as FileLockTimeout
 
 from lu_machinery import cto_safe_mode
 from lu_machinery.common import json_depth
@@ -49,6 +52,7 @@ from lu_machinery.fleet_comms.authority import (
     AuthorityServiceError,
     AuthorityStaleLeaseError,
     _load_recipient_roster,
+    new_id,
     pending_delivery_snapshot,
 )
 from lu_machinery.fleet_comms.paths import PlaneRootAnchorError, default_plane_root, validate_plane_root
@@ -66,6 +70,8 @@ _JOURNAL_BODY_MAX = 2000
 _JOURNAL_TIMEOUT_S = 15.0
 _DEFAULT_MAX_ATTEMPTS = 3
 _RESUME_ACK_CLOCK_MARGIN_S = 1.0
+_MAX_REPORTED_HISTORY = 1000
+_WORKER_STATE_DIRNAME = "seat_wait_state"
 
 
 class SeatWaitConfigError(ValueError):
@@ -525,11 +531,6 @@ def _list_open_deliveries(
     ]
 
 
-def _is_early_ack_refusal(exc: AuthorityServiceError) -> bool:
-    text = str(exc).lower()
-    return any(token in text for token in ("too_soon", "too_early", "early_ack", "min_ack", "ack_delay", "15"))
-
-
 def _flush_pending_acks(
     pending_acks: list[PendingAck],
     *,
@@ -557,13 +558,9 @@ def _flush_pending_acks(
                         fence_token=item.fence_token,
                     )
                     acked += 1
-                except AuthorityStaleLeaseError:
+                except (AuthorityStaleLeaseError, AuthorityServiceError):
+                    # Leave unacknowledged without counting it as acked.
                     continue
-                except AuthorityServiceError as exc:
-                    if _is_early_ack_refusal(exc):
-                        item.ack_not_before = clock() + 1.0
-                        remaining.append(item)
-                    # Any other error leaves the delivery unacknowledged without counting it as acked.
     except (AuthorityServiceError, ArtifactStoreError, OSError, sqlite3.Error):
         # Store temporarily unavailable: retain unacknowledged items for the next tick.
         remaining.extend(due)
@@ -579,12 +576,21 @@ def _is_seat_worker(record: dict[str, Any]) -> bool:
     return cto_safe_mode.is_cto_caller({}, record.get("initiator"))
 
 
-class _WorkerWatcher:
-    """Track direct CTO workers in ``tasks_dir``, including workers started later."""
+def _worker_state_path(plane_root: Path, recipient: str, tasks_dir: Path) -> Path:
+    safe_recipient = re.sub(r"[^A-Za-z0-9._-]", "_", recipient)[:64] or "seat"
+    tasks_digest = hashlib.sha256(str(tasks_dir.resolve()).encode("utf-8")).hexdigest()[:16]
+    return plane_root / _WORKER_STATE_DIRNAME / f"{safe_recipient}-{tasks_digest}.json"
 
-    def __init__(self, tasks_dir: Path) -> None:
+
+class _WorkerWatcher:
+    """Track direct CTO workers in ``tasks_dir`` durably across consecutive seat-wait runs."""
+
+    def __init__(self, tasks_dir: Path, *, state_path: Path) -> None:
         self._tasks_dir = tasks_dir
-        self._baseline_terminal: set[tuple[str, str]] = set()
+        self._state_path = state_path
+        self._lock_path = state_path.with_suffix(".lock")
+        self._reported: list[tuple[str, str]] = []
+        self._reported_set: set[tuple[str, str]] = set()
         self._watched: set[tuple[str, str]] = set()
         self._initialize()
 
@@ -594,16 +600,75 @@ class _WorkerWatcher:
         records = strict_task_inventory_in(self._tasks_dir, include_archive=False)
         return [rec for rec in records if _is_seat_worker(rec)]
 
+    @staticmethod
+    def _parse_pairs(raw: Any, *, field: str) -> list[tuple[str, str]]:
+        if not isinstance(raw, list):
+            raise ValueError(f"invalid worker state {field}")
+        pairs: list[tuple[str, str]] = []
+        for item in raw:
+            if (
+                not isinstance(item, list)
+                or len(item) != 2
+                or not isinstance(item[0], str)
+                or not item[0]
+                or not isinstance(item[1], str)
+                or not item[1]
+            ):
+                raise ValueError(f"invalid worker state entry in {field}")
+            pairs.append((item[0], item[1]))
+        return pairs
+
+    def _load_persisted(self) -> bool:
+        if not self._state_path.exists():
+            return False
+        raw = self._state_path.read_text(encoding="utf-8")
+        data = json_depth.loads(raw, max_depth=8)
+        if not isinstance(data, dict) or data.get("version") != 1:
+            raise ValueError("invalid worker state file")
+        self._reported = self._parse_pairs(data.get("reported"), field="reported")
+        self._reported_set = set(self._reported)
+        self._watched = set(self._parse_pairs(data.get("watched"), field="watched")) - self._reported_set
+        return True
+
+    def _save_persisted(self, hot_keys: set[tuple[str, str]]) -> None:
+        # Keep every reported entry still present in hot tasks plus the most recent historical entries.
+        in_hot = [pair for pair in self._reported if pair in hot_keys]
+        historical = [pair for pair in self._reported if pair not in hot_keys][-_MAX_REPORTED_HISTORY:]
+        self._reported = list(dict.fromkeys([*historical, *in_hot]))
+        self._reported_set = set(self._reported)
+        payload = {
+            "version": 1,
+            "reported": [[task_id, nonce] for task_id, nonce in self._reported],
+            "watched": [[task_id, nonce] for task_id, nonce in sorted(self._watched)],
+        }
+        self._state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._state_path.with_name(f".{self._state_path.name}.{os.getpid()}.tmp")
+        tmp_path.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp_path, self._state_path)
+
     def _initialize(self) -> None:
-        for rec in self._scan_hot():
-            key = self._task_key(rec)
-            if key is None:
-                continue
-            status = rec.get("status")
-            if status in task_store.TERMINAL:
-                self._baseline_terminal.add(key)
-            elif status in task_store.ACTIVE:
-                self._watched.add(key)
+        self._state_path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(self._lock_path), timeout=5.0):
+            existed = self._load_persisted()
+            hot_records = self._scan_hot()
+            hot_keys: set[tuple[str, str]] = set()
+            changed = not existed
+            for rec in hot_records:
+                key = self._task_key(rec)
+                if key is None:
+                    continue
+                hot_keys.add(key)
+                status = rec.get("status")
+                if not existed and status in task_store.TERMINAL:
+                    if key not in self._reported_set:
+                        self._reported.append(key)
+                        self._reported_set.add(key)
+                        changed = True
+                elif status in task_store.ACTIVE and key not in self._reported_set and key not in self._watched:
+                    self._watched.add(key)
+                    changed = True
+            if changed:
+                self._save_persisted(hot_keys)
 
     @staticmethod
     def _task_key(record: dict[str, Any]) -> tuple[str, str] | None:
@@ -631,30 +696,43 @@ class _WorkerWatcher:
         return "missing"
 
     def poll_ended(self) -> list[dict[str, str]]:
-        """Discover new active workers and return any workers that reached a terminal state."""
-        hot_records = self._scan_hot()
-        hot_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-        ended: dict[tuple[str, str], str] = {}
-        for rec in hot_records:
-            key = self._task_key(rec)
-            if key is None:
-                continue
-            hot_by_key[key] = rec
-            status = rec.get("status")
-            if status in task_store.ACTIVE:
-                self._watched.add(key)
-            elif status in task_store.TERMINAL and key not in self._baseline_terminal:
-                ended[key] = str(status)
-        for key in list(self._watched):
-            if key in hot_by_key or key in ended:
-                continue
-            status = self._lookup_disappeared(key[0], key[1])
-            if status not in task_store.ACTIVE:
-                ended[key] = status
-        return [
-            {"task_id": task_id, "run_nonce": run_nonce, "status": status}
-            for (task_id, run_nonce), status in sorted(ended.items())
-        ]
+        """Discover new active workers and return unreported terminal workers, persisting reported ones."""
+        with FileLock(str(self._lock_path), timeout=5.0):
+            hot_records = self._scan_hot()
+            hot_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+            ended: dict[tuple[str, str], str] = {}
+            watched_changed = False
+            for rec in hot_records:
+                key = self._task_key(rec)
+                if key is None:
+                    continue
+                hot_by_key[key] = rec
+                status = rec.get("status")
+                if status in task_store.ACTIVE:
+                    if key not in self._reported_set and key not in self._watched:
+                        self._watched.add(key)
+                        watched_changed = True
+                elif status in task_store.TERMINAL and key not in self._reported_set:
+                    ended[key] = str(status)
+            for key in list(self._watched):
+                if key in hot_by_key or key in ended or key in self._reported_set:
+                    continue
+                status = self._lookup_disappeared(key[0], key[1])
+                if status not in task_store.ACTIVE:
+                    ended[key] = status
+            if ended:
+                for key in sorted(ended):
+                    self._watched.discard(key)
+                    if key not in self._reported_set:
+                        self._reported.append(key)
+                        self._reported_set.add(key)
+                self._save_persisted(set(hot_by_key))
+            elif watched_changed:
+                self._save_persisted(set(hot_by_key))
+            return [
+                {"task_id": task_id, "run_nonce": run_nonce, "status": status}
+                for (task_id, run_nonce), status in sorted(ended.items())
+            ]
 
 
 def _mail_event_payload(
@@ -731,6 +809,101 @@ def _resume_seat_wait_pending_acks(
         tracked_ids.add(row.delivery_id)
 
 
+def _claim_exact_routine_delivery(
+    *,
+    plane_root: Path,
+    recipient: str,
+    candidate: CandidateDelivery,
+    seat_wait_worker_id: str,
+    lease_seconds: int,
+    effect_digest: str,
+    now_dt: datetime,
+) -> int | None:
+    """Atomically claim ONLY ``candidate.delivery_id``, verify its body hash, and bind ``cto_effect``.
+
+    Never reclaims or modifies any other delivery of ``recipient`` (such as an older
+    delivery held by the seat whose lease expired during the journal write). If body
+    verification or effect binding fails, the transaction rolls back cleanly with no
+    stranded lease. Returns the new fence token, or ``None`` if the candidate was
+    already claimed/changed concurrently.
+    """
+    now_iso = _iso_utc(now_dt)
+    lease_until = _iso_utc(now_dt + timedelta(seconds=lease_seconds))
+    with AuthorityService(root=plane_root) as service, service._write_transaction():
+        row = service._conn.execute(
+            "SELECT * FROM authority_deliveries WHERE delivery_id = ?",
+            (candidate.delivery_id,),
+        ).fetchone()
+        if row is None or str(row["recipient"]) != recipient:
+            return None
+        if int(row["attempt_count"]) >= _DEFAULT_MAX_ATTEMPTS:
+            return None
+        if row["deadline_at"] is not None and str(row["deadline_at"]) <= now_iso:
+            return None
+        current_state = str(row["state"])
+        current_fence = int(row["fence_token"])
+        if current_fence != candidate.fence_token:
+            return None
+        if current_state == "queued":
+            pass
+        elif (
+            current_state == "running"
+            and candidate.state == "running"
+            and str(row["lease_owner"] or "") == (candidate.lease_owner or "")
+            and row["lease_expires_at"] is not None
+            and str(row["lease_expires_at"]) <= now_iso
+        ):
+            # Explicitly inspected expired predecessor lease: mark its prior attempt expired before reclaiming.
+            service._conn.execute(
+                """UPDATE authority_delivery_attempts
+                   SET state = 'expired', finished_at = ?
+                   WHERE delivery_id = ? AND fence_token = ? AND state = 'running'""",
+                (now_iso, candidate.delivery_id, current_fence),
+            )
+        else:
+            return None
+
+        # Verify body integrity BEFORE mutating the delivery row so any corruption rolls back cleanly.
+        body = service.read_message_body(str(row["message_id"]))
+        if hashlib.sha256(body.encode("utf-8")).hexdigest() != candidate.content_sha256:
+            raise AuthorityServiceError("routine_body_digest_mismatch")
+
+        new_fence = current_fence + 1
+        cursor = service._conn.execute(
+            """UPDATE authority_deliveries
+               SET state = 'running', lease_owner = ?, lease_expires_at = ?,
+                   fence_token = ?, attempt_count = attempt_count + 1, updated_at = ?
+               WHERE delivery_id = ? AND state = ? AND fence_token = ?""",
+            (
+                seat_wait_worker_id,
+                lease_until,
+                new_fence,
+                now_iso,
+                candidate.delivery_id,
+                current_state,
+                current_fence,
+            ),
+        )
+        if cursor.rowcount != 1:
+            return None
+        service._conn.execute(
+            """INSERT INTO authority_delivery_attempts(
+                attempt_id, delivery_id, fence_token, state, started_at
+            ) VALUES (?, ?, ?, 'running', ?)""",
+            (new_id("authority-delivery-attempt"), candidate.delivery_id, new_fence, now_iso),
+        )
+        service._record_wake_receipt_tx(
+            candidate.delivery_id, recipient, new_fence, state="received", now=now_iso,
+        )
+        if recipient == DURABLE_CTO_RECIPIENT and (
+            service._check_idempotency_tx("cto-effect", candidate.delivery_id, effect_digest) is None
+        ):
+            service._insert_idempotency_tx(
+                "cto-effect", candidate.delivery_id, effect_digest, effect_digest,
+            )
+        return new_fence
+
+
 def _process_inbox_tick(
     *,
     recipient: str,
@@ -789,7 +962,6 @@ def _process_inbox_tick(
     # Flush any pending acks that are already due before scanning new mail.
     filed_count += _flush_pending_acks(pending_acks, plane_root=plane_root, clock=clock)
 
-    has_expired_seat_lease = False
     eligible: list[CandidateDelivery] = []
     for row in open_rows:
         if row.state == "running":
@@ -799,7 +971,6 @@ def _process_inbox_tick(
                 continue
             if seat_worker_id and row.lease_owner == seat_worker_id:
                 # Held by the current live seat session past lease expiry: do not loop-wake and do not reclaim.
-                has_expired_seat_lease = True
                 continue
             if row.attempt_count >= _DEFAULT_MAX_ATTEMPTS:
                 continue
@@ -809,10 +980,6 @@ def _process_inbox_tick(
 
     for candidate in eligible:
         if not cfg.file_routine_mail:
-            filed_count += _flush_pending_acks(pending_acks, plane_root=plane_root, clock=clock)
-            return _mail_event_payload(recipient, candidate, filed_count=filed_count), filed_count
-        if has_expired_seat_lease:
-            # Calling claim_next_delivery would reclaim the seat's own expired lease; wake safely instead.
             filed_count += _flush_pending_acks(pending_acks, plane_root=plane_root, clock=clock)
             return _mail_event_payload(recipient, candidate, filed_count=filed_count), filed_count
 
@@ -859,54 +1026,15 @@ def _process_inbox_tick(
             journal_entry_id=entry_id,
         )
         try:
-            with AuthorityService(root=plane_root) as service:
-                lease = service.claim_next_delivery(
-                    recipient,
-                    seat_wait_worker_id,
-                    lease_seconds=cfg.lease_seconds,
-                    max_attempts=_DEFAULT_MAX_ATTEMPTS,
-                    resume_owned=False,
-                )
-                if lease is None:
-                    continue
-                claimed_id = lease.delivery.delivery_id
-                claimed_fence = lease.fence_token
-                if claimed_id != candidate.delivery_id:
-                    # A different delivery was claimed at the FIFO head; never blindly ack it.
-                    actual_msg = service.get_message(lease.delivery.message_id)
-                    raced = CandidateDelivery(
-                        delivery_id=claimed_id,
-                        message_id=actual_msg.message_id,
-                        sender=actual_msg.sender,
-                        kind=actual_msg.kind,
-                        correlation_id=actual_msg.correlation_id,
-                        body_artifact_id=actual_msg.body_artifact_id,
-                        content_sha256=actual_msg.content_sha256,
-                        state=lease.delivery.state,
-                        lease_owner=lease.delivery.lease_owner,
-                        lease_expires_at=lease.delivery.lease_expires_at,
-                        attempt_count=lease.delivery.attempt_count,
-                        fence_token=claimed_fence,
-                        attempt_started_at=None,
-                        cto_effect_sha256=None,
-                    )
-                    filed_count += _flush_pending_acks(pending_acks, plane_root=plane_root, clock=clock)
-                    return _mail_event_payload(recipient, raced, filed_count=filed_count), filed_count
-                leased_body = service.read_delivery_body(
-                    claimed_id,
-                    worker_id=seat_wait_worker_id,
-                    fence_token=claimed_fence,
-                )
-                if hashlib.sha256(leased_body.encode("utf-8")).hexdigest() != candidate.content_sha256:
-                    filed_count += _flush_pending_acks(pending_acks, plane_root=plane_root, clock=clock)
-                    return _mail_event_payload(recipient, candidate, filed_count=filed_count), filed_count
-                if recipient == DURABLE_CTO_RECIPIENT:
-                    service.cto_effect(
-                        claimed_id,
-                        worker_id=seat_wait_worker_id,
-                        fence_token=claimed_fence,
-                        digest=digest,
-                    )
+            claimed_fence = _claim_exact_routine_delivery(
+                plane_root=plane_root,
+                recipient=recipient,
+                candidate=candidate,
+                seat_wait_worker_id=seat_wait_worker_id,
+                lease_seconds=cfg.lease_seconds,
+                effect_digest=digest,
+                now_dt=utc_now(),
+            )
         except (AuthorityServiceError, ArtifactStoreError, OSError, sqlite3.Error):
             filed_count += _flush_pending_acks(pending_acks, plane_root=plane_root, clock=clock)
             return (
@@ -918,11 +1046,13 @@ def _process_inbox_tick(
                 ),
                 filed_count,
             )
+        if claimed_fence is None:
+            continue
 
         claimed_mono = clock()
         pending_acks.append(
             PendingAck(
-                delivery_id=claimed_id,
+                delivery_id=candidate.delivery_id,
                 message_id=candidate.message_id,
                 fence_token=claimed_fence,
                 worker_id=seat_wait_worker_id,
@@ -991,11 +1121,28 @@ def run_seat_wait(
     seat_worker_id = (worker_id or os.environ.get("LU_INBOX_WORKER") or "").strip() or None
     seat_wait_worker_id = f"{recipient}-seat-wait"
 
+    # Verify the plane store read-only before creating any worker-watcher state directory.
+    initial_probe = pending_delivery_snapshot(recipient, root=plane_root, limit=1)
+    if initial_probe["probe"] != "ok":
+        return (
+            {
+                "content_included": False,
+                "event": "unknown",
+                "filed_count": 0,
+                "reason": initial_probe.get("reason") or "pending_delivery_store_unavailable",
+                "recipient": recipient,
+            },
+            False,
+        )
+
     watcher: _WorkerWatcher | None = None
     if watch_cto_tasks:
         try:
-            watcher = _WorkerWatcher(resolved_tasks_dir)
-        except (OSError, ValueError):
+            watcher = _WorkerWatcher(
+                resolved_tasks_dir,
+                state_path=_worker_state_path(plane_root, recipient, resolved_tasks_dir),
+            )
+        except (OSError, ValueError, FileLockTimeout):
             return (
                 {
                     "content_included": False,
@@ -1031,7 +1178,7 @@ def run_seat_wait(
         if watcher is not None:
             try:
                 ended = watcher.poll_ended()
-            except (OSError, ValueError):
+            except (OSError, ValueError, FileLockTimeout):
                 return (
                     {
                         "content_included": False,
