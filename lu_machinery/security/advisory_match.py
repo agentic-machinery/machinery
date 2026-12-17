@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
+import http.client
 import json
+import math
+import os
 import re
+import subprocess
 import sys
 import tomllib
 import urllib.error
@@ -30,12 +35,16 @@ OSV_VULN_URL_TEMPLATE = "https://api.osv.dev/v1/vulns/{vuln_id}"
 CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 DEFAULT_OS_ECOSYSTEM = "Ubuntu:26.04"
 _DEFAULT_TIMEOUT_S, _BATCH_SIZE, _JSON_MAX_DEPTH, _MAX_FEED_BYTES = 20.0, 500, 32, 20 * 1024 * 1024
+_MAX_OSV_PAGES, _MAX_DETAIL_FETCHES, _DETAIL_WORKERS = 20, 5000, 8
 
 _CVE_RE = re.compile(r"^CVE-[0-9]{4}-[0-9]{4,}\Z", re.IGNORECASE)
-_REQ_PIN_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*==\s*([A-Za-z0-9._+!-]+)")
+_PREFIXED_CVE_RE = re.compile(r"^(?:UBUNTU|DEBIAN)-(CVE-[0-9]{4}-[0-9]{4,})\Z", re.IGNORECASE)
+_REQ_PIN_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*==\s*([A-Za-z0-9._+!-]+)")
 _DEB_VER_RE = re.compile(r"^(?:([0-9]+):)?([A-Za-z0-9.+~:-]+?)(?:-([A-Za-z0-9.+~]+))?\Z")
 _SEMVER_RE = re.compile(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?\Z")
-_KERNEL_RELEASE_RE = re.compile(r"^([0-9]+\.[0-9]+\.[0-9]+-[0-9]+)")
+_KERNEL_RELEASE_RE = re.compile(r"^([0-9]+\.[0-9]+\.[0-9]+-[0-9]+)(?!\.[0-9])")
+_KERNEL_ABI_PREFIX_RE = re.compile(r"^(?:[0-9]+:)?([0-9]+\.[0-9]+\.[0-9]+-[0-9]+)")
+_WALK_PRUNE_DIRS = frozenset({".git", "node_modules", ".venv", "venv", ".worktrees", "__pycache__", ".pytest_cache", "dist", "build"})
 _SEVERITY_ORDER = {"unknown": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 _URGENCY_ORDER = {"dropped": 0, "weekly": 1, "daily": 2, "urgent": 3}
 HttpFetcher = Callable[[str, bytes | None, float], bytes]
@@ -58,6 +67,7 @@ class PackageRecord:
     source_file: str
     exposed: bool = False
     kernel: bool = False
+    abi_only: bool = False
 
 
 def _default_http_fetch(url: str, body: bytes | None, timeout: float) -> bytes:
@@ -80,6 +90,8 @@ def _default_http_fetch(url: str, body: bytes | None, timeout: float) -> bytes:
         raise FeedReadError(f"http_{exc.code}") from None
     except urllib.error.URLError:
         raise FeedReadError("network_error") from None
+    except http.client.HTTPException:
+        raise FeedReadError("http_protocol_error") from None
     except TimeoutError:
         raise FeedReadError("timeout") from None
     except OSError:
@@ -166,25 +178,50 @@ def compare_versions(ecosystem: str, left: str, right: str) -> int | None:
     return cmp if cmp is not None else compare_debian_versions(left, right)
 
 
-def _range_contains(ecosystem: str, version: str, events: Sequence[Mapping[str, Any]]) -> bool:
+def _abi_norm(version: str, *, abi_only: bool) -> str:
+    if not abi_only:
+        return version
+    match = _KERNEL_ABI_PREFIX_RE.match(version.strip())
+    return match.group(1) if match else version
+
+
+def _range_contains(
+    ecosystem: str, version: str, events: Sequence[Mapping[str, Any]], *, abi_only: bool = False
+) -> bool:
     affected = False
     for event in events:
         if not isinstance(event, Mapping):
             continue
         if "introduced" in event:
             intro = str(event["introduced"])
-            cmp = 0 if intro == "0" else compare_versions(ecosystem, version, intro)
+            cmp = 0 if intro == "0" else compare_versions(ecosystem, version, _abi_norm(intro, abi_only=abi_only))
             if cmp is not None and cmp >= 0:
                 affected = True
         elif "fixed" in event:
-            cmp = compare_versions(ecosystem, version, str(event["fixed"]))
+            cmp = compare_versions(ecosystem, version, _abi_norm(str(event["fixed"]), abi_only=abi_only))
             if cmp is not None and cmp >= 0:
                 affected = False
         elif "last_affected" in event:
-            cmp = compare_versions(ecosystem, version, str(event["last_affected"]))
+            cmp = compare_versions(ecosystem, version, _abi_norm(str(event["last_affected"]), abi_only=abi_only))
             if cmp is not None and cmp > 0:
                 affected = False
     return affected
+
+
+def _affected_entry_matches_pkg(entry: Mapping[str, Any], pkg: PackageRecord) -> bool:
+    pkg_info = entry.get("package")
+    if not isinstance(pkg_info, Mapping):
+        return False
+    p_eco = pkg.ecosystem.lower()
+    a_eco = str(pkg_info.get("ecosystem") or "").lower()
+    a_raw = str(pkg_info.get("name") or "")
+    if not a_eco or not a_raw:
+        return False
+    if not (p_eco == a_eco or p_eco.startswith(f"{a_eco}:") or a_eco.startswith(f"{p_eco}:")):
+        return False
+    p_name = re.sub(r"[-_.]+", "-", pkg.name).lower() if p_eco == "pypi" else pkg.name.lower()
+    a_name = re.sub(r"[-_.]+", "-", a_raw).lower() if p_eco == "pypi" else a_raw.lower()
+    return a_name == p_name
 
 
 def advisory_affects_package(advisory: Mapping[str, Any], pkg: PackageRecord) -> bool:
@@ -192,20 +229,8 @@ def advisory_affects_package(advisory: Mapping[str, Any], pkg: PackageRecord) ->
     affected_list = advisory.get("affected")
     if not isinstance(affected_list, list) or not affected_list:
         return True
-    p_eco = pkg.ecosystem.lower()
-    p_name = re.sub(r"[-_.]+", "-", pkg.name).lower() if p_eco == "pypi" else pkg.name.lower()
     for entry in affected_list:
-        pkg_info = entry.get("package") if isinstance(entry, Mapping) else None
-        if not isinstance(pkg_info, Mapping):
-            continue
-        a_eco = str(pkg_info.get("ecosystem") or "").lower()
-        a_raw = str(pkg_info.get("name") or "")
-        if not a_eco or not a_raw:
-            continue
-        if not (p_eco == a_eco or p_eco.startswith(f"{a_eco}:") or a_eco.startswith(f"{p_eco}:")):
-            continue
-        a_name = re.sub(r"[-_.]+", "-", a_raw).lower() if p_eco == "pypi" else a_raw.lower()
-        if a_name != p_name:
+        if not isinstance(entry, Mapping) or not _affected_entry_matches_pkg(entry, pkg):
             continue
         eco_spec = entry.get("ecosystem_specific")
         if isinstance(eco_spec, Mapping) and str(eco_spec.get("status") or eco_spec.get("ubuntu_status") or "").lower() in {"not-affected", "not_affected", "dne", "ignored"}:
@@ -214,32 +239,35 @@ def advisory_affects_package(advisory: Mapping[str, Any], pkg: PackageRecord) ->
         if isinstance(versions, list) and pkg.version in [str(v) for v in versions]:
             return True
         for rng in entry.get("ranges") or ():
-            if isinstance(rng, Mapping) and isinstance(rng.get("events"), list) and _range_contains(pkg.ecosystem, pkg.version, rng["events"]):
+            if isinstance(rng, Mapping) and isinstance(rng.get("events"), list) and _range_contains(pkg.ecosystem, pkg.version, rng["events"], abi_only=pkg.abi_only):
                 return True
     return False
 
 
-def parse_uv_lock(path: Path, project: str) -> list[PackageRecord]:
+def parse_uv_lock(path: Path, project: str, *, source_file: str | None = None) -> list[PackageRecord]:
     data = tomllib.loads(path.read_text(encoding="utf-8"))
+    label = source_file or path.name
     return [
-        PackageRecord("PyPI", pkg["name"], pkg["version"], project, path.name)
+        PackageRecord("PyPI", pkg["name"], pkg["version"], project, label)
         for pkg in data.get("package", [])
         if isinstance(pkg, Mapping) and isinstance(pkg.get("name"), str) and pkg["name"] and isinstance(pkg.get("version"), str) and pkg["version"]
     ]
 
 
-def parse_requirements_lock(path: Path, project: str) -> list[PackageRecord]:
+def parse_requirements_lock(path: Path, project: str, *, source_file: str | None = None) -> list[PackageRecord]:
     out: list[PackageRecord] = []
+    label = source_file or path.name
     for line in path.read_text(encoding="utf-8").splitlines():
         if match := _REQ_PIN_RE.match(line.split("#", 1)[0].strip()):
-            out.append(PackageRecord("PyPI", match.group(1), match.group(2), project, path.name))
+            out.append(PackageRecord("PyPI", match.group(1), match.group(2), project, label))
     return out
 
 
-def parse_package_lock(path: Path, project: str) -> list[PackageRecord]:
+def parse_package_lock(path: Path, project: str, *, source_file: str | None = None) -> list[PackageRecord]:
     data = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
     if not isinstance(data, Mapping):
         raise ValueError("package-lock.json must be a JSON object")
+    label = source_file or path.name
     seen: dict[tuple[str, str], PackageRecord] = {}
     if isinstance(data.get("packages"), Mapping):
         for pkg_path, meta in data["packages"].items():
@@ -247,18 +275,45 @@ def parse_package_lock(path: Path, project: str) -> list[PackageRecord]:
                 continue
             name = meta.get("name") if isinstance(meta.get("name"), str) and meta["name"] else str(pkg_path).rsplit("node_modules/", 1)[-1] if "node_modules/" in str(pkg_path) else ""
             if name:
-                seen[(name, meta["version"])] = PackageRecord("npm", name, meta["version"], project, path.name)
+                seen[(name, meta["version"])] = PackageRecord("npm", name, meta["version"], project, label)
     elif isinstance(data.get("dependencies"), Mapping):
         for name, meta in data["dependencies"].items():
             if isinstance(meta, Mapping) and isinstance(meta.get("version"), str):
-                seen[(str(name), meta["version"])] = PackageRecord("npm", str(name), meta["version"], project, path.name)
+                seen[(str(name), meta["version"])] = PackageRecord("npm", str(name), meta["version"], project, label)
     return list(seen.values())
+
+
+def _discover_repo_lockfiles(repo_path: Path, project_key: str) -> list[tuple[str, Path]]:
+    lock_names = ("uv.lock", "requirements.lock", "package-lock.json")
+    found: dict[str, Path] = {}
+    if (repo_path / ".git").exists():
+        patterns = [*lock_names, *(f"*/{name}" for name in lock_names)]
+        proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            ["git", "-C", str(repo_path), "ls-files", "-z", "--", *patterns],
+            capture_output=True, timeout=15, check=False,
+        )
+        if proc.returncode != 0:
+            raise ValueError(f"git ls-files failed for {project_key}")
+        for raw_rel in proc.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
+            if not raw_rel:
+                continue
+            lock_path = repo_path / raw_rel
+            if lock_path.is_file() and lock_path.name in lock_names:
+                found[Path(raw_rel).as_posix()] = lock_path
+    else:
+        for dirpath, dirnames, filenames in os.walk(repo_path):
+            dirnames[:] = sorted(d for d in dirnames if d not in _WALK_PRUNE_DIRS and not d.startswith("."))
+            for fname in filenames:
+                if fname in lock_names:
+                    lock_path = Path(dirpath) / fname
+                    found[lock_path.relative_to(repo_path).as_posix()] = lock_path
+    return sorted(found.items())
 
 
 def collect_repo_lockfiles(
     *, repo_dirs: Mapping[str, Path] | None = None, repos_root_dir: Path | None = None
 ) -> tuple[list[PackageRecord], list[str], list[str]]:
-    """Collect packages from lockfiles across registered repositories."""
+    """Collect packages from root and nested lockfiles across registered repositories."""
     if repo_dirs is not None:
         targets = [(k, Path(v)) for k, v in repo_dirs.items()]
     else:
@@ -268,18 +323,17 @@ def collect_repo_lockfiles(
             raise ValueError(f"fleet_repos unreadable: {exc}") from exc
         base = repos_root_dir if repos_root_dir is not None else repos_root()
         targets = [(r.key, base / r.local_name) for r in fleet.values()]
+    parsers = {"uv.lock": parse_uv_lock, "requirements.lock": parse_requirements_lock, "package-lock.json": parse_package_lock}
     records: list[PackageRecord] = []
     scanned, missing = [], []
     for project_key, repo_path in targets:
         if not repo_path.is_dir():
             missing.append(project_key)
             continue
-        found = False
-        for fname, fn in (("uv.lock", parse_uv_lock), ("requirements.lock", parse_requirements_lock), ("package-lock.json", parse_package_lock)):
-            if (lock_path := repo_path / fname).is_file():
-                records.extend(fn(lock_path, project_key))
-                found = True
-        if found:
+        lockfiles = _discover_repo_lockfiles(repo_path, project_key)
+        for rel_posix, lock_path in lockfiles:
+            records.extend(parsers[lock_path.name](lock_path, project_key, source_file=rel_posix))
+        if lockfiles:
             scanned.append(project_key)
     return records, scanned, missing
 
@@ -293,17 +347,20 @@ def load_inventory_file(path: Path) -> list[PackageRecord]:
     records: list[PackageRecord] = []
     kernel = raw.get("kernel")
     if isinstance(kernel, str) and kernel.strip():
-        m = _KERNEL_RELEASE_RE.match(kernel.strip())
-        records.append(PackageRecord(default_eco, "linux", m.group(1) if m else kernel.strip(), default_project, "inventory:kernel", kernel=True))
+        raw_k = kernel.strip()
+        m = _KERNEL_RELEASE_RE.match(raw_k)
+        records.append(PackageRecord(default_eco, "linux", m.group(1) if m else raw_k, default_project, "inventory:kernel", kernel=True, abi_only=m is not None))
     elif isinstance(kernel, Mapping):
         k_pkg = str(kernel.get("package") or "linux").strip()
         k_ver = str(kernel.get("version") or "").strip()
+        k_abi_only = False
         if not k_ver and isinstance(kernel.get("release"), str):
-            m = _KERNEL_RELEASE_RE.match(kernel["release"].strip())
-            k_ver = m.group(1) if m else kernel["release"].strip()
+            raw_rel = kernel["release"].strip()
+            m = _KERNEL_RELEASE_RE.match(raw_rel)
+            k_ver, k_abi_only = (m.group(1), True) if m else (raw_rel, False)
         if not k_pkg or not k_ver:
             raise ValueError("inventory kernel entry requires version or release")
-        records.append(PackageRecord(str(kernel.get("ecosystem") or default_eco), k_pkg, k_ver, default_project, "inventory:kernel", kernel=True))
+        records.append(PackageRecord(str(kernel.get("ecosystem") or default_eco), k_pkg, k_ver, default_project, "inventory:kernel", kernel=True, abi_only=k_abi_only))
     pkgs = raw.get("packages") or []
     if not isinstance(pkgs, list):
         raise ValueError("inventory packages must be a list")
@@ -320,22 +377,137 @@ def load_inventory_file(path: Path) -> list[PackageRecord]:
     return records
 
 
-def _extract_severity(advisory: Mapping[str, Any]) -> str:
-    for box_key in ("database_specific", "ecosystem_specific"):
-        box = advisory.get(box_key)
-        if isinstance(box, Mapping):
-            raw = str(box.get("severity") or box.get("ubuntu_priority") or "").lower()
-            if raw in {"critical", "high", "low"}:
-                return raw
-            if raw in {"medium", "moderate"}:
-                return "medium"
-            if raw == "negligible":
-                return "low"
-    for entry in advisory.get("severity") or ():
-        if isinstance(entry, Mapping) and isinstance(entry.get("score"), (int, float)):
-            num = float(entry["score"])
-            return "critical" if num >= 9.0 else ("high" if num >= 7.0 else ("medium" if num >= 4.0 else ("low" if num > 0 else "unknown")))
+def _score_to_severity(score: float, *, allow_critical: bool = True) -> str:
+    if allow_critical and score >= 9.0:
+        return "critical"
+    if score >= 7.0:
+        return "high"
+    if score >= 4.0:
+        return "medium"
+    return "low" if score > 0.0 else "unknown"
+
+
+def _parse_severity_word(raw: object) -> str:
+    if not isinstance(raw, str):
+        return "unknown"
+    word = raw.strip().lower()
+    if word in {"critical", "high", "low"}:
+        return word
+    if word in {"medium", "moderate"}:
+        return "medium"
+    if word in {"negligible", "unimportant", "informational", "info"}:
+        return "low"
     return "unknown"
+
+
+def _cvss3_base_score(vector: str) -> float | None:
+    if not vector.startswith(("CVSS:3.0/", "CVSS:3.1/")):
+        return None
+    metrics: dict[str, str] = {}
+    for part in vector.split("/")[1:]:
+        k, sep, v = part.partition(":")
+        if sep:
+            metrics[k] = v
+    scope = metrics.get("S")
+    if scope not in {"U", "C"}:
+        return None
+    av = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20}.get(metrics.get("AV", ""))
+    ac = {"L": 0.77, "H": 0.44}.get(metrics.get("AC", ""))
+    pr = ({"N": 0.85, "L": 0.62, "H": 0.27} if scope == "U" else {"N": 0.85, "L": 0.68, "H": 0.50}).get(metrics.get("PR", ""))
+    ui = {"N": 0.85, "R": 0.62}.get(metrics.get("UI", ""))
+    c = {"N": 0.0, "L": 0.22, "H": 0.56}.get(metrics.get("C", ""))
+    i = {"N": 0.0, "L": 0.22, "H": 0.56}.get(metrics.get("I", ""))
+    a = {"N": 0.0, "L": 0.22, "H": 0.56}.get(metrics.get("A", ""))
+    if None in (av, ac, pr, ui, c, i, a):
+        return None
+    assert av is not None and ac is not None and pr is not None and ui is not None and c is not None and i is not None and a is not None
+    iss = 1.0 - ((1.0 - c) * (1.0 - i) * (1.0 - a))
+    impact = 6.42 * iss if scope == "U" else (7.52 * (iss - 0.029) - 3.25 * ((iss - 0.02) ** 15))
+    if impact <= 0.0:
+        return 0.0
+    exploit = 8.22 * av * ac * pr * ui
+    raw = min(impact + exploit, 10.0) if scope == "U" else min(1.08 * (impact + exploit), 10.0)
+    return math.ceil(round(raw * 100000) / 10000) / 10.0
+
+
+def _cvss2_base_score(vector: str) -> float | None:
+    metrics: dict[str, str] = {}
+    for part in vector.strip("()").split("/"):
+        k, sep, v = part.partition(":")
+        if sep:
+            metrics[k] = v
+    av = {"L": 0.395, "A": 0.646, "N": 1.0}.get(metrics.get("AV", ""))
+    ac = {"H": 0.35, "M": 0.61, "L": 0.71}.get(metrics.get("AC", ""))
+    au = {"M": 0.45, "S": 0.56, "N": 0.704}.get(metrics.get("Au", ""))
+    c = {"N": 0.0, "P": 0.275, "C": 0.660}.get(metrics.get("C", ""))
+    i = {"N": 0.0, "P": 0.275, "C": 0.660}.get(metrics.get("I", ""))
+    a = {"N": 0.0, "P": 0.275, "C": 0.660}.get(metrics.get("A", ""))
+    if None in (av, ac, au, c, i, a):
+        return None
+    assert av is not None and ac is not None and au is not None and c is not None and i is not None and a is not None
+    impact = 10.41 * (1.0 - (1.0 - c) * (1.0 - i) * (1.0 - a))
+    if impact <= 0.0:
+        return 0.0
+    exploit = 20.0 * av * ac * au
+    return max(0.0, min(10.0, round(((0.6 * impact) + (0.4 * exploit) - 1.5) * 1.176, 1)))
+
+
+def _parse_severity_entry(entry: Mapping[str, Any]) -> str:
+    score = entry.get("score")
+    if isinstance(score, (int, float)) and not isinstance(score, bool):
+        return _score_to_severity(float(score))
+    if isinstance(score, str):
+        text = score.strip()
+        if (word := _parse_severity_word(text)) != "unknown":
+            return word
+        if (v3 := _cvss3_base_score(text)) is not None:
+            return _score_to_severity(v3)
+        if (v2 := _cvss2_base_score(text)) is not None:
+            return _score_to_severity(v2, allow_critical=False)
+        try:
+            return _score_to_severity(float(text))
+        except ValueError:
+            return "unknown"
+    return "unknown"
+
+
+def _extract_severity(advisory: Mapping[str, Any], pkg: PackageRecord | None = None) -> str:
+    best = "unknown"
+
+    def consider(candidate: str) -> None:
+        nonlocal best
+        if _SEVERITY_ORDER.get(candidate, 0) > _SEVERITY_ORDER[best]:
+            best = candidate
+
+    def scan_container(container: Mapping[str, Any]) -> None:
+        for box_key in ("database_specific", "ecosystem_specific"):
+            box = container.get(box_key)
+            if isinstance(box, Mapping):
+                consider(_parse_severity_word(box.get("severity") or box.get("ubuntu_priority")))
+        for entry in container.get("severity") or ():
+            if isinstance(entry, Mapping):
+                consider(_parse_severity_entry(entry))
+
+    scan_container(advisory)
+    for aff in advisory.get("affected") or ():
+        if isinstance(aff, Mapping) and (pkg is None or _affected_entry_matches_pkg(aff, pkg)):
+            scan_container(aff)
+    return best
+
+
+def _extract_cves(adv_id: str, adv: Mapping[str, Any]) -> list[str]:
+    candidates: list[str] = [adv_id]
+    for key in ("aliases", "upstream"):
+        for item in adv.get(key) or ():
+            if isinstance(item, str) and item.strip():
+                candidates.append(item.strip())
+    found: set[str] = set()
+    for raw in candidates:
+        if _CVE_RE.fullmatch(raw):
+            found.add(raw.upper())
+        elif m := _PREFIXED_CVE_RE.fullmatch(raw):
+            found.add(m.group(1).upper())
+    return sorted(found)
 
 
 def _fetch_cisa_kev(fetcher: HttpFetcher, url: str, timeout: float) -> set[str]:
@@ -350,33 +522,92 @@ def _fetch_cisa_kev(fetcher: HttpFetcher, url: str, timeout: float) -> set[str]:
 
 
 def _fetch_osv_matches(
-    packages: Sequence[PackageRecord], fetcher: HttpFetcher, querybatch_url: str, vuln_url_template: str, timeout: float
+    packages: Sequence[PackageRecord],
+    fetcher: HttpFetcher,
+    querybatch_url: str,
+    vuln_url_template: str,
+    timeout: float,
+    *,
+    max_pages: int = _MAX_OSV_PAGES,
+    max_detail_fetches: int = _MAX_DETAIL_FETCHES,
 ) -> list[tuple[PackageRecord, dict[str, Any]]]:
-    raw_hits: list[tuple[PackageRecord, dict[str, Any]]] = []
+    by_pkg_key: dict[tuple[str, str, str], list[PackageRecord]] = {}
+    for pkg in packages:
+        by_pkg_key.setdefault((pkg.ecosystem, pkg.name, pkg.version), []).append(pkg)
+    pending: list[tuple[tuple[str, str, str], str | None]] = [(key, None) for key in by_pkg_key]
     detail_cache: dict[str, dict[str, Any]] = {}
-    for start in range(0, len(packages), _BATCH_SIZE):
-        chunk = packages[start : start + _BATCH_SIZE]
-        body = json.dumps({"queries": [{"package": {"name": p.name, "ecosystem": p.ecosystem}, "version": p.version} for p in chunk]}).encode("utf-8")
-        payload = _parse_json_bytes(fetcher(querybatch_url, body, timeout))
-        results = payload.get("results") if isinstance(payload, Mapping) else None
-        if not isinstance(results, list) or len(results) != len(chunk):
-            raise FeedReadError("invalid_schema")
-        for pkg, res in zip(chunk, results, strict=True):
-            if not isinstance(res, Mapping):
+    key_adv_ids: dict[tuple[str, str, str], list[str]] = {key: [] for key in by_pkg_key}
+    seen_per_key: dict[tuple[str, str, str], set[str]] = {key: set() for key in by_pkg_key}
+    missing_ids: list[str] = []
+    missing_seen: set[str] = set()
+
+    page_round = 0
+    while pending:
+        page_round += 1
+        if page_round > max_pages:
+            raise FeedReadError("pagination_limit_exceeded")
+        next_pending: list[tuple[tuple[str, str, str], str | None]] = []
+        for start in range(0, len(pending), _BATCH_SIZE):
+            chunk = pending[start : start + _BATCH_SIZE]
+            queries: list[dict[str, Any]] = []
+            for (eco, name, ver), token in chunk:
+                q: dict[str, Any] = {"package": {"name": name, "ecosystem": eco}, "version": ver}
+                if token is not None:
+                    q["page_token"] = token
+                queries.append(q)
+            payload = _parse_json_bytes(fetcher(querybatch_url, json.dumps({"queries": queries}).encode("utf-8"), timeout))
+            results = payload.get("results") if isinstance(payload, Mapping) else None
+            if not isinstance(results, list) or len(results) != len(chunk):
                 raise FeedReadError("invalid_schema")
-            for stub in res.get("vulns") or ():
-                if not isinstance(stub, Mapping) or not isinstance(stub.get("id"), str) or not stub["id"].strip():
-                    continue
-                adv_id = stub["id"].strip()
-                if "affected" in stub or "summary" in stub or "severity" in stub:
-                    detail_cache[adv_id] = dict(stub)
-                elif adv_id not in detail_cache:
-                    detail = _parse_json_bytes(fetcher(vuln_url_template.format(vuln_id=quote(adv_id, safe="")), None, timeout))
-                    if not isinstance(detail, Mapping):
+            for (key, _), res in zip(chunk, results, strict=True):
+                if not isinstance(res, Mapping):
+                    raise FeedReadError("invalid_schema")
+                vulns = res.get("vulns")
+                if vulns is not None and not isinstance(vulns, list):
+                    raise FeedReadError("invalid_schema")
+                for stub in vulns or ():
+                    if not isinstance(stub, Mapping) or not isinstance(stub.get("id"), str) or not stub["id"].strip():
                         raise FeedReadError("invalid_schema")
-                    detail_cache[adv_id] = dict(detail)
-                raw_hits.append((pkg, detail_cache[adv_id]))
-    return raw_hits
+                    adv_id = stub["id"].strip()
+                    if "affected" in stub or "summary" in stub or "severity" in stub:
+                        detail_cache[adv_id] = dict(stub)
+                    elif adv_id not in detail_cache and adv_id not in missing_seen:
+                        missing_seen.add(adv_id)
+                        missing_ids.append(adv_id)
+                    if adv_id not in seen_per_key[key]:
+                        seen_per_key[key].add(adv_id)
+                        key_adv_ids[key].append(adv_id)
+                if "next_page_token" in res and res["next_page_token"] is not None:
+                    raw_tok = res["next_page_token"]
+                    if not isinstance(raw_tok, str) or not raw_tok.strip():
+                        raise FeedReadError("invalid_schema")
+                    next_pending.append((key, raw_tok.strip()))
+        pending = next_pending
+
+    if len(missing_ids) > max_detail_fetches:
+        raise FeedReadError("detail_fetch_limit_exceeded")
+
+    def _load_detail(adv_id: str) -> tuple[str, dict[str, Any]]:
+        detail = _parse_json_bytes(fetcher(vuln_url_template.format(vuln_id=quote(adv_id, safe="")), None, timeout))
+        if not isinstance(detail, Mapping):
+            raise FeedReadError("invalid_schema")
+        return adv_id, dict(detail)
+
+    if missing_ids:
+        if fetcher is _default_http_fetch and len(missing_ids) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(_DETAIL_WORKERS, len(missing_ids))) as pool:
+                for adv_id, detail in pool.map(_load_detail, missing_ids):
+                    detail_cache[adv_id] = detail
+        else:
+            for adv_id in missing_ids:
+                _, detail_cache[adv_id] = _load_detail(adv_id)
+
+    return [
+        (pkg, detail_cache[adv_id])
+        for key, pkgs in by_pkg_key.items()
+        for adv_id in key_adv_ids[key]
+        for pkg in pkgs
+    ]
 
 
 def run_match(
@@ -389,6 +620,8 @@ def run_match(
     timeout: float = _DEFAULT_TIMEOUT_S,
     scanned_repos: Sequence[str] = (),
     missing_repos: Sequence[str] = (),
+    max_pages: int = _MAX_OSV_PAGES,
+    max_detail_fetches: int = _MAX_DETAIL_FETCHES,
 ) -> dict[str, Any]:
     """Run deterministic OSV + CISA KEV matching; unreadable feeds report status='unknown'."""
     active_fetcher = _default_http_fetch if fetcher is None else fetcher
@@ -402,7 +635,10 @@ def run_match(
         feeds["cisa_kev"] = {"status": "unknown", "error": exc.category}
     hits: list[tuple[PackageRecord, dict[str, Any]]] = []
     try:
-        hits = _fetch_osv_matches(packages, active_fetcher, osv_querybatch_url, osv_vuln_url_template, timeout)
+        hits = _fetch_osv_matches(
+            packages, active_fetcher, osv_querybatch_url, osv_vuln_url_template, timeout,
+            max_pages=max_pages, max_detail_fetches=max_detail_fetches,
+        )
         feeds["osv"] = {"status": "ok", "error": None}
     except FeedReadError as exc:
         feeds["osv"] = {"status": "unknown", "error": exc.category}
@@ -414,14 +650,13 @@ def run_match(
         adv_id = str(adv.get("id") or "").strip()
         if not adv_id:
             continue
-        aliases = [str(a).strip() for a in (adv.get("aliases") or ()) if isinstance(a, str) and a.strip()]
-        cves = sorted({a.upper() for a in (adv_id, *aliases) if _CVE_RE.fullmatch(a)})
+        cves = _extract_cves(adv_id, adv)
         candidate_key = cves[0] if len(cves) == 1 else adv_id
         event_key = re.sub(r"[^A-Za-z0-9._:/-]+", "-", candidate_key).strip("-")[:200] or "advisory"
-        severity = _extract_severity(adv)
+        severity = _extract_severity(adv, pkg)
         in_kev = any(c in kev_set for c in cves) or adv_id.upper() in kev_set
         urgency = "urgent" if (in_kev or (severity in {"critical", "high"} and (pkg.exposed or pkg.kernel))) else (
-            "daily" if (severity in {"critical", "high"} or (severity == "medium" and pkg.exposed)) else "dropped"
+            "daily" if (severity in {"critical", "high"} or (severity in {"medium", "unknown"} and (pkg.exposed or pkg.kernel))) else "dropped"
         )
         urls: list[str] = []
         for ref in adv.get("references") or ():
@@ -490,7 +725,7 @@ def write_matches_to_store(matches: Sequence[Mapping[str, Any]]) -> list[dict[st
                 conn, event_key=str(item["event_key"]), title=str(item["title"]), link=str(item["link"]),
                 extra_links=list(item.get("extra_links") or ()), source=str(item.get("source") or "osv"),
                 topic="security", projects=list(item["projects"]), urgency=str(item["urgency"]),
-                summary=str(item.get("summary") or ""), disposition="dropped" if item["urgency"] == "dropped" else "pending",
+                summary=str(item.get("summary") or ""), disposition="pending",
             )
             written.append({"event_key": item["event_key"], "id": res["item"]["id"], "created": res["created"]})
     return written
