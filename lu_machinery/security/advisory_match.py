@@ -40,18 +40,21 @@ _MAX_OSV_PAGES, _MAX_DETAIL_FETCHES, _DETAIL_WORKERS = 50, 5_000, 8
 _CVE_RE = re.compile(r"^CVE-[0-9]{4}-[0-9]{4,}\Z", re.IGNORECASE)
 _PREFIXED_CVE_RE = re.compile(r"^[A-Z][A-Z0-9_]*-(CVE-[0-9]{4}-[0-9]{4,})\Z", re.IGNORECASE)
 _OS_NOTICE_RE = re.compile(r"^(?:USN|LSN|DSA|DLA)-[A-Za-z0-9._-]+\Z", re.IGNORECASE)
+_MALICIOUS_ID_RE = re.compile(r"^MAL-[A-Za-z0-9._-]+\Z", re.IGNORECASE)
+_BINARY_KERNEL_PREFIXES = ("linux-image", "linux-headers", "linux-modules")
 _OS_ECOSYSTEM_PREFIXES = (
     "ubuntu", "debian", "alpine", "red hat", "almalinux", "rocky",
     "suse", "opensuse", "centos", "oracle", "wolfi", "chainguard", "photon",
 )
 _OS_SKIP_REASON = "tracker records not known to be exploited; covered by the automatic updates of the server"
 _OS_SKIP_REASON_KEV_UNAVAILABLE = "tracker records not loaded; CISA KEV list unavailable so known exploitation is unknown"
-_COMPACT_ADVISORY_KEYS = ("id", "aliases", "upstream", "severity", "summary", "references", "database_specific", "ecosystem_specific")
+_COMPACT_ADVISORY_KEYS = ("id", "aliases", "upstream", "severity", "summary", "references", "database_specific", "ecosystem_specific", "withdrawn")
 _COMPACT_AFFECTED_KEYS = ("package", "ecosystem_specific", "database_specific", "severity", "versions", "ranges")
 _REQ_PIN_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*==\s*([A-Za-z0-9._+!-]+)")
 _DEB_VER_RE = re.compile(r"^(?:([0-9]+):)?([A-Za-z0-9.+~:-]+?)(?:-([A-Za-z0-9.+~]+))?\Z")
 _SEMVER_RE = re.compile(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?\Z")
 _KERNEL_RELEASE_RE = re.compile(r"^([0-9]+\.[0-9]+\.[0-9]+-[0-9]+)(?!\.[0-9])")
+_KERNEL_FLAVOUR_RE = re.compile(r"^([0-9]+\.[0-9]+\.[0-9]+-[0-9]+)-([A-Za-z0-9._-]+)\Z")
 _KERNEL_ABI_PREFIX_RE = re.compile(r"^(?:[0-9]+:)?([0-9]+\.[0-9]+\.[0-9]+-[0-9]+)")
 _WALK_PRUNE_DIRS = frozenset({".git", "node_modules", ".venv", "venv", ".worktrees", "__pycache__", ".pytest_cache", "dist", "build"})
 _SEVERITY_ORDER = {"unknown": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
@@ -206,8 +209,9 @@ def _range_contains(
             cmp = 0 if intro == "0" else compare_versions(ecosystem, version, _abi_norm(intro, abi_only=abi_only))
             if cmp is not None and cmp >= 0:
                 affected = True
-        elif "fixed" in event:
-            cmp = compare_versions(ecosystem, version, _abi_norm(str(event["fixed"]), abi_only=abi_only))
+        elif "fixed" in event or "limit" in event:
+            bound = str(event["fixed"] if "fixed" in event else event["limit"])
+            cmp = compare_versions(ecosystem, version, _abi_norm(bound, abi_only=abi_only))
             if cmp is not None and cmp >= 0:
                 affected = False
         elif "last_affected" in event:
@@ -237,6 +241,8 @@ def advisory_affects_package(advisory: Mapping[str, Any], pkg: PackageRecord) ->
     """Verify whether an OSV advisory affects pkg (False on fixed or not-affected versions)."""
     if advisory.get("_affected_filtered_empty"):
         return False
+    if isinstance(advisory.get("withdrawn"), str) and advisory["withdrawn"].strip():
+        return False
     affected_list = advisory.get("affected")
     if not isinstance(affected_list, list) or not affected_list:
         return True
@@ -250,7 +256,12 @@ def advisory_affects_package(advisory: Mapping[str, Any], pkg: PackageRecord) ->
         if isinstance(versions, list) and pkg.version in [str(v) for v in versions]:
             return True
         for rng in entry.get("ranges") or ():
-            if isinstance(rng, Mapping) and isinstance(rng.get("events"), list) and _range_contains(pkg.ecosystem, pkg.version, rng["events"], abi_only=pkg.abi_only):
+            if (
+                isinstance(rng, Mapping)
+                and str(rng.get("type") or "").strip().upper() != "GIT"
+                and isinstance(rng.get("events"), list)
+                and _range_contains(pkg.ecosystem, pkg.version, rng["events"], abi_only=pkg.abi_only)
+            ):
                 return True
     return False
 
@@ -299,10 +310,13 @@ def _discover_repo_lockfiles(repo_path: Path, project_key: str) -> list[tuple[st
     found: dict[str, Path] = {}
     if (repo_path / ".git").exists():
         patterns = [*lock_names, *(f"*/{name}" for name in lock_names)]
-        proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-            ["git", "-C", str(repo_path), "ls-files", "-z", "--", *patterns],
-            capture_output=True, timeout=15, check=False,
-        )
+        try:
+            proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                ["git", "-C", str(repo_path), "ls-files", "-z", "--", *patterns],
+                capture_output=True, timeout=15, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise ValueError(f"git ls-files timed out for {project_key}") from None
         if proc.returncode != 0:
             raise ValueError(f"git ls-files failed for {project_key}")
         for raw_rel in proc.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
@@ -349,6 +363,24 @@ def collect_repo_lockfiles(
     return records, scanned, missing
 
 
+def _parse_kernel_release(raw_rel: str, *, explicit_package: str | None) -> tuple[str, str, bool]:
+    if explicit_package is not None:
+        if explicit_package.lower().startswith(_BINARY_KERNEL_PREFIXES):
+            raise ValueError(
+                f"inventory kernel package {explicit_package!r} is a binary package; use the OS source package name (e.g. 'linux' or 'linux-aws')"
+            )
+        m = _KERNEL_RELEASE_RE.match(raw_rel)
+        return explicit_package, (m.group(1) if m else raw_rel), (m is not None)
+    if fm := _KERNEL_FLAVOUR_RE.fullmatch(raw_rel):
+        if fm.group(2).lower() != "generic":
+            raise ValueError(
+                f"inventory kernel release {raw_rel!r} has non-generic flavour {fm.group(2)!r}; pass an object with explicit OS source 'package' (e.g. 'linux-{fm.group(2)}')"
+            )
+        return "linux", fm.group(1), True
+    m = _KERNEL_RELEASE_RE.match(raw_rel)
+    return "linux", (m.group(1) if m else raw_rel), (m is not None)
+
+
 def load_inventory_file(path: Path) -> list[PackageRecord]:
     """Load an OS/package/kernel inventory JSON file."""
     raw = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
@@ -358,18 +390,21 @@ def load_inventory_file(path: Path) -> list[PackageRecord]:
     records: list[PackageRecord] = []
     kernel = raw.get("kernel")
     if isinstance(kernel, str) and kernel.strip():
-        raw_k = kernel.strip()
-        m = _KERNEL_RELEASE_RE.match(raw_k)
-        records.append(PackageRecord(default_eco, "linux", m.group(1) if m else raw_k, default_project, "inventory:kernel", kernel=True, abi_only=m is not None))
+        k_pkg, k_ver, k_abi_only = _parse_kernel_release(kernel.strip(), explicit_package=None)
+        records.append(PackageRecord(default_eco, k_pkg, k_ver, default_project, "inventory:kernel", kernel=True, abi_only=k_abi_only))
     elif isinstance(kernel, Mapping):
-        k_pkg = str(kernel.get("package") or "linux").strip()
+        explicit_pkg = str(kernel["package"]).strip() if isinstance(kernel.get("package"), str) and kernel["package"].strip() else None
         k_ver = str(kernel.get("version") or "").strip()
         k_abi_only = False
-        if not k_ver and isinstance(kernel.get("release"), str):
-            raw_rel = kernel["release"].strip()
-            m = _KERNEL_RELEASE_RE.match(raw_rel)
-            k_ver, k_abi_only = (m.group(1), True) if m else (raw_rel, False)
-        if not k_pkg or not k_ver:
+        if k_ver:
+            k_pkg = explicit_pkg or "linux"
+            if k_pkg.lower().startswith(_BINARY_KERNEL_PREFIXES):
+                raise ValueError(
+                    f"inventory kernel package {k_pkg!r} is a binary package; use the OS source package name (e.g. 'linux' or 'linux-aws')"
+                )
+        elif isinstance(kernel.get("release"), str) and kernel["release"].strip():
+            k_pkg, k_ver, k_abi_only = _parse_kernel_release(kernel["release"].strip(), explicit_package=explicit_pkg)
+        else:
             raise ValueError("inventory kernel entry requires version or release")
         records.append(PackageRecord(str(kernel.get("ecosystem") or default_eco), k_pkg, k_ver, default_project, "inventory:kernel", kernel=True, abi_only=k_abi_only))
     pkgs = raw.get("packages") or []
@@ -378,12 +413,17 @@ def load_inventory_file(path: Path) -> list[PackageRecord]:
     for item in pkgs:
         if not isinstance(item, Mapping) or not str(item.get("name") or "").strip() or not str(item.get("version") or "").strip():
             raise ValueError("each inventory package requires name and version")
+        eco = str(item.get("ecosystem") or default_eco)
         name = str(item["name"]).strip()
+        if eco.strip().lower() not in {"pypi", "npm"} and name.lower().startswith(_BINARY_KERNEL_PREFIXES):
+            raise ValueError(
+                f"inventory package {name!r} is a binary kernel package; use the OS source package name (e.g. 'linux' or 'linux-aws') or the 'kernel' field"
+            )
         records.append(PackageRecord(
-            str(item.get("ecosystem") or default_eco), name, str(item["version"]).strip(),
+            eco, name, str(item["version"]).strip(),
             str(item.get("project") or default_project), "inventory",
             exposed=bool(item.get("exposed", False)),
-            kernel=bool(item.get("is_kernel", False)) or name == "linux" or name.startswith("linux-image"),
+            kernel=bool(item.get("is_kernel", False)) or name == "linux",
         ))
     return records
 
@@ -730,6 +770,15 @@ def _extract_severity(advisory: Mapping[str, Any], pkg: PackageRecord | None = N
     return best
 
 
+def _is_malicious_advisory(adv_id: str, adv: Mapping[str, Any]) -> bool:
+    candidates: list[str] = [adv_id]
+    for key in ("aliases", "upstream"):
+        for item in adv.get(key) or ():
+            if isinstance(item, str) and item.strip():
+                candidates.append(item.strip())
+    return any(_MALICIOUS_ID_RE.fullmatch(cand) is not None for cand in candidates)
+
+
 def _extract_cves(adv_id: str, adv: Mapping[str, Any]) -> list[str]:
     candidates: list[str] = [adv_id]
     for key in ("aliases", "upstream"):
@@ -964,14 +1013,13 @@ def run_match(
         cves = _extract_cves(adv_id, adv)
         candidate_key = cves[0] if len(cves) == 1 else adv_id
         event_key = re.sub(r"[^A-Za-z0-9._:/-]+", "-", candidate_key).strip("-")[:200] or "advisory"
-        severity = _extract_severity(adv, pkg)
+        is_malicious = _is_malicious_advisory(adv_id, adv)
+        severity = "critical" if is_malicious else _extract_severity(adv, pkg)
         in_kev = any(c in kev_set for c in cves) or adv_id.upper() in kev_set
-        is_os_notice = _OS_NOTICE_RE.fullmatch(adv_id) is not None
-        urgency = "urgent" if (in_kev or (severity in {"critical", "high"} and (pkg.exposed or pkg.kernel))) else (
+        urgency = "urgent" if (in_kev or is_malicious or (severity in {"critical", "high"} and (pkg.exposed or pkg.kernel))) else (
             "daily" if (
-                severity in {"critical", "high"}
-                or (severity in {"medium", "unknown"} and (pkg.exposed or pkg.kernel))
-                or (severity == "unknown" and is_os_notice)
+                severity in {"critical", "high", "unknown"}
+                or (severity == "medium" and (pkg.exposed or pkg.kernel))
             ) else "dropped"
         )
         urls: list[str] = []
@@ -1043,6 +1091,8 @@ def run_match(
             pkg_status = "matches_found"
         elif skipped_ids and skipped_ids > 0:
             pkg_status = "filtered_no_matches"
+        elif total_ids == 0:
+            pkg_status = "no_records"
         else:
             pkg_status = "clean"
         os_packages.append({
@@ -1068,10 +1118,19 @@ def run_match(
         "skipped_reason": skip_reason if (osv_ok and total_os_skipped > 0) else None,
         "kev_checked": kev_available,
     }
+    has_os_no_records = any(p["status"] == "no_records" for p in os_packages)
     status = (
         "unknown"
         if any(f["status"] != "ok" for f in feeds.values()) or (not packages and bool(missing_repos))
-        else ("matches_found" if matches else ("filtered_no_matches" if total_os_skipped > 0 else "clean"))
+        else (
+            "matches_found"
+            if matches
+            else (
+                "filtered_no_matches"
+                if total_os_skipped > 0
+                else ("no_records" if has_os_no_records else "clean")
+            )
+        )
     )
     return {
         "schema": MATCH_SCHEMA_VERSION, "observed_at": observed_at, "status": status, "feeds": feeds,
@@ -1110,7 +1169,7 @@ def main(argv: list[str] | None = None) -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
     )
-    parser.add_argument("--inventory", type=Path, help="JSON file with OS packages and kernel version")
+    parser.add_argument("--inventory", type=Path, help="JSON file with OS source package names (e.g. openssh, openssl) and kernel version/release")
     parser.add_argument("--repos-root", type=Path, help="Root directory containing fleet repository checkouts")
     parser.add_argument("--repo-dir", action="append", type=_parse_repo_dir, default=[], help="Explicit KEY=PATH repo")
     parser.add_argument("--no-repos", action="store_true", help="Skip scanning fleet repository lockfiles")

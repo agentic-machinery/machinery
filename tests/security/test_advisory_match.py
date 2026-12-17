@@ -430,7 +430,7 @@ def test_nested_lockfiles_discovered_and_requirements_extras_parsed(tmp_path):
     """Defect class: nested tracked lockfiles (e.g. site/package-lock.json) or requirements extras silently skipped."""
     repo = tmp_path / "learn-ukrainian"
     repo.mkdir()
-    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, timeout=15)
     (repo / "uv.lock").write_text('version = 1\n[[package]]\nname = "httpx"\nversion = "0.27.0"\n', encoding="utf-8")
     (repo / "site").mkdir()
     (repo / "site" / "package-lock.json").write_text(
@@ -439,7 +439,7 @@ def test_nested_lockfiles_discovered_and_requirements_extras_parsed(tmp_path):
     )
     (repo / "api").mkdir()
     (repo / "api" / "requirements.lock").write_text("uvicorn[standard]==0.30.0\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "uv.lock", "site/package-lock.json", "api/requirements.lock"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "uv.lock", "site/package-lock.json", "api/requirements.lock"], check=True, timeout=15)
     # Untracked lockfile inside node_modules must be ignored.
     (repo / "site" / "node_modules" / "pkg").mkdir(parents=True)
     (repo / "site" / "node_modules" / "pkg" / "package-lock.json").write_text(
@@ -897,3 +897,133 @@ def test_cvss4_only_pysec_advisory_scores_accurately():
     assert by_key["CVE-2026-69249"]["urgency"] == "daily"
     assert by_key["CVE-2026-69248"]["severity"] == "medium"
     assert by_key["CVE-2026-69248"]["urgency"] == "dropped"
+
+
+def test_malicious_package_and_unknown_lockfile_severity_never_dropped():
+    """Defect class: OSV MAL-* malware or unscored lockfile advisory is ranked dropped, or withdrawn advisory fires falsely."""
+    pkgs = [
+        am.PackageRecord("npm", "@ctrl/tinycolor", "4.1.1", "site", "package-lock.json"),
+        am.PackageRecord("npm", "debug", "4.4.2", "site", "package-lock.json"),
+        am.PackageRecord("PyPI", "unscored-lib", "1.0.0", "machinery", "uv.lock"),
+        am.PackageRecord("PyPI", "withdrawn-lib", "1.0.0", "machinery", "uv.lock"),
+    ]
+    vulns = {
+        "MAL-2025-47141": {
+            "id": "MAL-2025-47141",
+            "aliases": ["GHSA-qjqf-7j6f-82c4"],
+            "summary": "Malicious code in @ctrl/tinycolor (npm)",
+            "affected": [
+                {
+                    "package": {"ecosystem": "npm", "name": "@ctrl/tinycolor"},
+                    "ranges": [{"type": "SEMVER", "events": [{"introduced": "4.1.1"}, {"last_affected": "4.1.2"}]}],
+                    "versions": ["4.1.1", "4.1.2"],
+                }
+            ],
+        },
+        "GHSA-4x49-vf9v-38px": {
+            "id": "GHSA-4x49-vf9v-38px",
+            "aliases": ["CVE-2025-59144", "MAL-2025-46974"],
+            "summary": "debug package compromised with malware",
+            "database_specific": {"severity": "HIGH"},
+            "affected": [{"package": {"ecosystem": "npm", "name": "debug"}, "versions": ["4.4.2"]}],
+        },
+        "PYSEC-2026-9999": {
+            "id": "PYSEC-2026-9999",
+            "aliases": ["CVE-2026-99991"],
+            "summary": "Advisory without severity score yet",
+            "affected": [{"package": {"ecosystem": "PyPI", "name": "unscored-lib"}, "versions": ["1.0.0"]}],
+        },
+        "PYSEC-2026-9998": {
+            "id": "PYSEC-2026-9998",
+            "aliases": ["CVE-2026-99992"],
+            "withdrawn": "2026-10-01T00:00:00Z",
+            "summary": "Withdrawn false positive",
+            "database_specific": {"severity": "HIGH"},
+            "affected": [{"package": {"ecosystem": "PyPI", "name": "withdrawn-lib"}, "versions": ["1.0.0"]}],
+        },
+    }
+    osv_by_pkg = {
+        ("npm", "@ctrl/tinycolor", "4.1.1"): [{"id": "MAL-2025-47141"}],
+        ("npm", "debug", "4.4.2"): [{"id": "GHSA-4x49-vf9v-38px"}],
+        ("PyPI", "unscored-lib", "1.0.0"): [{"id": "PYSEC-2026-9999"}],
+        ("PyPI", "withdrawn-lib", "1.0.0"): [{"id": "PYSEC-2026-9998"}],
+    }
+    report = am.run_match(packages=pkgs, fetcher=_fake_fetcher(osv_by_pkg, vulns, []))
+    assert [m["event_key"] for m in report["matches"]] == ["CVE-2025-59144", "MAL-2025-47141", "CVE-2026-99991"]
+    by_key = {m["event_key"]: m for m in report["matches"]}
+    assert by_key["MAL-2025-47141"]["severity"] == "critical"
+    assert by_key["MAL-2025-47141"]["urgency"] == "urgent"
+    assert by_key["CVE-2025-59144"]["severity"] == "critical"
+    assert by_key["CVE-2025-59144"]["urgency"] == "urgent"
+    assert by_key["CVE-2026-99991"]["severity"] == "unknown"
+    assert by_key["CVE-2026-99991"]["urgency"] == "daily"
+    assert "CVE-2026-99992" not in by_key
+
+
+def test_inventory_rejects_binary_kernel_and_non_generic_flavour_and_reports_no_records(tmp_path):
+    """Defect class: binary OS package names or non-generic kernel flavours silently report clean instead of failing or flagging no_records."""
+    bin_inv = tmp_path / "binary-kernel.json"
+    bin_inv.write_text(
+        json.dumps({"os_ecosystem": "Ubuntu:24.04", "packages": [{"name": "linux-image-6.8.0-31-generic", "version": "6.8.0-31.31"}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="binary kernel package"):
+        am.load_inventory_file(bin_inv)
+
+    flavour_inv = tmp_path / "aws-kernel-str.json"
+    flavour_inv.write_text(json.dumps({"os_ecosystem": "Ubuntu:24.04", "kernel": "6.8.0-1008-aws"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="non-generic flavour"):
+        am.load_inventory_file(flavour_inv)
+
+    flavour_obj_no_pkg = tmp_path / "aws-kernel-obj-nopkg.json"
+    flavour_obj_no_pkg.write_text(json.dumps({"os_ecosystem": "Ubuntu:24.04", "kernel": {"release": "6.8.0-1008-aws"}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="non-generic flavour"):
+        am.load_inventory_file(flavour_obj_no_pkg)
+
+    flavour_obj_ok = tmp_path / "aws-kernel-obj-ok.json"
+    flavour_obj_ok.write_text(
+        json.dumps({"os_ecosystem": "Ubuntu:24.04", "kernel": {"package": "linux-aws", "release": "6.8.0-1008-aws"}}),
+        encoding="utf-8",
+    )
+    loaded_aws = am.load_inventory_file(flavour_obj_ok)
+    assert loaded_aws[0].name == "linux-aws"
+    assert loaded_aws[0].version == "6.8.0-1008"
+    assert loaded_aws[0].abi_only is True
+
+    # Binary non-kernel OS package name returning 0 OSV records must report no_records, never clean.
+    binary_ssh = am.PackageRecord("Ubuntu:24.04", "openssh-server", "1:9.6p1-3ubuntu13", "fleet", "inventory", exposed=True)
+    report = am.run_match(packages=[binary_ssh], fetcher=_fake_fetcher({}, {}, []))
+    assert report["status"] == "no_records"
+    assert report["status"] != "clean"
+    assert report["os_packages"][0]["status"] == "no_records"
+    assert report["os_packages"][0]["total_identifiers"] == 0
+
+
+def test_git_ls_files_timeout_exits_2_and_git_ranges_ignored_for_fixed_versions(tmp_path, monkeypatch, capsys):
+    """Defect class: git ls-files timeout escapes main() as traceback or GIT commit range overrides fixed ECOSYSTEM range."""
+    repo = tmp_path / "proj"
+    (repo / ".git").mkdir(parents=True)
+
+    def _timeout_run(*_a, **_kw):
+        raise subprocess.TimeoutExpired(cmd=["git"], timeout=15)
+
+    monkeypatch.setattr(am.subprocess, "run", _timeout_run)
+    code = am.main(["--repo-dir", f"proj={repo}"])
+    _, err = capsys.readouterr()
+    assert code == 2
+    assert "git ls-files timed out" in err
+
+    pkg = am.PackageRecord("PyPI", "example-lib", "2.0.0", "machinery", "uv.lock")
+    adv = {
+        "id": "GHSA-git-range-1",
+        "affected": [
+            {
+                "package": {"ecosystem": "PyPI", "name": "example-lib"},
+                "ranges": [
+                    {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.5.0"}]},
+                    {"type": "GIT", "events": [{"introduced": "0"}, {"fixed": "deadbeef1234567890"}]},
+                ],
+            }
+        ],
+    }
+    assert am.advisory_affects_package(adv, pkg) is False
