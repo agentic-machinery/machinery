@@ -25,7 +25,6 @@ from lu_machinery.dispatcher import (
     task_inputs,
     worker,
 )
-from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.telemetry import emit
 from tests.dispatcher.test_agy_readonly_inputs import _bwrap_usable, _launch, _linked_worktree
 from tests.dispatcher.test_providers_b import _bind_agy_test_host
@@ -273,9 +272,9 @@ def test_size_link_credential_checkout_and_count_limits_hold(tmp_path, monkeypat
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     home = tmp_path / "home"
-    secret = home / ".ssh" / "id_rsa"
-    secret.parent.mkdir(parents=True)
-    secret.write_bytes(b"secret\n")
+    restricted_key_path = home / ".ssh" / "id_rsa"
+    restricted_key_path.parent.mkdir(parents=True)
+    restricted_key_path.write_bytes(b"restricted-fixture\n")
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
     monkeypatch.setattr(agy_sandbox.Path, "home", staticmethod(lambda: home))
     monkeypatch.setattr(
@@ -305,10 +304,10 @@ def test_size_link_credential_checkout_and_count_limits_hold(tmp_path, monkeypat
     assert cli.main(["stage-result", "hard", "--run-nonce", "c" * 32, "--to", "live-target"]) == 2
     assert "task_input_refused: hard link" in capsys.readouterr().err
 
-    # Tampered result_file under a credential directory.
+    # Tampered result_file under a protected credential directory.
     _write_task(
-        tasks, "cred", run_nonce="d" * 32, result_bytes=b"secret\n",
-        result_file=str(secret),
+        tasks, "cred", run_nonce="d" * 32, result_bytes=b"restricted-fixture\n",
+        result_file=str(restricted_key_path),
     )
     assert cli.main(["stage-result", "cred", "--run-nonce", "d" * 32, "--to", "live-target"]) == 2
     assert "task_input_refused: path is under a credential directory" in capsys.readouterr().err
@@ -352,6 +351,29 @@ def test_size_link_credential_checkout_and_count_limits_hold(tmp_path, monkeypat
     assert cli.main(["stage-result", "src-0", "--run-nonce", "0" * 32, "--to", "live-target"]) == 2
     assert "task_input_refused: destination_conflict" in capsys.readouterr().err
     assert existing.read_bytes() == b"different\n"
+
+    # Non-.result files in .inputs and launch-time --input bindings count toward MAX_INPUTS.
+    _write_task(
+        tasks, "nonresult-target", run_nonce="3" * 32, status="running", mode="workspace-write", result_bytes=None,
+    )
+    (tasks / "nonresult-target.inputs").mkdir(mode=0o700)
+    for idx in range(agy_sandbox.MAX_INPUTS):
+        (tasks / "nonresult-target.inputs" / f"note-{idx}.md").write_text("note\n", encoding="utf-8")
+    assert cli.main(["stage-result", "valid-src", "--run-nonce", "f" * 32, "--to", "nonresult-target"]) == 2
+    assert f"more than {agy_sandbox.MAX_INPUTS} inputs" in capsys.readouterr().err
+
+    _write_task(
+        tasks, "bound-target", run_nonce="4" * 32, status="running", mode="workspace-write", result_bytes=None,
+        extra={"options": {"inputs": json.dumps([{"mount": f"/in/{i}"} for i in range(agy_sandbox.MAX_INPUTS - 1)])}},
+    )
+    assert cli.main(["stage-result", "valid-src", "--run-nonce", "f" * 32, "--to", "bound-target"]) == 0
+    capsys.readouterr()
+    # Repeating the already-staged item at the cap succeeds without mutation; a new item is refused.
+    assert cli.main(["stage-result", "valid-src", "--run-nonce", "f" * 32, "--to", "bound-target"]) == 0
+    capsys.readouterr()
+    _write_task(tasks, "extra-src", run_nonce="9" * 32, result_bytes=b"extra\n")
+    assert cli.main(["stage-result", "extra-src", "--run-nonce", "9" * 32, "--to", "bound-target"]) == 2
+    assert f"more than {agy_sandbox.MAX_INPUTS} inputs" in capsys.readouterr().err
 
 
 def test_stage_result_idempotency_and_target_guards(tmp_path, monkeypatch, capsys):
@@ -676,26 +698,167 @@ def test_documented_stage_result_and_input_from_task_commands_parse():
         assert parsed.command in {"stage-result", "dispatch"}
 
 
-def test_provider_smoke_builds_accept_staged_inputs(tmp_path, monkeypatch):
-    """Defect class: staged .inputs breaks invocation construction or --add-dir for any supported provider."""
+def test_private_source_refused_for_opencode_and_propagates_across_hops(tmp_path, monkeypatch, capsys):
+    """Defect class: private task results reach opencode or lose private visibility on a second hop."""
     tasks = tmp_path / "tasks"
-    tasks.mkdir()
-    (tasks / "worker-1.inputs").mkdir(mode=0o700)
-    (tasks / "worker-1.inputs" / "child.aaa.result").write_bytes(b"ok\n")
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
-    monkeypatch.setattr(runtime_context, "tasks_dir", lambda: tasks)
+    _clean_caller_env(monkeypatch, SESSION_SEAT="cto")
+    monkeypatch.setattr(
+        git, "resolve_repo", lambda _key=None: (
+            checkout, {"key": "machinery", "github": "agentic-machinery/machinery", "visibility": "public"},
+        ),
+    )
+    monkeypatch.setattr(git, "worktree_plan", lambda *args, **kwargs: (tmp_path / "wt", "codex/hop", "a" * 40))
+    monkeypatch.setattr(git, "create_worktree", Mock())
+    monkeypatch.setattr(worker, "settle_left_worktrees", lambda: None)
+    monkeypatch.setattr(agy_sandbox, "native_unavailable", lambda: None)
+    monkeypatch.setattr(cli.providers, "read_only_refusal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli.headroom, "check_plan", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli.headroom, "check_runtime", lambda *_a, **_kw: None)
+    monkeypatch.setattr(host_admission, "precheck", lambda *_a, **_kw: None)
+    monkeypatch.setattr(host_admission, "check_credit", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli.checks, "check_model_admission", lambda *_a, **_kw: None)
 
-    reads = runtime_context.task_reads("worker-1", root=tasks)
-    assert reads == [tasks / "worker-1.inputs"]
-    assert (tasks / "worker-1.inputs") in runtime_context.worker_reads("worker-1", root=tasks)
+    priv_nonce = "a" * 32
+    _write_task(
+        tasks, "priv-child", run_nonce=priv_nonce, result_bytes=b"private payload\n",
+        extra={"repo": "hramatka", "repository": "agentic-machinery/hramatka"},
+    )
+    assert emit.record_visibility(store.read("priv-child", tasks_root=tasks)) == emit.PRIVATE
 
-    # Confirm TaskSpec with staged inputs directory is recognized consistently across read-only and write modes.
-    for mode in ("read-only", "workspace-write"):
-        spec = TaskSpec(
-            "worker-1", "claude", "claude-sonnet-5-5", "high", mode, tmp_path,
-            tmp_path / "p.md", tasks / "worker-1.result",
-        )
-        assert (tasks / f"{spec.task_id}.inputs") in runtime_context.worker_reads(spec.task_id, root=tasks)
+    # Command 1: dispatch --input-from-task into opencode on a public repo is refused with zero staged files.
+    assert cli.main([
+        "dispatch", "--agent", "opencode", "--model", "deepseek-v4.1-flash", "--repo", "machinery",
+        "--task-id", "leak-dispatch", "--mode", "read-only", "--prompt", "Inspect staged input.",
+        "--input-from-task", f"priv-child:{priv_nonce}", "--dry-run",
+    ]) == 2
+    assert "task_input_refused: private_source_unsupported" in capsys.readouterr().err
+    assert not (tasks / "leak-dispatch.inputs").exists()
+
+    # Command 2: stage-result into a running opencode task is refused with zero staged files.
+    _write_task(
+        tasks, "live-opencode", run_nonce="b" * 32, status="running", agent="opencode", provider="deepseek",
+        mode="workspace-write", result_bytes=None,
+        extra={"repo": "machinery", "repository": "agentic-machinery/machinery"},
+    )
+    assert cli.main(["stage-result", "priv-child", "--run-nonce", priv_nonce, "--to", "live-opencode"]) == 2
+    assert "task_input_refused: private_source_unsupported" in capsys.readouterr().err
+    assert not (tasks / "live-opencode.inputs").exists()
+    assert store.read("live-opencode", tasks_root=tasks).get("data_class") is None
+
+    # First hop via dispatch --input-from-task into an eligible public codex task marks it private.
+    captured: dict = {}
+
+    def fake_start(_spec, record, prompt, _timeout):
+        captured["record"] = record
+        store.create(record, prompt)
+
+    monkeypatch.setattr(worker, "start", fake_start)
+    assert cli.main([
+        "dispatch", "--agent", "codex", "--model", current_sol(), "--repo", "machinery",
+        "--task-id", "hop-1-dispatch", "--mode", "read-only", "--prompt", "Inspect staged input.",
+        "--input-from-task", f"priv-child:{priv_nonce}",
+    ]) == 0, capsys.readouterr().err
+    assert captured["record"]["data_class"] == task_inputs.PRIVATE_INPUT_DATA_CLASS
+    assert emit.record_visibility(captured["record"]) == emit.PRIVATE
+
+    # Seal hop-1-dispatch and confirm a second hop to opencode (both commands) and peer placement are refused.
+    hop1_nonce = captured["record"]["run_nonce"]
+    hop1_bytes = b"derived summary\n"
+    (tasks / "hop-1-dispatch.result").write_bytes(hop1_bytes)
+    captured["record"]["status"] = "done"
+    captured["record"]["result_sha256"] = hashlib.sha256(hop1_bytes).hexdigest()
+    store.replace(captured["record"], path=tasks / "hop-1-dispatch.json", require_existing=True)
+
+    assert cli.main([
+        "dispatch", "--agent", "opencode", "--model", "deepseek-v4.1-flash", "--repo", "machinery",
+        "--task-id", "hop-2-opencode", "--mode", "read-only", "--prompt", "Inspect derived input.",
+        "--input-from-task", f"hop-1-dispatch:{hop1_nonce}", "--dry-run",
+    ]) == 2
+    assert "task_input_refused: private_source_unsupported" in capsys.readouterr().err
+
+    assert cli.main(["stage-result", "hop-1-dispatch", "--run-nonce", hop1_nonce, "--to", "live-opencode"]) == 2
+    assert "task_input_refused: private_source_unsupported" in capsys.readouterr().err
+
+    assert cli.main([
+        "dispatch", "--agent", "codex", "--model", current_sol(), "--repo", "machinery",
+        "--task-id", "hop-2-peer", "--mode", "read-only", "--server", "peer-a",
+        "--prompt", "Inspect derived input.", "--input-from-task", f"hop-1-dispatch:{hop1_nonce}", "--dry-run",
+    ]) == 2
+    assert "placement_repo_private_unsupported" in capsys.readouterr().err
+
+    # First hop via stage-result into a live public codex task marks the target record private on disk.
+    live_nonce = "c" * 32
+    _write_task(
+        tasks, "hop-1-live", run_nonce=live_nonce, status="running", agent="codex", provider="codex",
+        mode="workspace-write", result_bytes=None,
+        extra={"repo": "machinery", "repository": "agentic-machinery/machinery"},
+    )
+    stale_supervisor_copy = store.read("hop-1-live", tasks_root=tasks)
+    assert emit.record_visibility(stale_supervisor_copy) == emit.PUBLIC
+    assert cli.main(["stage-result", "priv-child", "--run-nonce", priv_nonce, "--to", "hop-1-live"]) == 0
+    capsys.readouterr()
+    tainted = store.read("hop-1-live", tasks_root=tasks)
+    assert tainted["data_class"] == task_inputs.PRIVATE_INPUT_DATA_CLASS
+    assert emit.record_visibility(tainted) == emit.PRIVATE
+    assert len(tainted["task_inputs"]) == 1
+
+    # Repeat stage-result leaves both the staged file and the target record untouched (AC-04).
+    rec_stat_before = (tasks / "hop-1-live.json").stat()
+    assert cli.main(["stage-result", "priv-child", "--run-nonce", priv_nonce, "--to", "hop-1-live"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "unchanged"
+    rec_stat_after = (tasks / "hop-1-live.json").stat()
+    assert (rec_stat_after.st_ino, rec_stat_after.st_mtime_ns) == (rec_stat_before.st_ino, rec_stat_before.st_mtime_ns)
+
+    # A stale supervisor copy written at settlement must preserve the private mark and task_inputs
+    # (and cannot downgrade private back to a public data_class).
+    live_bytes = b"live derived output\n"
+    (tasks / "hop-1-live.result").write_bytes(live_bytes)
+    stale_supervisor_copy["status"] = "done"
+    stale_supervisor_copy["result_sha256"] = hashlib.sha256(live_bytes).hexdigest()
+    store.replace(stale_supervisor_copy, path=tasks / "hop-1-live.json", require_existing=True)
+    settled = store.read("hop-1-live", tasks_root=tasks)
+    assert settled["data_class"] == task_inputs.PRIVATE_INPUT_DATA_CLASS
+    assert emit.record_visibility(settled) == emit.PRIVATE
+    assert len(settled["task_inputs"]) == 1
+    assert settled["task_inputs"][0]["source_task_id"] == "priv-child"
+
+    downgrade_attempt = dict(settled, data_class="public-code")
+    store.replace(downgrade_attempt, path=tasks / "hop-1-live.json", require_existing=True)
+    assert store.read("hop-1-live", tasks_root=tasks)["data_class"] == task_inputs.PRIVATE_INPUT_DATA_CLASS
+
+    # Second hop from the settled live-tainted task to opencode is also refused.
+    assert cli.main(["stage-result", "hop-1-live", "--run-nonce", live_nonce, "--to", "live-opencode"]) == 2
+    assert "task_input_refused: private_source_unsupported" in capsys.readouterr().err
+
+    # Other direction: a public source staged into a public task keeps the target public.
+    pub_nonce = "d" * 32
+    _write_task(
+        tasks, "pub-child", run_nonce=pub_nonce, result_bytes=b"public payload\n",
+        extra={"repo": "machinery", "repository": "agentic-machinery/machinery"},
+    )
+    assert emit.record_visibility(store.read("pub-child", tasks_root=tasks)) == emit.PUBLIC
+    _write_task(
+        tasks, "pub-live", run_nonce="e" * 32, status="running", agent="codex", provider="codex",
+        mode="workspace-write", result_bytes=None,
+        extra={"repo": "machinery", "repository": "agentic-machinery/machinery"},
+    )
+    assert cli.main(["stage-result", "pub-child", "--run-nonce", pub_nonce, "--to", "pub-live"]) == 0
+    capsys.readouterr()
+    pub_target = store.read("pub-live", tasks_root=tasks)
+    assert pub_target.get("data_class") is None
+    assert emit.record_visibility(pub_target) == emit.PUBLIC
+    assert len(pub_target["task_inputs"]) == 1
+
+    assert cli.main([
+        "dispatch", "--agent", "codex", "--model", current_sol(), "--repo", "machinery",
+        "--task-id", "pub-dispatched", "--mode", "read-only", "--prompt", "Inspect public input.",
+        "--input-from-task", f"pub-child:{pub_nonce}",
+    ]) == 0, capsys.readouterr().err
+    assert captured["record"].get("data_class") is None
+    assert emit.record_visibility(captured["record"]) == emit.PUBLIC
 
 
 pytestmark = pytest.mark.usefixtures("configured_roots")

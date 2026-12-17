@@ -21,11 +21,12 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import json
 import os
 import re
 import stat
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypedDict
@@ -44,6 +45,8 @@ from lu_machinery.telemetry import emit
 
 SCHEMA = "lu.dispatch.staged-task-result.v1"
 REFUSAL_PREFIX = "task_input_refused"
+PRIVATE_INPUT_DATA_CLASS = "private-input"
+PRIVATE_INPUT_FORBIDDEN_AGENTS = frozenset({"muse", "opencode"})
 
 # Bound run nonces to safe single-component ASCII tokens so staged filenames stay deterministic and portable.
 _RUN_NONCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -260,6 +263,39 @@ def check_target_provider_eligible(
         raise _refuse("target_provider_unsupported", "muse does not mount .inputs")
     if agent == "opencode" and provider == SAVANT_PROVIDER:
         raise _refuse("target_provider_unsupported", "savant does not mount .inputs")
+
+
+def source_is_private(record: Mapping[str, Any]) -> bool:
+    """Return True unless the source task record is strictly verified as public."""
+    return emit.record_visibility(record) != emit.PUBLIC
+
+
+def check_target_visibility(target_agent: object, items: Sequence[VerifiedTaskResult]) -> None:
+    """Refuse staging any non-public task result into an agent that forbids private input."""
+    if not any(source_is_private(item.record) for item in items):
+        return
+    if not isinstance(target_agent, str) or not target_agent or target_agent in PRIVATE_INPUT_FORBIDDEN_AGENTS:
+        raise _refuse("private_source_unsupported", f"agent {target_agent!r} cannot receive private task results")
+
+
+def _bound_input_count(target_record: Mapping[str, Any]) -> int:
+    """Count launch-time ``--input`` files recorded on ``target_record`` (fail closed on malformed data)."""
+    options = target_record.get("options")
+    if not isinstance(options, Mapping):
+        return 0
+    raw_inputs = options.get("inputs")
+    if raw_inputs is None:
+        return 0
+    if isinstance(raw_inputs, list):
+        return len(raw_inputs)
+    if isinstance(raw_inputs, str):
+        try:
+            parsed = json.loads(raw_inputs)
+        except ValueError as exc:
+            raise _refuse("target_record_invalid") from exc
+        if isinstance(parsed, list):
+            return len(parsed)
+    raise _refuse("target_record_invalid")
 
 
 def _check_recorded_result_path(
@@ -511,6 +547,8 @@ def stage_into_inputs(
     tasks_root: Path | None = None,
     create_dir: bool = True,
     repo_root: Path | None = None,
+    extra_existing: int = 0,
+    before_write: Callable[[], None] | None = None,
 ) -> tuple[list[tuple[VerifiedTaskResult, Path, Literal["staged", "unchanged"]]], bool]:
     """Stage verified results read-only into ``<tasks_root>/<target_task_id>.inputs/``."""
     validate_task_id(target_task_id, label="target")
@@ -545,7 +583,6 @@ def stage_into_inputs(
             with os.scandir(inputs_fd) as entries:
                 existing_names = [entry.name for entry in entries if not entry.name.startswith(".")]
             existing_set = set(existing_names)
-            existing_result_count = sum(1 for name in existing_names if name.endswith(".result"))
 
             # Pre-check conflicts and count limits before writing any new file.
             new_items: list[VerifiedTaskResult] = []
@@ -556,10 +593,13 @@ def stage_into_inputs(
                     statuses[item.filename] = "unchanged"
                 else:
                     new_items.append(item)
-            if existing_result_count + len(new_items) > agy_sandbox.MAX_INPUTS:
+            if new_items and extra_existing + len(existing_names) + len(new_items) > agy_sandbox.MAX_INPUTS:
                 raise _refuse(f"more than {agy_sandbox.MAX_INPUTS} inputs")
-            if len(existing_names) + len(new_items) > placement.MAX_STAGED_FILES:
+            if new_items and len(existing_names) + len(new_items) > placement.MAX_STAGED_FILES:
                 raise _refuse("too_many_staged_inputs")
+
+            if before_write is not None:
+                before_write()
 
             staged_rows: list[tuple[VerifiedTaskResult, Path, Literal["staged", "unchanged"]]] = []
             inputs_dir_path = resolved_root / inputs_name
@@ -688,6 +728,30 @@ def stage_result(
             review_attempt=target_record.get("review_attempt"),
         )
         check_target_authorization(caller, target_task_id, target_record)
+        check_target_visibility(target_record.get("agent"), (verified,))
+
+        extra_existing = _bound_input_count(target_record)
+        is_private = source_is_private(verified.record)
+
+        def _persist_target_provenance() -> None:
+            changed = False
+            if is_private and target_record.get("data_class") is None:
+                target_record["data_class"] = PRIVATE_INPUT_DATA_CLASS
+                changed = True
+            existing_rows = target_record.get("task_inputs")
+            rows: list[dict[str, Any]] = list(existing_rows) if isinstance(existing_rows, list) else []
+            meta = verified.metadata(target_task_id, tasks_root=root)
+            if not any(
+                isinstance(row, Mapping)
+                and row.get("source_task_id") == verified.source_task_id
+                and row.get("source_run_nonce") == verified.source_run_nonce
+                for row in rows
+            ):
+                rows.append(meta)
+                target_record["task_inputs"] = rows
+                changed = True
+            if changed:
+                store.replace(target_record, path=target_path, require_existing=True)
 
         repo_root = _resolve_repo_root(target_record) or _resolve_repo_root(verified.record)
         create_dir = target_record.get("mode") != "read-only"
@@ -697,6 +761,8 @@ def stage_result(
             tasks_root=root,
             create_dir=create_dir,
             repo_root=repo_root,
+            extra_existing=extra_existing,
+            before_write=_persist_target_provenance,
         )
         _, staged_path, status = staged_rows[0]
 

@@ -944,6 +944,7 @@ def _dispatch(args) -> int:
         bound_inputs = bind_inputs(args.input, repo_root=git.resolve_repo(args.repo)[0])
     raw_task_inputs = getattr(args, "input_from_task", [])
     verified_task_inputs = []
+    has_private_task_input = False
     if raw_task_inputs:
         from lu_machinery.dispatcher import task_inputs
 
@@ -955,6 +956,8 @@ def _dispatch(args) -> int:
             repo_root=git.resolve_repo(args.repo)[0],
             existing_count=len(bound_inputs),
         )
+        task_inputs.check_target_visibility(agent, verified_task_inputs)
+        has_private_task_input = any(task_inputs.source_is_private(item.record) for item in verified_task_inputs)
     with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.READ_ONLY_BOUNDARY):
         if args.mode == "read-only" and (refusal := providers.read_only_refusal(agent)):
             raise RefusalError(RefusalReason.READ_ONLY_BOUNDARY, refusal)
@@ -1173,9 +1176,7 @@ def _dispatch(args) -> int:
         server = getattr(args, "server", None)
         public = (info.get("visibility") or str(info.get("role", "")).partition("-")[0]) == "public"
         public = public and not info.get("private")
-        if verified_task_inputs and any(
-            emit.record_visibility(item.record) != emit.PUBLIC for item in verified_task_inputs
-        ):
+        if has_private_task_input:
             public = False
         if server not in (None, placement.MAIN) and not public:
             raise placement.PlacementError("placement_repo_private_unsupported")
@@ -1599,6 +1600,8 @@ def _dispatch(args) -> int:
             plan["orchestrator"] = orchestrator
         if verified_task_inputs:
             plan["task_inputs"] = [item.metadata(task_id, tasks_root=path.parent) for item in verified_task_inputs]
+            if has_private_task_input and plan.get("data_class") is None:
+                plan["data_class"] = task_inputs.PRIVATE_INPUT_DATA_CLASS
         if previous is not None:
             # The real run settles this earlier run's tree and moves its record aside before its own hold.
             plan["relaunch_of"] = dict(
@@ -1751,6 +1754,8 @@ def _dispatch(args) -> int:
                 record["contributor_mode"] = "off"
             if verified_task_inputs:
                 record["task_inputs"] = [item.metadata(task_id) for item in verified_task_inputs]
+                if has_private_task_input and record.get("data_class") is None:
+                    record["data_class"] = task_inputs.PRIVATE_INPUT_DATA_CLASS
         try:
             # Attach to a borrowed worktree under the per-worktree lock its settlement removes it under,
             # so an active record names it before any removal can start without blocking other worktrees.
@@ -1783,6 +1788,7 @@ def _dispatch(args) -> int:
                     if verified_task_inputs:
                         staged_task_rows, staged_created_dir = task_inputs.stage_into_inputs(
                             task_id, verified_task_inputs, tasks_root=path.parent, create_dir=True, repo_root=repo,
+                            extra_existing=len(bound_inputs),
                         )
                 # Only a turn's lease release reads the launch progress (host_admission.reserve).
                 try:
