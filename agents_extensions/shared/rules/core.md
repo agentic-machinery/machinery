@@ -93,18 +93,23 @@ Claude Ukrainian: Opus 5.5. Fable 5.1 is parked: not routed by default, explicit
 
 ## P5 — Ukrainian source of truth
 
-VESUM and the `sources` MCP tools decide. Select the authority by question facet and query its MCP tool before memory.
-Use the documented web fallbacks only when the `sources` server is unreachable; the mnemonic chain is not a procedure.
-Mark any Ukrainian uncertainty (word, stress, grammatical form, gloss or Russianism) with `<!-- VERIFY -->`, never guess
-or invent an answer, and query the appropriate facet-specific Ukrainian source (the question's row), checking VESUM
-first where applicable. Check Russianism, surzhyk, calque and paronym separately. <!-- p5-verify: O19 -->
+Select the authority by facet and query its `sources` MCP tool before relying on memory.
+ULIF and ВЕСУМ (VESUM) prevail in their facets. Use СУМ-20 (`query_sum20`) only for what they lack.
+It is incomplete, so a miss proves nothing. For remaining gaps only, use ВТС
+(`search_slovnyk_me`, `dictionaries=["vts"]`) and name it explicitly. Its accuracy is uncertain.
+ВТС never overrides ULIF, ВЕСУМ or СУМ-20.
+
+Use the documented web fallbacks only when the `sources` server is unreachable. The mnemonic chain is not a procedure.
+Mark any Ukrainian uncertainty (word, stress, grammatical form, gloss or Russianism) with `<!-- VERIFY -->`.
+Never guess or invent an answer. Check VESUM first where applicable.
+Check Russianism, surzhyk, calque and paronym separately. <!-- p5-verify: O19 -->
 
 | Question | Tool |
 | --- | --- |
-| Form, morphology | `verify_word(s)`, `verify_lemma`; paradigm `query_ulif` |
+| Form, morphology | ВЕСУМ `verify_word(s)`, `verify_lemma` for existence and grammar. ULIF `query_ulif_records` or `query_ulif` for paradigm forms |
 | Spelling | `query_pravopys` (Правопис 2019) |
-| Stress | `verify_stress`; СУМ-20 headword (`query_sum20`); VESUM has no stress |
-| Meaning | `query_sum20`, then ВТС / ULIF, `search_slovnyk_me`; Грінченко as witness |
+| Stress | ULIF `query_ulif_records` for the exact form, `verify_stress` to check it. VESUM has no stress |
+| Meaning | Use ULIF `query_ulif_records` first for short meaning (`sense_gloss`), synonyms, antonyms and phrases. If ULIF lacks the sense, use СУМ-20 (`query_sum20`). Only if both lack it, use ВТС (`search_slovnyk_me` with `dictionaries=["vts"]`) and cite ВТС by name. |
 | Russianism, calque | Антоненко-Давидович (below); `query_r2u`; `search_ua_gec_errors` |
 | Heritage | `search_heritage` before rejecting; `check_russian_shadow` is suspicion, not verdict |
 | Etymology | `search_esum`; Грінченко attestation is not etymology |
@@ -113,7 +118,7 @@ Every Russianism check queries both `search_style_guide` and `search_text` with
 `source_file='antonenko-davydovych-yak-my-hovorymo'`; absence from the structured index is not absence from the book. <!-- p5-table: Q08 -->
 
 - Антоненко-Давидович and Караванський establish Russianisms, not grammar; VESUM attests morphology, not cultural facts. <!-- p5-scope: U02 -->
-- Use СУМ-11 (`search_definitions`) only for Sovietization detection and contrastive occupation context, never normative verification or proof of meaning, stress or existence. Preserve historical layers and surface СУМ-11 as `soviet_colonization_context` with `sovietization_risk`, `sovietization_keywords` and ideological markers, alongside modern standards and pre-Soviet witnesses. When `sovietization_risk > 0` or evaluating dictionary entries, never reproduce СУМ-11 definitions as modern standard Ukrainian; use modern authorities for definitions and Грінченко for pre-Soviet attestation. Missing modern meaning stays flagged unresolved, never an invented gloss. <!-- p5-soviet: U22 -->
+- СУМ-11 is never a source or a check. Retain it only as labelled bad material, including for language models. It portrayed Ukrainian as weak and primitive compared with Russian. Mark Soviet occupation context with `soviet_colonization_context`, `sovietization_risk`, `sovietization_keywords` and ideological markers. Missing modern meaning stays unresolved. <!-- p5-soviet: U22 -->
 
 ## P6 — Decision boundaries
 
@@ -140,7 +145,7 @@ The repo is public and Ukraine is at war with Russia; the enemy reads it too.
 ## P9 — Mission and stance
 
 - A free, non-commercial curriculum for a nation fighting Russia's war against it; decolonization binds tools, data and pipelines too. <!-- p9-mission: L02 -->
-- Exclude by source and role, not date: Russian-language sources and the Soviet normative dictionary (P5) never set meaning, norm or stress; modern norms follow P5; historical layers stay, in context; approved Ukrainian authorities of any era bind. Preserve and contextualize historical dictionaries: Грінченко as authentic pre-Soviet attestation produced under imperial bans; СУМ-11 as Soviet occupation, censorship and Russification, displayed under `soviet_colonization_context` with risk and markers; СУМ-20/ВТС/ULIF as the contemporary standard. <!-- p9-sources: Q16 -->
+- Judge sources by role regardless of date. Russian-language sources never set meaning, norm or stress. Follow P5 for dictionary authority and exclusions. Preserve historical layers in context, including Грінченко as a pre-Soviet witness under imperial bans and the record of Soviet occupation, censorship and Russification. Approved Ukrainian authorities of any era bind in their facets. <!-- p9-sources: Q16 -->
 - Author Ukrainian directly and teach thinking in it; never pivot through Russian; verify model intuitions. Explain Ukrainian through Ukrainian academic authorities and categories, without Russian or comparative-Slavic framing. Other Slavic languages enter only HIST/OES/ISTORIO etymology seminars, always through what Ukrainian inherited and developed. In historical-linguistics and HIST/OES content, use "Old East Slavic" in English and "давньоруська мова" in Ukrainian, explicitly clarifying that *руська* refers to Kyivan Rus', not modern Russia. Never use "Old Russian" or "древнерусский". Seminar review uses a P2 Ukrainian seat and always pairs the reviewer with the `seminar-content-review` skill and a source-enforced fact-check through the `sources` MCP; never accept a bare LLM pass. <!-- p9-ukrainian: M32 -->
 - Call a form a Russianism only on positive evidence (absent from VESUM, Russian shadow, no heritage attestation), never for proper nouns or borrowings; with VESUM down, decline. <!-- p9-russianism: U24 -->
 - Apply `IMMERSION_POLICIES` and `compute_immersion_band()` in `scripts/curriculum/pedagogy_config.py`, including every band's prohibitions. Preserve A1's intentionally low immersion bands and English scaffolding. Use A2 bridge 75–100%, A2 ramp and above 85–100%, and effectively full immersion at B1+; restrict English to the band's permitted glosses and bounded metalanguage. Never increase English or reduce immersion at A2+, or remove A1's designed support. <!-- p9-immersion: O23 -->
