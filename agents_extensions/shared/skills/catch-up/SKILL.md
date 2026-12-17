@@ -25,11 +25,11 @@ Say **DROP** only with proof that others can open: the merged change, the remove
 newer decision. Age, a hold or a red check proves nothing. If you doubt, say **CONTINUE**.
 
 Before a DROP, find out whether an order covers the work. An order can adopt work that agents started, and only a
-link may show it. So search every open item and finished order in the tracker, in a new private folder:
+link may show it. So search the whole tracker except dropped and finished loose items, in a new private folder:
 
 ```bash
 lu-driver-state list --all --json > '<folder>/all.json' && jq -r '.[] | select(.status != "dropped" and
-  (.status != "done" or (.kind | test("order|goal")))) | .id' '<folder>/all.json' |
+  (.status != "done" or .parent_id or (.kind | test("order|goal")))) | .id' '<folder>/all.json' |
   xargs -P 4 -I{} sh -c "lu-driver-state show {} > '<folder>/{}.item'" &&
   grep -liE '<pr>|<issue>|<branch>|<task>|<subject>' '<folder>'/*.item
 ```
