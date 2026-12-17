@@ -109,7 +109,7 @@ Check Russianism, surzhyk, calque and paronym separately. <!-- p5-verify: O19 --
 | Form, morphology | ВЕСУМ `verify_word(s)`, `verify_lemma` for existence and grammar. ULIF `query_ulif_records` or `query_ulif` for paradigm forms |
 | Spelling | `query_pravopys` (Правопис 2019) |
 | Stress | ULIF `query_ulif_records` for the exact form, `verify_stress` to check it. VESUM has no stress |
-| Meaning | ULIF `query_ulif_records` for short meaning (`sense_gloss`), synonyms, antonyms and phrases |
+| Meaning | Use ULIF `query_ulif_records` first for short meaning (`sense_gloss`), synonyms, antonyms and phrases. If ULIF lacks the sense, use СУМ-20 (`query_sum20`). Only if both lack it, use ВТС (`search_slovnyk_me` with `dictionaries=["vts"]`) and cite ВТС by name. |
 | Russianism, calque | Антоненко-Давидович (below); `query_r2u`; `search_ua_gec_errors` |
 | Heritage | `search_heritage` before rejecting; `check_russian_shadow` is suspicion, not verdict |
 | Etymology | `search_esum`; Грінченко attestation is not etymology |
