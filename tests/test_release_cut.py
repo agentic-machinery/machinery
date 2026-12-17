@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import sys
 import sysconfig
 import time
 import zipfile
+from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 
@@ -324,6 +326,15 @@ def test_unreleased_fold_drops_duplicates_of_generated_titles_and_keeps_other_re
         record_changelog(malformed, version="0.1.22", previous="0.1.21", date="2026-11-16", notes=generated, repo=REPO)
 
 
+def _approved_adoption(cut: Cut) -> None:
+    """Supply the promotion receipt for execute tests that replace the publication steps."""
+    cut.review_outcomes["adopt"] = release_cut.ReleasePrReviewOutcome(
+        repository=cut.product_repo, fleet_repo="public", pr=42, kind="adopt", branch="release/adopt",
+        head=HEAD, base="main", tier="high", risk="high", review_profile="infra",
+        decision_owner="claude-cto", custody_status="recorded", review_status="already_approved",
+    )
+
+
 def _wire_execute_cut(
     monkeypatch,
     tmp_path: Path,
@@ -390,6 +401,7 @@ def _wire_execute_cut(
     published_bodies: list[str] = []
     monkeypatch.setattr(cut, "publish", lambda _files, body: published_bodies.append(body))
     monkeypatch.setattr(cut, "promote", lambda body: published_bodies.append(body))
+    _approved_adoption(cut)
     monkeypatch.setattr("lu_machinery.fleet.credit_lane.read_routing_budget", lambda **_k: None)
     return cut, published_bodies
 
@@ -1763,6 +1775,13 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
 
     def run(cut, argv, **kwargs):
         command = [str(part) for part in argv]
+        if command[:3] == ["gh", "pr", "view"]:
+            pr = {"number": 42, "state": "OPEN", "isDraft": False, "isCrossRepository": False,
+                  "headRefName": _git(product, "branch", "--show-current"), "headRefOid": _git(product, "rev-parse", "HEAD"),
+                  "baseRefName": "main", "baseRefOid": state["initial_product_head"]}
+            return subprocess.CompletedProcess(command, 0, json.dumps(pr), "")
+        if "lu_machinery.review.tiers" in command:
+            return subprocess.CompletedProcess(command, 0, json.dumps({"tier": "high", "risk": "high"}), "")
         if command[:4] == [str(candidate), "-m", "pytest", "--collect-only"]:
             assert Path(kwargs["env"]["LU_STATE_ROOT"]).is_dir()
             observed = (product / "pyproject.toml").read_text(encoding="utf-8")
@@ -1825,6 +1844,8 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
             state["deploy_marker_present_after_adopt"] = (product / ".claude-deploy-marker").exists()
         return 43
 
+    monkeypatch.setattr(release_cut, "_resolve_release_review_repo", lambda slug: ("public", slug, product))
+    monkeypatch.setattr(Cut, "_pr_head_approved", lambda cut, _repo, _pr, sha, **_kw: sha == cut.adopt_head)
     monkeypatch.setattr(Cut, "preflight", preflight)
     monkeypatch.setattr(Cut, "build", build)
     monkeypatch.setattr(Cut, "wheelhouse", wheelhouse)
@@ -2171,6 +2192,7 @@ def test_success_reaps_only_rebuildable_scratch_and_failure_preserves_it(monkeyp
         cut = Cut(work=work, dry_run=scenario == "dry run", machinery_remote="", product_remote="",
                   machinery_repo=REPO, product_repo="learn-ukrainian/learn-ukrainian", host_python=tmp_path / "python",
                   primary=tmp_path, alert=False, x_agent="codex/cto-45ff-cutclean-sol")
+        _approved_adoption(cut)
         monkeypatch.setattr(cut, "preflight", lambda: (decide(), TITLES, "0.1.22"))
         monkeypatch.setattr(cut, "build", lambda *_: {"sums": sums, "wheel": Path("lu_machinery-0.1.22-py3-none-any.whl")})
         monkeypatch.setattr(cut, "wheelhouse", lambda *_: lock)
@@ -2255,6 +2277,7 @@ def test_release_is_not_published_before_its_contract_canary_passes(monkeypatch,
     cut = Cut(work=work, dry_run=False, machinery_remote="", product_remote="", machinery_repo=REPO,
               product_repo="learn-ukrainian/learn-ukrainian", host_python=tmp_path / "python", primary=tmp_path,
               alert=False, x_agent="claude/cto-e40d-q1818-opus")
+    _approved_adoption(cut)
     order: list[str] = []
     monkeypatch.setattr(cut, "preflight", lambda: (decide(), TITLES, "0.1.22"))
     monkeypatch.setattr(cut, "build", lambda *_: {"sums": sums, "wheel": Path("lu_machinery-0.1.22-py3-none-any.whl")})
@@ -2308,6 +2331,7 @@ def test_live_and_dry_run_share_pretag_steps_and_post_tag_recovery_stays_intact(
             product_repo="learn-ukrainian/learn-ukrainian", host_python=tmp_path / "python", primary=tmp_path,
             alert=False, x_agent="claude/claude-opus-5-5",
         )
+        _approved_adoption(cut)
         monkeypatch.setattr(cut, "preflight", lambda _s=steps: _s.append("preflight") or (decide(), TITLES, "0.1.22"))
         monkeypatch.setattr(cut, "report_release_milestones", lambda _s=steps, **_k: _s.append("report_release_milestones"))
         monkeypatch.setattr(cut, "build", lambda *_a, _s=steps, _sums=sums: _s.append("build") or {"sums": _sums, "wheel": Path("w.whl")})
@@ -3911,6 +3935,7 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     adopt_cmd = dispatched_commands[0]
     assert "--agent" in adopt_cmd and adopt_cmd[adopt_cmd.index("--agent") + 1] == "codex"
     assert "--codex-account" in adopt_cmd and adopt_cmd[adopt_cmd.index("--codex-account") + 1] == "b-sub"
+    assert "resolver" in adopt_cmd[adopt_cmd.index("--account-reason") + 1]
     assert "--model" in adopt_cmd and adopt_cmd[adopt_cmd.index("--model") + 1] == "gpt-6.2-sol"
     assert "--mode" in adopt_cmd and adopt_cmd[adopt_cmd.index("--mode") + 1] == "read-only"
     assert "--require-review-verdict" in adopt_cmd
@@ -3931,6 +3956,7 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     assert post_cmd[post_cmd.index("--repo") + 1] == "machinery"
     assert post_cmd[post_cmd.index("--pr") + 1] == "2145"
     assert post_cmd[post_cmd.index("--risk") + 1] == "critical"
+    assert post_cmd.count("--account-reason") == 1
     owned = pr_ownership.load(ownership_path)
     assert pr_ownership.decision_custody(owned["handoffs"][pr_ownership.pr_key(machinery_repo, 2145)])
     post_outcome = cut.review_outcomes["post-release"]
@@ -4037,6 +4063,7 @@ def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypat
         ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model gpt-6.2-sol --admin yes",
         ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model gpt-6.2-sol --auto yes",
         ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model gpt-6.2-sol --mode workspace-write",
+        ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model gpt-6.2-sol --account-reason injected",
         ".venv/bin/python -m lu_machinery.publish pr-merge --number 1",
         ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex",
     ):
@@ -4067,6 +4094,7 @@ def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypat
     tokens = [str(part) for part in argv]
     assert "--mode" in tokens and tokens[tokens.index("--mode") + 1] == "read-only"
     assert "--require-review-verdict" in tokens
+    assert "--account-reason" not in tokens
     assert release_cut._DISPATCH_FORBIDDEN_FLAGS.isdisjoint(tokens)
     assert "pr-merge" not in tokens
 
@@ -4210,6 +4238,196 @@ def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypat
     assert main(["dispatch-review", "--repo", "machinery", "--pr", "99"]) == 1
 
 
+@pytest.mark.parametrize(("agent", "model", "account"), [
+    ("codex", "gpt-6.2-sol", "b-sub"), ("claude", "claude-opus-5-5", "b"),
+    ("agy", "gemini-4-neon-high", "b"), ("codex", "gpt-6.2-sol", None),
+])
+def test_review_account_provenance_neither_leaks_argv_nor_changes_admission(tmp_path, monkeypatch, agent, model, account):
+    """A missing or spurious reason breaks the resolver's account choice at dispatcher admission."""
+    from lu_machinery.dispatcher import admission, cli
+
+    invocation = f"python -m lu_machinery.dispatch dispatch --agent {agent} --model {model} --effort high"
+    if account:
+        invocation += f" --{agent}-account {account}"
+    cmd = release_cut._build_release_review_dispatch_argv(
+        runtime_python=Path(sys.executable), reviewer_flags=release_cut._parse_reviewer_invocation(invocation),
+        fleet_repo="machinery", task_id="review-test", brief_path=tmp_path / "private-brief.md",
+        branch="release/private-branch", head_sha=HEAD, pr_number=42, review_profile="infra",
+        author_model="grok-4.7", resolved_risk="high", requires_silence_timeout=False,
+    )
+    args = cli.build_parser().parse_args(list(map(str, cmd[cmd.index("dispatch"):])))
+    monkeypatch.setattr(admission, "default_account", lambda _: ("sub", "builtin"))
+    choice = cli.choose_account(args, agent)
+    if account:
+        assert choice["source"] == "explicit" and choice["chosen"] == account
+        assert cmd.count("--account-reason") == 1
+        assert "release" in choice["reason"].lower() and "resolver" in choice["reason"]
+        assert len(choice["reason"]) <= 128 and "/" not in choice["reason"] and model not in choice["reason"]
+    else:
+        assert "--account-reason" not in cmd and choice["source"] == "default"
+
+
+@pytest.fixture
+def local_review_runtime(monkeypatch):
+    """Run host release commands against the test store and routing snapshot inside a placed worker."""
+    for env_key in ("LU_PLACED_WORKTREE", "LU_PLACED_LAUNCH", "LU_FLEET_COMMS_RELAY"):
+        monkeypatch.delenv(env_key, raising=False)
+
+
+@pytest.mark.usefixtures("local_review_runtime")
+@pytest.mark.parametrize(("reply", "verdict"), [
+    ("approval", "APPROVED"), ("VERDICT: BLOCKED\nMissing evidence.", "BLOCKED"), ("interrupted", "APPROVED"),
+])
+def test_cut_records_adoption_after_opening_post_and_recovers_without_reposting(
+    tmp_path, monkeypatch, capsys, synthetic_opsec, reply, verdict,
+):
+    """A completed adoption is lost, a rejection turns green, or recovery spends a second review."""
+    from lu_machinery.dispatcher import cli, worker
+    from lu_machinery.orchestration import fleet_repos, integration_sweep
+    from lu_machinery.review import record_cf_verdict as recorder
+    from tests.opsec_fixtures import synthetic_rules
+    from tests.review import record_support as support
+
+    rules = synthetic_rules(rule="3-absolute-path", level=3, pattern=r"(?<![<\w:])/[A-Za-z][^\s`'\"<>),;\]}|*]*")
+    (synthetic_opsec / "rules.json").write_text(json.dumps(rules))
+    bare, head = _seed_stray_machinery_repo(tmp_path)
+    cut, _ = _wire_execute_cut(monkeypatch, tmp_path, tmp_path / "work", bare, [head])
+    tasks, comments, calls = support.setup_record(monkeypatch, tmp_path, families={"anthropic"})
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setenv("LU_STATE_ROOT", str(tmp_path))
+    catalog = recorder.load_fleet_repos()
+    monkeypatch.setattr(fleet_repos, "load_fleet_repos", lambda *_a, **_kw: catalog)
+    monkeypatch.setattr(recorder.GitHubAdapter, "pr_file_rows",
+                        lambda *_a, **_kw: [{"filename": "pyproject.toml", "status": "modified"}])
+    cut.product_repo = support.REPOSITORY
+    cut.review_outcomes.clear()
+    cut.adopt_pr, cut.adopt_head = 42, HEAD
+    cut.promote = Cut.promote.__get__(cut)
+    cut._dispatch_cut_pr_review = Cut._dispatch_cut_pr_review.__get__(cut)
+    monkeypatch.setattr(release_cut, "_resolve_release_review_repo", lambda _: ("public", cut.product_repo, tmp_path))
+    monkeypatch.setattr(release_cut, "_resolve_pr_author_model", lambda **_kw: "claude-opus-5-5")
+    monkeypatch.setattr(release_cut, "record_release_pr_custody", lambda *_a, **_kw: "recorded")
+    monkeypatch.setattr(release_cut, "_bound_interpreters", lambda: (Path(sys.executable), None))
+    monkeypatch.setattr(repo_root, "primary_root", lambda: tmp_path)
+    alerts, events = [], []
+    cut.alert_cto = lambda message, _key: alerts.append(message)
+    cut.post_release = lambda *_a, **_kw: events.append("post") or 702
+    original_run = cut.run
+    pr = {"number": 42, "state": "OPEN", "headRefName": support.BRANCH, "headRefOid": HEAD,
+          "baseRefName": "main", "baseRefOid": TAG_COMMIT, "isCrossRepository": False, "isDraft": False}
+    sealed = _approved_structured_reply() if verdict == "APPROVED" else reply
+
+    def run(argv, **kwargs):
+        cmd = list(map(str, argv))
+        if cmd[:2] == ["gh", "api"]:
+            return subprocess.CompletedProcess(cmd, 0, f"v{cut.version}", "")
+        if cmd[:3] == ["gh", "pr", "view"]:
+            data = pr
+        elif "lu_machinery.review.tiers" in cmd:
+            data = {"tier": "high", "risk": "high"}
+        elif "target" in cmd:
+            data = {"base_sha": TAG_COMMIT, "head_sha": HEAD, "changed_paths": ["pyproject.toml"]}
+        elif "fetch" in cmd:
+            data = {}
+        elif "budget-check" in cmd:
+            data = {"admitted": True}
+        elif "resolve-reviewer" in cmd:
+            data = {"selected": {"family": "openai", "concrete_model": support.CURRENT_SOL,
+                                 "invocation": f"python -m lu_machinery.dispatch dispatch --agent codex "
+                                               f"--model {support.CURRENT_SOL} --effort high"}}
+        elif "lu_machinery.dispatch" in cmd:
+            args = cli.build_parser().parse_args(cmd[cmd.index("dispatch"):])
+            assert args.account_reason is None and args.codex_account is None
+            events.append("dispatch")
+            support.write_task(tasks, task_id=args.task_id, schema_version=2, run_nonce="nonce",
+                               mode=args.mode, pr=args.pr, review_branch=args.branch, pinned_head=args.pinned_head,
+                               review_profile=args.review_profile, review_risk=args.risk, review_mode=args.review_mode,
+                               require_review_verdict=args.require_review_verdict, review_author_model=args.review_author_model,
+                               reply=sealed, result_sha256=hashlib.sha256(sealed.encode()).hexdigest())
+            return subprocess.CompletedProcess(cmd, 0, f"{args.task_id}\nnonce\n", "")
+        elif "lu_machinery.review.record_cf_verdict" in cmd:
+            events.append("record")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = recorder.main(cmd[cmd.index("lu_machinery.review.record_cf_verdict") + 1:])
+            assert code == 0, output.getvalue()
+            return subprocess.CompletedProcess(cmd, code, output.getvalue(), "")
+        else:
+            return original_run(argv, **kwargs)
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(data), "")
+
+    cut.run = run
+    expected_exit = int(verdict != "APPROVED")
+    if reply == "interrupted":
+        with monkeypatch.context() as mp:
+            mp.setattr(worker, "wait", lambda *_a, **_kw: ({"status": "running"}, 124))
+            assert release_cut.execute(cut) == 1
+        assert events == ["dispatch", "post"] and "RELEASE_REVIEW_NOT_DONE" in alerts[0]
+    else:
+        assert release_cut.execute(cut) == expected_exit
+        assert events == ["dispatch", "post", "record"]
+        assert cut.review_outcomes["adopt"].verdict == verdict and verdict in alerts[0]
+    outcome = cut.review_outcomes["adopt"]
+    capsys.readouterr()
+    monkeypatch.setattr(Cut, "run", lambda self, *a, **kw: run(*a, **kw))
+    resume = ["dispatch-review", "--repo", "public", "--pr", "42", "--resume", outcome.task_id, "nonce"]
+    assert main(resume) == expected_exit
+    assert json.loads(capsys.readouterr().out)["verdict"] == verdict
+    assert integration_sweep.parse_marker(comments[0]["body"])["verdict"] == verdict
+    assert calls == {"posts": 1, "statuses": 1 if reply == "interrupted" else 2}
+    assert main([*resume[:-1], "stale"]) == 1
+    pr["headRefOid"] = TAG_COMMIT
+    assert main(resume) == 1
+    assert events == ["dispatch", "post", *(["record"] * calls["statuses"])]
+
+
+def test_adoption_cannot_publish_from_unsettled_or_mismatched_review_evidence(tmp_path, monkeypatch):
+    """A failed wait, historical nonce or unrelated terminal record must never reach publication."""
+    from lu_machinery.dispatcher import worker
+    from tests.review import record_support as support
+
+    cut = Cut(tmp_path, False, "", "", REPO, support.REPOSITORY, Path(sys.executable), tmp_path, False, "")
+    _approved_adoption(cut)
+    review = replace(cut.review_outcomes["adopt"], review_status="already_in_flight", task_id="review-one", run_nonce="n")
+    tasks = tmp_path / "tasks"
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    cut.run = lambda *_a, **_kw: pytest.fail("unexpected publication")
+    record = dict(schema_version=2, pr=42, pinned_head=HEAD, review_branch=review.branch, mode="read-only",
+                  review_mode="cross_family", review_profile="infra", require_review_verdict=True,
+                  result_sha256=hashlib.sha256(support.APPROVAL_REPLY.encode()).hexdigest(), run_nonce="n")
+    for update in ({"status": "failed"}, {"status": "cancelled"}, {"status": "timeout"}, {"status": "unknown"},
+                   {"repository": REPO}, {"pr": 43}, {"review_branch": "release/other"}, {"pinned_head": TAG_COMMIT},
+                   {"worktree_base_sha": TAG_COMMIT}, {"review_mode": "red_team"}, {"mode": "workspace-write"},
+                   {"require_review_verdict": False}, {"review_profile": "ukrainian"}, {"result_sha256": None}):
+        support.write_task(tasks, **{**record, **update})
+        with pytest.raises(CutError, match=r"RELEASE_REVIEW_(NOT_DONE|IDENTITY_REFUSED)"):
+            cut.complete_adoption_review(review)
+
+    def bounded_wait(task, nonce, *, timeout):
+        assert task == review.task_id and nonce == review.run_nonce and 0 < timeout <= 7200
+        return {"status": "running"}, 124
+
+    monkeypatch.setattr(worker, "wait", bounded_wait)
+    with pytest.raises(CutError, match="RELEASE_REVIEW_NOT_DONE"):
+        cut.complete_adoption_review(review)
+    # wait can return the superseded run, while the recorder would read its replacement.
+    support.write_task(tasks, **{**record, "run_nonce": "replacement"})
+    old = support.task(**record, task_id="review-one")
+    monkeypatch.setattr(worker, "wait", lambda *_a, **_kw: (old, 0))
+    with pytest.raises(ValueError, match="nonce mismatch"):
+        cut.complete_adoption_review(review)
+
+    support.write_task(tasks, **record)
+    receipt = dict(task=review.task_id, pr=42, head=HEAD, verdict="APPROVED", review_mode="cross_family",
+                   comment="posted", status="posted", publication_marker="stored")
+    for code, update in ((1, {}), (0, {"head": TAG_COMMIT}), (0, {"task": "other"}), (0, {"pr": 43}),
+                         (0, {"status": "failed"}), (0, {"publication_marker": "failed"}), (0, {"verdict": None})):
+        result = subprocess.CompletedProcess([], code, json.dumps({**receipt, **update}), "")
+        cut.run = lambda *_a, _result=result, **_kw: _result
+        with pytest.raises(CutError, match="RELEASE_REVIEW_RECORD_REFUSED"):
+            cut.complete_adoption_review(review)
+
+
 def _healthy_review_routing_snapshot() -> dict[str, object]:
     """Isolated routing-budget fixture so real closeout_cli resolve-reviewer never reads live host state."""
     agent_ok = {"healthy": True, "status": "healthy", "health": {"formal_review_healthy": True}}
@@ -4268,6 +4486,7 @@ def _grok_review_off(mp: pytest.MonkeyPatch) -> None:
         ("post-release", "machinery", "agentic-machinery/machinery", 2199, "release/start-0.1.99", "critical", ["CHANGELOG.md", "pyproject.toml"]),
     ],
 )
+@pytest.mark.usefixtures("local_review_runtime")
 def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_seats(
     tmp_path, monkeypatch, capsys, kind, fleet_key, slug, pr_num, branch, risk, paths,
 ):
@@ -5164,15 +5383,12 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
             assert "prior-withheld-task" in brief_content
 
 
+@pytest.mark.usefixtures("local_review_runtime")
 def test_adopt_review_binds_committed_author_provenance_and_refuses_conflicts(tmp_path, monkeypatch):
     """Defect class (#2639): adopt review skips committed branch-facts verification when --x-agent is set,
     omits --task-root or runs resolve-reviewer in the machinery primary on default production calls, admits
     model-less --x-agent trailers at parse time, or fails to refuse conflicting/wrong-repo author provenance."""
     from lu_machinery.review import closeout_cli, record_cf_verdict
-
-    # Clear placed-worker relay env so real closeout_cli resolve-reviewer runs against the local fixture.
-    for env_key in ("LU_PLACED_WORKTREE", "LU_PLACED_LAUNCH", "LU_FLEET_COMMS_RELAY"):
-        monkeypatch.delenv(env_key, raising=False)
 
     state = tmp_path / "state"
     tasks = state / "batch_state" / "tasks"
