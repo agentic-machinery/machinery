@@ -157,7 +157,7 @@ def test_finds_planted_lockfile_and_kernel_vulns_and_stays_quiet_on_fixed(tmp_pa
     assert by_key["CVE-2026-1111"]["urgency"] == "daily"
 
     # Now verify fixed kernel version stays completely quiet.
-    fixed_kernel = [am.PackageRecord("Ubuntu:26.04", "linux", "6.8.0-50.50", "fleet", "inventory:kernel", is_kernel=True)]
+    fixed_kernel = [am.PackageRecord("Ubuntu:26.04", "linux", "6.8.0-50.50", "fleet", "inventory:kernel", kernel=True)]
     fixed_report = am.run_match(
         packages=fixed_kernel,
         fetcher=_fake_fetcher({("Ubuntu:26.04", "linux", "6.8.0-50.50"): [{"id": "UBUNTU-CVE-2026-3333"}]}, vulns, []),
