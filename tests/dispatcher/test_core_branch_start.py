@@ -192,7 +192,9 @@ def test_additional_task_prs_recover_split_branch_delivery(
 
 def test_merged_delivery_records_authoritative_per_pr_forge_timestamps(merged_delivery_world):
     """Defect class: merged delivery records drop per-PR Forge merge timestamps or fabricate them from settlement time."""
+    from lu_machinery.api import delegate_router
     from lu_machinery.orchestration import pr_ownership
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
     from lu_machinery.telemetry import emit as telemetry_emit
 
     world = merged_delivery_world
@@ -206,13 +208,19 @@ def test_merged_delivery_records_authoritative_per_pr_forge_timestamps(merged_de
     assert world.record["delivery_pr"] == "org/repo#78"
     assert world.record["delivery_merged_at"] == "2026-10-29T08:42:11Z"
     assert world.record["delivery_pr_merged_at"] == {"org/repo#78": "2026-10-29T08:42:11Z"}
-    assert worker.delivery_merge_timestamps(world.record) == {"org/repo#78": "2026-10-29T08:42:11Z"}
-    # Existing ownership and telemetry readers still parse the enriched record cleanly.
-    from lu_machinery.orchestration.fleet_repos import FleetRepo
-
+    # Existing ownership, telemetry and Monitor readers still parse both enriched and older records cleanly.
     repos = {"synth": FleetRepo("synth", "org/repo", "synth", "public-synth", visibility="public")}
     assert pr_ownership._parse_pr_ref(world.record["delivery_pr"], "delivery_pr") == ("org/repo", 78)
     assert telemetry_emit._delivery_numbers(world.record["delivery_prs"], "synth", repos) == [78]
+    assert delegate_router._task_observations(world.record)["delivery_pr"] == "#78"
+    older = {
+        "schema_version": 2, "delivery_pr": "org/repo#78", "delivery_prs": ["org/repo#78", "org/repo#79"],
+        "finished_at": "2026-10-29T12:00:00Z",
+    }
+    assert pr_ownership._parse_pr_ref(older["delivery_pr"], "delivery_pr") == ("org/repo", 78)
+    assert telemetry_emit._delivery_numbers(older["delivery_prs"], "synth", repos) == [78, 79]
+    assert delegate_router._task_observations(older)["delivery_pr"] == "#78"
+    assert "delivery_merged_at" not in older and "delivery_pr_merged_at" not in older
 
     # Split delivery: each verified PR keeps its own distinct normalized UTC Forge merge timestamp.
     split_record = {**world.record, "status": "done", "error": None}
@@ -239,30 +247,8 @@ def test_merged_delivery_records_authoritative_per_pr_forge_timestamps(merged_de
         "org/repo#78": "2026-10-29T08:15:00Z",
         "org/repo#79": "2026-10-29T09:30:00Z",
     }
-    assert worker.delivery_merge_timestamps(split_record) == {
-        "org/repo#78": "2026-10-29T08:15:00Z",
-        "org/repo#79": "2026-10-29T09:30:00Z",
-    }
 
-    # Older record without timestamp evidence reports unknown (None), never finished_at.
-    older = {
-        "delivery_pr": "org/repo#78",
-        "delivery_prs": ["org/repo#78", "org/repo#79"],
-        "finished_at": "2026-10-29T12:00:00Z",
-    }
-    assert worker.delivery_merge_timestamps(older) == {"org/repo#78": None, "org/repo#79": None}
-
-    # Unknown / malformed / naive timestamps stay None and primary timestamp never leaks onto another split PR.
-    partial_only_primary = {
-        "delivery_pr": "org/repo#79",
-        "delivery_prs": ["org/repo#78", "org/repo#79"],
-        "delivery_merged_at": "2026-10-29T09:30:00Z",
-        "finished_at": "2026-10-29T12:00:00Z",
-    }
-    assert worker.delivery_merge_timestamps(partial_only_primary) == {
-        "org/repo#78": None,
-        "org/repo#79": "2026-10-29T09:30:00Z",
-    }
+    # Unknown / malformed / naive timestamps persist as None and never borrow finished_at or a sibling PR's timestamp.
     malformed_rec: dict = {"finished_at": "2026-10-29T12:00:00Z"}
     worker._record_delivery(malformed_rec, {
         "repo": "org/repo", "number": 81, "merge_sha": "f" * 40, "merged_at": "2026-10-29T09:00:00",  # naive -> unknown
@@ -278,7 +264,6 @@ def test_merged_delivery_records_authoritative_per_pr_forge_timestamps(merged_de
         "org/repo#81": None,
         "org/repo#82": None,
     }
-    assert worker.delivery_merge_timestamps(malformed_rec) == malformed_rec["delivery_pr_merged_at"]
 
 
 @pytest.mark.parametrize("fault", ["outside-path", "reverted-outside-path", "foreign-trailer", "branch-collision", "invalid-branch-page", "mixed-trailers", "own-exact-with-mixed-successor"])

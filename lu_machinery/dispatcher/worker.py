@@ -1472,26 +1472,6 @@ def _forge_merge_timestamp(value: object) -> str | None:
     return parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
-def delivery_merge_timestamps(record: Mapping[str, object]) -> dict[str, str | None]:
-    """Authoritative Forge merge timestamp per verified delivery PR, or None when unrecorded/unknown."""
-    refs: list[str] = []
-    if isinstance(raw_prs := record.get("delivery_prs"), list):
-        refs.extend(ref for ref in raw_prs if isinstance(ref, str) and ref)
-    if isinstance(primary_ref := record.get("delivery_pr"), str) and primary_ref and primary_ref not in refs:
-        refs.insert(0, primary_ref)
-    per_pr = record.get("delivery_pr_merged_at")
-    primary_ts = _forge_merge_timestamp(record.get("delivery_merged_at"))
-    out: dict[str, str | None] = {}
-    for ref in refs:
-        if isinstance(per_pr, Mapping) and ref in per_pr:
-            out[ref] = _forge_merge_timestamp(per_pr[ref])
-        elif ref == primary_ref:
-            out[ref] = primary_ts
-        else:
-            out[ref] = None
-    return out
-
-
 def _record_delivery(record: dict, merged: dict) -> None:
     """Name the merged pull requests ``git.merged_delivery`` attributed to this task."""
     prs = merged.get("pull_requests") or [merged]

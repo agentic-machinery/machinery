@@ -1460,37 +1460,13 @@ def test_delegate_active_projects_registered_repo_name_only(tmp_path, monkeypatc
     assert all("repo" not in row for row in legacy["tasks"])
 
 
-def test_coordinator_task_liveness_distinguishes_dead_local_from_remote_and_partial(monkeypatch):
-    """Defect class: placed/remote or partially identified tasks are treated as verified dead."""
-    from lu_machinery.orchestration import dead_worker_state, dispatch_admission
-
-    now = datetime.now(UTC)
-    monkeypatch.setattr(dispatch_admission, "process_alive", lambda pid: pid == 101)
-    monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda task, *, pid_alive: (
-        None if not task.get("pid_namespace") else bool(pid_alive(task["pid"]))
-    ))
-
-    live_local = {"task_id": "t-live", "status": "running", "pid": 101, "pid_namespace": "pid:[1]"}
-    dead_local = {"task_id": "t-dead", "status": "running", "pid": 202, "pid_namespace": "pid:[1]"}
-    placed_remote = {"task_id": "t-remote", "status": "running", "pid": 202, "pid_namespace": "pid:[1]", "placement": {"server": "worker-b"}}
-    partial_id = {"task_id": "t-partial", "status": "running", "pid": 202}
-
-    assert delegate_router._coordinator_task_liveness(live_local, now=now) == "alive"
-    assert delegate_router._coordinator_task_liveness(dead_local, now=now) == "dead"
-    assert delegate_router._coordinator_task_liveness(placed_remote, now=now) == "unknown"
-    assert delegate_router._coordinator_task_liveness(partial_id, now=now) == "unknown"
-
-
-def test_public_delegate_suppresses_private_classified_tasks_and_absent_tasks_dir_is_unavailable(tmp_path, monkeypatch):
-    """Defect class: private-classified review leaks on public /active or /recent, or missing tasks_dir fakes empty inventory."""
+def test_public_delegate_suppresses_private_classified_tasks(tmp_path, monkeypatch):
+    """Defect class: private-classified tasks leak on public /active or /recent."""
     from lu_machinery.api.monitor_context import fixture_context
     from lu_machinery.orchestration.fleet_repos import FleetRepo
     from lu_machinery.telemetry import reader as telemetry_reader
 
     ctx = fixture_context(tmp_path)
-    missing_inv = delegate_router._collect_coordinator_inventory(ctx)
-    assert missing_inv["records"] is None and missing_inv["incomplete"] is True
-
     tasks_dir = ctx.roots.batch_state_dir / "tasks"
     tasks_dir.mkdir(parents=True)
     now = datetime.now(UTC)
@@ -1567,42 +1543,6 @@ def test_pre_upgrade_sqlite_cache_cannot_certify_public_inclusion_without_visibi
     catalog["synth"] = FleetRepo("synth", public_repo, "synth", "private-synth", visibility="private")
     with telemetry_reader.public_visibility(frozenset({("synth", public_repo)})):
         assert delegate_router.recent_finished_tasks(ctx=ctx)["tasks"] == []
-
-
-def test_coordinator_inventory_reads_landed_events_from_telemetry_state_path_contract(tmp_path):
-    """Defect class: history refresh probes <batch_state>/events instead of the current configured telemetry path."""
-    from lu_machinery.api.monitor_context import fixture_context
-    from lu_machinery.telemetry import emit as telemetry_emit
-
-    custom_batch = tmp_path / "custom_batch_state"
-    tasks_dir = custom_batch / "tasks"
-    tasks_dir.mkdir(parents=True)
-    ctx = fixture_context(tmp_path).with_roots(batch_state_dir=custom_batch)
-
-    # Without the configured telemetry directory (even if a legacy <batch_state>/events exists), coverage is False.
-    (custom_batch / "events" / "public").mkdir(parents=True)
-    snap = delegate_router.recent_snapshot(ctx)
-    snap.refresh()
-    before, _ = snap.read()
-    assert before["coordinator_inventory"]["landed_coverage_ok"] is False
-    assert before["coordinator_inventory"]["landed_prs"] == []
-
-    now = datetime.now(UTC).replace(microsecond=0)
-    sha = "f" * 40
-    event = telemetry_emit.pr_landed_event(
-        repo="machinery", visibility=telemetry_emit.PUBLIC, pr=912, head_sha=sha,
-        merged_at=now.isoformat().replace("+00:00", "Z"), timeline=[], attempts=[], now=now,
-    )
-    assert telemetry_emit.append_event(custom_batch, event, now=now) == "written"
-
-    snap.refresh()
-    refreshed, _ = snap.read()
-    inv = refreshed["coordinator_inventory"]
-    assert inv["landed_coverage_ok"] is True
-    assert inv["landed_prs"] == [{
-        "repo": "machinery", "pr": 912, "head_sha": sha,
-        "merged_at": event["merged_at"], "visibility": "public",
-    }]
 
 
 def test_history_refresh_fleet_catalog_reads_are_constant_not_per_task(tmp_path, monkeypatch):

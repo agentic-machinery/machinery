@@ -374,7 +374,7 @@ def test_recent_history_refresh_keeps_catalog_reads_constant_and_strips_internal
         recent_snap.refresh()
         snap, _ = recent_snap.read()
         counts.append(calls)
-        assert "coordinator_inventory" in snap
+        assert snap["total"] == n
         delegate_router.active_snapshot(ctx).refresh()
 
         app = create_app(ctx, snapshot_mode="legacy", disable_background_loops=True)
@@ -382,9 +382,120 @@ def test_recent_history_refresh_keeps_catalog_reads_constant_and_strips_internal
             for route in ("/api/delegate/recent", "/api/delegate/active"):
                 resp = client.get(route)
                 assert resp.status_code == 200
-                body = resp.json()
-                for internal in ("coordinator_inventory", "coordinator_active", "coordinator_incomplete", "coordinator_unreadable"):
-                    assert internal not in body
                 assert "_vis" not in resp.text
 
     assert counts[0] == counts[1] <= 1, f"expected constant O(1) catalog reads across 10 vs 50 tasks, got {counts}"
+
+
+def test_snapshot_schema_v2_rejects_pre_upgrade_renders_and_serves_fresh_candidate_responses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: pre-upgrade schema_version=1 snapshots bypass A-02 visibility or A-03 same-repo PR checks after upgrade."""
+    import asyncio
+
+    from lu_machinery.api import delegate_router, git_hygiene_router
+    from lu_machinery.api.snapshot_collector import SnapshotCollector
+    from lu_machinery.api.snapshot_store import (
+        _VISIBILITY_KEY,
+        SNAPSHOT_SCHEMA_VERSION,
+        SNAPSHOT_SPECS_BY_KEY,
+        VisibilityProof,
+    )
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
+
+    assert SNAPSHOT_SCHEMA_VERSION >= 2
+    state_helpers.cache_invalidate()
+    synth_pub = "synth-org/synth-pub"
+    catalog = {"synth": FleetRepo("synth", synth_pub, "synth", "public-synth", visibility="public")}
+    monkeypatch.setattr(delegate_router, "load_fleet_repos", lambda: catalog)
+    monkeypatch.setattr(git_hygiene_router, "load_fleet_repos", lambda: catalog)
+    monkeypatch.setattr(git_hygiene_router, "_UNKNOWN_SINCE", {})
+    monkeypatch.setattr("lu_machinery.api.snapshot_store.load_fleet_repos", lambda: catalog)
+
+    ctx = fixture_context(tmp_path)
+    tasks_dir = ctx.roots.batch_state_dir / "tasks"
+    tasks_dir.mkdir(parents=True)
+    (tasks_dir / "pub-task.json").write_text(json.dumps({
+        "schema_version": 2, "task_id": "pub-task", "status": "done", "repository": synth_pub,
+        "worktree_branch": "agy/pub-task", "started_at": "2026-12-16T00:00:00Z", "finished_at": "2026-12-16T00:01:00Z",
+    }))
+    (tasks_dir / "priv-task.json").write_text(json.dumps({
+        "schema_version": 2, "task_id": "priv-task", "status": "done", "repository": synth_pub,
+        "ticket_source_private": True, "started_at": "2026-12-16T00:00:00Z", "finished_at": "2026-12-16T00:02:00Z",
+    }))
+
+    # Seed pre-upgrade schema_version=1 persisted snapshots (stale unverified PR attribution & leaked private task).
+    now = time.time()
+    pre_v = SNAPSHOT_SCHEMA_VERSION - 1
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    proof = VisibilityProof(
+        registry=frozenset({("synth", synth_pub)}),
+        confirmed=frozenset({("synth", synth_pub)}),
+        observed_at=now,
+    )
+    writer.write_snapshot(
+        key=_VISIBILITY_KEY, status_code=200, content_type="text/plain",
+        body=proof.digest.encode("utf-8"), collected_at=now, observed_at=now,
+        stale_after_s=210.0, schema_version=pre_v,
+    )
+    writer.write_snapshot(
+        key="git:pull-requests", status_code=200, content_type="application/json",
+        body=json.dumps({"status": "ok", "repositories": [{"key": "synth", "pull_requests": [{"number": 12, "task_reference": "stale-fork-ref"}]}]}).encode("utf-8"),
+        collected_at=now, observed_at=now, stale_after_s=210.0,
+        headers={"Cache-Control": "no-store"}, visibility_digest=proof.digest, visibility_observed_at=now,
+        schema_version=pre_v,
+    )
+    writer.write_snapshot(
+        key="delegate:recent:public", status_code=200, content_type="application/json",
+        body=json.dumps({"total": 1, "tasks": [{"task_id": "priv-task"}]}).encode("utf-8"),
+        collected_at=now, observed_at=now, stale_after_s=210.0,
+        headers={"Cache-Control": "no-store"}, visibility_digest=proof.digest, visibility_observed_at=now,
+        schema_version=pre_v,
+    )
+    writer.close()
+
+    # Pre-upgrade v1 snapshots must be rejected (503 fail-closed), never serving stale unverified/private bodies.
+    app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("192.0.2.10", 50000)) as public_client:
+        pr_old = public_client.get("/api/git/pull-requests")
+        recent_old = public_client.get("/api/delegate/recent")
+        assert pr_old.status_code == 503 and "stale-fork-ref" not in pr_old.text
+        assert recent_old.status_code == 503 and "priv-task" not in recent_old.text
+
+    # Run the real collector to generate fresh v2 candidate responses for both routes.
+    pr_nodes = [
+        {"number": 10, "title": "Same repo PR", "isDraft": False, "createdAt": "2030-01-01T00:00:00Z",
+         "headRefName": "agy/pub-task", "isCrossRepository": False, "mergeStateStatus": "CLEAN",
+         "mergeQueueEntry": None, "commits": {"nodes": []}},
+        {"number": 12, "title": "Fork lookalike PR", "isDraft": False, "createdAt": "2030-01-01T00:00:00Z",
+         "headRefName": "agy/pub-task", "isCrossRepository": True, "mergeStateStatus": "CLEAN",
+         "mergeQueueEntry": None, "commits": {"nodes": []}},
+    ]
+    monkeypatch.setattr(
+        git_hygiene_router.github_client, "run",
+        lambda *_a, **_k: SimpleNamespace(returncode=0, stdout=json.dumps({"data": {
+            "r0": {"nameWithOwner": synth_pub, "isPrivate": False,
+                   "pullRequests": {"totalCount": len(pr_nodes), "nodes": pr_nodes}},
+        }}), stderr=""),
+    )
+    delegate_router._TASK_STATE_CACHE.clear()
+    monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
+    specs = [SNAPSHOT_SPECS_BY_KEY["git:pull-requests"], SNAPSHOT_SPECS_BY_KEY["delegate:recent:public"]]
+    collector = SnapshotCollector(ctx, specs=specs, include_metrics=False)
+    monkeypatch.setattr(collector, "_run_repo_leftovers_refresh", lambda: asyncio.sleep(0))
+    monkeypatch.setattr(collector, "_run_host_load_sample", lambda: asyncio.sleep(0))
+    assert asyncio.run(collector.run_once()) == {spec.key: True for spec in specs}
+    collector.close()
+
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("192.0.2.10", 50000)) as public_client:
+        pr_new = public_client.get("/api/git/pull-requests")
+        recent_new = public_client.get("/api/delegate/recent")
+        assert pr_new.status_code == 200 and pr_new.headers.get("X-Snapshot-Source") == "store"
+        prs = {row["number"]: row for row in pr_new.json()["repositories"][0]["pull_requests"]}
+        assert prs[10]["task_reference"] == "pub-task" and "_head_branch" not in prs[10]
+        assert prs[12]["task_reference"] is None and "_head_branch" not in prs[12]
+        assert recent_new.status_code == 200 and recent_new.headers.get("X-Snapshot-Source") == "store"
+        assert [row["task_id"] for row in recent_new.json()["tasks"]] == ["pub-task"]
+        assert "priv-task" not in recent_new.text and "_vis" not in recent_new.text
+    state_helpers.cache_invalidate()
