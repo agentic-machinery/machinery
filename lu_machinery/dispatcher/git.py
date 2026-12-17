@@ -1964,18 +1964,70 @@ class PlacedLandingRefused(ValueError):
         self.code, self.pushed = code, pushed
 
 
-def _published_pull_request(record: dict, branch: str, tip: str) -> bool:
-    """Whether a pull request of the task's repository has ``branch`` at ``tip`` as its head, in any state.
-
-    A placed write worker pushes and opens its pull request itself; once that pull request is merged or closed its
-    branch may be deleted, so only the branch's own pull requests (every state) show that the worker published the
-    tip. A lookup failure raises.
-    """
-    repo, _ = _repo_and_base(record)
+def _published_pull_request(record: dict, branch: str, tip: str, default: str) -> dict | None:
+    """Find one exact publication. Conflicting evidence must never trigger a replacement push."""
+    repo, base = _repo_and_base(record)
     if repo is None:
-        return False
-    return any(isinstance(pr.get("head"), dict) and pr["head"].get("sha") == tip and pr["head"].get("ref") == branch
-               and _same_repo_pr(pr, repo) for pr in _branch_pulls(repo, branch))
+        return None
+    pulls = _branch_pulls(repo, branch)
+    if not pulls:
+        return None
+    # As in merged_delivery, a stacked PR can be retargeted to the default after its parent lands.
+    exact = [pr for pr in pulls if _same_repo_pr(pr, repo) and pr["head"].get("ref") == branch
+             and pr["head"].get("sha") == tip and pr["base"].get("ref") in (base, default)]
+    if len(exact) != 1 or type(exact[0].get("number")) is not int or exact[0]["number"] <= 0:
+        raise ValueError("ambiguous placed publication")
+    return exact[0]
+
+
+def _placed_upstream(record: dict, tree: Path, run: Callable[..., str], branch: str, tip: str,
+                     held: str | None) -> tuple[str, bool]:
+    """Bind the ownership walk to the advertised default, before this PR entered its history."""
+    from lu_machinery.dispatcher import ownership
+
+    base, start = ownership.task_base_and_start(record)
+    ownership.verify_task_commits(run, base, start)
+    ownership.verify_base_ancestry(run, base, start)
+    default, upstream = remote_default(record)
+    recorded = verifiable_origin_base(record["worktree_base_ref"]).removeprefix("origin/")
+    if branch in (recorded, default) or (recorded == "main" and default != recorded):
+        raise ValueError("unverified placed base")
+    remote = record["worktree_remote_url"]
+    # Fetch only the advertised object and leave shared tracking refs and FETCH_HEAD untouched.
+    _verification_git(tree, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+                      "--", remote, upstream, credential_remote=remote, timeout=VERIFICATION_FETCH_TIMEOUT)
+    if run("rev-parse", "--is-shallow-repository") != "false" or run("rev-parse", upstream + "^{commit}") != upstream:
+        raise ValueError("incomplete upstream history")
+
+    def fork_point(commit: str) -> str:
+        common = run("merge-base", "--all", tip, commit)
+        if not _OBJECT_NAME.fullmatch(common):
+            raise ValueError("ambiguous placed range")
+        return common
+
+    common = fork_point(upstream)
+    pr = None
+    if held != tip or common == tip:
+        try:
+            pr = _published_pull_request(record, branch, tip, default)
+        except ValueError:
+            raise PlacedLandingRefused("placement_landing_refused:publication_unverifiable") from None
+    if pr is not None and pr.get("merged_at") is not None:
+        merge = pr.get("merge_commit_sha")
+        if (pr.get("state") != "closed" or not isinstance(merge, str) or not _OBJECT_NAME.fullmatch(merge)
+                or datetime.fromisoformat(pr["merged_at"]) < datetime.fromisoformat(record["started_at"])):
+            raise ValueError("unverified placed merge")
+        if pr["base"]["ref"] == default:
+            run("merge-base", "--is-ancestor", merge, upstream)
+            # A fast-forward has no separate merge parent. Its tip's parent may be authored.
+            common = start if merge == tip else fork_point(run("rev-parse", "--verify", merge + "^1"))
+        else:
+            # A stacked parent's later commits cannot extend the original reservation.
+            common = start
+    # delivered_paths(commits_expected=True) refuses an empty walk even if the tip is on main.
+    if recorded == default:
+        run("merge-base", "--is-ancestor", base, common)
+    return common, pr is not None
 
 
 def land_placed_commits(record: dict, tree: Path, bundle: Path,
@@ -1990,9 +2042,9 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
     ``bundle`` is the Git bundle the peer made of its commits on the start head. The task's own worktree, still
     clean at that head, fetches its objects (checked) and every check runs before anything moves or leaves:
     - the bundle's one tip descends from the start head;
-    - ``refuse_paths`` sees every path any of its commits touches, merges' own edits included, as settlement and
-      the pre-push owned-path check read them (``ownership.delivered_paths``: a reverted edit still counts);
-    - no such path is an LFS path under the start's or any commit's attributes (the push runs no hooks, so
+    - ``refuse_paths`` sees the task's own paths beyond trusted upstream, including merges' own edits and
+      reverted edits, through the same ``ownership.delivered_paths`` walk as settlement and pre-push;
+    - no bundle path is an LFS path under the start's or any commit's attributes (the push runs no hooks, so
       ``git lfs pre-push`` would never upload the objects);
     - the remote branch still holds what it held at dispatch: the start head for a dispatched PR branch
       (``--branch`` resolved it from the remote), else nothing (a new task branch); a branch deleted meanwhile
@@ -2015,12 +2067,19 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
     # The branch a write worker publishes: the dispatched PR head (``--branch``), else its own task branch.
     branch = record.get("publish_branch") or record.get("worktree_branch")
     start, remote = record.get("worktree_start_sha"), record.get("worktree_remote_url")
-    if not isinstance(start, str) or not isinstance(branch, str) or not isinstance(remote, str) or not remote:
+    if (not isinstance(start, str) or not isinstance(branch, str) or not isinstance(remote, str) or not remote
+            or not isinstance(record.get("repo"), str) or not record["repo"]):
         raise refuse("record")
     ref = f"refs/heads/{branch}"
+
+    def advertised() -> str | None:
+        listing = _verification_git(tree, "ls-remote", "--", remote, ref, credential_remote=remote,
+                                    timeout=VERIFICATION_FETCH_TIMEOUT)
+        return next((sha for sha, name in (line.split() for line in listing.splitlines()) if name == ref), None)
+
     try:
         _git(tree, "check-ref-format", ref, isolate=True)
-        if verification_origin(tree) != remote:
+        if verification_origin(tree) != remote or remote not in canonical_origins(resolve_repo(record["repo"])[1]):
             raise refuse("origin")
         if run("rev-parse", "--verify", "HEAD^{commit}") != start or run("status", "--porcelain", "--untracked-files=all"):
             raise refuse("tree_moved")
@@ -2034,12 +2093,20 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
             run("merge-base", "--is-ancestor", start, tip)
         except subprocess.CalledProcessError:
             raise refuse("not_descendant") from None
+        held = advertised()
         try:
-            paths = sorted(set(ownership.delivered_paths(run, tip, start, start, commits_expected=True)) - {""})
-        except ValueError:
-            raise refuse("paths_unverifiable") from None  # an octopus merge, or an empty range
-        if refuse_paths(paths):
-            raise refuse("outside_owned_paths")
+            upstream, published = _placed_upstream(record, tree, run, branch, tip, held)
+            paths = sorted(set(ownership.delivered_paths(run, tip, upstream, start, commits_expected=True)) - {""})
+            if refuse_paths(paths):
+                raise refuse("outside_owned_paths")
+            # Only ownership excludes upstream. Keep the original bundle-wide LFS check, including
+            # inherited paths and any additional merge edits visible against the newer base.
+            if upstream != start:
+                paths = sorted(set(paths).union(ownership.delivered_paths(run, tip, start, start)) - {""})
+        except PlacedLandingRefused:
+            raise
+        except (ValueError, KeyError, TypeError, AttributeError, TaskScratchError, subprocess.SubprocessError):
+            raise refuse("paths_unverifiable") from None
         if any(_lfs_paths(tree, commit, paths) for commit in (start, *run("rev-list", tip, "--not", start).split())):
             raise refuse("lfs_paths")
     except PlacedLandingRefused:
@@ -2047,25 +2114,13 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise refuse(f"git_{type(exc).__name__}") from None
 
-    def advertised() -> str | None:
-        listing = _verification_git(tree, "ls-remote", "--", remote, ref, credential_remote=remote,
-                                    timeout=VERIFICATION_FETCH_TIMEOUT)
-        return next((sha for sha, name in (line.split() for line in listing.splitlines()) if name == ref), None)
-
     expected = start if record.get("publish_branch") else None
     attempted = {"ref": ref, "tip": tip}
 
     def unknown(reason: str) -> PlacedLandingRefused:
         return PlacedLandingRefused(f"placement_landing_unknown:{reason}", attempted)
 
-    published = False
     try:
-        held = advertised()
-        if held != tip:
-            try:
-                published = _published_pull_request(record, branch, tip)
-            except ValueError:  # GitHub refused or failed the read: whether the worker published is unknown
-                raise refuse("publication_unverifiable") from None
         if held not in (expected, tip) and not published:
             raise refuse("remote_moved")
         if held != tip and not published:
