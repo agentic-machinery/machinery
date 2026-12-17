@@ -1256,6 +1256,7 @@ def test_placed_push_hook_uses_runtime_when_checkout_contains_an_old_checker(tmp
                                   "advanced_missing_pr", "advanced_lookup_error", "advanced_stale_pr",
                                   "advanced_ambiguous", "advanced_merge_edit", "advanced_wrong_default",
                                   "advanced_unregistered", "advanced_wrong_merge", "advanced_live_merge",
+                                  "stacked_unpublished", "stacked_live", "stacked_retargeted", "fast_forward_outside",
                                   "opsec_refused", "artifact_directory_refused"])
 def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, local_origin, tmp_path, monkeypatch, case):
     """Defect class: a placed workspace-write run had no path to deliver; its commits on the peer must reach the
@@ -1266,7 +1267,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
     remote = local_origin
     merged = case in {"worker_merged", "advanced_squash", "advanced_merge", "advanced_merged_outside",
                       "advanced_wrong_head", "advanced_wrong_base", "advanced_missing_pr", "advanced_lookup_error",
-                      "advanced_stale_pr", "advanced_wrong_merge", "advanced_live_merge"}
+                      "advanced_stale_pr", "advanced_wrong_merge", "advanced_live_merge",
+                      "stacked_retargeted", "fast_forward_outside"}
     identity = ("-c", "user.name=Other", "-c", "user.email=other@example.invalid")
     # The peer's write launch rebinds the host context and product (``worker._placed_write_start``): pin both, so
     # this test reads no host binding and restores whatever the process had.
@@ -1355,12 +1357,14 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         if case in {"advanced_outside", "advanced_merged_outside"}:
             (cwd / "unowned.txt").write_text("authored after the advance\n")
             run_git(cwd, "add", "unowned.txt")
-        if case == "reverted_outside_owned_paths":  # a revert commit still counts, as for a worker's own push
+        if case in {"reverted_outside_owned_paths", "fast_forward_outside"}:  # an earlier edit still counts
             (cwd / "unowned.txt").write_text("outside the owned paths\n")
             run_git(cwd, "add", "unowned.txt")
             run_git(cwd, "-c", "user.name=Peer", "-c", "user.email=peer@example.invalid", "commit", "-q", "-m",
                     f"Unowned change\n\nX-Agent: codex/{TASK}")
             run_git(cwd, "rm", "-q", "unowned.txt")
+            if case == "fast_forward_outside":  # Neither the last commit nor the final tree shows it.
+                run_git(cwd, *identity, "commit", "-qm", "Revert outside edit")
         if case == "granted_during_run":  # committed now; the coordinator grants its path while the run works
             (cwd / "granted.txt").write_text("granted while the run worked\n")
             run_git(cwd, "add", "granted.txt")
@@ -1368,15 +1372,17 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         run_git(cwd, "add", "placed.txt")
         run_git(cwd, "-c", "user.name=Peer", "-c", "user.email=peer@example.invalid", "commit", "-q", "-m",
                 f"Placed change\n\nX-Agent: codex/{TASK}")
-        if merged or case in {"worker_pushed", "advanced_live"}:
+        if merged or case in {"worker_pushed", "advanced_live", "stacked_live"}:
             branch = store.read(TASK)["worktree_branch"]
             real_git(cwd, "push", "--quiet", "--", str(remote), f"HEAD:refs/heads/{branch}")
             published.append((branch, run_git(cwd, "rev-parse", "HEAD")))
             if merged:  # GitHub keeps the PR head even when closeout deletes the branch.
                 tip = published[0][1]
-                parents = [] if case in {"worker_merged", "advanced_squash"} else ["-p", tip]
+                parents = [] if case in {"worker_merged", "advanced_squash", "stacked_retargeted"} else ["-p", tip]
                 commit = run_git(remote, *identity, "commit-tree", tip + "^{tree}", "-p", "main", *parents, "-m", "Land")
-                run_git(remote, "update-ref", "refs/heads/main", commit)
+                run_git(remote, "update-ref", "refs/heads/main", tip if case == "fast_forward_outside" else commit)
+                if case == "stacked_retargeted":
+                    run_git(remote, "update-ref", "-d", "refs/heads/parent")
                 run_git(remote, "update-ref", "refs/pull/8/head", tip)
                 if case != "advanced_live_merge":
                     run_git(remote, "update-ref", "-d", f"refs/heads/{branch}")
@@ -1388,7 +1394,7 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
     published = []
     if merged:
         slug = "agentic-machinery/machinery"
-        monkeypatch.setattr(git, "_repo_and_base", lambda record: (slug, "main"))
+        monkeypatch.setattr(git, "_repo_and_base", lambda record: (slug, record["worktree_base_ref"].split("/", 1)[1]))
         monkeypatch.setattr(git, "_accepted_prs", lambda *_: [])
 
         def github(*args, missing_commit=False):  # the branch's own pull requests, every state
@@ -1428,7 +1434,13 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
     owned = "docs/" if case == "outside_owned_paths" else "placed.txt"
     if case == "branch_deleted":
         run_git(remote, "branch", "pr-head", "main")
-    code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
+    stacked = case.startswith("stacked_")
+    if stacked:  # The reserved parent commit is not yet on main.
+        run_git(world.repo, *identity, "commit", "--allow-empty", "-qm", "Stack parent")
+        run_git(remote, "fetch", "-q", str(world.repo), "HEAD:refs/heads/parent")
+        run_git(world.repo, "fetch", "-q", "origin")
+    code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base",
+                                  "origin/parent" if stacked else "origin/main",
                                   "--owned-path", owned)
     assert code == 0, output.err
     dispatched = store.read(TASK)
@@ -1484,7 +1496,7 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         assert run_git(remote, "log", "-1", "--format=%P %s", attempted["tip"]) == f"{start} Placed change"
         return
     if case in {"worker_pushed", "worker_merged", "advanced_live", "advanced_squash", "advanced_merge",
-                "advanced_live_merge"}:
+                "advanced_live_merge", "stacked_live", "stacked_retargeted"}:
         assert (record["status"], record["error"]) == ("done", None), record.get("placement_landing_refusal")
         assert not gated and not pushes
         (branch, tip), = published
@@ -1499,7 +1511,7 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
             assert record["delivery_merge_sha"] == run_git(remote, "rev-parse", "main")
             assert run_git(remote, "rev-parse", "main^{tree}") == run_git(remote, "rev-parse", tip + "^{tree}")
         return
-    landed = case in {"lands", "granted_during_run", "cancel_during_landing", "advanced_unpublished"}
+    landed = case in {"lands", "granted_during_run", "cancel_during_landing", "advanced_unpublished", "stacked_unpublished"}
     if not landed:  # every refusal leaves nothing pushed and the task tree clean at its start head
         assert run_git(Path(record["worktree_path"]), "rev-parse", "HEAD") == start
         assert not run_git(Path(record["worktree_path"]), "status", "--porcelain") and not gated

@@ -1964,7 +1964,7 @@ class PlacedLandingRefused(ValueError):
         self.code, self.pushed = code, pushed
 
 
-def _published_pull_request(record: dict, branch: str, tip: str) -> dict | None:
+def _published_pull_request(record: dict, branch: str, tip: str, default: str) -> dict | None:
     """Find one exact publication. Conflicting evidence must never trigger a replacement push."""
     repo, base = _repo_and_base(record)
     if repo is None:
@@ -1972,8 +1972,9 @@ def _published_pull_request(record: dict, branch: str, tip: str) -> dict | None:
     pulls = _branch_pulls(repo, branch)
     if not pulls:
         return None
+    # As in merged_delivery, a stacked PR can be retargeted to the default after its parent lands.
     exact = [pr for pr in pulls if _same_repo_pr(pr, repo) and pr["head"].get("ref") == branch
-             and pr["head"].get("sha") == tip and pr["base"].get("ref") == base]
+             and pr["head"].get("sha") == tip and pr["base"].get("ref") in (base, default)]
     if len(exact) != 1 or type(exact[0].get("number")) is not int or exact[0]["number"] <= 0:
         raise ValueError("ambiguous placed publication")
     return exact[0]
@@ -1988,7 +1989,8 @@ def _placed_upstream(record: dict, tree: Path, run: Callable[..., str], branch: 
     ownership.verify_task_commits(run, base, start)
     ownership.verify_base_ancestry(run, base, start)
     default, upstream = remote_default(record)
-    if verifiable_origin_base(record["worktree_base_ref"]) != f"origin/{default}" or branch == default:
+    recorded = verifiable_origin_base(record["worktree_base_ref"]).removeprefix("origin/")
+    if branch in (recorded, default) or (recorded == "main" and default != recorded):
         raise ValueError("unverified placed base")
     remote = record["worktree_remote_url"]
     # Fetch only the advertised object and leave shared tracking refs and FETCH_HEAD untouched.
@@ -2007,7 +2009,7 @@ def _placed_upstream(record: dict, tree: Path, run: Callable[..., str], branch: 
     pr = None
     if held != tip or common == tip:
         try:
-            pr = _published_pull_request(record, branch, tip)
+            pr = _published_pull_request(record, branch, tip, default)
         except ValueError:
             raise PlacedLandingRefused("placement_landing_refused:publication_unverifiable") from None
     if pr is not None and pr.get("merged_at") is not None:
@@ -2015,11 +2017,16 @@ def _placed_upstream(record: dict, tree: Path, run: Callable[..., str], branch: 
         if (pr.get("state") != "closed" or not isinstance(merge, str) or not _OBJECT_NAME.fullmatch(merge)
                 or datetime.fromisoformat(pr["merged_at"]) < datetime.fromisoformat(record["started_at"])):
             raise ValueError("unverified placed merge")
-        run("merge-base", "--is-ancestor", merge, upstream)
-        parent = run("rev-parse", "--verify", merge + "^1")
-        common = fork_point(parent)
+        if pr["base"]["ref"] == default:
+            run("merge-base", "--is-ancestor", merge, upstream)
+            # A fast-forward has no separate merge parent. Its tip's parent may be authored.
+            common = start if merge == tip else fork_point(run("rev-parse", "--verify", merge + "^1"))
+        else:
+            # A stacked parent's later commits cannot extend the original reservation.
+            common = start
     # delivered_paths(commits_expected=True) refuses an empty walk even if the tip is on main.
-    run("merge-base", "--is-ancestor", base, common)
+    if recorded == default:
+        run("merge-base", "--is-ancestor", base, common)
     return common, pr is not None
 
 
