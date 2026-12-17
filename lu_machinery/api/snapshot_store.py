@@ -1580,13 +1580,16 @@ def resolve_request_snapshot(
         ok_t, transport = _single_param(params, "transport", "dispatch")
         ok_s, s_raw = _single_param(params, "include_subscriptions")
         ok_sb, inc_subs = _bool_param(s_raw, False)
-        if not (ok_f and ok_fb and ok_t and ok_s and ok_sb) or fresh:
+        if not (ok_f and ok_fb and ok_t and ok_s and ok_sb):
             return None
+        # Only the collector owns usage probes. Refresh readers need the same
+        # generation as ordinary readers, behind the same local-only guard.
+        options = {"local_refresh": True} if fresh else {}
         if transport == "dispatch":
             key = "routing-budget:dispatch:subs" if inc_subs else "routing-budget:dispatch"
-            return SNAPSHOT_SPECS_BY_KEY[key], {}
+            return SNAPSHOT_SPECS_BY_KEY[key], options
         if transport == "acp" and not inc_subs:
-            return SNAPSHOT_SPECS_BY_KEY["routing-budget:acp"], {}
+            return SNAPSHOT_SPECS_BY_KEY["routing-budget:acp"], options
         return None
 
     if path in {
@@ -1682,6 +1685,87 @@ def _etag_matches(request: Request, etag: str) -> bool:
     return False
 
 
+def _sample_age(stamp: object, now: float) -> float | None:
+    value = panel_values.timestamp(stamp)
+    source = datetime.fromisoformat(value) if value else None
+    if source is None or source.tzinfo is None or source.timestamp() > now:
+        return None
+    return now - source.timestamp()
+
+
+def _age_stored_accounts(budget: dict[str, Any], *, now: float, expired: bool) -> None:
+    """Age each bound sample by its own clock, independent of the collector's task scan."""
+    from lu_machinery.api import claude_account_usage, subscriptions  # noqa: PLC0415  # lazy-ok: import cycle
+
+    ttl = claude_account_usage._codexbar_cache_ttl_s()
+    rows = panel_values.mapping(budget.get("claude_accounts"))
+    for key, row in rows.items():
+        if not isinstance(row, dict) or row.get("status") not in ("ok", "stale"):
+            continue
+        elapsed = _sample_age(row.get("updated"), now)
+        age = panel_values.number(row.get("age_s"))
+        if elapsed is None or age is None or age < 0:
+            row.update(status="unknown", stale=True, age_s=None, reason_code="bad_timestamp")
+        else:
+            age = max(age, elapsed)
+            row["age_s"] = round(age, 1)
+            if not expired and age < ttl and row["status"] == "ok" and row.get("stale") is False:
+                continue
+            row.update(status="stale", stale=True, reason_code=row.get("reason_code") or "expired")
+        if key == f"claude:{budget.get('preferred_claude_account')}":
+            budget.update(preferred_claude_account=None, preferred_claude_account_reason="budget_stale")
+
+    # The collector can sample these projections at different instants. A matching
+    # row can veto freshness, but never supplies another observation's clock.
+    def age_copy(copy: dict[str, Any], stamp: object, row: dict[str, Any]) -> bool:
+        """Update the displayed age and report whether this copy must be stale."""
+        age = _sample_age(stamp, now)
+        prior = panel_values.number(copy.get("age_s", 0))
+        copy["age_s"] = round(age, 1) if age is not None else None
+        if expired or age is None or age >= ttl or prior is None or not 0 <= prior < ttl:
+            return True
+        same_sample = panel_values.timestamp(stamp) == panel_values.timestamp(row.get("updated"))
+        return same_sample and (row.get("status") != "ok" or row.get("stale") is not False)
+
+    host = panel_values.mapping(rows.get(claude_account_usage.row_key(claude_account_usage.DEFAULT_CLAUDE_ACCOUNT)))
+    lane = panel_values.mapping(panel_values.mapping(budget.get("agents")).get("claude"))
+    probe = panel_values.mapping(lane.get("codexbar"))
+    diagnostics = panel_values.mapping(budget.get("diagnostics"))
+    freshness = panel_values.mapping(diagnostics.get("codexbar_freshness"))
+    stale_sources = panel_values.mapping(diagnostics.get("codexbar_stale_sources"))
+    if probe.get("freshness") in ("fresh", "stale_last_good", "stale") or lane.get("freshness") == "fresh":
+        stale = age_copy(probe, probe.get("fetched_at"), host)
+        lane_age = panel_values.number(lane.get("age_s", 0))
+        lane["age_s"] = probe["age_s"]
+        if (
+            stale or probe.get("freshness") != "fresh" or probe.get("stale") is not False
+            or lane.get("freshness", "fresh") != "fresh" or lane.get("stale", False) is not False
+            or lane_age is None or not 0 <= lane_age < ttl
+            or freshness.get("claude", "fresh") != "fresh" or "claude" in stale_sources
+        ):
+            probe.update(freshness="stale_last_good", stale=True)
+            lane["freshness"] = "stale_last_good"
+            if "stale" in lane:
+                lane["stale"] = True
+            if "claude" in freshness:
+                freshness["claude"] = "stale_last_good"
+            if "claude" in freshness or "claude" in stale_sources:
+                diagnostics["codexbar_stale_sources"] = {**stale_sources, "claude": probe["age_s"]}
+    subs = panel_values.mapping(budget.get("subscriptions"))
+    for provider in panel_values.rows(subs.get("providers"), 16):
+        if provider.get("provider") != "claude":
+            continue
+        for item in panel_values.rows(provider.get("accounts"), 16):
+            name = panel_values.choice(item.get("account"), subscriptions.POOL_IDS)
+            row = panel_values.mapping(rows.get(subscriptions.POOL_IDS[name])) if name else {}
+            reading = panel_values.mapping(item.get("reading"))
+            if reading.get("status") in ("fresh", "stale"):
+                if age_copy(reading, reading.get("read_at"), row) or reading.get("stale", False) is not False:
+                    reading["status"] = "stale"
+                if "stale" in reading:
+                    reading["stale"] = reading["status"] == "stale"
+
+
 def _withdraw_stale_routing_budget(payload: dict[str, Any]) -> dict[str, Any]:
     """Fail closed on a routing-budget snapshot older than ``ROUTING_BUDGET_MAX_AGE_S``.
 
@@ -1761,6 +1845,7 @@ def _apply_dynamic_aging(
     record: SnapshotRecord,
     age_s: float,
     options: Mapping[str, Any],
+    now: float,
 ) -> tuple[bytes, str, bool]:
     """Return ``(body, etag, force_stale)`` after any contract-required aging."""
     slice_limit = options.get("slice_tasks_limit")
@@ -1786,18 +1871,19 @@ def _apply_dynamic_aging(
         return record.body, record.etag, False
 
     if spec.aging_kind == "routing_budget":
-        if age_s <= ROUTING_BUDGET_MAX_AGE_S:
-            return record.body, record.etag, False
+        expired = age_s > ROUTING_BUDGET_MAX_AGE_S
         data = _load_json_dict(record.body)
-        if data is not None:
+        if data is None:
+            return record.body, record.etag, expired
+        _age_stored_accounts(data, now=now, expired=expired or record.unavailable or age_s > record.stale_after_s)
+        if expired:
             diag = dict(data["diagnostics"]) if isinstance(data.get("diagnostics"), dict) else {}
             diag["data_age_s"] = round(age_s, 1)
             diag["stale"] = True
             data["diagnostics"] = diag
             data = _withdraw_stale_routing_budget(data)
-            body = json.dumps(data, separators=(",", ":")).encode("utf-8")
-            return body, compute_etag(body), True
-        return record.body, record.etag, True
+        body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        return body, compute_etag(body), expired
 
     if spec.aging_kind == "runtime_routing":
         if age_s <= _ROUTING_STALE_AFTER_S:
@@ -1920,7 +2006,7 @@ def build_snapshot_response(
             return JSONResponse(status_code=404, content={"detail": "coordinator not found"}, headers={"Cache-Control": "no-store", "X-Snapshot-Source": "store"})
         body, etag, force_stale = (raw := json.dumps(detail, separators=(",", ":")).encode("utf-8")), compute_etag(raw), False
     else:
-        body, etag, force_stale = _apply_dynamic_aging(spec, record, age_s, options or {})
+        body, etag, force_stale = _apply_dynamic_aging(spec, record, age_s, options or {}, current)
     freshness = panel_values.snapshot_headers(
         None if record.unavailable else age_s,
         record.stale_after_s,
@@ -2052,7 +2138,7 @@ class SnapshotServeMiddleware:
             return
         spec, options = matched
         scope["route"] = _SnapshotRouteLabel("/api/session-streams/v1/coordinators/{coordinator_id}" if "coordinator_detail_id" in options else spec.path)
-        if spec.scope == "local_only":
+        if spec.scope == "local_only" or options.get("local_refresh"):
             refusal = self._local_refusal_response(request)
             if refusal is not None:
                 await refusal(scope, receive, send)

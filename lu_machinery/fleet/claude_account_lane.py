@@ -50,7 +50,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import math
 import re
 import secrets
 from collections.abc import Callable, Iterator, Mapping
@@ -554,9 +553,14 @@ def account_from_record(record: Mapping[str, Any], *, agent: str) -> ClaudeAccou
 def account_left_pct(window: Any) -> float | None:
     """A ``claude_accounts`` window's ``left_pct`` when it is a real percentage, else None."""
     value = window.get("left_pct") if isinstance(window, Mapping) else None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value) if 0 <= value <= 100 else None
+
+
+def _session_omitted(window: object) -> bool:
+    """Only the producer's empty window means omitted. A partial or malformed reading does not."""
+    return window == dict.fromkeys(("left_pct", "resets_at", "pace", "pace_delta_pct", "leftover_pct"))
 
 
 def _without(record: Any, keys: frozenset[str]) -> Any:
@@ -581,7 +585,7 @@ def lane_view(
 ) -> tuple[dict[str, Any], str | None]:
     """The ``claude`` lane record for one ``claude_accounts`` row, and why its meter is unknown.
 
-    An ``ok`` or ``stale`` row with known weekly and session ``left_pct`` takes the
+    A measured week with a measured or provider-omitted session takes the
     producer's path for the default account: the windows ``_probe_claude_native``
     builds, ``_normalize_provider_data`` and ``_status_from_weekly_used`` on the
     weekly used-%, so near cap, warm and pace deficit use the default lane's
@@ -609,9 +613,12 @@ def lane_view(
         and (own_reset is None or own_reset == credit_lane.utc_datetime(pool_pace.get("weekly_resets_at")))
     )
     closure = {"pool_pace": {"pool": pool_pace.get("pool"), "conserve": True}} if closed and pool_pace else {}
+    # Legacy two-window rows may omit the flag. A provider-omitted session needs explicit freshness.
+    legacy_windows = session_left is not None and weekly_left is not None and "stale" not in meter
     if (
         state not in {"ok", "stale"}
-        or session_left is None
+        or (session_left is None and not _session_omitted(session))
+        or (state == "ok" and not legacy_windows and meter.get("stale") is not False)
         or weekly_left is None
         or not isinstance(session, Mapping)
         or not isinstance(weekly, Mapping)
@@ -625,13 +632,17 @@ def lane_view(
         return {"status": "near_cap" if closed else "unknown", "freshness": "unavailable", **closure, **route}, reason
     stale = state == "stale"
     usage = {
-        "primary": _window_from_used_pct(100.0 - session_left, window_minutes=300, resets_at=session.get("resets_at")),
         "secondary": _window_from_used_pct(
             100.0 - weekly_left, window_minutes=10080, resets_at=weekly.get("resets_at")
         ),
     }
+    if session_left is not None:
+        usage["primary"] = _window_from_used_pct(
+            100.0 - session_left, window_minutes=300, resets_at=session.get("resets_at")
+        )
     native = _normalize_provider_data("claude", {"provider": "claude", "source": "claude_account", "usage": usage})
     native.update({"freshness": "stale_last_good" if stale else "fresh", "stale": stale, "age_s": meter.get("age_s")})
+    native["fetched_at"] = meter.get("updated")
     used = 100.0 - weekly_left  # the producer's capacity used-%: the weekly window's
     status = _status_from_weekly_used(
         used, native, lane="claude", info={**native, "codexbar": native}, snapshot_stale=stale
@@ -884,6 +895,9 @@ def _fresh_account_weekly_used_pct(row: Any) -> float | None:
     """Used-% from one fresh account row, or None when the row is not that reading."""
     if not isinstance(row, Mapping) or row.get("status") != "ok" or row.get("stale") is not False:
         return None
+    session = row.get("session5h")
+    if account_left_pct(session) is None and not _session_omitted(session):
+        return None
     left = account_left_pct(row.get("weekly"))
     return None if left is None else 100.0 - left
 
@@ -893,10 +907,9 @@ def account_weekly_used_pct(payload: Any, *, account: ClaudeAccount) -> float | 
 
     A fresh ``ok`` row (within the cache TTL, ``stale`` false) with a known
     weekly ``left_pct`` takes precedence, including for the default account,
-    so it wins over a stale lane probe. The default account's lane probe
-    (``agents.claude``) is that same account's host meter. A row that is
-    absent or not itself a fresh reading does not hide that fresh lane
-    probe: a rate-limited or otherwise unknown row is not a reading.
+    so it wins over a stale lane probe. A present but unusable row makes
+    usage unknown. Only when the default account's row is absent may its
+    host meter (``agents.claude``) supply the reading.
     Another account has no lane meter. A stale, unknown or missing lane
     probe, and an unresolved account, give None.
     """
@@ -909,11 +922,7 @@ def account_weekly_used_pct(payload: Any, *, account: ClaudeAccount) -> float | 
     rows = payload.get("claude_accounts")
     row_key = f"claude:{account.label}"
     if isinstance(rows, Mapping) and row_key in rows:
-        used = _fresh_account_weekly_used_pct(rows[row_key])
-        if used is not None:
-            return used
-        if account.label != DEFAULT_CLAUDE_ACCOUNT:
-            return None
+        return _fresh_account_weekly_used_pct(rows[row_key])
     if account.label == DEFAULT_CLAUDE_ACCOUNT:
         agents = payload.get("agents")
         info = agents.get(CLAUDE_LANE) if isinstance(agents, Mapping) else None

@@ -200,8 +200,9 @@ function weeklyResetCell(window) {
 }
 
 function sessionCell(window) {
-  if (!window || window.status === "none") return text("none", "muted");
-  if (window.status !== "ok" && window.reason_code === "not_reported") return text("not reported", "muted");
+  if (!window) return text("unknown", "muted");
+  if (window.status === "none") return text("none", "muted");
+  if (window.status !== "ok" && window.reason_code === "not_reported") return text("Not reported by the provider", "muted");
   if (window.status !== "ok" || !validPct(window.left_pct)) return text("unknown", "muted");
   return text(`${pct(window.left_pct)} left · ${resetText(window)}`);
 }

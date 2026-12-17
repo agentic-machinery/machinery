@@ -218,6 +218,57 @@ def test_schema_version_mismatch_treated_as_miss(tmp_path: Path) -> None:
         assert resp.headers["X-Snapshot-State"] == "unavailable"
 
 
+@pytest.mark.parametrize(("elapsed", "record_ttl"), [(100, 900), (150, 120), (901, 900)])
+def test_stored_claude_copies_cannot_outlive_their_own_sample_or_the_route(tmp_path, monkeypatch, elapsed, record_ttl):
+    from types import SimpleNamespace
+
+    from tests.helpers.claude_account_fixtures import account_row
+
+    # Isolate the per-sample TTL from both snapshot expiry bounds.
+    monkeypatch.setenv("CODEXBAR_CACHE_TTL_S", "120" if elapsed == 100 else "1200")
+    collected = datetime.now(UTC).replace(microsecond=0)
+
+    def stamp(age):
+        return (collected - timedelta(seconds=age)).isoformat()
+
+    probe = {"freshness": "fresh", "stale": False, "age_s": 30, "fetched_at": stamp(30), "weekly_used_pct": 45}
+    copies = [
+        {"account": name, "reading": {"status": "fresh", "read_at": stamp(age), "age_s": age}}
+        for name, age in (("Claude a", 5), ("Claude b", 20))
+    ]
+    budget = {
+        "agents": {"claude": {"freshness": "fresh", "age_s": 30, "codexbar": probe}},
+        "diagnostics": {"codexbar_freshness": {"claude": "fresh"}},
+        "subscriptions": {"providers": [{"provider": "claude", "accounts": copies}]},
+    }
+    if elapsed == 100:
+        # Both explicit rows are newer than their siblings. At global expiry even a
+        # legacy payload with no account table must retire all projected readings.
+        budget["claude_accounts"] = {f"claude:{k}": {**account_row(55), "updated": stamp(1), "age_s": 1} for k in "ab"}
+    ctx = fixture_context(tmp_path)
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    writer.write_snapshot(
+        key="routing-budget:dispatch:subs", status_code=200, content_type="application/json",
+        body=json.dumps(budget).encode(), collected_at=collected.timestamp(), stale_after_s=record_ttl,
+    )
+    writer.close()
+    monkeypatch.setattr(snapshot_store, "time", SimpleNamespace(time=lambda: collected.timestamp() + elapsed))
+    with _snapshot_client(ctx) as client:
+        response = client.get("/api/state/routing-budget?include_subscriptions=true")
+    assert response.status_code == 200
+    data = response.json()
+    lane = data["agents"]["claude"]
+    assert lane["codexbar"] == {**probe, "age_s": 30 + elapsed, "stale": True, "freshness": "stale_last_good"}
+    assert (lane["freshness"], lane["age_s"]) == ("stale_last_good", 30 + elapsed)
+    assert data["diagnostics"]["codexbar_freshness"]["claude"] == "stale_last_good"
+    assert data["diagnostics"]["codexbar_stale_sources"]["claude"] == 30 + elapsed
+    a, b = data["subscriptions"]["providers"][0]["accounts"]
+    assert b["reading"] == {"status": "stale", "read_at": stamp(20), "age_s": 20 + elapsed}
+    assert a["reading"] == {"status": "fresh" if elapsed == 100 else "stale", "read_at": stamp(5), "age_s": 5 + elapsed}
+    if elapsed == 100:
+        assert all(row["status"] == "ok" for row in data["claude_accounts"].values())
+
+
 def test_dynamic_aging_withdraws_stale_routing_budget_authorization(tmp_path: Path) -> None:
     """Defect class: stale routing-budget snapshot continuing to authorize dispatch lanes."""
     ctx = fixture_context(tmp_path)

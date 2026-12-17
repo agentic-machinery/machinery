@@ -765,3 +765,102 @@ from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 # The xAI seat's capacity cases hold once its one catalog switch is on (#2133).
 pytestmark = pytest.mark.usefixtures("configured_roots", "grok_review_on")
+
+
+@pytest.mark.parametrize("second", [["--author-model", CURRENT_SOL], [f"--author-model={CURRENT_SOL}"]])
+def test_repeated_author_cannot_erase_the_first_family_before_resolution(tmp_path, capsys, monkeypatch, second):
+    state = tmp_path / "state.json"
+    monkeypatch.setattr(closeout_cli, "_cmd_resolve_reviewer", lambda *_: pytest.fail("entered resolver"))
+    with pytest.raises(SystemExit) as exc:
+        closeout_cli.main([
+            "--state-file", str(state), "resolve-reviewer", "--author-model", "gemini-4-neon-high", *second,
+        ])
+    assert exc.value.code == 2
+    output = capsys.readouterr()
+    assert "--author-model only once" in output.err
+    assert not output.out and not state.exists()
+
+
+@pytest.mark.parametrize("case", ["absent", "null", "malformed", "unknown", "stale"])
+def test_unusable_default_account_cannot_inherit_fresh_lane_headroom(tmp_path, capsys, monkeypatch, case):
+    from lu_machinery.agent_runtime import model_pause
+    from tests.helpers.claude_account_fixtures import account_row
+
+    monkeypatch.setattr(model_pause, "routing_budget_used_pct", model_pause.routing_budget_used_pct.__wrapped__)
+    _default_account(tmp_path, monkeypatch, None)
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"headroom": [{"lane": "claude", "pattern": "claude-*", "max_weekly_used_pct": 80}]}))
+    monkeypatch.setenv("LU_MODEL_PAUSE_FILE", str(policy))
+    data = snapshot()
+    data["agents"]["claude"]["codexbar"].update(weekly_used_pct=46, freshness="fresh", stale=False)
+    data["claude_accounts"] = {"claude:b": account_row(90)}
+    if case != "absent":
+        data["claude_accounts"]["claude:a"] = {
+            "null": None, "malformed": account_row(101), "unknown": account_row(None, status="unknown"),
+            "stale": account_row(66, status="stale"),
+        }[case]
+    path = tmp_path / "snapshot.json"
+    path.write_text(json.dumps(data))
+    code, result = run_cli(tmp_path, capsys, "--claude-account", "a", "--routing-snapshot-file", str(path))
+    if case == "absent":
+        assert code == 0 and result["selected"]["name"] == "claude-opus-5-5"
+    else:
+        assert code == 1 and result["selected"] is None
+        opus = next(item for item in result["trace"] if item["name"] == "claude-opus-5-5")
+        assert "MODEL_HEADROOM_USAGE_UNKNOWN" in opus["reason"]
+
+
+@pytest.mark.parametrize(
+    ("case", "eligible"),
+    [("omitted", True), ("measured_zero", False), ("bad_session", False), ("stale", False),
+     ("missing_week", False), ("bad_week", False), ("wrong_account", False), ("no_account", False),
+     ("conserve", False), ("reserve", False), ("weekly_cap", False), ("reset_passed", False)],
+)
+def test_bound_week_cannot_bypass_headroom_or_short_window_limits(tmp_path, capsys, monkeypatch, case, eligible):
+    from lu_machinery.agent_runtime import model_pause
+    from tests.helpers.claude_account_fixtures import account_row
+
+    # Use the production reader on the injected view, bypassing the suite's AGY-only wrapper.
+    monkeypatch.setattr(model_pause, "routing_budget_used_pct", model_pause.routing_budget_used_pct.__wrapped__)
+    _default_account(tmp_path, monkeypatch, "b")
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"headroom": [{"lane": "claude", "pattern": "claude-*", "max_weekly_used_pct": 80}]}))
+    monkeypatch.setenv("LU_MODEL_PAUSE_FILE", str(policy))
+    row = account_row(66, session_left=None)
+    data = snapshot(remaining=1)
+    data["claude_accounts"] = {"claude:b": row}
+    if case == "measured_zero":
+        row["session5h"]["left_pct"] = 0
+    elif case == "bad_session":
+        row["session5h"]["left_pct"] = False
+    elif case == "stale":
+        row.update(stale=True, status="stale")
+    elif case == "missing_week":
+        del row["weekly"]
+    elif case == "bad_week":
+        row["weekly"]["left_pct"] = 101
+    elif case == "wrong_account":
+        data["claude_accounts"] = {"claude:a": row}
+    elif case == "no_account":
+        del data["claude_accounts"]
+    elif case == "reset_passed":
+        row["weekly"]["resets_at"] = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+    elif case == "weekly_cap":
+        row["weekly"]["left_pct"] = 20
+    elif case in ("conserve", "reserve"):
+        data["pools"] = {"claude:b": {
+            "weekly_resets_at": row["weekly"]["resets_at"], "conserve": case == "conserve",
+            "cto_reserve_pct": 70 if case == "reserve" else None,
+        }}
+    path = tmp_path / "snapshot.json"
+    path.write_text(json.dumps(data))
+    code, result = run_cli(tmp_path, capsys, "--claude-account", "b", "--routing-snapshot-file", str(path))
+    opus = next(item for item in result["trace"] if item["name"] == "claude-opus-5-5")
+    if eligible:
+        assert code == 0 and result["selected"]["name"] == opus["name"]
+        assert result["selected"]["capacity"]["remaining_pct"] == 66
+        assert result["claude_account"]["meter"] == "claude_accounts.claude:b"
+    else:
+        assert code == 1 and result["selected"] is None
+        if case in ("bad_session", "stale", "reset_passed", "missing_week", "bad_week", "wrong_account", "no_account"):
+            assert "MODEL_HEADROOM_USAGE_UNKNOWN" in opus["reason"]

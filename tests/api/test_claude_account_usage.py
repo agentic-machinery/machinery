@@ -2284,3 +2284,42 @@ def test_lane_reads_share_account_sample_without_polling_or_renewing_age(
     assert stale["fetched_at"] == row["updated"]
     assert subscription_usage.refresh_provider_usage_data(["claude"]) == {}
     assert len(calls) == count
+
+
+@pytest.mark.parametrize("bad", [True, {}, "0", {"usedPercent": None}, {"usedPercent": False},
+                                 {"usedPercent": "0"}, {"usedPercent": 1, "windowMinutes": 10080}])
+def test_bad_session_cannot_become_a_weekly_only_measurement(bad):
+    payload = _payload_b()
+    payload[0]["usage"]["primary"] = bad
+    with pytest.raises(cau._ProbeFailed, match="no_usage"):
+        cau.parse_codexbar_claude(payload)
+
+
+@pytest.mark.parametrize("used", [None, 0, 100])
+def test_bound_session_omission_is_distinct_from_zero_and_exhaustion(fake_probe, used):
+    from lu_machinery.api import subscriptions
+
+    outputs, _ = fake_probe
+    payload = _payload_b()
+    if used is None:
+        del payload[0]["usage"]["primary"]
+    else:
+        payload[0]["usage"]["primary"]["usedPercent"] = used
+    outputs["b"] = payload
+    cau.refresh_claude_account_usage()
+    native = subscription_usage._probe_claude_native(timeout_s=1, account="b")
+    row = subscriptions._monitor_account(native, datetime.now(UTC), provider="claude")
+    assert row["weekly"]["left_pct"] == 80
+    if used is None:
+        assert row["session"] == {"status": "unknown", "reason": "not_reported"}
+    else:
+        assert row["session"]["left_pct"] == 100 - used
+        assert row["session"]["resets_at"] == payload[0]["usage"]["primary"]["resetsAt"]
+
+
+def test_unreadable_session_reset_does_not_hide_measured_exhaustion():
+    payload = _payload_b()
+    payload[0]["usage"]["primary"].update(resetsAt="not-a-time", usedPercent=100)
+    session = cau.parse_codexbar_claude(payload)["session5h"]
+    assert session["left_pct"] == 0
+    assert session["resets_at"] is None

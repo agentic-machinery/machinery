@@ -504,7 +504,10 @@ def _run_codexbar(codexbar: str, env: dict[str, str], *, timeout_s: float, max_b
 def _number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
     return number if math.isfinite(number) else None
 
 
@@ -599,6 +602,15 @@ def parse_codexbar_claude(payload: Any) -> dict[str, Any]:
         raise _ProbeFailed("no_usage")
     pace = item.get("pace") if isinstance(item.get("pace"), dict) else {}
     row: dict[str, Any] = {name: _window_row(usage.get(key), pace.get(key)) for key, name in _WINDOWS}
+    # Reject failed measurements before normalization can make them
+    # indistinguishable from an omitted session in a persisted sample.
+    for key, name in _WINDOWS:
+        raw = usage.get(key)
+        minutes = 300 if key == "primary" else 10080
+        if raw is None:
+            continue
+        if not isinstance(raw, dict) or row[name]["left_pct"] is None or raw.get("windowMinutes", minutes) != minutes:
+            raise _ProbeFailed("no_usage")
     if row["session5h"]["left_pct"] is None and row["weekly"]["left_pct"] is None:
         raise _ProbeFailed("no_usage")
     updated = usage.get("updatedAt")
