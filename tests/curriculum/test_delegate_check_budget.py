@@ -183,6 +183,26 @@ def test_select_account_reads_only_a_non_default_label_and_keeps_the_payload(tmp
     }
 
 
+def test_missing_stale_flag_is_compatible_only_with_two_measured_windows():
+    row = {"status": "ok", "session5h": {"left_pct": 80}, "weekly": {"left_pct": 95}}
+    view, reason = claude_account_lane.lane_view(row, {})
+    assert reason is None
+    assert (view["status"], view["remaining_pct"]) == ("cool", 95)
+
+    omitted = _account_row(95, session_left=None)
+    del omitted["stale"]
+    view, reason = claude_account_lane.lane_view(omitted, {})
+    assert reason is not None and view["status"] == "unknown"
+
+
+@pytest.mark.parametrize("stale", [True, None, 0, "false"])
+@pytest.mark.parametrize("session_left", [80, None])
+def test_stale_or_invalid_flag_cannot_supply_fresh_capacity(stale, session_left):
+    row = {**_account_row(95, session_left=session_left), "stale": stale}
+    view, reason = claude_account_lane.lane_view(row, {})
+    assert reason is not None and view["status"] == "unknown"
+
+
 def test_omitted_session_keeps_only_the_bound_week_without_inventing_a_reset():
     row = _account_row(66.0, session_left=None)
     view, reason = claude_account_lane.lane_view(row, _default_claude_lane("near_cap"))

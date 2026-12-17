@@ -613,10 +613,12 @@ def lane_view(
         and (own_reset is None or own_reset == credit_lane.utc_datetime(pool_pace.get("weekly_resets_at")))
     )
     closure = {"pool_pace": {"pool": pool_pace.get("pool"), "conserve": True}} if closed and pool_pace else {}
+    # Legacy two-window rows may omit the flag. A provider-omitted session needs explicit freshness.
+    legacy_windows = session_left is not None and weekly_left is not None and "stale" not in meter
     if (
         state not in {"ok", "stale"}
         or (session_left is None and not _session_omitted(session))
-        or (state == "ok" and meter.get("stale") is not False)
+        or (state == "ok" and not legacy_windows and meter.get("stale") is not False)
         or weekly_left is None
         or not isinstance(session, Mapping)
         or not isinstance(weekly, Mapping)
