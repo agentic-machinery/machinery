@@ -125,6 +125,7 @@ WRITERS: dict[str, Writer] = {
             f"{_AUTH}::AuthorityService.finish_delivery": KEYED,
             f"{_AUTH}::AuthorityService.record_wake_receipt": KEYED,
             f"{_AUTH}::AuthorityService._publish_message_tx": ADMITTED,
+            f"{_fc('seat_wait.py')}::_claim_exact_routine_delivery": SKIP,
         },
     ),
     # --- fleet_comms: request executor, message plane, artifacts --------------------------------------
@@ -145,6 +146,9 @@ WRITERS: dict[str, Writer] = {
     # claim_v4_runner_execution was removed in machinery #66.
     f"{_fc('message_plane.py')}::MessagePlane._bump_continuation": Writer(KEYED, "one request by id"),
     f"{_fc('artifacts.py')}::ArtifactStore._ensure_message_stub": Writer(NO_TARGET, "a note stub with no recipient"),
+    f"{_fc('seat_wait.py')}::_claim_exact_routine_delivery": Writer(
+        SKIP, "exact routine delivery claim; stored Kimi deliveries passed over unwritten"
+    ),
 }
 
 

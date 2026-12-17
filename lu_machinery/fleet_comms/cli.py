@@ -698,6 +698,25 @@ def _wait_for_delivery(recipient: str, root: Path | None, timeout: float) -> dic
         sleep(min(1.0, remaining))
 
 
+def cmd_seat_wait(args: argparse.Namespace) -> int:
+    """Wait for seat-waking mail or CTO worker completion, filing routine reports."""
+    from lu_machinery.fleet_comms.seat_wait import run_seat_wait
+
+    if os.environ.get("LU_WRITE_BOUNDARY_BROKER"):
+        raise FleetCommsCliError("read-only workers may only receive and ack their own deliveries without --root")
+    tasks_dir = Path(args.tasks_dir).expanduser() if args.tasks_dir else None
+    payload, ok = run_seat_wait(
+        recipient=args.recipient,
+        timeout=args.timeout,
+        watch_cto_tasks=bool(args.watch_cto_tasks),
+        root=_authority_root(args),
+        tasks_dir=tasks_dir,
+        worker_id=args.worker_id,
+    )
+    sys.stdout.write(_json_dump(payload))
+    return EXIT_OK if ok else EXIT_ERROR
+
+
 def cmd_deliveries(args: argparse.Namespace) -> int:
     """Expose fenced delivery operations; read and receive return bodies to the lease holder."""
     from lu_machinery.control_plane.storage import ControlPlaneError
@@ -1326,6 +1345,55 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
     _add_deliveries_parser(sub)
+
+    seat_wait = sub.add_parser(
+        "seat-wait",
+        help="Wait for seat-waking mail and CTO workers while filing configured routine mail",
+        description=(
+            "Watch durable inbox mail and optionally all live CTO tasks in the task store.\n"
+            "Files configured routine mail (from fleet_communications.yaml) to the project journal\n"
+            "and acknowledges it with its effect digest after the claim delay. Leaves held deliveries\n"
+            "alone and wakes on the first mail that needs a decision, the first ended worker, or timeout."
+        ),
+        epilog=(
+            "Examples:\n"
+            f"  <project python> -I -m {_PACKAGE} seat-wait --recipient claude-cto --watch-cto-tasks --timeout 2700\n"
+            f"  <project python> -I -m {_PACKAGE} seat-wait --recipient claude-cto --timeout 60\n"
+            "Outputs: small body-free JSON with event (mail, workers, timeout, or unknown), filed_count,\n"
+            "  and either mail (sender, kind, message_id, delivery_id) or workers (task_id, run_nonce, status).\n"
+            "Exit codes: 0 mail/workers/timeout, 2 usage error, 3 unknown store/config or operation refused.\n"
+            f"Related: {_PACKAGE}.seat_wait; deliveries wait; deliveries receive."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    seat_wait.add_argument("--recipient", required=True, help="Exact recipient identity, e.g. claude-cto")
+    seat_wait.add_argument(
+        "--watch-cto-tasks",
+        action="store_true",
+        help="Also discover and watch live CTO workers in the task store, including those started later",
+    )
+    seat_wait.add_argument(
+        "--timeout",
+        type=_wait_timeout,
+        required=True,
+        help="Seconds to wait, e.g. 2700 (0 probes once)",
+    )
+    seat_wait.add_argument(
+        "--worker-id",
+        default=None,
+        help="Current seat consumer identity (default: LU_INBOX_WORKER env var)",
+    )
+    seat_wait.add_argument(
+        "--root",
+        default=None,
+        help="Absolute authority directory (default: configured Fleet store)",
+    )
+    seat_wait.add_argument(
+        "--tasks-dir",
+        default=None,
+        help="Delegate task-state directory (default: configured batch_state/tasks)",
+    )
+    seat_wait.set_defaults(func=cmd_seat_wait)
 
     plane = sub.add_parser(
         "plane-status",
