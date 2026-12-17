@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import json
 import os
 import re
 import stat
@@ -33,6 +32,7 @@ from typing import Any, Literal, TypedDict
 
 from lu_machinery import cto_safe_mode
 from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
+from lu_machinery.common import json_depth
 from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
 from lu_machinery.common.repo_root import MachineryConfigError
 from lu_machinery.dispatcher import agy_sandbox, git, ownership, placement, store
@@ -290,7 +290,7 @@ def _bound_input_count(target_record: Mapping[str, Any]) -> int:
         return len(raw_inputs)
     if isinstance(raw_inputs, str):
         try:
-            parsed = json.loads(raw_inputs)
+            parsed = json_depth.loads(raw_inputs, max_depth=8)
         except ValueError as exc:
             raise _refuse("target_record_invalid") from exc
         if isinstance(parsed, list):
