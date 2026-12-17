@@ -4404,24 +4404,22 @@ def _bound_attempt_reply(record: dict, caller: str, parent_id: str, nonce: str |
 def _reread_run(task_id: str, nonce: str | None, seen: dict) -> dict:
     """Read ``task_id`` again after this reader saw ``seen``; a run moved aside reads as it ended (#2252).
 
-    A same-id relaunch moves a never-spawned run's record aside before its own hold exists, so the id can read as
-    missing, or as another run for a nonce. When ``seen`` is such a run, the read returns how it ended
-    (``dispatch_admission.moved_aside_run``). Any other missing record or nonce mismatch still raises.
+    Pinned readers follow the recorded outcome into history. Only an unpinned reader
+    in the gap before the successor's hold can fall back to the last run it saw.
     """
     from lu_machinery.orchestration.dispatch_admission import moved_aside_run
 
-    refusal = ValueError("task not found")
     try:
-        current = store.read(task_id, nonce)
-    except ValueError as exc:  # store.read's typed refusals for a missing record and for another run
-        if str(exc) not in {"task not found", "run nonce mismatch"}:
+        current = store.read_for_wait(task_id, nonce)
+    except ValueError as exc:
+        if nonce is not None or str(exc) != "task not found":
             raise
-        current, refusal = None, exc
+        current = None
     if current is not None:
         return current
-    ended = moved_aside_run(seen)
+    ended = moved_aside_run(seen) if nonce is None else None
     if ended is None:
-        raise refusal
+        raise ValueError("task not found")
     return ended
 
 
@@ -4437,7 +4435,7 @@ def wait(task_id: str, nonce: str | None = None, timeout: float = 0, poll_interv
     inside = bool(os.environ.get(write_boundary.BROKER_ENV))
     seen: dict | None = None
     while True:
-        current = store.read(task_id, nonce) if seen is None else _reread_run(task_id, nonce, seen)
+        current = store.read_for_wait(task_id, nonce) if seen is None else _reread_run(task_id, nonce, seen)
         record = seen = _read_only(current) if inside else _observe(current)
         if record["status"] not in store.ACTIVE:
             if record.get("schema_version") == 2 and not inside:
