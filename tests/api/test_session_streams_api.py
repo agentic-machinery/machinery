@@ -531,12 +531,11 @@ def test_trusted_coordinator_roster_and_detail_lineage_succession_waits_and_usag
 
     live_row = by_id["epic:1"]
     assert live_row["roster_state"] == "assigned" and live_row["liveness"] == "alive"
-    assert live_row["account"] == "b-sub" and live_row["planned_end_at"] is not None
     assert live_row["goal"]["ticket"] == f"{pub_repo}#1"
     assert [(w["role"], w["depth"], w["liveness"]) for w in live_row["workers"]] == [("worker", 1, "alive"), ("reviewer", 2, "alive")]
     assert live_row["pull_requests"] == [{"name": "PR #11", "url": f"https://github.com/{pub_repo}/pull/11"}]
     assert live_row["results_24h"]["finished_jobs"] == 1 and live_row["results_24h"]["failed_jobs"] == 1
-    assert {w["on"] for w in live_row["waits"]} == {"owner", "cto", "check"}
+    assert {w["on"] for w in live_row["waits"]} == {"owner", "cto"}
     assert [w["summary"] for w in live_row["waits"] if w["source"] == "owner_wait"] == ["Owner go-ahead"]
     assert live_row["waits_state"] == "waiting"
 
@@ -544,7 +543,7 @@ def test_trusted_coordinator_roster_and_detail_lineage_succession_waits_and_usag
     assert by_id["epic:2"]["attention"] is True and by_id["epic:2"]["attention_reason"] == "supervisor_dead"
     assert by_id["epic:3"]["state"] == "unknown" and by_id["epic:3"]["liveness"] == "unknown" and by_id["epic:3"]["attention"] is False
     assert by_id["epic:4"]["state"] == "missing" and by_id["epic:4"]["roster_state"] == "ended"
-    assert by_id["epic:5"]["roster_state"] == "succeeded_by" and by_id["epic:5"]["succeeded_by_started_at"] == t_curr_start
+    assert by_id["epic:5"]["roster_state"] == "succeeded_by"
     assert by_id["epic:6"]["roster_state"] == "resting"
 
     detail = local.get("/api/session-streams/v1/coordinators/epic:1")
@@ -579,9 +578,9 @@ def test_24h_landings_per_pr_forge_timestamps_verified_writer_partial_projection
     }
     t1 = {"task_id": "t1", "run_nonce": "n1", "orchestrator": {"stream": "epic:1"}, "status": "running", "started_at": out_win, "repository": pub_repo, "liveness": "alive"}
     t2 = {"task_id": "t2", "run_nonce": "n2", "orchestrator": {"stream": "epic:2"}, "status": "running", "started_at": out_win, "repository": pub_repo, "liveness": "alive"}
-    # Read-only reviewer listed FIRST referring to PR #42 with the exact same head_sha as the real writer.
-    review_lookalike = {"task_id": "rev-42", "run_nonce": "rn-42", "status": "done", "mode": "read-only", "pr": 42, "review_profile": "infra", "head_sha": sha_landed, "finished_at": in_win, "parent_task_id": "t2", "parent_run_nonce": "n2", "parent_stream": "epic:2", "repository": pub_repo}
-    real_writer = {"task_id": "w-42", "run_nonce": "wn-42", "status": "done", "mode": "workspace-write", "head_sha": sha_landed, "finished_at": in_win, "parent_task_id": "t1", "parent_run_nonce": "n1", "parent_stream": "epic:1", "repository": pub_repo}
+    # Read-only reviewer listed FIRST referring to PR #42 with delivery metadata must NOT steal credit from the real writer.
+    review_lookalike = {"task_id": "rev-42", "run_nonce": "rn-42", "status": "done", "mode": "read-only", "pr": 42, "review_profile": "infra", "delivery_pr": f"{pub_repo}#42", "delivery_merge_sha": sha_landed, "delivery_pr_merged_at": {f"{pub_repo}#42": in_win}, "finished_at": in_win, "parent_task_id": "t2", "parent_run_nonce": "n2", "parent_stream": "epic:2", "repository": pub_repo}
+    real_writer = {"task_id": "w-42", "run_nonce": "wn-42", "status": "done", "mode": "workspace-write", "delivery_pr": f"{pub_repo}#42", "delivery_merge_sha": sha_landed, "delivery_pr_merged_at": {f"{pub_repo}#42": in_win}, "finished_at": in_win, "parent_task_id": "t1", "parent_run_nonce": "n1", "parent_stream": "epic:1", "repository": pub_repo}
     # Split delivery with per-PR Forge timestamps: #50 in-window, #51 out-of-window, #52 missing (None).
     split_writer = {"task_id": "w-split", "run_nonce": "wn-split", "status": "done", "mode": "workspace-write", "delivery_pr": f"{pub_repo}#50", "delivery_prs": [f"{pub_repo}#50", f"{pub_repo}#51", f"{pub_repo}#52"], "delivery_merge_sha": sha_split, "delivery_merged_at": in_win, "delivery_pr_merged_at": {f"{pub_repo}#50": in_win, f"{pub_repo}#51": out_win, f"{pub_repo}#52": None}, "finished_at": in_win, "parent_task_id": "t1", "parent_run_nonce": "n1", "parent_stream": "epic:1", "repository": pub_repo}
     # Partial collector projection (missing delivery_pr_merged_at on multi-PR delivery): #60 uses delivery_merged_at, #61 fails closed as unverifiable.
@@ -697,6 +696,11 @@ def test_r1_same_stream_succession_and_unknown_worker_liveness(monkeypatch, tmp_
 
     local = TestClient(_client(ctx).app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
     row = next(r for r in local.get("/api/session-streams/v1/coordinators").json()["coordinators"] if r["id"] == "epic:1")
-    assert row["roster_state"] == "assigned" and row["succeeded_by_started_at"] is None
+    assert row["roster_state"] == "assigned"
     assert row["workers_complete"] is False
     assert len(row["workers"]) == 1 and row["workers"][0]["liveness"] == "unknown"
+    # Even when epic:1's turn finishes, a later turn on grouped epic:2 must NOT mark epic:1 succeeded_by (B01-SUCCESSION-STREAM).
+    t1["status"] = t2["status"] = "done"
+    leases[0]["state"] = leases[1]["state"] = "released"
+    row_done = next(r for r in local.get("/api/session-streams/v1/coordinators").json()["coordinators"] if r["id"] == "epic:1")
+    assert row_done["roster_state"] == "ended"

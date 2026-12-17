@@ -2048,7 +2048,6 @@ def test_collector_end_to_end_serves_coordinator_delivery_projection_writer_attr
 
     from lu_machinery.api import session_streams_router
     from lu_machinery.orchestration.fleet_repos import FleetRepo
-    from lu_machinery.telemetry import emit as telemetry_emit
 
     state_helpers.cache_invalidate()
     pub_repo = "synth-org/synth-pub"
@@ -2088,28 +2087,27 @@ def test_collector_end_to_end_serves_coordinator_delivery_projection_writer_attr
         "started_at": in_win, "finished_at": in_win, "parent_task_id": "turn-a", "parent_run_nonce": "na",
         "parent_stream": "epic:1", "repository": pub_repo,
     }))
-    # Aged 60h pushed writer (no delivery_pr) whose PR #23 lands within 24h (B02-DELAYED-LANDING).
+    # Aged 60h delivered writer with in-window Forge merge timestamp (retained beyond 48h task mtime cutoff).
     aged_path = archive_dir / "writer-delayed.json"
     aged_ts = (now - timedelta(hours=60)).timestamp()
     aged_path.write_text(json.dumps({
         "schema_version": 2, "task_id": "writer-delayed", "run_nonce": "wd", "status": "done", "mode": "workspace-write",
-        "agent": "codex", "model": "gpt-6.2-sol", "head_sha": sha3,
+        "agent": "codex", "model": "gpt-6.2-sol", "delivery_pr": f"{pub_repo}#23", "delivery_prs": [f"{pub_repo}#23"],
+        "delivery_merge_sha": sha3, "delivery_pr_merged_at": {f"{pub_repo}#23": in_win},
         "started_at": out_win, "finished_at": out_win, "parent_task_id": "turn-a", "parent_run_nonce": "na",
         "parent_stream": "epic:1", "repository": pub_repo,
     }))
     os.utime(aged_path, (aged_ts, aged_ts))
     (tasks_dir / "reviewer-lookalike.json").write_text(json.dumps({
         "schema_version": 2, "task_id": "reviewer-lookalike", "run_nonce": "rl", "status": "done", "mode": "read-only",
-        "pr": 22, "head_sha": sha1, "review_profile": "infra", "started_at": in_win, "finished_at": in_win,
+        "pr": 22, "delivery_pr": f"{pub_repo}#22", "delivery_merge_sha": sha1, "delivery_pr_merged_at": {f"{pub_repo}#22": in_win},
+        "review_profile": "infra", "started_at": in_win, "finished_at": in_win,
         "parent_task_id": "turn-a", "parent_run_nonce": "na", "parent_stream": "epic:1", "repository": pub_repo,
     }))
     # Malformed status in archive exercises CollectorTaskBatch without crashing.
     (archive_dir / "malformed.json").write_text(json.dumps({
         "schema_version": 2, "task_id": "malformed", "run_nonce": "mf", "status": ["done"], "repository": pub_repo,
     }))
-    for pr_num, sha in ((22, sha1), (23, sha3)):
-        ev = telemetry_emit.pr_landed_event(repo="pub", visibility=telemetry_emit.PUBLIC, pr=pr_num, head_sha=sha, merged_at=in_win, timeline=[], attempts=[], now=now)
-        assert telemetry_emit.append_event(ctx.roots.batch_state_dir, ev, now=now) == "written"
 
     specs_map = {"epic:1": {"name": "StreamOne", "milestone": "Ship", "repository": "pub", "stream_ids": ["epic:1"]}}
     leases = [{"stream_id": "epic:1", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "turn-a", "holder_instance_id": "na", "expires_at": expires, "state": "active"}]
@@ -2156,12 +2154,12 @@ def test_collector_end_to_end_serves_coordinator_delivery_projection_writer_attr
 
             # Public roster strictly has name + live/resting.
             assert r_pub.json()["coordinators"] == [{"name": "CTO", "state": "resting"}, {"name": "StreamOne", "state": "live"}]
-            # Trusted detail reflects per-PR Forge timestamps (#20 in-window, #21 >24h excluded), #22 credited once to writer,
-            # aged 60h pushed writer credited for in-window PR #23, only same-repo PR #30 (fork #31 excluded), and unreadable archive status.
+            # Trusted detail reflects per-PR Forge timestamps (#20 in-window, #21 >24h excluded), read-only reviewer lookalike
+            # (#22) ignored, aged 60h delivered writer credited for in-window PR #23, only same-repo PR #30 (fork #31 excluded).
             s1 = r_detail.json()["coordinator"]
             assert s1["pull_requests"] == [{"name": "PR #30", "url": f"https://github.com/{pub_repo}/pull/30"}]
-            assert s1["results_24h"]["merged_prs_count"] == 3
-            assert {p["name"] for p in s1["results_24h"]["merged_prs"]} == {"PR #20", "PR #22", "PR #23"}
+            assert s1["results_24h"]["merged_prs_count"] == 2
+            assert {p["name"] for p in s1["results_24h"]["merged_prs"]} == {"PR #20", "PR #23"}
             assert s1["results_24h"]["unverifiable_merged_prs"] == 0
             assert r_detail.json()["attribution_summary"]["unreadable_tasks"] == 1
             assert s1["workers_complete"] is True

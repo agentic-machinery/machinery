@@ -1596,7 +1596,6 @@ def test_coordinator_task_liveness_and_inventory_events_root_and_malformed_statu
     from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
     from lu_machinery.orchestration import dead_worker_state, dispatch_admission
     from lu_machinery.orchestration.fleet_repos import FleetRepo
-    from lu_machinery.telemetry import emit as telemetry_emit
 
     now = datetime.now(UTC).replace(microsecond=0)
     monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda rec, **_kw: False if rec.get("pid") == 999 else True if rec.get("pid") == 111 else None)
@@ -1620,7 +1619,7 @@ def test_coordinator_task_liveness_and_inventory_events_root_and_malformed_statu
     missing_inv = delegate_router._collect_coordinator_inventory(missing_ctx)
     assert missing_inv["records"] is None and missing_inv["incomplete"] is True
 
-    # Write one valid split delivery + one malformed-status task + one pr.landed event at telemetry_emit.events_root(batch_dir).
+    # Write one valid split delivery + one malformed-status task.
     merged_at = now.isoformat().replace("+00:00", "Z")
     (tasks_dir / "good.json").write_text(json.dumps({
         "schema_version": 2, "task_id": "good", "run_nonce": "n1", "status": "done", "mode": "workspace-write",
@@ -1628,14 +1627,11 @@ def test_coordinator_task_liveness_and_inventory_events_root_and_malformed_statu
         "delivery_merge_sha": "a" * 40, "delivery_merged_at": merged_at, "delivery_pr_merged_at": {f"{pub_repo}#7": merged_at},
     }))
     (tasks_dir / "bad.json").write_text(json.dumps({"schema_version": 2, "task_id": "bad", "run_nonce": "n2", "status": ["running"], "repository": pub_repo}))
-    ev = telemetry_emit.pr_landed_event(repo="pub", visibility=telemetry_emit.PUBLIC, pr=7, head_sha="a" * 40, merged_at=merged_at, timeline=[], attempts=[], now=now)
-    assert telemetry_emit.append_event(batch_dir, ev, now=now) == "written"
 
-    # Both CollectorTaskBatch and direct scan handle malformed status without TypeError and read configured events_root.
+    # Both CollectorTaskBatch and direct scan handle malformed status without TypeError and preserve delivery_pr_merged_at.
     with CollectorTaskBatch(CollectorTaskIndex(tasks_dir, snapshot_collector._project_task)).use():
         inv_batch = delegate_router._collect_coordinator_inventory(ctx)
     inv_direct = delegate_router._collect_coordinator_inventory(ctx)
     for inv in (inv_batch, inv_direct):
         assert inv["incomplete"] is True and inv["unreadable"] == 1
         assert len(inv["records"]) == 1 and inv["records"][0]["delivery_pr_merged_at"] == {f"{pub_repo}#7": merged_at}
-        assert inv["landed_coverage_ok"] is True and len(inv["landed_prs"]) == 1 and inv["landed_prs"][0]["pr"] == 7
