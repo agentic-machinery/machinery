@@ -917,6 +917,32 @@ def test_unreadable_process_is_unknown_and_blocks_takeover(monkeypatch):
                    pr={"state": "OPEN", "headRefOid": HEAD, "headRefName": "codex/x", "isCrossRepository": False})
 
 
+@pytest.mark.parametrize("namespace", [None, "pid:[12345]"])
+def test_unproven_pid_view_cannot_clear_keeper_custody_or_declare_owner_dead(monkeypatch, namespace):
+    from lu_machinery.orchestration import dead_worker_state
+
+    data = own._empty()
+    pr = {"state": "OPEN", "isDraft": False, "headRefOid": HEAD, "headRefName": "codex/x",
+          "baseRefName": "main", "isCrossRepository": False}
+    own.transfer_to_keeper(
+        data, repo=REPO, number=42, pr=pr, worker_task="worker-1", worker_nonce="nonce-1",
+        records=[_worker_task()], now=at(0), rerun="unspent", repos=FLEET, trivial=True, live=is_live,
+    )
+    own.mark_keeper_repair(data, repo=REPO, number=42, reason="CI-red", now=at(1), head=HEAD, run_ids=[555])
+    before = json.dumps(data)
+    monkeypatch.setattr(dead_worker_state, "_pid_namespace", lambda: namespace)
+    # A local PID with matching ticks and a missing PID are both inconclusive in a foreign view.
+    fake_proc(monkeypatch, {"/proc/7/stat": STAT, "/proc/sys/kernel/random/boot_id": "boot\n"})
+    successor = {**_worker_task("repair", nonce="new-run"), "pid": 7, "process_start": "boot:555"}
+    owner = {**_worker_task(), "pid": 8, "process_start": "boot:444"}
+    assert own.liveness(owner) is None
+    assert own.liveness(successor) is None
+    with pytest.raises(own.OwnershipError, match="successor repair is unknown"):
+        own.accept(data, repo=REPO, number=42, pr=pr, successor="repair", predecessor=None,
+                   custody=False, records=[owner, successor], now=at(2), rerun="unspent", repos=FLEET)
+    assert json.dumps(data) == before
+
+
 def test_unknown_interval_restarts_the_grace_clock():
     data = own._empty()
     own.step(data, {KEY}, {KEY: ownerless()}, at(0))

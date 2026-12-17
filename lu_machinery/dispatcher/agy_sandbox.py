@@ -591,7 +591,7 @@ def _validated_override_files(
 
 
 def _plan_host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int], tuple[Path, ...]]:
-    """Build fail-closed bwrap mount/env arguments for validated host binding, selector, and config overrides.
+    """Project the validated host binding, selector, explicit placement settings and config overrides.
 
     Unprivileged bwrap maps only the user's own ID, so inside the namespace root's files belong to the overflow
     user and every reader that trusts root refuses them: the worker could not push, publish, dispatch or message.
@@ -606,6 +606,7 @@ def _plan_host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]
     """
     from lu_machinery.common.git_credentials import SELECTOR_ENV, SelectorError, trusted_selector_bytes
     from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigLayerError
+    from lu_machinery.dispatcher import placement
 
     # 1. Validate every source before building any overlay or allocating any memfd.
     selector: Path | None = None
@@ -673,6 +674,20 @@ def _plan_host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]
     if is_explicit_binding and binding_target is not None:
         excluded_config_files.append(binding_target)
 
+    placement_target: Path | None = None
+    if location := env.get(placement.SETTINGS_ENV):
+        placement_target = Path(location)
+        try:
+            if (not placement_target.is_absolute() or ".." in placement_target.parts
+                    or _is_unoverlayable_dir(placement_target.parent)
+                    or placement_target.resolve(strict=True) != placement_target
+                    or placement_target in (selector, binding_target)):
+                raise Refused("placement_settings_invalid")
+            _, placement_bytes = placement.PlacementConfiguration.validated_source(location)
+        except (OSError, RuntimeError, ValueError):
+            raise Refused("placement_settings_invalid") from None
+        excluded_config_files.append(placement_target)
+
     is_explicit_config = bool(env.get(CONFIG_DIR_ENV)) or is_explicit_binding
     config_dir: Path | None = None
     config_entries: tuple[tuple[str, bytes], ...] = ()
@@ -737,6 +752,12 @@ def _plan_host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]
             merged.update(overlays[config_dir][0])
         overlays[config_dir] = (merged, "config_override_unprojectable: overlay_conflict")
         env_vars.append((CONFIG_DIR_ENV, str(config_dir)))
+
+    # Never mask a new host tree for placement. Outside these overlays the ordinary reader
+    # still sees the configured file and checks it on every dispatch.
+    if placement_target is not None and any(placement_target.is_relative_to(root) for root in overlays):
+        files, _ = overlays.setdefault(placement_target.parent, ({}, "placement_settings_invalid"))
+        files[placement_target.name] = placement_bytes
 
     if not overlays:
         return [], [], ()
@@ -906,6 +927,34 @@ def _reject_account_projection_overlaps(
                 raise Refused("host_projection_overlaps_runtime")
 
 
+def _account_slot_args(env: Mapping[str, str], protected: tuple[Path, ...]) -> list[str]:
+    """Pin only the host-validated ticket directories and locks under a private read-only pool root."""
+    from lu_machinery.common import test_slots
+
+    if not env.get(test_slots.TASK_ENV):
+        return []
+    try:
+        if not test_slots.enabled(env):
+            return []
+        target = test_slots._default_pool()
+        selected = test_slots.pool_dir(env)
+        if any(_paths_overlap(pool, directory) for directory in protected
+               for path in (selected, target) for pool in _expand_path_variants(path)):
+            raise Refused("test_slots_pool_overlap")
+        entries, settings = test_slots.prepare_launcher_pool(env)
+        if entries[0].parent != target:
+            test_slots._ensure_default_pool_mountpoint()
+    except test_slots.SlotError as exc:
+        raise Refused(f"test_slots_{exc.reason}") from None
+    args = ["--perms", "0700", "--tmpfs", str(target)]
+    for path in entries:
+        args += ["--bind", str(path), str(target / path.name)]
+    args += ["--remount-ro", str(target), "--unsetenv", test_slots.DIR_ENV, "--unsetenv", test_slots.SCRATCH_ROOT_ENV]
+    for name, value in settings.items():
+        args += ["--setenv", name, value]
+    return args
+
+
 def _account_argv(
     label: str,
     command: list[str],
@@ -988,8 +1037,9 @@ def _account_argv(
             git_dirs=tuple(git_dirs),
             runtime_paths=tuple(runtime_paths),
         )
+        slots = _account_slot_args(env, (*overlay_dirs, real_home, real_target))
         argv = [
-            str(bwrap), "--dev-bind", "/", "/", *projections,
+            str(bwrap), "--dev-bind", "/", "/", *projections, *slots,
             "--bind-fd", str(state), str(target),
             "--tmpfs", str(account_home), "--remount-ro", str(account_home),
             "--unshare-pid", "--proc", "/proc", "--die-with-parent",
