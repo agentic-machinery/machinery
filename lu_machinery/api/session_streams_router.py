@@ -25,7 +25,11 @@ from lu_machinery.dispatcher.admission import review_typed
 from lu_machinery.fleet_comms.artifacts import ArtifactStore, ArtifactStoreError
 from lu_machinery.fleet_comms.efficiency_metrics import load_fleet_seat_roster
 from lu_machinery.lib.session_record import read_record as read_session_record
-from lu_machinery.orchestration.dispatch_admission import WRITE_CAPABLE_MODES, orchestrator_stream
+from lu_machinery.orchestration.dispatch_admission import (
+    WRITE_CAPABLE_MODES,
+    is_unspawned_terminal_record,
+    orchestrator_stream,
+)
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos
 from lu_machinery.orchestration.issue_stream_audit import load_registry
 from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES
@@ -194,12 +198,29 @@ def _stored_task_lookup(ctx: MonitorContext, task_id: str, nonce: str | None = N
     return next(iter(_stored_task_candidates(ctx, task_id, nonce)), None)
 
 
-def _pr_matches_task(task: Mapping[str, Any], dk: tuple[str, int], hb: object) -> bool:
-    repo = _authoritative_task_repository(dict(task))
+def _pr_task_eligible(task: Mapping[str, Any]) -> bool:
     return (task.get("mode") != "read-only" and not review_typed(dict(task))
+            and not is_unspawned_terminal_record(task) and not task.get("never_started_reason")
+            and isinstance(task.get("run_nonce"), str) and bool(task.get("run_nonce")))
+
+
+def _pr_delivery_matches_task(task: Mapping[str, Any], dk: tuple[str, int]) -> bool:
+    repo = _authoritative_task_repository(dict(task))
+    return (_pr_task_eligible(task)
             and (repo is None or repo.lower() == dk[0])
-            and (dk in {k for k, _ in _delivery_pr_keys(task)}
-                 or (repo is not None and repo.lower() == dk[0] and isinstance(hb, str) and bool(hb) and hb in {task.get("publish_branch"), task.get("worktree_branch")})))
+            and dk in {k for k, _ in _delivery_pr_keys(task)})
+
+
+def _pr_branch_matches_task(task: Mapping[str, Any], dk: tuple[str, int], hb: object) -> bool:
+    repo = _authoritative_task_repository(dict(task))
+    return (_pr_task_eligible(task)
+            and repo is not None and repo.lower() == dk[0]
+            and isinstance(hb, str) and bool(hb)
+            and hb in {task.get("publish_branch"), task.get("worktree_branch")})
+
+
+def _pr_matches_task(task: Mapping[str, Any], dk: tuple[str, int], hb: object) -> bool:
+    return _pr_delivery_matches_task(task, dk) or _pr_branch_matches_task(task, dk, hb)
 
 
 def _turn_for_lease(ctx: MonitorContext, stream: str, lease: dict[str, Any]) -> dict[str, Any] | None:
@@ -258,7 +279,15 @@ def _coordinator_links(ctx: MonitorContext) -> tuple[dict[str, str], list[tuple[
             hb, dk = pr.get("head_branch") or pr.get("headRefName") or pr.get("_head_branch"), (slug.lower(), pr["number"])
             try:
                 cands = _stored_task_candidates(ctx, task_id)
-                task = next((c for c in cands if _pr_matches_task(c, dk, hb)), None) or task_store.read(task_id, missing_ok=True, tasks_root=ctx.roots.resolved_tasks_dir) or (cands[0] if cands else None)
+                delivery = [c for c in cands if _pr_delivery_matches_task(c, dk)]
+                task: dict[str, Any] | None
+                if len({c.get("run_nonce") for c in delivery}) == 1:
+                    task = delivery[0]
+                elif delivery:
+                    complete = False
+                    continue
+                else:
+                    task = task_store.read(task_id, missing_ok=True, tasks_root=ctx.roots.resolved_tasks_dir)
             except (OSError, ValueError):
                 complete = False
                 continue

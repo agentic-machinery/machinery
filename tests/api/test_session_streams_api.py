@@ -769,7 +769,8 @@ def test_r2_parent_recovery_succession_team_reused_pr_id_and_cto_unknown(monkeyp
     assert details_all.json()["details"]["epic:1"]["coordinator"]["results_24h"] == s1["results_24h"]
     # B01-SUCCESSION-TEAM: predecessor nested reviewer stays visible on same-stream successor, epic:2 worker excluded.
     assert [(w["role"], w["depth"], w["agent"]) for w in s1["workers"]] == [("reviewer", 2, "codex")]
-    assert detail1.json()["team"] == s1["workers"] and s1["workers_complete"] is True
+    assert [{k: v for k, v in w.items() if k != "running_s"} for w in detail1.json()["team"]] == [{k: v for k, v in w.items() if k != "running_s"} for w in s1["workers"]]
+    assert detail1.json()["team"][0]["running_s"] >= s1["workers"][0]["running_s"] and s1["workers_complete"] is True
     assert [(w["role"], w["depth"], w["agent"]) for w in by_id["epic:2"]["workers"]] == [("worker", 1, "claude")]
     # B01-OPEN-PR-REUSED-ID: PR #88 joins canonical hot run despite archived older attempt listed first.
     assert s1["pull_requests"] == [{"name": "PR #88", "url": f"https://github.com/{pub_repo}/pull/88"}]
@@ -788,3 +789,223 @@ def test_r2_parent_recovery_succession_team_reused_pr_id_and_cto_unknown(monkeyp
     s1_mismatch = next(r for r in local.get("/api/session-streams/v1/coordinators").json()["coordinators"] if r["id"] == "epic:1")
     assert s1_mismatch["pull_requests"] == [{"name": "PR #88", "url": f"https://github.com/{pub_repo}/pull/88"}]
     assert s1_mismatch["pull_requests_complete"] is False
+
+
+def test_open_pr_same_branch_retry_verifies_canonical_run_and_preserves_current_older_and_incomplete(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    """Defect class: B01-OPEN-PR-REUSED-ID — stale retired same-branch attempt steals open PR credit or unverified run relationship reports complete."""
+    import asyncio  # lazy-ok: collector end-to-end test
+    import os  # lazy-ok: collector end-to-end test
+
+    from lu_machinery.api import (  # lazy-ok: collector end-to-end test
+        delegate_router,
+        git_hygiene_router,
+        state_helpers,
+    )
+    from lu_machinery.api.snapshot_collector import SnapshotCollector  # lazy-ok: collector end-to-end test
+    from lu_machinery.api.snapshot_store import SNAPSHOT_SPECS_BY_KEY  # lazy-ok: collector end-to-end test
+
+    state_helpers.cache_invalidate()
+    pub_repo = "synth-org/synth-pub"
+    catalog = {"pub": FleetRepo("pub", pub_repo, "pub", "public-pub", visibility="public")}
+    monkeypatch.setattr(delegate_router, "load_fleet_repos", lambda: catalog)
+    monkeypatch.setattr(git_hygiene_router, "load_fleet_repos", lambda: catalog)
+    monkeypatch.setattr(git_hygiene_router, "_UNKNOWN_SINCE", {})
+    monkeypatch.setattr(coordinators, "load_fleet_repos", lambda: catalog)
+    monkeypatch.setattr("lu_machinery.api.snapshot_store.load_fleet_repos", lambda: catalog)
+
+    ctx = fixture_context(tmp_path)
+    tasks_dir = ctx.roots.batch_state_dir / "tasks"
+    archive_dir = tasks_dir / "archive"
+    archive_dir.mkdir(parents=True)
+    now = datetime.now(UTC).replace(microsecond=0)
+    t_aged = (now - timedelta(hours=60)).isoformat().replace("+00:00", "Z")
+    t_prev = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    t_curr = (now - timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+    expires = (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+
+    # Archived earlier turn and genuine older settled writer (>48h old, archived canonical record across turn succession).
+    aged_ts = (now - timedelta(hours=60)).timestamp()
+    older_turn_path = archive_dir / "turn-1a.json"
+    older_turn_path.write_text(json.dumps({
+        "schema_version": 2, "task_id": "turn-1a", "run_nonce": "n1a", "status": "done",
+        "agent": "codex", "model": "gpt-6.2-sol", "orchestrator": {"stream": "epic:1"},
+        "started_at": t_aged, "finished_at": t_aged, "repository": pub_repo,
+    }))
+    older_writer_path = archive_dir / "older-w.json"
+    older_writer_path.write_text(json.dumps({
+        "schema_version": 2, "task_id": "older-w", "run_nonce": "ow-1", "status": "done", "mode": "workspace-write",
+        "agent": "agy", "model": "gemini-4-neon-high", "publish_branch": "agy/older-w", "worktree_branch": "agy/older-w",
+        "started_at": t_aged, "finished_at": t_aged, "parent_task_id": "turn-1a", "parent_run_nonce": "n1a",
+        "parent_stream": "epic:1", "repository": pub_repo,
+    }))
+    os.utime(older_turn_path, (aged_ts, aged_ts))
+    os.utime(older_writer_path, (aged_ts, aged_ts))
+
+    # Active coordinator turns for epic:1 (successor) and epic:2, plus a valid current canonical writer on epic:1.
+    (tasks_dir / "turn-1b.json").write_text(json.dumps({
+        "schema_version": 2, "task_id": "turn-1b", "run_nonce": "n1b", "status": "running", "pid": os.getpid(),
+        "agent": "codex", "model": "gpt-6.2-sol", "orchestrator": {"stream": "epic:1"},
+        "started_at": t_prev, "repository": pub_repo,
+    }))
+    (tasks_dir / "turn-2.json").write_text(json.dumps({
+        "schema_version": 2, "task_id": "turn-2", "run_nonce": "n2", "status": "running", "pid": os.getpid(),
+        "agent": "codex", "model": "gpt-6.2-sol", "orchestrator": {"stream": "epic:2"},
+        "started_at": t_curr, "repository": pub_repo,
+    }))
+    (tasks_dir / "curr-w.json").write_text(json.dumps({
+        "schema_version": 2, "task_id": "curr-w", "run_nonce": "cw-1", "status": "running", "pid": os.getpid(),
+        "mode": "workspace-write", "agent": "agy", "model": "gemini-4-neon-high",
+        "publish_branch": "agy/curr-w", "worktree_branch": "agy/curr-w",
+        "started_at": t_curr, "parent_task_id": "turn-1b", "parent_run_nonce": "n1b",
+        "parent_stream": "epic:1", "repository": pub_repo,
+    }))
+    # Initial never-started attempt under epic:1 on branch agy/reused-71.
+    retired_rec = {
+        "schema_version": 2, "task_id": "reused-71", "requested_task_id": "reused-71", "run_nonce": "old-nonce",
+        "status": "failed", "never_started_reason": "setup_refusal", "pid": None, "mode": "workspace-write",
+        "agent": "agy", "model": "gemini-4-neon-high", "publish_branch": "agy/reused-71", "worktree_branch": "agy/reused-71",
+        "started_at": t_prev, "finished_at": t_prev, "parent_task_id": "turn-1b", "parent_run_nonce": "n1b",
+        "parent_stream": "epic:1", "repository": pub_repo,
+    }
+    (tasks_dir / "reused-71.json").write_text(json.dumps(retired_rec))
+
+    # Warm active and recent task snapshots BEFORE the same-branch relaunch so inventory still holds only the retired attempt.
+    monkeypatch.setattr(delegate_router, "_coordinator_task_liveness", lambda _t, now: "alive")
+    delegate_router._TASK_STATE_CACHE.clear()
+    monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
+    delegate_router.active_snapshot(ctx).refresh()
+    delegate_router.recent_snapshot(ctx).refresh()
+
+    # Supported retry moves the unspawned record aside as superseded and writes the new canonical run on the SAME branch under epic:2.
+    (tasks_dir / "reused-71.json").rename(tasks_dir / "reused-71.20261217T060000000000Z.archived.json")
+    current_retry_rec = {
+        "schema_version": 2, "task_id": "reused-71", "run_nonce": "new-nonce", "status": "running", "pid": os.getpid(),
+        "mode": "workspace-write", "agent": "agy", "model": "gemini-4-neon-high",
+        "publish_branch": "agy/reused-71", "worktree_branch": "agy/reused-71",
+        "started_at": t_curr, "parent_task_id": "turn-2", "parent_run_nonce": "n2",
+        "parent_stream": "epic:2", "repository": pub_repo,
+    }
+    (tasks_dir / "reused-71.json").write_text(json.dumps(current_retry_rec))
+
+    specs_map = {
+        "epic:1": {"name": "PrevEpic", "milestone": "M1", "repository": "pub", "stream_ids": ["epic:1"]},
+        "epic:2": {"name": "CurrEpic", "milestone": "M2", "repository": "pub", "stream_ids": ["epic:2"]},
+    }
+    leases = [
+        {"stream_id": "epic:1", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "turn-1b", "holder_instance_id": "n1b", "expires_at": expires, "state": "active"},
+        {"stream_id": "epic:2", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "turn-2", "holder_instance_id": "n2", "expires_at": expires, "state": "active"},
+    ]
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: specs_map)
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_store", lambda _c: SimpleNamespace(list_remote_projections=lambda: leases))
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda _s, _c: {"cto": "epic:99"})
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda _c: {"availability": "available", "items": []})
+
+    pr_nodes = [
+        {"number": 71, "title": "Retried same-branch PR", "isDraft": False, "createdAt": t_curr, "headRefName": "agy/reused-71", "isCrossRepository": False, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "commits": {"nodes": []}},
+        {"number": 72, "title": "Valid current PR", "isDraft": False, "createdAt": t_curr, "headRefName": "agy/curr-w", "isCrossRepository": False, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "commits": {"nodes": []}},
+        {"number": 73, "title": "Genuine older PR", "isDraft": False, "createdAt": t_aged, "headRefName": "agy/older-w", "isCrossRepository": False, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "commits": {"nodes": []}},
+    ]
+    monkeypatch.setattr(
+        git_hygiene_router.github_client,
+        "run",
+        lambda *_a, **_k: SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"data": {"r0": {"nameWithOwner": pub_repo, "isPrivate": False, "pullRequests": {"totalCount": len(pr_nodes), "nodes": pr_nodes}}}}),
+            stderr="",
+        ),
+    )
+
+    async def _noop() -> None:
+        return None
+
+    all_specs = [
+        SNAPSHOT_SPECS_BY_KEY["git:pull-requests"],
+        SNAPSHOT_SPECS_BY_KEY["coordinators:trusted"],
+        SNAPSHOT_SPECS_BY_KEY["coordinators:details:trusted"],
+        SNAPSHOT_SPECS_BY_KEY["coordinators:public"],
+    ]
+    coord_only_specs = [
+        SNAPSHOT_SPECS_BY_KEY["coordinators:trusted"],
+        SNAPSHOT_SPECS_BY_KEY["coordinators:details:trusted"],
+    ]
+    collector = SnapshotCollector(ctx, specs=all_specs, include_metrics=False)
+    monkeypatch.setattr(collector, "_run_repo_leftovers_refresh", _noop)
+    monkeypatch.setattr(collector, "_run_host_load_sample", _noop)
+    try:
+        assert asyncio.run(collector.run_once()) == {s.key: True for s in all_specs}
+        app = api_main.create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+        with (
+            TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as trusted,
+            TestClient(app, base_url="http://127.0.0.1:8765", client=("198.51.100.1", 50000)) as public,
+        ):
+            roster = trusted.get("/api/session-streams/v1/coordinators")
+            d1 = trusted.get("/api/session-streams/v1/coordinators/epic:1")
+            d2 = trusted.get("/api/session-streams/v1/coordinators/epic:2")
+            pub = public.get("/api/session-streams/v1/coordinators")
+            assert roster.status_code == d1.status_code == d2.status_code == pub.status_code == 200
+            assert roster.headers.get("X-Snapshot-Source") == "store"
+            assert d1.headers.get("X-Snapshot-Source") == "store"
+            assert pub.json()["coordinators"] == [
+                {"name": "CTO", "state": "resting"},
+                {"name": "CurrEpic", "state": "live"},
+                {"name": "PrevEpic", "state": "live"},
+            ]
+            by_id = {row["id"]: row for row in roster.json()["coordinators"]}
+            # Valid current (#72) + genuine older archived (#73) stay on epic:1; retried same-branch (#71) goes ONLY to epic:2.
+            assert {pr["name"] for pr in by_id["epic:1"]["pull_requests"]} == {"PR #72", "PR #73"}
+            assert by_id["epic:1"]["pull_requests_complete"] is True
+            assert [pr["name"] for pr in by_id["epic:2"]["pull_requests"]] == ["PR #71"]
+            assert by_id["epic:2"]["pull_requests_complete"] is True
+            assert d1.json()["coordinator"]["pull_requests"] == by_id["epic:1"]["pull_requests"]
+            assert d2.json()["coordinator"]["pull_requests"] == by_id["epic:2"]["pull_requests"]
+
+            # Incomplete fallbacks (keeping cached Forge PR #71 + stale retired attempt in inventory):
+            # 1) Missing canonical record -> neither epic gets #71, both report incomplete.
+            (tasks_dir / "reused-71.json").unlink()
+            collector_coord = SnapshotCollector(ctx, specs=coord_only_specs, include_metrics=False)
+            monkeypatch.setattr(collector_coord, "_run_repo_leftovers_refresh", _noop)
+            monkeypatch.setattr(collector_coord, "_run_host_load_sample", _noop)
+            try:
+                assert asyncio.run(collector_coord.run_once()) == {s.key: True for s in coord_only_specs}
+                rows_missing = {row["id"]: row for row in trusted.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+                assert {pr["name"] for pr in rows_missing["epic:1"]["pull_requests"]} == {"PR #72", "PR #73"}
+                assert rows_missing["epic:2"]["pull_requests"] is None
+                assert rows_missing["epic:1"]["pull_requests_complete"] is False
+                assert rows_missing["epic:2"]["pull_requests_complete"] is False
+
+                # 2) Unspawned canonical record on disk -> never credited, join incomplete.
+                (tasks_dir / "reused-71.json").write_text(json.dumps(retired_rec))
+                assert asyncio.run(collector_coord.run_once()) == {s.key: True for s in coord_only_specs}
+                rows_unspawned = {row["id"]: row for row in trusted.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+                assert {pr["name"] for pr in rows_unspawned["epic:1"]["pull_requests"]} == {"PR #72", "PR #73"}
+                assert rows_unspawned["epic:2"]["pull_requests"] is None
+                assert rows_unspawned["epic:1"]["pull_requests_complete"] is False
+                assert rows_unspawned["epic:2"]["pull_requests_complete"] is False
+
+                # 3) Mismatched parent run relationship on canonical run -> never credited, join incomplete.
+                (tasks_dir / "reused-71.json").write_text(json.dumps({**current_retry_rec, "parent_run_nonce": "stale-parent-nonce"}))
+                assert asyncio.run(collector_coord.run_once()) == {s.key: True for s in coord_only_specs}
+                rows_bad_parent = {row["id"]: row for row in trusted.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+                assert {pr["name"] for pr in rows_bad_parent["epic:1"]["pull_requests"]} == {"PR #72", "PR #73"}
+                assert rows_bad_parent["epic:2"]["pull_requests"] is None
+                assert rows_bad_parent["epic:1"]["pull_requests_complete"] is False
+                assert rows_bad_parent["epic:2"]["pull_requests_complete"] is False
+
+                # 4) Canonical run branch mismatch while retired inventory candidate still matches branch -> incomplete, no credit.
+                (tasks_dir / "reused-71.json").write_text(json.dumps({
+                    **current_retry_rec, "publish_branch": "agy/other-branch", "worktree_branch": "agy/other-branch",
+                }))
+                assert asyncio.run(collector_coord.run_once()) == {s.key: True for s in coord_only_specs}
+                rows_bad_branch = {row["id"]: row for row in trusted.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+                assert {pr["name"] for pr in rows_bad_branch["epic:1"]["pull_requests"]} == {"PR #72", "PR #73"}
+                assert rows_bad_branch["epic:2"]["pull_requests"] is None
+                assert rows_bad_branch["epic:1"]["pull_requests_complete"] is False
+                assert rows_bad_branch["epic:2"]["pull_requests_complete"] is False
+            finally:
+                collector_coord.close()
+    finally:
+        collector.close()
+        state_helpers.cache_invalidate()
