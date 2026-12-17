@@ -228,7 +228,11 @@ def bind_agy_review_account(candidate: Any, snapshot: Mapping[str, object] | Non
 
     if room_b is None:
         return candidate
-    if room_a is None:
+    a_closed = (
+        credit_lane.plan_closed({"pool_pace": pace_a if isinstance(pace_a, Mapping) else {}})
+        or (isinstance(pace_a, Mapping) and pace_a.get("status") == "near_cap")
+    )
+    if room_a is None or a_closed:
         return replace(candidate, invocation=f"{candidate.invocation} --agy-account b")
     min_room = 100.0 - credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT
     def_b = _positive_pace_deficit(pace_b)

@@ -1400,6 +1400,18 @@ def test_bind_agy_review_prefers_expiring_account_b_over_larger_room_a():
     }
     assert "--agy-account b" not in bind_agy_review_account(candidate, snap_b_near_cap).invocation
 
+    # 5. F4: closed or near-cap account a never beats open account b even when a resets sooner.
+    snap_a_closed = {
+        "diagnostics": {"stale": False},
+        "agents": {"gemini": {"status": "cool", "remaining_pct": 30.0, "resets_at": soon, **_FRESH_PROBE}},
+        "agy_accounts": {"agy:gemini:b": {"status": "cool", "remaining_pct": 80.0, "resets_at": later, "agy_account": "b", **_FRESH_PROBE}},
+        "pools": {
+            "agy:gemini": {"status": "near_cap", "conserve": True, "weekly_resets_at": soon},
+            "agy:gemini:b": {"status": "cool", "weekly_resets_at": later},
+        },
+    }
+    assert "--agy-account b" in bind_agy_review_account(candidate, snap_a_closed).invocation
+
 
 @pytest.mark.usefixtures('configured_roots')
 def test_every_risk_ladder_has_unique_candidates_and_a_cross_family_outcome():

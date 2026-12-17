@@ -502,3 +502,167 @@ def test_account_watch_prometheus_gauges_cli_and_systemd_units(tmp_path: Path, m
     assert "OnCalendar=*:0/10" in timer_text
     assert "lu_machinery.fleet.quota_history collect" in service_text
     assert "lu_machinery.fleet.account_watch tick" in service_text
+
+
+def test_build_dispatch_command_parses_with_real_dispatcher_cli_for_every_pool(tmp_path: Path) -> None:
+    """F1 defect class: _build_dispatch_command emitted an unsupported flag (--ticket) that exited 2
+    in the real dispatcher CLI parser, preventing every automatic watch launch."""
+    import sys
+
+    from lu_machinery.dispatcher import cli as dispatch_cli
+
+    parser = dispatch_cli.build_parser()
+    brief, digest = _brief(tmp_path)
+    pool_models = {
+        "agy:gemini": ("agy", "gemini-4-neon-high"),
+        "agy:gemini:b": ("agy", "gemini-4-neon-high"),
+        "agy:claude_gpt": ("agy", "claude-opus-5-5-high"),
+        "agy:claude_gpt:b": ("agy", "claude-opus-5-5-high"),
+        "claude:a": ("claude", "claude-sonnet-5-5"),
+        "claude:b": ("claude", "claude-sonnet-5-5"),
+        "codex:a": ("codex", "gpt-6.2-sol"),
+        "codex:b": ("codex", "gpt-6.2-sol"),
+        "grok": ("grok", "grok-4.7"),
+    }
+    assert set(pool_models) == set(aw.POOL_ACCOUNT_FLAGS)
+    for pool, (agent, model) in pool_models.items():
+        item = {
+            "item_id": "cli-check", "repo": "machinery", "agent": agent, "model": model,
+            "brief_path": str(brief), "brief_sha256": digest, "owner_coordinator": "claude-cto",
+            "issue_ref": "#2906", "max_duration_s": 900,
+        }
+        cmd = aw._build_dispatch_command(pool, item, f"aw-{pool.replace(':', '-')}", sys.executable)
+        assert cmd[:4] == [sys.executable, "-I", "-m", "lu_machinery.dispatch"]
+        parsed = parser.parse_args(cmd[4:])
+        assert parsed.command == "dispatch" and parsed.mode == "read-only" and parsed.agent == agent
+
+
+def test_account_watch_tolerates_reset_jitter_for_idempotency_and_notices(tmp_path: Path) -> None:
+    """F2 defect class: a 1-second provider reset timestamp jitter (07:00:00Z <-> 06:59:59Z) defeated
+    exact-string window matching, launching multiple automatic workers and repeating notices in one window."""
+    t0 = dt.datetime(2026, 12, 17, 1, 0, tzinfo=dt.UTC)
+    resets = ("2026-12-17T07:00:00Z", "2026-12-17T06:59:59Z", "2026-12-17T07:00:00Z")
+    cfg = subscriptions.read_pace_config()
+
+    # 1. With three queued jobs, 1s reset jitter across 3 ticks launches only ONE worker and sends ONE warn_48h.
+    state_dir = tmp_path / "jitter-dispatch"
+    for idx in range(3):
+        brief, digest = _brief(tmp_path, f"claude-{idx}.md", f"Audit {idx}.\n")
+        _enqueue(
+            state_dir, brief, digest, item_id=f"job-{idx}", agent="claude", model="claude-sonnet-5-5",
+            expires_at=t0 + dt.timedelta(days=1), now=t0,
+        )
+    dispatched: list[list[str]] = []
+    notices: list[tuple[str, str]] = []
+    for step, reset_iso in enumerate(resets):
+        tick_now = t0 + dt.timedelta(minutes=10 * step)
+        row = _pool_row(tick_now, used_pct=56.0, hours_left=6.0, in_flight=0)
+        row.update(weekly_resets_at=reset_iso, resets_at=reset_iso, target_at=reset_iso)
+        aw.tick(
+            budget=_budget(tick_now, {"claude:a": row}),
+            config=cfg,
+            history_path=tmp_path / "missing.jsonl",
+            state_dir=state_dir,
+            now=tick_now,
+            dispatch_fn=lambda cmd: (dispatched.append(cmd) or (0, "ok")),
+            notify_fn=lambda rcpt, body, _k: (notices.append((rcpt, body)) or True),
+        )
+    assert len(dispatched) == 1
+    assert sum(1 for _, body in notices if "projected to leave" in body) == 1
+
+    # 2. With an empty queue, 1s reset jitter sends only ONE empty-queue alert.
+    empty_dir = tmp_path / "jitter-empty"
+    empty_notices: list[tuple[str, str]] = []
+    for step, reset_iso in enumerate(resets):
+        tick_now = t0 + dt.timedelta(minutes=10 * step)
+        row = _pool_row(tick_now, used_pct=56.0, hours_left=6.0, in_flight=0)
+        row.update(weekly_resets_at=reset_iso, resets_at=reset_iso, target_at=reset_iso)
+        aw.tick(
+            budget=_budget(tick_now, {"claude:a": row}),
+            config=cfg,
+            history_path=tmp_path / "missing.jsonl",
+            state_dir=empty_dir,
+            now=tick_now,
+            dispatch_fn=lambda _cmd: (0, "ok"),
+            notify_fn=lambda rcpt, body, _k: (empty_notices.append((rcpt, body)) or True),
+        )
+    assert sum(1 for _, body in empty_notices if "no eligible read-only job" in body) == 1
+
+
+def test_default_state_dir_matches_between_host_context_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """F3 defect class: coordinator sessions with LU_STATE_ROOT and systemd units with only host context
+    resolved different state directories, hiding prepared queue entries from the timer."""
+    state_root = (tmp_path / "var-machinery").resolve()
+    state_root.mkdir(mode=0o700)
+    state_root.chmod(0o700)
+    host_ctx = tmp_path / "host.v1.json"
+    host_ctx.write_text(
+        json.dumps({"schema": "machinery.sandbox-state.v1", "state_root": str(state_root)}),
+        encoding="utf-8",
+    )
+    host_ctx.chmod(0o600)
+    for var in (
+        aw.STATE_DIR_ENV,
+        "LU_CODEX_HOOK_CONTEXT",
+        "LU_CODEX_HOOK_CONTEXT_SHA256",
+        "LU_CONFIG_DIR",
+        "LU_STATE_ROOT",
+        "LEARN_UKRAINIAN_STATE_ROOT",
+        "LU_TASKS_DIR",
+        "LEARN_UKRAINIAN_BATCH_STATE_DIR",
+        "FLEET_COMMS_ROOT",
+        "LEARN_UKRAINIAN_OWNERSHIP_LEDGER",
+        "LU_GITHUB_CACHE_DIR",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("LU_HOST_CONTEXT", str(host_ctx))
+
+    # Timer environment: no LU_STATE_ROOT / LEARN_UKRAINIAN_STATE_ROOT, only host context.
+    timer_dir = aw.default_state_dir()
+
+    # Coordinator environment: explicit LU_STATE_ROOT set to the same root.
+    monkeypatch.setenv("LU_STATE_ROOT", str(state_root))
+    coord_dir = aw.default_state_dir()
+
+    assert timer_dir == coord_dir == state_root / "batch_state" / "account_watch"
+
+
+def test_account_watch_keeps_reservation_on_dispatch_timeout_and_alerts_on_failure(tmp_path: Path) -> None:
+    """F5/F1 defect class: a timed-out dispatch cleared the reservation (risking duplicate launches),
+    and failed launches sent no notice."""
+    now = dt.datetime(2026, 12, 17, 10, 0, tzinfo=dt.UTC)
+    cfg = subscriptions.read_pace_config()
+    brief, digest = _brief(tmp_path)
+
+    # 1. Timeout (124) keeps the reservation so the next tick does not launch a second worker.
+    to_dir = tmp_path / "state-timeout"
+    _enqueue(to_dir, brief, digest, item_id="job-timeout", expires_at=now + dt.timedelta(days=1), now=now)
+    calls: list[list[str]] = []
+    notices: list[tuple[str, str]] = []
+    budget = _budget(now, {"agy:gemini:b": _pool_row(now, used_pct=92.0, hours_left=4.0)})
+    r1 = aw.tick(
+        budget=budget, config=cfg, history_path=tmp_path / "missing.jsonl", state_dir=to_dir, now=now,
+        dispatch_fn=lambda cmd: (calls.append(cmd) or (124, "dispatch_timeout")),
+        notify_fn=lambda rcpt, body, _k: (notices.append((rcpt, body)) or True),
+    )
+    assert r1["pools"]["agy:gemini:b"]["action"] == "dispatch_timeout"
+    assert any("timed out" in body for _, body in notices)
+    r2 = aw.tick(
+        budget=_budget(now + dt.timedelta(minutes=10), {"agy:gemini:b": _pool_row(now, used_pct=92.0, hours_left=4.0)}),
+        config=cfg, history_path=tmp_path / "missing.jsonl", state_dir=to_dir, now=now + dt.timedelta(minutes=10),
+        dispatch_fn=lambda cmd: (calls.append(cmd) or (0, "ok")),
+        notify_fn=lambda rcpt, body, _k: (notices.append((rcpt, body)) or True),
+    )
+    assert len(calls) == 1 and r2["pools"]["agy:gemini:b"]["action"] == "already_dispatched"
+
+    # 2. Non-zero refusal alerts claude-cto once.
+    fail_dir = tmp_path / "state-fail"
+    _enqueue(fail_dir, brief, digest, item_id="job-fail", expires_at=now + dt.timedelta(days=1), now=now)
+    fail_notices: list[tuple[str, str]] = []
+    r_fail = aw.tick(
+        budget=budget, config=cfg, history_path=tmp_path / "missing.jsonl", state_dir=fail_dir, now=now,
+        dispatch_fn=lambda _cmd: (2, "refused"),
+        notify_fn=lambda rcpt, body, _k: (fail_notices.append((rcpt, body)) or True),
+    )
+    assert r_fail["pools"]["agy:gemini:b"]["action"] == "dispatch_failed"
+    assert any("failed (exit 2)" in body for _, body in fail_notices)

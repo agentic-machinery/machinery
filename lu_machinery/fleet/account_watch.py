@@ -30,6 +30,7 @@ from lu_machinery import state_paths
 from lu_machinery.agent_runtime.agy_accounts import is_claude_gpt_model
 from lu_machinery.api import subscriptions
 from lu_machinery.common import json_depth
+from lu_machinery.common.repo_root import configured_state_root
 from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
 from lu_machinery.common.safe_unit_install import InstallError, open_unit_dir
 from lu_machinery.fleet import credit_lane, quota_history
@@ -76,8 +77,8 @@ class AccountWatchError(ValueError):
 def default_state_dir() -> Path:
     if override := os.environ.get(STATE_DIR_ENV):
         return Path(override)
-    if root := (os.environ.get("LEARN_UKRAINIAN_STATE_ROOT") or os.environ.get("LU_STATE_ROOT")):
-        return state_paths.batch_state_path("account_watch", root=Path(root))
+    if (root := configured_state_root()) is not None:
+        return state_paths.batch_state_path("account_watch", root=root)
     return Path(os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")) / "learn-ukrainian" / "account-watch"
 
 
@@ -377,6 +378,8 @@ def _default_dispatch(cmd: list[str]) -> tuple[int, str]:
             cmd, capture_output=True, text=True, timeout=120, check=False,
         )
         return proc.returncode, (proc.stdout or proc.stderr or "").strip()[:500]
+    except subprocess.TimeoutExpired:
+        return 124, "dispatch_timeout"
     except (OSError, subprocess.SubprocessError) as exc:
         return 1, f"dispatch_failed: {exc.__class__.__name__}"
 
@@ -400,10 +403,34 @@ def _build_dispatch_command(pool: str, item: Mapping[str, Any], task_id: str, py
     cmd = [python_bin, "-I", "-m", "lu_machinery.dispatch", "dispatch",
            "--agent", str(item["agent"]), "--model", str(item["model"]), "--mode", "read-only",
            "--repo", str(item["repo"]), "--worktree", "--hard-timeout", str(item["max_duration_s"]),
-           "--task-id", task_id, "--prompt-file", str(item["brief_path"]), "--ticket", str(item["issue_ref"])]
+           "--task-id", task_id, "--prompt-file", str(item["brief_path"])]
     if flag_pair is not None:
         cmd.extend([flag_pair[0], flag_pair[1], "--account-reason", f"account-watch expiring {pool}"])
     return cmd
+
+
+def _same_reset_window(stored_iso: object, current: dt.datetime | None) -> bool:
+    stored = _moment(stored_iso)
+    if stored is None or current is None:
+        return False
+    return abs((stored - current).total_seconds()) <= RESET_MATCH_TOLERANCE_S
+
+
+def _canonical_window_key(state: dict[str, Any], pool: str, reset_iso: str | None) -> str:
+    current = _moment(reset_iso)
+    if current is None:
+        return reset_iso or "unknown"
+    windows: dict[str, Any] = state.setdefault("windows", {})
+    prior_win = windows.get(pool)
+    if isinstance(prior_win, str) and _same_reset_window(prior_win, current):
+        return prior_win
+    prior_disp = (state.get("dispatches") or {}).get(pool)
+    if isinstance(prior_disp, Mapping) and isinstance(prior_disp.get("window_resets_at"), str) and _same_reset_window(prior_disp["window_resets_at"], current):
+        windows[pool] = prior_disp["window_resets_at"]
+        return str(prior_disp["window_resets_at"])
+    canonical = _utc(current)
+    windows[pool] = canonical
+    return canonical
 
 
 def _send_once(state: dict[str, Any], key: str, rcpts: list[str], body: str, notify: NotifyFn, *, now: dt.datetime, dry_run: bool) -> list[str]:
@@ -508,7 +535,9 @@ def tick(
                 report["pools"][pool] = {**fc, "action": "blocked_guard", "reason": fc["guard_reason"]}
                 continue
 
-            reset_key, hours, projected, spendable = fc["window_resets_at"] or "unknown", float(fc["hours_to_target"]), float(fc["projected_left_pct"]), float(fc["spendable_pct"])
+            reset_key = _canonical_window_key(state, pool, fc["window_resets_at"])
+            reset_moment = _moment(fc["window_resets_at"])
+            hours, projected, spendable = float(fc["hours_to_target"]), float(fc["projected_left_pct"]), float(fc["spendable_pct"])
             if hours <= WARN_HOURS and projected >= WARN_PROJECTED_LEFT_PCT:
                 note(state, f"warn48:{pool}:{reset_key}", "warn_48h", pool, ["claude-cto"],
                      f"Account watch: {pool} is projected to leave {projected:.1f}% unspent in {hours:.1f}h (target {fc['target_at']}).")
@@ -532,7 +561,9 @@ def tick(
                     skip = ("blocked_guard", "in_flight_unknown")
                 elif fc["in_flight"] > 0 and fc["in_flight"] * per_worker * hours >= spendable:
                     skip = ("covered", "covered_by_in_flight")
-                elif isinstance(prior, Mapping) and prior.get("window_resets_at") == reset_key:
+                elif isinstance(prior, Mapping) and (
+                    prior.get("window_resets_at") == reset_key or _same_reset_window(prior.get("window_resets_at"), reset_moment)
+                ):
                     skip = ("already_dispatched", "one_worker_per_pool_window")
             if skip is not None:
                 report["pools"][pool] = {**fc, "action": skip[0], "reason": skip[1]}
@@ -559,14 +590,25 @@ def tick(
             }
             _write_json(resolved_state, "account_watch_state.json", state)
             code, detail = dispatch(cmd)
+            if code == 124:
+                state["dispatches"][pool]["status"] = "timeout_uncertain"
+                _write_json(resolved_state, "account_watch_state.json", state)
+                note(state, f"fail:{pool}:{reset_key}:{item['item_id']}", "dispatch_failed", pool, ["claude-cto"],
+                     f"Account watch: launch of {task_id} ({item['issue_ref']}) on {pool} timed out; reservation kept to prevent duplicate start.")
+                report["pools"][pool] = {**fc, "action": "dispatch_timeout", "reason": detail or "dispatch_timeout"}
+                continue
             if code != 0:
                 state["dispatches"].pop(pool, None)
+                note(state, f"fail:{pool}:{reset_key}:{item['item_id']}", "dispatch_failed", pool, ["claude-cto"],
+                     f"Account watch: launch of {task_id} ({item['issue_ref']}) on {pool} failed (exit {code}).")
                 report["pools"][pool] = {**fc, "action": "dispatch_failed", "reason": detail or f"exit_{code}"}
                 continue
             queue.pop(idx)
             queue_changed = True
             state["dispatches"][pool]["status"] = "dispatched"
             state.setdefault("totals", {})[pool] = int(state["totals"].get(pool, 0)) + 1
+            _write_json(resolved_state, "account_watch_queue.json", {"schema_version": QUEUE_SCHEMA, "items": queue})
+            _write_json(resolved_state, "account_watch_state.json", state)
             note(state, f"start:{pool}:{reset_key}:{task_id}", "auto_start", pool, ["claude-cto", item["owner_coordinator"]],
                  f"Account watch: started read-only job {task_id} (item {item['item_id']}, {item['issue_ref']}) on {pool} ({projected:.1f}% projected left, {hours:.1f}h to target).")
             report["dispatches"].append({"pool": pool, "task_id": task_id, "item_id": item["item_id"]})
