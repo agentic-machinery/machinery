@@ -5045,3 +5045,90 @@ def test_existing_cpu_memory_disk_queue_and_account_refusals_remain_active(tmp_p
         meter="claude:a", meter_budget=budget, agent="claude",
     )
     assert not meter_ref.admitted and meter_ref.meter_refused is True
+
+
+def test_p50_above_median_warm_writers_keep_lock_census_credit_and_legacy_burst_pool(tmp_path, monkeypatch):
+    """Defect class: p50 worker booking breaking lock-census test-slot credit or dropping legacy burst pool to zero (#2960)."""
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+    settled = (now - timedelta(minutes=10)).isoformat()
+    base_limits = replace(
+        adm.config_defaults(),
+        worker_class_peak_percentile=50.0,
+        test_slot_peak_percentile=95.0,
+        test_slot_mem_gib=1.0,
+    )
+    # 20 codex:workspace-write runs: 12 at 1.5 GiB, 8 at 4.0 GiB -> p50 booking 1.88 GiB, p95 burst baseline 5.0 GiB.
+    samples = {
+        f"run-{i:02d}": ("codex:workspace-write", int((1.5 if i < 12 else 4.0) * _GIB))
+        for i in range(20)
+    }
+
+    for steady_gib, expected_census_burst_gib in ((1.6, 3.2), (1.4, 3.0)):
+        case_dir = tmp_path / f"steady-{steady_gib}"
+        tasks = case_dir / "tasks"
+        tasks.mkdir(parents=True)
+        pool = _fake_pool(case_dir / "lu.slice", current=int(4 * (steady_gib + 1.6) * _GIB), file_cache=0, high=24 * _GIB)
+        monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+        adm._record_class_peaks(tasks, samples, now=now, window_days=7)
+        calibrated, _basis = adm.measured_class_reserves(base_limits, tasks, now=now)
+        assert calibrated.reserve_matrix_map()["codex:workspace-write"] == 1.88
+        assert dict(calibrated.worker_burst_baselines)["codex:workspace-write"] == 5 * _GIB
+        assert dict(calibrated.burst_credit_ceilings)["codex:workspace-write"] == int(2.5 * _GIB)
+
+        workers: list[dict[str, object]] = []
+        claims: dict[str, tuple[int, int]] = {}
+        holders: list[dict[str, object]] = []
+        for idx in range(4):
+            unit = f"w{idx}"
+            pid = 5000 + idx
+            rec = _record(
+                tasks, unit, pid=pid, mode="workspace-write", agent="codex",
+                launch_mode="scope", launch_unit=unit, started_at=settled, provider_started_at=settled,
+            )
+            workers.append(json.loads(rec.read_text(encoding="utf-8")))
+            scope = _fake_pool(pool / "lu-dispatch.slice" / f"{unit}.scope", current=int(steady_gib * _GIB), file_cache=0)
+            (scope / "cgroup.procs").write_text(f"{pid}\n", encoding="ascii")
+            claims[unit] = (pid, 2)
+            holders.append({"task_id": unit, "slots": 2})
+
+        # Seed steady HWM outside test bursts and check the legacy no-census burst pool while idle.
+        idle_legacy = adm.summarize_pool_pending(
+            workers, calibrated, pool, now=now, tasks_dir=tasks, record_hwm=True,
+            slots=adm.SlotQueueProbe(depth=0, pool_size=8, holders=(), holder_task_ids=frozenset()),
+        )
+        assert idle_legacy.decayed_write_workers == 4
+        assert idle_legacy.burst_pool_bytes == 8 * _GIB
+
+        # Now each warm writer holds 2 verified test slots with 1.6 GiB of burst memory resident in its scope.
+        for idx in range(4):
+            _fake_pool(
+                pool / "lu-dispatch.slice" / f"w{idx}.scope",
+                current=int((steady_gib + 1.6) * _GIB),
+                file_cache=0,
+            )
+        census_slots = adm.SlotQueueProbe(
+            depth=0,
+            pool_size=8,
+            holders=tuple(holders),
+            holder_task_ids=frozenset(claims),
+            locked=8,
+            held_charge=_GIB,
+            claims=claims,
+        )
+        outcome = adm._pool_check(
+            calibrated,
+            tuple(workers),
+            mode="workspace-write",
+            agent="claude",
+            orchestrator=False,
+            now=now,
+            tasks_dir=tasks,
+            record_hwm=False,
+            slots=lambda s=census_slots: s,
+            reserve_basis={},
+        )
+        assert outcome.failure is None
+        assert outcome.summary is not None
+        assert outcome.summary.decayed_write_workers == 4
+        assert abs(outcome.summary.burst_pool_bytes - int(expected_census_burst_gib * _GIB)) <= 8
+        assert outcome.summary.pending_bytes == outcome.summary.burst_pool_bytes

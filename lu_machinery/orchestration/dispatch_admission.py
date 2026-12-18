@@ -463,8 +463,10 @@ class Thresholds:
     memory_psi_max_age_s: float = config.DISPATCH_MEMORY_PSI_MAX_AGE_S
     disk_alert_interval_s: float = DISK_ALERT_INTERVAL_S
     disk_alert_retry_s: float = DISK_ALERT_RETRY_S
-    # A measured raise must not make a previously non-decaying writer subtract from the burst pool.
+    # A measured raise must not make a previously non-decaying writer subtract from the burst pool, and
+    # lowering worker cold booking to p50 must keep write burst accounting anchored to the p95 baseline (#2960).
     burst_credit_ceilings: tuple[tuple[str, int], ...] = ()
+    worker_burst_baselines: tuple[tuple[str, int], ...] = ()
     _max_live_orchestrators_ceiling: int = field(
         default=config.DISPATCH_MAX_LIVE_ORCHESTRATORS, repr=False, compare=False
     )
@@ -1723,6 +1725,9 @@ class WorkerReserveAccounting:
     # A decayed write-capable worker: the pending reserve its decay gave up (un-decayed minus decayed pending),
     # which the shared burst pool may book instead (admission-reserve-fix).
     burst_released_bytes: int = 0
+    # Warm write worker below its p95/matrix burst baseline: eligible for shared test-burst accounting even
+    # when its warm steady reserve exceeds its p50 initial cold booking (#2960).
+    burst_decayed: bool = False
 
 
 @dataclass(frozen=True)
@@ -2137,7 +2142,8 @@ def measured_class_reserves(
             seen.add(parsed[2])
     derived = dict(matrix)
     slot_gib = limits.test_slot_mem_gib
-    ceilings = {}
+    ceilings: dict[str, int] = {}
+    burst_baselines: dict[str, int] = {}
     basis: dict[str, str] = {}
     for reserve_class, values in peaks.items():
         if len(values) < min_samples:
@@ -2150,8 +2156,17 @@ def measured_class_reserves(
         if reserve_class == _TEST_SLOT_PEAK:
             slot_gib = measured
             continue
-        if measured > matrix[reserve_class] and _reserve_class_write(reserve_class):
-            ceilings[reserve_class] = int(matrix[reserve_class] * _GIB)
+        if _reserve_class_write(reserve_class):
+            baseline_percentile = max(worker_percentile, slot_percentile)
+            baseline_peak = ordered[max(math.ceil(baseline_percentile / 100 * len(ordered)), 1) - 1]
+            baseline_reserve = max(
+                math.ceil(baseline_peak * limits.worker_mem_decay_margin),
+                int(limits.worker_mem_decay_floor_gib * _GIB),
+            )
+            measured_baseline = math.ceil(baseline_reserve * 100 / _GIB) / 100
+            burst_baselines[reserve_class] = int(measured_baseline * _GIB)
+            if measured_baseline > matrix[reserve_class]:
+                ceilings[reserve_class] = int(matrix[reserve_class] * _GIB)
         derived[reserve_class] = measured
         basis[reserve_class] = f"measured p{percentile:g} of {len(ordered)} runs in {window} d"
     if not basis and slot_gib == limits.test_slot_mem_gib:
@@ -2159,6 +2174,7 @@ def measured_class_reserves(
     return replace(
         limits, worker_mem_reserve_matrix_gib=tuple(sorted(derived.items())),
         test_slot_mem_gib=slot_gib, burst_credit_ceilings=tuple(sorted(ceilings.items())),
+        worker_burst_baselines=tuple(sorted(burst_baselines.items())),
     ), basis
 
 
@@ -2301,6 +2317,7 @@ def account_live_worker(
         if prior is not None and not isinstance(prior, bool) and isinstance(prior, int) and prior >= 0:
             hwm_bytes = prior if in_test_burst else max(prior, current_measured)
     effective = initial_bytes
+    warm = False
     decayed = False
     if _reserve_class_decayable(reserve_class, burst_accounting=burst_accounting) and hwm_bytes is not None:
         age_s = _age_s(state.get("provider_started_at"), now)
@@ -2311,7 +2328,10 @@ def account_live_worker(
             if cap_bytes is not None:
                 warm_bytes = min(warm_bytes, cap_bytes)
             effective = warm_bytes
+            warm = True
             decayed = warm_bytes < initial_bytes
+    burst_baseline = max(dict(limits.worker_burst_baselines).get(reserve_class, initial_bytes), initial_bytes)
+    burst_decayed = warm and _reserve_class_write(reserve_class) and effective < burst_baseline
     return WorkerReserveAccounting(
         reserve_class=reserve_class,
         initial_reserve_bytes=initial_bytes,
@@ -2322,9 +2342,10 @@ def account_live_worker(
         decayed=decayed,
         unmeasured=False,
         burst_released_bytes=(
-            max(initial_bytes - current_measured, 0) - max(effective - current_measured, 0)
-            if decayed and _reserve_class_write(reserve_class) else 0
+            max(burst_baseline - current_measured, 0) - max(effective - current_measured, 0)
+            if burst_decayed else 0
         ),
+        burst_decayed=burst_decayed,
     )
 
 
@@ -2440,7 +2461,9 @@ def summarize_pool_pending(
         )
         for idx, state in enumerate(worker_list)
     )
-    decayed_writes = [entry for entry in entries if entry.decayed and _reserve_class_write(entry.reserve_class)]
+    burst_writes = [entry for entry in entries if entry.burst_decayed and _reserve_class_write(entry.reserve_class)]
+    baselines = dict(limits.worker_burst_baselines)
+    ceilings = dict(limits.burst_credit_ceilings)
     burst_pool = 0
     charge = 0
     if slots is not None and slots.locked is not None and slots.pool_size is not None:
@@ -2448,21 +2471,25 @@ def summarize_pool_pending(
         charge = max(math.ceil(limits.test_slot_mem_gib * _GIB), slots.held_charge)
         resident = min(slots.pool_size, admission_memory.RESIDENT)
         gross = max(resident, slots.locked) * charge
-        ceilings = dict(limits.burst_credit_ceilings)
         credit = sum(
             min(count * charge, max((entry.measured_nonreclaimable_bytes or 0) - entry.effective_reserve_bytes, 0))
             for count, entry in zip(attributed, entries, strict=True)
-            if count and entry.decayed
-            and entry.effective_reserve_bytes < ceilings.get(entry.reserve_class, entry.initial_reserve_bytes)
+            if count and entry.burst_decayed
+            and entry.effective_reserve_bytes < ceilings.get(
+                entry.reserve_class,
+                max(baselines.get(entry.reserve_class, entry.initial_reserve_bytes), entry.initial_reserve_bytes),
+            )
         )
         burst_pool = gross - min(credit, slots.locked * charge)
     elif burst_accounting and slots is not None and slots.pool_size is not None:
-        released = sum(entry.burst_released_bytes for entry in decayed_writes)
-        ceilings = dict(limits.burst_credit_ceilings)
+        released = sum(entry.burst_released_bytes for entry in burst_writes)
         bursting = sum(
             max((entry.measured_nonreclaimable_bytes or 0) - entry.effective_reserve_bytes, 0)
-            for entry in decayed_writes
-            if entry.effective_reserve_bytes < ceilings.get(entry.reserve_class, entry.initial_reserve_bytes)
+            for entry in burst_writes
+            if entry.effective_reserve_bytes < ceilings.get(
+                entry.reserve_class,
+                max(baselines.get(entry.reserve_class, entry.initial_reserve_bytes), entry.initial_reserve_bytes),
+            )
         )
         budget = int(slots.pool_size * limits.test_slot_mem_gib * _GIB)
         burst_pool = min(max(budget - bursting, 0), released)
@@ -2475,7 +2502,7 @@ def summarize_pool_pending(
         decayed_workers=sum(1 for entry in entries if entry.decayed),
         workers=entries,
         burst_pool_bytes=burst_pool,
-        decayed_write_workers=len(decayed_writes),
+        decayed_write_workers=len(burst_writes),
         slot_charge=charge,
     )
 
