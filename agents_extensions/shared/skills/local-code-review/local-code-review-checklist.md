@@ -126,7 +126,11 @@ must never mutate the source tree:
 - Python: `.venv/bin/ruff check {files}` — **never `--fix`** during review
   prep. A fix is a finding like any other; applying it is Step 6's job,
   done explicitly, by the accountable agent.
-- TypeScript/JS: `npx tsc --noEmit`, `npx eslint {files}` (no `--fix`).
+- TypeScript/JS: run `node_modules/.bin/tsc --noEmit` and `node_modules/.bin/eslint {files}`
+  (no `--fix`) from the directory owning `package-lock.json` (`npx --no -- <tool>` is equivalent
+  when the local binary is installed). If a binary is missing, report the check as not run; never
+  guess package names, pass `-y`/`--yes`/`--package`, or fetch tools during review (for example,
+  `tsc` comes from `typescript`, whereas the npm package `tsc` is unrelated).
 - Credential, identity, transport or hook changes: confirm the author ran
   `scripts/audit/secret_scan_local.py tree` (offline) or run it yourself; quote
   only its totals and per-detector counts, read the report only through its

@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # scripts/agent_runtime/shims/npm — agent shim for npm and npx (#9460).
 #
-# Dispatch worktrees get `node_modules` and `site/node_modules` as symlinks into
-# the primary checkout. `npm ci` deletes its target folder first, so running it
-# in a worktree empties the primary's real folder through the link. This shim
-# (and `npx`, a wrapper that runs it with AGENT_SHIM_TOOL=npx) asks
-# scripts/agent_runtime/npm_guard.py first:
-# when the working directory or any ancestor has such a link resolving outside
-# that ancestor (or the working directory cannot be read), only clearly
-# read-only calls (and npx/npm exec running a program on a closed allowlist)
-# run and everything else is refused with the safe alternative;
-# anywhere else every call passes through. Calls that run exec the real tool
-# with their arguments, stdin, stdout, stderr and exit code intact.
+# Dispatch worktrees may get `node_modules` and `site/node_modules` as symlinks
+# into the primary checkout, and every directory must block remote npx/npm exec
+# package fetching (C-12064). This shim (and `npx`, a wrapper that runs it with
+# AGENT_SHIM_TOOL=npx) asks scripts/agent_runtime/npm_guard.py first:
+# - In every directory, remote-fetching npx / npm exec / npm init <name> calls
+#   are refused; approved exec calls emit NPM_GUARD_EXEC_ISOLATE_CACHE on stdout
+#   so this shim unsets every case variant of npm_config_cache and pins
+#   npm_config_cache=/dev/null/npx-disabled before exec'ing the real tool.
+# - When the working directory or any ancestor has an outward node_modules link
+#   (or the working directory cannot be read), only clearly read-only calls and
+#   allowlisted exec programs run.
+# Calls that run exec the real tool with their arguments, stdin, stdout, stderr
+# and exit code intact.
 #
 # The npx wrapper runs its sibling `npm` only when that file carries the next
 # line exactly; keep it unchanged.
@@ -85,10 +87,31 @@ fi
 # The guard runs before the real tool is chosen, so a pinned AGENT_REAL_NPM or
 # AGENT_REAL_NPX selects the binary but never skips the guard.
 guard_status=0
-"$guard_python" -I -S "$shim_dir/../npm_guard.py" "$tool" "$@" < /dev/null || guard_status=$?
+guard_out="$("$guard_python" -I -S "$shim_dir/../npm_guard.py" "$tool" "$@" < /dev/null)" || guard_status=$?
 if ((guard_status != 0)); then
   exit "$guard_status"
 fi
+
+# For approved exec calls only, isolate npm_config_cache so cached foreign
+# packages cannot execute even from workspace members or with
+# npm_config_package / NPM_CONFIG_CACHE set; non-exec calls keep their cache.
+case "$guard_out" in
+  "") ;;
+  NPM_GUARD_EXEC_ISOLATE_CACHE)
+    while IFS= read -r _env_var; do
+      case "$_env_var" in
+        [Nn][Pp][Mm]_[Cc][Oo][Nn][Ff][Ii][Gg]_[Cc][Aa][Cc][Hh][Ee])
+          unset "$_env_var"
+          ;;
+      esac
+    done < <(compgen -e || true)
+    export npm_config_cache=/dev/null/npx-disabled
+    ;;
+  *)
+    echo "error: agent $tool shim received unexpected guard output; refusing to run $tool." >&2
+    exit 1
+    ;;
+esac
 
 if [[ "$tool" == "npx" ]]; then pinned="${AGENT_REAL_NPX:-}"; else pinned="${AGENT_REAL_NPM:-}"; fi
 real_tool="$(_real_binary "$tool" "$pinned")" || {
