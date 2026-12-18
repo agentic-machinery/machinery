@@ -28,7 +28,9 @@ resume and confirmation; a missing local process never authorizes cleanup.
 
 ## Claude judgment recall
 
-Only the launcher-bound Claude CTO and coordinators use this check. After startup reconciliation,
+Launcher-bound Claude coordinators use this check as a handover gate; for the Claude CTO,
+recall is no longer a handover trigger (see
+[Claude CTO](../../cto/references/claude.md#protect-your-context)). After startup reconciliation,
 mint ten private judgments and refresh them when they change. Check the newest active DB
 `handoff_note` and live work before minting. At each context warning, save decisions and reasons,
 holds, owner questions, worker purpose and the next step. Keep working. An already prepared
@@ -65,10 +67,14 @@ Use an empty string for a missed answer. Do not mint again to replace an unanswe
 
 Each matching position, subject and reason earns one point. Use the same short phrases,
 in order. Case and spacing do not matter. A contradictory position or reversed negation in the subject invalidates
-the plan and scores zero. Eight points keep the seat. After PASS, run the printed lane checks
-and reconcile the newest note, lease, live workers and owner instructions. On FAIL-HANDOFF,
-stop driving and use the existing CTO handover or coordinator thread handoff. On unverified
-evidence, stop and report the reason. The launcher owns the lease throughout.
+the plan and scores zero. For coordinators, eight points keep the seat: after PASS, run the
+printed lane checks and reconcile the newest note, lease, live workers and owner instructions; on
+FAIL-HANDOFF, stop driving and use the existing coordinator thread handoff; on unverified
+evidence, stop and report the reason. For the Claude CTO, recall is no longer a handover trigger:
+after each compaction, reread `claude.md`, run `lu-driver-state render --lane cto` and
+`lu-driver-state check --lane cto`, read the newest handoff note, and hand over only when the
+post-compaction starting context exceeds about 200K tokens or on visible quality symptoms (wrong
+facts, forgotten orders). The launcher owns the lease throughout.
 
 The private journal groups opening and result by event. Count each event once, preferring
 the result. Unavailable scores and usage remain unknown. Context comes from the current
