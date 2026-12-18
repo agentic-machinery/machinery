@@ -513,6 +513,8 @@ does these steps in order:
      can still claim all eight slots during the hold. Run the stock canary
      unchanged. On the candidate checkout expect the legacy burst reservation
      and no growth debit, including on read-only admission and settlement.
+     On an activated host, changed accounting code retires the current approval,
+     so repeat the installed transition even if the cut is abandoned.
      Stop if an extra claim can spend an earlier debit. Never activate from
      a cut, a staged install, a canary nonce or an empty queue. Each host
      needs its own [paused transition and installed verification](runbooks/test-slots.md#installed-transition)

@@ -4328,17 +4328,19 @@ def test_exact_worker_settlement_unblocks_the_same_aged_fifo_head(tmp_path, prob
     limits = replace(_LIMITS, test_slot_mem_gib=2, write_admission_headroom_gib=1)
     monkeypatch.setattr(adm, "load_thresholds", lambda: limits)
     initial = host_admission.evaluate("workspace-write", agent="codex", sweep=False, disk_guard=False)
-    before = admission_memory.time.monotonic_ns() - 2 * admission_memory.MAX_AGE_NS
+    age = 2 * admission_memory.MAX_AGE_NS
     pool = slot_pool.pool_dir()
-    with monkeypatch.context() as earlier:
-        earlier.setattr(admission_memory.time, "monotonic_ns", lambda: before)
-        with host_admission.reserve("leaving", "workspace-write", initial,
-                                    agent="codex", disk_guard=lambda: False) as hold:
-            process = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
-            record = dict(hold, status="running", pid=process.pid)
-            store.replace(record, require_existing=True)
-    head = _start(tmp_path, "same-head", 4)
+    with host_admission.reserve("leaving", "workspace-write", initial,
+                                agent="codex", disk_guard=lambda: False) as hold:
+        process = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        record = dict(hold, status="running", pid=process.pid)
+        store.replace(record, require_existing=True)
+    # Advance both readers so even a newly booted host has a valid aged debit.
+    now = admission_memory.time.monotonic_ns
+    monkeypatch.setattr(admission_memory.time, "monotonic_ns", lambda: now() + age)
+    head = _start(tmp_path, "same-head", 4, elapsed_ns=age)
     try:
+        assert admission_memory.time.monotonic_ns() - admission_memory.read(pool, 8).published_ns >= age
         # 2 live + 2.5 worker + 8 slots + 1 reader > 12. The worker debit alone makes the difference.
         assert "queue position 1/1" in wait_for_line(head.queued)
         nonce = hold["run_nonce"]
