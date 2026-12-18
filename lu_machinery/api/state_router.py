@@ -82,7 +82,7 @@ from lu_machinery.research.registry import research_manifest_component
 from lu_machinery.telemetry.cost_report import CostRecord, load_cost_records
 
 from . import delegate_router as delegate_api
-from . import panel_values, state_helpers, subscription_usage, subscriptions
+from . import panel_values, pool_burn_attribution, state_helpers, subscription_usage, subscriptions
 
 _ORIG_CODEX_API_CREDIT_ESTIMATE = codex_api_credit_estimate
 _ORIG_GEMINI_API_CREDIT_ESTIMATES = gemini_api_credit_estimates
@@ -2928,6 +2928,8 @@ def _aged_routing_budget(
         served["gemini_api_credit"] = {
             account: _served_gemini_api_row(row, age_s, stale=age_s > threshold) for account, row in gemini_api.items()
         }
+    if "pool_burn" in payload:
+        served["pool_burn"] = pool_burn_attribution.aged(payload["pool_burn"], age_s)
     pool_age = _age_pool_view(served, age_s)
     if isinstance(diagnostics, dict) and "codexbar_freshness" in diagnostics:
         _age_codexbar_sources(served, diagnostics, elapsed_s=age_s, threshold=threshold)
@@ -3285,6 +3287,25 @@ def _restore_routing_budget(ctx: MonitorContext, key: str) -> bool:
     return True
 
 
+def _pool_burn(budget: dict[str, Any], tasks_dir: Path) -> dict[str, Any]:
+    """Burn and its causes for the budget just built (#2955). A failure leaves them unknown, never breaks routing."""
+    try:
+        return pool_burn_attribution.collect(
+            budget, tasks_dir, lambda agent, record: _in_flight_pool_key(agent, record, None))
+    except Exception as exc:
+        logging.getLogger("state_router").warning("pool burn not collected: %s", type(exc).__name__)
+        return {}
+
+
+def stored_pool_burn(ctx: MonitorContext) -> dict[str, Any]:
+    """The last routing budget's pool burn at its real age, for the exporter; empty before the first build."""
+    stored = cache_get_stored(_ctx_cache_key(ctx, "routing-budget", "dispatch", 0))
+    if stored is None:
+        return {}
+    observed, value = cast(tuple[_RoutingBudgetGeneration, dict[str, Any]], stored[0])
+    return pool_burn_attribution.aged(value.get("pool_burn"), state_helpers._ttl_clock() - observed.started_at)
+
+
 def _routing_budget_compute(
     ctx: MonitorContext, transport: Literal["dispatch", "acp"], refresh_requested: bool
 ) -> Callable[[], tuple[_RoutingBudgetGeneration, dict[str, Any]]]:
@@ -3308,6 +3329,9 @@ def _routing_budget_compute(
             task_generation=generation,
             include_subscriptions=True,
         )
+        # An ACP ask never reads burn.
+        if transport_name == "dispatch" and (burn := _pool_burn(value, tasks_dir)).get("pools"):
+            value["pool_burn"] = burn
         return started_at, directory_token, generation, value
 
     def _compute() -> tuple[_RoutingBudgetGeneration, dict[str, Any]]:
@@ -3319,7 +3343,7 @@ def _routing_budget_compute(
                 "routing-budget", lambda: _load("dispatch"), timeout=40,
             )
             if transport == "acp":
-                value = copy.deepcopy(value)
+                value = copy.deepcopy({key: item for key, item in value.items() if key != "pool_burn"})
                 value["transport"] = "acp"
                 value = _apply_acp_health(
                     value, None, ctx.roots.project_root, ctx.roots.batch_state_dir,
@@ -3513,6 +3537,10 @@ def _public_routing_budget(
     if _depth == 0 and isinstance(row.get("credit_pools"), dict):
         out["credit_pools"] = {key: _public_credit_pool(value) for key, value in list(row["credit_pools"].items())[:32]
                                if isinstance(key, str) and subscriptions.is_credit_pool_id(key)}
+    if _depth == 0 and "pool_burn" in row:  # served inside each pool's own row; the top-level key set is fixed
+        for pool, burn in pool_burn_attribution.public_view(row["pool_burn"]).items():
+            if isinstance(pool_row := panel_values.mapping(out.get("pools")).get(pool), dict):
+                pool_row["measured_burn"] = burn
     if _depth == 0 and isinstance(review_health := row.get(CLAUDE_FORMAL_REVIEW_HEALTH), dict):
         out[CLAUDE_FORMAL_REVIEW_HEALTH] = {
             pool: panel_values.scalars(

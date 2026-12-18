@@ -4,6 +4,9 @@ Runs every ten minutes from the existing quota-history timer using only cached M
 readings and observed ``quota_history`` samples. Never probes a provider, never touches
 paid API credits without an explicit opt-in rule in ``pool_pace.yaml``, never invents
 busywork, and never launches write tasks.
+
+It also tells ``claude-cto`` when a pool burns faster than it can sustain to its refill, or sits idle with
+allowance it will lose at the refill, and names the tasks behind it (#2955).
 """
 
 from __future__ import annotations
@@ -45,6 +48,12 @@ STOP_MINUTES, MAX_SESSION_USED_PCT = 20.0, 85.0
 MIN_FLOOR_PCT = 100.0 - credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT
 IDLE_ZERO_BURN_HOURS, TRAILING_BURN_HOURS, MIN_BURN_SPAN_S = 2.0, 6.0, 600.0
 RESET_MATCH_TOLERANCE_S, MIN_DURATION_S, MAX_DURATION_S = 300.0, 60, 14400
+# Overspend: the last hour burned this many times what the pool can sustain to its refill. Meters report whole
+# percents, so one step in an hour reads as 1 pp/h; below the absolute floor a fast hour is not evidence.
+OVERSPEND_RATIO, OVERSPEND_MIN_PP_PER_H = 1.5, 2.0
+# Waste: an idle pool that now needs at least this burn, sustained, to use its allowance before the refill.
+# An even weekly pace is 0.6 pp/h, so a pool that merely has not started yet stays quiet.
+WASTE_REQUIRED_PP_PER_H = 1.0
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$")
@@ -372,6 +381,50 @@ def forecast_pool(
     }
 
 
+def burn_alert(row: object, fc: Mapping[str, Any], *, now: dt.datetime) -> tuple[str, str] | None:
+    """``(kind, sentence)`` when the last hour's measured burn is unsustainable or wasteful, else None.
+
+    ``row`` is ``measured_burn`` from the pool's routing-budget row. An unknown burn, percent or refill time says nothing
+    either way. Overspend holds whatever guard the pool is under; waste only where work may still be sent.
+    """
+    if not isinstance(row, Mapping) or row.get("reading_state") != "known":
+        return None
+    raw_burn = row.get("burn")
+    hour = raw_burn.get("1h") if isinstance(raw_burn, Mapping) else None
+    burn = _number(hour.get("pp_per_hour")) if isinstance(hour, Mapping) else None
+    left, reset = _number(row.get("remaining_pct")), _moment(row.get("resets_at"))
+    if burn is None or left is None or reset is None or reset <= now:
+        return None
+    hours = (reset - now).total_seconds() / 3600.0
+    if left > 0 and burn >= OVERSPEND_MIN_PP_PER_H and burn >= OVERSPEND_RATIO * left / hours:
+        return "overspend", (f"burned {burn:.1f} pp/h in the last hour but can sustain {left / hours:.1f} pp/h: "
+                             f"{left:.0f}% left lasts {left / burn:.1f}h and the refill is in {hours:.1f}h ({_utc(reset)}).")
+    spendable = _number(fc.get("spendable_pct"))
+    if (burn <= 0 and fc.get("guard_reason") is None and fc.get("in_flight") == 0 and spendable is not None
+            and spendable >= WARN_PROJECTED_LEFT_PCT and spendable >= WASTE_REQUIRED_PP_PER_H * hours):
+        return "waste", (f"is idle and will refill in {hours:.1f}h ({_utc(reset)}) with {spendable:.0f}% unused; "
+                         f"using it needs {spendable / hours:.1f} pp/h from now.")
+    return None
+
+
+def top_consumers_text(row: object) -> str:
+    """The pool's heaviest tasks of the last hour in one line, built from named fields of the public projection."""
+    consumers = row.get("consumers") if isinstance(row, Mapping) else None
+    if not isinstance(consumers, Mapping):
+        return "Top consumers: unknown."
+    named, raw = [], consumers.get("top_consumers")
+    for item in raw[:5] if isinstance(raw, list) else []:
+        if not isinstance(item, Mapping) or (share := _number(item.get("share_pct"))) is None:
+            continue
+        task = item.get("task")
+        who = [str(item.get(key)) for key in ("role", "model", "lane") if item.get(key)]
+        mark = "~" if item.get("estimated") is True else ""
+        named.append(f"{task if isinstance(task, str) else 'unknown task'} ({', '.join(who)}) {mark}{share:.0f}%")
+    unmeasured = _number(consumers.get("unmeasured_tasks")) or 0
+    text = f"Top consumers, last hour, share of measured tokens: {'; '.join(named) or 'none'}."
+    return text + (f" {unmeasured:.0f} more task(s) report no usage yet." if unmeasured else "")
+
+
 def _default_dispatch(cmd: list[str]) -> tuple[int, str]:
     try:
         proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
@@ -518,6 +571,9 @@ def tick(
             return report
 
         queue, sub_cfg, queue_changed, last_forecasts = load_queue(resolved_state), (config or {}).get("subscription_pools") or {}, False, {}
+        today = f"{now:%Y-%m-%d}"
+        for key in [k for k in state.get("notices", {}) if k.startswith("overspend:") and not k.endswith(today)]:
+            state["notices"].pop(key, None)
         for pool in sorted(pools_map):
             if not isinstance(row := pools_map[pool], Mapping):
                 continue
@@ -531,6 +587,13 @@ def tick(
                 continue
             for key in [k for k in state.get("notices", {}) if k.startswith(f"stale:{pool}:")]:
                 state["notices"].pop(key, None)
+            burn_row = row.get("measured_burn")
+            alert = burn_alert(burn_row, fc, now=now)
+            consumers = top_consumers_text(burn_row)
+            if alert is not None and alert[0] == "overspend":
+                # At most one a day per pool while it lasts; Fleet Comms refuses a second message under the same key.
+                note(state, f"overspend:{pool}:{today}", "overspend", pool, ["claude-cto"],
+                     f"Account watch: {pool} {alert[1]} {consumers}")
             if fc["guard_reason"] is not None:
                 report["pools"][pool] = {**fc, "action": "blocked_guard", "reason": fc["guard_reason"]}
                 continue
@@ -540,7 +603,10 @@ def tick(
             hours, projected, spendable = float(fc["hours_to_target"]), float(fc["projected_left_pct"]), float(fc["spendable_pct"])
             if hours <= WARN_HOURS and projected >= WARN_PROJECTED_LEFT_PCT:
                 note(state, f"warn48:{pool}:{reset_key}", "warn_48h", pool, ["claude-cto"],
-                     f"Account watch: {pool} is projected to leave {projected:.1f}% unspent in {hours:.1f}h (target {fc['target_at']}).")
+                     f"Account watch: {pool} is projected to leave {projected:.1f}% unspent in {hours:.1f}h (target {fc['target_at']}). {consumers}")
+            elif alert is not None and alert[0] == "waste":
+                note(state, f"waste:{pool}:{reset_key}", "waste", pool, ["claude-cto"],
+                     f"Account watch: {pool} {alert[1]} {consumers}")
             short_only = False
             prior = (state.get("dispatches") or {}).get(pool)
             per_worker = 2.0 if pool.startswith("codex") else 1.5

@@ -25,6 +25,7 @@ from lu_machinery.api import (
     planning,
     snapshot_collector,
     state_helpers,
+    state_router,
     telemetry_router,
 )
 from lu_machinery.api import (
@@ -2205,3 +2206,39 @@ def test_collector_end_to_end_serves_coordinator_delivery_projection_writer_attr
     finally:
         collector.close()
     state_helpers.cache_invalidate()
+
+
+def test_per_task_burn_series_reach_only_the_loopback_scrape(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Defect class: the shared scrape names a task, or the exporter shows a pool before any budget exists as zero."""
+    ctx = fixture_context(tmp_path)
+    key = state_router._ctx_cache_key(ctx, "routing-budget", "dispatch", 0)
+
+    class Silent:
+        def __init__(self, *_args: object, **_kwargs: object) -> None: ...
+
+        def collect(self) -> tuple[()]:
+            return ()
+
+    for owner, name in ((snapshot_collector, "CommsCollector"), (snapshot_collector, "FleetGitCollector"),
+                        (snapshot_collector.subscriptions, "PoolPaceCollector")):
+        monkeypatch.setattr(owner, name, Silent)
+
+    public, _local = snapshot_collector._collect_prometheus_metrics(ctx)
+    assert b'monitor_pool_burn_reading_state{pool="codex:a",state="unknown"} 1.0' in public
+    assert b"monitor_pool_burn_pp_per_hour{" not in public
+
+    task = {"task_id": "turn-private", "run_nonce": "nonce-1234", "pool": "codex:a", "account": "a",
+            "model": "gpt-6.2-sol", "role": "coordinator", "lane": None, "harness": "codex",
+            "usage_state": "incremental", "usage_reason": None, "input_tokens": 9, "uncached_input_tokens": 1,
+            "output_tokens": None, "reasoning_tokens": None, "last_hour_tokens": 9, "estimated": False}
+    burn = {"pools": {"codex:a": {
+        "reading_state": "known", "reading_age_s": 5.0, "remaining_pct": 60.0, "consumers": None,
+        "burn": {"15m": {"pp_per_hour": 4.0, "reason": None}, "1h": {"pp_per_hour": None, "reason": "no_baseline"}},
+    }}, "tasks": [task]}
+    observed = state_router._RoutingBudgetGeneration(None, "", state_router.state_helpers._ttl_clock())
+    state_router.cache_set(key, (observed, {"pool_burn": burn}))
+    public, local = snapshot_collector._collect_prometheus_metrics(ctx)
+    assert b'monitor_pool_burn_pp_per_hour{pool="codex:a",window="15m"} 4.0' in public
+    assert b'monitor_pool_burn_known{pool="codex:a",window="1h"} 0.0' in public
+    assert b"turn-private" not in public and b"monitor_task_" not in public
+    assert b'task="turn-private"' in local and b'kind="uncached_input"' in local and b'kind="output"' not in local

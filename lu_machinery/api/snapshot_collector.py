@@ -58,6 +58,7 @@ from lu_machinery.api import (
     model_stats_router,
     ops_router,
     planning,
+    pool_burn_attribution,
     runtime_router,
     state_router,
     subscriptions,
@@ -312,6 +313,19 @@ def _is_response_unavailable(status_code: int, headers: dict[str, str], body: by
     return False, parsed
 
 
+class PoolBurnCollector:
+    """Each pool's burn from the routing budget this process last built (#2955).
+
+    The per-task series name private tasks, so only the direct loopback scrape gets them (``scope="all"``).
+    """
+
+    def __init__(self, ctx: MonitorContext, *, scope: str = "public") -> None:
+        self._ctx, self._tasks = ctx, scope == "all"
+
+    def collect(self) -> Any:
+        yield from pool_burn_attribution.metric_families(state_router.stored_pool_burn(self._ctx), tasks=self._tasks)
+
+
 def _collect_prometheus_metrics(ctx: MonitorContext) -> tuple[bytes, bytes]:
     """Run the heavy Prometheus collectors once and return ``(public_body, local_body)``."""
     from lu_machinery.api.main import (  # noqa: PLC0415  # break main <-> collector cycle
@@ -320,12 +334,17 @@ def _collect_prometheus_metrics(ctx: MonitorContext) -> tuple[bytes, bytes]:
     )
 
     fleet_git = FleetGitCollector(ctx)
-    local_fleet_git = FleetGitCollector(ctx, scope="all")
+    pool_burn = PoolBurnCollector(ctx)
+    # Collectors with a second, unredacted view for the direct loopback scrape.
+    local_views: dict[Any, Any] = {
+        fleet_git: FleetGitCollector(ctx, scope="all"), pool_burn: PoolBurnCollector(ctx, scope="all"),
+    }
     collectors: list[tuple[Any, bool]] = [
         (CommsCollector(ctx), False),
         (model_stats_router.ModelStatsCollector(ctx), False),
         (PublicTelemetryCollector(ctx), False),
         (subscriptions.PoolPaceCollector(tasks=ctx.roots.batch_state_dir / "tasks"), False),
+        (pool_burn, False),
         (fleet_git, True),
     ]
     if (goatcounter := GoatCounterCollector.from_env()) is not None:
@@ -336,8 +355,8 @@ def _collect_prometheus_metrics(ctx: MonitorContext) -> tuple[bytes, bytes]:
     for collector, indexed in collectors:
         collected = _CollectedMetrics(tuple(collector.collect()), indexed)
         public_reg.register(collected)
-        if collector is fleet_git:
-            collected = _CollectedMetrics(tuple(local_fleet_git.collect()), indexed)
+        if collector in local_views:
+            collected = _CollectedMetrics(tuple(local_views[collector].collect()), indexed)
         local_reg.register(collected)
     return generate_latest(public_reg), generate_latest(local_reg)
 

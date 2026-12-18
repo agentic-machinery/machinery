@@ -543,6 +543,65 @@ function burnPlan(budget) {
     + table(POOL_HEADERS, rows, true) + note;
 }
 
+// Measured burn per pool and the tasks behind it (``measured_burn`` in each routing-budget pool row, #2955).
+const BURN_REASONS = {
+  reading_stale: "reading is stale", reading_unknown: "no reading", no_baseline: "no earlier reading yet",
+  reset_in_window: "refilled during this window",
+};
+const COMPACT_TOKENS = new Intl.NumberFormat("en-US", {notation: "compact", maximumFractionDigits: 1});
+
+function burnText(window, label) {
+  const rate = window?.pp_per_hour;
+  return typeof rate === "number" && Number.isFinite(rate) ? `${label}: ${rate.toFixed(1)} pp/h`
+    : `${label}: unknown${BURN_REASONS[window?.reason] ? ` (${BURN_REASONS[window.reason]})` : ""}`;
+}
+
+function consumerItem(item) {
+  const who = [item.role, item.model, item.lane].filter(Boolean).join(" · ");
+  const used = typeof item.last_hour_tokens === "number"
+    ? `${item.lower_bound ? "at least " : ""}${COMPACT_TOKENS.format(item.last_hour_tokens)} tokens` : "tokens unknown";
+  const share = validPct(item.share_pct) ? `${item.estimated ? "~" : ""}${pct(item.share_pct)}` : "share unknown";
+  return `<li><strong>${escapeHtml(share)}</strong> ${escapeHtml(item.task || "unknown task")}`
+    + ` <span class="muted">${escapeHtml([who, used].filter(Boolean).join(" · "))}</span></li>`;
+}
+
+function consumersHtml(consumers) {
+  if (!consumers) return '<span class="limit-meta">Top consumers: unknown</span>';
+  const top = Array.isArray(consumers.top_consumers) ? consumers.top_consumers : [];
+  const missing = consumers.unmeasured_tasks > 0
+    ? `${consumers.unmeasured_tasks} more task(s) report no usage yet and are not in the shares.` : "";
+  return (top.length ? `<ol class="limit-meta">${top.map(consumerItem).join("")}</ol>`
+    : '<span class="limit-meta">No measured token use in the last hour.</span>')
+    + (missing ? `<span class="limit-meta">${escapeHtml(missing)}</span>` : "");
+}
+
+function renderPoolBurn(budget) {
+  const pools = budget?.pools || {}, staleAfter = budget?.diagnostics?.stale_threshold_s || 900;
+  const measured = Object.entries(POOL_LABELS).filter(([id]) => pools[id]?.measured_burn);
+  const head = '<div class="limits-group" id="pool-burn"><h3>Burn now, and what causes it</h3>';
+  if (!measured.length) {
+    return `${head}<p class="muted">Pool burn is unknown: the Monitor has not measured it yet.</p></div>`;
+  }
+  const items = measured.map(([id, label]) => {
+    const row = pools[id].measured_burn, read = toDate(row.read_at);
+    // The response can be served from a stored copy, so its age comes from the reading's own time.
+    const ageS = read ? Math.max(0, (Date.now() - read.getTime()) / 1000) : null;
+    const known = row.reading_state === "known" && ageS !== null && ageS <= staleAfter && validPct(row.remaining_pct);
+    const burn = known ? row.burn : {"15m": {reason: "reading_stale"}, "1h": {reason: "reading_stale"}};
+    const refill = reportedReset(row.resets_at) ? `refills ${relative(row.resets_at)} (${utc(row.resets_at)})` : "refill time unknown";
+    return `<li class="limit-row${known ? "" : " is-unknown"}">`
+      + `<div class="limit-row-head"><span class="limit-name">${escapeHtml(label)}</span>`
+      + `<span class="limit-kind">${escapeHtml(known ? `${pct(row.remaining_pct)} left` : "left unknown")}</span></div>`
+      + `<div class="limit-facts"><span>${escapeHtml(burnText(burn?.["15m"], "15 min"))}</span>`
+      + `<span>${escapeHtml(burnText(burn?.["1h"], "1 h"))}</span><span>${escapeHtml(refill)}</span></div>`
+      + consumersHtml(row.consumers)
+      + `<span class="limit-meta">${escapeHtml(ageS === null ? "never read" : `read ${plainAge(ageS)}`)}</span></li>`;
+  });
+  return `${head}<p class="limits-scope">pp/h is percentage points of the weekly allowance per hour. Shares are of`
+    + " the pool's measured tokens in the last hour, cached input included; ~ marks an estimate.</p>"
+    + `<ul class="limits-list">${items.join("")}</ul></div>`;
+}
+
 const detailState = {accounts: false, extra: false};
 function renderUsage(subs, budget, logins, aiAccounts = null, receivedAt = Date.now()) {
   if (typeof document === "object" && document && typeof document.getElementById === "function") {
@@ -550,7 +609,7 @@ function renderUsage(subs, budget, logins, aiAccounts = null, receivedAt = Date.
     if (a) detailState.accounts = Boolean(a.open);
     if (e) detailState.extra = Boolean(e.open);
   }
-  const limitsHtml = renderLimitsBlock(aiAccounts, receivedAt);
+  const limitsHtml = renderLimitsBlock(aiAccounts, receivedAt) + renderPoolBurn(budget);
   const api = budget ? table(["API account", "Balance / spend", "Reading", ""], apiRows(budget), true)
     : unknown("API account balances: the routing budget did not answer");
   if (!subs) return limitsHtml + burnPlan(budget) + unknown("subscription account snapshot unavailable") + cursorUsage(budget) + api;

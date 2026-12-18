@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import re
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -12,9 +15,11 @@ import pytest
 import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from prometheus_client import generate_latest
 
-from lu_machinery.api import state_router, subscriptions
+from lu_machinery.api import pool_burn_attribution, state_router, subscriptions
 from lu_machinery.api.monitor_context import fixture_context
+from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.config_layer.loader import ConfigOverrideError
 from lu_machinery.config_layer.schemas import validate_config
 from lu_machinery.fleet import capacity_pick, credit_lane
@@ -1659,3 +1664,282 @@ def test_post_entry_provider_probe_timestamp_not_rejected_by_stale_clock(monkeyp
         assert row["credit"]["state"] == credit_lane.CREDIT_BALANCE_PRESENT, (key, row["credit"])
         assert row["credit"]["allowlist_applies"] is True, (key, row["credit"])
         assert row["credit"]["credit_balance"] == pytest.approx(48252.98)
+
+
+# --- pool burn and its consumers (#2955) --------------------------------------------------------------
+
+_BURN_NOW = datetime(2026, 12, 18, 0, 20, tzinfo=UTC)  # twenty minutes past a UTC midnight
+_THREAD = "019b2f00-1111-7222-8333-444455556666"
+_SECRETS = ("sk-ant-planted-0001", "owner.private@example.com", "planted-lease-id", "kk")
+
+
+def _z(moment: datetime) -> str:
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _meter(used: float, *, minutes: float = 0, reset: datetime | None = None, slot: str = "codex:a") -> dict:
+    at = _z(_BURN_NOW - timedelta(minutes=minutes))
+    return {"provider": slot.split(":")[0], "slot": slot, "window": "weekly", "observed_at": at,
+            "source_observed_at": at, "used_percent": used,
+            "resets_at": _z(reset or _BURN_NOW + timedelta(days=3)), "status": "known", "reason": None}
+
+
+def _burn_budget(used: float | None, *, minutes: float = 1, reset: datetime | None = None) -> dict:
+    """The routing budget's own Codex account rows, as ``quota_history`` reads them."""
+    meter = {"weekly_used_pct": used, "fetched_at": _z(_BURN_NOW - timedelta(minutes=minutes)), "freshness": "fresh",
+             "stale": False, "weekly_resets_at": _z(reset or _BURN_NOW + timedelta(days=3))}
+    return {"pools": {"codex:a": {}, "codex:b": {}, "claude:a": {}, "agy:gemini": {}, "grok": {}},
+            "codex_accounts": {"codex:a": {"codexbar": meter}}}
+
+
+def _burn_run(tasks: Path, name: str, *, started: float, finished: float | None = None, archived: bool = False,
+              **fields) -> Path:
+    """One task record; ``started`` and ``finished`` are minutes before ``_BURN_NOW``."""
+    record = {"schema_version": 2, "task_id": name, "run_nonce": f"n-{name}", "agent": "codex", "model": CURRENT_SOL,
+              "codex_account": "sub", "mode": "workspace-write", "repo": "machinery", "hard_timeout": 28800,
+              "status": "running" if finished is None else "done",
+              "started_at": _z(_BURN_NOW - timedelta(minutes=started)),
+              "finished_at": None if finished is None else _z(_BURN_NOW - timedelta(minutes=finished)), **fields}
+    path = (tasks / "archive" if archived else tasks) / f"{name}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record), encoding="utf-8")
+    return path
+
+
+def _collect_burn(tmp_path: Path, budget: dict | None = None, samples=(), **kwargs) -> dict:
+    tasks = tmp_path / "tasks"
+    tasks.mkdir(exist_ok=True)
+    history = tmp_path / "samples.jsonl"
+    history.write_text("".join(json.dumps(sample) + "\n" for sample in samples), encoding="utf-8")
+    return pool_burn_attribution.collect(
+        budget or _burn_budget(40), tasks, lambda agent, record: state_router._in_flight_pool_key(agent, record, None),
+        now=_BURN_NOW, history_path=history, sessions=kwargs.pop("sessions", pool_burn_attribution.SessionReader()))
+
+
+def _codex_usage(total_in: int, cached: int, out: int, reasoning: int = 0) -> dict:
+    return {"input_tokens": total_in, "cached_input_tokens": cached, "output_tokens": out,
+            "reasoning_output_tokens": reasoning}
+
+
+def _log(tasks: Path, name: str, events: list[dict], *, written: float = 0) -> dict:
+    path = tasks / "logs" / f"{name}.stdout.log"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+    stamp = (_BURN_NOW - timedelta(minutes=written)).timestamp()
+    os.utime(path, (stamp, stamp))
+    return {"log_paths": {"stdout": str(path), "stderr": str(path), "provider": None}}
+
+
+@pytest.mark.parametrize(("budget", "samples", "quarter", "hour"), [
+    # 7 pp/h for an hour; the ten-minute samples never land exactly on either window's edge.
+    (_burn_budget(40, minutes=0), [_meter(33, minutes=60), _meter(38, minutes=20), _meter(39, minutes=10)],
+     (6.0, None), (7.0, None)),
+    (_burn_budget(40, minutes=0), [_meter(40, minutes=62), _meter(40, minutes=12)], (0.0, None), (0.0, None)),
+    # Nothing earlier, or only a reading far outside the window, is not a burn of zero.
+    (_burn_budget(40), [], (None, "no_baseline"), (None, "no_baseline")),
+    (_burn_budget(40), [_meter(10, minutes=600)], (None, "no_baseline"), (None, "no_baseline")),
+    # The pool refilled twelve minutes ago: the fall from 90 to 2 is neither negative burn nor zero.
+    (_burn_budget(4, minutes=0, reset=_BURN_NOW + timedelta(days=7)),
+     [_meter(90, minutes=60), _meter(91, minutes=22), _meter(2, minutes=12, reset=_BURN_NOW + timedelta(days=7))],
+     (10.0, None), (None, "reset_in_window")),
+])
+def test_pool_burn_measures_both_windows_or_says_why_not(tmp_path, budget, samples, quarter, hour) -> None:
+    """Defect class: a missing baseline or a refill inside the window is published as zero or negative burn."""
+    row = _collect_burn(tmp_path, budget, samples)["pools"]["codex:a"]
+    assert (row["burn"]["15m"]["pp_per_hour"], row["burn"]["15m"]["reason"]) == quarter
+    assert (row["burn"]["1h"]["pp_per_hour"], row["burn"]["1h"]["reason"]) == hour
+
+
+def test_stale_or_missing_readings_are_exported_as_unknown_never_zero(tmp_path) -> None:
+    """Defect class: a stale meter, a pool without a reading, or a stored result served late still shows numbers."""
+    def exported(result: dict) -> dict[tuple[str, ...], float]:
+        return {(family.name, *sample.labels.values()): sample.value
+                for family in pool_burn_attribution.metric_families(result, tasks=True) for sample in family.samples}
+
+    samples = [_meter(33, minutes=61), _meter(38, minutes=16)]
+    fresh = _collect_burn(tmp_path, _burn_budget(40), samples)
+    metrics = exported(fresh)
+    assert metrics["monitor_pool_burn_remaining_pct", "codex:a"] == 60
+    assert metrics["monitor_pool_burn_reading_age_seconds", "codex:a"] == 60
+    assert metrics["monitor_pool_burn_pp_per_hour", "codex:a", "1h"] == 7.0
+    for result, pool, state in (
+        (fresh, "codex:b", "unknown"),
+        ({}, "codex:a", "unknown"),
+        (_collect_burn(tmp_path, _burn_budget(40, minutes=20), samples), "codex:a", "stale"),
+        (pool_burn_attribution.aged(fresh, 841), "codex:a", "stale"),
+    ):
+        metrics = exported(result)
+        assert metrics["monitor_pool_burn_reading_state", pool, state] == 1
+        assert metrics["monitor_pool_burn_reading_state", pool, "known"] == 0
+        assert [metrics["monitor_pool_burn_known", pool, window] for window in ("15m", "1h")] == [0, 0]
+        assert ("monitor_pool_burn_remaining_pct", pool) not in metrics
+        assert not any(key[:2] == ("monitor_pool_burn_pp_per_hour", pool) for key in metrics)
+    assert pool_burn_attribution.aged(fresh, 839)["pools"]["codex:a"]["reading_state"] == "known"
+    assert pool_burn_attribution.aged(fresh, 901)["pools"]["codex:a"]["consumers"] is None
+
+
+def test_settled_usage_is_normalized_per_harness_across_midnight(tmp_path) -> None:
+    """Defect class: inclusive cache or reasoning counters counted twice, cache-only use dropped, missing counters
+    read as zero, or a run that began before 00:00 UTC lost from the hour."""
+    tasks = tmp_path / "tasks"
+    _burn_run(tasks, "cached", started=45, finished=5, usage=_codex_usage(1000, 1000, 0))
+    _burn_run(tasks, "codex", started=45, finished=5, usage=_codex_usage(1000, 600, 200, 150))
+    _burn_run(tasks, "absent", started=45, finished=5, usage=None)
+    _burn_run(tasks, "long", started=110, finished=10, usage=_codex_usage(900, 0, 100))
+    _burn_run(tasks, "earlier", started=200, finished=61, usage=_codex_usage(9000, 0, 0))
+    _burn_run(tasks, "claude", agent="claude", claude_account="a", model="claude-opus-5-5", started=30, finished=1,
+              usage={"input_tokens": 10, "cache_creation_input_tokens": 90, "cache_read_input_tokens": 900,
+                     "output_tokens": 50})
+    _burn_run(tasks, "agy", agent="agy", model="gemini-4-neon-high", started=30, finished=1,
+              usage={"input_tokens": 100, "cache_read_tokens": 900, "output_tokens": 30, "thinking_tokens": 20})
+    result = _collect_burn(tmp_path)
+    rows = {row["task_id"]: row for row in result["tasks"]}
+    fields = pool_burn_attribution.TOKEN_FIELDS
+    assert {name: tuple(row[key] for key in fields) for name, row in rows.items()} == {
+        "cached": (1000, 0, 0, 0), "codex": (1000, 400, 200, 150), "absent": (None,) * 4, "long": (900, 900, 100, 0),
+        "claude": (1000, 100, 50, None), "agy": (1000, 100, 50, 20),
+    }
+    assert {name: row["last_hour_tokens"] for name, row in rows.items()} == {
+        "cached": 1000, "codex": 1200, "absent": None, "long": 500, "claude": 1050, "agy": 1050}
+    assert {name for name, row in rows.items() if row["estimated"]} == {"long"}
+    assert (rows["absent"]["usage_state"], rows["absent"]["usage_reason"]) == ("unavailable", "usage_missing")
+    consumers = result["pools"]["codex:a"]["consumers"]
+    assert [(item["task_id"], item["share_pct"]) for item in consumers["top_consumers"]] == [
+        ("codex", 44.4), ("cached", 37.0), ("long", 18.5)]
+    assert (consumers["measured_tasks"], consumers["unmeasured_tasks"]) == (3, 1)
+
+
+def test_an_account_switch_inside_the_hour_charges_each_run_to_its_own_pool(tmp_path) -> None:
+    """Defect class: a task id dispatched again on the other account moves its first run's tokens there."""
+    tasks = tmp_path / "tasks"
+    _burn_run(tasks, "switched", started=50, finished=30, archived=True, run_nonce="first",
+              usage=_codex_usage(700, 0, 0))
+    _burn_run(tasks, "switched", started=25, finished=5, run_nonce="second", codex_account="b-sub",
+              usage=_codex_usage(300, 0, 0))
+    _burn_run(tasks, "api-key", started=25, finished=5, codex_account="api", usage=_codex_usage(5, 0, 0))
+    result = _collect_burn(tmp_path)
+    assert {(row["pool"], row["account"], row["run_nonce"], row["last_hour_tokens"]) for row in result["tasks"]} == {
+        ("codex:a", "a", "first", 700), ("codex:b", "b", "second", 300)}
+
+
+def test_running_tasks_report_incremental_usage_or_say_why_not(monkeypatch, tmp_path) -> None:
+    """Defect class: a long coordinator's whole-run total blamed on the last hour, one Claude message counted once
+    per event, and a harness without live counters shown as using nothing."""
+    tasks, home = tmp_path / "tasks", tmp_path / "codex-home"
+    monkeypatch.setattr(pool_burn_attribution, "codex_account_home", lambda _label: home)
+    rollout = home / "sessions" / "2026" / "12" / "17" / f"rollout-x-{_THREAD}.jsonl"
+    rollout.parent.mkdir(parents=True)
+
+    def counted(minutes: float, usage: dict) -> str:
+        return json.dumps({"type": "event_msg", "timestamp": _z(_BURN_NOW - timedelta(minutes=minutes)),
+                           "payload": {"type": "token_count", "info": {"total_token_usage": usage}}}) + "\n"
+
+    rollout.write_text(counted(300, _codex_usage(1_000_000, 900_000, 5000)) + counted(70, _codex_usage(
+        400_000_000, 390_000_000, 1_000_000)) + counted(2, _codex_usage(460_000_000, 449_000_000, 1_100_000, 40)),
+        encoding="utf-8")
+    _burn_run(tasks, "turn", started=480, orchestrator={"stream": "epic:2955"},
+              **_log(tasks, "turn", [{"type": "thread.started", "thread_id": _THREAD}]))
+
+    def said(identity: str, minutes: float, cached: int) -> dict:
+        return {"type": "assistant", "timestamp": _z(_BURN_NOW - timedelta(minutes=minutes)), "message": {
+            "id": identity, "usage": {"input_tokens": 1, "cache_read_input_tokens": cached, "output_tokens": 3}}}
+
+    _burn_run(tasks, "claude-run", agent="claude", claude_account="a", model="claude-opus-5-5", started=90,
+              parent_stream="epic:2955", review_risk="high", **_log(tasks, "claude-run", [
+                  said("m1", 80, 99), said("m2", 10, 199), said("m2", 10, 199), said("m3", 5, 299)]))
+    step = {"event": "step_update", "step_update": {"conversation_id": "c", "step_index": 1, "usage": {
+        "input_tokens": 100, "cache_read_tokens": 1100, "output_tokens": 0, "thinking_tokens": 0}}}
+    _burn_run(tasks, "agy-run", agent="agy", model="gemini-4-neon-high", started=120, mode="read-only",
+              **_log(tasks, "agy-run", [step, step]))
+    _burn_run(tasks, "grok-run", agent="grok", model="grok-4.7", started=20)
+    _burn_run(tasks, "remote", started=20, log_paths={"stdout": str(tmp_path / "absent.log")})
+    _burn_run(tasks, "dead", started=2000)  # far past its deadline: it died without settling
+    sessions = pool_burn_attribution.SessionReader()
+    result = _collect_burn(tmp_path, sessions=sessions)
+    rows = {row["task_id"]: row for row in result["tasks"]}
+    assert {name: (row["usage_state"], row["usage_reason"], row["last_hour_tokens"], row["estimated"])
+            for name, row in rows.items()} == {
+        "turn": ("incremental", None, 60_100_000, False),
+        "claude-run": ("incremental", None, 500, False),
+        "agy-run": ("incremental", None, 600, True),  # AGY dates nothing, so its total is spread over the run
+        "grok-run": ("unavailable", "reported_only_at_settlement", None, False),
+        "remote": ("unavailable", "session_log_unavailable", None, False),
+    }
+    assert {name: (row["role"], row["lane"]) for name, row in rows.items()} == {
+        "turn": ("coordinator", "epic:2955"), "claude-run": ("reviewer", "epic:2955"), "agy-run": ("reader", None),
+        "grok-run": ("worker", None), "remote": ("worker", None)}
+    assert rows["claude-run"]["lower_bound"] and rows["claude-run"]["output_tokens"] is None
+    assert result["pools"]["grok"]["consumers"]["unmeasured_tasks"] == 1
+
+    # The next pass reads only what was appended; a half-written line waits for the one after.
+    with rollout.open("a", encoding="utf-8") as handle:
+        handle.write(counted(0, _codex_usage(461_000_000, 450_000_000, 1_100_000)) + '{"type": "event_msg", "pa')
+    rows = {row["task_id"]: row for row in _collect_burn(tmp_path, sessions=sessions)["tasks"]}
+    assert rows["turn"]["last_hour_tokens"] == 61_100_000 and rows["claude-run"]["last_hour_tokens"] == 500
+
+
+def _render_pool_burn(budget: dict) -> str:
+    script = r"""
+    const fs = require('fs');
+    globalThis.Machinery = require(process.argv[1]);
+    const html = fs.readFileSync(process.argv[2], 'utf8');
+    const tag = '<script src="/machinery.js"></script>';
+    const after = html.slice(html.indexOf(tag) + tag.length);
+    const body = after.slice(after.indexOf('<script>') + '<script>'.length, after.indexOf('const PANELS = ['));
+    const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+    Date.now = () => Date.parse(input.now);
+    console.log(new Function('Machinery', body + '\nreturn renderUsage;')(globalThis.Machinery)(null, input.budget));
+    """
+    dashboards = machinery_path("api/dashboards")
+    result = subprocess.run(
+        ["node", "-e", script, str(dashboards / "machinery.js"), str(dashboards / "subscriptions.html")],
+        input=json.dumps({"now": _z(_BURN_NOW), "budget": budget}), capture_output=True, text=True, check=True,
+        timeout=30)
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", result.stdout))
+
+
+def test_pool_burn_names_consumers_on_the_page_without_private_detail(tmp_path) -> None:
+    """Defect class: a private task's name, a credential, an API-key label or an address reaches the response, the
+    shared metrics or the page; or the page shows a stale burn as current."""
+    tasks = tmp_path / "tasks"
+    planted = {"options": {"command": _SECRETS[0]}, "initiator": _SECRETS[1], "error": _SECRETS[0],
+               "turn_lease": {"lease_id": _SECRETS[2]}, "provider_session_id": _SECRETS[2]}
+    _burn_run(tasks, "public-run", started=30, finished=1, usage=_codex_usage(900, 800, 100),
+              parent_stream="epic:2955", **planted)
+    _burn_run(tasks, "secret-project-run", started=30, finished=1, usage=_codex_usage(1000, 0, 0),
+              parent_stream="epic:77", data_class="private", **planted)
+    _burn_run(tasks, "unbound-run", started=30, finished=1, usage=_codex_usage(500, 0, 0), repo=None)
+    _burn_run(tasks, "key-run", agent="claude", claude_account="kk", started=30, finished=1, usage={})
+    result = _collect_burn(tmp_path, _burn_budget(40), [_meter(33, minutes=61), _meter(38, minutes=16)])
+    result["pools"]["codex:a"]["note"] = result["pools"][_SECRETS[1]] = {"token": _SECRETS[0]}
+    budget = state_router._public_routing_budget({
+        "diagnostics": {"stale": False, "stale_threshold_s": 900}, "pools": {"codex:a": {}, "codex:b": {}},
+        "pool_burn": result})
+    assert "pool_burn" not in budget  # the internal result names private tasks
+    served = budget["pools"]
+    assert [(item["task"], item["lane"], item["share_pct"]) for item in
+            served["codex:a"]["measured_burn"]["consumers"]["top_consumers"]] == [
+        ("public-run", "epic:2955", 40.0), ("private task", None, 40.0), ("private task", None, 20.0)]
+    page = _render_pool_burn(budget)
+    for shown in ("Codex a 60% left", "15 min: 8.0 pp/h", "1 h: 7.0 pp/h", "refills in", "40% public-run worker",
+                  "Codex b left unknown", "1 h: unknown"):
+        assert shown in page, (shown, page)
+    served["codex:a"]["measured_burn"]["read_at"] = _z(_BURN_NOW - timedelta(minutes=16))
+    stale = _render_pool_burn(budget)
+    assert "Codex a left unknown" in stale and "7.0 pp/h" not in stale
+
+    shared = generate_latest(_Families(pool_burn_attribution.metric_families(result, tasks=False))).decode()
+    local = generate_latest(_Families(pool_burn_attribution.metric_families(result, tasks=True))).decode()
+    assert "public-run" not in shared and 'task="secret-project-run"' in local
+    for text in (json.dumps(served), page, shared, local):
+        assert not any(re.search(rf"(?<![A-Za-z]){re.escape(secret)}(?![A-Za-z])", text) for secret in _SECRETS)
+    for text in (json.dumps(served), page, shared):
+        assert "secret-project" not in text and "unbound-run" not in text and "epic:77" not in text
+
+
+class _Families:
+    def __init__(self, families) -> None:
+        self._families = list(families)
+
+    def collect(self):
+        return self._families
