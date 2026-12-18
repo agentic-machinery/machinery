@@ -1555,10 +1555,14 @@ def test_product_test_step_takes_host_slots_with_the_candidate_launcher(monkeypa
         if str(sandbox) not in command:
             return real_run(cut, argv, **kwargs)
         leases.append(command[:command.index("--") + 1])
-        # The execution supervisor runs outside bubblewrap with its marker outside writable cut.work.
+        # The execution supervisor runs outside bubblewrap over an anonymous status pipe FD, and bwrap isolates /proc.
         c_idx = command.index("-c")
-        assert c_idx < command.index(str(sandbox))
-        assert not Path(command[c_idx + 3]).resolve().is_relative_to(work.resolve())
+        bwrap_idx = command.index(str(sandbox))
+        assert c_idx < bwrap_idx
+        status_fd = int(command[c_idx + 3])
+        assert kwargs.get("pass_fds") == (status_fd,)
+        assert "--unshare-pid" in command[bwrap_idx:]
+        assert "--proc" in command[bwrap_idx:]
         (work / "product-affected.xml").write_text(
             '<testsuites><testsuite><testcase classname="tests.test_slots_user" name="test_ok" '
             'file="tests/test_slots_user.py"/></testsuite></testsuites>')
@@ -6187,14 +6191,14 @@ def test_slot_wait_does_not_eat_into_pytest_execution_timeout(tmp_path: Path, mo
     # 1. Deterministic budget wiring: host LU_TEST_SLOTS_WAIT_S is honored, while pytest keeps its full 1800 s budget
     #    and Cut.run receives outer_timeout = wait_s + exec_timeout + grace (no startup timing dependency).
     monkeypatch.setenv(test_slots.WAIT_ENV, "17")
-    observed: list[tuple[list[str], dict[str, str], float]] = []
+    observed: list[tuple[list[str], dict[str, str], float, tuple[int, ...]]] = []
     real_run = Cut.run
 
     def capture_budgets(self_cut: Cut, argv, **kwargs):
         command = [str(part) for part in argv]
         if str(sandbox) not in command:
             return real_run(self_cut, argv, **kwargs)
-        observed.append((command, dict(kwargs.get("env") or {}), float(kwargs["timeout"])))
+        observed.append((command, dict(kwargs.get("env") or {}), float(kwargs["timeout"]), tuple(kwargs.get("pass_fds") or ())))
         (work / "product-affected.xml").write_text(
             '<testsuite><testcase classname="t" name="test_ok" file="tests/test_slots_user.py"/></testsuite>',
             encoding="utf-8",
@@ -6204,19 +6208,19 @@ def test_slot_wait_does_not_eat_into_pytest_execution_timeout(tmp_path: Path, mo
     monkeypatch.setattr(Cut, "run", capture_budgets)
     assert cut.affected_product_tests(Path(sys.executable), product, work / "candidate.whl").endswith("passed with the candidate")
     assert len(observed) == 1
-    cmd_17, env_17, outer_17 = observed[0]
+    cmd_17, env_17, outer_17, pass_fds_17 = observed[0]
     assert env_17[test_slots.WAIT_ENV] == "17"
     assert outer_17 == 17.0 + 1800.0 + release_cut._EXEC_TIMEOUT_GRACE_S
     c_idx = cmd_17.index("-c")
     assert c_idx < cmd_17.index(str(sandbox))
     assert cmd_17[c_idx + 2] == "1800"
-    assert not Path(cmd_17[c_idx + 3]).resolve().is_relative_to(work.resolve())
+    assert pass_fds_17 == (int(cmd_17[c_idx + 3]),)
 
     # When host LU_TEST_SLOTS_WAIT_S is unset, default 300 s is used while exec_timeout stays 1800 s.
     monkeypatch.delenv(test_slots.WAIT_ENV, raising=False)
     observed.clear()
     assert cut.affected_product_tests(Path(sys.executable), product, work / "candidate.whl").endswith("passed with the candidate")
-    _, env_default, outer_default = observed[0]
+    _, env_default, outer_default, _ = observed[0]
     assert env_default[test_slots.WAIT_ENV] == "300"
     assert outer_default == 300.0 + 1800.0 + release_cut._EXEC_TIMEOUT_GRACE_S
 
@@ -6280,65 +6284,96 @@ def test_slot_wait_does_not_eat_into_pytest_execution_timeout(tmp_path: Path, mo
     assert "command execution timed out after 0.4s" in hang_log
 
 
-def test_exec_sentinel_reader_refuses_symlinks_and_oversized_markers(tmp_path: Path) -> None:
-    """Defect class (F1 security): host reading a sandbox-planted symlink or oversized timeout marker unboundedly."""
-    work = tmp_path / "work"
-    work.mkdir()
-    secret = tmp_path / "outside-secret.json"
-    secret.write_text('{"started": true, "timed_out": true}', encoding="utf-8")
-
-    # 1. Symlink planted inside writable cut.work is refused (never followed) and unlinked without touching target.
-    link = work / ".exec-timeout-link.json"
-    link.symlink_to(secret)
-    assert release_cut._read_and_unlink_exec_sentinel(work, link.name) is None
-    assert not link.exists() and not link.is_symlink()
-    assert secret.is_file()
-
-    # 2. Oversized marker (> _EXEC_SENTINEL_MAX_BYTES) is rejected without loading unbounded content.
-    huge = work / ".exec-timeout-huge.json"
-    huge.write_text('{"started": true, "timed_out": true, "pad": "' + ("x" * 4096) + '"}', encoding="utf-8")
-    assert release_cut._read_and_unlink_exec_sentinel(work, huge.name) is None
-    assert not huge.exists()
-
-    # 3. Valid small marker parses cleanly and is removed.
-    valid = work / ".exec-timeout-ok.json"
-    valid.write_text('{"started": true, "timed_out": true, "timeout_s": 1800}', encoding="utf-8")
-    assert release_cut._read_and_unlink_exec_sentinel(work, valid.name) == {"started": True, "timed_out": True}
-    assert not valid.exists()
-
-
-def test_sandbox_cannot_forge_execution_timeout_marker_or_defer_without_launcher_proof(
+def test_supervisor_pipe_isolated_from_sandbox_and_works_with_readonly_work_parent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defect class (F1 security): sandboxed tests forging a marker in cut.work or missing supervisor state faking deferral."""
-    cut, work, product = _make_affected_test_fixture(tmp_path, monkeypatch)
-    sandbox = _write_passthrough_bwrap(tmp_path, monkeypatch)
-    monkeypatch.setattr(Cut, "_consumer_interpreter", lambda _cut, _python, _product, **_kwargs: Path(sys.executable))
+    """Defect class (F1 security, F6 regression): sandbox writing supervisor state or --work failing under a read-only parent."""
+    # 1. Pipe parser accepts only exact supervisor tokens and rejects forged/empty/partial payloads.
+    for payload, expected in (
+        (b"", None),
+        (b"S\n", {"started": True, "timed_out": False}),
+        (b"S\nT\n", {"started": True, "timed_out": True}),
+        (b"T\n", None),
+        (b"S\nX\n", None),
+    ):
+        r_fd, w_fd = os.pipe()
+        try:
+            if payload:
+                os.write(w_fd, payload)
+            os.close(w_fd)
+            assert release_cut._read_supervisor_pipe(r_fd) == expected
+        finally:
+            os.close(r_fd)
+
+    # 2. F6 regression: writable --work under a read-only (0555) parent succeeds with zero sibling writes, AND
+    #    F1 regression: the sandboxed child does NOT inherit status_fd (close_fds=True) and cannot mask a failing JUnit test.
+    ro_parent = tmp_path / "ro-parent"
+    ro_parent.mkdir()
+    work = ro_parent / "work"
+    work.mkdir()
+    product = work / "product"
+    _init_repo(product)
+    (product / "tests").mkdir()
+    (product / "tests/test_slots_user.py").write_text("from lu_machinery.common import test_slots\n", encoding="utf-8")
+    _git(product, "add", ".")
+    _git(product, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "test")
+    changed = "lu_machinery/common/test_slots.py"
+    monkeypatch.setattr(Cut, "release_targets", lambda *_: ({changed}, {changed: b""}))
+    monkeypatch.setattr(Cut, "refresh_adopt_snapshot", lambda *_: None)
+    _write_passthrough_bwrap(tmp_path, monkeypatch)
+
+    probe_fd_file = work / "seen-fd.txt"
+    fake_python = tmp_path / "fake-python-f1-f6"
+    fake_python.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:3] == ['-I', '-m', 'lu_machinery.common.test_slots']:\n"
+        "    sep = args.index('--')\n"
+        "    os.environ['PROBED_STATUS_FD'] = args[sep + 5]\n"
+        "    os.execvp(args[sep + 1], args[sep + 1:])\n"
+        "if args[:2] == ['-m', 'pytest']:\n"
+        "    status_fd = int(os.environ['PROBED_STATUS_FD'])\n"
+        "    try:\n"
+        "        os.fstat(status_fd)\n"
+        "        leaked = True\n"
+        "    except OSError:\n"
+        "        leaked = False\n"
+        f"    open({str(probe_fd_file)!r}, 'w', encoding='utf-8').write('LEAKED' if leaked else 'CLOSED')\n"
+        "    junit = next(a.split('=', 1)[1] for a in args if a.startswith('--junitxml='))\n"
+        "    with open(junit, 'w', encoding='utf-8') as fh:\n"
+        "        fh.write('<testsuite><testcase classname=\"tests.test_slots_user\" name=\"test_fail\" "
+        "file=\"tests/test_slots_user.py\"><failure message=\"boom\">boom</failure></testcase></testsuite>')\n"
+        "    raise SystemExit(1)\n"
+        "os.execv(sys.executable, [sys.executable, *args])\n",
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o755)
+    cut = Cut(
+        work=work, dry_run=True, machinery_remote="", product_remote="", machinery_repo=REPO,
+        product_repo="example/product", host_python=Path(sys.executable), runtime_python=Path(sys.executable),
+        primary=tmp_path, alert=False, x_agent="agy/test",
+    )
+    cut.baseline = "0.1.21"
+    cut.version = "0.1.22"
+    cut.slot_wait_timeout_s = 5.0
+    cut.product_test_exec_timeout_s = 10.0
+    cut.slot_wait_max_attempts = 1
+    monkeypatch.setattr(Cut, "_consumer_interpreter", lambda _cut, _python, _product, **_kwargs: fake_python)
+
+    ro_parent.chmod(0o555)
+    try:
+        with pytest.raises(CutError, match=r"1 product test node\(s\).*test_fail") as fail_exc:
+            cut.affected_product_tests(fake_python, product, work / "candidate.whl")
+        assert not isinstance(fail_exc.value, CutDeferredError)
+        assert probe_fd_file.read_text(encoding="utf-8") == "CLOSED"
+    finally:
+        ro_parent.chmod(0o755)
+
+    # 3. Outer TimeoutExpired with missing supervisor state and NO launcher wait evidence fails as CutError, not deferred.
+    sandbox = tmp_path / "fake-bin/bwrap"
     real_run = Cut.run
 
-    # 1. Sandboxed test writes a forged timed_out marker inside writable cut.work alongside a failing JUnit test;
-    #    the host reads only its private supervisor directory outside cut.work, so the real failing test is reported.
-    def failing_test_forging_marker(self_cut: Cut, argv, **kwargs):
-        command = [str(part) for part in argv]
-        if str(sandbox) not in command:
-            return real_run(self_cut, argv, **kwargs)
-        c_idx = command.index("-c")
-        sentinel = Path(command[c_idx + 3])
-        assert not sentinel.resolve().is_relative_to(work.resolve())
-        (work / sentinel.name).write_text('{"started": true, "timed_out": true}', encoding="utf-8")
-        (work / "product-affected.xml").write_text(
-            '<testsuite><testcase classname="tests.test_slots_user" name="test_fail" file="tests/test_slots_user.py">'
-            '<failure message="boom">boom</failure></testcase></testsuite>',
-            encoding="utf-8",
-        )
-        return subprocess.CompletedProcess(command, 1, "", "")
-
-    monkeypatch.setattr(Cut, "run", failing_test_forging_marker)
-    with pytest.raises(CutError, match=r"1 product test node\(s\).*test_fail") as fail_exc:
-        cut.affected_product_tests(Path(sys.executable), product, work / "candidate.whl")
-    assert not isinstance(fail_exc.value, CutDeferredError)
-
-    # 2. Outer TimeoutExpired with missing supervisor state and NO launcher wait evidence fails as CutError, not deferred.
     def silent_outer_timeout(self_cut: Cut, argv, **kwargs):
         command = [str(part) for part in argv]
         if str(sandbox) not in command:
@@ -6349,6 +6384,44 @@ def test_sandbox_cannot_forge_execution_timeout_marker_or_defer_without_launcher
     with pytest.raises(CutError, match="execution timeout") as timeout_exc:
         cut.affected_product_tests(Path(sys.executable), product, work / "candidate.whl")
     assert not isinstance(timeout_exc.value, CutDeferredError)
+
+
+def test_real_bwrap_hides_outer_supervisor_pid_and_reports_failing_junit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (F1 security): real bubblewrap exposing outer supervisor PIDs via procfs."""
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        pytest.skip("bubblewrap is not installed")
+    probe = subprocess.run(
+        [bwrap, "--unshare-pid", "--proc", "/proc", "--ro-bind", "/", "/", "--", "/bin/true"],
+        capture_output=True, text=True, check=False, timeout=15,
+    )
+    if probe.returncode != 0:
+        pytest.skip(f"bubblewrap namespace unavailable in this environment: {probe.stderr.strip()}")
+
+    cut, work, product = _make_affected_test_fixture(tmp_path, monkeypatch)
+    outer_pid = os.getpid()
+    junit = work / "product-affected.xml"
+    child_script = (
+        "import os, pathlib, sys; "
+        f"assert not pathlib.Path('/proc/{outer_pid}').exists(), 'outer host PID visible in sandbox /proc'; "
+        "pids = [int(p.name) for p in pathlib.Path('/proc').iterdir() if p.name.isdigit()]; "
+        "assert os.getpid() in pids and len(pids) <= 4, f'unexpected host PIDs in /proc: {pids}'; "
+        f"pathlib.Path({str(junit)!r}).write_text("
+        "'<testsuite><testcase classname=\"tests.test_slots_user\" name=\"test_fail\" "
+        "file=\"tests/test_slots_user.py\"><failure message=\"boom\">boom</failure></testcase></testsuite>'); "
+        "raise SystemExit(1)"
+    )
+    result = cut._sandboxed(
+        [sys.executable, "-c", child_script],
+        cwd=product,
+        env=cut.scratch_env(LU_TEST_SLOTS="off"),
+        timeout=30,
+        slots=(1, Path(sys.executable)),
+    )
+    assert result.returncode == 1
+    assert "test_fail" in junit.read_text(encoding="utf-8")
 
 
 def test_slot_wait_exhaustion_reports_deferred_holders_preserves_queue_output_and_applies_bounded_backoff(

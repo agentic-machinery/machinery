@@ -59,7 +59,6 @@ from lu_machinery.common.repo_root import (
     PRODUCT_ROOT_ENV,
     product_tree_path,
 )
-from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
 
 # The post-release PR's title. A range holding only these PRs is unchanged.
 BUMP_TITLE = "chore(release): record {released} and start {next}"
@@ -77,7 +76,7 @@ SLOT_WAIT_MAX_ATTEMPTS = 3
 SLOT_WAIT_BACKOFF_BASE_S = 15.0
 SLOT_WAIT_BACKOFF_CAP_S = 60.0
 _EXEC_TIMEOUT_GRACE_S = 60
-_EXEC_SENTINEL_MAX_BYTES = 1024
+_SUPERVISOR_PIPE_MAX_BYTES = 64
 _SLOT_QUEUE_OUTPUT_LIMIT = 4096
 _SLOT_ENV_PASSTHROUGH = (
     test_slots.ENABLE_ENV,
@@ -148,27 +147,27 @@ _RUN_ADOPTION_SNAPSHOT = textwrap.dedent("""\
         raise SystemExit("ADOPTION_SNAPSHOT_MODULE: expected a module from the product checkout")
     runpy.run_module(name, run_name="__main__", alter_sys=True)
     """)
-# Runs inside the sandbox AFTER test_slots acquires slots, so queue wait never consumes the execution timeout.
+# Runs outside bubblewrap AFTER test_slots acquires slots, reporting start/timeout over an anonymous
+# pipe FD closed in the sandbox child (close_fds=True) so queue wait never consumes execution timeout
+# and sandboxed product tests cannot observe or forge the supervisor status channel.
 _RUN_TIMED_COMMAND = textwrap.dedent("""\
-    import json
     import os
     import signal
     import subprocess
     import sys
 
     timeout_s = float(sys.argv[1])
-    sentinel = sys.argv[2]
+    status_fd = int(sys.argv[2])
     command = sys.argv[3:]
-    with open(sentinel, "w", encoding="utf-8") as handle:
-        json.dump({"started": True, "timed_out": False, "timeout_s": timeout_s}, handle)
-        handle.flush()
-    proc = subprocess.Popen(command)
+    os.write(status_fd, b"S\\n")
+    proc = subprocess.Popen(command, close_fds=True)
     try:
-        raise SystemExit(proc.wait(timeout=timeout_s))
+        code = proc.wait(timeout=timeout_s)
+        os.close(status_fd)
+        raise SystemExit(code)
     except subprocess.TimeoutExpired:
-        with open(sentinel, "w", encoding="utf-8") as handle:
-            json.dump({"started": True, "timed_out": True, "timeout_s": timeout_s}, handle)
-            handle.flush()
+        os.write(status_fd, b"T\\n")
+        os.close(status_fd)
         print(f"release-cut: command execution timed out after {timeout_s:g}s", file=sys.stderr, flush=True)
         proc.kill()
         if os.environ.get("_LU_RELEASE_CUT_KILL_PGRP") == "1":
@@ -295,55 +294,28 @@ def _slot_backoff_delay(attempt: int, *, base_s: float, cap_s: float) -> float:
     return float(min(cap_s, base_s * (2 ** max(0, attempt - 1))))
 
 
-def _read_and_unlink_exec_sentinel(work_dir: Path, sentinel_name: str) -> dict[str, bool] | None:
-    """Safely read and remove a bounded timeout marker under ``work_dir`` without following links."""
-    try:
-        dir_fd = os.open(work_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    except OSError:
-        return None
-    raw: bytes | None = None
-    try:
-        fd: int | None = None
+def _read_supervisor_pipe(read_fd: int) -> dict[str, bool] | None:
+    """Drain and parse the bounded anonymous status pipe written by ``_RUN_TIMED_COMMAND``."""
+    os.set_blocking(read_fd, False)
+    chunks: list[bytes] = []
+    total = 0
+    while total < _SUPERVISOR_PIPE_MAX_BYTES:
         try:
-            fd = safe_open_below(dir_fd, sentinel_name, os.O_RDONLY)
-        except (FileNotFoundError, UnsafeEntryError, OSError):
-            fd = None
-        if fd is not None:
-            try:
-                chunks: list[bytes] = []
-                total = 0
-                exceeded = False
-                while True:
-                    chunk = os.read(fd, _EXEC_SENTINEL_MAX_BYTES + 1 - total)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > _EXEC_SENTINEL_MAX_BYTES:
-                        exceeded = True
-                        break
-                    chunks.append(chunk)
-                raw = None if exceeded else b"".join(chunks)
-            except OSError:
-                raw = None
-            finally:
-                os.close(fd)
-        with suppress(OSError):
-            os.unlink(sentinel_name, dir_fd=dir_fd)
-    finally:
-        os.close(dir_fd)
-    if raw is None:
-        return None
-    try:
-        parsed = json_depth.loads(raw.decode("utf-8"), max_depth=4)
-    except (UnicodeDecodeError, ValueError):
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    started = parsed.get("started")
-    timed_out = parsed.get("timed_out")
-    if type(started) is not bool or type(timed_out) is not bool:
-        return None
-    return {"started": started, "timed_out": timed_out}
+            chunk = os.read(read_fd, _SUPERVISOR_PIPE_MAX_BYTES - total)
+        except BlockingIOError:
+            break
+        except OSError:
+            return None
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    tokens = b"".join(chunks).splitlines()
+    if tokens == [b"S"]:
+        return {"started": True, "timed_out": False}
+    if tokens == [b"S", b"T"]:
+        return {"started": True, "timed_out": True}
+    return None
 
 
 def _resolve_slot_wait_timeout(
@@ -2308,6 +2280,7 @@ class Cut:
     def run(
         self, argv: Sequence[str | Path], *, cwd: Path | None = None, env: Mapping[str, str] | None = None,
         timeout: int | float = 1800, check: bool = True, stdin: bytes | None = None, kill_group: bool = False,
+        pass_fds: tuple[int, ...] = (),
     ) -> subprocess.CompletedProcess[str]:
         command = [str(part) for part in argv]
         child_env = dict(env) if env is not None else self.env()
@@ -2319,7 +2292,7 @@ class Cut:
                 with subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                     command, cwd=cwd or self.work, env=child_env, start_new_session=True,
                     stdin=subprocess.PIPE if stdin is not None else None,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=pass_fds,
                 ) as child:
                     try:
                         raw_out, raw_err = child.communicate(input=stdin, timeout=timeout)
@@ -3351,16 +3324,17 @@ class Cut:
         bwrap = shutil.which("bwrap")
         if bwrap is None:
             raise CutError("product runtime sandbox requires bubblewrap")
-        boundary: list[str | Path] = [Path(bwrap).absolute(), "--die-with-parent", "--unshare-net"]
+        boundary: list[str | Path] = [Path(bwrap).absolute(), "--die-with-parent", "--unshare-net", "--unshare-pid"]
         with os.scandir("/") as entries:
             for entry in sorted(entries, key=lambda entry: entry.name):
-                if entry.name in {"dev", "tmp"}:
+                if entry.name in {"dev", "proc", "tmp"}:
                     continue
                 if entry.is_symlink():
                     boundary += ["--symlink", os.readlink(entry.path), entry.path]
                 else:
                     boundary += ["--ro-bind", entry.path, entry.path]
         boundary += [
+            "--proc", "/proc",
             "--dev", "/dev", "--remount-ro", "/dev", "--perms", "0700", "--tmpfs", "/dev/shm",
             "--perms", "0700", "--tmpfs", "/tmp", "--bind", self.work, self.work,
         ]
@@ -3397,33 +3371,31 @@ class Cut:
         outer_timeout = max(1.0, wait_s + exec_timeout_s + _EXEC_TIMEOUT_GRACE_S)
         wait_started = time.monotonic()
         queue_chunks: list[str] = []
-        work_resolved = self.work.resolve()
 
-        # Run the execution-timeout supervisor outside bubblewrap with its marker in a host-private (0700)
-        # directory outside self.work, so sandboxed product tests have no write access to outcome markers.
-        with tempfile.TemporaryDirectory(prefix="lu-release-cut-exec-", dir=self.work.parent) as supervisor_tmp:
-            supervisor_dir = Path(supervisor_tmp)
-            if supervisor_dir.resolve().is_relative_to(work_resolved):
-                raise CutError("execution supervisor directory must stay outside cut.work")
-
-            for attempt in range(1, max_attempts + 1):
-                sentinel_name = f".exec-timeout-{secrets.token_hex(6)}.json"
-                sentinel = supervisor_dir / sentinel_name
+        # Run the execution-timeout supervisor outside bubblewrap and report start/timeout over an anonymous
+        # pipe FD closed in the sandbox child (close_fds=True): zero filesystem markers, zero parent-dir writes.
+        for attempt in range(1, max_attempts + 1):
+            read_fd, write_fd = os.pipe()
+            write_closed = False
+            try:
                 command: list[str | Path] = [
                     *lease,
-                    slot_python, "-I", "-c", _RUN_TIMED_COMMAND, f"{exec_timeout_s:g}", sentinel,
+                    slot_python, "-I", "-c", _RUN_TIMED_COMMAND, f"{exec_timeout_s:g}", str(write_fd),
                     *boundary, "--", *argv,
                 ]
                 try:
                     result = self.run(
-                        command, cwd=cwd, env=slot_env, timeout=outer_timeout, check=False, kill_group=True,
+                        command, cwd=cwd, env=slot_env, timeout=outer_timeout, check=False,
+                        kill_group=True, pass_fds=(write_fd,),
                     )
                 except subprocess.TimeoutExpired as exc:
+                    os.close(write_fd)
+                    write_closed = True
+                    state = _read_supervisor_pipe(read_fd)
                     stderr_text = _decode_output(exc.stderr)
                     captured = (_decode_output(exc.stdout) + stderr_text).strip()
                     if captured:
                         queue_chunks.append(captured)
-                    state = _read_and_unlink_exec_sentinel(supervisor_dir, sentinel_name)
                     if state is None and _launcher_confirmed_slot_wait(stderr_text):
                         deferred = _build_slot_deferred_result(
                             step=self.step,
@@ -3442,60 +3414,68 @@ class Cut:
                             deferred=deferred,
                         ) from exc
                     raise
+                os.close(write_fd)
+                write_closed = True
+                state = _read_supervisor_pipe(read_fd)
+            finally:
+                if not write_closed:
+                    with suppress(OSError):
+                        os.close(write_fd)
+                with suppress(OSError):
+                    os.close(read_fd)
 
-                state = _read_and_unlink_exec_sentinel(supervisor_dir, sentinel_name)
-                if state is not None and state.get("timed_out") is True:
-                    # Exception constructor only; reports post-acquisition execution timeout without spawning a process.
-                    raise subprocess.TimeoutExpired(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-                        cmd=[str(part) for part in command],
-                        timeout=exec_timeout_s,
-                        output=result.stdout,
-                        stderr=result.stderr,
+            if state is not None and state.get("timed_out") is True:
+                # Exception constructor only; reports post-acquisition execution timeout without spawning a process.
+                raise subprocess.TimeoutExpired(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                    cmd=[str(part) for part in command],
+                    timeout=exec_timeout_s,
+                    output=result.stdout,
+                    stderr=result.stderr,
+                )
+            if result.returncode == test_slots.EXIT_REFUSED and state is None:
+                refusal_reason = _parse_slot_refusal(result.stderr)
+                captured = (result.stdout + result.stderr).strip()
+                if captured:
+                    queue_chunks.append(captured)
+                # Only a typed wait_timeout refusal is retryable queue contention; pool/config errors fail fast.
+                if refusal_reason != "wait_timeout":
+                    label = refusal_reason or "unreadable_refusal"
+                    raise CutError(f"{self.step}: test_slots refused ({label}); see cut.log")
+                deferred = _build_slot_deferred_result(
+                    step=self.step,
+                    reason="wait_timeout",
+                    attempts=attempt,
+                    slot_wait_timeout_s=wait_s,
+                    total_waited_s=round(time.monotonic() - wait_started, 3),
+                    status=test_slots.status(environ=slot_env),
+                    queue_output="\n".join(queue_chunks)[-_SLOT_QUEUE_OUTPUT_LIMIT:],
+                )
+                if attempt < max_attempts:
+                    delay = _slot_backoff_delay(
+                        attempt, base_s=self.slot_wait_backoff_base_s, cap_s=self.slot_wait_backoff_cap_s,
                     )
-                if result.returncode == test_slots.EXIT_REFUSED and state is None:
-                    refusal_reason = _parse_slot_refusal(result.stderr)
-                    captured = (result.stdout + result.stderr).strip()
-                    if captured:
-                        queue_chunks.append(captured)
-                    # Only a typed wait_timeout refusal is retryable queue contention; pool/config errors fail fast.
-                    if refusal_reason != "wait_timeout":
-                        label = refusal_reason or "unreadable_refusal"
-                        raise CutError(f"{self.step}: test_slots refused ({label}); see cut.log")
-                    deferred = _build_slot_deferred_result(
-                        step=self.step,
-                        reason="wait_timeout",
-                        attempts=attempt,
-                        slot_wait_timeout_s=wait_s,
-                        total_waited_s=round(time.monotonic() - wait_started, 3),
-                        status=test_slots.status(environ=slot_env),
-                        queue_output="\n".join(queue_chunks)[-_SLOT_QUEUE_OUTPUT_LIMIT:],
+                    self.say(
+                        f"{self.step}: slot acquisition deferred on attempt {attempt}/{max_attempts} "
+                        f"(wait_timeout; blocking holder(s): {deferred.holder_summary()}); retrying in {delay:g}s"
                     )
-                    if attempt < max_attempts:
-                        delay = _slot_backoff_delay(
-                            attempt, base_s=self.slot_wait_backoff_base_s, cap_s=self.slot_wait_backoff_cap_s,
+                    self._append_cut_log(
+                        "release-cut slot-wait retry: "
+                        + json.dumps(
+                            {"attempt": attempt, "max_attempts": max_attempts, "backoff_s": delay, **deferred.to_dict()},
+                            sort_keys=True,
                         )
-                        self.say(
-                            f"{self.step}: slot acquisition deferred on attempt {attempt}/{max_attempts} "
-                            f"(wait_timeout; blocking holder(s): {deferred.holder_summary()}); retrying in {delay:g}s"
-                        )
-                        self._append_cut_log(
-                            "release-cut slot-wait retry: "
-                            + json.dumps(
-                                {"attempt": attempt, "max_attempts": max_attempts, "backoff_s": delay, **deferred.to_dict()},
-                                sort_keys=True,
-                            )
-                        )
-                        if delay > 0:
-                            self._sleep(delay)
-                        continue
-                    self._record_slot_deferred(deferred)
-                    raise CutDeferredError(
-                        f"{self.step} deferred after {attempt}/{max_attempts} slot-wait attempt(s) "
-                        f"({deferred.total_waited_s:g}s waited, wait_timeout); "
-                        f"blocking holder(s): {deferred.holder_summary()}; see cut.log",
-                        deferred=deferred,
                     )
-                return result
+                    if delay > 0:
+                        self._sleep(delay)
+                    continue
+                self._record_slot_deferred(deferred)
+                raise CutDeferredError(
+                    f"{self.step} deferred after {attempt}/{max_attempts} slot-wait attempt(s) "
+                    f"({deferred.total_waited_s:g}s waited, wait_timeout); "
+                    f"blocking holder(s): {deferred.holder_summary()}; see cut.log",
+                    deferred=deferred,
+                )
+            return result
         raise AssertionError("unreachable")  # pragma: no cover
 
     def consumer_collection(
