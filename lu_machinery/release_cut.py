@@ -3399,11 +3399,10 @@ class Cut:
         queue_chunks: list[str] = []
         work_resolved = self.work.resolve()
 
-        # Run the execution-timeout supervisor outside bubblewrap with its marker in a host-private directory
-        # outside self.work, so sandboxed product tests have no write access to outcome markers.
+        # Run the execution-timeout supervisor outside bubblewrap with its marker in a host-private (0700)
+        # directory outside self.work, so sandboxed product tests have no write access to outcome markers.
         with tempfile.TemporaryDirectory(prefix="lu-release-cut-exec-", dir=self.work.parent) as supervisor_tmp:
             supervisor_dir = Path(supervisor_tmp)
-            os.chmod(supervisor_dir, 0o700)
             if supervisor_dir.resolve().is_relative_to(work_resolved):
                 raise CutError("execution supervisor directory must stay outside cut.work")
 
