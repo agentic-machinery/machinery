@@ -58,7 +58,8 @@ Before each round and after each wait, drain the inbox for a
 3. **Ask for admission, then dispatch** read-only at the exact pushed head:
 
    ```bash
-   "$PY" -I -m lu_machinery.review.record_cf_verdict budget-check --repository "$REPOSITORY" --pr "$PR"
+   "$PY" -I -m lu_machinery.review.record_cf_verdict budget-check --repository "$REPOSITORY" --pr "$PR" \
+     --review-profile "$REVIEW_PROFILE"
    # FLEET_REPO_KEY is the target's key in fleet_repos.yaml.
    "$PY" -m lu_machinery.dispatch dispatch \
      --agent "$REVIEW_AGENT" --model "$REVIEW_MODEL" --effort high "${REVIEW_ACCOUNT_FLAGS[@]}" \
@@ -68,6 +69,7 @@ Before each round and after each wait, drain the inbox for a
      --review-mode cross_family --require-review-verdict
    ```
 
+   Use the same profile for the query and dispatch. Stop as soon as the required approvals converge.
    Exit 0 admits the round. On `REVIEW_OUTCOME_REQUIRED`, record the missing outcomes (step 5) and ask again; any
    other refusal stops the loop. Dispatch refuses a head with a failed required check,
    unless you posted its [infrastructure evidence](../../../../docs/runbooks/ci-gate.md) first. It prints the

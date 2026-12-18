@@ -81,8 +81,11 @@ fields. List findings in column order.
 
 ## 4. Convergence
 
-- **Three charged rounds per PR** at every tier with a review (`review_budget_policy.yaml` holds repository
-  overrides). A dispatch with the PR or review settings reserves a round at its head; a recognized verdict or any
+- **Three charged rounds per PR by default.** `review_budget_policy.yaml` holds repository-wide overrides.
+  Learn Ukrainian allows up to **six charged rounds** for `--review-profile ukrainian` when the pinned PR
+  diff proves learner content and the scope permits Ukrainian review. Code, infra, missing or unverified
+  profiles keep three. All profiles share the PR's charged heads. Stop once the required reviews approve.
+  A dispatch with the PR or review settings reserves a round at its head. A recognized verdict or any
   completed nonempty reply charges it, and an attempt that settles with neither releases it. A dispatch typed only
   by `--review-author-model` charges nothing.
 - **Not charged:** a clean base merge; one repair round per lineage for a CI fix or conflict resolution after
@@ -96,7 +99,8 @@ fields. List findings in column order.
   [ask the CTO](../../full-send/SKILL.md#ask-the-cto-and-wait-for-the-answer), with the finding, both diff
   sizes and the smallest fix inside scope.
 - **At the cap** with an open blocker, blocking uncertainty or unmet criterion, send `claude-cto` the ledger,
-  rounds used, full head SHA and each blocker with its owner. The CTO may add one round on that PR, from the
+  rounds used, full head SHA and each blocker with its owner. No grant, including an earlier one, can raise
+  the six-round content ceiling. For other budgets the CTO may add one round on that PR, from the
   CTO session; repeating the command returns the same receipt:
 
   ```bash

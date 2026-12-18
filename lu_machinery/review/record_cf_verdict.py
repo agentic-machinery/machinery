@@ -213,6 +213,10 @@ NATIVE_NON_REVIEWER_FAMILIES = frozenset({"xai", "moonshot"})
 # A target repository's own policy may declare up to five.
 DEFAULT_REVIEW_ROUNDS = 3
 MAX_DECLARED_REVIEW_ROUNDS = 5
+# Version 1 readers reject new YAML keys and scalar caps above five. Keep this
+# profile override separate from the repository-wide settings they consume.
+LEARN_UKRAINIAN = "learn-ukrainian/learn-ukrainian.github.io"
+CONTENT_REVIEW_ROUNDS = 6
 # A target repository whose own review policy sets another automatic budget declares it here (#12584).
 REVIEW_BUDGET_POLICY = machinery_path("config/review_budget_policy.yaml")
 _PACKAGED_REVIEW_BUDGET_POLICY = REVIEW_BUDGET_POLICY
@@ -2254,6 +2258,10 @@ def _critical_review(task: Mapping[str, Any], facts: BranchReviewFacts) -> bool:
     return profile == "security" or risk == "critical" or is_security_sensitive_change(facts.changed_paths)
 
 
+def _requires_code_profile(facts: BranchReviewFacts) -> bool:
+    return bool(facts.subject_seats or facts.subject_families or is_security_sensitive_change(facts.changed_paths))
+
+
 def _require_qualified_reviewer(
     facts: BranchReviewFacts, *, task: dict[str, Any], model: str, family: str, review_mode: str = "cross_family",
     low_tier: bool = False,
@@ -2286,7 +2294,7 @@ def _require_qualified_reviewer(
     if not candidates:
         raise RecordError(f"reviewer not qualified: {agent}/{model} is not a catalog review candidate")
     if profile == "ukrainian":
-        if facts.subject_seats or facts.subject_families or is_security_sensitive_change(facts.changed_paths):
+        if _requires_code_profile(facts):
             raise RecordError("reviewer not qualified: protected scope needs a code-profile review")
         return
     inputs = facts.resolver_inputs(
@@ -3004,6 +3012,24 @@ def repository_review_rounds(repository: str, policy: Path | None = None) -> int
     return budgets.get(_budget_key(repository, repos), default_rounds)
 
 
+def _pr_review_rounds(repository: str, sha: str, facts: BranchReviewFacts, profile: object) -> int:
+    """Only an explicit Ukrainian review of proven product content gets the higher cap."""
+    standard = repository_review_rounds(repository)
+    if (repository != LEARN_UKRAINIAN or not isinstance(profile, str) or profile.strip().casefold() != "ukrainian"
+            or facts.repository != repository or facts.head_sha != sha or not facts.changed_paths
+            or _requires_code_profile(facts)
+            or integration_sweep._repository_ukrainian_quorum_applies(repository) is not True):
+        return standard
+    # The seat gate conservatively requires Ukrainian seats on missing evidence.
+    # That fallback cannot prove eligibility for extra rounds.
+    try:
+        if integration_sweep.changes_learner_content(facts.changed_paths, repository=repository):
+            return CONTENT_REVIEW_ROUNDS
+    except DeployPathsError:
+        pass
+    return standard
+
+
 def _pr_files_and_tier(
     adapter: GitHubAdapter, repository: str, number: int,
 ) -> tuple[list[dict[str, Any]] | None, ReviewTier | None]:
@@ -3587,17 +3613,17 @@ def budget_admission(
     review_root: Path,
     fetch: bool = True,
     pr_view: Mapping[str, Any] | None = None,
-    charging: Callable[[], _Charging] | None = None,
+    report_usage: bool = False,
     recording_run: tuple[str, str] | None = None,
     recording_seat: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """The round decision for a verdict at ``sha``, shared by the recorder and ``budget-check``.
 
     It writes nothing; ``fetch=False`` also leaves the default-branch ref as it is.
-    ``charging`` is the caller's own :func:`_charging` read, when it reports it too.
+    ``report_usage`` includes the count from the same ledger and effective cap as admission.
     ``recording_seat`` is the recorded reviewer's family and review profile, None at dispatch.
     """
-    rounds = charging or cache(partial(
+    rounds = cache(partial(
         _charging,
         pr_view=pr_view,
         task_root=task_root,
@@ -3615,6 +3641,9 @@ def budget_admission(
         extension = read_extension(comments, login, repository=repository, pr=number)
     except ValueError as exc:
         raise RecordError(str(exc)) from None
+    if budget == CONTENT_REVIEW_ROUNDS:
+        # Still validate historical grants, but never apply or advertise a seventh round.
+        extension = None
     if extension is not None:
         budget += extension.additional_rounds
     recovery = None
@@ -3673,6 +3702,23 @@ def budget_admission(
         receipt["review_round_extension"] = extension.receipt()
     if recovery is not None:
         receipt["provider_crash_recovery"] = recovery
+    if report_usage:
+        history = rounds()
+        uncharged = history.exemption
+        exempt_key = (uncharged["task"], uncharged["started"]) if uncharged is not None else None
+        heads = {marker["sha"] for _, marker in _trusted_markers(comments, login)
+                 if (marker["task"], marker["started"]) != exempt_key}
+        unrecorded = {head: tasks for head, tasks in history.rounds.items() if head not in heads}
+        reviewed = heads | set(unrecorded)
+        used = len(reviewed - {sha})
+        receipt.update(
+            budget=budget, rounds_used=used,
+            final_round=used + 1 >= budget or "repair_round" in receipt or "budget_exemption" in receipt,
+            reviewed_heads=len(reviewed), head_already_reviewed=sha in heads,
+            unrecorded_rounds=[{"head": head, "tasks": tasks} for head, tasks in sorted(unrecorded.items())],
+        )
+        if uncharged is not None:
+            receipt["uncharged_capability_failure"] = uncharged
     return receipt
 
 
@@ -5430,7 +5476,7 @@ def record(
         if review_mode == "red_team":
             require_no_outside_rejection(comments, sha)
             require_no_outside_review_in_flight(task_root, repository, sha)
-        budget = repository_review_rounds(repository)
+        budget = _pr_review_rounds(repository, sha, facts, task.get("review_profile"))
         budget_receipt = budget_admission(
             repository=repository,
             number=number,
@@ -5442,6 +5488,7 @@ def record(
             task_root=task_root,
             review_root=review_root,
             pr_view=pr,
+            report_usage=repository == LEARN_UKRAINIAN,
             recording_run=(task_id, task["run_nonce"]) if isinstance(task.get("run_nonce"), str) else None,
             recording_seat=(family, "ukrainian" if ukrainian else "code"),
         )
@@ -5696,7 +5743,8 @@ def record(
 
 
 def budget_check(
-    repository: str, number: int, *, task_root: Path | None = None, head: str | None = None
+    repository: str, number: int, *, task_root: Path | None = None, head: str | None = None,
+    review_profile: str | None = None, review_mode: str | None = None,
 ) -> dict[str, Any]:
     """The recorder's round decision for a verdict at the PR's current head, before any review runs.
 
@@ -5721,28 +5769,22 @@ def budget_check(
         raise RecordError(f"PR #{number} head is {sha[:12]}, not the review head {head[:12]}")
     review_root = _review_repository_root(repository, root)
     adapter = GitHubAdapter(review_root)
+    # Match the dispatcher's authorship check. Only previously admitted red-team
+    # history may survive the second enumeration of the same pinned branch.
+    history = (
+        admitted_unknown_history(repository=repository, branch=branch, head_sha=sha,
+                                 task_root=task_root, repo_root=review_root)
+        if (review_mode or "").strip().casefold() == "red_team" else ()
+    )
     # Verify the head and default-branch ref before reading the budget.
-    pr_review_facts(repository, number, head_sha=sha, task_root=task_root, repo_root=review_root, fetch=False,
-                    github_repository=github.active)
-    budget = repository_review_rounds(repository)
+    facts = pr_review_facts(repository, number, head_sha=sha, task_root=task_root, repo_root=review_root, fetch=False,
+                            github_repository=github.active, unknown_history=history)
+    budget = _pr_review_rounds(repository, sha, facts, review_profile)
     login = adapter.identity()
     try:
         comments = adapter.comments(github.active, number)
     except SweepError as exc:
         raise RecordError(f"comment lookup failed: {exc}") from exc
-    charging = cache(
-        partial(
-            _charging,
-            pr_view=pr,
-            task_root=task_root,
-            repository=repository,
-            number=number,
-            branch=branch,
-            comments=comments,
-            login=login,
-            sha=sha,
-        )
-    )
     receipt = budget_admission(
         repository=repository,
         number=number,
@@ -5754,39 +5796,13 @@ def budget_check(
         task_root=task_root,
         review_root=review_root,
         fetch=False,
-        charging=charging,
+        pr_view=pr,
+        report_usage=True,
     )
     _require_prior_outcomes(
         task_root, repository=repository, number=number, head=sha, comments=comments, login=login,
     )
-    uncharged = charging().exemption
-    exempt_key = (uncharged["task"], uncharged["started"]) if uncharged is not None else None
-    # The uncharged capability failure's own verdict reviews no head (#12717).
-    heads = {marker["sha"] for _, marker in _trusted_markers(comments, login)
-             if (marker["task"], marker["started"]) != exempt_key}
-    already = sha in heads
-    unrecorded = {head: tasks for head, tasks in charging().rounds.items() if head not in heads}
-    extension = receipt.get("review_round_extension")
-    if extension is not None:
-        budget += extension["additional_rounds"]
-    result = {
-        "pr": number,
-        "head": sha,
-        "admitted": True,
-        "reviewed_heads": len(heads | set(unrecorded)),
-        "unrecorded_rounds": [{"head": head, "tasks": tasks} for head, tasks in sorted(unrecorded.items())],
-        "budget": budget,
-        "head_already_reviewed": already,
-        **receipt,
-    }
-    if uncharged is not None:
-        result["uncharged_capability_failure"] = uncharged
-    # The round this head opens or already holds (release_cut and briefs read these).
-    result["rounds_used"] = len((heads | set(unrecorded)) - {sha})
-    result["final_round"] = (
-        result["rounds_used"] + 1 >= budget or "repair_round" in receipt or "budget_exemption" in receipt
-    )
-    return result
+    return {"pr": number, "head": sha, "admitted": True, **receipt}
 
 
 def _open_pr_number(repository: str, branch: str) -> int | None:
@@ -5814,16 +5830,17 @@ def _open_pr_number(repository: str, branch: str) -> int | None:
 
 
 def dispatch_budget_check(
-    repository: str, *, number: int | None, branch: str | None, head: str, task_root: Path
+    repository: str, *, number: int | None, branch: str | None, head: str, task_root: Path,
+    review_profile: str | None = None, review_mode: str | None = None,
 ) -> dict[str, Any] | None:
     """Refuse a review dispatch at ``head`` once its PR's charged or reserved heads reach the budget.
 
     The dispatcher's own task records name each run's PR or review branch and its head
     (``review_lineage.dispatched_rounds``). A dispatch that names only one of PR and branch has
-    the other read from GitHub first, so runs recorded under either count; with no review run of
-    the repository on record, no round has been spent and nothing more is read. A head that
-    already charged or reserved opens no round. Defer to :func:`budget_check` when a prior
-    head has an outcome requirement or charged heads reach the default or repository cap.
+    the other read from GitHub first, so runs recorded under either count. A head already
+    charged or reserved opens no round. Product PRs use :func:`budget_check` for all profiles.
+    Other repositories defer to it when a prior head has an outcome requirement or charged
+    heads reach the default or repository cap.
     A branch with no open PR uses the repository's standard budget.
     """
     from lu_machinery.api import model_stats_rows
@@ -5834,10 +5851,20 @@ def dispatch_budget_check(
         provider_crash_recovery,
     )
 
+    # Product reviews share a single PR ledger across profiles. Published
+    # verdicts can outlive local dispatch records, so consult both even on
+    # the first local dispatch and on an already reserved head.
+    product = repository.lower() == LEARN_UKRAINIAN
+    if product:
+        if number is None and branch is not None:
+            number = _open_pr_number(repository, branch)
+        if number is not None:
+            return budget_check(repository, number, task_root=task_root, head=head,
+                                review_profile=review_profile, review_mode=review_mode)
     with task_archive_lock(task_root):
         records = _budget_review_records(task_root, repository)
         pr_view = None
-        if records and number is None and branch is not None:
+        if records and number is None and branch is not None and not product:
             number = _open_pr_number(_review_github(repository).active, branch)
         elif records and number is not None and branch is None:
             pr_view = _pr(_review_github(repository).active, "", number)
@@ -5900,15 +5927,19 @@ def budget_check_main(argv: list[str], *, head: str | None = None) -> int:
     )
     parser.add_argument("--repository", required=True, help="GitHub owner/name of the PR")
     parser.add_argument("--pr", type=int, required=True, help="Open PR number")
+    parser.add_argument("--review-profile", help="Review profile (code, infra or ukrainian). Unknown uses the ordinary cap.")
     args = parser.parse_args(argv)
     from lu_machinery.fleet_comms import peer_relay
 
+    profile = (args.review_profile or "").strip().casefold()
+    if profile not in ("code", "infra", "ukrainian"):
+        profile = None
     try:
         if peer_relay.placed_review():
             return peer_relay.print_review_call("review-budget", {
-                "repo": args.repository, "pr": args.pr, "head": peer_relay.placed_head(),
+                "repo": args.repository, "pr": args.pr, "head": peer_relay.placed_head(), "profile": profile,
             })
-        result = budget_check(args.repository, args.pr, head=head)
+        result = budget_check(args.repository, args.pr, head=head, review_profile=profile)
     except (RecordError, SweepError, ValueError) as exc:
         print(json.dumps({"pr": args.pr, "admitted": False, "refusal": str(exc)}, sort_keys=True))
         return 1

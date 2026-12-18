@@ -84,7 +84,7 @@ _REVIEW_FIELDS = {
     "review-dispatch": _REVIEW_TARGET | _REVIEW_POLICY | {
         "agent", "model", "effort", "review_task", "dry_run", "hard_timeout", "silence_timeout", *_ACCOUNT_FLAGS,
     },
-    "review-budget": _REVIEW_TARGET,
+    "review-budget": _REVIEW_TARGET | {"profile"},
     "review-wait": frozenset({"review_task", "review_nonce", "timeout"}),
     "review-record": frozenset({"review_task", "pr"}),
     "review-finding": frozenset({"review_task", "pr", "finding", "label"}),
@@ -186,7 +186,8 @@ def _validate_review_fields(request: Mapping[str, Any]) -> None:
             if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,255}", value):
                 raise Refused("relay_request_invalid")
     for key, values in (
-        ("profile", ("code", "infra")), ("domain", ("code", "infra")),
+        ("profile", ("code", "infra", "ukrainian") if verb == "review-budget" else ("code", "infra")),
+        ("domain", ("code", "infra")),
         ("risk", ("low", "medium", "high", "critical")),
     ):
         if key in request and request[key] not in values:
@@ -478,7 +479,10 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
                 _resolve_local_dispatch(request, record, repo, repository, number, head, digest)
             return _dispatch_review(request, record, body, repo, number, head, branch)
         if verb == "review-budget":
-            return recorder.budget_check_main(["--repository", repository, "--pr", str(number)], head=head)
+            args = ["--repository", repository, "--pr", str(number)]
+            if "profile" in request:
+                args.append(f"--review-profile={request['profile']}")
+            return recorder.budget_check_main(args, head=head)
         if child is None:
             raise Refused("relay_review_child_not_owned")
         args = [f"--task-id={child['task_id']}", f"--pr={number}"]
