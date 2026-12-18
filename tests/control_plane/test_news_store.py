@@ -362,3 +362,106 @@ def test_invalid_inputs_refuse_before_connecting(monkeypatch, capsys, argv, expe
     assert code == 2
     assert out == ""
     assert expected in err
+
+
+def test_ingest_fleet_briefs_from_eggbot_and_dot_is_idempotent_and_enforces_untrusted_rules(
+    news_pg_dsn, tmp_path, capsys
+):
+    """Defect class: eggbot/Dot Fleet Comms news briefs fail ingestion, duplicate rows on retry, or admit unsafe links/senders."""
+    from lu_machinery.control_plane import driver_tracker
+
+    payload = {
+        "messages": [
+            {
+                "message_id": "msg_eggbot_1",
+                "sender": "eggbot",
+                "created_at": "2026-12-18T08:00:00Z",
+                "body": json.dumps(
+                    {
+                        "items": [
+                            {
+                                "event_key": "CVE-2026-7711",
+                                "title": "OpenSSL \x1b[31mdrift\x1b[0m \u202eadvisory",
+                                "link": "https://osv.example/CVE-2026-7711",
+                                "extra_links": ["https://ubuntu.example/USN-7711-1"],
+                                "topic": "security",
+                                "projects": ["machinery"],
+                                "urgency": "urgent",
+                                "summary": "TLS drift detected in eggbot daily check.\x00",
+                                "disposition": "issue:machinery#2631",
+                                "judged_by": "eggbot",
+                            },
+                            {
+                                "event_key": "BAD-URL-1",
+                                "title": "Unsafe link must be rejected",
+                                "link": "javascript:alert(1)",
+                                "topic": "security",
+                                "projects": ["fleet"],
+                            },
+                        ]
+                    }
+                ),
+            },
+            {
+                "message_id": "msg_dot_1",
+                "sender": "dot-mail-bridge",
+                "created_at": "2026-12-18T09:15:00Z",
+                "body": (
+                    "Dot daily drift brief\n"
+                    "- [URGENT] GHSA-ab12-cd34-ef56 Python wheel fix — https://advisories.example/ghsa-ab12\n"
+                    "- [Gemini model release](https://ai.example/gemini-notes): New context window details\n"
+                    "- Unlinked chatter with javascript:alert(2) only\n"
+                ),
+            },
+            {
+                "message_id": "msg_unknown_sender",
+                "sender": "random-worker",
+                "created_at": "2026-12-18T09:30:00Z",
+                "body": "- https://example.test/ignored-sender",
+            },
+        ]
+    }
+    brief_file = tmp_path / "fleet_briefs.json"
+    brief_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    # Dry-run validates without mutating Postgres.
+    dry = _run_cli(capsys, "ingest", "--input", str(brief_file), "--dry-run")
+    assert dry["schema"] == news_store.NEWS_INGEST_SCHEMA_VERSION
+    assert dry["dry_run"] is True
+    assert dry["untrusted_external_data"] is True
+    assert len(dry["items"]) == 3
+    assert len(dry["skipped"]) == 3
+    assert _run_cli(capsys, "list", "--json")["total"] == 0
+
+    # Real ingest via lu-driver-state news subcommand inserts 3 sanitized rows and skips 3 unsafe/unsupported entries.
+    assert driver_tracker.main(["news", "ingest", "--input", str(brief_file)]) == 0
+    out, err = capsys.readouterr()
+    assert err == ""
+    first = json.loads(out)
+    assert first["created"] == 3
+    assert first["updated"] == 0
+    assert first["judged"] == 1
+    assert first["untrusted_external_data"] is True
+    assert {s["reason"] for s in first["skipped"]} == {"missing_safe_url", "unsupported_sender"}
+
+    by_key = {item["event_key"]: item for item in first["items"]}
+    assert by_key["CVE-2026-7711"]["title"] == "OpenSSL drift advisory"
+    assert by_key["CVE-2026-7711"]["summary"] == "TLS drift detected in eggbot daily check."
+    assert by_key["CVE-2026-7711"]["disposition"] == "issue:machinery#2631"
+    assert by_key["CVE-2026-7711"]["judged_by"] == "eggbot"
+    assert by_key["CVE-2026-7711"]["untrusted_external_data"] is True
+    assert by_key["GHSA-AB12-CD34-EF56"]["urgency"] == "urgent"
+    assert by_key["GHSA-AB12-CD34-EF56"]["source"] == "dot-mail-bridge"
+
+    # Re-ingesting the exact same Fleet Comms payload is idempotent (zero new rows, identical IDs).
+    second = _run_cli(capsys, "ingest", "--input", str(brief_file))
+    assert second["created"] == 0
+    assert second["updated"] == 3
+    assert [i["id"] for i in second["items"]] == [i["id"] for i in first["items"]]
+
+    assert driver_tracker.main(["news", "list", "--json"]) == 0
+    listed_out, listed_err = capsys.readouterr()
+    assert listed_err == ""
+    listed = json.loads(listed_out)
+    assert listed["total"] == 3
+    assert all(entry["untrusted_external_data"] is True for entry in listed["entries"])

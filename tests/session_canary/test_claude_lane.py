@@ -272,3 +272,42 @@ def test_native_compact_requires_model_even_when_startup_omits_it(launch):
             _issue(launch)
     launch.payload["model"] = {"id": "claude-opus-5-5"}
     assert lane.score(lane._seat(None), _issue(launch), FACTS)[0] == 0
+
+
+def test_compact_recall_writes_dedicated_type_and_falls_back_cleanly_for_legacy_cli(launch, tmp_path, monkeypatch):
+    """Defect class: compact recall writes uncategorized human notes or crashes on older CLI wrappers lacking compact_recall."""
+    lane.mint(lane._seat(None), FACTS)
+    event = _issue(launch)
+    lines = launch.journal.read_text().splitlines()
+    assert len(lines) == 1
+    assert "--type compact_recall" in lines[0]
+    assert f"--source-key claude-compact:{event}:opened" in lines[0]
+    body = json.loads(lines[0].split("--body ")[1])
+    assert body["telemetry_kind"] == "compact_recall"
+    assert body["event"] == event
+
+    # Simulate an older wrapper/DB rejecting compact_recall: must fall back to --type note while keeping telemetry_kind and source_key.
+    legacy_log = tmp_path / "legacy-journal"
+    legacy_cli = tmp_path / "legacy-tracker"
+    legacy_cli.write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do\n'
+        '  if [ "$arg" = "compact_recall" ]; then\n'
+        '    echo "error: argument --type: invalid choice: \'compact_recall\'" >&2\n'
+        "    exit 2\n"
+        "  fi\n"
+        "done\n"
+        'printf "%s %s\\n" "$LU_INBOX_WORKER" "$*" >> "$LEGACY_JOURNAL"\n'
+        "echo 456\n",
+        encoding="utf-8",
+    )
+    legacy_cli.chmod(0o700)
+    monkeypatch.setenv("LEGACY_JOURNAL", str(legacy_log))
+    monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(legacy_cli))
+    rc, _ = lane.score(lane._seat(None), event, FACTS)
+    assert rc == 0
+    legacy_lines = legacy_log.read_text().splitlines()
+    assert len(legacy_lines) == 1
+    assert "--type note" in legacy_lines[0]
+    assert f"--source-key claude-compact:{event}:result" in legacy_lines[0]
+    assert json.loads(legacy_lines[0].split("--body ")[1])["telemetry_kind"] == "compact_recall"

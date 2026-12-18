@@ -91,7 +91,9 @@ JOURNAL_TYPES: tuple[str, ...] = (
     "escalation",
     "correction",
     "note",
+    "compact_recall",
 )
+COMPACT_RECALL_TYPE = "compact_recall"
 _JOURNAL_TYPE_CANONICAL: dict[str, str] = {name: name for name in JOURNAL_TYPES}
 _SINCE_WINDOWS: dict[str, timedelta] = {
     "24h": timedelta(hours=24),
@@ -152,6 +154,25 @@ def _parse_rfc3339(value: str) -> datetime | None:
         return parsed.astimezone(UTC)
     except (ValueError, OverflowError):
         return None
+
+
+def _parse_bool_flag(raw: str | None) -> tuple[bool, bool]:
+    if raw is None:
+        return True, False
+    if raw in {"true", "1"}:
+        return True, True
+    if raw in {"false", "0"}:
+        return True, False
+    return False, False
+
+
+def _is_compact_recall_entry(entry: dict[str, Any]) -> bool:
+    if entry.get("type") == COMPACT_RECALL_TYPE:
+        return True
+    source_key = entry.get("source_key")
+    if isinstance(source_key, str) and source_key.startswith("claude-compact:"):
+        return True
+    return entry.get("type") == "note" and entry.get("headline") == "Claude compact recall"
 
 
 def _parse_bounded_int(
@@ -413,6 +434,7 @@ def get_journal(
     after_id: str | None = Query(default=None),
     limit: str | None = Query(default=None),
     offset: str | None = Query(default=None),
+    include_telemetry: str | None = Query(default=None),
     view: str | None = None,
 ) -> JSONResponse:
     """Read newest-first project journal entries via the configured driver-state CLI."""
@@ -420,7 +442,7 @@ def get_journal(
     if refusal is not None:
         return refusal
 
-    for param_name in ("project", "type", "since", "after_id", "limit", "offset", "view"):
+    for param_name in ("project", "type", "since", "after_id", "limit", "offset", "include_telemetry", "view"):
         if len(request.query_params.getlist(param_name)) > 1:
             return JSONResponse(
                 status_code=422,
@@ -480,13 +502,20 @@ def get_journal(
     ok_offset, parsed_offset = _parse_bounded_int(offset, default=0, minimum=0, maximum=_MAX_OFFSET)
     if not ok_offset or parsed_offset is None:
         return JSONResponse(status_code=422, content={"detail": "invalid_offset"}, headers=_NO_STORE_HEADERS)
+    ok_telemetry, parsed_include_telemetry = _parse_bool_flag(include_telemetry)
+    if not ok_telemetry:
+        return JSONResponse(
+            status_code=422, content={"detail": "invalid_include_telemetry"}, headers=_NO_STORE_HEADERS
+        )
 
-    filters = {
+    filters: dict[str, Any] = {
         "project": canonical_project,
         "type": canonical_type,
         "since": since_filter,
         "after_id": parsed_after_id,
     }
+    if parsed_include_telemetry:
+        filters["include_telemetry"] = True
 
     def respond(availability: str) -> JSONResponse:
         return _journal_response(_journal_payload(
@@ -512,6 +541,7 @@ def get_journal(
             canonical_type,
             since_filter,
             parsed_limit,
+            parsed_include_telemetry,
             tuple((p["key"], p["label"], p["private"]) for p in projects),
         )
         now_mono = state_helpers._ttl_clock()
@@ -531,6 +561,8 @@ def get_journal(
         cmd.extend(["--since", since_cli_arg])
     if parsed_after_id is not None:
         cmd.extend(["--after-id", str(parsed_after_id)])
+    if parsed_include_telemetry:
+        cmd.append("--include-telemetry")
 
     try:
         completed = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
@@ -555,6 +587,17 @@ def get_journal(
         return respond("invalid_payload")
 
     total, latest_id, entries = parsed_payload
+    if not parsed_include_telemetry and canonical_type != COMPACT_RECALL_TYPE:
+        # Defense-in-depth: hide compact-recall telemetry rows even if an older CLI returned them.
+        filtered_entries = [entry for entry in entries if not _is_compact_recall_entry(entry)]
+        if len(filtered_entries) != len(entries):
+            dropped = len(entries) - len(filtered_entries)
+            entries = filtered_entries
+            total = max(len(entries), total - dropped)
+            if not entries and total == 0:
+                latest_id = None
+            elif entries and (latest_id is None or all(entry["id"] != latest_id for entry in entries)):
+                latest_id = max(entry["id"] for entry in entries)
     payload = _journal_payload(
         availability="available",
         observed_at=observed_at,

@@ -10,7 +10,6 @@
 <style>
   main { width: min(100%, 1140px); margin-inline: auto; }
   main, main [id] { scroll-margin-top: var(--sticky-offset, 96px); }
-  header.unstuck { position: static; }
   .source-ages { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--muted); margin: 4px 0 8px; }
   .project-triage { display: grid; grid-template-columns: minmax(5.5em, auto) minmax(0, 1fr); gap: 4px 10px; margin: 2px 0; font-size: 13px; }
   .project-triage dt { color: var(--muted); font-weight: 600; }
@@ -43,7 +42,7 @@
 </head>
 <body>
 <a class="skip" href="#main">Skip to main content</a>
-<header>
+<header class="machinery-topbar" data-machinery-topbar>
   <div class="header-top">
     <div class="title">
       <h1>Projects</h1>

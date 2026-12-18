@@ -23,6 +23,7 @@ from lu_machinery.api.journal_router import (
     _MAX_OFFSET,
     _NO_STORE_HEADERS,
     _SINCE_WINDOWS,
+    DRIVER_STATE_CLI_ENV,
     _is_non_negative_int,
     _is_positive_int,
     _is_utf8_str,
@@ -33,6 +34,9 @@ from lu_machinery.api.journal_router import (
     _reject_json_constant,
     _validate_safe_url,
 )
+from lu_machinery.api.journal_router import (
+    _resolve_cli as _resolve_driver_state_cli,
+)
 from lu_machinery.api.panel_values import isoformat_z as _isoformat_z
 from lu_machinery.api.runtime_router import local_body_read_refusal_response
 from lu_machinery.common import json_depth
@@ -41,6 +45,7 @@ from lu_machinery.control_plane import news_store
 router = APIRouter()
 RESPONSE_SCHEMA_VERSION = news_store.NEWS_SCHEMA_VERSION
 NEWS_STORE_CLI_ENV = "LU_NEWS_STORE_CLI"
+DRIVER_STATE_DSN_ENV = "LU_DRIVER_STATE_DSN"
 NEWS_CLI_TIMEOUT_S = 10.0
 NEWS_FRESHNESS_BOUND_S = 60.0
 _TOPIC_CANONICAL = {name: name for name in news_store.NEWS_TOPICS}
@@ -112,11 +117,7 @@ def _validate_entry(raw: Any) -> dict[str, Any] | None:
     }
 
 
-def _parse_cli_payload(stdout: str) -> tuple[int, int | None, list[dict[str, Any]]] | None:
-    try:
-        parsed = json_depth.loads(stdout, max_depth=_JSON_MAX_DEPTH, parse_constant=_reject_json_constant)
-    except (json.JSONDecodeError, ValueError, RecursionError, TypeError):
-        return None
+def _parse_news_dict(parsed: Any) -> tuple[int, int | None, list[dict[str, Any]]] | None:
     if not isinstance(parsed, dict) or parsed.get("schema") != RESPONSE_SCHEMA_VERSION:
         return None
     total, latest_id, raw_entries = parsed.get("total"), parsed.get("latest_id"), parsed.get("entries")
@@ -133,6 +134,14 @@ def _parse_cli_payload(stdout: str) -> tuple[int, int | None, list[dict[str, Any
             return None
         entries.append(validated)
     return total, latest_id, entries
+
+
+def _parse_cli_payload(stdout: str) -> tuple[int, int | None, list[dict[str, Any]]] | None:
+    try:
+        parsed = json_depth.loads(stdout, max_depth=_JSON_MAX_DEPTH, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError, RecursionError, TypeError):
+        return None
+    return _parse_news_dict(parsed)
 
 
 def _issue_repo_allowed(disposition: str, allowed_repos: frozenset[str]) -> bool:
@@ -230,15 +239,18 @@ def get_news(
 
     now = datetime.now(UTC)
     observed_at = _isoformat_z(now)
+    since_dt: datetime | None
     if since is None or since in _SINCE_WINDOWS:
         since_filter = since or _DEFAULT_SINCE
-        since_arg: str | None = _isoformat_z(now - _SINCE_WINDOWS[since_filter])
+        since_dt = now - _SINCE_WINDOWS[since_filter]
+        since_arg: str | None = _isoformat_z(since_dt)
     elif since == "all":
-        since_filter, since_arg = "all", None
+        since_filter, since_arg, since_dt = "all", None, None
     else:
         parsed_since = _parse_rfc3339(since)
         if parsed_since is None:
             return JSONResponse(status_code=422, content={"detail": "invalid_since"}, headers=_NO_STORE_HEADERS)
+        since_dt = parsed_since
         since_filter = _isoformat_z(parsed_since)
         since_arg = since_filter
 
@@ -258,10 +270,46 @@ def get_news(
             allowed_issue_repos=allowed_issue_repos,
         )
 
+    cmd_prefix: list[str] | None = None
+    explicit_news_env = os.environ.get(NEWS_STORE_CLI_ENV)
     cli = _resolve_news_cli()
-    if cli is None:
+    if explicit_news_env is not None:
+        if cli is None:
+            return unavailable("cli_unavailable")
+        cmd_prefix = [cli]
+    elif cli is not None:
+        cmd_prefix = [cli]
+    elif os.environ.get(DRIVER_STATE_CLI_ENV) is not None:
+        driver_cli = _resolve_driver_state_cli()
+        if driver_cli is None:
+            return unavailable("cli_unavailable")
+        cmd_prefix = [driver_cli, "news"]
+    elif (os.environ.get(DRIVER_STATE_DSN_ENV) or "").strip():
+        status, direct_payload = news_store.list_news_from_env(
+            project=canonical_project,
+            topic=canonical_topic,
+            urgency=canonical_urgency,
+            since=since_dt,
+            limit=parsed_limit,
+            offset=parsed_offset,
+            visible_projects=list(visible) if visible is not None else None,
+            visible_issue_repos=sorted(allowed_issue_repos) if visible is not None else None,
+        )
+        if status != "available":
+            return unavailable(status)
+        parsed_payload = _parse_news_dict(direct_payload)
+        if parsed_payload is None:
+            return unavailable("invalid_payload")
+        total, latest_id, entries = parsed_payload
+        return _news_response(
+            availability="available", observed_at=observed_at, total=total, latest_id=latest_id, limit=parsed_limit,
+            offset=parsed_offset, filters=filters, projects=projects, entries=entries, monitor=monitor, visible=visible,
+            allowed_issue_repos=allowed_issue_repos,
+        )
+    else:
         return unavailable("cli_unavailable")
-    cmd = [cli, "list", "--json", "--limit", str(parsed_limit), "--offset", str(parsed_offset)]
+
+    cmd = [*cmd_prefix, "list", "--json", "--limit", str(parsed_limit), "--offset", str(parsed_offset)]
     for flag, val in (("--project", canonical_project), ("--topic", canonical_topic), ("--urgency", canonical_urgency), ("--since", since_arg)):
         if val is not None:
             cmd.extend([flag, val])

@@ -30,8 +30,128 @@
     if (typeof label !== "string" || !label) return label ?? null;
     return Object.hasOwn(GEMINI_POOL_LABELS, label) ? GEMINI_POOL_LABELS[label] : label;
   }
-  // The page navigation is rendered by the server from the page contracts (main.py), so it is
-  // in the HTML before this script runs.
+  // Shared top navigation bar definition: rendered identically across all 14 Monitor pages.
+  // Server-rendered __MACHINERY_NAV__ remains as no-JS fallback inside #machinery-nav.
+  const TOPBAR_GROUPS = Object.freeze([
+    Object.freeze({
+      key: "brief",
+      label: "Brief",
+      pages: Object.freeze([
+        Object.freeze({url: "/machinery", label: "Brief", file: "index.html", aliases: Object.freeze(["/", "/index", "/index.html"])}),
+        Object.freeze({url: "/journal", label: "Journal", file: "journal.html"}),
+        Object.freeze({url: "/news", label: "News", file: "news.html"}),
+        Object.freeze({url: "/retros", label: "Retros", file: "retros.html"}),
+      ]),
+    }),
+    Object.freeze({
+      key: "projects",
+      label: "Projects",
+      pages: Object.freeze([
+        Object.freeze({url: "/projects", label: "Projects", file: "projects.html"}),
+        Object.freeze({url: "/pull-requests", label: "Pull requests", file: "pull-requests.html"}),
+      ]),
+    }),
+    Object.freeze({
+      key: "budget",
+      label: "Budget",
+      pages: Object.freeze([
+        Object.freeze({url: "/subscriptions", label: "Budget", file: "subscriptions.html"}),
+        Object.freeze({url: "/ai-accounts", label: "AI Accounts", file: "ai-accounts.html"}),
+        Object.freeze({url: "/routing", label: "Routing", file: "routing.html"}),
+        Object.freeze({url: "/model-stats", label: "Model statistics", file: "model-stats.html"}),
+      ]),
+    }),
+    Object.freeze({
+      key: "health",
+      label: "Health",
+      pages: Object.freeze([
+        Object.freeze({url: "/telemetry", label: "Health", file: "telemetry.html"}),
+        Object.freeze({url: "/fleet", label: "Fleet", file: "fleet.html"}),
+        Object.freeze({url: "/comms", label: "Comms", file: "comms.html"}),
+        Object.freeze({url: "/releases", label: "Releases", file: "releases.html"}),
+      ]),
+    }),
+  ]);
+
+  function normalizeTopBarPath(pathname) {
+    if (typeof pathname !== "string" || !pathname) return null;
+    const raw = pathname.split(/[?#]/, 1)[0];
+    const trimmed = raw.length > 1 ? raw.replace(/\/+$/, "") : raw;
+    const withoutHtml = trimmed.endsWith(".html") ? trimmed.slice(0, -5) : trimmed;
+    for (const group of TOPBAR_GROUPS) {
+      for (const page of group.pages) {
+        const aliases = Array.isArray(page.aliases) ? page.aliases : [];
+        if (
+          trimmed === page.url
+          || withoutHtml === page.url
+          || trimmed === `/${page.file}`
+          || aliases.includes(trimmed)
+          || aliases.includes(withoutHtml)
+        ) {
+          return page.url;
+        }
+      }
+    }
+    return null;
+  }
+
+  function renderTopBarNav(pathname, extraProductHtml = "") {
+    const activeUrl = normalizeTopBarPath(pathname);
+    const groupsHtml = TOPBAR_GROUPS.map(group => {
+      const groupActive = activeUrl !== null && group.pages.some(page => page.url === activeUrl);
+      const links = group.pages.map((page, index) => {
+        const isCurrent = page.url === activeUrl;
+        const classes = [];
+        if (index === 0) classes.push("nav-lead");
+        if (index === 0 && groupActive && !isCurrent) classes.push("in-group");
+        const attrs = [];
+        if (classes.length) attrs.push(`class="${classes.join(" ")}"`);
+        if (isCurrent) attrs.push('aria-current="page"');
+        const attrStr = attrs.length ? ` ${attrs.join(" ")}` : "";
+        const sr = isCurrent ? '<span class="visually-hidden"> (current page)</span>' : "";
+        return `<a href="${escapeHtml(page.url)}"${attrStr}>${escapeHtml(page.label)}${sr}</a>`;
+      }).join("");
+      const groupClass = groupActive ? "nav-row nav-topbar-group is-active-group" : "nav-row nav-topbar-group";
+      return `<span class="${groupClass}" data-nav-group="${escapeHtml(group.key)}">${links}</span>`;
+    }).join("");
+    return extraProductHtml ? `${groupsHtml}${extraProductHtml}` : groupsHtml;
+  }
+
+  function mountTopBar(doc = typeof document === "object" ? document : null, pathname = null) {
+    if (!doc || typeof doc.getElementById !== "function") return null;
+    const header = typeof doc.querySelector === "function"
+      ? (doc.querySelector("header[data-machinery-topbar]") || doc.querySelector("header"))
+      : null;
+    if (header) {
+      if (header.classList && typeof header.classList.add === "function") header.classList.add("machinery-topbar");
+      if (typeof header.setAttribute === "function") {
+        header.setAttribute("data-machinery-topbar", "");
+        header.setAttribute("data-topbar-mounted", "true");
+      }
+    }
+    const nav = doc.getElementById("machinery-nav");
+    if (!nav) return header;
+    let preservedProduct = "";
+    if (typeof nav.querySelectorAll === "function") {
+      const productLinks = [...nav.querySelectorAll("a.product")];
+      if (productLinks.length) {
+        preservedProduct = `<span class="nav-row nav-topbar-group nav-product-group">${
+          productLinks.map(el => el.outerHTML || "").join("")
+        }</span>`;
+      }
+    }
+    const currentPath = typeof pathname === "string"
+      ? pathname
+      : (typeof location === "object" && location && typeof location.pathname === "string" ? location.pathname : "");
+    nav.innerHTML = renderTopBarNav(currentPath, preservedProduct);
+    if (typeof nav.querySelector === "function") {
+      const active = nav.querySelector('a[aria-current="page"]');
+      if (active && typeof active.scrollIntoView === "function") {
+        try { active.scrollIntoView({inline: "nearest", block: "nearest"}); } catch {}
+      }
+    }
+    return header;
+  }
 
   function escapeHtml(value) {
     return String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
@@ -534,6 +654,7 @@
   }
 
   function initChrome(preference) {
+    mountTopBar();
     mountTheme(preference);
     loadVersion();
     const external = typeof document === "object" && Boolean(document.body?.hasAttribute?.("data-monitor-home"));
@@ -1537,6 +1658,10 @@
     escapeHtml,
     safeHttpUrl,
     safeOwnerWaitHref,
+    TOPBAR_GROUPS,
+    normalizeTopBarPath,
+    renderTopBarNav,
+    mountTopBar,
     renderVersion,
     loadVersion,
     ownerWaitReading,

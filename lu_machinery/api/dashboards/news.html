@@ -10,16 +10,25 @@
 </head>
 <body>
 <a class="skip" href="#main">Skip to main content</a>
-<header>
+<header class="machinery-topbar" data-machinery-topbar>
   <div class="header-top">
-    <div class="title"><h1>News</h1><p class="purpose">Security advisories and project news from external feeds, one row per event.</p></div>
+    <div class="title">
+      <h1>News</h1>
+      <p class="purpose">Security advisories and project news from external feeds, one row per event.</p>
+    </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
       <div id="theme-toggle"></div>
-      <div class="refresh"><span class="muted" id="last-refresh">Loading…</span><button type="button" class="retry" id="refresh-retry" hidden aria-label="Retry refresh">Retry</button></div>
+      <div class="refresh">
+        <span class="muted" id="last-refresh">Loading…</span>
+        <button type="button" class="retry" id="refresh-retry" hidden aria-label="Retry refresh">Retry</button>
+      </div>
     </div>
   </div>
-  <div class="header-nav"><nav class="pages" id="machinery-nav" aria-label="Pages">__MACHINERY_NAV__</nav><div class="chips" id="chips"></div></div>
+  <div class="header-nav">
+    <nav class="pages" id="machinery-nav" aria-label="Pages">__MACHINERY_NAV__</nav>
+    <div class="chips" id="chips"></div>
+  </div>
 </header>
 <main id="main" tabindex="-1">
   <section class="wide" id="news">
