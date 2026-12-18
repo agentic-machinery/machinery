@@ -1388,17 +1388,20 @@ def render_coordinator_shifts(section: Mapping[str, Any]) -> list[str]:
     tok_totals = totals.get("tokens") or {}
     out_totals = totals.get("output") or {}
 
-    lines = [
-        "",
+    header = (
         f"Coordinator shifts ({day} UTC, {window.get('since')} to {window.get('until')}, "
-        f"key={section.get('delivery_idempotency_key')}):",
+        f"key={section.get('delivery_idempotency_key')}):"
+    )
+    receipt_summary = ", ".join(f"{state}={states.get(state, 0)}" for state in RECEIPT_STATES)
+    denom_line = (
         f"Denominator: {denom.get('total_shifts')} shifts ({denom.get('recorded_shifts')} recorded, "
         f"expected streams covered={denom.get('expected_streams_covered')}/{denom.get('expected_streams_total')}, "
-        f"complete={denom.get('complete')}); "
-        + ", ".join(f"{state}={states.get(state, 0)}" for state in RECEIPT_STATES)
-        + f"; child workers excluded={denom.get('child_workers_excluded')}, "
+        f"complete={denom.get('complete')}); {receipt_summary}; "
+        f"child workers excluded={denom.get('child_workers_excluded')}, "
         f"duplicates collapsed={denom.get('duplicate_receipts_collapsed')}, "
-        f"unreadable={denom.get('unreadable_task_records')}.",
+        f"unreadable={denom.get('unreadable_task_records')}."
+    )
+    totals_line = (
         "Coordinator totals: "
         f"input={_fmt_agg_int(tok_totals['input_tokens'])}, "
         f"uncached={_fmt_agg_int(tok_totals['uncached_input_tokens'])}, "
@@ -1409,9 +1412,9 @@ def render_coordinator_shifts(section: Mapping[str, Any]) -> list[str]:
         f"review_rounds={_fmt_rounds(out_totals['review_rounds_to_approval'])}, "
         f"owner_corrections={_fmt_agg_int(out_totals['owner_corrections'])}, "
         f"missed_reports={_fmt_agg_int(out_totals['missed_reports'])}, "
-        f"repeated_blockers={_fmt_agg_int(out_totals['repeated_blockers'])}.",
-        "By coordinator family (Sol vs Opus vs Neon):",
-    ]
+        f"repeated_blockers={_fmt_agg_int(out_totals['repeated_blockers'])}."
+    )
+    lines = ["", header, denom_line, totals_line, "By coordinator family (Sol vs Opus vs Neon):"]
     for fam, block in (section.get("by_coordinator_family") or {}).items():
         ftok = block["tokens"]
         fout = block["output"]
