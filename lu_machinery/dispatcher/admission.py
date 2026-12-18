@@ -79,16 +79,14 @@ def codex_account(agent: str, explicit: str | None) -> dict:
 
 
 def agy_account(agent: str, explicit: str | None, *, mode: str | None, model: str | None,
-                review: bool = False) -> dict:
+                review: bool = False, paced: bool = False, provider: str | None = None) -> dict:
     """The AGY account fields of a dispatch, checked before any task or worktree exists.
 
     While the fleet has one AGY account (no agy_accounts.json) an unlabelled AGY dispatch records no
     label, so its record is unchanged. Account ``b`` runs read-only and workspace-write work on any AGY
-    model, and reviews in read-only mode only: its login is a second home, which the read-only sandbox and a bound
-    review attempt's boundary copy into their private home and a
-    native write projects over the user's own AGY state (agy_accounts.py). Its binding, private login, a
-    clean environment and, for a write, the projection's bubblewrap are checked here. An account ``a``
-    dispatch from inside that projection is refused.
+    model, and reviews in read-only mode only. A native Neon turn explicitly pinned to b uses the
+    same projection as a native write. A pace candidate also arrives as a label, but is never a pin.
+    An account ``a`` dispatch from inside that projection is refused.
     """
     import os
 
@@ -118,6 +116,12 @@ def agy_account(agent: str, explicit: str | None, *, mode: str | None, model: st
         if review and mode != "read-only":
             # A review on b runs in the read-only sandbox, which copies b's login into its private home.
             raise AgyAccountRefused("agy_account_review_unsupported")
+        if mode == "orchestrator":
+            if explicit != "b" or paced or model != "gemini-4-neon-high" or provider is not None:
+                raise AgyAccountRefused("agy_account_mode_unsupported")
+            if default_state_projected():
+                raise AgyAccountRefused("agy_account_projected_state")
+            mode = "workspace-write"
         if mode not in ("read-only", "workspace-write"):
             raise AgyAccountRefused("agy_account_mode_unsupported")
         agy_account_env(label, os.environ)
@@ -237,7 +241,7 @@ def account_refusal(agent: str, model: str, label: str, record: dict) -> str | N
             if claude_budget(label, None) is not None:
                 return "api_key_label"
         elif agent == "agy":
-            fields = agy_account(agent, label, mode=record.get("mode"), model=model,
+            fields = agy_account(agent, label, mode=record.get("mode"), model=model, paced=True,
                                  review=review_typed(record) or bool(record.get("risk")))
         else:
             fields = codex_account(agent, label)

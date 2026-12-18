@@ -329,6 +329,94 @@ def _legacy(name="legacy"):
     return LeaseHolder("codex", "codex-cli", name, process_id=os.getpid())
 
 
+def test_pinned_neon_turn_cannot_run_or_bill_as_the_other_account(
+    sandbox, monitor, cto_seat, dispatch_slice_probe, tmp_path, monkeypatch, capsys,
+):
+    """A b turn must survive admission and record reload with b's meter and projected login, never a's."""
+    from lu_machinery.agent_runtime import agy_accounts
+    from lu_machinery.dispatcher import admission, cli, environment, placement, pool_selector
+    from lu_machinery.dispatcher.providers import agy
+    from tests.dispatcher.conftest import in_process_repo
+
+    in_process_repo(sandbox, monkeypatch)
+    monkeypatch.setenv(placement.SETTINGS_ENV, "")
+    home = tmp_path / "home"
+    other = home / "second"
+    for label, root in (("a", home), ("b", other)):
+        login = root.joinpath(*agy_accounts.LOGIN_PARTS)
+        login.parent.mkdir(parents=True)
+        root.chmod(0o700)
+        login.write_text(f"fixture-{label}")
+        login.chmod(0o600)
+    binding = tmp_path / "accounts.json"
+    binding.write_text(json.dumps({"schema_version": 1, "accounts": {"b": {"agy_home": str(other)}}}))
+    binding.chmod(0o600)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv(agy_accounts.ACCOUNTS_FILE_ENV, str(binding))
+    for key in agy_accounts.AMBIENT_AUTH_ENV:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(pool_selector, "read_budget", lambda: {"pools": {}})
+    dispatch_slice_probe["ready"] = True
+    # Keep the real reserve, lease, record and provider launcher. No supervisor or provider runs.
+    monkeypatch.setattr(admission, "spawn_supervisor", lambda *_a, **_kw: (
+        SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), {"launch_mode": "scope"}))
+    stream = f"epic:{_STREAMS['curriculum-upgrade'][0]}"
+    args = ["dispatch", "--agent", "agy", "--model", "gemini-4-neon-high", "--mode", "orchestrator",
+            "--stream", stream, "--prompt", "drive", "--hard-timeout", "600", "--account-reason", "fixture"]
+    assert cli.main([*args, "--agy-account", "b", "--initiator", "worker"]) == 2
+    assert "only the CTO seat" in capsys.readouterr().err
+    args += ["--initiator", "claude-cto"]
+    lease, _ = _legacy_claim(monitor.client, stream)
+    assert cli.main([*args, "--agy-account", "b", "--dry-run"]) == 3
+    assert "orchestrator_stream_leased" in capsys.readouterr().err
+    monitor.client.release(lease)
+    assert cli.main([*args, "--agy-account", "a", "--dry-run"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert (plan["agy_account"], plan["agy_pool"], plan["agy_home"]) == ("a", "agy:gemini", str(home))
+    assert "--agy-account" not in plan["argv"]
+    args += ["--agy-account", "b"]
+    assert cli.main([*args, "--dry-run"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert (plan["agy_account"], plan["agy_pool"], plan["agy_home"]) == ("b", "agy:gemini:b", str(other))
+    assert plan["orchestrator"] == {"stream": stream}
+    assert cli.main([*args, "--task-id", "turn-neon"]) == 0
+    task, nonce = capsys.readouterr().out.splitlines()
+    assert cli.main(["status", task, "--run-nonce", nonce]) == 0
+    record = json.loads(capsys.readouterr().out)
+    assert record["orchestrator"] == {"stream": stream} and record["mode"] == "workspace-write"
+    assert record["research_role"] == "driver" and record["owned_paths"] == []
+    assert record["turn_lease"]["lease"]["holder"]["instance_id"] == nonce
+    assert record["account_choice"]["source"] == "explicit"
+    assert record["account_choice"]["chosen"] == record["agy_account"] == "b"
+    assert record["admission"]["meter"] == "agy:gemini:b"
+
+    spec = worker._spec(store.read(task, nonce), {})
+    launch = agy.build(spec, environment.child_env(spec))
+    assert launch.argv[launch.argv.index("--agy-account") + 1] == "b"
+    assert launch.env["LU_INBOX_WORKER"] == f"{task}-{nonce}"
+    assert launch.env["SESSION_HANDOFF_AGENT"] == "gemini-core"
+    assert launch.env["SESSION_EPIC"] == "curriculum-upgrade"
+    Path(launch.env["LU_TASK_SCRATCH"]).mkdir()
+    # Run a fixture probe in the actual AGY namespace. A copied login would have a different inode.
+    probe = tmp_path / "agy"
+    probe.write_text(
+        "#!/bin/sh\nset -eu\n"
+        'test -z "${LU_AGY_ACCOUNTS_FILE+x}"\n'
+        'test ! -e "$HOME/second/.gemini"\n'
+        'stat -c "%d:%i" "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"\n'
+    )
+    probe.chmod(0o700)
+    argv = [sys.executable, *launch.argv[1:]]
+    command = argv.index("--") + 1
+    assert argv[command] == "agy"
+    argv[command] = str(probe)
+    assert launch.env[TASK_ENV] == task
+    result = subprocess.run(argv, cwd=spec.worktree, env=launch.env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    selected = other.joinpath(*agy_accounts.LOGIN_PARTS).stat()
+    assert result.stdout.strip() == f"{selected.st_dev}:{selected.st_ino}"
+
+
 def _legacy_claim(client, stream=STREAM, name="legacy", ttl=900):
     return client.claim(stream_id=stream, holder=_legacy(name), lineage_id=f"{name}-lineage", ttl_seconds=ttl,
                         session_id=f"{name}-session", lease_id=f"{name}-lease")

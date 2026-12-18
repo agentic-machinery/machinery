@@ -220,7 +220,7 @@ def test_bound_review_attempt_on_b_stages_only_b_login(account_b, tmp_path, monk
 
 
 @pytest.mark.parametrize(("change", "code"), [
-    ("orchestrator", "agy_account_mode_unsupported"),
+    ("unsupported_mode", "agy_account_mode_unsupported"),
     ("review_write", "agy_account_review_unsupported"),
     ("home_outside_home", "agy_account_home_outside_home"),
     ("pool_held", "agy_account_pool_held"),
@@ -239,8 +239,8 @@ def test_account_b_refuses_fail_closed(account_b, tmp_path, monkeypatch, change,
     """Every unusable binding or request refuses typed before any task exists; nothing falls back to a."""
     login = account_b / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
     agent, label, mode, model, review = "agy", "b", "read-only", GEMINI, False
-    if change == "orchestrator":
-        mode = "orchestrator"
+    if change == "unsupported_mode":
+        mode = "unknown"
     elif change == "review_write":  # a review on b runs only in the read-only sandbox, never the write projection
         review, mode = True, "workspace-write"
     elif change == "pool_held":  # b's bound drain plan closes its pool: a pinned read-only run waits too
@@ -277,21 +277,58 @@ def test_account_b_refuses_fail_closed(account_b, tmp_path, monkeypatch, change,
         assert agy_accounts.agy_accounts_configured() and agy_accounts.bound_login_files() == []
     with pytest.raises(AgyAccountRefused, match=code):
         admission.agy_account(agent, label, mode=mode, model=model, review=review)
-    if change == "orchestrator":
-        # A paced orchestrator turn (its mode already normalized to workspace-write) ranks b under the mode
-        # admission checks, so b behind pace is excluded with admission's own refusal and a is kept.
-        monkeypatch.setattr(pool_selector, "read_budget", lambda: {
-            "generated_at": datetime.now(UTC).isoformat(), "pools": {"agy:gemini:b": {
-                "route": {"agent": "agy", "account": "b"}, "status": "cool", "pace_deficit_pct_per_hour": 5.0,
-                "target_model": GEMINI}}})
-        args = cli.build_parser().parse_args(["dispatch", "--agent", "agy", "--model", GEMINI, "--mode", mode])
-        args.mode = "workspace-write"
-        choice = cli.choose_account(args, "agy", "orchestrator")
-        assert choice["chosen"] == "a" and code in choice["candidates"]["b"]["excluded"]
     if agent == "agy" and change in {"review", "pool_held"}:
         # Paced choice applies the same refusal: b is never picked for work it cannot run.
         record = {"mode": mode, "model": model, **({"pr": 1, "risk": "high"} if review else {})}
         assert code in (admission.account_refusal(agent, model, label, record) or "")
+
+
+def test_neon_turn_cannot_take_b_from_pace_or_configuration(account_b, monkeypatch, tmp_path):
+    """Only an explicit pin can move a turn to b, even if pace or a runtime override favors b."""
+    from lu_machinery.config_layer import CONFIG_DIR_ENV
+
+    monkeypatch.setattr(pool_selector, "read_budget", lambda: {
+        "generated_at": datetime.now(UTC).isoformat(), "pools": {"agy:gemini:b": {
+            "route": {"agent": "agy", "account": "b"}, "status": "cool", "pace_deficit_pct_per_hour": 5.0,
+            "target_model": GEMINI}}})
+    args = cli.build_parser().parse_args(["dispatch", "--agent", "agy", "--model", GEMINI, "--mode", "orchestrator"])
+    args.mode = "workspace-write"  # normalized before choice
+    choice = cli.choose_account(args, "agy", "orchestrator")
+    assert choice["chosen"] == "a" and "agy_account_mode_unsupported" in choice["candidates"]["b"]["excluded"]
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(tmp_path))
+    (tmp_path / "agent_defaults.yaml").write_text("accounts:\n  agy:\n    default: b\n")
+    with pytest.raises(AgyAccountRefused, match="agy_account_mode_unsupported"):
+        admission.agy_account("agy", None, mode="orchestrator", model=GEMINI)
+
+
+@pytest.mark.parametrize(("change", "code"), [
+    ("other_model", "agy_account_mode_unsupported"),
+    ("other_provider", "agy_account_mode_unsupported"),
+    ("review", "agy_account_review_unsupported"),
+    ("missing", "agy_account_binding_missing"),
+    ("duplicate", "agy_account_binding_invalid"),
+    ("projected", "agy_account_projected_state"),
+    ("unavailable", "agy_account_write_unavailable"),
+    ("held", "agy_account_pool_held"),
+])
+def test_neon_turn_pin_cannot_bypass_account_gates(account_b, monkeypatch, change, code):
+    """A pinned turn must fail closed on ambiguous binding, unsafe nesting or unavailable capacity."""
+    binding = Path(os.environ[agy_accounts.ACCOUNTS_FILE_ENV])
+    if change == "missing":
+        binding.unlink()
+    elif change == "duplicate":
+        entry = json.dumps({"agy_home": str(account_b)})
+        binding.write_text('{"schema_version":1,"accounts":{"b":' + entry + ',"b":' + entry + '}}')
+    elif change == "projected":
+        monkeypatch.setattr(agy_accounts, "default_state_projected", lambda: True)
+    elif change == "unavailable":
+        monkeypatch.setattr(agy_sandbox, "account_unavailable", lambda: "no projection")
+    elif change == "held":
+        monkeypatch.setattr(pool_selector, "read_budget", lambda: {"pools": {"agy:gemini:b": {"conserve": True}}})
+    with pytest.raises(AgyAccountRefused, match=code):
+        admission.agy_account("agy", "b", mode="orchestrator", review=change == "review",
+                              model="gemini-4-hydrogen-medium" if change == "other_model" else GEMINI,
+                              provider="gemini-b" if change == "other_provider" else None)
 
 
 def test_account_write_shows_host_binding_and_selector_as_checked_read_only_copies(tmp_path, monkeypatch):
