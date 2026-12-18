@@ -24,6 +24,7 @@ import argparse
 import ast
 import io
 import re
+import subprocess
 import sys
 import tokenize
 from collections.abc import Sequence
@@ -31,7 +32,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from lu_machinery.ci.test_source_cache import parse_test_source, read_test_source
+from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import MachineryConfigError, product_root
+
+_GIT_TIMEOUT_SECONDS = 30
 
 # Regex matching epic ID stream literals
 _EPIC_ID_RE = re.compile(r"\bepic:\d+\b", re.IGNORECASE)
@@ -397,14 +401,99 @@ def _scan_block(
                 _scan_block(stmt.finalbody, env, suppressed_lines, lines, content, rel_path, violations)
 
 
-def scan_file(file_path: Path, repo_root: Path | None = None) -> list[AssertionViolation]:
-    """Scan a single Python test file for forbidden hard-coded epic assertions."""
-    root = (repo_root if repo_root is not None else product_root()).resolve()
-    rel_path = file_path.resolve().relative_to(root).as_posix()
-
+def _git_toplevel(anchor: Path) -> Path | None:
+    """Return the resolved Git top-level directory containing ``anchor``, or ``None``."""
+    resolved = anchor.resolve()
+    start = resolved if resolved.is_dir() else resolved.parent
+    while not start.is_dir() and start != start.parent:
+        start = start.parent
+    if not start.is_dir():
+        return None
     try:
-        content = read_test_source(file_path)
-        tree = parse_test_source(file_path)
+        completed = subprocess.run(
+            ["git", "-C", str(start), "rev-parse", "--show-toplevel"],
+            check=False,
+            capture_output=True,
+            env=sanitized_git_env(),
+            timeout=_GIT_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    text = completed.stdout.decode("utf-8", "surrogateescape").rstrip("\r\n")
+    return Path(text).resolve() if text else None
+
+
+def _optional_product_root() -> Path | None:
+    """Return the resolved ``product_root()`` when configured, else ``None``."""
+    try:
+        return product_root().resolve()
+    except MachineryConfigError:
+        return None
+
+
+def _resolve_file_root(
+    resolved_file: Path,
+    repo_root: Path | None = None,
+    *,
+    git_root_cache: dict[Path, Path | None] | None = None,
+) -> Path | None:
+    """Resolve the display root for ``resolved_file`` without forcing ``product_root()``."""
+    if repo_root is not None:
+        return repo_root.resolve()
+
+    parent = resolved_file.parent
+    if git_root_cache is not None and parent in git_root_cache:
+        toplevel = git_root_cache[parent]
+    else:
+        toplevel = _git_toplevel(parent)
+        if git_root_cache is not None:
+            git_root_cache[parent] = toplevel
+    if toplevel is not None and resolved_file.is_relative_to(toplevel):
+        return toplevel
+
+    prod = _optional_product_root()
+    if prod is not None and resolved_file.is_relative_to(prod):
+        return prod
+
+    cwd = Path.cwd().resolve()
+    if resolved_file.is_relative_to(cwd):
+        return cwd
+
+    return None
+
+
+def _resolve_scan_root(repo_root: Path | None = None) -> Path:
+    """Resolve the repository scan root for a whole-repository scan."""
+    if repo_root is not None:
+        return repo_root.resolve()
+
+    cwd = Path.cwd().resolve()
+    toplevel = _git_toplevel(cwd)
+    if toplevel is not None:
+        return toplevel
+
+    if (cwd / "tests").is_dir():
+        return cwd
+
+    return product_root().resolve()
+
+
+def _display_rel_path(resolved_file: Path, root: Path | None) -> str:
+    """Format ``resolved_file`` relative to ``root`` when contained, else as a POSIX path."""
+    if root is not None:
+        try:
+            return resolved_file.relative_to(root).as_posix()
+        except ValueError:
+            pass
+    return resolved_file.as_posix()
+
+
+def _scan_resolved_file(resolved_file: Path, rel_path: str) -> list[AssertionViolation]:
+    try:
+        content = read_test_source(resolved_file)
+        tree = parse_test_source(resolved_file)
     except (OSError, UnicodeDecodeError, SyntaxError):
         return []
     if not _may_evaluate_epic_literal(tree):
@@ -419,20 +508,30 @@ def scan_file(file_path: Path, repo_root: Path | None = None) -> list[AssertionV
     return violations
 
 
+def scan_file(file_path: Path, repo_root: Path | None = None) -> list[AssertionViolation]:
+    """Scan a single Python test file for forbidden hard-coded epic assertions."""
+    resolved_file = file_path.resolve()
+    root = _resolve_file_root(resolved_file, repo_root=repo_root)
+    rel_path = _display_rel_path(resolved_file, root)
+    return _scan_resolved_file(resolved_file, rel_path)
+
+
 def find_stale_pinned_assertions(
     repo_root: Path | None = None,
     paths: Sequence[Path] | None = None,
 ) -> list[AssertionViolation]:
     """Scan test files under repo_root or explicit paths for stale pinned assertions."""
-    root = (repo_root if repo_root is not None else product_root()).resolve()
-    if paths:
+    resolved_root: Path | None = repo_root.resolve() if repo_root is not None else None
+    if paths is not None:
         target_files = [p.resolve() for p in paths if p.is_file() and p.suffix == ".py"]
     else:
-        tests_dir = root / "tests"
+        resolved_root = _resolve_scan_root(repo_root)
+        tests_dir = resolved_root / "tests"
         if not tests_dir.is_dir():
             return []
         target_files = sorted(tests_dir.rglob("*.py"))
 
+    git_root_cache: dict[Path, Path | None] = {}
     findings: list[AssertionViolation] = []
     for file_path in target_files:
         try:
@@ -443,7 +542,12 @@ def find_stale_pinned_assertions(
                     continue
         except (OSError, UnicodeDecodeError, SyntaxError):
             continue
-        findings.extend(scan_file(file_path, repo_root=root))
+        file_root = (
+            resolved_root
+            if resolved_root is not None
+            else _resolve_file_root(file_path, git_root_cache=git_root_cache)
+        )
+        findings.extend(_scan_resolved_file(file_path, _display_rel_path(file_path, file_root)))
 
     return findings
 
@@ -460,7 +564,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--root",
         type=Path,
         default=None,
-        help="Repository root (default: the selected product checkout).",
+        help="Repository root (default: Git top-level directory, falling back outside Git).",
     )
     return parser
 
