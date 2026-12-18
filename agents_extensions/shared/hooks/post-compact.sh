@@ -260,6 +260,13 @@ else
     --repo-root "$CANONICAL_ROOT" detect --agent "$HANDOFF_AGENT" 2>&1) || true
 fi
 
+# Keep the read-only rollover check above. The seat gets its recall prompt
+# from SessionStart, never a handoff or state reminder from PostCompact.
+if [ "${SESSION_STREAM_HARNESS:-}" = claude-code ] && [ -n "${SESSION_EPIC:-}" ] \
+  && [ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}${LU_WRITE_BOUNDARY_BROKER:-}" ]; then
+  exit 0
+fi
+
 # 3. Key reminders. Claude keys its per-project directory by its project
 # directory's Git root (one for a checkout and its worktrees), or by the
 # directory itself outside every checkout (the CTO workspace), with every

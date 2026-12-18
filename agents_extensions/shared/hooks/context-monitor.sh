@@ -68,6 +68,7 @@ WINDOW=""
 WINDOW_PROVENANCE="unavailable"
 WARNING_TIERS=""
 ROLLOVER_MODE=""
+NATIVE_CLAUDE=false
 # The session record is plain JSON at <canonical>/.agent/sessions/<id>.json —
 # read it with jq directly instead of spawning a ~130 ms interpreter on
 # EVERY tool call (PR #6413 finding #3). This also fixes worktree sessions,
@@ -81,12 +82,13 @@ if [ -f "$RECORD_FILE" ] && [ ! -L "$RECORD_FILE" ]; then
     [ (.actual_context_window_tokens // "" | tostring),
       (.actual_context_window_provenance // "unavailable"),
       (.rollover_warning_percentages | if type == "array" and length == 3 then join(" ") else "" end),
-      (if .session_id == $sid then .rollover_mode // "" else "" end)
+      (if .session_id == $sid then .rollover_mode // "" else "" end),
+      (.session_id == $sid and .effective_profile_id == "native_claude")
     ] | join("\u0001")' "$RECORD_FILE" 2>/dev/null || true)
   if [ -n "$RECORD_ROW" ]; then
     # A here-string would be read as a heredoc by the machinery-move rename
     # tool and hide every later path from it; a printf pipe reads the same row.
-    IFS=$'\001' read -r WINDOW WINDOW_PROVENANCE WARNING_TIERS ROLLOVER_MODE \
+    IFS=$'\001' read -r WINDOW WINDOW_PROVENANCE WARNING_TIERS ROLLOVER_MODE NATIVE_CLAUDE \
       < <(printf '%s\n' "$RECORD_ROW")
   fi
   unset RECORD_ROW
@@ -113,6 +115,7 @@ if [ "$WINDOW_VALID" -eq 0 ]; then
   [ "${LEARN_UKRAINIAN_TRUSTED:-0}" = "1" ] || exit 0
   WINDOW="${LEARN_UKRAINIAN_MAIN_CONTEXT_WINDOW_TOKENS:-}"
   WINDOW_PROVENANCE="declared-profile"
+  [ "${LEARN_UKRAINIAN_PROFILE_ID:-}" = native_claude ] && NATIVE_CLAUDE=true
   WARNING_TIERS="${LEARN_UKRAINIAN_ROLLOVER_WARNING_PERCENTAGES:-}"
 fi
 ROLLOVER_MODE=$(context_effective_rollover_mode "$ROLLOVER_MODE")
@@ -207,7 +210,13 @@ CTO_SEAT=0
 [ "${SESSION_SEAT:-}" = cto ] && [ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ] && CTO_SEAT=1
 [ "$CTO_SEAT" = 0 ] && [ "$ROLLOVER_MODE" = "operator_restart" ] && [ "$PCT" -ge "$TIER2_PCT" ] \
   && LANE_NAME=$(context_driver_lane_name "$PROJECT_DIR")
-if [ "$CTO_SEAT" = 1 ]; then
+if [ "$NATIVE_CLAUDE" = true ]; then
+  MSG="Context is at ${CONTEXT_FACT}. Native compaction may occur soon. Save current decisions, reasons, holds, outstanding questions, work and next action in durable state now. Keep working in small steps."
+  if [ "${SESSION_STREAM_HARNESS:-}" = claude-code ] && [ -n "${SESSION_EPIC:-}" ] \
+    && [ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}${LEARN_UKRAINIAN_DISPATCH_AGENT:-}${LU_WRITE_BOUNDARY_BROKER:-}" ]; then
+    MSG+=" Refresh the private Claude recall facts with mint as described in thread-rollover references/health.md."
+  fi
+elif [ "$CTO_SEAT" = 1 ]; then
   MSG="Context is at ${CONTEXT_FACT}. The keeper requests a handover by ordinary mail. The service restarts the CTO. Bring the tracker up to date and keep working in small steps. Do not prepare a rollover or announce a handoff without that request. The cto skill's references/claude.md, section Protect your context, says what to do when none has arrived."
 elif [ -n "$LANE_NAME" ] && [ "$PCT" -ge "$TIER3_PCT" ]; then
   MSG=$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \

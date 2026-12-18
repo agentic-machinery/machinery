@@ -142,13 +142,15 @@ def phase_session_record(args: argparse.Namespace) -> dict[str, Any]:
                     rc = int(exc.code) if isinstance(exc.code, int) else (0 if exc.code is None else 1)
         finally:
             sys.argv = old_argv
-        if (rc == 0 and args.source == "startup" and os.environ.get("SESSION_SEAT") == "cto"
-                and os.environ.get("SESSION_STREAM_HARNESS") == "claude-code"
-                and not os.environ.get("LEARN_UKRAINIAN_DISPATCH_TASK_ID")):
+        if (rc == 0 and args.source == "startup" and os.environ.get("SESSION_STREAM_HARNESS") == "claude-code"
+                and _dispatch_worker_identity(args) is None):
+            from lu_machinery.session_canary.claude_lane import candidate
             from lu_machinery.session_streams.hooks import lease_from_environment
             from lu_machinery.session_supervisor import bind_cto_capsule
 
-            bind_cto_capsule(lease_from_environment(), record_session_id, "start-claude-cto.sh", bind=True)
+            if candidate():
+                launcher = "start-claude-cto.sh" if os.environ.get("SESSION_SEAT") == "cto" else "start-claude-driver.sh"
+                bind_cto_capsule(lease_from_environment(), record_session_id, launcher, bind=True)
     except Exception as exc:
         return _crash(exc)
     if rc != 0:

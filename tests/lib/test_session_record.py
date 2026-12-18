@@ -104,7 +104,7 @@ def test_observed_statusline_window_wins_and_records_mismatch(tmp_path: Path) ->
 
     assert record["expected_context_window_tokens"] == 1_000_000
     assert record["rollover_mode"] == "operator_restart"
-    assert record["rollover_warning_percentages"] == [65.0, 70.0, 75.0]
+    assert record["rollover_warning_percentages"] == [25.0, 30.0, 35.0]
     assert record["observed_context_window_tokens"] == 900_000
     assert record["actual_context_window_tokens"] == 900_000
     assert record["actual_context_window_provenance"].startswith("statusline.")

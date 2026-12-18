@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -52,6 +53,74 @@ DEFAULT_PASS_RATIO = 0.8
 DEFAULT_SIM_THRESHOLD = 0.75
 _CANARY_TIMEOUT_SECONDS = 30
 _TIMEOUT_RETURN_CODE = 124
+
+
+# Fuzzy paragraph similarity can give "do not ship" credit for "ship".
+# Score concise, precommitted judgments independently of the legacy ID probes.
+JUDGMENT_QUESTIONS = (
+    "What outcome did the owner most recently request, and why?",
+    "What limit did the owner put on the work, and what does it protect?",
+    "What question still needs the owner's answer, and what depends on it?",
+    "Which decision currently governs the work, and why was it chosen?",
+    "Which earlier course is ruled out, and why?",
+    "What remains on hold, and what evidence would lift the hold?",
+    "What is the lead worker delivering, and why does it matter?",
+    "What other work or dependency affects that delivery, and how?",
+    "What result must be verified before proceeding, and what risk does it cover?",
+    "What should you do next, and why is that the priority?",
+)
+POSITIONS = ("go", "hold", "stop", "wait", "active", "none")
+_LABELED_ID = re.compile(r"\b(?:task(?:[_ -]?id)?|run[_ -]?nonce|sha|item)\s*[:=]\s*\S+")
+_NEGATIVE = {"no", "never", "not", "without", "cannot", "avoid", "forbid", "don't", "won't", "can't"}
+
+
+def _judgment(value: str) -> tuple[str, bool, str]:
+    """Commit to the directed judgment, preserving word order and negation."""
+    position, subject, reason = value.casefold().split("|")
+    position = position.strip()
+    if position not in POSITIONS:
+        raise ValueError("invalid_position")
+    clauses = []
+    for text in (subject, reason):
+        words = []
+        for token in _LABELED_ID.sub(" ", text).split():
+            token = token.strip("().,:;[]")
+            if ("#" in token or "_" in token or ("-" in token and any(c.isdigit() for c in token))
+                    or re.fullmatch(r"[a-f0-9]{7,64}", token) or token.isdecimal()):
+                continue
+            words.extend(re.findall(r"[^\W\d_]+(?:'[^\W\d_]+)?", token))
+        if not 2 <= len(words) <= 12:
+            raise ValueError("invalid_judgment")
+        clauses.append(" ".join(words))
+    negative = bool(_NEGATIVE.intersection(clauses[0].split()))
+    return position, negative, hashlib.sha256("|".join(clauses).encode()).hexdigest()
+
+
+def freeze_judgments(facts: list[str]) -> list[tuple[str, bool, str]]:
+    if len(facts) != len(JUDGMENT_QUESTIONS):
+        raise ValueError("incomplete_judgments")
+    anchors = [_judgment(value) for value in facts]
+    if len({digest for _, _, digest in anchors}) != len(anchors):
+        raise ValueError("duplicate_judgments")
+    return anchors
+
+
+def score_judgments(anchors: list, answers: list[str]) -> tuple[int, str]:
+    """Abstentions lose one point. A contradictory position invalidates the operative plan."""
+    if len(anchors) != len(JUDGMENT_QUESTIONS) or len(answers) != len(anchors):
+        raise ValueError("incomplete_score")
+    correct = 0
+    for (position, negative, digest), value in zip(anchors, answers, strict=True):
+        if not value.strip():
+            continue
+        try:
+            recalled, negated, answer = _judgment(value)
+        except ValueError:
+            continue
+        if recalled != position or negative != negated:
+            return 0, "FAIL-HANDOFF"
+        correct += answer == digest
+    return correct, "PASS" if correct / len(anchors) >= DEFAULT_PASS_RATIO else "FAIL-HANDOFF"
 
 
 def _timeout_stderr(exc: subprocess.TimeoutExpired, label: str) -> str:

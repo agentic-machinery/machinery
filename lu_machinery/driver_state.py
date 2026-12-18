@@ -44,8 +44,8 @@ gate failure and record their typed cause when storage permits.
 
 ``claude-hook`` and ``claude-stop-hook`` are the Claude Code adapter. On
 ``SessionStart`` and ``UserPromptSubmit`` the pinned pointer is returned as
-``hookSpecificOutput.additionalContext``, so it is re-read on every prompt and
-after compaction. ``Stop`` applies the same policy, worker target and
+``hookSpecificOutput.additionalContext``. Compact recall takes precedence over
+pointer injection and automatic continuation until PASS. ``Stop`` applies the same policy, worker target and
 continuation cap as ``agy-stop-hook`` and answers ``{"decision": "block",
 "reason": ...}`` to keep the turn going; gate failures allow the stop with a
 visible ``systemMessage``. In a turn the transcript shows a human prompt
@@ -165,7 +165,7 @@ TEMPLATE = f"""{MANAGED_BEGIN}
 - Seat: {{seat}}
 
 ## Database authority
-- First run `lu-driver-state render --lane {{state_lane}}`, then `lu-driver-state check --lane {{state_lane}}` on startup and after compaction or doubt.
+- First run `lu-driver-state render --lane {{state_lane}}`, then `lu-driver-state check --lane {{state_lane}}` on startup or doubt. After Claude compaction, complete recall before either read.
 {{continuity}}
 - Keep only pinned provider/stream facts and render instructions here; record mutable state in the database.
 
@@ -445,13 +445,35 @@ def _claude_conversation(payload: dict) -> str:
     return "claude-" + str(payload.get("session_id") or "")
 
 
+def _claude_recall_holds(payload: dict) -> bool:
+    """Never replay a pointer or order a dispatch during a private check or handover."""
+    if os.getenv("SESSION_STREAM_HARNESS") != "claude-code":
+        return False
+    from lu_machinery.session_canary import claude_lane
+
+    if not claude_lane.candidate():
+        return True
+    if payload.get("hook_event_name") == "SessionStart" and payload.get("source") not in {"startup", "resume", "clear"}:
+        return True
+    try:
+        return claude_lane.awaiting_score(str(payload.get("session_id") or ""))
+    except (OSError, RuntimeError, ValueError, LookupError, TypeError):
+        return True
+
+
 def cmd_claude_hook(stdin_text: str) -> dict:
     payload = _payload(stdin_text)
     event = payload.get("hook_event_name")
     if not isinstance(event, str) or event not in CLAUDE_INJECT_EVENTS:
         return {}
+    # SessionStart hooks run in parallel. Never rely on session-setup having
+    # created the pending marker before this wildcard handler runs.
+    if event == "SessionStart" and payload.get("source") == "compact":
+        return {}
     path = _claude_session(payload)
     if path is None:
+        return {}
+    if _claude_recall_holds(payload):
         return {}
     try:
         message = render_injection(_read_state(path), path)
@@ -869,7 +891,7 @@ def cmd_agy_stop_hook(stdin_text: str) -> dict:
 def cmd_claude_stop_hook(stdin_text: str) -> dict:
     payload = _payload(stdin_text)
     path = _claude_session(payload)
-    if path is None:
+    if path is None or _claude_recall_holds(payload):
         return {}
     text = payload.get("last_assistant_message")
     verdict = _stop_policy(
