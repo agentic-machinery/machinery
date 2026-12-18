@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import json
-import sys
 import shlex
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from tests.helpers.product_tree import configured_roots as configured_roots
+from lu_machinery.dispatcher import store, worker
 from lu_machinery.dispatcher.cli import build_parser as build_dispatch_parser
+from lu_machinery.orchestration import coordinator_handoff
 from lu_machinery.orchestration import orchestrator_control as oc
-
+from lu_machinery.orchestration.dispatch_admission import ORPHANED_HOLD_REASON
+from tests.helpers.product_tree import configured_roots as configured_roots
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
 
@@ -377,3 +381,176 @@ def test_v2_gaps_are_forwarded_for_explicit_refusal(tmp_path: Path, option):
     with pytest.raises(SystemExit) as exc:
         build_dispatch_parser().parse_args(command[4:])
     assert exc.value.code == 2
+
+
+# --- coordinator context handoff (#2952) ----------------------------------------------------------------------------
+
+TURN, NONCE = "turn-fixture", "a" * 32
+THREAD = "019b2f00-1111-7222-8333-444455556666"
+COORDINATORS = [("codex", "gpt-6.2-sol"), ("claude", "claude-opus-5-5"), ("agy", "gemini-4-neon-high")]
+
+
+@pytest.fixture
+def turn(tmp_path: Path, monkeypatch):
+    """Write a running turn whose native session, in its harness's own shape, measures ``tokens``."""
+    tasks = tmp_path / "tasks"
+    (tasks / "logs").mkdir(parents=True)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+    def write(agent: str, model: str, tokens: int, **fields) -> dict:
+        at = datetime.now(UTC).isoformat()
+        stdout = tasks / "logs" / f"{TURN}.stdout.log"
+        if agent == "claude":
+            events = [{"type": "assistant", "session_id": "s1", "parent_tool_use_id": None, "timestamp": at,
+                       "message": {"usage": {"input_tokens": 2, "cache_creation_input_tokens": 998,
+                                             "cache_read_input_tokens": tokens - 1000}}}]
+        elif agent == "agy":
+            events = [{"event": "init", "conversation_id": "c1", "init": {"model": model}},
+                      {"event": "step_update", "step_update": {
+                          "conversation_id": "c1", "step_index": 1, "state": "DONE", "step_type": "agent_response",
+                          "usage": {"input_tokens": 1000, "output_tokens": 5, "thinking_tokens": 1,
+                                    "cache_read_tokens": tokens - 1000, "total_tokens": 1005}}}]
+        else:
+            events = [{"type": "thread.started", "thread_id": THREAD}]
+            rollout = tmp_path / "home/.codex/sessions/2026/12/18" / f"rollout-2026-12-18T00-00-00-{THREAD}.jsonl"
+            rollout.parent.mkdir(parents=True, exist_ok=True)
+            rollout.write_text("".join(json.dumps(row) + "\n" for row in [
+                {"type": "session_meta", "payload": {"id": THREAD}},
+                {"type": "event_msg", "timestamp": at, "payload": {"type": "token_count", "info": {
+                    "last_token_usage": {"input_tokens": tokens}, "model_context_window": 500_000,
+                    "total_token_usage": {"input_tokens": 310_000_000}}}}]))
+        stdout.write_text("".join(json.dumps(row) + "\n" for row in events))
+        record = {"schema_version": 2, "task_id": TURN, "run_nonce": NONCE, "agent": agent, "model": model,
+                  "status": "running", "mode": "workspace-write", "orchestrator": {"stream": "epic:11254"},
+                  "log_paths": {"stdout": str(stdout)}, "turn_lease": {"lease": {"fencing_token": 7}}, **fields}
+        oc.write_json_atomic(tasks / f"{TURN}.json", record)
+        return record
+
+    return write
+
+
+def _child(task_id: str, status: str, **fields) -> None:
+    oc.write_json_atomic(store.record_path(task_id), {
+        "schema_version": 2, "task_id": task_id, "run_nonce": task_id[-1] * 32, "agent": "claude", "status": status,
+        "mode": "read-only", "parent_task_id": TURN, "parent_run_nonce": NONCE, "parent_stream": "epic:11254",
+        **fields})
+
+
+def _requests() -> list[Path]:
+    return sorted(store.record_path(TURN).with_suffix(".artifacts").glob("*"))
+
+
+def _check(capsys) -> dict:
+    assert oc.main(["coordinator-context", "--task-id", TURN, "--run-nonce", NONCE]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize(("agent", "model"), COORDINATORS)
+def test_only_a_crossing_requests_a_handoff_and_repeats_return_the_same_one(turn, capsys, agent, model):
+    """Defect class: a nearby smaller context requests a handoff, or a repeated crossing requests a second one."""
+    turn(agent, model, 199_999)
+    below = _check(capsys)
+    assert (below["action"], below["context"], below["context_tokens"]) == ("continue", "below_boundary", 199_999)
+    assert _requests() == []
+
+    turn(agent, model, 200_000)
+    first = _check(capsys)
+    assert (first["action"], first["duplicate"], first["request"]["context_tokens"]) == ("handoff", False, 200_000)
+    turn(agent, model, 230_000)
+    record = store.record_path(TURN).read_bytes()
+    again = _check(capsys)
+    assert (again["action"], again["duplicate"], again["request"]) == ("handoff", True, first["request"])
+    assert len(_requests()) == 1
+    # The check never edits the turn's record, so its fenced lease envelope and status are untouched.
+    assert store.record_path(TURN).read_bytes() == record
+
+
+def test_concurrent_crossings_publish_one_request(turn):
+    """Defect class: two checks racing on one crossing each publish a request."""
+    turn("claude", "claude-opus-5-5", 210_000)
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(lambda _: coordinator_handoff.check(TURN, NONCE), range(8)))
+    assert [row["duplicate"] for row in results].count(False) == 1
+    assert len({json.dumps(row["request"], sort_keys=True) for row in results}) == 1
+    assert len(_requests()) == 1
+
+
+def test_the_request_keeps_active_wait_handles_and_settled_evidence(turn, capsys, monkeypatch):
+    """Defect class: a handoff drops a running child's wait handle or a settled child's verification evidence."""
+    turn("codex", "gpt-6.2-sol", 425_043)
+    _child("child-1", "running")
+    _child("child-2", "done", result_sha256="b" * 64, finished_at="2026-12-18T00:00:00Z", launch_mode="scope",
+           launch_unit="lu-worker-child-2", pid=2**22 + 1, process_start="boot:1")
+    monkeypatch.setattr(worker, "_provider_alive", lambda _record: False)  # its processes are proven gone
+    request = _check(capsys)["request"]
+    assert request["active_children"] == [{"task_id": "child-1", "run_nonce": "1" * 32, "status": "running"}]
+    assert request["settled_children"] == [{
+        "task_id": "child-2", "run_nonce": "2" * 32, "status": "done", "result_sha256": "b" * 64,
+        "finished_at": "2026-12-18T00:00:00Z"}]
+
+
+@pytest.mark.parametrize("retry", ["running", "done"])
+def test_a_relaunched_child_keeps_each_run_apart(turn, capsys, monkeypatch, retry):
+    """Defect class: a child's superseded run is handed on as active, or its old nonce refuses the request."""
+    turn("codex", "gpt-6.2-sol", 425_043)
+    _child("child-1", "crashed", returncode_reason=ORPHANED_HOLD_REASON, pid=None)
+    store.archive_superseded(store.record_path("child-1"))
+    settled = {"launch_mode": "scope", "launch_unit": "lu-worker-child-1", "pid": 2**22 + 1, "process_start": "boot:1"}
+    _child("child-1", retry, **{"run_nonce": "c" * 32, **(settled if retry == "done" else {})})
+    monkeypatch.setattr(worker, "_provider_alive", lambda _record: False)  # its processes are proven gone
+    request = _check(capsys)["request"]
+    old = {"task_id": "child-1", "run_nonce": "1" * 32, "status": "crashed"}
+    new = {"task_id": "child-1", "run_nonce": "c" * 32, "status": retry}
+    assert request["active_children"] == ([new] if retry == "running" else [])
+    assert sorted(request["settled_children"], key=lambda row: row["run_nonce"]) == ([old] if retry == "running" else [old, new])
+
+
+def test_an_unproven_child_defers_the_request_until_it_is_proven(turn, capsys):
+    """Defect class: the one request is spent while a child has not started, so the successor never learns of it."""
+    turn("claude", "claude-opus-5-5", 210_000)
+    _child("child-1", "spawning")
+    deferred = _check(capsys)
+    assert (deferred["action"], deferred["reason"], _requests()) == ("continue", "child_state_unproven", [])
+    _child("child-1", "running")
+    assert _check(capsys)["request"]["active_children"][0]["task_id"] == "child-1"
+
+
+@pytest.mark.parametrize(("agent", "model"), COORDINATORS)
+def test_unavailable_telemetry_is_unknown_and_requests_nothing(turn, capsys, agent, model):
+    """Defect class: a turn whose session file is missing reads as zero, or is handed off without a measurement."""
+    record = turn(agent, model, 425_043)
+    Path(record["log_paths"]["stdout"]).unlink()
+    decision = _check(capsys)
+    assert (decision["action"], decision["context"], _requests()) == ("continue", "unknown", [])
+    assert decision["reason"] in {"transcript_unavailable", "ambiguous_session"}
+    assert "context_tokens" not in decision
+
+
+@pytest.mark.parametrize(("fields", "action", "reason"), [
+    ({"status": "done"}, "none", "turn_not_running"),
+    ({"settling_at": "2026-12-18T00:00:00Z"}, "none", "turn_not_running"),
+    ({store.HANDOFF_RECEIPT_KEY: {}}, "none", "handoff_receipt_recorded"),
+    ({"resolved_model": "gpt-6.3-astra"}, "continue", "no_coordinator_profile"),
+])
+def test_a_finished_receipted_or_unbound_turn_requests_nothing(turn, capsys, fields, action, reason):
+    """Defect class: a turn that already ended, or a model with its own context policy, is handed off again."""
+    turn("codex", "gpt-6.2-sol", 425_043, **fields)
+    decision = _check(capsys)
+    assert (decision["action"], decision["reason"], _requests()) == (action, reason, [])
+
+
+def test_an_ordinary_worker_and_a_damaged_request_are_refused(turn, capsys):
+    """Defect class: a worker is held to the coordinator boundary, or a damaged request is silently replaced."""
+    record = turn("claude", "claude-opus-5-5", 425_043)
+    path = coordinator_handoff.request_path(TURN, NONCE)
+    path.parent.mkdir()
+    path.write_text("{")
+    args = ["coordinator-context", "--task-id", TURN, "--run-nonce", NONCE]
+    assert oc.main(args) == 2
+    assert json.loads(capsys.readouterr().out) == {"error": "coordinator_handoff_request_invalid"}
+    assert path.read_text() == "{"
+    del record["orchestrator"]
+    oc.write_json_atomic(store.record_path(TURN), record)
+    assert oc.main(args) == 2
+    assert json.loads(capsys.readouterr().out) == {"error": "not_a_coordinator_turn"}

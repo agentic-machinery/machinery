@@ -30,6 +30,8 @@ REGISTRY_VERSION = 1
 # rollover, tells the operator it is ready for a restart, and waits (#8511).
 ROLLOVER_MODES = ("continuation", "operator_restart")
 DEFAULT_ROLLOVER_MODE = "continuation"
+# The three harnesses a dispatched coordinator turn runs on, by task-record agent (#2952).
+COORDINATOR_TRANSPORTS = {"codex": "native_codex", "claude": "native", "agy": "native_agy"}
 
 
 class ContextProfileError(ValueError):
@@ -78,10 +80,11 @@ def validate_profile(profile: dict[str, Any], *, key: str | None = None) -> list
         "glmcc",
         "native",
         "native_codex",
+        "native_agy",
         "unknown",
     }:
         errors.append(
-            "transport must be claudex, glmcc, native, native_codex, or unknown"
+            "transport must be claudex, glmcc, native, native_codex, native_agy, or unknown"
         )
     if not isinstance(profile["main_model_id"], str) or not profile["main_model_id"].strip():
         errors.append("main_model_id must be a non-empty string")
@@ -132,6 +135,12 @@ def validate_profile(profile: dict[str, Any], *, key: str | None = None) -> list
         limit = _integer(profile["compact_count_backstop"], "compact_count_backstop", errors)
         if limit is not None and limit < 0:
             errors.append("compact_count_backstop must be non-negative")
+    if "coordinator_handoff_tokens" in profile:
+        boundary = _integer(profile["coordinator_handoff_tokens"], "coordinator_handoff_tokens", errors)
+        if boundary is not None and (boundary <= 0 or (window is not None and boundary >= window)):
+            errors.append("coordinator_handoff_tokens must be positive and below the main context window")
+        if "required_seat" in profile or profile["transport"] not in COORDINATOR_TRANSPORTS.values():
+            errors.append("coordinator_handoff_tokens needs a coordinator transport and no required_seat")
     if profile.get("rollover_mode", DEFAULT_ROLLOVER_MODE) not in ROLLOVER_MODES:
         errors.append(f"rollover_mode must be one of: {', '.join(ROLLOVER_MODES)}")
 
@@ -201,6 +210,23 @@ def profile_matches_model(profile: dict[str, Any], model_id: str | None) -> bool
     if not model_id:
         return None
     return any(re.search(pattern, model_id) is not None for pattern in profile["model_id_patterns"])
+
+
+def resolve_coordinator_profile(
+    agent: object, model_id: object, *, config_path: Path = CONFIG_PATH
+) -> dict[str, Any] | None:
+    """The one profile binding a dispatched coordinator turn to its handoff boundary, or None."""
+    if not isinstance(agent, str) or not isinstance(model_id, str):
+        return None
+    transport = COORDINATOR_TRANSPORTS.get(agent)
+    matches = [
+        profile
+        for profile in load_profiles(config_path).values()
+        if "coordinator_handoff_tokens" in profile
+        and profile["transport"] == transport
+        and profile_matches_model(profile, model_id)
+    ]
+    return dict(matches[0]) if len(matches) == 1 else None
 
 
 def resolve_profile(

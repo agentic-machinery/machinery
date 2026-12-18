@@ -1,16 +1,20 @@
-"""Parse Claude transcript JSONL usage for context-window telemetry."""
+"""Read current context size from Claude, Codex and AGY session records."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
+import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from lu_machinery.common import json_depth
-from lu_machinery.lib.session_record import canonical_state_root, read_record
+from lu_machinery.lib.session_record import canonical_state_root, read_record, validate_session_id
+from lu_machinery.ops.digest_codex_rollout import subscription_homes
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +26,32 @@ class TranscriptTelemetry:
     turn: int | None
     transcript_path: Path
 
+
+@dataclass(frozen=True, slots=True)
+class ContextOccupancy:
+    """One session's current context size. ``tokens`` is None, never 0, when unknown; ``reason`` says why."""
+
+    tokens: int | None
+    reason: str | None = None
+    observed_at: float | None = None
+    prev_tokens: int | None = None
+    samples: int = 0
+    window_tokens: int | None = None  # only when the session file reports it
+
+
+class _Sample(NamedTuple):
+    """One event's effect on the reading: a size, or the reason the size is now unknown."""
+
+    tokens: int | None
+    reason: str | None = None
+    at: float | None = None
+    session: str | None = None
+    window: int | None = None
+
+
+# The context status line's freshness bound (cto_report._CONTEXT_MAX_AGE_S).
+CONTEXT_SAMPLE_MAX_AGE_S = 300.0
+_CLOCK_SLACK_S = 60.0
 
 _NON_ALNUM = re.compile(r"[^A-Za-z0-9]")
 
@@ -98,6 +128,171 @@ def parse_transcript_tokens(path: Path) -> TranscriptTelemetry | None:
         turn=turn or None,
         transcript_path=path,
     )
+
+
+def _event_time(event: dict[str, Any]) -> float | None:
+    try:
+        moment = datetime.fromisoformat(event["timestamp"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return moment.timestamp() if moment.tzinfo is not None else None
+
+
+def _size(*counts: object) -> int | None:
+    """The sum of exact non-negative integer counters, or None when any is missing or malformed."""
+    total = 0
+    for count in counts:
+        if type(count) is not int or count < 0:
+            return None
+        total += count
+    return total
+
+
+def _claude_sample(event: dict[str, Any], _session: str | None) -> _Sample | None:
+    """Claude transcript or ``stream-json`` output. Subagent messages are not this session's context."""
+    if event.get("type") == "system" and event.get("subtype") == "compact_boundary":
+        return _Sample(None, "compacted_since_sample")
+    if event.get("type") != "assistant" or event.get("isSidechain") or event.get("parent_tool_use_id") is not None:
+        return None
+    message = event.get("message")
+    usage = message.get("usage") if isinstance(message, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    tokens = usage_input_tokens(usage)
+    # A locally written (synthetic) message reports zero usage and measures nothing.
+    return _Sample(tokens, at=_event_time(event), session=event.get("session_id") or event.get("sessionId")) if tokens else None
+
+
+def _codex_sample(event: dict[str, Any], session: str | None) -> _Sample | None:
+    """Codex rollout. ``last_token_usage`` is the latest request; ``total_token_usage`` is cumulative."""
+    if event.get("type") == "compacted":
+        return _Sample(None, "compacted_since_sample")
+    payload = event.get("payload")
+    if event.get("type") != "event_msg" or not isinstance(payload, dict) or payload.get("type") != "token_count":
+        return None
+    info = payload.get("info")
+    if info is None:  # a rate-limit update without a measurement
+        return None
+    last = info.get("last_token_usage") if isinstance(info, dict) else None
+    tokens = _size(last.get("input_tokens")) if isinstance(last, dict) else None
+    window = info.get("model_context_window") if isinstance(info, dict) else None
+    if not tokens or (window is not None and (type(window) is not int or tokens > window)):
+        return _Sample(None, "ambiguous_sample")
+    return _Sample(tokens, at=_event_time(event), session=session, window=window)
+
+
+def _agy_sample(event: dict[str, Any], session: str | None) -> _Sample | None:
+    """AGY ``stream-json`` output. Each step's ``usage`` is one request and its input excludes cache reads.
+
+    The terminal ``result.usage`` sums every request, so it never measures current context.
+    """
+    step = event.get("step_update")
+    if event.get("event") != "step_update" or not isinstance(step, dict) or step.get("usage") is None:
+        return None
+    if session is not None and step.get("conversation_id") not in (None, session):
+        return None  # a subagent's own conversation
+    usage = step["usage"]
+    tokens = _size(usage.get("input_tokens"), usage.get("cache_read_tokens")) if isinstance(usage, dict) else None
+    return _Sample(tokens, session=session) if tokens else _Sample(None, "ambiguous_sample")
+
+
+def _codex_session(event: dict[str, Any]) -> object:
+    payload = event.get("payload")
+    return payload.get("id") if event.get("type") == "session_meta" and isinstance(payload, dict) else None
+
+
+def _agy_session(event: dict[str, Any]) -> object:
+    return event.get("conversation_id") if event.get("event") == "init" else None
+
+
+class _Harness(NamedTuple):
+    sample: Callable[[dict[str, Any], str | None], _Sample | None]
+    session: Callable[[dict[str, Any]], object] | None
+    markers: tuple[bytes, ...]  # every record that matters holds one; the rest are not parsed
+
+
+_HARNESSES = {
+    "claude": _Harness(_claude_sample, None, (b'"usage"', b'"compact_boundary"')),
+    "codex": _Harness(_codex_sample, _codex_session, (b'"token_count"', b'"compacted"', b'"session_meta"')),
+    "agy": _Harness(_agy_sample, _agy_session, (b'"usage"', b'"init"')),
+}
+
+
+def read_context_occupancy(
+    path: Path, harness: str, *, session_id: str | None = None, now: float | None = None,
+    max_age_s: float = CONTEXT_SAMPLE_MAX_AGE_S,
+) -> ContextOccupancy:
+    """Read one native session file's current context size, failing closed to a named unknown.
+
+    The latest measurement wins. A compaction, a malformed measurement or an unreadable record after it
+    makes the size unknown until the next measurement. AGY events carry no time, so the stream's last
+    write dates them.
+    """
+    if (reader := _HARNESSES.get(harness)) is None:
+        return ContextOccupancy(None, "unsupported_harness")
+    latest, previous, samples = _Sample(None, "no_sample"), None, 0
+    sessions: set[str] = set()
+    session: str | None = None
+    try:
+        with path.open("rb") as handle:
+            for line in handle:
+                if not line.endswith(b"\n"):
+                    break  # still being written
+                record = line.strip()
+                if not record:
+                    continue
+                whole = record.startswith(b"{") and record.endswith(b"}")
+                if whole and not any(marker in record for marker in reader.markers):
+                    continue
+                try:
+                    event = json_depth.loads(record, max_depth=512) if whole else None
+                except (ValueError, RecursionError):
+                    event = None
+                if not isinstance(event, dict):
+                    latest = _Sample(None, "unreadable_record")
+                    continue
+                if session is None and reader.session is not None and isinstance(found := reader.session(event), str):
+                    session = found
+                sample = reader.sample(event, session)
+                if sample is None:
+                    continue
+                if sample.tokens is not None:
+                    previous, samples = latest.tokens, samples + 1
+                    if isinstance(sample.session, str):
+                        sessions.add(sample.session)
+                latest = sample
+            modified = os.fstat(handle.fileno()).st_mtime
+    except OSError:
+        return ContextOccupancy(None, "transcript_unavailable")
+    if latest.tokens is None:
+        return ContextOccupancy(None, latest.reason)
+    if len(sessions) != 1 or (session_id is not None and sessions != {session_id}):
+        return ContextOccupancy(None, "ambiguous_session")
+    at = modified if harness == "agy" else latest.at
+    current = time.time() if now is None else now
+    if at is None or at > current + _CLOCK_SLACK_S:
+        return ContextOccupancy(None, "undated_sample")
+    if current - at > max_age_s:
+        return ContextOccupancy(None, "stale_sample", at)
+    return ContextOccupancy(latest.tokens, None, at, previous, samples, latest.window)
+
+
+def codex_rollout_paths(thread_id: str, homes: Iterable[Path]) -> list[Path]:
+    """Every rollout file of one Codex thread below ``homes``."""
+    if not validate_session_id(thread_id):
+        return []
+    found = {path.resolve() for home in homes for path in (home / "sessions").glob(f"*/*/*/rollout-*-{thread_id}.jsonl")}
+    return sorted(found)
+
+
+def codex_session_occupancy(session: str) -> tuple[Path, ContextOccupancy] | None:
+    """Current context of a Codex session in a subscription home, or None when no rollout names it."""
+    paths = codex_rollout_paths(session, subscription_homes())
+    if not paths:
+        return None
+    if len(paths) > 1:
+        return paths[0], ContextOccupancy(None, "ambiguous_session")
+    return paths[0], read_context_occupancy(paths[0], "codex", session_id=session)
 
 
 def _claude_project_dir_name(project_root: Path) -> str:
@@ -186,6 +381,8 @@ def session_context_telemetry(
         telemetry = parse_transcript_tokens(path)
         if telemetry is not None:
             return telemetry
+    if (codex := codex_session_occupancy(session)) is not None and codex[1].tokens is not None:
+        return TranscriptTelemetry(codex[1].tokens, codex[1].prev_tokens, codex[1].samples, codex[0])
     return None
 
 

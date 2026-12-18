@@ -9,13 +9,18 @@ advisor's separate pass (``advisor_message``), whose input is not session contex
 from __future__ import annotations
 
 import json
+import os
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from lu_machinery.api.telemetry import response as telemetry_response
+from lu_machinery.api.telemetry import transcript_tokens
 from lu_machinery.api.telemetry.transcript_tokens import (
     parse_transcript_tokens,
+    read_context_occupancy,
     usage_input_tokens,
 )
 
@@ -131,3 +136,132 @@ def test_parse_transcript_tokens_follows_rule_for_tokens_and_prev(tmp_path: Path
     assert telemetry.tokens == 589549
     assert telemetry.prev_tokens == 77346
     assert telemetry.turn == 2
+
+
+# --- current occupancy of the three coordinator harnesses (#2952) ---------------------------------------------------
+
+NOW = 1_797_600_000.0
+THREAD = "019b2f00-1111-7222-8333-444455556666"
+
+
+def _at(age_s: float = 0) -> str:
+    return datetime.fromtimestamp(NOW - age_s, UTC).isoformat().replace("+00:00", "Z")
+
+
+def _claude(tokens: int, *, age_s: float = 0, session: str = "s1", **extra: Any) -> dict[str, Any]:
+    usage = {"input_tokens": 156, "cache_creation_input_tokens": 10_636, "cache_read_input_tokens": tokens - 10_792,
+             "output_tokens": 3, "iterations": []}
+    return {"type": "assistant", "parent_tool_use_id": None, "session_id": session, "timestamp": _at(age_s),
+            "message": {"model": "claude-opus-5-5", "usage": usage}, **extra}
+
+
+def _codex_meta(thread: str = THREAD) -> dict[str, Any]:
+    return {"type": "session_meta", "timestamp": _at(900), "payload": {"id": thread}}
+
+
+def _codex(tokens: Any, *, age_s: float = 0, window: Any = 500_000) -> dict[str, Any]:
+    info = {"last_token_usage": {"input_tokens": tokens, "cached_input_tokens": 1, "output_tokens": 9},
+            "total_token_usage": {"input_tokens": 310_000_000}, "model_context_window": window}
+    return {"type": "event_msg", "timestamp": _at(age_s), "payload": {"type": "token_count", "info": info}}
+
+
+def _agy_usage(fresh: Any, cached: Any) -> dict[str, Any]:
+    return {"input_tokens": fresh, "output_tokens": 92, "thinking_tokens": 43, "cache_read_tokens": cached,
+            "total_tokens": 1}
+
+
+def _agy(fresh: Any, cached: Any, *, conversation: str = "c1") -> dict[str, Any]:
+    return {"event": "step_update", "step_update": {"conversation_id": conversation, "step_index": 1, "state": "DONE",
+                                                    "step_type": "agent_response", "usage": _agy_usage(fresh, cached)}}
+
+
+AGY_INIT = {"event": "init", "conversation_id": "c1", "init": {"model": "gemini-4-neon-high"}}
+
+
+def _stream(path: Path, *events: Any, tail: str = "") -> Path:
+    lines = [event if isinstance(event, str) else json.dumps(event) for event in events]
+    path.write_text("".join(line + "\n" for line in lines) + tail, encoding="utf-8")
+    os.utime(path, (NOW, NOW))
+    return path
+
+
+def _read(path: Path, harness: str, **kwargs: Any) -> tuple[int | None, str | None]:
+    reading = read_context_occupancy(path, harness, now=NOW, **kwargs)
+    return reading.tokens, reading.reason
+
+
+def test_each_harness_reports_its_latest_request_never_a_cumulative_total(tmp_path: Path) -> None:
+    """Defect class: cumulative input tokens, or a subagent's context, is read as current occupancy."""
+    claude = _stream(tmp_path / "claude", _claude(120_000), _claude(204_000),
+                     _claude(900_000, parent_tool_use_id="toolu_1"), _claude(800_000, isSidechain=True),
+                     {"type": "result", "usage": {"input_tokens": 9_000_000}})
+    codex = _stream(tmp_path / "codex", _codex_meta(), _codex(100_000), _codex(425_043),
+                    {"type": "event_msg", "payload": {"type": "token_count", "info": None}})
+    # The counters of a live AGY 1.6.0 run: input excludes cache reads, and the result sums all four requests.
+    agy = _stream(tmp_path / "agy", AGY_INIT, _agy(9252, 0), _agy(14714, 9253), _agy(14609, 23965), _agy(44453, 9070),
+                  _agy(700_000, 0, conversation="subagent"),
+                  {"event": "result", "result": {"status": "SUCCESS", "usage": _agy_usage(83028, 42288)}})
+    assert _read(claude, "claude") == (204_000, None)
+    assert _read(codex, "codex", session_id=THREAD) == (425_043, None)
+    assert _read(agy, "agy") == (53_523, None)
+
+
+@pytest.mark.parametrize(("harness", "events", "reason"), [
+    ("claude", [], "no_sample"),
+    ("claude", [_claude(204_000, age_s=301)], "stale_sample"),
+    ("claude", [_claude(204_000, age_s=-120)], "undated_sample"),
+    ("claude", [_claude(204_000, timestamp=None)], "undated_sample"),
+    ("claude", [_claude(204_000), _claude(205_000, session="s2")], "ambiguous_session"),
+    ("claude", [_claude(204_000), {"type": "system", "subtype": "compact_boundary"}], "compacted_since_sample"),
+    ("claude", [_claude(204_000), "{broken"], "unreadable_record"),
+    ("codex", [_codex_meta(), _codex(204_000, age_s=301)], "stale_sample"),
+    ("codex", [_codex_meta(), _codex(204_000), {"type": "compacted"}], "compacted_since_sample"),
+    ("codex", [_codex_meta(), _codex(204_000), _codex(None)], "ambiguous_sample"),
+    ("codex", [_codex_meta(), _codex(0)], "ambiguous_sample"),
+    ("codex", [_codex_meta(), _codex(600_000)], "ambiguous_sample"),
+    ("codex", [_codex_meta("other"), _codex(204_000)], "ambiguous_session"),
+    ("codex", [_codex(204_000)], "ambiguous_session"),
+    ("agy", [AGY_INIT, {"event": "result", "result": {"usage": _agy_usage(900_000, 0)}}], "no_sample"),
+    ("agy", [AGY_INIT, _agy(204_000, None)], "ambiguous_sample"),
+    ("agy", [_agy(204_000, 0)], "ambiguous_session"),
+    ("cursor", [_claude(204_000)], "unsupported_harness"),
+])
+def test_unknown_stale_and_ambiguous_samples_stay_named_unknowns(tmp_path: Path, harness, events, reason) -> None:
+    """Defect class: a missing, old or contradictory measurement reads as zero or as a usable size."""
+    session = {"session_id": THREAD} if harness == "codex" else {}
+    assert _read(_stream(tmp_path / "stream", *events), harness, **session) == (None, reason)
+
+
+def test_a_missing_stream_a_silent_agy_stream_and_a_half_written_record(tmp_path: Path) -> None:
+    """Defect class: an absent file raises, an idle AGY stream counts as fresh, or a partial line hides the reading."""
+    assert _read(tmp_path / "absent", "claude") == (None, "transcript_unavailable")
+    agy = _stream(tmp_path / "agy", AGY_INIT, _agy(150_000, 60_000))
+    assert _read(agy, "agy") == (210_000, None)
+    assert read_context_occupancy(agy, "agy", now=NOW + 301).reason == "stale_sample"
+    assert _read(_stream(tmp_path / "claude", _claude(204_000), tail='{"type": "assis'), "claude") == (204_000, None)
+
+
+def test_a_codex_session_reports_context_through_monitor_telemetry(tmp_path: Path, monkeypatch) -> None:
+    """Defect class: a live Sol session's context is unknown because only Claude transcripts are read (#2952)."""
+    home = tmp_path / "codex-home"
+    rollout = home / "sessions/2026/12/18" / f"rollout-2026-12-18T00-00-00-{THREAD}.jsonl"
+    rollout.parent.mkdir(parents=True)
+    _stream(rollout, _codex_meta(), _codex(410_000), _codex(425_043))
+    monkeypatch.setattr(transcript_tokens, "subscription_homes", lambda: (home,))
+    monkeypatch.setattr(transcript_tokens, "canonical_state_root", lambda _root: tmp_path)
+    monkeypatch.setattr(transcript_tokens.time, "time", lambda: NOW)
+    monkeypatch.setattr(telemetry_response, "state_root", lambda: tmp_path)
+    monkeypatch.setattr(telemetry_response.config, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(telemetry_response, "_notebook_presence_payload", lambda _session: None)
+
+    payload = telemetry_response.build_telemetry_payload(THREAD, force=True)
+    assert payload is not None
+    assert (payload["ctx"], payload["prev_ctx"], payload["caller_match"]) == (425_043, 410_000, True)
+
+    monkeypatch.setattr(transcript_tokens.time, "time", lambda: NOW + 301)
+    stale = telemetry_response.build_telemetry_payload(THREAD, force=True)
+    assert stale is not None
+    assert (stale["ctx"], stale["reason"]) == (None, "context-stale-sample")
+    absent = telemetry_response.build_telemetry_payload("no-such-session", force=True)
+    assert absent is not None
+    assert (absent["ctx"], absent["reason"]) == (None, "session-transcript-not-found")
