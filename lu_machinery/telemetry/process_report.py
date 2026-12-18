@@ -33,7 +33,7 @@ import sys
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -429,6 +429,52 @@ def _anomaly(read: query._Read, trusted: bool, inputs: FirstPassInputs | None, e
     return build_anomaly(scanned, pace if pool_pace is not None else None)
 
 
+def _coordinator_shifts(
+    read: query._Read,
+    trusted: bool,
+    inputs: FirstPassInputs | None,
+    end: datetime,
+    report_day: date,
+    withheld_reason: str,
+    *,
+    log_missing: bool,
+    tasks_dir: Path | None,
+    expected_streams: Sequence[Any] | None,
+    coordinator_reports: Callable[..., Any] | None,
+    owner_corrections: Callable[..., Any] | None,
+) -> dict[str, Any]:
+    """Daily coordinator shift token and output report (#2954). Public and server-filtered callers get withheld."""
+    from lu_machinery.telemetry.coordinator_shift_report import (  # lazy-ok: trusted callers only
+        build_coordinator_shifts,
+        withheld,
+    )
+
+    if not trusted:
+        return withheld(withheld_reason, report_day=report_day)
+    repos = read._source[0]
+    return build_coordinator_shifts(
+        read.batch_state,
+        until=end,
+        report_day=report_day,
+        tasks_dir=tasks_dir,
+        repos=repos,
+        telemetry_events=None if log_missing else read.all_events,
+        publications=inputs.publications if inputs is not None else None,
+        expected_streams=expected_streams,
+        coordinator_reports=coordinator_reports,
+        owner_corrections=owner_corrections,
+    )
+
+
+def _coordinator_day(value: date | str | None, end: datetime) -> date:
+    from lu_machinery.telemetry.coordinator_shift_report import resolve_report_day  # lazy-ok: light validation
+
+    try:
+        return resolve_report_day(end, value)
+    except ValueError as exc:
+        raise query.QueryError(str(exc)) from exc
+
+
 def _until(value: str | None, now: datetime) -> datetime:
     if value is None:
         return now
@@ -443,10 +489,16 @@ def build(read: query._Read, *, until: str | None = None, junit: Path | None = N
           first_pass: Callable[[datetime], dict[str, Any]] | None = None,
           model_stats: Callable[[], FirstPassInputs] | None = None,
           pool_pace: Callable[[], Mapping[str, Any]] | None = None,
+          coordinator_day: date | str | None = None,
+          coordinator_tasks_dir: Path | None = None,
+          coordinator_expected_streams: Sequence[Any] | None = None,
+          coordinator_reports: Callable[..., Any] | None = None,
+          coordinator_owner_corrections: Callable[..., Any] | None = None,
           settings: ReportSettings = DEFAULT_SETTINGS) -> dict[str, Any]:
     """The weekly report for ``read``'s caller. A trusted caller may supply precomputed model-stats inputs."""
     now = query._now()
     end = _until(until, now)
+    resolved_coordinator_day = _coordinator_day(coordinator_day, end)
     windows = {"this_week": (end - WEEK, end), "last_week": (end - 2 * WEEK, end - WEEK)}
     kept_from = retained_since(read, now)
     shares = {week: _retained_share(window, kept_from) for week, window in windows.items()}
@@ -509,6 +561,19 @@ def build(read: query._Read, *, until: str | None = None, junit: Path | None = N
         "metrics": metrics,
         "events_by_host": query.event_counts_by_host(report_events),
         "anomaly": _anomaly(read, trusted, inputs, end, withheld_reason, pool_pace),
+        "coordinator_shifts": _coordinator_shifts(
+            read,
+            trusted,
+            inputs,
+            end,
+            resolved_coordinator_day,
+            withheld_reason,
+            log_missing=log_missing,
+            tasks_dir=coordinator_tasks_dir,
+            expected_streams=coordinator_expected_streams,
+            coordinator_reports=coordinator_reports,
+            owner_corrections=coordinator_owner_corrections,
+        ),
     }
     document = read.envelope("process-report", result, window=report_window, considered=len(report_events),
                              dataset_events=report_events)
@@ -602,6 +667,11 @@ def render_text(document: Mapping[str, Any]) -> str:
         from lu_machinery.telemetry.anomaly_report import render_anomaly  # lazy-ok: text only
 
         lines.extend(render_anomaly(anomaly))
+    coordinator_shifts = report.get("coordinator_shifts")
+    if isinstance(coordinator_shifts, Mapping):
+        from lu_machinery.telemetry.coordinator_shift_report import render_coordinator_shifts  # lazy-ok: text only
+
+        lines.extend(render_coordinator_shifts(coordinator_shifts))
     return "\n".join(lines)
 
 
@@ -661,6 +731,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--host-id", help="Filter by opaque server ID or 'unknown' (default: all servers)")
     parser.add_argument("--until", default=None,
                         help="End of this week's window, ISO 8601 with offset, within the last 7 days (default now)")
+    parser.add_argument("--coordinator-day", default=None,
+                        help="UTC reporting day (YYYY-MM-DD) for coordinator shift token and output metrics "
+                             "(default: latest completed UTC day before --until)")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Print the JSON document instead of text")
     parser.add_argument("--prom-out", type=Path, default=None, help="Also write all-server Prometheus gauges to this file")
     return parser
@@ -680,7 +753,7 @@ def main(argv: list[str] | None = None) -> int:
             from lu_machinery.telemetry.anomaly_report import read_pool_pace  # lazy-ok: production delivery only
 
             pool_pace = read_pool_pace
-        document = build(read, until=args.until, pool_pace=pool_pace)
+        document = build(read, until=args.until, pool_pace=pool_pace, coordinator_day=args.coordinator_day)
         if args.prom_out is not None:
             from lu_machinery.cli_health.check import write_atomic_text  # lazy-ok: only --prom-out writes
 

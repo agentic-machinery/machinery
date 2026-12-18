@@ -466,3 +466,537 @@ def test_ci_failure_queries_do_not_rescan_the_event_log_per_attempt(batch_state:
     assert latest["run_attempt"] == 2 and latest["conclusion"] == "success"
     assert query.tests(read, "pub", 9400, junit=junit)["result"]["run_attempt"] == 1
     assert counted.passes == 1
+
+
+# --- daily coordinator shift token and output report (#2954) -------------------------------------------------------
+
+
+def _write_task_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+
+
+def _shift_record(
+    task_id: str,
+    run_nonce: str,
+    *,
+    stream: str,
+    agent: str,
+    model: str,
+    status: str = "done",
+    started_at: str = "2026-12-17T08:00:00+00:00",
+    finished_at: str | None = "2026-12-17T10:00:00+00:00",
+    usage: Mapping[str, Any] | None = None,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "schema_version": 2,
+        "task_id": task_id,
+        "run_nonce": run_nonce,
+        "agent": agent,
+        "model": model,
+        "resolved_model": model,
+        "resolved_model_known": True,
+        "mode": "workspace-write",
+        "status": status,
+        "started_at": started_at,
+        "orchestrator": {"stream": stream},
+    }
+    if finished_at is not None:
+        record["finished_at"] = finished_at
+    if usage is not None:
+        record["usage"] = dict(usage)
+    if extra:
+        record.update(extra)
+    return record
+
+
+def _seed_fleet_comms_reports(
+    batch_state: Path,
+    messages: Sequence[tuple[str, str, dict[str, Any]]],
+) -> None:
+    """Create a real local Fleet Comms store with ``coordinator-report.v1`` status messages."""
+    from lu_machinery.fleet_comms.authority import AuthorityService
+
+    plane_root = batch_state / "fleet-comms"
+    with AuthorityService(root=plane_root) as service:
+        for sender, created_at, payload in messages:
+            service.publish_message(
+                sender=sender,
+                recipients=["claude-cto"],
+                kind="status",
+                body=json.dumps(payload),
+                created_at=created_at,
+            )
+
+
+def test_coordinator_shifts_normalize_three_harnesses_and_exclude_child_workers(
+    batch_state: Path,
+) -> None:
+    """Defect class: inclusive Codex cache counters double-counted, Claude/AGY cache counters dropped, child worker
+    tokens leaked into coordinator totals, or private account/path fields exposed in report output."""
+    from lu_machinery.telemetry import coordinator_shift_report as csr
+
+    tasks = batch_state / "tasks"
+    expected = [
+        csr.ExpectedStream("epic:11254", "Machinery"),
+        csr.ExpectedStream("epic:7994", "A1 lessons"),
+        csr.ExpectedStream("epic:2836", "Folk"),
+    ]
+    # Exact deployed fixture shapes for Codex/Sol, Claude/Opus, and AGY/Neon.
+    _write_task_json(
+        tasks / "turn-sol-1.json",
+        _shift_record(
+            "turn-sol-1", "a" * 32, stream="epic:11254", agent="codex", model="gpt-6.2-sol",
+            status="no_deliverable",
+            usage={"input_tokens": 350_000_000, "cached_input_tokens": 340_000_000,
+                   "output_tokens": 450_000, "reasoning_output_tokens": 120_000},
+            extra={
+                "codex_account": "secret-acct-codex-a",
+                "prompt_file": "/private/host/path/turn-sol-1.prompt",
+                "no_deliverable_reason": "orchestrator_handoff: turn handed off (handoff_ref=note-1)",
+                "orchestrator_handoff_receipt": {"outcome": "handoff", "handoff_ref": "note-1"},
+            },
+        ),
+    )
+    _write_task_json(
+        tasks / "turn-opus-1.json",
+        _shift_record(
+            "turn-opus-1", "b" * 32, stream="epic:7994", agent="claude", model="claude-opus-5-5",
+            usage={
+                "input_tokens": 120_000,
+                "cache_creation_input_tokens": 850_000,
+                "cache_read_input_tokens": 45_000_000,
+                "output_tokens": 180_000,
+                "total_cost_usd": 12.34,
+                "modelUsage": {
+                    "claude-opus-5-5": {
+                        "inputTokens": 120_000, "outputTokens": 180_000,
+                        "cacheReadInputTokens": 45_000_000, "cacheCreationInputTokens": 850_000,
+                        "costUSD": 12.34, "canonicalModel": "claude-opus-5-5",
+                    },
+                },
+            },
+            extra={"claude_account": "secret-acct-claude-b"},
+        ),
+    )
+    _write_task_json(
+        tasks / "turn-neon-1.json",
+        _shift_record(
+            "turn-neon-1", "c" * 32, stream="epic:2836", agent="agy", model="gemini-4-neon-high",
+            usage={
+                "input_tokens": 250_000,
+                "cache_read_tokens": 4_000_000,
+                "output_tokens": 35_000,
+                "thinking_tokens": 15_000,
+                "total_tokens": 4_300_000,
+            },
+            extra={"agy_account": "secret-acct-agy-a"},
+        ),
+    )
+    # Ordinary child workers with large token counts must NEVER enter coordinator totals.
+    _write_task_json(
+        tasks / "worker-sol-child.json",
+        {
+            "schema_version": 2, "task_id": "worker-sol-child", "run_nonce": "1" * 32,
+            "agent": "codex", "model": "gpt-6.2-sol", "mode": "workspace-write", "status": "done",
+            "parent_task_id": "turn-sol-1", "parent_run_nonce": "a" * 32, "parent_stream": "epic:11254",
+            "repo": "pub", "delivery_pr": "example-org/pub#501", "delivery_merge_sha": "f" * 40,
+            "started_at": "2026-12-17T08:15:00+00:00", "finished_at": "2026-12-17T09:00:00+00:00",
+            "usage": {"input_tokens": 999_000_000, "cached_input_tokens": 900_000_000, "output_tokens": 5_000_000},
+        },
+    )
+    _write_task_json(
+        tasks / "reviewer-sol-child.json",
+        {
+            "schema_version": 2, "task_id": "reviewer-sol-child", "run_nonce": "2" * 32,
+            "agent": "claude", "model": "claude-opus-5-5", "mode": "read-only", "status": "done",
+            "review_profile": "code", "pr": 501,
+            "parent_task_id": "turn-sol-1", "parent_run_nonce": "a" * 32, "parent_stream": "epic:11254",
+            "started_at": "2026-12-17T08:40:00+00:00", "finished_at": "2026-12-17T08:55:00+00:00",
+            "usage": {"input_tokens": 50_000, "cache_read_input_tokens": 8_000_000, "output_tokens": 20_000},
+        },
+    )
+
+    doc = _report(
+        batch_state,
+        coordinator_day="2026-12-17",
+        coordinator_expected_streams=expected,
+    )
+    section = doc["result"]["coordinator_shifts"]
+    assert section["schema_version"] == csr.REPORT_SCHEMA
+    assert section["available"] is True and section["withheld"] is False
+    assert section["denominator"]["recorded_shifts"] == 3
+    assert section["denominator"]["total_shifts"] == 3
+    assert section["denominator"]["child_workers_excluded"] == 2
+    assert section["denominator"]["by_receipt_state"] == {
+        "final": 3, "current": 0, "failed": 0, "unreported": 0, "ambiguous": 0,
+    }
+
+    by_id = {row["task_id"]: row for row in section["shifts"]}
+    sol = by_id["turn-sol-1"]
+    assert sol["receipt_state"] == "final" and sol["coordinator_family"] == "sol"
+    assert sol["tokens"]["input_tokens"] == 350_000_000  # inclusive: never 350M + 340M
+    assert sol["tokens"]["uncached_input_tokens"] == 10_000_000
+    assert sol["tokens"]["cache_read_tokens"] == 340_000_000
+    assert sol["tokens"]["output_tokens"] == 450_000  # inclusive of reasoning_output_tokens
+    assert sol["output"]["prs_merged"] == 1
+
+    opus = by_id["turn-opus-1"]
+    assert opus["receipt_state"] == "final" and opus["coordinator_family"] == "opus"
+    assert opus["tokens"]["uncached_input_tokens"] == 970_000  # input + cache_creation
+    assert opus["tokens"]["cache_read_tokens"] == 45_000_000
+    assert opus["tokens"]["cache_write_tokens"] == 850_000
+    assert opus["tokens"]["input_tokens"] == 45_970_000
+    assert opus["tokens"]["output_tokens"] == 180_000
+
+    neon = by_id["turn-neon-1"]
+    assert neon["receipt_state"] == "final" and neon["coordinator_family"] == "neon"
+    assert neon["tokens"]["uncached_input_tokens"] == 250_000
+    assert neon["tokens"]["cache_read_tokens"] == 4_000_000
+    assert neon["tokens"]["input_tokens"] == 4_250_000
+    assert neon["tokens"]["output_tokens"] == 50_000  # output + thinking
+
+    # Coordinator totals match only the 3 shifts (never the 999M child worker).
+    assert section["totals"]["tokens"]["input_tokens"]["total"] == 350_000_000 + 45_970_000 + 4_250_000
+    assert section["totals"]["tokens"]["uncached_input_tokens"]["total"] == 10_000_000 + 970_000 + 250_000
+    assert section["totals"]["tokens"]["output_tokens"]["total"] == 450_000 + 180_000 + 50_000
+
+    # Privacy boundary: no account identifiers or host paths leak, and public callers never read tasks.
+    rendered = process_report.render_text(doc)
+    serialized = json.dumps(section) + "\n" + rendered
+    for private_marker in ("secret-acct-codex-a", "secret-acct-claude-b", "secret-acct-agy-a", "/private/host/path"):
+        assert private_marker not in serialized
+
+    public_doc = _report(batch_state, query.PUBLIC_CALLER, coordinator_day="2026-12-17")
+    assert public_doc["result"]["coordinator_shifts"]["withheld"] is True
+    assert public_doc["result"]["coordinator_shifts"]["reason"] == "trusted_scope_only"
+    assert public_doc["result"]["coordinator_shifts"]["shifts"] == []
+
+
+def test_coordinator_shifts_distinguish_known_zero_absent_cache_and_incomplete_counters(
+    tmp_path: Path,
+) -> None:
+    """Defect class: missing or corrupt provider counters treated as zero, or known-zero cache reads conflated
+    with absent cache attribution."""
+    from lu_machinery.telemetry import coordinator_shift_report as csr
+
+    # Known zero vs absent vs invalid across all three deployed harnesses.
+    codex_zero = csr.normalize_usage({"input_tokens": 500, "cached_input_tokens": 0, "output_tokens": 40}, harness="codex")
+    assert (codex_zero.input_tokens, codex_zero.uncached_input_tokens, codex_zero.cache_read_tokens,
+            codex_zero.cache_attribution, codex_zero.usage_status) == (500, 500, 0, "known_zero", "complete")
+
+    codex_no_cache = csr.normalize_usage({"input_tokens": 500, "output_tokens": 40}, harness="codex")
+    assert (codex_no_cache.input_tokens, codex_no_cache.uncached_input_tokens, codex_no_cache.cache_read_tokens,
+            codex_no_cache.cache_attribution, codex_no_cache.usage_status) == (500, None, None, "absent", "partial")
+
+    codex_corrupt = csr.normalize_usage({"input_tokens": 100, "cached_input_tokens": 200, "output_tokens": 10}, harness="codex")
+    assert (codex_corrupt.input_tokens, codex_corrupt.uncached_input_tokens, codex_corrupt.cache_read_tokens,
+            codex_corrupt.cache_attribution, codex_corrupt.usage_status,
+            codex_corrupt.usage_unknown_reason) == (None, None, None, "invalid", "invalid", "inclusive_cache_exceeds_input")
+
+    claude_zero = csr.normalize_usage({"input_tokens": 400, "cache_read_input_tokens": 0, "output_tokens": 200}, harness="claude")
+    assert (claude_zero.input_tokens, claude_zero.uncached_input_tokens, claude_zero.cache_read_tokens,
+            claude_zero.cache_attribution, claude_zero.usage_status) == (400, 400, 0, "known_zero", "complete")
+
+    claude_no_cache = csr.normalize_usage({"input_tokens": 400, "output_tokens": 200}, harness="claude")
+    assert (claude_no_cache.input_tokens, claude_no_cache.uncached_input_tokens, claude_no_cache.cache_read_tokens,
+            claude_no_cache.cache_attribution, claude_no_cache.usage_status) == (None, 400, None, "absent", "partial")
+
+    claude_interrupted = csr.normalize_usage(
+        {"claude_usage_unknown_reason": "interrupted_before_usage_collection"}, harness="claude",
+    )
+    assert (claude_interrupted.input_tokens, claude_interrupted.uncached_input_tokens,
+            claude_interrupted.output_tokens, claude_interrupted.usage_status) == (None, None, None, "missing")
+
+    agy_zero = csr.normalize_usage({"input_tokens": 300, "cache_read_tokens": 0, "output_tokens": 50}, harness="agy")
+    assert (agy_zero.input_tokens, agy_zero.uncached_input_tokens, agy_zero.cache_read_tokens,
+            agy_zero.cache_attribution, agy_zero.usage_status) == (300, 300, 0, "known_zero", "complete")
+
+    agy_no_cache = csr.normalize_usage({"input_tokens": 300, "output_tokens": 50}, harness="agy")
+    assert (agy_no_cache.input_tokens, agy_no_cache.uncached_input_tokens, agy_no_cache.cache_read_tokens,
+            agy_no_cache.cache_attribution, agy_no_cache.usage_status) == (None, 300, None, "absent", "partial")
+
+    # End-to-end rollup never treats a shift with missing counters as 0.
+    state = tmp_path / "batch_state"
+    tasks = state / "tasks"
+    _write_task_json(
+        tasks / "turn-sol-complete.json",
+        _shift_record("turn-sol-complete", "a" * 32, stream="epic:11254", agent="codex", model="gpt-6.2-sol",
+                      usage={"input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 100}),
+    )
+    _write_task_json(
+        tasks / "turn-sol-missing.json",
+        _shift_record("turn-sol-missing", "b" * 32, stream="epic:11254", agent="codex", model="gpt-6.2-sol",
+                      started_at="2026-12-17T11:00:00+00:00", finished_at="2026-12-17T12:00:00+00:00", usage=None),
+    )
+    section = csr.build_coordinator_shifts(
+        state, until=datetime(2026, 12, 18, 6, 0, tzinfo=UTC), report_day="2026-12-17",
+        expected_streams=[csr.ExpectedStream("epic:11254", "Machinery")],
+    )
+    sol_input = section["by_coordinator_family"]["sol"]["tokens"]["input_tokens"]
+    assert sol_input["total"] is None and sol_input["known_sum"] == 1000
+    assert (sol_input["denominator"], sol_input["known"], sol_input["unknown"], sol_input["complete"]) == (2, 1, 1, False)
+
+
+def test_coordinator_shifts_utc_boundaries_duplicate_receipts_and_receipt_states(
+    tmp_path: Path,
+) -> None:
+    """Defect class: shifted UTC offsets misassigned across day boundaries, duplicated/replayed receipts
+    double-counted or conflicting silently, or expected/failed/current/ambiguous states collapsed."""
+    from lu_machinery.telemetry import coordinator_shift_report as csr
+
+    state = tmp_path / "batch_state"
+    tasks = state / "tasks"
+    archive = tasks / "archive"
+    expected = [
+        csr.ExpectedStream("epic:11254", "Machinery"),
+        csr.ExpectedStream("epic:7994", "A1 lessons"),
+        csr.ExpectedStream("epic:2836", "Folk"),
+    ]
+    # Shifted UTC boundary: 2026-12-18T01:30:00+02:00 == 2026-12-17T23:30:00Z -> IN day 2026-12-17.
+    in_day_shifted = _shift_record(
+        "turn-in-shifted", "a" * 32, stream="epic:11254", agent="codex", model="gpt-6.2-sol",
+        started_at="2026-12-17T22:00:00+00:00", finished_at="2026-12-18T01:30:00+02:00",
+        usage={"input_tokens": 2000, "cached_input_tokens": 500, "output_tokens": 100},
+    )
+    _write_task_json(tasks / "turn-in-shifted.json", in_day_shifted)
+    # Identical replayed receipt in archive -> must collapse once, never double-count tokens.
+    _write_task_json(archive / "turn-in-shifted.20261217T233100Z.archived.json", in_day_shifted)
+
+    # Shifted UTC boundary: 2026-12-17T22:30:00-02:00 == 2026-12-18T00:30:00Z -> OUTSIDE day 2026-12-17.
+    _write_task_json(
+        tasks / "turn-next-day-shifted.json",
+        _shift_record(
+            "turn-next-day-shifted", "b" * 32, stream="epic:11254", agent="codex", model="gpt-6.2-sol",
+            started_at="2026-12-17T21:00:00-02:00", finished_at="2026-12-17T22:30:00-02:00",
+            usage={"input_tokens": 9_000_000, "cached_input_tokens": 0, "output_tokens": 9000},
+        ),
+    )
+    # Prior day boundary: 2026-12-16T23:59:59Z -> OUTSIDE day 2026-12-17.
+    _write_task_json(
+        tasks / "turn-prev-day.json",
+        _shift_record(
+            "turn-prev-day", "c" * 32, stream="epic:11254", agent="codex", model="gpt-6.2-sol",
+            started_at="2026-12-16T23:00:00+00:00", finished_at="2026-12-16T23:59:59+00:00",
+            usage={"input_tokens": 8_000_000, "cached_input_tokens": 0, "output_tokens": 8000},
+        ),
+    )
+    # Conflicting duplicate receipts for the same (task_id, run_nonce) -> ambiguous, tokens None.
+    _write_task_json(
+        tasks / "turn-conflict.json",
+        _shift_record(
+            "turn-conflict", "d" * 32, stream="epic:11254", agent="claude", model="claude-opus-5-5",
+            started_at="2026-12-17T06:00:00+00:00", finished_at="2026-12-17T07:00:00+00:00",
+            usage={"input_tokens": 100, "cache_read_input_tokens": 1000, "output_tokens": 50},
+        ),
+    )
+    _write_task_json(
+        archive / "turn-conflict.20261217T070100Z.archived.json",
+        _shift_record(
+            "turn-conflict", "d" * 32, stream="epic:11254", agent="claude", model="claude-opus-5-5",
+            started_at="2026-12-17T06:00:00+00:00", finished_at="2026-12-17T07:00:00+00:00",
+            usage={"input_tokens": 999, "cache_read_input_tokens": 1000, "output_tokens": 50},
+        ),
+    )
+    # Current (active) shift on epic:7994.
+    _write_task_json(
+        tasks / "turn-running.json",
+        _shift_record(
+            "turn-running", "e" * 32, stream="epic:7994", agent="agy", model="gemini-4-neon-high",
+            status="running", started_at="2026-12-17T20:00:00+00:00", finished_at=None,
+        ),
+    )
+    # Failed shift on epic:7994 (missing handoff receipt).
+    _write_task_json(
+        tasks / "turn-failed.json",
+        _shift_record(
+            "turn-failed", "f" * 32, stream="epic:7994", agent="claude", model="claude-opus-5-5",
+            status="no_deliverable", started_at="2026-12-17T10:00:00+00:00", finished_at="2026-12-17T11:00:00+00:00",
+            usage={"input_tokens": 500, "cache_read_input_tokens": 500, "output_tokens": 100},
+            extra={"no_deliverable_reason": "orchestrator_handoff_receipt_missing"},
+        ),
+    )
+    # Corrupt task file -> counted as unreadable, inventory marked incomplete.
+    (tasks / "turn-corrupt.json").write_text("{truncated", encoding="utf-8")
+
+    first = csr.build_coordinator_shifts(
+        state, until=datetime(2026, 12, 18, 6, 0, tzinfo=UTC), report_day="2026-12-17",
+        expected_streams=expected,
+    )
+    replay = csr.build_coordinator_shifts(
+        state, until=datetime(2026, 12, 18, 6, 0, tzinfo=UTC), report_day="2026-12-17",
+        expected_streams=expected,
+    )
+    assert first == replay  # replay-safe determinism
+    assert first["delivery_idempotency_key"] == "coordinator-shift-report:2026-12-17"
+
+    denom = first["denominator"]
+    assert denom["recorded_shifts"] == 4
+    assert denom["unreported_expected_streams"] == 1  # epic:2836 had no shifts
+    assert denom["total_shifts"] == 5
+    assert denom["duplicate_receipts_collapsed"] == 1
+    assert denom["unreadable_task_records"] == 1
+    assert denom["complete"] is False
+    assert denom["by_receipt_state"] == {
+        "final": 1, "current": 1, "failed": 1, "unreported": 1, "ambiguous": 1,
+    }
+    by_id = {row["task_id"]: row for row in first["shifts"]}
+    assert set(by_id) == {"turn-in-shifted", "turn-conflict", "turn-running", "turn-failed", None}
+    assert by_id["turn-in-shifted"]["tokens"]["input_tokens"] == 2000
+    assert by_id["turn-conflict"]["receipt_state"] == "ambiguous"
+    assert by_id["turn-conflict"]["ambiguity_reason"] == "conflicting_duplicate_receipts"
+    assert by_id["turn-conflict"]["tokens"]["input_tokens"] is None
+    assert by_id["turn-running"]["receipt_state"] == "current"
+    assert by_id["turn-failed"]["receipt_state"] == "failed"
+    assert by_id[None]["stream"] == "epic:2836" and by_id[None]["receipt_state"] == "unreported"
+
+
+def test_coordinator_shifts_compare_output_vs_cost_across_families_and_label_unavailable_sources(
+    batch_state: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: shift output metrics omitted from Sol/Opus/Neon comparison, Fleet Comms missed reports or
+    repeated blockers miscounted, or unavailable sources reported as zero instead of unknown."""
+    from lu_machinery.telemetry import coordinator_shift_report as csr
+
+    tasks = batch_state / "tasks"
+    expected = [
+        csr.ExpectedStream("epic:11254", "Machinery", silence_minutes=60),
+        csr.ExpectedStream("epic:7994", "A1 lessons", silence_minutes=60),
+        csr.ExpectedStream("epic:2836", "Folk", silence_minutes=60),
+    ]
+    # Shift day = 2026-11-28 (latest completed UTC day before NOW = 2026-11-29T06:00Z).
+    _write_task_json(
+        tasks / "turn-sol-day.json",
+        _shift_record(
+            "turn-sol-day", "a" * 32, stream="epic:11254", agent="codex", model="gpt-6.2-sol",
+            started_at="2026-11-28T08:00:00+00:00", finished_at="2026-11-28T10:10:00+00:00",
+            usage={"input_tokens": 400_000_000, "cached_input_tokens": 380_000_000, "output_tokens": 300_000},
+        ),
+    )
+    _write_task_json(
+        tasks / "turn-opus-day.json",
+        _shift_record(
+            "turn-opus-day", "b" * 32, stream="epic:7994", agent="claude", model="claude-opus-5-5",
+            started_at="2026-11-28T08:00:00+00:00", finished_at="2026-11-28T10:00:00+00:00",
+            usage={"input_tokens": 100_000, "cache_creation_input_tokens": 400_000,
+                   "cache_read_input_tokens": 30_000_000, "output_tokens": 120_000},
+        ),
+    )
+    _write_task_json(
+        tasks / "turn-neon-day.json",
+        _shift_record(
+            "turn-neon-day", "c" * 32, stream="epic:2836", agent="agy", model="gemini-4-neon-high",
+            started_at="2026-11-28T08:00:00+00:00", finished_at="2026-11-28T09:30:00+00:00",
+            usage={"input_tokens": 200_000, "cache_read_tokens": 3_000_000, "output_tokens": 40_000, "thinking_tokens": 10_000},
+        ),
+    )
+    # Child deliveries for Sol (2 PRs) and Opus (1 PR); Neon lands 1 non-PR result via coordinator-report.v1.
+    for task_id, nonce, parent_id, parent_nonce, stream, pr in (
+        ("w-sol-1", "1" * 32, "turn-sol-day", "a" * 32, "epic:11254", 701),
+        ("w-sol-2", "2" * 32, "turn-sol-day", "a" * 32, "epic:11254", 702),
+        ("w-opus-1", "3" * 32, "turn-opus-day", "b" * 32, "epic:7994", 703),
+    ):
+        _write_task_json(
+            tasks / f"{task_id}.json",
+            {
+                "schema_version": 2, "task_id": task_id, "run_nonce": nonce,
+                "agent": "codex", "model": "gpt-6.2-sol", "mode": "workspace-write", "status": "done",
+                "parent_task_id": parent_id, "parent_run_nonce": parent_nonce, "parent_stream": stream,
+                "repo": "pub", "delivery_pr": f"example-org/pub#{pr}", "delivery_merge_sha": "e" * 40,
+                "started_at": "2026-11-28T08:10:00+00:00", "finished_at": "2026-11-28T09:00:00+00:00",
+            },
+        )
+    # Review round telemetry for the 3 merged PRs: Sol PRs took 2 and 4 rounds (mean 3.0); Opus PR took 1 round.
+    rev_events = [
+        (datetime(2026, 11, 28, 8, 50, tzinfo=UTC), emit_mod.review_round_event(
+            {"task_id": f"rev-{pr}", "run_nonce": f"r{pr}", "repo": "pub"},
+            pr=pr, reviewed_sha=f"{pr:040x}", review_round=rnd, verdict="APPROVED",
+            now=datetime(2026, 11, 28, 8, 50, tzinfo=UTC), repos=REPOS,
+        ))
+        for pr, rnd in ((701, 2), (702, 4), (703, 1))
+    ]
+    _write(batch_state, rev_events)
+
+    # First run WITHOUT Fleet Comms DB -> missed_reports, repeated_blockers and owner_corrections MUST be unknown (None).
+    no_comms = _report(batch_state, coordinator_expected_streams=expected)["result"]["coordinator_shifts"]
+    assert no_comms["report_day"] == "2026-11-28"
+    assert no_comms["sources"]["coordinator_reports"]["available"] is False
+    assert no_comms["sources"]["owner_corrections"] == {"available": False, "reason": "no_recorded_source"}
+    for row in no_comms["shifts"]:
+        assert row["output"]["missed_reports"] is None
+        assert row["output"]["repeated_blockers"] is None
+        assert row["output"]["owner_corrections"] is None
+
+    # Now seed real local Fleet Comms SQLite + ArtifactStore reports for the shifts.
+    _seed_fleet_comms_reports(
+        batch_state,
+        [
+            # Sol sends 0 reports across 130 minutes -> 2 missed 60-min intervals.
+            # Opus sends on-time reports at 08:50 and 09:40 -> 0 missed, 1 repeated blocker, 2 landed items.
+            ("turn-opus-day", "2026-11-28T08:50:00+00:00", {
+                "schema": "coordinator-report.v1", "landed": "PR #703 merged",
+                "moving": "Tracking release", "stuck": "CI queue stalled", "need": "",
+            }),
+            ("turn-opus-day", "2026-11-28T09:40:00+00:00", {
+                "schema": "coordinator-report.v1", "landed": ["PR #703 merged", "Published daily release"],
+                "moving": "Wrapping shift", "stuck": "CI queue stalled", "need": "",
+            }),
+            # Neon sends 1 on-time report at 08:50 across 90 minutes -> 0 missed, 1 non-PR landed item.
+            ("turn-neon-day", "2026-11-28T08:50:00+00:00", {
+                "schema": "coordinator-report.v1", "landed": "Verified folk lesson plan",
+                "moving": "Idle", "stuck": "none", "need": "",
+            }),
+        ],
+    )
+
+    doc = _report(batch_state, coordinator_expected_streams=expected)
+    sec = doc["result"]["coordinator_shifts"]
+    assert sec["sources"]["coordinator_reports"] == {"available": True, "reason": None}
+    assert sec["sources"]["owner_corrections"] == {"available": False, "reason": "no_recorded_source"}
+
+    fams = sec["by_coordinator_family"]
+    assert set(fams) == {"sol", "opus", "neon"}
+    assert fams["sol"]["tokens"]["input_tokens"]["total"] == 400_000_000
+    assert fams["sol"]["output"]["prs_merged"]["total"] == 2
+    assert fams["sol"]["output"]["owner_visible_results_landed"]["total"] == 2
+    assert fams["sol"]["output"]["review_rounds_to_approval"]["mean"] == 3.0
+    assert fams["sol"]["output"]["missed_reports"]["total"] == 2
+    assert fams["sol"]["output"]["repeated_blockers"]["total"] == 0
+    assert fams["sol"]["output"]["owner_corrections"]["total"] is None
+
+    assert fams["opus"]["tokens"]["input_tokens"]["total"] == 30_500_000
+    assert fams["opus"]["output"]["prs_merged"]["total"] == 1
+    assert fams["opus"]["output"]["owner_visible_results_landed"]["total"] == 2
+    assert fams["opus"]["output"]["review_rounds_to_approval"]["mean"] == 1.0
+    assert fams["opus"]["output"]["missed_reports"]["total"] == 0
+    assert fams["opus"]["output"]["repeated_blockers"]["total"] == 1
+
+    assert fams["neon"]["tokens"]["input_tokens"]["total"] == 3_200_000
+    assert fams["neon"]["output"]["prs_merged"]["total"] == 0
+    assert fams["neon"]["output"]["owner_visible_results_landed"]["total"] == 1
+    assert fams["neon"]["output"]["review_rounds_to_approval"]["mean"] is None
+    assert fams["neon"]["output"]["missed_reports"]["total"] == 0
+    assert fams["neon"]["output"]["repeated_blockers"]["total"] == 0
+
+    text = process_report.render_text(doc)
+    assert "Coordinator shifts (2026-11-28 UTC" in text
+    assert "By coordinator family (Sol vs Opus vs Neon):" in text
+    assert "owner_corrections (no_recorded_source)" in text
+
+    # CLI entry point supports --coordinator-day and rejects malformed dates with exit 2.
+    monkeypatch.setattr(process_report, "_model_stats_rows", lambda _root: _stable_rows())
+    monkeypatch.setattr(process_report, "_first_pass", lambda _root, _inputs, until: _stable_first_pass(until))
+    monkeypatch.setattr(query, "open_read", lambda root, caller, **kwargs: query._Read(
+        root, caller, repos=REPOS, limits=None, today=NOW, **kwargs))
+    assert process_report.main([
+        "--scope", "all", "--batch-state", str(batch_state), "--coordinator-day", "2026-11-28", "--json",
+    ]) == 0
+    cli_doc = json.loads(capsys.readouterr().out)
+    assert cli_doc["result"]["coordinator_shifts"]["report_day"] == "2026-11-28"
+    assert cli_doc["result"]["coordinator_shifts"]["denominator"]["recorded_shifts"] == 3
+    assert process_report.main([
+        "--scope", "all", "--batch-state", str(batch_state), "--coordinator-day", "not-a-date",
+    ]) == 2
+    capsys.readouterr()
+
