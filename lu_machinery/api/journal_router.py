@@ -8,11 +8,12 @@ import os
 import re
 import shutil
 import subprocess
+import unicodedata
 from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 from typing import Any, TypeGuard
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
@@ -584,6 +585,23 @@ OWNER_WAIT_CLI_SCHEMA = "owner_wait.v1"
 _OWNER_WAIT_MAX_ITEMS = 500
 _OWNER_WAIT_TEXT_MAX = 200
 _OWNER_WAIT_BLOCKS_MAX = 20
+_OWNER_WAIT_LINKS_MAX = 10
+_OWNER_WAIT_LINK_LABEL_MAX = 80
+_OWNER_WAIT_LINK_URL_MAX = 2048
+_LINK_DISALLOWED_UNICODE_CATS = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_HOST_FS_ROOT_PREFIXES = (
+    "/home",
+    "/users",
+    "/volumes",
+    "/private",
+    "/opt",
+    "/srv",
+    "/tmp",
+    "/var",
+    "/etc",
+    "/proc",
+    "/root",
+)
 _ITEM_ID_RE = re.compile(r"C-[0-9]{4,}")
 _LANE_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _REPO_REF_RE = re.compile(r"([a-z0-9][a-z0-9.-]{0,99})#([1-9][0-9]{0,9})")
@@ -626,6 +644,79 @@ def _project_blocks(refs: Any, repos: dict[str, FleetRepo] | None) -> dict[str, 
     return {"items": items, "public": public, "private_count": private_count}
 
 
+def _validate_owner_wait_link_url(value: Any) -> str | None:
+    if not _is_utf8_str(value) or not value or value != value.strip() or len(value) > _OWNER_WAIT_LINK_URL_MAX:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() or ch == "\\" for ch in value):
+        return None
+    if any(unicodedata.category(ch) in _LINK_DISALLOWED_UNICODE_CATS for ch in value):
+        return None
+    if value.startswith("/"):
+        if value.startswith("//"):
+            return None
+        parsed = urlsplit(value)
+        if parsed.scheme or parsed.netloc or not parsed.path.startswith("/"):
+            return None
+        decoded_path = unquote(parsed.path)
+        if "\\" in decoded_path or any(
+            ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) in _LINK_DISALLOWED_UNICODE_CATS
+            for ch in decoded_path
+        ):
+            return None
+        if any(seg in {".", ".."} for seg in parsed.path.split("/")) or any(
+            seg in {".", ".."} for seg in decoded_path.split("/")
+        ):
+            return None
+        decoded_lower = decoded_path.lower()
+        for prefix in _HOST_FS_ROOT_PREFIXES:
+            if decoded_lower == prefix or decoded_lower.startswith(prefix + "/"):
+                return None
+        return value
+    try:
+        parsed = urlsplit(value)
+        _ = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.netloc
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return None
+    return value
+
+
+def _project_links(raw_links: Any) -> list[dict[str, str]] | None:
+    if not isinstance(raw_links, list) or len(raw_links) > _OWNER_WAIT_LINKS_MAX:
+        return None
+    links: list[dict[str, str]] = []
+    for entry in raw_links:
+        if not isinstance(entry, dict):
+            return None
+        label = _plain_line(entry.get("label"), maximum=_OWNER_WAIT_LINK_LABEL_MAX)
+        if label is None or any(unicodedata.category(ch) in _LINK_DISALLOWED_UNICODE_CATS for ch in label):
+            return None
+        url = _validate_owner_wait_link_url(entry.get("url"))
+        if url is None:
+            return None
+        links.append({"label": label, "url": url})
+    return links
+
+
+def _is_hidden_github_link(url: str, hidden_slugs: frozenset[str]) -> bool:
+    if not hidden_slugs or url.startswith("/"):
+        return False
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() not in {"http", "https"} or (parsed.hostname or "").lower() != "github.com":
+        return False
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) < 2:
+        return False
+    return f"{parts[0]}/{parts[1]}".lower() in hidden_slugs
+
+
 def _parse_owner_wait_payload(
     stdout: str, repos: dict[str, FleetRepo] | None
 ) -> tuple[str, list[dict[str, Any]]] | None:
@@ -649,14 +740,25 @@ def _parse_owner_wait_payload(
         what = _plain_line(raw.get("what"), maximum=_OWNER_WAIT_TEXT_MAX)
         since = _instant(raw.get("since"))
         blocks = _project_blocks(raw.get("blocks"), repos)
+        links = _project_links(raw.get("links", []))
         if not isinstance(item_id, str) or not _ITEM_ID_RE.fullmatch(item_id):
             return None
-        if lane is None or what is None or since is None or blocks is None:
+        if lane is None or what is None or since is None or blocks is None or links is None:
             return None
         # The feed lists open asks only; a resolved row here means the CLI contract changed.
         if raw.get("resolved_at") is not None:
             return None
-        items.append({"id": item_id, "lane": lane, "what": what, "since": since, "blocks": blocks, "resolved_at": None})
+        items.append(
+            {
+                "id": item_id,
+                "lane": lane,
+                "what": what,
+                "since": since,
+                "blocks": blocks,
+                "links": links,
+                "resolved_at": None,
+            }
+        )
     # Oldest first; equal instants keep a stable order by item number.
     items.sort(key=lambda item: (item["since"], len(item["id"]), item["id"]))
     return _isoformat_z(as_of), [{**item, "since": _isoformat_z(item["since"])} for item in items]
@@ -696,9 +798,24 @@ def _monitor_owner_waits(
             refs.append({**ref, "repo": project.name if project is not None else key,
                          "url": f"https://github.com/{slug}/issues/{ref['number']}",
                          "project_key": monitor.public_key(key, slug, "owner_waits")})
+        is_withheld = bool(withheld or item["lane"] in monitor.hidden)
+        raw_links = item.get("links") if isinstance(item.get("links"), list) else []
+        visible_links = (
+            []
+            if is_withheld
+            else [
+                link
+                for link in raw_links
+                if isinstance(link, dict)
+                and isinstance(link.get("url"), str)
+                and not _is_hidden_github_link(link["url"], monitor.hidden_slugs)
+            ]
+        )
         items.append({
-            **item, "lane": "Withheld" if withheld or item["lane"] in monitor.hidden else item["lane"],
-            "what": "Details withheld" if withheld or item["lane"] in monitor.hidden else item["what"],
+            **item,
+            "lane": "Withheld" if is_withheld else item["lane"],
+            "what": "Details withheld" if is_withheld else item["what"],
+            "links": visible_links,
             "blocks": {**blocks, "public": refs, "withheld_count": withheld},
         })
     return {

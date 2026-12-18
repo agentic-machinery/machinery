@@ -1017,7 +1017,8 @@ def test_owner_waits_projection_withholds_private_refs_and_unlisted_fields(
     # Every lane is kept, oldest first, whatever order the CLI used.
     assert [(row["id"], row["lane"]) for row in body["items"]] == [("C-0009", "curriculum"), ("C-0010", "infra")]
     newest = body["items"][1]
-    assert set(newest) == {"id", "lane", "what", "since", "blocks", "resolved_at"}
+    assert set(newest) == {"id", "lane", "what", "since", "blocks", "links", "resolved_at"}
+    assert newest["links"] == []
     assert newest["since"] == "2026-11-30T09:00:00Z"
     assert newest["blocks"] == {
         "items": ["C-0002"],
@@ -1094,6 +1095,340 @@ def test_owner_waits_outage_or_refusal_is_never_an_empty_feed(tmp_path: Path, mo
     assert refused.status_code == 403
     assert refused.headers["cache-control"] == "no-store"
     assert "items" not in refused.json()
+
+
+def test_owner_waits_api_exposes_validated_links_and_redacts_hidden_or_unsafe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: Monitor API drops valid owner-wait links, leaks hidden-project links, or accepts unsafe schemes."""
+    from lu_machinery.api.monitor_context import fixture_context
+
+    monitor = MonitorProjects(
+        {"machinery": MonitorProject("mc", "Tooling", "#316abc", ("owner_waits",), 0)},
+        frozenset({"public"}),
+        frozenset({"fixture/public"}),
+        {"machinery": "fixture/machinery"},
+        {},
+    )
+    monkeypatch.setattr(journal_router, "load_fleet_repos", lambda: _FIXTURE_REPOS)
+    monkeypatch.setattr(journal_router, "monitor_projects", lambda: monitor)
+    monkeypatch.setattr(
+        journal_router,
+        "confirmed_public_by_key",
+        lambda _: frozenset({("machinery", "fixture/machinery"), ("public", "fixture/public")}),
+    )
+
+    payload = {
+        "schema": "owner_wait.v1",
+        "as_of": "2026-12-18T12:00:00Z",
+        "items": [
+            _owner_wait_row(
+                "C-0001",
+                "machinery",
+                "2026-12-18T11:00:00Z",
+                ["machinery#2939"],
+                links=[
+                    {"label": "PR #2939", "url": "https://github.com/fixture/machinery/pull/2939"},
+                    {"label": "Projects", "url": "/projects"},
+                    {"label": "Report", "url": "/files/reports/My%20Report.html"},
+                    {"label": "Hidden leak", "url": "https://github.com/fixture/public/pull/9"},
+                ],
+            ),
+            _owner_wait_row(
+                "C-0002",
+                "public",
+                "2026-12-18T11:05:00Z",
+                ["public#2"],
+                links=[{"label": "Hidden page", "url": "https://example.test/secret"}],
+            ),
+        ],
+    }
+    cli = _make_fake_cli(tmp_path, stdout=json.dumps(payload), name="links-ok")
+    monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(cli))
+
+    with _owner_waits_client() as client:
+        client.app.state.ctx = fixture_context(tmp_path)
+        default_resp = client.get("/api/state/owner-waits/v1")
+        monitor_resp = client.get("/api/state/owner-waits/v1?view=monitor")
+
+    assert default_resp.status_code == 200
+    assert default_resp.json()["items"][0]["links"] == [
+        {"label": "PR #2939", "url": "https://github.com/fixture/machinery/pull/2939"},
+        {"label": "Projects", "url": "/projects"},
+        {"label": "Report", "url": "/files/reports/My%20Report.html"},
+        {"label": "Hidden leak", "url": "https://github.com/fixture/public/pull/9"},
+    ]
+    assert monitor_resp.status_code == 200
+    mon_items = monitor_resp.json()["items"]
+    # Hidden-repo GitHub link is filtered; withheld item redacts all links.
+    assert mon_items[0]["links"] == [
+        {"label": "PR #2939", "url": "https://github.com/fixture/machinery/pull/2939"},
+        {"label": "Projects", "url": "/projects"},
+        {"label": "Report", "url": "/files/reports/My%20Report.html"},
+    ]
+    assert mon_items[1]["lane"] == "Withheld"
+    assert mon_items[1]["links"] == []
+    assert "fixture/public" not in monitor_resp.text and "example.test/secret" not in monitor_resp.text
+
+    # Any unsafe link scheme or host path fails the read closed as invalid_payload.
+    for idx, bad_url in enumerate((
+        "javascript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "//evil.example/x",
+        "/../etc/passwd",
+        "/home/ops/secret",
+        "https://alice@example.test/x",
+    )):
+        bad_payload = {
+            "schema": "owner_wait.v1",
+            "as_of": "2026-12-18T12:00:00Z",
+            "items": [
+                _owner_wait_row(
+                    "C-0001", "infra", "2026-12-18T11:00:00Z", [],
+                    links=[{"label": "Bad", "url": bad_url}],
+                )
+            ],
+        }
+        bad_cli = _make_fake_cli(tmp_path, stdout=json.dumps(bad_payload), name=f"bad-link-{idx}")
+        monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(bad_cli))
+        with _owner_waits_client() as client:
+            body = client.get("/api/state/owner-waits/v1").json()
+        assert (body["availability"], body["total"], body["items"]) == ("invalid_payload", None, [])
+
+
+def test_owner_waits_dashboard_renders_clickable_links_via_dom_without_xss() -> None:
+    """Defect class: XSS injection through owner-wait links/labels, missing clickable DOM nodes/rel attributes, or one bad link hiding all asks."""
+    import re
+
+    dashboards = Path(journal_router.__file__).with_name("dashboards")
+    css = (dashboards / "machinery.css").read_text(encoding="utf-8")
+    assert ".owner-wait-link" in css
+    # F4: Assert 44 px phone touch target specifically on .owner-wait-link inside the <=640px media block.
+    assert re.search(
+        r"@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*?\.owner-wait-link\s*\{[^}]*min-height:\s*44px",
+        css,
+    )
+
+    node_code = (
+        "const assert = require('node:assert/strict');\n"
+        f"const M = require({json.dumps(str(dashboards / 'machinery.js'))});\n"
+        r"""
+// Minimal DOM-tree stub that forbids assigning innerHTML on lead/list once mounted,
+// proving owner-wait content and links are constructed strictly via DOM nodes.
+class TextNode {
+  constructor(text) { this.nodeType = 3; this.textContent = String(text); }
+}
+class Element {
+  constructor(tag) {
+    this.nodeType = 1;
+    this.tagName = tag.toUpperCase();
+    this.id = '';
+    this.className = '';
+    this.attributes = {};
+    this.dataset = {};
+    this.children = [];
+    this.hidden = false;
+    this._text = '';
+    this._forbidInnerHtml = false;
+  }
+  get textContent() {
+    return this.children.length ? this.children.map(c => c.textContent).join('') : this._text;
+  }
+  set textContent(v) {
+    this.children = [];
+    this._text = String(v);
+  }
+  set innerHTML(v) {
+    if (this._forbidInnerHtml) throw new Error(`Unsafe innerHTML assignment on ${this.className || this.tagName}`);
+    this._rawInnerHtml = String(v);
+  }
+  get innerHTML() { return this._rawInnerHtml || ''; }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  getAttribute(k) { return Object.hasOwn(this.attributes, k) ? this.attributes[k] : null; }
+  appendChild(node) { this.children.push(node); return node; }
+  replaceChildren(...nodes) { this.children = [...nodes]; this._text = ''; }
+  contains() { return false; }
+  hasAttribute(k) { return Object.hasOwn(this.attributes, k); }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = node => {
+      if (node.nodeType !== 1) return;
+      if ((sel === 'a' && node.tagName === 'A')
+        || (sel === 'a.owner-wait-link' && node.tagName === 'A' && node.className.split(/\s+/).includes('owner-wait-link'))
+        || (sel === '[data-wait-since]' && Object.hasOwn(node.attributes, 'data-wait-since'))
+        || (sel === 'li' && node.tagName === 'LI')) out.push(node);
+      for (const ch of node.children) walk(ch);
+    };
+    walk(this);
+    return out;
+  }
+}
+
+const lead = new Element('div'); lead.className = 'owner-waits-lead'; lead._forbidInnerHtml = true;
+const stateEl = new Element('p'); stateEl.className = 'owner-waits-state';
+const ageEl = new Element('p'); ageEl.className = 'owner-waits-age';
+const liveEl = new Element('p'); liveEl.setAttribute('role', 'status');
+const summaryEl = new Element('summary');
+const listEl = new Element('ol'); listEl._forbidInnerHtml = true;
+const detailsEl = new Element('details'); detailsEl.id = 'owner-waits-list';
+detailsEl.querySelector = sel => sel === 'summary' ? summaryEl : sel === 'ol' ? listEl : null;
+
+let mountedSection = null;
+const main = {
+  firstChild: null,
+  insertBefore(sec) { mountedSection = sec; },
+};
+
+globalThis.location = {hash: ''};
+globalThis.document = {
+  body: {hasAttribute: name => name === 'data-monitor-home'},
+  querySelector: sel => sel === 'main' ? main : null,
+  getElementById: () => null,
+  createElement: tag => {
+    const el = new Element(tag);
+    if (tag === 'section') {
+      el.querySelector = sel => ({
+        '.owner-waits-lead': lead,
+        '.owner-waits-state': stateEl,
+        '.owner-waits-age': ageEl,
+        '[role=status]': liveEl,
+        'details': detailsEl,
+        '.owner-waits-link': null,
+      })[sel] ?? null;
+      el.querySelectorAll = sel => [...lead.querySelectorAll(sel), ...listEl.querySelectorAll(sel)];
+    }
+    return el;
+  },
+  createTextNode: txt => new TextNode(txt),
+};
+
+const now = Date.parse('2026-12-18T12:00:00Z');
+const item = {
+  id: 'C-2939',
+  lane: 'machinery',
+  what: 'Review <script>alert(1)</script> PR #2939',
+  since: '2026-12-18T11:30:00Z',
+  blocks: {items: [], public: [{repo: 'machinery', number: 2939, url: 'https://github.com/agentic-machinery/machinery/issues/2939'}], private_count: 0},
+  links: [
+    {label: 'PR <b>#2939</b>', url: 'https://github.com/agentic-machinery/machinery/pull/2939'},
+    {label: 'Projects page', url: '/projects'},
+    {label: 'My Report', url: '/files/reports/My%20Report.html'},
+  ],
+  resolved_at: null,
+};
+const otherItem = {
+  id: 'C-2940',
+  lane: 'cto',
+  what: 'Choose the release date',
+  since: '2026-12-18T11:35:00Z',
+  blocks: {items: [], public: [], private_count: 0},
+  links: [],
+  resolved_at: null,
+};
+
+// F1: Encoded spaces in Monitor-relative paths must be accepted across browser validation.
+assert.deepEqual(M.safeOwnerWaitHref('/files/reports/My%20Report.html'), {
+  href: '/files/reports/My%20Report.html', external: false,
+});
+
+// Reject unsafe schemes in safeOwnerWaitHref; an individual unrenderable link must NOT invalidate unrelated asks.
+for (const bad of ['javascript:alert(1)', 'data:text/html,<h1>x</h1>', '//evil.test/x', '/home/ops/x', '/../etc/passwd']) {
+  assert.equal(M.safeOwnerWaitHref(bad), null, `must reject ${bad}`);
+  const mixedReading = {
+    data: {
+      response_schema_version: 'owner_waits.v1', availability: 'available',
+      as_of: '2026-12-18T11:59:50Z', total: 2,
+      items: [{...item, links: [{label: 'Bad', url: bad}, {label: 'Projects', url: '/projects'}]}, otherItem],
+    },
+    state: 'fresh', receivedAt: now, ageHeader: '0', boundHeader: '60',
+    dateHeader: new Date(now).toUTCString(),
+  };
+  const parsedMixed = M.ownerWaitReading(mixedReading);
+  assert.equal(parsedMixed.state, undefined);
+  assert.equal(parsedMixed.items.length, 2);
+}
+
+// Structurally non-array links field still marks the reading invalid.
+assert.equal(M.ownerWaitReading({
+  data: {
+    response_schema_version: 'owner_waits.v1', availability: 'available',
+    as_of: '2026-12-18T11:59:50Z', total: 1,
+    items: [{...item, links: 'not-an-array'}],
+  },
+  state: 'fresh', receivedAt: now, ageHeader: '0', boundHeader: '60',
+  dateHeader: new Date(now).toUTCString(),
+}).state, 'invalid');
+
+// Direct DOM builder drops unsafe URLs even if passed directly.
+const hostileNodes = M.buildOwnerWaitNodes({
+  ...item,
+  links: [
+    {label: 'Evil JS', url: 'javascript:alert(1)'},
+    {label: 'Safe', url: 'https://example.test/page'},
+  ],
+}, true, false);
+const hostileWrap = new Element('div');
+for (const n of hostileNodes) hostileWrap.appendChild(n);
+const safeAnchors = hostileWrap.querySelectorAll('a.owner-wait-link');
+assert.equal(safeAnchors.length, 1);
+assert.equal(safeAnchors[0].getAttribute('href'), 'https://example.test/page');
+assert.equal(safeAnchors[0].getAttribute('rel'), 'noopener noreferrer');
+assert.equal(safeAnchors[0].getAttribute('target'), '_blank');
+
+// Mount in external mode and feed a valid reading: lead + list must build DOM nodes with zero innerHTML.
+const savedNow = Date.now;
+const savedInterval = globalThis.setInterval;
+Date.now = () => now;
+globalThis.setInterval = () => 1;
+try {
+  M.mountOwnerWaits(async () => ({}), {external: true});
+  M.updateOwnerWaitsFromBrief({
+    data: {
+      response_schema_version: 'owner_waits.v1', availability: 'available',
+      as_of: '2026-12-18T11:59:50Z', total: 2,
+      items: [{...item, links: [...item.links, {label: 'Dropped', url: 'javascript:alert(1)'}]}, otherItem],
+    },
+    state: 'fresh', receivedAt: now, ageHeader: '0', boundHeader: '60',
+    dateHeader: new Date(now).toUTCString(),
+  });
+
+  const leadLinks = lead.querySelectorAll('a.owner-wait-link');
+  assert.equal(leadLinks.length, 3);
+  assert.equal(leadLinks[0].getAttribute('href'), 'https://github.com/agentic-machinery/machinery/pull/2939');
+  assert.equal(leadLinks[0].getAttribute('rel'), 'noopener noreferrer');
+  assert.equal(leadLinks[0].getAttribute('target'), '_blank');
+  assert.equal(leadLinks[0].textContent, 'PR <b>#2939</b>');
+  assert.equal(leadLinks[1].getAttribute('href'), '/projects');
+  assert.equal(leadLinks[1].getAttribute('rel'), null);
+  assert.equal(leadLinks[1].getAttribute('target'), null);
+  assert.equal(leadLinks[2].getAttribute('href'), '/files/reports/My%20Report.html');
+
+  const listLinks = listEl.querySelectorAll('a.owner-wait-link');
+  assert.equal(listLinks.length, 3);
+  assert.equal(listLinks[0].getAttribute('href'), 'https://github.com/agentic-machinery/machinery/pull/2939');
+  assert.equal(listLinks[1].getAttribute('href'), '/projects');
+  assert.equal(listLinks[2].getAttribute('href'), '/files/reports/My%20Report.html');
+  assert.match(listEl.textContent, /Choose the release date/);
+
+  // HTML string fallback also escapes hostile labels and includes rel="noopener noreferrer".
+  const html = M.renderOwnerWait({
+    ...item,
+    links: [
+      ...item.links,
+      {label: 'Bad', url: 'javascript:alert(1)'},
+    ],
+  }, true);
+  assert.doesNotMatch(html, /javascript:|<script>|<b>#2939/);
+  assert.match(html, /rel="noopener noreferrer"/);
+  assert.match(html, /PR &lt;b&gt;#2939&lt;\/b&gt;/);
+  assert.match(html, /href="\/projects"/);
+} finally {
+  Date.now = savedNow;
+  globalThis.setInterval = savedInterval;
+}
+"""
+    )
+    subprocess.run(["node", "-e", node_code], check=True, timeout=15)
 
 
 def test_owner_waits_section_escapes_text_and_keeps_states_distinct() -> None:

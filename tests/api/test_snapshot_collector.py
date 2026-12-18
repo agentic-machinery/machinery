@@ -2296,3 +2296,112 @@ def test_per_task_burn_series_reach_only_the_loopback_scrape(monkeypatch: pytest
     assert b'monitor_pool_burn_known{pool="codex:a",window="1h"} 0.0' in public
     assert b"turn-private" not in public and b"monitor_task_" not in public
     assert b'task="turn-private"' in local and b'kind="uncached_input"' in local and b'kind="output"' not in local
+
+
+def test_snapshot_collector_preserves_owner_wait_links_across_feed_and_brief(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Defect class: snapshot-served /api/state/owner-waits/v1 or /api/monitor/brief/v1 drops validated owner-wait links."""
+    from lu_machinery.api import config as api_config
+    from lu_machinery.api import git_hygiene_router, journal_router
+    from lu_machinery.api.config import MonitorProjects
+    from lu_machinery.orchestration.fleet_repos import FleetRepo, MonitorProject
+
+    ctx = fixture_context(tmp_path)
+    now_iso = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    cli_payload = {
+        "schema": "owner_wait.v1",
+        "as_of": now_iso,
+        "items": [
+            {
+                "id": "C-2939",
+                "lane": "machinery",
+                "what": "Review PR #2939",
+                "since": now_iso,
+                "blocks": ["machinery#2939"],
+                "links": [
+                    {"label": "PR #2939", "url": "https://github.com/fixture/machinery/pull/2939"},
+                    {"label": "Projects", "url": "/projects"},
+                ],
+                "resolved_at": None,
+            }
+        ],
+    }
+    cli_path = tmp_path / "fake-driver-state"
+    cli_path.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"print(json.dumps({cli_payload!r}))\n",
+        encoding="utf-8",
+    )
+    cli_path.chmod(0o755)
+    monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(cli_path))
+    monkeypatch.setattr(
+        journal_router,
+        "load_fleet_repos",
+        lambda: {
+            "machinery": FleetRepo(
+                key="machinery",
+                local_name="machinery",
+                github="fixture/machinery",
+                role="public-tooling",
+                visibility="public",
+            )
+        },
+    )
+    monitor = MonitorProjects(
+        {"machinery": MonitorProject("mc", "Machinery", "#316abc", ("owner_waits",), 0)},
+        frozenset(),
+        frozenset(),
+        {"machinery": "fixture/machinery"},
+        {},
+    )
+    monkeypatch.setattr(journal_router, "monitor_projects", lambda: monitor)
+    monkeypatch.setattr(api_config, "monitor_projects", lambda: monitor)
+    monkeypatch.setattr(
+        journal_router,
+        "confirmed_public_by_key",
+        lambda _ctx: frozenset({("machinery", "fixture/machinery")}),
+    )
+    monkeypatch.setattr(
+        git_hygiene_router,
+        "confirmed_public_by_key",
+        lambda _ctx: frozenset({("machinery", "fixture/machinery")}),
+    )
+
+    state_helpers.cache_invalidate()
+    specs = (
+        SNAPSHOT_SPECS_BY_KEY["owner-waits:default"],
+        SNAPSHOT_SPECS_BY_KEY["owner-waits:monitor"],
+        SNAPSHOT_SPECS_BY_KEY["monitor:brief:v1"],
+    )
+    collector = SnapshotCollector(ctx, specs=specs, include_metrics=False)
+    try:
+        results = asyncio.run(collector.run_once())
+        assert results == {s.key: True for s in specs}
+
+        app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external", disable_background_loops=True)
+        local = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+        expected_links = [
+            {"label": "PR #2939", "url": "https://github.com/fixture/machinery/pull/2939"},
+            {"label": "Projects", "url": "/projects"},
+        ]
+
+        default_resp = local.get("/api/state/owner-waits/v1")
+        assert default_resp.status_code == 200
+        assert default_resp.headers.get("X-Snapshot-Source") == "store"
+        assert default_resp.json()["items"][0]["links"] == expected_links
+
+        monitor_resp = local.get("/api/state/owner-waits/v1?view=monitor")
+        assert monitor_resp.status_code == 200
+        assert monitor_resp.headers.get("X-Snapshot-Source") == "store"
+        assert monitor_resp.json()["items"][0]["links"] == expected_links
+
+        brief_resp = local.get("/api/monitor/brief/v1")
+        assert brief_resp.status_code == 200
+        assert brief_resp.headers.get("X-Snapshot-Source") == "store"
+        assert brief_resp.json()["needs_answer"]["items"][0]["links"] == expected_links
+        assert brief_resp.json()["needs_answer"]["owner_waits"]["items"][0]["links"] == expected_links
+    finally:
+        collector.close()
+    state_helpers.cache_invalidate()

@@ -118,6 +118,58 @@
   let ownerWaitsBridge = null;
   let pendingBriefOwnerWaits = null;
   const GITHUB_ISSUE_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}\/issues\/[1-9][0-9]{0,9}$/;
+  const OWNER_WAIT_LINK_HOST_FS_RE = /^\/(?:home|users|volumes|private|opt|srv|tmp|var|etc|proc|root)(?:\/|$)/i;
+  const OWNER_WAIT_LINK_UNSAFE_CHARS_RE = /[\s\x00-\x1f\x7f\\\u202a-\u202e\u2066-\u2069\u200e\u200f\u2028\u2029]/;
+  const OWNER_WAIT_LINK_DECODED_UNSAFE_RE = /[\x00-\x1f\x7f\\\u202a-\u202e\u2066-\u2069\u200e\u200f\u2028\u2029]/;
+
+  function safeOwnerWaitHref(value) {
+    if (typeof value !== "string" || !value || value !== value.trim() || value.length > 2048) return null;
+    if (OWNER_WAIT_LINK_UNSAFE_CHARS_RE.test(value)) return null;
+    if (value.startsWith("/")) {
+      if (value.startsWith("//")) return null;
+      const pathOnly = value.split(/[?#]/, 1)[0];
+      let decoded = pathOnly;
+      try { decoded = decodeURIComponent(pathOnly); } catch { return null; }
+      if (decoded.includes("\\") || OWNER_WAIT_LINK_DECODED_UNSAFE_RE.test(decoded)) return null;
+      if (pathOnly.split("/").some(seg => seg === "." || seg === "..")) return null;
+      if (decoded.split("/").some(seg => seg === "." || seg === "..")) return null;
+      if (OWNER_WAIT_LINK_HOST_FS_RE.test(decoded)) return null;
+      return {href: value, external: false};
+    }
+    if (!/^https?:\/\//i.test(value)) return null;
+    try {
+      const parsed = new URL(value);
+      if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) return null;
+      if (parsed.username || parsed.password) return null;
+      return {href: value, external: true};
+    } catch {
+      return null;
+    }
+  }
+
+  function ownerWaitValidLinks(links) {
+    if (!Array.isArray(links)) return [];
+    const out = [];
+    for (const entry of links) {
+      if (!entry || typeof entry !== "object") continue;
+      const label = typeof entry.label === "string" ? entry.label.trim() : "";
+      const safe = safeOwnerWaitHref(entry.url);
+      if (!label || !safe) continue;
+      out.push({label, href: safe.href, external: safe.external});
+    }
+    return out;
+  }
+
+  function ownerWaitLinksHtml(links) {
+    const valid = ownerWaitValidLinks(links);
+    if (!valid.length) return "";
+    const items = valid.map(link => {
+      const ext = link.external ? ' target="_blank" rel="noopener noreferrer"' : "";
+      return `<li><a class="owner-wait-link" href="${escapeHtml(link.href)}"${ext}>${escapeHtml(link.label)}</a></li>`;
+    }).join("");
+    return `<div class="owner-wait-links"><span class="owner-wait-links-label"><b>Open</b></span>`
+      + `<ul class="owner-wait-link-list">${items}</ul></div>`;
+  }
 
   function ownerWaitBlocks(blocks) {
     if (!blocks || typeof blocks !== "object") return "Details withheld";
@@ -158,7 +210,8 @@
       || !Array.isArray(data.items) || data.total !== data.items.length
       || data.items.some(item => {
         const since = ownerWaitInstant(item?.since);
-        return since === null || since > asOf || item.resolved_at !== null
+        const linksBad = item?.links !== undefined && !Array.isArray(item.links);
+        return since === null || since > asOf || item.resolved_at !== null || linksBad
           || typeof item.what !== "string" || !item.what.trim() || typeof item.lane !== "string" || !item.lane.trim();
       })) return {state: "invalid"};
     // The v1 projection validates the complete list and orders it by since, then by ID.
@@ -186,7 +239,118 @@
     return `<${tag}>${escapeHtml(item.what)}</${tag}><div class="owner-wait-meta">`
       + `<p><b>${escapeHtml(item.lane)}</b> is waiting · <time datetime="${escapeHtml(item.since)}" data-wait-since></time>`
       + ` <span class="muted">since ${escapeHtml(utc(item.since))}</span></p>`
+      + ownerWaitLinksHtml(item.links)
       + `<p><b>Blocks</b> · ${ownerWaitBlocks(item.blocks)}</p></div>`;
+  }
+
+  function appendOwnerWaitBlocks(parent, blocks) {
+    if (!blocks || typeof blocks !== "object") {
+      parent.appendChild(document.createTextNode("Details withheld"));
+      return;
+    }
+    let count = 0;
+    const sep = () => {
+      if (count > 0) parent.appendChild(document.createTextNode(", "));
+      count += 1;
+    };
+    for (const id of Array.isArray(blocks.items) ? blocks.items : []) {
+      sep();
+      parent.appendChild(document.createTextNode(String(id ?? "")));
+    }
+    for (const ref of Array.isArray(blocks.public) ? blocks.public : []) {
+      if (!ref || typeof ref !== "object") continue;
+      sep();
+      const label = `${ref.repo}#${ref.number}`;
+      if (typeof ref.url === "string" && GITHUB_ISSUE_URL.test(ref.url)) {
+        const a = document.createElement("a");
+        a.setAttribute("href", ref.url);
+        a.setAttribute("target", "_blank");
+        a.setAttribute("rel", "noopener noreferrer");
+        a.textContent = label;
+        parent.appendChild(a);
+      } else {
+        parent.appendChild(document.createTextNode(label));
+      }
+    }
+    const hidden = Number.isInteger(blocks.private_count) && blocks.private_count > 0 ? blocks.private_count : 0;
+    if (hidden) {
+      sep();
+      parent.appendChild(document.createTextNode(`${hidden} private`));
+    }
+    if (Number.isInteger(blocks.withheld_count) && blocks.withheld_count > 0) {
+      sep();
+      parent.appendChild(document.createTextNode("Details withheld"));
+    }
+    if (count === 0) parent.appendChild(document.createTextNode("Details withheld"));
+  }
+
+  function buildOwnerWaitNodes(item, lead = false, includeReplyHint = false) {
+    const heading = document.createElement(lead ? "h3" : "strong");
+    heading.textContent = String(item.what ?? "");
+    const meta = document.createElement("div");
+    meta.className = "owner-wait-meta";
+
+    const waitLine = document.createElement("p");
+    const laneEl = document.createElement("b");
+    laneEl.textContent = String(item.lane ?? "");
+    waitLine.appendChild(laneEl);
+    waitLine.appendChild(document.createTextNode(" is waiting · "));
+    const timeEl = document.createElement("time");
+    timeEl.setAttribute("datetime", String(item.since ?? ""));
+    timeEl.dateTime = String(item.since ?? "");
+    timeEl.setAttribute("data-wait-since", "");
+    waitLine.appendChild(timeEl);
+    waitLine.appendChild(document.createTextNode(" "));
+    const sinceSpan = document.createElement("span");
+    sinceSpan.className = "muted";
+    sinceSpan.textContent = `since ${utc(item.since)}`;
+    waitLine.appendChild(sinceSpan);
+    meta.appendChild(waitLine);
+
+    const validLinks = ownerWaitValidLinks(item.links);
+    if (validLinks.length) {
+      const linksWrap = document.createElement("div");
+      linksWrap.className = "owner-wait-links";
+      const labelWrap = document.createElement("span");
+      labelWrap.className = "owner-wait-links-label";
+      const labelBold = document.createElement("b");
+      labelBold.textContent = "Open";
+      labelWrap.appendChild(labelBold);
+      linksWrap.appendChild(labelWrap);
+      const ul = document.createElement("ul");
+      ul.className = "owner-wait-link-list";
+      for (const link of validLinks) {
+        const li = document.createElement("li");
+        const a = document.createElement("a");
+        a.className = "owner-wait-link";
+        a.setAttribute("href", link.href);
+        if (link.external) {
+          a.setAttribute("target", "_blank");
+          a.setAttribute("rel", "noopener noreferrer");
+        }
+        a.textContent = link.label;
+        li.appendChild(a);
+        ul.appendChild(li);
+      }
+      linksWrap.appendChild(ul);
+      meta.appendChild(linksWrap);
+    }
+
+    const blocksLine = document.createElement("p");
+    const blocksBold = document.createElement("b");
+    blocksBold.textContent = "Blocks";
+    blocksLine.appendChild(blocksBold);
+    blocksLine.appendChild(document.createTextNode(" · "));
+    appendOwnerWaitBlocks(blocksLine, item.blocks);
+    meta.appendChild(blocksLine);
+
+    if (includeReplyHint) {
+      const hint = document.createElement("p");
+      hint.className = "muted";
+      hint.textContent = "Reply through the CTO.";
+      meta.appendChild(hint);
+    }
+    return [heading, meta];
   }
 
   function safeBriefHref(value) {
@@ -252,15 +416,31 @@
         deferred = interacting;
         if (!deferred) {
           const next = confirmed.items;
-          lead.innerHTML = next.length ? renderOwnerWait(next[0], home) : "";
+          const canBuildDom = typeof lead.replaceChildren === "function"
+            && typeof document.createElement === "function"
+            && typeof document.createTextNode === "function";
+          if (canBuildDom) {
+            if (next.length) lead.replaceChildren(...buildOwnerWaitNodes(next[0], home, home));
+            else lead.replaceChildren();
+          } else {
+            lead.innerHTML = next.length ? renderOwnerWait(next[0], home) : "";
+            if (home && next.length) lead.querySelector(".owner-wait-meta").insertAdjacentHTML(
+              "beforeend", '<p class="muted">Reply through the CTO.</p>');
+          }
           lastZeroHtml = "";
-          if (home && next.length) lead.querySelector(".owner-wait-meta").insertAdjacentHTML(
-            "beforeend", '<p class="muted">Reply through the CTO.</p>');
           const listLabel = `All owner waits (${next.length})`;
           if (details) {
             details.hidden = !next.length;
             summary.textContent = listLabel;
-            list.innerHTML = next.map(item => `<li>${renderOwnerWait(item)}</li>`).join("");
+            if (canBuildDom && typeof list.replaceChildren === "function") {
+              list.replaceChildren(...next.map(item => {
+                const li = document.createElement("li");
+                for (const node of buildOwnerWaitNodes(item, false, false)) li.appendChild(node);
+                return li;
+              }));
+            } else {
+              list.innerHTML = next.map(item => `<li>${renderOwnerWait(item)}</li>`).join("");
+            }
           } else {
             link.hidden = !next.length;
             link.textContent = listLabel;
@@ -1356,12 +1536,14 @@
     DEFAULT_OPTIONAL,
     escapeHtml,
     safeHttpUrl,
+    safeOwnerWaitHref,
     renderVersion,
     loadVersion,
     ownerWaitReading,
     ownerWaitClocks,
     latestOwnerWaitReading: () => latestOwnerWaitReading,
     renderOwnerWait,
+    buildOwnerWaitNodes,
     mountOwnerWaits,
     updateOwnerWaitsFromBrief: (reading, lead) => {
       if (ownerWaitsBridge) ownerWaitsBridge.applyBrief(reading, lead);
