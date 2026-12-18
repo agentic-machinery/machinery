@@ -1117,6 +1117,11 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
             warming_detail="routing budget warming", aging_kind="routing_budget", wave=1,
         ),
         SnapshotSpec(
+            "state:pace:v1", "/api/state/pace/v1", scope="local_only",
+            interval_s=60.0, stale_after_s=ROUTING_BUDGET_MAX_AGE_S, timeout_s=15.0,
+            aging_kind="pace", wave=1,
+        ),
+        SnapshotSpec(
             "ai-accounts:v1", "/api/ai-accounts/v1",
             interval_s=60.0, stale_after_s=900.0, timeout_s=30.0,
             warming_detail="AI account figures warming", wave=1,
@@ -1366,6 +1371,7 @@ def resolve_request_snapshot(
         "/api/ai-accounts/v1",
         "/api/runtime/routing",
         "/api/worktrees",
+        "/api/state/pace/v1",
         "/api/monitor/brief/v1",
     }:
         if params:
@@ -1382,6 +1388,7 @@ def resolve_request_snapshot(
             "/api/ai-accounts/v1": "ai-accounts:v1",
             "/api/runtime/routing": "runtime:routing",
             "/api/worktrees": "worktrees",
+            "/api/state/pace/v1": "state:pace:v1",
             "/api/monitor/brief/v1": "monitor:brief:v1",
         }
         return SNAPSHOT_SPECS_BY_KEY[key_map[path]], {}
@@ -1888,6 +1895,57 @@ def _apply_dynamic_aging(
         pool_burn_attribution.serve_rows(data, named=options.get("trusted") is True, now=now, expired=expired)
         body = json.dumps(data, separators=(",", ":")).encode("utf-8")
         return body, compute_etag(body), expired
+
+    if spec.aging_kind == "pace":
+        if age_s <= spec.stale_after_s:
+            return record.body, record.etag, False
+        data = _load_json_dict(record.body)
+        if data is None:
+            return record.body, record.etag, True
+        data["age_s"] = round(age_s, 1)
+        data["state"] = "stale"
+        data["reason"] = "stale_reading"
+        if isinstance(data.get("accounts"), list):
+            withdrawn_accounts: list[dict[str, Any]] = []
+            for item in data["accounts"]:
+                if not isinstance(item, dict):
+                    continue
+                row = dict(item)
+                row.update(
+                    status="unknown",
+                    status_reason="stale_reading",
+                    exhausted=False,
+                    used_pct=None,
+                    target_used_pct=None,
+                    burn_pp_per_h=None,
+                    affordable_pp_per_h=None,
+                    projected_at_reset_pct=None,
+                    projected_unused_pct=None,
+                    runs_out_at=None,
+                    runs_out_before_reset_s=None,
+                    resets_at=None,
+                    resets_in_s=None,
+                )
+                fh = row.get("five_hour")
+                if isinstance(fh, dict) and fh.get("status") != "none":
+                    row["five_hour"] = {
+                        "status": "unknown",
+                        "used_pct": None,
+                        "resets_at": None,
+                        "resets_in_s": None,
+                        "reset_passed": False,
+                        "reason": "stale_reading",
+                    }
+                rd = dict(row["reading"]) if isinstance(row.get("reading"), dict) else {}
+                rd["status"] = "stale"
+                rd["reason"] = "stale_reading"
+                if isinstance(rd.get("age_s"), (int, float)):
+                    rd["age_s"] = round(float(rd["age_s"]) + max(0.0, now - record.collected_at), 1)
+                row["reading"] = rd
+                withdrawn_accounts.append(row)
+            data["accounts"] = withdrawn_accounts
+        body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        return body, compute_etag(body), True
 
     if spec.aging_kind == "runtime_routing":
         if age_s <= _ROUTING_STALE_AFTER_S:

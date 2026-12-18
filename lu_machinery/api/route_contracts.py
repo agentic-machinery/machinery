@@ -572,6 +572,24 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "keep canonical for routing guidance",
     ),
     RouteContract(
+        "/api/state/pace/v1",
+        "exact",
+        "http",
+        "Compact per-account weekly subscription pace, 5-hour session window, burn vs affordable rate in pp/h, "
+        "projected end-of-week usage or early run-out time, status class, and sign-in state for every active "
+        "subscription account.",
+        "Stored Monitor subscription snapshots, host usage cache, plan facts, pool pace configuration, and "
+        "cached account sign-in readings.",
+        "Local-only (shared body-read guard), Cache-Control: no-store. Read from existing reader caches only "
+        "without starting probes or collections; missing or stale values stay explicit null/unknown, never zero. "
+        "Observation age, bound and state are exposed in snapshot headers.",
+        ("index.html", "operators", "agents"),
+        "Compact pace view matching /api/state/routing-budget pool arithmetic; embedded in /api/monitor/brief/v1.",
+        "low; stale or unmeasured readings stay unknown and never fabricate zeros",
+        "keep as the compact per-account pace endpoint",
+        response_schema_version="state-pace.v1",
+    ),
+    RouteContract(
         "/api/issues/map",
         "exact",
         "http",

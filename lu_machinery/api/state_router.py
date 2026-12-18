@@ -6,6 +6,7 @@ product routes in ``scripts.project_api.state_router`` (Monitor split, C-4687).
 
 Endpoints:
   GET /api/state/routing-budget       Per-agent capacity burn + routing recommendation
+  GET /api/state/pace/v1              Compact per-account weekly/5h pace from cache
   GET /api/state/manifest             Cold-start component index
 """
 
@@ -81,8 +82,8 @@ from lu_machinery.fleet.routing_policy import API_KEY_LANES
 from lu_machinery.research.registry import research_manifest_component
 from lu_machinery.telemetry.cost_report import CostRecord, load_cost_records
 
+from . import account_logins, panel_values, pool_burn_attribution, state_helpers, subscription_usage, subscriptions
 from . import delegate_router as delegate_api
-from . import panel_values, pool_burn_attribution, state_helpers, subscription_usage, subscriptions
 
 _ORIG_CODEX_API_CREDIT_ESTIMATE = codex_api_credit_estimate
 _ORIG_GEMINI_API_CREDIT_ESTIMATES = gemini_api_credit_estimates
@@ -144,6 +145,7 @@ from .project_state_store import REPORT_TTL_SECONDS, get_freshest_lane_usage
 from .resilience import request_timeout_s
 from .rules_router import rules_hash
 from .runtime_router import (
+    _public_logins,
     _public_subscriptions,
     local_body_read_access_refusal,
     local_body_read_refusal_response,
@@ -3935,3 +3937,460 @@ async def manifest(request: Request, ctx: MonitorContext = Depends(get_ctx)):
         return add_json_telemetry(body, session_id=session_id, force=session_id is not None)
 
     return await asyncio.to_thread(build)
+
+
+# ==================== COMPACT WEEKLY PACE (#2982) ====================
+
+PACE_SCHEMA_VERSION = "state-pace.v1"
+PACE_STATUSES = ("on_pace", "runs_dry", "leaves_unused", "unknown")
+_DEFAULT_MATERIAL_LEFTOVER_PCT = 5.0
+_SIGN_IN_ACCOUNT_BY_ROW: Mapping[str, str] = {
+    "AGY Gemini": "AGY",
+    "AGY Claude/GPT": "AGY",
+    "AGY b Gemini": "AGY b",
+    "AGY b Claude/GPT": "AGY b",
+    "Grok+Cursor": "Grok",
+}
+
+
+def _cached_public_logins() -> dict[str, Any]:
+    """Read the last cached sign-in snapshot without starting a CLI probe."""
+    with account_logins._lock:
+        snapshot = account_logins._snapshot
+    raw: dict[str, Any] = (
+        {"state": "pending", "accounts": [], "read_at": None}
+        if snapshot is None
+        else {"state": "ok", **snapshot}
+    )
+    return _public_logins(raw, {})
+
+
+def _pace_sign_in(
+    account: str,
+    login_row: Mapping[str, Any] | None,
+    logins_state: str,
+    now: datetime,
+) -> dict[str, Any]:
+    if logins_state != "ok":
+        return {
+            "status": "unknown",
+            "logged_in": None,
+            "expires_at": None,
+            "problem": False,
+            "reason": "pending" if logins_state == "pending" else "unavailable",
+        }
+    if login_row is None:
+        return {
+            "status": "unknown",
+            "logged_in": None,
+            "expires_at": None,
+            "problem": False,
+            "reason": "no_sign_in_reader",
+        }
+    logged_in = login_row.get("logged_in")
+    if logged_in is False:
+        return {
+            "status": "signed_out",
+            "logged_in": False,
+            "expires_at": None,
+            "problem": True,
+            "reason": str(login_row.get("reason_code") or "signed_out"),
+        }
+    if logged_in is not True:
+        return {
+            "status": "unknown",
+            "logged_in": None,
+            "expires_at": None,
+            "problem": True,
+            "reason": str(login_row.get("reason_code") or "probe_failed"),
+        }
+    exp_dt = subscriptions._moment(login_row.get("expires_at"))
+    if exp_dt is None:
+        return {
+            "status": "signed_in",
+            "logged_in": True,
+            "expires_at": None,
+            "problem": False,
+            "reason": None,
+        }
+    days_left = (exp_dt - now).total_seconds() / 86400.0
+    exp_iso = subscriptions._iso(exp_dt)
+    if days_left <= 0:
+        return {
+            "status": "expired",
+            "logged_in": True,
+            "expires_at": exp_iso,
+            "problem": True,
+            "reason": "sign_in_expired",
+        }
+    if days_left < 7.0:
+        return {
+            "status": "expiring_soon",
+            "logged_in": True,
+            "expires_at": exp_iso,
+            "problem": True,
+            "reason": "sign_in_expiring_soon",
+        }
+    return {
+        "status": "signed_in",
+        "logged_in": True,
+        "expires_at": exp_iso,
+        "problem": False,
+        "reason": None,
+    }
+
+
+def _pace_five_hour(
+    session: Mapping[str, Any],
+    *,
+    fresh: bool,
+    is_stale: bool,
+    reading_reason: str | None,
+    now: datetime,
+) -> dict[str, Any]:
+    if session.get("status") == "none":
+        return {
+            "status": "none",
+            "used_pct": None,
+            "resets_at": None,
+            "resets_in_s": None,
+            "reset_passed": False,
+            "reason": None,
+        }
+    sess_used = panel_values.number(session.get("used_pct"))
+    if fresh and session.get("status") == "ok" and sess_used is not None and 0.0 <= sess_used <= 100.0:
+        sess_reset_dt = subscriptions._moment(session.get("resets_at"))
+        sess_resets_in_s = int((sess_reset_dt - now).total_seconds()) if sess_reset_dt is not None else None
+        sess_passed = bool(session.get("reset_passed")) or (
+            sess_resets_in_s is not None and sess_resets_in_s <= 0
+        )
+        return {
+            "status": "ok",
+            "used_pct": round(sess_used, 1),
+            "resets_at": subscriptions._iso(sess_reset_dt) if sess_reset_dt is not None else None,
+            "resets_in_s": sess_resets_in_s,
+            "reset_passed": sess_passed,
+            "reason": None,
+        }
+    reason = (
+        "stale_reading"
+        if is_stale
+        else str(session.get("reason") or reading_reason or "not_reported")
+    )
+    return {
+        "status": "unknown",
+        "used_pct": None,
+        "resets_at": None,
+        "resets_in_s": None,
+        "reset_passed": False,
+        "reason": reason,
+    }
+
+
+def compute_account_pace(
+    account: str,
+    pool: str,
+    provider: str,
+    row: Mapping[str, Any],
+    pool_state: Mapping[str, Any] | None,
+    *,
+    login_row: Mapping[str, Any] | None,
+    logins_state: str,
+    thresholds: Mapping[str, float] | None,
+    now: datetime,
+) -> dict[str, Any]:
+    """Project one active subscription account's weekly pace using routing-budget arithmetic."""
+    reading_raw = panel_values.mapping(row.get("reading"))
+    read_dt = subscriptions._moment(reading_raw.get("read_at"))
+    raw_status = reading_raw.get("status")
+    age_s = panel_values.number(reading_raw.get("age_s"))
+    if age_s is None and read_dt is not None:
+        age_s = max(0.0, (now - read_dt).total_seconds())
+    is_stale = raw_status == "stale" or (
+        raw_status == "fresh" and age_s is not None and age_s > subscriptions.STALE_AFTER_S
+    )
+    if is_stale:
+        effective_status = "stale"
+    elif raw_status == "fresh" and age_s is not None:
+        effective_status = "fresh"
+    else:
+        effective_status = "unknown"
+    fresh = effective_status == "fresh"
+    reading_reason = (
+        None
+        if fresh
+        else str(reading_raw.get("reason") or ("stale_reading" if is_stale else "no_reading"))
+    )
+    reading = {
+        "status": effective_status,
+        "read_at": subscriptions._iso(read_dt) if read_dt is not None else None,
+        "age_s": round(age_s, 1) if age_s is not None and age_s >= 0 else None,
+        "reason": reading_reason,
+    }
+
+    five_hour = _pace_five_hour(
+        panel_values.mapping(row.get("session")),
+        fresh=fresh,
+        is_stale=is_stale,
+        reading_reason=reading_reason,
+        now=now,
+    )
+    sign_in = _pace_sign_in(account, login_row, logins_state, now)
+
+    weekly = panel_values.mapping(row.get("weekly"))
+    pace = panel_values.mapping(row.get("pace"))
+    verdict = panel_values.mapping(pool_state)
+
+    used_pct: float | None = None
+    target_used_pct: float | None = None
+    burn_pp_per_h: float | None = None
+    affordable_pp_per_h: float | None = None
+    projected_at_reset_pct: float | None = None
+    projected_unused_pct: float | None = None
+    runs_out_at: str | None = None
+    runs_out_before_reset_s: int | None = None
+    resets_at: str | None = None
+    resets_in_s: int | None = None
+    exhausted = False
+    status = "unknown"
+    status_reason: str | None = reading_reason
+
+    used_exact = subscriptions._window_used_pct(weekly) if fresh and weekly.get("status") == "ok" else None
+    used_display = panel_values.number(weekly.get("used_pct")) if fresh and weekly.get("status") == "ok" else None
+    if fresh and weekly.get("status") == "ok" and used_exact is not None and used_display is not None:
+        used_pct = round(used_display, 1)
+        reset_dt = subscriptions._moment(weekly.get("resets_at"))
+        resets_at = subscriptions._iso(reset_dt) if reset_dt is not None else None
+        resets_in_s = int((reset_dt - now).total_seconds()) if reset_dt is not None else None
+        reset_passed = bool(weekly.get("reset_passed")) or (resets_in_s is not None and resets_in_s <= 0)
+        target_used_pct = panel_values.number(verdict.get("target_used_pct"))
+        burn_pp_per_h = panel_values.number(verdict.get("burn_pct_per_hour"))
+        affordable_pp_per_h = panel_values.number(verdict.get("required_burn_pct_per_hour"))
+
+        if reset_dt is None or reset_passed:
+            status = "unknown"
+            status_reason = "reset_passed" if reset_passed else "reset_unknown"
+        elif (
+            verdict.get("pace_reason") == "weekly_used_up"
+            or used_exact >= 100.0
+            or (used_exact >= subscriptions._EXHAUSTED_USED_PCT and pace.get("lasts_to_reset") is not True)
+        ):
+            exhausted = True
+            projected_at_reset_pct = 100.0
+            projected_unused_pct = 0.0
+            runs_out_at = panel_values.timestamp(verdict.get("runs_out_at")) or reading["read_at"]
+            runs_out_before_reset_s = max(0, resets_in_s or 0)
+            status = "runs_dry"
+            status_reason = "weekly_used_up"
+        elif burn_pp_per_h is None or burn_pp_per_h < 0 or read_dt is None or reset_dt <= read_dt:
+            status = "unknown"
+            status_reason = str(verdict.get("pace_reason") or pace.get("reason") or "burn_unknown")
+        else:
+            left = max(0.0, 100.0 - used_exact)
+            hours_to_reset = (reset_dt - read_dt).total_seconds() / 3600.0
+            raw_projected = used_exact + burn_pp_per_h * hours_to_reset
+            projected_at_reset_pct = round(min(100.0, max(used_exact, raw_projected)), 1)
+            projected_unused_pct = round(max(0.0, 100.0 - projected_at_reset_pct), 1)
+
+            runout_dt: datetime | None = None
+            if burn_pp_per_h > 0 and raw_projected > 100.0:
+                candidate = subscriptions._moment(verdict.get("runs_out_at") or pace.get("runs_out_at"))
+                if candidate is not None and candidate < reset_dt:
+                    runout_dt = candidate
+                else:
+                    runout_dt = subscriptions._after(read_dt, left * 3600.0 / burn_pp_per_h)
+            before_reset_s = (
+                round((reset_dt - runout_dt).total_seconds())
+                if runout_dt is not None and runout_dt < reset_dt
+                else None
+            )
+            is_runs_dry = verdict.get("pace_reason") in {"runs_out_before_reset", "runs_out_before_target"} or (
+                before_reset_s is not None
+                and before_reset_s > subscriptions._EARLY_RUNOUT_TOLERANCE_S
+                and raw_projected > 100.0 + subscriptions.ON_PACE_BAND_PCT
+            )
+            if is_runs_dry:
+                status = "runs_dry"
+                status_reason = "runs_out_before_reset"
+                runs_out_at = subscriptions._iso(runout_dt) if runout_dt is not None else None
+                runs_out_before_reset_s = before_reset_s
+            else:
+                material_pct = (
+                    float(thresholds["material_leftover_pct"])
+                    if thresholds and "material_leftover_pct" in thresholds
+                    else _DEFAULT_MATERIAL_LEFTOVER_PCT
+                )
+                final_h = thresholds.get("final_day_hours") if thresholds else None
+                final_pct = thresholds.get("final_day_leftover_pct") if thresholds else None
+                is_leaves_unused = projected_unused_pct >= material_pct or (
+                    final_h is not None
+                    and final_pct is not None
+                    and resets_in_s is not None
+                    and resets_in_s <= final_h * 3600
+                    and projected_unused_pct >= final_pct
+                )
+                if is_leaves_unused:
+                    status = "leaves_unused"
+                    status_reason = "unspent_headroom"
+                else:
+                    status = "on_pace"
+                    status_reason = "on_pace"
+    elif fresh and weekly.get("status") != "ok":
+        status = "unknown"
+        status_reason = str(weekly.get("reason") or "no_weekly_window")
+
+    return {
+        "pool": pool,
+        "account": account,
+        "provider": provider,
+        "status": status,
+        "status_reason": status_reason,
+        "exhausted": exhausted,
+        "used_pct": used_pct,
+        "target_used_pct": target_used_pct,
+        "burn_pp_per_h": burn_pp_per_h,
+        "affordable_pp_per_h": affordable_pp_per_h,
+        "projected_at_reset_pct": projected_at_reset_pct,
+        "projected_unused_pct": projected_unused_pct,
+        "runs_out_at": runs_out_at,
+        "runs_out_before_reset_s": runs_out_before_reset_s,
+        "resets_at": resets_at,
+        "resets_in_s": resets_in_s,
+        "five_hour": five_hour,
+        "sign_in": sign_in,
+        "reading": reading,
+    }
+
+
+def build_pace_snapshot(
+    *,
+    now: datetime | None = None,
+    snapshot: Mapping[str, Any] | None = None,
+    config: Mapping[str, Any] | None = None,
+    pool_states: Mapping[str, Mapping[str, Any]] | None = None,
+    logins: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the compact per-account weekly pace projection from cached reader state only."""
+    current_time = (now or datetime.now(UTC)).astimezone(UTC)
+    subs_snap = subscriptions.subscriptions_snapshot(now=current_time) if snapshot is None else snapshot
+    pace_cfg = subscriptions.pace_config_or_none() if config is None else config
+    states = (
+        subscriptions.pool_statuses(
+            subs_snap,
+            config=pace_cfg,
+            now=current_time,
+            readings=subscriptions.READINGS,
+        )
+        if pool_states is None
+        else pool_states
+    )
+    thresholds = subscriptions._headroom_thresholds(
+        panel_values.mapping(pace_cfg).get("unspent_headroom"),
+    )
+    public_logins = _cached_public_logins() if logins is None else panel_values.mapping(logins)
+    logins_state = str(public_logins.get("state") or "unknown")
+    login_by_account = {
+        str(item["account"]): item
+        for item in panel_values.rows(public_logins.get("accounts"), 16)
+        if isinstance(item.get("account"), str)
+    }
+
+    active_pools = subscriptions.active_pool_ids()
+    accounts: list[dict[str, Any]] = []
+    for provider_entry in subs_snap.get("providers") or []:
+        if not isinstance(provider_entry, Mapping):
+            continue
+        provider_id = str(provider_entry.get("provider") or "")
+        for row in provider_entry.get("accounts") or []:
+            if not isinstance(row, Mapping):
+                continue
+            if panel_values.mapping(row.get("plan")).get("ended") is True:
+                continue
+            account_name = row.get("account")
+            if not isinstance(account_name, str) or account_name not in active_pools:
+                continue
+            pool_id = active_pools[account_name]
+            login_key = _SIGN_IN_ACCOUNT_BY_ROW.get(account_name, account_name)
+            accounts.append(
+                compute_account_pace(
+                    account_name,
+                    pool_id,
+                    provider_id,
+                    row,
+                    states.get(pool_id),
+                    login_row=login_by_account.get(login_key),
+                    logins_state=logins_state,
+                    thresholds=thresholds,
+                    now=current_time,
+                )
+            )
+
+    bound_s = int(subscriptions.STALE_AFTER_S)
+    fresh_stamps = [
+        acct["reading"]["read_at"]
+        for acct in accounts
+        if acct["reading"]["status"] == "fresh" and isinstance(acct["reading"]["read_at"], str)
+    ]
+    all_stamps = [
+        acct["reading"]["read_at"]
+        for acct in accounts
+        if isinstance(acct["reading"]["read_at"], str)
+    ]
+    any_stale = any(acct["reading"]["status"] == "stale" for acct in accounts)
+    any_unknown = any(acct["status"] == "unknown" for acct in accounts)
+
+    observed_at: str | None
+    age_s: float | None
+    section_state: str
+    section_reason: str | None
+    if not accounts:
+        observed_at, age_s, section_state, section_reason = None, None, "unknown", "no_active_accounts"
+    elif not fresh_stamps:
+        observed_at = min(all_stamps) if all_stamps else None
+        obs_dt = subscriptions._moment(observed_at)
+        age_s = round(max(0.0, (current_time - obs_dt).total_seconds()), 1) if obs_dt is not None else None
+        section_state = "stale" if any_stale and observed_at is not None else "unknown"
+        section_reason = "stale_reading" if section_state == "stale" else "no_pace_reading"
+    else:
+        observed_at = min(fresh_stamps)
+        obs_dt = subscriptions._moment(observed_at)
+        age_s = round(max(0.0, (current_time - obs_dt).total_seconds()), 1) if obs_dt is not None else None
+        if any_stale:
+            section_state, section_reason = "partial", "some_accounts_stale"
+        elif any_unknown:
+            section_state, section_reason = "partial", "some_accounts_unknown"
+        else:
+            section_state, section_reason = "fresh", None
+
+    return {
+        "schema_version": PACE_SCHEMA_VERSION,
+        "generated_at": _isoformat_z(current_time),
+        "source": "subscriptions,account_logins",
+        "observed_at": observed_at,
+        "age_s": age_s,
+        "bound_s": bound_s,
+        "state": section_state,
+        "reason": section_reason,
+        "active_count": len(accounts),
+        "accounts": accounts,
+    }
+
+
+@router.get("/pace/v1")
+async def state_pace(request: Request) -> JSONResponse:
+    """Compact per-account weekly subscription pace from existing reader caches only.
+
+    Local-only (shared body-read guard), ``Cache-Control: no-store``, zero live
+    network or CLI probes on request.
+    """
+    if (refusal := local_body_read_refusal_response(request)) is not None:
+        return refusal
+    payload = await asyncio.to_thread(build_pace_snapshot)
+    headers = panel_values.snapshot_headers(
+        payload.get("age_s"),
+        payload.get("bound_s", subscriptions.STALE_AFTER_S),
+        stale=payload.get("state") == "stale",
+        unavailable=payload.get("state") == "unknown",
+    )
+    headers["Cache-Control"] = "no-store"
+    return JSONResponse(content=payload, headers=headers)

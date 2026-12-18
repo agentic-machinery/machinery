@@ -686,9 +686,22 @@ def _brief_planning_blockers(ctx: Any, readers: Any, monitor: Any, now: datetime
     return _brief_src("planning", issues.get("observed_at"), bound, now, state=state, reason=f"planning_{state}" if state else None), items, private_count
 
 
-def _brief_running_out(ctx: Any, readers: Any, now: datetime) -> dict[str, Any]:
+def _brief_running_out(
+    ctx: Any,
+    readers: Any,
+    now: datetime,
+    *,
+    snapshot: Mapping[str, Any] | None = None,
+    config: Mapping[str, Any] | None = None,
+    pool_states: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
     ai, subs = readers.ai_accounts, readers.subscriptions
-    snapshot, config = subs.subscriptions_snapshot(now=now), subs.pace_config_or_none()
+    if snapshot is None:
+        snapshot = subs.subscriptions_snapshot(now=now)
+    if config is None:
+        config = subs.pace_config_or_none()
+    if pool_states is None:
+        pool_states = subs.pool_statuses(snapshot, config=config, now=now, readings=subs.READINGS)
     rows = {r["account"]: r for p in snapshot.get("providers") or [] for r in p.get("accounts") or [] if isinstance(r, dict) and isinstance(r.get("account"), str)}
     stored = readers.state_helpers.cache_get_stored(readers.state_helpers.ctx_scoped_ttl_key(ctx, ai._SCHEMA))
     local = stored[0] if stored is not None and isinstance(stored[0], dict) else None
@@ -718,7 +731,7 @@ def _brief_running_out(ctx: Any, readers: Any, now: datetime) -> dict[str, Any]:
     api_snaps = {p: readers.sub_usage._api_account_snapshot(p) for p in readers.sub_usage.API_ACCOUNT_PROVIDERS}
     credit_rows.extend(ai._other_credits(api_snaps))
     limits = ai.build_limits(account_rows=rows, active_pools=subs.active_pool_ids(),
-                             pool_states=subs.pool_statuses(snapshot, config=config, now=now, readings=subs.READINGS),
+                             pool_states=pool_states,
                              credit_rows=credit_rows, credit_statuses=credit_statuses, credit_models=credit_models,
                              thresholds=(config or {}).get("unspent_headroom"), now=now)
     stamps = [st for k in ("runs_out", "unspent", "fine", "unknown") for i in limits[k] if (st := _stamp(i.get("reading_at")))]
@@ -930,8 +943,22 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
     blk_total = sum(int(i.get("count", 1)) for i in blk_items) + blk_priv
     blocked = {**_combine_brief(blk_sources), "sources": blk_sources, "items": blk_items[:20],
                "total": blk_total if any(s["state"] != "unknown" for s in blk_sources.values()) else None, "private_count": blk_priv, "more_url": "/projects"}
-    limits = safe("ai_accounts", lambda: _brief_running_out(ctx, readers, now),
+    subs_bundle: dict[str, Any] = {}
+
+    def _load_subs() -> tuple[Mapping[str, Any], Mapping[str, Any] | None, Mapping[str, Mapping[str, Any]]]:
+        if not subs_bundle:
+            subs = readers.subscriptions
+            snap = subs.subscriptions_snapshot(now=now)
+            cfg = subs.pace_config_or_none()
+            states = subs.pool_statuses(snap, config=cfg, now=now, readings=subs.READINGS)
+            subs_bundle.update(snapshot=snap, config=cfg, pool_states=states)
+        return subs_bundle["snapshot"], subs_bundle["config"], subs_bundle["pool_states"]
+
+    limits = safe("ai_accounts", lambda: _brief_running_out(ctx, readers, now, **dict(zip(("snapshot", "config", "pool_states"), _load_subs(), strict=True))),
                   {"bound_s": 900, "lead": None, "items": [], "total": None, "runs_out_count": 0, "unspent_count": 0, "fine_count": 0, "unknown_count": 0, "unknown_items": [], "more_url": "/subscriptions"})
+    pace = safe("pace", lambda: readers.state.build_pace_snapshot(now=now, **dict(zip(("snapshot", "config", "pool_states"), _load_subs(), strict=True))),
+                {"schema_version": readers.state.PACE_SCHEMA_VERSION, "generated_at": now.isoformat(timespec="seconds").replace("+00:00", "Z"),
+                 "bound_s": 900, "active_count": 0, "accounts": []})
     delivered = safe("milestones_history", lambda: _brief_delivered(ctx, readers, monitor, confirmed, now),
                      {"bound_s": 5400, "sources": {}, "total_24h": None, "private_24h_total": 0, "unreadable_repositories": [], "items": [], "more_url": "/projects"})
 
@@ -961,7 +988,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
     machinery = {**_combine_brief(mach_sources), "ok": mach_ok, "alerts": alerts, "failures": failures, "disk": disk, "untrusted_readings": untrusted}
     return {"schema_version": BRIEF_SCHEMA, "generated_at": now.isoformat(timespec="seconds").replace("+00:00", "Z"),
             "lead": _brief_lead(needs, blocked, limits, delivered, machinery), "projects": monitor.catalog(),
-            "needs_answer": needs, "blocked": blocked, "running_out": limits, "delivered": delivered,
+            "needs_answer": needs, "blocked": blocked, "running_out": limits, "pace": pace, "delivered": delivered,
             "machinery": machinery, "repo_status": {**pr_meta, **repo_status}}
 
 
