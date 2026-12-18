@@ -509,6 +509,14 @@ does these steps in order:
      At cut time, the candidate gate validates the models and catalog that this
      release installs together. A failing route or an incomplete run
      stops the cut before the tag. PR merge does not require these receipts.
+   - **Shared test pool (#2862, #2947).** Already-running 0.1.136 callers
+     can still claim all eight slots during the hold. Run the stock canary
+     unchanged. On the candidate checkout expect the legacy burst reservation
+     and no growth debit, including on read-only admission and settlement.
+     Stop if an extra claim can spend an earlier debit. Never activate from
+     a cut, a staged install, a canary nonce or an empty queue. Each host
+     needs its own [paused transition and installed verification](runbooks/test-slots.md#installed-transition)
+     after installation. Keep the release open until both hosts have evidence.
    - **Release hold (#2132).** A busy fleet must not fail the canary. When
      the canary starts, it writes one release hold (`release-hold.state` in
      the task store, under the dispatch admission lock). The hold carries a

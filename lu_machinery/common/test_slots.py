@@ -463,8 +463,9 @@ def prepare_launcher_pool(env: Mapping[str, str]) -> tuple[list[Path], dict[str,
                 os.close(fd)
         if _memory["managed"](pool, env):
             with _memory["authority"](pool, create=True) as fd:
-                if os.fstat(fd).st_size:
-                    _memory["read"](pool, size)  # never project unrelated or malformed contents
+                if os.fstat(fd).st_size and _memory["current"](pool, _memory["pool_cgroup"](env), size) is None:
+                    # In particular, never hand a pre-gate debit to an older reader.
+                    raise ValueError("unverified test memory authority")
                 locks.append(pool / MEMORY_FILE)
     except (OSError, ValueError) as error:
         raise SlotError("pool_unavailable", f"a pool lock cannot be prepared ({type(error).__name__})") from None

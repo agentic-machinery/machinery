@@ -1747,7 +1747,7 @@ def _record_class_peaks(
 
 
 def measured_class_reserves(
-    limits: Thresholds, tasks_dir: Path | None, *, now: datetime,
+    limits: Thresholds, tasks_dir: Path | None, *, now: datetime, transition: bool = False,
 ) -> tuple[Thresholds, dict[str, str]]:
     """``limits`` with each class reserve derived from its measured worker peaks, and the basis per class (#2311).
 
@@ -1783,6 +1783,8 @@ def measured_class_reserves(
             peaks.setdefault(parsed[1], []).append(value)
     # A positive sample wins even across a crash between the two file replacements.
     zeros, _, _ = _read_hwm_state_file(tasks_dir / _SLOT_ZEROS)
+    if zeros and not transition and probe_test_slots().locked is None:
+        zeros = None  # The legacy price uses only the positive history.
     seen = {key.rsplit("/", 1)[1] for key in existing if f"/{_TEST_SLOT_PEAK}/" in key}
     for key, pending in (zeros or {}).items():
         parsed = _parse_class_peak_key(key)
@@ -2039,10 +2041,10 @@ def summarize_pool_pending(
             samples[key] = (classes[idx], sample)
             steady = (hwm_by_key or {}).get(key)
             count = attributed[idx]
-            if count and steady is not None:
+            if count and steady is not None and (sample > steady or (slots and slots.locked is not None)):
                 samples[f"slot/{key}"] = (_TEST_SLOT_PEAK, (max(0, sample - steady) + count - 1) // count)
         active_slots = None
-        if burst_accounting and slots and (slots.locked in (None, 0) or slots.claims):
+        if burst_accounting and slots and (slots.locked == 0 or slots.claims):
             active_slots = {
                 _peak_digest(f"slot/{key}") for idx, state in enumerate(worker_list)
                 if in_burst[idx] and (key := _worker_hwm_key(state)) is not None
@@ -2149,14 +2151,14 @@ def probe_test_slots() -> SlotQueueProbe:
             return SlotQueueProbe(skipped="pool disabled")
         if admission_memory.managed(pool, os.environ):
             indices = test_slots.locked_slots(pool, size)
-            locked = len(indices)
-            if locked:
-                claims = test_slots.verified_claims(pool, indices)
-                try:
-                    held_charge = admission_memory.read(pool, size).charge
-                except (FileNotFoundError, ValueError):
-                    if locked > admission_memory.RESIDENT:
-                        raise
+            # A census alone says nothing about an old caller's *next* claim.
+            # None preserves the shipped full-pool formula, including its credit cap.
+            value = admission_memory.current(pool, pool_headroom.default_pool_cgroup(), size)
+            if value is not None:
+                locked = len(indices)
+                if locked:
+                    claims = test_slots.verified_claims(pool, indices)
+                    held_charge = value.charge
     except (OSError, test_slots.SlotError, ValueError):
         return SlotQueueProbe(skipped="test memory authority unavailable", memory_error=True)
     return SlotQueueProbe(

@@ -93,10 +93,20 @@ def _child_env(**extra: str) -> dict[str, str]:
     return env
 
 
+def _proof_bootstrap() -> str:
+    """Give child governors the same synthetic system directory as the test process."""
+    from lu_machinery.common import admission_memory
+
+    return (
+        "from pathlib import Path; from lu_machinery.common import test_slots; "
+        f"test_slots._memory['generation'].__globals__['DRAIN_PROOF'] = Path({str(admission_memory.DRAIN_PROOF)!r}); "
+    )
+
+
 def _start(tmp_path: Path, name: str, requested: int, *, ending: str = "release", **env: str) -> Child:
     out, release = tmp_path / f"{name}.out", tmp_path / f"{name}.release"
     process = subprocess.Popen(
-        [sys.executable, "-c", HOLDER, str(requested), str(out), str(release), ending],
+        [sys.executable, "-c", _proof_bootstrap() + HOLDER, str(requested), str(out), str(release), ending],
         cwd=REPO_ROOT,
         env=_child_env(**env),
         text=True,
@@ -739,8 +749,8 @@ def _namespace_prefix_or_skip(binding_path: Path) -> list[str]:
 
 def _synthetic_binding_runner(binding_path: Path, *run_args: str) -> list[str]:
     """``test_slots run`` with ``binding_path`` as its host binding, in a fresh interpreter."""
-    bootstrap = (
-        "import sys; from pathlib import Path; from lu_machinery.common import test_slots; "
+    bootstrap = _proof_bootstrap() + (
+        "import sys; "
         "test_slots.DEFAULT_HOST_CONTEXT_PATH = Path(sys.argv[1]); "
         "raise SystemExit(test_slots.main(sys.argv[2:]))"
     )
@@ -1153,6 +1163,16 @@ def test_killed_runner_does_not_orphan_namespaced_test_child(
                 runner.stderr.close()
 
 
+def _proof_path(tmp_path, monkeypatch):
+    from lu_machinery.common import admission_memory
+
+    path = tmp_path / "system" / "test-slots.v1"
+    path.parent.mkdir(mode=0o755)
+    monkeypatch.setattr(admission_memory, "DRAIN_PROOF", path)
+    monkeypatch.setitem(test_slots._memory["generation"].__globals__, "DRAIN_PROOF", path)
+    return path
+
+
 def _capacity_fixture(tmp_path, monkeypatch, *, ceiling=5, age_ns=0):
     from lu_machinery.common import admission_memory
 
@@ -1165,10 +1185,13 @@ def _capacity_fixture(tmp_path, monkeypatch, *, ceiling=5, age_ns=0):
     monkeypatch.setenv("LU_SLICE_CGROUP", str(directory))
     monkeypatch.setenv(test_slots.COUNT_ENV, "8")
     pool = test_slots._open_pool(os.environ)
+    proof = _proof_path(tmp_path, monkeypatch)
     with test_slots._pool_mutex(pool) as deciding:
         assert deciding
+        proof.write_bytes(admission_memory.drain_challenge(pool, directory, 8) + b" " + b"0" * 64 + b" " + b"a" * 32 + b"\n")
+        proof.chmod(0o444)
         admission_memory.publish(pool, directory, sampled_ns=admission_memory.time.monotonic_ns() - age_ns, size=8,
-                                 charge=1, workers=1, ceiling=ceiling)
+                                 charge=1, workers=1, ceiling=ceiling, expected=proof.read_bytes())
     return directory
 
 
@@ -1303,7 +1326,11 @@ def test_idle_governor_refreshes_live_capacity_without_an_unrelated_launch(tmp_p
             head.process.terminate()
         head.finish()
     child = "from lu_machinery.common import test_slots as s; assert s.inherited_hold() == 4"
-    result = _launch("run", "--slots", "4", "--", sys.executable, "-c", child, LU_TEST_SLOTS_WAIT_S="0")
+    result = subprocess.run(
+        [sys.executable, "-c", _proof_bootstrap() + "raise SystemExit(test_slots.main())",
+         "run", "--slots", "4", "--", sys.executable, "-c", child],
+        cwd=REPO_ROOT, env=_child_env(LU_TEST_SLOTS_WAIT_S="0"), capture_output=True, text=True, timeout=30,
+    )
     assert result.returncode == 0, result.stderr
     assert path.read_bytes() == original
     assert test_slots.status()["slots_free"] == 8
