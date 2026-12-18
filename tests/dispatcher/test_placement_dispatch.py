@@ -1972,3 +1972,64 @@ def test_peer_hello_without_pressure_marks_peer_ineligible_while_main_stays_usab
     code_hot, out_hot = world.dispatch("--task-id", "hot-peer", "--server", PEER)
     assert code_hot == 2 and "memory_pressure_high" in out_hot.err
 
+
+def test_fill_server2_first_default_placement_and_main_pinning(
+    world, local_origin, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: eligible public work with no --server picks main over an eligible peer, or fails to pin main-only work (#2960)."""
+    world.enable(("codex:read-only", "codex:workspace-write"), weight="normal")
+
+    # 1) Eligible public read-only and workspace-write work with no --server flag selects PEER first.
+    code_ro, out_ro = world.dispatch("--task-id", "pub-ro", "--dry-run")
+    assert code_ro == 0, out_ro.err
+    plan_ro = json.loads(out_ro.out)
+    assert plan_ro["server"] == PEER and plan_ro["placement"]["reason"] == "peer preferred"
+
+    code_rw, out_rw = world.dispatch("--task-id", "pub-rw", "--mode", "workspace-write", "--base", "origin/main", "--dry-run")
+    assert code_rw == 0, out_rw.err
+    plan_rw = json.loads(out_rw.out)
+    assert plan_rw["server"] == PEER and plan_rw["placement"]["reason"] == "peer preferred"
+
+    # 2) When PEER hits its worker_limit, automatic placement falls back cleanly to main.
+    world.index.durable_root.mkdir(parents=True, exist_ok=True)
+    world.index.open(placement.Charge(PEER, "existing-peer-task", "a" * 32, placement.run_hash("existing-peer-task", "a" * 32), 1, "x"))
+    code_full, out_full = world.dispatch("--task-id", "peer-full", "--dry-run")
+    assert code_full == 0, out_full.err
+    plan_full = json.loads(out_full.out)
+    assert plan_full["server"] == placement.MAIN and plan_full["placement"]["refused"] == {PEER: "worker_limit"}
+    world.index.remove(PEER, "existing-peer-task", "a" * 32)
+
+    # 3) When PEER is unreachable, automatic placement falls back cleanly to main.
+    with monkeypatch.context() as down:
+        down.setattr(world.hands, "hello", lambda: (_ for _ in ()).throw(placement.HandsUnreachable("down")))
+        code_down, out_down = world.dispatch("--task-id", "peer-down", "--dry-run")
+        assert code_down == 0, out_down.err
+        plan_down = json.loads(out_down.out)
+        assert plan_down["server"] == placement.MAIN and plan_down["placement"]["refused"] == {PEER: "snapshot_missing"}
+
+    # 4) Main-only pinning stays intact: --branch/--pr write takeovers, private repos, and Ukrainian-without-Sources.
+    run_git(local_origin, "branch", "topic-pin", "main")
+    for task_name, extra in (
+        ("pin-branch", ("--mode", "workspace-write", "--base", "origin/main", "--branch", "topic-pin")),
+        ("pin-pr", ("--mode", "workspace-write", "--base", "origin/main", "--pr", "99")),
+    ):
+        code_pin, out_pin = world.dispatch("--task-id", task_name, *extra, "--dry-run")
+        assert code_pin == 0, out_pin.err
+        assert json.loads(out_pin.out)["server"] == placement.MAIN
+
+    # Ukrainian work when PEER has sources_available=False stays pinned to main.
+    no_sources_hello = {**world.hands.hello(), "sources_available": False}
+    with monkeypatch.context() as no_src:
+        no_src.setattr(world.hands, "hello", lambda: no_sources_hello)
+        code_uk, out_uk = world.dispatch("--task-id", "pin-uk", "--review-profile", "ukrainian", "--dry-run")
+        assert code_uk == 0, out_uk.err
+        plan_uk = json.loads(out_uk.out)
+        assert plan_uk["server"] == placement.MAIN and plan_uk["placement"]["refused"] == {PEER: "sources_unavailable"}
+
+    # Private repository stays pinned to main.
+    world.metadata["visibility"] = "private"
+    world.metadata["private"] = True
+    code_priv, out_priv = world.dispatch("--task-id", "pin-priv", "--dry-run")
+    assert code_priv == 0, out_priv.err
+    assert json.loads(out_priv.out)["server"] == placement.MAIN
+

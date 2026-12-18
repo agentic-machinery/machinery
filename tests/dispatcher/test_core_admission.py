@@ -2054,7 +2054,22 @@ def test_stock_canary_cannot_enable_slot_growth_while_old_callers_can_start(admi
         assert code == 0
         record = store.read(task)
         assert record["mode"] == "read-only" and record["admission"]["admitted"]
-        assert record["admission"]["pool_burst_gib"] == 4  # All eight, even with only one locked.
+        limits = adm.load_thresholds()
+        measured_pending_gib = 3 * (limits.worker_mem_decay_floor_gib - 2**27 / 2**30)
+        expected_bounded_burst_gib = round(limits.pool_burst_margin_gib - measured_pending_gib, 2)
+        assert record["admission"]["pool_pending_gib"] == limits.pool_burst_margin_gib
+        assert record["admission"]["pool_burst_gib"] == expected_bounded_burst_gib
+        # Under a wide burst margin, the legacy no-census path still prices all eight slots (4 GiB)
+        # even with only one locked, confirming the stock canary did not enable lock-census growth.
+        wide = adm.evaluate(
+            "read-only",
+            box.tasks,
+            thresholds=dataclasses.replace(limits, pool_burst_margin_gib=16.0),
+            agent="codex",
+            disk_guard=False,
+            record_shadow=False,
+        )
+        assert wide.admitted and wide.to_record()["pool_burst_gib"] == 4
         assert not admission_memory.published(pool)
         if activated:
             assert (pool / admission_memory.NAME).stat().st_ino == inode

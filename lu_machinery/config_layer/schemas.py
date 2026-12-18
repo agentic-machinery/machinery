@@ -1172,6 +1172,7 @@ _ADMISSION_KEYS = frozenset({
     "memory_psi",
     "decay",
     "test_slot_mem_gib",
+    "pool_burst_margin_gib",
     "write_admission_headroom_gib",
     "max_test_slot_queue",
     "disk",
@@ -1322,6 +1323,7 @@ def _validate_admission_limits(data: Any, file_path: Path) -> None:
     _require_number(decay["margin"], file_path, "admission.decay.margin", min_val=1.0)
     _require_number(decay["floor_gib"], file_path, "admission.decay.floor_gib", min_val=0.0)
     _require_number(adm["test_slot_mem_gib"], file_path, "admission.test_slot_mem_gib", min_val=0.0)
+    _require_number(adm["pool_burst_margin_gib"], file_path, "admission.pool_burst_margin_gib", min_val=0.0)
     _require_number(adm["write_admission_headroom_gib"], file_path, "admission.write_admission_headroom_gib", min_val=0.0)
     _require_int(adm["max_test_slot_queue"], file_path, "admission.max_test_slot_queue", min_val=0)
     disk = _require_dict(adm["disk"], file_path, "admission.disk")
