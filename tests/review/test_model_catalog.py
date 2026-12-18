@@ -1337,6 +1337,9 @@ def assert_frozen_surfaces(actual, *, surfaces):
             # Savant's routes (read-only trials, public write drafts #898) leave the formal reviewer receipts intact.
             savant = value["models"].pop("subq-savant-1.4")
             assert hashlib.sha256(encode(savant)).hexdigest() == "0c013acfe25090931cd2207a48c531e8e82da1c9fde0d731a51d23101c939679"
+            # C-12101 Step 1: trial-only Gemini Helium entry leaves all routing tables and reviewer receipts intact.
+            helium = value["models"].pop("gemini-helium")
+            assert hashlib.sha256(encode(helium)).hexdigest() == "fbd418f1eb6493ac188692c582d9eab66a3065733dcec403b08a8567f51d73b4"
             # #2542 adds the OpenAI advisor/council model. #2630 adds two authoring roles
             # and workspace-write mode. Keep the original advisor row and reviewer receipts frozen.
             # F8: exclude explanatory prose `notes` before hashing so editorial note edits do not break the routing freeze.
@@ -1375,6 +1378,7 @@ def refresh_current_baseline():
     catalog = approved_dispatcher_spelling(without_advisory_roles(plain(expanded_legacy_view())))
     # Keep the frozen rows and roles that assert_frozen_surfaces checks independently.
     catalog["models"].pop("subq-savant-1.4")
+    catalog["models"].pop("gemini-helium")
     catalog["models"].pop("gpt-6.3-astra")
     catalog["budget_substitution_models"]["codex"].pop("gpt-6.3-astra", None)
     catalog["orchestrator_seats"]["codex"].pop("cto")
@@ -1428,3 +1432,68 @@ def test_other_deepseek_execution_models_stay_refused(model_id):
         require_execution_model(model_id, transport="opencode", catalog=catalog)
     with pytest.raises(ModelCatalogError, match=r"retired|only deepseek-v4\.1-flash"):
         _require_routable_model(catalog["models"], model_id, "test execution reference")
+
+
+def test_gemini_helium_trial_admission_and_routing_exclusion():
+    """Defect class (C-12101): gemini-helium losing explicit AGY trial admission, leaking into
+    automatic routing/substitutions, modifying Hydrogen/Neon defaults, or gaining review/consult/danger authority."""
+    from lu_machinery.dispatcher import checks
+    from lu_machinery.review.model_catalog import (
+        CATALOG_PATH,
+        CONSULT_ACTIVITY,
+        REVIEW_ACTIVITY,
+        activity_role_refusal,
+    )
+
+    selectors = (
+        "gemini-helium-low",
+        "gemini-helium-medium",
+        "gemini-helium-high",
+        "gemini-helium-xhigh",
+    )
+    raw = yaml.safe_load(CATALOG_PATH.read_text(encoding="utf-8"))
+    routing_raw = {key: value for key, value in raw.items() if key != "models"}
+    assert "gemini-helium" not in json.dumps(routing_raw, default=str)
+
+    catalog = load_model_catalog()
+    routing_expanded = {key: value for key, value in catalog.items() if key != "models"}
+    assert "gemini-helium" not in json.dumps(routing_expanded, default=str)
+
+    fallbacks_path = CATALOG_PATH.with_name("agent_fallback_substitutions.yaml")
+    assert "gemini-helium" not in fallbacks_path.read_text(encoding="utf-8")
+
+    entry = catalog["models"]["gemini-helium"]
+    assert entry["family"] == "google"
+    assert entry["lifecycle"] == "active"
+    assert entry["transports"] == ["agy"]
+    assert entry["routing_wire_ids"] == {"agy": "gemini-helium-medium"}
+    assert entry["runtime_model_ids"] == ["gemini-helium-low", "gemini-helium-high", "gemini-helium-xhigh"]
+    assert entry["modes"] == ["read-only", "workspace-write"]
+    assert entry["roles"] == ["implementation", "test"]
+    assert "qualification_pending" in entry["weaknesses"]
+
+    # Hydrogen and Neon stay active and hold their existing AGY driver/review defaults.
+    assert catalog["models"]["gemini-4-hydrogen"]["lifecycle"] == "active"
+    assert catalog["models"]["gemini-4-neon"]["lifecycle"] == "active"
+    assert catalog["orchestrator_seats"]["agy"]["model_id"] == "gemini-4-hydrogen"
+    assert catalog["seats"]["google_bounded"]["model_id"] == "gemini-4-neon"
+
+    for selector in ("gemini-helium", *selectors):
+        assert require_execution_model(selector, transport="agy", catalog=catalog) == "gemini-helium"
+        for disallowed_transport in ("native_codex", "native_claude", "opencode"):
+            with pytest.raises(ModelCatalogError, match=f"no admitted {disallowed_transport} transport"):
+                require_execution_model(selector, transport=disallowed_transport, catalog=catalog)
+        assert activity_role_refusal(selector, REVIEW_ACTIVITY, catalog) is not None
+        assert activity_role_refusal(selector, CONSULT_ACTIVITY, catalog) is not None
+        for mode in ("read-only", "workspace-write"):
+            checks.check_model_admission("agy", selector, mode, {}, b"")
+        with pytest.raises(ValueError, match="does not run in mode 'danger'"):
+            checks.check_model_admission("agy", selector, "danger", {}, b"")
+        for review_opts in (
+            {"risk": "medium"},
+            {"review_profile": "code"},
+            {"branch": "feature"},
+            {"language_lane": True},
+        ):
+            with pytest.raises(ValueError, match="holds no review"):
+                checks.check_model_admission("agy", selector, "read-only", review_opts, b"")

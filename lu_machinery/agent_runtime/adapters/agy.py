@@ -788,6 +788,12 @@ _AGY_HYDROGEN_SLUGS: tuple[str, ...] = (
     "gemini-4-hydrogen-medium",
     "gemini-4-hydrogen-low",
 )
+_AGY_HELIUM_SLUGS: tuple[str, ...] = (
+    "gemini-helium-xhigh",
+    "gemini-helium-high",
+    "gemini-helium-medium",
+    "gemini-helium-low",
+)
 _AGY_GEMINI4_SLUGS: tuple[str, ...] = (
     *_AGY_NEON_SLUGS,
     # The catalog rejects new Carbon invocations. Keep its runtime identities.
@@ -802,6 +808,7 @@ _AGY_GENERAL_MODEL_SLUGS: tuple[str, ...] = (
     "gemini-3.1-pro-high",
     "gemini-3.1-pro-low",
     *_AGY_GEMINI4_SLUGS,
+    *_AGY_HELIUM_SLUGS,
 )
 # Retired from new AGY invocations (#2643); keep runtime identity for stream
 # parsing, substitution detection and historical records, like _AGY_CARBON_SLUGS.
@@ -2404,8 +2411,8 @@ def _stream_result(
     # invocations still pass resolve_model_slug's admission check.
     expected = _AGY_MODEL_BY_NORMALIZED.get(_normalize_model(expected_model)) if expected_model is not None else None
     claude_identity = expected in _AGY_CLAUDE_SLUGS
-    gemini4_identity = expected in _AGY_GEMINI4_SLUGS
-    check_identity = claude_identity or gemini4_identity
+    gemini_identity = expected in _AGY_GEMINI4_SLUGS or expected in _AGY_HELIUM_SLUGS
+    check_identity = claude_identity or gemini_identity
     identity_seen = False
     init_seen = False
     activity_seen = False

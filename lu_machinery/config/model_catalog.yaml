@@ -1010,6 +1010,40 @@ models:
       - https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-4-argon/
       - https://aistudio.google.com/docs/changelog
       - https://aistudio.google.com/docs/thinking
+  gemini-helium:
+    routing_wire_ids:
+      agy: gemini-helium-medium
+    family: google
+    tier: frontier_practical
+    lifecycle: active
+    # Trial-only qualification admission (C-12101 Step 1, 2026-12-18).
+    # -medium is the AGY wire id; -low, -high and -xhigh are runtime ids for
+    # explicit selection and identity attestation, not aliases.
+    runtime_model_ids: [gemini-helium-low, gemini-helium-high, gemini-helium-xhigh]
+    modes: [read-only, workspace-write]
+    roles: [implementation, test]
+    transports: [agy]
+    strengths: [listed_agy_selector, four_thinking_levels]
+    weaknesses:
+      - qualification_pending
+      - provider_listing_is_not_qualification
+      - no_published_code_review_benchmark
+      - no_published_ukrainian_quality_result
+      - agy_selector_thinking_level_mapping_unverified
+    notes: >-
+      Trial-only admission (C-12101 Step 1, 2026-12-18) for bounded code
+      writing and medium-risk code/infra qualification runs under
+      docs/runbooks/agy-authority-qualification.md. Live `agy models` lists
+      gemini-helium-low, gemini-helium-medium, gemini-helium-high and
+      gemini-helium-xhigh (display labels Gemini Helium (Low), Gemini Helium
+      (Medium), Gemini Helium (High) and Gemini Helium (XHigh)). Explicit pin
+      only: `python -m lu_machinery.dispatch dispatch --agent agy --model
+      gemini-helium-high` (or -low, -medium, -xhigh). Holds no review, consult,
+      driver, council/approval or Ukrainian role and is excluded from all
+      review candidates, ladders, schedulers, substitutions and automatic
+      resolvers.
+    sources:
+      - https://ai.google.dev/gemini-api/docs/models
   gemini-3.7-flash-high:
     family: google
     tier: frontier_practical
