@@ -93,10 +93,24 @@ def _child_env(**extra: str) -> dict[str, str]:
     return env
 
 
-def _start(tmp_path: Path, name: str, requested: int, *, ending: str = "release", **env: str) -> Child:
+def _proof_bootstrap(elapsed_ns: int = 0) -> str:
+    """Give child governors the same synthetic system directory as the test process."""
+    from lu_machinery.common import admission_memory
+
+    clock = (f"import time; from time import monotonic_ns; time.monotonic_ns = lambda: monotonic_ns() + {elapsed_ns}; "
+             if elapsed_ns else "")
+    return (
+        "from pathlib import Path; from lu_machinery.common import test_slots; "
+        f"test_slots._memory['generation'].__globals__['DRAIN_PROOF'] = Path({str(admission_memory.DRAIN_PROOF)!r}); "
+        + clock
+    )
+
+
+def _start(tmp_path: Path, name: str, requested: int, *, ending: str = "release",
+           elapsed_ns: int = 0, **env: str) -> Child:
     out, release = tmp_path / f"{name}.out", tmp_path / f"{name}.release"
     process = subprocess.Popen(
-        [sys.executable, "-c", HOLDER, str(requested), str(out), str(release), ending],
+        [sys.executable, "-c", _proof_bootstrap(elapsed_ns) + HOLDER, str(requested), str(out), str(release), ending],
         cwd=REPO_ROOT,
         env=_child_env(**env),
         text=True,
@@ -739,8 +753,8 @@ def _namespace_prefix_or_skip(binding_path: Path) -> list[str]:
 
 def _synthetic_binding_runner(binding_path: Path, *run_args: str) -> list[str]:
     """``test_slots run`` with ``binding_path`` as its host binding, in a fresh interpreter."""
-    bootstrap = (
-        "import sys; from pathlib import Path; from lu_machinery.common import test_slots; "
+    bootstrap = _proof_bootstrap() + (
+        "import sys; "
         "test_slots.DEFAULT_HOST_CONTEXT_PATH = Path(sys.argv[1]); "
         "raise SystemExit(test_slots.main(sys.argv[2:]))"
     )
@@ -1153,6 +1167,16 @@ def test_killed_runner_does_not_orphan_namespaced_test_child(
                 runner.stderr.close()
 
 
+def _proof_path(tmp_path, monkeypatch):
+    from lu_machinery.common import admission_memory
+
+    path = tmp_path / "system" / "test-slots.v1"
+    path.parent.mkdir(mode=0o755)
+    monkeypatch.setattr(admission_memory, "DRAIN_PROOF", path)
+    monkeypatch.setitem(test_slots._memory["generation"].__globals__, "DRAIN_PROOF", path)
+    return path
+
+
 def _capacity_fixture(tmp_path, monkeypatch, *, ceiling=5, age_ns=0):
     from lu_machinery.common import admission_memory
 
@@ -1165,10 +1189,13 @@ def _capacity_fixture(tmp_path, monkeypatch, *, ceiling=5, age_ns=0):
     monkeypatch.setenv("LU_SLICE_CGROUP", str(directory))
     monkeypatch.setenv(test_slots.COUNT_ENV, "8")
     pool = test_slots._open_pool(os.environ)
+    proof = _proof_path(tmp_path, monkeypatch)
     with test_slots._pool_mutex(pool) as deciding:
         assert deciding
+        proof.write_bytes(admission_memory.drain_challenge(pool, directory, 8) + b" " + b"0" * 64 + b" " + b"a" * 32 + b"\n")
+        proof.chmod(0o444)
         admission_memory.publish(pool, directory, sampled_ns=admission_memory.time.monotonic_ns() - age_ns, size=8,
-                                 charge=1, workers=1, ceiling=ceiling)
+                                 charge=1, workers=1, ceiling=ceiling, expected=proof.read_bytes())
     return directory
 
 
@@ -1255,9 +1282,18 @@ def test_launcher_rejects_non_numeric_authority_and_live_out_of_range_slot(pool,
         test_slots.prepare_launcher_pool(os.environ)
 
 
-def test_managed_runner_cannot_write_capacity_through_either_pool_path(tmp_path, pool, monkeypatch):
+@pytest.mark.parametrize("matching", [True, False])
+def test_managed_runner_cannot_write_capacity_through_either_pool_path(tmp_path, pool, monkeypatch, matching):
     """An ordinary isolated test can claim extra slots but cannot change the governor's capacity."""
     _capacity_fixture(tmp_path, monkeypatch, ceiling=6)
+    original = (pool / test_slots.MEMORY_FILE).read_bytes()
+    if not matching:
+        # A different host generation, with otherwise sufficient counters.
+        import shutil
+
+        other = shutil.copytree(tmp_path / "slice", tmp_path / "different-slice")
+        monkeypatch.setenv("LU_SLICE_CGROUP", str(other))
+    count = "4" if matching else "2"
     binding = tmp_path / "etc-machinery" / "host.v1.json"
     binding.parent.mkdir()
     binding.write_text("{}")
@@ -1270,30 +1306,40 @@ projected = slots.pool_dir() / slots.MEMORY_FILE
 assert os.statvfs(projected).f_flag & os.ST_RDONLY
 original = Path(sys.argv[1]) / slots.MEMORY_FILE
 assert not original.exists() or os.statvfs(original).f_flag & os.ST_RDONLY
-assert slots.inherited_hold() == 4 and slots.status()['slots_in_use'] == 4
+count = int(sys.argv[2])
+assert slots.inherited_hold() == slots.status()['slots_in_use'] == count
+assert bool(projected.read_bytes()) == (count == 4)
+if count == 2:
+    assert not slots.memory_available(slots.pool_dir(), os.environ, 8, 1)
 """
     result = subprocess.run(
-        _synthetic_binding_runner(binding, "--slots", "4", "--", sys.executable, "-c", child, str(pool)),
+        _synthetic_binding_runner(binding, "--slots", count, "--", sys.executable, "-c", child, str(pool), count),
         cwd=REPO_ROOT, env=_child_env(LU_TEST_SLOTS_WAIT_S="0"), capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 0, result.stderr
+    assert (pool / test_slots.MEMORY_FILE).read_bytes() == original
 
 
-def test_idle_governor_refreshes_live_capacity_without_an_unrelated_launch(tmp_path, pool, monkeypatch):
+@pytest.mark.parametrize("young_boot", [False, True], ids=["normal", "45s-uptime"])
+def test_idle_governor_refreshes_live_capacity_without_an_unrelated_launch(tmp_path, pool, monkeypatch, young_boot):
     """An idle host must not strand the FIFO head after the original admission sample ages."""
     from lu_machinery.common import admission_memory
 
+    # On a newly booted runner, backdating can write negative (invalid) timestamps.
+    # Advance only the readers' nanosecond clocks. Queue waits still use real time.
+    if young_boot:
+        monkeypatch.setattr(time, "monotonic_ns", lambda: 45_000_000_000)
+    directory = _capacity_fixture(tmp_path, monkeypatch, ceiling=6)
     age = 2 * admission_memory.MAX_AGE_NS
-    earlier = time.monotonic_ns() - age
-    with monkeypatch.context() as publication:
-        publication.setattr(admission_memory.time, "monotonic_ns", lambda: earlier)
-        directory = _capacity_fixture(tmp_path, monkeypatch, ceiling=6)
+    now = time.monotonic_ns
+    monkeypatch.setattr(time, "monotonic_ns", lambda: now() + age)
+    assert time.monotonic_ns() - admission_memory.read(pool, 8).published_ns >= age
     path = pool / admission_memory.NAME
     original = path.read_bytes()
     (directory / "memory.current").write_text("2")
     with pytest.raises(test_slots.SlotError, match="wait_timeout"):
         test_slots.acquire(4, kind="pytest", wait_s=0)
-    head = _start(tmp_path, "aged-head", 4)
+    head = _start(tmp_path, "aged-head", 4, elapsed_ns=age)
     try:
         assert "queue position 1/1" in wait_for_line(head.queued)
         (directory / "memory.current").write_text("1")
@@ -1303,7 +1349,11 @@ def test_idle_governor_refreshes_live_capacity_without_an_unrelated_launch(tmp_p
             head.process.terminate()
         head.finish()
     child = "from lu_machinery.common import test_slots as s; assert s.inherited_hold() == 4"
-    result = _launch("run", "--slots", "4", "--", sys.executable, "-c", child, LU_TEST_SLOTS_WAIT_S="0")
+    result = subprocess.run(
+        [sys.executable, "-c", _proof_bootstrap(age) + "raise SystemExit(test_slots.main())",
+         "run", "--slots", "4", "--", sys.executable, "-c", child],
+        cwd=REPO_ROOT, env=_child_env(LU_TEST_SLOTS_WAIT_S="0"), capture_output=True, text=True, timeout=30,
+    )
     assert result.returncode == 0, result.stderr
     assert path.read_bytes() == original
     assert test_slots.status()["slots_free"] == 8

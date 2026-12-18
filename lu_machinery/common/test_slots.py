@@ -442,7 +442,7 @@ def _open_pool(env: Mapping[str, str]) -> Path:
     return path
 
 
-def prepare_launcher_pool(env: Mapping[str, str]) -> tuple[list[Path], dict[str, str]]:
+def prepare_launcher_pool(env: Mapping[str, str], *, mask_unverified: bool = False) -> tuple[list[Path], dict[str, str]]:
     """Prepare the host entries a launcher may bind and their governed execution settings."""
     size = pool_size(env)
     settings = {ENABLE_ENV: "on", COUNT_ENV: str(size), WAIT_ENV: str(wait_timeout(env))}
@@ -463,8 +463,12 @@ def prepare_launcher_pool(env: Mapping[str, str]) -> tuple[list[Path], dict[str,
                 os.close(fd)
         if _memory["managed"](pool, env):
             with _memory["authority"](pool, create=True) as fd:
-                if os.fstat(fd).st_size:
-                    _memory["read"](pool, size)  # never project unrelated or malformed contents
+                if os.fstat(fd).st_size and _memory["current"](pool, _memory["pool_cgroup"](env), size) is None:
+                    # In particular, never hand a pre-gate debit to an older reader.
+                    if mask_unverified:
+                        _memory["read"](pool, size)  # malformed data still refuses
+                        return [pool / "queue", pool / "holders", *locks], settings
+                    raise ValueError("unverified test memory authority")
                 locks.append(pool / MEMORY_FILE)
     except (OSError, ValueError) as error:
         raise SlotError("pool_unavailable", f"a pool lock cannot be prepared ({type(error).__name__})") from None
@@ -1694,7 +1698,8 @@ def _drop_capability_bounding_set() -> None:
         raise SlotError("namespace_unavailable", "cannot drop capabilities")
 
 
-def _join_isolated_namespace(binding_path: Path, *, pool_mounts: tuple[str, ...] = ()) -> None:
+def _join_isolated_namespace(binding_path: Path, *, pool_mounts: tuple[str, ...] = (),
+                             pass_fds: tuple[int, ...] = ()) -> None:
     """Join, from outside, a ``bwrap`` mount namespace that hides ``binding_path.parent``, then drop capabilities.
 
     A command started inside ``bwrap`` stays under any confinement a host security policy attaches to ``bwrap``'s
@@ -1710,6 +1715,7 @@ def _join_isolated_namespace(binding_path: Path, *, pool_mounts: tuple[str, ...]
         holder = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             [*prefix, "--", sys.executable, "-I", "-c", _HOLDER_WAIT],
             cwd="/",
+            pass_fds=pass_fds,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -1824,7 +1830,7 @@ def _enter_isolated_namespace(env: dict[str, str], *, is_enabled: bool) -> dict[
             target = _default_pool() if pool == _default_pool() else _ensure_default_pool_mountpoint()
             pool_mounts = ("--bind", os.path.realpath(pool), str(target))
             if _memory["managed"](pool, env):
-                entries, _ = prepare_launcher_pool(env)
+                entries, _ = prepare_launcher_pool(env, mask_unverified=True)
                 pool_mounts = ("--ro-bind", os.path.realpath(pool), str(target), *(
                     item for path in entries if path.name != MEMORY_FILE
                     for item in ("--bind", str(path), str(target / path.name))
@@ -1834,6 +1840,14 @@ def _enter_isolated_namespace(env: dict[str, str], *, is_enabled: bool) -> dict[
                         raise SlotError("pool_unavailable", "overlapping test pool mounts")
                     # The inherited root would otherwise leave a writable alias.
                     pool_mounts += ("--tmpfs", str(pool), "--remount-ro", str(pool))
+                if pool / MEMORY_FILE not in entries:
+                    # A different checkout can use the two resident slots. Cover
+                    # the host debit with an empty read-only file in this view.
+                    with open(os.devnull, "rb") as empty:
+                        pool_mounts += ("--perms", "0600", "--ro-bind-data", str(empty.fileno()), str(target / MEMORY_FILE))
+                        _join_isolated_namespace(binding_path, pool_mounts=pool_mounts, pass_fds=(empty.fileno(),))
+                    child_env.pop(DIR_ENV, None)
+                    return child_env
             child_env.pop(DIR_ENV, None)
     _join_isolated_namespace(binding_path, pool_mounts=pool_mounts)
     return child_env

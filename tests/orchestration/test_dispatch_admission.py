@@ -4034,6 +4034,22 @@ def test_terminal_status_records_cache_filters_failed_and_invalidates(tmp_path, 
     assert third == ["fail-api", "ok-1"]
 
 
+def _activate_slots(tmp_path, monkeypatch, limits=_LIMITS):
+    """Complete an authorized transition before starting this fixture's workers."""
+    from lu_machinery.orchestration import release_pause
+    from tests.common.test_test_slots import _proof_path
+
+    proof = _proof_path(tmp_path, monkeypatch)
+    with monkeypatch.context() as transition:
+        transition.setattr(release_pause, "inspect_active_pauses", lambda root: [{"pause_id": "release"}])
+        transition.setattr(host_admission, "tasks_dir", lambda: tmp_path / "tasks")
+        transition.setattr(adm, "load_thresholds", lambda: limits)
+        with host_admission.test_slot_transition() as challenge:
+            proof.write_bytes(challenge)
+            proof.chmod(0o444)
+    return proof
+
+
 def test_measured_warm_wave_recovers_writer_without_spending_reader_room(tmp_path, probe, slot_pool, monkeypatch):
     """Idle slots restore every cold reserve, refusing a feasible warm wave (#2897)."""
     now = datetime.now(UTC)
@@ -4041,6 +4057,7 @@ def test_measured_warm_wave_recovers_writer_without_spending_reader_room(tmp_pat
     pool = _fake_pool(tmp_path / "lu.slice", current=7 * _GIB, file_cache=0, high=24 * _GIB)
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
     monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    _activate_slots(tmp_path, monkeypatch)
     limits = replace(_LIMITS, max_live_write_workers=12)
     start = (now - timedelta(minutes=5)).isoformat()
     for i in range(5):
@@ -4086,6 +4103,7 @@ def test_cold_writer_and_extra_slots_cannot_both_spend_last_room(tmp_path, probe
     pool = _fake_pool(tmp_path / "lu.slice", current=2 * _GIB, file_cache=0, high=12 * _GIB)
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
     monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    _activate_slots(tmp_path, monkeypatch)
     tasks = tmp_path / "tasks"
     monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
     monkeypatch.setattr(store, "tasks_dir", lambda: tasks)
@@ -4142,6 +4160,7 @@ def test_a_holders_growth_cannot_pay_for_a_second_or_unattributed_claim(tmp_path
     pool = _fake_pool(tmp_path / "lu.slice", current=10 * _GIB, file_cache=0, high=24 * _GIB)
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
     monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    _activate_slots(tmp_path, monkeypatch)
     scope = pool / "lu-dispatch.slice" / "test.scope"
     path = _record(tasks, "holder", agent="codex", launch_mode="scope", launch_unit="test",
                    provider_started_at=(now - timedelta(minutes=5)).isoformat())
@@ -4179,6 +4198,7 @@ def test_settled_zero_growth_counts_without_poisoning_legacy_class_history(tmp_p
     now = datetime.now(UTC)
     pool = _fake_pool(tmp_path / "lu.slice", current=_GIB, file_cache=0)
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    proof = _activate_slots(tmp_path, monkeypatch)
     scope = _fake_pool(pool / "lu-dispatch.slice" / "fixture.scope", current=_GIB // 4, file_cache=0)
     (scope / "cgroup.procs").write_text(f"{os.getpid()}\n")
     path = _record(tasks, "fixture", agent="codex", launch_mode="scope", launch_unit="fixture",
@@ -4197,6 +4217,11 @@ def test_settled_zero_growth_counts_without_poisoning_legacy_class_history(tmp_p
         _fake_pool(scope, current=_GIB // 8, file_cache=0)
         assert sample() == limits.test_slot_mem_gib
     assert sample() == 1.25
+    with monkeypatch.context() as legacy_host:
+        from lu_machinery.common import admission_memory
+
+        legacy_host.setattr(admission_memory, "DRAIN_PROOF", proof.with_suffix(".missing"))
+        assert adm.measured_class_reserves(limits, tasks, now=now)[0].test_slot_mem_gib == limits.test_slot_mem_gib
     legacy = json.loads((tasks / adm.CLASS_PEAKS_STATE_NAME).read_text())
     assert [v for k, v in legacy.items() if "/test-slot/" in k] == [_GIB]
     assert adm.measured_class_reserves(replace(limits, class_peak_min_samples=3), tasks,
@@ -4227,6 +4252,7 @@ def test_recorded_refusals_keep_cpu_guard_with_idle_slots(
     pool = _fake_pool(tmp_path / "lu.slice", current=int(used * _GIB), file_cache=0, high=24 * _GIB)
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
     monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    _activate_slots(tmp_path, monkeypatch)
     probe["probe"] = replace(_healthy_probe(), load1=cpu * 8)
     for idx in range(5):
         unit = f"warm{idx}"
@@ -4269,6 +4295,7 @@ def test_unreadable_live_slots_do_not_give_a_false_green_route_preflight(tmp_pat
     pool = _fake_pool(tmp_path / "lu.slice", current=_GIB, file_cache=0)
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
     monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    _activate_slots(tmp_path, monkeypatch)
     root = slot_pool._open_pool(os.environ)
     with slot_pool._pool_mutex(root) as owned:
         assert owned
@@ -4294,23 +4321,26 @@ def test_exact_worker_settlement_unblocks_the_same_aged_fifo_head(tmp_path, prob
     directory = _fake_pool(tmp_path / "lu.slice", current=2 * _GIB, file_cache=0, high=12 * _GIB)
     monkeypatch.setenv("LU_SLICE_CGROUP", str(directory))
     monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    _activate_slots(tmp_path, monkeypatch)
     tasks = tmp_path / "tasks"
     monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
     monkeypatch.setattr(store, "tasks_dir", lambda: tasks)
     limits = replace(_LIMITS, test_slot_mem_gib=2, write_admission_headroom_gib=1)
     monkeypatch.setattr(adm, "load_thresholds", lambda: limits)
     initial = host_admission.evaluate("workspace-write", agent="codex", sweep=False, disk_guard=False)
-    before = admission_memory.time.monotonic_ns() - 2 * admission_memory.MAX_AGE_NS
+    age = 2 * admission_memory.MAX_AGE_NS
     pool = slot_pool.pool_dir()
-    with monkeypatch.context() as earlier:
-        earlier.setattr(admission_memory.time, "monotonic_ns", lambda: before)
-        with host_admission.reserve("leaving", "workspace-write", initial,
-                                    agent="codex", disk_guard=lambda: False) as hold:
-            process = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
-            record = dict(hold, status="running", pid=process.pid)
-            store.replace(record, require_existing=True)
-    head = _start(tmp_path, "same-head", 4)
+    with host_admission.reserve("leaving", "workspace-write", initial,
+                                agent="codex", disk_guard=lambda: False) as hold:
+        process = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        record = dict(hold, status="running", pid=process.pid)
+        store.replace(record, require_existing=True)
+    # Advance both readers so even a newly booted host has a valid aged debit.
+    now = admission_memory.time.monotonic_ns
+    monkeypatch.setattr(admission_memory.time, "monotonic_ns", lambda: now() + age)
+    head = _start(tmp_path, "same-head", 4, elapsed_ns=age)
     try:
+        assert admission_memory.time.monotonic_ns() - admission_memory.read(pool, 8).published_ns >= age
         # 2 live + 2.5 worker + 8 slots + 1 reader > 12. The worker debit alone makes the difference.
         assert "queue position 1/1" in wait_for_line(head.queued)
         nonce = hold["run_nonce"]
@@ -4344,6 +4374,8 @@ def test_locked_reserve_honors_standalone_modes_and_refuses_lost_budget(tmp_path
     directory = _fake_pool(tmp_path / "lu.slice", current=_GIB, file_cache=0)
     monkeypatch.setenv("LU_SLICE_CGROUP", str(directory))
     monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    if layout in ("uncapped", "lost"):
+        _activate_slots(tmp_path, monkeypatch)
     tasks = tmp_path / "tasks"
     monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
     monkeypatch.setattr(store, "tasks_dir", lambda: tasks)
@@ -4376,3 +4408,213 @@ def test_locked_reserve_honors_standalone_modes_and_refuses_lost_budget(tmp_path
                 pytest.fail("lost counter allowed another launch")
         else:
             assert not admission_memory.published(slot_pool.pool_dir())
+
+
+@pytest.mark.parametrize("defect", [
+    "removed", "writable", "trailing", "symlink", "old-boot", "other-runtime", "other-slice",
+    "wrong-pool-size", "replayed-proof", "pre-gate-debit",
+])
+def test_untrusted_rollout_cannot_discount_or_refresh_over_a_surviving_holder(tmp_path, probe, slot_pool, monkeypatch, defect):
+    """Stale numeric state must buy no capacity before, during or after a mixed-version launch."""
+    from lu_machinery.common import admission_memory
+    from lu_machinery.dispatcher import store
+
+    directory = _fake_pool(tmp_path / "slice", current=_GIB, file_cache=0, high=64 * _GIB)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(directory))
+    monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    proof = _activate_slots(tmp_path, monkeypatch)
+    tasks = tmp_path / "tasks"
+    monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(store, "tasks_dir", lambda: tasks)
+    pool = slot_pool.pool_dir()
+    debit = pool / admission_memory.NAME
+    inode = debit.stat().st_ino
+    # Keep a real extra claim through admission and both settlement paths.
+    with slot_pool.acquire(3, kind="pytest", task_id="survivor", wait_s=0):
+        prior = proof.read_bytes()
+        monkeypatch.setenv("LU_TEST_SLOTS_DRAIN_PROOF", prior.decode().strip())
+        monkeypatch.setenv("LU_TEST_SLOTS_ACTIVATED", "1")
+        if defect == "removed":
+            proof.unlink()
+        elif defect == "writable":
+            proof.chmod(0o644)
+        elif defect in ("trailing", "replayed-proof"):
+            proof.rename(tmp_path / "old-proof")
+            proof.write_bytes(prior + (b" " if defect == "trailing" else b""))
+            proof.chmod(0o444)
+        elif defect == "symlink":
+            proof.symlink_to(proof.rename(tmp_path / "elsewhere"))
+        elif defect == "old-boot":
+            old = admission_memory._boot()
+            monkeypatch.setattr(admission_memory, "_boot", lambda: old ^ 1)
+            monkeypatch.setitem(slot_pool._memory["generation"].__globals__, "_boot", admission_memory._boot)
+        elif defect == "other-runtime":
+            import shutil
+
+            other = tmp_path / "other" / "common" / "admission_memory.py"
+            other.parent.mkdir(parents=True)
+            shutil.copyfile(admission_memory.__file__, other)
+            monkeypatch.setattr(admission_memory, "__file__", str(other))
+            monkeypatch.setitem(slot_pool._memory["generation"].__globals__, "__file__", str(other))
+        elif defect == "other-slice":
+            directory.rename(tmp_path / "old")
+            _fake_pool(directory, current=_GIB, file_cache=0, high=64 * _GIB)
+        elif defect == "wrong-pool-size":
+            monkeypatch.setenv(slot_pool.COUNT_ENV, "7")
+        elif defect == "pre-gate-debit":
+            raw = admission_memory.read(pool, 8)._replace(boot=admission_memory._boot())
+            debit.write_text(" ".join(map(str, raw)) + "\n")
+
+        with pytest.raises(slot_pool.SlotError, match="wait_timeout"):
+            slot_pool.acquire(1, kind="pytest", wait_s=0)
+        with pytest.raises(slot_pool.SlotError, match="pool_unavailable"):
+            slot_pool.prepare_launcher_pool(os.environ)
+        assert adm.probe_test_slots().locked is None
+        original = debit.read_bytes()
+        foreign = defect == "wrong-pool-size"
+        for mode in ("read-only", "workspace-write"):
+            decision = host_admission.evaluate(mode, sweep=False, thresholds=_LIMITS, agent="codex", disk_guard=False)
+            assert decision.admitted and decision.slot_charge == 0
+            if foreign:
+                with (pytest.raises(host_admission.Refused, match="transition changed"),
+                      host_admission.reserve("new", mode, decision, agent="codex", disk_guard=lambda: False)):
+                    pytest.fail("foreign dispatcher touched a live pool")
+                assert debit.read_bytes() == original
+                continue
+            with host_admission.reserve("new", mode, decision, agent="codex", disk_guard=lambda: False):
+                assert debit.read_bytes() == b""
+                debit.write_bytes(original)
+            assert debit.read_bytes() == b"" and debit.stat().st_ino == inode
+            debit.write_bytes(original)
+        _record(tasks, "settled", status="done")
+        host_admission.refresh_after_settlement("settled", "nonce-settled", thresholds=_LIMITS)
+        assert debit.read_bytes() == (original if foreign else b"")
+        assert len(slot_pool.locked_slots(pool, 8)) == 3
+        if foreign:
+            with pytest.raises(slot_pool.SlotError, match="pool_unavailable"):
+                slot_pool.prepare_launcher_pool(os.environ)
+            return
+        entries, _ = slot_pool.prepare_launcher_pool(os.environ)
+        assert debit in entries and proof not in entries
+
+
+def test_transition_requires_quiescence_authority_and_first_publication_under_both_locks(tmp_path, slot_pool, monkeypatch):
+    """Neither an empty instant, a release hold nor a half-completed transition may activate the pool."""
+    import fcntl
+
+    from lu_machinery.common import admission_memory
+    from lu_machinery.orchestration import release_pause
+    from tests.common.test_test_slots import _proof_path
+
+    directory = _fake_pool(tmp_path / "slice", current=_GIB, file_cache=0, high=64 * _GIB)
+    tasks = tmp_path / "tasks"
+    monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(directory))
+    monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    monkeypatch.setattr(adm, "load_thresholds", lambda: _LIMITS)
+    pool = slot_pool._open_pool(os.environ)
+    proof = _proof_path(tmp_path, monkeypatch)
+    transition = host_admission.test_slot_transition
+    with pytest.raises(RuntimeError, match="paused"), transition():
+        pytest.fail("unpaused")
+    paused = [{"pause_id": "release"}]
+    monkeypatch.setattr(release_pause, "inspect_active_pauses", lambda root: paused)
+    task = _record(tasks, "old", mode="read-only")
+    with pytest.raises(RuntimeError, match="drained"), transition():
+        pytest.fail("running reader")
+    task.unlink()
+    with (pool / "slot-007.lock").open("xb") as lock:
+        os.fchmod(lock.fileno(), 0o600)
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        with pytest.raises(RuntimeError, match="drained"), transition():
+            pytest.fail("ticketless descendant")
+    with pytest.raises(ValueError, match="unverified"), transition():
+        pass
+    with pytest.raises(RuntimeError, match="paused"), transition() as challenge:
+        proof.write_bytes(challenge)
+        proof.chmod(0o444)
+        paused.clear()
+    assert not admission_memory.published(pool)
+    paused.append({"pause_id": "release"})
+    with pytest.raises(ValueError, match="unverified"), transition():
+        pass  # The previous approval cannot finish a different transition.
+    proof.unlink()
+    real_publish = admission_memory.publish
+
+    def assert_exclusion():
+        with pytest.raises(adm.AdmissionLockTimeout), adm.admission_lock(tasks, timeout_s=0):
+            pytest.fail("admission reopened")
+        with slot_pool._pool_mutex(pool) as owned:
+            assert not owned
+
+    def locked_publish(*args, **kwargs):
+        assert_exclusion()
+        real_publish(*args, **kwargs)
+
+    monkeypatch.setattr(admission_memory, "publish", locked_publish)
+    with transition() as challenge:
+        assert_exclusion()
+        proof.write_bytes(challenge)
+        proof.chmod(0o444)
+        assert not admission_memory.fits(pool, os.environ, 8, 3)
+    assert admission_memory.current(pool, directory, 8).workers == 0
+    assert len((pool / admission_memory.NAME).read_bytes().split()) == 12
+    with slot_pool.acquire(8, kind="pytest", wait_s=0):
+        assert adm.probe_test_slots().locked == 8
+
+
+def test_identical_governors_share_approval_but_changed_code_cannot_grow(tmp_path, probe, slot_pool, monkeypatch):
+    """A second wheel or checkout must not strand the FIFO head just because its inodes differ."""
+    import runpy
+    import shutil
+
+    directory = _fake_pool(tmp_path / "slice", current=_GIB, file_cache=0, high=64 * _GIB)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(directory))
+    monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    proof = _activate_slots(tmp_path, monkeypatch)
+    root = Path(slot_pool.__file__).resolve().parents[1]
+    copy = tmp_path / "second"
+    for relative in ("common/admission_memory.py", "common/test_slots.py", "common/json_depth.py",
+                     "dispatcher/host_admission.py", "orchestration/dispatch_admission.py"):
+        (copy / relative).parent.mkdir(exist_ok=True, parents=True)
+        shutil.copyfile(root / relative, copy / relative)
+    reader = runpy.run_path(str(copy / "common/test_slots.py"))
+    reader["_memory"]["generation"].__globals__["DRAIN_PROOF"] = proof
+    assert slot_pool.pool_dir() / slot_pool.MEMORY_FILE in reader["prepare_launcher_pool"](os.environ)[0]
+    with reader["acquire"](3, kind="pytest", wait_s=0):
+        assert adm.probe_test_slots().locked == 3
+    (copy / "dispatcher/host_admission.py").write_text("# other version")
+    with pytest.raises(reader["SlotError"], match="wait_timeout"):
+        reader["acquire"](3, kind="pytest", wait_s=0)
+
+
+@pytest.mark.parametrize("redirect", ["store", "count", "both"])
+def test_redirected_admission_lock_cannot_replace_the_host_debit(tmp_path, probe, slot_pool, monkeypatch, redirect):
+    """Worker environment pointing to an empty task store must not erase the real workers' reserves."""
+    from lu_machinery.common import admission_memory
+    from lu_machinery.dispatcher import store
+
+    directory = _fake_pool(tmp_path / "slice", current=_GIB, file_cache=0, high=64 * _GIB)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(directory))
+    monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    _activate_slots(tmp_path, monkeypatch)
+    path = slot_pool.pool_dir() / admission_memory.NAME
+    original = path.read_bytes()
+    other = tmp_path / ("tasks" if redirect == "count" else "other-tasks")
+    if redirect != "store":
+        monkeypatch.setenv(slot_pool.COUNT_ENV, "7")
+    monkeypatch.setattr(host_admission, "tasks_dir", lambda: other)
+    monkeypatch.setattr(store, "tasks_dir", lambda: other)
+    decision = host_admission.evaluate("read-only", sweep=False, thresholds=_LIMITS, agent="codex", disk_guard=False)
+    with (pytest.raises(host_admission.Refused, match="transition changed"),
+          host_admission.reserve("other", "read-only", decision, agent="codex", disk_guard=lambda: False)):
+        pytest.fail("wrong admission lock")
+    assert path.read_bytes() == original and not (other / "other.json").exists()
+    host_admission.refresh_after_settlement("other", "unused", unused=True, thresholds=_LIMITS)
+    assert path.read_bytes() == original
+    from lu_machinery.orchestration import release_pause
+
+    _record(other, "settled", status="done")
+    monkeypatch.setattr(release_pause, "inspect_active_pauses", lambda root: [{"pause_id": "release"}])
+    host_admission.refresh_after_settlement("settled", "nonce-settled", thresholds=_LIMITS)
+    assert path.read_bytes() == original

@@ -1977,3 +1977,80 @@ def test_short_rules_refusal_is_attributed_before_any_launch(tmp_path, monkeypat
     _assert_pre_start_refusal(record, "boundary_refusal")
     assert record["refusal_reason"] == code and record["requested_rules"] == "short"
     assert record["model"] == flags["model"] and record["run_nonce"]
+
+
+@pytest.mark.parametrize("activated", [False, True], ids=["legacy", "changed-candidate"])
+def test_stock_canary_cannot_enable_slot_growth_while_old_callers_can_start(admission_dispatch, tmp_path, monkeypatch, activated):
+    """The pre-tag hold excludes dispatches but an already-running governor can take more slots."""
+    import time
+    from datetime import UTC, datetime, timedelta
+
+    from lu_machinery.common import admission_memory, test_slots
+    from lu_machinery.dispatcher import cli
+    from lu_machinery.orchestration import dispatch_admission as adm
+    from lu_machinery.review import contract_canary
+    from tests.dispatcher.conftest import run_git
+
+    box = admission_dispatch.box
+    pool = tmp_path / "slots"
+    monkeypatch.setenv(test_slots.DIR_ENV, str(pool))
+    monkeypatch.setenv(test_slots.ENABLE_ENV, "on")
+    monkeypatch.setenv(test_slots.COUNT_ENV, "8")
+    monkeypatch.delenv(test_slots.HOLDER_ENV, raising=False)
+    directory = _fake_pool(tmp_path / "slice", current=2**30, file_cache=0, high=64 * 2**30)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(directory))
+    monkeypatch.setenv(adm.ENV_TEST_SLOT_MEM_GIB, "0.5")
+    if activated:
+        from pathlib import Path
+
+        from lu_machinery.dispatcher import host_admission
+        from lu_machinery.orchestration import release_pause
+        from tests.common.test_test_slots import _proof_path
+
+        proof = _proof_path(tmp_path, monkeypatch)
+        installed = tmp_path / "installed"
+        root = Path(admission_memory.__file__).resolve().parents[1]
+        for relative in ("common/admission_memory.py", "common/test_slots.py",
+                         "dispatcher/host_admission.py", "orchestration/dispatch_admission.py"):
+            (installed / relative).parent.mkdir(parents=True, exist_ok=True)
+            (installed / relative).write_bytes((root / relative).read_bytes() + b"\n")
+        with monkeypatch.context() as prior:
+            prior.setattr(admission_memory, "__file__", str(installed / "common/admission_memory.py"))
+            prior.setattr(release_pause, "inspect_active_pauses", lambda root: [{"pause_id": "release"}])
+            with host_admission.test_slot_transition() as challenge:
+                proof.write_bytes(challenge)
+                proof.chmod(0o444)
+            assert admission_memory.current(pool, directory, 8) is not None
+        inode = (pool / admission_memory.NAME).stat().st_ino
+    started = (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
+    for i in range(3):
+        task_id = f"warm{i}"
+        _fake_pool(directory / "lu-dispatch.slice" / f"{task_id}.scope", current=2**27, file_cache=0)
+        store.replace(dict(schema_version=2, task_id=task_id, run_nonce=f"nonce-{i}", agent="codex",
+                           mode="workspace-write", status="running", pid=os.getpid(), process_start=worker._identity(os.getpid()),
+                           launch_mode="scope", launch_unit=task_id, started_at=started, provider_started_at=started))
+    head = run_git(box.repo, "rev-parse", "HEAD")
+    nonce = "a" * 32
+    deadline = time.time() + 120
+    adm.write_release_hold(box.tasks, nonce=nonce, head=head, expires_at=deadline, window_s=120)
+    _, [(_, unit)], _ = contract_canary._run_steps(
+        tmp_path / "canary", box.repo, "public", "example/public", head, sys.executable,
+        {"codex": (CURRENT_SOL, {})}, 900, {}, "", nonce, deadline,
+    )
+    assert f"--setenv={adm.ENV_RELEASE_HOLD_NONCE}={nonce}" in unit
+    monkeypatch.setenv(adm.ENV_RELEASE_HOLD_NONCE, nonce)
+    args = unit[unit.index("dispatch"):]
+    task = args[args.index("--task-id") + 1]
+    # The earlier governor has no memory check. Its caller can still acquire below the hold.
+    with test_slots.acquire(1, kind="pytest", wait_s=0, task_id="survivor"):
+        code, _ = contract_canary.dispatch_when_admitted(
+            cli.main, args, deadline, task_exists=lambda key: store.read(key, missing_ok=True) is not None,
+            sleep=lambda _: pytest.fail("unexpected admission retry"),
+        )
+        assert code == 0
+        record = store.read(task)
+        assert record["mode"] == "read-only" and record["admission"]["admitted"]
+        assert record["admission"]["pool_burst_gib"] == 4  # All eight, even with only one locked.
+        assert not admission_memory.published(pool)
+        if activated:
+            assert (pool / admission_memory.NAME).stat().st_ino == inode
