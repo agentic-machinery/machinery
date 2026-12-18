@@ -1587,21 +1587,17 @@ def test_caller_budget_process_scope_propagates_to_worker_threads_and_caches_lar
 
 
 def test_caller_budget_reserves_shared_headroom_across_concurrent_workers_and_exact_floor(tmp_path):
-    """Defect class (F4): concurrent background workers or exact-floor reads overspend shared core headroom below floor."""
+    """Defect class (F4/F5): concurrent workers passing advisory admission or exact-floor reads (500 and 1500) overspend headroom."""
     import threading
 
     now = 3000.0
     reset = 6600
     remaining = [1501]
     remaining_lock = threading.Lock()
-    entered = threading.Event()
-    release_first = threading.Event()
     sent: list[str] = []
 
     def transport(method, endpoint, headers, body, timeout):
         sent.append(endpoint)
-        entered.set()
-        release_first.wait(timeout=5)
         with remaining_lock:
             remaining[0] -= 1
             left = remaining[0]
@@ -1611,7 +1607,24 @@ def test_caller_budget_reserves_shared_headroom_across_concurrent_workers_and_ex
             json.dumps({"endpoint": endpoint}).encode(),
         )
 
-    budget = gh.CallerBudget(max_core_calls=50, window_seconds=3600.0, core_headroom_floor=1500, name="poller")
+    class SynchronizedBudget(gh.CallerBudget):
+        """Force all four threads to reach the atomic reserve() call together after advisory admission."""
+
+        def __init__(self, *, parties: int, **kwargs):
+            super().__init__(**kwargs)
+            self._reserve_barrier = threading.Barrier(parties, timeout=5)
+
+        def reserve(self, current_now: float, *, observed_core=None):
+            self._reserve_barrier.wait()
+            return super().reserve(current_now, observed_core=observed_core)
+
+    budget = SynchronizedBudget(
+        parties=4,
+        max_core_calls=50,
+        window_seconds=3600.0,
+        core_headroom_floor=1500,
+        name="poller",
+    )
     seed = gh.GitHubClient(
         cache_dir=tmp_path,
         transport=transport,
@@ -1622,43 +1635,65 @@ def test_caller_budget_reserves_shared_headroom_across_concurrent_workers_and_ex
     with seed._db() as db:
         gh._store_budget(db, seed.scope, "core", 1501, reset, now=now)
 
-    # Four concurrent background requests at remaining=1501 with floor=1500: ONLY 1 may reach transport, leaving 1500.
-    siblings_done = threading.Event()
+    # All 4 threads pass advisory admission at remaining=1501, synchronize at reserve(), and ONLY 1 reaches transport.
     outcomes: list[gh.Result] = []
     outcomes_lock = threading.Lock()
+    errors: list[BaseException] = []
 
     def worker(idx: int) -> None:
-        client = gh.GitHubClient(
-            cache_dir=tmp_path,
-            transport=transport,
-            clock=lambda: now,
-            env={"GH_HOST": "github.com", "GH_TOKEN": "fixture-token"},
-            caller_budget=budget,
-        )
-        if idx > 1:
-            assert entered.wait(timeout=5)
-        res = client.request("GET", f"repos/o/r/pulls/{idx}")
-        with outcomes_lock:
-            outcomes.append(res)
-            if idx > 1 and len(outcomes) == 3:
-                siblings_done.set()
+        try:
+            client = gh.GitHubClient(
+                cache_dir=tmp_path,
+                transport=transport,
+                clock=lambda: now,
+                env={"GH_HOST": "github.com", "GH_TOKEN": "fixture-token"},
+                caller_budget=budget,
+            )
+            res = client.request("GET", f"repos/o/r/pulls/{idx}")
+            with outcomes_lock:
+                outcomes.append(res)
+        except BaseException as exc:  # pragma: no cover - surfaced explicitly below
+            with outcomes_lock:
+                errors.append(exc)
 
     threads = [threading.Thread(target=worker, args=(i,)) for i in range(1, 5)]
     for t in threads:
         t.start()
-    assert entered.wait(timeout=5)
-    assert siblings_done.wait(timeout=5)
-    release_first.set()
     for t in threads:
         t.join(timeout=5)
         assert not t.is_alive()
 
+    assert errors == []
     assert len(sent) == 1
     assert remaining[0] == 1500
     assert sum(1 for r in outcomes if r.status == 200) == 1
     assert sum(1 for r in outcomes if r.error == "github_rate_limited" and r.reason == "core_below_landing_reserve") == 3
 
-    # A subsequent sequential request at exactly remaining == floor (1500) must also be refused.
-    exact_floor = seed.request("GET", "repos/o/r/pulls/99")
-    assert exact_floor.error == "github_rate_limited" and exact_floor.reason == "core_below_landing_reserve"
-    assert len(sent) == 1
+    # Exact-floor preservation must hold at BOTH 1,500 and the minimum configured floor of 500 (F4).
+    for floor in (1500, gh.LANDING_RESERVE):
+        floor_dir = tmp_path / f"floor-{floor}"
+        floor_sent: list[str] = []
+
+        def floor_transport(method, endpoint, headers, body, timeout, _sent=floor_sent, _floor=floor):
+            _sent.append(endpoint)
+            return gh.Response(200, {"X-RateLimit-Remaining": str(_floor - 1), "X-RateLimit-Reset": str(reset)}, b"{}")
+
+        floor_budget = gh.CallerBudget(
+            max_core_calls=50,
+            window_seconds=3600.0,
+            core_headroom_floor=floor,
+            strict_headroom_floor=True,
+            name=f"floor-{floor}",
+        )
+        floor_client = gh.GitHubClient(
+            cache_dir=floor_dir,
+            transport=floor_transport,
+            clock=lambda: now,
+            env={"GH_HOST": "github.com", "GH_TOKEN": "fixture-token"},
+            caller_budget=floor_budget,
+        )
+        with floor_client._db() as db:
+            gh._store_budget(db, floor_client.scope, "core", floor, reset, now=now)
+        exact = floor_client.request("GET", "repos/o/r/pulls/99")
+        assert exact.error == "github_rate_limited" and exact.reason == "core_below_landing_reserve", floor
+        assert floor_sent == []

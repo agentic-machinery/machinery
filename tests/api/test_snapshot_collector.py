@@ -2736,3 +2736,86 @@ def test_snapshot_collector_preserves_last_good_cache_on_mid_refresh_budget_refu
     finally:
         collector.close()
         state_helpers.cache_invalidate()
+
+
+@pytest.mark.usefixtures("public_registry")
+def test_snapshot_collector_preserves_complete_milestone_history_on_upstream_429(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Defect class (F3): an upstream HTTP 429 on milestone history after local admission replaces complete history."""
+    from lu_machinery import github_rest_cache
+    from lu_machinery.common import github_client
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
+
+    ctx = fixture_context(tmp_path)
+    cache_dir = tmp_path / "gh-cache"
+    now = [40_000.0]
+    fixture_repo = FleetRepo(
+        key="public",
+        local_name="public",
+        github="fixture/public",
+        role="public-monorepo",
+        visibility="public",
+    )
+    monkeypatch.setattr(milestones_router, "load_fleet_repos", lambda: {"public": fixture_repo})
+    monkeypatch.setattr(
+        milestones_router,
+        "_confirmed",
+        lambda _ctx: frozenset({("public", "fixture/public")}),
+    )
+
+    transport_calls: list[str] = []
+
+    def transport(method: str, endpoint: str, headers: dict[str, str], body: bytes | None, timeout: float) -> github_client.Response:
+        transport_calls.append(endpoint)
+        return github_client.Response(429, {"Retry-After": "120"}, b'{"message": "rate limit"}')
+
+    real_client = github_client.GitHubClient
+
+    def make_client(**kwargs: Any) -> github_client.GitHubClient:
+        return real_client(
+            cache_dir=cache_dir,
+            transport=transport,
+            clock=lambda: now[0],
+            env={"GH_HOST": "github.com", "GH_TOKEN": "fixture-token"},
+            **kwargs,
+        )
+
+    monkeypatch.setattr(github_client, "GitHubClient", make_client)
+    monkeypatch.setattr(milestones_router, "shared_cache", lambda: github_rest_cache.GitHubRestCache())
+    state_helpers.cache_invalidate()
+    hist_key = state_helpers.ctx_scoped_ttl_key(ctx, "milestones_history")
+    complete_history = {
+        "status": "ok",
+        "observed_at": datetime.now(UTC).isoformat(),
+        "window_days": 14,
+        "today_utc": "2026-12-17",
+        "_confirmed_public_pairs": frozenset({("public", "fixture/public")}),
+        "repositories": [{"key": "public", "covered": True, "status": "ok", "days": []}],
+    }
+    state_helpers.cache_set(hist_key, complete_history)
+    orig_get_stored = snapshot_collector.cache_get_stored
+    monkeypatch.setattr(
+        snapshot_collector,
+        "cache_get_stored",
+        lambda key: (complete_history, milestones_router.HISTORY_REFRESH_SECONDS + 10.0) if key == hist_key else orig_get_stored(key),
+    )
+
+    # Plenty of local caller budget so local admission succeeds and upstream HTTP 429 triggers the refusal.
+    budget = github_client.CallerBudget(max_core_calls=50, window_seconds=3600.0, core_headroom_floor=1500, name="snapshot_collector")
+    collector = SnapshotCollector(
+        ctx,
+        specs=(SNAPSHOT_SPECS_BY_KEY["milestones:default"],),
+        include_metrics=False,
+        github_caller_budget=budget,
+        github_client_factory=make_client,
+    )
+    try:
+        collector._prep_milestones_history()
+        assert len(transport_calls) == 1
+        assert budget.refusal_count() >= 1
+        kept = orig_get_stored(hist_key)
+        assert kept is not None and kept[0] == complete_history
+    finally:
+        collector.close()
+        state_helpers.cache_invalidate()

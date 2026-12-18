@@ -318,6 +318,7 @@ class CallerBudget:
         max_core_calls: int | None = None,
         window_seconds: float = DEFAULT_CALLER_WINDOW_SECONDS,
         core_headroom_floor: int = LANDING_RESERVE,
+        strict_headroom_floor: bool = True,
         name: str = "caller",
     ) -> None:
         if max_core_calls is not None and (type(max_core_calls) is not int or max_core_calls < 0):
@@ -333,6 +334,7 @@ class CallerBudget:
         self.max_core_calls = max_core_calls
         self.window_seconds = float(window_seconds)
         self.core_headroom_floor = core_headroom_floor
+        self.strict_headroom_floor = bool(strict_headroom_floor)
         self.name = name
         self._lock = threading.Lock()
         self._charged: deque[float] = deque()
@@ -343,9 +345,6 @@ class CallerBudget:
 
     def effective_core_floor(self) -> int:
         return max(LANDING_RESERVE, self.core_headroom_floor)
-
-    def _has_custom_headroom_floor(self) -> bool:
-        return self.core_headroom_floor > LANDING_RESERVE
 
     def refusal_count(self) -> int:
         with self._lock:
@@ -382,7 +381,7 @@ class CallerBudget:
             return None
         remaining, reset = merged
         floor = self.effective_core_floor()
-        if self._has_custom_headroom_floor():
+        if self.strict_headroom_floor:
             # Preserve at least `floor` remaining AFTER accounting for in-flight requests and this call.
             if remaining - self._in_flight <= floor:
                 return ("core_below_landing_reserve", reset)
@@ -2089,6 +2088,10 @@ class GitHubClient:
             if result.error == "github_rate_limited"
             else None
         )
+        # Count upstream rate-limit responses on the active caller budget so mid-refresh guards
+        # (for example, snapshot collector cache preservation) observe upstream 429/403 limits too.
+        if limited is not None and budget_policy is not None and resource == "core" and normalized.settled_class() is None:
+            budget_policy.note_refusal()
         if cacheable and method == "GET" and response.status == 200 and not response.body:
             # Keep a missing JSON document distinct from a valid JSON null.
             result.value = response.body
@@ -4546,6 +4549,8 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
             # is named by its known command words.
             client._count(template, response.status if response is not None else None, pool=pool, limit=limited)
     if limited is not None:
+        if budget_policy is not None and "core" in pools and request.settled_class() is None:
+            budget_policy.note_refusal()
         return _result_process(args, _limited(*limited), {}, kwargs)
     if client.max_response_bytes is not None and len(output) > client.max_response_bytes:
         return _result_process(args, Result(error="github_response_too_large"), {}, kwargs)
