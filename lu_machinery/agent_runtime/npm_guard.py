@@ -484,18 +484,32 @@ def _parse_exec(launcher: str, args: Sequence[str]) -> tuple[_ExecCall | None, s
     return _ExecCall(program=program, program_index=program_index, prefix=prefix), None
 
 
+# Exact npm shorthand whose nopt expansion already supplies its own value
+# (``--silent`` -> ``--loglevel silent``), so an exact standalone ``--``
+# immediately following it still terminates option parsing rather than being
+# consumed as a value.
+TERMINATOR_SAFE_BARE_OPTIONS = frozenset({"--silent"})
+
+
 def _ambiguous_end_after_bare_option(expanded: Sequence[str], kinds: Sequence[str]) -> str | None:
     """Return a refusal reason when the first ``--`` terminator directly follows a ``bare-option`` with no prior ``positional``.
 
     In npm's ``nopt``, options such as ``--browser`` (``[null, Boolean, String]``)
     and ``--no-<list>`` (e.g. ``--no-ca``) consume a standalone ``--`` as their
     value rather than terminating option parsing, so subsequent tokens are still
-    parsed as npm options and subcommands.
+    parsed as npm options and subcommands. The exact ``--silent`` shorthand
+    expands to ``--loglevel silent``, so an exact ``--`` directly after it still
+    ends option parsing when no earlier bare option could alter it.
     """
     if "end" not in kinds:
         return None
     end_index = kinds.index("end")
     if end_index > 0 and kinds[end_index - 1] == "bare-option" and "positional" not in kinds[:end_index]:
+        if expanded[end_index] == "--" and all(
+            kinds[index] != "bare-option" or expanded[index] in TERMINATOR_SAFE_BARE_OPTIONS
+            for index in range(end_index)
+        ):
+            return None
         return (
             f"could not tell whether `{expanded[end_index]}` terminates options or is the value of "
             f"`{expanded[end_index - 1]}`; put options after the subcommand."

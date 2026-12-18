@@ -270,6 +270,21 @@ REFUSED_FETCH_CASES: list[tuple[str, list[str]]] = [
     ("npm", ["--browser", "--", "--yes", "exec", "tsc"]),
     ("npm", ["--browser", "--", "--yes", "init", "foo"]),
     ("npm", ["--no-ca", "--", "--no-fund", "exec", "-y", "tsc"]),
+    # R4-F1 guard boundaries: exact --silent before -- must not widen to non-exact
+    # variants, triple-dash terminators, earlier ambiguous bare options, or exec/init.
+    ("npm", ["--silent", "--", "exec", "-y", "tsc"]),
+    ("npm", ["--silent", "--", "exec", "--no", "--", "tsc"]),
+    ("npm", ["--silent", "--", "init", "foo"]),
+    ("npm", ["--silent=exec", "--", "tsc"]),
+    ("npm", ["--silent=--", "--", "run", "smoke"]),
+    ("npm", ["--silent", "---", "run", "smoke"]),
+    ("npm", ["-s", "--", "run", "smoke"]),
+    ("npm", ["---silent", "--", "run", "smoke"]),
+    ("npm", ["-silent", "--", "run", "smoke"]),
+    ("npm", ["--SILENT", "--", "run", "smoke"]),
+    ("npm", ["--no-silent", "--", "run", "smoke"]),
+    ("npm", ["--browser", "--silent", "--", "--no-fund", "exec", "-y", "tsc"]),
+    ("npm", ["--no-ca", "--silent", "--", "--no-fund", "exec", "-y", "tsc"]),
 ]
 
 
@@ -419,6 +434,95 @@ def test_non_exec_and_early_exit_calls_allowed_without_cache_pin(
     captured = capsys.readouterr()
     assert rc == 0, captured.err
     assert captured.out == "", "non-exec and early-exit calls must not emit the exec cache-isolation token"
+
+
+@pytest.mark.parametrize("worktree_mode", ["plain", "linked"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--silent", "--", "run", "smoke"],
+        ["--prefix", "site", "--silent", "--", "run", "smoke"],
+        ["--prefix=site", "--silent", "--", "run", "smoke"],
+    ],
+)
+def test_exact_silent_shorthand_before_option_terminator_preserves_npm_run_in_plain_and_linked_worktrees(
+    tmp_path: Path, worktree_mode: str, args: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Defect class: treating exact --silent before -- as an ambiguous bare option blocks valid npm run calls in plain and linked worktrees (R4-F1)."""
+    if worktree_mode == "plain":
+        cwd = tmp_path / "plain"
+        cwd.mkdir()
+    else:
+        _, cwd = _make_linked_worktree(tmp_path)
+
+    rc = npm_guard.main(["npm", *args], cwd=cwd)
+    captured = capsys.readouterr()
+    assert rc == 0, f"expected npm {args} allowed in {worktree_mode}, got stderr={captured.err!r}"
+    assert captured.out == "", "npm run with --silent -- must not emit the exec cache-isolation token"
+
+
+def test_exact_silent_shorthand_before_option_terminator_still_refuses_destructive_npm_in_linked_worktree(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Defect class: allowing --silent before -- weakens linked-worktree protection against destructive commands like npm --silent -- ci."""
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    _, linked = _make_linked_worktree(tmp_path)
+
+    assert npm_guard.main(["npm", "--silent", "--", "ci"], cwd=plain) == 0
+    capsys.readouterr()
+
+    rc = npm_guard.main(["npm", "--silent", "--", "ci"], cwd=linked)
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert "shim refused" in captured.err
+
+
+@pytest.mark.parametrize("worktree_mode", ["plain", "linked"])
+def test_real_npm_shim_allows_exact_silent_before_option_terminator_run_in_plain_and_linked_worktrees(
+    tmp_path: Path, worktree_mode: str
+) -> None:
+    """Defect class: end-to-end npm shim rejects npm --silent -- run smoke before real npm 10.9.9 can execute the local script in plain or linked worktrees (R4-F1)."""
+    tool_path = _real_tool_path()
+    assert shutil.which("npm", path=tool_path) is not None, "real npm required for --silent -- run smoke test"
+
+    if worktree_mode == "plain":
+        cwd = tmp_path / "plain"
+        cwd.mkdir()
+    else:
+        _, cwd = _make_linked_worktree(tmp_path)
+
+    (cwd / "package.json").write_text(
+        json.dumps({"name": "smoke-pkg", "version": "1.0.0", "scripts": {"smoke": 'node -e "console.log(\'LOCAL_SCRIPT_RAN\')"'}}),
+        encoding="utf-8",
+    )
+    user_npmrc = tmp_path / "user.npmrc"
+    global_npmrc = tmp_path / "global.npmrc"
+    user_npmrc.write_text("", encoding="utf-8")
+    global_npmrc.write_text("", encoding="utf-8")
+    home = tmp_path / f"home-{worktree_mode}"
+    home.mkdir()
+
+    env = {
+        "PATH": os.pathsep.join([str(SHIMS_DIR), tool_path]),
+        "AGENT_ORIGINAL_PATH": tool_path,
+        "HOME": str(home),
+        "LEARN_UKRAINIAN_PYTHON": sys.executable,
+        "npm_config_cache": str(tmp_path / f"cache-{worktree_mode}"),
+        "npm_config_userconfig": str(user_npmrc),
+        "npm_config_globalconfig": str(global_npmrc),
+    }
+    result = subprocess.run(
+        [str(NPM_SHIM), "--silent", "--", "run", "smoke"],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, f"{worktree_mode} shim failed: stderr={result.stderr!r} stdout={result.stdout!r}"
+    assert result.stdout.strip() == "LOCAL_SCRIPT_RAN"
 
 
 def test_plain_vs_linked_worktree_policy_split(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
