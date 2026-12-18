@@ -10,12 +10,13 @@ import os
 import re
 import shlex
 import sys
+import unicodedata
 from collections import Counter
 from datetime import UTC, datetime
 from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from lu_machinery.common import json_depth
 
@@ -41,11 +42,43 @@ LINKS = ("issue", "pr", "task", "branch", "deploy", "fleet_message", "doc")
 OWNER_WAIT_LINK = "blocks"
 OWNER_WAIT_SUMMARY_MAX = 200
 OWNER_WAIT_BLOCKS_MAX = 20
+OWNER_WAIT_LINKS_MAX = 10
+OWNER_WAIT_LINK_LABEL_MAX = 80
+OWNER_WAIT_LINK_URL_MAX = 2048
+OWNER_WAIT_LINK_REQUIRED_ERROR = "OWNER_WAIT_LINK_REQUIRED"
+OWNER_WAIT_LINKS_SCHEMA_REQUIRED_ERROR = "OWNER_WAIT_LINKS_SCHEMA_REQUIRED"
 OWNER_WAIT_DONE_WHEN = "The owner has answered or acted on the ask"
 OWNER_ANSWER_EVENT = "owner_answer"
 OWNER_ANSWER_MAX = 500
 # Quotation marks would let an owner's words be pasted verbatim into the shared feed.
 _QUOTE_MARKS = frozenset('"\u201c\u201d\u201e\u201f\u00ab\u00bb\u2039\u203a\u300c\u300d\u300e\u300f\uff02')
+_LINK_DISALLOWED_UNICODE_CATS = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_HOST_FS_ROOT_PREFIXES = (
+    "/home",
+    "/users",
+    "/volumes",
+    "/private",
+    "/opt",
+    "/srv",
+    "/tmp",
+    "/var",
+    "/etc",
+    "/proc",
+    "/root",
+)
+_PAGE_REF_URL_RE = re.compile(
+    r"https?://\S+|(?:^|[\s(])/[a-z][a-z0-9._/#-]*"
+    r"|\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.(?:com|org|net|io|dev|app|ua|uk|edu|gov|test)(?:/[^\s]*)?\b"
+    r"|\b[A-Za-z0-9_.-]+\.(?:md|html?|pdf)\b",
+    re.IGNORECASE,
+)
+_PAGE_REF_KEYWORD_RE = re.compile(
+    r"\b(?:web\s*pages?|pages?|web\s*sites?|sites?|dashboards?|pull\s+requests?|prs?|issues?"
+    r"|docs?|documents?|documentation|runbooks?|wiki|readmes?|urls?|links?)\b"
+    r"|\b[a-z0-9][a-z0-9._-]*#[1-9][0-9]*\b"
+    r"|(?:^|[\s(])#[1-9][0-9]*\b",
+    re.IGNORECASE,
+)
 JOURNAL_TYPES = (
     "decision",
     "landed",
@@ -237,7 +270,7 @@ def add(conn: psycopg.Connection[DictRow], **values: Any) -> str:
             raise ValueError(f"alias uses reserved item ID shape: {alias}")
         if conn.execute("SELECT id FROM driver_state.item WHERE id=%s OR alias=%s", (alias, alias)).fetchone():
             raise ValueError(f"alias already exists: {alias}")
-    columns = (
+    columns = [
         "alias",
         "lane",
         "kind",
@@ -247,14 +280,20 @@ def add(conn: psycopg.Connection[DictRow], **values: Any) -> str:
         "owner",
         "target_utc",
         "done_when",
-    )
+    ]
+    params: list[Any] = [values.get(c) for c in columns]
+    if values.get("links") is not None:
+        from psycopg.types.json import Jsonb
+
+        columns.append("links")
+        params.append(Jsonb(values["links"]))
     row = conn.execute(
         "INSERT INTO driver_state.item ("
         + ",".join(columns)
         + ") VALUES ("
         + ",".join(["%s"] * len(columns))
         + ") RETURNING id",
-        tuple(values.get(c) for c in columns),
+        tuple(params),
     ).fetchone()
     if row is None:
         raise ValueError("item insert returned no ID")
@@ -698,6 +737,174 @@ def owner_wait_subject(subject: str) -> str:
     return subject.lower()
 
 
+def _has_unsafe_link_chars(value: str) -> bool:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() or ch == "\\" for ch in value):
+        return True
+    return any(unicodedata.category(ch) in _LINK_DISALLOWED_UNICODE_CATS for ch in value)
+
+
+def _is_safe_monitor_relative_path(url: str) -> bool:
+    if not url.startswith("/") or url.startswith("//"):
+        return False
+    parsed = urlsplit(url)
+    if parsed.scheme or parsed.netloc or not parsed.path.startswith("/"):
+        return False
+    decoded_path = unquote(parsed.path)
+    if "\\" in decoded_path or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in decoded_path):
+        return False
+    if any(seg in {".", ".."} for seg in parsed.path.split("/")) or any(
+        seg in {".", ".."} for seg in decoded_path.split("/")
+    ):
+        return False
+    decoded_lower = decoded_path.lower()
+    for prefix in _HOST_FS_ROOT_PREFIXES:
+        if decoded_lower == prefix or decoded_lower.startswith(prefix + "/"):
+            return False
+    return True
+
+
+def validate_owner_wait_link_url(url: str) -> str:
+    """Accept only http(s) URLs without credentials or safe Monitor-relative / paths."""
+    if not isinstance(url, str) or not url or url != url.strip() or len(url) > OWNER_WAIT_LINK_URL_MAX:
+        raise ValueError("link URL must be a non-empty http(s) URL or Monitor-relative / path")
+    try:
+        url.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("link URL must be valid UTF-8") from exc
+    if _has_unsafe_link_chars(url):
+        raise ValueError("link URL must not contain whitespace, backslashes, or control characters")
+    if url.startswith("/"):
+        if not _is_safe_monitor_relative_path(url):
+            raise ValueError("relative link must be a safe Monitor path starting with /")
+    else:
+        try:
+            parsed = urlsplit(url)
+            _ = parsed.port
+        except ValueError as exc:
+            raise ValueError("link URL is malformed") from exc
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.netloc
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise ValueError("link URL must use http://, https://, or a Monitor-relative / path")
+    from lu_machinery.api.opsec_scan import scan_text
+
+    if findings := scan_text(url, field_path="link"):
+        kinds = ", ".join(sorted({finding.kind for finding in findings}))
+        raise ValueError(f"link URL contains deployment detail ({kinds})")
+    return url
+
+
+def _default_owner_wait_link_label(url: str) -> str:
+    if url.startswith("/"):
+        return url[:OWNER_WAIT_LINK_LABEL_MAX]
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
+    port = f":{parsed.port}" if parsed.port else ""
+    path = parsed.path.rstrip("/")
+    label = f"{host}{port}{path}" if path else f"{host}{port}"
+    if len(label) > OWNER_WAIT_LINK_LABEL_MAX:
+        return label[: OWNER_WAIT_LINK_LABEL_MAX - 1] + "…"
+    return label
+
+
+def owner_wait_link(raw: str) -> dict[str, str]:
+    """Parse and validate an owner-wait --link value (URL or LABEL=URL)."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise argparse.ArgumentTypeError("must be a URL or LABEL=URL")
+    candidate = raw.strip()
+    if re.match(r"^https?://", candidate, re.IGNORECASE) or candidate.startswith("/"):
+        try:
+            url = validate_owner_wait_link_url(candidate)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from None
+        return {"label": _default_owner_wait_link_label(url), "url": url}
+    label_part, sep, url_part = candidate.partition("=")
+    if not sep:
+        try:
+            validate_owner_wait_link_url(candidate)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from None
+    label = label_part.strip()
+    url_raw = url_part.strip()
+    if not label or len(label) > OWNER_WAIT_LINK_LABEL_MAX:
+        raise argparse.ArgumentTypeError(f"label must contain 1 to {OWNER_WAIT_LINK_LABEL_MAX} characters")
+    if any(not ch.isprintable() or unicodedata.category(ch) in _LINK_DISALLOWED_UNICODE_CATS for ch in label):
+        raise argparse.ArgumentTypeError("label must be one line of printable text")
+    if _QUOTE_MARKS.intersection(label):
+        raise argparse.ArgumentTypeError("label must not contain quotation marks")
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", label):
+        raise argparse.ArgumentTypeError("label must not start with a URI scheme")
+    from lu_machinery.api.opsec_scan import scan_text
+
+    if findings := scan_text(label, field_path="link_label"):
+        kinds = ", ".join(sorted({finding.kind for finding in findings}))
+        raise argparse.ArgumentTypeError(f"label contains deployment detail ({kinds})")
+    try:
+        url = validate_owner_wait_link_url(url_raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+    return {"label": label, "url": url}
+
+
+def owner_wait_summary_references_page(summary: str) -> bool:
+    """Return True when an ask summary names or references a page, PR, issue, doc, or URL."""
+    return bool(_PAGE_REF_URL_RE.search(summary) or _PAGE_REF_KEYWORD_RE.search(summary))
+
+
+def _dedupe_owner_wait_links(links: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Preserve order while deduplicating by URL (later label for the same URL updates it)."""
+    by_url: dict[str, dict[str, str]] = {}
+    for entry in links:
+        by_url[entry["url"]] = {"label": entry["label"], "url": entry["url"]}
+    result = list(by_url.values())
+    if len(result) > OWNER_WAIT_LINKS_MAX:
+        raise ValueError(f"at most {OWNER_WAIT_LINKS_MAX} --link values are allowed")
+    return result
+
+
+def _normalize_stored_links(raw: Any) -> list[dict[str, str]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, str]] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        label = entry.get("label")
+        url = entry.get("url")
+        if isinstance(label, str) and label.strip() and isinstance(url, str) and url.strip():
+            out.append({"label": label, "url": url})
+    return out
+
+
+def _item_has_links_column(conn: psycopg.Connection[DictRow]) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM information_schema.columns "
+        "WHERE table_schema = 'driver_state' AND table_name = 'item' AND column_name = 'links'"
+    ).fetchone()
+    return row is not None
+
+
+def _ensure_item_links_column(conn: psycopg.Connection[DictRow]) -> bool:
+    """Ensure driver_state.item.links exists; migrate in place when the role has DDL privileges."""
+    if _item_has_links_column(conn):
+        return True
+    import psycopg
+
+    try:
+        with conn.transaction():
+            conn.execute(
+                "ALTER TABLE driver_state.item "
+                "ADD COLUMN IF NOT EXISTS links jsonb NOT NULL DEFAULT '[]'::jsonb"
+            )
+            return True
+    except psycopg.errors.InsufficientPrivilege:
+        return False
+
+
 def owner_wait_add(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> str:
     """Create one open ask per subject and return the existing item on an alias retry."""
     if re.fullmatch(r"C-[0-9]{4,}", args.alias):
@@ -706,6 +913,12 @@ def owner_wait_add(conn: psycopg.Connection[DictRow], args: argparse.Namespace) 
     blocks = list(dict.fromkeys(args.blocks))
     if len(blocks) > OWNER_WAIT_BLOCKS_MAX:
         raise ValueError(f"at most {OWNER_WAIT_BLOCKS_MAX} --blocks values are allowed")
+    links = _dedupe_owner_wait_links(list(getattr(args, "link", None) or []))
+    if not links and owner_wait_summary_references_page(args.summary):
+        raise ValueError(
+            f"{OWNER_WAIT_LINK_REQUIRED_ERROR}: summary references a page, PR, issue, doc, or URL; "
+            "pass at least one --link URL (or LABEL=URL)"
+        )
     # This low-volume write path checks both the global retry alias and the open subject.
     conn.execute("SELECT pg_advisory_xact_lock(hashtext('driver_state.owner_wait'), 0)")
     existing = conn.execute(
@@ -727,23 +940,71 @@ def owner_wait_add(conn: psycopg.Connection[DictRow], args: argparse.Namespace) 
     for ref in blocks:
         if ref.startswith("C-") and not conn.execute("SELECT 1 FROM driver_state.item WHERE id=%s", (ref,)).fetchone():
             raise ValueError(f"--blocks item does not exist: {ref}")
-    ident = add(
-        conn,
-        alias=args.alias,
-        lane=args.lane,
-        kind="owner_wait",
-        statement=args.summary,
-        source_ref=args.subject,
-        owner=args.actor,
-        done_when=OWNER_WAIT_DONE_WHEN,
-    )
+    has_links_col = _ensure_item_links_column(conn)
+    if links and not has_links_col:
+        raise ValueError(
+            f"{OWNER_WAIT_LINKS_SCHEMA_REQUIRED_ERROR}: driver_state.item.links column is missing "
+            "and this role cannot migrate it; apply the schema migration first"
+        )
+    add_kwargs: dict[str, Any] = {
+        "alias": args.alias,
+        "lane": args.lane,
+        "kind": "owner_wait",
+        "statement": args.summary,
+        "source_ref": args.subject,
+        "owner": args.actor,
+        "done_when": OWNER_WAIT_DONE_WHEN,
+    }
+    if has_links_col:
+        add_kwargs["links"] = links
+    ident = add(conn, **add_kwargs)
     for ref in blocks:
         conn.execute(
             "INSERT INTO driver_state.link (item_id,kind,ref) VALUES (%s,%s,%s)",
             (ident, OWNER_WAIT_LINK, ref),
         )
         record_event(conn, ident, "link", "", f"{OWNER_WAIT_LINK}:{ref}")
+    for link in links:
+        record_event(conn, ident, "link", "", f"page:{link['url']}")
     return ident
+
+
+def owner_wait_update_links(
+    conn: psycopg.Connection[DictRow],
+    ident: str,
+    new_links: list[dict[str, str]],
+    *,
+    replace: bool = False,
+) -> dict[str, Any]:
+    """Attach or replace validated page links on an open owner_wait ask."""
+    from psycopg.types.json import Jsonb
+
+    if not new_links:
+        raise ValueError("at least one --link is required")
+    deduped_new = _dedupe_owner_wait_links(new_links)
+    if not _ensure_item_links_column(conn):
+        raise ValueError(
+            f"{OWNER_WAIT_LINKS_SCHEMA_REQUIRED_ERROR}: driver_state.item.links column is missing "
+            "and this role cannot migrate it; apply the schema migration first"
+        )
+    row = conn.execute(
+        "SELECT kind, status, links FROM driver_state.item WHERE id=%s FOR UPDATE", (ident,)
+    ).fetchone()
+    if row is None:
+        raise ValueError("item no longer exists")
+    if row["kind"] != "owner_wait":
+        raise ValueError("owner-wait link accepts only owner_wait items")
+    if row["status"] in {"done", "dropped"}:
+        raise ValueError("cannot update links on a closed owner wait")
+    existing = _normalize_stored_links(row.get("links"))
+    merged = deduped_new if replace else _dedupe_owner_wait_links([*existing, *deduped_new])
+    if merged != existing:
+        conn.execute(
+            "UPDATE driver_state.item SET links=%s, updated_utc=now() WHERE id=%s",
+            (Jsonb(merged), ident),
+        )
+        record_event(conn, ident, "owner_wait_links", "", json.dumps(merged, sort_keys=True))
+    return {"id": ident, "links": merged}
 
 
 _RESOLVED_AT = (
@@ -808,8 +1069,9 @@ def owner_wait_list(conn: psycopg.Connection[DictRow]) -> dict:
     conn.read_only = True
     as_of = conn.execute("SELECT now() AS as_of").fetchone()
     assert as_of is not None  # A constant SELECT always returns a row.
+    links_select = "i.links AS links, " if _item_has_links_column(conn) else "'[]'::jsonb AS links, "
     rows = conn.execute(
-        "SELECT i.id, i.lane, i.statement AS what, i.created_utc AS since, "
+        f"SELECT i.id, i.lane, i.statement AS what, i.created_utc AS since, {links_select}"
         f"{_RESOLVED_AT} AS resolved_at, "
         "ARRAY(SELECT l.ref FROM driver_state.link l WHERE l.item_id=i.id AND l.kind=%s ORDER BY l.ref) AS blocks "
         "FROM driver_state.item i WHERE i.kind='owner_wait' AND i.status NOT IN ('done','dropped') "
@@ -823,6 +1085,7 @@ def owner_wait_list(conn: psycopg.Connection[DictRow]) -> dict:
             "what": row["what"],
             "since": _format_utc(row["since"]),
             "blocks": list(row["blocks"]),
+            "links": _normalize_stored_links(row.get("links")),
             "resolved_at": _format_utc(row["resolved_at"]) if row["resolved_at"] else None,
         }
         for row in rows
@@ -873,6 +1136,41 @@ def owner_wait_parser(subs: argparse._SubParsersAction) -> None:
         metavar="REF",
         help="Blocked item: C-0001 or KEY#N, e.g. machinery#12. Repeat up to 20 times",
     )
+    create.add_argument(
+        "--link",
+        action="append",
+        default=[],
+        type=owner_wait_link,
+        metavar="URL|LABEL=URL",
+        help=(
+            "Page to open (http(s)://... or Monitor-relative /path), optionally LABEL=URL. "
+            f"Required when --summary names a page, PR, issue, doc, or URL. Repeat up to {OWNER_WAIT_LINKS_MAX} times"
+        ),
+    )
+    attach_links = commands.add_parser(
+        "link",
+        description="Attach or replace validated page links on an open owner wait.",
+        epilog=epilog(
+            "link C-0001 --link 'PR #2939=https://github.com/agentic-machinery/machinery/pull/2939'",
+            "Print id and links as JSON.",
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    attach_links.add_argument("id", help="Item ID or alias, e.g. C-0001")
+    attach_links.add_argument(
+        "--link",
+        action="append",
+        required=True,
+        type=owner_wait_link,
+        metavar="URL|LABEL=URL",
+        help=f"Page to open (http(s)://... or Monitor-relative /path), optionally LABEL=URL. Repeat up to {OWNER_WAIT_LINKS_MAX} times",
+    )
+    attach_links.add_argument(
+        "--replace",
+        action="store_true",
+        help="Replace existing links on this ask instead of merging",
+    )
     done = commands.add_parser(
         "resolve",
         description="Close an owner wait with evidence. Use answer to record an owner's reply.",
@@ -905,7 +1203,7 @@ def owner_wait_parser(subs: argparse._SubParsersAction) -> None:
         allow_abbrev=False,
     )
     listing.add_argument("--json", action="store_true", required=True, help="Emit owner_wait.v1 JSON")
-    for command in (create, done, answered, listing):
+    for command in (create, attach_links, done, answered, listing):
         command.add_argument(
             "--actor",
             default=os.environ.get("LU_INBOX_WORKER") or os.environ.get("LU_DRIVER_STATE_ACTOR") or getpass.getuser(),
@@ -1250,6 +1548,8 @@ def execute(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> tupl
         if args.owner_wait_verb == "add":
             return owner_wait_add(conn, args), 0
         ident = resolve(conn, args.id)
+        if args.owner_wait_verb == "link":
+            return owner_wait_update_links(conn, ident, args.link, replace=args.replace), 0
         if args.owner_wait_verb == "answer":
             return owner_wait_resolve(conn, ident, args.answer, answer=True), 0
         return owner_wait_resolve(conn, ident, args.reason), 0
@@ -1329,6 +1629,26 @@ def execute(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> tupl
     return ident, 0
 
 
+def validate_owner_wait(args: argparse.Namespace) -> None:
+    if args.owner_wait_verb == "add":
+        if re.fullmatch(r"C-[0-9]{4,}", args.alias):
+            raise ValueError(f"alias uses reserved item ID shape: {args.alias}")
+        refuse_leading_timestamp(args.summary, datetime.now(UTC))
+        if len(list(dict.fromkeys(args.blocks))) > OWNER_WAIT_BLOCKS_MAX:
+            raise ValueError(f"at most {OWNER_WAIT_BLOCKS_MAX} --blocks values are allowed")
+        links = _dedupe_owner_wait_links(list(getattr(args, "link", None) or []))
+        if not links and owner_wait_summary_references_page(args.summary):
+            raise ValueError(
+                f"{OWNER_WAIT_LINK_REQUIRED_ERROR}: summary references a page, PR, issue, doc, or URL; "
+                "pass at least one --link URL (or LABEL=URL)"
+            )
+    elif args.owner_wait_verb == "link":
+        new_links = list(getattr(args, "link", None) or [])
+        if not new_links:
+            raise ValueError("at least one --link is required")
+        _dedupe_owner_wait_links(new_links)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
@@ -1341,6 +1661,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.verb == "journal":
             validate_journal(args)
+        if args.verb == "owner-wait":
+            validate_owner_wait(args)
         if args.verb == "check" and args.tasks_dir is None:
             raise ValueError("DRIVER_STATE_TASKS_DIR_UNSET: set LU_TASKS_DIR or pass --tasks-dir")
         with connect() as conn:
