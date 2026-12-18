@@ -75,18 +75,27 @@ DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB: dict[str, float]
 # OOM-kill cleanly rather than silently throttling into system-wide PSI stalls),
 # MemorySwapMax=0, and OOMPolicy=continue. Never disabled on managed hosts.
 DISPATCH_WORKER_MEM_CAP_GIB: dict[str, float]
-# Measured class reserves (#2311): the admission sampler records each worker run's highest
-# sampled non-cache memory (memory.current minus file cache, test bursts included) per
-# reserve class, in batch_state/tasks/dispatch-admission-class-peaks.state. A class with at
-# least DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES runs in the last
+# Measured class reserves (#2311, #2960): the admission sampler records each worker run's
+# highest sampled non-cache memory (memory.current minus file cache, test bursts included) per
+# reserve class, in batch_state/tasks/dispatch-admission-class-peaks.state. A worker class with
+# at least DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES runs in the last
 # DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS days books
 # max(ceil(pNN * DISPATCH_WORKER_MEM_DECAY_MARGIN), DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB)
-# of those peaks (nearest-rank percentile DISPATCH_WORKER_MEM_RESERVE_PERCENTILE), even
-# above its matrix entry. Fewer runs, or
-# an absent, unreadable or malformed state file, keep the matrix entry.
+# of those peaks (nearest-rank percentile DISPATCH_WORKER_CLASS_PEAK_PERCENTILE, default p50),
+# while test-slot pricing stays at DISPATCH_TEST_SLOT_PEAK_PERCENTILE (default p95).
+# Fewer runs, or an absent, unreadable or malformed state file, keep the matrix entry.
 DISPATCH_WORKER_MEM_RESERVE_PERCENTILE: float
+DISPATCH_WORKER_CLASS_PEAK_PERCENTILE: float
+DISPATCH_TEST_SLOT_PEAK_PERCENTILE: float
 DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS: int
 DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES: int
+# Fail-closed kernel memory PSI admission gate (#2960): refuse new starts when memory.some
+# avg10 exceeds DISPATCH_MEMORY_PSI_MAX_AVG10 (default 20.0%) or avg60 exceeds
+# DISPATCH_MEMORY_PSI_MAX_AVG60 (default 15.0%), or when the reading is missing, malformed,
+# non-finite, or older than DISPATCH_MEMORY_PSI_MAX_AGE_S (default 5.0 s).
+DISPATCH_MEMORY_PSI_MAX_AVG10: float
+DISPATCH_MEMORY_PSI_MAX_AVG60: float
+DISPATCH_MEMORY_PSI_MAX_AGE_S: float
 # Warm-worker reserve decay (#2121, #2219): once a scoped worker of a known class has run at
 # least DISPATCH_WORKER_MEM_WARMUP_S seconds since provider_started_at with readable cgroup
 # memory.current and memory.stat, its reserve decays from its initial class reserve to
@@ -156,8 +165,13 @@ _DISPATCH_CONSTANT_NAMES = frozenset({
     "DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB",
     "DISPATCH_WORKER_MEM_CAP_GIB",
     "DISPATCH_WORKER_MEM_RESERVE_PERCENTILE",
+    "DISPATCH_WORKER_CLASS_PEAK_PERCENTILE",
+    "DISPATCH_TEST_SLOT_PEAK_PERCENTILE",
     "DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS",
     "DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES",
+    "DISPATCH_MEMORY_PSI_MAX_AVG10",
+    "DISPATCH_MEMORY_PSI_MAX_AVG60",
+    "DISPATCH_MEMORY_PSI_MAX_AGE_S",
     "DISPATCH_WORKER_MEM_WARMUP_S",
     "DISPATCH_WORKER_MEM_PEAK_WINDOW_S",
     "DISPATCH_WORKER_MEM_DECAY_MARGIN",
@@ -186,6 +200,7 @@ def _load_packaged_admission_defaults() -> dict[str, Any]:
 def _populate_admission_defaults() -> dict[str, Any]:
     admission = _load_packaged_admission_defaults()
     class_peaks: dict[str, Any] = admission["class_peaks"]
+    memory_psi: dict[str, Any] = admission["memory_psi"]
     decay: dict[str, Any] = admission["decay"]
     disk: dict[str, Any] = admission["disk"]
     disk_alert: dict[str, Any] = admission["disk_alert"]
@@ -207,9 +222,14 @@ def _populate_admission_defaults() -> dict[str, Any]:
         "DISPATCH_WORKER_MEM_CAP_GIB": {
             str(key): float(value) for key, value in admission["worker_mem_cap_gib"].items()
         },
-        "DISPATCH_WORKER_MEM_RESERVE_PERCENTILE": float(class_peaks["percentile"]),
+        "DISPATCH_WORKER_MEM_RESERVE_PERCENTILE": float(class_peaks["worker_class_peak_percentile"]),
+        "DISPATCH_WORKER_CLASS_PEAK_PERCENTILE": float(class_peaks["worker_class_peak_percentile"]),
+        "DISPATCH_TEST_SLOT_PEAK_PERCENTILE": float(class_peaks["test_slot_peak_percentile"]),
         "DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS": int(class_peaks["window_days"]),
         "DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES": int(class_peaks["min_samples"]),
+        "DISPATCH_MEMORY_PSI_MAX_AVG10": float(memory_psi["max_avg10"]),
+        "DISPATCH_MEMORY_PSI_MAX_AVG60": float(memory_psi["max_avg60"]),
+        "DISPATCH_MEMORY_PSI_MAX_AGE_S": float(memory_psi["max_sample_age_s"]),
         "DISPATCH_WORKER_MEM_WARMUP_S": float(decay["warmup_s"]),
         "DISPATCH_WORKER_MEM_PEAK_WINDOW_S": int(decay["peak_window_s"]),
         "DISPATCH_WORKER_MEM_DECAY_MARGIN": float(decay["margin"]),

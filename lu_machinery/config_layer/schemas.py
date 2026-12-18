@@ -1169,6 +1169,7 @@ _ADMISSION_KEYS = frozenset({
     "worker_mem_reserve_matrix_gib",
     "worker_mem_cap_gib",
     "class_peaks",
+    "memory_psi",
     "decay",
     "test_slot_mem_gib",
     "write_admission_headroom_gib",
@@ -1260,18 +1261,54 @@ def _validate_admission_limits(data: Any, file_path: Path) -> None:
         class_peaks,
         file_path,
         "admission.class_peaks",
-        required=frozenset({"percentile", "window_days", "min_samples"}),
-        allowed=frozenset({"percentile", "window_days", "min_samples"}),
+        required=frozenset({"worker_class_peak_percentile", "test_slot_peak_percentile", "window_days", "min_samples"}),
+        allowed=frozenset({"worker_class_peak_percentile", "test_slot_peak_percentile", "window_days", "min_samples"}),
     )
     _require_number(
-        class_peaks["percentile"],
+        class_peaks["worker_class_peak_percentile"],
         file_path,
-        "admission.class_peaks.percentile",
+        "admission.class_peaks.worker_class_peak_percentile",
+        exclusive_min=0.0,
+        max_val=100.0,
+    )
+    _require_number(
+        class_peaks["test_slot_peak_percentile"],
+        file_path,
+        "admission.class_peaks.test_slot_peak_percentile",
         exclusive_min=0.0,
         max_val=100.0,
     )
     _require_int(class_peaks["window_days"], file_path, "admission.class_peaks.window_days", min_val=1)
     _require_int(class_peaks["min_samples"], file_path, "admission.class_peaks.min_samples", min_val=1)
+    memory_psi = _require_dict(adm["memory_psi"], file_path, "admission.memory_psi")
+    _check_keys(
+        memory_psi,
+        file_path,
+        "admission.memory_psi",
+        required=frozenset({"max_avg10", "max_avg60", "max_sample_age_s"}),
+        allowed=frozenset({"max_avg10", "max_avg60", "max_sample_age_s"}),
+    )
+    _require_number(
+        memory_psi["max_avg10"],
+        file_path,
+        "admission.memory_psi.max_avg10",
+        min_val=0.0,
+        max_val=100.0,
+    )
+    _require_number(
+        memory_psi["max_avg60"],
+        file_path,
+        "admission.memory_psi.max_avg60",
+        min_val=0.0,
+        max_val=100.0,
+    )
+    _require_number(
+        memory_psi["max_sample_age_s"],
+        file_path,
+        "admission.memory_psi.max_sample_age_s",
+        exclusive_min=0.0,
+        max_val=60.0,
+    )
     decay = _require_dict(adm["decay"], file_path, "admission.decay")
     _check_keys(
         decay,

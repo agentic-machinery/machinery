@@ -53,7 +53,7 @@ from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
 from lu_machinery.dispatcher import admission, placement
 from lu_machinery.dispatcher.placement import input_manifest_digest as inputs_digest
 from lu_machinery.ops import verify_run
-from lu_machinery.orchestration import dispatch_isolation
+from lu_machinery.orchestration import dispatch_admission, dispatch_isolation
 
 PROTOCOL = 1
 REQUEST_MAX_BYTES = 4096
@@ -86,6 +86,32 @@ def sources_available() -> bool:
         verify_run.DEFAULT_SOURCES + "/health", method="GET", timeout=2.0, guarded=True,
     )
     return status == 200 and elapsed < 2.0
+
+
+def memory_pressure(proc_root: Path = Path("/proc")) -> dict[str, float | int | None]:
+    """Read peer ``/proc/pressure/memory`` for ``hello``; any failure reports unknown (``None``) fields (#2960)."""
+    sample = dispatch_admission.read_memory_pressure(proc_root)
+    if (
+        sample.error is not None
+        or sample.avg10 is None
+        or sample.avg60 is None
+        or sample.avg300 is None
+        or sample.total is None
+    ):
+        return {
+            "memory_psi_some_avg10": None,
+            "memory_psi_some_avg60": None,
+            "memory_psi_some_avg300": None,
+            "memory_psi_some_total": None,
+            "memory_psi_age_s": None,
+        }
+    return {
+        "memory_psi_some_avg10": sample.avg10,
+        "memory_psi_some_avg60": sample.avg60,
+        "memory_psi_some_avg300": sample.avg300,
+        "memory_psi_some_total": sample.total,
+        "memory_psi_age_s": 0.0,
+    }
 
 
 class Refusal(Exception):
@@ -425,6 +451,7 @@ class Host:
             "ops_slice_memory_bytes": ops_slice,
             "runner_slice_memory_bytes": self._memory_current(slice_cgroup(self.settings.runner_slice)) or 0,
             "sources_available": sources_available(),
+            **memory_pressure(),
         }
 
     def _memory_current(self, cgroup: str) -> int | None:

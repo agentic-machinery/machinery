@@ -48,9 +48,15 @@
       "orchestrator": 8.0
     },
     "class_peaks": {
-      "percentile": 95.0,
+      "worker_class_peak_percentile": 50.0,
+      "test_slot_peak_percentile": 95.0,
       "window_days": 7,
       "min_samples": 20
+    },
+    "memory_psi": {
+      "max_avg10": 20.0,
+      "max_avg60": 15.0,
+      "max_sample_age_s": 5.0
     },
     "decay": {
       "warmup_s": 60.0,

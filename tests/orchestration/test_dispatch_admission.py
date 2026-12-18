@@ -10,6 +10,7 @@ import io
 import json
 import math
 import os
+import time
 import urllib.error
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -3765,13 +3766,13 @@ def test_class_reserve_derived_from_measured_peak_percentile_admits_refusal_repl
     assert "plus a 2.5 GiB worker reserve (codex:workspace-write) exceeds" in matrix.failures[0]
     assert matrix.to_record()["worker_mem_reserve_basis"] == "configured"
 
-    # Nineteen runs peaked at 0.2 GiB and one at 1.8 GiB: the nearest-rank p95 of twenty is the 19th, 0.2 GiB.
+    # Nineteen runs peaked at 0.2 GiB and one at 1.8 GiB: the nearest-rank p50 of twenty is the 10th, 0.2 GiB.
     _seed_class_peaks(tasks, pool, "codex", "workspace-write", [0.2] * 19 + [1.8], now)
     derived = adm.evaluate("workspace-write", tasks, thresholds=limits, now=now, agent="codex")
     assert derived.admitted, derived.failures
     record = derived.to_record()
     assert record["worker_mem_reserve_gib"] == math.ceil(int(0.2 * _GIB) * 1.25 * 100 / _GIB) / 100 == 0.25
-    assert record["worker_mem_reserve_basis"] == "measured p95 of 20 runs in 7 d"
+    assert record["worker_mem_reserve_basis"] == "measured p50 of 20 runs in 7 d"
     # Another class has no measurements and keeps its matrix reserve.
     claude = adm.evaluate("workspace-write", tasks, thresholds=limits, now=now, agent="claude")
     assert not claude.admitted and claude.to_record()["worker_mem_reserve_basis"] == "configured"
@@ -3795,14 +3796,14 @@ def test_measured_peaks_over_ceiling_still_refuse(tmp_path, probe, monkeypatch):
     full = adm.evaluate("workspace-write", tasks, thresholds=limits, now=now, agent="codex")
     assert not full.admitted
     assert ("committed memory 20.6 GiB (non-cache use 20.6 GiB plus 0.0 GiB of reserves" in full.failures[0])
-    assert "plus a 0.25 GiB worker reserve (codex:workspace-write, measured p95 of 20 runs in 7 d)" in full.failures[0]
+    assert "plus a 0.25 GiB worker reserve (codex:workspace-write, measured p50 of 20 runs in 7 d)" in full.failures[0]
 
     _fake_pool(pool, current=int(17.8 * _GIB), file_cache=0, high=24 * _GIB)
     heavy = adm.evaluate("workspace-write", tasks, thresholds=limits, now=now, agent="claude")
     assert not heavy.admitted  # 17.8 + 3.0 exceeds 20.5 GiB, whereas the old 2.5 would fit.
     record = heavy.to_record()
     assert record["worker_mem_reserve_gib"] == 3.0
-    assert record["worker_mem_reserve_basis"] == "measured p95 of 20 runs in 7 d"
+    assert record["worker_mem_reserve_basis"] == "measured p50 of 20 runs in 7 d"
     scaled = adm.evaluate("workspace-write", tasks, now=now, agent="claude", record_shadow=False,
                           thresholds=replace(limits, write_scaler=adm.WriteScalerConfig(7, 8, 180)))
     assert scaled.pool_feasibility_warning  # Seven 3 GiB starts exceed the ceiling, seven 2.5 GiB starts fit.
@@ -4618,3 +4619,516 @@ def test_redirected_admission_lock_cannot_replace_the_host_debit(tmp_path, probe
     monkeypatch.setattr(release_pause, "inspect_active_pauses", lambda root: [{"pause_id": "release"}])
     host_admission.refresh_after_settlement("settled", "nonce-settled", thresholds=_LIMITS)
     assert path.read_bytes() == original
+
+
+# --- #2960 PR B: p50 booking, warm growth, fail-closed memory PSI gate, and fleet orchestrator cap ---
+
+
+def _write_proc_memory_psi(proc_root: Path, text: str) -> None:
+    pressure_dir = proc_root / "pressure"
+    pressure_dir.mkdir(parents=True, exist_ok=True)
+    (pressure_dir / "memory").write_text(text, encoding="ascii")
+
+
+@pytest.mark.parametrize(
+    ("mode", "orchestrator"),
+    [("read-only", False), ("workspace-write", False), ("danger", False), ("workspace-write", True)],
+)
+def test_memory_psi_boundaries_equality_admits_excess_refuses_and_force_cannot_override(
+    tmp_path, probe, monkeypatch, mode, orchestrator
+):
+    """Defect class: memory PSI gate mis-evaluates 20/15 boundaries, skips modes, latches across reads, or allows --force-admission (#2960)."""
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    proc_root = tmp_path / "proc"
+    monkeypatch.setattr(adm, "PROC_ROOT", proc_root)
+    monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(adm, "load_thresholds", lambda: _LIMITS)
+
+    read_calls = 0
+    real_read = adm.read_memory_pressure
+
+    def counting_read(root: Path, *, now_mono: float | None = None) -> adm.MemoryPressureSample:
+        nonlocal read_calls
+        read_calls += 1
+        return real_read(root, now_mono=now_mono)
+
+    monkeypatch.setattr(adm, "read_memory_pressure", counting_read)
+
+    # Exact equality on both avg10=20.00 and avg60=15.00 must admit (reading /proc/pressure/memory exactly once).
+    _write_proc_memory_psi(
+        proc_root,
+        "some avg10=20.00 avg60=15.00 avg300=5.00 total=100\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    )
+    read_calls = 0
+    at_limit = adm.evaluate(mode, tasks, thresholds=_LIMITS, orchestrator=orchestrator)
+    assert at_limit.admitted is True, at_limit.failures
+    assert at_limit.memory_pressure_refused is False
+    assert read_calls == 1
+
+    # avg10=20.01 refuses with retryable memory_pressure_high printing values and limits; --force-admission cannot override.
+    _write_proc_memory_psi(
+        proc_root,
+        "some avg10=20.01 avg60=15.00 avg300=5.00 total=200\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    )
+    high_10 = adm.evaluate(mode, tasks, thresholds=_LIMITS, orchestrator=orchestrator)
+    assert not high_10.admitted and high_10.memory_pressure_refused is True
+    assert high_10.memory_pressure_reason == adm.MEMORY_PRESSURE_HIGH
+    assert "memory_pressure_high" in high_10.refusal_line()
+    assert "20.01%" in high_10.refusal_line() and "limit 20%" in high_10.refusal_line()
+    assert "--force-admission cannot override the memory PSI gate" in high_10.refusal_line()
+    assert not host_admission.allows(high_10, "emergency")
+    assert high_10.to_record(force_reason="emergency")["forced"] is False
+    with pytest.raises(host_admission.Refused) as exc_info:
+        host_admission.report(high_10, force_reason="emergency")
+    assert exc_info.value.code == 3
+    assert exc_info.value.refusal_reason == host_admission.RefusalReason.HOST_CAPACITY
+    assert exc_info.value.refusal_reason.retryable is True
+
+    # avg60=15.01 refuses with retryable memory_pressure_high printing values and limits.
+    _write_proc_memory_psi(
+        proc_root,
+        "some avg10=10.00 avg60=15.01 avg300=5.00 total=300\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    )
+    high_60 = adm.evaluate(mode, tasks, thresholds=_LIMITS, orchestrator=orchestrator)
+    assert not high_60.admitted and high_60.memory_pressure_refused is True
+    assert high_60.memory_pressure_reason == adm.MEMORY_PRESSURE_HIGH
+    assert "15.01%" in high_60.refusal_line() and "limit 15%" in high_60.refusal_line()
+
+    # No latch or journal continuity: dropping back to 20.00/15.00 immediately admits on the very next read.
+    _write_proc_memory_psi(
+        proc_root,
+        "some avg10=20.00 avg60=15.00 avg300=5.00 total=300\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    )
+    recovered = adm.evaluate(mode, tasks, thresholds=_LIMITS, orchestrator=orchestrator)
+    assert recovered.admitted is True
+
+
+@pytest.mark.parametrize(
+    ("mode", "orchestrator"),
+    [("read-only", False), ("workspace-write", False), ("danger", False), ("workspace-write", True)],
+)
+@pytest.mark.parametrize(
+    "case",
+    ["missing", "malformed", "nan", "inf", "out_of_range", "negative_total", "stale"],
+)
+def test_memory_psi_unknown_or_stale_fails_closed_every_mode_even_under_force(
+    tmp_path, probe, monkeypatch, mode, orchestrator, case
+):
+    """Defect class: missing, malformed, non-finite, or >5s stale memory PSI fails open or permits --force-admission (#2960)."""
+    import time
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    proc_root = tmp_path / "proc"
+    monkeypatch.setattr(adm, "PROC_ROOT", proc_root)
+    if case == "stale":
+        stale_sample = adm.MemoryPressureSample(
+            avg10=0.0, avg60=0.0, avg300=0.0, total=10, sampled_at=time.monotonic() - 5.05,
+        )
+        monkeypatch.setattr(adm, "probe_memory_pressure", lambda: stale_sample)
+    elif case == "missing":
+        pass  # proc_root/pressure/memory absent
+    else:
+        payloads = {
+            "malformed": "not a psi file\n",
+            "nan": "some avg10=nan avg60=0.00 avg300=0.00 total=0\n",
+            "inf": "some avg10=0.00 avg60=inf avg300=0.00 total=0\n",
+            "out_of_range": "some avg10=100.5 avg60=0.00 avg300=0.00 total=0\n",
+            "negative_total": "some avg10=0.00 avg60=0.00 avg300=0.00 total=-5\n",
+        }
+        _write_proc_memory_psi(proc_root, payloads[case])
+
+    decision = adm.evaluate(mode, tasks, thresholds=_LIMITS, orchestrator=orchestrator)
+    assert not decision.admitted
+    assert decision.memory_pressure_refused is True
+    assert decision.memory_pressure_reason == adm.MEMORY_PRESSURE_UNKNOWN
+    assert adm.MEMORY_PRESSURE_UNKNOWN in decision.refusal_line()
+    assert not host_admission.allows(decision, "forced-override")
+    with pytest.raises(host_admission.Refused) as exc_info:
+        host_admission.report(decision, force_reason="forced-override")
+    assert exc_info.value.code == 3
+    assert exc_info.value.refusal_reason == host_admission.RefusalReason.HOST_CAPACITY
+    assert exc_info.value.refusal_reason.retryable is True
+
+
+def test_worker_percentile_split_leaves_test_slot_price_at_p95_and_switches_at_20_samples(tmp_path):
+    """Defect class: lowering worker booking percentile weakens test-slot p95 pricing or switches before 20 samples (#2960)."""
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    base = adm.config_defaults()
+    # 19 worker samples: stays on configured matrix (2.5 GiB).
+    worker_samples_19 = {f"w-{i}": ("codex:workspace-write", int((0.4 if i < 15 else 2.0) * _GIB)) for i in range(19)}
+    # 20 test-slot samples: 18 at 0.2 GiB, 2 at 1.6 GiB -> p95 (19th) is 1.6 GiB -> ceil(1.6 * 1.25) = 2.0 GiB; p50 would be 0.25 GiB.
+    slot_samples_20 = {f"s-{i}": ("test-slot", int((0.2 if i < 18 else 1.6) * _GIB)) for i in range(20)}
+    adm._record_class_peaks(tasks, {**worker_samples_19, **slot_samples_20}, now=now, window_days=7)
+
+    below_20, basis_19 = adm.measured_class_reserves(base, tasks, now=now)
+    assert below_20.reserve_matrix_map()["codex:workspace-write"] == 2.5
+    assert "codex:workspace-write" not in basis_19
+    assert below_20.test_slot_mem_gib == 2.0  # test-slot uses p95
+
+    # Add 20th worker sample (2.0 GiB): now 15 at 0.4 GiB and 5 at 2.0 GiB -> p50 (10th) is 0.4 GiB -> 0.5 GiB reserve.
+    adm._record_class_peaks(tasks, {"w-19": ("codex:workspace-write", int(2.0 * _GIB))}, now=now, window_days=7)
+    at_20, basis_20 = adm.measured_class_reserves(base, tasks, now=now)
+    assert at_20.reserve_matrix_map()["codex:workspace-write"] == 0.5
+    assert basis_20["codex:workspace-write"] == "measured p50 of 20 runs in 7 d"
+    assert at_20.test_slot_mem_gib == 2.0  # still p95
+
+    # Changing worker_class_peak_percentile to 95 raises worker booking to 2.5 GiB, and changing it to 25 leaves test_slot_mem_gib at 2.0 GiB.
+    p95_workers, _ = adm.measured_class_reserves(replace(base, worker_class_peak_percentile=95.0), tasks, now=now)
+    p25_workers, _ = adm.measured_class_reserves(replace(base, worker_class_peak_percentile=25.0), tasks, now=now)
+    assert p95_workers.reserve_matrix_map()["codex:workspace-write"] == 2.5
+    assert p25_workers.reserve_matrix_map()["codex:workspace-write"] == 0.5
+    assert p95_workers.test_slot_mem_gib == p25_workers.test_slot_mem_gib == 2.0
+
+
+def test_warm_worker_above_p50_grows_reserve_up_to_memory_max_cap(tmp_path):
+    """Defect class: warm worker reserve stays capped at initial p50 reserve or exceeds its MemoryMax cap (#2960)."""
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+    pool = _fake_pool(tmp_path / "lu.slice", current=4 * _GIB, file_cache=0, high=24 * _GIB)
+    unit = "warm-grow"
+    _fake_pool(pool / "lu-dispatch.slice" / f"{unit}.scope", current=int(1.2 * _GIB), file_cache=0)
+    old_ts = (now - timedelta(minutes=5)).isoformat()
+    state = {
+        "task_id": "warm-grow",
+        "run_nonce": "nonce-grow",
+        "agent": "codex",
+        "mode": "workspace-write",
+        "status": "running",
+        "launch_mode": "scope",
+        "launch_unit": unit,
+        "started_at": old_ts,
+        "provider_started_at": old_ts,
+    }
+    limits = replace(
+        adm.config_defaults(),
+        worker_mem_reserve_matrix_gib=(("codex:workspace-write", 0.5),),
+    )
+
+    # Recent peak 2.0 GiB > initial 0.5 GiB: warm reserve grows to ceil(2.0 * 1.25) = 2.5 GiB, pending = 2.5 - 1.2 = 1.3 GiB.
+    grown = adm.account_live_worker(
+        state,
+        limits,
+        pool,
+        now=now,
+        measured=int(1.2 * _GIB),
+        measured_provided=True,
+        hwm_by_key={"warm-grow:nonce-grow": int(2.0 * _GIB)},
+        burst_accounting=True,
+    )
+    assert grown.initial_reserve_bytes == int(0.5 * _GIB)
+    assert grown.effective_reserve_bytes == math.ceil(int(2.0 * _GIB) * 1.25)
+    assert grown.pending_bytes == grown.effective_reserve_bytes - int(1.2 * _GIB)
+    assert grown.decayed is False and grown.burst_released_bytes == 0
+
+    # Peak 9.0 GiB * 1.25 = 11.25 GiB exceeds workspace-write MemoryMax cap (10 GiB) -> bounded at 10 GiB.
+    capped = adm.account_live_worker(
+        state,
+        limits,
+        pool,
+        now=now,
+        measured=int(8.0 * _GIB),
+        measured_provided=True,
+        hwm_by_key={"warm-grow:nonce-grow": int(9.0 * _GIB)},
+        burst_accounting=True,
+    )
+    assert capped.effective_reserve_bytes == 10 * _GIB
+    assert capped.pending_bytes == 2 * _GIB
+
+    # Explicit worker_memory_cap_bytes on the live task record bounds warm growth even tighter.
+    explicit_cap = adm.account_live_worker(
+        {**state, "worker_memory_cap_bytes": 6 * _GIB},
+        limits,
+        pool,
+        now=now,
+        measured=int(5.0 * _GIB),
+        measured_provided=True,
+        hwm_by_key={"warm-grow:nonce-grow": int(6.0 * _GIB)},
+        burst_accounting=True,
+    )
+    assert explicit_cap.effective_reserve_bytes == 6 * _GIB
+    assert explicit_cap.pending_bytes == 1 * _GIB
+
+
+def test_admission_memory_fits_gains_extra_slot_headroom_under_p50_worker_reserves(tmp_path, probe, slot_pool, monkeypatch):
+    """Defect class: lower p50 worker reserves fail to free extra test-slot headroom in admission_memory.fits() (#2960)."""
+    from lu_machinery.common import admission_memory
+
+    now = datetime.now(UTC)
+    directory = _fake_pool(tmp_path / "slice", current=10 * _GIB, file_cache=0, high=24 * _GIB)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(directory))
+    monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    base = replace(adm.config_defaults(), test_slot_mem_gib=2.0, write_admission_headroom_gib=3.5)
+    _activate_slots(tmp_path, monkeypatch, limits=base)
+    tasks = tmp_path / "tasks"
+    monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
+    pool = slot_pool.pool_dir()
+
+    # 20 samples: 15 at 0.4 GiB, 5 at 4.0 GiB -> p50 reserve is 0.5 GiB, p95 reserve is 5.0 GiB.
+    samples = {f"w-{i}": ("codex:workspace-write", int((0.4 if i < 15 else 4.0) * _GIB)) for i in range(20)}
+    adm._record_class_peaks(tasks, samples, now=now, window_days=7)
+
+    # Under p95 worker booking: 10 GiB used + 5.0 GiB incoming worker + 3*2.0 GiB slots + 3.5 GiB headroom = 24.5 > 24 GiB -> fits(3) False.
+    p95_limits = replace(base, worker_class_peak_percentile=95.0)
+    d_p95 = host_admission.evaluate("workspace-write", sweep=False, thresholds=p95_limits, agent="codex", disk_guard=False)
+    host_admission._publish_capacity(pool, d_p95, time.monotonic_ns(), incoming=True)
+    assert not admission_memory.fits(pool, os.environ, 8, 3)
+
+    # Under p50 worker booking: 10 GiB used + 0.5 GiB incoming worker + 3*2.0 GiB slots + 3.5 GiB headroom = 20.0 <= 24 GiB -> fits(3) and fits(5) True!
+    d_p50 = host_admission.evaluate("workspace-write", sweep=False, thresholds=base, agent="codex", disk_guard=False)
+    host_admission._publish_capacity(pool, d_p50, time.monotonic_ns(), incoming=True)
+    assert admission_memory.fits(pool, os.environ, 8, 3)
+    assert admission_memory.fits(pool, os.environ, 8, 5)
+    assert not admission_memory.fits(pool, os.environ, 8, 6)
+
+
+def test_two_concurrent_starts_at_limit_admit_exactly_one(tmp_path, probe, monkeypatch):
+    """Defect class: concurrent dispatch admission at a 1-slot limit admits both starters (#2960)."""
+    import threading
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(host_admission.store, "tasks_dir", lambda: tasks)
+    limits = replace(_LIMITS, max_live_write_workers=1)
+    decision = host_admission.evaluate("workspace-write", sweep=False, thresholds=limits, disk_guard=False, agent="codex")
+    assert decision.admitted
+
+    barrier = threading.Barrier(2)
+    admitted: list[str] = []
+    refused: list[str] = []
+    lock = threading.Lock()
+    hold_entered = threading.Event()
+    loser_refused = threading.Event()
+    release_winner = threading.Event()
+
+    def attempt(task_id: str) -> None:
+        barrier.wait(timeout=5)
+        try:
+            with host_admission.reserve(
+                task_id, "workspace-write", decision, agent="codex", disk_guard=lambda: False,
+            ):
+                with lock:
+                    admitted.append(task_id)
+                hold_entered.set()
+                release_winner.wait(timeout=5)
+        except host_admission.Refused:
+            with lock:
+                refused.append(task_id)
+            loser_refused.set()
+
+    t1 = threading.Thread(target=attempt, args=("race-a",))
+    t2 = threading.Thread(target=attempt, args=("race-b",))
+    t1.start()
+    t2.start()
+    assert hold_entered.wait(timeout=5)
+    assert loser_refused.wait(timeout=5)
+    release_winner.set()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+    assert len(admitted) == 1 and len(refused) == 1
+
+
+def test_placed_orchestrator_turns_count_toward_fleet_cap_before_placed_early_return(tmp_path, probe):
+    """Defect class: placed orchestrator turns bypass max_live_orchestrators or drop off when main PID is gone (#2960)."""
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    limits = replace(_LIMITS, max_live_orchestrators=2)
+
+    # 1) Active placed orchestrator record with dead main PID (and another with pid=None) both count toward fleet cap.
+    _record(
+        tasks, "turn-peer-deadpid", pid=999991, status="running", mode="workspace-write",
+        orchestrator={"stream": "epic:1"}, placement={"server": "peer"},
+    )
+    _record(
+        tasks, "turn-peer-nopid", pid=None, status="running", mode="workspace-write",
+        orchestrator={"stream": "epic:2"}, placement={"server": "peer"},
+    )
+
+    placed_refused = adm.evaluate(
+        "workspace-write", tasks, pid_alive=lambda _pid: False, thresholds=limits, orchestrator=True, placed=True,
+    )
+    assert not placed_refused.admitted
+    assert placed_refused.orchestrator_cap_refused is True
+    assert len(placed_refused.live_orchestrator_ids) == 2
+    assert "live orchestrator turns 2/2 reached the cap" in placed_refused.refusal_line()
+    assert not host_admission.allows(placed_refused, "override")
+
+    local_refused = adm.evaluate(
+        "workspace-write", tasks, pid_alive=lambda _pid: False, thresholds=limits, orchestrator=True, placed=False,
+    )
+    assert not local_refused.admitted and local_refused.orchestrator_cap_refused is True
+
+    # 2) Even when the hot task record is terminal or absent, an open placement charge for an orchestrator turn still counts.
+    (tasks / "turn-peer-deadpid.json").unlink()
+    (tasks / "turn-peer-nopid.json").unlink()
+    _record(
+        tasks, "turn-terminal-charged", pid=None, status="failed", mode="workspace-write",
+        orchestrator={"stream": "epic:3"}, placement={"server": "peer"},
+    )
+    charges_dir = tasks / "placement" / "placement_charges" / "peer"
+    charges_dir.mkdir(parents=True)
+    (charges_dir / "turn-terminal-charged.aaaa1111.json").write_text(
+        json.dumps({"h": "a" * 24, "task_id": "turn-terminal-charged", "nonce": "aaaa1111"}), encoding="utf-8",
+    )
+    (charges_dir / "turn-recordless.bbbb2222.json").write_text(
+        json.dumps({"h": "b" * 24, "task_id": "turn-recordless", "nonce": "bbbb2222"}), encoding="utf-8",
+    )
+    # Non-orchestrator open charge must NOT count toward max_live_orchestrators.
+    _record(tasks, "regular-worker", pid=None, status="running", mode="workspace-write", placement={"server": "peer"})
+    (charges_dir / "regular-worker.cccc3333.json").write_text(
+        json.dumps({"h": "c" * 24, "task_id": "regular-worker", "nonce": "cccc3333"}), encoding="utf-8",
+    )
+
+    by_charge = adm.evaluate(
+        "workspace-write", tasks, pid_alive=lambda _pid: False, thresholds=limits, orchestrator=True, placed=True,
+    )
+    assert not by_charge.admitted and by_charge.orchestrator_cap_refused is True
+    assert set(by_charge.live_orchestrator_ids) == {"turn-terminal-charged", "turn-recordless"}
+
+    # Raising cap to 3 admits the placed orchestrator turn while regular-worker charge is excluded.
+    roomy = adm.evaluate(
+        "workspace-write", tasks, pid_alive=lambda _pid: False,
+        thresholds=replace(limits, max_live_orchestrators=3), orchestrator=True, placed=True,
+    )
+    assert roomy.admitted is True and len(roomy.live_orchestrator_ids) == 2
+
+
+def test_existing_cpu_memory_disk_queue_and_account_refusals_remain_active(tmp_path, monkeypatch):
+    """Defect class: introducing the memory PSI gate disables existing CPU, MemAvailable, disk, slot-queue, or meter refusals (#2960)."""
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+    healthy_psi = adm.MemoryPressureSample(avg10=1.0, avg60=1.0, avg300=0.0, total=10, sampled_at=time.monotonic())
+    monkeypatch.setattr(adm, "probe_memory_pressure", lambda: healthy_psi)
+
+    # CPU load refusal
+    monkeypatch.setattr(adm, "probe_host", lambda: adm.HostProbe(64 * _GIB, 16.0, 8, True))
+    cpu_ref = adm.evaluate("workspace-write", tasks, thresholds=_LIMITS, disk_guard=False, now=now)
+    assert not cpu_ref.admitted and not cpu_ref.memory_pressure_refused and any("load " in f for f in cpu_ref.failures)
+
+    # MemAvailable refusal
+    monkeypatch.setattr(adm, "probe_host", lambda: adm.HostProbe(1 * _GIB, 0.5, 8, True))
+    mem_ref = adm.evaluate("workspace-write", tasks, thresholds=_LIMITS, disk_guard=False, now=now)
+    assert not mem_ref.admitted and any("MemAvailable" in f for f in mem_ref.failures)
+
+    # Disk refusal
+    monkeypatch.setattr(adm, "probe_host", lambda: adm.HostProbe(64 * _GIB, 0.5, 8, True))
+    monkeypatch.setattr(adm, "probe_disk", lambda: adm.DiskProbe(used_bytes=95 * _GIB, free_bytes=5 * _GIB))
+    monkeypatch.setattr(adm, "maybe_alert_disk", lambda *_a, **_k: "epics alert posted")
+    disk_ref = adm.evaluate("workspace-write", tasks, thresholds=_LIMITS, disk_guard=True, now=now)
+    assert not disk_ref.admitted and disk_ref.disk_refused is True
+
+    # Test-slot queue refusal
+    monkeypatch.setattr(adm, "probe_test_slots", lambda: adm.SlotQueueProbe(depth=10, pool_size=4))
+    queue_ref = adm.evaluate("workspace-write", tasks, thresholds=_LIMITS, disk_guard=False, now=now)
+    assert not queue_ref.admitted and any("test-slot queue" in f for f in queue_ref.failures)
+
+    # Account/meter refusal (exhausted meter)
+    monkeypatch.setattr(adm, "probe_test_slots", lambda: adm.SlotQueueProbe(depth=0, pool_size=4))
+    budget = {
+        "generated_at": now.isoformat(),
+        "claude_accounts": {
+            "claude:a": {
+                "status": "ok",
+                "stale": False,
+                "age_s": 5.0,
+                "weekly": {"left_pct": 0.0},
+                "session5h": {"left_pct": 50.0},
+            }
+        },
+    }
+    meter_ref = adm.evaluate(
+        "workspace-write", tasks, thresholds=_LIMITS, disk_guard=False, now=now,
+        meter="claude:a", meter_budget=budget, agent="claude",
+    )
+    assert not meter_ref.admitted and meter_ref.meter_refused is True
+
+
+def test_p50_above_median_warm_writers_keep_lock_census_credit_and_legacy_burst_pool(tmp_path, monkeypatch):
+    """Defect class: p50 worker booking breaking lock-census test-slot credit or dropping legacy burst pool to zero (#2960)."""
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+    settled = (now - timedelta(minutes=10)).isoformat()
+    base_limits = replace(
+        adm.config_defaults(),
+        worker_class_peak_percentile=50.0,
+        test_slot_peak_percentile=95.0,
+        test_slot_mem_gib=1.0,
+    )
+    # 20 codex:workspace-write runs: 12 at 1.5 GiB, 8 at 4.0 GiB -> p50 booking 1.88 GiB, p95 burst baseline 5.0 GiB.
+    samples = {
+        f"run-{i:02d}": ("codex:workspace-write", int((1.5 if i < 12 else 4.0) * _GIB))
+        for i in range(20)
+    }
+
+    for steady_gib, expected_census_burst_gib in ((1.6, 3.2), (1.4, 3.0)):
+        case_dir = tmp_path / f"steady-{steady_gib}"
+        tasks = case_dir / "tasks"
+        tasks.mkdir(parents=True)
+        pool = _fake_pool(case_dir / "lu.slice", current=int(4 * (steady_gib + 1.6) * _GIB), file_cache=0, high=24 * _GIB)
+        monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+        adm._record_class_peaks(tasks, samples, now=now, window_days=7)
+        calibrated, _basis = adm.measured_class_reserves(base_limits, tasks, now=now)
+        assert calibrated.reserve_matrix_map()["codex:workspace-write"] == 1.88
+        assert dict(calibrated.worker_burst_baselines)["codex:workspace-write"] == 5 * _GIB
+        assert dict(calibrated.burst_credit_ceilings)["codex:workspace-write"] == int(2.5 * _GIB)
+
+        workers: list[dict[str, object]] = []
+        claims: dict[str, tuple[int, int]] = {}
+        holders: list[dict[str, object]] = []
+        for idx in range(4):
+            unit = f"w{idx}"
+            pid = 5000 + idx
+            rec = _record(
+                tasks, unit, pid=pid, mode="workspace-write", agent="codex",
+                launch_mode="scope", launch_unit=unit, started_at=settled, provider_started_at=settled,
+            )
+            workers.append(json.loads(rec.read_text(encoding="utf-8")))
+            scope = _fake_pool(pool / "lu-dispatch.slice" / f"{unit}.scope", current=int(steady_gib * _GIB), file_cache=0)
+            (scope / "cgroup.procs").write_text(f"{pid}\n", encoding="ascii")
+            claims[unit] = (pid, 2)
+            holders.append({"task_id": unit, "slots": 2})
+
+        # Seed steady HWM outside test bursts and check the legacy no-census burst pool while idle.
+        idle_legacy = adm.summarize_pool_pending(
+            workers, calibrated, pool, now=now, tasks_dir=tasks, record_hwm=True,
+            slots=adm.SlotQueueProbe(depth=0, pool_size=8, holders=(), holder_task_ids=frozenset()),
+        )
+        assert idle_legacy.decayed_write_workers == 4
+        assert idle_legacy.burst_pool_bytes == 8 * _GIB
+
+        # Now each warm writer holds 2 verified test slots with 1.6 GiB of burst memory resident in its scope.
+        for idx in range(4):
+            _fake_pool(
+                pool / "lu-dispatch.slice" / f"w{idx}.scope",
+                current=int((steady_gib + 1.6) * _GIB),
+                file_cache=0,
+            )
+        census_slots = adm.SlotQueueProbe(
+            depth=0,
+            pool_size=8,
+            holders=tuple(holders),
+            holder_task_ids=frozenset(claims),
+            locked=8,
+            held_charge=_GIB,
+            claims=claims,
+        )
+        outcome = adm._pool_check(
+            calibrated,
+            tuple(workers),
+            mode="workspace-write",
+            agent="claude",
+            orchestrator=False,
+            now=now,
+            tasks_dir=tasks,
+            record_hwm=False,
+            slots=lambda s=census_slots: s,
+            reserve_basis={},
+        )
+        assert outcome.failure is None
+        assert outcome.summary is not None
+        assert outcome.summary.decayed_write_workers == 4
+        assert abs(outcome.summary.burst_pool_bytes - int(expected_census_burst_gib * _GIB)) <= 8
+        assert outcome.summary.pending_bytes == outcome.summary.burst_pool_bytes

@@ -10,6 +10,7 @@ import os
 import re
 import runpy
 from collections import Counter
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -44,14 +45,14 @@ def label(value: object) -> str:
     return value if isinstance(value, str) and re.fullmatch(r"[\w.-]{1,96}", value, re.ASCII) else "unknown"
 
 
-def read_pressure(proc_root: Path) -> dict[str, Any]:
-    """Read fixed-size kernel PSI files; each absent or invalid metric stays unknown.
+def _read_pressure_resources(proc_root: Path, resources: tuple[str, ...]) -> dict[str, Any]:
+    """Read fixed-size kernel PSI files for ``resources``; each absent or invalid metric stays unknown.
 
     Format authority: https://docs.kernel.org/accounting/psi.html . CPU full
     is undefined at system scope and is deliberately not used.
     """
     result: dict[str, Any] = {}
-    for resource in ("cpu", "memory", "io"):
+    for resource in resources:
         try:
             with (proc_root / "pressure" / resource).open(encoding="ascii") as handle:
                 text = handle.read(4097)
@@ -76,6 +77,15 @@ def read_pressure(proc_root: Path) -> dict[str, Any]:
             except (KeyError, ValueError):
                 result[key] = {"avg10": None, "avg60": None, "avg300": None, "unknown": "unavailable_or_malformed"}
     return result
+
+
+def read_pressure(proc_root: Path) -> dict[str, Any]:
+    """Read fixed-size kernel PSI files; each absent or invalid metric stays unknown.
+
+    Format authority: https://docs.kernel.org/accounting/psi.html . CPU full
+    is undefined at system scope and is deliberately not used.
+    """
+    return _read_pressure_resources(proc_root, ("cpu", "memory", "io"))
 
 
 def transition(pressure: dict[str, Any], previous: dict[str, Any], now: float) -> dict[str, Any]:
@@ -116,6 +126,16 @@ def _tail(path: Path) -> dict[str, Any]:
         return {}
 
 
+def _memory_total_delta(current: object, previous: Mapping[str, Any]) -> int | None:
+    """Non-negative memory PSI ``total`` delta (us) from ``previous`` journal row, or ``None`` if unknown/reset."""
+    if type(current) is not int or current < 0:
+        return None
+    prev = previous.get("memory_psi_total")
+    if type(prev) is not int or prev < 0 or current < prev:
+        return None
+    return current - prev
+
+
 def observe(
     directory: Path, pressure: dict[str, Any], context: dict[str, Any], *, now: datetime | None = None
 ) -> dict[str, Any]:
@@ -128,6 +148,8 @@ def observe(
     clock = (now or datetime.now(UTC)).astimezone(UTC)
     row = {"schema": SCHEMA, "timestamp": clock.timestamp(), "candidate": CANDIDATE, "pressure": pressure, **context}
     row["psi"] = transition(pressure, {}, clock.timestamp())
+    if "memory_psi_total" in context:
+        row["memory_psi_total_delta"] = None
     try:
         directory.mkdir(parents=True, exist_ok=True)
         with (directory / "observer.lock").open("a") as lock:
@@ -135,6 +157,8 @@ def observe(
             path = directory / f"{clock:%Y-%m-%d}.jsonl"
             previous = _tail(path) or _tail(directory / f"{clock - timedelta(days=1):%Y-%m-%d}.jsonl")
             row["psi"] = transition(pressure, previous, clock.timestamp())
+            if "memory_psi_total" in context:
+                row["memory_psi_total_delta"] = _memory_total_delta(context.get("memory_psi_total"), previous)
             payload = (json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n").encode()
             if (
                 len(payload) > MAX_ROW_BYTES
