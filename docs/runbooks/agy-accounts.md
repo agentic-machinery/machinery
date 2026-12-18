@@ -75,9 +75,12 @@ applied.
   - Not contained either: a bare `agy` command the write worker runs itself runs on b, the
     login in its view. The Gemini driver launcher is lease-gated and started by the operator,
     not by a worker.
-- An orchestrator turn on b refuses with `agy_account_mode_unsupported`; the pace choice ranks
-  an orchestrator turn under that mode, so it never picks b for one.
-- Any AGY model. A Claude or GPT model on b draws b's own Claude/GPT quota, pool
+- For a registered orchestrator turn, only the CTO can select b, using
+  `--agent agy --model gemini-4-neon-high --mode orchestrator --agy-account b` (#2940).
+  The turn uses the native write projection above and the `agy:gemini:b` pool.
+  Pace selection never picks b for a turn. A configured default of b cannot authorize
+  the turn, and another model on b refuses with `agy_account_mode_unsupported`.
+- Worker dispatches support any AGY model. A Claude or GPT model on b draws b's own Claude/GPT quota, pool
   `agy:claude_gpt:b`. An unpinned Claude or GPT dispatch keeps account a (the pace choice
   ranks the Gemini pools), so only `--agy-account b` moves it.
 - Formal reviews (#2451). A review on b runs only in read-only mode, in the same read-only

@@ -166,7 +166,8 @@ def build_parser() -> argparse.ArgumentParser:
         ("claude-account", None, "Claude account: subscription a or b, or API key kk or szb "
          "(default: the account furthest behind pace, else inherited configuration)"),
         ("agy-account", None, "AGY (Gemini) account: a (your own login) or b (the second login bound in the "
-         "private agy_accounts.json; read-only or workspace-write, and read-only reviews) (default: for a Gemini model "
+         "private agy_accounts.json; read-only, workspace-write, or explicitly pinned native gemini-4-neon-high "
+         "orchestrator turns; reviews remain read-only) (default: for a Gemini worker "
          "the account furthest behind pace while agy_accounts.json exists, else a, recorded only then; a Claude or "
          "GPT model and an unpinned review keep a)"),
         ("account-reason", None, "Why --claude-account, --codex-account or --agy-account pins the account, "
@@ -1072,6 +1073,7 @@ def _dispatch(args) -> int:
         account_fields.update(admission.codex_account(agent, args.codex_account))
         account_fields.update(admission.agy_account(
             agent, args.agy_account, mode="orchestrator" if orchestrator_requested else args.mode, model=args.model,
+            provider=args.provider, paced=account_choice is not None and account_choice["source"] == "pace",
             review=admission.review_typed(vars(args)) or bool(args.risk)))
         if account_choice is not None:
             if account_choice["source"] == "pace" and agent == "claude":
