@@ -9,6 +9,21 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.136"></a>
+## [0.1.136] - 2026-12-17
+
+### Added
+
+- Add deterministic OSV and CISA KEV advisory matcher ([#2925](https://github.com/agentic-machinery/machinery/pull/2925))
+- Opt eligible Astra code writers into short rules ([#2926](https://github.com/agentic-machinery/machinery/pull/2926))
+
+### Fixed
+
+- Enforce whole-wheel consumer guards with named failing nodes pre-publish ([#2927](https://github.com/agentic-machinery/machinery/pull/2927))
+- Stage sealed child results after settlement ([#2930](https://github.com/agentic-machinery/machinery/pull/2930))
+- Count only local writers against the host limit ([#2931](https://github.com/agentic-machinery/machinery/pull/2931))
+- Settle placed writes after main advances ([#2933](https://github.com/agentic-machinery/machinery/pull/2933))
+
 <a id="v0.1.135"></a>
 ## [0.1.135] - 2026-12-17
 
@@ -3151,7 +3166,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.135...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.136...HEAD
+[0.1.136]: https://github.com/agentic-machinery/machinery/compare/v0.1.135...v0.1.136
 [0.1.135]: https://github.com/agentic-machinery/machinery/compare/v0.1.134...v0.1.135
 [0.1.134]: https://github.com/agentic-machinery/machinery/compare/v0.1.133...v0.1.134
 [0.1.133]: https://github.com/agentic-machinery/machinery/compare/v0.1.132...v0.1.133
