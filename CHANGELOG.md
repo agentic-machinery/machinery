@@ -9,6 +9,35 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.138"></a>
+## [0.1.138] - 2026-12-18
+
+### Added
+
+- Request one coordinator handoff at 200,000 context tokens (#2952) ([#2966](https://github.com/agentic-machinery/machinery/pull/2966))
+- Repair seat-wait filing/watcher and add deterministic coordinator watch (#2953) ([#2965](https://github.com/agentic-machinery/machinery/pull/2965))
+- Report daily coordinator shift tokens and output (#2954) ([#2964](https://github.com/agentic-machinery/machinery/pull/2964))
+- Show pool burn, its consumers and burn alerts ([#2971](https://github.com/agentic-machinery/machinery/pull/2971))
+- Add bounded fail-closed coordinator peer relay (#2960 PR C1) ([#2973](https://github.com/agentic-machinery/machinery/pull/2973))
+- Admit Gemini Helium (gemini-helium) as trial-only AGY model ([#2974](https://github.com/agentic-machinery/machinery/pull/2974))
+- Enforce per-worker cgroup memory caps, OOM attribution, and test-slot clamping (#2960 PR A) ([#2972](https://github.com/agentic-machinery/machinery/pull/2972))
+- Surface Claude post-compaction base and guard warnings ([#2975](https://github.com/agentic-machinery/machinery/pull/2975))
+- Show clickable links on owner-wait asks ([#2976](https://github.com/agentic-machinery/machinery/pull/2976))
+- P50 worker booking, fail-closed memory PSI gate, and fleet orchestrator cap ([#2979](https://github.com/agentic-machinery/machinery/pull/2979))
+
+### Changed
+
+- Make headless Chrome telemetry probe event-driven (#2961) ([#2962](https://github.com/agentic-machinery/machinery/pull/2962))
+- Clarify native compaction and handoff triggers in Claude CTO skill ([#2970](https://github.com/agentic-machinery/machinery/pull/2970))
+- Set Claude CTO post-compaction handoff to 200K and drop recall trigger ([#2978](https://github.com/agentic-machinery/machinery/pull/2978))
+
+### Fixed
+
+- Allow explicitly pinned Neon coordinators on AGY b ([#2957](https://github.com/agentic-machinery/machinery/pull/2957))
+- Choose the account least ahead of pace when none is behind ([#2967](https://github.com/agentic-machinery/machinery/pull/2967))
+- Prove tag provenance and the product wheel pin before install ([#2968](https://github.com/agentic-machinery/machinery/pull/2968))
+- Resolve lint_test_assertions scan root from Git top-level ([#2977](https://github.com/agentic-machinery/machinery/pull/2977))
+
 <a id="v0.1.137"></a>
 ## [0.1.137] - 2026-12-18
 
@@ -3187,7 +3216,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.137...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.138...HEAD
+[0.1.138]: https://github.com/agentic-machinery/machinery/compare/v0.1.137...v0.1.138
 [0.1.137]: https://github.com/agentic-machinery/machinery/compare/v0.1.136...v0.1.137
 [0.1.136]: https://github.com/agentic-machinery/machinery/compare/v0.1.135...v0.1.136
 [0.1.135]: https://github.com/agentic-machinery/machinery/compare/v0.1.134...v0.1.135
