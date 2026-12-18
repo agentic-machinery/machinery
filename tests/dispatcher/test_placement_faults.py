@@ -2370,3 +2370,36 @@ def test_peer_short_rules_recheck_effective_request_before_provider_setup(launch
                                    run_dir=out, peer_state=tmp_path, blobs={**blobs, "spec": json.dumps(request).encode()})
     assert error.value.code == "short_rules_" + code
     assert not (out / ".task").exists()
+
+
+def test_peer_seal_without_memory_fields_imports_as_unknown_and_with_memory_imports_exact(
+    tmp_path: Path, clock: FakeClock, settings: pl.PlacementSettings,
+) -> None:
+    """Defect class: older peer seals without memory fields fail import, or malformed memory evidence is accepted."""
+    # Older peer seal (memory=None omits the "memory" key) must import cleanly with evidence "unknown".
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    legacy_world = World(legacy_dir, clock, settings, pl.FakeProvider(outputs(), memory=None))
+    assert finish(legacy_world) == 0
+    assert legacy_world.record()["launches"]["1"]["memory"] == "unknown"
+
+    # New peer seal with memory evidence imports exact validated counters.
+    evidence = {"oom_kill": 0, "memory_peak_bytes": 456_789_000, "memory_max_bytes": 8 * 1024**3}
+    new_dir = tmp_path / "new"
+    new_dir.mkdir()
+    new_world = World(new_dir, clock, settings, pl.FakeProvider(outputs(), memory=evidence))
+    assert finish(new_world) == 0
+    assert new_world.record()["launches"]["1"]["memory"] == evidence
+
+    # Malformed memory evidence in a peer seal is refused as seal_invalid.
+    for index, bad_memory in enumerate((
+        {"oom_kill": -1, "memory_peak_bytes": 0, "memory_max_bytes": 1},
+        {"oom_kill": True, "memory_peak_bytes": 0, "memory_max_bytes": 1},
+        {"unexpected": 1},
+    )):
+        bad_dir = tmp_path / f"bad-{index}"
+        bad_dir.mkdir()
+        bad_world = World(bad_dir, clock, settings, pl.FakeProvider(outputs(), memory=bad_memory))
+        with pytest.raises(pl.PlacementImportRefused, match="seal_invalid"):
+            finish(bad_world)
+

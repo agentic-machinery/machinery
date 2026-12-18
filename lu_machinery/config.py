@@ -70,6 +70,11 @@ DISPATCH_WORKER_MEM_RESERVE_GIB: float
 # providers via the runtime override or DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB (JSON object)
 # in the deployment env file; any missing key fails closed to DISPATCH_WORKER_MEM_RESERVE_GIB.
 DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB: dict[str, float]
+# Per-worker cgroup v2 memory caps in GiB (#2960), keyed by dispatch mode (read-only,
+# workspace-write, danger, orchestrator). Applied with MemoryHigh == MemoryMax (so runaways
+# OOM-kill cleanly rather than silently throttling into system-wide PSI stalls),
+# MemorySwapMax=0, and OOMPolicy=continue. Never disabled on managed hosts.
+DISPATCH_WORKER_MEM_CAP_GIB: dict[str, float]
 # Measured class reserves (#2311): the admission sampler records each worker run's highest
 # sampled non-cache memory (memory.current minus file cache, test bursts included) per
 # reserve class, in batch_state/tasks/dispatch-admission-class-peaks.state. A class with at
@@ -149,6 +154,7 @@ _DISPATCH_CONSTANT_NAMES = frozenset({
     "DISPATCH_MAX_LOAD_PER_CPU",
     "DISPATCH_WORKER_MEM_RESERVE_GIB",
     "DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB",
+    "DISPATCH_WORKER_MEM_CAP_GIB",
     "DISPATCH_WORKER_MEM_RESERVE_PERCENTILE",
     "DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS",
     "DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES",
@@ -197,6 +203,9 @@ def _populate_admission_defaults() -> dict[str, Any]:
         "DISPATCH_WORKER_MEM_RESERVE_GIB": float(admission["worker_mem_reserve_gib"]),
         "DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB": {
             str(key): float(value) for key, value in admission["worker_mem_reserve_matrix_gib"].items()
+        },
+        "DISPATCH_WORKER_MEM_CAP_GIB": {
+            str(key): float(value) for key, value in admission["worker_mem_cap_gib"].items()
         },
         "DISPATCH_WORKER_MEM_RESERVE_PERCENTILE": float(class_peaks["percentile"]),
         "DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS": int(class_peaks["window_days"]),

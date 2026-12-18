@@ -41,6 +41,12 @@
       "grok:danger": 2.0,
       "opencode:danger": 2.0
     },
+    "worker_mem_cap_gib": {
+      "read-only": 8.0,
+      "workspace-write": 10.0,
+      "danger": 10.0,
+      "orchestrator": 8.0
+    },
     "class_peaks": {
       "percentile": 95.0,
       "window_days": 7,

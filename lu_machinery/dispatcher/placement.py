@@ -1753,6 +1753,7 @@ class PlacementRun:
         exit_status = seal.get("exit_status")
         if isinstance(exit_status, bool) or not isinstance(exit_status, int):
             raise PlacementImportRefused("seal_invalid", "exit_status")
+        memory = _parse_seal_memory(seal)
         for name, entry in sorted(files.items()):
             self._get_all(h, n, name, entry, entry["size"], deadline, staged=staged)
         boundary = self._verify_receipt(record, launch, staged) if bounded else None
@@ -1766,7 +1767,7 @@ class PlacementRun:
             os.replace(staged, verified)
             _fsync_dir(self.import_root)
             current["launches"][str(n)].update(
-                state="imported", exit_status=exit_status, boundary=boundary,
+                state="imported", exit_status=exit_status, boundary=boundary, memory=memory,
                 files={name: {"size": entry["size"], "sha256": entry["sha256"]}
                        for name, entry in files.items()
                        if name in (*PARSER_INPUTS, DELIVERY_BLOB, COMMITS_BLOB, SOURCES_BLOB)})
@@ -1867,6 +1868,31 @@ class PlacementRun:
             os.replace(part, staged / name)
             _fsync_dir(staged)
         return bytes(data)
+
+
+_SEAL_MEMORY_KEYS = frozenset({"oom_kill", "memory_peak_bytes", "memory_max_bytes"})
+
+
+def _parse_seal_memory(seal: Mapping[str, Any]) -> dict[str, int | None] | str:
+    """Parse optional cgroup memory evidence from a peer settlement seal (#2960).
+
+    An older peer seal without a ``memory`` field remains valid and imports as ``"unknown"``.
+    """
+    if "memory" not in seal:
+        return "unknown"
+    raw = seal["memory"]
+    if not isinstance(raw, dict) or not (set(raw) <= _SEAL_MEMORY_KEYS):
+        raise PlacementImportRefused("seal_invalid", "memory")
+    parsed: dict[str, int | None] = {}
+    for key in ("oom_kill", "memory_peak_bytes", "memory_max_bytes"):
+        val = raw.get(key)
+        if val is None:
+            parsed[key] = None
+        elif _number(val, integer=True):
+            parsed[key] = int(val)
+        else:
+            raise PlacementImportRefused("seal_invalid", f"memory.{key}")
+    return parsed
 
 
 class _RunOver(PlacementError):
@@ -2249,6 +2275,7 @@ class FakeProvider:
     exit_status: int = 0
     linger: bool = False  # delivered, then keeps running until stopped
     hold_cgroup: bool = False  # a double-forked child keeps the cgroup until ``release_cgroup``
+    memory: Mapping[str, Any] | None = None  # optional seal memory evidence; None simulates an older peer seal
 
 
 @dataclass
@@ -2342,9 +2369,13 @@ class InProcessHands:
         if self.fail_seal:
             return
         files = {name: {"size": len(data), "sha256": _sha256(data)} for name, data in unit.provider.files.items()}
-        unit.seal = json.dumps({
+        payload: dict[str, Any] = {
             "launch_digest": unit.digest, "invocation_id": unit.invocation_id, "service_result": service_result,
-            "exit_status": unit.provider.exit_status, "files": files}).encode()
+            "exit_status": unit.provider.exit_status, "files": files,
+        }
+        if unit.provider.memory is not None:
+            payload["memory"] = dict(unit.provider.memory)
+        unit.seal = json.dumps(payload).encode()
 
     def _finish(self, unit: _Unit, service_result: str) -> None:
         unit.state = "collected"

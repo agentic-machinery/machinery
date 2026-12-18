@@ -462,3 +462,74 @@ def test_importing_config_for_cto_safe_mode_does_not_require_admission_limits_js
         _ = config.NON_EXISTENT_ADMISSION_CONSTANT  # type: ignore[attr-defined]
 
 
+def test_worker_memory_caps_defaults_overrides_and_refusals(tmp_path: Path) -> None:
+    """Defect class: per-worker memory caps drift from approved defaults, ignore overrides, or allow disabling."""
+    from lu_machinery.dispatcher import admission
+
+    cfg_dir = _make_override_dir(tmp_path)
+    env = {CONFIG_DIR_ENV: str(cfg_dir)}
+    expected_defaults = {
+        "read-only": 8.0,
+        "workspace-write": 10.0,
+        "danger": 10.0,
+        "orchestrator": 8.0,
+    }
+    assert expected_defaults == config.DISPATCH_WORKER_MEM_CAP_GIB
+    assert admission.load_worker_memory_caps_gib(env) == expected_defaults
+    assert admission.worker_memory_cap_bytes("read-only", env) == 8 * 1024**3
+    assert admission.worker_memory_cap_bytes("workspace-write", env) == 10 * 1024**3
+    assert admission.worker_memory_cap_bytes("danger", env) == 10 * 1024**3
+    assert admission.worker_memory_cap_bytes("orchestrator", env) == 8 * 1024**3
+
+    # Runtime override deep-merges a targeted mode while keeping sibling modes intact.
+    _write_override(cfg_dir, {"admission": {"worker_mem_cap_gib": {"workspace-write": 12.0}}})
+    assert admission.load_worker_memory_caps_gib(env) == {**expected_defaults, "workspace-write": 12.0}
+
+    # Explicit JSON and per-mode env overrides take precedence over runtime overrides.
+    with_env = {
+        **env,
+        admission.ENV_WORKER_MEM_CAP_GIB: '{"read-only": 6.0}',
+        admission.ENV_WORKER_MEM_CAP_BY_MODE["orchestrator"]: "7.5",
+    }
+    assert admission.load_worker_memory_caps_gib(with_env) == {
+        "read-only": 6.0,
+        "workspace-write": 12.0,
+        "danger": 10.0,
+        "orchestrator": 7.5,
+    }
+
+    # Schema refuses zero, negative, null, bool, string disable tokens, and unknown modes.
+    for bad_payload, expected_key in (
+        ({"admission": {"worker_mem_cap_gib": None}}, "admission.worker_mem_cap_gib"),
+        ({"admission": {"worker_mem_cap_gib": {"read-only": 0}}}, "admission.worker_mem_cap_gib.read-only"),
+        ({"admission": {"worker_mem_cap_gib": {"workspace-write": -2}}}, "admission.worker_mem_cap_gib.workspace-write"),
+        ({"admission": {"worker_mem_cap_gib": {"danger": None}}}, "admission.worker_mem_cap_gib.danger"),
+        ({"admission": {"worker_mem_cap_gib": {"orchestrator": False}}}, "admission.worker_mem_cap_gib.orchestrator"),
+        ({"admission": {"worker_mem_cap_gib": {"read-only": "off"}}}, "admission.worker_mem_cap_gib.read-only"),
+        ({"admission": {"worker_mem_cap_gib": {"unknown": 8.0}}}, "admission.worker_mem_cap_gib.unknown"),
+    ):
+        _write_override(cfg_dir, bad_payload)
+        with pytest.raises(ConfigOverrideError) as exc_info:
+            admission.load_worker_memory_caps_gib(env)
+        assert exc_info.value.key_path == expected_key
+
+    # Reset valid override and verify env overrides refuse invalid or disabled caps.
+    (cfg_dir / "admission_limits.json").unlink()
+    for bad_env in (
+        {**env, admission.ENV_WORKER_MEM_CAP_GIB: "off"},
+        {**env, admission.ENV_WORKER_MEM_CAP_GIB: '{"read-only": 0}'},
+        {**env, admission.ENV_WORKER_MEM_CAP_GIB: '{"read-only": -1}'},
+        {**env, admission.ENV_WORKER_MEM_CAP_GIB: '{"read-only": null}'},
+        {**env, admission.ENV_WORKER_MEM_CAP_GIB: '{"unknown": 8}'},
+        {**env, admission.ENV_WORKER_MEM_CAP_BY_MODE["read-only"]: "0"},
+        {**env, admission.ENV_WORKER_MEM_CAP_BY_MODE["workspace-write"]: "off"},
+        {**env, admission.ENV_WORKER_MEM_CAP_BY_MODE["danger"]: "infinity"},
+        {**env, admission.ENV_WORKER_MEM_CAP_BY_MODE["orchestrator"]: "nan"},
+    ):
+        with pytest.raises(ValueError):
+            admission.load_worker_memory_caps_gib(bad_env)
+    with pytest.raises(ValueError, match="unknown worker mode"):
+        admission.worker_memory_cap_bytes("unknown-mode", env)
+
+
+
