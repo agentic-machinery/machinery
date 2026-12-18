@@ -4901,6 +4901,7 @@ def test_two_concurrent_starts_at_limit_admit_exactly_one(tmp_path, probe, monke
     refused: list[str] = []
     lock = threading.Lock()
     hold_entered = threading.Event()
+    loser_refused = threading.Event()
     release_winner = threading.Event()
 
     def attempt(task_id: str) -> None:
@@ -4916,16 +4917,14 @@ def test_two_concurrent_starts_at_limit_admit_exactly_one(tmp_path, probe, monke
         except host_admission.Refused:
             with lock:
                 refused.append(task_id)
+            loser_refused.set()
 
     t1 = threading.Thread(target=attempt, args=("race-a",))
     t2 = threading.Thread(target=attempt, args=("race-b",))
     t1.start()
     t2.start()
     assert hold_entered.wait(timeout=5)
-    # Wait briefly for the loser to observe the winner's hold under admission_lock and be refused.
-    deadline = time.monotonic() + 5.0
-    while len(refused) < 1 and time.monotonic() < deadline:
-        time.sleep(0.01)
+    assert loser_refused.wait(timeout=5)
     release_winner.set()
     t1.join(timeout=5)
     t2.join(timeout=5)
