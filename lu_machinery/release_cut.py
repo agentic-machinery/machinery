@@ -2293,7 +2293,8 @@ class Cut:
             handle.write(line if line.endswith("\n") else line + "\n")
 
     def _sleep(self, seconds: float) -> None:
-        time.sleep(seconds)
+        # Bounded retry backoff between slot-wait attempts (capped at slot_wait_backoff_cap_s).
+        time.sleep(seconds)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
 
     def _record_slot_deferred(self, deferred: SlotDeferredResult) -> None:
         self.deferred_result = deferred
