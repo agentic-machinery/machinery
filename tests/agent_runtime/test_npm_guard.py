@@ -265,6 +265,11 @@ REFUSED_FETCH_CASES: list[tuple[str, list[str]]] = [
     ("npm", ["--loglevel", "--prefix=--", "--yes=exec", "tsc"]),
     ("npm", ["init", "-y", "-s", "true"]),
     ("npm", ["init", "-y", "-d", "false"]),
+    # F1 Round 3: standalone -- consumed as option value by nopt (--browser, --no-<list>).
+    ("npm", ["--browser", "--", "--no-fund", "exec", "-y", "tsc"]),
+    ("npm", ["--browser", "--", "--yes", "exec", "tsc"]),
+    ("npm", ["--browser", "--", "--yes", "init", "foo"]),
+    ("npm", ["--no-ca", "--", "--no-fund", "exec", "-y", "tsc"]),
 ]
 
 
@@ -643,6 +648,9 @@ def test_real_npm_shim_cache_pin_blocks_cached_foreign_tsc_and_preserves_npm_run
             ["--loglevel", "--prefix=--", "--yes", "exec", "tsc"],
             ["init", "-y", "-s", "true"],
             ["init", "-y", "-d", "false"],
+            ["--browser", "--", "--no-fund", "exec", "-y", "tsc"],
+            ["--browser", "--", "--yes", "init", "tsc"],
+            ["--no-ca", "--", "--no-fund", "exec", "-y", "tsc"],
         ]
         for bypass_args in nopt_bypass_cases:
             bypass_run = subprocess.run(

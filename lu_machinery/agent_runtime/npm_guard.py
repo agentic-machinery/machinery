@@ -484,6 +484,25 @@ def _parse_exec(launcher: str, args: Sequence[str]) -> tuple[_ExecCall | None, s
     return _ExecCall(program=program, program_index=program_index, prefix=prefix), None
 
 
+def _ambiguous_end_after_bare_option(expanded: Sequence[str], kinds: Sequence[str]) -> str | None:
+    """Return a refusal reason when the first ``--`` terminator directly follows a ``bare-option`` with no prior ``positional``.
+
+    In npm's ``nopt``, options such as ``--browser`` (``[null, Boolean, String]``)
+    and ``--no-<list>`` (e.g. ``--no-ca``) consume a standalone ``--`` as their
+    value rather than terminating option parsing, so subsequent tokens are still
+    parsed as npm options and subcommands.
+    """
+    if "end" not in kinds:
+        return None
+    end_index = kinds.index("end")
+    if end_index > 0 and kinds[end_index - 1] == "bare-option" and "positional" not in kinds[:end_index]:
+        return (
+            f"could not tell whether `{expanded[end_index]}` terminates options or is the value of "
+            f"`{expanded[end_index - 1]}`; put options after the subcommand."
+        )
+    return None
+
+
 def fetch_refusal(tool: str, args: Sequence[str], cwd: Path | None = None) -> str | None:
     """Refuse remote-fetching ``npx``, ``npm exec``/``exe``/``x`` or ``npm init <name>`` in any directory."""
     if _early_exit(tool, args, _kinds(args)):
@@ -495,6 +514,11 @@ def fetch_refusal(tool: str, args: Sequence[str], cwd: Path | None = None) -> st
                 f"`{ambiguous}` uses `--` as an option value before `--`, which is ambiguous under "
                 "npm's option parser; put program arguments after a standalone `--`."
             )
+        expanded = _expand_npm_tokens(args)
+        expanded_kinds = _kinds(expanded)
+        ambiguous_end = _ambiguous_end_after_bare_option(expanded, expanded_kinds)
+        if ambiguous_end is not None:
+            return ambiguous_end
     if _is_exec_call(tool, args):
         launcher = "npx" if tool == "npx" else "npm exec"
         parsed, error = _parse_exec(launcher, args)
@@ -589,6 +613,9 @@ def refusal_reason(tool: str, args: Sequence[str]) -> str | None:
         )
     expanded = _expand_npm_tokens(args)
     kinds = _kinds(expanded)
+    ambiguous_end = _ambiguous_end_after_bare_option(expanded, kinds)
+    if ambiguous_end is not None:
+        return ambiguous_end
     words, candidates = _npm_subcommand_candidates(expanded, kinds)
     if any(expanded[index] in EXEC_COMMANDS for index in candidates):
         return _exec_refusal("npm exec", args)
