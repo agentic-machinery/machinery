@@ -41,6 +41,7 @@ import argparse
 import hashlib
 import io
 import json
+import math
 import os
 import pwd
 import re
@@ -50,9 +51,10 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, BinaryIO
 
 from lu_machinery.common import json_depth
@@ -89,12 +91,50 @@ _REVIEW_FIELDS = {
     "review-record": frozenset({"review_task", "pr"}),
     "review-finding": frozenset({"review_task", "pr", "finding", "label"}),
 }
+TURN_WAIT_MAX_TIMEOUT_S = 15
+_COORDINATOR_DISPATCH_MODES = frozenset({"read-only", "workspace-write"})
+_COORDINATOR_DATA_CLASSES = frozenset({"public-code", "public-docs", "private-code", "private-docs"})
+_STREAM = re.compile(r"epic:[0-9]{1,12}")
+_GIT_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,255}")
+_COMMIT_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_TASK_CARD_REF = re.compile(r"(?:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]{1,10}")
+_DRIVER_STATE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+_SAFE_LOWER_REASON = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_HANDOFF_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:#/-]{0,255}")
+_COORDINATOR_DISPATCH_FIELDS = frozenset({
+    "idempotency_key", "agent", "model", "mode", "task_id", "effort", "repo", "base", "branch",
+    "pinned_head", "expected_head", "pr", "owned_path", "research_owned_path", "sparse_include",
+    "full_checkout", "refuse_on_overlap", "dry_run",
+    "hard_timeout", "silence_timeout", "initial_response_timeout",
+    *_ACCOUNT_FLAGS, "account_reason", "provider", "data_class", "max_budget_usd", "max_tokens",
+    "research_role", "research_task_family", "research_track", "language_lane",
+    "review_profile", "risk", "review_author_model", "review_mode", "require_review_verdict",
+    "subject_seat", "subject_family",
+    "task_card", "allow_open_dependency", "input_from_task", "read_path",
+    "advisory_task", "advisory_role", "advisory_binding", "trial_role", "trial_qualified_task",
+    "advisor", "contributor_mode", "server", "rules",
+})
+_COORDINATOR_FIELDS = {
+    "turn-dispatch": _COORDINATOR_DISPATCH_FIELDS,
+    "turn-wait": frozenset({"child_task", "child_nonce", "timeout", "reply"}),
+    "turn-status": frozenset({"child_task", "child_nonce"}),
+    "turn-cancel": frozenset({"child_task", "child_nonce"}),
+    "stage-result": frozenset({"child_task", "child_nonce", "target_task"}),
+    "turn-context": frozenset({"context_tokens", "unknown", "reason", "observed_at", "window_tokens"}),
+    "handoff-receipt": frozenset({"stream", "handoff_ref", "outcome"}),
+    "driver-state-show": frozenset({"item_id"}),
+    "driver-state-note": frozenset({"item_id"}),
+    "seat-receive": frozenset({"recipient"}),
+    "seat-ack": frozenset({"delivery_id", "fence_token", "recipient"}),
+}
+_BODY_VERBS = frozenset({"publish", "review-dispatch", "review-finding", "turn-dispatch", "driver-state-note"})
 _FIELDS = {
     "publish": frozenset({"verb", "task", "channel", "recipients", "idempotency_key", *_OPTIONAL}),
     "receive": frozenset({"verb", "task"}),
     "ack": frozenset({"verb", "task", "delivery_id", "fence_token"}),
     "scope": frozenset({"verb", "task"}),
     **{verb: fields | {"verb", "task", "nonce"} for verb, fields in _REVIEW_FIELDS.items()},
+    **{verb: fields | {"verb", "task", "nonce"} for verb, fields in _COORDINATOR_FIELDS.items()},
 }
 # What commit attribution (``record_cf_verdict._attribute_trailer``) reads from an author task's record.
 PROVENANCE_FIELDS = ("task_id", "repository", "agent", "model", "resolved_model", "resolved_model_known")
@@ -157,7 +197,201 @@ def parse_request(raw: str | None) -> dict[str, Any]:
             raise Refused("relay_request_invalid")
     elif verb in _REVIEW_FIELDS:
         _validate_review_fields(request)
+    elif verb in _COORDINATOR_FIELDS:
+        _validate_coordinator_fields(request)
     return dict(request)
+
+
+def _validate_relative_path(value: object) -> str:
+    if (not isinstance(value, str) or not value or value != value.strip() or len(value) > 256
+            or value.startswith(("/", "~", "-")) or "\\" in value or PureWindowsPath(value).drive
+            or not value.isprintable()
+            or any(unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for ch in value)
+            or any(part in {"", ".", ".."} for part in value.rstrip("/").split("/"))):
+        raise Refused("relay_dispatch_path_forbidden")
+    return value
+
+
+def _validate_coordinator_fields(request: Mapping[str, Any]) -> None:
+    verb = request["verb"]
+    _token(request.get("nonce"), _NONCE)
+    if verb == "turn-dispatch":
+        _token(request.get("idempotency_key"))
+        _token(request.get("agent"))
+        _token(request.get("model"))
+        mode = request.get("mode")
+        if not isinstance(mode, str) or mode not in _COORDINATOR_DISPATCH_MODES:
+            raise Refused("relay_dispatch_mode_forbidden")
+        if "task_id" in request:
+            child_id = _token(request["task_id"], _TASK)
+            if child_id == request["task"]:
+                raise Refused("relay_request_invalid")
+            from lu_machinery.dispatcher import store
+            from lu_machinery.orchestration import task_record_store
+
+            try:
+                if task_record_store._is_dispatcher_sidecar(store.record_path(child_id)):
+                    raise Refused("relay_request_invalid")
+            except ValueError:
+                raise Refused("relay_request_invalid") from None
+        for key in ("owned_path", "research_owned_path", "sparse_include", "read_path"):
+            if key in request:
+                items = request[key]
+                if not isinstance(items, list) or len(items) > 64:
+                    raise Refused("relay_request_invalid")
+                for item in items:
+                    _validate_relative_path(item)
+        for key in ("repo", "base", "branch"):
+            if key in request:
+                value = request[key]
+                if not isinstance(value, str) or not _GIT_REF.fullmatch(value) or ".." in value:
+                    raise Refused("relay_dispatch_path_forbidden")
+        for key in ("pinned_head", "expected_head"):
+            if key in request:
+                _token(request[key], _COMMIT_SHA)
+        if "pr" in request and (type(request["pr"]) is not int or not 0 < request["pr"] < 2**31):
+            raise Refused("relay_request_invalid")
+        for key in ("full_checkout", "refuse_on_overlap", "dry_run", "require_review_verdict"):
+            if key in request and type(request[key]) is not bool:
+                raise Refused("relay_request_invalid")
+        if "hard_timeout" in request:
+            ht = request["hard_timeout"]
+            if type(ht) not in (int, float) or not math.isfinite(ht) or not 0 < ht <= 86_400:
+                raise Refused("relay_request_invalid")
+        for key in ("silence_timeout", "initial_response_timeout"):
+            if key in request and (type(request[key]) is not int or not 0 <= request[key] <= 86_400):
+                raise Refused("relay_request_invalid")
+        if "max_budget_usd" in request:
+            budget = request["max_budget_usd"]
+            if type(budget) not in (int, float) or not math.isfinite(budget) or not 0 < budget <= 10_000:
+                raise Refused("relay_request_invalid")
+        if "max_tokens" in request and (type(request["max_tokens"]) is not int or not 0 < request["max_tokens"] <= 10_000_000):
+            raise Refused("relay_request_invalid")
+        if "data_class" in request and request["data_class"] not in _COORDINATOR_DATA_CLASSES:
+            raise Refused("relay_request_invalid")
+        if "review_profile" in request and request["review_profile"] not in ("code", "infra", "ukrainian"):
+            raise Refused("relay_request_invalid")
+        if "risk" in request and request["risk"] not in ("low", "medium", "high", "critical"):
+            raise Refused("relay_request_invalid")
+        if "advisor" in request and request["advisor"] != "opus":
+            raise Refused("relay_request_invalid")
+        if "contributor_mode" in request and request["contributor_mode"] not in ("on", "off"):
+            raise Refused("relay_request_invalid")
+        if "rules" in request and request["rules"] != "short":
+            raise Refused("relay_request_invalid")
+        if "server" in request:
+            _token(request["server"], _SERVER)
+        if "task_card" in request:
+            card = request["task_card"]
+            if not isinstance(card, str) or not _TASK_CARD_REF.fullmatch(card):
+                raise Refused("relay_dispatch_path_forbidden")
+        if "allow_open_dependency" in request:
+            deps = request["allow_open_dependency"]
+            if (not isinstance(deps, list) or len(deps) > 32
+                    or not all(isinstance(item, str) and _TASK_CARD_REF.fullmatch(item) for item in deps)):
+                raise Refused("relay_request_invalid")
+        if "input_from_task" in request:
+            sources = request["input_from_task"]
+            if not isinstance(sources, list) or len(sources) > 8:
+                raise Refused("relay_request_invalid")
+            from lu_machinery.dispatcher import task_inputs
+
+            for spec in sources:
+                try:
+                    task_inputs.parse_source_spec(spec)
+                except ValueError:
+                    raise Refused("relay_request_invalid") from None
+        for key in ("subject_seat", "subject_family"):
+            if key in request:
+                items = request[key]
+                if not isinstance(items, list) or len(items) > 32:
+                    raise Refused("relay_request_invalid")
+                for item in items:
+                    _token(item)
+        if "account_reason" in request:
+            reason = request["account_reason"]
+            if (not isinstance(reason, str) or not reason.strip() or len(reason) > 200
+                    or reason.startswith("-") or not reason.isprintable()
+                    or any(unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for ch in reason)):
+                raise Refused("relay_request_invalid")
+        for key in (
+            "effort", *_ACCOUNT_FLAGS, "provider", "research_role", "research_task_family", "research_track",
+            "language_lane", "review_author_model", "review_mode", "advisory_task", "advisory_role",
+            "advisory_binding", "trial_role", "trial_qualified_task",
+        ):
+            if key in request:
+                _token(request[key])
+    elif verb == "turn-wait":
+        _token(request.get("child_task"), _TASK)
+        if "child_nonce" in request:
+            _token(request["child_nonce"], _NONCE)
+        if "timeout" in request:
+            timeout = request["timeout"]
+            if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout < 0:
+                raise Refused("relay_request_invalid")
+            if timeout > TURN_WAIT_MAX_TIMEOUT_S:
+                raise Refused("relay_wait_timeout_exceeded")
+        if "reply" in request:
+            if type(request["reply"]) is not bool:
+                raise Refused("relay_request_invalid")
+            if request["reply"] and "child_nonce" not in request:
+                raise Refused("relay_request_invalid")
+    elif verb in {"turn-status", "turn-cancel"}:
+        _token(request.get("child_task"), _TASK)
+        if "child_nonce" in request:
+            _token(request["child_nonce"], _NONCE)
+    elif verb == "stage-result":
+        child_task = _token(request.get("child_task"), _TASK)
+        _token(request.get("child_nonce"), _NONCE)
+        target_task = _token(request.get("target_task"), _TASK)
+        if child_task == target_task:
+            raise Refused("relay_request_invalid")
+    elif verb == "turn-context":
+        has_tokens = "context_tokens" in request
+        has_unknown = "unknown" in request
+        if not has_tokens and not has_unknown:
+            raise Refused("relay_request_invalid")
+        if has_unknown and type(request["unknown"]) is not bool:
+            raise Refused("relay_request_invalid")
+        tokens = request.get("context_tokens")
+        unknown = request.get("unknown", tokens is None)
+        if unknown is True and tokens is not None:
+            raise Refused("relay_request_invalid")
+        if unknown is False and tokens is None:
+            raise Refused("relay_request_invalid")
+        if tokens is not None and (type(tokens) is not int or not 0 < tokens <= 100_000_000):
+            raise Refused("relay_request_invalid")
+        if "reason" in request:
+            reason = request["reason"]
+            if not isinstance(reason, str) or not _SAFE_LOWER_REASON.fullmatch(reason):
+                raise Refused("relay_request_invalid")
+            if tokens is not None:
+                raise Refused("relay_request_invalid")
+        if "observed_at" in request:
+            obs = request["observed_at"]
+            if type(obs) not in (int, float) or not math.isfinite(obs) or obs <= 0:
+                raise Refused("relay_request_invalid")
+        if "window_tokens" in request:
+            win = request["window_tokens"]
+            if type(win) is not int or not 0 < win <= 100_000_000:
+                raise Refused("relay_request_invalid")
+    elif verb == "handoff-receipt":
+        _token(request.get("stream"), _STREAM)
+        _token(request.get("handoff_ref"), _HANDOFF_REF)
+        if "outcome" in request and request["outcome"] not in ("done", "blocked", "handoff"):
+            raise Refused("relay_request_invalid")
+    elif verb in {"driver-state-show", "driver-state-note"}:
+        _token(request.get("item_id"), _DRIVER_STATE_ID)
+    elif verb == "seat-receive":
+        if "recipient" in request:
+            _token(request["recipient"])
+    elif verb == "seat-ack":
+        _token(request.get("delivery_id"))
+        fence = request.get("fence_token")
+        if type(fence) is not int or not 0 < fence < 2**53:
+            raise Refused("relay_request_invalid")
+        if "recipient" in request:
+            _token(request["recipient"])
 
 
 def _validate_review_fields(request: Mapping[str, Any]) -> None:
@@ -629,14 +863,16 @@ _SAFE_REFUSAL_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{1,63}")
 _SAFE_DEFER_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 
-def _dispatch_refusal_payload(refusal: object) -> tuple[str, dict[str, Any]]:
+def _dispatch_refusal_payload(
+    refusal: object, *, default_code: str = "relay_review_dispatch_refused",
+) -> tuple[str, dict[str, Any]]:
     """Validate the dispatcher's typed refusal before sending it across the relay boundary.
 
     Never reads stderr or forwards host paths, account labels, or free error text.
     """
     code = getattr(refusal, "code", None)
     if not isinstance(code, str) or not _SAFE_REFUSAL_CODE.fullmatch(code):
-        return "relay_review_dispatch_refused", {}
+        return default_code, {}
     details: dict[str, Any] = {}
     defer = getattr(refusal, "defer", None)
     if isinstance(defer, str) and _SAFE_DEFER_CODE.fullmatch(defer):
@@ -645,6 +881,538 @@ def _dispatch_refusal_payload(refusal: object) -> tuple[str, dict[str, Any]]:
     if type(retry_after_s) is int and 1 <= retry_after_s <= _MAX_RETRY_AFTER_S:
         details["retry_after_s"] = retry_after_s
     return code, details
+
+
+_CHILD_SUMMARY_FIELDS = (
+    "task_id", "run_nonce", "status", "agent", "provider", "model",
+    "resolved_model", "resolved_model_known", "effort", "mode",
+    "repo", "repository", "parent_task_id", "parent_run_nonce", "parent_stream",
+    "started_at", "finished_at", "duration_s", "returncode",
+    "head_sha", "remote_head_sha", "commits_ahead", "push_state",
+    "publish_branch", "worktree_branch", "review_branch", "pinned_head", "pr",
+    "delivery_pr", "delivery_merge_sha",
+    "worktree_disposition", "result_sha256", "usage", "result",
+)
+_CHILD_REASON_CODE_FIELDS = (
+    "error", "never_started_reason", "refusal_reason",
+    "worktree_disposition_reason", "closeout_missing_reason", "result_unavailable",
+)
+_STAGE_RECEIPT_FIELDS = (
+    "schema", "status", "source_task_id", "source_run_nonce",
+    "target_task_id", "target_run_nonce", "relative_path", "bytes", "sha256",
+)
+_COORD_ENV_STRIP = (
+    RELAY_ENV, "LU_PLACED_LAUNCH", "LU_PLACED_WORKTREE",
+    "LU_WRITE_BOUNDARY_BROKER", "LU_AGY_REVIEW_BROKER",
+    "SESSION_SEAT", "SESSION_HANDOFF_AGENT",
+)
+_HANDOFF_ERROR_CODES = frozenset({
+    "handoff_receipt_conflict",
+    "handoff_receipt_refused",
+    "orchestrator_handoff_note_missing",
+    "orchestrator_handoff_note_reused",
+    "orchestrator_handoff_note_wrong_lane",
+    "orchestrator_handoff_note_wrong_kind",
+    "orchestrator_handoff_note_invalid",
+    "orchestrator_handoff_note_unverified",
+    "orchestrator_handoff_note_future",
+})
+
+
+def _placed_coordinator_record(task: str, nonce: str, server: str) -> tuple[dict[str, Any], str]:
+    """Return ``(record, stream)`` only when ``task``/``nonce`` is an active placed coordinator turn on ``server``."""
+    from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
+
+    record = _placed_record(task, server)
+    if record.get("schema_version") != 2 or record.get("task_id") != task:
+        raise Refused("relay_coordinator_not_authorized")
+    if record.get("run_nonce") != nonce:
+        raise Refused("relay_coordinator_nonce_mismatch")
+    try:
+        stream = orchestrator_stream(record)
+    except ValueError:
+        stream = None
+    if stream is None:
+        raise Refused("relay_coordinator_not_authorized")
+    return record, stream
+
+
+def _coordinator_child(
+    child_task: str, child_nonce: str | None, parent: Mapping[str, Any], *, allow_history: bool,
+) -> dict[str, Any]:
+    """Return ``child_task`` only when it belongs to ``parent``'s exact ``(task_id, run_nonce)``."""
+    from lu_machinery.dispatcher import store
+
+    try:
+        child = (
+            store.read_for_wait(child_task, child_nonce)
+            if allow_history
+            else store.read(child_task, child_nonce)
+        )
+    except (OSError, ValueError):
+        child = None
+    if (not isinstance(child, dict) or child.get("schema_version") != 2
+            or child.get("task_id") != child_task
+            or child.get("parent_task_id") != parent["task_id"]
+            or child.get("parent_run_nonce") != parent["run_nonce"]
+            or (child_nonce is not None and child.get("run_nonce") != child_nonce)):
+        raise Refused("relay_child_not_owned")
+    return child
+
+
+def _safe_reason_code(value: object) -> str | None:
+    """Return only a leading validated refusal/error code (before ':'), never free text or host paths."""
+    if not isinstance(value, str) or not value:
+        return None
+    lead = value.split(":", 1)[0].strip()
+    return lead if _SAFE_REFUSAL_CODE.fullmatch(lead) else None
+
+
+def _child_summary(child: Mapping[str, Any]) -> dict[str, Any]:
+    """Path-free projection of an owned child record across the peer relay boundary."""
+    summary: dict[str, Any] = {key: child[key] for key in _CHILD_SUMMARY_FIELDS if key in child}
+    for key in _CHILD_REASON_CODE_FIELDS:
+        if key in child:
+            summary[key] = _safe_reason_code(child[key])
+    closeout = child.get("closeout")
+    if isinstance(closeout, dict):
+        summary["closeout"] = {
+            key: closeout[key]
+            for key in ("returncode", "residue_free", "status")
+            if key in closeout
+        }
+    return summary
+
+
+def _emit_json_bounded(payload: Mapping[str, Any], *, code: int = 0) -> int:
+    output = json.dumps(payload) + "\n"
+    if len(output.encode("utf-8")) > REPLY_MAX_BYTES:
+        raise Refused("relay_reply_too_large")
+    sys.stdout.write(output)
+    return code
+
+
+@contextmanager
+def _coordinator_env(record: Mapping[str, Any]) -> Iterator[None]:
+    """Bind main's in-process environment to the verified coordinator run without peer/CTO markers."""
+    from lu_machinery.dispatcher.ownership import TASK_ID_ENV
+    from lu_machinery.telemetry import emit
+
+    managed = (TASK_ID_ENV, "LU_INBOX_WORKER", emit.TRACEPARENT_ENV, *_COORD_ENV_STRIP)
+    saved = {name: os.environ.get(name) for name in managed}
+    for name in _COORD_ENV_STRIP:
+        os.environ.pop(name, None)
+    os.environ[TASK_ID_ENV] = str(record["task_id"])
+    os.environ["LU_INBOX_WORKER"] = f"{record['task_id']}-{record['run_nonce']}"
+    span = emit.trace_of(record)
+    if span is not None:
+        os.environ[emit.TRACEPARENT_ENV] = emit.traceparent(span)
+    else:
+        os.environ.pop(emit.TRACEPARENT_ENV, None)
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def _coordinator_dispatch_fingerprint(request: Mapping[str, Any], body: str) -> str:
+    payload = {
+        "fields": {key: value for key, value in request.items() if key not in {"verb", "task", "nonce"}},
+        "body_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
+    }
+    encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _coordinator_dispatch_argv(request: Mapping[str, Any], body: str, *, child_task_id: str | None) -> list[str]:
+    argv = [
+        "dispatch",
+        "--worktree",
+        f"--agent={request['agent']}",
+        f"--model={request['model']}",
+        f"--mode={request['mode']}",
+        f"--prompt={body}",
+    ]
+    if child_task_id is not None:
+        argv.append(f"--task-id={child_task_id}")
+    for key in (
+        "effort", "repo", "base", "branch", "pinned_head", "expected_head", "pr",
+        "hard_timeout", "silence_timeout", "initial_response_timeout",
+        *_ACCOUNT_FLAGS, "account_reason", "provider", "data_class", "max_budget_usd", "max_tokens",
+        "research_role", "research_task_family", "research_track", "language_lane",
+        "review_profile", "risk", "review_author_model", "review_mode",
+        "task_card", "advisory_task", "advisory_role", "advisory_binding",
+        "trial_role", "trial_qualified_task", "advisor", "contributor_mode", "server", "rules",
+    ):
+        if key in request:
+            argv.append(f"--{key.replace('_', '-')}={request[key]}")
+    for key in (
+        "owned_path", "research_owned_path", "sparse_include", "subject_seat",
+        "subject_family", "allow_open_dependency", "input_from_task", "read_path",
+    ):
+        for item in request.get(key, ()):
+            argv.append(f"--{key.replace('_', '-')}={item}")
+    for key in ("full_checkout", "refuse_on_overlap", "require_review_verdict", "dry_run"):
+        if request.get(key):
+            argv.append(f"--{key.replace('_', '-')}")
+    return argv
+
+
+def _coordinator_turn_dispatch(server: str, request: Mapping[str, Any], body: str) -> int:
+    from lu_machinery.dispatcher import cli as dispatcher_cli
+    from lu_machinery.dispatcher import store
+    from lu_machinery.orchestration import dispatch_admission
+
+    if not body.strip() or body == "-":
+        raise Refused("relay_dispatch_prompt_missing")
+    if "\x00" in body:
+        raise Refused("relay_body_invalid")
+    task, nonce, key = request["task"], request["nonce"], request["idempotency_key"]
+    fingerprint = _coordinator_dispatch_fingerprint(request, body)
+    parent_path = store.record_path(task)
+
+    def _cap_and_count() -> tuple[int, int]:
+        try:
+            limits = dispatch_admission.load_thresholds()
+            live = dispatch_admission.count_turn_children(store.tasks_dir(), task, nonce)
+        except (OSError, ValueError):
+            raise Refused("turn_child_cap_unknown") from None
+        return limits.max_children_per_turn, live
+
+    if request.get("dry_run"):
+        record, _ = _placed_coordinator_record(task, nonce, server)
+        cap, live = _cap_and_count()
+        try:
+            pending = store.count_pending_relayed_dispatches(task, nonce)
+        except (OSError, ValueError):
+            raise Refused("relay_dispatch_ledger_unavailable") from None
+        if live + pending >= cap:
+            raise Refused("turn_child_cap")
+        argv = _coordinator_dispatch_argv(request, body, child_task_id=request.get("task_id"))
+        out, err = io.StringIO(), io.StringIO()
+        refusals: list[dispatcher_cli.DispatchRefusal] = []
+        with _coordinator_env(record), _login_bin_path(), redirect_stdout(out), redirect_stderr(err):
+            code = dispatcher_cli.main(argv, initialize_process=True, refusal_out=refusals)
+        if code != 0:
+            reason, details = _dispatch_refusal_payload(
+                refusals[0] if refusals else None, default_code="relay_turn_dispatch_refused",
+            )
+            raise Refused(reason, **details)
+        return _emit_json_bounded({"admitted": True, "dry_run": True, "idempotency_key": key})
+
+    def _reserve() -> tuple[dict[str, Any], dict[str, Any]]:
+        with store.task_state_lock(parent_path):
+            current, _ = _placed_coordinator_record(task, nonce, server)
+            cap, live = _cap_and_count()
+            try:
+                reservation = store.reserve_relayed_dispatch(
+                    task, nonce, key, fingerprint,
+                    requested_child_task_id=request.get("task_id"),
+                    cap=cap,
+                    live_child_count=live,
+                )
+            except store.RefusalError as exc:
+                raise Refused(exc.refusal_reason.value) from None
+            except store.TaskRecordError:
+                raise Refused("relay_dispatch_ledger_unavailable") from None
+            except ValueError as exc:
+                code_name = str(exc)
+                if _SAFE_REFUSAL_CODE.fullmatch(code_name):
+                    raise Refused(code_name) from None
+                raise Refused("relay_request_invalid") from None
+            except OSError:
+                raise Refused("relay_dispatch_ledger_unavailable") from None
+        return current, reservation
+
+    record, reservation = _reserve()
+    if reservation["outcome"] == "in_progress":
+        raise Refused("relay_dispatch_in_progress", retry_after_s=2)
+    if reservation["outcome"] == "replay":
+        return _emit_json_bounded({
+            "task_id": reservation["task_id"],
+            "run_nonce": reservation["run_nonce"],
+            "idempotency_key": key,
+            "replayed": True,
+        })
+
+    child_task_id = reservation["task_id"]
+    argv = _coordinator_dispatch_argv(request, body, child_task_id=child_task_id)
+    out, err = io.StringIO(), io.StringIO()
+    refusals = []
+    # Never hold the parent task-state lock across the child dispatch call.
+    try:
+        with (
+            store.track_relayed_dispatch(task, nonce, key),
+            _coordinator_env(record),
+            _login_bin_path(),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = dispatcher_cli.main(argv, initialize_process=True, refusal_out=refusals)
+    except BaseException:
+        recovered = store.abort_relayed_dispatch(task, nonce, key, child_task_id)
+        if recovered is not None:
+            return _emit_json_bounded({**recovered, "replayed": False})
+        raise
+    if code != 0:
+        recovered = store.abort_relayed_dispatch(task, nonce, key, child_task_id)
+        if recovered is not None:
+            return _emit_json_bounded({**recovered, "replayed": False})
+        reason, details = _dispatch_refusal_payload(
+            refusals[0] if refusals else None, default_code="relay_turn_dispatch_refused",
+        )
+        raise Refused(reason, **details)
+    lines = [line.strip() for line in out.getvalue().splitlines() if line.strip()]
+    if len(lines) < 2 or lines[0] != child_task_id or not _NONCE.fullmatch(lines[1]):
+        recovered = store.abort_relayed_dispatch(task, nonce, key, child_task_id)
+        if recovered is not None:
+            return _emit_json_bounded({**recovered, "replayed": False})
+        raise Refused("relay_turn_dispatch_invalid_reply")
+    child_nonce = lines[1]
+    committed = store.commit_relayed_dispatch(task, nonce, key, child_task_id, child_nonce)
+    return _emit_json_bounded({**committed, "replayed": False})
+
+
+def _coordinator_turn_wait(record: Mapping[str, Any], request: Mapping[str, Any]) -> int:
+    from lu_machinery.dispatcher import store, worker
+
+    child = _coordinator_child(request["child_task"], request.get("child_nonce"), record, allow_history=True)
+    exact_nonce = request.get("child_nonce") or child.get("run_nonce")
+    timeout = float(request.get("timeout", 0))
+    reply = bool(request.get("reply", False))
+    if timeout == 0.0:
+        # worker.wait treats timeout=0 as unlimited; a 0s relayed wait is an immediate single probe.
+        observed = worker._observe(child)
+        if observed.get("status") in store.ACTIVE:
+            return _emit_json_bounded(_child_summary(observed), code=124)
+        with _coordinator_env(record):
+            observed, code = worker.wait(
+                child["task_id"], exact_nonce, timeout=0.01, poll_interval=0.01, reply=reply,
+            )
+        return _emit_json_bounded(_child_summary(observed), code=code)
+    poll_interval = min(1.0, timeout)
+    with _coordinator_env(record):
+        observed, code = worker.wait(
+            child["task_id"],
+            exact_nonce,
+            timeout=timeout,
+            poll_interval=poll_interval,
+            reply=reply,
+        )
+    return _emit_json_bounded(_child_summary(observed), code=code)
+
+
+def _coordinator_turn_status(record: Mapping[str, Any], request: Mapping[str, Any]) -> int:
+    from lu_machinery.dispatcher import worker
+
+    child = _coordinator_child(request["child_task"], request.get("child_nonce"), record, allow_history=True)
+    observed = worker._observe(child)
+    return _emit_json_bounded(_child_summary(observed))
+
+
+def _coordinator_turn_cancel(server: str, record: Mapping[str, Any], request: Mapping[str, Any]) -> int:
+    from lu_machinery.dispatcher import store, worker
+
+    child = _coordinator_child(request["child_task"], request.get("child_nonce"), record, allow_history=False)
+    child_nonce = child.get("run_nonce")
+    if not isinstance(child_nonce, str) or not child_nonce:
+        raise Refused("relay_child_not_owned")
+    # Fence against parent settlement before signalling, then release parent lock before cancel waits.
+    with store.task_state_lock(store.record_path(record["task_id"])):
+        _placed_coordinator_record(record["task_id"], record["run_nonce"], server)
+    cancelled = worker.cancel(child["task_id"], child_nonce)
+    return _emit_json_bounded(_child_summary(cancelled))
+
+
+def _coordinator_stage_result(server: str, record: Mapping[str, Any], request: Mapping[str, Any]) -> int:
+    from lu_machinery.dispatcher import ownership, store, task_inputs
+    from lu_machinery.telemetry import emit
+
+    _coordinator_child(request["child_task"], request["child_nonce"], record, allow_history=True)
+    target_task = request["target_task"]
+    if target_task != record["task_id"]:
+        _coordinator_child(target_task, None, record, allow_history=False)
+    with store.task_state_lock(store.record_path(record["task_id"])):
+        _placed_coordinator_record(record["task_id"], record["run_nonce"], server)
+    caller_env = {
+        ownership.TASK_ID_ENV: str(record["task_id"]),
+        "LU_INBOX_WORKER": f"{record['task_id']}-{record['run_nonce']}",
+    }
+    if (span := emit.trace_of(record)) is not None:
+        caller_env[emit.TRACEPARENT_ENV] = emit.traceparent(span)
+    try:
+        receipt = task_inputs.stage_result(
+            request["child_task"],
+            request["child_nonce"],
+            target_task,
+            env=caller_env,
+        )
+    except ValueError as exc:
+        text = str(exc)
+        prefix = f"{task_inputs.REFUSAL_PREFIX}:"
+        if text.startswith(prefix):
+            parts = text[len(prefix):].strip().split(":", 1)
+            candidate = parts[0].strip()
+            if _SAFE_REFUSAL_CODE.fullmatch(candidate):
+                raise Refused(candidate) from None
+        raise Refused("relay_stage_result_refused") from None
+    receipt_map: Mapping[str, Any] = receipt
+    sanitized = {key: receipt_map[key] for key in _STAGE_RECEIPT_FIELDS if key in receipt_map}
+    return _emit_json_bounded(sanitized)
+
+
+def _coordinator_turn_context(record: Mapping[str, Any], request: Mapping[str, Any]) -> int:
+    from lu_machinery.orchestration import coordinator_handoff
+
+    tokens = None if request.get("unknown") is True else request.get("context_tokens")
+    try:
+        occupancy = coordinator_handoff.reported_occupancy(
+            tokens,
+            reason=request.get("reason"),
+            observed_at=request.get("observed_at"),
+            window_tokens=request.get("window_tokens"),
+        )
+        decision = coordinator_handoff.check(record["task_id"], record["run_nonce"], occupancy=occupancy)
+    except ValueError as exc:
+        candidate = str(exc).split(":", 1)[0].strip()
+        if _SAFE_REFUSAL_CODE.fullmatch(candidate):
+            raise Refused(candidate) from None
+        raise Refused("relay_turn_context_refused") from None
+    return _emit_json_bounded(decision)
+
+
+def _coordinator_handoff_receipt(server: str, record: Mapping[str, Any], stream: str, request: Mapping[str, Any]) -> int:
+    from lu_machinery.dispatcher import store
+
+    if request["stream"] != stream:
+        raise Refused("relay_stream_mismatch")
+    outcome = request.get("outcome", "done")
+    with store.task_state_lock(store.record_path(record["task_id"])):
+        current, current_stream = _placed_coordinator_record(record["task_id"], record["run_nonce"], server)
+        if current_stream != request["stream"]:
+            raise Refused("relay_stream_mismatch")
+        with _coordinator_env(current), _login_bin_path():
+            try:
+                receipt = store.record_handoff_receipt(
+                    current["task_id"], current["run_nonce"], current_stream,
+                    request["handoff_ref"], outcome=outcome,
+                )
+            except ValueError as exc:
+                text = str(exc)
+                parts = [part.strip() for part in text.split(":")]
+                code_name = next((part for part in reversed(parts) if part in _HANDOFF_ERROR_CODES), "handoff_receipt_refused")
+                raise Refused(code_name) from None
+    return _emit_json_bounded(receipt)
+
+
+def _coordinator_driver_state(server: str, record: Mapping[str, Any], request: Mapping[str, Any], body: str) -> int:
+    from lu_machinery.dispatcher import store
+
+    verb = request["verb"]
+    item_id = request["item_id"]
+    if verb == "driver-state-note":
+        if not body.strip():
+            raise Refused("relay_driver_state_note_empty")
+        if "\x00" in body:
+            raise Refused("relay_body_invalid")
+        with store.task_state_lock(store.record_path(record["task_id"])):
+            _placed_coordinator_record(record["task_id"], record["run_nonce"], server)
+    actor = f"{record['task_id']}-{record['run_nonce']}"
+    with _login_bin_path():
+        cli_path = store._driver_state_cli()
+        if not cli_path:
+            raise Refused("relay_driver_state_unavailable")
+        argv = (
+            [cli_path, "show", f"--actor={actor}", "--", item_id]
+            if verb == "driver-state-show"
+            else [cli_path, "note", f"--actor={actor}", "--", item_id, body]
+        )
+        try:
+            completed = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                argv,
+                capture_output=True,
+                timeout=store._DRIVER_STATE_TIMEOUT_S,
+                check=False,
+            )
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            raise Refused("relay_driver_state_unavailable") from None
+    if completed.returncode != 0:
+        raise Refused("relay_driver_state_failed", returncode=completed.returncode)
+    if len(completed.stdout) > REPLY_MAX_BYTES:
+        raise Refused("relay_reply_too_large")
+    sys.stdout.write(completed.stdout.decode("utf-8", "replace"))
+    return 0
+
+
+def _coordinator_seat_inbox(server: str, record: Mapping[str, Any], stream: str, request: Mapping[str, Any]) -> int:
+    from lu_machinery.dispatcher import environment, store
+    from lu_machinery.fleet_comms import cli
+    from lu_machinery.fleet_comms.authority import AuthorityService, AuthorityServiceError
+
+    agent = record.get("agent")
+    if not isinstance(agent, str) or not agent:
+        raise Refused("relay_coordinator_identity_unavailable")
+    try:
+        identity = environment.orchestrator_identity(
+            stream, agent=agent, model=record.get("model"), already_admitted=True,
+        )
+    except (OSError, ValueError):
+        raise Refused("relay_coordinator_identity_unavailable") from None
+    slot = identity.slot
+    if "recipient" in request and request["recipient"] != slot:
+        raise Refused("relay_recipient_refused")
+    if request["verb"] == "seat-ack":
+        try:
+            with AuthorityService() as service:
+                recipient = service.get_delivery(request["delivery_id"]).recipient
+        except AuthorityServiceError:
+            recipient = None
+        if recipient != slot:
+            raise Refused("relay_delivery_not_owned")
+    worker_id = f"{record['task_id']}-{record['run_nonce']}"
+    argv = (
+        ["deliveries", "receive", f"--recipient={slot}", f"--worker-id={worker_id}"]
+        if request["verb"] == "seat-receive"
+        else [
+            "deliveries", "ack", request["delivery_id"],
+            f"--worker-id={worker_id}", f"--fence-token={request['fence_token']}",
+        ]
+    )
+    with store.task_state_lock(store.record_path(record["task_id"])), _coordinator_env(record):
+        _placed_coordinator_record(record["task_id"], record["run_nonce"], server)
+        try:
+            return cli.main(argv)
+        except SystemExit as exc:
+            return exc.code if isinstance(exc.code, int) else EXIT_REFUSED
+
+
+def _serve_coordinator(server: str, request: Mapping[str, Any], body: str) -> int:
+    """Execute one bounded coordinator relay verb without holding the parent lock across slow calls."""
+    record, stream = _placed_coordinator_record(request["task"], request["nonce"], server)
+    verb = request["verb"]
+    if verb == "turn-dispatch":
+        return _coordinator_turn_dispatch(server, request, body)
+    if verb == "turn-wait":
+        return _coordinator_turn_wait(record, request)
+    if verb == "turn-status":
+        return _coordinator_turn_status(record, request)
+    if verb == "turn-cancel":
+        return _coordinator_turn_cancel(server, record, request)
+    if verb == "stage-result":
+        return _coordinator_stage_result(server, record, request)
+    if verb == "turn-context":
+        return _coordinator_turn_context(record, request)
+    if verb == "handoff-receipt":
+        return _coordinator_handoff_receipt(server, record, stream, request)
+    if verb in {"driver-state-show", "driver-state-note"}:
+        return _coordinator_driver_state(server, record, request, body)
+    if verb in {"seat-receive", "seat-ack"}:
+        return _coordinator_seat_inbox(server, record, stream, request)
+    raise Refused("relay_request_invalid")
 
 
 def _review_reply(child: dict[str, Any]) -> int:
@@ -684,11 +1452,26 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
 
     try:
         request = parse_request(raw)
-        body = _read_body(stdin) if request["verb"] in {"publish", "review-dispatch", "review-finding"} else ""
-        _placed_record(request["task"], server)  # an unknown task never creates a lock file
+        body = _read_body(stdin) if request["verb"] in _BODY_VERBS else ""
+        if request["verb"] in _COORDINATOR_FIELDS:
+            _placed_coordinator_record(request["task"], request["nonce"], server)
+        else:
+            _placed_record(request["task"], server)  # an unknown task never creates a lock file
     except Refused as exc:
         return _refusal(exc.code, **exc.details)
     os.environ.pop(RELAY_ENV, None)  # this process is the authority's side: it never forwards again
+    if request["verb"] in _COORDINATOR_FIELDS:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = _serve_coordinator(server, request, body)
+            except Refused as exc:
+                code = _refusal(exc.code, **exc.details)
+            except (OSError, ValueError, subprocess.SubprocessError, SystemExit):
+                code = _refusal("relay_coordinator_operation_unavailable")
+        sys.stdout.write(out.getvalue())
+        sys.stderr.write(err.getvalue())
+        return code
     # The reply is collected under the lock and sent after it is released: a peer that stops reading must not
     # hold the lock settlement waits on.
     out, err = io.StringIO(), io.StringIO()
@@ -904,6 +1687,64 @@ def print_review_call(verb: str, fields: Mapping[str, Any], body: str | None = N
     code, output = review_call(verb, fields, body, wait_seconds=wait_seconds, broker=broker)
     sys.stdout.write(output)
     return code
+
+
+def extract_coordinator_worker_nonce(task_id: str, worker_id: str) -> str | None:
+    """Extract the 32-hex run nonce from an orchestrator ``<task_id>-<run_nonce>`` worker ID, else None."""
+    prefix = f"{task_id}-"
+    if not _TASK.fullmatch(task_id) or not worker_id.startswith(prefix):
+        return None
+    candidate = worker_id[len(prefix):]
+    return candidate if _NONCE.fullmatch(candidate) else None
+
+
+def coordinator_identity(alias: str, *, task: str | None = None, nonce: str | None = None) -> tuple[str, str]:
+    """Resolve the calling placed coordinator's ``(task_id, run_nonce)`` on the peer side."""
+    from lu_machinery.dispatcher.ownership import TASK_ID_ENV
+
+    resolved_task = (task if task is not None else os.environ.get(TASK_ID_ENV, "")).strip()
+    if not _TASK.fullmatch(resolved_task):
+        raise ValueError("relay_coordinator_identity_unavailable")
+    resolved_nonce = nonce.strip() if isinstance(nonce, str) and nonce.strip() else None
+    if resolved_nonce is None:
+        inbox_worker = os.environ.get("LU_INBOX_WORKER", "").strip()
+        resolved_nonce = extract_coordinator_worker_nonce(resolved_task, inbox_worker)
+    if resolved_nonce is None:
+        scope_nonce = task_scope(alias, resolved_task).get("run_nonce")
+        resolved_nonce = scope_nonce if isinstance(scope_nonce, str) else None
+    if not isinstance(resolved_nonce, str) or not _NONCE.fullmatch(resolved_nonce):
+        raise ValueError("relay_coordinator_identity_unavailable")
+    return resolved_task, resolved_nonce
+
+
+def coordinator_forward(
+    verb: str,
+    fields: Mapping[str, Any],
+    body: str | None = None,
+    *,
+    task: str | None = None,
+    nonce: str | None = None,
+) -> int:
+    """Peer's half for bounded coordinator verbs: resolve identity, validate locally, and forward via SSH."""
+    alias = os.environ.get(RELAY_ENV, "").strip()
+    if not _ALIAS.fullmatch(alias):
+        sys.stdout.write(json.dumps({"error": "relay_unreachable", "content_included": False}) + "\n")
+        sys.stderr.write(f"{RELAY_ENV} must name an ssh host alias\n")
+        return EXIT_REFUSED
+    try:
+        resolved_task, resolved_nonce = coordinator_identity(alias, task=task, nonce=nonce)
+    except ValueError as exc:
+        code = str(exc) if _SAFE_REFUSAL_CODE.fullmatch(str(exc)) else "relay_coordinator_identity_unavailable"
+        sys.stdout.write(json.dumps({"error": code, "content_included": False}) + "\n")
+        sys.stderr.write(f"{exc}\n")
+        return EXIT_REFUSED
+    request = {key: value for key, value in fields.items() if value is not None}
+    request.update(verb=verb, task=resolved_task, nonce=resolved_nonce)
+    try:
+        parse_request(json.dumps(request, separators=(",", ":"), sort_keys=True))
+    except Refused as exc:
+        return _refusal(exc.code, **exc.details)
+    return forward(alias, request, body)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

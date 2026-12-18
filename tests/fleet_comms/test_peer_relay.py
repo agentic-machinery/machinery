@@ -711,3 +711,823 @@ def test_relayed_review_dispatch_returns_typed_exception_refusal_only(
     assert json.loads(raw_out) == expected
     for forbidden in ("/home/", "claude:b", "claude:a", "account b", "account-b", ".secret", "deadbeef1234"):
         assert forbidden not in raw_out
+
+
+COORD_TASK = "turn-2960-coord"
+COORD_NONCE = "c" * 32
+COORD_STREAM = "epic:11254"
+COORD_SLOT = "claude-infra"
+CHILD_NONCE = "d" * 32
+
+
+def _dir_snapshot(root: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def _write_coordinator(tasks_fn, *, task_id=COORD_TASK, nonce=COORD_NONCE, status="running", server=PEER, **fields):
+    base = {
+        "run_nonce": nonce,
+        "agent": "claude",
+        "model": "claude-opus-5-5",
+        "mode": "workspace-write",
+        "orchestrator": {"stream": COORD_STREAM},
+        "started_at": "2026-12-18T10:00:00+00:00",
+        "repository": "agentic-machinery/machinery",
+        "repo": "machinery",
+    }
+    base.update(fields)
+    if base.get("orchestrator") is None:
+        base.pop("orchestrator", None)
+    return tasks_fn(task_id, status=status, server=server, **base)
+
+
+def _coordinator_requests():
+    return [
+        (
+            "turn-dispatch",
+            {
+                "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
+                "idempotency_key": "k-auth", "agent": "claude", "model": "claude-sonnet-5-5",
+                "mode": "read-only",
+            },
+            b"Do bounded recon",
+        ),
+        ("turn-wait", {"verb": "turn-wait", "task": COORD_TASK, "nonce": COORD_NONCE, "child_task": "child-1", "timeout": 1}, b""),
+        ("turn-status", {"verb": "turn-status", "task": COORD_TASK, "nonce": COORD_NONCE, "child_task": "child-1"}, b""),
+        ("turn-cancel", {"verb": "turn-cancel", "task": COORD_TASK, "nonce": COORD_NONCE, "child_task": "child-1"}, b""),
+        (
+            "stage-result",
+            {
+                "verb": "stage-result", "task": COORD_TASK, "nonce": COORD_NONCE,
+                "child_task": "child-1", "child_nonce": CHILD_NONCE, "target_task": "child-2",
+            },
+            b"",
+        ),
+        ("turn-context", {"verb": "turn-context", "task": COORD_TASK, "nonce": COORD_NONCE, "context_tokens": 120_000}, b""),
+        (
+            "handoff-receipt",
+            {
+                "verb": "handoff-receipt", "task": COORD_TASK, "nonce": COORD_NONCE,
+                "stream": COORD_STREAM, "handoff_ref": "C-4711", "outcome": "handoff",
+            },
+            b"",
+        ),
+        ("driver-state-show", {"verb": "driver-state-show", "task": COORD_TASK, "nonce": COORD_NONCE, "item_id": "C-0001"}, b""),
+        ("driver-state-note", {"verb": "driver-state-note", "task": COORD_TASK, "nonce": COORD_NONCE, "item_id": "C-0001"}, b"note"),
+        ("seat-receive", {"verb": "seat-receive", "task": COORD_TASK, "nonce": COORD_NONCE}, b""),
+        (
+            "seat-ack",
+            {
+                "verb": "seat-ack", "task": COORD_TASK, "nonce": COORD_NONCE,
+                "delivery_id": "authority-delivery_" + "0" * 32, "fence_token": 1,
+            },
+            b"",
+        ),
+    ]
+
+
+@pytest.mark.parametrize("case", [
+    "wrong_nonce", "wrong_server", "not_placed", "non_coordinator",
+    "malformed_orchestrator", "settling", "terminal_done", "terminal_failed",
+])
+@pytest.mark.parametrize(("verb", "req_template", "body"), _coordinator_requests(), ids=lambda x: x if isinstance(x, str) else "")
+def test_coordinator_relay_refuses_unauthorized_callers_with_zero_writes(
+    plane, tasks, tmp_path, case, verb, req_template, body,
+):
+    """Defect class: a peer caller with wrong run nonce, wrong server, non-coordinator task, or
+    settling/terminal coordinator task reaches a coordinator relay verb or leaves lock/state writes."""
+    if case == "wrong_nonce":
+        _write_coordinator(tasks)
+    elif case == "wrong_server":
+        _write_coordinator(tasks, server="other-peer")
+    elif case == "not_placed":
+        _write_coordinator(tasks, server=None)
+    elif case == "non_coordinator":
+        _write_coordinator(tasks, orchestrator=None)
+    elif case == "malformed_orchestrator":
+        _write_coordinator(tasks, orchestrator={"stream": "not-a-stream"})
+    elif case == "settling":
+        _write_coordinator(tasks, settling_at="2026-12-18T12:00:00+00:00")
+    elif case == "terminal_done":
+        _write_coordinator(tasks, status="done")
+    elif case == "terminal_failed":
+        _write_coordinator(tasks, status="failed")
+
+    req = dict(req_template)
+    if case == "wrong_nonce":
+        req["nonce"] = "f" * 32
+
+    tasks_root = tmp_path / "tasks"
+    before = _dir_snapshot(tasks_root)
+    code, out, _ = serve(json.dumps(req), body)
+    assert code == EXIT_ERROR
+    payload = json.loads(out)
+    assert payload["content_included"] is False
+    expected_code = {
+        "wrong_nonce": "relay_coordinator_nonce_mismatch",
+        "non_coordinator": "relay_coordinator_not_authorized",
+        "malformed_orchestrator": "relay_coordinator_not_authorized",
+    }.get(case, "relay_task_not_placed_here")
+    assert payload["error"] == expected_code
+    assert _dir_snapshot(tasks_root) == before
+
+
+@pytest.mark.parametrize("ownership_case", [
+    "other_parent_task", "other_parent_nonce", "missing_parent_nonce", "unknown_child",
+])
+@pytest.mark.parametrize("verb", ["turn-wait", "turn-status", "turn-cancel", "stage-result"])
+def test_coordinator_relay_refuses_cross_turn_child_access_with_zero_writes(
+    tasks, tmp_path, ownership_case, verb,
+):
+    """Defect class: a coordinator inspects, waits on, cancels, or stages a child belonging to another
+    turn or an earlier run nonce, or creates lock/state artifacts during refusal."""
+    _write_coordinator(tasks)
+    tasks(
+        "own-target",
+        status="running",
+        server=None,
+        run_nonce="e" * 32,
+        parent_task_id=COORD_TASK,
+        parent_run_nonce=COORD_NONCE,
+    )
+    if ownership_case != "unknown_child":
+        parent_fields: dict[str, object] = {}
+        if ownership_case == "other_parent_task":
+            parent_fields = {"parent_task_id": "turn-other", "parent_run_nonce": COORD_NONCE}
+        elif ownership_case == "other_parent_nonce":
+            parent_fields = {"parent_task_id": COORD_TASK, "parent_run_nonce": "9" * 32}
+        elif ownership_case == "missing_parent_nonce":
+            parent_fields = {"parent_task_id": COORD_TASK}
+        tasks("foreign-child", status="running", server=None, run_nonce=CHILD_NONCE, **parent_fields)
+
+    req: dict[str, object] = {
+        "verb": verb,
+        "task": COORD_TASK,
+        "nonce": COORD_NONCE,
+        "child_task": "foreign-child",
+    }
+    if verb == "stage-result":
+        req["child_nonce"] = CHILD_NONCE
+        req["target_task"] = "own-target"
+    elif verb == "turn-wait":
+        req["timeout"] = 1
+
+    tasks_root = tmp_path / "tasks"
+    before = _dir_snapshot(tasks_root)
+    code, out, _ = serve(json.dumps(req))
+    assert (code, json.loads(out)) == (EXIT_ERROR, {"error": "relay_child_not_owned", "content_included": False})
+    assert _dir_snapshot(tasks_root) == before
+
+    # Also verify stage-result refuses a foreign target even when the source child is owned.
+    if verb == "stage-result" and ownership_case == "other_parent_task":
+        tasks(
+            "own-source",
+            status="done",
+            server=None,
+            run_nonce="b" * 32,
+            parent_task_id=COORD_TASK,
+            parent_run_nonce=COORD_NONCE,
+        )
+        before_target = _dir_snapshot(tasks_root)
+        code2, out2, _ = serve(json.dumps({
+            "verb": "stage-result", "task": COORD_TASK, "nonce": COORD_NONCE,
+            "child_task": "own-source", "child_nonce": "b" * 32, "target_task": "foreign-child",
+        }))
+        assert (code2, json.loads(out2)) == (EXIT_ERROR, {"error": "relay_child_not_owned", "content_included": False})
+        assert _dir_snapshot(tasks_root) == before_target
+
+
+def test_coordinator_turn_dispatch_idempotent_across_ssh_drops_and_lock_free(tasks, tmp_path, monkeypatch):
+    """Defect class: retrying turn-dispatch after a dropped SSH connection launches a duplicate child,
+    holds the parent task-state lock across the child dispatch call, or fails replay at the child cap."""
+    import fcntl
+
+    from lu_machinery.dispatcher import cli as dispatcher_cli
+    from lu_machinery.dispatcher import store
+    from lu_machinery.orchestration import dispatch_admission
+
+    _write_coordinator(tasks)
+    monkeypatch.setattr(
+        dispatch_admission, "load_thresholds",
+        lambda: SimpleNamespace(max_children_per_turn=7),
+    )
+    parent_lock = store.record_path(COORD_TASK).with_suffix(".json.lock")
+    lock_states: list[str] = []
+    launches: list[tuple[str, str]] = []
+    drop_after_create = {"enabled": False}
+
+    def fake_dispatch_main(argv, *, initialize_process=False, refusal_out=None):
+        assert initialize_process is True
+        # Parent task-state lock MUST be free across the child dispatch call.
+        with open(parent_lock, "a+") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock_states.append("held")
+            else:
+                lock_states.append("free")
+                fcntl.flock(handle, fcntl.LOCK_UN)
+        child_id = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--task-id="))
+        child_nonce = f"{len(launches) + 1:032x}"
+        launches.append((child_id, child_nonce))
+        # Simulate main creating the child task record on disk.
+        tasks(
+            child_id,
+            status="running",
+            server=None,
+            run_nonce=child_nonce,
+            parent_task_id=COORD_TASK,
+            parent_run_nonce=COORD_NONCE,
+        )
+        if drop_after_create["enabled"]:
+            # Simulate an abrupt drop after the child record landed on disk, before reply/commit.
+            return 1
+        print(child_id)
+        print(child_nonce)
+        return 0
+
+    monkeypatch.setattr(dispatcher_cli, "main", fake_dispatch_main)
+
+    req1 = {
+        "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
+        "idempotency_key": "k-drop-after-commit", "agent": "claude",
+        "model": "claude-sonnet-5-5", "mode": "read-only",
+    }
+    # First call succeeds (peer misses reply due to SSH drop).
+    code1, out1, _ = serve(json.dumps(req1), b"Research task 1")
+    first = json.loads(out1)
+    assert code1 == EXIT_OK and first["replayed"] is False
+    assert lock_states == ["free"]
+    assert len(launches) == 1
+
+    # Retry with the same idempotency key returns the exact same child handle with zero new launch.
+    code2, out2, _ = serve(json.dumps(req1), b"Research task 1")
+    second = json.loads(out2)
+    assert code2 == EXIT_OK
+    assert (second["task_id"], second["run_nonce"], second["replayed"]) == (first["task_id"], first["run_nonce"], True)
+    assert len(launches) == 1
+
+    # Retry with the same key but different prompt refuses cleanly without launching.
+    code_conflict, out_conflict, _ = serve(json.dumps(req1), b"Different prompt")
+    assert (code_conflict, json.loads(out_conflict)) == (
+        EXIT_ERROR, {"error": "relay_idempotency_conflict", "content_included": False},
+    )
+    assert len(launches) == 1
+
+    # Scenario B: drop right after child record lands on disk (pending entry left on disk),
+    # then peer retries with same key -> reconciles on-disk child with only 1 child created.
+    req2 = {**req1, "idempotency_key": "k-drop-mid-launch"}
+    drop_after_create["enabled"] = True
+    code3, out3, _ = serve(json.dumps(req2), b"Research task 2")
+    third = json.loads(out3)
+    assert code3 == EXIT_OK and third["task_id"] == launches[1][0] and third["run_nonce"] == launches[1][1]
+    assert len(launches) == 2
+
+    # Retry again returns the same handle as replayed=True.
+    code4, out4, _ = serve(json.dumps(req2), b"Research task 2")
+    fourth = json.loads(out4)
+    assert code4 == EXIT_OK and fourth["replayed"] is True
+    assert (fourth["task_id"], fourth["run_nonce"]) == (third["task_id"], third["run_nonce"])
+    assert len(launches) == 2
+
+    # Even when at the configured child cap (7/7), replaying an existing key still succeeds.
+    for idx in range(5):
+        tasks(
+            f"live-sibling-{idx}", status="running", server=None,
+            run_nonce=f"{idx + 10:032x}", parent_task_id=COORD_TASK, parent_run_nonce=COORD_NONCE,
+        )
+    code5, out5, _ = serve(json.dumps(req1), b"Research task 1")
+    fifth = json.loads(out5)
+    assert code5 == EXIT_OK and fifth["replayed"] is True and fifth["task_id"] == first["task_id"]
+    assert len(launches) == 2
+
+
+@pytest.mark.parametrize(("mutation", "expected_error"), [
+    ({"force_admission": "override"}, "relay_request_invalid"),
+    ({"mode": "orchestrator"}, "relay_dispatch_mode_forbidden"),
+    ({"mode": "coordinator"}, "relay_dispatch_mode_forbidden"),
+    ({"mode": "danger"}, "relay_dispatch_mode_forbidden"),
+    ({"stream": "epic:999"}, "relay_request_invalid"),
+    ({"cwd": "/home/ops/machinery"}, "relay_request_invalid"),
+    ({"worktree": "/tmp/evil-wt"}, "relay_request_invalid"),
+    ({"prompt_file": "/etc/passwd"}, "relay_request_invalid"),
+    ({"input": ["/etc/passwd"]}, "relay_request_invalid"),
+    ({"env": {"DISPATCH_MAX_CHILDREN_PER_TURN": "99"}}, "relay_request_invalid"),
+    ({"initiator": "claude-cto"}, "relay_request_invalid"),
+    ({"owned_path": ["/etc/passwd"]}, "relay_dispatch_path_forbidden"),
+    ({"owned_path": ["../secret.py"]}, "relay_dispatch_path_forbidden"),
+    ({"task_card": "/etc/passwd"}, "relay_dispatch_path_forbidden"),
+    ({"repo": "/tmp/evil-repo"}, "relay_dispatch_path_forbidden"),
+    ({"base": "--force-admission"}, "relay_dispatch_path_forbidden"),
+])
+def test_coordinator_turn_dispatch_forbids_unsafe_args(tasks, tmp_path, mutation, expected_error):
+    """Defect class: relayed turn-dispatch admits admission bypasses, nested orchestrators, raw host
+    paths, or environment overrides."""
+    _write_coordinator(tasks)
+    req = {
+        "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
+        "idempotency_key": "k-unsafe", "agent": "claude",
+        "model": "claude-sonnet-5-5", "mode": "read-only",
+        **mutation,
+    }
+    tasks_root = tmp_path / "tasks"
+    before = _dir_snapshot(tasks_root)
+    code, out, _ = serve(json.dumps(req), b"prompt")
+    assert (code, json.loads(out)) == (EXIT_ERROR, {"error": expected_error, "content_included": False})
+    assert _dir_snapshot(tasks_root) == before
+
+
+def test_coordinator_turn_dispatch_enforces_configured_max_children_per_turn(tasks, tmp_path, monkeypatch):
+    """Defect class: turn-dispatch hardcodes child cap 4 instead of reading
+    load_thresholds().max_children_per_turn (7 per C-12049), or allows dispatches past the cap."""
+    from lu_machinery.dispatcher import cli as dispatcher_cli
+    from lu_machinery.orchestration import dispatch_admission
+
+    _write_coordinator(tasks)
+    cap_box = {"cap": 7}
+    monkeypatch.setattr(
+        dispatch_admission, "load_thresholds",
+        lambda: SimpleNamespace(max_children_per_turn=cap_box["cap"]),
+    )
+    launched = 0
+
+    def fake_dispatch_main(argv, *, initialize_process=False, refusal_out=None):
+        nonlocal launched
+        launched += 1
+        child_id = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--task-id="))
+        child_nonce = f"{launched:032x}"
+        tasks(
+            child_id, status="running", server=None, run_nonce=child_nonce,
+            parent_task_id=COORD_TASK, parent_run_nonce=COORD_NONCE,
+        )
+        print(child_id)
+        print(child_nonce)
+        return 0
+
+    monkeypatch.setattr(dispatcher_cli, "main", fake_dispatch_main)
+
+    # Seed 4 live children (old hardcoded limit); children 5, 6, 7 MUST still succeed under cap=7.
+    for idx in range(4):
+        tasks(
+            f"seeded-{idx}", status="running", server=None, run_nonce=f"{idx + 100:032x}",
+            parent_task_id=COORD_TASK, parent_run_nonce=COORD_NONCE,
+        )
+    for idx in range(5, 8):
+        req = {
+            "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
+            "idempotency_key": f"k-child-{idx}", "agent": "claude",
+            "model": "claude-sonnet-5-5", "mode": "read-only",
+        }
+        code, out, _ = serve(json.dumps(req), f"brief {idx}".encode())
+        assert code == EXIT_OK, out
+    assert launched == 3  # children 5, 6, 7 launched cleanly
+
+    # 8th child exceeds load_thresholds().max_children_per_turn == 7 and is refused cleanly.
+    tasks_root = tmp_path / "tasks"
+    before = _dir_snapshot(tasks_root)
+    req8 = {
+        "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
+        "idempotency_key": "k-child-8", "agent": "claude",
+        "model": "claude-sonnet-5-5", "mode": "read-only",
+    }
+    code8, out8, _ = serve(json.dumps(req8), b"brief 8")
+    assert (code8, json.loads(out8)) == (EXIT_ERROR, {"error": "turn_child_cap", "content_included": False})
+    assert launched == 3
+    assert _dir_snapshot(tasks_root) == before
+
+
+def test_coordinator_turn_wait_rejects_timeouts_above_15_seconds(tasks, ssh, tmp_path, monkeypatch, capsys):
+    """Defect class: turn-wait accepts timeouts above 15 seconds, risking SSH timeouts or parent lock holds."""
+    from lu_machinery.dispatcher import worker
+
+    _write_coordinator(tasks)
+    tasks(
+        "own-child", status="running", server=None, run_nonce=CHILD_NONCE,
+        parent_task_id=COORD_TASK, parent_run_nonce=COORD_NONCE,
+        worktree_path="/main/secret/worktree",
+    )
+    tasks_root = tmp_path / "tasks"
+    before = _dir_snapshot(tasks_root)
+    for bad_timeout, expected in (
+        (15.1, "relay_wait_timeout_exceeded"),
+        (16, "relay_wait_timeout_exceeded"),
+        (300, "relay_wait_timeout_exceeded"),
+        (-1, "relay_request_invalid"),
+        (True, "relay_request_invalid"),
+    ):
+        code, out, _ = serve(json.dumps({
+            "verb": "turn-wait", "task": COORD_TASK, "nonce": COORD_NONCE,
+            "child_task": "own-child", "child_nonce": CHILD_NONCE, "timeout": bad_timeout,
+        }))
+        assert (code, json.loads(out)) == (EXIT_ERROR, {"error": expected, "content_included": False})
+    assert _dir_snapshot(tasks_root) == before
+
+    # CLI also rejects --timeout > 15 before touching SSH.
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", COORD_TASK)
+    monkeypatch.setenv("LU_INBOX_WORKER", f"{COORD_TASK}-{COORD_NONCE}")
+    with pytest.raises(SystemExit) as exc:
+        main(["coordinator-relay", "turn-wait", "own-child", "--run-nonce", CHILD_NONCE, "--timeout", "16"])
+    assert exc.value.code == 2
+    assert ssh == []
+
+    # Timeout == 0 is a bounded immediate probe (never worker.wait(..., timeout=0) unlimited wait).
+    monkeypatch.setattr(worker, "_observe", lambda rec: dict(rec))
+    monkeypatch.setattr(worker, "wait", lambda *a, **k: pytest.fail("timeout=0 active probe must not call worker.wait"))
+    rc0 = main(["coordinator-relay", "turn-wait", "own-child", "--run-nonce", CHILD_NONCE, "--timeout", "0"])
+    assert rc0 == 124
+    probe_reply = json.loads(capsys.readouterr().out)
+    assert (probe_reply["task_id"], probe_reply["status"]) == ("own-child", "running")
+    assert "worktree_path" not in probe_reply
+
+    # Timeout == 15 is accepted and returns a path-free summary.
+    monkeypatch.setattr(
+        worker, "wait",
+        lambda tid, nonce, timeout=0, poll_interval=1, reply=False: (
+            {
+                "task_id": tid, "run_nonce": nonce, "status": "running",
+                "worktree_path": "/main/secret/worktree", "prompt_file": "/main/secret/prompt",
+            },
+            124,
+        ),
+    )
+    rc = main(["coordinator-relay", "turn-wait", "own-child", "--run-nonce", CHILD_NONCE, "--timeout", "15"])
+    assert rc == 124
+    reply = json.loads(capsys.readouterr().out)
+    assert (reply["task_id"], reply["status"]) == ("own-child", "running")
+    assert "worktree_path" not in reply and "prompt_file" not in reply
+
+
+def test_coordinator_turn_context_and_handoff_receipt_flow(tasks, ssh, tmp_path, monkeypatch, capsys):
+    """Defect class: peer-reported context tokens (including explicit unknown) fail to drive main's
+    coordinator_handoff decision or handoff-receipt persistence."""
+    from lu_machinery.dispatcher import environment, store
+    from lu_machinery.orchestration import coordinator_handoff
+
+    _write_coordinator(tasks)
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", COORD_TASK)
+    monkeypatch.setenv("LU_INBOX_WORKER", f"{COORD_TASK}-{COORD_NONCE}")
+
+    # 1. Explicit unknown -> continue, no handoff request artifact.
+    assert main([
+        "coordinator-relay", "turn-context", "--unknown", "--reason", "transcript_unavailable",
+    ]) == EXIT_OK
+    unknown_out = json.loads(capsys.readouterr().out)
+    assert (unknown_out["action"], unknown_out["context"], unknown_out["reason"]) == (
+        "continue", "unknown", "transcript_unavailable",
+    )
+    assert not coordinator_handoff.request_path(COORD_TASK, COORD_NONCE).exists()
+
+    # 2. Below boundary -> continue, no handoff request artifact.
+    assert main(["coordinator-relay", "turn-context", "--tokens", "150000"]) == EXIT_OK
+    below_out = json.loads(capsys.readouterr().out)
+    assert (below_out["action"], below_out["context"], below_out["context_tokens"]) == (
+        "continue", "below_boundary", 150_000,
+    )
+    assert not coordinator_handoff.request_path(COORD_TASK, COORD_NONCE).exists()
+
+    # 3. Crossing -> publishes one handoff request on main; repeat returns duplicate=True.
+    assert main(["coordinator-relay", "turn-context", "--tokens", "200000"]) == EXIT_OK
+    crossed_out = json.loads(capsys.readouterr().out)
+    assert (crossed_out["action"], crossed_out["duplicate"], crossed_out["request"]["context_tokens"]) == (
+        "handoff", False, 200_000,
+    )
+    assert main(["coordinator-relay", "turn-context", "--tokens", "225000"]) == EXIT_OK
+    repeat_out = json.loads(capsys.readouterr().out)
+    assert (repeat_out["action"], repeat_out["duplicate"], repeat_out["request"]) == (
+        "handoff", True, crossed_out["request"],
+    )
+
+    # 4. Handoff receipt verifies the driver-state note and persists on main's task record.
+    fake_cli = tmp_path / "lu-driver-state"
+    fake_cli.write_text(
+        "#!/bin/sh\n"
+        'printf \'{"id":"C-4711","alias":null,"kind":"handoff_note","status":"open",'
+        '"lane":"infra","created_utc":"2026-12-18T11:00:00Z"}\\n\'\n',
+        encoding="utf-8",
+    )
+    fake_cli.chmod(0o700)
+    monkeypatch.setenv(store.DRIVER_STATE_CLI_ENV, str(fake_cli))
+    monkeypatch.setattr(environment, "stream_lane", lambda _stream: "infra")
+
+    assert main([
+        "coordinator-relay", "handoff-receipt", "--stream", COORD_STREAM,
+        "--handoff-ref", "C-4711", "--outcome", "handoff",
+    ]) == EXIT_OK
+    receipt = json.loads(capsys.readouterr().out)
+    assert (receipt["task_id"], receipt["run_nonce"], receipt["handoff_ref"], receipt["outcome"]) == (
+        COORD_TASK, COORD_NONCE, "C-4711", "handoff",
+    )
+    stored = store.read(COORD_TASK, COORD_NONCE)
+    assert stored is not None and stored[store.HANDOFF_RECEIPT_KEY] == receipt
+
+    # Conflicting receipt is refused cleanly; subsequent turn-context sees handoff_receipt_recorded.
+    assert main([
+        "coordinator-relay", "handoff-receipt", "--stream", COORD_STREAM,
+        "--handoff-ref", "C-9999", "--outcome", "done",
+    ]) == EXIT_ERROR
+    assert json.loads(capsys.readouterr().out)["error"] == "handoff_receipt_conflict"
+    assert main(["coordinator-relay", "turn-context", "--tokens", "250000"]) == EXIT_OK
+    after_receipt = json.loads(capsys.readouterr().out)
+    assert (after_receipt["action"], after_receipt["reason"]) == ("none", "handoff_receipt_recorded")
+
+
+def test_coordinator_status_cancel_stage_result_and_driver_state_cli(tasks, ssh, tmp_path, monkeypatch, capsys):
+    """Defect class: coordinator status/cancel/stage-result leak host paths, fail on own children,
+    or driver-state note/show permits host-path or flag injection."""
+    import hashlib
+
+    from lu_machinery.dispatcher import store, worker
+
+    _write_coordinator(tasks)
+    result_bytes = b"sealed child report\n"
+    result_sha = hashlib.sha256(result_bytes).hexdigest()
+    tasks_root = tmp_path / "tasks"
+    result_file = tasks_root / "own-done.result"
+    result_file.write_bytes(result_bytes)
+    tasks(
+        "own-done",
+        status="done",
+        server=None,
+        run_nonce=CHILD_NONCE,
+        parent_task_id=COORD_TASK,
+        parent_run_nonce=COORD_NONCE,
+        finished_at="2026-12-18T11:30:00+00:00",
+        result_sha256=result_sha,
+        result_file=str(result_file),
+        repository="agentic-machinery/machinery",
+        repo="machinery",
+        worktree_path="/main/secret/worktree",
+    )
+    tasks(
+        "own-live",
+        status="running",
+        server=None,
+        run_nonce="e" * 32,
+        agent="claude",
+        mode="workspace-write",
+        parent_task_id=COORD_TASK,
+        parent_run_nonce=COORD_NONCE,
+        repository="agentic-machinery/machinery",
+        repo="machinery",
+    )
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", COORD_TASK)
+    monkeypatch.setenv("LU_INBOX_WORKER", f"{COORD_TASK}-{COORD_NONCE}")
+
+    # turn-status
+    monkeypatch.setattr(worker, "_observe", lambda rec: dict(rec))
+    assert main(["coordinator-relay", "turn-status", "own-done", "--run-nonce", CHILD_NONCE]) == EXIT_OK
+    status_out = json.loads(capsys.readouterr().out)
+    assert (status_out["task_id"], status_out["status"], status_out["result_sha256"]) == ("own-done", "done", result_sha)
+    assert "worktree_path" not in status_out and "result_file" not in status_out
+
+    # stage-result (own finished child -> own running local child; path-free receipt)
+    assert main([
+        "coordinator-relay", "stage-result", "own-done", "--run-nonce", CHILD_NONCE, "--to", "own-live",
+    ]) == EXIT_OK
+    stage_out = json.loads(capsys.readouterr().out)
+    assert (stage_out["status"], stage_out["source_task_id"], stage_out["target_task_id"], stage_out["sha256"]) == (
+        "staged", "own-done", "own-live", result_sha,
+    )
+    assert "path" not in stage_out
+    staged = tasks_root / "own-live.inputs" / f"own-done.{CHILD_NONCE}.result"
+    assert staged.read_bytes() == result_bytes and (staged.stat().st_mode & 0o777) == 0o400
+
+    # turn-cancel (own running child)
+    cancelled_calls = []
+    monkeypatch.setattr(
+        worker, "cancel",
+        lambda tid, nonce=None: (cancelled_calls.append((tid, nonce)) or {"task_id": tid, "run_nonce": nonce, "status": "cancelled"}),
+    )
+    assert main(["coordinator-relay", "turn-cancel", "own-live", "--run-nonce", "e" * 32]) == EXIT_OK
+    cancel_out = json.loads(capsys.readouterr().out)
+    assert cancel_out["status"] == "cancelled"
+    assert cancelled_calls == [("own-live", "e" * 32)]
+
+    # driver-state show & note bounded to main's CLI with actor binding; path/flag injection refused.
+    invocations_log = tmp_path / "ds-argv.log"
+    fake_cli = tmp_path / "lu-driver-state"
+    fake_cli.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {str(invocations_log)!r}\n"
+        'if [ "$1" = "show" ]; then printf \'{"id":"C-0001","status":"open"}\\n\'; else printf \'C-0001\\n\'; fi\n',
+        encoding="utf-8",
+    )
+    fake_cli.chmod(0o700)
+    monkeypatch.setenv(store.DRIVER_STATE_CLI_ENV, str(fake_cli))
+
+    assert main(["coordinator-relay", "driver-state", "show", "C-0001"]) == EXIT_OK
+    assert json.loads(capsys.readouterr().out)["id"] == "C-0001"
+    assert main(["coordinator-relay", "driver-state", "note", "C-0001", "Progress checkpoint"]) == EXIT_OK
+    assert capsys.readouterr().out.strip() == "C-0001"
+    logged = invocations_log.read_text(encoding="utf-8").splitlines()
+    assert logged == [
+        f"show --actor={COORD_TASK}-{COORD_NONCE} -- C-0001",
+        f"note --actor={COORD_TASK}-{COORD_NONCE} -- C-0001 Progress checkpoint",
+    ]
+    for bad_id in ("../etc/passwd", "/etc/passwd", "--tasks-dir=/tmp"):
+        code_bad, out_bad, _ = serve(json.dumps({
+            "verb": "driver-state-show", "task": COORD_TASK, "nonce": COORD_NONCE, "item_id": bad_id,
+        }))
+        assert (code_bad, json.loads(out_bad)) == (EXIT_ERROR, {"error": "relay_request_invalid", "content_included": False})
+    assert len(invocations_log.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_coordinator_seat_inbox_receive_and_ack_bound_to_own_identity(plane, tasks, ssh, monkeypatch, capsys):
+    """Defect class: a placed coordinator cannot drain/ack its own seat inbox, or can drain/ack
+    another seat's deliveries (such as claude-cto)."""
+    from lu_machinery.dispatcher import environment
+
+    _write_coordinator(tasks)
+    monkeypatch.setattr(
+        environment, "orchestrator_identity",
+        lambda stream, *, agent, model=None, already_admitted=False: environment.OrchestratorIdentity(
+            stream=stream, lane="infra", session_epic="infra", slot=COORD_SLOT,
+        ),
+    )
+    with AuthorityService(root=plane) as service:
+        service.create_channel("epics")
+        service.create_channel("cto")
+        own_msg = service.publish_message(
+            sender="claude-cto", body="wake: check PR", channel="epics",
+            recipients=(COORD_SLOT,), idempotency_key="seat-wake-1",
+        )
+        foreign_msg = service.publish_message(
+            sender="codex", body="cto only", channel="cto",
+            recipients=("claude-cto",), idempotency_key="foreign-cto-1",
+        )
+
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", COORD_TASK)
+    monkeypatch.setenv("LU_INBOX_WORKER", f"{COORD_TASK}-{COORD_NONCE}")
+    worker_id = f"{COORD_TASK}-{COORD_NONCE}"
+
+    # Receive and ack own seat mail via standard `deliveries receive`/`ack` CLI forwarding.
+    assert main(["deliveries", "receive", "--recipient", COORD_SLOT, "--worker-id", worker_id]) == EXIT_OK
+    delivery = json.loads(capsys.readouterr().out)["delivery"]
+    assert (delivery["body"], delivery["recipient"], delivery["lease_owner"], delivery["message_id"]) == (
+        "wake: check PR", COORD_SLOT, worker_id, own_msg.message_id,
+    )
+    assert main([
+        "deliveries", "ack", delivery["delivery_id"],
+        "--worker-id", worker_id, "--fence-token", str(delivery["fence_token"]),
+    ]) == EXIT_OK
+    assert json.loads(capsys.readouterr().out)["state"] == "acknowledged"
+
+    # Cross-seat receive and foreign delivery ack are refused with zero state changes.
+    assert main(["deliveries", "receive", "--recipient", "claude-cto", "--worker-id", worker_id]) == EXIT_ERROR
+    assert json.loads(capsys.readouterr().out) == {"error": "relay_recipient_refused", "content_included": False}
+    assert main([
+        "deliveries", "ack", foreign_msg.delivery_ids[0], "--worker-id", worker_id, "--fence-token", "1",
+    ]) == EXIT_ERROR
+    assert json.loads(capsys.readouterr().out) == {"error": "relay_delivery_not_owned", "content_included": False}
+    with AuthorityService(root=plane) as service:
+        assert service.get_delivery(foreign_msg.delivery_ids[0]).state == "queued"
+
+    # Also works via explicit coordinator-relay seat-receive (empty inbox returns delivery=None).
+    assert main(["coordinator-relay", "seat-receive"]) == EXIT_OK
+    assert json.loads(capsys.readouterr().out) == {"content_included": False, "delivery": None}
+
+
+def test_coordinator_turn_dispatch_does_not_promote_admission_hold_or_setup_refusal(tasks, tmp_path, monkeypatch):
+    """Defect class (F1): turn-dispatch promotes a temporary pid-less admission hold or a never-started
+    setup refusal record into a durable dispatched child handle, returning exit 0 for a child that
+    never started and wedging the idempotency key."""
+    from lu_machinery.dispatcher import cli as dispatcher_cli
+    from lu_machinery.dispatcher import store
+    from lu_machinery.orchestration import dispatch_admission
+
+    _write_coordinator(tasks)
+    monkeypatch.setattr(
+        dispatch_admission, "load_thresholds",
+        lambda: SimpleNamespace(max_children_per_turn=7),
+    )
+    tasks_root = tmp_path / "tasks"
+    req_hold = {
+        "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
+        "idempotency_key": "k-hold-race", "agent": "claude",
+        "model": "claude-sonnet-5-5", "mode": "read-only",
+    }
+    retry_results: list[tuple[int, dict]] = []
+    phase = {"mode": "hold_then_discard"}
+
+    def fake_dispatch_main(argv, *, initialize_process=False, refusal_out=None):
+        child_id = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--task-id="))
+        child_path = tasks_root / f"{child_id}.json"
+        if phase["mode"] == "hold_then_discard":
+            hold_nonce = "a" * 32
+            hold = {
+                "schema_version": 2, "task_id": child_id, "run_nonce": hold_nonce,
+                "status": "spawning", "pid": None,
+                "parent_task_id": COORD_TASK, "parent_run_nonce": COORD_NONCE,
+                "admission_hold": {"run_nonce": hold_nonce, "admitted_at": "2026-12-18T12:00:00+00:00"},
+            }
+            child_path.write_text(json.dumps(hold), encoding="utf-8")
+            # Overlapping retry while the admission hold is live MUST stay in_progress, never dispatched.
+            r_code, r_out, _ = serve(json.dumps(req_hold), b"brief")
+            retry_results.append((r_code, json.loads(r_out)))
+            # Setup fails and _discard_unused_hold removes the hold record.
+            child_path.unlink()
+            if refusal_out is not None:
+                refusal_out.append(dispatcher_cli.DispatchRefusal("worker_launch_refused"))
+            return 1
+        if phase["mode"] == "never_started_refusal":
+            refusal_nonce = "b" * 32
+            refusal_record = {
+                "schema_version": 2, "task_id": child_id, "requested_task_id": child_id,
+                "run_nonce": refusal_nonce, "status": "failed", "pid": None,
+                "never_started_reason": "setup_refusal",
+                "parent_task_id": COORD_TASK, "parent_run_nonce": COORD_NONCE,
+            }
+            child_path.write_text(json.dumps(refusal_record), encoding="utf-8")
+            if refusal_out is not None:
+                refusal_out.append(dispatcher_cli.DispatchRefusal("worker_launch_refused"))
+            return 2
+        real_nonce = "e" * 32
+        tasks(
+            child_id, status="running", server=None, run_nonce=real_nonce,
+            parent_task_id=COORD_TASK, parent_run_nonce=COORD_NONCE,
+        )
+        print(child_id)
+        print(real_nonce)
+        return 0
+
+    monkeypatch.setattr(dispatcher_cli, "main", fake_dispatch_main)
+
+    # Case A: overlapping retry during hold -> in_progress; original fails -> typed refusal; key stays free.
+    code_a, out_a, _ = serve(json.dumps(req_hold), b"brief")
+    assert retry_results == [
+        (EXIT_ERROR, {"error": "relay_dispatch_in_progress", "retry_after_s": 2, "content_included": False}),
+    ]
+    assert (code_a, json.loads(out_a)) == (EXIT_ERROR, {"error": "worker_launch_refused", "content_included": False})
+    # A clean retry with the same key now launches and succeeds.
+    phase["mode"] = "succeed"
+    code_ok, out_ok, _ = serve(json.dumps(req_hold), b"brief")
+    assert code_ok == EXIT_OK and json.loads(out_ok)["run_nonce"] == "e" * 32
+
+    # Case B: setup refusal leaves terminal failed never_started_reason record -> never promoted to dispatched.
+    phase["mode"] = "never_started_refusal"
+    req_ref = {**req_hold, "idempotency_key": "k-never-started"}
+    code_b, out_b, _ = serve(json.dumps(req_ref), b"brief")
+    assert (code_b, json.loads(out_b)) == (EXIT_ERROR, {"error": "worker_launch_refused", "content_included": False})
+    ledger_path = tasks_root / f"{COORD_TASK}.artifacts" / f"coordinator-dispatches-{COORD_NONCE}.json"
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert "k-never-started" not in ledger["entries"]
+    assert store.count_pending_relayed_dispatches(COORD_TASK, COORD_NONCE) == 0
+
+
+def test_coordinator_child_summary_strips_host_paths_from_error_and_reason_fields(tasks, monkeypatch):
+    """Defect class (F2): turn-status, turn-wait, and turn-cancel leak main's absolute host paths
+    through free-text child error or disposition reason fields."""
+    from lu_machinery.dispatcher import worker
+
+    _write_coordinator(tasks)
+    leaky_record = {
+        "schema_version": 2,
+        "task_id": "leaky-child",
+        "run_nonce": CHILD_NONCE,
+        "status": "failed",
+        "parent_task_id": COORD_TASK,
+        "parent_run_nonce": COORD_NONCE,
+        "worktree_path": "/main/private/wt",
+        "error": "setup_refusal: Command '['git', '-C', '/main/private/wt', 'rev-parse', '--verify', 'nope']' failed",
+        "never_started_reason": "setup_refusal",
+        "refusal_reason": "host_capacity: /main/private/detail",
+        "worktree_disposition": "retained",
+        "worktree_disposition_reason": "dirty: /main/private/wt has untracked files",
+        "closeout_missing_reason": "/main/private/closeout.log unreadable",
+        "result_unavailable": "result_unreadable: /main/private/result",
+    }
+    tasks(
+        "leaky-child", status="failed", server=None, run_nonce=CHILD_NONCE,
+        parent_task_id=COORD_TASK, parent_run_nonce=COORD_NONCE,
+        worktree_path="/main/private/wt",
+        error=leaky_record["error"],
+        never_started_reason=leaky_record["never_started_reason"],
+        refusal_reason=leaky_record["refusal_reason"],
+        worktree_disposition="retained",
+        worktree_disposition_reason=leaky_record["worktree_disposition_reason"],
+        closeout_missing_reason=leaky_record["closeout_missing_reason"],
+        result_unavailable=leaky_record["result_unavailable"],
+    )
+    monkeypatch.setattr(worker, "_observe", lambda _rec: dict(leaky_record))
+    monkeypatch.setattr(worker, "wait", lambda *_a, **_k: (dict(leaky_record), 1))
+    monkeypatch.setattr(worker, "cancel", lambda *_a, **_k: dict(leaky_record))
+
+    for req, expected_code in (
+        ({"verb": "turn-status", "task": COORD_TASK, "nonce": COORD_NONCE, "child_task": "leaky-child"}, EXIT_OK),
+        ({"verb": "turn-wait", "task": COORD_TASK, "nonce": COORD_NONCE, "child_task": "leaky-child", "timeout": 1}, 1),
+        ({"verb": "turn-cancel", "task": COORD_TASK, "nonce": COORD_NONCE, "child_task": "leaky-child"}, EXIT_OK),
+    ):
+        code, raw_out, _ = serve(json.dumps(req))
+        assert code == expected_code
+        assert "/main/private" not in raw_out and "rev-parse" not in raw_out and "untracked" not in raw_out
+        payload = json.loads(raw_out)
+        assert payload["error"] == "setup_refusal"
+        assert payload["never_started_reason"] == "setup_refusal"
+        assert payload["refusal_reason"] == "host_capacity"
+        assert payload["worktree_disposition_reason"] == "dirty"
+        assert payload["closeout_missing_reason"] is None
+        assert payload["result_unavailable"] == "result_unreadable"
+        assert "worktree_path" not in payload

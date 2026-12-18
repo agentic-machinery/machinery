@@ -148,3 +148,67 @@ def test_api_down_is_unknown(monkeypatch):
 
     monkeypatch.setattr(hr.urllib.request, "urlopen", boom)
     assert hr.check_no_inflight()[0] == hr.UNKNOWN
+
+
+def test_peer_reported_context_tokens_and_unknown_flow_into_coordinator_handoff(tmp_path, monkeypatch):
+    """Defect class: peer-reported context tokens (including explicit unknown, stale/future timestamps,
+    or window-exceeding counts) bypass coordinator_handoff validation or trigger false handoffs."""
+    import json
+
+    import pytest
+
+    from lu_machinery.dispatcher import store
+    from lu_machinery.orchestration import coordinator_handoff as ch
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    turn_id, nonce, now = "turn-placed-ctx", "a" * 32, 1_700_000_000.0
+    record = {
+        "schema_version": 2,
+        "task_id": turn_id,
+        "run_nonce": nonce,
+        "agent": "claude",
+        "model": "claude-opus-5-5",
+        "status": "running",
+        "mode": "workspace-write",
+        "orchestrator": {"stream": "epic:11254"},
+        "placement": {"server": "review-peer", "reason": "--server"},
+    }
+    (tasks / f"{turn_id}.json").write_text(json.dumps(record), encoding="utf-8")
+
+    # Explicit unknown produces continue + context="unknown" and writes no request artifact.
+    unknown_occ = ch.reported_occupancy(None, reason="transcript_unavailable", now=now)
+    unknown_dec = ch.check(turn_id, nonce, now=now, occupancy=unknown_occ)
+    assert (unknown_dec["action"], unknown_dec["context"], unknown_dec["reason"]) == (
+        "continue", "unknown", "transcript_unavailable",
+    )
+    assert not ch.request_path(turn_id, nonce).exists()
+
+    # Stale sample, future sample, and tokens > window fail closed to unknown.
+    stale = ch.reported_occupancy(250_000, observed_at=now - 301.0, now=now)
+    assert (stale.tokens, stale.reason) == (None, "stale_sample")
+    future = ch.reported_occupancy(250_000, observed_at=now + 61.0, now=now)
+    assert (future.tokens, future.reason) == (None, "undated_sample")
+    overflow = ch.reported_occupancy(600_000, window_tokens=500_000, observed_at=now - 5.0, now=now)
+    assert (overflow.tokens, overflow.reason) == (None, "ambiguous_sample")
+
+    # Malformed values raise typed ValueError.
+    for bad in (0, -10, True, "200000"):
+        with pytest.raises(ValueError, match="coordinator_context_tokens_invalid"):
+            ch.reported_occupancy(bad, now=now)
+    with pytest.raises(ValueError, match="coordinator_context_reason_invalid"):
+        ch.reported_occupancy(None, reason="Bad Reason!", now=now)
+
+    # Below boundary does not publish a handoff request.
+    below = ch.check(turn_id, nonce, now=now, occupancy=ch.reported_occupancy(199_999, observed_at=now - 10.0, now=now))
+    assert (below["action"], below["context"], below["context_tokens"]) == ("continue", "below_boundary", 199_999)
+    assert not ch.request_path(turn_id, nonce).exists()
+
+    # At/above boundary publishes exactly once and repeats idempotently without modifying the task record.
+    before_bytes = store.record_path(turn_id).read_bytes()
+    crossed = ch.check(turn_id, nonce, now=now, occupancy=ch.reported_occupancy(200_000, observed_at=now - 5.0, now=now))
+    assert (crossed["action"], crossed["duplicate"], crossed["request"]["context_tokens"]) == ("handoff", False, 200_000)
+    again = ch.check(turn_id, nonce, now=now, occupancy=ch.reported_occupancy(220_000, observed_at=now - 1.0, now=now))
+    assert (again["action"], again["duplicate"], again["request"]) == ("handoff", True, crossed["request"])
+    assert store.record_path(turn_id).read_bytes() == before_bytes

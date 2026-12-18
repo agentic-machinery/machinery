@@ -1509,6 +1509,353 @@ def record_handoff_receipt(
     return receipt
 
 
+RELAY_DISPATCH_SCHEMA = "lu.dispatch.coordinator-relayed-dispatches.v1"
+_RELAY_DISPATCH_MAX_KEYS = 512
+_RELAY_DISPATCH_NONCE = re.compile(r"[0-9a-f]{32}")
+_RELAY_DISPATCH_SHA256 = re.compile(r"[0-9a-f]{64}")
+_IN_FLIGHT_RELAY_DISPATCHES: set[tuple[str, str, str]] = set()
+
+
+def _current_process_start(pid: int | None = None) -> str | None:
+    """Kernel process start tick from ``/proc/<pid>/stat`` to distinguish PID reuse."""
+    target = os.getpid() if pid is None else pid
+    try:
+        stat_text = Path(f"/proc/{target}/stat").read_text(encoding="ascii")
+        fields = stat_text.rsplit(")", 1)[1].split()
+        return fields[19] if len(fields) > 19 else None
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _relayed_dispatch_owner_alive(
+    task_id: str, run_nonce: str, idempotency_key: str, entry: dict[str, Any],
+) -> bool:
+    pid = entry.get("owner_pid")
+    if type(pid) is not int or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return (task_id, run_nonce, idempotency_key) in _IN_FLIGHT_RELAY_DISPATCHES
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    expected_start = entry.get("owner_process_start")
+    if isinstance(expected_start, str) and expected_start:
+        observed = _current_process_start(pid)
+        if observed is not None and observed != expected_start:
+            return False
+    return True
+
+
+def _relayed_dispatch_ledger_name(run_nonce: str) -> str:
+    if not isinstance(run_nonce, str) or not _RELAY_DISPATCH_NONCE.fullmatch(run_nonce):
+        raise ValueError("invalid coordinator run nonce")
+    return f"coordinator-dispatches-{run_nonce}.json"
+
+
+def _read_relayed_dispatch_ledger(path: Path, task_id: str, run_nonce: str) -> dict[str, dict[str, Any]]:
+    name = _relayed_dispatch_ledger_name(run_nonce)
+    try:
+        with _record_artifact_directory(path, create=False) as target:
+            fd = safe_open_below(target, name, os.O_RDONLY)
+            with os.fdopen(fd, "rb") as stream:
+                raw = stream.read()
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise TaskRecordError("RELAY_DISPATCH_LEDGER_UNREADABLE") from exc
+    try:
+        payload = json_depth.loads(raw, max_depth=32)
+    except (ValueError, RecursionError) as exc:
+        raise TaskRecordError("RELAY_DISPATCH_LEDGER_DAMAGED") from exc
+    if (not isinstance(payload, dict) or payload.get("schema") != RELAY_DISPATCH_SCHEMA
+            or payload.get("task_id") != task_id or payload.get("run_nonce") != run_nonce
+            or not isinstance(payload.get("entries"), dict)):
+        raise TaskRecordError("RELAY_DISPATCH_LEDGER_DAMAGED")
+    entries: dict[str, dict[str, Any]] = {}
+    for key, value in payload["entries"].items():
+        if not isinstance(key, str) or not isinstance(value, dict):
+            raise TaskRecordError("RELAY_DISPATCH_LEDGER_DAMAGED")
+        entries[key] = dict(value)
+    return entries
+
+
+def _write_relayed_dispatch_ledger(
+    path: Path, task_id: str, run_nonce: str, entries: dict[str, dict[str, Any]],
+) -> None:
+    name = _relayed_dispatch_ledger_name(run_nonce)
+    payload = {
+        "schema": RELAY_DISPATCH_SCHEMA,
+        "task_id": task_id,
+        "run_nonce": run_nonce,
+        "entries": entries,
+    }
+    data = (json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    temporary = f".{name}.{uuid.uuid4().hex}.tmp"
+    with _record_artifact_directory(path, create=True) as target:
+        fd = safe_open_below(target, temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode=0o600)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, name, src_dir_fd=target, dst_dir_fd=target)
+            os.fsync(target)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=target)
+
+
+def _is_launched_child_record(child: dict[str, Any]) -> bool:
+    """True only when ``child`` proves a real launch, never an admission hold or never-started refusal."""
+    from lu_machinery.orchestration import dispatch_admission
+
+    if dispatch_admission.is_admission_hold_record(child):
+        return False
+    if child.get("never_started_reason") is not None or dispatch_admission.is_unspawned_terminal_record(child):
+        return False
+    return not (child.get("status") == "spawning" and child.get("pid") is None and "prompt_file" not in child)
+
+
+def _matching_child_run_nonce(child_task_id: str, parent_task_id: str, parent_run_nonce: str) -> str | None:
+    try:
+        child = read(child_task_id, missing_ok=True)
+    except (OSError, ValueError):
+        return None
+    if (isinstance(child, dict) and child.get("schema_version") == 2
+            and child.get("task_id") == child_task_id
+            and child.get("parent_task_id") == parent_task_id
+            and child.get("parent_run_nonce") == parent_run_nonce
+            and isinstance(child.get("run_nonce"), str)
+            and _RELAY_DISPATCH_NONCE.fullmatch(child["run_nonce"])
+            and _is_launched_child_record(child)):
+        return str(child["run_nonce"])
+    return None
+
+
+def _child_already_counted_active(child_task_id: str, parent_task_id: str, parent_run_nonce: str) -> bool:
+    """True when ``count_turn_children`` already counts ``child_task_id`` as an active child (hold or launched)."""
+    try:
+        child = read(child_task_id, missing_ok=True)
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(child, dict)
+        and child.get("schema_version") == 2
+        and child.get("task_id") == child_task_id
+        and child.get("parent_task_id") == parent_task_id
+        and child.get("parent_run_nonce") == parent_run_nonce
+        and child.get("status") in ACTIVE
+    )
+
+
+@contextmanager
+def track_relayed_dispatch(task_id: str, run_nonce: str, idempotency_key: str) -> Iterator[None]:
+    """Mark an in-process relayed dispatch as actively running for concurrent threads."""
+    token = (task_id, run_nonce, idempotency_key)
+    _IN_FLIGHT_RELAY_DISPATCHES.add(token)
+    try:
+        yield
+    finally:
+        _IN_FLIGHT_RELAY_DISPATCHES.discard(token)
+
+
+def count_pending_relayed_dispatches(
+    task_id: str, run_nonce: str, *, exclude_key: str | None = None,
+) -> int:
+    """Count live in-flight relayed dispatches whose child record has not yet appeared in the task store."""
+    path = record_path(task_id)
+    with task_state_lock(path):
+        entries = _read_relayed_dispatch_ledger(path, task_id, run_nonce)
+    pending = 0
+    for key, entry in entries.items():
+        if key == exclude_key or entry.get("status") != "pending":
+            continue
+        child_id = entry.get("child_task_id")
+        if not isinstance(child_id, str) or not child_id:
+            continue
+        if _child_already_counted_active(child_id, task_id, run_nonce):
+            continue
+        if _relayed_dispatch_owner_alive(task_id, run_nonce, key, entry):
+            pending += 1
+    return pending
+
+
+def reserve_relayed_dispatch(
+    task_id: str,
+    run_nonce: str,
+    idempotency_key: str,
+    request_sha256: str,
+    *,
+    requested_child_task_id: str | None = None,
+    cap: int | None = None,
+    live_child_count: int = 0,
+) -> dict[str, Any]:
+    """Atomically look up or reserve a coordinator relayed dispatch key before child launch.
+
+    Never launches the child itself: the caller releases the parent task lock before launching,
+    then calls :func:`commit_relayed_dispatch` or :func:`abort_relayed_dispatch`.
+    """
+    if not isinstance(request_sha256, str) or not _RELAY_DISPATCH_SHA256.fullmatch(request_sha256):
+        raise ValueError("relay_request_invalid")
+    path = record_path(task_id)
+    with task_state_lock(path):
+        entries = _read_relayed_dispatch_ledger(path, task_id, run_nonce)
+        existing = entries.get(idempotency_key)
+        if existing is not None:
+            if existing.get("request_sha256") != request_sha256:
+                raise ValueError("relay_idempotency_conflict")
+            child_id = existing.get("child_task_id")
+            if not isinstance(child_id, str) or not child_id:
+                raise TaskRecordError("RELAY_DISPATCH_LEDGER_DAMAGED")
+            if existing.get("status") == "dispatched":
+                child_nonce = existing.get("child_run_nonce")
+                if not isinstance(child_nonce, str) or not _RELAY_DISPATCH_NONCE.fullmatch(child_nonce):
+                    raise TaskRecordError("RELAY_DISPATCH_LEDGER_DAMAGED")
+                return {
+                    "outcome": "replay",
+                    "task_id": child_id,
+                    "run_nonce": child_nonce,
+                    "idempotency_key": idempotency_key,
+                }
+            if existing.get("status") != "pending":
+                raise TaskRecordError("RELAY_DISPATCH_LEDGER_DAMAGED")
+            # Reconcile an interrupted launch where the child record already landed on disk.
+            if (found_nonce := _matching_child_run_nonce(child_id, task_id, run_nonce)) is not None:
+                existing["status"] = "dispatched"
+                existing["child_run_nonce"] = found_nonce
+                existing["updated_at"] = now()
+                _write_relayed_dispatch_ledger(path, task_id, run_nonce, entries)
+                return {
+                    "outcome": "replay",
+                    "task_id": child_id,
+                    "run_nonce": found_nonce,
+                    "idempotency_key": idempotency_key,
+                }
+            if _relayed_dispatch_owner_alive(task_id, run_nonce, idempotency_key, existing):
+                return {
+                    "outcome": "in_progress",
+                    "task_id": child_id,
+                    "idempotency_key": idempotency_key,
+                }
+            # Dead owner before child creation: reclaim the same child task id under the cap check.
+            other_pending = count_pending_relayed_dispatches(task_id, run_nonce, exclude_key=idempotency_key)
+            if cap is not None and live_child_count + other_pending >= cap:
+                raise RefusalError(
+                    RefusalReason.TURN_CHILD_CAP,
+                    f"orchestrator_child_cap_reached: turn {task_id} has {live_child_count + other_pending}/{cap} live children",
+                )
+            existing["owner_pid"] = os.getpid()
+            existing["owner_process_start"] = _current_process_start()
+            existing["updated_at"] = now()
+            _write_relayed_dispatch_ledger(path, task_id, run_nonce, entries)
+            return {
+                "outcome": "reserved",
+                "task_id": child_id,
+                "idempotency_key": idempotency_key,
+            }
+
+        if len(entries) >= _RELAY_DISPATCH_MAX_KEYS:
+            raise ValueError("relay_dispatch_key_limit_reached")
+        pending_count = count_pending_relayed_dispatches(task_id, run_nonce)
+        if cap is not None and live_child_count + pending_count >= cap:
+            raise RefusalError(
+                RefusalReason.TURN_CHILD_CAP,
+                f"orchestrator_child_cap_reached: turn {task_id} has {live_child_count + pending_count}/{cap} live children",
+            )
+        reserved_ids = {
+            entry.get("child_task_id")
+            for entry in entries.values()
+            if isinstance(entry.get("child_task_id"), str)
+        }
+        if requested_child_task_id is not None:
+            record_path(requested_child_task_id)
+            if (requested_child_task_id == task_id
+                    or requested_child_task_id in reserved_ids
+                    or read(requested_child_task_id, missing_ok=True) is not None):
+                raise ValueError("relay_child_task_id_conflict")
+            child_task_id = requested_child_task_id
+        else:
+            while True:
+                candidate = f"child-{uuid.uuid4().hex[:16]}"
+                if candidate not in reserved_ids and read(candidate, missing_ok=True) is None:
+                    child_task_id = candidate
+                    break
+        stamp = now()
+        entries[idempotency_key] = {
+            "status": "pending",
+            "request_sha256": request_sha256,
+            "child_task_id": child_task_id,
+            "child_run_nonce": None,
+            "owner_pid": os.getpid(),
+            "owner_process_start": _current_process_start(),
+            "created_at": stamp,
+            "updated_at": stamp,
+        }
+        _write_relayed_dispatch_ledger(path, task_id, run_nonce, entries)
+        return {
+            "outcome": "reserved",
+            "task_id": child_task_id,
+            "idempotency_key": idempotency_key,
+        }
+
+
+def commit_relayed_dispatch(
+    task_id: str, run_nonce: str, idempotency_key: str, child_task_id: str, child_run_nonce: str,
+) -> dict[str, Any]:
+    """Promote a reserved coordinator relayed dispatch entry to durable ``dispatched`` state."""
+    if not isinstance(child_run_nonce, str) or not _RELAY_DISPATCH_NONCE.fullmatch(child_run_nonce):
+        raise ValueError("invalid child run nonce")
+    path = record_path(task_id)
+    with task_state_lock(path):
+        entries = _read_relayed_dispatch_ledger(path, task_id, run_nonce)
+        entry = entries.get(idempotency_key)
+        if entry is None or entry.get("child_task_id") != child_task_id:
+            raise TaskRecordError("RELAY_DISPATCH_LEDGER_DAMAGED")
+        entry["status"] = "dispatched"
+        entry["child_run_nonce"] = child_run_nonce
+        entry["updated_at"] = now()
+        _write_relayed_dispatch_ledger(path, task_id, run_nonce, entries)
+        return {
+            "task_id": child_task_id,
+            "run_nonce": child_run_nonce,
+            "idempotency_key": idempotency_key,
+        }
+
+
+def abort_relayed_dispatch(
+    task_id: str, run_nonce: str, idempotency_key: str, child_task_id: str,
+) -> dict[str, Any] | None:
+    """Release an uncreated pending reservation, or promote it if the child record already landed."""
+    path = record_path(task_id)
+    with task_state_lock(path):
+        entries = _read_relayed_dispatch_ledger(path, task_id, run_nonce)
+        entry = entries.get(idempotency_key)
+        if entry is None or entry.get("child_task_id") != child_task_id:
+            return None
+        if entry.get("status") == "dispatched" and isinstance(entry.get("child_run_nonce"), str):
+            return {
+                "task_id": child_task_id,
+                "run_nonce": entry["child_run_nonce"],
+                "idempotency_key": idempotency_key,
+            }
+        if (found_nonce := _matching_child_run_nonce(child_task_id, task_id, run_nonce)) is not None:
+            entry["status"] = "dispatched"
+            entry["child_run_nonce"] = found_nonce
+            entry["updated_at"] = now()
+            _write_relayed_dispatch_ledger(path, task_id, run_nonce, entries)
+            return {
+                "task_id": child_task_id,
+                "run_nonce": found_nonce,
+                "idempotency_key": idempotency_key,
+            }
+        entries.pop(idempotency_key, None)
+        _write_relayed_dispatch_ledger(path, task_id, run_nonce, entries)
+        return None
+
+
 def list_tasks(
     status: str | None = None,
     include_archive=False,

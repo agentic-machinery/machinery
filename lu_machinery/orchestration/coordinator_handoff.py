@@ -9,7 +9,9 @@ envelope, and the successor claims the stream when the CTO dispatches it.
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import time
 import uuid
 from collections.abc import Mapping
@@ -18,6 +20,8 @@ from typing import Any
 
 from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused, codex_account_home
 from lu_machinery.api.telemetry.transcript_tokens import (
+    _CLOCK_SLACK_S,
+    CONTEXT_SAMPLE_MAX_AGE_S,
     ContextOccupancy,
     codex_rollout_paths,
     read_context_occupancy,
@@ -28,6 +32,8 @@ from lu_machinery.lib.context_profiles import resolve_coordinator_profile
 from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
 
 REQUEST_SCHEMA = "lu.coordinator-context-handoff.v1"
+_MAX_CONTEXT_COUNT = 100_000_000
+_SAFE_REASON = re.compile(r"[a-z][a-z0-9_]{0,63}")
 # What a settled child's record proves, so the successor need not re-derive it.
 _EVIDENCE = ("result_sha256", "head_sha", "delivery_pr", "delivery_merge_sha", "finished_at")
 
@@ -148,7 +154,57 @@ def _children(record: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[s
     return active, settled
 
 
-def check(task_id: str, run_nonce: str, *, now: float | None = None) -> dict[str, Any]:
+def reported_occupancy(
+    context_tokens: object,
+    *,
+    reason: object = None,
+    observed_at: object = None,
+    window_tokens: object = None,
+    now: float | None = None,
+    max_age_s: float = CONTEXT_SAMPLE_MAX_AGE_S,
+) -> ContextOccupancy:
+    """Validate a peer-reported context reading (measured tokens or explicit unknown) on main."""
+    current = time.time() if now is None else now
+    observed: float | None = None
+    if observed_at is not None:
+        if (isinstance(observed_at, bool) or not isinstance(observed_at, (int, float))
+                or not math.isfinite(observed_at) or observed_at <= 0):
+            raise ValueError("coordinator_context_observed_at_invalid")
+        observed = float(observed_at)
+    window: int | None = None
+    if window_tokens is not None:
+        if isinstance(window_tokens, bool) or not isinstance(window_tokens, int) or not 0 < window_tokens <= _MAX_CONTEXT_COUNT:
+            raise ValueError("coordinator_context_window_invalid")
+        window = window_tokens
+    if context_tokens is None:
+        if reason is None:
+            safe_reason = "peer_context_unknown"
+        elif isinstance(reason, str) and _SAFE_REASON.fullmatch(reason):
+            safe_reason = reason
+        else:
+            raise ValueError("coordinator_context_reason_invalid")
+        return ContextOccupancy(None, safe_reason, observed, window_tokens=window)
+    if isinstance(context_tokens, bool) or not isinstance(context_tokens, int) or not 0 < context_tokens <= _MAX_CONTEXT_COUNT:
+        raise ValueError("coordinator_context_tokens_invalid")
+    if reason is not None:
+        raise ValueError("coordinator_context_reason_unexpected")
+    if window is not None and context_tokens > window:
+        return ContextOccupancy(None, "ambiguous_sample", observed, window_tokens=window)
+    sample_time = current if observed is None else observed
+    if sample_time > current + _CLOCK_SLACK_S:
+        return ContextOccupancy(None, "undated_sample", None, window_tokens=window)
+    if current - sample_time > max_age_s:
+        return ContextOccupancy(None, "stale_sample", sample_time, window_tokens=window)
+    return ContextOccupancy(context_tokens, None, sample_time, window_tokens=window)
+
+
+def check(
+    task_id: str,
+    run_nonce: str,
+    *,
+    now: float | None = None,
+    occupancy: ContextOccupancy | None = None,
+) -> dict[str, Any]:
     """Evaluate one running coordinator turn. Only a verified crossing publishes a request, and only once."""
     record = store.read(task_id, run_nonce)
     if record is None:
@@ -169,11 +225,11 @@ def check(task_id: str, run_nonce: str, *, now: float | None = None) -> dict[str
         return {**result, "context": "unknown", "reason": "no_coordinator_profile"}
     boundary = profile["coordinator_handoff_tokens"]
     result.update(profile_id=profile["profile_id"], boundary_tokens=boundary)
-    occupancy = turn_occupancy(record, now=now)
-    if occupancy.tokens is None or occupancy.observed_at is None:
-        return {**result, "context": "unknown", "reason": occupancy.reason}
-    result["context_tokens"] = occupancy.tokens
-    if occupancy.tokens < boundary:
+    measured = turn_occupancy(record, now=now) if occupancy is None else occupancy
+    if measured.tokens is None or measured.observed_at is None:
+        return {**result, "context": "unknown", "reason": measured.reason}
+    result["context_tokens"] = measured.tokens
+    if measured.tokens < boundary:
         return {**result, "context": "below_boundary"}
     result["context"] = "at_boundary"
     if (children := _children(record)) is None:
@@ -182,8 +238,8 @@ def check(task_id: str, run_nonce: str, *, now: float | None = None) -> dict[str
     active, settled = children
     request = {
         "schema": REQUEST_SCHEMA, "task_id": task_id, "run_nonce": run_nonce, "stream": stream,
-        "profile_id": profile["profile_id"], "boundary_tokens": boundary, "context_tokens": occupancy.tokens,
-        "observed_at": occupancy.observed_at, "requested_at": time.time() if now is None else now,
+        "profile_id": profile["profile_id"], "boundary_tokens": boundary, "context_tokens": measured.tokens,
+        "observed_at": measured.observed_at, "requested_at": time.time() if now is None else now,
         "active_children": active, "settled_children": settled,
     }
     if not _publish_once(path, request):
