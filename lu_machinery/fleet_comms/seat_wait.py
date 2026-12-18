@@ -24,10 +24,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
+import stat
 import subprocess
-import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -57,10 +58,12 @@ from lu_machinery.fleet_comms.authority import (
 )
 from lu_machinery.fleet_comms.paths import PlaneRootAnchorError, default_plane_root, validate_plane_root
 from lu_machinery.lib.readonly_sqlite import open_readonly
+from lu_machinery.orchestration import task_record_store
 from lu_machinery.orchestration.dispatch_admission import (
     is_admission_hold_record,
+    is_safe_identical_copy,
     orchestrator_stream,
-    strict_task_inventory_in,
+    read_regular_task_record_bytes,
 )
 
 _SAFE_SENDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
@@ -72,6 +75,23 @@ _DEFAULT_MAX_ATTEMPTS = 3
 _RESUME_ACK_CLOCK_MARGIN_S = 1.0
 _MAX_REPORTED_HISTORY = 1000
 _WORKER_STATE_DIRNAME = "seat_wait_state"
+_WATCHER_LOCK_TIMEOUT_S = 5.0
+DRIVER_STATE_CLI_ENV = "LU_DRIVER_STATE_CLI"
+DRIVER_STATE_CLI_DEFAULT = "lu-driver-state"
+_TRUSTED_WRAPPER_SYSTEM_PATHS: tuple[Path, ...] = (Path("/usr/local/bin/lu-driver-state"),)
+_ALLOWED_JOURNAL_ERROR_RE = re.compile(
+    r"^journal_(?:wrapper_missing|wrapper_invalid|authority_unconfigured|"
+    r"write_timeout|write_exec_error|write_invalid_entry_id|write_signal|"
+    r"write_exit_[1-9][0-9]{0,2})$"
+)
+_WATCHER_ERROR_CAUSES = frozenset({
+    "watcher_lock_timeout",
+    "watcher_state_malformed",
+    "watcher_state_io_error",
+    "task_store_missing",
+    "task_store_io_error",
+    "task_record_corrupt",
+})
 
 
 class SeatWaitConfigError(ValueError):
@@ -80,6 +100,19 @@ class SeatWaitConfigError(ValueError):
 
 class JournalWriteError(RuntimeError):
     """Writing a routine mail entry to the project journal failed."""
+
+    def __init__(self, cause: str) -> None:
+        super().__init__(cause)
+        self.cause = cause
+
+
+class WorkerWatcherError(RuntimeError):
+    """Hot-task worker watching failed with a bounded privacy-safe cause."""
+
+    def __init__(self, cause: str) -> None:
+        safe = cause if cause in _WATCHER_ERROR_CAUSES else "task_store_io_error"
+        super().__init__(safe)
+        self.cause = safe
 
 
 @dataclass(frozen=True)
@@ -101,6 +134,9 @@ class RoutineMailRule:
     json_empty_fields: tuple[str, ...]
     journal_project: str
     journal_type: str
+    correlation_id_prefixes: tuple[str, ...] = ()
+    body_first_line_any_contains: tuple[str, ...] = ()
+    body_exclude_substrings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -147,6 +183,7 @@ class CandidateDelivery:
     fence_token: int
     attempt_started_at: str | None
     cto_effect_sha256: str | None
+    seat_wait_effect_sha256: str | None = None
 
 
 @dataclass
@@ -235,8 +272,15 @@ def load_seat_wait_config() -> SeatWaitConfig:
                 known_sender=str(item["known_sender"]),
                 kinds=tuple(str(k) for k in item["kinds"]),
                 correlation_ids=tuple(str(c) for c in (item.get("correlation_ids") or ())),
+                correlation_id_prefixes=tuple(str(c) for c in (item.get("correlation_id_prefixes") or ())),
                 body_format=str(item["body_format"]),
                 body_prefix=str(item["body_prefix"]) if item.get("body_prefix") is not None else None,
+                body_first_line_any_contains=tuple(
+                    str(token) for token in (item.get("body_first_line_any_contains") or ())
+                ),
+                body_exclude_substrings=tuple(
+                    str(token) for token in (item.get("body_exclude_substrings") or ())
+                ),
                 json_exact_keys=frozenset(str(k) for k in (item.get("json_exact_keys") or ())),
                 json_string_fields=tuple(str(f) for f in (item.get("json_string_fields") or ())),
                 json_string_or_list_fields=tuple(str(f) for f in (item.get("json_string_or_list_fields") or ())),
@@ -258,21 +302,67 @@ def load_seat_wait_config() -> SeatWaitConfig:
     )
 
 
+def _trusted_wrapper_candidates(env: Mapping[str, str]) -> tuple[Path, ...]:
+    candidates: list[Path] = []
+    home_raw = env.get("HOME")
+    if isinstance(home_raw, str) and home_raw.strip() and home_raw == home_raw.strip():
+        home_path = Path(home_raw)
+        if home_path.is_absolute():
+            candidates.append(home_path / ".local" / "bin" / DRIVER_STATE_CLI_DEFAULT)
+    else:
+        with contextlib.suppress(RuntimeError, OSError):
+            home_path = Path.home()
+            if home_path.is_absolute():
+                candidates.append(home_path / ".local" / "bin" / DRIVER_STATE_CLI_DEFAULT)
+    candidates.extend(_TRUSTED_WRAPPER_SYSTEM_PATHS)
+    return tuple(candidates)
+
+
+def resolve_driver_state_cli(
+    *,
+    env: Mapping[str, str] | None = None,
+    trusted_wrappers: tuple[Path, ...] | None = None,
+) -> str:
+    """Resolve the host-configured ``lu-driver-state`` wrapper without injecting credentials."""
+    source_env = os.environ if env is None else env
+    path_env = source_env.get("PATH")
+    if DRIVER_STATE_CLI_ENV in source_env:
+        raw = source_env[DRIVER_STATE_CLI_ENV]
+        if not raw or raw != raw.strip() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+            raise JournalWriteError("journal_wrapper_invalid")
+        resolved = shutil.which(raw, path=path_env)
+        if not resolved:
+            raise JournalWriteError("journal_wrapper_missing")
+        return resolved
+    resolved = shutil.which(DRIVER_STATE_CLI_DEFAULT, path=path_env)
+    if resolved:
+        return resolved
+    candidates = _trusted_wrapper_candidates(source_env) if trusted_wrappers is None else trusted_wrappers
+    for candidate in candidates:
+        if candidate.is_absolute() and candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    raise JournalWriteError("journal_wrapper_missing")
+
+
+def _safe_journal_filing_error(exc: Exception) -> str:
+    """Map a journal write exception to a bounded privacy-safe token with no raw stderr/secrets."""
+    if isinstance(exc, JournalWriteError) and _ALLOWED_JOURNAL_ERROR_RE.fullmatch(exc.cause):
+        return exc.cause
+    return "journal_write_failed"
+
+
 def default_journal_writer(record: JournalRecord) -> int:
-    """Append one idempotent entry through the project journal module."""
+    """Append one idempotent entry through the host-configured ``lu-driver-state`` wrapper."""
+    cli = resolve_driver_state_cli()
     cmd = [
-        sys.executable,
-        "-I",
-        "-m",
-        "lu_machinery.control_plane.driver_tracker",
+        cli,
         "journal",
         "add",
         "--project",
         record.project,
         "--type",
         record.entry_type,
-        "--headline",
-        record.headline,
+        f"--headline={record.headline}",
         f"--body={record.body}",
         "--source-key",
         record.source_key,
@@ -288,10 +378,16 @@ def default_journal_writer(record: JournalRecord) -> int:
             timeout=_JOURNAL_TIMEOUT_S,
             check=False,
         )
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        raise JournalWriteError(f"journal_write_{type(exc).__name__}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise JournalWriteError("journal_write_timeout") from exc
+    except (OSError, ValueError) as exc:
+        raise JournalWriteError("journal_write_exec_error") from exc
     if completed.returncode != 0:
-        raise JournalWriteError(f"journal_write_exit_{completed.returncode}")
+        if "DRIVER_STATE_DSN_UNSET" in (completed.stderr or ""):
+            raise JournalWriteError("journal_authority_unconfigured")
+        if 1 <= completed.returncode <= 255:
+            raise JournalWriteError(f"journal_write_exit_{completed.returncode}")
+        raise JournalWriteError("journal_write_signal")
     text = completed.stdout.strip()
     if not text.isdigit() or int(text) < 1:
         raise JournalWriteError("journal_write_invalid_entry_id")
@@ -362,6 +458,11 @@ def _match_routine_rule(
             continue
         if rule.correlation_ids and candidate.correlation_id not in rule.correlation_ids:
             continue
+        if rule.correlation_id_prefixes and (
+            candidate.correlation_id is None
+            or not any(candidate.correlation_id.startswith(prefix) for prefix in rule.correlation_id_prefixes)
+        ):
+            continue
         if not _is_known_sender(candidate.sender, rule, tasks_dir=tasks_dir):
             continue
         if rule.body_format == "json":
@@ -402,6 +503,14 @@ def _match_routine_rule(
                 continue
             if rule.body_prefix is not None and not body_text.startswith(rule.body_prefix):
                 continue
+            if rule.body_first_line_any_contains:
+                first_line = body_text.splitlines()[0] if body_text.splitlines() else ""
+                if not any(token in first_line for token in rule.body_first_line_any_contains):
+                    continue
+            if rule.body_exclude_substrings:
+                folded = body_text.casefold()
+                if any(sub.casefold() in folded for sub in rule.body_exclude_substrings):
+                    continue
             return rule, None
     return None
 
@@ -524,7 +633,10 @@ def _list_open_deliveries(
                        LIMIT 1) AS attempt_started_at,
                       (SELECT i.subject_id FROM authority_idempotency i
                        WHERE i.namespace = 'cto-effect' AND i.idempotency_key = d.delivery_id
-                       LIMIT 1) AS cto_effect_sha256
+                       LIMIT 1) AS cto_effect_sha256,
+                      (SELECT i.subject_id FROM authority_idempotency i
+                       WHERE i.namespace = 'seat-wait-effect' AND i.idempotency_key = d.delivery_id
+                       LIMIT 1) AS seat_wait_effect_sha256
                FROM authority_deliveries d
                JOIN comms_messages m USING (message_id)
                JOIN authority_message_metadata meta USING (message_id)
@@ -554,6 +666,9 @@ def _list_open_deliveries(
             fence_token=int(row["fence_token"]),
             attempt_started_at=str(row["attempt_started_at"]) if row["attempt_started_at"] is not None else None,
             cto_effect_sha256=str(row["cto_effect_sha256"]) if row["cto_effect_sha256"] is not None else None,
+            seat_wait_effect_sha256=(
+                str(row["seat_wait_effect_sha256"]) if row["seat_wait_effect_sha256"] is not None else None
+            ),
         )
         for row in rows
     ]
@@ -610,28 +725,149 @@ def _worker_state_path(plane_root: Path, recipient: str, tasks_dir: Path) -> Pat
     return plane_root / _WORKER_STATE_DIRNAME / f"{safe_recipient}-{tasks_digest}.json"
 
 
-class _WorkerWatcher:
-    """Track direct CTO workers in ``tasks_dir`` durably across consecutive seat-wait runs."""
+def _is_valid_task_id(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and all(ch.isprintable() and not ch.isspace() for ch in value)
 
-    def __init__(self, tasks_dir: Path, *, state_path: Path) -> None:
+
+def _read_strict_task_file(path: Path) -> tuple[dict[str, Any] | None, bool]:
+    """Read and strictly validate one task file; returns ``(record_or_none, existed)``."""
+    try:
+        raw = read_regular_task_record_bytes(path)
+    except FileNotFoundError:
+        return None, False
+    except OSError as exc:
+        raise WorkerWatcherError("task_store_io_error") from exc
+    except ValueError as exc:
+        raise WorkerWatcherError("task_record_corrupt") from exc
+    try:
+        parsed = task_record_store.parse_task_record(path, raw)
+    except task_record_store.TaskIdentityMismatch as exc:
+        if is_safe_identical_copy(exc):
+            return None, True
+        raise WorkerWatcherError("task_record_corrupt") from None
+    except (ValueError, RecursionError) as exc:
+        raise WorkerWatcherError("task_record_corrupt") from exc
+    if parsed is None:
+        return None, True
+    if not _is_valid_task_id(parsed.get("task_id")):
+        raise WorkerWatcherError("task_record_corrupt")
+    status = parsed.get("status")
+    if status is not None and not isinstance(status, str):
+        raise WorkerWatcherError("task_record_corrupt")
+    return parsed, True
+
+
+class _WorkerWatcher:
+    """Track direct CTO workers in ``tasks_dir`` durably across consecutive seat-wait runs.
+
+    Scans ``tasks_dir`` outside the state file lock and caches verified fingerprints for
+    unchanged foreign, non-seat, and already-reported terminal records while preserving the
+    fail-closed gate on missing directories, I/O errors, non-regular entries, and corrupt files.
+    """
+
+    def __init__(
+        self,
+        tasks_dir: Path,
+        *,
+        state_path: Path,
+        lock_timeout_seconds: float = _WATCHER_LOCK_TIMEOUT_S,
+    ) -> None:
         self._tasks_dir = tasks_dir
         self._state_path = state_path
         self._lock_path = state_path.with_suffix(".lock")
+        self._lock_timeout_s = max(0.01, float(lock_timeout_seconds))
         self._reported: list[tuple[str, str]] = []
         self._reported_set: set[tuple[str, str]] = set()
         self._watched: set[tuple[str, str]] = set()
+        self._settled_fingerprints: dict[str, tuple[int, int, int]] = {}
         self._initialize()
 
-    def _scan_hot(self) -> list[dict[str, Any]]:
-        if not self._tasks_dir.is_dir():
-            raise OSError("task_store_missing")
-        records = strict_task_inventory_in(self._tasks_dir, include_archive=False)
-        return [rec for rec in records if _is_seat_worker(rec)]
+    @contextlib.contextmanager
+    def _state_lock(self) -> Iterator[None]:
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise WorkerWatcherError("watcher_state_io_error") from exc
+        lock = FileLock(str(self._lock_path), timeout=self._lock_timeout_s)
+        try:
+            with lock:
+                yield
+        except FileLockTimeout as exc:
+            raise WorkerWatcherError("watcher_lock_timeout") from exc
+        except OSError as exc:
+            raise WorkerWatcherError("watcher_state_io_error") from exc
+
+    def _scan_hot(
+        self,
+        *,
+        watched_task_ids: set[str],
+        reported_set: set[tuple[str, str]],
+        known_settled: Mapping[str, tuple[int, int, int]],
+    ) -> tuple[list[tuple[str, tuple[int, int, int], dict[str, Any]]], dict[str, tuple[int, int, int]], set[str]]:
+        """Scan hot records without holding the watcher state lock."""
+        try:
+            dir_stat = self._tasks_dir.stat()
+        except FileNotFoundError as exc:
+            raise WorkerWatcherError("task_store_missing") from exc
+        except OSError as exc:
+            raise WorkerWatcherError("task_store_io_error") from exc
+        if not stat.S_ISDIR(dir_stat.st_mode):
+            raise WorkerWatcherError("task_store_missing")
+
+        seat_records: list[tuple[str, tuple[int, int, int], dict[str, Any]]] = []
+        next_settled: dict[str, tuple[int, int, int]] = {}
+        present_files: set[str] = set()
+        try:
+            with os.scandir(self._tasks_dir) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if not name.endswith(".json") or name.endswith(task_record_store._DISPATCHER_SIDECAR_SUFFIXES):
+                        continue
+                    try:
+                        lst = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        raise WorkerWatcherError("task_store_io_error") from exc
+                    if stat.S_ISLNK(lst.st_mode):
+                        try:
+                            st = os.stat(entry.path)
+                        except FileNotFoundError as exc:
+                            # Dangling symlink in hot task store must fail closed.
+                            raise WorkerWatcherError("task_record_corrupt") from exc
+                        except OSError as exc:
+                            raise WorkerWatcherError("task_store_io_error") from exc
+                    else:
+                        st = lst
+                    if not stat.S_ISREG(st.st_mode):
+                        raise WorkerWatcherError("task_record_corrupt")
+                    present_files.add(name)
+                    fp = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+                    stem = name[:-5]
+                    if stem not in watched_task_ids and known_settled.get(name) == fp:
+                        next_settled[name] = fp
+                        continue
+                    parsed, existed = _read_strict_task_file(Path(entry.path))
+                    if not existed:
+                        present_files.discard(name)
+                        continue
+                    if parsed is None or not _is_seat_worker(parsed):
+                        next_settled[name] = fp
+                        continue
+                    seat_records.append((name, fp, parsed))
+                    key = self._task_key(parsed)
+                    if key is not None and parsed.get("status") in task_store.TERMINAL and key in reported_set:
+                        next_settled[name] = fp
+        except FileNotFoundError as exc:
+            raise WorkerWatcherError("task_store_missing") from exc
+        except OSError as exc:
+            raise WorkerWatcherError("task_store_io_error") from exc
+        return seat_records, next_settled, present_files
 
     @staticmethod
     def _parse_pairs(raw: Any, *, field: str) -> list[tuple[str, str]]:
         if not isinstance(raw, list):
-            raise ValueError(f"invalid worker state {field}")
+            raise WorkerWatcherError("watcher_state_malformed")
         pairs: list[tuple[str, str]] = []
         for item in raw:
             if (
@@ -642,61 +878,121 @@ class _WorkerWatcher:
                 or not isinstance(item[1], str)
                 or not item[1]
             ):
-                raise ValueError(f"invalid worker state entry in {field}")
+                raise WorkerWatcherError("watcher_state_malformed")
             pairs.append((item[0], item[1]))
         return pairs
 
+    @staticmethod
+    def _parse_fingerprints(raw: Any) -> dict[str, tuple[int, int, int]]:
+        if raw is None:
+            return {}
+        if not isinstance(raw, dict):
+            raise WorkerWatcherError("watcher_state_malformed")
+        parsed: dict[str, tuple[int, int, int]] = {}
+        for name, values in raw.items():
+            if (
+                not isinstance(name, str)
+                or not name.endswith(".json")
+                or not isinstance(values, list)
+                or len(values) != 3
+                or any(type(v) is not int or v < 0 for v in values)
+            ):
+                raise WorkerWatcherError("watcher_state_malformed")
+            parsed[name] = (values[0], values[1], values[2])
+        return parsed
+
     def _load_persisted(self) -> bool:
-        if not self._state_path.exists():
+        try:
+            exists = self._state_path.exists()
+        except OSError as exc:
+            raise WorkerWatcherError("watcher_state_io_error") from exc
+        if not exists:
+            self._reported = []
+            self._reported_set = set()
+            self._watched = set()
+            self._settled_fingerprints = {}
             return False
-        raw = self._state_path.read_text(encoding="utf-8")
-        data = json_depth.loads(raw, max_depth=8)
-        if not isinstance(data, dict) or data.get("version") != 1:
-            raise ValueError("invalid worker state file")
+        try:
+            raw = self._state_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise WorkerWatcherError("watcher_state_io_error") from exc
+        try:
+            data = json_depth.loads(raw, max_depth=8)
+        except (ValueError, RecursionError) as exc:
+            raise WorkerWatcherError("watcher_state_malformed") from exc
+        if not isinstance(data, dict) or data.get("version") not in (1, 2):
+            raise WorkerWatcherError("watcher_state_malformed")
         self._reported = self._parse_pairs(data.get("reported"), field="reported")
         self._reported_set = set(self._reported)
         self._watched = set(self._parse_pairs(data.get("watched"), field="watched")) - self._reported_set
+        self._settled_fingerprints = (
+            self._parse_fingerprints(data.get("settled_fingerprints")) if data.get("version") == 2 else {}
+        )
         return True
 
-    def _save_persisted(self, hot_keys: set[tuple[str, str]]) -> None:
+    def _save_persisted(self, hot_keys: set[tuple[str, str]], present_files: set[str]) -> None:
         # Keep every reported entry still present in hot tasks plus the most recent historical entries.
-        in_hot = [pair for pair in self._reported if pair in hot_keys]
-        historical = [pair for pair in self._reported if pair not in hot_keys][-_MAX_REPORTED_HISTORY:]
+        in_hot = [
+            pair for pair in self._reported if pair in hot_keys or f"{pair[0]}.json" in present_files
+        ]
+        historical = [
+            pair for pair in self._reported if pair not in hot_keys and f"{pair[0]}.json" not in present_files
+        ][-_MAX_REPORTED_HISTORY:]
         self._reported = list(dict.fromkeys([*historical, *in_hot]))
         self._reported_set = set(self._reported)
+        pruned_fps = {name: fp for name, fp in self._settled_fingerprints.items() if name in present_files}
+        self._settled_fingerprints = pruned_fps
         payload = {
-            "version": 1,
+            "version": 2,
             "reported": [[task_id, nonce] for task_id, nonce in self._reported],
             "watched": [[task_id, nonce] for task_id, nonce in sorted(self._watched)],
+            "settled_fingerprints": {name: [fp[0], fp[1], fp[2]] for name, fp in sorted(pruned_fps.items())},
         }
-        self._state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self._state_path.with_name(f".{self._state_path.name}.{os.getpid()}.tmp")
-        tmp_path.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(tmp_path, self._state_path)
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self._state_path.with_name(f".{self._state_path.name}.{os.getpid()}.tmp")
+            tmp_path.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(tmp_path, self._state_path)
+        except OSError as exc:
+            raise WorkerWatcherError("watcher_state_io_error") from exc
 
     def _initialize(self) -> None:
-        self._state_path.parent.mkdir(parents=True, exist_ok=True)
-        with FileLock(str(self._lock_path), timeout=5.0):
+        with self._state_lock():
             existed = self._load_persisted()
-            hot_records = self._scan_hot()
+            watched_ids = {task_id for task_id, _ in self._watched}
+            reported_snapshot = set(self._reported_set)
+            settled_snapshot = dict(self._settled_fingerprints)
+
+        seat_records, next_settled, present_files = self._scan_hot(
+            watched_task_ids=watched_ids,
+            reported_set=reported_snapshot,
+            known_settled=settled_snapshot,
+        )
+
+        with self._state_lock():
+            existed_now = self._load_persisted()
             hot_keys: set[tuple[str, str]] = set()
-            changed = not existed
-            for rec in hot_records:
+            changed = (not existed) or (not existed_now)
+            for name, fp, rec in seat_records:
                 key = self._task_key(rec)
                 if key is None:
                     continue
                 hot_keys.add(key)
                 status = rec.get("status")
-                if not existed and status in task_store.TERMINAL:
+                if not existed_now and status in task_store.TERMINAL:
                     if key not in self._reported_set:
                         self._reported.append(key)
                         self._reported_set.add(key)
+                        next_settled[name] = fp
                         changed = True
                 elif status in task_store.ACTIVE and key not in self._reported_set and key not in self._watched:
                     self._watched.add(key)
                     changed = True
+            if next_settled != self._settled_fingerprints:
+                self._settled_fingerprints = next_settled
+                changed = True
             if changed:
-                self._save_persisted(hot_keys)
+                self._save_persisted(hot_keys, present_files)
 
     @staticmethod
     def _task_key(record: dict[str, Any]) -> tuple[str, str] | None:
@@ -707,46 +1003,86 @@ class _WorkerWatcher:
         return (task_id, nonce)
 
     def _lookup_disappeared(self, task_id: str, run_nonce: str) -> str:
+        """Resolve a previously watched task without scanning the entire archive directory."""
         try:
             rec = task_store.read(task_id, run_nonce, missing_ok=True, tasks_root=self._tasks_dir)
             if isinstance(rec, dict) and isinstance(rec.get("status"), str):
                 return str(rec["status"])
-        except (OSError, ValueError):
-            pass
-        try:
-            for rec in strict_task_inventory_in(self._tasks_dir, include_archive=True):
-                if rec.get("task_id") == task_id and rec.get("run_nonce") == run_nonce:
-                    status = rec.get("status")
+        except task_store.TaskRecordError as exc:
+            if exc.code == "TASK_RECORD_DAMAGED":
+                raise WorkerWatcherError("task_record_corrupt") from exc
+            if not isinstance(exc.__cause__, FileNotFoundError):
+                raise WorkerWatcherError("task_store_io_error") from exc
+        except ValueError as exc:
+            if str(exc) != "run nonce mismatch":
+                raise WorkerWatcherError("task_record_corrupt") from exc
+        except OSError as exc:
+            if not isinstance(exc, FileNotFoundError):
+                raise WorkerWatcherError("task_store_io_error") from exc
+
+        # Bounded prefix lookup for superseded/stamped runs in hot and archive directories.
+        directories = [self._tasks_dir, self._tasks_dir / task_record_store.ARCHIVE_DIR_NAME]
+        for directory in directories:
+            try:
+                with os.scandir(directory) as entries:
+                    names = [entry.name for entry in entries if entry.name.startswith(f"{task_id}.")]
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise WorkerWatcherError("task_store_io_error") from exc
+            for candidate_name in task_record_store.candidate_task_record_names(task_id, names):
+                parsed, existed = _read_strict_task_file(directory / candidate_name)
+                if not existed or parsed is None:
+                    continue
+                if parsed.get("task_id") == task_id and parsed.get("run_nonce") == run_nonce:
+                    status = parsed.get("status")
                     if isinstance(status, str):
                         return status
-        except (OSError, ValueError):
-            pass
         return "missing"
 
     def poll_ended(self) -> list[dict[str, str]]:
         """Discover new active workers and return unreported terminal workers, persisting reported ones."""
-        with FileLock(str(self._lock_path), timeout=5.0):
+        with self._state_lock():
             self._load_persisted()
-            hot_records = self._scan_hot()
-            hot_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+            watched_snapshot = set(self._watched)
+            reported_snapshot = set(self._reported_set)
+            settled_snapshot = dict(self._settled_fingerprints)
+
+        watched_ids = {task_id for task_id, _ in watched_snapshot}
+        seat_records, next_settled, present_files = self._scan_hot(
+            watched_task_ids=watched_ids,
+            reported_set=reported_snapshot,
+            known_settled=settled_snapshot,
+        )
+
+        hot_by_key: dict[tuple[str, str], tuple[str, tuple[int, int, int], dict[str, Any]]] = {}
+        for name, fp, rec in seat_records:
+            key = self._task_key(rec)
+            if key is not None:
+                hot_by_key[key] = (name, fp, rec)
+
+        disappeared_statuses: dict[tuple[str, str], str] = {}
+        for key in watched_snapshot:
+            if key in hot_by_key or key in reported_snapshot:
+                continue
+            disappeared_statuses[key] = self._lookup_disappeared(key[0], key[1])
+
+        with self._state_lock():
+            self._load_persisted()
             ended: dict[tuple[str, str], str] = {}
-            watched_changed = False
-            for rec in hot_records:
-                key = self._task_key(rec)
-                if key is None:
-                    continue
-                hot_by_key[key] = rec
+            changed = False
+            for key, (name, fp, rec) in hot_by_key.items():
                 status = rec.get("status")
                 if status in task_store.ACTIVE:
                     if key not in self._reported_set and key not in self._watched:
                         self._watched.add(key)
-                        watched_changed = True
+                        changed = True
                 elif status in task_store.TERMINAL and key not in self._reported_set:
                     ended[key] = str(status)
-            for key in list(self._watched):
-                if key in hot_by_key or key in ended or key in self._reported_set:
+                    next_settled[name] = fp
+            for key, status in disappeared_statuses.items():
+                if key in self._reported_set or key in ended:
                     continue
-                status = self._lookup_disappeared(key[0], key[1])
                 if status not in task_store.ACTIVE:
                     ended[key] = status
             if ended:
@@ -755,9 +1091,12 @@ class _WorkerWatcher:
                     if key not in self._reported_set:
                         self._reported.append(key)
                         self._reported_set.add(key)
-                self._save_persisted(set(hot_by_key))
-            elif watched_changed:
-                self._save_persisted(set(hot_by_key))
+                changed = True
+            if next_settled != self._settled_fingerprints:
+                self._settled_fingerprints = next_settled
+                changed = True
+            if changed:
+                self._save_persisted(set(hot_by_key), present_files)
             return [
                 {"task_id": task_id, "run_nonce": run_nonce, "status": status}
                 for (task_id, run_nonce), status in sorted(ended.items())
@@ -811,9 +1150,10 @@ def _resume_seat_wait_pending_acks(
         if expires_dt is None or expires_dt <= now_dt:
             continue
         # Resume automatic ack only when durable effect binding proves filing completed.
-        if recipient == DURABLE_CTO_RECIPIENT and not row.cto_effect_sha256:
-            continue
-        if recipient != DURABLE_CTO_RECIPIENT:
+        if recipient == DURABLE_CTO_RECIPIENT:
+            if not row.cto_effect_sha256:
+                continue
+        elif not row.seat_wait_effect_sha256:
             continue
         started_dt = _parse_iso_utc(row.attempt_started_at)
         if started_dt is None:
@@ -926,11 +1266,10 @@ def _claim_exact_routine_delivery(
         service._record_wake_receipt_tx(
             candidate.delivery_id, recipient, new_fence, state="received", now=now_iso,
         )
-        if recipient == DURABLE_CTO_RECIPIENT and (
-            service._check_idempotency_tx("cto-effect", candidate.delivery_id, effect_digest) is None
-        ):
+        effect_namespace = "cto-effect" if recipient == DURABLE_CTO_RECIPIENT else "seat-wait-effect"
+        if service._check_idempotency_tx(effect_namespace, candidate.delivery_id, effect_digest) is None:
             service._insert_idempotency_tx(
-                "cto-effect", candidate.delivery_id, effect_digest, effect_digest,
+                effect_namespace, candidate.delivery_id, effect_digest, effect_digest,
             )
         return new_fence
 
@@ -1037,7 +1376,7 @@ def _process_inbox_tick(
             entry_id = journal_writer(journal_record)
             if isinstance(entry_id, bool) or not isinstance(entry_id, int) or entry_id < 1:
                 raise JournalWriteError("journal_write_invalid_entry_id")
-        except Exception:
+        except Exception as exc:
             # Never claim or acknowledge when the journal write failed (AC-04).
             filed_count += _flush_pending_acks(pending_acks, plane_root=plane_root, clock=clock)
             return (
@@ -1045,7 +1384,7 @@ def _process_inbox_tick(
                     recipient,
                     candidate,
                     filed_count=filed_count,
-                    filing_error="journal_write_failed",
+                    filing_error=_safe_journal_filing_error(exc),
                 ),
                 filed_count,
             )
@@ -1101,6 +1440,228 @@ def _process_inbox_tick(
     return None, filed_count
 
 
+def sweep_routine_mail(
+    *,
+    recipient: str,
+    plane_root: Path,
+    tasks_dir: Path,
+    apply: bool = True,
+    seat_worker_id: str | None = None,
+    config: SeatWaitConfig | None = None,
+    journal_writer: JournalWriter = default_journal_writer,
+    clock: ClockFn = monotonic,
+    utc_now: UtcNowFn = _utc_now,
+) -> dict[str, Any]:
+    """Single-pass deterministic routine-mail sweep reusing seat-wait's exact filing and ack rules.
+
+    Classifies all open eligible deliveries for ``recipient``:
+    - Routine deliveries matching ``fleet_communications.yaml`` are summarized and (when ``apply=True``)
+      filed via ``journal_writer``, claimed with their effect digest, and acknowledged once due.
+    - Non-routine, ambiguous, unreadable, or failed-journal deliveries are left untouched in the
+      exact recipient's inbox and returned under ``decisions`` for wake handling.
+    """
+    try:
+        cfg = config if config is not None else load_seat_wait_config()
+    except SeatWaitConfigError as exc:
+        return {
+            "ok": False,
+            "reason": str(exc),
+            "recipient": recipient,
+            "filed": [],
+            "decisions": [],
+            "acked_count": 0,
+        }
+
+    snapshot = pending_delivery_snapshot(recipient, root=plane_root, limit=1)
+    if snapshot["probe"] != "ok":
+        return {
+            "ok": False,
+            "reason": snapshot.get("reason") or "pending_delivery_store_unavailable",
+            "recipient": recipient,
+            "filed": [],
+            "decisions": [],
+            "acked_count": 0,
+        }
+
+    now_dt = utc_now()
+    now_iso = _iso_utc(now_dt)
+    now_mono = clock()
+    try:
+        open_rows = _list_open_deliveries(plane_root, recipient, now_iso=now_iso)
+    except (OSError, sqlite3.Error, ValueError):
+        return {
+            "ok": False,
+            "reason": "pending_delivery_store_unavailable",
+            "recipient": recipient,
+            "filed": [],
+            "decisions": [],
+            "acked_count": 0,
+        }
+
+    seat_wait_worker_id = f"{recipient}-seat-wait"
+    pending_acks: list[PendingAck] = []
+    acked_count = 0
+    if apply:
+        _resume_seat_wait_pending_acks(
+            open_rows,
+            pending_acks,
+            recipient=recipient,
+            seat_wait_worker_id=seat_wait_worker_id,
+            now_dt=now_dt,
+            now_mono=now_mono,
+            cfg=cfg,
+        )
+        acked_count += _flush_pending_acks(pending_acks, plane_root=plane_root, clock=clock)
+
+    eligible: list[CandidateDelivery] = []
+    for row in open_rows:
+        if row.state == "running":
+            expires_dt = _parse_iso_utc(row.lease_expires_at)
+            if expires_dt is not None and expires_dt > now_dt:
+                continue
+            if seat_worker_id and row.lease_owner == seat_worker_id:
+                continue
+            if row.attempt_count >= _DEFAULT_MAX_ATTEMPTS:
+                continue
+            eligible.append(row)
+        elif row.state == "queued" and row.attempt_count < _DEFAULT_MAX_ATTEMPTS:
+            eligible.append(row)
+
+    filed: list[dict[str, Any]] = []
+    decisions: list[dict[str, Any]] = []
+    for candidate in eligible:
+        if not cfg.file_routine_mail:
+            decisions.append({
+                "delivery_id": candidate.delivery_id,
+                "message_id": candidate.message_id,
+                "sender": candidate.sender,
+                "kind": candidate.kind,
+                "reason": "routine_filing_disabled",
+            })
+            continue
+        body_text = _read_candidate_body(plane_root, candidate, max_body_bytes=cfg.max_body_bytes)
+        if body_text is None:
+            decisions.append({
+                "delivery_id": candidate.delivery_id,
+                "message_id": candidate.message_id,
+                "sender": candidate.sender,
+                "kind": candidate.kind,
+                "reason": "unreadable_body",
+            })
+            continue
+        matched = _match_routine_rule(candidate, body_text, cfg.routine_mail_rules, tasks_dir=tasks_dir)
+        if matched is None:
+            decisions.append({
+                "delivery_id": candidate.delivery_id,
+                "message_id": candidate.message_id,
+                "sender": candidate.sender,
+                "kind": candidate.kind,
+                "reason": "decision_or_unclassified",
+            })
+            continue
+        rule, parsed_json = matched
+        author_seat = seat_worker_id or seat_wait_worker_id
+        journal_record = _build_journal_record(
+            candidate,
+            rule,
+            body_text,
+            parsed_json,
+            author_seat=author_seat,
+        )
+        if not apply:
+            filed.append({
+                "delivery_id": candidate.delivery_id,
+                "message_id": candidate.message_id,
+                "sender": candidate.sender,
+                "kind": candidate.kind,
+                "rule": rule.name,
+                "headline": journal_record.headline,
+                "journal_entry_id": None,
+                "state": "planned",
+            })
+            continue
+        try:
+            entry_id = journal_writer(journal_record)
+            if isinstance(entry_id, bool) or not isinstance(entry_id, int) or entry_id < 1:
+                raise JournalWriteError("journal_write_invalid_entry_id")
+        except Exception as exc:
+            decisions.append({
+                "delivery_id": candidate.delivery_id,
+                "message_id": candidate.message_id,
+                "sender": candidate.sender,
+                "kind": candidate.kind,
+                "reason": "filing_failed",
+                "filing_error": _safe_journal_filing_error(exc),
+            })
+            continue
+        digest = _effect_digest(
+            message_id=candidate.message_id,
+            rule_name=rule.name,
+            source_key=journal_record.source_key,
+            journal_entry_id=entry_id,
+        )
+        try:
+            claimed_fence = _claim_exact_routine_delivery(
+                plane_root=plane_root,
+                recipient=recipient,
+                candidate=candidate,
+                seat_wait_worker_id=seat_wait_worker_id,
+                lease_seconds=cfg.lease_seconds,
+                effect_digest=digest,
+                now_dt=utc_now(),
+            )
+        except (AuthorityServiceError, ArtifactStoreError, OSError, sqlite3.Error):
+            decisions.append({
+                "delivery_id": candidate.delivery_id,
+                "message_id": candidate.message_id,
+                "sender": candidate.sender,
+                "kind": candidate.kind,
+                "reason": "filing_failed",
+                "filing_error": "delivery_claim_or_effect_failed",
+            })
+            continue
+        if claimed_fence is None:
+            continue
+        claimed_mono = clock()
+        pending_acks.append(
+            PendingAck(
+                delivery_id=candidate.delivery_id,
+                message_id=candidate.message_id,
+                fence_token=claimed_fence,
+                worker_id=seat_wait_worker_id,
+                ack_not_before=claimed_mono + cfg.min_ack_delay_seconds,
+                lease_expires_at_mono=claimed_mono + cfg.lease_seconds,
+                rule_name=rule.name,
+                journal_entry_id=entry_id,
+            )
+        )
+        acked_now = 0
+        if cfg.min_ack_delay_seconds == 0:
+            acked_now = _flush_pending_acks(pending_acks, plane_root=plane_root, clock=clock)
+            acked_count += acked_now
+        filed.append({
+            "delivery_id": candidate.delivery_id,
+            "message_id": candidate.message_id,
+            "sender": candidate.sender,
+            "kind": candidate.kind,
+            "rule": rule.name,
+            "headline": journal_record.headline,
+            "journal_entry_id": entry_id,
+            "state": "acknowledged" if acked_now else "pending_ack",
+        })
+
+    if apply:
+        acked_count += _flush_pending_acks(pending_acks, plane_root=plane_root, clock=clock)
+    return {
+        "ok": True,
+        "reason": None,
+        "recipient": recipient,
+        "filed": filed,
+        "decisions": decisions,
+        "acked_count": acked_count,
+    }
+
+
 def run_seat_wait(
     *,
     recipient: str,
@@ -1114,6 +1675,7 @@ def run_seat_wait(
     clock: ClockFn = monotonic,
     sleep_fn: SleepFn = sleep,
     utc_now: UtcNowFn = _utc_now,
+    watcher_lock_timeout: float = _WATCHER_LOCK_TIMEOUT_S,
 ) -> tuple[dict[str, Any], bool]:
     """Wait until seat-waking mail arrives, a watched CTO worker ends, or timeout expires.
 
@@ -1172,14 +1734,15 @@ def run_seat_wait(
             watcher = _WorkerWatcher(
                 resolved_tasks_dir,
                 state_path=_worker_state_path(plane_root, recipient, resolved_tasks_dir),
+                lock_timeout_seconds=watcher_lock_timeout,
             )
-        except (OSError, ValueError, FileLockTimeout):
+        except WorkerWatcherError as exc:
             return (
                 {
                     "content_included": False,
                     "event": "unknown",
                     "filed_count": 0,
-                    "reason": "task_store_unavailable",
+                    "reason": exc.cause,
                     "recipient": recipient,
                 },
                 False,
@@ -1209,13 +1772,13 @@ def run_seat_wait(
         if watcher is not None:
             try:
                 ended = watcher.poll_ended()
-            except (OSError, ValueError, FileLockTimeout):
+            except WorkerWatcherError as exc:
                 return (
                     {
                         "content_included": False,
                         "event": "unknown",
                         "filed_count": filed_count,
-                        "reason": "task_store_unavailable",
+                        "reason": exc.cause,
                         "recipient": recipient,
                     },
                     False,

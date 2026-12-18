@@ -139,6 +139,29 @@ seat_wait:
       json_empty_fields: [need]
       journal_project: fleet
       journal_type: note
+    - name: deterministic_coordinator_report
+      senders: [coordinator-watch]
+      known_sender: exact
+      kinds: [status]
+      body_format: json
+      json_exact_keys: [schema, landed, moving, stuck, need]
+      json_string_fields: [schema]
+      json_string_or_list_fields: [landed, moving, stuck]
+      json_equals:
+        schema: coordinator-report.v1
+      json_empty_fields: [need]
+      journal_project: fleet
+      journal_type: note
+    - name: sre_timers_routine_report
+      senders: [sre-timers]
+      known_sender: exact
+      kinds: [report, status]
+      body_format: text
+      body_prefix: "[sre-timers] "
+      body_first_line_any_contains: [" RECOVERED ", " CLEARED ", " OK ", " OK:", " HEALTHY "]
+      body_exclude_substrings: ["FAILED", "HUNG", "CRITICAL", "WARNING", "ALERT", "EXCEEDED", "REFUSED", "UNHEALTHY", "DEGRADED"]
+      journal_project: fleet
+      journal_type: note
     - name: cleared_keeper_alert
       senders: [merge-queue-keeper]
       known_sender: exact

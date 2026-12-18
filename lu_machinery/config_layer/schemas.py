@@ -890,8 +890,11 @@ def _validate_seat_wait(value: Any, file_path: Path) -> None:
                 "known_sender",
                 "kinds",
                 "correlation_ids",
+                "correlation_id_prefixes",
                 "body_format",
                 "body_prefix",
+                "body_first_line_any_contains",
+                "body_exclude_substrings",
                 "json_exact_keys",
                 "json_string_fields",
                 "json_string_or_list_fields",
@@ -923,13 +926,16 @@ def _validate_seat_wait(value: Any, file_path: Path) -> None:
         _require_str_list(rule["kinds"], file_path, f"{prefix}.kinds")
         if "correlation_ids" in rule:
             _require_str_list(rule["correlation_ids"], file_path, f"{prefix}.correlation_ids")
+        if "correlation_id_prefixes" in rule:
+            _require_str_list(rule["correlation_id_prefixes"], file_path, f"{prefix}.correlation_id_prefixes")
 
         body_format = _require_str(rule["body_format"], file_path, f"{prefix}.body_format")
         if body_format not in _SEAT_WAIT_BODY_FORMATS:
             _fail(file_path, f"{prefix}.body_format", f"unknown body_format {body_format!r}")
         if body_format == "json":
-            if "body_prefix" in rule:
-                _fail(file_path, f"{prefix}.body_prefix", "not allowed when body_format is 'json'")
+            for text_key in ("body_prefix", "body_first_line_any_contains", "body_exclude_substrings"):
+                if text_key in rule:
+                    _fail(file_path, f"{prefix}.{text_key}", "not allowed when body_format is 'json'")
             if "json_exact_keys" not in rule:
                 _fail(file_path, f"{prefix}.json_exact_keys", "required when body_format is 'json'")
             exact_keys = set(_require_str_list(rule["json_exact_keys"], file_path, f"{prefix}.json_exact_keys"))
@@ -977,6 +983,14 @@ def _validate_seat_wait(value: Any, file_path: Path) -> None:
                     _fail(file_path, f"{prefix}.{json_key}", "not allowed when body_format is 'text'")
             if "body_prefix" in rule:
                 _require_str(rule["body_prefix"], file_path, f"{prefix}.body_prefix")
+            if "body_first_line_any_contains" in rule:
+                _require_str_list(
+                    rule["body_first_line_any_contains"], file_path, f"{prefix}.body_first_line_any_contains",
+                )
+            if "body_exclude_substrings" in rule:
+                _require_str_list(
+                    rule["body_exclude_substrings"], file_path, f"{prefix}.body_exclude_substrings",
+                )
 
         if "journal_project" in rule:
             _require_str(rule["journal_project"], file_path, f"{prefix}.journal_project")
