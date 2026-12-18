@@ -23,9 +23,13 @@ settlement (`dirty`, below).
 
 ## Shared node_modules (npm shim)
 
-Dispatch worktrees receive `node_modules` and `site/node_modules` as symlinks into the primary checkout. The agent runtime provides an `npm` (and `npx`) shim that intercepts destructive commands to protect the shared tree.
+Dispatch worktrees may receive `node_modules` and `site/node_modules` as symlinks into the primary checkout, and every agent directory must prevent unguarded remote package fetching through `npx` or `npm exec` (C-12064). The agent runtime provides an `npm` (and `npx`) shim backed by `lu_machinery/agent_runtime/npm_guard.py` with two layered policies:
 
-Every npm/npx call through the shim runs with umask 022 to prevent the tree from becoming group-writable. The refusal message from the ACP adapter prints the exact corrective command class.
+1. **Fetch guard (every directory, plain or linked).** Before checking for shared links, `npm_guard.fetch_refusal()` refuses remote-fetching `npx`, `npm exec`/`exe`/`x`, and `npm init <name>` (including aliases and abbreviations such as `create`, `innit`, `ini`, `inn`, `cr`), while allowing version/help early exits and bare `npm init` / `npm init -y` in plain worktrees. An exec call passes only when it sets `--no` or `--no-install`, uses only allowed own options (`--no`, `--no-install`, `--no-fund`, `--no-audit`, `--`, and at most one `--prefix`/`-C DIR`), names a bare local binary matching `[A-Za-z0-9][A-Za-z0-9._-]*` (no `/`, `@`, `:` or package specs), and finds `node_modules/.bin/<program>` as a file in the start directory (`cwd` or `--prefix`/`-C`) or an ancestor.
+2. **Exec cache pin (`shims/npm`).** When `npm_guard.py` approves an exec call, it emits a fixed stdout token (`NPM_GUARD_EXEC_ISOLATE_CACHE`) so the shim never re-parses arguments in bash. For exec calls only, the shim unsets every case variant of `npm_config_cache` and exports `npm_config_cache=/dev/null/npx-disabled` so cached foreign packages cannot execute even from workspace members or with `npm_config_package` / `NPM_CONFIG_CACHE` set. Non-exec commands such as `npm run` keep their normal cache.
+3. **Shared-tree link guard (linked worktrees or unreadable cwd).** When `node_modules` or `site/node_modules` resolves outside its ancestor (or the working directory cannot be read), only clearly read-only npm commands and `EXEC_PROGRAMS`-allowlisted exec tools pass.
+
+Every npm/npx call through the shim runs with umask 022 to prevent the tree from becoming group-writable. The refusal message prints the failing program or command and the safe local alternative (`node_modules/.bin/<tool>` or `npx --no -- <tool>`).
 
 ## Cleanup at enqueue
 
