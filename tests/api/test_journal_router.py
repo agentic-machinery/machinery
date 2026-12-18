@@ -1670,3 +1670,48 @@ def test_journal_api_excludes_compact_recall_by_default_and_supports_explicit_fi
         # Invalid include_telemetry parameter fails closed with 422.
         assert client.get("/api/journal?include_telemetry=maybe").status_code == 422
         assert client.get("/api/journal?include_telemetry=true&include_telemetry=false").status_code == 422
+
+
+def test_journal_router_filtering_preserves_raw_cli_paging_cursor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: router-side compact-recall filtering shortens next_offset and repeats rows or ends paging early."""
+    monkeypatch.setattr(journal_router, "load_fleet_repos", lambda: _FIXTURE_REPOS)
+    journal_router._JOURNAL_HTTP_CACHE.clear()
+
+    # Mixed page: older CLI returns 3 raw rows out of 5 total (2 recall + 1 human).
+    # next_offset must advance by raw CLI page size (3), not filtered count (1).
+    mixed_page = [
+        _sample_entry(50, project="fleet", entry_type="compact_recall", headline="Claude compact recall", source_key="claude-compact:a:result", links=[]),
+        _sample_entry(49, project="fleet", entry_type="note", headline="Claude compact recall", source_key="claude-compact:b:result", links=[]),
+        _sample_entry(48, project="machinery", entry_type="landed", headline="Human entry"),
+    ]
+    cli_mixed = _make_fake_cli(
+        tmp_path,
+        stdout=json.dumps({"schema": "journal.v1", "total": 5, "latest_id": 50, "entries": mixed_page}),
+        name="cli-mixed",
+    )
+    monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(cli_mixed))
+    with _build_client() as client:
+        resp = client.get("/api/journal?since=all&limit=3&offset=0")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [e["id"] for e in body["entries"]] == [48]
+        assert body["next_offset"] == 3
+
+    # Recall-only page: older CLI returns 2 raw recall rows out of 5 total at offset 0.
+    # Filtered entries is empty, yet next_offset must advance to 2 rather than ending paging at None.
+    journal_router._JOURNAL_HTTP_CACHE.clear()
+    recall_only_page = mixed_page[:2]
+    cli_recall_only = _make_fake_cli(
+        tmp_path,
+        stdout=json.dumps({"schema": "journal.v1", "total": 5, "latest_id": 50, "entries": recall_only_page}),
+        name="cli-recall-only",
+    )
+    monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(cli_recall_only))
+    with _build_client() as client:
+        resp2 = client.get("/api/journal?since=all&limit=2&offset=0")
+        assert resp2.status_code == 200
+        body2 = resp2.json()
+        assert body2["entries"] == []
+        assert body2["next_offset"] == 2

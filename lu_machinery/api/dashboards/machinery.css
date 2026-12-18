@@ -63,8 +63,7 @@
 * { box-sizing: border-box; }
 body { margin: 0; font: 14px/1.45 system-ui, sans-serif; color: var(--fg); background: var(--bg); }
 
-header,
-header.machinery-topbar {
+header {
   position: sticky;
   top: 0;
   z-index: 2;

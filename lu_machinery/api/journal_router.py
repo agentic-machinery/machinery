@@ -344,6 +344,8 @@ def _journal_payload(
     filters: dict[str, Any],
     projects: list[dict[str, Any]],
     entries: list[dict[str, Any]],
+    raw_page_count: int | None = None,
+    raw_total: int | None = None,
 ) -> dict[str, Any]:
     unavailable = availability != "available"
     if unavailable:
@@ -352,7 +354,9 @@ def _journal_payload(
         entries = []
         next_offset = None
     else:
-        next_offset = offset + len(entries) if entries and total is not None and offset + len(entries) < total else None
+        page_count = len(entries) if raw_page_count is None else raw_page_count
+        cursor_total = total if raw_total is None else raw_total
+        next_offset = offset + page_count if page_count > 0 and cursor_total is not None and offset + page_count < cursor_total else None
 
     return {
         "response_schema_version": RESPONSE_SCHEMA_VERSION,
@@ -587,6 +591,8 @@ def get_journal(
         return respond("invalid_payload")
 
     total, latest_id, entries = parsed_payload
+    raw_total = total
+    raw_page_count = len(entries)
     if not parsed_include_telemetry and canonical_type != COMPACT_RECALL_TYPE:
         # Defense-in-depth: hide compact-recall telemetry rows even if an older CLI returned them.
         filtered_entries = [entry for entry in entries if not _is_compact_recall_entry(entry)]
@@ -608,6 +614,8 @@ def get_journal(
         filters=filters,
         projects=projects,
         entries=entries,
+        raw_page_count=raw_page_count,
+        raw_total=raw_total,
     )
     if cache_key is not None:
         now_mono = state_helpers._ttl_clock()

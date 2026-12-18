@@ -47,6 +47,10 @@ _ADVISORY_ID_RE = re.compile(
 _MD_LINK_RE = re.compile(r"\[([^\]]{1,200})\]\((https?://[^\s<>()]+)\)")
 _RAW_URL_RE = re.compile(r"https?://[^\s<>)\"']+")
 _BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*\u2022]|\d+[.)])\s+")
+_URGENT_TOKEN_RE = re.compile(
+    r"(?:\[urgent\]|\burgent:|\bcritical\b|\bzero-day\b|(?<![A-Za-z0-9_-])0-day\b|\bcisa\s+kev\b|\bkev\b)",
+    re.IGNORECASE,
+)
 _DROP_CATS = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
@@ -503,7 +507,7 @@ def _infer_topic(text: str, *, default_topic: str) -> str:
 
 def _infer_urgency(text: str, *, default_urgency: str) -> str:
     lower = text.lower()
-    if any(k in lower for k in ("[urgent]", "urgent:", "critical", "zero-day", "0-day", "cisa kev", "kev")):
+    if _URGENT_TOKEN_RE.search(text):
         return "urgent"
     if "weekly digest" in lower or "weekly brief" in lower:
         return "weekly"
@@ -602,24 +606,18 @@ def _coerce_structured_item(
     topic_raw = raw.get("topic")
     topic = topic_raw if isinstance(topic_raw, str) and topic_raw in NEWS_TOPICS else _infer_topic(combined_text, default_topic=default_topic)
     urgency_raw = raw.get("urgency")
-    urgency = urgency_raw if isinstance(urgency_raw, str) and urgency_raw in NEWS_URGENCIES else _infer_urgency(combined_text, default_urgency=default_urgency)
+    urgency = (
+        urgency_raw
+        if isinstance(urgency_raw, str) and urgency_raw in NEWS_URGENCIES and urgency_raw != "dropped"
+        else _infer_urgency(combined_text, default_urgency=default_urgency)
+    )
     projects = _filter_valid_projects(raw.get("projects") or raw.get("project"), default_projects=default_projects)
     try:
         event_key = _stable_brief_event_key(explicit=raw.get("event_key"), text=combined_text, source=source, link=link)
     except ValueError:
         return None, "invalid_event_key"
-    disposition_raw = raw.get("disposition")
-    try:
-        disposition = validate_disposition(disposition_raw) if disposition_raw is not None else "pending"
-    except ValueError:
-        return None, "invalid_disposition"
-    judged_raw = raw.get("judged_by")
-    try:
-        judged_by = _validate_actor(judged_raw, field="judged_by") if judged_raw is not None else None
-    except ValueError:
-        return None, "invalid_judged_by"
     published_at = _parse_optional_timestamp(raw.get("published_at")) or default_published_at
-    keep_forever = bool(raw.get("keep_forever", False))
+    # Untrusted brief payloads never record judgments, dispositions, drop urgency, or keep_forever.
     return {
         "event_key": event_key,
         "title": title,
@@ -632,9 +630,9 @@ def _coerce_structured_item(
         "summary": summary,
         "archived_quote": archived_quote,
         "published_at": published_at,
-        "judged_by": judged_by,
-        "disposition": disposition,
-        "keep_forever": keep_forever,
+        "judged_by": None,
+        "disposition": "pending",
+        "keep_forever": False,
     }, None
 
 
@@ -647,7 +645,10 @@ def _parse_plain_brief_body(
     default_projects: Sequence[str],
     default_urgency: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    cleaned = sanitize_plain_text(body, field="body", max_len=65536, allow_empty=True, multiline=True)
+    try:
+        cleaned = sanitize_plain_text(body, field="body", max_len=65536, allow_empty=True, multiline=True)
+    except ValueError:
+        return [], [{"reason": "invalid_body", "sender": sender}]
     if not cleaned:
         return [], [{"reason": "empty_body", "sender": sender}]
     lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
@@ -674,8 +675,12 @@ def _parse_plain_brief_body(
                 without_urls = re.sub(r"\s*[-—–:|()]+\s*$", "", without_urls).strip()
                 title_text = without_urls or primary_url
                 summary_text = line
-            title = sanitize_plain_text(title_text[:MAX_TITLE_LEN], field="title", max_len=MAX_TITLE_LEN)
-            summary = sanitize_plain_text(summary_text[:MAX_SUMMARY_LEN], field="summary", max_len=MAX_SUMMARY_LEN, allow_empty=True, multiline=True)
+            try:
+                title = sanitize_plain_text(title_text[:MAX_TITLE_LEN], field="title", max_len=MAX_TITLE_LEN)
+                summary = sanitize_plain_text(summary_text[:MAX_SUMMARY_LEN], field="summary", max_len=MAX_SUMMARY_LEN, allow_empty=True, multiline=True)
+            except ValueError:
+                skipped.append({"reason": "invalid_text", "sender": sender})
+                continue
             items.append({
                 "event_key": _stable_brief_event_key(explicit=None, text=line, source=sender, link=primary_url),
                 "title": title,
@@ -700,8 +705,11 @@ def _parse_plain_brief_body(
     heading = re.sub(r"^#+\s*", "", lines[0]).strip()
     heading = _MD_LINK_RE.sub(lambda m: m.group(1), heading)
     heading = _RAW_URL_RE.sub("", heading).strip(" -—–:")
-    title = sanitize_plain_text((heading or urls[0])[:MAX_TITLE_LEN], field="title", max_len=MAX_TITLE_LEN)
-    summary = sanitize_plain_text(cleaned[:MAX_SUMMARY_LEN], field="summary", max_len=MAX_SUMMARY_LEN, allow_empty=True, multiline=True)
+    try:
+        title = sanitize_plain_text((heading or urls[0])[:MAX_TITLE_LEN], field="title", max_len=MAX_TITLE_LEN)
+        summary = sanitize_plain_text(cleaned[:MAX_SUMMARY_LEN], field="summary", max_len=MAX_SUMMARY_LEN, allow_empty=True, multiline=True)
+    except ValueError:
+        return [], [{"reason": "invalid_body", "sender": sender}]
     items.append({
         "event_key": _stable_brief_event_key(explicit=None, text=cleaned, source=sender, link=urls[0]),
         "title": title,
@@ -874,28 +882,15 @@ def ingest_fleet_messages(
             summary=item["summary"],
             archived_quote=item["archived_quote"],
             published_at=item["published_at"],
-            judged_by=item["judged_by"],
-            disposition=item["disposition"],
-            keep_forever=item["keep_forever"],
+            judged_by=None,
+            disposition="pending",
+            keep_forever=False,
         )
         row = res["item"]
         if res["created"]:
             created += 1
-            if item["judged_by"] and item["disposition"] != "pending":
-                judged += 1
         else:
             updated += 1
-            if item["judged_by"] and item["disposition"] != "pending" and row["disposition"] == "pending":
-                row = judge_news(
-                    conn,
-                    event_key=item["event_key"],
-                    disposition=item["disposition"],
-                    judged_by=item["judged_by"],
-                    urgency=item["urgency"],
-                    summary=item["summary"] or None,
-                    keep_forever=True if item["keep_forever"] else None,
-                )
-                judged += 1
         results.append(row)
     return {
         "schema": NEWS_INGEST_SCHEMA_VERSION,
@@ -911,6 +906,27 @@ def ingest_fleet_messages(
     }
 
 
+def _plain_text_ingest_message(args: argparse.Namespace, raw_text: str) -> list[dict[str, Any]]:
+    msg: dict[str, Any] = {"sender": args.sender, "body": raw_text}
+    if getattr(args, "published_at", None):
+        msg["published_at"] = args.published_at
+    if getattr(args, "message_id", None):
+        msg["message_id"] = args.message_id
+    return [msg]
+
+
+def _apply_explicit_sender(messages: list[dict[str, Any]], explicit_sender: str | None) -> list[dict[str, Any]]:
+    if not explicit_sender:
+        return messages
+    bound: list[dict[str, Any]] = []
+    for msg in messages:
+        if isinstance(msg.get("delivery"), dict):
+            bound.append({**msg, "delivery": {**cast(dict[str, Any], msg["delivery"]), "sender": explicit_sender}})
+        else:
+            bound.append({**msg, "sender": explicit_sender})
+    return bound
+
+
 def _load_ingest_messages(args: argparse.Namespace) -> list[dict[str, Any]]:
     if getattr(args, "input", None):
         with Path(args.input).open("rb") as handle:
@@ -922,38 +938,41 @@ def _load_ingest_messages(args: argparse.Namespace) -> list[dict[str, Any]]:
     raw_text = raw_bytes.decode("utf-8").strip()
     if not raw_text:
         raise ValueError("ingest payload is empty")
-    if getattr(args, "sender", None) and not raw_text.startswith(("{", "[")):
-        msg: dict[str, Any] = {"sender": args.sender, "body": raw_text}
-        if getattr(args, "published_at", None):
-            msg["published_at"] = args.published_at
-        if getattr(args, "message_id", None):
-            msg["message_id"] = args.message_id
-        return [msg]
+    explicit_sender = getattr(args, "sender", None)
+    if explicit_sender and not raw_text.startswith(("{", "[")):
+        return _plain_text_ingest_message(args, raw_text)
     try:
         parsed = json_depth.loads(raw_text, max_depth=24)
-    except (json.JSONDecodeError, ValueError, RecursionError, TypeError):
+    except RecursionError:
+        raise ValueError("ingest JSON is nested too deeply") from None
+    except (json.JSONDecodeError, ValueError, TypeError):
         lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
         messages: list[dict[str, Any]] = []
-        for line in lines:
-            obj = json_depth.loads(line, max_depth=24)
-            if not isinstance(obj, dict):
-                raise ValueError("JSONL ingest line must be a JSON object") from None
-            messages.append(obj)
-        return messages
+        try:
+            for line in lines:
+                obj = json_depth.loads(line, max_depth=24)
+                if not isinstance(obj, dict):
+                    raise ValueError("JSONL ingest line must be a JSON object") from None
+                messages.append(obj)
+        except RecursionError:
+            raise ValueError("ingest JSON is nested too deeply") from None
+        except (json.JSONDecodeError, ValueError, TypeError):
+            if explicit_sender:
+                return _plain_text_ingest_message(args, raw_text)
+            raise
+        return _apply_explicit_sender(messages, explicit_sender)
     if isinstance(parsed, list):
         if not all(isinstance(item, dict) for item in parsed):
             raise ValueError("ingest list must contain JSON objects")
-        return list(parsed)
+        return _apply_explicit_sender(list(parsed), explicit_sender)
     if isinstance(parsed, dict):
         if isinstance(parsed.get("messages"), list):
             if not all(isinstance(item, dict) for item in parsed["messages"]):
                 raise ValueError("ingest messages must be JSON objects")
-            return list(parsed["messages"])
+            return _apply_explicit_sender(list(parsed["messages"]), explicit_sender)
         if isinstance(parsed.get("delivery"), dict):
-            return [cast(dict[str, Any], parsed["delivery"])]
-        if getattr(args, "sender", None) and "sender" not in parsed:
-            parsed = {**parsed, "sender": args.sender}
-        return [parsed]
+            return _apply_explicit_sender([cast(dict[str, Any], parsed["delivery"])], explicit_sender)
+        return _apply_explicit_sender([parsed], explicit_sender)
     raise ValueError("ingest input must be JSON message object(s) or plain text with --sender")
 
 

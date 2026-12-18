@@ -577,3 +577,14 @@ process.stdout.write(JSON.stringify({count: allRendered[0].length, urls: allRend
     summary = json.loads(node_out)
     assert summary["count"] == 14
     assert set(summary["urls"]) == set(page_urls)
+
+    # Defect class (mobile cascade): desktop header selector must not out-specify @media (max-width: 640px) header { position: static; }.
+    css_text = (dashboards_dir / "machinery.css").read_text(encoding="utf-8")
+    assert "header.machinery-topbar" not in css_text, (
+        "machinery.css must not use higher-specificity header.machinery-topbar selector that overrides mobile @media header rule"
+    )
+    assert re.search(
+        r"@media\s*\(max-width:\s*640px\)\s*\{\s*header\s*\{[^}]*position:\s*static",
+        css_text,
+        re.DOTALL,
+    ), "machinery.css must preserve compact static mobile header rule at <=640px"
