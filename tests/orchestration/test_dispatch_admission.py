@@ -4280,3 +4280,99 @@ def test_unreadable_live_slots_do_not_give_a_false_green_route_preflight(tmp_pat
         assert refusal == "test memory authority unavailable"
         for mode in ("read-only", "workspace-write"):
             assert refusal in adm.evaluate(mode, tasks, thresholds=_LIMITS, disk_guard=False).failures
+
+
+def test_exact_worker_settlement_unblocks_the_same_aged_fifo_head(tmp_path, probe, slot_pool, monkeypatch):
+    """Neither elapsed time nor a different nonce releases cold memory. A real exit and settlement do."""
+    import subprocess
+    import sys
+
+    from lu_machinery.common import admission_memory
+    from lu_machinery.dispatcher import store
+    from tests.common.test_test_slots import _start, wait_for_line
+
+    directory = _fake_pool(tmp_path / "lu.slice", current=2 * _GIB, file_cache=0, high=12 * _GIB)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(directory))
+    monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    tasks = tmp_path / "tasks"
+    monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(store, "tasks_dir", lambda: tasks)
+    limits = replace(_LIMITS, test_slot_mem_gib=2, write_admission_headroom_gib=1)
+    monkeypatch.setattr(adm, "load_thresholds", lambda: limits)
+    initial = host_admission.evaluate("workspace-write", agent="codex", sweep=False, disk_guard=False)
+    before = admission_memory.time.monotonic_ns() - 2 * admission_memory.MAX_AGE_NS
+    pool = slot_pool.pool_dir()
+    with monkeypatch.context() as earlier:
+        earlier.setattr(admission_memory.time, "monotonic_ns", lambda: before)
+        with host_admission.reserve("leaving", "workspace-write", initial,
+                                    agent="codex", disk_guard=lambda: False) as hold:
+            process = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+            record = dict(hold, status="running", pid=process.pid)
+            store.replace(record, require_existing=True)
+    head = _start(tmp_path, "same-head", 4)
+    try:
+        # 2 live + 2.5 worker + 8 slots + 1 reader > 12. The worker debit alone makes the difference.
+        assert "queue position 1/1" in wait_for_line(head.queued)
+        nonce = hold["run_nonce"]
+        original = (pool / admission_memory.NAME).read_bytes()
+        host_admission.refresh_after_settlement("leaving", nonce)
+        assert (pool / admission_memory.NAME).read_bytes() == original
+        process.communicate(b"finish\n", timeout=10)
+        assert process.returncode == 0
+        store.replace(dict(record, status="done", finished_at=store.now()), require_existing=True)
+        host_admission.refresh_after_settlement("leaving", "different-run")
+        assert (pool / admission_memory.NAME).read_bytes() == original
+        assert not head.out.exists()
+        host_admission.refresh_after_settlement("leaving", nonce)
+        assert wait_for_line(head.out).split()[0] == "4"
+        assert admission_memory.read(pool, 8).workers == 0
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=10)
+        if not head.out.exists():
+            head.process.terminate()
+        head.finish()
+
+
+@pytest.mark.parametrize("layout", ["disabled", "ci", "uncapped", "missing", "lost"])
+def test_locked_reserve_honors_standalone_modes_and_refuses_lost_budget(tmp_path, probe, slot_pool, monkeypatch, layout):
+    """The final gate must agree with preflight without dropping a previously established debit."""
+    from lu_machinery.common import admission_memory
+    from lu_machinery.dispatcher import store
+
+    directory = _fake_pool(tmp_path / "lu.slice", current=_GIB, file_cache=0)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(directory))
+    monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    tasks = tmp_path / "tasks"
+    monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(store, "tasks_dir", lambda: tasks)
+    if layout == "disabled":
+        monkeypatch.setenv(slot_pool.ENABLE_ENV, "off")
+    elif layout == "ci":
+        monkeypatch.delenv(slot_pool.ENABLE_ENV)
+        monkeypatch.setenv("CI", "true")
+    elif layout == "uncapped":
+        for counter in ("memory.high", "memory.max"):
+            (directory / counter).write_text("max")
+    elif layout == "missing":
+        (directory / "memory.current").unlink()
+
+    def evaluate():
+        return host_admission.evaluate("workspace-write", agent="codex", sweep=False,
+                                       disk_guard=False, thresholds=_LIMITS)
+
+    initial = evaluate()
+    assert initial.admitted
+    with host_admission.reserve("first", "workspace-write", initial, agent="codex", disk_guard=lambda: False):
+        if layout == "uncapped":
+            with slot_pool.acquire(4, kind="pytest", wait_s=0):
+                assert slot_pool.status()["slots_in_use"] == 4
+        elif layout == "lost":
+            (directory / "memory.current").unlink()
+            assert not evaluate().admitted
+            with (pytest.raises(host_admission.Refused, match="test memory authority unavailable"),
+                  host_admission.reserve("second", "workspace-write", initial, agent="codex", disk_guard=lambda: False)):
+                pytest.fail("lost counter allowed another launch")
+        else:
+            assert not admission_memory.published(slot_pool.pool_dir())

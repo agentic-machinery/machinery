@@ -69,16 +69,24 @@ overcharge until refresh. A test takes only `pool.lock` through slot acquisition
 and holder publication. Each locked slot counts even before growth or after
 the issuing ticket disappears. The last descriptor releases the reservation.
 
-The file contains only numbers. It binds a monotonic sample to the mutex and
+The file contains only numbers. It binds a monotonic sample to the boot generation, mutex and
 slice device and inode numbers, pool size, slot charge, total effective worker
 reserves including the incoming worker, memory ceiling and reader headroom.
 Sandbox launchers project that inode read-only. They never need the task store.
 For growth beyond the resident slots, the governor checks the live slice's
 non-cache use plus those full worker reserves, all resulting slots and reader
 headroom against both the live and published limits. It takes no attribution
-credit in a test process. Missing, malformed, mismatched, future or older than
-60 seconds means no expansion until fresh local admission. Expiry never frees
-a live lock. See [dispatcher accounting](admission-psi-shadow.md#calibrated-luslice-worker-memory-reserves-2121-2219).
+credit in a test process. Missing or malformed data, a different generation,
+an incompatible format, a future timestamp or a sample already over 60 seconds
+old at publication prevents growth. A valid worker debit persists across idle
+periods. The queue head reads current counters under the lock on every attempt.
+It can progress without another dispatch. Age alone never frees a live lock.
+
+After local terminal publication the supervisor leaves the task lock, takes
+the same admission and pool locks and checks the exact run before recomputing
+the remaining worker reserves. An unused prelaunch hold can refresh after
+its verified removal. Failed refreshes can leave a conservative overcharge
+until the next trusted publication. See [dispatcher accounting](admission-psi-shadow.md#calibrated-luslice-worker-memory-reserves-2121-2219).
 
 ### Installed transition
 
@@ -93,7 +101,8 @@ Roll back under the same drain. Do not remove live locks or replace a bound inod
 Before reopening, verify a local admission refreshes the numeric file, both
 sandbox views pin it read-only and use the host lock inodes, a normal two-slot
 verification runs, and simultaneous extra claims and cold launches cannot
-overbook. Check an expired sample blocks only growth, a surviving worker keeps
+overbook. Check an idle queue head can proceed after a worker settles without
+a new launch, a stale generation blocks growth, a surviving holder keeps
 its charge, and exhausted memory and CPU still refuse. Compare actual slot
 calibration, committed memory, queue waits and refusals with the pre-switch
 sample. A source build alone gives no installed evidence.

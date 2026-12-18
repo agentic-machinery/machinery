@@ -462,7 +462,7 @@ def prepare_launcher_pool(env: Mapping[str, str]) -> tuple[list[Path], dict[str,
             finally:
                 os.close(fd)
         if _memory["managed"](pool, env):
-            with _memory["authority"](pool, publish=True) as fd:
+            with _memory["authority"](pool, create=True) as fd:
                 if os.fstat(fd).st_size:
                     _memory["read"](pool, size)  # never project unrelated or malformed contents
                 locks.append(pool / MEMORY_FILE)

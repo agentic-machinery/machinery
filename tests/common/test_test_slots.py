@@ -1167,7 +1167,7 @@ def _capacity_fixture(tmp_path, monkeypatch, *, ceiling=5, age_ns=0):
     pool = test_slots._open_pool(os.environ)
     with test_slots._pool_mutex(pool) as deciding:
         assert deciding
-        admission_memory.publish(pool, directory, sampled_ns=time.monotonic_ns() - age_ns, size=8,
+        admission_memory.publish(pool, directory, sampled_ns=admission_memory.time.monotonic_ns() - age_ns, size=8,
                                  charge=1, workers=1, ceiling=ceiling)
     return directory
 
@@ -1200,6 +1200,7 @@ def test_two_zero_growth_claims_cannot_reuse_capacity_and_cancelled_head_cannot_
 
 @pytest.mark.parametrize("defect", [
     "missing", "absent-slice", "stale", "future", "truncated", "size", "link", "mutex", "slice", "pressure", "cache", "ceiling",
+    "previous-boot", "old-format",
 ])
 def test_bad_authority_cannot_expand_past_resident_slots(tmp_path, pool, monkeypatch, defect):
     """An old, mismatched or unsafe snapshot must never authorize the queued third slot."""
@@ -1214,6 +1215,12 @@ def test_bad_authority_cannot_expand_past_resident_slots(tmp_path, pool, monkeyp
             directory.rename(tmp_path / "offline")
     elif defect == "truncated":
         path.write_bytes(path.read_bytes()[:-1])
+    elif defect == "previous-boot":
+        value = admission_memory.read(pool, 8)
+        path.write_text(" ".join(map(str, value._replace(boot=value.boot ^ 1))) + "\n")
+    elif defect == "old-format":
+        fields = path.read_text().split()
+        path.write_text(" ".join([fields[0], *fields[3:]]) + "\n")
     elif defect == "size":
         monkeypatch.setenv(test_slots.COUNT_ENV, "7")
     elif defect == "link":
@@ -1270,3 +1277,72 @@ assert slots.inherited_hold() == 4 and slots.status()['slots_in_use'] == 4
         cwd=REPO_ROOT, env=_child_env(LU_TEST_SLOTS_WAIT_S="0"), capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_idle_governor_refreshes_live_capacity_without_an_unrelated_launch(tmp_path, pool, monkeypatch):
+    """An idle host must not strand the FIFO head after the original admission sample ages."""
+    from lu_machinery.common import admission_memory
+
+    age = 2 * admission_memory.MAX_AGE_NS
+    earlier = time.monotonic_ns() - age
+    with monkeypatch.context() as publication:
+        publication.setattr(admission_memory.time, "monotonic_ns", lambda: earlier)
+        directory = _capacity_fixture(tmp_path, monkeypatch, ceiling=6)
+    path = pool / admission_memory.NAME
+    original = path.read_bytes()
+    (directory / "memory.current").write_text("2")
+    with pytest.raises(test_slots.SlotError, match="wait_timeout"):
+        test_slots.acquire(4, kind="pytest", wait_s=0)
+    head = _start(tmp_path, "aged-head", 4)
+    try:
+        assert "queue position 1/1" in wait_for_line(head.queued)
+        (directory / "memory.current").write_text("1")
+        assert wait_for_line(head.out).split()[0] == "4"
+    finally:
+        if not head.out.exists():
+            head.process.terminate()
+        head.finish()
+    child = "from lu_machinery.common import test_slots as s; assert s.inherited_hold() == 4"
+    result = _launch("run", "--slots", "4", "--", sys.executable, "-c", child, LU_TEST_SLOTS_WAIT_S="0")
+    assert result.returncode == 0, result.stderr
+    assert path.read_bytes() == original
+    assert test_slots.status()["slots_free"] == 8
+
+
+@pytest.mark.parametrize("reader", ["admission", "launcher"])
+def test_observers_wait_through_in_place_publication(tmp_path, pool, monkeypatch, reader):
+    """An unlocked preflight or sandbox launcher must never see a mid-publication empty inode."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from lu_machinery.common import admission_memory
+    from lu_machinery.orchestration import dispatch_admission as adm
+
+    _capacity_fixture(tmp_path, monkeypatch, ceiling=6)
+    waiting = threading.Event()
+    real_lock = fcntl.flock
+    inode = (pool / admission_memory.NAME).stat().st_ino
+
+    def observe_lock(fd, mode):
+        try:
+            return real_lock(fd, mode)
+        except BlockingIOError:
+            if os.fstat(fd).st_ino == inode:
+                waiting.set()
+            raise
+
+    monkeypatch.setattr(fcntl, "flock", observe_lock)
+    with test_slots.acquire(3, kind="pytest", wait_s=0), ThreadPoolExecutor(max_workers=1) as executor:
+        with test_slots._pool_mutex(pool) as owned, admission_memory.authority(pool, publish=True) as fd:
+            assert owned
+            data = os.pread(fd, 513, 0)
+            os.ftruncate(fd, 0)
+            future = (executor.submit(adm.probe_test_slots) if reader == "admission"
+                      else executor.submit(test_slots.prepare_launcher_pool, os.environ))
+            assert waiting.wait(timeout=2) and not future.done()
+            assert os.pwrite(fd, data, 0) == len(data)
+        result = future.result(timeout=5)
+        if reader == "admission":
+            assert not result.memory_error and result.locked == 3 and result.held_charge == 1
+        else:
+            assert pool / admission_memory.NAME in result[0]

@@ -2138,8 +2138,6 @@ def probe_test_slots() -> SlotQueueProbe:
     error = report["error"]
     if error:
         return SlotQueueProbe(skipped=f"{error['reason']}: {error['detail']}")  # type: ignore[index]
-    if not report["enabled"]:
-        return SlotQueueProbe(skipped="pool disabled")
     holders = report["holders"]
     size = int(report["pool_size"])  # type: ignore[call-overload]
     locked = None
@@ -2147,6 +2145,8 @@ def probe_test_slots() -> SlotQueueProbe:
     held_charge = 0
     try:
         pool = test_slots.pool_dir()
+        if not report["enabled"] and not admission_memory.published(pool):
+            return SlotQueueProbe(skipped="pool disabled")
         if admission_memory.managed(pool, os.environ):
             indices = test_slots.locked_slots(pool, size)
             locked = len(indices)
@@ -4731,6 +4731,13 @@ def _pool_check(
         # carries the reason through summary().
         log = _logger.debug if pool.skipped == TEST_HOST_POOL_SKIP else _logger.warning
         log("dispatch admission: shared pool check skipped: %s", pool.skipped)
+        if pool.skipped != TEST_HOST_POOL_SKIP and not skip_host_slots():
+            try:
+                active = admission_memory.published(test_slots.pool_dir())
+            except (OSError, test_slots.SlotError):
+                active = True
+            if active:
+                return PoolOutcome(pool, None, reserve_class, incoming_reserve_gib, "test memory authority unavailable")
         return PoolOutcome(pool, None, reserve_class, incoming_reserve_gib, reserve_basis=basis)
     snapshot = slots() if slots is not None else None
     if snapshot and (snapshot.memory_error or (snapshot.skipped and snapshot.skipped != TEST_HOST_POOL_SKIP
