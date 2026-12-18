@@ -1396,3 +1396,76 @@ def test_observers_wait_through_in_place_publication(tmp_path, pool, monkeypatch
             assert not result.memory_error and result.locked == 3 and result.held_charge == 1
         else:
             assert pool / admission_memory.NAME in result[0]
+
+
+@pytest.mark.parametrize(
+    ("memory_max", "current", "file_cache", "charge_gib", "expected_cap"),
+    [
+        # 4 GiB max, 2.5 GiB current with 0.5 GiB file cache -> 2.0 GiB non-cache -> 2.0 GiB headroom -> 2 slots @ 1 GiB
+        (4 * 1024**3, int(2.5 * 1024**3), int(0.5 * 1024**3), "1.0", 2),
+        # Tight cap with < 1 slot headroom clamps to minimum 1
+        (2 * 1024**3, int(1.9 * 1024**3), 0, "0.5", 1),
+        # Non-cache use at or above cap still clamps to minimum 1
+        (2 * 1024**3, int(2.5 * 1024**3), 0, "0.5", 1),
+        # Uncapped ("max") returns None (no clamping)
+        ("max", int(1.0 * 1024**3), 0, "0.5", None),
+    ],
+)
+def test_cgroup_slot_cap_formula_and_minimum_one(
+    tmp_path, memory_max, current, file_cache, charge_gib, expected_cap
+):
+    """Defect class: worker cgroup slot clamping miscomputes non-cache headroom, drops below 1, or clamps uncapped runs."""
+    cg = tmp_path / "worker.scope"
+    cg.mkdir()
+    (cg / "memory.max").write_text(f"{memory_max}\n", encoding="ascii")
+    (cg / "memory.current").write_text(f"{current}\n", encoding="ascii")
+    (cg / "memory.stat").write_text(f"active_file {file_cache}\ninactive_file 0\n", encoding="ascii")
+    env = {test_slots.SLOT_CHARGE_ENV: charge_gib}
+    assert test_slots.cgroup_slot_cap(env, cgroup_dir=cg) == expected_cap
+
+
+@pytest.mark.parametrize("n_flag", ["auto", "8"])
+@pytest.mark.parametrize(
+    ("headroom_gib", "expected_slots"),
+    [
+        (2.0, 2),  # 8-slot request clamped to 2 inside tight worker memory.max (1 GiB/slot)
+        (0.2, 1),  # very tight worker memory.max clamps cleanly to minimum 1
+    ],
+)
+def test_worker_cgroup_clamps_eight_slot_request_for_auto_and_explicit_n(
+    tmp_path, pool, monkeypatch, n_flag, headroom_gib, expected_slots
+):
+    """Defect class: an 8-slot pytest run (-n auto or explicit -n 8) inside a tight worker cgroup OOM-kills itself."""
+    cg = tmp_path / "worker.scope"
+    cg.mkdir()
+    cap_bytes = 4 * 1024**3
+    non_cache_bytes = int((4.0 - headroom_gib) * 1024**3)
+    cache_bytes = 256 * 1024**2
+    (cg / "memory.max").write_text(f"{cap_bytes}\n", encoding="ascii")
+    (cg / "memory.current").write_text(f"{non_cache_bytes + cache_bytes}\n", encoding="ascii")
+    (cg / "memory.stat").write_text(f"active_file {cache_bytes}\ninactive_file 0\n", encoding="ascii")
+
+    monkeypatch.setenv(test_slots.COUNT_ENV, "8")
+    monkeypatch.setenv(test_slots.SLOT_CHARGE_ENV, "1.0")
+    monkeypatch.setattr(test_slots, "_own_cgroup_dir", lambda **_kw: cg)
+    monkeypatch.setattr(test_slots, "_host_binding_present", lambda *_a, **_kw: False)
+
+    # Direct acquire clamps the held slot count and releases cleanly.
+    with test_slots.acquire(8, kind="pytest", wait_s=1) as hold:
+        assert hold.requested == 8
+        assert hold.count == expected_slots
+
+    # Launcher run rewrites both -n auto and explicit -n 8 and sets PYTEST_XDIST_AUTO_NUM_WORKERS.
+    captured: dict[str, object] = {}
+
+    def fake_exec(command, env, **_kw):
+        captured["command"] = list(command)
+        captured["auto"] = env.get(test_slots.XDIST_AUTO_ENV)
+        return 0
+
+    monkeypatch.setattr(test_slots, "_exec", fake_exec)
+    rc = test_slots.main(["run", "--", "pytest", "-n", n_flag, "-q", "tests/example.py"])
+    assert rc == 0
+    assert captured["command"] == ["pytest", "-n", str(expected_slots), "-q", "tests/example.py"]
+    assert captured["auto"] == str(expected_slots)
+

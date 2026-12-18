@@ -2054,3 +2054,211 @@ def test_stock_canary_cannot_enable_slot_growth_while_old_callers_can_start(admi
         assert not admission_memory.published(pool)
         if activated:
             assert (pool / admission_memory.NAME).stat().st_ino == inode
+
+
+@pytest.mark.parametrize("mode", ["read-only", "workspace-write", "danger", "orchestrator"])
+def test_managed_host_refuses_uncapped_popen_fallback_with_worker_memory_cap_unverified(
+    tmp_path, monkeypatch, mode
+):
+    """Defect class: scope probe failure on a managed host falls back to uncapped Popen instead of refusing."""
+    from lu_machinery import host_context
+    from lu_machinery.dispatcher import admission
+    from lu_machinery.orchestration import dispatch_isolation
+
+    # Verify managed-host detection flips true when the default host binding exists.
+    assert admission.is_managed_host() is False
+    binding = tmp_path / "etc" / "host.v1.json"
+    binding.parent.mkdir(parents=True)
+    binding.write_text("{}", encoding="utf-8")
+    with monkeypatch.context() as ctx:
+        ctx.setattr(host_context, "DEFAULT_PATH", binding)
+        assert admission.is_managed_host() is True
+
+    monkeypatch.setattr(admission, "is_managed_host", lambda: True)
+    monkeypatch.setattr(
+        dispatch_isolation,
+        "probe_isolation",
+        lambda *_a, **_kw: dispatch_isolation.ProbeResult(ready=False, reason="user-manager: unavailable"),
+    )
+    popen = Mock()
+    monkeypatch.setattr(subprocess, "Popen", popen)
+
+    spec, record, path = _spawn_refused_record(tmp_path, monkeypatch, f"managed-{mode}")
+    spec = dataclasses.replace(spec, mode=mode)
+    record["mode"] = mode
+
+    with pytest.raises(admission.LaunchRefused) as exc_info:
+        worker.start(spec, record, b"prompt", 60)
+
+    assert exc_info.value.never_started is True
+    popen.assert_not_called()
+    state = json.loads(path.read_text())
+    _assert_pre_start_refusal(state, "worker_placement")
+    assert state["error"].startswith("worker_memory_cap_unverified: ")
+    assert state["returncode_reason"] == "worker_memory_cap_unverified"
+
+
+@pytest.mark.parametrize(
+    ("actual_max", "actual_swap", "expected_detail"),
+    [
+        ("max", "0", "memory.max=max"),
+        (str(4 * 1024**3), "0", f"memory.max={4 * 1024**3}"),
+        (str(10 * 1024**3), "max", "memory.swap.max=max"),
+    ],
+)
+def test_supervisor_readback_mismatch_refuses_before_provider_start(
+    tmp_path, monkeypatch, actual_max, actual_swap, expected_detail
+):
+    """Defect class: supervisor starts the provider even when its cgroup memory.max or memory.swap.max does not match."""
+    from lu_machinery.dispatcher import environment
+    from lu_machinery.orchestration import dispatch_isolation
+
+    cg = tmp_path / "worker.scope"
+    cg.mkdir()
+    (cg / "memory.max").write_text(f"{actual_max}\n", encoding="ascii")
+    (cg / "memory.swap.max").write_text(f"{actual_swap}\n", encoding="ascii")
+
+    tasks = tmp_path / "tasks"
+    (tasks / "logs").mkdir(parents=True)
+    scratch_base = tmp_path / "scratch"
+    scratch_base.mkdir()
+    monkeypatch.setattr(environment, "TASK_SCRATCH_BASE", scratch_base)
+    monkeypatch.setattr(environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.delenv("TRACEPARENT", raising=False)
+    monkeypatch.setattr(dispatch_isolation, "own_cgroup_path", lambda **_kw: cg)
+    monkeypatch.setattr(worker, "_reap_settled", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker.headroom, "check_plan", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker.headroom, "check_runtime", lambda *_a, **_kw: None)
+    monkeypatch.setattr(git, "pin_settlement_registry", lambda: None)
+    monkeypatch.setattr(git, "snapshot_delivery", lambda *_a: {})
+    monkeypatch.setattr(worker, "_enforce_delivery", lambda *_a: None)
+
+    spec = TaskSpec(
+        "cap-mismatch", "claude", "claude-sonnet-5-5", None, "workspace-write",
+        tmp_path, tmp_path / "input.prompt", tasks / "cap-mismatch.result",
+    )
+    spec.prompt_file.write_bytes(b"prompt")
+    record = store.new_record(
+        spec, {"key": "public", "github": "example/repo"}, "main", "a" * 40, {"research_owned_path": []},
+    )
+    record.update(
+        prompt_file=str(tasks / "cap-mismatch.prompt"),
+        launch_mode="scope",
+        worker_memory_cap_bytes=10 * 1024**3,
+        worker_memory_swap_max_bytes=0,
+    )
+    path = store.create(record, b"prompt")
+    popen = Mock()
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    worker.supervise(path, {}, 10)
+
+    popen.assert_not_called()
+    settled = json.loads(path.read_text())
+    assert settled["status"] == "failed"
+    assert settled["never_started_reason"] == "worker_placement"
+    assert settled["error"].startswith("worker_memory_cap_unverified: ")
+    assert expected_detail in settled["error"]
+
+
+@pytest.mark.parametrize("provider_succeeded", [False, True], ids=["provider-failed", "provider-succeeded"])
+def test_supervisor_oom_attribution_on_failure_and_warning_on_success(
+    tmp_path, monkeypatch, provider_succeeded
+):
+    """Defect class: cgroup OOM kill is misreported as generic crash/failure, or corrupts a succeeded provider's status."""
+    from lu_machinery.dispatcher import environment
+    from lu_machinery.dispatcher.providers import claude
+    from lu_machinery.orchestration import dispatch_isolation
+
+    cap_bytes = 10 * 1024**3
+    peak_bytes = 9_950_000_000
+    cg = tmp_path / "worker.scope"
+    cg.mkdir()
+    (cg / "memory.max").write_text(f"{cap_bytes}\n", encoding="ascii")
+    (cg / "memory.swap.max").write_text("0\n", encoding="ascii")
+    (cg / "memory.peak").write_text(f"{512 * 1024**2}\n", encoding="ascii")
+    (cg / "memory.events").write_text("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n", encoding="ascii")
+
+    events = [
+        {"type": "system", "subtype": "init", "model": _SONNET},
+        {"type": "assistant", "parent_tool_use_id": None, "message": {"model": _SONNET}},
+        {"type": "result", "subtype": "success", "is_error": False, "result": "done",
+         "modelUsage": {_SONNET: {"canonicalModel": _SONNET}}},
+    ]
+    stream = "\n".join(map(json.dumps, events))
+    # Simulate an OOM event happening in the cgroup during the provider run.
+    if provider_succeeded:
+        code = (
+            "import pathlib, sys\n"
+            "sys.stdin.read()\n"
+            f"cg = pathlib.Path({str(cg)!r})\n"
+            f"(cg / 'memory.peak').write_text('{peak_bytes}\\n')\n"
+            "(cg / 'memory.events').write_text('low 0\\nhigh 1\\nmax 1\\noom 1\\noom_kill 1\\n')\n"
+            f"print({stream!r})\n"
+        )
+    else:
+        code = (
+            "import os, pathlib, signal, sys\n"
+            "sys.stdin.read()\n"
+            f"cg = pathlib.Path({str(cg)!r})\n"
+            f"(cg / 'memory.peak').write_text('{peak_bytes}\\n')\n"
+            "(cg / 'memory.events').write_text('low 0\\nhigh 1\\nmax 1\\noom 1\\noom_kill 1\\n')\n"
+            "os.kill(os.getpid(), signal.SIGKILL)\n"
+        )
+
+    tasks = tmp_path / "tasks"
+    (tasks / "logs").mkdir(parents=True)
+    scratch_base = tmp_path / "scratch"
+    scratch_base.mkdir()
+    monkeypatch.setattr(environment, "TASK_SCRATCH_BASE", scratch_base)
+    monkeypatch.setattr(environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.delenv("TRACEPARENT", raising=False)
+    monkeypatch.setattr(dispatch_isolation, "own_cgroup_path", lambda **_kw: cg)
+    monkeypatch.setattr(claude, "build", lambda spec, env: Invocation([sys.executable, "-c", code], b"", env, None))
+    monkeypatch.setattr(worker, "_reap_settled", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker.headroom, "check_plan", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker.headroom, "check_runtime", lambda *_a, **_kw: None)
+    monkeypatch.setattr(git, "pin_settlement_registry", lambda: None)
+    monkeypatch.setattr(git, "snapshot_delivery", lambda *_a: {})
+    monkeypatch.setattr(worker, "_enforce_delivery", lambda *_a: None)
+
+    task_id = "oom-success" if provider_succeeded else "oom-fail"
+    spec = TaskSpec(
+        task_id, "claude", _SONNET, None, "workspace-write",
+        tmp_path, tmp_path / "input.prompt", tasks / f"{task_id}.result",
+    )
+    spec.prompt_file.write_bytes(b"prompt")
+    record = store.new_record(
+        spec, {"key": "public", "github": "example/repo"}, "main", "a" * 40, {"research_owned_path": []},
+    )
+    record.update(
+        prompt_file=str(tasks / f"{task_id}.prompt"),
+        launch_mode="scope",
+        worker_memory_cap_bytes=cap_bytes,
+        worker_memory_swap_max_bytes=0,
+    )
+    path = store.create(record, b"prompt")
+    worker.supervise(path, {}, 10)
+
+    settled = json.loads(path.read_text())
+    assert settled["worker_memory_peak_bytes"] == peak_bytes
+    assert settled["worker_memory_oom"] == {
+        "oom_kill_count": 1,
+        "cap_bytes": cap_bytes,
+        "peak_bytes": peak_bytes,
+    }
+    if provider_succeeded:
+        assert settled["status"] == "done"
+        assert settled["error"] is None
+        assert "kill_reason" not in settled
+        assert settled["worker_memory_warning"].startswith("worker_memory_cap_oom:")
+        assert str(cap_bytes) in settled["worker_memory_warning"]
+        assert str(peak_bytes) in settled["worker_memory_warning"]
+    else:
+        assert settled["status"] == "failed"
+        assert settled["kill_reason"] == "worker_memory_cap_oom"
+        assert settled["error"].startswith("worker_memory_cap_oom:")
+        assert str(cap_bytes) in settled["error"]
+        assert str(peak_bytes) in settled["error"]
+

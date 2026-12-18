@@ -1817,3 +1817,107 @@ def test_agy_peer_refuses_unavailable_login_and_does_not_substitute_the_default(
     with pytest.raises(write_boundary.Refused, match="placement_agy_account_invalid"):
         boundary._placed_agy({}, tmp_path / "private", [])
     assert not (tmp_path / "private").exists()
+
+
+@pytest.mark.parametrize(("mode", "expected_gib"), [("read-only", 8), ("workspace-write", 10)])
+def test_peer_hands_serve_emits_memory_cap_properties_and_seals_cgroup_memory(
+    tmp_path, monkeypatch, mode, expected_gib
+):
+    """Defect class: peer systemd-run launch omits per-worker memory cap properties or seal drops OOM/peak evidence."""
+    from lu_machinery.dispatcher import hands_serve as hs
+    from tests.dispatcher.test_hands_ssh import PeerHost
+
+    peer = PeerHost(tmp_path / f"peer-{mode}", monkeypatch)
+    spec_doc = {"version": 1, "task_id": "cto-test-run", "mode": mode}
+    started = peer.launch(1, inputs={"spec": json.dumps(spec_doc).encode()})
+    assert started["ok"], started
+
+    expected_bytes = expected_gib * 1024**3
+    systemd_run_calls = [call for call in peer.calls() if call[0] == "systemd-run"]
+    assert len(systemd_run_calls) == 1
+    argv = systemd_run_calls[0]
+    assert f"--property=MemoryHigh={expected_bytes}" in argv
+    assert f"--property=MemoryMax={expected_bytes}" in argv
+    assert "--property=MemorySwapMax=0" in argv
+    assert "--property=OOMPolicy=continue" in argv
+
+    # Seed the fake cgroup directory with memory.events and memory.peak before main exits and seals.
+    h = placement.run_hash("cto-test-run", "0123456789abcdef0123456789abcdef")
+    gate = json.loads((peer.host.launch_dir(h, 1) / "gate.json").read_text(encoding="utf-8"))
+    cg_dir = peer.cgroups / gate["cgroup"].lstrip("/")
+    cg_dir.mkdir(parents=True, exist_ok=True)
+    (cg_dir / "memory.max").write_text(f"{expected_bytes}\n", encoding="ascii")
+    (cg_dir / "memory.swap.max").write_text("0\n", encoding="ascii")
+    (cg_dir / "memory.peak").write_text("734003200\n", encoding="ascii")
+    (cg_dir / "memory.events").write_text("low 0\nhigh 1\nmax 1\noom 1\noom_kill 2\n", encoding="ascii")
+
+    # Prevent fake systemd from deleting the populated cgroup before seal runs (and seal reads it before rmdir).
+    (peer.systemd / "hold-cgroup").touch()
+    peer.main_exits(1, 0)
+    seal = json.loads((peer.host.launch_dir(h, 1) / "seal").read_text(encoding="utf-8"))
+    assert seal["memory"] == {
+        "oom_kill": 2,
+        "memory_peak_bytes": 734003200,
+        "memory_max_bytes": expected_bytes,
+    }
+    assert isinstance(hs._UNIT_SELF, str)
+
+
+@pytest.mark.parametrize("provider_succeeded", [False, True], ids=["peer-oom-failed", "peer-oom-succeeded"])
+def test_placed_settlement_attributes_peer_oom_on_failure_and_warns_on_success(world, provider_succeeded):
+    """Defect class: placed peer seal OOM kill is dropped on failure or breaks status on provider success."""
+    cap_bytes = 8 * 1024**3
+    peak_bytes = 8_500_000_000
+
+    def launch(h, n):
+        run = world.hands.runs[h]
+        receipt = {
+            "schema": 1, "task_id": TASK, "mode": "read-only", "status": "ran",
+            "canary": {"passed": True}, "import": {"status": "unchanged"},
+            "launch_id": f"{TASK}:{run.nonce}:{n}",
+        }
+        mem = {"oom_kill": 1, "memory_peak_bytes": peak_bytes, "memory_max_bytes": cap_bytes}
+        if provider_succeeded:
+            return placement.FakeProvider(
+                {
+                    "stdout": b'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":2}}\n',
+                    "stderr": b"",
+                    "final": b"Completed despite child OOM.",
+                    "receipt": json.dumps(receipt).encode(),
+                },
+                exit_status=0,
+                memory=mem,
+            )
+        return placement.FakeProvider(
+            {"stdout": b"", "stderr": b"killed\n", "receipt": json.dumps(receipt).encode()},
+            exit_status=-9,
+            memory=mem,
+        )
+
+    world.hands.provider = launch
+    world.enable(("codex:read-only",))
+    code, output = world.dispatch("--server", PEER)
+    assert code == 0, output.err
+    record = world.supervise()
+    assert record["placement"]["memory"] == {
+        "oom_kill": 1,
+        "memory_peak_bytes": peak_bytes,
+        "memory_max_bytes": cap_bytes,
+    }
+    assert record["worker_memory_peak_bytes"] == peak_bytes
+    assert record["worker_memory_oom"] == {
+        "oom_kill_count": 1,
+        "cap_bytes": cap_bytes,
+        "peak_bytes": peak_bytes,
+    }
+    if provider_succeeded:
+        assert record["status"] == "done"
+        assert record["error"] is None
+        assert record["worker_memory_warning"].startswith("worker_memory_cap_oom:")
+    else:
+        assert record["status"] == "failed"
+        assert record["kill_reason"] == "worker_memory_cap_oom"
+        assert record["error"].startswith("worker_memory_cap_oom:")
+        assert str(cap_bytes) in record["error"]
+        assert str(peak_bytes) in record["error"]
+

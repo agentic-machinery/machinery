@@ -1154,6 +1154,7 @@ def _validate_launcher_stream_aliases(data: Any, file_path: Path) -> None:
 
 
 _RESERVE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}:(?:read-only|orchestrator|workspace-write|danger)$")
+_WORKER_MEM_CAP_MODES = frozenset({"read-only", "workspace-write", "danger", "orchestrator"})
 _ADMISSION_KEYS = frozenset({
     "max_live_write_workers",
     "write_scaler",
@@ -1166,6 +1167,7 @@ _ADMISSION_KEYS = frozenset({
     "max_load_per_cpu",
     "worker_mem_reserve_gib",
     "worker_mem_reserve_matrix_gib",
+    "worker_mem_cap_gib",
     "class_peaks",
     "decay",
     "test_slot_mem_gib",
@@ -1237,6 +1239,22 @@ def _validate_admission_limits(data: Any, file_path: Path) -> None:
                 f"key {key!r} must match '<provider>:<mode>'",
             )
         _require_number(val, file_path, f"admission.worker_mem_reserve_matrix_gib.{key}", min_val=0.0)
+    worker_caps = _require_dict(adm["worker_mem_cap_gib"], file_path, "admission.worker_mem_cap_gib")
+    _check_keys(
+        worker_caps,
+        file_path,
+        "admission.worker_mem_cap_gib",
+        required=_WORKER_MEM_CAP_MODES,
+        allowed=_WORKER_MEM_CAP_MODES,
+    )
+    for mode_name in sorted(_WORKER_MEM_CAP_MODES):
+        _require_number(
+            worker_caps[mode_name],
+            file_path,
+            f"admission.worker_mem_cap_gib.{mode_name}",
+            exclusive_min=0.0,
+            max_val=1024.0,
+        )
     class_peaks = _require_dict(adm["class_peaks"], file_path, "admission.class_peaks")
     _check_keys(
         class_peaks,

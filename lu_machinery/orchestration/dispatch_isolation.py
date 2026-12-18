@@ -127,6 +127,53 @@ class LaunchNotStarted(DispatchIsolationError):
 
 
 @dataclass(frozen=True)
+class ScopeMemoryLimits:
+    """Per-worker cgroup v2 memory limits applied to a transient systemd unit (#2960).
+
+    ``memory_high_bytes`` defaults to ``memory_max_bytes`` intentionally so a runaway is cleanly
+    OOM-killed rather than silently throttled into system-wide PSI stalls. ``memory_swap_max_bytes``
+    defaults to 0 and ``oom_policy`` defaults to ``"continue"`` so the supervisor survives an OOM
+    in the scope to record typed OOM attribution instead of receiving SIGTERM.
+    """
+
+    memory_max_bytes: int
+    memory_high_bytes: int | None = None
+    memory_swap_max_bytes: int = 0
+    oom_policy: str = "continue"
+
+    def __post_init__(self) -> None:
+        if type(self.memory_max_bytes) is not int or self.memory_max_bytes <= 0:
+            raise ValueError("memory_max_bytes must be a positive integer")
+        high = self.memory_max_bytes if self.memory_high_bytes is None else self.memory_high_bytes
+        if type(high) is not int or high <= 0 or high > self.memory_max_bytes:
+            raise ValueError("memory_high_bytes must be a positive integer <= memory_max_bytes")
+        object.__setattr__(self, "memory_high_bytes", high)
+        if type(self.memory_swap_max_bytes) is not int or self.memory_swap_max_bytes < 0:
+            raise ValueError("memory_swap_max_bytes must be a non-negative integer")
+        if self.oom_policy not in {"continue", "stop", "kill"}:
+            raise ValueError(f"unsupported oom_policy: {self.oom_policy!r}")
+
+    def systemd_properties(self) -> tuple[str, ...]:
+        return (
+            f"--property=MemoryHigh={self.memory_high_bytes}",
+            f"--property=MemoryMax={self.memory_max_bytes}",
+            f"--property=MemorySwapMax={self.memory_swap_max_bytes}",
+            f"--property=OOMPolicy={self.oom_policy}",
+        )
+
+
+@dataclass(frozen=True)
+class ScopeLimits:
+    """Optional runtime and memory limits passed to :func:`admission.spawn_supervisor`."""
+
+    runtime_max_s: int | None = None
+    stop_timeout_s: int | None = None
+    start_by: float | None = None
+    memory: ScopeMemoryLimits | None = None
+    allow_fallback: bool | None = None
+
+
+@dataclass(frozen=True)
 class ProbeResult:
     """Whether a scoped launch is safe to try, and the first failed check."""
 
@@ -220,6 +267,7 @@ def build_scope_argv(
     slice_unit: str = SLICE_UNIT,
     runtime_max_s: int | None = None,
     stop_timeout_s: int | None = None,
+    memory_limits: ScopeMemoryLimits | None = None,
 ) -> list[str]:
     """``systemd-run`` argv. ``--scope`` execs ``cmd`` in place after ``--``.
 
@@ -230,7 +278,8 @@ def build_scope_argv(
 
     ``runtime_max_s`` and ``stop_timeout_s`` go together (positive whole seconds): the scope is stopped once it
     has run ``RuntimeMaxSec`` (systemd.scope(5), 244+), every process in its control group gets SIGTERM, and
-    whatever is left ``TimeoutStopSec`` later gets SIGKILL (systemd.kill(5)).
+    whatever is left ``TimeoutStopSec`` later gets SIGKILL (systemd.kill(5)). ``memory_limits`` adds per-worker
+    cgroup memory controls (``MemoryHigh``, ``MemoryMax``, ``MemorySwapMax``, ``OOMPolicy``).
     """
     limits: list[str] = []
     if runtime_max_s is not None or stop_timeout_s is not None:
@@ -242,6 +291,8 @@ def build_scope_argv(
             "--property=KillMode=control-group",
             "--property=SendSIGKILL=yes",
         ]
+    if memory_limits is not None:
+        limits.extend(memory_limits.systemd_properties())
     return [
         "systemd-run",
         "--user",
@@ -255,6 +306,80 @@ def build_scope_argv(
         "--",
         *cmd,
     ]
+
+
+def own_cgroup_path(
+    *,
+    cgroup_mount: Path = Path("/sys/fs/cgroup"),
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+) -> Path | None:
+    """Resolve this process's cgroup v2 directory under ``cgroup_mount``, or ``None`` if unavailable."""
+    try:
+        text = proc_cgroup.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    paths = [line[3:] for line in text.splitlines() if line.startswith("0::")]
+    if len(paths) != 1 or not paths[0].startswith("/") or ".." in paths[0].split("/"):
+        return None
+    return cgroup_mount / paths[0].lstrip("/")
+
+
+def read_cgroup_memory_stats(cgroup_dir: Path) -> dict[str, int | None]:
+    """Read cgroup v2 memory limits, peak usage, and ``oom_kill`` count; missing/unreadable values are ``None``."""
+    stats: dict[str, int | None] = {
+        "memory_max_bytes": None,
+        "memory_swap_max_bytes": None,
+        "memory_peak_bytes": None,
+        "oom_kill": None,
+    }
+    for key, filename in (
+        ("memory_max_bytes", "memory.max"),
+        ("memory_swap_max_bytes", "memory.swap.max"),
+        ("memory_peak_bytes", "memory.peak"),
+    ):
+        try:
+            raw = (cgroup_dir / filename).read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            continue
+        if raw.isdigit():
+            stats[key] = int(raw)
+    try:
+        events_text = (cgroup_dir / "memory.events").read_text(encoding="ascii")
+    except (OSError, UnicodeError):
+        return stats
+    for line in events_text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "oom_kill" and parts[1].isdigit():
+            stats["oom_kill"] = int(parts[1])
+            break
+    return stats
+
+
+def verify_cgroup_memory_cap(
+    cgroup_dir: Path | None,
+    *,
+    expected_max_bytes: int,
+    expected_swap_max_bytes: int = 0,
+) -> str | None:
+    """Verify ``memory.max`` and ``memory.swap.max`` in ``cgroup_dir`` match expected byte limits.
+
+    Returns ``None`` on exact match, or a concise refusal detail on any read error or mismatch.
+    """
+    if cgroup_dir is None:
+        return "own cgroup path unavailable"
+    try:
+        actual_max = (cgroup_dir / "memory.max").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError) as exc:
+        return f"memory.max unreadable ({type(exc).__name__})"
+    if actual_max != str(expected_max_bytes):
+        return f"memory.max={actual_max or 'empty'}, expected {expected_max_bytes}"
+    try:
+        actual_swap = (cgroup_dir / "memory.swap.max").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError) as exc:
+        return f"memory.swap.max unreadable ({type(exc).__name__})"
+    if actual_swap != str(expected_swap_max_bytes):
+        return f"memory.swap.max={actual_swap or 'empty'}, expected {expected_swap_max_bytes}"
+    return None
 
 
 _SERVICE_SUFFIX = ".service"
@@ -634,6 +759,7 @@ def spawn_detached_worker(
     runtime_max_s: int | None = None,
     stop_timeout_s: int | None = None,
     start_by: float | None = None,
+    memory_limits: ScopeMemoryLimits | None = None,
 ) -> tuple[subprocess.Popen[Any], WorkerLaunch]:
     """Start ``cmd`` in the slice, or plain ``Popen`` when isolation is unavailable.
 
@@ -692,6 +818,7 @@ def spawn_detached_worker(
         runtime_max_s=runtime_max_s,
         stop_timeout_s=stop_timeout_s,
         start_by=start_by,
+        memory_limits=memory_limits,
     )
     if proc is not None:
         return proc, WorkerLaunch(mode=LAUNCH_SCOPE, unit=unit, user_bus=scope_bus.as_state())
@@ -827,6 +954,7 @@ def _try_scope(
     runtime_max_s: int | None = None,
     stop_timeout_s: int | None = None,
     start_by: float | None = None,
+    memory_limits: ScopeMemoryLimits | None = None,
 ) -> tuple[subprocess.Popen[Any] | None, str | None]:
     read_fd, write_fd = os.pipe()
     try:
@@ -836,7 +964,7 @@ def _try_scope(
         scope_env = scope_bus.env
         wrapped = [cmd[0], "-c", _MARKER_CODE, str(write_fd), ",".join(scope_bus.derived), *cmd]
         argv = build_scope_argv(wrapped, unit=unit, slice_unit=slice_unit, runtime_max_s=runtime_max_s,
-                                stop_timeout_s=stop_timeout_s)
+                                stop_timeout_s=stop_timeout_s, memory_limits=memory_limits)
         start = _file_size(stderr_log)
         # Last before the scope starts, after every blocking step of the launch (probe, record, log).
         if start_by is not None and (late := time.time() - start_by) > 0:
