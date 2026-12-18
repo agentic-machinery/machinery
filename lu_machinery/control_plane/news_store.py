@@ -46,7 +46,7 @@ _ADVISORY_ID_RE = re.compile(
 )
 _MD_LINK_RE = re.compile(r"\[([^\]]{1,200})\]\((https?://[^\s<>()]+)\)")
 _RAW_URL_RE = re.compile(r"https?://[^\s<>)\"']+")
-_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
+_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*\u2022]|\d+[.)])\s+")
 _DROP_CATS = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
