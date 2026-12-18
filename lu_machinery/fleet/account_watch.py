@@ -389,6 +389,9 @@ def burn_alert(row: object, fc: Mapping[str, Any], *, now: dt.datetime) -> tuple
     """
     if not isinstance(row, Mapping) or row.get("reading_state") != "known":
         return None
+    read_at = _moment(row.get("read_at"))
+    if read_at is None or (now - read_at).total_seconds() > quota_history.ROUTING_BUDGET_MAX_AGE_S:
+        return None
     raw_burn = row.get("burn")
     hour = raw_burn.get("1h") if isinstance(raw_burn, Mapping) else None
     burn = _number(hour.get("pp_per_hour")) if isinstance(hour, Mapping) else None

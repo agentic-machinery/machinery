@@ -1925,7 +1925,12 @@ def test_pool_burn_names_consumers_on_the_page_without_private_detail(tmp_path) 
                   "Codex b left unknown", "1 h: unknown"):
         assert shown in page, (shown, page)
     served["codex:a"]["measured_burn"]["read_at"] = _z(_BURN_NOW - timedelta(minutes=16))
+    served["codex:b"]["measured_burn"].update(reading_state="unknown", burn={
+        "15m": {"pp_per_hour": None, "reason": "reading_unknown"}, "1h": {"pp_per_hour": None, "reason": "reading_unknown"}})
+    budget["diagnostics"]["stale"] = True
     stale = _render_pool_burn(budget)
+    assert "15 min: unknown (reading is stale)" in stale and "15 min: unknown (no reading)" in stale
+    assert "public-run" not in stale and "refills" not in stale
     assert "Codex a left unknown" in stale and "7.0 pp/h" not in stale
 
     shared = generate_latest(_Families(pool_burn_attribution.metric_families(result, tasks=False))).decode()

@@ -143,7 +143,12 @@ from .panel_values import isoformat_z as _isoformat_z
 from .project_state_store import REPORT_TTL_SECONDS, get_freshest_lane_usage
 from .resilience import request_timeout_s
 from .rules_router import rules_hash
-from .runtime_router import _public_subscriptions, local_body_read_refusal_response, summarize_runtime_usage
+from .runtime_router import (
+    _public_subscriptions,
+    local_body_read_access_refusal,
+    local_body_read_refusal_response,
+    summarize_runtime_usage,
+)
 from .session_router import session_hash
 from .state_helpers import (
     cache_get_or_compute,
@@ -3628,6 +3633,7 @@ async def routing_budget(
         if refusal is not None:
             return refusal
         trigger_background_refresh()
+    named = local_body_read_access_refusal(request) is None  # only the trusted loopback sees task names
     cache_key = _ctx_cache_key(ctx, "routing-budget", transport, int(fresh_codexbar))
     # Directory checks are cheap enough for warm reads. All-file validation
     # runs beside the request to detect in-place rewrites without pool waits.
@@ -3672,7 +3678,7 @@ async def routing_budget(
         # Stat-only serving withholds changed bindings and schedules their
         # validation in the background. A warm read never waits for it.
         claude_fields = claude_account_routing_fields()
-        return _serve_routing_budget(observed, value, claude_fields, include_subscriptions)
+        return _serve_routing_budget(observed, value, claude_fields, include_subscriptions, named=named)
     # Nothing stored yet. One deadline bounds the whole cold path, the account
     # read included, so the request timeout's 504 cannot fire. The shared
     # computation keeps running past it and stores its value for the next read.
@@ -3700,17 +3706,19 @@ async def routing_budget(
                 "Cache-Control": "no-store",
             },
         )
-    return _serve_routing_budget(observed, value, claude_fields, include_subscriptions)
+    return _serve_routing_budget(observed, value, claude_fields, include_subscriptions, named=named)
 
 
 def _serve_routing_budget(
     observed: _RoutingBudgetGeneration, value: dict[str, Any], claude_fields: dict[str, Any], include_subscriptions: bool,
+    *, named: bool,
 ) -> JSONResponse:
     elapsed_s = state_helpers._ttl_clock() - observed.started_at
     payload = _public_routing_budget(
         _aged_routing_budget(value, elapsed_s, claude_fields=claude_fields),
         subscription_age_s=elapsed_s if include_subscriptions else None,
     )
+    pool_burn_attribution.serve_rows(payload, named=named)  # already aged with the rest of the budget
     response = _routing_budget_response(payload)
     if observed.restored:
         response.headers["X-Snapshot-Restored"] = "true"

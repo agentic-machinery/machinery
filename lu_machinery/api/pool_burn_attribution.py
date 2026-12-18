@@ -561,17 +561,37 @@ def aged(result: object, age_s: float) -> dict[str, Any]:
     """A stored result served ``age_s`` later: past the reading bound its numbers are withdrawn, not repeated."""
     stored = panel_values.mapping(result)
     expired = age_s > quota_history.ROUTING_BUDGET_MAX_AGE_S
-    pools = {}
-    for pool, row in panel_values.mapping(stored.get("pools")).items():
-        age = panel_values.number(row.get("reading_age_s"))
-        served = {**row, "reading_age_s": None if age is None else round(age + age_s, 1)}
-        if row.get("reading_state") == "known" and (
-                age is None or age + age_s > quota_history.ROUTING_BUDGET_MAX_AGE_S):
-            served.update(reading_state="stale", remaining_pct=None, burn=_no_burn("reading_stale"))
-        if expired:
-            served["consumers"] = None
-        pools[pool] = served
+    pools = {pool: _aged_row(row, age_s, expired=expired)
+             for pool, row in panel_values.mapping(stored.get("pools")).items()}
     return {"pools": pools, "tasks": [] if expired else stored.get("tasks") or []}
+
+
+def _aged_row(row: Mapping[str, Any], age_s: float, *, expired: bool) -> dict[str, Any]:
+    age = panel_values.number(row.get("reading_age_s"))
+    served = {**row, "reading_age_s": None if age is None else round(age + age_s, 1)}
+    if row.get("reading_state") == "known" and (
+            expired or age is None or age + age_s > quota_history.ROUTING_BUDGET_MAX_AGE_S):
+        served.update(reading_state="stale", remaining_pct=None, burn=_no_burn("reading_stale"))
+    if expired:
+        served["consumers"] = None
+    return served
+
+
+def serve_rows(budget: Mapping[str, Any], *, named: bool, age_s: float = 0.0, expired: bool = False) -> None:
+    """Bring ``measured_burn`` in a projected routing budget up to the moment and the caller it is served to.
+
+    Only a trusted loopback caller gets task names and lanes (``named``). A stored copy outlives the GitHub
+    reading that showed a repository public, so no other caller is given a name that would need revoking.
+    """
+    for pool_row in panel_values.mapping(budget.get("pools")).values():
+        burn = pool_row.get("measured_burn") if isinstance(pool_row, dict) else None
+        if not isinstance(burn, dict):
+            continue
+        pool_row["measured_burn"] = served = _aged_row(burn, age_s, expired=expired)
+        if not named and isinstance(consumers := served.get("consumers"), dict):
+            served["consumers"] = {**consumers, "top_consumers": [
+                {**item, "task": PRIVATE_TASK, "lane": None}
+                for item in panel_values.rows(consumers.get("top_consumers"), TOP_CONSUMERS)]}
 
 
 def public_view(result: object) -> dict[str, Any]:

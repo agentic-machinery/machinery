@@ -587,14 +587,16 @@ function renderPoolBurn(budget) {
     // The response can be served from a stored copy, so its age comes from the reading's own time.
     const ageS = read ? Math.max(0, (Date.now() - read.getTime()) / 1000) : null;
     const known = row.reading_state === "known" && ageS !== null && ageS <= staleAfter && validPct(row.remaining_pct);
-    const burn = known ? row.burn : {"15m": {reason: "reading_stale"}, "1h": {reason: "reading_stale"}};
-    const refill = reportedReset(row.resets_at) ? `refills ${relative(row.resets_at)} (${utc(row.resets_at)})` : "refill time unknown";
+    // A row the server already withdrew says why; one that went stale since then is stale.
+    const burn = known || row.reading_state !== "known" ? row.burn
+      : {"15m": {reason: "reading_stale"}, "1h": {reason: "reading_stale"}};
+    const refill = known && reportedReset(row.resets_at) ? `refills ${relative(row.resets_at)} (${utc(row.resets_at)})` : "refill time unknown";
     return `<li class="limit-row${known ? "" : " is-unknown"}">`
       + `<div class="limit-row-head"><span class="limit-name">${escapeHtml(label)}</span>`
       + `<span class="limit-kind">${escapeHtml(known ? `${pct(row.remaining_pct)} left` : "left unknown")}</span></div>`
       + `<div class="limit-facts"><span>${escapeHtml(burnText(burn?.["15m"], "15 min"))}</span>`
       + `<span>${escapeHtml(burnText(burn?.["1h"], "1 h"))}</span><span>${escapeHtml(refill)}</span></div>`
-      + consumersHtml(row.consumers)
+      + consumersHtml(budget.diagnostics?.stale ? null : row.consumers)
       + `<span class="limit-meta">${escapeHtml(ageS === null ? "never read" : `read ${plainAge(ageS)}`)}</span></li>`;
   });
   return `${head}<p class="limits-scope">pp/h is percentage points of the weekly allowance per hour. Shares are of`

@@ -36,6 +36,8 @@ automatic starts on the next timer tick with no restart.
 Both go only to `claude-cto` and name up to five tasks with the largest share of the pool's measured tokens in
 the last hour. A private task appears as "private task". The numbers come from `measured_burn` in the pool's
 routing-budget row, the same ones the Subscriptions page shows. A stale or unknown reading raises no alert.
+The routing budget gives task names and lanes only to the trusted loopback; other callers, a phone included, see the
+role, model and share.
 
 | Alert | Fires when | Repeats |
 | --- | --- | --- |

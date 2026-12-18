@@ -2208,6 +2208,62 @@ def test_collector_end_to_end_serves_coordinator_delivery_projection_writer_attr
     state_helpers.cache_invalidate()
 
 
+@pytest.mark.parametrize(("stored_ago_s", "read_ago_s", "state", "burn", "consumers"), [
+    (50, 100, "known", 7.0, True),
+    (50, 860, "stale", None, True),  # the copy is fresh; the reading inside it passed its bound while stored
+    (960, 5, "stale", None, False),
+])
+@pytest.mark.parametrize("mode", ["snapshot", "legacy"])
+def test_served_burn_ages_and_names_tasks_only_to_the_loopback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, stored_ago_s: int, read_ago_s: int,
+    state: str, burn: float | None, consumers: bool,
+) -> None:
+    """Defect class: a stored budget repeats an old burn as current, or a remote caller keeps reading the name of a
+    task whose repository has since become private."""
+    ctx = fixture_context(tmp_path)
+    (ctx.roots.batch_state_dir / "tasks").mkdir(parents=True, exist_ok=True)
+    now = datetime.now(UTC)
+    value = {
+        "generated_at": now.isoformat(), "diagnostics": {"stale": False, "data_age_s": 0, "stale_threshold_s": 900},
+        "pools": {"codex:a": {}}, "pool_burn": {"tasks": [], "pools": {"codex:a": {
+            "reading_state": "known", "remaining_pct": 60.0, "reading_age_s": read_ago_s,
+            "read_at": (now - timedelta(seconds=stored_ago_s + read_ago_s)).isoformat(), "resets_at": None,
+            "burn": {name: {"pp_per_hour": 7.0, "reason": None} for name in ("15m", "1h")},
+            "consumers": {"measured_tasks": 1, "unmeasured_tasks": 0, "last_hour_tokens": 9, "top_consumers": [{
+                "task_id": "once-public-run", "public": True, "lane": "epic:2955", "model": "gpt-6.2-sol",
+                "role": "worker", "harness": "codex", "share_pct": 100.0, "last_hour_tokens": 9}]},
+        }}},
+    }
+    if mode == "snapshot":
+        writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+        writer.write_snapshot(
+            key="routing-budget:dispatch", status_code=200, content_type="application/json",
+            body=json.dumps(state_router._public_routing_budget(value)).encode(),
+            collected_at=time.time() - stored_ago_s, stale_after_s=900.0)
+        writer.close()
+    else:
+        observed = state_router._RoutingBudgetGeneration(None, "", state_helpers._ttl_clock() - stored_ago_s)
+        monkeypatch.setattr(state_router, "cache_get_stored", lambda _key: ((observed, value), float(stored_ago_s)))
+        monkeypatch.setattr(state_router, "schedule_cache_refresh", lambda *_args, **_kwargs: None)
+    app = create_app(ctx, snapshot_mode=mode, collector_mode="external" if mode == "snapshot" else "off",
+                     disable_background_loops=True)
+    # No lifespan: startup would warm a budget of its own.
+    local = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+    remote = TestClient(app, client=("198.51.100.1", 50000))
+    for client, named in ((local, True), (remote, False)):
+        response = client.get("/api/state/routing-budget")
+        assert response.status_code == 200, response.text
+        row = response.json()["pools"]["codex:a"]["measured_burn"]
+        assert (row["reading_state"], row["burn"]["1h"]["pp_per_hour"]) == (state, burn)
+        assert row["reading_age_s"] == pytest.approx(stored_ago_s + read_ago_s, abs=5)
+        assert (row["remaining_pct"] is None) is (burn is None)
+        assert (row["consumers"] is not None) is consumers
+        shown = named and consumers
+        assert ("once-public-run" in response.text, "epic:2955" in response.text) == (shown, shown)
+        if consumers:
+            assert row["consumers"]["top_consumers"][0]["share_pct"] == 100.0
+
+
 def test_per_task_burn_series_reach_only_the_loopback_scrape(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Defect class: the shared scrape names a task, or the exporter shows a pool before any budget exists as zero."""
     ctx = fixture_context(tmp_path)

@@ -698,9 +698,10 @@ def test_account_watch_keeps_reservation_on_dispatch_timeout_and_alerts_on_failu
 
 
 def _burn_row(now: dt.datetime, *, burn: float | None, left: float = 50.0, hours_left: float = 60.0,
-              state: str = "known", consumers: dict[str, Any] | None = None) -> dict[str, Any]:
+              state: str = "known", consumers: dict[str, Any] | None = None, read_ago_s: float = 60.0) -> dict[str, Any]:
     return {
-        "reading_state": state, "remaining_pct": left, "reading_age_s": 60.0,
+        "reading_state": state, "remaining_pct": left, "reading_age_s": read_ago_s,
+        "read_at": (now - dt.timedelta(seconds=read_ago_s)).isoformat().replace("+00:00", "Z"),
         "resets_at": (now + dt.timedelta(hours=hours_left)).isoformat().replace("+00:00", "Z"),
         "burn": {"15m": {"pp_per_hour": burn, "reason": None}, "1h": {"pp_per_hour": burn, "reason": None}},
         "consumers": consumers,
@@ -765,6 +766,7 @@ def test_burn_alerts_fire_both_ways_once_and_name_the_consumers(tmp_path: Path) 
 
 @pytest.mark.parametrize(("row", "fc"), [
     ({"state": "stale", "burn": 9.0}, {}),
+    ({"burn": 9.0, "read_ago_s": 910.0}, {}),  # still marked known, but read too long ago
     ({"burn": 9.0, "hours_left": -1.0}, {}),
     ({"burn": 1.9, "left": 5.0}, {}),  # one or two whole-percent steps are not evidence of a drain
     ({"burn": 0.0, "left": 90.0}, {"in_flight": 1}),
