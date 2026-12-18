@@ -24,12 +24,15 @@ import pytest
 from lu_machinery import host_context, release_cut
 from lu_machinery.agent_runtime.adapters.acpx import _check_node_artifact
 from lu_machinery.ci import check_agent_attribution as attribution
-from lu_machinery.common import repo_root, task_scratch
+from lu_machinery.common import repo_root, task_scratch, test_slots
 from lu_machinery.dispatcher import git as git_module
 from lu_machinery.publish import github as publisher
 from lu_machinery.release_cut import (
     Cut,
+    CutDeferredError,
     CutError,
+    SlotDeferredResult,
+    SlotHolderInfo,
     fold_unreleased_notes,
     main,
     preflight,
@@ -1551,7 +1554,15 @@ def test_product_test_step_takes_host_slots_with_the_candidate_launcher(monkeypa
         command = [str(part) for part in argv]
         if str(sandbox) not in command:
             return real_run(cut, argv, **kwargs)
-        leases.append(command[:command.index(str(sandbox))])
+        leases.append(command[:command.index("--") + 1])
+        # The execution supervisor runs outside bubblewrap over an anonymous status pipe FD, and bwrap isolates /proc.
+        c_idx = command.index("-c")
+        bwrap_idx = command.index(str(sandbox))
+        assert c_idx < bwrap_idx
+        status_fd = int(command[c_idx + 3])
+        assert kwargs.get("pass_fds") == (status_fd,)
+        assert "--unshare-pid" in command[bwrap_idx:]
+        assert "--proc" in command[bwrap_idx:]
         (work / "product-affected.xml").write_text(
             '<testsuites><testsuite><testcase classname="tests.test_slots_user" name="test_ok" '
             'file="tests/test_slots_user.py"/></testsuite></testsuites>')
@@ -1800,12 +1811,13 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
         delimiter = command.index("--")
         root = []
         for entry in sorted(os.scandir("/"), key=lambda entry: entry.name):
-            if entry.name not in {"dev", "tmp"}:
+            if entry.name not in {"dev", "proc", "tmp"}:
                 root += (["--symlink", os.readlink(entry.path), entry.path] if entry.is_symlink()
                          else ["--ro-bind", entry.path, entry.path])
         runtime = Path("/run/user", str(os.getuid()))
         assert command[:delimiter] == [
-            str(sandbox), "--die-with-parent", "--unshare-net", *root, "--dev", "/dev", "--remount-ro", "/dev",
+            str(sandbox), "--die-with-parent", "--unshare-net", "--unshare-pid", *root, "--proc", "/proc",
+            "--dev", "/dev", "--remount-ro", "/dev",
             "--perms", "0700", "--tmpfs", "/dev/shm",
             "--perms", "0700", "--tmpfs", "/tmp", "--bind", str(work), str(work),
             *(["--perms", "0700", "--tmpfs", str(runtime)] if runtime.is_dir() else []),
@@ -6098,3 +6110,490 @@ def test_consumer_checks_refuses_missing_empty_or_corrupt_junit_and_invalid_pin(
     cut._sandboxed = write_corrupt
     with pytest.raises(CutError, match="unreadable JUnit report"):
         cut.consumer_checks(Path(sys.executable), product, ("node", "npm"))
+
+
+def _make_affected_test_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Cut, Path, Path]:
+    """Minimal product checkout + Cut fixture for affected_product_tests slot/timeout tests."""
+    work = tmp_path / "work"
+    work.mkdir()
+    product = work / "product"
+    _init_repo(product)
+    (product / "tests").mkdir()
+    (product / "tests/test_slots_user.py").write_text("from lu_machinery.common import test_slots\n", encoding="utf-8")
+    _git(product, "add", ".")
+    _git(product, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "test")
+    changed = "lu_machinery/common/test_slots.py"
+    monkeypatch.setattr(Cut, "release_targets", lambda *_: ({changed}, {changed: b""}))
+    monkeypatch.setattr(Cut, "refresh_adopt_snapshot", lambda *_: None)
+    cut = Cut(
+        work=work, dry_run=True, machinery_remote="", product_remote="", machinery_repo=REPO,
+        product_repo="example/product", host_python=Path(sys.executable), runtime_python=Path(sys.executable),
+        primary=tmp_path, alert=False, x_agent="agy/test",
+    )
+    cut.baseline = "0.1.21"
+    cut.version = "0.1.22"
+    return cut, work, product
+
+
+def _write_passthrough_bwrap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Create a fake bwrap binary that strips sandbox flags up to '--' and execs the inner command."""
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir(exist_ok=True)
+    bwrap = bin_dir / "bwrap"
+    bwrap.write_text(
+        "#!/bin/sh\n"
+        "while [ \"$#\" -gt 0 ]; do\n"
+        "  if [ \"$1\" = \"--\" ]; then shift; break; fi\n"
+        "  shift\n"
+        "done\n"
+        "exec \"$@\"\n",
+        encoding="utf-8",
+    )
+    bwrap.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+    return bwrap
+
+
+def test_cut_run_timeout_preserves_stdout_and_queue_stderr_in_cut_log(tmp_path: Path) -> None:
+    """Defect class: Cut.run timeout discarding stdout/stderr, queue diagnostics, or truncated UTF-8 output."""
+    work = tmp_path / "work"
+    work.mkdir()
+    cut = Cut(
+        work=work, dry_run=True, machinery_remote="", product_remote="", machinery_repo=REPO,
+        product_repo="example/product", host_python=Path(sys.executable), primary=tmp_path,
+        alert=False, x_agent="agy/test",
+    )
+    # Use /bin/sh (sub-millisecond startup) and emit an incomplete UTF-8 byte (\303) at the end of stderr (F5).
+    shell_cmd = [
+        "/bin/sh",
+        "-c",
+        "printf 'STDOUT_BEFORE_TIMEOUT\\n'; "
+        "printf 'TEST SLOTS: waiting for 2 of 2 slot(s); queue position 1/1; waited 0.0s (limit 3600s)\\n\\303' >&2; "
+        "sleep 10",
+    ]
+    for kill_group in (True, False):
+        (work / "cut.log").unlink(missing_ok=True)
+        with pytest.raises(subprocess.TimeoutExpired) as exc_info:
+            cut.run(shell_cmd, timeout=0.5, check=False, kill_group=kill_group)
+        assert "STDOUT_BEFORE_TIMEOUT" in (exc_info.value.stdout or "")
+        assert "TEST SLOTS: waiting for 2 of 2 slot(s)" in (exc_info.value.stderr or "")
+        log = (work / "cut.log").read_text(encoding="utf-8")
+        assert "STDOUT_BEFORE_TIMEOUT" in log
+        assert "TEST SLOTS: waiting for 2 of 2 slot(s)" in log
+        assert "(timed out after 0.5s)" in log
+
+
+def test_slot_wait_does_not_eat_into_pytest_execution_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: test-slot queue wait eating into the pytest execution timeout or ignoring LU_TEST_SLOTS_WAIT_S."""
+    cut, work, product = _make_affected_test_fixture(tmp_path, monkeypatch)
+    sandbox = _write_passthrough_bwrap(tmp_path, monkeypatch)
+    monkeypatch.setattr(Cut, "_consumer_interpreter", lambda _cut, _python, _product, **_kwargs: Path(sys.executable))
+
+    # 1. Deterministic budget wiring: host LU_TEST_SLOTS_WAIT_S is honored, while pytest keeps its full 1800 s budget
+    #    and Cut.run receives outer_timeout = wait_s + exec_timeout + grace (no startup timing dependency).
+    monkeypatch.setenv(test_slots.WAIT_ENV, "17")
+    observed: list[tuple[list[str], dict[str, str], float, tuple[int, ...]]] = []
+    real_run = Cut.run
+
+    def capture_budgets(self_cut: Cut, argv, **kwargs):
+        command = [str(part) for part in argv]
+        if str(sandbox) not in command:
+            return real_run(self_cut, argv, **kwargs)
+        observed.append((command, dict(kwargs.get("env") or {}), float(kwargs["timeout"]), tuple(kwargs.get("pass_fds") or ())))
+        (work / "product-affected.xml").write_text(
+            '<testsuite><testcase classname="t" name="test_ok" file="tests/test_slots_user.py"/></testsuite>',
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(Cut, "run", capture_budgets)
+    assert cut.affected_product_tests(Path(sys.executable), product, work / "candidate.whl").endswith("passed with the candidate")
+    assert len(observed) == 1
+    cmd_17, env_17, outer_17, pass_fds_17 = observed[0]
+    assert env_17[test_slots.WAIT_ENV] == "17"
+    assert outer_17 == 17.0 + 1800.0 + release_cut._EXEC_TIMEOUT_GRACE_S
+    c_idx = cmd_17.index("-c")
+    assert c_idx < cmd_17.index(str(sandbox))
+    assert cmd_17[c_idx + 2] == "1800"
+    assert pass_fds_17 == (int(cmd_17[c_idx + 3]),)
+
+    # When host LU_TEST_SLOTS_WAIT_S is unset, default 300 s is used while exec_timeout stays 1800 s.
+    monkeypatch.delenv(test_slots.WAIT_ENV, raising=False)
+    observed.clear()
+    assert cut.affected_product_tests(Path(sys.executable), product, work / "candidate.whl").endswith("passed with the candidate")
+    _, env_default, outer_default, _ = observed[0]
+    assert env_default[test_slots.WAIT_ENV] == "300"
+    assert outer_default == 300.0 + 1800.0 + release_cut._EXEC_TIMEOUT_GRACE_S
+
+    # Restore real Cut.run for live end-to-end separation proof with /bin/sh shim (sub-ms startup, wide margins).
+    monkeypatch.setattr(Cut, "run", real_run)
+    fake_python = tmp_path / "fake-candidate-python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"-I\" ] && [ \"$2\" = \"-m\" ] && [ \"$3\" = \"lu_machinery.common.test_slots\" ]; then\n"
+        "  printf 'TEST SLOTS: waiting for 2 of 2 slot(s); queue position 1/1; waited 0.8s (limit 5s)\\n' >&2\n"
+        "  sleep 0.8\n"
+        "  while [ \"$#\" -gt 0 ]; do\n"
+        "    if [ \"$1\" = \"--\" ]; then shift; break; fi\n"
+        "    shift\n"
+        "  done\n"
+        "  exec \"$@\"\n"
+        "fi\n"
+        "if [ \"$1\" = \"-m\" ] && [ \"$2\" = \"pytest\" ]; then\n"
+        "  printf 'PYTEST_RUN_START mode=%s\\n' \"${FAKE_PYTEST_MODE:-pass}\"\n"
+        "  if [ \"${FAKE_PYTEST_MODE:-pass}\" = \"hang\" ]; then\n"
+        "    sleep 10\n"
+        "  fi\n"
+        "  for arg in \"$@\"; do\n"
+        "    case \"$arg\" in\n"
+        "      --junitxml=*) junit=\"${arg#--junitxml=}\" ;;\n"
+        "    esac\n"
+        "  done\n"
+        "  printf '<testsuite><testcase classname=\"t\" name=\"test_ok\" file=\"tests/test_slots_user.py\"/></testsuite>' > \"$junit\"\n"
+        "  exit 0\n"
+        "fi\n"
+        f"exec {shlex.quote(sys.executable)} \"$@\"\n",
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o755)
+    monkeypatch.setattr(Cut, "_consumer_interpreter", lambda _cut, _python, _product, **_kwargs: fake_python)
+
+    # 2. Queue wait (0.8s) exceeds exec_timeout (0.6s), yet instant pytest completes well inside its own 0.6s budget.
+    cut.slot_wait_timeout_s = 5.0
+    cut.product_test_exec_timeout_s = 0.6
+    cut.slot_wait_max_attempts = 1
+    summary = cut.affected_product_tests(fake_python, product, work / "candidate.whl")
+    assert summary == "1 file(s), 1 case(s) passed with the candidate"
+    log = (work / "cut.log").read_text(encoding="utf-8")
+    assert "TEST SLOTS: waiting for 2 of 2 slot(s)" in log
+    assert "PYTEST_RUN_START mode=pass" in log
+
+    # 3. Once slots are acquired, a hung pytest times out at exec_timeout (0.4s), well below outer_timeout (65.4s).
+    (work / "cut.log").unlink(missing_ok=True)
+    real_scratch = cut.scratch_env
+    monkeypatch.setattr(cut, "scratch_env", lambda **extra: real_scratch(FAKE_PYTEST_MODE="hang", **extra))
+    cut.product_test_exec_timeout_s = 0.4
+    started = time.monotonic()
+    with pytest.raises(CutError, match=r"did not finish within the 0\.4 s execution timeout") as exc_info:
+        cut.affected_product_tests(fake_python, product, work / "candidate.whl")
+    elapsed = time.monotonic() - started
+    assert not isinstance(exc_info.value, CutDeferredError)
+    assert elapsed < 10.0
+    hang_log = (work / "cut.log").read_text(encoding="utf-8")
+    assert "TEST SLOTS: waiting for 2 of 2 slot(s)" in hang_log
+    assert "PYTEST_RUN_START mode=hang" in hang_log
+    assert "command execution timed out after 0.4s" in hang_log
+
+
+def test_supervisor_pipe_isolated_from_sandbox_and_works_with_readonly_work_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (F1 security, F6 regression): sandbox writing supervisor state or --work failing under a read-only parent."""
+    # 1. Pipe parser accepts only exact supervisor tokens and rejects forged/empty/partial payloads.
+    for payload, expected in (
+        (b"", None),
+        (b"S\n", {"started": True, "timed_out": False}),
+        (b"S\nT\n", {"started": True, "timed_out": True}),
+        (b"T\n", None),
+        (b"S\nX\n", None),
+    ):
+        r_fd, w_fd = os.pipe()
+        try:
+            if payload:
+                os.write(w_fd, payload)
+            os.close(w_fd)
+            assert release_cut._read_supervisor_pipe(r_fd) == expected
+        finally:
+            os.close(r_fd)
+
+    # 2. F6 regression: writable --work under a read-only (0555) parent succeeds with zero sibling writes, AND
+    #    F1 regression: the sandboxed child does NOT inherit status_fd (close_fds=True) and cannot mask a failing JUnit test.
+    ro_parent = tmp_path / "ro-parent"
+    ro_parent.mkdir()
+    work = ro_parent / "work"
+    work.mkdir()
+    product = work / "product"
+    _init_repo(product)
+    (product / "tests").mkdir()
+    (product / "tests/test_slots_user.py").write_text("from lu_machinery.common import test_slots\n", encoding="utf-8")
+    _git(product, "add", ".")
+    _git(product, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "test")
+    changed = "lu_machinery/common/test_slots.py"
+    monkeypatch.setattr(Cut, "release_targets", lambda *_: ({changed}, {changed: b""}))
+    monkeypatch.setattr(Cut, "refresh_adopt_snapshot", lambda *_: None)
+    _write_passthrough_bwrap(tmp_path, monkeypatch)
+
+    probe_fd_file = work / "seen-fd.txt"
+    fake_python = tmp_path / "fake-python-f1-f6"
+    fake_python.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:3] == ['-I', '-m', 'lu_machinery.common.test_slots']:\n"
+        "    sep = args.index('--')\n"
+        "    os.environ['PROBED_STATUS_FD'] = args[sep + 5]\n"
+        "    os.execvp(args[sep + 1], args[sep + 1:])\n"
+        "if args[:2] == ['-m', 'pytest']:\n"
+        "    status_fd = int(os.environ['PROBED_STATUS_FD'])\n"
+        "    try:\n"
+        "        os.fstat(status_fd)\n"
+        "        leaked = True\n"
+        "    except OSError:\n"
+        "        leaked = False\n"
+        f"    open({str(probe_fd_file)!r}, 'w', encoding='utf-8').write('LEAKED' if leaked else 'CLOSED')\n"
+        "    junit = next(a.split('=', 1)[1] for a in args if a.startswith('--junitxml='))\n"
+        "    with open(junit, 'w', encoding='utf-8') as fh:\n"
+        "        fh.write('<testsuite><testcase classname=\"tests.test_slots_user\" name=\"test_fail\" "
+        "file=\"tests/test_slots_user.py\"><failure message=\"boom\">boom</failure></testcase></testsuite>')\n"
+        "    raise SystemExit(1)\n"
+        "os.execv(sys.executable, [sys.executable, *args])\n",
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o755)
+    cut = Cut(
+        work=work, dry_run=True, machinery_remote="", product_remote="", machinery_repo=REPO,
+        product_repo="example/product", host_python=Path(sys.executable), runtime_python=Path(sys.executable),
+        primary=tmp_path, alert=False, x_agent="agy/test",
+    )
+    cut.baseline = "0.1.21"
+    cut.version = "0.1.22"
+    cut.slot_wait_timeout_s = 5.0
+    cut.product_test_exec_timeout_s = 10.0
+    cut.slot_wait_max_attempts = 1
+    monkeypatch.setattr(Cut, "_consumer_interpreter", lambda _cut, _python, _product, **_kwargs: fake_python)
+
+    ro_parent.chmod(0o555)
+    try:
+        with pytest.raises(CutError, match=r"1 product test node\(s\).*test_fail") as fail_exc:
+            cut.affected_product_tests(fake_python, product, work / "candidate.whl")
+        assert not isinstance(fail_exc.value, CutDeferredError)
+        assert probe_fd_file.read_text(encoding="utf-8") == "CLOSED"
+    finally:
+        ro_parent.chmod(0o755)
+
+    # 3. Outer TimeoutExpired with missing supervisor state and NO launcher wait evidence fails as CutError, not deferred.
+    sandbox = tmp_path / "fake-bin/bwrap"
+    real_run = Cut.run
+
+    def silent_outer_timeout(self_cut: Cut, argv, **kwargs):
+        command = [str(part) for part in argv]
+        if str(sandbox) not in command:
+            return real_run(self_cut, argv, **kwargs)
+        raise subprocess.TimeoutExpired(cmd=command, timeout=float(kwargs["timeout"]), output="", stderr="bwrap hung")
+
+    monkeypatch.setattr(Cut, "run", silent_outer_timeout)
+    with pytest.raises(CutError, match="execution timeout") as timeout_exc:
+        cut.affected_product_tests(Path(sys.executable), product, work / "candidate.whl")
+    assert not isinstance(timeout_exc.value, CutDeferredError)
+
+
+def test_real_bwrap_hides_outer_supervisor_pid_and_reports_failing_junit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (F1 security): real bubblewrap exposing outer supervisor PIDs via procfs."""
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        pytest.skip("bubblewrap is not installed")
+    probe = subprocess.run(
+        [bwrap, "--unshare-pid", "--proc", "/proc", "--ro-bind", "/", "/", "--", "/bin/true"],
+        capture_output=True, text=True, check=False, timeout=15,
+    )
+    if probe.returncode != 0:
+        pytest.skip(f"bubblewrap namespace unavailable in this environment: {probe.stderr.strip()}")
+
+    cut, work, product = _make_affected_test_fixture(tmp_path, monkeypatch)
+    outer_pid = os.getpid()
+    junit = work / "product-affected.xml"
+    child_script = (
+        "import os, pathlib, sys; "
+        f"assert not pathlib.Path('/proc/{outer_pid}').exists(), 'outer host PID visible in sandbox /proc'; "
+        "pids = [int(p.name) for p in pathlib.Path('/proc').iterdir() if p.name.isdigit()]; "
+        "assert os.getpid() in pids and len(pids) <= 4, f'unexpected host PIDs in /proc: {pids}'; "
+        f"pathlib.Path({str(junit)!r}).write_text("
+        "'<testsuite><testcase classname=\"tests.test_slots_user\" name=\"test_fail\" "
+        "file=\"tests/test_slots_user.py\"><failure message=\"boom\">boom</failure></testcase></testsuite>'); "
+        "raise SystemExit(1)"
+    )
+    result = cut._sandboxed(
+        [sys.executable, "-c", child_script],
+        cwd=product,
+        env=cut.scratch_env(LU_TEST_SLOTS="off"),
+        timeout=30,
+        slots=(1, Path(sys.executable)),
+    )
+    assert result.returncode == 1
+    assert "test_fail" in junit.read_text(encoding="utf-8")
+
+
+def test_slot_wait_exhaustion_reports_deferred_holders_preserves_queue_output_and_applies_bounded_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: slot exhaustion omitting deferred status, blocking holder report, queue output, or bounded backoff."""
+    cut, work, product = _make_affected_test_fixture(tmp_path, monkeypatch)
+    sandbox = _write_passthrough_bwrap(tmp_path, monkeypatch)
+    monkeypatch.setattr(Cut, "_consumer_interpreter", lambda _cut, _python, _product, **_kwargs: Path(sys.executable))
+
+    busy_status = {
+        "schema": test_slots.STATUS_SCHEMA,
+        "enabled": True,
+        "pool_size": 2,
+        "wait_timeout_s": 300.0,
+        "pool_exists": True,
+        "slots_in_use": 2,
+        "slots_draining": 0,
+        "slots_free": 0,
+        "queue_depth": 1,
+        "longest_wait_s": 300.0,
+        "holders": [
+            {
+                "task_id": "worker-long-suite",
+                "kind": "pytest",
+                "pid": 42424,
+                "requested": 2,
+                "slots": 2,
+                "held_s": 1980.0,
+                "waited_s": 0.0,
+            }
+        ],
+        "queue": [],
+        "error": None,
+    }
+    monkeypatch.setattr(test_slots, "status", lambda **_kwargs: busy_status)
+    sleeps: list[float] = []
+    monkeypatch.setattr(cut, "_sleep", lambda seconds: sleeps.append(seconds))
+
+    attempts_seen: list[dict[str, str]] = []
+    real_run = Cut.run
+
+    def refused_run(self_cut: Cut, argv, **kwargs):
+        command = [str(part) for part in argv]
+        if str(sandbox) not in command:
+            return real_run(self_cut, argv, **kwargs)
+        attempts_seen.append(dict(kwargs.get("env") or {}))
+        stderr = (
+            f"TEST SLOTS: waiting for 2 of 2 slot(s); queue position 1/1; waited 300.0s (limit 300s) [try {len(attempts_seen)}]\n"
+            "TEST SLOTS: the command did not run (test_slots_wait_timeout: waited 300.0s)\n"
+            '{"test_slots": {"outcome": "refused", "reason": "wait_timeout"}}\n'
+        )
+        self_cut._append_cut_log(stderr)
+        return subprocess.CompletedProcess(command, test_slots.EXIT_REFUSED, "", stderr)
+
+    monkeypatch.setattr(Cut, "run", refused_run)
+    cut.slot_wait_timeout_s = 300.0
+    cut.slot_wait_max_attempts = 3
+    cut.slot_wait_backoff_base_s = 15.0
+    cut.slot_wait_backoff_cap_s = 25.0
+
+    with pytest.raises(CutDeferredError) as exc_info:
+        cut.affected_product_tests(Path(sys.executable), product, work / "candidate.whl")
+
+    deferred = exc_info.value.deferred
+    assert deferred.outcome == "deferred"
+    assert deferred.reason == "wait_timeout"
+    assert deferred.attempts == 3
+    assert deferred.slot_wait_timeout_s == 300.0
+    assert deferred.slots_in_use == 2
+    assert deferred.pool_size == 2
+    assert deferred.holders == (
+        SlotHolderInfo(task_id="worker-long-suite", kind="pytest", slots=2, held_s=1980.0, pid=42424),
+    )
+    assert "worker-long-suite" in str(exc_info.value)
+    assert "TEST SLOTS: waiting for 2 of 2 slot(s)" in deferred.queue_output
+    assert "[try 3]" in deferred.queue_output
+    assert cut.deferred_result == deferred
+    # Exponential backoff bounded by cap: attempt 1 -> 15s, attempt 2 -> min(25, 30) = 25s, attempt 3 -> stop.
+    assert sleeps == [15.0, 25.0]
+    assert len(attempts_seen) == 3
+    assert all(env[test_slots.WAIT_ENV] == "300" for env in attempts_seen)
+    log = (work / "cut.log").read_text(encoding="utf-8")
+    assert "release-cut slot-wait retry:" in log
+    assert "release-cut slot-deferred:" in log
+    assert "worker-long-suite" in log
+
+    # Recovery on attempt 2 succeeds after one backoff sleep.
+    sleeps.clear()
+    call_count = 0
+
+    def succeed_on_second(self_cut: Cut, argv, **kwargs):
+        nonlocal call_count
+        command = [str(part) for part in argv]
+        if str(sandbox) not in command:
+            return real_run(self_cut, argv, **kwargs)
+        call_count += 1
+        if call_count == 1:
+            return subprocess.CompletedProcess(
+                command, test_slots.EXIT_REFUSED, "",
+                'TEST SLOTS: waiting\n{"test_slots": {"outcome": "refused", "reason": "wait_timeout"}}\n',
+            )
+        (work / "product-affected.xml").write_text(
+            '<testsuite><testcase classname="t" name="test_ok" file="tests/test_slots_user.py"/></testsuite>',
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(Cut, "run", succeed_on_second)
+    assert cut.affected_product_tests(Path(sys.executable), product, work / "candidate.whl").endswith("passed with the candidate")
+    assert sleeps == [15.0]
+
+    # Permanent pool/config or unreadable exit-75 refusals fail immediately with CutError (not CutDeferredError) and zero retries (F4).
+    for stderr_payload, expected_label in (
+        ('{"test_slots": {"outcome": "refused", "reason": "pool_unavailable"}}\n', "pool_unavailable"),
+        ('{"test_slots": {"outcome": "refused", "reason": "invalid_configuration"}}\n', "invalid_configuration"),
+        ("TEST SLOTS: unexpected stderr without json\n", "unreadable_refusal"),
+    ):
+        sleeps.clear()
+        calls = 0
+
+        def non_retryable(self_cut: Cut, argv, _payload=stderr_payload, **kwargs):
+            nonlocal calls
+            command = [str(part) for part in argv]
+            if str(sandbox) not in command:
+                return real_run(self_cut, argv, **kwargs)
+            calls += 1
+            return subprocess.CompletedProcess(command, test_slots.EXIT_REFUSED, "", _payload)
+
+        monkeypatch.setattr(Cut, "run", non_retryable)
+        with pytest.raises(CutError, match=expected_label) as cfg_exc:
+            cut.affected_product_tests(Path(sys.executable), product, work / "candidate.whl")
+        assert not isinstance(cfg_exc.value, CutDeferredError)
+        assert calls == 1
+        assert sleeps == []
+
+
+def test_finish_cut_exits_tempfail_and_reports_deferred_holders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: _finish_cut flattening slot deferral into generic exit 1 failure without holder details."""
+    work = tmp_path / "work"
+    work.mkdir()
+    cut = Cut(
+        work=work, dry_run=False, machinery_remote="", product_remote="", machinery_repo=REPO,
+        product_repo="example/product", host_python=Path(sys.executable), primary=tmp_path,
+        alert=True, x_agent="agy/test",
+    )
+    cut.head = HEAD
+    cut.step = "product tests the release changes"
+    deferred = SlotDeferredResult(
+        reason="wait_timeout",
+        step=cut.step,
+        attempts=3,
+        slot_wait_timeout_s=300.0,
+        total_waited_s=945.0,
+        holders=(SlotHolderInfo(task_id="worker-0138", kind="pytest", slots=2, held_s=1980.0, pid=9001),),
+        queue_depth=1,
+        slots_in_use=2,
+        pool_size=2,
+        queue_output="TEST SLOTS: waiting for 2 of 2 slot(s)",
+    )
+    alerts: list[tuple[str, str]] = []
+    monkeypatch.setattr(cut, "alert_cto", lambda body, key: alerts.append((body, key)))
+    monkeypatch.setattr(
+        release_cut, "execute",
+        lambda _cut: (_ for _ in ()).throw(CutDeferredError("slot wait exhausted", deferred=deferred)),
+    )
+
+    rc = release_cut._finish_cut(cut, "cut", None)
+    assert rc == test_slots.EXIT_REFUSED
+    assert len(alerts) == 1
+    body, key = alerts[0]
+    assert "release-cut DEFERRED" in body
+    assert "worker-0138" in body
+    assert "deferred" in key

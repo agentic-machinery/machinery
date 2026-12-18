@@ -1390,3 +1390,174 @@ def test_live_product_lock_read_stops_when_absent_and_retries_when_unavailable(
     )
     with pytest.raises(error):
         ports.product_uv_lock()
+
+
+def test_resume_adopts_replacement_release_pr_and_stops_when_no_open_pr_exists(tmp_path: Path) -> None:
+    """Defect class (#2921): --resume looping on 'release PR changed from #X to #Y' after close + replace on same branch."""
+    env = {release_advance.CONFIG_ENV: str(tmp_path / "missing-config.json")}
+    rel = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+    )
+    adopt_branch = "release/lu-machinery-0.1.134"
+    post_branch = "release/start-0.1.135"
+    head_a = REL_134_ADOPT_HEAD
+    head_b = "d" * 40
+
+    # 1. Close adopt PR #14041 unmerged -> replace with open #14050 on same branch -> stop -> one --resume continues.
+    s1 = tmp_path / "state-replace-adopt"
+    p1 = ReplayPorts(task_root=tmp_path / "tasks-replace-adopt", release=rel)
+    p1.prs[(PRODUCT_REPO, adopt_branch)] = [_adopt_pr("0.1.134", 14041, head_a)]
+    p1.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(head_a)
+    p1.comments[(PRODUCT_REPO, 14041)] = [_approved_comment(sha=head_a, task="rev-14041")]
+    p1.rollups[(PRODUCT_REPO, 14041)] = _pending_rollup(head_a)
+    assert release_advance.advance_release(p1, state_dir=s1, environ=env).status == "waiting"
+
+    p1.prs[(PRODUCT_REPO, adopt_branch)] = [
+        _adopt_pr("0.1.134", 14041, head_a, state="CLOSED"),
+        _adopt_pr("0.1.134", 14050, head_b, state="OPEN"),
+    ]
+    p1.qstatus[(PRODUCT_REPO, 14050)] = _qstatus(head_b)
+    p1.comments[(PRODUCT_REPO, 14050)] = [_approved_comment(sha=head_b, task="rev-14050")]
+    p1.rollups[(PRODUCT_REPO, 14050)] = _green_rollup(head_b)
+
+    r_stopped = release_advance.advance_release(p1, state_dir=s1, environ=env)
+    assert (r_stopped.status, r_stopped.step) == ("stopped", "adopt_pr")
+    assert "release PR changed from #14041 to #14050" in r_stopped.detail
+
+    r_resumed = release_advance.advance_release(p1, state_dir=s1, environ=env, resume=True)
+    assert (r_resumed.status, r_resumed.step) == ("advanced", "adopt_queue")
+    assert "#14050" in r_resumed.detail
+    saved_state = json.loads((s1 / "state.json").read_text(encoding="utf-8"))
+    assert saved_state["releases"]["0.1.134"]["adopt"]["pr"] == 14050
+    assert saved_state["releases"]["0.1.134"]["adopt"]["head"] == head_b
+
+    # 2. Proactive --resume right after close + replace (before a halt tick) also updates tracking in one shot.
+    s2 = tmp_path / "state-proactive-replace"
+    p2 = ReplayPorts(task_root=tmp_path / "tasks-proactive-replace", release=rel)
+    p2.prs[(PRODUCT_REPO, adopt_branch)] = [_adopt_pr("0.1.134", 14041, head_a)]
+    p2.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(head_a)
+    p2.comments[(PRODUCT_REPO, 14041)] = [_approved_comment(sha=head_a, task="rev-14041")]
+    p2.rollups[(PRODUCT_REPO, 14041)] = _pending_rollup(head_a)
+    assert release_advance.advance_release(p2, state_dir=s2, environ=env).status == "waiting"
+
+    p2.prs[(PRODUCT_REPO, adopt_branch)] = [
+        _adopt_pr("0.1.134", 14041, head_a, state="CLOSED"),
+        _adopt_pr("0.1.134", 14051, head_b, state="OPEN"),
+    ]
+    p2.qstatus[(PRODUCT_REPO, 14051)] = _qstatus(head_b)
+    p2.comments[(PRODUCT_REPO, 14051)] = [_approved_comment(sha=head_b, task="rev-14051")]
+    p2.rollups[(PRODUCT_REPO, 14051)] = _green_rollup(head_b)
+    r_proactive = release_advance.advance_release(p2, state_dir=s2, environ=env, resume=True)
+    assert (r_proactive.status, r_proactive.step) == ("advanced", "adopt_queue")
+    assert "#14051" in r_proactive.detail
+
+    # 3. Post-release replacement PR after adopt is already merged preserves adopt tracking and advances replacement.
+    s3 = tmp_path / "state-replace-post"
+    p3 = ReplayPorts(task_root=tmp_path / "tasks-replace-post", release=rel)
+    p3.prs[(PRODUCT_REPO, adopt_branch)] = [_adopt_pr("0.1.134", 14041, head_a, state="MERGED")]
+    p3.prs[(MACHINERY_REPO, post_branch)] = [_post_pr("0.1.134", 200, REL_134_POST_HEAD)]
+    p3.qstatus[(MACHINERY_REPO, 200)] = _qstatus(REL_134_POST_HEAD)
+    p3.comments[(MACHINERY_REPO, 200)] = [_approved_comment(sha=REL_134_POST_HEAD, task="rev-200")]
+    p3.rollups[(MACHINERY_REPO, 200)] = _pending_rollup(REL_134_POST_HEAD)
+    assert release_advance.advance_release(p3, state_dir=s3, environ=env).status == "waiting"
+
+    p3.prs[(MACHINERY_REPO, post_branch)] = [
+        _post_pr("0.1.134", 200, REL_134_POST_HEAD, state="CLOSED"),
+        _post_pr("0.1.134", 205, head_b, state="OPEN"),
+    ]
+    p3.qstatus[(MACHINERY_REPO, 205)] = _qstatus(head_b)
+    p3.comments[(MACHINERY_REPO, 205)] = [_approved_comment(sha=head_b, task="rev-205")]
+    p3.rollups[(MACHINERY_REPO, 205)] = _green_rollup(head_b)
+    assert release_advance.advance_release(p3, state_dir=s3, environ=env).status == "stopped"
+    r_post = release_advance.advance_release(p3, state_dir=s3, environ=env, resume=True)
+    assert (r_post.status, r_post.step) == ("advanced", "post_release_queue")
+    assert "#205" in r_post.detail
+
+    # 4. AC-02: --resume when NO open release PR exists still stops with a clear reason (both closed-only and absent).
+    s4 = tmp_path / "state-no-open-closed"
+    p4 = ReplayPorts(task_root=tmp_path / "tasks-no-open-closed", release=rel)
+    p4.prs[(PRODUCT_REPO, adopt_branch)] = [_adopt_pr("0.1.134", 14041, head_a, state="CLOSED")]
+    r_closed = release_advance.advance_release(p4, state_dir=s4, environ=env)
+    assert (r_closed.status, r_closed.step) == ("stopped", "adopt_pr")
+    r_closed_resume = release_advance.advance_release(p4, state_dir=s4, environ=env, resume=True)
+    assert (r_closed_resume.status, r_closed_resume.step) == ("stopped", "adopt_pr")
+    assert "CLOSED without merging" in r_closed_resume.detail
+
+    s5 = tmp_path / "state-no-open-absent"
+    p5 = ReplayPorts(task_root=tmp_path / "tasks-no-open-absent", release=rel)
+    p5.prs[(PRODUCT_REPO, adopt_branch)] = []
+    r_absent = release_advance.advance_release(p5, state_dir=s5, environ=env)
+    assert (r_absent.status, r_absent.step) == ("stopped", "adopt_pr")
+    r_absent_resume = release_advance.advance_release(p5, state_dir=s5, environ=env, resume=True)
+    assert (r_absent_resume.status, r_absent_resume.step) == ("stopped", "adopt_pr")
+    assert "no adoption PR found" in r_absent_resume.detail
+
+
+def test_repeated_identical_stop_after_resume_uses_new_idempotency_key_while_retry_deduplicates(tmp_path: Path) -> None:
+    """Defect class (#2922): repeated identical stop after --resume reusing the old Fleet Comms idempotency key."""
+
+    class IdempotentFleetPorts(ReplayPorts):
+        """Enforces real Fleet Comms idempotency-key deduplication (not a naive append counter)."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.fail_after_accept = False
+            self.by_key: dict[str, str] = {}
+            self.delivered: list[tuple[str, str]] = []
+
+        def notify(self, body: str, idempotency_key: str) -> None:
+            if idempotency_key in self.by_key:
+                assert self.by_key[idempotency_key] == body, "idempotency_key_reused_with_different_payload"
+            else:
+                self.by_key[idempotency_key] = body
+                self.delivered.append((idempotency_key, body))
+            self.events.append(("notify", idempotency_key))
+            if self.fail_after_accept:
+                raise release_advance.AdvanceProbeError("transient timeout after Fleet Comms persisted message")
+
+    env = {release_advance.CONFIG_ENV: str(tmp_path / "missing-config.json")}
+    rel = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+    )
+    branch = "release/lu-machinery-0.1.134"
+    head = REL_134_ADOPT_HEAD
+    state_dir = tmp_path / "state-idempotency"
+    ports = IdempotentFleetPorts(task_root=tmp_path / "tasks-idempotency", release=rel)
+    ports.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, head)]
+    ports.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(head)
+    ports.comments[(PRODUCT_REPO, 14041)] = [_approved_comment(sha=head, task="rev-ok")]
+    ports.rollups[(PRODUCT_REPO, 14041)] = _green_rollup(head)
+
+    # Queue head, then simulate merge-queue ejection -> stop #1 (with simulated transport drop after accept).
+    assert (release_advance.advance_release(ports, state_dir=state_dir, environ=env).step) == "adopt_queue"
+    ports.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(head, in_queue=False)
+    ports.fail_after_accept = True
+    r_stop1 = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r_stop1.status, r_stop1.step, r_stop1.notified) == ("stopped", "adopt_merge_queue", False)
+    assert len(ports.delivered) == 1
+
+    # Retry the SAME stop without --resume: must reuse the exact same key (generation 0) and deduplicate to 1 delivery.
+    ports.fail_after_accept = False
+    r_retry = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r_retry.status, r_retry.step, r_retry.notified) == ("stopped", "adopt_merge_queue", True)
+    assert len(ports.delivered) == 1
+    key_0, body_0 = ports.delivered[0]
+    assert key_0 == release_advance._message_idempotency_key("0.1.134", "stopped", body_0, generation=0)
+
+    # Subsequent tick without --resume sends nothing new.
+    r_still_stopped = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r_still_stopped.status, r_still_stopped.notified) == ("stopped", False)
+    assert len(ports.delivered) == 1
+
+    # Now --resume re-queues the exact same PR and head, and a second ejection triggers the exact same stop message.
+    r_requeue = release_advance.advance_release(ports, state_dir=state_dir, environ=env, resume=True)
+    assert (r_requeue.status, r_requeue.step) == ("advanced", "adopt_queue")
+    ports.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(head, in_queue=False)
+    r_stop2 = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r_stop2.status, r_stop2.step, r_stop2.notified) == ("stopped", "adopt_merge_queue", True)
+
+    assert len(ports.delivered) == 2
+    key_1, body_1 = ports.delivered[1]
+    assert body_1 == body_0
+    assert key_1 == release_advance._message_idempotency_key("0.1.134", "stopped", body_1, generation=1)
+    assert key_1 != key_0
