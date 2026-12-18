@@ -858,13 +858,14 @@ def _run_telemetry_browser_probe(
     css_bytes: bytes,
     js_bytes: bytes,
     trace_payload: bytes,
-    readiness_timeout_s: float = 180.0,
+    readiness_timeout_s: float = 90.0,
 ) -> dict[str, object]:
     """Load telemetry.html in headless Chrome (1280px and 390px iframes) and wait for its readiness POST.
 
     Uses an explicit readiness callback (/probe-result or /probe-error) plus a process-exit watcher
     instead of --virtual-time-budget/--dump-dom so completion does not burn virtual timer ticks or
-    race a short fixed wall-clock timeout under CI load.
+    race a short fixed wall-clock timeout under CI load. The 90s watchdog stays below the 120s CI
+    per-test timeout so diagnostics and Chrome process-group teardown always complete first.
     """
     import http.server
     import os
@@ -967,12 +968,15 @@ def _run_telemetry_browser_probe(
         b"    postSignal('/probe-result', payload);"
         b"    return true;"
         b"  }"
-        b"  const ds = frameStatus('desktop');"
-        b"  const ms = frameStatus('mobile');"
         b"  const settled = s => s.includes('Loaded trace for t-layout.') || s.includes('Failed to load') || s.includes('not found');"
-        b"  if (settled(ds) && settled(ms)) {"
-        b"    reportError(`trace settled without pipeline/details: desktop=${Boolean(d)} (${ds}) mobile=${Boolean(m)} (${ms})`);"
-        b"    return true;"
+        b"  for (const [id, measured] of [['desktop', d], ['mobile', m]]) {"
+        b"    if (!measured) {"
+        b"      const st = frameStatus(id);"
+        b"      if (settled(st)) {"
+        b"        reportError(`${id} trace settled without pipeline/details (${st})`);"
+        b"        return true;"
+        b"      }"
+        b"    }"
         b"  }"
         b"  return false;"
         b"}"
