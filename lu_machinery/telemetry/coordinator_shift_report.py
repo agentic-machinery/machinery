@@ -157,7 +157,7 @@ def day_window(report_day: date) -> tuple[datetime, datetime]:
 
 
 def delivery_idempotency_key(report_day: date) -> str:
-    return f"coordinator-shift-report:{report_day.isoformat()}"
+    return f"coordinator-shift-report-{report_day.isoformat()}"
 
 
 def withheld(reason: str, *, report_day: date) -> dict[str, Any]:
