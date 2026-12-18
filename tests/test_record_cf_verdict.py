@@ -1450,6 +1450,36 @@ PRODUCT = "learn-ukrainian/learn-ukrainian.github.io"
 LESSON = "curriculum/l2-uk-en/a2/example.mdx"
 
 
+@pytest.mark.usefixtures("configured_roots")
+def test_product_budget_preserves_admitted_history_only_for_red_team(monkeypatch, tmp_path):
+    """A first-round budget lookup must neither lose a red-team receipt nor apply it to ordinary reviews."""
+    from types import SimpleNamespace
+
+    from lu_machinery.dispatcher import checks
+    from tests.review.record_support import BRANCH, facts_for
+
+    tasks, _, _ = setup_record(monkeypatch, tmp_path)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    history = "1" * 40
+
+    def admitted(*, repository, branch, head_sha, task_root, repo_root):
+        assert (repository, branch, head_sha, task_root) == (PRODUCT, BRANCH, SHA, tasks)
+        return (history,)
+
+    def facts(*args, unknown_history=(), **kwargs):
+        if unknown_history != (history,):
+            raise recorder.RecordError("author model unknown")
+        return facts_for({"google"}, changed_paths=("scripts/example.py",))
+
+    monkeypatch.setattr(recorder, "admitted_unknown_history", admitted)
+    monkeypatch.setattr(recorder, "pr_review_facts", facts)
+    args = SimpleNamespace(pr=42, branch=BRANCH, review_profile="code", review_mode="red_team")
+    checks.check_review_budget(args, {"github": PRODUCT}, SHA)
+    args.review_mode = "cross_family"
+    with pytest.raises(ValueError, match="author model unknown"):
+        checks.check_review_budget(args, {"github": PRODUCT}, SHA)
+
+
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
 @pytest.mark.parametrize("spent,extension", [(3, False), (4, False), (5, False), (5, True), (6, True)])
 def test_product_content_rounds_share_code_heads_and_stop_at_six(monkeypatch, tmp_path, capsys, spent, extension):

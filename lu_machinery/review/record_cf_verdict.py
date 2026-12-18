@@ -5744,7 +5744,7 @@ def record(
 
 def budget_check(
     repository: str, number: int, *, task_root: Path | None = None, head: str | None = None,
-    review_profile: str | None = None,
+    review_profile: str | None = None, review_mode: str | None = None,
 ) -> dict[str, Any]:
     """The recorder's round decision for a verdict at the PR's current head, before any review runs.
 
@@ -5769,9 +5769,16 @@ def budget_check(
         raise RecordError(f"PR #{number} head is {sha[:12]}, not the review head {head[:12]}")
     review_root = _review_repository_root(repository, root)
     adapter = GitHubAdapter(review_root)
+    # Match the dispatcher's authorship check. Only previously admitted red-team
+    # history may survive the second enumeration of the same pinned branch.
+    history = (
+        admitted_unknown_history(repository=repository, branch=branch, head_sha=sha,
+                                 task_root=task_root, repo_root=review_root)
+        if (review_mode or "").strip().casefold() == "red_team" else ()
+    )
     # Verify the head and default-branch ref before reading the budget.
     facts = pr_review_facts(repository, number, head_sha=sha, task_root=task_root, repo_root=review_root, fetch=False,
-                            github_repository=github.active)
+                            github_repository=github.active, unknown_history=history)
     budget = _pr_review_rounds(repository, sha, facts, review_profile)
     login = adapter.identity()
     try:
@@ -5824,7 +5831,7 @@ def _open_pr_number(repository: str, branch: str) -> int | None:
 
 def dispatch_budget_check(
     repository: str, *, number: int | None, branch: str | None, head: str, task_root: Path,
-    review_profile: str | None = None,
+    review_profile: str | None = None, review_mode: str | None = None,
 ) -> dict[str, Any] | None:
     """Refuse a review dispatch at ``head`` once its PR's charged or reserved heads reach the budget.
 
@@ -5852,7 +5859,8 @@ def dispatch_budget_check(
         if number is None and branch is not None:
             number = _open_pr_number(repository, branch)
         if number is not None:
-            return budget_check(repository, number, task_root=task_root, head=head, review_profile=review_profile)
+            return budget_check(repository, number, task_root=task_root, head=head,
+                                review_profile=review_profile, review_mode=review_mode)
     with task_archive_lock(task_root):
         records = _budget_review_records(task_root, repository)
         pr_view = None

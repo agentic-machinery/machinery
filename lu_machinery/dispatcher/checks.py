@@ -1044,8 +1044,10 @@ def check_review_budget(args, repository: dict, head_sha: str) -> None:
     from lu_machinery.review.record_cf_verdict import RecordError, ReviewBudgetExhausted, dispatch_budget_check
 
     try:
-        dispatch_budget_check(repository["github"], number=args.pr, branch=args.branch, head=head_sha,
-                              task_root=store.tasks_dir(), review_profile=getattr(args, "review_profile", None))
+        dispatch_budget_check(
+            repository["github"], number=args.pr, branch=args.branch, head=head_sha, task_root=store.tasks_dir(),
+            review_profile=getattr(args, "review_profile", None), review_mode=getattr(args, "review_mode", None),
+        )
     except ReviewBudgetExhausted as exc:
         raise RefusalError(RefusalReason.REVIEW_BUDGET_EXHAUSTED, f"review dispatch refused: {exc}") from None
     except (RecordError, SweepError, OSError, subprocess.SubprocessError) as exc:
