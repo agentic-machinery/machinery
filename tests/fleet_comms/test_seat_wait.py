@@ -1923,6 +1923,8 @@ def test_coordinator_watch_served_row_transitions_repeat_outages_retry_partial_h
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Defect class: served PR rows drop later CI failures or replay on merge_state flips (F1),
+    transient merge_state=unknown replays merge-conflict/gate-blocked wakes (F9),
+    continuous outages with flickering lost/stale labels replay wakes (F10),
     repeat telemetry outages reuse idempotency keys (F2), old failures wake CTO hourly (F3),
     stale-header partial repo responses hide healthy-repo CI failures (F4), failed publishes lose
     transitions (F6), or truncated Monitor HTTP replies crash the cycle (F8).
@@ -2059,7 +2061,7 @@ def test_coordinator_watch_served_row_transitions_repeat_outages_retry_partial_h
 
     # Recover
     clock.advance(10.0)
-    snap_rec = pr_snap(60, ci="success", merge_state="clean", queue={"position": 1, "state": "queued"})
+    snap_rec = pr_snap(60, ci="success", merge_state="clean", queue=None)
     cw.run_coordinator_watch_cycle(
         root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
         roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
@@ -2076,9 +2078,97 @@ def test_coordinator_watch_served_row_transitions_repeat_outages_retry_partial_h
     assert any(w["recipient"] == "claude-cto" and ":occ2" in w["event_key"] and w["delivered"] is True for w in ro2["wakes"])
     assert _count_outage_deliveries() == count_after_outage1 + 1
 
+    # F10: Continuous outage flickering between lost/reason and stale without recovery emits ZERO extra wakes!
+    for flicker_snap in (
+        cw.PrTelemetrySnapshot(available=False, state="lost", reason="timeout", observed_at=None, repositories=()),
+        cw.PrTelemetrySnapshot(available=False, state="stale", reason="pr_telemetry_stale", observed_at=None, repositories=()),
+        cw.PrTelemetrySnapshot(available=False, state="lost", reason="monitor_down", observed_at=None, repositories=()),
+    ):
+        clock.advance(10.0)
+        rf, _ = cw.run_coordinator_watch_cycle(
+            root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+            roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+            pr_snapshot_loader=lambda snap=flicker_snap: snap, clock=clock.monotonic, utc_now=clock.utc_now,
+        )
+        assert rf["wakes"] == []
+    assert _count_outage_deliveries() == count_after_outage1 + 1
+
+    # F9: Transient merge_state='unknown' preserves conflict and gate-blocked state without re-waking,
+    # while a real resolution ('clean') followed by a new failure wakes again!
+    clock.advance(10.0)
+    snap_dirty1 = pr_snap(75, ci="success", merge_state="dirty")
+    rd1, _ = cw.run_coordinator_watch_cycle(
+        root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+        roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+        pr_snapshot_loader=lambda: snap_dirty1, clock=clock.monotonic, utc_now=clock.utc_now,
+    )
+    assert [w["event_kind"] for w in rd1["wakes"]] == ["pr_merge_conflict"]
+    for step_idx, ms in enumerate(("unknown", "dirty", "unknown", "dirty"), start=1):
+        clock.advance(5.0)
+        snap_step = pr_snap(75 + step_idx, ci="success", merge_state=ms)
+        rstep, _ = cw.run_coordinator_watch_cycle(
+            root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+            roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+            pr_snapshot_loader=lambda snap=snap_step: snap, clock=clock.monotonic, utc_now=clock.utc_now,
+        )
+        assert rstep["wakes"] == [], f"spurious wake on dirty/unknown transition {ms}"
+    # Clear to 'clean', then become 'dirty' again -> MUST deliver a second wake (occ2)!
+    clock.advance(5.0)
+    snap_clean_mid = pr_snap(79, ci="success", merge_state="clean")
+    cw.run_coordinator_watch_cycle(
+        root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+        roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+        pr_snapshot_loader=lambda: snap_clean_mid, clock=clock.monotonic, utc_now=clock.utc_now,
+    )
+    clock.advance(5.0)
+    snap_dirty2 = pr_snap(80, ci="success", merge_state="dirty")
+    rd2, _ = cw.run_coordinator_watch_cycle(
+        root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+        roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+        pr_snapshot_loader=lambda: snap_dirty2, clock=clock.monotonic, utc_now=clock.utc_now,
+    )
+    assert len(rd2["wakes"]) == 1 and rd2["wakes"][0]["event_kind"] == "pr_merge_conflict"
+    assert ":occ2" in rd2["wakes"][0]["event_key"]
+
+    # Same F9 check for blocked -> unknown -> blocked (1 wake), and blocked -> ci=pending -> blocked (2 wakes).
+    clock.advance(5.0)
+    snap_blk1 = pr_snap(81, ci="success", merge_state="blocked")
+    rb1, _ = cw.run_coordinator_watch_cycle(
+        root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+        roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+        pr_snapshot_loader=lambda: snap_blk1, clock=clock.monotonic, utc_now=clock.utc_now,
+    )
+    assert [w["event_kind"] for w in rb1["wakes"]] == ["pr_gate_blocked"]
+    for step_idx, ms in enumerate(("unknown", "blocked"), start=1):
+        clock.advance(5.0)
+        snap_bstep = pr_snap(81 + step_idx, ci="success", merge_state=ms)
+        rbstep, _ = cw.run_coordinator_watch_cycle(
+            root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+            roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+            pr_snapshot_loader=lambda snap=snap_bstep: snap, clock=clock.monotonic, utc_now=clock.utc_now,
+        )
+        assert rbstep["wakes"] == [], f"spurious wake on blocked/unknown transition {ms}"
+    # Clear gate-blocked via ci='pending', then return to ci='success' + merge_state='blocked' -> MUST wake again (occ2)!
+    clock.advance(5.0)
+    snap_bpending = pr_snap(84, ci="pending", merge_state="unknown")
+    cw.run_coordinator_watch_cycle(
+        root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+        roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+        pr_snapshot_loader=lambda: snap_bpending, clock=clock.monotonic, utc_now=clock.utc_now,
+    )
+    clock.advance(5.0)
+    snap_blk2 = pr_snap(85, ci="success", merge_state="blocked")
+    rb2, _ = cw.run_coordinator_watch_cycle(
+        root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+        roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+        pr_snapshot_loader=lambda: snap_blk2, clock=clock.monotonic, utc_now=clock.utc_now,
+    )
+    assert len(rb2["wakes"]) == 1 and rb2["wakes"][0]["event_kind"] == "pr_gate_blocked"
+    assert ":occ2" in rb2["wakes"][0]["event_key"]
+
     # F6: Failed publish on queue-ejection cycle retries and delivers on the next healthy cycle!
     clock.advance(10.0)
-    snap_requeued = pr_snap(80, ci="success", merge_state="clean", queue={"position": 1, "state": "queued"})
+    snap_requeued = pr_snap(100, ci="success", merge_state="clean", queue={"position": 1, "state": "queued"})
     cw.run_coordinator_watch_cycle(
         root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
         roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
@@ -2087,7 +2177,7 @@ def test_coordinator_watch_served_row_transitions_repeat_outages_retry_partial_h
     real_pub = cw._publish_authority_message
     monkeypatch.setattr(cw, "_publish_authority_message", lambda **_kw: (None, None, "publish_failed:OperationalError"))
     clock.advance(10.0)
-    snap_ejected = pr_snap(90, ci="success", merge_state="clean", queue=None)
+    snap_ejected = pr_snap(110, ci="success", merge_state="clean", queue=None)
     r_fail_pub, _ = cw.run_coordinator_watch_cycle(
         root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
         roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
@@ -2098,7 +2188,7 @@ def test_coordinator_watch_served_row_transitions_repeat_outages_retry_partial_h
     # Next cycle with healthy store retries and delivers the queue-ejection wake!
     monkeypatch.setattr(cw, "_publish_authority_message", real_pub)
     clock.advance(10.0)
-    snap_ejected2 = pr_snap(100, ci="success", merge_state="clean", queue=None)
+    snap_ejected2 = pr_snap(120, ci="success", merge_state="clean", queue=None)
     r_retry_ok, _ = cw.run_coordinator_watch_cycle(
         root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
         roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
@@ -2212,6 +2302,8 @@ def test_coordinator_watch_served_row_transitions_repeat_outages_retry_partial_h
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
+    for proxy_var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(proxy_var, raising=False)
     try:
         base_url = f"http://127.0.0.1:{server.server_address[1]}"
         # F4: Partial stale header still returns available=True so machinery PR #2971 CI failure wakes!

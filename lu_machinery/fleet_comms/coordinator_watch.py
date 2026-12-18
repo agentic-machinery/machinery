@@ -776,13 +776,21 @@ def classify_pr_ci_events(
 
         prior_ejected_active, _ = _prior_cond("pr_queue_ejected")
         healthy_in_queue = queue is not None and queue_state not in _BLOCKING_QUEUE_STATES
-        condition_specs: tuple[tuple[str, bool, str], ...] = (
+        merge_state_unknown = merge_state in (None, "", "unknown")
+        # None means indeterminate (carry prior active/occurrence forward without clearing or incrementing).
+        condition_specs: tuple[tuple[str, bool | None, str], ...] = (
             ("pr_ci_failed", ci in _BLOCKING_CI_STATES, f"PR #{number} CI {ci}."),
             ("pr_review_failed", review in _BLOCKING_REVIEW_STATES, f"PR #{number} review gate {review}."),
-            ("pr_merge_conflict", merge_state == "dirty", f"PR #{number} has merge conflicts."),
+            (
+                "pr_merge_conflict",
+                None if merge_state_unknown else (merge_state == "dirty"),
+                f"PR #{number} has merge conflicts.",
+            ),
             (
                 "pr_gate_blocked",
-                merge_state == "blocked" and ci == "success" and review == "success",
+                False
+                if (ci != "success" or review != "success")
+                else (None if merge_state_unknown else (merge_state == "blocked")),
                 f"PR #{number} merge gate blocked despite green CI and review.",
             ),
             (
@@ -795,9 +803,12 @@ def classify_pr_ci_events(
         )
 
         next_conds: dict[str, dict[str, Any]] = {}
-        for kind, is_active, summary in condition_specs:
+        for kind, state_val, summary in condition_specs:
             was_active, prev_occ = _prior_cond(kind)
-            if is_active:
+            if state_val is None:
+                # Transient unknown mergeability is missing evidence, not proof that a block cleared.
+                next_conds[kind] = {"active": was_active, "occurrence": prev_occ}
+            elif state_val:
                 occ = prev_occ if (was_active and prev_occ >= 1) else (prev_occ + 1)
                 next_conds[kind] = {"active": True, "occurrence": occ}
                 events.append(
@@ -1089,19 +1100,17 @@ def run_coordinator_watch_cycle(
     ) -> tuple[bool, int]:
         raw_entry = degraded_sources.get(source_key)
         was_active = False
-        prev_state = ""
         prev_occ = 0
         if isinstance(raw_entry, Mapping):
             was_active = raw_entry.get("active") is True
-            prev_state = str(raw_entry.get("state") or "")
             occ_raw = raw_entry.get("occurrence")
             prev_occ = occ_raw if type(occ_raw) is int and occ_raw >= 0 else 0
         elif isinstance(raw_entry, str) and raw_entry:
             was_active = True
-            prev_state = raw_entry
             prev_occ = 1
         if is_degraded:
-            occ = prev_occ if (was_active and prev_state == deg_state and prev_occ >= 1) else (prev_occ + 1)
+            # Keep the same occurrence across one continuous outage even if its label flickers (lost/stale).
+            occ = prev_occ if (was_active and prev_occ >= 1) else (prev_occ + 1)
             degraded_sources[source_key] = {
                 "active": True,
                 "state": deg_state,
@@ -1432,7 +1441,7 @@ def run_coordinator_watch_cycle(
             event = WatchEvent(
                 stream=stream_lbl,
                 event_kind="telemetry_degraded",
-                event_key=f"telemetry:{source_key}:{deg_state}:{deg_reason}:occ{occ}",
+                event_key=f"telemetry:{source_key}:occ{occ}",
                 summary=(
                     f"{label_prefix} {deg_state} affecting {len(anchors_for_recip)} "
                     f"{'stream' if len(anchors_for_recip) == 1 else 'streams'}."
