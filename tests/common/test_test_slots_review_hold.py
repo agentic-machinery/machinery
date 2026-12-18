@@ -996,3 +996,31 @@ def test_a_slot_that_cannot_be_opened_while_joining_keeps_no_slot_held(
         hold.release()
     shared_lock_retained_after_refusal = [index for index in range(3) if not _slot_free(pool, index)]
     assert shared_lock_retained_after_refusal == []
+
+
+def test_review_drain_outlives_ticket_and_memory_authority(tmp_path, pool, monkeypatch):
+    """A cancelled review with a surviving test worker still owns the extra slots."""
+    from lu_machinery.common import admission_memory
+    from lu_machinery.orchestration import dispatch_admission as adm
+    from tests.common.test_test_slots import _capacity_fixture
+
+    _capacity_fixture(tmp_path, monkeypatch, ceiling=6)
+    with (test_slots.acquire(4, kind="review", task_id=TASK, wait_s=0) as review,
+          test_slots.join_inherited(_marked(review)) as turn):
+        child = test_slots.join_as_worker({**_marked(review), **turn.environment()})
+        assert child is not None
+    with child:
+        assert test_slots.status()["slots_draining"] == 4
+        with pytest.raises(test_slots.SlotError, match="wait_timeout"):
+            test_slots.acquire(1, kind="pytest", wait_s=0)
+        with test_slots._pool_mutex(pool) as owned:
+            assert owned
+            admission_memory.publish(pool, tmp_path / "slice", sampled_ns=0, size=8,
+                                     charge=3, workers=0, ceiling=10)
+        slots = adm.probe_test_slots()
+        assert slots.locked == 4 and slots.held_charge == 3 and not slots.claims
+        limits = adm.Thresholds(2, 1, 1, test_slot_mem_gib=1 / 1024**3)
+        assert adm.summarize_pool_pending([], limits, tmp_path, slots=slots).burst_pool_bytes == 12
+    assert adm.probe_test_slots().locked == 0
+    with test_slots.acquire(2, kind="review", wait_s=0):
+        assert test_slots.status()["slots_in_use"] == 2

@@ -2487,6 +2487,9 @@ def test_account_lesson_sees_only_pinned_settings_and_takes_one_host_slot(tmp_pa
     pool = test_slots.pool_dir(env)
     with test_slots.acquire(1, kind="pytest", environ=env):
         lock = (pool / "slot-000.lock").stat()
+    authority = pool / test_slots.MEMORY_FILE
+    authority.touch(mode=0o600)
+    authority_inode = authority.stat()
     (pool / "unrelated").touch()
     supervisor = {"status": "running", "pid": os.getpid(), "process_start": _identity(os.getpid())}
     assert supervisor_liveness(supervisor) is True
@@ -2515,6 +2518,9 @@ def test_nested():
     assert os.statvfs(path).f_flag & os.ST_RDONLY and not path.with_name("other").exists()
     pool = test_slots.pool_dir()
     assert os.statvfs(pool).f_flag & os.ST_RDONLY and not (pool / "unrelated").exists()
+    authority = pool / test_slots.MEMORY_FILE
+    assert os.statvfs(authority).f_flag & os.ST_RDONLY
+    assert (authority.stat().st_dev, authority.stat().st_ino) == ({authority_inode.st_dev}, {authority_inode.st_ino})
     lock = (pool / "slot-000.lock").stat()
     assert (lock.st_dev, lock.st_ino) == ({lock.st_dev}, {lock.st_ino})
     holders = test_slots.status()["holders"]

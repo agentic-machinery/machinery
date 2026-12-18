@@ -138,3 +138,15 @@ def test_malformed_limit_skips_instead_of_falling_back(tmp_path, high, maximum, 
     assert check.memory is None
     assert check.skipped == reason
     assert check.clause() == f"lu.slice pool check skipped ({reason})"
+
+
+@pytest.mark.parametrize("stat", [
+    "active_file 1\nactive_file 2\ninactive_file 0\n",
+    "active_file -1\ninactive_file 0\n",
+    "active_file 2\ninactive_file 0 extra\n",
+])
+def test_ambiguous_cache_cannot_lower_shared_charge(tmp_path, stat):
+    """A duplicate, negative or malformed counter must not create free bytes for a claim."""
+    pool = fake_cgroup(tmp_path / "pool", current=100, stat=stat)
+    assert pool_headroom.file_cache_bytes(pool) is None
+    assert isinstance(pool_headroom.read_slice_memory(pool), str)

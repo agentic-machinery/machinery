@@ -232,23 +232,37 @@ and adjusts warm, measured scopes using their recent non-cache memory:
     writing. Corrupt state uses full class reserves for that decision and is rebuilt
     from current samples by the next writer. An unsafe or unreadable file and a state
     timestamp ahead of the clock also use full class reserves.
-- **Shared test-burst pool (`DISPATCH_TEST_SLOT_MEM_GIB`, fallback `0.5`):** While a writer
-  holds test slots, divide its positive non-cache growth above its last steady peak by
-  the number of slots it holds, rounding up to bytes. Skip missing steady peaks and
-  ambiguous or invalid holds. The class peak file keeps the highest such value per run
-  under `test-slot`. With at least 20 sampled runs in seven days, use the same p95,
-  1.25 margin and 0.25 GiB floor as classes, rounded up to hundredths of a GiB.
-  Thin or unreadable history keeps the configured per-slot fallback.
-  The pool books `min(max(test slots x per-slot reserve - burst already measured, 0),
-  pending reserve given up)`. Only writers whose steady reserve is below both their
-  configured and initial reserves count their excess use toward the burst already measured.
-  Raising a class reserve therefore cannot give a writer a new deduction from the pool.
-  The excess is in the pool's measured use, so committed memory does not
-  drop when slots are taken before memory grows. The pending reserve given up is each decayed
-  write worker's un-decayed pending reserve minus its decayed one, so the model never books
-  more than the un-decayed booking. Basis (2026-12-06): a governed pytest run of
-  the admission and release-cut tests raised its scope's non-cache memory by 275 MiB at
-  `-n 2` and 462 MiB at `-n 4` (0.12-0.14 GiB per slot, controller included).
+- **Shared test memory** (`DISPATCH_TEST_SLOT_MEM_GIB`, fallback `0.5`). A capped host
+  keeps one two-slot verification resident (one slot on a one-slot pool). At each
+  admission it books the larger of that count and the number of locked slots,
+  multiplied by the per-slot charge. A colder or smaller class mix cannot cap that
+  booking. This covers the first verification even before any writer warms up.
+  Further slots incur the full additional charge before the test starts.
+  [The slot governor](test-slots.md#shared-memory-admission) serializes this
+  decision with new local workers, including readers and orchestrator turns.
+  A legacy observation without a lock census retains the prior full-pool formula.
+- **Measured credit.** Only a decayed writer below both its configured and its initial
+  reserve earns credit. Subtract at most its own slots times the charge, and only from
+  its non-cache use above its effective reserve. Require a unique worker and scope,
+  matching live ticket, slot locks and holder PID in that scope. An ambiguous,
+  unmeasured or draining claim stays charged. A running holder keeps at least its
+  original price across recalibration until the pool drains.
+- **Calibration.** Divide nonnegative growth above the last steady peak by the
+  verified slot count, rounding up to bytes. A missing baseline or an idle ticket
+  alone is no measurement. The positive per-run maximum stays in `test-slot`.
+  Older readers reject zero-valued slot entries, so `dispatch-admission-slot-zeros.state`
+  separately tracks runs sampled without growth under the same lock, digest and
+  window. A pending observation (1) counts only once settled (0). A positive peak
+  supersedes the zero. At 20 runs in seven days apply the class p95, 1.25 margin
+  and 0.25 GiB floor, rounding up to hundredths of a GiB.
+- **Synthetic replay.** For five warm writers using 0.375 GiB each with 3 GiB cold
+  reserves, steady pending is 5 × (0.46875 − 0.375) = 0.46875 GiB. With a 3.13 GiB
+  slot charge, the old 25.04 GiB budget restored all 12.65625 GiB released by decay.
+  At 7 GiB non-cache, committed plus a 3 GiB incoming writer was
+  7 + 0.46875 + 12.65625 + 3 = 23.125 GiB. The resident booking gives
+  7 + 0.46875 + 6.26 + 3 ≈ 16.72875 GiB against 24 − 3.5 = 20.5 GiB.
+  Raising use to 11 GiB yields 20.72875 GiB and refuses. Each slot rounds up to
+  the next byte. See `test_measured_warm_wave_recovers_writer_without_spending_reader_room`.
 - **Read-only headroom (`DISPATCH_WRITE_ADMISSION_HEADROOM_GIB`, default `3.5`):** A
   write-capable dispatch (a write worker or an orchestrator turn) is refused once committed
   memory plus its reserve would exceed `memory.high` minus this headroom. Read-only workers

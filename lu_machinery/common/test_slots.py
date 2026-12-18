@@ -51,7 +51,7 @@ Users: the dispatch pytest plugin (``scripts/ci/pytest_dispatch_cap.py``), the p
 dispatch admission's queue-depth check, ``GET /api/ops/v1/test-slots`` and the CLI below.
 
 Stdlib only, without package imports: direct-by-path consumers load this file before project package imports
-are trustworthy. It loads only the stdlib-only ``json_depth.py`` sibling for bounded record decoding. It follows
+are trustworthy. It loads stdlib-only siblings for bounded record decoding and capacity accounting. It follows
 ``scratch.py``'s scratch-root convention through the two constants below, which a test keeps equal to that module.
 """
 
@@ -80,8 +80,11 @@ from pathlib import Path
 from typing import NamedTuple
 
 # This module also runs directly by path, including under -I. Load only its
-# stdlib-only sibling, without importing the rest of the project package.
+# stdlib-only siblings, without importing the rest of the project package.
 _json_loads = runpy.run_path(str(Path(__file__).with_name("json_depth.py")))["loads"]
+
+_memory = runpy.run_path(str(Path(__file__).with_name("admission_memory.py")))
+MEMORY_FILE = _memory["NAME"]
 
 # The fleet scratch-root convention of scripts/common/scratch.py, minus its per-process temp fallback.
 SCRATCH_ROOT_ENV = "LU_SCRATCH_ROOT"
@@ -455,13 +458,15 @@ def prepare_launcher_pool(env: Mapping[str, str]) -> tuple[list[Path], dict[str,
         for path in locks:
             fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
             try:
-                info = os.fstat(fd)
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
-                        or stat.S_IMODE(info.st_mode) != 0o600):
-                    raise SlotError("pool_unavailable", "a pool lock is not a private regular file")
+                _check_lock(fd)
             finally:
                 os.close(fd)
-    except OSError as error:
+        if _memory["managed"](pool, env):
+            with _memory["authority"](pool, publish=True) as fd:
+                if os.fstat(fd).st_size:
+                    _memory["read"](pool, size)  # never project unrelated or malformed contents
+                locks.append(pool / MEMORY_FILE)
+    except (OSError, ValueError) as error:
         raise SlotError("pool_unavailable", f"a pool lock cannot be prepared ({type(error).__name__})") from None
     return [pool / "queue", pool / "holders", *locks], settings
 
@@ -469,8 +474,9 @@ def prepare_launcher_pool(env: Mapping[str, str]) -> tuple[list[Path], dict[str,
 @contextlib.contextmanager
 def _pool_mutex(pool: Path) -> Iterator[bool]:
     """Serialize queue decisions for a moment; ``False`` when another process is deciding now."""
-    fd = os.open(pool / "pool.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fd = os.open(pool / "pool.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
+        _check_lock(fd)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -487,6 +493,8 @@ def _publish(directory: Path, record: dict[str, object]) -> tuple[Path, int]:
     fd = os.open(pending, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if directory.name == "holders":
+            record = {**record, "ticket_fd": fd}
         os.write(fd, json.dumps(record, sort_keys=True).encode("utf-8"))
         ticket = directory / f"{time.monotonic_ns():020d}-{uuid.uuid4().hex}.ticket"
         os.rename(pending, ticket)
@@ -595,6 +603,73 @@ def _reap_sessions(directory: Path) -> None:
 
 def _slot_path(pool: Path, index: int) -> Path:
     return pool / f"slot-{index:03d}.lock"
+
+
+def _check_lock(fd: int) -> None:
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+        raise SlotError("pool_unavailable", "a pool lock is not a private regular file")
+
+
+def locked_slots(pool: Path, size: int) -> set[int]:
+    """Count kernel locks, even after the issuing ticket has gone away.
+
+    Unlike the diagnostic status view, any unreadable lock makes the decision
+    unavailable. Callers hold pool.lock, so only releases can race the scan.
+    """
+    if not 1 <= size <= _memory["MAX_SLOTS"]:
+        raise SlotError("invalid_configuration", "shared memory accounting requires 1 to 8 test slots")
+    locked = set()
+    for index in range(_memory["MAX_SLOTS"]):
+        try:
+            fd = os.open(_slot_path(pool, index), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            continue  # slots are created lazily
+        try:
+            _check_lock(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if index >= size:
+                    raise SlotError("pool_unavailable", "a live slot exceeds the configured pool size") from None
+                locked.add(index)
+        finally:
+            os.close(fd)
+    return locked
+
+
+def verified_claims(pool: Path, locked: set[int]) -> dict[str, tuple[int, int]]:
+    """Verify the ticket's exclusive file lock in the named process, then each slot.
+
+    A recycled or namespace-local PID, stale ticket, or mismatched count cannot
+    identify a host scope. The slots still count at their full price.
+    """
+    claims: dict[str, tuple[int, int]] = {}
+    seen: set[int] = set()
+    for path, record in _scan(pool / "holders", reap=False):
+        task = _task_label(record.get("task_id"))
+        pid, nonce, slots = record.get("pid"), record.get("nonce"), record.get("slots")
+        if (task == "unknown" or task in claims or type(pid) is not int or pid <= 0
+                or type(ticket_fd := record.get("ticket_fd")) is not int or ticket_fd < 0
+                or not _holds_lock_alone(pid, ticket_fd, path)
+                or not isinstance(nonce, str) or not _NONCE_RE.fullmatch(nonce)
+                or not isinstance(slots, list) or not slots or len(slots) != _whole(record.get("held"))):
+            return {}
+        for index in slots:
+            if (type(index) is not int or index not in locked or index in seen
+                    or not _slot_claimed_by(pool, index, path.name, nonce)):
+                return {}
+            seen.add(index)
+        claims[task] = (pid, len(slots))
+    return claims if seen == locked else {}
+
+
+def memory_available(pool: Path, env: Mapping[str, str], size: int, count: int) -> bool:
+    if not _memory["managed"](pool, env):
+        return True
+    total = len(locked_slots(pool, size)) + count
+    return total <= size and bool(_memory["fits"](pool, env, size, total))
 
 
 def _take_slots(pool: Path, count: int, size: int) -> list[tuple[int, int]] | None:
@@ -756,7 +831,7 @@ def acquire(
                         _reap_sessions(pool / "holders")
                         _reap_pending(pool / "queue")
                         _reap_pending(pool / "holders")
-                        slots = _take_slots(pool, count, size)
+                        slots = _take_slots(pool, count, size) if memory_available(pool, env, size, count) else None
                         if slots is not None:
                             return _hold(pool, identity, slots, count, size, started, first_position, ticket, ticket_fd)
             waited = time.monotonic() - started
@@ -1748,6 +1823,17 @@ def _enter_isolated_namespace(env: dict[str, str], *, is_enabled: bool) -> dict[
         if not user_namespaced():
             target = _default_pool() if pool == _default_pool() else _ensure_default_pool_mountpoint()
             pool_mounts = ("--bind", os.path.realpath(pool), str(target))
+            if _memory["managed"](pool, env):
+                entries, _ = prepare_launcher_pool(env)
+                pool_mounts = ("--ro-bind", os.path.realpath(pool), str(target), *(
+                    item for path in entries if path.name != MEMORY_FILE
+                    for item in ("--bind", str(path), str(target / path.name))
+                ))
+                if pool != target:
+                    if pool in target.parents or target in pool.parents:
+                        raise SlotError("pool_unavailable", "overlapping test pool mounts")
+                    # The inherited root would otherwise leave a writable alias.
+                    pool_mounts += ("--tmpfs", str(pool), "--remount-ro", str(pool))
             child_env.pop(DIR_ENV, None)
     _join_isolated_namespace(binding_path, pool_mounts=pool_mounts)
     return child_env

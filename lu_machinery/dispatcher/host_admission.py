@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeGuard
 
+from lu_machinery.common import admission_memory, test_slots
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.dispatcher import placement, store
 from lu_machinery.dispatcher.store import RefusalReason
@@ -970,6 +971,48 @@ def check_turn_child_cap(linkage: Mapping | None, *, thresholds=None) -> None:
 
 
 @contextlib.contextmanager
+def _capacity_lock(placed: bool):
+    """Lock order is dispatch, then slot pool. Slot claimants never take the first lock."""
+    with legacy.admission_lock(tasks_dir()):
+        if placed or legacy.skip_host_slots():
+            yield None
+            return
+        try:
+            if not admission_memory.managed(test_slots.pool_dir(), os.environ):
+                yield None
+                return
+            pool = test_slots._open_pool(os.environ)
+            deadline = time.monotonic() + legacy.DEFAULT_LOCK_TIMEOUT_S
+            while True:
+                with test_slots._pool_mutex(pool) as acquired:
+                    if acquired:
+                        yield pool
+                        return
+                if time.monotonic() >= deadline:
+                    raise legacy.AdmissionLockTimeout("test slot capacity lock busy")
+                time.sleep(0.05)
+        except test_slots.SlotError as exc:
+            raise legacy.AdmissionLockTimeout("test slot capacity lock unavailable") from exc
+
+
+def _publish_capacity(pool: Path, decision: legacy.AdmissionDecision, sampled_ns: int) -> None:
+    """Pre-debit the incoming cold reserve before its hold becomes visible.
+
+    A crash between writes leaves a conservative overcharge. Even a reader
+    consumes capacity. Test claims always leave the full reader headroom.
+    """
+    memory = decision.pool.memory if decision.pool else None
+    limits = decision.thresholds
+    if (not decision.pool or memory is None or memory.limit is None or not limits or decision.slot_charge <= 0):
+        raise legacy.AdmissionLockTimeout("shared test memory authority unavailable")
+    admission_memory.publish(
+        pool, legacy.pool_headroom.default_pool_cgroup(), sampled_ns=sampled_ns, size=test_slots.pool_size(),
+        charge=decision.slot_charge, workers=decision.worker_budget + decision.pool.reserve_bytes,
+        ceiling=memory.limit, headroom=int(limits.write_admission_headroom_gib * 1024**3),
+    )
+
+
+@contextlib.contextmanager
 def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, spec=None, orchestrator=None,
             linkage=None, launch=None, run_nonce=None, turn_ttl_s=None,
             placement_decision=None, peer_limit=0):
@@ -1003,7 +1046,8 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
         locked = None
         locked_eval = None
         try:
-            with legacy.admission_lock(tasks_dir()):
+            with _capacity_lock(placed) as capacity_pool:
+                sampled_ns = time.monotonic_ns()
                 check_turn_child_cap(linkage, thresholds=decision.thresholds if decision is not None else None)
                 resolved_agent = agent or (spec.agent if spec is not None else None)
                 resolved_model = (
@@ -1019,6 +1063,8 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                 )
                 locked_eval = current
                 if allows(current, force_reason):
+                    if capacity_pool is not None:
+                        _publish_capacity(capacity_pool, current, sampled_ns)
                     locked = current
                     nonce = run_nonce or uuid.uuid4().hex
                     owner = legacy.new_admission_hold(nonce)

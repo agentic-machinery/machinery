@@ -4032,3 +4032,244 @@ def test_terminal_status_records_cache_filters_failed_and_invalidates(tmp_path, 
         tasks, statuses=frozenset({"failed", "rate_limited"}), match_metadata=only_szb,
     )]
     assert third == ["fail-api", "ok-1"]
+
+
+def test_measured_warm_wave_recovers_writer_without_spending_reader_room(tmp_path, probe, slot_pool, monkeypatch):
+    """Idle slots restore every cold reserve, refusing a feasible warm wave (#2897)."""
+    now = datetime.now(UTC)
+    tasks = tmp_path / "tasks"
+    pool = _fake_pool(tmp_path / "lu.slice", current=7 * _GIB, file_cache=0, high=24 * _GIB)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    limits = replace(_LIMITS, max_live_write_workers=12)
+    start = (now - timedelta(minutes=5)).isoformat()
+    for i in range(5):
+        unit = f"warm{i}"
+        _record(tasks, unit, agent="codex", launch_mode="scope", launch_unit=unit,
+                provider_started_at=start, started_at=start)
+        _fake_pool(pool / "lu-dispatch.slice" / f"{unit}.scope", current=3 * _GIB // 8, file_cache=0)
+    peaks = {f"slot{i}": ("test-slot", int(2.4961 * _GIB)) for i in range(58)}
+    peaks.update({f"writer{i}": ("codex:workspace-write", int(2.398 * _GIB)) for i in range(20)})
+    adm._record_class_peaks(tasks, peaks, now=now, window_days=7)
+
+    def evaluate():
+        return adm.evaluate("workspace-write", tasks, thresholds=limits, now=now, agent="codex",
+                            pid_alive=lambda _: True, disk_guard=False)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(adm, "probe_test_slots", _burst_slots)
+        before = evaluate()
+    assert not before.admitted
+    assert before.pool_burst_bytes == 12.65625 * _GIB
+    assert before.pool_committed_bytes + before.pool.reserve_bytes == 23.125 * _GIB
+    decision = evaluate()
+    assert decision.admitted, decision.failures
+    assert decision.pool_burst_bytes == 2 * math.ceil(3.13 * _GIB)
+    assert decision.pool_pending_bytes == 5 * (3 * _GIB // 32) + decision.pool_burst_bytes
+    assert decision.pool_incoming_reserve_gib == 3.0
+    assert decision.pool_admission_limit_bytes == 20.5 * _GIB
+    with slot_pool.acquire(2, kind="pytest", wait_s=0):
+        assert evaluate().pool_committed_bytes == decision.pool_committed_bytes
+    probe["probe"] = replace(_healthy_probe(), load1=13)
+    assert "per CPU" in evaluate().failures[0]
+    probe["probe"] = _healthy_probe()
+    _fake_pool(pool, current=11 * _GIB, file_cache=0, high=24 * _GIB)
+    assert not evaluate().admitted
+
+
+@pytest.mark.parametrize("writer_first", [False, True])
+def test_cold_writer_and_extra_slots_cannot_both_spend_last_room(tmp_path, probe, slot_pool, monkeypatch, writer_first):
+    """A competing test between locked evaluation and cold hold publication must not get a second grant."""
+    from lu_machinery.common import admission_memory
+    from lu_machinery.dispatcher import store
+
+    pool = _fake_pool(tmp_path / "lu.slice", current=2 * _GIB, file_cache=0, high=12 * _GIB)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    tasks = tmp_path / "tasks"
+    monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(store, "tasks_dir", lambda: tasks)
+    limits = replace(_LIMITS, test_slot_mem_gib=2, write_admission_headroom_gib=1)
+
+    def evaluate(mode):
+        return host_admission.evaluate(mode, thresholds=limits, agent="codex", sweep=False, disk_guard=False)
+
+    def reserve(task, mode, initial):
+        return host_admission.reserve(task, mode, initial, agent="codex", disk_guard=lambda: False)
+
+    with reserve("reader", "read-only", evaluate("read-only")):
+        assert admission_memory.read(slot_pool.pool_dir(), 8).workers == int(0.6 * _GIB)
+    initial = evaluate("workspace-write")
+    assert initial.admitted
+    with slot_pool.acquire(2, kind="pytest", wait_s=0, task_id="ordinary"):
+        if writer_first:
+            real_write = store._write
+
+            def before_cold_publication(*args, **kwargs):
+                with pytest.raises(slot_pool.SlotError, match="wait_timeout"):
+                    slot_pool.acquire(2, kind="pytest", wait_s=0)
+                return real_write(*args, **kwargs)
+
+            monkeypatch.setattr(store, "_write", before_cold_publication)
+            with reserve("cold", "workspace-write", initial):
+                assert admission_memory.read(slot_pool.pool_dir(), 8).workers == 2.5 * _GIB
+                with pytest.raises(slot_pool.SlotError, match="wait_timeout"):
+                    slot_pool.acquire(2, kind="pytest", wait_s=0)
+                assert slot_pool.status()["queue_depth"] == 0
+        else:
+            with slot_pool.acquire(2, kind="pytest", wait_s=0, task_id="extra"):
+                assert evaluate("workspace-write").pool_burst_bytes == 8 * _GIB
+                with (pytest.raises(host_admission.Refused, match="committed memory"),
+                      reserve("cold", "workspace-write", initial)):
+                    pytest.fail("overcommitted")
+                assert not (tasks / "cold.json").exists()
+            assert evaluate("workspace-write").admitted
+
+
+def test_a_holders_growth_cannot_pay_for_a_second_or_unattributed_claim(tmp_path, slot_pool, monkeypatch):
+    """Large bursts, duplicate labels, foreign PIDs and draining tickets cannot earn another slot's credit."""
+    from lu_machinery.common import admission_memory
+
+    now = datetime.now(UTC)
+    tasks = tmp_path / "tasks"
+    pool = _fake_pool(tmp_path / "lu.slice", current=10 * _GIB, file_cache=0, high=24 * _GIB)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    scope = pool / "lu-dispatch.slice" / "test.scope"
+    path = _record(tasks, "holder", agent="codex", launch_mode="scope", launch_unit="test",
+                   provider_started_at=(now - timedelta(minutes=5)).isoformat())
+    workers = [json.loads(path.read_text())]
+    _fake_pool(scope, current=_GIB // 4, file_cache=0)
+    (scope / "cgroup.procs").write_text(f"{os.getpid()}\n")
+    root = slot_pool._open_pool(os.environ)
+    with slot_pool._pool_mutex(root) as owned:
+        assert owned
+        admission_memory.publish(root, pool, sampled_ns=adm.time.monotonic_ns(), size=8,
+                                 charge=_GIB, workers=_GIB, ceiling=20 * _GIB)
+
+    def summary():
+        return adm.summarize_pool_pending(workers, _LIMITS, pool, now=now, slots=adm.probe_test_slots(),
+                                          tasks_dir=tasks, record_hwm=True)
+
+    summary()
+    with slot_pool.acquire(1, kind="pytest", task_id="holder", wait_s=0):
+        with slot_pool.acquire(3, kind="pytest", task_id="other", wait_s=0):
+            assert summary().burst_pool_bytes == 4 * _GIB
+            _fake_pool(scope, current=6 * _GIB, file_cache=0)
+            assert summary().burst_pool_bytes == 3 * _GIB
+            (scope / "cgroup.procs").write_text("0\n")
+            assert summary().burst_pool_bytes == 4 * _GIB
+            (scope / "cgroup.procs").write_text(f"{os.getpid()}\n")
+        with slot_pool.acquire(3, kind="pytest", task_id="holder", wait_s=0):
+            assert summary().burst_pool_bytes == 4 * _GIB
+        with slot_pool.acquire(3, kind="pytest", task_id="unknown", wait_s=0):
+            assert summary().burst_pool_bytes == 4 * _GIB
+
+
+def test_settled_zero_growth_counts_without_poisoning_legacy_class_history(tmp_path, slot_pool, monkeypatch):
+    """Live zero samples cannot lower p95. A settled run counts once even across multiple samples."""
+    tasks = tmp_path / "tasks"
+    now = datetime.now(UTC)
+    pool = _fake_pool(tmp_path / "lu.slice", current=_GIB, file_cache=0)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    scope = _fake_pool(pool / "lu-dispatch.slice" / "fixture.scope", current=_GIB // 4, file_cache=0)
+    (scope / "cgroup.procs").write_text(f"{os.getpid()}\n")
+    path = _record(tasks, "fixture", agent="codex", launch_mode="scope", launch_unit="fixture",
+                   provider_started_at=(now - timedelta(minutes=5)).isoformat())
+    limits = replace(_LIMITS, class_peak_min_samples=2)
+    adm._record_class_peaks(tasks, {"prior": ("test-slot", _GIB)}, now=now, window_days=7)
+
+    def sample():
+        adm.summarize_pool_pending([json.loads(path.read_text())], limits, pool, now=now, tasks_dir=tasks,
+                                   slots=adm.probe_test_slots(), record_hwm=True)
+        return adm.measured_class_reserves(limits, tasks, now=now)[0].test_slot_mem_gib
+
+    sample()
+    with slot_pool.acquire(1, kind="pytest", task_id="fixture", wait_s=0):
+        assert sample() == limits.test_slot_mem_gib
+        _fake_pool(scope, current=_GIB // 8, file_cache=0)
+        assert sample() == limits.test_slot_mem_gib
+    assert sample() == 1.25
+    legacy = json.loads((tasks / adm.CLASS_PEAKS_STATE_NAME).read_text())
+    assert [v for k, v in legacy.items() if "/test-slot/" in k] == [_GIB]
+    assert adm.measured_class_reserves(replace(limits, class_peak_min_samples=3), tasks,
+                                       now=now)[0].test_slot_mem_gib == limits.test_slot_mem_gib
+    with slot_pool.acquire(1, kind="pytest", task_id="fixture", wait_s=0):
+        _fake_pool(scope, current=2 * _GIB, file_cache=0)
+        assert sample() == 2.19
+    assert sample() == 2.19
+
+
+@pytest.mark.parametrize(("mode", "used", "committed", "burst", "incoming", "cpu", "after"), [
+    ("workspace-write", 5.6, 20.3, 13.1, 3.00, 0.7, 16.46),
+    ("workspace-write", 5.6, 17.501, 10.4, 3.00, 0.7, 16.361),
+    ("workspace-write", 9.9, 19.7, 8.5, 3.00, 1.11, 20.46),
+    ("read-only", 7.5, 24.3, 13.1, 1.16, 0.7, 18.62),
+])
+def test_recorded_refusals_keep_cpu_guard_with_idle_slots(
+    tmp_path, probe, slot_pool, monkeypatch, mode, used, committed, burst, incoming, cpu, after,
+):
+    """Idle slot overbooking must not mask a real CPU refusal.
+
+    Anonymized rounded diagnostics, not concurrency evidence. The just-over case
+    prints 17.5 + 3.0 = 20.5. Zero locked slots, five warm scopes and the
+    remaining cold reservation are synthetic controls, not observed identities.
+    """
+    now = datetime.now(UTC)
+    tasks = tmp_path / "tasks"
+    pool = _fake_pool(tmp_path / "lu.slice", current=int(used * _GIB), file_cache=0, high=24 * _GIB)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    probe["probe"] = replace(_healthy_probe(), load1=cpu * 8)
+    for idx in range(5):
+        unit = f"warm{idx}"
+        _record(tasks, unit, agent="warm", launch_mode="scope", launch_unit=unit,
+                provider_started_at=(now - timedelta(minutes=5)).isoformat())
+        _fake_pool(pool / "lu-dispatch.slice" / f"{unit}.scope", current=_GIB // 8, file_cache=0)
+    _record(tasks, "pending", agent="cold", status="spawning", pid=None, started_at=now.isoformat())
+    limits = replace(
+        _LIMITS, max_live_write_workers=10, test_slot_mem_gib=3.13, max_load_per_cpu=1,
+        worker_mem_reserve_matrix_gib=(
+            ("warm:workspace-write", 0.25 + burst / 5),
+            ("cold:workspace-write", committed - used - burst - 5 / 8),
+            (f"request:{mode}", incoming),
+        ),
+    )
+
+    def evaluate():
+        return adm.evaluate(mode, tasks, thresholds=limits, now=now, agent="request",
+                            pid_alive=lambda _: True, disk_guard=False, record_shadow=False)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(adm, "probe_test_slots", _burst_slots)
+        old = evaluate()
+    assert not old.admitted and any("committed memory" in f for f in old.failures)
+    assert old.pool_committed_bytes / _GIB == pytest.approx(committed, abs=1e-8)
+    assert old.pool_burst_bytes / _GIB == pytest.approx(burst, abs=1e-8)
+    new = evaluate()
+    assert new.pool_admission_limit_bytes == (24 if mode == "read-only" else 20.5) * _GIB
+    assert (new.pool_committed_bytes + new.pool.reserve_bytes) / _GIB == pytest.approx(after, abs=1e-8)
+    assert new.admitted is (cpu <= 1)
+    if cpu > 1:
+        assert len(new.failures) == 1 and "per CPU" in new.failures[0]
+
+
+def test_unreadable_live_slots_do_not_give_a_false_green_route_preflight(tmp_path, probe, slot_pool, monkeypatch):
+    """A missing charge for a live extra claim must refuse both preflight and real admission."""
+    from lu_machinery.common import admission_memory
+
+    tasks = tmp_path / "tasks"
+    pool = _fake_pool(tmp_path / "lu.slice", current=_GIB, file_cache=0)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    root = slot_pool._open_pool(os.environ)
+    with slot_pool._pool_mutex(root) as owned:
+        assert owned
+        admission_memory.publish(root, pool, sampled_ns=adm.time.monotonic_ns(), size=8,
+                                 charge=_GIB, workers=_GIB, ceiling=20 * _GIB)
+    with slot_pool.acquire(3, kind="pytest", wait_s=0):
+        (root / admission_memory.NAME).unlink()
+        refusal, _ = adm.read_only_routes_admission(tasks, ["codex"], thresholds=_LIMITS)
+        assert refusal == "test memory authority unavailable"
+        for mode in ("read-only", "workspace-write"):
+            assert refusal in adm.evaluate(mode, tasks, thresholds=_LIMITS, disk_guard=False).failures

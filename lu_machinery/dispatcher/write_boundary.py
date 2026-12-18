@@ -2272,6 +2272,9 @@ class _Boundary:
             probes.append({"op": "create", "path": str(pool_target / f".canary-{nonce}"), "expect_any": ["EROFS"]})
             probes.extend({"op": "stat", "path": str(target), "expect_any": ["OK"]}
                           for _flag, _source, target in slot_mounts)
+            if any(target.name == test_slots.MEMORY_FILE for _, _, target in slot_mounts):
+                probes.append({"op": "write_open", "path": str(pool_target / test_slots.MEMORY_FILE),
+                               "expect_any": ["EROFS"]})
             probes.extend({"op": "rename", "path": str(pool_target / name), "expect_any": ["EBUSY", "EROFS"]}
                           for name in ("queue", "holders", "pool.lock"))
             probes.append({"op": "write_open", "path": str(pool_target / "pool.lock"), "expect_any": ["OK"]})
@@ -2769,7 +2772,7 @@ class _Boundary:
                 placeholder.mkdir(mode=0o700)
             else:
                 _write_private(placeholder, b"", 0o600)
-            mounts.append(("--bind", path, target / path.name))
+            mounts.append(("--ro-bind" if path.name == test_slots.MEMORY_FILE else "--bind", path, target / path.name))
         self.receipt["test_slots"] = {"bound": False, "reason": "canary_unproven"}
         return mounts, settings
 
