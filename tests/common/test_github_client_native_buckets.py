@@ -1455,3 +1455,248 @@ def test_updated_pull_walk_stops_at_the_watermark_and_refuses_malformed_pages(tm
     client, _ = _attempt_client(tmp_path / "bad", {"repos/o/r/pulls": [([{"number": 3}], None)]})
     with pytest.raises(gh.GitHubIncompleteRead, match="github_pulls_malformed"):
         gh.pulls_updated_since(client, "o/r", since)
+
+
+def test_caller_budget_reuses_304_without_charging_and_enforces_cap_and_floor(tmp_path):
+    """Defect class: background caller budget charges 304 Not Modified, omits If-None-Match, or drains core below floor."""
+    now = [1000.0]
+    sent: list[tuple[str, str | None]] = []
+    remaining = [4000]
+
+    def transport(method, endpoint, headers, body, timeout):
+        assert method == "GET"
+        inm = headers.get("If-None-Match")
+        sent.append((endpoint, inm))
+        if inm == '"etag-1"':
+            return gh.Response(
+                304,
+                {"etag": '"etag-1"', "X-RateLimit-Remaining": str(remaining[0]), "X-RateLimit-Reset": "4600"},
+                b"",
+            )
+        remaining[0] -= 1
+        return gh.Response(
+            200,
+            {"etag": '"etag-1"', "X-RateLimit-Remaining": str(remaining[0]), "X-RateLimit-Reset": "4600"},
+            json.dumps({"endpoint": endpoint}).encode(),
+        )
+
+    budget = gh.CallerBudget(max_core_calls=2, window_seconds=3600.0, core_headroom_floor=1500, name="poller")
+    client = gh.GitHubClient(
+        cache_dir=tmp_path,
+        transport=transport,
+        clock=lambda: now[0],
+        env={"GH_HOST": "github.com", "GH_TOKEN": "fixture-token"},
+        caller_budget=budget,
+    )
+
+    first = client.request("GET", "repos/o/r/pulls/1")
+    assert first.status == 200 and first.value == {"endpoint": "repos/o/r/pulls/1"}
+    assert budget.charged_count(now[0]) == 1
+
+    # Conditional 304 revalidations send If-None-Match and do NOT consume fresh per-caller budget.
+    for _ in range(4):
+        revalidated = client.request("GET", "repos/o/r/pulls/1")
+        assert revalidated.status == 304 and revalidated.value == {"endpoint": "repos/o/r/pulls/1"}
+        assert budget.charged_count(now[0]) == 1
+    assert sent[1:] == [("repos/o/r/pulls/1", '"etag-1"')] * 4
+
+    # A second fresh resource consumes slot 2/2; a third call is refused locally before hitting transport.
+    second = client.request("GET", "repos/o/r/pulls/2")
+    assert second.status == 200 and budget.charged_count(now[0]) == 2
+    sent_before_cap = len(sent)
+    refused = client.request("GET", "repos/o/r/pulls/3")
+    assert refused.error == "github_rate_limited" and refused.reason == "pool_exhausted"
+    assert refused.reset_at == 4600
+    assert len(sent) == sent_before_cap
+
+    # Once the rolling window expires, budget resets; however shared core below headroom floor still blocks background.
+    now[0] = 4601.0
+    assert budget.charged_count(now[0]) == 0
+    with client._db() as db:
+        gh._store_budget(db, client.scope, "core", 1200, 8000, now=now[0])
+
+    floor_refused = client.request("GET", "repos/o/r/pulls/3")
+    assert floor_refused.error == "github_rate_limited" and floor_refused.reason == "core_below_landing_reserve"
+    assert floor_refused.reset_at == 8000
+    assert len(sent) == sent_before_cap
+
+    # Interactive callers (no background floor) remain admitted while remaining >= LANDING_RESERVE (500).
+    interactive = gh.GitHubClient(
+        cache_dir=tmp_path,
+        transport=transport,
+        clock=lambda: now[0],
+        env={"GH_HOST": "github.com", "GH_TOKEN": "fixture-token"},
+    )
+    ok = interactive.request("GET", "repos/o/r/pulls/3")
+    assert ok.status == 200 and len(sent) == sent_before_cap + 1
+
+
+def test_caller_budget_process_scope_propagates_to_worker_threads_and_caches_large_pages(tmp_path):
+    """Defect class: process-wide caller budget fails to propagate to spawned worker threads or drops >256KiB ETags."""
+    import threading
+
+    now = 2000.0
+    large_body = json.dumps({"items": ["x" * 1024 for _ in range(320)]}).encode()
+    assert len(large_body) > 256 * 1024 and len(large_body) <= gh.CACHE_MAX_BODY_BYTES
+    seen: list[tuple[str, str | None]] = []
+
+    def transport(method, endpoint, headers, body, timeout):
+        inm = headers.get("If-None-Match")
+        seen.append((endpoint, inm))
+        if inm == '"large-v1"':
+            return gh.Response(304, {"etag": '"large-v1"', "X-RateLimit-Remaining": "4000", "X-RateLimit-Reset": "5600"}, b"")
+        return gh.Response(200, {"etag": '"large-v1"', "X-RateLimit-Remaining": "3999", "X-RateLimit-Reset": "5600"}, large_body)
+
+    budget = gh.CallerBudget(max_core_calls=1, window_seconds=3600.0, core_headroom_floor=1500, name="threaded")
+    results: list[gh.Result] = []
+
+    def worker():
+        client = gh.GitHubClient(
+            cache_dir=tmp_path,
+            transport=transport,
+            clock=lambda: now,
+            env={"GH_HOST": "github.com", "GH_TOKEN": "fixture-token"},
+        )
+        results.append(client.request("GET", "repos/o/r/issues?per_page=100"))
+        results.append(client.request("GET", "repos/o/r/issues?per_page=100"))
+
+    with gh.caller_budget_scope(budget, process_wide=True):
+        # First verify large page caches ETag and 304 works on a larger-cap budget inside a spawned thread.
+        wide = gh.CallerBudget(max_core_calls=2, window_seconds=3600.0, core_headroom_floor=1500, name="large")
+        with gh.caller_budget_scope(wide, process_wide=True):
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join(timeout=5)
+            assert not t.is_alive()
+        assert results[0].status == 200 and results[1].status == 304
+        assert len(results[1].value["items"]) == 320
+        assert seen == [("repos/o/r/issues?per_page=100", None), ("repos/o/r/issues?per_page=100", '"large-v1"')]
+        assert wide.charged_count(now) == 1
+
+        # Now verify 1-call cap refuses second call inside a spawned thread.
+        results.clear()
+        t2 = threading.Thread(target=worker)
+        t2.start()
+        t2.join(timeout=5)
+        assert not t2.is_alive()
+        assert results[0].status == 304  # revalidated cached large page without charging
+        assert results[1].status == 304
+        assert budget.charged_count(now) == 0
+
+    assert gh.active_caller_budget() is None
+
+
+def test_caller_budget_reserves_shared_headroom_across_concurrent_workers_and_exact_floor(tmp_path):
+    """Defect class (F4/F5): concurrent workers passing advisory admission or exact-floor reads (500 and 1500) overspend headroom."""
+    import threading
+
+    now = 3000.0
+    reset = 6600
+    remaining = [1501]
+    remaining_lock = threading.Lock()
+    sent: list[str] = []
+
+    def transport(method, endpoint, headers, body, timeout):
+        sent.append(endpoint)
+        with remaining_lock:
+            remaining[0] -= 1
+            left = remaining[0]
+        return gh.Response(
+            200,
+            {"X-RateLimit-Remaining": str(left), "X-RateLimit-Reset": str(reset)},
+            json.dumps({"endpoint": endpoint}).encode(),
+        )
+
+    class SynchronizedBudget(gh.CallerBudget):
+        """Force all four threads to reserve together and hold the first reservation in flight until all decide."""
+
+        def __init__(self, *, parties: int, **kwargs):
+            super().__init__(**kwargs)
+            self._pre_reserve_barrier = threading.Barrier(parties, timeout=5)
+            self._post_reserve_barrier = threading.Barrier(parties, timeout=5)
+
+        def reserve(self, current_now: float, *, observed_core=None):
+            self._pre_reserve_barrier.wait()
+            decision = super().reserve(current_now, observed_core=observed_core)
+            self._post_reserve_barrier.wait()
+            return decision
+
+    budget = SynchronizedBudget(
+        parties=4,
+        max_core_calls=50,
+        window_seconds=3600.0,
+        core_headroom_floor=1500,
+        name="poller",
+    )
+    seed = gh.GitHubClient(
+        cache_dir=tmp_path,
+        transport=transport,
+        clock=lambda: now,
+        env={"GH_HOST": "github.com", "GH_TOKEN": "fixture-token"},
+        caller_budget=budget,
+    )
+    with seed._db() as db:
+        gh._store_budget(db, seed.scope, "core", 1501, reset, now=now)
+
+    # All 4 threads pass advisory admission at remaining=1501, synchronize at reserve(), and ONLY 1 reaches transport.
+    outcomes: list[gh.Result] = []
+    outcomes_lock = threading.Lock()
+    errors: list[BaseException] = []
+
+    def worker(idx: int) -> None:
+        try:
+            client = gh.GitHubClient(
+                cache_dir=tmp_path,
+                transport=transport,
+                clock=lambda: now,
+                env={"GH_HOST": "github.com", "GH_TOKEN": "fixture-token"},
+                caller_budget=budget,
+            )
+            res = client.request("GET", f"repos/o/r/pulls/{idx}")
+            with outcomes_lock:
+                outcomes.append(res)
+        except BaseException as exc:  # pragma: no cover - surfaced explicitly below
+            with outcomes_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(1, 5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+        assert not t.is_alive()
+
+    assert errors == []
+    assert len(sent) == 1
+    assert remaining[0] == 1500
+    assert sum(1 for r in outcomes if r.status == 200) == 1
+    assert sum(1 for r in outcomes if r.error == "github_rate_limited" and r.reason == "core_below_landing_reserve") == 3
+
+    # Exact-floor preservation must hold at BOTH 1,500 and the minimum configured floor of 500 (F4).
+    for floor in (1500, gh.LANDING_RESERVE):
+        floor_dir = tmp_path / f"floor-{floor}"
+        floor_sent: list[str] = []
+
+        def floor_transport(method, endpoint, headers, body, timeout, _sent=floor_sent, _floor=floor):
+            _sent.append(endpoint)
+            return gh.Response(200, {"X-RateLimit-Remaining": str(_floor - 1), "X-RateLimit-Reset": str(reset)}, b"{}")
+
+        floor_budget = gh.CallerBudget(
+            max_core_calls=50,
+            window_seconds=3600.0,
+            core_headroom_floor=floor,
+            strict_headroom_floor=True,
+            name=f"floor-{floor}",
+        )
+        floor_client = gh.GitHubClient(
+            cache_dir=floor_dir,
+            transport=floor_transport,
+            clock=lambda: now,
+            env={"GH_HOST": "github.com", "GH_TOKEN": "fixture-token"},
+            caller_budget=floor_budget,
+        )
+        with floor_client._db() as db:
+            gh._store_budget(db, floor_client.scope, "core", floor, reset, now=now)
+        exact = floor_client.request("GET", "repos/o/r/pulls/99")
+        assert exact.error == "github_rate_limited" and exact.reason == "core_below_landing_reserve", floor
+        assert floor_sent == []
