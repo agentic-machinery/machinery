@@ -1608,6 +1608,17 @@ def _write_relayed_dispatch_ledger(
                 os.unlink(temporary, dir_fd=target)
 
 
+def _is_launched_child_record(child: dict[str, Any]) -> bool:
+    """True only when ``child`` proves a real launch, never an admission hold or never-started refusal."""
+    from lu_machinery.orchestration import dispatch_admission
+
+    if dispatch_admission.is_admission_hold_record(child):
+        return False
+    if child.get("never_started_reason") is not None or dispatch_admission.is_unspawned_terminal_record(child):
+        return False
+    return not (child.get("status") == "spawning" and child.get("pid") is None and "prompt_file" not in child)
+
+
 def _matching_child_run_nonce(child_task_id: str, parent_task_id: str, parent_run_nonce: str) -> str | None:
     try:
         child = read(child_task_id, missing_ok=True)
@@ -1618,9 +1629,26 @@ def _matching_child_run_nonce(child_task_id: str, parent_task_id: str, parent_ru
             and child.get("parent_task_id") == parent_task_id
             and child.get("parent_run_nonce") == parent_run_nonce
             and isinstance(child.get("run_nonce"), str)
-            and _RELAY_DISPATCH_NONCE.fullmatch(child["run_nonce"])):
+            and _RELAY_DISPATCH_NONCE.fullmatch(child["run_nonce"])
+            and _is_launched_child_record(child)):
         return str(child["run_nonce"])
     return None
+
+
+def _child_already_counted_active(child_task_id: str, parent_task_id: str, parent_run_nonce: str) -> bool:
+    """True when ``count_turn_children`` already counts ``child_task_id`` as an active child (hold or launched)."""
+    try:
+        child = read(child_task_id, missing_ok=True)
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(child, dict)
+        and child.get("schema_version") == 2
+        and child.get("task_id") == child_task_id
+        and child.get("parent_task_id") == parent_task_id
+        and child.get("parent_run_nonce") == parent_run_nonce
+        and child.get("status") in ACTIVE
+    )
 
 
 @contextmanager
@@ -1648,7 +1676,7 @@ def count_pending_relayed_dispatches(
         child_id = entry.get("child_task_id")
         if not isinstance(child_id, str) or not child_id:
             continue
-        if _matching_child_run_nonce(child_id, task_id, run_nonce) is not None:
+        if _child_already_counted_active(child_id, task_id, run_nonce):
             continue
         if _relayed_dispatch_owner_alive(task_id, run_nonce, key, entry):
             pending += 1

@@ -888,13 +888,14 @@ _CHILD_SUMMARY_FIELDS = (
     "resolved_model", "resolved_model_known", "effort", "mode",
     "repo", "repository", "parent_task_id", "parent_run_nonce", "parent_stream",
     "started_at", "finished_at", "duration_s", "returncode",
-    "error", "never_started_reason", "refusal_reason",
     "head_sha", "remote_head_sha", "commits_ahead", "push_state",
     "publish_branch", "worktree_branch", "review_branch", "pinned_head", "pr",
     "delivery_pr", "delivery_merge_sha",
-    "worktree_disposition", "worktree_disposition_reason",
-    "closeout_missing_reason", "result_sha256", "usage",
-    "result", "result_unavailable",
+    "worktree_disposition", "result_sha256", "usage", "result",
+)
+_CHILD_REASON_CODE_FIELDS = (
+    "error", "never_started_reason", "refusal_reason",
+    "worktree_disposition_reason", "closeout_missing_reason", "result_unavailable",
 )
 _STAGE_RECEIPT_FIELDS = (
     "schema", "status", "source_task_id", "source_run_nonce",
@@ -959,9 +960,20 @@ def _coordinator_child(
     return child
 
 
+def _safe_reason_code(value: object) -> str | None:
+    """Return only a leading validated refusal/error code (before ':'), never free text or host paths."""
+    if not isinstance(value, str) or not value:
+        return None
+    lead = value.split(":", 1)[0].strip()
+    return lead if _SAFE_REFUSAL_CODE.fullmatch(lead) else None
+
+
 def _child_summary(child: Mapping[str, Any]) -> dict[str, Any]:
     """Path-free projection of an owned child record across the peer relay boundary."""
-    summary = {key: child[key] for key in _CHILD_SUMMARY_FIELDS if key in child}
+    summary: dict[str, Any] = {key: child[key] for key in _CHILD_SUMMARY_FIELDS if key in child}
+    for key in _CHILD_REASON_CODE_FIELDS:
+        if key in child:
+            summary[key] = _safe_reason_code(child[key])
     closeout = child.get("closeout")
     if isinstance(closeout, dict):
         summary["closeout"] = {

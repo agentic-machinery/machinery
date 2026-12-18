@@ -1388,3 +1388,146 @@ def test_coordinator_seat_inbox_receive_and_ack_bound_to_own_identity(plane, tas
     # Also works via explicit coordinator-relay seat-receive (empty inbox returns delivery=None).
     assert main(["coordinator-relay", "seat-receive"]) == EXIT_OK
     assert json.loads(capsys.readouterr().out) == {"content_included": False, "delivery": None}
+
+
+def test_coordinator_turn_dispatch_does_not_promote_admission_hold_or_setup_refusal(tasks, tmp_path, monkeypatch):
+    """Defect class (F1): turn-dispatch promotes a temporary pid-less admission hold or a never-started
+    setup refusal record into a durable dispatched child handle, returning exit 0 for a child that
+    never started and wedging the idempotency key."""
+    from lu_machinery.dispatcher import cli as dispatcher_cli
+    from lu_machinery.dispatcher import store
+    from lu_machinery.orchestration import dispatch_admission
+
+    _write_coordinator(tasks)
+    monkeypatch.setattr(
+        dispatch_admission, "load_thresholds",
+        lambda: SimpleNamespace(max_children_per_turn=7),
+    )
+    tasks_root = tmp_path / "tasks"
+    req_hold = {
+        "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
+        "idempotency_key": "k-hold-race", "agent": "claude",
+        "model": "claude-sonnet-5-5", "mode": "read-only",
+    }
+    retry_results: list[tuple[int, dict]] = []
+    phase = {"mode": "hold_then_discard"}
+
+    def fake_dispatch_main(argv, *, initialize_process=False, refusal_out=None):
+        child_id = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--task-id="))
+        child_path = tasks_root / f"{child_id}.json"
+        if phase["mode"] == "hold_then_discard":
+            hold_nonce = "a" * 32
+            hold = {
+                "schema_version": 2, "task_id": child_id, "run_nonce": hold_nonce,
+                "status": "spawning", "pid": None,
+                "parent_task_id": COORD_TASK, "parent_run_nonce": COORD_NONCE,
+                "admission_hold": {"run_nonce": hold_nonce, "admitted_at": "2026-12-18T12:00:00+00:00"},
+            }
+            child_path.write_text(json.dumps(hold), encoding="utf-8")
+            # Overlapping retry while the admission hold is live MUST stay in_progress, never dispatched.
+            r_code, r_out, _ = serve(json.dumps(req_hold), b"brief")
+            retry_results.append((r_code, json.loads(r_out)))
+            # Setup fails and _discard_unused_hold removes the hold record.
+            child_path.unlink()
+            if refusal_out is not None:
+                refusal_out.append(dispatcher_cli.DispatchRefusal("worker_launch_refused"))
+            return 1
+        if phase["mode"] == "never_started_refusal":
+            refusal_nonce = "b" * 32
+            refusal_record = {
+                "schema_version": 2, "task_id": child_id, "requested_task_id": child_id,
+                "run_nonce": refusal_nonce, "status": "failed", "pid": None,
+                "never_started_reason": "setup_refusal",
+                "parent_task_id": COORD_TASK, "parent_run_nonce": COORD_NONCE,
+            }
+            child_path.write_text(json.dumps(refusal_record), encoding="utf-8")
+            if refusal_out is not None:
+                refusal_out.append(dispatcher_cli.DispatchRefusal("worker_launch_refused"))
+            return 2
+        real_nonce = "e" * 32
+        tasks(
+            child_id, status="running", server=None, run_nonce=real_nonce,
+            parent_task_id=COORD_TASK, parent_run_nonce=COORD_NONCE,
+        )
+        print(child_id)
+        print(real_nonce)
+        return 0
+
+    monkeypatch.setattr(dispatcher_cli, "main", fake_dispatch_main)
+
+    # Case A: overlapping retry during hold -> in_progress; original fails -> typed refusal; key stays free.
+    code_a, out_a, _ = serve(json.dumps(req_hold), b"brief")
+    assert retry_results == [
+        (EXIT_ERROR, {"error": "relay_dispatch_in_progress", "retry_after_s": 2, "content_included": False}),
+    ]
+    assert (code_a, json.loads(out_a)) == (EXIT_ERROR, {"error": "worker_launch_refused", "content_included": False})
+    # A clean retry with the same key now launches and succeeds.
+    phase["mode"] = "succeed"
+    code_ok, out_ok, _ = serve(json.dumps(req_hold), b"brief")
+    assert code_ok == EXIT_OK and json.loads(out_ok)["run_nonce"] == "e" * 32
+
+    # Case B: setup refusal leaves terminal failed never_started_reason record -> never promoted to dispatched.
+    phase["mode"] = "never_started_refusal"
+    req_ref = {**req_hold, "idempotency_key": "k-never-started"}
+    code_b, out_b, _ = serve(json.dumps(req_ref), b"brief")
+    assert (code_b, json.loads(out_b)) == (EXIT_ERROR, {"error": "worker_launch_refused", "content_included": False})
+    ledger_path = tasks_root / f"{COORD_TASK}.artifacts" / f"coordinator-dispatches-{COORD_NONCE}.json"
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert "k-never-started" not in ledger["entries"]
+    assert store.count_pending_relayed_dispatches(COORD_TASK, COORD_NONCE) == 0
+
+
+def test_coordinator_child_summary_strips_host_paths_from_error_and_reason_fields(tasks, monkeypatch):
+    """Defect class (F2): turn-status, turn-wait, and turn-cancel leak main's absolute host paths
+    through free-text child error or disposition reason fields."""
+    from lu_machinery.dispatcher import worker
+
+    _write_coordinator(tasks)
+    leaky_record = {
+        "schema_version": 2,
+        "task_id": "leaky-child",
+        "run_nonce": CHILD_NONCE,
+        "status": "failed",
+        "parent_task_id": COORD_TASK,
+        "parent_run_nonce": COORD_NONCE,
+        "worktree_path": "/main/private/wt",
+        "error": "setup_refusal: Command '['git', '-C', '/main/private/wt', 'rev-parse', '--verify', 'nope']' failed",
+        "never_started_reason": "setup_refusal",
+        "refusal_reason": "host_capacity: /main/private/detail",
+        "worktree_disposition": "retained",
+        "worktree_disposition_reason": "dirty: /main/private/wt has untracked files",
+        "closeout_missing_reason": "/main/private/closeout.log unreadable",
+        "result_unavailable": "result_unreadable: /main/private/result",
+    }
+    tasks(
+        "leaky-child", status="failed", server=None, run_nonce=CHILD_NONCE,
+        parent_task_id=COORD_TASK, parent_run_nonce=COORD_NONCE,
+        worktree_path="/main/private/wt",
+        error=leaky_record["error"],
+        never_started_reason=leaky_record["never_started_reason"],
+        refusal_reason=leaky_record["refusal_reason"],
+        worktree_disposition="retained",
+        worktree_disposition_reason=leaky_record["worktree_disposition_reason"],
+        closeout_missing_reason=leaky_record["closeout_missing_reason"],
+        result_unavailable=leaky_record["result_unavailable"],
+    )
+    monkeypatch.setattr(worker, "_observe", lambda _rec: dict(leaky_record))
+    monkeypatch.setattr(worker, "wait", lambda *_a, **_k: (dict(leaky_record), 1))
+    monkeypatch.setattr(worker, "cancel", lambda *_a, **_k: dict(leaky_record))
+
+    for req, expected_code in (
+        ({"verb": "turn-status", "task": COORD_TASK, "nonce": COORD_NONCE, "child_task": "leaky-child"}, EXIT_OK),
+        ({"verb": "turn-wait", "task": COORD_TASK, "nonce": COORD_NONCE, "child_task": "leaky-child", "timeout": 1}, 1),
+        ({"verb": "turn-cancel", "task": COORD_TASK, "nonce": COORD_NONCE, "child_task": "leaky-child"}, EXIT_OK),
+    ):
+        code, raw_out, _ = serve(json.dumps(req))
+        assert code == expected_code
+        assert "/main/private" not in raw_out and "rev-parse" not in raw_out and "untracked" not in raw_out
+        payload = json.loads(raw_out)
+        assert payload["error"] == "setup_refusal"
+        assert payload["never_started_reason"] == "setup_refusal"
+        assert payload["refusal_reason"] == "host_capacity"
+        assert payload["worktree_disposition_reason"] == "dirty"
+        assert payload["closeout_missing_reason"] is None
+        assert payload["result_unavailable"] == "result_unreadable"
+        assert "worktree_path" not in payload
