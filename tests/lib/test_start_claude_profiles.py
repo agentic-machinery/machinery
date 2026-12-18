@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.common.repo_root import machinery_path
-from lu_machinery.lib.context_profiles import get_profile
 from lu_machinery.review.model_catalog import load_model_catalog
 from tests.helpers import current_sol
 from tests.helpers.product_tree import configured_roots as configured_roots
@@ -32,6 +31,7 @@ def _stub_claude(tmp_path: Path) -> Path:
         "printf 'base=%s\\n' \"${ANTHROPIC_BASE_URL:-unset}\"\n"
         "printf 'max=%s\\n' \"${CLAUDE_CODE_MAX_CONTEXT_TOKENS:-unset}\"\n"
         "printf 'compact=%s\\n' \"${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-unset}\"\n"
+        "printf 'disabled=%s\\n' \"${DISABLE_AUTO_COMPACT:-unset}\"\n"
         "printf 'profile=%s\\n' \"${LEARN_UKRAINIAN_PROFILE_ID:-unset}\"\n"
         "printf 'advisor_disabled=%s\\n' \"${CLAUDE_CODE_DISABLE_ADVISOR_TOOL:-unset}\"\n"
         "printf 'args=%s\\n' \"$*\"\n",
@@ -164,30 +164,27 @@ def test_claude_driver_disables_advisor_in_provider_environment(tmp_path: Path, 
     assert closed.is_file()
 
 
-def test_claude_driver_seat_auto_compacts_at_profile_window_not_default(tmp_path: Path) -> None:
-    """Defect class: a driver or CTO seat launched without the 1M auto-compact window (#1901).
-
-    Claude Code compacts native 1M models near 400K unless the window is set, so
-    the driver must export the native Claude profile's main window, replacing an
-    inherited value; an interactive session keeps Claude Code's own default.
-    """
-    window = str(get_profile("native_claude")["main_context_window_tokens"])
+def test_driver_and_interactive_dont_override_provider_auto_compaction(tmp_path: Path) -> None:
+    """An inherited override or a driver-only export silently changes Claude's compact window."""
     launcher, _, closed, _ = _core_driver_exit_fixture(tmp_path, provider_body="exit 0")
     shutil.copy2(machinery_path("launchers/claude.sh"), launcher.parent / "lu_machinery/launchers/claude.sh")
     shutil.copy2(
         machinery_path("config/context_profiles.yaml"), launcher.parent / "lu_machinery/config/context_profiles.yaml"
     )
     bin_dir = _stub_claude(tmp_path)
-    env = {"PATH": f"{bin_dir}:{launcher_toolchain_path()}", "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "122"}
+    env = {"PATH": f"{bin_dir}:{launcher_toolchain_path()}", "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "122", "DISABLE_AUTO_COMPACT": "1"}
 
     driver = run_launcher("start-claude-driver.sh", "--epic", "devops", env=env, dry_run=False, root=launcher.parent)
     assert driver.returncode == 0, driver.stdout + driver.stderr
-    assert f"compact={window}\n" in driver.stdout
+    assert "compact=unset\n" in driver.stdout
+    assert "disabled=unset\n" in driver.stdout
+    assert "BEFORE any state reads" in driver.stdout
     assert closed.is_file()
 
     interactive = run_launcher("start-claude.sh", env=env, dry_run=False)
     assert interactive.returncode == 0, interactive.stdout + interactive.stderr
     assert "compact=unset\n" in interactive.stdout
+    assert "disabled=unset\n" in interactive.stdout
 
 
 @pytest.mark.parametrize("inherited", ["", "0", "1"])
@@ -265,3 +262,23 @@ def test_native_claude_clears_foreign_route_and_capacity_overrides(tmp_path: Pat
     assert "compact=unset" in result.stdout
     assert "profile=native_claude" in result.stdout
     assert "foreign-secret" not in result.stdout + result.stderr
+
+
+def test_claude_headless_and_isolated_review_do_not_inherit_seat_or_window(tmp_path, monkeypatch):
+    """Parent compaction policy and seat flags must stop at every headless boundary."""
+    from lu_machinery.agent_runtime.env_sanitize import build_agent_env
+    from lu_machinery.review.isolation import build_reviewer_env
+
+    parent = dict.fromkeys((
+        "DISABLE_AUTO_COMPACT", "CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+        "SESSION_SEAT", "SESSION_EPIC", "SESSION_STREAM_HARNESS", "LU_DRIVER_STATE_FILE",
+    ), "1")
+    for name, value in parent.items():
+        monkeypatch.setenv(name, value)
+    for provider in ("claude", "acpx-claude-shadow"):
+        child = build_agent_env(provider=provider, model="claude-sonnet-5-5")
+        assert not child.keys() & parent.keys()
+    isolated = build_reviewer_env(
+        engine="claude", reject_root=tmp_path, source={**parent, "HOME": str(Path.home()), "PATH": "/usr/bin"},
+    )
+    assert not isolated.keys() & parent.keys()

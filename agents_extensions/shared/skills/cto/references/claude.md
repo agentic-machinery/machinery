@@ -2,7 +2,7 @@
 
 You are Claude Opus 5.5 in an interactive Claude Code session opened by `lu-start-cto`, with
 permission prompts off. Most of the time nobody is watching the terminal. Read this file at the
-start and again after any compaction: Claude Code restores the beginning of an invoked skill
+start and again after passing compact recall: Claude Code restores the beginning of an invoked skill
 after compacting, but not this file. Load the `cto` skill with the Skill tool, because the
 documentation promises that restore only for an invoked skill.
 
@@ -103,13 +103,17 @@ continue with whatever does not depend on it.
 
 ## Protect your context
 
-Your window is 1M tokens. The context hook reports at 65, 70 and 75 %. It only reports: the
-handover starts with a request in your inbox. Use the warning as a prompt to bring the tracker up to
-date. If you pass 70 % with no request, report it once to the infra lane and keep working
-in small steps.
+After startup reconciliation, mint the ten private judgments in
+[Claude recall](../../thread-rollover/references/health.md#claude-judgment-recall).
+Refresh them whenever an instruction, decision, hold, worker priority or next action changes.
+Keep the tracker current. Warnings at 25%, 30% and 35% of the model window leave room for
+Claude Code's own compaction buffer. Save state and keep working in small steps.
 
-After a compaction, treat the summary as a hint. Reread this file, run `render` and `check`, read
-the note, and confirm the lease and live workers before you dispatch or merge anything.
+After any compaction, answer the SessionStart questions from memory as your first action.
+Until PASS, defer the startup reminder, tracker, handoff, inbox, worker and stream reads.
+Only after PASS, reread this file, run `render` and `check`, read the newest note, and verify
+the lease and live workers before acting. A failed score signals the existing handover below.
+Stop on missing or invalid evidence and report the reason. Never repair a lease while scoring.
 
 ## Hand over
 

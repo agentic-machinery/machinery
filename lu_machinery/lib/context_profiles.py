@@ -128,6 +128,10 @@ def validate_profile(profile: dict[str, Any], *, key: str | None = None) -> list
         ):
             errors.append("rollover warning percentages must be strictly increasing between 0 and 100")
 
+    if "compact_count_backstop" in profile:
+        limit = _integer(profile["compact_count_backstop"], "compact_count_backstop", errors)
+        if limit is not None and limit < 0:
+            errors.append("compact_count_backstop must be non-negative")
     if profile.get("rollover_mode", DEFAULT_ROLLOVER_MODE) not in ROLLOVER_MODES:
         errors.append(f"rollover_mode must be one of: {', '.join(ROLLOVER_MODES)}")
 

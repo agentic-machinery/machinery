@@ -46,7 +46,7 @@ case "$HANDOFF_AGENT" in
     [ -n "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ] && _SS_CODEX_WORKER=1
     ;;
   claude|claude-*)
-    if [ -n "${SESSION_EPIC:-}" ] && [ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ] \
+    if [ -n "${SESSION_EPIC:-}" ] && [ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}${LEARN_UKRAINIAN_DISPATCH_AGENT:-}" ] \
       && [ -z "${LU_WRITE_BOUNDARY_BROKER:-}" ] && [ -z "${CLAUDE_NON_INTERACTIVE:-}" ] \
       && [ -z "${LEARN_UKRAINIAN_PIPELINE:-}" ] && [ -z "${GEMINI_SESSION:-}" ]; then
       if [ "${SESSION_SEAT:-}" = cto ]; then _SS_CLAUDE_SEAT=cto; else _SS_CLAUDE_SEAT=driver; fi
@@ -364,6 +364,29 @@ run_bounded() {
 export LEARN_UKRAINIAN_LOCK_TIMEOUT_SECONDS=1
 export THREAD_ROLLOVER_COMMAND_RUNNER="$BOUNDED_RUNNER"
 export THREAD_ROLLOVER_COMMAND_TIMEOUT_SECONDS=3
+
+# The normal gate would refresh the record, acquire a thread lease and supply
+# the handoff, memory and steering snapshot. Compact is a read of the original
+# launch identity. Never fall through to startup, even on a timeout.
+if [ -n "$_SS_CLAUDE_SEAT" ] && [ "${SESSION_STREAM_HARNESS:-}" = claude-code ]; then
+  case "$SOURCE" in
+    compact|resume)
+      BOUNDED_RUNNER="$BOUNDED_RUNNER_DEFAULT"
+      _SESSION_START_FAIL_REASON=compact_recall_unavailable
+      RECALL=$(printf '%s' "$STDIN_JSON" | run_bounded 8 "${PROJECT_PYTHON_COMMAND[@]}" \
+        -m lu_machinery.session_canary.claude_lane "$SOURCE") || exit 1
+      if [ -n "$RECALL" ]; then
+        printf '%s\n' "$RECALL"
+        _SESSION_START_EMITTED=1
+        exit 0
+      fi
+      [ "$SOURCE" = resume ] || exit 1
+      _SESSION_START_FAIL_REASON=""
+      ;;
+    startup|clear) ;;
+    *) _SESSION_START_FAIL_REASON=invalid_native_source; exit 1 ;;
+  esac
+fi
 
 # HANDOFF_AGENT was classified from the raw environment at the top of this hook.
 IS_CODEX_SESSION=0

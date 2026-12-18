@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import shutil
@@ -16,6 +17,12 @@ from lu_machinery.lib.context_profiles import (
     ContextProfileError,
     load_registry,
     resolve_profile,
+)
+from tests.agents_extensions.test_context_hook_state_writes import (
+    hook_case as hook_case,
+)
+from tests.agents_extensions.test_context_hook_state_writes import (
+    run_hook,
 )
 from tests.helpers import current_sol
 from tests.helpers.product_tree import configured_roots as configured_roots
@@ -57,18 +64,18 @@ def _write_registry(tmp_path: Path, profiles: dict[str, dict[str, object]]) -> P
     return path
 
 
-def test_native_claude_hands_off_at_750k_and_waits_for_operator_restart() -> None:
-    """#8511: 650k heads-up, 700k finish the unit, 750k hand off and wait."""
+def test_native_claude_warns_before_native_compaction_and_protects_prepared_handoff() -> None:
+    """Late warnings miss the native trigger. A prepared handoff still needs PreCompact protection."""
     profile = load_registry(CONFIG_PATH)["profiles"]["native_claude"]
     resolved = resolve_profile("native_claude", "claude-opus-5-5")
 
-    assert profile["rollover_warning_percentages"] == [65.0, 70.0, 75.0]
+    assert profile["rollover_warning_percentages"] == [25.0, 30.0, 35.0]
     assert profile["rollover_mode"] == "operator_restart"
     window = profile["main_context_window_tokens"]
     assert [int(window * pct / 100) for pct in profile["rollover_warning_percentages"]] == [
-        650_000,
-        700_000,
-        750_000,
+        250_000,
+        300_000,
+        350_000,
     ]
     assert resolved["trusted"]
     assert resolved["rollover_mode"] == "operator_restart"
@@ -370,3 +377,30 @@ def test_shell_resolver_rejects_any_other_missing_field(tmp_path: Path) -> None:
 def _configured_profile_product(configured_roots, monkeypatch):
     """Use the shared empty product tree, with the profile contract in the wheel."""
     monkeypatch.setattr(sys.modules[__name__], "PROJECT_ROOT", configured_roots.product)
+
+
+@pytest.mark.parametrize("bad_limit", [-1, True, 2.5])
+def test_invalid_compact_count_cannot_trigger_handover(tmp_path, bad_limit):
+    profiles = load_registry(CONFIG_PATH)["profiles"]
+    assert profiles["native_claude"]["compact_count_backstop"] == 0
+    profiles["native_claude"]["compact_count_backstop"] = bad_limit
+    with pytest.raises(ContextProfileError, match="compact_count_backstop"):
+        load_registry(_write_registry(tmp_path, profiles))
+
+
+def test_native_warning_captures_decisions_without_triggering_restart(hook_case):
+    """The final tier used to demand handoff and every prompt repeated that instruction."""
+    _, env, payload = hook_case
+    env.update(SESSION_EPIC="devops", SESSION_STREAM_HARNESS="claude-code")
+    event = json.loads(payload)
+    record = Path(env["LU_STATE_ROOT"]) / ".agent/sessions" / f"{event['session_id']}.json"
+    profile = load_registry(CONFIG_PATH)["profiles"]["native_claude"]
+    record.write_text(json.dumps({**json.loads(record.read_text()), "effective_profile_id": "native_claude",
+                                  "rollover_warning_percentages": profile["rollover_warning_percentages"]}))
+    Path(event["transcript_path"]).write_text(json.dumps(
+        {"type": "assistant", "message": {"usage": {"input_tokens": 350000}}}
+    ) + "\n")
+    message = json.loads(run_hook(hook_case))["hookSpecificOutput"]["additionalContext"]
+    assert "Save current decisions" in message and "mint" in message
+    assert "HANDOFF-DONE" not in message and "restart" not in message
+    assert run_hook(hook_case, "context-rollover-guard.sh") == ""

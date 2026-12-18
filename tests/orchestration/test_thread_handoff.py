@@ -4063,3 +4063,8 @@ def test_cto_undirected_prepare_cannot_seal_a_generic_packet(tmp_path, monkeypat
     payload = json.loads(capsys.readouterr().out)
     assert result == 2 and "lu-start-cto --restart" in payload["error"]
     assert not list((tmp_path / ".agent/thread-rollovers").rglob("*.json"))
+
+
+def test_native_claude_threshold_never_orders_rollover_of_passing_seat():
+    assert "capture durable state" in th.context_line(36, 30, 1_000_000, "native_claude")
+    assert "ROLL OVER NOW" in th.context_line(95, 85, 272_000, "sol_lead")

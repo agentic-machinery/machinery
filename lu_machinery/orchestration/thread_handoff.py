@@ -2238,7 +2238,10 @@ def context_line(
 ) -> str:
     if context_percent is None:
         return "Context percent was not supplied; use --context-percent from a statusline or manual estimate."
-    state = "ROLL OVER NOW" if context_percent >= threshold else "below rollover threshold"
+    if profile_id == "native_claude":
+        state = "capture durable state" if context_percent >= threshold else "below state capture threshold"
+    else:
+        state = "ROLL OVER NOW" if context_percent >= threshold else "below rollover threshold"
     if window > 0:
         abs_point = int(threshold * window / 100.0)
         abs_used = int(context_percent * window / 100.0)

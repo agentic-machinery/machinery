@@ -668,3 +668,24 @@ sys.exit(run(command, timeout))
     assert not (home / ".local" / "state" / "learn-ukrainian" / "stack-drift" / "report.json").exists()
     assert "DISPATCH LANE SELF-TEST FAILED for codex: probe timed out" in context
     assert "root-hygiene canary could not run (rc=124)" in result.stderr
+
+
+def test_compact_never_falls_through_to_snapshot_or_claim_on_missing_launch_proof(tmp_path, host_layout):
+    project = Path(host_layout.data["repos"]["public"])
+    env = {
+        **host_layout.env, "HOME": str(tmp_path), "PATH": os.defpath, "LU_PYTHON": str(host_layout.python),
+        "CLAUDE_PROJECT_DIR": str(project), "SESSION_EPIC": "epics", "SESSION_SEAT": "cto",
+        "SESSION_HANDOFF_AGENT": "claude-epics", "SESSION_STREAM_HARNESS": "claude-code",
+    }
+    payload = json.dumps({"hook_event_name": "SessionStart", "session_id": "foreign", "source": "compact"})
+    result = _invoke_session_setup(_HOOK, cwd=project, env=env, payload=payload)
+    assert result.returncode == 0, result.stderr
+    context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert context.startswith("CLAUDE_RECALL_UNVERIFIED")
+    assert not any(word in context for word in ("snapshot", "handoff_note", "render --lane", "MONITOR"))
+    assert not (Path(host_layout.data["state_root"]) / ".agent/sessions/foreign.json").exists()
+    worker = _invoke_session_setup(
+        _HOOK, cwd=project, env={**env, "CLAUDE_NON_INTERACTIVE": "1", "LEARN_UKRAINIAN_DISPATCH_TASK_ID": "review"},
+        payload=payload,
+    )
+    assert worker.returncode == 0 and not worker.stdout

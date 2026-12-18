@@ -33,10 +33,9 @@ launcher_adapter_preflight() {
     launcher_error "native Claude profile did not resolve to a trusted contract."
     exit 2
   fi
-  # Native Claude keeps its own context window: inherited capacity overrides
-  # stay absent. Only a driver seat sets its auto-compact window, from this
-  # profile, in launcher_adapter_exec (#1901).
+  # Leave model selection intact. Claude owns the auto-compact window on every route.
   unset CLAUDE_CODE_MAX_CONTEXT_TOKENS CLAUDE_CODE_AUTO_COMPACT_WINDOW
+  unset DISABLE_AUTO_COMPACT CLAUDE_AUTOCOMPACT_PCT_OVERRIDE
   LC_AUTH_SOURCE='claude-cli-oauth'
   launcher_require_binary claude 'Claude Code executable is unavailable.' 3 || exit $?
 }
@@ -67,15 +66,6 @@ launcher_adapter_exec() {
   # shellcheck disable=SC2153 # LC_MODE is set by launcher_main.
   if [ "$LC_MODE" = driver ]; then
     export CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1
-    # Driver and CTO seats compact at the profile's full main window, not
-    # Claude Code's 400K default for native 1M models; the rollover guard
-    # hands off at 75% of the same window (#1901). Claude Code caps the value
-    # at the model's own window and treats values below 100000 as 100000.
-    if ! [[ "${LEARN_UKRAINIAN_MAIN_CONTEXT_WINDOW_TOKENS:-}" =~ ^[1-9][0-9]{5,}$ ]]; then
-      launcher_error "native Claude profile main context window '${LEARN_UKRAINIAN_MAIN_CONTEXT_WINDOW_TOKENS:-}' is not a token count of at least 100000; refusing the driver auto-compact window."
-      exit 2
-    fi
-    export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$LEARN_UKRAINIAN_MAIN_CONTEXT_WINDOW_TOKENS"
   fi
   local cmd=(claude)
   # Pin --model / --effort only when set: the driver defaults to Opus 5.5 at

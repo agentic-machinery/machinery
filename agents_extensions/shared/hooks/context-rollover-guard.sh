@@ -45,7 +45,7 @@ context_machinery_bootstrap "${LU_PRODUCT_ROOT:-${CLAUDE_PROJECT_DIR:-}}" || exi
 RECORD_FILE=$(context_session_record_file "$PROJECT_DIR" "$SESSION_ID")
 [ -f "$RECORD_FILE" ] && [ ! -L "$RECORD_FILE" ] || exit 0
 ROLLOVER_MODE=$(jq -r --arg sid "$SESSION_ID" \
-  'if .session_id == $sid then .rollover_mode // empty else empty end' "$RECORD_FILE" 2>/dev/null || true)
+  'if .session_id == $sid and .effective_profile_id != "native_claude" then .rollover_mode // empty else empty end' "$RECORD_FILE" 2>/dev/null || true)
 [ "$(context_effective_rollover_mode "$ROLLOVER_MODE")" = "operator_restart" ] || exit 0
 
 [ "$EVENT" = "UserPromptSubmit" ] || exit 0
