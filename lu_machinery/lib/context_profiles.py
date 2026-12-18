@@ -131,10 +131,20 @@ def validate_profile(profile: dict[str, Any], *, key: str | None = None) -> list
         ):
             errors.append("rollover warning percentages must be strictly increasing between 0 and 100")
 
-    if "compact_count_backstop" in profile:
+    if "compact_count_backstop" in profile and profile["compact_count_backstop"] is not None:
         limit = _integer(profile["compact_count_backstop"], "compact_count_backstop", errors)
         if limit is not None and limit < 0:
             errors.append("compact_count_backstop must be non-negative")
+    if "post_compact_base_warning_tokens" in profile and profile["post_compact_base_warning_tokens"] is not None:
+        base_limit = _integer(
+            profile["post_compact_base_warning_tokens"],
+            "post_compact_base_warning_tokens",
+            errors,
+        )
+        if base_limit is not None and (base_limit <= 0 or (window is not None and base_limit >= window)):
+            errors.append(
+                "post_compact_base_warning_tokens must be positive and below the main context window"
+            )
     if "coordinator_handoff_tokens" in profile:
         boundary = _integer(profile["coordinator_handoff_tokens"], "coordinator_handoff_tokens", errors)
         if boundary is not None and (boundary <= 0 or (window is not None and boundary >= window)):

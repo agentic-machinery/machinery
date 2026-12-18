@@ -1737,3 +1737,69 @@ def test_production_driver_scope_detection_outside(monkeypatch, driver_scope_det
 
     monkeypatch.setattr(Path, "read_text", read)
     assert driver_scope_detection() is False
+
+
+def test_scope_argv_and_spawn_emit_per_worker_memory_cap_properties(tmp_path: Path) -> None:
+    """Defect class: per-worker memory cap properties are omitted or misconfigured on systemd-run scope launches."""
+    cap_bytes = 8 * 1024**3
+    limits = iso.ScopeMemoryLimits(memory_max_bytes=cap_bytes)
+    assert limits.memory_high_bytes == cap_bytes
+    assert limits.memory_swap_max_bytes == 0
+    assert limits.oom_policy == "continue"
+
+    unit = iso.scope_unit_name("worker-cap", "abc123")
+    argv = iso.build_scope_argv([_PY, "-c", "pass"], unit=unit, memory_limits=limits)
+    sep = argv.index("--")
+    props = argv[:sep]
+    assert f"--property=MemoryHigh={cap_bytes}" in props
+    assert f"--property=MemoryMax={cap_bytes}" in props
+    assert "--property=MemorySwapMax=0" in props
+    assert "--property=OOMPolicy=continue" in props
+
+    bindir = _install_fakes(tmp_path)
+    argv_log = tmp_path / "argv.log"
+    env = _env(bindir, FAKE_ARGV_LOG=str(argv_log))
+    proc, launch = iso.spawn_detached_worker(
+        [_PY, "-c", "pass"],
+        task_id="worker-cap",
+        run_nonce="abc123",
+        env=env,
+        probe_env=env,
+        subtree_path=_subtree(tmp_path),
+        memory_limits=limits,
+    )
+    proc.wait(timeout=5)
+    assert launch.mode == iso.LAUNCH_SCOPE
+    logged = argv_log.read_text(encoding="utf-8").splitlines()
+    assert f"--property=MemoryHigh={cap_bytes}" in logged
+    assert f"--property=MemoryMax={cap_bytes}" in logged
+    assert "--property=MemorySwapMax=0" in logged
+    assert "--property=OOMPolicy=continue" in logged
+
+
+def test_verify_cgroup_memory_cap_and_read_stats(tmp_path: Path) -> None:
+    """Defect class: supervisor cgroup readback accepts mismatched/unlimited caps or fails to parse OOM/peak stats."""
+    cap = 10 * 1024**3
+    cg = tmp_path / "worker.scope"
+    cg.mkdir()
+    (cg / "memory.max").write_text(f"{cap}\n", encoding="ascii")
+    (cg / "memory.swap.max").write_text("0\n", encoding="ascii")
+    (cg / "memory.peak").write_text(f"{3 * 1024**3}\n", encoding="ascii")
+    (cg / "memory.events").write_text("low 0\nhigh 1\nmax 2\noom 1\noom_kill 1\n", encoding="ascii")
+
+    assert iso.verify_cgroup_memory_cap(cg, expected_max_bytes=cap, expected_swap_max_bytes=0) is None
+    assert iso.read_cgroup_memory_stats(cg) == {
+        "memory_max_bytes": cap,
+        "memory_swap_max_bytes": 0,
+        "memory_peak_bytes": 3 * 1024**3,
+        "oom_kill": 1,
+    }
+
+    # Missing cgroup, mismatched memory.max, and unlimited swap must all refuse.
+    assert iso.verify_cgroup_memory_cap(None, expected_max_bytes=cap) == "own cgroup path unavailable"
+    (cg / "memory.max").write_text("max\n", encoding="ascii")
+    assert "memory.max=max" in (iso.verify_cgroup_memory_cap(cg, expected_max_bytes=cap) or "")
+    (cg / "memory.max").write_text(f"{cap}\n", encoding="ascii")
+    (cg / "memory.swap.max").write_text("max\n", encoding="ascii")
+    assert "memory.swap.max=max" in (iso.verify_cgroup_memory_cap(cg, expected_max_bytes=cap) or "")
+

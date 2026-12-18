@@ -1473,3 +1473,71 @@ def test_rotation_counts_need_no_catalog_lookup(tmp_path, monkeypatch):
     assert calls == []
     # The resolver maps the stored labels onto its own candidates, so the raw spelling credits Grok.
     assert reviewer_resolver._normalize_recent_review_counts(expected) == {CURRENT_SOL: 1, "grok-4.7": 1}
+
+
+@pytest.mark.usefixtures("grok_review_on", "neon_code_review_on")
+def test_gemini_helium_never_selected_by_any_resolver_ladder_driver_or_mechanical_role(catalog):
+    """Defect class (C-12101): trial-only gemini-helium returned by any code/infra/Ukrainian/security
+    review resolver, review ladder, fallback substitution, driver seat, council/approval role, or mechanical resolver."""
+    # Every catalog routing role (council, review ladders, mechanical, bounded, advisor) excludes gemini-helium.
+    for role_name in catalog["roles"]:
+        for purpose in ("inspect", "launch"):
+            resolution = resolve_role(role_name, catalog=catalog, purpose=purpose)
+            for candidate in resolution.candidates:
+                assert candidate.model_id != "gemini-helium", (role_name, purpose)
+                assert not candidate.wire_id.startswith("gemini-helium"), (role_name, purpose, candidate.wire_id)
+                assert all("gemini-helium" not in arg for arg in candidate.argv), (role_name, purpose, candidate.argv)
+
+    # Review candidates, ladders, scheduler endpoints/allowlists, orchestrator seats, and substitutions exclude it.
+    assert all(c.concrete_model != "gemini-helium" for c in REVIEW_CANDIDATES.values())
+    assert all(c["model_id"] != "gemini-helium" for c in catalog["review_candidates"].values())
+    for risk, rungs in catalog["review_ladders"].items():
+        for rung in rungs:
+            for name in rung:
+                assert catalog["review_candidates"][name]["model_id"] != "gemini-helium", (risk, name)
+    for endpoint_name, endpoint in catalog["review_scheduler"]["endpoints"].items():
+        assert "gemini-helium" not in (endpoint.get("models") or []), endpoint_name
+    for risk, models in catalog["review_scheduler"]["risk_reviewer_models"].items():
+        assert "gemini-helium" not in models, risk
+    for lane, seat in catalog["orchestrator_seats"].items():
+        assert "gemini-helium" not in json.dumps(seat), lane
+    for lane, mapping in catalog["budget_substitution_models"].items():
+        assert "gemini-helium" not in json.dumps(mapping), lane
+
+    # Code, infra, Ukrainian, and security-path review resolution never selects or traces gemini-helium,
+    # including when all non-Google or all known review seats are unhealthy/unavailable.
+    down_snapshot = {
+        "diagnostics": {"stale": False},
+        "agents": {
+            "claude": {"status": "unhealthy"},
+            "codex": {"status": "unhealthy"},
+            "grok": {"status": "unhealthy"},
+            "agy": {"status": "cool", "health": {"healthy": True}},
+            "gemini": {"status": "cool", "health": {"healthy": True}},
+        },
+        "codex_accounts": {
+            "codex:a": {"status": "unhealthy"},
+            "codex:b": {"status": "unhealthy"},
+        },
+    }
+    for profile in ("code", "infra", "ukrainian"):
+        risks = ("low", "medium", "high") if profile == "ukrainian" else ("low", "medium", "high", "critical")
+        for risk in risks:
+            for author in (CURRENT_SOL, "claude-opus-5-5", "grok-4.7", "gemini-4-neon", "gemini-helium"):
+                for snapshot in ({}, down_snapshot):
+                    changed = (".github/workflows/ci-gate.yml",) if profile != "ukrainian" else ()
+                    res = resolve_reviewer(
+                        ResolverInputs(
+                            author_model=author,
+                            review_profile=profile,
+                            domain=profile,
+                            risk=risk,
+                            changed_paths=changed,
+                            routing_snapshot=snapshot,
+                            claude_account=HOST_ACCOUNT,
+                        ),
+                        recent_review_counts={},
+                    )
+                    entries = [entry for entry in (res.selected, *res.trace, *res.quorum) if entry is not None]
+                    assert all(entry.concrete_model != "gemini-helium" for entry in entries), (profile, risk, author)
+                    assert all("gemini-helium" not in entry.invocation for entry in entries), (profile, risk, author)

@@ -54,11 +54,13 @@ DISPATCH_MIN_METER_LAUNCH_INTERVAL_S: float
 DISPATCH_MIN_MEM_AVAILABLE_GIB: float
 # 1-minute load average divided by os.cpu_count(); refused above this.
 DISPATCH_MAX_LOAD_PER_CPU: float
-# Shared lu.slice pool (#9975, #2107, #2121): a worker of any mode is refused when the
-# pool's committed memory plus the incoming worker's reserve, in GiB, would exceed lu.slice
-# memory.high. Committed is the pool's non-reclaimable use (memory.current minus file cache)
-# plus, for each live worker of any mode, the part of its effective reserve it does not use
-# yet, plus the shared test-burst pool. A write-capable dispatch must also leave
+# Shared lu.slice pool (#9975, #2107, #2121, #2960): a worker of any mode is refused when
+# the pool's committed memory plus the incoming worker's p50/matrix reserve, in GiB, would
+# exceed lu.slice memory.high. Committed is the pool's measured non-reclaimable use
+# (memory.current minus file cache) plus unmeasured/pre-launch holds, plus a bounded burst
+# margin (DISPATCH_POOL_BURST_MARGIN_GIB) capping measured workers' unused reserves and the
+# idle shared test-burst pool together, plus any actively locked test-slot charges minus
+# verified-holder credit. A write-capable dispatch must also leave
 # DISPATCH_WRITE_ADMISSION_HEADROOM_GIB free. Unknown providers, unknown modes, malformed
 # orchestrator metadata, and unmeasured workers fail closed to
 # DISPATCH_WORKER_MEM_RESERVE_GIB. Skipped when the cgroup files are missing.
@@ -70,30 +72,44 @@ DISPATCH_WORKER_MEM_RESERVE_GIB: float
 # providers via the runtime override or DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB (JSON object)
 # in the deployment env file; any missing key fails closed to DISPATCH_WORKER_MEM_RESERVE_GIB.
 DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB: dict[str, float]
-# Measured class reserves (#2311): the admission sampler records each worker run's highest
-# sampled non-cache memory (memory.current minus file cache, test bursts included) per
-# reserve class, in batch_state/tasks/dispatch-admission-class-peaks.state. A class with at
-# least DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES runs in the last
+# Per-worker cgroup v2 memory caps in GiB (#2960), keyed by dispatch mode (read-only,
+# workspace-write, danger, orchestrator). Applied with MemoryHigh == MemoryMax (so runaways
+# OOM-kill cleanly rather than silently throttling into system-wide PSI stalls),
+# MemorySwapMax=0, and OOMPolicy=continue. Never disabled on managed hosts.
+DISPATCH_WORKER_MEM_CAP_GIB: dict[str, float]
+# Measured class reserves (#2311, #2960): the admission sampler records each worker run's
+# highest sampled non-cache memory (memory.current minus file cache, test bursts included) per
+# reserve class, in batch_state/tasks/dispatch-admission-class-peaks.state. A worker class with
+# at least DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES runs in the last
 # DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS days books
 # max(ceil(pNN * DISPATCH_WORKER_MEM_DECAY_MARGIN), DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB)
-# of those peaks (nearest-rank percentile DISPATCH_WORKER_MEM_RESERVE_PERCENTILE), even
-# above its matrix entry. Fewer runs, or
-# an absent, unreadable or malformed state file, keep the matrix entry.
+# of those peaks (nearest-rank percentile DISPATCH_WORKER_CLASS_PEAK_PERCENTILE, default p50),
+# while test-slot pricing stays at DISPATCH_TEST_SLOT_PEAK_PERCENTILE (default p95).
+# Fewer runs, or an absent, unreadable or malformed state file, keep the matrix entry.
 DISPATCH_WORKER_MEM_RESERVE_PERCENTILE: float
+DISPATCH_WORKER_CLASS_PEAK_PERCENTILE: float
+DISPATCH_TEST_SLOT_PEAK_PERCENTILE: float
 DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS: int
 DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES: int
-# Warm-worker reserve decay (#2121, #2219): once a scoped worker of a known class has run at
-# least DISPATCH_WORKER_MEM_WARMUP_S seconds since provider_started_at with readable cgroup
-# memory.current and memory.stat, its reserve decays from its initial class reserve to
-# min(initial, max(recent_nonreclaimable_peak * margin, floor)). Track the current and
-# previous sample windows, so a peak is retained for one to two windows and then stops
-# affecting admission. Read-only and orchestrator workers always decay this way.
-# Write-capable workers (workspace-write, danger) decay only while the host test-slot pool
-# is readable: their high-water mark leaves out samples taken while they hold test slots,
-# and the test bursts they gave up are booked once, in a shared burst pool (below). Raw
-# cgroup memory.peak includes reclaimable file page cache and is not used. Missing cgroup
-# data, missing provider_started_at, an unreadable peak store or an unreadable test-slot
-# pool never decays and fails closed.
+# Fail-closed kernel memory PSI admission gate (#2960): refuse new starts when memory.some
+# avg10 exceeds DISPATCH_MEMORY_PSI_MAX_AVG10 (default 20.0%) or avg60 exceeds
+# DISPATCH_MEMORY_PSI_MAX_AVG60 (default 15.0%), or when the reading is missing, malformed,
+# non-finite, or older than DISPATCH_MEMORY_PSI_MAX_AGE_S (default 5.0 s).
+DISPATCH_MEMORY_PSI_MAX_AVG10: float
+DISPATCH_MEMORY_PSI_MAX_AVG60: float
+DISPATCH_MEMORY_PSI_MAX_AGE_S: float
+# Warm-worker reserve adjustment (#2121, #2219, #2960): once a scoped worker of a known class
+# has run at least DISPATCH_WORKER_MEM_WARMUP_S seconds since provider_started_at with
+# readable cgroup memory.current and memory.stat, its reserve adjusts from its p50/matrix
+# initial class reserve to min(MemoryMax, max(recent_nonreclaimable_peak * margin, floor)).
+# Track the current and previous sample windows, so a peak is retained for one to two windows
+# and then stops affecting admission. Read-only and orchestrator workers always adjust this
+# way. Write-capable workers (workspace-write, danger) adjust only while the host test-slot
+# pool is readable: their high-water mark leaves out samples taken while they hold test
+# slots, and their burst headroom is accounted under the bounded burst margin and any
+# actively locked test slots (below). Raw cgroup memory.peak includes reclaimable file page
+# cache and is not used. Missing cgroup data, missing provider_started_at, an unreadable peak
+# store or an unreadable test-slot pool never adjusts and fails closed.
 DISPATCH_WORKER_MEM_WARMUP_S: float
 DISPATCH_WORKER_MEM_PEAK_WINDOW_S: int
 DISPATCH_WORKER_MEM_DECAY_MARGIN: float
@@ -107,6 +123,12 @@ DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB: float
 # -n 2 and 462 MiB at -n 4 (0.12-0.14 GiB per slot, controller included). The 0.5 GiB
 # fallback applies until enough per-slot peaks are available for the same calibration as classes.
 DISPATCH_TEST_SLOT_MEM_GIB: float
+# Bounded speculative burst margin (#2960): upper bound in GiB on the combined unused
+# reserves of already-measured live workers plus the idle shared test-burst pool, so N live
+# workers cannot stack unused reserves above real capacity. Unmeasured/pre-launch holds,
+# actively locked test-slot charges, measured non-cache memory, the incoming worker's
+# reserve, and the fail-closed memory PSI gate still apply in full.
+DISPATCH_POOL_BURST_MARGIN_GIB: float
 # Read-only headroom (admission-reserve-fix): a write-capable dispatch (write worker or
 # orchestrator turn) is refused once committed memory plus its reserve would exceed lu.slice
 # memory.high minus this many GiB, so read-only reviews and the release contract canary's
@@ -149,14 +171,21 @@ _DISPATCH_CONSTANT_NAMES = frozenset({
     "DISPATCH_MAX_LOAD_PER_CPU",
     "DISPATCH_WORKER_MEM_RESERVE_GIB",
     "DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB",
+    "DISPATCH_WORKER_MEM_CAP_GIB",
     "DISPATCH_WORKER_MEM_RESERVE_PERCENTILE",
+    "DISPATCH_WORKER_CLASS_PEAK_PERCENTILE",
+    "DISPATCH_TEST_SLOT_PEAK_PERCENTILE",
     "DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS",
     "DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES",
+    "DISPATCH_MEMORY_PSI_MAX_AVG10",
+    "DISPATCH_MEMORY_PSI_MAX_AVG60",
+    "DISPATCH_MEMORY_PSI_MAX_AGE_S",
     "DISPATCH_WORKER_MEM_WARMUP_S",
     "DISPATCH_WORKER_MEM_PEAK_WINDOW_S",
     "DISPATCH_WORKER_MEM_DECAY_MARGIN",
     "DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB",
     "DISPATCH_TEST_SLOT_MEM_GIB",
+    "DISPATCH_POOL_BURST_MARGIN_GIB",
     "DISPATCH_WRITE_ADMISSION_HEADROOM_GIB",
     "DISPATCH_MAX_TEST_SLOT_QUEUE",
     "DISPATCH_DISK_REAP_USED_PERCENT",
@@ -180,6 +209,7 @@ def _load_packaged_admission_defaults() -> dict[str, Any]:
 def _populate_admission_defaults() -> dict[str, Any]:
     admission = _load_packaged_admission_defaults()
     class_peaks: dict[str, Any] = admission["class_peaks"]
+    memory_psi: dict[str, Any] = admission["memory_psi"]
     decay: dict[str, Any] = admission["decay"]
     disk: dict[str, Any] = admission["disk"]
     disk_alert: dict[str, Any] = admission["disk_alert"]
@@ -198,14 +228,23 @@ def _populate_admission_defaults() -> dict[str, Any]:
         "DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB": {
             str(key): float(value) for key, value in admission["worker_mem_reserve_matrix_gib"].items()
         },
-        "DISPATCH_WORKER_MEM_RESERVE_PERCENTILE": float(class_peaks["percentile"]),
+        "DISPATCH_WORKER_MEM_CAP_GIB": {
+            str(key): float(value) for key, value in admission["worker_mem_cap_gib"].items()
+        },
+        "DISPATCH_WORKER_MEM_RESERVE_PERCENTILE": float(class_peaks["worker_class_peak_percentile"]),
+        "DISPATCH_WORKER_CLASS_PEAK_PERCENTILE": float(class_peaks["worker_class_peak_percentile"]),
+        "DISPATCH_TEST_SLOT_PEAK_PERCENTILE": float(class_peaks["test_slot_peak_percentile"]),
         "DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS": int(class_peaks["window_days"]),
         "DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES": int(class_peaks["min_samples"]),
+        "DISPATCH_MEMORY_PSI_MAX_AVG10": float(memory_psi["max_avg10"]),
+        "DISPATCH_MEMORY_PSI_MAX_AVG60": float(memory_psi["max_avg60"]),
+        "DISPATCH_MEMORY_PSI_MAX_AGE_S": float(memory_psi["max_sample_age_s"]),
         "DISPATCH_WORKER_MEM_WARMUP_S": float(decay["warmup_s"]),
         "DISPATCH_WORKER_MEM_PEAK_WINDOW_S": int(decay["peak_window_s"]),
         "DISPATCH_WORKER_MEM_DECAY_MARGIN": float(decay["margin"]),
         "DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB": float(decay["floor_gib"]),
         "DISPATCH_TEST_SLOT_MEM_GIB": float(admission["test_slot_mem_gib"]),
+        "DISPATCH_POOL_BURST_MARGIN_GIB": float(admission["pool_burst_margin_gib"]),
         "DISPATCH_WRITE_ADMISSION_HEADROOM_GIB": float(admission["write_admission_headroom_gib"]),
         "DISPATCH_MAX_TEST_SLOT_QUEUE": int(admission["max_test_slot_queue"]),
         "DISPATCH_DISK_REAP_USED_PERCENT": float(disk["reap_pct"]),

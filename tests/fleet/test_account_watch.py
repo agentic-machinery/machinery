@@ -695,3 +695,87 @@ def test_account_watch_keeps_reservation_on_dispatch_timeout_and_alerts_on_failu
     )
     assert r_fail["pools"]["agy:gemini:b"]["action"] == "dispatch_failed"
     assert any("failed (exit 2)" in body for _, body in fail_notices)
+
+
+def _burn_row(now: dt.datetime, *, burn: float | None, left: float = 50.0, hours_left: float = 60.0,
+              state: str = "known", consumers: dict[str, Any] | None = None, read_ago_s: float = 60.0) -> dict[str, Any]:
+    return {
+        "reading_state": state, "remaining_pct": left, "reading_age_s": read_ago_s,
+        "read_at": (now - dt.timedelta(seconds=read_ago_s)).isoformat().replace("+00:00", "Z"),
+        "resets_at": (now + dt.timedelta(hours=hours_left)).isoformat().replace("+00:00", "Z"),
+        "burn": {"15m": {"pp_per_hour": burn, "reason": None}, "1h": {"pp_per_hour": burn, "reason": None}},
+        "consumers": consumers,
+    }
+
+
+def test_burn_alerts_fire_both_ways_once_and_name_the_consumers(tmp_path: Path) -> None:
+    """Defect class: a fast drain or an idle pool goes unreported, repeats on every tick, misses its causes, or an
+    unknown reading raises an alert (#2955)."""
+    now = dt.datetime(2026, 12, 18, 23, 40, tzinfo=dt.UTC)
+    consumers = {"measured_tasks": 2, "unmeasured_tasks": 1, "last_hour_tokens": 100, "top_consumers": [
+        {"task": "turn-a", "role": "coordinator", "model": "gpt-6.2-sol", "lane": "epic:2955", "share_pct": 81.0,
+         "estimated": False, "token": "sk-planted"},
+        {"task": "private task", "role": "worker", "model": "gpt-6.2-sol", "lane": None, "share_pct": 19.0,
+         "estimated": True},
+    ]}
+    sent: list[tuple[str, str, str]] = []
+
+    def notify(recipient: str, body: str, key: str) -> bool:
+        sent.append((recipient, body, key))
+        return True
+
+    def run(at: dt.datetime, state: str = "state") -> list[tuple[str, str]]:
+        gone = (at - now).total_seconds() / 3600.0  # the refill times stand still while the clock moves
+        budget = _budget(at, {
+            "codex:a": _pool_row(at, used_pct=50.0, hours_left=60.0 - gone, burn=0.5, in_flight=2),
+            "codex:b": _pool_row(at, used_pct=10.0, hours_left=80.0 - gone, burn=0.5, in_flight=0),
+            "claude:a": _pool_row(at, used_pct=50.0, hours_left=60.0 - gone, burn=0.5, in_flight=0),
+            "claude:b": _pool_row(at, used_pct=2.0, hours_left=160.0 - gone, burn=0.1, in_flight=0),
+            "grok": _pool_row(at, used_pct=50.0, hours_left=8.0 - gone, burn=5.0, in_flight=1),
+        })
+        for pool, measured in {
+            "codex:a": _burn_row(at, burn=7.0, hours_left=60.0 - gone, consumers=consumers),
+            "codex:b": _burn_row(at, burn=0.0, left=90.0, hours_left=80.0 - gone),
+            "claude:a": _burn_row(at, burn=None),  # unknown burn is neither overspend nor idleness
+            "claude:b": _burn_row(at, burn=0.0, left=98.0, hours_left=160.0 - gone),  # only just refilled
+            "grok": _burn_row(at, burn=8.0, left=50.0, hours_left=8.0 - gone),  # fast, but its refill comes first
+        }.items():
+            budget["pools"][pool]["measured_burn"] = measured
+        report = aw.tick(budget=budget, config=subscriptions.read_pace_config(), history_path=tmp_path / "none.jsonl",
+                         state_dir=tmp_path / state, now=at, notify_fn=notify, dispatch_fn=lambda _cmd: (1, "unused"))
+        return [(notice["kind"], notice["pool"]) for notice in report["notices_sent"]
+                if notice["kind"] in {"overspend", "waste"}]
+
+    assert run(now) == [("overspend", "codex:a"), ("waste", "codex:b")]
+    (_, overspend, key), (_, waste, _) = [row for row in sent if "pp/h" in row[1]]
+    assert {recipient for recipient, _, _ in sent} == {"claude-cto"}
+    assert "codex:a burned 7.0 pp/h" in overspend and "can sustain 0.8 pp/h" in overspend
+    assert "turn-a (coordinator, gpt-6.2-sol, epic:2955) 81%; private task (worker, gpt-6.2-sol) ~19%" in overspend
+    assert "1 more task(s) report no usage yet" in overspend and "sk-planted" not in overspend
+    assert "codex:b is idle and will refill in 80.0h" in waste and "Top consumers: unknown." in waste
+
+    assert run(now + dt.timedelta(minutes=10)) == []
+    # A lost state file replays the same key, which Fleet Comms refuses.
+    sent.clear()
+    assert ("overspend", "codex:a") in run(now + dt.timedelta(minutes=10), state="lost")
+    assert key in {row[2] for row in sent}
+    # Still draining on the next UTC day: one reminder. The waste alert stays one per refill window.
+    assert run(now + dt.timedelta(minutes=20)) == [("overspend", "codex:a")]
+    assert run(now + dt.timedelta(minutes=30)) == []
+
+
+@pytest.mark.parametrize(("row", "fc"), [
+    ({"state": "stale", "burn": 9.0}, {}),
+    ({"burn": 9.0, "read_ago_s": 910.0}, {}),  # still marked known, but read too long ago
+    ({"burn": 9.0, "hours_left": -1.0}, {}),
+    ({"burn": 1.9, "left": 5.0}, {}),  # one or two whole-percent steps are not evidence of a drain
+    ({"burn": 0.0, "left": 90.0}, {"in_flight": 1}),
+    ({"burn": 0.0, "left": 90.0}, {"in_flight": None}),
+    ({"burn": 0.0, "left": 90.0}, {"guard_reason": "conserve"}),
+    ({"burn": 0.0, "left": 90.0}, {"spendable_pct": 4.0}),
+])
+def test_burn_alert_stays_silent_without_evidence(row: dict[str, Any], fc: dict[str, Any]) -> None:
+    """Defect class: stale readings, a passed refill, meter rounding, live work or a held pool raise an alert."""
+    now = dt.datetime(2026, 12, 18, 12, 0, tzinfo=dt.UTC)
+    forecast = {"guard_reason": None, "in_flight": 0, "spendable_pct": 89.0, **fc}
+    assert aw.burn_alert(_burn_row(now, **row), forecast, now=now) is None

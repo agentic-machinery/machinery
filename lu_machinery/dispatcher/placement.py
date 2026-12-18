@@ -331,6 +331,74 @@ class Snapshot:
     worker_limit: int = 0
     classes: frozenset[str] = frozenset()
     sources_available: bool = False
+    memory_psi_some_avg10: float | None = None
+    memory_psi_some_avg60: float | None = None
+    memory_psi_some_avg300: float | None = None
+    memory_psi_some_total: int | None = None
+    memory_psi_age_s: float | None = None
+
+
+def _hello_pressure(hello: Mapping[str, object]) -> tuple[float | None, float | None, float | None, int | None, float | None]:
+    """Extract validated peer memory PSI fields from ``hello``; any missing or invalid value becomes unknown."""
+    raw_avg10 = hello.get("memory_psi_some_avg10")
+    raw_avg60 = hello.get("memory_psi_some_avg60")
+    raw_avg300 = hello.get("memory_psi_some_avg300")
+    raw_total = hello.get("memory_psi_some_total")
+    raw_age = hello.get("memory_psi_age_s")
+    if (
+        isinstance(raw_avg10, bool) or not isinstance(raw_avg10, int | float)
+        or isinstance(raw_avg60, bool) or not isinstance(raw_avg60, int | float)
+        or isinstance(raw_age, bool) or not isinstance(raw_age, int | float)
+    ):
+        return None, None, None, None, None
+    avg10, avg60, age_s = float(raw_avg10), float(raw_avg60), float(raw_age)
+    if (
+        not math.isfinite(avg10) or not 0.0 <= avg10 <= 100.0
+        or not math.isfinite(avg60) or not 0.0 <= avg60 <= 100.0
+        or not math.isfinite(age_s) or age_s < 0.0
+    ):
+        return None, None, None, None, None
+    avg300: float | None = None
+    if raw_avg300 is not None:
+        if isinstance(raw_avg300, bool) or not isinstance(raw_avg300, int | float):
+            return None, None, None, None, None
+        avg300_f = float(raw_avg300)
+        if not math.isfinite(avg300_f) or not 0.0 <= avg300_f <= 100.0:
+            return None, None, None, None, None
+        avg300 = avg300_f
+    total: int | None = None
+    if raw_total is not None:
+        if isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total < 0:
+            return None, None, None, None, None
+        total = raw_total
+    return avg10, avg60, avg300, total, age_s
+
+
+def _snapshot_pressure_refusal(
+    snap: Snapshot,
+    *,
+    max_avg10: float,
+    max_avg60: float,
+    max_age_s: float,
+) -> str | None:
+    """Fail-closed peer memory PSI check (#2960): ``pressure_unknown`` or ``memory_pressure_high``, else ``None``."""
+    avg10, avg60, age_s = snap.memory_psi_some_avg10, snap.memory_psi_some_avg60, snap.memory_psi_age_s
+    if (
+        isinstance(avg10, bool) or not isinstance(avg10, int | float)
+        or isinstance(avg60, bool) or not isinstance(avg60, int | float)
+        or isinstance(age_s, bool) or not isinstance(age_s, int | float)
+    ):
+        return "pressure_unknown"
+    avg10_f, avg60_f, age_f = float(avg10), float(avg60), float(age_s)
+    if (
+        not math.isfinite(avg10_f) or not 0.0 <= avg10_f <= 100.0
+        or not math.isfinite(avg60_f) or not 0.0 <= avg60_f <= 100.0
+        or not math.isfinite(age_f) or age_f < 0.0 or age_f > max_age_s
+    ):
+        return "pressure_unknown"
+    if avg10_f > max_avg10 or avg60_f > max_avg60:
+        return "memory_pressure_high"
+    return None
 
 
 @dataclass(frozen=True)
@@ -508,8 +576,16 @@ class PlacementConfiguration:
         )
         if compatible and type(available) is int and type(runner_use) is int and isinstance(cpu, int | float):
             memory = max(0, available - max(0, entry.runner_reserve_bytes - runner_use))
-            return Snapshot(hands.server, taken_at, True, memory, cpu, entry.weight, entry.worker_limit,
-                            frozenset(entry.classes), sources_available=hello.get("sources_available") is True)
+            psi_avg10, psi_avg60, psi_avg300, psi_total, psi_age = _hello_pressure(hello)
+            return Snapshot(
+                hands.server, taken_at, True, memory, cpu, entry.weight, entry.worker_limit,
+                frozenset(entry.classes), sources_available=hello.get("sources_available") is True,
+                memory_psi_some_avg10=psi_avg10,
+                memory_psi_some_avg60=psi_avg60,
+                memory_psi_some_avg300=psi_avg300,
+                memory_psi_some_total=psi_total,
+                memory_psi_age_s=psi_age,
+            )
         return Snapshot(hands.server, taken_at, False, 0, 0, entry.weight, entry.worker_limit,
                         frozenset(entry.classes))
 
@@ -644,13 +720,18 @@ def place(
     canary_override: bool = False,
     requires_sources: bool = False,
     server: str | None = None,
+    memory_psi_max_avg10: float | None = None,
+    memory_psi_max_avg60: float | None = None,
+    memory_psi_max_age_s: float | None = None,
 ) -> Decision:
     """Choose where one task runs. Off by default: no snapshot (no SSH) is read and main is returned.
 
     A missing, stale or unhealthy snapshot makes that server ineligible with its reason; unknown state is never
     read as spare capacity. A server must fit the class's reserves before its weight ranks it: weights order
     eligible servers and never change what a task needs. An explicit ``server`` (main included) is honoured or
-    refused, never replaced. Ties go to main.
+    refused, never replaced. When no explicit ``server`` is requested, eligible peers with admission headroom
+    are preferred over main (fill-peer-first), reserving main for main-only work or fallback when every peer
+    is full, ineligible, or unreachable.
     """
     if not settings.enabled:
         if canary or server not in (None, MAIN):
@@ -661,6 +742,17 @@ def place(
     if server == MAIN:
         # Explicit main never depends on another server's state: no snapshot, charge or quarantine is read.
         return Decision(MAIN, "--server")
+    from lu_machinery import config as _config
+
+    psi_max_avg10 = (
+        _config.DISPATCH_MEMORY_PSI_MAX_AVG10 if memory_psi_max_avg10 is None else float(memory_psi_max_avg10)
+    )
+    psi_max_avg60 = (
+        _config.DISPATCH_MEMORY_PSI_MAX_AVG60 if memory_psi_max_avg60 is None else float(memory_psi_max_avg60)
+    )
+    psi_max_age_s = (
+        _config.DISPATCH_MEMORY_PSI_MAX_AGE_S if memory_psi_max_age_s is None else float(memory_psi_max_age_s)
+    )
     taken = snapshots()
     scores: dict[str, float] = {}
     refused: dict[str, str] = {}
@@ -695,6 +787,12 @@ def place(
             refused[name] = "sources_unavailable"
         elif open_charges(name) >= snap.worker_limit:
             refused[name] = "worker_limit"
+        elif (
+            pressure_refusal := _snapshot_pressure_refusal(
+                snap, max_avg10=psi_max_avg10, max_avg60=psi_max_avg60, max_age_s=psi_max_age_s,
+            )
+        ) is not None:
+            refused[name] = pressure_refusal
         elif fit(snap) < 1.0:
             refused[name] = "does_not_fit"
         elif snap.weight == "manual_only":
@@ -707,8 +805,11 @@ def place(
         if server not in scores:
             raise PlacementError("placement_server_ineligible", f"{server}: {refused.get(server, 'unknown')}")
         return Decision(server, "--server", scores, refused)
-    best = max(scores.items(), key=lambda item: (item[1], item[0] == MAIN))
-    return Decision(best[0], "highest score" if best[0] != MAIN else "main wins or ties", scores, refused)
+    eligible_peers = [(name, score) for name, score in scores.items() if name != MAIN]
+    if eligible_peers:
+        best_peer = max(eligible_peers, key=lambda item: item[1])[0]
+        return Decision(best_peer, "peer preferred", scores, refused)
+    return Decision(MAIN, "main fallback" if refused else "no peers configured", scores, refused)
 
 
 # ------------------------------------------------------------------------------------------------ charges
@@ -1753,6 +1854,7 @@ class PlacementRun:
         exit_status = seal.get("exit_status")
         if isinstance(exit_status, bool) or not isinstance(exit_status, int):
             raise PlacementImportRefused("seal_invalid", "exit_status")
+        memory = _parse_seal_memory(seal)
         for name, entry in sorted(files.items()):
             self._get_all(h, n, name, entry, entry["size"], deadline, staged=staged)
         boundary = self._verify_receipt(record, launch, staged) if bounded else None
@@ -1766,7 +1868,7 @@ class PlacementRun:
             os.replace(staged, verified)
             _fsync_dir(self.import_root)
             current["launches"][str(n)].update(
-                state="imported", exit_status=exit_status, boundary=boundary,
+                state="imported", exit_status=exit_status, boundary=boundary, memory=memory,
                 files={name: {"size": entry["size"], "sha256": entry["sha256"]}
                        for name, entry in files.items()
                        if name in (*PARSER_INPUTS, DELIVERY_BLOB, COMMITS_BLOB, SOURCES_BLOB)})
@@ -1867,6 +1969,31 @@ class PlacementRun:
             os.replace(part, staged / name)
             _fsync_dir(staged)
         return bytes(data)
+
+
+_SEAL_MEMORY_KEYS = frozenset({"oom_kill", "memory_peak_bytes", "memory_max_bytes"})
+
+
+def _parse_seal_memory(seal: Mapping[str, Any]) -> dict[str, int | None] | str:
+    """Parse optional cgroup memory evidence from a peer settlement seal (#2960).
+
+    An older peer seal without a ``memory`` field remains valid and imports as ``"unknown"``.
+    """
+    if "memory" not in seal:
+        return "unknown"
+    raw = seal["memory"]
+    if not isinstance(raw, dict) or not (set(raw) <= _SEAL_MEMORY_KEYS):
+        raise PlacementImportRefused("seal_invalid", "memory")
+    parsed: dict[str, int | None] = {}
+    for key in ("oom_kill", "memory_peak_bytes", "memory_max_bytes"):
+        val = raw.get(key)
+        if val is None:
+            parsed[key] = None
+        elif _number(val, integer=True):
+            parsed[key] = int(val)
+        else:
+            raise PlacementImportRefused("seal_invalid", f"memory.{key}")
+    return parsed
 
 
 class _RunOver(PlacementError):
@@ -2249,6 +2376,7 @@ class FakeProvider:
     exit_status: int = 0
     linger: bool = False  # delivered, then keeps running until stopped
     hold_cgroup: bool = False  # a double-forked child keeps the cgroup until ``release_cgroup``
+    memory: Mapping[str, Any] | None = None  # optional seal memory evidence; None simulates an older peer seal
 
 
 @dataclass
@@ -2342,9 +2470,13 @@ class InProcessHands:
         if self.fail_seal:
             return
         files = {name: {"size": len(data), "sha256": _sha256(data)} for name, data in unit.provider.files.items()}
-        unit.seal = json.dumps({
+        payload: dict[str, Any] = {
             "launch_digest": unit.digest, "invocation_id": unit.invocation_id, "service_result": service_result,
-            "exit_status": unit.provider.exit_status, "files": files}).encode()
+            "exit_status": unit.provider.exit_status, "files": files,
+        }
+        if unit.provider.memory is not None:
+            payload["memory"] = dict(unit.provider.memory)
+        unit.seal = json.dumps(payload).encode()
 
     def _finish(self, unit: _Unit, service_result: str) -> None:
         unit.state = "collected"

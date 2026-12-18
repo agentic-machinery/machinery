@@ -579,3 +579,482 @@ def test_invalid_cold_limit_refuses_only_cto_handoff_writes(tmp_path, monkeypatc
     (tmp_path / "driver_lanes.json").write_text('{"cto_note_max_chars": true}')
     with pytest.raises(ConfigOverrideError, match="cto_note_max_chars"):
         tracker.add(MagicMock(), lane="cto", kind="handoff_note", owner="fixture", statement="x")
+
+
+def test_owner_wait_link_accepts_safe_urls_and_rejects_unsafe_schemes():
+    """Defect class: XSS / unsafe link scheme, path traversal, or host-path leakage accepted by owner-wait --link."""
+    assert tracker.owner_wait_link("https://github.com/agentic-machinery/machinery/pull/2939") == {
+        "label": "github.com/agentic-machinery/machinery/pull/2939",
+        "url": "https://github.com/agentic-machinery/machinery/pull/2939",
+    }
+    assert tracker.owner_wait_link("http://example.test/page?tab=1&mode=a") == {
+        "label": "example.test/page",
+        "url": "http://example.test/page?tab=1&mode=a",
+    }
+    assert tracker.owner_wait_link("/projects") == {"label": "/projects", "url": "/projects"}
+    assert tracker.owner_wait_link("/journal?since=24h") == {
+        "label": "/journal?since=24h",
+        "url": "/journal?since=24h",
+    }
+    assert tracker.owner_wait_link("/machinery#alerts") == {
+        "label": "/machinery#alerts",
+        "url": "/machinery#alerts",
+    }
+    assert tracker.owner_wait_link("/files/reports/My%20Report.html") == {
+        "label": "/files/reports/My%20Report.html",
+        "url": "/files/reports/My%20Report.html",
+    }
+    assert tracker.owner_wait_link("PR #2939=https://github.com/agentic-machinery/machinery/pull/2939") == {
+        "label": "PR #2939",
+        "url": "https://github.com/agentic-machinery/machinery/pull/2939",
+    }
+    assert tracker.owner_wait_link("Projects=/projects") == {"label": "Projects", "url": "/projects"}
+
+    unsafe = (
+        "",
+        "   ",
+        "javascript:alert(1)",
+        "JAVASCRIPT:alert(1)",
+        "Click=javascript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "Click=data:text/html;base64,PHNjcmlwdD4=",
+        "vbscript:msgbox(1)",
+        "file:///etc/passwd",
+        "ftp://example.test/file",
+        "//evil.example/path",
+        "/\\evil.example/path",
+        "/../etc/passwd",
+        "/projects/../secret",
+        "/%2e%2e/secret",
+        "/home/ops/secret",
+        "/var/lib/machinery/state",
+        "/etc/passwd",
+        "http://10.0.0.12/admin",
+        "https://alice@example.test/page",
+        "https://example.test:99999/bad-port",
+        "https://example.test/line\nbreak",
+        "https://example.test/ctrl\x00byte",
+        "https://example.test/bidi\u202etest",
+        "relative/path",
+        "=https://example.test/no-label",
+        'Quoted "label"=https://example.test/page',
+        "Host /home/ops/x=https://example.test/page",
+        "javascript:x=https://example.test/page",
+    )
+    for bad in unsafe:
+        with pytest.raises(argparse.ArgumentTypeError):
+            tracker.owner_wait_link(bad)
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "Review the private page before rollout",
+        "Check the live page on phone",
+        "Approve PR #2939 before merge",
+        "Review pull request for monitor waiting list",
+        "Read issue #2939 and confirm scope",
+        "Approve machinery#2939",
+        "Read the design doc before deciding",
+        "Check docs/design.md for approval",
+        "Inspect the Monitor dashboard layout",
+        "Open https://example.test/brief and decide",
+        "Check /projects before next release",
+        "Look at the homepage before launch",
+        "Approve GH-2976",
+        "Approve pull 2976",
+    ],
+)
+def test_owner_wait_add_refuses_page_reference_without_link(monkeypatch, capsys, summary):
+    """Defect class: AC-01 regression — owner ask naming a page, PR, issue, doc, or URL accepted without --link."""
+    monkeypatch.setattr(tracker, "connect", lambda: pytest.fail("a refused ask without --link reached the database"))
+    code = tracker.main([
+        "owner-wait", "add", "--lane", "infra", "--alias", "ask-page", "--subject", "machinery#2939/review",
+        "--summary", summary,
+    ])
+    assert code == 2
+    err = capsys.readouterr().err
+    assert tracker.OWNER_WAIT_LINK_REQUIRED_ERROR in err
+    assert "--link" in err
+
+
+def test_owner_wait_summary_without_page_reference_does_not_require_link():
+    """Defect class: AC-01 false positive refusing general owner asks that do not reference a page or URL."""
+    for summary in (
+        "Decide the grant",
+        "Choose the release date",
+        "When may we release?",
+        "Approve pausing new dispatches",
+        "Decide 24/7 rotation policy",
+        "Approve A1/A2 pacing change",
+    ):
+        assert tracker.owner_wait_summary_references_page(summary) is False
+
+
+def test_owner_wait_links_persist_update_and_fallback_on_unmigrated_schema(monkeypatch, capsys):
+    """Defect class: persisted owner-wait links dropped, un-updatable on open asks, or crashing on unmigrated schemas."""
+    from contextlib import contextmanager
+
+    class FakeCursor:
+        def __init__(self, row=None, rows=None):
+            self._row = row
+            self._rows = rows or []
+
+        def fetchone(self):
+            return self._row
+
+        def fetchall(self):
+            return self._rows
+
+    class FakeConn:
+        def __init__(self, *, has_links_col=True, can_migrate=False):
+            self.has_links_col = has_links_col
+            self.can_migrate = can_migrate
+            self.items: dict[str, dict] = {}
+            self.events: list[tuple] = []
+            self.isolation_level = None
+            self.read_only = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        @contextmanager
+        def transaction(self):
+            yield
+
+        def execute(self, query, params=None):
+            q = " ".join(query.split())
+            if "information_schema.columns" in q:
+                return FakeCursor({"exists": 1} if self.has_links_col else None)
+            if q.startswith("ALTER TABLE driver_state.item ADD COLUMN"):
+                if not self.can_migrate:
+                    raise psycopg.errors.InsufficientPrivilege("permission denied")
+                self.has_links_col = True
+                return FakeCursor()
+            if q.startswith("SELECT set_config") or q.startswith("SELECT pg_advisory_xact_lock"):
+                return FakeCursor()
+            if q.startswith("SELECT now() AS as_of"):
+                return FakeCursor({"as_of": datetime(2026, 12, 18, 12, 0, tzinfo=UTC)})
+            if "FROM driver_state.item WHERE id = %s OR alias = %s" in q or "FROM driver_state.item WHERE id=%s OR alias=%s" in q:
+                ident = params[0]
+                matched = [row for row in self.items.values() if row["id"] == ident or row["alias"] == ident]
+                return FakeCursor(matched[0] if matched else None, rows=matched)
+            if "WHERE kind='owner_wait' AND source_ref=%s" in q:
+                for row in self.items.values():
+                    if row["kind"] == "owner_wait" and row["source_ref"] == params[0] and row["status"] not in {"done", "dropped"}:
+                        return FakeCursor(row)
+                return FakeCursor(None)
+            if q.startswith("INSERT INTO driver_state.item"):
+                cols = q.split("(", 1)[1].split(")", 1)[0].split(",")
+                row_id = f"C-{len(self.items) + 1:04d}"
+                data = dict(zip(cols, params, strict=True))
+                raw_links = data.get("links")
+                links_val = list(raw_links.obj) if hasattr(raw_links, "obj") else []
+                self.items[row_id] = {
+                    "id": row_id,
+                    "alias": data.get("alias"),
+                    "lane": data.get("lane"),
+                    "kind": data.get("kind"),
+                    "statement": data.get("statement"),
+                    "source_ref": data.get("source_ref"),
+                    "status": "open",
+                    "links": links_val,
+                    "created_utc": datetime(2026, 12, 18, 11, 0, tzinfo=UTC),
+                }
+                return FakeCursor({"id": row_id})
+            if q.startswith("INSERT INTO driver_state.event"):
+                self.events.append(params)
+                return FakeCursor()
+            if "SELECT kind, status, links FROM driver_state.item WHERE id=%s FOR UPDATE" in q:
+                return FakeCursor(self.items.get(params[0]))
+            if "SELECT links FROM driver_state.item WHERE id=%s" in q:
+                return FakeCursor(self.items.get(params[0]))
+            if q.startswith("UPDATE driver_state.item SET links=%s"):
+                row = self.items[params[1]]
+                row["links"] = list(params[0].obj)
+                return FakeCursor()
+            if "FROM driver_state.item i WHERE i.kind='owner_wait'" in q:
+                rows = [
+                    {
+                        "id": r["id"],
+                        "lane": r["lane"],
+                        "what": r["statement"],
+                        "since": r["created_utc"],
+                        "links": r["links"] if self.has_links_col else [],
+                        "resolved_at": None,
+                        "blocks": [],
+                    }
+                    for r in self.items.values()
+                    if r["kind"] == "owner_wait" and r["status"] not in {"done", "dropped"}
+                ]
+                return FakeCursor(rows=rows)
+            raise AssertionError(f"Unexpected SQL in fake conn: {q}")
+
+    conn = FakeConn(has_links_col=True)
+    monkeypatch.setattr(tracker, "connect", lambda: conn)
+    monkeypatch.setenv("LU_INBOX_WORKER", "fixture-seat")
+
+    # Add ask referencing a PR with two links (labeled + relative).
+    assert tracker.main([
+        "owner-wait", "add", "--lane", "machinery", "--alias", "ask-pr", "--subject", "machinery#2939/pr",
+        "--summary", "Review PR #2939 before deploy",
+        "--link", "PR #2939=https://github.com/agentic-machinery/machinery/pull/2939",
+        "--link", "/projects",
+    ]) == 0
+    assert capsys.readouterr().out == "C-0001\n"
+
+    # List returns persisted links cleanly.
+    assert tracker.main(["owner-wait", "list", "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert listed["items"][0]["links"] == [
+        {"label": "PR #2939", "url": "https://github.com/agentic-machinery/machinery/pull/2939"},
+        {"label": "/projects", "url": "/projects"},
+    ]
+
+    # Attach an additional link to an existing open ask (AC-03) and replace when requested.
+    assert tracker.main([
+        "owner-wait", "link", "C-0001", "--link", "Live page=https://example.test/live",
+    ]) == 0
+    updated = json.loads(capsys.readouterr().out)
+    assert len(updated["links"]) == 3
+    assert updated["links"][2] == {"label": "Live page", "url": "https://example.test/live"}
+
+    assert tracker.main([
+        "owner-wait", "link", "ask-pr", "--replace", "--link", "Brief=https://example.test/brief",
+    ]) == 0
+    replaced = json.loads(capsys.readouterr().out)
+    assert replaced["links"] == [{"label": "Brief", "url": "https://example.test/brief"}]
+
+    # F2: Retrying owner-wait add with an existing alias and new --link merges links instead of discarding them.
+    assert tracker.main([
+        "owner-wait", "add", "--lane", "machinery", "--alias", "ask-pr", "--subject", "machinery#2939/pr",
+        "--summary", "Review PR #2939 before deploy", "--link", "Report=/files/reports/My%20Report.html",
+    ]) == 0
+    assert capsys.readouterr().out == "C-0001\n"
+    assert tracker.main(["owner-wait", "list", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["items"][0]["links"] == [
+        {"label": "Brief", "url": "https://example.test/brief"},
+        {"label": "Report", "url": "/files/reports/My%20Report.html"},
+    ]
+
+    # Closed ask cannot have new links attached via owner-wait link or alias retry.
+    conn.items["C-0001"]["status"] = "done"
+    assert tracker.main(["owner-wait", "link", "C-0001", "--link", "/projects"]) == 2
+    assert "closed owner wait" in capsys.readouterr().err
+    assert tracker.main([
+        "owner-wait", "add", "--lane", "machinery", "--alias", "ask-pr", "--subject", "machinery#2939/pr",
+        "--summary", "Review PR #2939 before deploy", "--link", "/projects",
+    ]) == 2
+    assert "closed owner wait" in capsys.readouterr().err
+
+    # Unmigrated DB under restricted role: list still works with [], non-link add works, --link gives typed error.
+    old_conn = FakeConn(has_links_col=False, can_migrate=False)
+    monkeypatch.setattr(tracker, "connect", lambda: old_conn)
+    assert tracker.main([
+        "owner-wait", "add", "--lane", "cto", "--alias", "ask-plain", "--subject", "release-date",
+        "--summary", "Choose the release date",
+    ]) == 0
+    assert capsys.readouterr().out == "C-0001\n"
+    assert tracker.main(["owner-wait", "list", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["items"][0]["links"] == []
+    assert tracker.main(["owner-wait", "link", "C-0001", "--link", "/projects"]) == 2
+    assert tracker.OWNER_WAIT_LINKS_SCHEMA_REQUIRED_ERROR in capsys.readouterr().err
+
+    # Unmigrated DB under privileged role auto-migrates in place cleanly.
+    migratable_conn = FakeConn(has_links_col=False, can_migrate=True)
+    monkeypatch.setattr(tracker, "connect", lambda: migratable_conn)
+    assert tracker.main([
+        "owner-wait", "add", "--lane", "cto", "--alias", "ask-mig", "--subject", "machinery#2939/mig",
+        "--summary", "Check the live page", "--link", "Live=https://example.test/live",
+    ]) == 0
+    assert capsys.readouterr().out == "C-0001\n"
+    assert migratable_conn.has_links_col is True
+
+
+@pytest.mark.postgres
+def test_owner_wait_links_persist_and_update_in_postgres(tracker_db, capsys):
+    """Defect class: Postgres schema, insert, list, or open-ask link updates fail end to end for owner waits."""
+
+    def run(*args, code=0):
+        result = tracker.main(list(args))
+        out = capsys.readouterr()
+        assert result == code, out.err
+        return out
+
+    # AC-01: naming a page without --link is refused.
+    refused = run(
+        "owner-wait", "add", "--lane", "machinery", "--alias", "ask-no-link", "--subject", "machinery#2939/no-link",
+        "--summary", "Review PR #2939 before merge",
+        code=2,
+    )
+    assert tracker.OWNER_WAIT_LINK_REQUIRED_ERROR in refused.err
+
+    # Adding with multiple validated links persists and returns them.
+    ask_id = run(
+        "owner-wait", "add", "--lane", "machinery", "--alias", "ask-links", "--subject", "machinery#2939/links",
+        "--summary", "Review PR #2939 and the Monitor page",
+        "--link", "PR #2939=https://github.com/agentic-machinery/machinery/pull/2939",
+        "--link", "/projects",
+    ).out.strip()
+    listed = json.loads(run("owner-wait", "list", "--json").out)
+    assert listed["items"][0]["id"] == ask_id
+    assert listed["items"][0]["links"] == [
+        {"label": "PR #2939", "url": "https://github.com/agentic-machinery/machinery/pull/2939"},
+        {"label": "/projects", "url": "/projects"},
+    ]
+
+    # AC-03: attach a link to an existing open ask, idempotently, and support --replace.
+    plain_id = run(
+        "owner-wait", "add", "--lane", "cto", "--alias", "ask-existing", "--subject", "rollout-check",
+        "--summary", "Approve the rollout plan",
+    ).out.strip()
+    # F2: retrying owner-wait add on an existing alias with --link attaches the link.
+    retried_id = run(
+        "owner-wait", "add", "--lane", "cto", "--alias", "ask-existing", "--subject", "rollout-check",
+        "--summary", "Approve the rollout plan", "--link", "Report=/files/reports/My%20Report.html",
+    ).out.strip()
+    assert retried_id == plain_id
+    attached = json.loads(
+        run("owner-wait", "link", plain_id, "--link", "Private page=https://example.test/private-page").out
+    )
+    assert attached == {
+        "id": plain_id,
+        "links": [
+            {"label": "Report", "url": "/files/reports/My%20Report.html"},
+            {"label": "Private page", "url": "https://example.test/private-page"},
+        ],
+    }
+    replaced = json.loads(
+        run("owner-wait", "link", plain_id, "--replace", "--link", "Updated=/journal?since=24h").out
+    )
+    assert replaced == {"id": plain_id, "links": [{"label": "Updated", "url": "/journal?since=24h"}]}
+
+    # Closing the ask prevents further link mutations.
+    run("owner-wait", "resolve", plain_id, "--reason", "Answered")
+    assert "closed owner wait" in run("owner-wait", "link", plain_id, "--link", "/projects", code=2).err
+
+
+def test_journal_default_list_hides_compact_recall_and_legacy_notes_while_preserving_data(
+    tmp_path, monkeypatch, capsys
+):
+    """Defect class: compact_recall and legacy 'Claude compact recall' notes pollute the default journal feed or get deleted."""
+    import shutil
+    import subprocess
+    import sys
+
+    from tests.control_plane.test_news_store import _create_short_pg_socket_dir
+
+    base_dsn = os.environ.get("LEARN_UKRAINIAN_CP_PG_DSN")
+    local_cluster = None
+    bindir = None
+    sock_dir = None
+    started = False
+    base_dsn_created = False
+
+    if not base_dsn:
+        initdb = shutil.which("initdb")
+        if initdb is None:
+            cands = sorted(Path("/usr/lib/postgresql").glob("*/bin/initdb"))
+            initdb = str(cands[-1]) if cands else None
+        if initdb is None or os.geteuid() == 0 or sys.platform != "linux":
+            pytest.skip("Isolated Postgres test requires LEARN_UKRAINIAN_CP_PG_DSN or local Linux postgres binaries")
+        bindir = Path(initdb).parent
+        local_cluster = tmp_path / "pgdata"
+        sock_dir = _create_short_pg_socket_dir(tmp_path)
+        log = tmp_path / "pg.log"
+        base_dsn_created = True
+        base_dsn = make_conninfo(host=str(sock_dir), dbname="postgres", user="fixture")
+
+    suffix = uuid4().hex[:12]
+    db_name = f"journal_recall_{suffix}"
+    role_name = f"journal_role_{suffix}"
+    dsn = make_conninfo(base_dsn, dbname=db_name)
+    try:
+        if base_dsn_created and bindir is not None and local_cluster is not None and sock_dir is not None:
+            subprocess.run(
+                [str(bindir / "initdb"), "-D", str(local_cluster), "-A", "trust", "-U", "fixture", "--no-locale", "--encoding=UTF8"],
+                check=True, capture_output=True, timeout=30,
+            )
+            subprocess.run(
+                [str(bindir / "pg_ctl"), "-D", str(local_cluster), "-l", str(log),
+                 "-o", f"-F -k {sock_dir} -c listen_addresses=''", "-w", "start"],
+                check=True, capture_output=True, timeout=30,
+            )
+            started = True
+        with psycopg.connect(base_dsn, autocommit=True) as admin:
+            admin.execute(sql.SQL("CREATE ROLE {}").format(sql.Identifier(role_name)))
+            admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
+        with psycopg.connect(dsn) as setup:
+            setup.execute(_SCHEMA.read_text(encoding="utf-8"))
+            setup.execute(sql.SQL("GRANT USAGE ON SCHEMA driver_state TO {}").format(sql.Identifier(role_name)))
+            setup.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA driver_state TO {}").format(sql.Identifier(role_name)))
+            setup.execute(sql.SQL("GRANT USAGE ON ALL SEQUENCES IN SCHEMA driver_state TO {}").format(sql.Identifier(role_name)))
+        monkeypatch.setenv("LU_DRIVER_STATE_DSN", make_conninfo(dsn, options=f"-c role={role_name}"))
+        monkeypatch.setenv("LU_INBOX_WORKER", "claude-cto-session")
+
+        def run(*argv: str) -> str:
+            assert tracker.main(list(argv)) == 0
+            out, err = capsys.readouterr()
+            assert err == ""
+            return out
+
+        human_id = int(
+            run(
+                "journal", "add", "--project", "machinery", "--type", "landed",
+                "--headline", "Shipped Monitor UI fixes", "--body", "Human-visible milestone.",
+                "--occurred-at", "2026-12-18T10:00:00Z",
+            ).strip()
+        )
+        legacy_id = int(
+            run(
+                "journal", "add", "--project", "fleet", "--type", "note",
+                "--headline", "Claude compact recall",
+                "--source-key", "claude-compact:legacy-event-1:result",
+                "--body", '{"count":1,"event":"legacy-event-1","score":10,"status":"PASS"}',
+                "--occurred-at", "2026-12-18T10:05:00Z",
+            ).strip()
+        )
+        tagged_id = int(
+            run(
+                "journal", "add", "--project", "fleet", "--type", "compact_recall",
+                "--headline", "Claude compact recall",
+                "--source-key", "claude-compact:new-event-2:result",
+                "--body", '{"count":2,"event":"new-event-2","score":9,"status":"PASS","telemetry_kind":"compact_recall"}',
+                "--occurred-at", "2026-12-18T10:10:00Z",
+            ).strip()
+        )
+
+        # Default human feed excludes both new compact_recall and legacy Claude compact recall notes.
+        default_feed = json.loads(run("journal", "list", "--json"))
+        assert default_feed["total"] == 1
+        assert [e["id"] for e in default_feed["entries"]] == [human_id]
+
+        # Explicit --type note also excludes legacy Claude compact recall telemetry noise by default.
+        notes_only = json.loads(run("journal", "list", "--json", "--type", "note"))
+        assert notes_only["total"] == 0
+        assert notes_only["entries"] == []
+
+        # Explicit --type compact_recall preserves and returns BOTH new and legacy compaction recall rows.
+        recall_only = json.loads(run("journal", "list", "--json", "--type", "compact_recall"))
+        assert recall_only["total"] == 2
+        assert [e["id"] for e in recall_only["entries"]] == [tagged_id, legacy_id]
+
+        # Explicit --include-telemetry returns all rows (human + operational telemetry).
+        all_rows = json.loads(run("journal", "list", "--json", "--include-telemetry"))
+        assert all_rows["total"] == 3
+        assert [e["id"] for e in all_rows["entries"]] == [tagged_id, legacy_id, human_id]
+    finally:
+        if not base_dsn_created or started:
+            with psycopg.connect(base_dsn, autocommit=True) as admin:
+                admin.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(db_name)))
+                admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role_name)))
+        if started and local_cluster is not None and bindir is not None:
+            subprocess.run(
+                [str(bindir / "pg_ctl"), "-D", str(local_cluster), "-m", "immediate", "-w", "stop"],
+                check=False, capture_output=True, timeout=30,
+            )
+        if sock_dir is not None:
+            shutil.rmtree(sock_dir, ignore_errors=True)

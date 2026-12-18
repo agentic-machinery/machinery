@@ -741,6 +741,7 @@ tests/publish/test_pr_create_guards.py
 tests/lint/test_boundary_ratchet.py
 tests/lint/test_lint_fleet_roster.py
 tests/lint/test_lint_prompts.py
+tests/lint/test_lint_test_assertions.py
 tests/lint/test_lint_test_waits.py
 tests/lint/test_mypy_ratchet.py
 tests/lint/test_orchestrator_track_sparse_worktree.py

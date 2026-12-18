@@ -139,8 +139,13 @@ class Hands(placement.InProcessHands):
 
     def hello(self):
         self.hello_calls += 1
-        return {"protocol_version": 1, "wheel_sha256": WHEEL, "boot_id": "test-boot", "available_memory_bytes": 128,
-                "available_cpu": 4, "ops_slice_memory_bytes": 0, "runner_slice_memory_bytes": 8, **self.capabilities}
+        return {
+            "protocol_version": 1, "wheel_sha256": WHEEL, "boot_id": "test-boot", "available_memory_bytes": 128,
+            "available_cpu": 4, "ops_slice_memory_bytes": 0, "runner_slice_memory_bytes": 8,
+            "memory_psi_some_avg10": 0.0, "memory_psi_some_avg60": 0.0, "memory_psi_some_avg300": 0.0,
+            "memory_psi_some_total": 0, "memory_psi_age_s": 0.0,
+            **self.capabilities,
+        }
 
     def prepare(self, h, task_id, nonce, spec):
         assert spec["origin_url"] == self.origin
@@ -1765,9 +1770,9 @@ def test_agy_placement_rejects_changed_or_misaddressed_inputs(world, tmp_path, a
     assert not world.hands.provider_execs
 
 
-@pytest.mark.parametrize("case", ["wrong-account", "wrong-inputs", "wrong-model", "schema", "valid"])
+@pytest.mark.parametrize("case", ["wrong-account", "wrong-inputs", "wrong-model", "schema", "schema-oom", "valid"])
 def test_agy_placement_requires_matching_receipt_model_and_structured_result(world, account_b, case):
-    """Defect class: the peer reply bypasses AGY account, input, model or structured review checks."""
+    """Defect class: the peer reply bypasses AGY account, input, model or structured review checks (or OOM relabels a schema rejection)."""
     def launch(h, n):
         run = world.hands.runs[h]
         receipt = {"schema": 1, "task_id": TASK, "mode": "read-only", "status": "ran", "canary": {"passed": True},
@@ -1775,12 +1780,20 @@ def test_agy_placement_requires_matching_receipt_model_and_structured_result(wor
                    "agy_account": "a" if case == "wrong-account" else "b", "inputs": [{}] if case == "wrong-inputs" else []}
         model = "claude-opus-5-5-high" if case == "wrong-model" else "gemini-4-neon-high"
         payload = {"schema_version": "code-review-findings.v1"}
-        if case != "schema":
+        if case not in {"schema", "schema-oom"}:
             payload.update(overall={"correctness": "correct", "confidence": 0.9, "explanation": "Approved.",
                                     "review_complete": True}, findings=[])
         result = {"status": "SUCCESS", "response": "ignore this text", "structured_output": payload}
         stream = json.dumps({"event": "init", "model": model}) + "\n" + json.dumps({"event": "result", "result": result})
-        return placement.FakeProvider({"stdout": stream.encode(), "stderr": b"", "receipt": json.dumps(receipt).encode()})
+        memory = (
+            {"oom_kill": 1, "memory_peak_bytes": 7_500_000_000, "memory_max_bytes": 8 * 1024**3}
+            if case == "schema-oom"
+            else None
+        )
+        return placement.FakeProvider(
+            {"stdout": stream.encode(), "stderr": b"", "receipt": json.dumps(receipt).encode()},
+            memory=memory,
+        )
 
     world.hands.provider = launch
     world.enable(("agy:read-only",))
@@ -1800,6 +1813,10 @@ def test_agy_placement_requires_matching_receipt_model_and_structured_result(wor
             assert record["error"] == "review_structured_reply_invalid"
             expected = "agy_model_identity_unverified" if case == "wrong-model" else "does not match schema"
             assert expected in record["schema_rejection_detail"]
+            if case == "schema-oom":
+                assert "kill_reason" not in record
+                assert record["worker_memory_oom"]["oom_kill_count"] == 1
+                assert record["worker_memory_warning"].startswith("worker_memory_cap_oom:")
 
 
 def test_agy_peer_refuses_unavailable_login_and_does_not_substitute_the_default(account_b, tmp_path):
@@ -1817,3 +1834,202 @@ def test_agy_peer_refuses_unavailable_login_and_does_not_substitute_the_default(
     with pytest.raises(write_boundary.Refused, match="placement_agy_account_invalid"):
         boundary._placed_agy({}, tmp_path / "private", [])
     assert not (tmp_path / "private").exists()
+
+
+@pytest.mark.parametrize(("mode", "expected_gib"), [("read-only", 8), ("workspace-write", 10)])
+def test_peer_hands_serve_emits_memory_cap_properties_and_seals_cgroup_memory(
+    tmp_path, monkeypatch, mode, expected_gib
+):
+    """Defect class: peer systemd-run launch omits per-worker memory cap properties or seal drops OOM/peak evidence."""
+    from lu_machinery.dispatcher import hands_serve as hs
+    from tests.dispatcher.test_hands_ssh import PeerHost
+
+    peer = PeerHost(tmp_path / f"peer-{mode}", monkeypatch)
+    spec_doc = {"version": 1, "task_id": "cto-test-run", "mode": mode}
+    started = peer.launch(1, inputs={"spec": json.dumps(spec_doc).encode()})
+    assert started["ok"], started
+
+    expected_bytes = expected_gib * 1024**3
+    systemd_run_calls = [call for call in peer.calls() if call[0] == "systemd-run"]
+    assert len(systemd_run_calls) == 1
+    argv = systemd_run_calls[0]
+    assert f"--property=MemoryHigh={expected_bytes}" in argv
+    assert f"--property=MemoryMax={expected_bytes}" in argv
+    assert "--property=MemorySwapMax=0" in argv
+    assert "--property=OOMPolicy=continue" in argv
+
+    # Seed the fake cgroup directory with memory.events and memory.peak before main exits and seals.
+    h = placement.run_hash("cto-test-run", "0123456789abcdef0123456789abcdef")
+    gate = json.loads((peer.host.launch_dir(h, 1) / "gate.json").read_text(encoding="utf-8"))
+    cg_dir = peer.cgroups / gate["cgroup"].lstrip("/")
+    cg_dir.mkdir(parents=True, exist_ok=True)
+    (cg_dir / "memory.max").write_text(f"{expected_bytes}\n", encoding="ascii")
+    (cg_dir / "memory.swap.max").write_text("0\n", encoding="ascii")
+    (cg_dir / "memory.peak").write_text("734003200\n", encoding="ascii")
+    (cg_dir / "memory.events").write_text("low 0\nhigh 1\nmax 1\noom 1\noom_kill 2\n", encoding="ascii")
+
+    # Prevent fake systemd from deleting the populated cgroup before seal runs (and seal reads it before rmdir).
+    (peer.systemd / "hold-cgroup").touch()
+    peer.main_exits(1, 0)
+    seal = json.loads((peer.host.launch_dir(h, 1) / "seal").read_text(encoding="utf-8"))
+    assert seal["memory"] == {
+        "oom_kill": 2,
+        "memory_peak_bytes": 734003200,
+        "memory_max_bytes": expected_bytes,
+    }
+    assert isinstance(hs._UNIT_SELF, str)
+
+
+@pytest.mark.parametrize("provider_succeeded", [False, True], ids=["peer-oom-failed", "peer-oom-succeeded"])
+def test_placed_settlement_attributes_peer_oom_on_failure_and_warns_on_success(world, provider_succeeded):
+    """Defect class: placed peer seal OOM kill is dropped on failure or breaks status on provider success."""
+    cap_bytes = 8 * 1024**3
+    peak_bytes = 8_500_000_000
+
+    def launch(h, n):
+        run = world.hands.runs[h]
+        receipt = {
+            "schema": 1, "task_id": TASK, "mode": "read-only", "status": "ran",
+            "canary": {"passed": True}, "import": {"status": "unchanged"},
+            "launch_id": f"{TASK}:{run.nonce}:{n}",
+        }
+        mem = {"oom_kill": 1, "memory_peak_bytes": peak_bytes, "memory_max_bytes": cap_bytes}
+        if provider_succeeded:
+            return placement.FakeProvider(
+                {
+                    "stdout": b'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":2}}\n',
+                    "stderr": b"",
+                    "final": b"Completed despite child OOM.",
+                    "receipt": json.dumps(receipt).encode(),
+                },
+                exit_status=0,
+                memory=mem,
+            )
+        return placement.FakeProvider(
+            {"stdout": b"", "stderr": b"killed\n", "receipt": json.dumps(receipt).encode()},
+            exit_status=-9,
+            memory=mem,
+        )
+
+    world.hands.provider = launch
+    world.enable(("codex:read-only",))
+    code, output = world.dispatch("--server", PEER)
+    assert code == 0, output.err
+    record = world.supervise()
+    assert record["placement"]["memory"] == {
+        "oom_kill": 1,
+        "memory_peak_bytes": peak_bytes,
+        "memory_max_bytes": cap_bytes,
+    }
+    assert record["worker_memory_peak_bytes"] == peak_bytes
+    assert record["worker_memory_oom"] == {
+        "oom_kill_count": 1,
+        "cap_bytes": cap_bytes,
+        "peak_bytes": peak_bytes,
+    }
+    if provider_succeeded:
+        assert record["status"] == "done"
+        assert record["error"] is None
+        assert record["worker_memory_warning"].startswith("worker_memory_cap_oom:")
+    else:
+        assert record["status"] == "failed"
+        assert record["kill_reason"] == "worker_memory_cap_oom"
+        assert record["error"].startswith("worker_memory_cap_oom:")
+        assert str(cap_bytes) in record["error"]
+        assert str(peak_bytes) in record["error"]
+
+
+def test_peer_hello_without_pressure_marks_peer_ineligible_while_main_stays_usable(
+    world, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: peer hello omitting pressure fields or reporting high pressure either places on peer or blocks main (#2960)."""
+    world.enable(("codex:read-only",), weight="prefer")
+    # Legacy peer hello without pressure fields -> peer marked pressure_unknown, auto-placement falls back cleanly to main.
+    legacy_hello = {
+        "protocol_version": 1, "wheel_sha256": WHEEL, "boot_id": "test-boot",
+        "available_memory_bytes": 128, "available_cpu": 4,
+        "ops_slice_memory_bytes": 0, "runner_slice_memory_bytes": 8,
+    }
+    monkeypatch.setattr(world.hands, "hello", lambda: legacy_hello)
+    code, output = world.dispatch()
+    assert code == 0, output.err
+    rec = store.read(TASK)
+    assert rec is not None
+    assert rec["placement"]["server"] == placement.MAIN
+    assert rec["placement"]["refused"][PEER] == "pressure_unknown"
+
+    # Explicit --server peer must refuse with pressure_unknown.
+    code_explicit, out_explicit = world.dispatch("--task-id", "explicit-peer", "--server", PEER)
+    assert code_explicit == 2 and "pressure_unknown" in out_explicit.err
+
+    # Peer above memory PSI threshold refuses explicit --server with memory_pressure_high.
+    hot_hello = {
+        **legacy_hello,
+        "memory_psi_some_avg10": 20.01, "memory_psi_some_avg60": 5.0,
+        "memory_psi_some_avg300": 1.0, "memory_psi_some_total": 100, "memory_psi_age_s": 0.0,
+    }
+    monkeypatch.setattr(world.hands, "hello", lambda: hot_hello)
+    code_hot, out_hot = world.dispatch("--task-id", "hot-peer", "--server", PEER)
+    assert code_hot == 2 and "memory_pressure_high" in out_hot.err
+
+
+def test_fill_server2_first_default_placement_and_main_pinning(
+    world, local_origin, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: eligible public work with no --server picks main over an eligible peer, or fails to pin main-only work (#2960)."""
+    world.enable(("codex:read-only", "codex:workspace-write"), weight="normal")
+
+    # 1) Eligible public read-only and workspace-write work with no --server flag selects PEER first.
+    code_ro, out_ro = world.dispatch("--task-id", "pub-ro", "--dry-run")
+    assert code_ro == 0, out_ro.err
+    plan_ro = json.loads(out_ro.out)
+    assert plan_ro["server"] == PEER and plan_ro["placement"]["reason"] == "peer preferred"
+
+    code_rw, out_rw = world.dispatch("--task-id", "pub-rw", "--mode", "workspace-write", "--base", "origin/main", "--dry-run")
+    assert code_rw == 0, out_rw.err
+    plan_rw = json.loads(out_rw.out)
+    assert plan_rw["server"] == PEER and plan_rw["placement"]["reason"] == "peer preferred"
+
+    # 2) When PEER hits its worker_limit, automatic placement falls back cleanly to main.
+    world.index.durable_root.mkdir(parents=True, exist_ok=True)
+    world.index.open(placement.Charge(PEER, "existing-peer-task", "a" * 32, placement.run_hash("existing-peer-task", "a" * 32), 1, "x"))
+    code_full, out_full = world.dispatch("--task-id", "peer-full", "--dry-run")
+    assert code_full == 0, out_full.err
+    plan_full = json.loads(out_full.out)
+    assert plan_full["server"] == placement.MAIN and plan_full["placement"]["refused"] == {PEER: "worker_limit"}
+    world.index.remove(PEER, "existing-peer-task", "a" * 32)
+
+    # 3) When PEER is unreachable, automatic placement falls back cleanly to main.
+    with monkeypatch.context() as down:
+        down.setattr(world.hands, "hello", lambda: (_ for _ in ()).throw(placement.HandsUnreachable("down")))
+        code_down, out_down = world.dispatch("--task-id", "peer-down", "--dry-run")
+        assert code_down == 0, out_down.err
+        plan_down = json.loads(out_down.out)
+        assert plan_down["server"] == placement.MAIN and plan_down["placement"]["refused"] == {PEER: "snapshot_missing"}
+
+    # 4) Main-only pinning stays intact: --branch/--pr write takeovers, private repos, and Ukrainian-without-Sources.
+    run_git(local_origin, "branch", "topic-pin", "main")
+    for task_name, extra in (
+        ("pin-branch", ("--mode", "workspace-write", "--base", "origin/main", "--branch", "topic-pin")),
+        ("pin-pr", ("--mode", "workspace-write", "--base", "origin/main", "--pr", "99")),
+    ):
+        code_pin, out_pin = world.dispatch("--task-id", task_name, *extra, "--dry-run")
+        assert code_pin == 0, out_pin.err
+        assert json.loads(out_pin.out)["server"] == placement.MAIN
+
+    # Ukrainian work when PEER has sources_available=False stays pinned to main.
+    no_sources_hello = {**world.hands.hello(), "sources_available": False}
+    with monkeypatch.context() as no_src:
+        no_src.setattr(world.hands, "hello", lambda: no_sources_hello)
+        code_uk, out_uk = world.dispatch("--task-id", "pin-uk", "--review-profile", "ukrainian", "--dry-run")
+        assert code_uk == 0, out_uk.err
+        plan_uk = json.loads(out_uk.out)
+        assert plan_uk["server"] == placement.MAIN and plan_uk["placement"]["refused"] == {PEER: "sources_unavailable"}
+
+    # Private repository stays pinned to main.
+    world.metadata["visibility"] = "private"
+    world.metadata["private"] = True
+    code_priv, out_priv = world.dispatch("--task-id", "pin-priv", "--dry-run")
+    assert code_priv == 0, out_priv.err
+    assert json.loads(out_priv.out)["server"] == placement.MAIN
+

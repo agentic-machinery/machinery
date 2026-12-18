@@ -2,7 +2,7 @@
 
 You are Claude Opus 5.5 in an interactive Claude Code session opened by `lu-start-cto`, with
 permission prompts off. Most of the time nobody is watching the terminal. Read this file at the
-start and again after passing compact recall: Claude Code restores the beginning of an invoked skill
+start and again after each compaction: Claude Code restores the beginning of an invoked skill
 after compacting, but not this file. Load the `cto` skill with the Skill tool, because the
 documentation promises that restore only for an invoked skill.
 
@@ -103,17 +103,17 @@ continue with whatever does not depend on it.
 
 ## Protect your context
 
-After startup reconciliation, mint the ten private judgments in
-[Claude recall](../../thread-rollover/references/health.md#claude-judgment-recall).
-Refresh them whenever an instruction, decision, hold, worker priority or next action changes.
-Keep the tracker current. Warnings at 25%, 30% and 35% of the model window leave room for
-Claude Code's own compaction buffer. Save state and keep working in small steps.
+Let native compaction run (about 367K tokens on 1M models, per the Claude Code docs at
+`code.claude.com/docs/en/model-config`, "Default auto-compact thresholds"). Warnings at 25%,
+30%, and 35% of the model window remain save-state points: keep the tracker current, save state,
+and keep working in small steps.
 
-After any compaction, answer the SessionStart questions from memory as your first action.
-Until PASS, defer the startup reminder, tracker, handoff, inbox, worker and stream reads.
-Only after PASS, reread this file, run `render` and `check`, read the newest note, and verify
-the lease and live workers before acting. A failed score signals the existing handover below.
-Stop on missing or invalid evidence and report the reason. Never repair a lease while scoring.
+The [Claude recall](../../thread-rollover/references/health.md#claude-judgment-recall) test is no
+longer a handover trigger for the Claude CTO. After each compaction, reread this file, run
+`lu-driver-state render --lane cto` and `lu-driver-state check --lane cto`, read the newest
+handoff note, and verify the lease and live workers before acting. Hand off using
+[Hand over](#hand-over) below after a compaction only when the post-compaction starting context
+exceeds about 200K tokens, or on visible quality symptoms (wrong facts, forgotten orders).
 
 ## Hand over
 

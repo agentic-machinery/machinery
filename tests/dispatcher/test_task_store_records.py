@@ -1188,3 +1188,61 @@ def test_orchestrator_reply_refuses_ambiguous_branch_ownership(orchestrator_turn
 
     result = orchestrator_turn_reply(reuse)
     assert (result.get("result"), result.get("result_unavailable")) == (None, "review_not_of_parent_branch")
+
+
+def test_relayed_dispatch_idempotency_ledger_persists_in_artifacts_and_reconciles_crashes(tmp_path, monkeypatch):
+    """Defect class: coordinator relayed-dispatch idempotency either writes a stray top-level *.json
+    that breaks strict task admission scans, duplicates a child after a mid-launch drop, leaks cap
+    slots on abort, or silently accepts a conflicting payload under the same idempotency key."""
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    parent_id, parent_nonce = "turn-coord-1", "a" * 32
+    parent = {
+        "schema_version": 2, "task_id": parent_id, "run_nonce": parent_nonce,
+        "status": "running", "mode": "workspace-write", "orchestrator": {"stream": "epic:11254"},
+    }
+    (tmp_path / f"{parent_id}.json").write_text(json.dumps(parent), encoding="utf-8")
+    fp1 = hashlib.sha256(b"req-1").hexdigest()
+    fp2 = hashlib.sha256(b"req-2").hexdigest()
+
+    # Reserve key-1, commit it, and verify strict admission scans stay completely clean.
+    res1 = store.reserve_relayed_dispatch(parent_id, parent_nonce, "key-1", fp1, cap=2, live_child_count=0)
+    assert res1["outcome"] == "reserved"
+    child1_id, child1_nonce = res1["task_id"], "1" * 32
+    store.commit_relayed_dispatch(parent_id, parent_nonce, "key-1", child1_id, child1_nonce)
+    assert (tmp_path / f"{parent_id}.artifacts" / f"coordinator-dispatches-{parent_nonce}.json").is_file()
+    assert [r["task_id"] for r in store.list_tasks(include_archive=True, strict=True)] == [parent_id]
+
+    # Exact replay returns the committed child handle even when live_child_count == cap.
+    replay = store.reserve_relayed_dispatch(parent_id, parent_nonce, "key-1", fp1, cap=2, live_child_count=2)
+    assert replay == {"outcome": "replay", "task_id": child1_id, "run_nonce": child1_nonce, "idempotency_key": "key-1"}
+
+    # Same key with different request fingerprint refuses cleanly.
+    with pytest.raises(ValueError, match="relay_idempotency_conflict"):
+        store.reserve_relayed_dispatch(parent_id, parent_nonce, "key-1", fp2, cap=2, live_child_count=0)
+
+    # Mid-launch drop: reservation stays pending, child record already landed on disk -> retry promotes it.
+    res2 = store.reserve_relayed_dispatch(parent_id, parent_nonce, "key-2", fp2, cap=2, live_child_count=1)
+    assert res2["outcome"] == "reserved"
+    child2_id, child2_nonce = res2["task_id"], "2" * 32
+    child2 = {
+        "schema_version": 2, "task_id": child2_id, "run_nonce": child2_nonce, "status": "running",
+        "parent_task_id": parent_id, "parent_run_nonce": parent_nonce,
+    }
+    (tmp_path / f"{child2_id}.json").write_text(json.dumps(child2), encoding="utf-8")
+    reconciled = store.reserve_relayed_dispatch(parent_id, parent_nonce, "key-2", fp2, cap=2, live_child_count=2)
+    assert reconciled == {"outcome": "replay", "task_id": child2_id, "run_nonce": child2_nonce, "idempotency_key": "key-2"}
+
+    # Cap enforcement refuses a new key at cap without modifying the ledger.
+    fp3 = hashlib.sha256(b"req-3").hexdigest()
+    with pytest.raises(store.RefusalError) as caught:
+        store.reserve_relayed_dispatch(parent_id, parent_nonce, "key-3", fp3, cap=2, live_child_count=2)
+    assert caught.value.refusal_reason is store.RefusalReason.TURN_CHILD_CAP
+
+    # Pending reservation that fails before child creation releases its slot on abort.
+    res3 = store.reserve_relayed_dispatch(parent_id, parent_nonce, "key-3", fp3, cap=3, live_child_count=2)
+    with store.track_relayed_dispatch(parent_id, parent_nonce, "key-3"):
+        assert store.count_pending_relayed_dispatches(parent_id, parent_nonce) == 1
+        in_flight = store.reserve_relayed_dispatch(parent_id, parent_nonce, "key-3", fp3, cap=3, live_child_count=2)
+        assert in_flight["outcome"] == "in_progress"
+    assert store.abort_relayed_dispatch(parent_id, parent_nonce, "key-3", res3["task_id"]) is None
+    assert store.count_pending_relayed_dispatches(parent_id, parent_nonce) == 0

@@ -50,9 +50,10 @@ from urllib.parse import urlsplit
 from lu_machinery import host_context
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
-from lu_machinery.dispatcher import placement
+from lu_machinery.dispatcher import admission, placement
 from lu_machinery.dispatcher.placement import input_manifest_digest as inputs_digest
 from lu_machinery.ops import verify_run
+from lu_machinery.orchestration import dispatch_admission, dispatch_isolation
 
 PROTOCOL = 1
 REQUEST_MAX_BYTES = 4096
@@ -85,6 +86,32 @@ def sources_available() -> bool:
         verify_run.DEFAULT_SOURCES + "/health", method="GET", timeout=2.0, guarded=True,
     )
     return status == 200 and elapsed < 2.0
+
+
+def memory_pressure(proc_root: Path = Path("/proc")) -> dict[str, float | int | None]:
+    """Read peer ``/proc/pressure/memory`` for ``hello``; any failure reports unknown (``None``) fields (#2960)."""
+    sample = dispatch_admission.read_memory_pressure(proc_root)
+    if (
+        sample.error is not None
+        or sample.avg10 is None
+        or sample.avg60 is None
+        or sample.avg300 is None
+        or sample.total is None
+    ):
+        return {
+            "memory_psi_some_avg10": None,
+            "memory_psi_some_avg60": None,
+            "memory_psi_some_avg300": None,
+            "memory_psi_some_total": None,
+            "memory_psi_age_s": None,
+        }
+    return {
+        "memory_psi_some_avg10": sample.avg10,
+        "memory_psi_some_avg60": sample.avg60,
+        "memory_psi_some_avg300": sample.avg300,
+        "memory_psi_some_total": sample.total,
+        "memory_psi_age_s": 0.0,
+    }
 
 
 class Refusal(Exception):
@@ -424,6 +451,7 @@ class Host:
             "ops_slice_memory_bytes": ops_slice,
             "runner_slice_memory_bytes": self._memory_current(slice_cgroup(self.settings.runner_slice)) or 0,
             "sources_available": sources_available(),
+            **memory_pressure(),
         }
 
     def _memory_current(self, cgroup: str) -> int | None:
@@ -552,6 +580,32 @@ class Host:
             metas[item.removesuffix(".json")] = doc
         return metas
 
+    def _spec_mode(self, run: Path) -> str:
+        """Read the uploaded launch spec's dispatch mode for memory capping, defaulting conservatively to read-only."""
+        spec_path = run / "inputs" / "data" / "spec"
+        try:
+            fd = _open_regular(spec_path.parent, spec_path.name)
+        except (OSError, Refusal):
+            return "read-only"
+        try:
+            raw = os.read(fd, self.settings.put_quota_bytes + 1)
+        except OSError:
+            return "read-only"
+        finally:
+            os.close(fd)
+        if len(raw) > self.settings.put_quota_bytes:
+            return "read-only"
+        try:
+            doc = json_depth.loads(raw.decode("utf-8"), max_depth=8)
+        except (ValueError, RecursionError, UnicodeDecodeError):
+            return "read-only"
+        if isinstance(doc, dict) and doc.get("orchestrator"):
+            return "orchestrator"
+        mode = doc.get("mode") if isinstance(doc, dict) else None
+        if isinstance(mode, str) and mode in admission.WORKER_MEM_CAP_MODES:
+            return mode
+        return "read-only"
+
     def start(self, h: str, n: int, digest: str) -> dict[str, Any]:
         """Register and start launch ``n`` as one step under the host lock; a stop or release waits for it."""
         with self.locked():
@@ -559,7 +613,20 @@ class Host:
             launch = self.launch_dir(h, n)
             if _synced(launch):
                 raise Refusal("launch_exists")
-            placement._write_json(launch / "launch.json", {"launch_digest": digest}, root=self.root, exclusive=True)
+            try:
+                memory_limits = admission.worker_scope_memory_limits(self._spec_mode(run))
+            except (OSError, ValueError):
+                raise Refusal("worker_memory_cap_unverified") from None
+            placement._write_json(
+                launch / "launch.json",
+                {
+                    "launch_digest": digest,
+                    "memory_cap_bytes": memory_limits.memory_max_bytes,
+                    "memory_swap_max_bytes": memory_limits.memory_swap_max_bytes,
+                },
+                root=self.root,
+                exclusive=True,
+            )
             placement._mkdir_durable(launch / "out", self.root)
             python, settings = sys.executable, str(self.settings_path)
             if not SAFE_PATH.fullmatch(python):
@@ -571,6 +638,7 @@ class Host:
             done = self._systemd(
                 "systemd-run", "--collect", "--quiet", f"--unit={placement.unit_name(h, n)}",
                 f"--working-directory={run}", f"--property=TimeoutStopSec={self.settings.stop_timeout_s}",
+                *memory_limits.systemd_properties(),
                 f"--property=ExecStartPre={command('gate')}", f"--property=ExecStopPost={command('seal')}",
                 "--", python, "-I", "-m", _UNIT_SELF, "--settings", settings, "exec", h, str(n))
             gate = _read_doc(launch / "gate.json") if _synced(launch / "gate.json") else None
@@ -769,10 +837,25 @@ class Host:
                 files[name] = _fd_digest(fd)
             finally:
                 os.close(fd)
+        cgroup_path = gate.get("cgroup")
+        mem_stats: dict[str, int | None] = {
+            "oom_kill": None,
+            "memory_peak_bytes": None,
+            "memory_max_bytes": recorded.get("memory_cap_bytes")
+            if type(recorded.get("memory_cap_bytes")) is int
+            else None,
+        }
+        if isinstance(cgroup_path, str) and cgroup_path.startswith("/") and ".." not in cgroup_path.split("/"):
+            cg_dir = self.settings.cgroup_root / cgroup_path.lstrip("/")
+            live_stats = dispatch_isolation.read_cgroup_memory_stats(cg_dir)
+            mem_stats["oom_kill"] = live_stats["oom_kill"]
+            mem_stats["memory_peak_bytes"] = live_stats["memory_peak_bytes"]
+            if live_stats["memory_max_bytes"] is not None:
+                mem_stats["memory_max_bytes"] = live_stats["memory_max_bytes"]
         placement._write_json(launch / "seal", {
             "launch_digest": recorded.get("launch_digest"), "invocation_id": invocation,
             "service_result": os.environ.get("SERVICE_RESULT"), "exit_code": os.environ.get("EXIT_CODE"),
-            "exit_status": exit_status, "files": files,
+            "exit_status": exit_status, "files": files, "memory": mem_stats,
         }, root=self.root, exclusive=True)
         return 0
 
@@ -809,6 +892,21 @@ class Host:
             expected = placement.launch_digest(task_id, nonce, self.settings.server, n, placement.inputs_digest(blobs))
             if recorded.get("launch_digest") != expected:
                 raise Refusal("exec_input_digest_mismatch")
+            expected_cap = recorded.get("memory_cap_bytes")
+            expected_swap = recorded.get("memory_swap_max_bytes", 0)
+            if admission.is_managed_host() and type(expected_cap) is int and expected_cap > 0:
+                cg_rel = gate.get("cgroup")
+                cg_dir = (
+                    self.settings.cgroup_root / cg_rel.lstrip("/")
+                    if isinstance(cg_rel, str) and cg_rel.startswith("/") and ".." not in cg_rel.split("/")
+                    else None
+                )
+                if type(expected_swap) is not int or expected_swap < 0:
+                    raise Refusal("worker_memory_cap_unverified")
+                if dispatch_isolation.verify_cgroup_memory_cap(
+                    cg_dir, expected_max_bytes=expected_cap, expected_swap_max_bytes=expected_swap
+                ) is not None:
+                    raise Refusal("worker_memory_cap_unverified")
             origin = identity.get("origin_url")
             primary = self.settings.repositories.get(origin) if isinstance(origin, str) else None
             if primary is None:

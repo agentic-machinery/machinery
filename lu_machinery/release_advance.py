@@ -7,6 +7,10 @@ One invocation inspects the newest promoted release and performs at most one due
 - notify ``claude-cto`` once when both release PRs are merged ("ready to install") or when
   advancement stops on a blocking condition ("stopped").
 
+Every step first requires release provenance: the tag's commit is on ``main``'s first-parent history
+and equals the commit in the release notes, and the notes carry the asset digests. "Ready" also
+requires the adopted product ``uv.lock`` to pin that wheel.
+
 Every gate calls the existing machinery implementation rather than copying gate logic.
 Any ambiguity, moved head, rejected or unreadable review, red check, or queue ejection stops
 advancement for that release version and sends one message.
@@ -26,6 +30,8 @@ import secrets
 import stat
 import subprocess
 import sys
+import tempfile
+import tomllib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -33,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from lu_machinery import release_cut, state_paths
 from lu_machinery.common import json_depth, user_config
+from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import configured_state_root, primary_root, project_interpreter
 from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
 from lu_machinery.common.safe_unit_install import InstallError, open_unit_dir
@@ -117,7 +124,7 @@ class ReleaseInfo:
 @dataclass(frozen=True)
 class ReleaseDigests:
     version: str
-    commit_sha: str | None
+    commit_sha: str
     wheel_sha256: str
     sdist_sha256: str
     sums_sha256: str
@@ -174,6 +181,8 @@ class AdvancePorts(Protocol):
     def release_cut_busy(self) -> bool: ...
     def installed_version(self) -> str | None: ...
     def latest_release(self, machinery_repo: str) -> ReleaseInfo | None: ...
+    def release_tag_commit(self, tag: str) -> str: ...
+    def product_uv_lock(self) -> str: ...
     def list_prs(self, repository: str, branch: str) -> list[PullRequestInfo]: ...
     def queue_status(self, repository: str, pr_number: int, branch: str) -> QueueStatus: ...
     def review_tier(self, repository: str, pr_number: int) -> str: ...
@@ -404,10 +413,15 @@ def _release_state_entry(state: dict[str, Any], version: str) -> dict[str, Any]:
     return entry
 
 
-def extract_release_digests(release: ReleaseInfo) -> ReleaseDigests:
-    """Verify wheel, sdist, and SHA256SUMS digests from release assets and cross-check release notes."""
+def _wheel_name(version: str) -> str:
+    return f"lu_machinery-{version}-py3-none-any.whl"
+
+
+def extract_release_digests(release: ReleaseInfo, tag_commit: str) -> ReleaseDigests:
+    """Require the release notes to name the verified tag commit and the digests of the uploaded assets."""
+    step = "release_provenance"
     expected = {
-        "wheel": f"lu_machinery-{release.version}-py3-none-any.whl",
+        "wheel": _wheel_name(release.version),
         "sdist": f"lu_machinery-{release.version}.tar.gz",
         "sums": "SHA256SUMS",
     }
@@ -415,38 +429,74 @@ def extract_release_digests(release: ReleaseInfo) -> ReleaseDigests:
     for key, filename in expected.items():
         matches = [asset for asset in release.assets if asset.name == filename]
         if len(matches) != 1:
-            raise AdvanceStopError("ready_to_install", f"missing or duplicate release asset {filename}")
+            raise AdvanceStopError(step, f"missing or duplicate release asset {filename}")
         asset = matches[0]
         if asset.state != "uploaded":
-            raise AdvanceStopError("ready_to_install", f"release asset {filename} is not uploaded ({asset.state})")
+            raise AdvanceStopError(step, f"release asset {filename} is not uploaded ({asset.state})")
         if not asset.digest.startswith("sha256:"):
-            raise AdvanceStopError("ready_to_install", f"release asset {filename} lacks sha256 digest")
+            raise AdvanceStopError(step, f"release asset {filename} lacks sha256 digest")
         digest = asset.digest.removeprefix("sha256:").lower()
         if not _SHA64_RE.fullmatch(digest):
-            raise AdvanceStopError("ready_to_install", f"release asset {filename} has invalid sha256 digest")
+            raise AdvanceStopError(step, f"release asset {filename} has invalid sha256 digest")
         found[key] = digest
 
-    # Cross-check against ## Identity block in release notes when present.
     _, sep, identity_tail = ("\n" + release.body).rpartition("\n## Identity\n")
-    if sep:
-        noted = {name: digest for digest, name in _IDENTITY_LINE_RE.findall(identity_tail)}
-        for key in ("wheel", "sdist"):
-            filename = expected[key]
-            if filename in noted and noted[filename].lower() != found[key]:
-                raise AdvanceStopError(
-                    "ready_to_install",
-                    f"release notes digest for {filename} does not match uploaded asset digest",
-                )
+    if not sep:
+        raise AdvanceStopError(step, "release notes have no Identity section")
+    for key in ("wheel", "sdist"):
+        filename = expected[key]
+        noted = {digest for digest, name in _IDENTITY_LINE_RE.findall(identity_tail) if name == filename}
+        if not noted:
+            raise AdvanceStopError(step, f"release notes Identity section has no digest for {filename}")
+        if noted != {found[key]}:
+            raise AdvanceStopError(
+                step, f"release notes digest for {filename} does not match uploaded asset digest",
+            )
 
-    commit_match = _COMMIT_LINE_RE.search(release.body)
-    commit_sha = commit_match.group(1) if commit_match else None
+    noted_commits = _COMMIT_LINE_RE.findall(release.body)
+    if noted_commits != [tag_commit]:
+        raise AdvanceStopError(
+            step,
+            f"release notes must name tag {release.tag} commit {tag_commit} once, "
+            f"found {', '.join(noted_commits) or 'none'}",
+        )
     return ReleaseDigests(
         version=release.version,
-        commit_sha=commit_sha,
+        commit_sha=tag_commit,
         wheel_sha256=found["wheel"],
         sdist_sha256=found["sdist"],
         sums_sha256=found["sums"],
     )
+
+
+def verify_product_pin(lock_text: str, digests: ReleaseDigests, *, machinery_repo: str) -> None:
+    """Require the product's ``uv.lock`` to pin exactly the verified release wheel."""
+    step = "product_pin"
+    try:
+        packages = tomllib.loads(lock_text).get("package")
+    except tomllib.TOMLDecodeError as exc:
+        raise AdvanceStopError(step, f"product uv.lock is not valid TOML: {exc}") from None
+    pins = [
+        package for package in (packages if isinstance(packages, list) else [])
+        if isinstance(package, dict) and package.get("name") == "lu-machinery"
+    ]
+    if len(pins) != 1:
+        raise AdvanceStopError(step, f"product uv.lock has {len(pins)} lu-machinery entries, expected 1")
+    pin = pins[0]
+    if pin.get("version") != digests.version:
+        raise AdvanceStopError(
+            step, f"product uv.lock pins lu-machinery {pin.get('version')}, expected {digests.version}",
+        )
+    url = f"https://github.com/{machinery_repo}/releases/download/v{digests.version}/{_wheel_name(digests.version)}"
+    wheels = pin.get("wheels")
+    rows = [
+        (wheel.get("url"), wheel.get("hash")) if isinstance(wheel, dict) else (None, None)
+        for wheel in (wheels if isinstance(wheels, list) else [])
+    ]
+    if pin.get("source") != {"url": url} or [row[0] for row in rows] != [url]:
+        raise AdvanceStopError(step, f"product uv.lock does not pin the release wheel URL {url}")
+    if rows[0][1] != f"sha256:{digests.wheel_sha256}":
+        raise AdvanceStopError(step, f"product uv.lock wheel hash {rows[0][1]} does not match the release wheel")
 
 
 def _extract_x_agent_from_pr(pr: PullRequestInfo) -> str | None:
@@ -574,17 +624,15 @@ def _ready_message(
     machinery_repo: str,
     post_pr: int,
 ) -> str:
-    lines = [f"release-advance: ready to install lu-machinery {digests.version}"]
-    if digests.commit_sha:
-        lines.append(f"release commit: {digests.commit_sha}")
-    lines.extend([
+    return "\n".join([
+        f"release-advance: ready to install lu-machinery {digests.version}",
+        f"release commit: {digests.commit_sha}",
         f"wheel sha256: {digests.wheel_sha256}",
         f"sdist sha256: {digests.sdist_sha256}",
         f"sums sha256: {digests.sums_sha256}",
         f"adopt PR: {product_repo}#{adopt_pr} (merged)",
         f"post-release PR: {machinery_repo}#{post_pr} (merged)",
     ])
-    return "\n".join(lines)
 
 
 def _stopped_message(version: str, step: str, reason: str) -> str:
@@ -1086,6 +1134,9 @@ def advance_release(
                 )
 
         try:
+            # Release provenance: no review, enqueue or ready message for an unproven tag.
+            digests = extract_release_digests(release, ports.release_tag_commit(release.tag))
+
             # Stage 1: product adoption PR. Follow-up never starts before adoption is merged.
             adopt_branch = f"release/lu-machinery-{version}"
             adopt_title = f"chore(deps): adopt lu-machinery {version}"
@@ -1156,8 +1207,8 @@ def advance_release(
             if post_result is not None:
                 return post_result
 
-            # Stage 3: both adopt and post-release PRs are MERGED -> send one ready-to-install message.
-            digests = extract_release_digests(release)
+            # Stage 3: both PRs are MERGED and product main pins the wheel -> send one ready-to-install message.
+            verify_product_pin(ports.product_uv_lock(), digests, machinery_repo=ports.machinery_repo)
             body = _ready_message(
                 digests,
                 product_repo=ports.product_repo,
@@ -1201,8 +1252,10 @@ class LiveAdvancePorts:
         runtime_python: Path,
         task_root: Path,
         alert: bool = True,
+        machinery_remote: str | None = None,
     ) -> None:
         self.machinery_repo = machinery_repo
+        self.machinery_remote = machinery_remote or f"https://github.com/{machinery_repo}.git"
         self.product_repo = product_repo
         self.machinery_checkout = machinery_checkout
         self.primary = primary
@@ -1305,6 +1358,56 @@ class LiveAdvancePorts:
             body=str(data.get("body") or ""),
             assets=tuple(assets),
         )
+
+    def release_tag_commit(self, tag: str) -> str:
+        """Return the commit ``tag`` peels to, only if it was itself a ``main`` head (first-parent history)."""
+        step = "release_provenance"
+        env = {**sanitized_git_env(strip_config_injection=True), "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"}
+        tag_ref = f"refs/tags/{tag}"
+        with tempfile.TemporaryDirectory(prefix="lu-release-tag-") as scratch:
+
+            def git(*args: str, timeout: int = 60) -> subprocess.CompletedProcess[str]:
+                return self._run(["git", "-C", scratch, *args], env=env, timeout=timeout)
+
+            init = git("init", "--quiet", "--bare", "--template=", ".")
+            if init.returncode != 0:
+                raise AdvanceProbeError(f"cannot create a scratch repository: {_single_line(init.stderr)}")
+            # Commits only (tree:0). Background maintenance would race with the scratch cleanup.
+            fetched = git(
+                "fetch", "--quiet", "--no-tags", "--no-auto-maintenance", "--filter=tree:0", "--",
+                self.machinery_remote, "+refs/heads/main:refs/heads/main", f"+{tag_ref}:{tag_ref}",
+                timeout=300,
+            )
+            if fetched.returncode != 0:
+                detail = _single_line(fetched.stderr)
+                if "couldn't find remote ref" in fetched.stderr:
+                    raise AdvanceStopError(step, f"main or release tag {tag} is missing: {detail}")
+                raise AdvanceProbeError(f"cannot fetch main and release tag {tag}: {detail}")
+            peeled = git("rev-parse", "--verify", "--quiet", f"{tag_ref}^{{commit}}")
+            commit = peeled.stdout.strip()
+            if peeled.returncode != 0 or not _SHA40_RE.fullmatch(commit):
+                raise AdvanceStopError(step, f"release tag {tag} does not name a commit")
+            history = git("rev-list", "--first-parent", "refs/heads/main")
+            if history.returncode != 0:
+                raise AdvanceProbeError(f"cannot read main history: {_single_line(history.stderr)}")
+        if commit not in history.stdout.split():
+            raise AdvanceStopError(step, f"release tag {tag} commit {commit} is not on main's first-parent history")
+        return commit
+
+    def product_uv_lock(self) -> str:
+        proc = self._run(
+            [
+                "gh", "api", "--method", "GET", f"repos/{self.product_repo}/contents/uv.lock?ref=main",
+                "-H", "Accept: application/vnd.github.raw",
+            ],
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            detail = _single_line(proc.stderr)
+            if "(HTTP 404)" in proc.stderr:
+                raise AdvanceStopError("product_pin", f"{self.product_repo} main has no readable uv.lock: {detail}")
+            raise AdvanceProbeError(f"cannot read uv.lock from {self.product_repo} main: {detail}")
+        return proc.stdout
 
     def list_prs(self, repository: str, branch: str) -> list[PullRequestInfo]:
         proc = self._run(

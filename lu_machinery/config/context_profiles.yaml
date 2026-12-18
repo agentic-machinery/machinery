@@ -59,6 +59,9 @@ profiles:
     # Advisory checkpoints ahead of the current native trigger, including
     # headroom. Keep operator_restart for the prepared-handoff PreCompact guard.
     rollover_warning_percentages: [25.0, 30.0, 35.0]
+    # Provisional post-compaction base warning threshold (tracker C-12100).
+    # Warn once when the first post-compaction request base exceeds this line.
+    post_compact_base_warning_tokens: 150000
     compact_count_backstop: 0
     rollover_mode: operator_restart
     coordinator_handoff_tokens: 200000

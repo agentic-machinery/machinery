@@ -1154,6 +1154,7 @@ def _validate_launcher_stream_aliases(data: Any, file_path: Path) -> None:
 
 
 _RESERVE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}:(?:read-only|orchestrator|workspace-write|danger)$")
+_WORKER_MEM_CAP_MODES = frozenset({"read-only", "workspace-write", "danger", "orchestrator"})
 _ADMISSION_KEYS = frozenset({
     "max_live_write_workers",
     "write_scaler",
@@ -1166,9 +1167,12 @@ _ADMISSION_KEYS = frozenset({
     "max_load_per_cpu",
     "worker_mem_reserve_gib",
     "worker_mem_reserve_matrix_gib",
+    "worker_mem_cap_gib",
     "class_peaks",
+    "memory_psi",
     "decay",
     "test_slot_mem_gib",
+    "pool_burst_margin_gib",
     "write_admission_headroom_gib",
     "max_test_slot_queue",
     "disk",
@@ -1237,23 +1241,75 @@ def _validate_admission_limits(data: Any, file_path: Path) -> None:
                 f"key {key!r} must match '<provider>:<mode>'",
             )
         _require_number(val, file_path, f"admission.worker_mem_reserve_matrix_gib.{key}", min_val=0.0)
+    worker_caps = _require_dict(adm["worker_mem_cap_gib"], file_path, "admission.worker_mem_cap_gib")
+    _check_keys(
+        worker_caps,
+        file_path,
+        "admission.worker_mem_cap_gib",
+        required=_WORKER_MEM_CAP_MODES,
+        allowed=_WORKER_MEM_CAP_MODES,
+    )
+    for mode_name in sorted(_WORKER_MEM_CAP_MODES):
+        _require_number(
+            worker_caps[mode_name],
+            file_path,
+            f"admission.worker_mem_cap_gib.{mode_name}",
+            exclusive_min=0.0,
+            max_val=1024.0,
+        )
     class_peaks = _require_dict(adm["class_peaks"], file_path, "admission.class_peaks")
     _check_keys(
         class_peaks,
         file_path,
         "admission.class_peaks",
-        required=frozenset({"percentile", "window_days", "min_samples"}),
-        allowed=frozenset({"percentile", "window_days", "min_samples"}),
+        required=frozenset({"worker_class_peak_percentile", "test_slot_peak_percentile", "window_days", "min_samples"}),
+        allowed=frozenset({"worker_class_peak_percentile", "test_slot_peak_percentile", "window_days", "min_samples"}),
     )
     _require_number(
-        class_peaks["percentile"],
+        class_peaks["worker_class_peak_percentile"],
         file_path,
-        "admission.class_peaks.percentile",
+        "admission.class_peaks.worker_class_peak_percentile",
+        exclusive_min=0.0,
+        max_val=100.0,
+    )
+    _require_number(
+        class_peaks["test_slot_peak_percentile"],
+        file_path,
+        "admission.class_peaks.test_slot_peak_percentile",
         exclusive_min=0.0,
         max_val=100.0,
     )
     _require_int(class_peaks["window_days"], file_path, "admission.class_peaks.window_days", min_val=1)
     _require_int(class_peaks["min_samples"], file_path, "admission.class_peaks.min_samples", min_val=1)
+    memory_psi = _require_dict(adm["memory_psi"], file_path, "admission.memory_psi")
+    _check_keys(
+        memory_psi,
+        file_path,
+        "admission.memory_psi",
+        required=frozenset({"max_avg10", "max_avg60", "max_sample_age_s"}),
+        allowed=frozenset({"max_avg10", "max_avg60", "max_sample_age_s"}),
+    )
+    _require_number(
+        memory_psi["max_avg10"],
+        file_path,
+        "admission.memory_psi.max_avg10",
+        min_val=0.0,
+        max_val=100.0,
+    )
+    _require_number(
+        memory_psi["max_avg60"],
+        file_path,
+        "admission.memory_psi.max_avg60",
+        min_val=0.0,
+        max_val=100.0,
+    )
+    _require_number(
+        memory_psi["max_sample_age_s"],
+        file_path,
+        "admission.memory_psi.max_sample_age_s",
+        exclusive_min=0.0,
+        max_val=60.0,
+    )
     decay = _require_dict(adm["decay"], file_path, "admission.decay")
     _check_keys(
         decay,
@@ -1267,6 +1323,7 @@ def _validate_admission_limits(data: Any, file_path: Path) -> None:
     _require_number(decay["margin"], file_path, "admission.decay.margin", min_val=1.0)
     _require_number(decay["floor_gib"], file_path, "admission.decay.floor_gib", min_val=0.0)
     _require_number(adm["test_slot_mem_gib"], file_path, "admission.test_slot_mem_gib", min_val=0.0)
+    _require_number(adm["pool_burst_margin_gib"], file_path, "admission.pool_burst_margin_gib", min_val=0.0)
     _require_number(adm["write_admission_headroom_gib"], file_path, "admission.write_admission_headroom_gib", min_val=0.0)
     _require_int(adm["max_test_slot_queue"], file_path, "admission.max_test_slot_queue", min_val=0)
     disk = _require_dict(adm["disk"], file_path, "admission.disk")

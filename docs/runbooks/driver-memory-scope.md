@@ -403,6 +403,53 @@ status. If the launcher dies, renewal stops when its owner is gone and the
 existing TTL/expiry path recovers the lease; no early reclaim is introduced.
 An interactive session has no lease; its exit status is the provider's.
 
+### Per-worker cgroup memory caps (#2960)
+
+Every dispatched worker unit (main transient scopes in `lu-dispatch.slice` and
+peer transient services launched by `hands_serve.py`) carries its own kernel
+cgroup v2 memory cap configured in `lu_machinery/config/admission_limits.json`
+under `admission.worker_mem_cap_gib` (exposed as `DISPATCH_WORKER_MEM_CAP_GIB`
+in `lu_machinery/config.py` and resolved in `lu_machinery/dispatcher/admission.py`):
+
+| Dispatch mode | Default `MemoryHigh` / `MemoryMax` | `MemorySwapMax` | `OOMPolicy` |
+| --- | --- | --- | --- |
+| `read-only` | 8 GiB / 8 GiB | 0 | `continue` |
+| `workspace-write`, `danger` | 10 GiB / 10 GiB | 0 | `continue` |
+| `orchestrator` | 8 GiB / 8 GiB | 0 | `continue` |
+
+- `MemoryHigh` is set equal to `MemoryMax` on purpose so a runaway worker or
+  test is cleanly OOM-killed inside its own cgroup rather than silently
+  throttled into system-wide PSI stalls.
+- Overrides are read from runtime `admission_limits.json`, the deployment env
+  file, or `DISPATCH_WORKER_MEM_CAP_GIB` (JSON mapping mode to GiB) and
+  per-mode `DISPATCH_WORKER_MEM_CAP_<MODE>_GIB` variables. Schema and env
+  validation refuse zero, negative, non-finite, or disabled caps; byte limits
+  are aligned to the host memory page size.
+- On managed hosts (where the host binding exists), uncapped plain `Popen`
+  fallback is refused for every dispatch mode with `worker_memory_cap_unverified`
+  (standalone checkouts and CI retain plain fallback when no user manager is
+  available).
+- Before starting any provider process, the supervisor reads back its own
+  cgroup `memory.max` and `memory.swap.max`; any mismatch or unreadable cgroup
+  refuses the launch with typed `worker_memory_cap_unverified` before provider
+  execution.
+- Immediately after spawning the provider child, the supervisor raises the
+  child's `oom_score_adj` (+300, clamped to 1000, best-effort non-fatal) so
+  the kernel selects the provider or runaway test child rather than the
+  supervisor when the worker cap is hit.
+- At settlement, the supervisor (and peer `ExecStopPost` seal) reads cgroup
+  `memory.events` (`oom_kill`) and `memory.peak`:
+  - If `oom_kill` increased and the provider failed (`failed`, `crashed`, or
+    `no_deliverable`), the task settles `failed` with `kill_reason:
+    worker_memory_cap_oom`, structured `worker_memory_oom` (`oom_kill_count`,
+    `cap_bytes`, `peak_bytes`), and error `worker_memory_cap_oom: ...`.
+  - If `oom_kill` increased while the provider succeeded (for example, a test
+    child hit the cap and the provider recovered), the task preserves `status:
+    done` and records `worker_memory_warning` alongside `worker_memory_oom`.
+  - Peer settlement seals carry `"memory": {"oom_kill", "memory_peak_bytes",
+    "memory_max_bytes"}`; older peer seals without `"memory"` remain backward
+    compatible and import with `"unknown"` memory evidence.
+
 Plain dispatch fallback inside a driver or interactive scope is refused with
 `fallback-refused: inside-driver-scope`. No harness has a validated bounded
 fallback exemption. Missing caller cgroup evidence also refuses fallback.

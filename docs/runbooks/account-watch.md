@@ -30,3 +30,19 @@ automatic starts on the next timer tick with no restart.
 - Stops on `owner_reserve_pct`, `cto_reserve_pct`, `conserve: true`, stale/unknown/corrupt state,
   5h session >=85%, and the 1% floor. Paid credits stay refused unless `credit_auto_drain` sets
   `enabled: true`, `daily_usd_cap > 0`, and `owner_approval_ref`.
+
+## Burn alerts
+
+Both go only to `claude-cto` and name up to five tasks with the largest share of the pool's measured tokens in
+the last hour. A private task appears as "private task". The numbers come from `measured_burn` in the pool's
+routing-budget row, the same ones the Subscriptions page shows. A stale or unknown reading raises no alert.
+The routing budget gives task names and lanes only to the trusted loopback; other callers, a phone included, see the
+role, model and share.
+
+| Alert | Fires when | Repeats |
+| --- | --- | --- |
+| Overspend | The last hour burned at least 2 pp/h and at least 1.5 times what the pool can sustain to its refill | Once per pool per UTC day while it lasts |
+| Waste | The last hour burned nothing, no task is running on the pool, no limit above holds it, and using the rest before the refill needs at least 1 pp/h | Once per pool per refill; the 48h warning replaces it when both apply |
+
+pp/h is percentage points of the weekly allowance per hour. The thresholds are constants in
+`lu_machinery/fleet/account_watch.py`.

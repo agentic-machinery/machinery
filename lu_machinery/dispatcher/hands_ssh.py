@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import ipaddress
 import json
+import math
 import os
 import re
 import selectors
@@ -52,10 +53,20 @@ _SSH_FAILED = 255  # ssh(1): "exits with 255 if an error occurred"
 # so a later failure may follow a request the server ran. Text that could carry it before authentication (an sshd
 # banner) can only make an unreachable peer read as a lost reply, the cautious direction.
 _AUTHENTICATED = b"Authenticated to "
-# The ``hello`` mapping of the C3 placement contract (card #2279): main compares protocol and wheel with its
-# configuration and deducts the runner reservation from these figures.
-HELLO_FIELDS = ("protocol_version", "wheel_sha256", "boot_id", "available_memory_bytes", "available_cpu",
-                "ops_slice_memory_bytes", "runner_slice_memory_bytes", "sources_available")
+# The ``hello`` mapping of the C3 placement contract (card #2279, #2960): main compares protocol and wheel with its
+# configuration, deducts the runner reservation, and checks peer kernel memory PSI before placement.
+_PRESSURE_HELLO_FIELDS = (
+    "memory_psi_some_avg10",
+    "memory_psi_some_avg60",
+    "memory_psi_some_avg300",
+    "memory_psi_some_total",
+    "memory_psi_age_s",
+)
+HELLO_FIELDS = (
+    "protocol_version", "wheel_sha256", "boot_id", "available_memory_bytes", "available_cpu",
+    "ops_slice_memory_bytes", "runner_slice_memory_bytes", "sources_available",
+    *_PRESSURE_HELLO_FIELDS,
+)
 
 
 def _network(cidr: object) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
@@ -181,8 +192,9 @@ class SshHands:
         reply, _ = self._call("hello")
         if reply.get("server") != self.server:
             raise PlacementError("placement_hello_mismatch", "server")
-        # Older peers omit this capability. An explicit null is a malformed claim.
-        reply = {"sources_available": False, **reply}
+        # Older peers omit sources_available and memory PSI pressure fields.
+        # An explicit null for sources_available is malformed; null pressure fields mean unknown PSI on the peer.
+        reply = {"sources_available": False, **dict.fromkeys(_PRESSURE_HELLO_FIELDS), **reply}
         hello: dict[str, Any] = {name: reply.get(name) for name in HELLO_FIELDS}
         counts = [hello[name] for name in ("protocol_version", "available_memory_bytes", "ops_slice_memory_bytes",
                                            "runner_slice_memory_bytes")]
@@ -194,6 +206,20 @@ class SshHands:
                 or not isinstance(hello["boot_id"], str) or not _BOOT_ID.fullmatch(hello["boot_id"])
                 or type(cpu) not in (int, float) or not 0 <= cpu < float("inf")):
             raise PlacementError("placement_hello_invalid")
+        for avg_field in ("memory_psi_some_avg10", "memory_psi_some_avg60", "memory_psi_some_avg300"):
+            val = hello[avg_field]
+            if val is not None:
+                if type(val) not in (int, float) or not math.isfinite(val) or not 0.0 <= val <= 100.0:
+                    raise PlacementError("placement_hello_invalid")
+                hello[avg_field] = float(val)
+        total_val = hello["memory_psi_some_total"]
+        if total_val is not None and (type(total_val) is not int or total_val < 0):
+            raise PlacementError("placement_hello_invalid")
+        age_val = hello["memory_psi_age_s"]
+        if age_val is not None:
+            if type(age_val) not in (int, float) or not math.isfinite(age_val) or age_val < 0.0:
+                raise PlacementError("placement_hello_invalid")
+            hello["memory_psi_age_s"] = float(age_val)
         hello["available_cpu"] = float(cpu)
         return hello
 

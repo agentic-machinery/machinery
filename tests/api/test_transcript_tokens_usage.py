@@ -19,6 +19,8 @@ import pytest
 from lu_machinery.api.telemetry import response as telemetry_response
 from lu_machinery.api.telemetry import transcript_tokens
 from lu_machinery.api.telemetry.transcript_tokens import (
+    CompactionEvent,
+    parse_claude_compactions,
     parse_transcript_tokens,
     read_context_occupancy,
     usage_input_tokens,
@@ -265,3 +267,117 @@ def test_a_codex_session_reports_context_through_monitor_telemetry(tmp_path: Pat
     absent = telemetry_response.build_telemetry_payload("no-such-session", force=True)
     assert absent is not None
     assert (absent["ctx"], absent["reason"]) == (None, "session-transcript-not-found")
+
+
+def test_parse_claude_compactions_captures_pre_tokens_and_first_post_compact_base_with_cache_creation(
+    tmp_path: Path,
+) -> None:
+    """Defect class: post-compaction base drops cache_creation tokens, uses postTokens, or picks a later/sidechain turn."""
+    transcript = _stream(
+        tmp_path / "compacted.jsonl",
+        _claude(350_000, session="s1"),
+        {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "sessionId": "s1",
+            "timestamp": _at(30),
+            "compactMetadata": {"trigger": "auto", "preTokens": 367_084, "postTokens": 46_688},
+        },
+        # Sidechain, subagent, foreign-session, and zero-usage synthetic messages must be ignored.
+        _claude(90_000, session="s1", isSidechain=True),
+        _claude(95_000, session="s1", parent_tool_use_id="toolu_sub"),
+        _claude(99_000, session="other-session"),
+        {"type": "assistant", "sessionId": "s1", "parent_tool_use_id": None, "message": {"usage": {"input_tokens": 0}}},
+        {
+            "type": "assistant",
+            "sessionId": "s1",
+            "parent_tool_use_id": None,
+            "timestamp": _at(20),
+            "message": {
+                "usage": {
+                    "input_tokens": 1_200,
+                    "cache_creation_input_tokens": 98_673,
+                    "cache_read_input_tokens": 20_000,
+                    "output_tokens": 800,
+                }
+            },
+        },
+        # Subsequent turn after compaction must not overwrite the first post-compaction base size.
+        _claude(155_000, age_s=10, session="s1"),
+    )
+
+    summary = parse_claude_compactions(transcript, session_id="s1")
+    assert summary is not None
+    assert summary.compaction_count == 1
+    assert summary.last_pre_tokens == 367_084
+    assert summary.last_post_tokens == 46_688
+    assert summary.last_post_compact_base_tokens == 119_873
+    assert summary.history == (
+        CompactionEvent(
+            pre_tokens=367_084,
+            post_tokens=46_688,
+            post_compact_base_tokens=119_873,
+            trigger="auto",
+            timestamp=_at(30),
+        ),
+    )
+
+    telemetry = parse_transcript_tokens(transcript)
+    assert telemetry is not None
+    assert telemetry.tokens == 155_000
+    assert telemetry.compaction_count == 1
+    assert telemetry.last_compact_pre_tokens == 367_084
+    assert telemetry.last_compact_post_tokens == 46_688
+    assert telemetry.last_post_compact_base_tokens == 119_873
+
+
+def test_parse_claude_compactions_keeps_missing_post_request_and_metadata_explicit_null(
+    tmp_path: Path,
+) -> None:
+    """Defect class: absent post-compaction request or malformed compactMetadata fabricates a numeric base or count."""
+    pending = _stream(
+        tmp_path / "pending.jsonl",
+        _claude(340_000, session="s1"),
+        {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "sessionId": "s1",
+            "timestamp": _at(20),
+            "compactMetadata": {"trigger": "auto", "preTokens": 367_084, "postTokens": 46_688},
+        },
+    )
+    pending_summary = parse_claude_compactions(pending, session_id="s1")
+    assert pending_summary is not None
+    assert pending_summary.compaction_count == 1
+    assert pending_summary.last_pre_tokens == 367_084
+    assert pending_summary.last_post_tokens == 46_688
+    assert pending_summary.last_post_compact_base_tokens is None
+
+    multi = _stream(
+        tmp_path / "multi.jsonl",
+        {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "sessionId": "s1",
+            "timestamp": _at(40),
+            "compactMetadata": {"trigger": "auto", "preTokens": 367_084, "postTokens": 46_688},
+        },
+        _claude(119_873, age_s=35, session="s1"),
+        {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "sessionId": "s1",
+            "timestamp": _at(10),
+            "compactMetadata": None,
+        },
+    )
+    multi_summary = parse_claude_compactions(multi, session_id="s1")
+    assert multi_summary is not None
+    assert multi_summary.compaction_count == 2
+    assert multi_summary.history[0].post_compact_base_tokens == 119_873
+    assert multi_summary.history[1].pre_tokens is None
+    assert multi_summary.history[1].post_tokens is None
+    assert multi_summary.history[1].post_compact_base_tokens is None
+    assert multi_summary.last_post_compact_base_tokens is None
+
+    assert parse_claude_compactions(tmp_path / "missing.jsonl") is None

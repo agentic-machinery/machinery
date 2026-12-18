@@ -10,7 +10,7 @@
 </head>
 <body>
 <a class="skip" href="#main">Skip to main content</a>
-<header>
+<header class="machinery-topbar" data-machinery-topbar>
   <div class="header-top">
     <div class="title">
       <h1>AI Accounts</h1>
@@ -19,11 +19,15 @@
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
       <div id="theme-toggle"></div>
-      <button type="button" class="retry" id="refresh-accounts">Refresh</button>
+      <div class="refresh">
+        <span class="muted" id="last-refresh">Loading…</span>
+        <button type="button" class="retry" id="refresh-accounts">Refresh</button>
+      </div>
     </div>
   </div>
   <div class="header-nav">
     <nav class="pages" id="machinery-nav" aria-label="Pages">__MACHINERY_NAV__</nav>
+    <div class="chips" id="chips"></div>
   </div>
 </header>
 <main id="main" tabindex="-1">
@@ -42,8 +46,9 @@
 </main>
 <script>
 "use strict";
-const {RETRY_LIMIT, escapeHtml, fetchJson, plainAge, table, td, text, utc} = Machinery;
+const {RETRY_LIMIT, clockUtc, escapeHtml, fetchJson, plainAge, table, td, text, utc} = Machinery;
 const refresh = document.getElementById("refresh-accounts");
+const lastRefresh = document.getElementById("last-refresh");
 const status = document.getElementById("accounts-status");
 const credits = document.getElementById("credits");
 const creditsStatus = document.getElementById("credits-status");
@@ -110,6 +115,7 @@ async function load(attempt = 0) {
   try {
     const reading = await fetchJson("/api/ai-accounts/v1");
     render(reading.data, reading.receivedAt ?? Date.now());
+    if (lastRefresh) lastRefresh.textContent = `Updated ${clockUtc()}`;
     status.textContent = "AI accounts refreshed.";
   } catch (error) {
     if (error?.message === "/api/ai-accounts/v1: HTTP 503" && attempt < RETRY_LIMIT) {
@@ -120,6 +126,7 @@ async function load(attempt = 0) {
     credits.textContent = "Could not load credit figures. Retry with Refresh.";
     creditsStatus.hidden = true;
     usagePanel.hidden = true;
+    if (lastRefresh) lastRefresh.textContent = `Couldn't refresh, ${clockUtc()}`;
     status.textContent = "Could not load AI accounts.";
   } finally {
     refresh.disabled = false;

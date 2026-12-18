@@ -443,3 +443,42 @@ def test_registry_rejects_an_unusable_coordinator_boundary(tmp_path: Path, profi
     profiles[profile_id]["coordinator_handoff_tokens"] = value
     with pytest.raises(ContextProfileError, match="coordinator_handoff_tokens"):
         load_registry(_write_registry(tmp_path, profiles))
+
+
+def test_registry_accepts_optional_null_or_positive_post_compact_thresholds(
+    tmp_path: Path,
+) -> None:
+    """Defect class: profile validator rejects optional null or tuned positive post-compact thresholds."""
+    profiles = load_registry(CONFIG_PATH)["profiles"]
+    profiles["native_claude"]["post_compact_base_warning_tokens"] = 180_000
+    profiles["native_claude"]["compact_count_backstop"] = None
+    loaded = load_registry(_write_registry(tmp_path, profiles))["profiles"]["native_claude"]
+    assert loaded["post_compact_base_warning_tokens"] == 180_000
+    assert loaded["compact_count_backstop"] is None
+
+    profiles["native_claude"]["post_compact_base_warning_tokens"] = None
+    profiles["native_claude"]["compact_count_backstop"] = 3
+    loaded_alt = load_registry(_write_registry(tmp_path, profiles))["profiles"]["native_claude"]
+    assert loaded_alt["post_compact_base_warning_tokens"] is None
+    assert loaded_alt["compact_count_backstop"] == 3
+
+
+@pytest.mark.parametrize(
+    ("profile_id", "value"),
+    [
+        ("native_claude", 0),
+        ("native_claude", -1),
+        ("native_claude", True),
+        ("native_claude", "150000"),
+        ("native_claude", 1_000_000),
+        ("fallback", 150_000),
+    ],
+)
+def test_registry_rejects_invalid_post_compact_base_warning_tokens(
+    tmp_path: Path, profile_id: str, value: object
+) -> None:
+    """Defect class: an invalid or out-of-window post_compact_base_warning_tokens silently loads into the registry."""
+    profiles = load_registry(CONFIG_PATH)["profiles"]
+    profiles[profile_id]["post_compact_base_warning_tokens"] = value
+    with pytest.raises(ContextProfileError, match="post_compact_base_warning_tokens"):
+        load_registry(_write_registry(tmp_path, profiles))

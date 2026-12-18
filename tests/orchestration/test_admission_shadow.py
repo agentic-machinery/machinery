@@ -8,10 +8,10 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from tests.helpers.product_tree import configured_roots as configured_roots
 from lu_machinery.orchestration import admission_shadow as shadow
 from lu_machinery.orchestration import dispatch_admission as adm
 from lu_machinery.orchestration.pool_headroom import PoolCheck, SliceMemory
+from tests.helpers.product_tree import configured_roots as configured_roots
 
 NOW = datetime(2026, 10, 20, tzinfo=UTC)
 # The fake pools below are byte-sized; the read-only headroom (GiB) is not what these PSI tests pin.
@@ -368,3 +368,49 @@ def test_observer_exceptions_are_unknown_and_preserve_admission(host, tmp_path, 
             assert early.psi_shadow["psi"]["decision"] == "unknown"
     else:
         assert adm.precheck("danger", thresholds=LIMITS) is None
+
+
+def test_journal_records_refusal_reason_mode_and_psi_total_delta_for_readers_writers_and_placed(
+    tmp_path, monkeypatch
+):
+    """Defect class: admission journal drops mode, refusal reason, or PSI total delta for readers or placed runs (#2960)."""
+    import time
+
+    journal = tmp_path / "shadow"
+    monkeypatch.setenv(shadow.DIRECTORY_ENV, str(journal))
+    probe = adm.HostProbe(12 * 1024**3, 0, 8, True)
+    monkeypatch.setattr(adm, "probe_host", lambda: probe)
+    monkeypatch.setattr(adm, "probe_disk", lambda: adm.DiskProbe(used_bytes=10, free_bytes=90))
+    monkeypatch.setattr(adm, "probe_pool", lambda _: PoolCheck(0, SliceMemory(100, 0, 1000, 2000)))
+    monkeypatch.setattr(adm, "probe_test_slots", lambda: adm.SlotQueueProbe(0, 4))
+    monkeypatch.setattr(shadow, "read_pressure", lambda _: pressure(0, 0))
+
+    samples = iter([
+        adm.MemoryPressureSample(avg10=1.0, avg60=1.0, avg300=0.0, total=1000, sampled_at=time.monotonic()),
+        adm.MemoryPressureSample(avg10=25.0, avg60=10.0, avg300=0.0, total=3500, sampled_at=time.monotonic()),
+        adm.MemoryPressureSample(avg10=2.0, avg60=1.0, avg300=0.0, total=4100, sampled_at=time.monotonic()),
+        adm.MemoryPressureSample(avg10=0.0, avg60=0.0, avg300=0.0, total=200, sampled_at=time.monotonic()),
+    ])
+    monkeypatch.setattr(adm, "probe_memory_pressure", lambda: next(samples))
+    tasks = tmp_path / "tasks"
+
+    ro_admit = adm.evaluate("read-only", tasks, thresholds=LIMITS)
+    assert ro_admit.admitted is True
+    ro_refuse = adm.evaluate("read-only", tasks, thresholds=LIMITS)
+    assert ro_refuse.admitted is False and ro_refuse.memory_pressure_reason == adm.MEMORY_PRESSURE_HIGH
+    placed_admit = adm.evaluate("workspace-write", tasks, thresholds=LIMITS, placed=True)
+    assert placed_admit.admitted is True
+    orch_admit = adm.evaluate("workspace-write", tasks, thresholds=LIMITS, orchestrator=True)
+    assert orch_admit.admitted is True
+
+    day_file = next(journal.glob("*.jsonl"))
+    rows = [json.loads(line) for line in day_file.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 4
+    assert [(r["mode"], r["placed"], r["refusal_reason"], r["memory_psi_total"], r["memory_psi_total_delta"]) for r in rows] == [
+        ("read-only", False, None, 1000, None),
+        ("read-only", False, "memory_pressure_high", 3500, 2500),
+        ("workspace-write", True, None, 4100, 600),
+        ("orchestrator", False, None, 200, None),
+    ]
+    report = shadow.compare_day(journal, day_file.stem)
+    assert report["samples"] == 4 and report["invalid_rows"] == 0

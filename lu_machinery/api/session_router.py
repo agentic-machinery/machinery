@@ -26,10 +26,16 @@ import hashlib
 import os
 import re
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
+
+from lu_machinery.lib.session_record import (
+    SessionRecordError,
+    read_record,
+    validate_session_id,
+)
 
 from .monitor_context import MonitorContext, get_ctx
 from .rules_router import _matches_etag  # shared ETag parser
@@ -39,6 +45,7 @@ from .telemetry.response import (
     session_id_from_request,
     telemetry_footer_enabled,
 )
+from .telemetry.transcript_tokens import session_compaction_telemetry
 
 router = APIRouter(tags=["session"])
 
@@ -226,6 +233,82 @@ def _assemble_session(
     return markdown, sections, digest
 
 
+def _empty_compaction_view(status: str, *, session_id: str | None = None) -> dict[str, Any]:
+    return {
+        "session_id": session_id,
+        "status": status,
+        "compaction_count": None,
+        "last_compact_pre_tokens": None,
+        "last_compact_post_tokens": None,
+        "last_post_compact_base_tokens": None,
+        "compaction_history": [],
+        "post_compact_base_warning_tokens": None,
+        "compact_count_backstop": None,
+    }
+
+
+def _session_compaction_view(session_id: str | None, ctx: MonitorContext) -> dict[str, Any]:
+    """Return Claude compaction telemetry for ``session_id`` with explicit nulls when unknown."""
+    if not session_id:
+        return _empty_compaction_view("no-session-param")
+    if not validate_session_id(session_id):
+        return _empty_compaction_view("invalid-session-id")
+    try:
+        record = read_record(session_id, state_root=ctx.roots.state_root)
+        summary = session_compaction_telemetry(
+            ctx.roots.project_root,
+            session_id,
+            state_root=ctx.roots.state_root,
+        )
+    except SessionRecordError:
+        return _empty_compaction_view("session-record-error")
+
+    base_warning = record.get("post_compact_base_warning_tokens") if record else None
+    count_backstop = record.get("compact_count_backstop") if record else None
+
+    if summary is not None:
+        status = (
+            "awaiting-post-compact-request"
+            if summary.compaction_count > 0 and summary.last_post_compact_base_tokens is None
+            else "ok"
+        )
+        return {
+            "session_id": session_id,
+            "status": status,
+            **summary.to_dict(),
+            "post_compact_base_warning_tokens": base_warning,
+            "compact_count_backstop": count_backstop,
+        }
+
+    if record is not None and (
+        record.get("compaction_count") is not None or record.get("compaction_history")
+    ):
+        count = record.get("compaction_count")
+        last_base = record.get("last_post_compact_base_tokens")
+        status = (
+            "awaiting-post-compact-request"
+            if isinstance(count, int) and count > 0 and last_base is None
+            else "ok"
+        )
+        return {
+            "session_id": session_id,
+            "status": status,
+            "compaction_count": count,
+            "last_compact_pre_tokens": record.get("last_compact_pre_tokens"),
+            "last_compact_post_tokens": record.get("last_compact_post_tokens"),
+            "last_post_compact_base_tokens": last_base,
+            "compaction_history": list(record.get("compaction_history") or []),
+            "post_compact_base_warning_tokens": base_warning,
+            "compact_count_backstop": count_backstop,
+        }
+
+    return {
+        **_empty_compaction_view("unavailable", session_id=session_id),
+        "post_compact_base_warning_tokens": base_warning,
+        "compact_count_backstop": count_backstop,
+    }
+
+
 @router.get("/current")
 def session_current(
     request: Request,
@@ -248,25 +331,42 @@ def session_current(
     markdown, sections, digest = _assemble_session(agent, ctx.roots.project_root)
     etag = f'"{digest}"'
     session_id = session_id_from_request(request)
+    dynamic_json = format == "json" and session_id is not None
 
-    if not telemetry_footer_enabled() and _matches_etag(request.headers.get("If-None-Match"), digest):
+    if (
+        not telemetry_footer_enabled()
+        and not dynamic_json
+        and _matches_etag(request.headers.get("If-None-Match"), digest)
+    ):
         return Response(
             status_code=304,
             headers={"ETag": etag, "X-Session-Hash": digest},
         )
 
     if format == "json":
+        compaction = _session_compaction_view(session_id, ctx)
+        body = add_json_telemetry(
+            {
+                "hash": digest,
+                "bytes": len(markdown.encode("utf-8")),
+                "sections": sections,
+                "markdown": markdown,
+                "compaction": compaction,
+            },
+            session_id=session_id,
+        )
+        if isinstance(body.get("_telemetry"), dict):
+            body["_telemetry"] = {
+                **body["_telemetry"],
+                "compaction_count": compaction["compaction_count"],
+                "last_compact_pre_tokens": compaction["last_compact_pre_tokens"],
+                "last_compact_post_tokens": compaction["last_compact_post_tokens"],
+                "last_post_compact_base_tokens": compaction["last_post_compact_base_tokens"],
+                "compaction_history": compaction["compaction_history"],
+            }
         return JSONResponse(
-            content=add_json_telemetry(
-                {
-                    "hash": digest,
-                    "bytes": len(markdown.encode("utf-8")),
-                    "sections": sections,
-                    "markdown": markdown,
-                },
-                session_id=session_id,
-            ),
-            headers=_cache_headers(etag, digest),
+            content=body,
+            headers=_cache_headers(etag, digest, include_etag=not dynamic_json),
         )
 
     return PlainTextResponse(
@@ -276,9 +376,9 @@ def session_current(
     )
 
 
-def _cache_headers(etag: str, digest: str) -> dict[str, str]:
+def _cache_headers(etag: str, digest: str, *, include_etag: bool = True) -> dict[str, str]:
     headers = {"X-Session-Hash": digest}
-    if not telemetry_footer_enabled():
+    if include_etag and not telemetry_footer_enabled():
         headers["ETag"] = etag
     return headers
 

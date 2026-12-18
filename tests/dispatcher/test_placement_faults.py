@@ -323,8 +323,16 @@ def test_settings_unknown_key_or_wrong_type_is_refused_not_ignored() -> None:
 
 
 def _snap(server: str, *, at: float = 100.0, mem: int = 8, cpu: float = 8.0, weight: str = "prefer",
-          limit: int = 2, hello: bool = True) -> pl.Snapshot:
-    return pl.Snapshot(server, at, hello, mem, cpu, weight, limit, frozenset({"review"}))
+          limit: int = 2, hello: bool = True,
+          psi_avg10: float | None = 0.0, psi_avg60: float | None = 0.0,
+          psi_age_s: float | None = 0.0) -> pl.Snapshot:
+    return pl.Snapshot(
+        server, at, hello, mem, cpu, weight, limit, frozenset({"review"}),
+        memory_psi_some_avg10=psi_avg10, memory_psi_some_avg60=psi_avg60,
+        memory_psi_some_avg300=0.0 if psi_avg10 is not None else None,
+        memory_psi_some_total=0 if psi_avg10 is not None else None,
+        memory_psi_age_s=psi_age_s,
+    )
 
 
 def test_sol7_1_missing_or_stale_snapshot_is_ineligible_not_spare_capacity(settings: pl.PlacementSettings) -> None:
@@ -2370,3 +2378,132 @@ def test_peer_short_rules_recheck_effective_request_before_provider_setup(launch
                                    run_dir=out, peer_state=tmp_path, blobs={**blobs, "spec": json.dumps(request).encode()})
     assert error.value.code == "short_rules_" + code
     assert not (out / ".task").exists()
+
+
+def test_peer_seal_without_memory_fields_imports_as_unknown_and_with_memory_imports_exact(
+    tmp_path: Path, clock: FakeClock, settings: pl.PlacementSettings,
+) -> None:
+    """Defect class: older peer seals without memory fields fail import, or malformed memory evidence is accepted."""
+    # Older peer seal (memory=None omits the "memory" key) must import cleanly with evidence "unknown".
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    legacy_world = World(legacy_dir, clock, settings, pl.FakeProvider(outputs(), memory=None))
+    assert finish(legacy_world) == 0
+    assert legacy_world.record()["launches"]["1"]["memory"] == "unknown"
+
+    # New peer seal with memory evidence imports exact validated counters.
+    evidence = {"oom_kill": 0, "memory_peak_bytes": 456_789_000, "memory_max_bytes": 8 * 1024**3}
+    new_dir = tmp_path / "new"
+    new_dir.mkdir()
+    new_world = World(new_dir, clock, settings, pl.FakeProvider(outputs(), memory=evidence))
+    assert finish(new_world) == 0
+    assert new_world.record()["launches"]["1"]["memory"] == evidence
+
+    # Malformed memory evidence in a peer seal is refused as seal_invalid.
+    for index, bad_memory in enumerate((
+        {"oom_kill": -1, "memory_peak_bytes": 0, "memory_max_bytes": 1},
+        {"oom_kill": True, "memory_peak_bytes": 0, "memory_max_bytes": 1},
+        {"unexpected": 1},
+    )):
+        bad_dir = tmp_path / f"bad-{index}"
+        bad_dir.mkdir()
+        bad_world = World(bad_dir, clock, settings, pl.FakeProvider(outputs(), memory=bad_memory))
+        with pytest.raises(pl.PlacementImportRefused, match="seal_invalid"):
+            finish(bad_world)
+
+
+def test_peer_memory_psi_unknown_stale_and_threshold_boundaries_keep_main_usable(
+    settings: pl.PlacementSettings,
+) -> None:
+    """Defect class: peer omitting/unknown/stale/high memory PSI is selected or breaks main or lowers the 30s snapshot limit (#2960)."""
+    cls = pl.ClassReserve("review", 1, 1.0)
+    main = _snap("main", mem=2, cpu=2.0, weight="normal")
+
+    # Peer omitting pressure fields -> pressure_unknown, falls back to main.
+    omitted = {"main": main, SERVER: _snap(SERVER, psi_avg10=None, psi_avg60=None, psi_age_s=None)}
+    d_omitted = pl.place(settings, task_class=cls, snapshots=lambda: omitted, open_charges=lambda _: 0,
+                         quarantined=lambda _: False, now=100.0)
+    assert d_omitted.server == "main" and d_omitted.refused == {SERVER: "pressure_unknown"}
+
+    # Peer reporting stale pressure (>5s) -> pressure_unknown, while 25s-old snapshot within 30s limit with fresh pressure stays eligible!
+    stale_psi = {"main": main, SERVER: _snap(SERVER, at=95.0, psi_avg10=1.0, psi_avg60=1.0, psi_age_s=5.01)}
+    d_stale_psi = pl.place(settings, task_class=cls, snapshots=lambda: stale_psi, open_charges=lambda _: 0,
+                           quarantined=lambda _: False, now=100.0)
+    assert d_stale_psi.server == "main" and d_stale_psi.refused == {SERVER: "pressure_unknown"}
+
+    within_30s_snap = {"main": main, SERVER: _snap(SERVER, at=75.0, psi_avg10=20.0, psi_avg60=15.0, psi_age_s=5.0)}
+    d_boundary = pl.place(settings, task_class=cls, snapshots=lambda: within_30s_snap, open_charges=lambda _: 0,
+                          quarantined=lambda _: False, now=100.0)
+    assert d_boundary.server == SERVER
+
+    over_30s_snap = {"main": main, SERVER: _snap(SERVER, at=69.0, psi_avg10=0.0, psi_avg60=0.0, psi_age_s=0.0)}
+    d_old_snap = pl.place(settings, task_class=cls, snapshots=lambda: over_30s_snap, open_charges=lambda _: 0,
+                          quarantined=lambda _: False, now=100.0)
+    assert d_old_snap.server == "main" and d_old_snap.refused == {SERVER: "snapshot_stale"}
+
+    # Peer above 20.00 avg10 or 15.00 avg60 -> memory_pressure_high, falls back to main (or refuses explicit --server).
+    for avg10, avg60 in ((20.01, 15.0), (20.0, 15.01)):
+        hot = {"main": main, SERVER: _snap(SERVER, psi_avg10=avg10, psi_avg60=avg60, psi_age_s=0.0)}
+        d_hot = pl.place(settings, task_class=cls, snapshots=lambda s=hot: s, open_charges=lambda _: 0,
+                         quarantined=lambda _: False, now=100.0)
+        assert d_hot.server == "main" and d_hot.refused == {SERVER: "memory_pressure_high"}
+        with pytest.raises(pl.PlacementError, match=f"{SERVER}: memory_pressure_high"):
+            pl.place(settings, task_class=cls, snapshots=lambda s=hot: s, open_charges=lambda _: 0,
+                     quarantined=lambda _: False, now=100.0, server=SERVER)
+
+
+def test_fill_peer_first_prefers_eligible_peer_over_roomier_main_and_falls_back_cleanly(
+    settings: pl.PlacementSettings,
+) -> None:
+    """Defect class: roomier main beats an eligible peer with headroom under default placement (#2960)."""
+    cls = pl.ClassReserve("review", 2, 2.0)
+    roomy_main = _snap("main", mem=32, cpu=16.0, weight="normal")
+
+    # Even when main has much more free memory/CPU than host-peer (and even at less_often or fit==1.0),
+    # default placement (server=None) must prefer host-peer while it has headroom.
+    for weight, mem, cpu in (("prefer", 4, 4.0), ("normal", 4, 4.0), ("less_often", 2, 2.0)):
+        snaps = {"main": roomy_main, "host-peer": _snap("host-peer", mem=mem, cpu=cpu, weight=weight)}
+        decision = pl.place(
+            settings, task_class=cls, snapshots=lambda s=snaps: s,
+            open_charges=lambda _: 0, quarantined=lambda _: False, now=100.0,
+        )
+        assert decision.server == "host-peer"
+        assert decision.reason == "peer preferred"
+        assert decision.scores["main"] > decision.scores["host-peer"]
+
+    # Among multiple eligible peers, weight * fit still ranks peers (both beat main).
+    two_peers = {
+        "main": roomy_main,
+        "host-peer": _snap("host-peer", mem=4, cpu=4.0, weight="normal"),
+        "peer-b": _snap("peer-b", mem=8, cpu=8.0, weight="prefer"),
+    }
+    multi = pl.place(
+        settings, task_class=cls, snapshots=lambda: two_peers,
+        open_charges=lambda _: 0, quarantined=lambda _: False, now=100.0,
+    )
+    assert multi.server == "peer-b" and multi.reason == "peer preferred"
+
+    # Fallbacks: full, worker_limit, unreachable (None), high PSI, or missing Sources return main.
+    for label, peer_snap, charges, req_sources, expected_refusal in (
+        ("full", _snap("host-peer", mem=1, cpu=4.0, weight="prefer"), 0, False, "does_not_fit"),
+        ("limit", _snap("host-peer", mem=8, cpu=8.0, limit=2, weight="prefer"), 2, False, "worker_limit"),
+        ("unreachable", None, 0, False, "snapshot_missing"),
+        ("high_psi", _snap("host-peer", mem=8, cpu=8.0, psi_avg10=25.0, psi_avg60=5.0), 0, False, "memory_pressure_high"),
+        ("no_sources", _snap("host-peer", mem=8, cpu=8.0), 0, True, "sources_unavailable"),
+    ):
+        snaps = {"main": roomy_main, "host-peer": peer_snap}
+        fallback = pl.place(
+            settings, task_class=cls, snapshots=lambda s=snaps: s,
+            open_charges=lambda _, c=charges: c, quarantined=lambda _: False,
+            now=100.0, requires_sources=req_sources,
+        )
+        assert fallback.server == "main", label
+        assert fallback.refused == {"host-peer": expected_refusal}, label
+
+    # Explicit --server main still wins without touching peer snapshots.
+    explicit_main = pl.place(
+        settings, task_class=cls, snapshots=lambda: (_ for _ in ()).throw(AssertionError("read snapshot")),
+        open_charges=lambda _: 0, quarantined=lambda _: False, now=100.0, server="main",
+    )
+    assert explicit_main.server == "main" and explicit_main.reason == "--server"
+

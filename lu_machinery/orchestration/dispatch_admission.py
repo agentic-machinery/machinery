@@ -32,36 +32,49 @@ memory pool (#2107), along with release and applicable meter holds.
 * **``MemAvailable``** from ``/proc/meminfo`` at or above the floor.
 * **CPU:** the 1-minute load average divided by ``os.cpu_count()`` at or below
   the limit.
-* **Shared pool headroom (#9975, #2107, #2121).** ``lu.slice`` is the capped
+* **Shared pool headroom (#9975, #2107, #2121, #2960).** ``lu.slice`` is the capped
   pool drivers and workers share. Its committed memory plus the incoming
   worker's calibrated reserve must stay at or below its ``memory.high``; a
   write-capable dispatch (write worker or orchestrator turn) must also leave
   :data:`ENV_WRITE_ADMISSION_HEADROOM_GIB` free for read-only work.
-  Committed is the pool's non-reclaimable use (``memory.current`` minus file
-  cache from ``memory.stat``) plus, for every live worker of any mode
-  (orchestrator turns and admission holds included), the part of its effective
-  reserve it does not use yet, plus one shared test-burst pool. Initial reserves
-  come from the configurable ``(provider, mode)`` matrix
+  Committed is the pool's measured non-reclaimable use (``memory.current`` minus
+  file cache from ``memory.stat``) plus unmeasured/pre-launch holds (counted at
+  their full reserve so concurrent cold starts and unreadable scopes fail closed),
+  plus a bounded burst margin (:data:`ENV_POOL_BURST_MARGIN_GIB`, default 2.5 GiB)
+  capping the combined unused reserves of already-measured live workers and any
+  idle shared test-burst pool so N live workers cannot stack unused reserves above
+  real capacity, plus any actively locked test-slot charges minus verified-holder
+  credit. Initial reserves come from the configurable ``(provider, mode)`` matrix
   (:data:`ENV_WORKER_MEM_RESERVE_MATRIX_GIB`), adjusted to a class's measured
-  worker peaks (:func:`measured_class_reserves`: the p95 of the last 7 days'
-  runs times the decay margin, once a class has 20 runs; #2311). Write-capable classes
-  (``workspace-write``, ``danger``) decay only while the host test-slot pool
+  worker peaks (:func:`measured_class_reserves`: nearest-rank p50
+  ``worker_class_peak_percentile`` of the last 7 days' runs times the decay
+  margin, once a class has 20 runs; #2311, #2960). Write-capable classes
+  (``workspace-write``, ``danger``) adjust only while the host test-slot pool
   attributes their test bursts: samples taken while they hold test slots stay
-  out of their recent peak. On the shared host two slots are resident and
-  additional locked slots remain charged until the last holder exits. Only
-  verified holders can earn credit for growth. Per-slot peaks use the same calibration, falling back to
-  :data:`ENV_TEST_SLOT_MEM_GIB` until enough runs have been sampled. Once a
-  scoped worker of a known class has run at least :data:`ENV_WORKER_MEM_WARMUP_S`
-  seconds since ``provider_started_at`` with readable non-cache cgroup memory,
-  its reserve decays toward ``max(recent_nonreclaimable_peak * margin, floor)``
-  using the current and previous sample windows stored atomically in
-  :data:`POOL_HWM_STATE_NAME` (capped at its initial class reserve; raw cgroup
-  ``memory.peak`` includes reclaimable page cache and is not used). Unknown
-  providers or modes, malformed orchestrator metadata, and launched workers
-  whose scope cgroup cannot be read fail closed to the full fallback reserve
-  (:data:`ENV_WORKER_MEM_RESERVE_GIB`). Missing pool cgroup files (CI, macOS)
-  skip this check; the reason is logged and recorded
-  (:mod:`scripts.orchestration.pool_headroom`).
+  out of their recent peak, and burst accounting anchors each calibrated write
+  class to its p95/matrix ``burst_baseline`` rather than its p50 cold booking.
+  On the shared host two slots are resident and additional locked slots remain
+  charged until the last holder exits; only verified holders earn credit for
+  growth, and per-slot peaks stay calibrated at p95 (``test_slot_peak_percentile``),
+  falling back to :data:`ENV_TEST_SLOT_MEM_GIB` until enough runs have been
+  sampled. Once a scoped worker of a known class has run at least
+  :data:`ENV_WORKER_MEM_WARMUP_S` seconds since ``provider_started_at`` with
+  readable non-cache cgroup memory, its reserve adjusts to
+  ``min(MemoryMax, max(recent_nonreclaimable_peak * margin, floor))`` using the
+  current and previous sample windows stored atomically in
+  :data:`POOL_HWM_STATE_NAME` (bounded by the worker's per-worker ``MemoryMax``
+  cap rather than its p50 initial reserve; raw cgroup ``memory.peak`` includes
+  reclaimable page cache and is not used). Unknown providers or modes, malformed
+  orchestrator metadata, and launched workers whose scope cgroup cannot be read
+  fail closed to the full fallback reserve (:data:`ENV_WORKER_MEM_RESERVE_GIB`).
+  Missing pool cgroup files (CI, macOS) skip this check; the reason is logged
+  and recorded (:mod:`scripts.orchestration.pool_headroom`).
+* **Kernel memory PSI gate (#2960).** Every local :func:`evaluate` reads
+  ``/proc/pressure/memory`` once at decision time and fails closed when
+  ``memory.some`` exceeds ``memory_psi_max_avg10`` / ``memory_psi_max_avg60``
+  (``memory_pressure_high``) or when the reading is missing, malformed,
+  non-finite, or older than ``memory_psi_max_age_s`` (``memory_pressure_unknown``);
+  ``--force-admission`` cannot override it.
 * **Host test-slot queue (#10662).** Worker pytest runs and the pre-push gate
   wait in one FIFO queue for host test slots (:mod:`scripts.common.test_slots`).
   More waiting runs than ``DISPATCH_MAX_TEST_SLOT_QUEUE`` means the host's CPUs
@@ -127,8 +140,9 @@ Before its costly preflights, a dispatch that would spawn on this host calls
 :func:`precheck`: memory and load only, and able only to refuse,
 so an overloaded host turns a dispatch away cheaply (#10799). It steps aside
 for a full disk, whose hard stop stays with :func:`evaluate`.
-Both paths append bounded PSI shadow observations (#10802); candidate PSI
-decisions never change any enforcement check. See ``admission_shadow``.
+Both paths append bounded PSI shadow observations (#10802); candidate CPU PSI
+decisions never change any enforcement check (kernel memory PSI is enforced
+independently as a fail-closed gate above). See ``admission_shadow``.
 
 Stdlib-only apart from sibling helpers, so capacity_pick and delegate can
 import it cheaply.
@@ -234,11 +248,26 @@ ENV_WORKER_MEM_WARMUP_S = "DISPATCH_WORKER_MEM_WARMUP_S"
 ENV_WORKER_MEM_DECAY_MARGIN = "DISPATCH_WORKER_MEM_DECAY_MARGIN"
 ENV_WORKER_MEM_DECAY_FLOOR_GIB = "DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB"
 ENV_TEST_SLOT_MEM_GIB = "DISPATCH_TEST_SLOT_MEM_GIB"
+ENV_POOL_BURST_MARGIN_GIB = "DISPATCH_POOL_BURST_MARGIN_GIB"
 ENV_WRITE_ADMISSION_HEADROOM_GIB = "DISPATCH_WRITE_ADMISSION_HEADROOM_GIB"
 ENV_MAX_TEST_SLOT_QUEUE = "DISPATCH_MAX_TEST_SLOT_QUEUE"
 ENV_DISK_REAP_USED_PERCENT = "DISPATCH_DISK_REAP_USED_PERCENT"
 ENV_DISK_REFUSE_USED_PERCENT = "DISPATCH_DISK_REFUSE_USED_PERCENT"
 ENV_DISK_ALERT_USED_PERCENT = "DISPATCH_DISK_ALERT_USED_PERCENT"
+ENV_MEMORY_PSI_MAX_AVG10 = "DISPATCH_MEMORY_PSI_MAX_AVG10"
+ENV_MEMORY_PSI_MAX_AVG60 = "DISPATCH_MEMORY_PSI_MAX_AVG60"
+ENV_MEMORY_PSI_MAX_AGE_S = "DISPATCH_MEMORY_PSI_MAX_AGE_S"
+ENV_WORKER_MEM_CAP_GIB = "DISPATCH_WORKER_MEM_CAP_GIB"
+ENV_WORKER_MEM_CAP_BY_MODE: dict[str, str] = {
+    "read-only": "DISPATCH_WORKER_MEM_CAP_READ_ONLY_GIB",
+    "workspace-write": "DISPATCH_WORKER_MEM_CAP_WORKSPACE_WRITE_GIB",
+    "danger": "DISPATCH_WORKER_MEM_CAP_DANGER_GIB",
+    "orchestrator": "DISPATCH_WORKER_MEM_CAP_ORCHESTRATOR_GIB",
+}
+_WORKER_MEM_CAP_MAX_GIB = 1024.0
+MEMORY_PRESSURE_HIGH = "memory_pressure_high"
+MEMORY_PRESSURE_UNKNOWN = "memory_pressure_unknown"
+_ORIG_SHADOW_READ_PRESSURE = admission_shadow.read_pressure
 # How long a release contract canary may hold new non-release launches (#2132).
 ENV_RELEASE_HOLD_S = "DISPATCH_RELEASE_HOLD_S"
 # The hold's own launches name its nonce here; every other launch is held while the hold is active.
@@ -251,6 +280,9 @@ _BURST_DECAYABLE_RESERVE_MODES = frozenset({"workspace-write", "danger"})
 _RESERVE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}:(?:read-only|orchestrator|workspace-write|danger)$")
 _DEFAULT_WORKER_MEM_RESERVE_MATRIX_GIB: tuple[tuple[str, float], ...] = tuple(
     sorted((key, float(value)) for key, value in config.DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB.items())
+)
+_DEFAULT_WORKER_MEM_CAP_GIB: tuple[tuple[str, float], ...] = tuple(
+    sorted((key, float(value)) for key, value in config.DISPATCH_WORKER_MEM_CAP_GIB.items())
 )
 _DEFAULT_MAX_TEST_SLOT_QUEUE = config.DISPATCH_MAX_TEST_SLOT_QUEUE
 _DEFAULT_DISK_REAP_USED_PERCENT = config.DISPATCH_DISK_REAP_USED_PERCENT
@@ -318,11 +350,17 @@ _THRESHOLD_ENV_NAMES = (
     ENV_WORKER_MEM_DECAY_MARGIN,
     ENV_WORKER_MEM_DECAY_FLOOR_GIB,
     ENV_TEST_SLOT_MEM_GIB,
+    ENV_POOL_BURST_MARGIN_GIB,
     ENV_WRITE_ADMISSION_HEADROOM_GIB,
     ENV_MAX_TEST_SLOT_QUEUE,
     ENV_DISK_REAP_USED_PERCENT,
     ENV_DISK_REFUSE_USED_PERCENT,
     ENV_DISK_ALERT_USED_PERCENT,
+    ENV_MEMORY_PSI_MAX_AVG10,
+    ENV_MEMORY_PSI_MAX_AVG60,
+    ENV_MEMORY_PSI_MAX_AGE_S,
+    ENV_WORKER_MEM_CAP_GIB,
+    *ENV_WORKER_MEM_CAP_BY_MODE.values(),
     ENV_RELEASE_HOLD_S,
 )
 
@@ -372,6 +410,32 @@ def _validate_reserve_matrix(matrix: Iterable[tuple[str, float]]) -> None:
             raise ValueError(f"{ENV_WORKER_MEM_RESERVE_MATRIX_GIB}[{key!r}]={value!r} must be a finite number >= 0")
 
 
+def _validate_worker_mem_caps(caps: Iterable[tuple[str, float]]) -> None:
+    seen: set[str] = set()
+    for entry in caps:
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            raise ValueError(f"{ENV_WORKER_MEM_CAP_GIB} entries must be (mode, gib) pairs")
+        mode, value = entry
+        if not isinstance(mode, str) or mode not in _RESERVE_MODES:
+            raise ValueError(f"{ENV_WORKER_MEM_CAP_GIB} key {mode!r} is not a valid dispatch mode")
+        if mode in seen:
+            raise ValueError(f"{ENV_WORKER_MEM_CAP_GIB} has duplicate mode {mode!r}")
+        seen.add(mode)
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value <= 0.0
+            or value > _WORKER_MEM_CAP_MAX_GIB
+        ):
+            raise ValueError(
+                f"{ENV_WORKER_MEM_CAP_GIB}[{mode!r}]={value!r} must be a finite number > 0 and <= {_WORKER_MEM_CAP_MAX_GIB:g}"
+            )
+    missing = sorted(_RESERVE_MODES - seen)
+    if missing:
+        raise ValueError(f"{ENV_WORKER_MEM_CAP_GIB} missing required modes: {missing}")
+
+
 @dataclass(frozen=True)
 class WriteScalerConfig:
     floor: int
@@ -395,23 +459,31 @@ class Thresholds:
     max_live_orchestrators: int = config.DISPATCH_MAX_LIVE_ORCHESTRATORS
     max_children_per_turn: int = config.DISPATCH_MAX_CHILDREN_PER_TURN
     worker_mem_reserve_matrix_gib: tuple[tuple[str, float], ...] = _DEFAULT_WORKER_MEM_RESERVE_MATRIX_GIB
+    worker_mem_cap_gib: tuple[tuple[str, float], ...] = _DEFAULT_WORKER_MEM_CAP_GIB
     worker_mem_warmup_s: float = config.DISPATCH_WORKER_MEM_WARMUP_S
     worker_mem_decay_margin: float = config.DISPATCH_WORKER_MEM_DECAY_MARGIN
     worker_mem_decay_floor_gib: float = config.DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB
     release_hold_s: float = _DEFAULT_RELEASE_HOLD_S
     test_slot_mem_gib: float = config.DISPATCH_TEST_SLOT_MEM_GIB
+    pool_burst_margin_gib: float = config.DISPATCH_POOL_BURST_MARGIN_GIB
     write_admission_headroom_gib: float = config.DISPATCH_WRITE_ADMISSION_HEADROOM_GIB
     write_scaler: WriteScalerConfig | None = None
-    # Measured class reserves (#2311), warm-worker peak buckets, and disk-alert cadence:
+    # Measured class reserves (#2311, #2960), warm-worker peak buckets, memory PSI gate, and disk-alert cadence:
     # read once per decision alongside the limits above.
     worker_mem_peak_window_s: int = config.DISPATCH_WORKER_MEM_PEAK_WINDOW_S
-    class_peak_percentile: float = config.DISPATCH_WORKER_MEM_RESERVE_PERCENTILE
+    worker_class_peak_percentile: float = config.DISPATCH_WORKER_CLASS_PEAK_PERCENTILE
+    test_slot_peak_percentile: float = config.DISPATCH_TEST_SLOT_PEAK_PERCENTILE
     class_peak_window_days: int = config.DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS
     class_peak_min_samples: int = config.DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES
+    memory_psi_max_avg10: float = config.DISPATCH_MEMORY_PSI_MAX_AVG10
+    memory_psi_max_avg60: float = config.DISPATCH_MEMORY_PSI_MAX_AVG60
+    memory_psi_max_age_s: float = config.DISPATCH_MEMORY_PSI_MAX_AGE_S
     disk_alert_interval_s: float = DISK_ALERT_INTERVAL_S
     disk_alert_retry_s: float = DISK_ALERT_RETRY_S
-    # A measured raise must not make a previously non-decaying writer subtract from the burst pool.
+    # A measured raise must not make a previously non-decaying writer subtract from the burst pool, and
+    # lowering worker cold booking to p50 must keep write burst accounting anchored to the p95 baseline (#2960).
     burst_credit_ceilings: tuple[tuple[str, int], ...] = ()
+    worker_burst_baselines: tuple[tuple[str, int], ...] = ()
     _max_live_orchestrators_ceiling: int = field(
         default=config.DISPATCH_MAX_LIVE_ORCHESTRATORS, repr=False, compare=False
     )
@@ -437,11 +509,38 @@ class Thresholds:
             (ENV_WORKER_MEM_DECAY_MARGIN, self.worker_mem_decay_margin, 1.0),
             (ENV_WORKER_MEM_DECAY_FLOOR_GIB, self.worker_mem_decay_floor_gib, 0.0),
             (ENV_TEST_SLOT_MEM_GIB, self.test_slot_mem_gib, 0.0),
+            (ENV_POOL_BURST_MARGIN_GIB, self.pool_burst_margin_gib, 0.0),
             (ENV_WRITE_ADMISSION_HEADROOM_GIB, self.write_admission_headroom_gib, 0.0),
         ):
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < minimum:
                 raise ValueError(f"{env_name}={val!r} must be a finite number >= {minimum:g}")
+        for pct_name, pct_val in (
+            ("worker_class_peak_percentile", self.worker_class_peak_percentile),
+            ("test_slot_peak_percentile", self.test_slot_peak_percentile),
+        ):
+            if (
+                isinstance(pct_val, bool)
+                or not isinstance(pct_val, (int, float))
+                or not math.isfinite(pct_val)
+                or not 0.0 < pct_val <= 100.0
+            ):
+                raise ValueError(f"{pct_name}={pct_val!r} must be a finite number in (0, 100]")
+        for env_name, psi_val in (
+            (ENV_MEMORY_PSI_MAX_AVG10, self.memory_psi_max_avg10),
+            (ENV_MEMORY_PSI_MAX_AVG60, self.memory_psi_max_avg60),
+        ):
+            if (
+                isinstance(psi_val, bool)
+                or not isinstance(psi_val, (int, float))
+                or not math.isfinite(psi_val)
+                or not 0.0 <= psi_val <= 100.0
+            ):
+                raise ValueError(f"{env_name}={psi_val!r} must be a finite percentage in [0, 100]")
+        age = self.memory_psi_max_age_s
+        if isinstance(age, bool) or not isinstance(age, (int, float)) or not math.isfinite(age) or not 0.0 < age <= 60.0:
+            raise ValueError(f"{ENV_MEMORY_PSI_MAX_AGE_S}={age!r} must be above 0 and at most 60 seconds")
         _validate_reserve_matrix(self.worker_mem_reserve_matrix_gib)
+        _validate_worker_mem_caps(self.worker_mem_cap_gib)
         hold = self.release_hold_s
         if (isinstance(hold, bool) or not isinstance(hold, (int, float)) or not math.isfinite(hold)
                 or not 0 < hold <= _MAX_RELEASE_HOLD_S):
@@ -449,6 +548,9 @@ class Thresholds:
 
     def reserve_matrix_map(self) -> dict[str, float]:
         return {key: float(value) for key, value in self.worker_mem_reserve_matrix_gib}
+
+    def worker_mem_cap_map(self) -> dict[str, float]:
+        return {key: float(value) for key, value in self.worker_mem_cap_gib}
 
 
 class LoadDefer(StrEnum):
@@ -598,6 +700,22 @@ class HostProbe:
 
 
 @dataclass(frozen=True)
+class MemoryPressureSample:
+    """One reading of ``/proc/pressure/memory`` taken at decision time (#2960)."""
+
+    avg10: float | None = None
+    avg60: float | None = None
+    avg300: float | None = None
+    total: int | None = None
+    sampled_at: float | None = field(default=None, compare=False)
+    error: str | None = None
+    full_avg10: float | None = None
+    full_avg60: float | None = None
+    full_avg300: float | None = None
+    full_total: int | None = None
+
+
+@dataclass(frozen=True)
 class AdmissionDecision:
     mode: str
     admitted: bool
@@ -612,6 +730,9 @@ class AdmissionDecision:
     slots: SlotQueueProbe | None = None
     disk: DiskCheck | None = None
     psi_shadow: dict[str, Any] | None = None
+    memory_psi: MemoryPressureSample | None = None
+    memory_pressure_refused: bool = False
+    memory_pressure_reason: str | None = None
     meter: MeterCheck | None = None
     live_orchestrator_ids: tuple[str, ...] = ()
     orchestrator_cap_refused: bool = False
@@ -785,13 +906,18 @@ class AdmissionDecision:
                 f"dispatch admission deferred for a {self.mode} worker: {details}. "
                 "Retry when the subscription meter has room. --force-admission cannot override meter limits."
             )
-        if self.load_defer is not None:
-            return f"dispatch admission deferred for a {self.mode} worker: {details}."
         if self.orchestrator_cap_refused:
             return (
                 f"dispatch admission refused for a {self.mode} worker: {details}. "
                 "Wait for a live orchestrator turn to finish; --force-admission cannot override the orchestrator cap."
             )
+        if self.memory_pressure_refused:
+            return (
+                f"dispatch admission deferred for a {self.mode} worker: {details}. "
+                "Retry when kernel memory pressure recovers; --force-admission cannot override the memory PSI gate."
+            )
+        if self.load_defer is not None:
+            return f"dispatch admission deferred for a {self.mode} worker: {details}."
         return (
             f"dispatch admission refused for a {self.mode} worker: {details}. "
             "Wait for a worker to finish or for the host to recover, raise the threshold through the named "
@@ -831,6 +957,7 @@ class AdmissionDecision:
                     or self.meter_refused
                     or self.orchestrator_cap_refused
                     or self.release_pause_refused
+                    or self.memory_pressure_refused
                 )
             ),
             "force_reason": force_reason,
@@ -876,6 +1003,7 @@ class AdmissionDecision:
             "pool_unmeasured_workers": self.pool_unmeasured_workers,
             "pool_decayed_workers": self.pool_decayed_workers,
             "pool_burst_gib": round(self.pool_burst_bytes / _GIB, 2) if self.pool_burst_bytes is not None else None,
+            "pool_burst_margin_gib": limits.pool_burst_margin_gib if limits else None,
             "pool_decayed_write_workers": self.pool_decayed_write_workers,
             "pool_admission_limit_gib": (
                 round(self.pool_admission_limit_bytes / _GIB, 2) if self.pool_admission_limit_bytes is not None else None
@@ -905,6 +1033,13 @@ class AdmissionDecision:
             "meter_defer": str(self.meter.defer) if self.meter and self.meter.defer is not None else None,
             "meter_refused": self.meter_refused,
             "swept_crashed": list(self.swept_task_ids),
+            "memory_pressure_refused": self.memory_pressure_refused,
+            "memory_pressure_reason": self.memory_pressure_reason,
+            "memory_psi_avg10": self.memory_psi.avg10 if self.memory_psi else None,
+            "memory_psi_avg60": self.memory_psi.avg60 if self.memory_psi else None,
+            "memory_psi_total": self.memory_psi.total if self.memory_psi else None,
+            "memory_psi_max_avg10": limits.memory_psi_max_avg10 if limits else None,
+            "memory_psi_max_avg60": limits.memory_psi_max_avg60 if limits else None,
             "psi_shadow": self.psi_shadow,
             **({"write_scaler": self.write_scaler} if self.write_scaler is not None else {}),
         }
@@ -964,6 +1099,7 @@ def config_defaults(environ: Mapping[str, str] | None = None) -> Thresholds:
     disk = section["disk"]
     decay = section["decay"]
     class_peaks = section["class_peaks"]
+    memory_psi = section["memory_psi"]
     disk_alert = section["disk_alert"]
     raw_scaler = section["write_scaler"]
     scaler = (
@@ -994,17 +1130,25 @@ def config_defaults(environ: Mapping[str, str] | None = None) -> Thresholds:
         worker_mem_reserve_matrix_gib=tuple(
             sorted((str(key), float(value)) for key, value in section["worker_mem_reserve_matrix_gib"].items())
         ),
+        worker_mem_cap_gib=tuple(
+            sorted((str(key), float(value)) for key, value in section["worker_mem_cap_gib"].items())
+        ),
         worker_mem_warmup_s=float(decay["warmup_s"]),
         worker_mem_decay_margin=float(decay["margin"]),
         worker_mem_decay_floor_gib=float(decay["floor_gib"]),
         release_hold_s=float(section["release_hold_s"]),
         test_slot_mem_gib=float(section["test_slot_mem_gib"]),
+        pool_burst_margin_gib=float(section["pool_burst_margin_gib"]),
         write_admission_headroom_gib=float(section["write_admission_headroom_gib"]),
         write_scaler=scaler,
         worker_mem_peak_window_s=int(decay["peak_window_s"]),
-        class_peak_percentile=float(class_peaks["percentile"]),
+        worker_class_peak_percentile=float(class_peaks["worker_class_peak_percentile"]),
+        test_slot_peak_percentile=float(class_peaks["test_slot_peak_percentile"]),
         class_peak_window_days=int(class_peaks["window_days"]),
         class_peak_min_samples=int(class_peaks["min_samples"]),
+        memory_psi_max_avg10=float(memory_psi["max_avg10"]),
+        memory_psi_max_avg60=float(memory_psi["max_avg60"]),
+        memory_psi_max_age_s=float(memory_psi["max_sample_age_s"]),
         disk_alert_interval_s=float(disk_alert["interval_s"]),
         disk_alert_retry_s=float(disk_alert["retry_s"]),
         _max_live_orchestrators_ceiling=max_orch,
@@ -1073,6 +1217,48 @@ def _parse_reserve_matrix_env(
     merged = {key: float(value) for key, value in default}
     for key, value in overrides:
         merged[key] = value
+    return tuple(sorted(merged.items()))
+
+
+def _parse_worker_mem_caps_env(
+    env: Mapping[str, str], default: tuple[tuple[str, float], ...],
+) -> tuple[tuple[str, float], ...]:
+    """Parse ``DISPATCH_WORKER_MEM_CAP_GIB`` and per-mode env overrides on top of ``default``; fail closed."""
+    merged = {key: float(value) for key, value in default}
+    raw = env.get(ENV_WORKER_MEM_CAP_GIB)
+    if raw is not None and raw.strip():
+        try:
+            parsed = json_depth.loads(
+                raw,
+                max_depth=4,
+                parse_constant=_reject_json_constant,
+                object_pairs_hook=_no_duplicate_object_pairs,
+            )
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f"{ENV_WORKER_MEM_CAP_GIB} is not a valid JSON object: {exc}") from None
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{ENV_WORKER_MEM_CAP_GIB} must be a JSON object mapping dispatch mode to GiB")
+        for key, value in parsed.items():
+            if not isinstance(key, str) or key not in _RESERVE_MODES:
+                raise ValueError(f"{ENV_WORKER_MEM_CAP_GIB} key {key!r} is not a valid dispatch mode")
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0.0
+                or value > _WORKER_MEM_CAP_MAX_GIB
+            ):
+                raise ValueError(
+                    f"{ENV_WORKER_MEM_CAP_GIB}[{key!r}]={value!r} must be a finite number > 0 and <= {_WORKER_MEM_CAP_MAX_GIB:g}"
+                )
+            merged[key] = float(value)
+    for mode, env_var in ENV_WORKER_MEM_CAP_BY_MODE.items():
+        raw_mode = env.get(env_var)
+        if raw_mode is not None and raw_mode.strip():
+            val = _env_number(env, env_var, merged[mode], integer=False)
+            if val <= 0.0 or val > _WORKER_MEM_CAP_MAX_GIB:
+                raise ValueError(f"{env_var}={raw_mode!r} must be > 0 and <= {_WORKER_MEM_CAP_MAX_GIB:g} GiB")
+            merged[mode] = float(val)
     return tuple(sorted(merged.items()))
 
 
@@ -1175,7 +1361,13 @@ def load_thresholds(
     interval = _env_number(env, ENV_MIN_METER_LAUNCH_INTERVAL_S, defaults.min_meter_launch_interval_s, integer=False)
     if not math.isfinite(interval):
         raise ValueError(f"{ENV_MIN_METER_LAUNCH_INTERVAL_S} must be finite")
-    for name in (ENV_DISK_REAP_USED_PERCENT, ENV_DISK_REFUSE_USED_PERCENT, ENV_DISK_ALERT_USED_PERCENT):
+    for name in (
+        ENV_DISK_REAP_USED_PERCENT,
+        ENV_DISK_REFUSE_USED_PERCENT,
+        ENV_DISK_ALERT_USED_PERCENT,
+        ENV_MEMORY_PSI_MAX_AVG10,
+        ENV_MEMORY_PSI_MAX_AVG60,
+    ):
         if _env_number(env, name, 0.0, integer=False) > 100:
             raise ValueError(f"{name}={env[name]!r} must be a percentage of at most 100")
     unknown_meter_cap = int(
@@ -1224,6 +1416,7 @@ def load_thresholds(
             _env_number(env, ENV_MAX_CHILDREN_PER_TURN, defaults.max_children_per_turn, integer=True)
         ),
         worker_mem_reserve_matrix_gib=_parse_reserve_matrix_env(env, defaults.worker_mem_reserve_matrix_gib),
+        worker_mem_cap_gib=_parse_worker_mem_caps_env(env, defaults.worker_mem_cap_gib),
         worker_mem_warmup_s=_env_number(
             env, ENV_WORKER_MEM_WARMUP_S, defaults.worker_mem_warmup_s, integer=False
         ),
@@ -1235,14 +1428,27 @@ def load_thresholds(
         ),
         release_hold_s=_env_number(env, ENV_RELEASE_HOLD_S, defaults.release_hold_s, integer=False),
         test_slot_mem_gib=_env_number(env, ENV_TEST_SLOT_MEM_GIB, defaults.test_slot_mem_gib, integer=False),
+        pool_burst_margin_gib=_env_number(
+            env, ENV_POOL_BURST_MARGIN_GIB, defaults.pool_burst_margin_gib, integer=False
+        ),
         write_admission_headroom_gib=_env_number(
             env, ENV_WRITE_ADMISSION_HEADROOM_GIB, defaults.write_admission_headroom_gib, integer=False
         ),
         write_scaler=_write_scaler_config(env, default=defaults.write_scaler),
         worker_mem_peak_window_s=defaults.worker_mem_peak_window_s,
-        class_peak_percentile=defaults.class_peak_percentile,
+        worker_class_peak_percentile=defaults.worker_class_peak_percentile,
+        test_slot_peak_percentile=defaults.test_slot_peak_percentile,
         class_peak_window_days=defaults.class_peak_window_days,
         class_peak_min_samples=defaults.class_peak_min_samples,
+        memory_psi_max_avg10=_env_number(
+            env, ENV_MEMORY_PSI_MAX_AVG10, defaults.memory_psi_max_avg10, integer=False
+        ),
+        memory_psi_max_avg60=_env_number(
+            env, ENV_MEMORY_PSI_MAX_AVG60, defaults.memory_psi_max_avg60, integer=False
+        ),
+        memory_psi_max_age_s=_env_number(
+            env, ENV_MEMORY_PSI_MAX_AGE_S, defaults.memory_psi_max_age_s, integer=False
+        ),
         disk_alert_interval_s=defaults.disk_alert_interval_s,
         disk_alert_retry_s=defaults.disk_alert_retry_s,
         _max_live_orchestrators_ceiling=defaults._max_live_orchestrators_ceiling,
@@ -1344,6 +1550,166 @@ def probe_host() -> HostProbe:
     return read_host(PROC_ROOT)
 
 
+def _parse_psi_line(fields: Mapping[str, str]) -> tuple[float, float, float, int] | str:
+    """Parse one PSI row's ``avg10/avg60/avg300/total``; return an error token on invalid values."""
+    try:
+        avg10 = float(fields["avg10"])
+        avg60 = float(fields["avg60"])
+        avg300 = float(fields["avg300"])
+        raw_total = fields["total"]
+    except (KeyError, ValueError):
+        return "malformed"
+    if not all(math.isfinite(val) for val in (avg10, avg60, avg300)):
+        return "non_finite"
+    if not all(0.0 <= val <= 100.0 for val in (avg10, avg60, avg300)):
+        return "out_of_range"
+    if not raw_total.isdigit():
+        return "malformed"
+    total = int(raw_total)
+    return avg10, avg60, avg300, total
+
+
+def read_memory_pressure(proc_root: Path, *, now_mono: float | None = None) -> MemoryPressureSample:
+    """Read ``/proc/pressure/memory`` once; any missing, malformed, or non-finite value fails closed (#2960)."""
+    clock = time.monotonic() if now_mono is None else now_mono
+    path = proc_root / "pressure" / "memory"
+    try:
+        with path.open(encoding="ascii") as handle:
+            text = handle.read(4097)
+    except FileNotFoundError:
+        return MemoryPressureSample(sampled_at=clock, error="missing")
+    except (OSError, UnicodeError):
+        return MemoryPressureSample(sampled_at=clock, error="unreadable")
+    if len(text) > 4096 or not text.strip():
+        return MemoryPressureSample(sampled_at=clock, error="malformed")
+    rows: dict[str, dict[str, str]] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts or parts[0] in rows:
+            return MemoryPressureSample(sampled_at=clock, error="malformed")
+        kv: dict[str, str] = {}
+        for part in parts[1:]:
+            key, sep, val = part.partition("=")
+            if not sep or not key or key in kv:
+                return MemoryPressureSample(sampled_at=clock, error="malformed")
+            kv[key] = val
+        rows[parts[0]] = kv
+    if "some" not in rows:
+        return MemoryPressureSample(sampled_at=clock, error="malformed")
+    some = _parse_psi_line(rows["some"])
+    if isinstance(some, str):
+        return MemoryPressureSample(sampled_at=clock, error=some)
+    full_avg10: float | None = None
+    full_avg60: float | None = None
+    full_avg300: float | None = None
+    full_total: int | None = None
+    if "full" in rows:
+        full = _parse_psi_line(rows["full"])
+        if isinstance(full, str):
+            return MemoryPressureSample(sampled_at=clock, error=full)
+        full_avg10, full_avg60, full_avg300, full_total = full
+    return MemoryPressureSample(
+        avg10=some[0],
+        avg60=some[1],
+        avg300=some[2],
+        total=some[3],
+        sampled_at=clock,
+        error=None,
+        full_avg10=full_avg10,
+        full_avg60=full_avg60,
+        full_avg300=full_avg300,
+        full_total=full_total,
+    )
+
+
+def probe_memory_pressure() -> MemoryPressureSample:
+    """This host's memory PSI sample, read from ``/proc/pressure/memory``. The one seam tests replace."""
+    if (
+        os.environ.get("PYTEST_CURRENT_TEST")
+        and os.environ.get("LU_TEST_DISPATCH_HEALTHY_HOST") == "1"
+        and Path("/proc") == PROC_ROOT
+    ):
+        return MemoryPressureSample(
+            avg10=0.0,
+            avg60=0.0,
+            avg300=0.0,
+            total=0,
+            sampled_at=time.monotonic(),
+            error=None,
+            full_avg10=0.0,
+            full_avg60=0.0,
+            full_avg300=0.0,
+            full_total=0,
+        )
+    return read_memory_pressure(PROC_ROOT)
+
+
+def check_memory_pressure(
+    sample: MemoryPressureSample,
+    limits: Thresholds,
+    *,
+    now_mono: float | None = None,
+) -> tuple[str | None, str | None]:
+    """Fail-closed memory PSI gate (#2960): ``(reason_code, failure_text)`` or ``(None, None)``.
+
+    Equality at ``memory_psi_max_avg10`` / ``memory_psi_max_avg60`` admits; strictly greater refuses
+    with retryable ``memory_pressure_high``. Any missing, malformed, non-finite, out-of-range, or
+    stale (``> memory_psi_max_age_s``) reading refuses with retryable ``memory_pressure_unknown``.
+    """
+    if sample.error is not None:
+        return (
+            MEMORY_PRESSURE_UNKNOWN,
+            f"{MEMORY_PRESSURE_UNKNOWN}: /proc/pressure/memory reading is {sample.error} "
+            "(fail closed; retry when kernel memory PSI is readable)",
+        )
+    for field_name, val in (("avg10", sample.avg10), ("avg60", sample.avg60), ("avg300", sample.avg300)):
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(val)
+            or not 0.0 <= val <= 100.0
+        ):
+            return (
+                MEMORY_PRESSURE_UNKNOWN,
+                f"{MEMORY_PRESSURE_UNKNOWN}: memory.some {field_name} is missing, non-finite, or out of range",
+            )
+    if type(sample.total) is not int or sample.total < 0:
+        return (
+            MEMORY_PRESSURE_UNKNOWN,
+            f"{MEMORY_PRESSURE_UNKNOWN}: memory.some total counter is missing or invalid",
+        )
+    clock = time.monotonic() if now_mono is None else now_mono
+    if (
+        sample.sampled_at is None
+        or isinstance(sample.sampled_at, bool)
+        or not isinstance(sample.sampled_at, (int, float))
+        or not math.isfinite(sample.sampled_at)
+    ):
+        return (
+            MEMORY_PRESSURE_UNKNOWN,
+            f"{MEMORY_PRESSURE_UNKNOWN}: memory PSI sample timestamp is missing or invalid",
+        )
+    age_s = clock - sample.sampled_at
+    if age_s < 0.0 or age_s > limits.memory_psi_max_age_s:
+        return (
+            MEMORY_PRESSURE_UNKNOWN,
+            f"{MEMORY_PRESSURE_UNKNOWN}: memory PSI sample is stale "
+            f"(age {age_s:.2f}s, limit {limits.memory_psi_max_age_s:g}s; "
+            f"{ENV_MEMORY_PSI_MAX_AGE_S}={limits.memory_psi_max_age_s:g})",
+        )
+    assert sample.avg10 is not None and sample.avg60 is not None
+    if sample.avg10 > limits.memory_psi_max_avg10 or sample.avg60 > limits.memory_psi_max_avg60:
+        return (
+            MEMORY_PRESSURE_HIGH,
+            f"{MEMORY_PRESSURE_HIGH}: memory.some avg10={sample.avg10:.2f}% "
+            f"(limit {limits.memory_psi_max_avg10:g}%), avg60={sample.avg60:.2f}% "
+            f"(limit {limits.memory_psi_max_avg60:g}%) "
+            f"({ENV_MEMORY_PSI_MAX_AVG10}={limits.memory_psi_max_avg10:g}, "
+            f"{ENV_MEMORY_PSI_MAX_AVG60}={limits.memory_psi_max_avg60:g})",
+        )
+    return None, None
+
+
 TEST_HOST_POOL_SKIP = "test host"
 
 
@@ -1382,14 +1748,20 @@ class WorkerReserveAccounting:
     # A decayed write-capable worker: the pending reserve its decay gave up (un-decayed minus decayed pending),
     # which the shared burst pool may book instead (admission-reserve-fix).
     burst_released_bytes: int = 0
+    # Warm write worker below its p95/matrix burst baseline: eligible for shared test-burst accounting even
+    # when its warm steady reserve exceeds its p50 initial cold booking (#2960).
+    burst_decayed: bool = False
 
 
 @dataclass(frozen=True)
 class PoolPendingSummary:
-    """Aggregate reserve accounting across every live worker in ``lu.slice`` (#2121).
+    """Aggregate reserve accounting across every live worker in ``lu.slice`` (#2121, #2960).
 
-    ``pending_bytes`` includes ``burst_pool_bytes``: the shared test-burst pool booked once for every warm write
-    worker (admission-reserve-fix).
+    ``pending_bytes`` sums unmeasured/pre-launch holds, the bounded speculative margin
+    (``min(measured_worker_pending + idle_burst_pool, pool_burst_margin_gib)``), and any
+    actively locked lock-census test-slot charges minus verified-holder credit.
+    ``burst_pool_bytes`` holds the burst-pool component (actively locked slots plus the
+    bounded idle burst share).
     """
 
     pending_bytes: int
@@ -1754,7 +2126,8 @@ def measured_class_reserves(
     A class with at least ``limits.class_peak_min_samples`` recorded runs in the last
     ``limits.class_peak_window_days`` days books
     ``max(ceil(pNN * worker_mem_decay_margin), worker_mem_decay_floor_gib)`` of their peaks (nearest-rank
-    percentile ``limits.class_peak_percentile``). Apply the same rule to per-slot peaks, including settled zeros.
+    percentile ``limits.worker_class_peak_percentile`` for worker classes, and
+    ``limits.test_slot_peak_percentile`` for per-slot peaks, including settled zeros).
     Every other class, and every class when the state is absent,
     unreadable, malformed or more than a day ahead of the clock, keeps its configured matrix reserve (fail closed).
     Resolve it once per admission decision and pass the result to every reserve consumer of that decision.
@@ -1766,7 +2139,8 @@ def measured_class_reserves(
     if existing is None:
         _logger.warning("dispatch admission: class peak state %s; using configured class reserves", err)
         return limits, {}
-    percentile = limits.class_peak_percentile
+    worker_percentile = limits.worker_class_peak_percentile
+    slot_percentile = limits.test_slot_peak_percentile
     window = limits.class_peak_window_days
     min_samples = limits.class_peak_min_samples
     oldest, newest = _class_peak_days(now, window_days=window)
@@ -1794,11 +2168,13 @@ def measured_class_reserves(
             seen.add(parsed[2])
     derived = dict(matrix)
     slot_gib = limits.test_slot_mem_gib
-    ceilings = {}
+    ceilings: dict[str, int] = {}
+    burst_baselines: dict[str, int] = {}
     basis: dict[str, str] = {}
     for reserve_class, values in peaks.items():
         if len(values) < min_samples:
             continue
+        percentile = slot_percentile if reserve_class == _TEST_SLOT_PEAK else worker_percentile
         ordered = sorted(values)
         peak = ordered[max(math.ceil(percentile / 100 * len(ordered)), 1) - 1]
         reserve = max(math.ceil(peak * limits.worker_mem_decay_margin), int(limits.worker_mem_decay_floor_gib * _GIB))
@@ -1806,8 +2182,17 @@ def measured_class_reserves(
         if reserve_class == _TEST_SLOT_PEAK:
             slot_gib = measured
             continue
-        if measured > matrix[reserve_class] and _reserve_class_write(reserve_class):
-            ceilings[reserve_class] = int(matrix[reserve_class] * _GIB)
+        if _reserve_class_write(reserve_class):
+            baseline_percentile = max(worker_percentile, slot_percentile)
+            baseline_peak = ordered[max(math.ceil(baseline_percentile / 100 * len(ordered)), 1) - 1]
+            baseline_reserve = max(
+                math.ceil(baseline_peak * limits.worker_mem_decay_margin),
+                int(limits.worker_mem_decay_floor_gib * _GIB),
+            )
+            measured_baseline = math.ceil(baseline_reserve * 100 / _GIB) / 100
+            burst_baselines[reserve_class] = int(measured_baseline * _GIB)
+            if measured_baseline > matrix[reserve_class]:
+                ceilings[reserve_class] = int(matrix[reserve_class] * _GIB)
         derived[reserve_class] = measured
         basis[reserve_class] = f"measured p{percentile:g} of {len(ordered)} runs in {window} d"
     if not basis and slot_gib == limits.test_slot_mem_gib:
@@ -1815,6 +2200,7 @@ def measured_class_reserves(
     return replace(
         limits, worker_mem_reserve_matrix_gib=tuple(sorted(derived.items())),
         test_slot_mem_gib=slot_gib, burst_credit_ceilings=tuple(sorted(ceilings.items())),
+        worker_burst_baselines=tuple(sorted(burst_baselines.items())),
     ), basis
 
 
@@ -1869,6 +2255,33 @@ def worker_state_reserve_class(state: Mapping[str, Any], limits: Thresholds) -> 
     return worker_reserve_for(raw_mode if isinstance(raw_mode, str) else None, state.get("agent"), limits, orchestrator=is_orchestrator)
 
 
+def _worker_memory_cap_bytes(
+    state: Mapping[str, Any],
+    reserve_class: str,
+    limits: Thresholds,
+    pool_dir: Path,
+) -> int | None:
+    """Resolve the live worker's ``MemoryMax`` ceiling in bytes for warm-reserve growth (#2960)."""
+    recorded = state.get("worker_memory_cap_bytes")
+    if type(recorded) is int and recorded > 0:
+        return recorded
+    _, sep, mode = reserve_class.partition(":")
+    cap_map = limits.worker_mem_cap_map()
+    configured = int(cap_map[mode] * _GIB) if sep and mode in cap_map else None
+    unit = state.get("launch_unit")
+    scope_max: int | None = None
+    if state.get("launch_mode") == "scope" and isinstance(unit, str) and _SCOPE_UNIT_RE.fullmatch(unit):
+        try:
+            raw_max = (pool_dir / SLICE_UNIT / f"{unit}.scope" / "memory.max").read_text(encoding="ascii").strip()
+            if raw_max.isdigit() and int(raw_max) > 0:
+                scope_max = int(raw_max)
+        except (OSError, UnicodeError):
+            scope_max = None
+    if configured is not None and scope_max is not None:
+        return min(configured, scope_max)
+    return configured if configured is not None else scope_max
+
+
 def account_live_worker(
     state: Mapping[str, Any],
     limits: Thresholds,
@@ -1881,7 +2294,7 @@ def account_live_worker(
     burst_accounting: bool = False,
     in_test_burst: bool = False,
 ) -> WorkerReserveAccounting:
-    """Compute effective reserve and pending bytes for one live worker (#2121).
+    """Compute effective reserve and pending bytes for one live worker (#2121, #2960).
 
     - A pre-launch pid-less hold (``spawning`` with no pid or launch fields) books its un-decayed class reserve
       (or the full fallback reserve when its provider/mode is unknown).
@@ -1890,16 +2303,21 @@ def account_live_worker(
     - Write-capable classes (``workspace-write``, ``danger``) keep their full class reserve without
       ``burst_accounting``.
     - A scoped ``read-only`` or ``orchestrator`` worker of a known class with readable ``memory.current``/``memory.stat``
-      starts at its class reserve and decays to ``min(class_reserve, max(ceil(hwm * margin), floor))`` once it has run
-      at least ``warmup_s`` seconds since ``provider_started_at`` (never ``started_at``, which is admission time),
-      using its recent non-cache peak from ``hwm_by_key``. Missing/future ``provider_started_at``,
-      missing run identity, or an unavailable HWM store (``hwm_by_key is None``) never decays.
-    - With ``burst_accounting`` a scoped write-capable worker decays the same way. While it
+      starts at its class reserve and once it has run at least ``warmup_s`` seconds since ``provider_started_at``
+      (never ``started_at``, which is admission time), adjusts its effective reserve to
+      ``min(cap_bytes, max(ceil(hwm * margin), floor))`` using its recent non-cache peak from ``hwm_by_key``,
+      bounded by the worker's ``MemoryMax`` cap so a worker that grows above its p50 initial reserve books its
+      actual headroom without exceeding its kernel cap. Missing/future ``provider_started_at``,
+      missing run identity, or an unavailable HWM store (``hwm_by_key is None``) keeps its initial class reserve.
+    - With ``burst_accounting`` a scoped write-capable worker adjusts the same way. While it
       holds test slots (``in_test_burst``) its current sample stays out of its recent peak, so a test burst
       does not become its standing reserve. The last steady estimate stays available until sampling resumes.
-      A worker never sampled outside a test burst keeps its class reserve. The
-      pending reserve a decayed write worker gives up, ``max(initial - measured, 0) - pending``, is reported as
-      ``burst_released_bytes`` for the shared burst pool.
+      A worker never sampled outside a test burst keeps its class reserve. Write burst accounting compares the
+      warm worker's ``effective`` reserve against ``burst_baseline = max(worker_burst_baselines[reserve_class],
+      initial)`` (anchoring calibrated write classes at their p95/matrix baseline even when cold worker booking
+      uses p50): when warm and ``effective < burst_baseline``, ``burst_decayed`` is ``True`` and
+      ``burst_released_bytes = max(burst_baseline - measured, 0) - max(effective - measured, 0)`` feeds
+      :func:`summarize_pool_pending`'s bounded burst accounting.
     """
     reserve_class, initial_gib = worker_state_reserve_class(state, limits)
     initial_bytes = int(initial_gib * _GIB)
@@ -1928,15 +2346,21 @@ def account_live_worker(
         if prior is not None and not isinstance(prior, bool) and isinstance(prior, int) and prior >= 0:
             hwm_bytes = prior if in_test_burst else max(prior, current_measured)
     effective = initial_bytes
+    warm = False
     decayed = False
     if _reserve_class_decayable(reserve_class, burst_accounting=burst_accounting) and hwm_bytes is not None:
         age_s = _age_s(state.get("provider_started_at"), now)
         if age_s is not None and age_s >= limits.worker_mem_warmup_s:
             floor_bytes = int(limits.worker_mem_decay_floor_gib * _GIB)
-            decayed_bytes = max(math.ceil(hwm_bytes * limits.worker_mem_decay_margin), floor_bytes)
-            if decayed_bytes < initial_bytes:
-                effective = decayed_bytes
-                decayed = True
+            warm_bytes = max(math.ceil(hwm_bytes * limits.worker_mem_decay_margin), floor_bytes)
+            cap_bytes = _worker_memory_cap_bytes(state, reserve_class, limits, pool_dir)
+            if cap_bytes is not None:
+                warm_bytes = min(warm_bytes, cap_bytes)
+            effective = warm_bytes
+            warm = True
+            decayed = warm_bytes < initial_bytes
+    burst_baseline = max(dict(limits.worker_burst_baselines).get(reserve_class, initial_bytes), initial_bytes)
+    burst_decayed = warm and _reserve_class_write(reserve_class) and effective < burst_baseline
     return WorkerReserveAccounting(
         reserve_class=reserve_class,
         initial_reserve_bytes=initial_bytes,
@@ -1947,9 +2371,10 @@ def account_live_worker(
         decayed=decayed,
         unmeasured=False,
         burst_released_bytes=(
-            max(initial_bytes - current_measured, 0) - max(effective - current_measured, 0)
-            if decayed and _reserve_class_write(reserve_class) else 0
+            max(burst_baseline - current_measured, 0) - max(effective - current_measured, 0)
+            if burst_decayed else 0
         ),
+        burst_decayed=burst_decayed,
     )
 
 
@@ -1988,12 +2413,16 @@ def summarize_pool_pending(
     record_hwm: bool = False,
     slots: SlotQueueProbe | None = None,
 ) -> PoolPendingSummary:
-    """Summarize calibrated reserves and pending bytes across all live workers (#2121).
+    """Summarize calibrated reserves and bounded burst pending bytes across all live workers (#2121, #2960).
 
-    A shared host charges max(resident, locked) slots, independent of how much
-    the warm workers decayed. Credit is local to a verified holder and bounded
-    by its slot count. A legacy probe with no lock census retains its existing
-    full-pool booking. Without a readable slot pool writers keep cold reserves.
+    Unmeasured workers (pre-launch admission holds and unreadable scopes) keep their full reserve.
+    For already-measured live workers whose real non-cache RSS is already in ``lu.slice``, their
+    combined unused reserves plus any idle shared test-burst pool are bounded by
+    ``limits.pool_burst_margin_gib`` so N live workers cannot stack unused reserves above real
+    capacity. Actively locked lock-census test slots (``slots.locked > 0``) remain charged in full
+    minus verified-holder credit so dispatch admission stays consistent with ``admission_memory``.
+    Without a readable slot pool writers keep cold per-worker reserves, still bounded by the pool
+    burst margin once measured.
     """
     clock = now or datetime.now(UTC)
     worker_list = tuple(workers)
@@ -2065,34 +2494,49 @@ def summarize_pool_pending(
         )
         for idx, state in enumerate(worker_list)
     )
-    decayed_writes = [entry for entry in entries if entry.decayed and _reserve_class_write(entry.reserve_class)]
-    burst_pool = 0
+    burst_writes = [entry for entry in entries if entry.burst_decayed and _reserve_class_write(entry.reserve_class)]
+    baselines = dict(limits.worker_burst_baselines)
+    ceilings = dict(limits.burst_credit_ceilings)
+    unmeasured_pending = sum(entry.pending_bytes for entry in entries if entry.unmeasured)
+    measured_pending = sum(entry.pending_bytes for entry in entries if not entry.unmeasured)
+    max_burst_margin = int(limits.pool_burst_margin_gib * _GIB)
+    locked_burst = 0
+    idle_burst = 0
     charge = 0
     if slots is not None and slots.locked is not None and slots.pool_size is not None:
         # Never lower the price while locks survive, even if the calibration changes or a ticket vanishes.
         charge = max(math.ceil(limits.test_slot_mem_gib * _GIB), slots.held_charge)
         resident = min(slots.pool_size, admission_memory.RESIDENT)
         gross = max(resident, slots.locked) * charge
-        ceilings = dict(limits.burst_credit_ceilings)
         credit = sum(
             min(count * charge, max((entry.measured_nonreclaimable_bytes or 0) - entry.effective_reserve_bytes, 0))
             for count, entry in zip(attributed, entries, strict=True)
-            if count and entry.decayed
-            and entry.effective_reserve_bytes < ceilings.get(entry.reserve_class, entry.initial_reserve_bytes)
+            if count and entry.burst_decayed
+            and entry.effective_reserve_bytes < ceilings.get(
+                entry.reserve_class,
+                max(baselines.get(entry.reserve_class, entry.initial_reserve_bytes), entry.initial_reserve_bytes),
+            )
         )
-        burst_pool = gross - min(credit, slots.locked * charge)
+        applied_credit = min(credit, slots.locked * charge)
+        locked_burst = max(slots.locked * charge - applied_credit, 0)
+        idle_burst = max((gross - applied_credit) - locked_burst, 0)
     elif burst_accounting and slots is not None and slots.pool_size is not None:
-        released = sum(entry.burst_released_bytes for entry in decayed_writes)
-        ceilings = dict(limits.burst_credit_ceilings)
+        released = sum(entry.burst_released_bytes for entry in burst_writes)
         bursting = sum(
             max((entry.measured_nonreclaimable_bytes or 0) - entry.effective_reserve_bytes, 0)
-            for entry in decayed_writes
-            if entry.effective_reserve_bytes < ceilings.get(entry.reserve_class, entry.initial_reserve_bytes)
+            for entry in burst_writes
+            if entry.effective_reserve_bytes < ceilings.get(
+                entry.reserve_class,
+                max(baselines.get(entry.reserve_class, entry.initial_reserve_bytes), entry.initial_reserve_bytes),
+            )
         )
         budget = int(slots.pool_size * limits.test_slot_mem_gib * _GIB)
-        burst_pool = min(max(budget - bursting, 0), released)
+        idle_burst = min(max(budget - bursting, 0), released)
+    bounded_measured_pending = min(measured_pending, max_burst_margin)
+    bounded_idle_burst = min(idle_burst, max_burst_margin - bounded_measured_pending)
+    burst_pool = locked_burst + bounded_idle_burst
     return PoolPendingSummary(
-        pending_bytes=sum(entry.pending_bytes for entry in entries) + burst_pool,
+        pending_bytes=unmeasured_pending + bounded_measured_pending + burst_pool,
         measured_nonreclaimable_bytes=sum(
             entry.measured_nonreclaimable_bytes for entry in entries if entry.measured_nonreclaimable_bytes is not None
         ),
@@ -2100,7 +2544,7 @@ def summarize_pool_pending(
         decayed_workers=sum(1 for entry in entries if entry.decayed),
         workers=entries,
         burst_pool_bytes=burst_pool,
-        decayed_write_workers=len(decayed_writes),
+        decayed_write_workers=len(burst_writes),
         slot_charge=charge,
     )
 
@@ -3268,6 +3712,100 @@ _KNOWN_TERMINAL_STATUSES = frozenset({
 })
 
 
+_PLACEMENT_CHARGES_REL = Path("placement") / "placement_charges"
+_TURN_TASK_PREFIX = "turn-"
+
+
+def _open_placement_charges(tasks_dir: Path) -> tuple[tuple[str, str, dict[str, Any]], ...]:
+    """Read every open placement charge under ``tasks_dir/placement/placement_charges``; fail closed if corrupt."""
+    charges_root = tasks_dir / _PLACEMENT_CHARGES_REL
+    try:
+        info = charges_root.lstat()
+    except FileNotFoundError:
+        return ()
+    except OSError as exc:
+        raise ValueError(f"unreadable placement charges directory: {type(exc).__name__}") from None
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("placement charges path is not a directory")
+    entries: list[tuple[str, str, dict[str, Any]]] = []
+    try:
+        server_dirs = sorted(charges_root.iterdir())
+    except OSError as exc:
+        raise ValueError(f"unreadable placement charges directory: {type(exc).__name__}") from None
+    for server_dir in server_dirs:
+        if server_dir.name.startswith("."):
+            continue
+        try:
+            s_info = server_dir.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ValueError(f"unreadable placement server charges: {type(exc).__name__}") from None
+        if not stat.S_ISDIR(s_info.st_mode):
+            raise ValueError(f"unexpected non-directory in placement charges: {server_dir.name}")
+        try:
+            charge_files = sorted(server_dir.iterdir())
+        except OSError as exc:
+            raise ValueError(f"unreadable placement server charges: {type(exc).__name__}") from None
+        for charge_path in charge_files:
+            if charge_path.name.startswith(".") or charge_path.suffix != ".json":
+                continue
+            try:
+                raw = read_regular_task_record_bytes(charge_path)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                raise ValueError(f"unreadable placement charge {charge_path.name}") from None
+            try:
+                doc = json_depth.loads(
+                    raw.decode("utf-8"),
+                    max_depth=16,
+                    parse_constant=_reject_json_constant,
+                    object_pairs_hook=_no_duplicate_object_pairs,
+                )
+            except (UnicodeDecodeError, ValueError, RecursionError):
+                raise ValueError(f"malformed placement charge {charge_path.name}") from None
+            if not isinstance(doc, dict):
+                raise ValueError(f"malformed placement charge {charge_path.name}")
+            task_id = doc.get("task_id")
+            nonce = doc.get("nonce")
+            if not (_is_valid_run_identity(task_id) and _is_valid_run_identity(nonce)):
+                raise ValueError(f"malformed placement charge identity in {charge_path.name}")
+            assert isinstance(task_id, str) and isinstance(nonce, str)
+            entries.append((task_id, nonce, doc))
+    return tuple(entries)
+
+
+def _charge_belongs_to_orchestrator(
+    tasks_dir: Path,
+    task_id: str,
+    charge_doc: Mapping[str, Any],
+    records_by_id: Mapping[str, Mapping[str, Any]],
+) -> bool:
+    """Whether an open placement charge occupies a fleet-wide orchestrator slot (#2960)."""
+    hot = records_by_id.get(task_id)
+    if hot is not None:
+        return orchestrator_stream(hot) is not None
+    archived_path = task_record_store.archived_task_record_path(tasks_dir, task_id)
+    try:
+        archived_raw = read_regular_task_record_bytes(archived_path)
+    except FileNotFoundError:
+        archived_raw = None
+    except (OSError, ValueError):
+        raise ValueError(f"unreadable archived task record for open charge {task_id}") from None
+    if archived_raw is not None:
+        try:
+            archived = task_record_store.parse_task_record(archived_path, archived_raw)
+        except (ValueError, RecursionError):
+            raise ValueError(f"malformed archived task record for open charge {task_id}") from None
+        if not isinstance(archived, dict):
+            raise ValueError(f"malformed archived task record for open charge {task_id}")
+        return orchestrator_stream(archived) is not None
+    if ORCHESTRATOR_KEY in charge_doc:
+        return orchestrator_stream(charge_doc) is not None
+    return task_id.startswith(_TURN_TASK_PREFIX)
+
+
 def _verified_live_orchestrators(
     tasks_dir: Path,
     *,
@@ -3275,14 +3813,21 @@ def _verified_live_orchestrators(
     record_liveness: Callable[[dict[str, Any]], bool | None] | None,
     now: datetime,
 ) -> tuple[str, ...]:
-    """Count live orchestrator turns from a strict hot-store inventory; fail closed on any unreadable/malformed record."""
+    """Count live orchestrator turns fleet-wide from strict hot-store inventory and open placement charges.
+
+    Placed orchestrator turns count by active task record or open placement charge (not main PID alone),
+    and unreadable/malformed task records or placement charges fail closed (#2960).
+    """
     try:
         tasks_dir.lstat()
     except FileNotFoundError:
         return ()
     alive = pid_alive or process_alive
     records = strict_task_inventory_in(tasks_dir, include_archive=False)
+    open_charges = _open_placement_charges(tasks_dir)
+    records_by_id: dict[str, dict[str, Any]] = {state["task_id"]: state for state in records}
     live_ids: list[str] = []
+    seen_live: set[str] = set()
     for state in records:
         task_id = state["task_id"]
         status = state.get("status")
@@ -3291,6 +3836,10 @@ def _verified_live_orchestrators(
         # Validate orchestrator metadata without swallowing ValueError so a damaged field cannot conceal a live turn.
         is_orchestrator = orchestrator_stream(state) is not None
         if not is_orchestrator or status not in ACTIVE_STATUSES:
+            continue
+        if is_placed(state):
+            live_ids.append(task_id)
+            seen_live.add(task_id)
             continue
         raw_pid = state.get("pid")
         pid = _parse_pid(raw_pid)
@@ -3316,16 +3865,25 @@ def _verified_live_orchestrators(
                         owner_live = alive(owner_pid)
                     if owner_live:
                         live_ids.append(task_id)
+                        seen_live.add(task_id)
                     continue
             age = _age_s(state.get("started_at"), now)
             if age is None:
                 raise ValueError(f"unverifiable spawning orchestrator turn {task_id}")
             if -PIDLESS_CLOCK_SKEW_S <= age <= PIDLESS_SPAWNING_GRACE_S:
                 live_ids.append(task_id)
+                seen_live.add(task_id)
             continue
         worker_live = record_liveness(state) is not False if record_liveness is not None else alive(pid)
         if worker_live:
             live_ids.append(task_id)
+            seen_live.add(task_id)
+    for charge_task_id, _charge_nonce, charge_doc in open_charges:
+        if charge_task_id in seen_live:
+            continue
+        if _charge_belongs_to_orchestrator(tasks_dir, charge_task_id, charge_doc, records_by_id):
+            live_ids.append(charge_task_id)
+            seen_live.add(charge_task_id)
     return tuple(live_ids)
 
 
@@ -3751,6 +4309,11 @@ def scan_task_records(
                 meter_recently_rate_limited = True
         if state.get("status") not in ACTIVE_STATUSES:
             continue
+        if placed and is_orchestrator:
+            # Placed orchestrator liveness follows its active record / open peer charge, not main PID alone (#2960).
+            live_on_meter += on_meter
+            live_orchestrators.append(task_id)
+            continue
         pid = _parse_pid(state.get("pid"))
         if pid is None:
             if is_orphaned_pidless_record(state):
@@ -3823,28 +4386,117 @@ def host_failures(probe: HostProbe, limits: Thresholds) -> list[str]:
     return failures
 
 
+def _pressure_with_memory_sample(memory_psi: MemoryPressureSample | None) -> dict[str, Any]:
+    """Read pressure once without re-opening ``/proc/pressure/memory`` when already sampled (#2960)."""
+    if memory_psi is None or admission_shadow.read_pressure is not _ORIG_SHADOW_READ_PRESSURE:
+        return admission_shadow.read_pressure(PROC_ROOT)
+    pressure = admission_shadow._read_pressure_resources(PROC_ROOT, ("cpu", "io"))
+    if (
+        memory_psi.error is None
+        and memory_psi.avg10 is not None
+        and memory_psi.avg60 is not None
+        and memory_psi.avg300 is not None
+    ):
+        pressure["memory.some"] = {
+            "avg10": memory_psi.avg10,
+            "avg60": memory_psi.avg60,
+            "avg300": memory_psi.avg300,
+            "unknown": None,
+        }
+    else:
+        pressure["memory.some"] = {
+            "avg10": None,
+            "avg60": None,
+            "avg300": None,
+            "unknown": memory_psi.error or "unavailable_or_malformed",
+        }
+    if (
+        memory_psi.error is None
+        and memory_psi.full_avg10 is not None
+        and memory_psi.full_avg60 is not None
+        and memory_psi.full_avg300 is not None
+    ):
+        pressure["memory.full"] = {
+            "avg10": memory_psi.full_avg10,
+            "avg60": memory_psi.full_avg60,
+            "avg300": memory_psi.full_avg300,
+            "unknown": None,
+        }
+    else:
+        pressure["memory.full"] = {
+            "avg10": None,
+            "avg60": None,
+            "avg300": None,
+            "unknown": memory_psi.error or "unavailable_or_malformed",
+        }
+    return pressure
+
+
+def _journal_refusal_reason(decision: AdmissionDecision | None) -> str | None:
+    """Bounded refusal reason token for the admission journal, never paths or free text (#2960)."""
+    if decision is None or decision.admitted:
+        return None
+    if decision.memory_pressure_reason is not None:
+        return decision.memory_pressure_reason
+    if decision.release_pause_refused:
+        return "release_pause"
+    if decision.orchestrator_cap_refused:
+        return "orchestrator_cap"
+    if decision.disk_refused:
+        return "disk_refused"
+    if decision.meter_refused and decision.meter is not None and decision.meter.defer is not None:
+        return f"meter_{decision.meter.defer}"
+    if decision.load_defer is not None:
+        return f"load_{decision.load_defer}"
+    joined = " ".join(decision.failures)
+    if RELEASE_HOLD_ACTIVE in joined or RELEASE_HOLD_UNREADABLE in joined:
+        return "release_hold"
+    if "committed memory" in joined or "test memory authority" in joined:
+        return "pool_memory"
+    if "MemAvailable" in joined:
+        return "mem_available"
+    if "test-slot queue" in joined:
+        return "test_slot_queue"
+    if "reached the cap" in joined:
+        return "worker_cap"
+    if "load " in joined:
+        return "load_limit"
+    return "refused"
+
+
 def observe_pressure(
-    probe: HostProbe,
+    probe: HostProbe | None,
     limits: Thresholds,
     *,
     phase: str,
     decision: AdmissionDecision | None = None,
     record: bool = True,
     pressure: dict[str, Any] | None = None,
+    mode: str | None = None,
+    orchestrator: bool = False,
+    placed: bool = False,
+    memory_psi: MemoryPressureSample | None = None,
 ) -> dict[str, Any]:
-    """Shadow the CPU gate using only already collected attribution (#10802).
+    """Shadow the CPU gate and journal mode, refusal reason, and memory PSI total delta (#10802, #2960).
 
     No task/pool/slot scan is added to the cheap path. These snapshots identify
     participants, not measured CPU owners; unattributed load is always unknown.
     """
     try:
-        load = probe.load_per_cpu
+        load = probe.load_per_cpu if probe is not None else None
         slots = decision.slots if decision else None
         pool = decision.pool if decision else None
         memory = pool.memory if pool else None
         live = decision.live_task_ids if decision and phase == "evaluate" else None
-        context = {
+        effective_mode = "orchestrator" if orchestrator else (decision.mode if decision is not None else mode)
+        mem_sample = memory_psi if memory_psi is not None else (decision.memory_psi if decision is not None else None)
+        memory_psi_total = mem_sample.total if mem_sample is not None and type(mem_sample.total) is int else None
+        context: dict[str, Any] = {
             "phase": phase,
+            "mode": effective_mode,
+            "placed": placed,
+            "refusal_reason": _journal_refusal_reason(decision),
+            "memory_psi_total": memory_psi_total,
             "current_admission_decision": "unknown" if decision is None else "admit" if decision.admitted else "refuse",
             "override_outcome": "unknown: shadow observes checks before force overrides",
             "load_per_cpu": load,
@@ -3877,7 +4529,7 @@ def observe_pressure(
         if decision is not None and decision.write_scaler is not None:
             context["write_scaler"] = decision.write_scaler
         if pressure is None:
-            pressure = admission_shadow.read_pressure(PROC_ROOT)
+            pressure = _pressure_with_memory_sample(mem_sample)
         directory = os.environ.get(admission_shadow.DIRECTORY_ENV)
         # Match the existing host-probe seam: tests opt into a private store.
         persistence = (
@@ -3888,6 +4540,7 @@ def observe_pressure(
         if persistence is not None:
             return {
                 **context,
+                "memory_psi_total_delta": None,
                 "pressure": pressure,
                 "psi": admission_shadow.transition(pressure, {}, time.time()),
                 "persistence": persistence,
@@ -3930,17 +4583,17 @@ def precheck(mode: str, *, thresholds: Thresholds | None = None) -> AdmissionDec
     failures = host_failures(probe, limits)
     if not failures:
         load_product_policy()
-        observe_pressure(probe, limits, phase="precheck")
+        observe_pressure(probe, limits, phase="precheck", mode=mode)
         return None
     disk_used = probe_disk().used_percent
     if disk_used is not None and disk_used >= limits.disk_refuse_used_percent:
         load_product_policy()
-        observe_pressure(probe, limits, phase="precheck")
+        observe_pressure(probe, limits, phase="precheck", mode=mode)
         return None
     decision = AdmissionDecision(
         mode=mode, admitted=False, thresholds=limits, probe=probe, failures=tuple(failures)
     )
-    return replace(decision, psi_shadow=observe_pressure(probe, limits, phase="precheck", decision=decision))
+    return replace(decision, psi_shadow=observe_pressure(probe, limits, phase="precheck", decision=decision, mode=mode))
 
 
 _ACTIVE_TAKEOVER_GRANT: contextvars.ContextVar[Any] = contextvars.ContextVar(
@@ -4367,18 +5020,61 @@ def evaluate(
     )
     if hold_failure is not None:
         failures.append(hold_failure)
+    orchestrator_cap_refused = False
+    live_orchestrator_ids = scan.live_orchestrator_ids
+    if orchestrator:
+        try:
+            verified_orchestrators = _verified_live_orchestrators(
+                tasks_dir, pid_alive=pid_alive, record_liveness=record_liveness, now=clock,
+            )
+        except (OSError, ValueError) as exc:
+            orchestrator_cap_refused = True
+            failures.append(f"orchestrator_cap_unknown: {exc}: cannot verify live orchestrator turn count")
+        else:
+            combined_orchestrators = tuple(sorted(set(scan.live_orchestrator_ids) | set(verified_orchestrators)))
+            live_orchestrator_ids = combined_orchestrators
+            live_orch_count = len(combined_orchestrators)
+            if live_orch_count >= limits.max_live_orchestrators:
+                orchestrator_cap_refused = True
+                failures.append(
+                    f"live orchestrator turns {live_orch_count}/{limits.max_live_orchestrators} reached the cap "
+                    f"({ENV_MAX_LIVE_ORCHESTRATORS}={limits.max_live_orchestrators})"
+                )
     if placed:
         meter_check = _worker_meter_check(
             meter, meter_budget, meter_budget_error, clock, limits, scan, orchestrator, agent=agent, model=model,
         )
         if meter_check is not None and meter_check.defer is not None:
             failures.append(meter_check.clause())
-        return AdmissionDecision(
-            mode=mode, admitted=not failures, thresholds=limits, failures=tuple(failures), meter=meter_check,
+        placed_decision = AdmissionDecision(
+            mode=mode,
+            admitted=not failures,
+            thresholds=limits,
+            failures=tuple(failures),
+            meter=meter_check,
             live_task_ids=scan.live_task_ids,
             placed_write_workers=scan.placed_write_workers,
             dead_task_ids=tuple(task_id for task_id, _path, _state in dead_ids),
-            swept_task_ids=tuple(swept_ids), live_worker_ids=_worker_ids(scan.live_workers),
+            swept_task_ids=tuple(swept_ids),
+            live_worker_ids=_worker_ids(scan.live_workers),
+            live_orchestrator_ids=live_orchestrator_ids,
+            orchestrator_cap_refused=orchestrator_cap_refused,
+            release_pause_refused=release_pause_refused,
+        )
+        placed_mem_psi = probe_memory_pressure()
+        return replace(
+            placed_decision,
+            psi_shadow=observe_pressure(
+                None,
+                limits,
+                phase="evaluate",
+                decision=placed_decision,
+                record=record_shadow,
+                mode=mode,
+                orchestrator=orchestrator,
+                placed=True,
+                memory_psi=placed_mem_psi,
+            ),
         )
     # One reserve snapshot per decision (#2311): every pool consumer below reads the same measured reserves.
     pool_limits, reserve_basis = measured_class_reserves(limits, tasks_dir, now=clock)
@@ -4386,6 +5082,11 @@ def evaluate(
         probe, load_defer, load_failure = _read_only_load(limits)
         if load_defer is not None:
             failures.append(load_failure)
+        memory_psi = probe_memory_pressure()
+        memory_pressure_reason, memory_pressure_failure = check_memory_pressure(memory_psi, limits)
+        memory_pressure_refused = memory_pressure_failure is not None
+        if memory_pressure_failure is not None:
+            failures.append(memory_pressure_failure)
         meter_check = _read_only_meter_check(
             meter, meter_budget, meter_budget_error, clock, limits, scan, agent=agent,
         )
@@ -4405,43 +5106,51 @@ def evaluate(
         )
         if outcome.failure is not None:
             failures.append(outcome.failure)
-        return AdmissionDecision(
+        ro_decision = AdmissionDecision(
             mode=mode,
             admitted=not failures,
             thresholds=limits,
             probe=probe,
             load_defer=load_defer,
+            memory_psi=memory_psi,
+            memory_pressure_refused=memory_pressure_refused,
+            memory_pressure_reason=memory_pressure_reason,
             live_task_ids=scan.live_task_ids,
             placed_write_workers=scan.placed_write_workers,
             dead_task_ids=tuple(task_id for task_id, _path, _state in dead_ids),
             swept_task_ids=tuple(swept_ids),
             failures=tuple(failures),
             meter=meter_check,
+            live_orchestrator_ids=live_orchestrator_ids,
+            orchestrator_cap_refused=orchestrator_cap_refused,
+            release_pause_refused=release_pause_refused,
             live_worker_ids=_worker_ids(scan.live_workers),
             **_pool_fields(outcome),
+        )
+        return replace(
+            ro_decision,
+            psi_shadow=observe_pressure(
+                probe,
+                limits,
+                phase="evaluate",
+                decision=ro_decision,
+                record=record_shadow,
+                mode=mode,
+                orchestrator=orchestrator,
+                placed=False,
+                memory_psi=memory_psi,
+            ),
         )
     sampling_started = time.monotonic()
     sample_clock = now or datetime.now(UTC)
     probe = probe_host()
+    memory_psi = probe_memory_pressure()
+    memory_pressure_reason, memory_pressure_failure = check_memory_pressure(memory_psi, limits)
+    memory_pressure_refused = memory_pressure_failure is not None
     live = len(scan.live_task_ids)
     cap_failure_index = len(failures)
-    orchestrator_cap_refused = False
-    if orchestrator:
-        try:
-            verified_orchestrators = _verified_live_orchestrators(
-                tasks_dir, pid_alive=pid_alive, record_liveness=record_liveness, now=clock,
-            )
-        except (OSError, ValueError) as exc:
-            orchestrator_cap_refused = True
-            failures.append(f"orchestrator_cap_unknown: {exc}: cannot verify live orchestrator turn count")
-        else:
-            live_orch_count = len(set(scan.live_orchestrator_ids) | set(verified_orchestrators))
-            if live_orch_count >= limits.max_live_orchestrators:
-                orchestrator_cap_refused = True
-                failures.append(
-                    f"live orchestrator turns {live_orch_count}/{limits.max_live_orchestrators} reached the cap "
-                    f"({ENV_MAX_LIVE_ORCHESTRATORS}={limits.max_live_orchestrators})"
-                )
+    if memory_pressure_failure is not None:
+        failures.append(memory_pressure_failure)
     meter_check = _worker_meter_check(
         meter, meter_budget, meter_budget_error, clock, limits, scan, orchestrator, agent=agent, model=model,
     )
@@ -4490,8 +5199,11 @@ def evaluate(
         failures=tuple(failures),
         slots=slots,
         disk=disk,
+        memory_psi=memory_psi,
+        memory_pressure_refused=memory_pressure_refused,
+        memory_pressure_reason=memory_pressure_reason,
         meter=meter_check,
-        live_orchestrator_ids=scan.live_orchestrator_ids,
+        live_orchestrator_ids=live_orchestrator_ids,
         orchestrator_cap_refused=orchestrator_cap_refused,
         release_pause_refused=release_pause_refused,
         live_worker_ids=_worker_ids(scan.live_workers),
@@ -4500,7 +5212,7 @@ def evaluate(
     pressure = None
     if not orchestrator and limits.write_scaler is not None:
         if update_write_limit and record_shadow and not (pause_failure or hold_failure):
-            pressure = admission_shadow.read_pressure(PROC_ROOT)
+            pressure = _pressure_with_memory_sample(memory_psi)
         # Preserve the scaler's configured headroom and account for larger measured cold starts.
         scaler_limits = max((limits, pool_limits), key=max_write_class_reserve_gib)
         cap, receipt = _effective_write_limit(
@@ -4527,8 +5239,18 @@ def evaluate(
         decision = replace(decision, admitted=False, failures=tuple(failures))
     return replace(
         decision,
-        psi_shadow=observe_pressure(probe, limits, phase="evaluate", decision=decision, record=record_shadow,
-                                    pressure=pressure),
+        psi_shadow=observe_pressure(
+            probe,
+            limits,
+            phase="evaluate",
+            decision=decision,
+            record=record_shadow,
+            pressure=pressure,
+            mode=mode,
+            orchestrator=orchestrator,
+            placed=False,
+            memory_psi=memory_psi,
+        ),
     )
 
 
@@ -4603,6 +5325,9 @@ def read_only_routes_admission(
     _, load_defer, load_failure = _read_only_load(limits)
     if load_defer is not None:
         return load_failure, load_failure
+    _psi_reason, psi_failure = check_memory_pressure(probe_memory_pressure(), limits)
+    if psi_failure is not None:
+        return psi_failure, psi_failure
     limits, _basis = measured_class_reserves(limits, tasks_dir, now=clock)
     reserves = [worker_reserve_for("read-only", agent, limits) for agent in agent_list]
     total = sum(gib for _class, gib in reserves)

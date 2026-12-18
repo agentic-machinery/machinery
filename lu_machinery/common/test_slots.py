@@ -105,6 +105,9 @@ HOLDER_ENV = "LU_TEST_SLOTS_HOLDER"
 SESSION_ENV = "LU_TEST_SLOTS_SESSION"
 TASK_ENV = "LEARN_UKRAINIAN_DISPATCH_TASK_ID"
 XDIST_AUTO_ENV = "PYTEST_XDIST_AUTO_NUM_WORKERS"
+WORKER_CGROUP_ENV = "LU_WORKER_CGROUP_DIR"
+SLOT_CHARGE_ENV = "DISPATCH_TEST_SLOT_MEM_GIB"
+DEFAULT_SLOT_CHARGE_BYTES = 512 * 1024 * 1024  # 0.5 GiB fallback matching admission_limits.json test_slot_mem_gib
 MIN_DEFAULT_SLOTS = 2
 DEFAULT_WAIT_S = 3600.0
 POLL_S = 0.1
@@ -198,6 +201,123 @@ def auto_worker_cap(environ: Mapping[str, str] | None = None) -> int | None:
         return max(0, int(env.get(XDIST_AUTO_ENV, "")))
     except ValueError:  # unset or not a number: xdist ignores it and counts CPUs
         return None
+
+
+def _validated_cgroup_env_dir(raw: str, cgroup_root: Path) -> Path | None:
+    """Validate a launcher-provided cgroup directory stays strictly inside ``cgroup_root``."""
+    value = raw.strip()
+    if not value or not value.startswith("/") or "\x00" in value:
+        return None
+    parts = Path(value).parts
+    if ".." in parts:
+        return None
+    try:
+        root_real = Path(os.path.realpath(cgroup_root))
+        candidate_real = Path(os.path.realpath(value))
+        candidate_real.relative_to(root_real)
+    except (OSError, ValueError):
+        return None
+    if candidate_real == root_real:
+        return None
+    return candidate_real
+
+
+def _own_cgroup_dir(
+    *,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Return this process's cgroup v2 directory under ``cgroup_root``, or ``None`` if unavailable.
+
+    Inside a cgroup namespace (such as ``write_boundary``'s ``bwrap --unshare-all``), ``/proc/self/cgroup``
+    reads ``0::/`` while ``/sys/fs/cgroup`` still shows the host hierarchy. When that happens, fall back to
+    the launcher-projected ``LU_WORKER_CGROUP_DIR`` validated strictly under ``cgroup_root``.
+    """
+    try:
+        text = proc_cgroup.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    paths = [line[3:] for line in text.splitlines() if line.startswith("0::")]
+    if len(paths) != 1 or not paths[0].startswith("/") or ".." in paths[0].split("/"):
+        return None
+    rel = paths[0].lstrip("/")
+    if not rel:
+        source = os.environ if env is None else env
+        hint = source.get(WORKER_CGROUP_ENV, "")
+        if hint:
+            return _validated_cgroup_env_dir(hint, cgroup_root)
+        return cgroup_root
+    return cgroup_root / rel
+
+
+def _slot_charge_bytes(
+    env: Mapping[str, str],
+    *,
+    pool: Path | None = None,
+    size: int | None = None,
+) -> int:
+    """Per-slot memory charge in bytes: published ``memory.v1`` authority, else env override, else 0.5 GiB."""
+    if pool is not None and size is not None:
+        try:
+            cap = _memory["current"](pool, _memory["pool_cgroup"](env), size)
+            if cap is not None and cap.charge > 0:
+                return int(cap.charge)
+        except (OSError, ValueError):
+            pass
+    raw = env.get(SLOT_CHARGE_ENV, "").strip()
+    if raw:
+        try:
+            gib = float(raw)
+        except ValueError:
+            gib = math.nan
+        if math.isfinite(gib) and gib > 0.0:
+            return max(1, math.ceil(gib * 1024**3))
+    return DEFAULT_SLOT_CHARGE_BYTES
+
+
+def cgroup_slot_cap(
+    environ: Mapping[str, str] | None = None,
+    *,
+    pool: Path | None = None,
+    size: int | None = None,
+    cgroup_dir: Path | None = None,
+    slot_charge_bytes: int | None = None,
+) -> int | None:
+    """Maximum xdist slots fitting inside this process's finite cgroup ``memory.max``, or ``None`` if uncapped.
+
+    Computes ``max(1, floor((memory.max - non_cache_use) / slot_charge))`` (#2960) so a multi-slot pytest
+    run inside a worker cgroup does not OOM-kill itself against the worker's own memory cap.
+    """
+    env = os.environ if environ is None else environ
+    directory = _own_cgroup_dir(env=env) if cgroup_dir is None else cgroup_dir
+    if directory is None:
+        return None
+    try:
+        raw_max = (directory / "memory.max").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return None
+    if not raw_max.isdigit():
+        return None
+    memory_max = int(raw_max)
+    if memory_max <= 0:
+        return None
+    try:
+        raw_current = (directory / "memory.current").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return None
+    if not raw_current.isdigit():
+        return None
+    current = int(raw_current)
+    cache = _memory["file_cache_bytes"](directory)
+    non_cache = max(0, current - cache) if cache is not None else current
+    charge = (
+        slot_charge_bytes
+        if (type(slot_charge_bytes) is int and slot_charge_bytes > 0)
+        else _slot_charge_bytes(env, pool=pool, size=size)
+    )
+    headroom = max(0, memory_max - non_cache)
+    return max(1, headroom // charge)
 
 
 def user_namespaced() -> bool:
@@ -446,6 +566,15 @@ def prepare_launcher_pool(env: Mapping[str, str], *, mask_unverified: bool = Fal
     """Prepare the host entries a launcher may bind and their governed execution settings."""
     size = pool_size(env)
     settings = {ENABLE_ENV: "on", COUNT_ENV: str(size), WAIT_ENV: str(wait_timeout(env))}
+    cg_root = Path("/sys/fs/cgroup")
+    worker_cg = _own_cgroup_dir(cgroup_root=cg_root, env=env)
+    if worker_cg is not None and worker_cg != cg_root:
+        try:
+            raw_max = (worker_cg / "memory.max").read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            raw_max = ""
+        if raw_max.isdigit() and int(raw_max) > 0:
+            settings[WORKER_CGROUP_ENV] = str(worker_cg)
     pool = _open_pool(env)
     # Each slot needs one bwrap option and two absolute paths. Leave half the argv budget for
     # the boundary's other mounts, environment, and provider invocation.
@@ -802,9 +931,12 @@ def acquire(
     size = pool_size(env)
     configured_wait = wait_timeout(env)
     limit = configured_wait if wait_s is None else wait_s
-    count = min(max(1, int(requested)), size)
-    report = progress or _print_progress
     pool = _open_pool(env)
+    count = min(max(1, int(requested)), size)
+    mem_cap = cgroup_slot_cap(env, pool=pool, size=size)
+    if mem_cap is not None:
+        count = min(count, mem_cap)
+    report = progress or _print_progress
     identity = {
         "kind": kind,
         "task_id": _task_label(task_id if task_id is not None else env.get(TASK_ENV)),
@@ -1790,9 +1922,11 @@ def _apply_thread_caps(env: dict[str, str]) -> dict[str, str]:
 def _exec_held(command: list[str], env: dict[str, str], hold: Hold, auto_cap: int | None) -> int:
     env.update(hold.environment())
     env = _apply_thread_caps(env)
-    env[XDIST_AUTO_ENV] = str(hold.count if auto_cap is None else min(hold.count, auto_cap))
+    mem_cap = cgroup_slot_cap(env)
+    effective = hold.count if mem_cap is None else min(hold.count, mem_cap)
+    env[XDIST_AUTO_ENV] = str(effective if auto_cap is None else min(effective, auto_cap))
     hold.inheritable()
-    return _exec(limit_processes(command, hold.count, auto_cap), env)
+    return _exec(limit_processes(command, effective, auto_cap), env)
 
 
 def _enter_isolated_namespace(env: dict[str, str], *, is_enabled: bool) -> dict[str, str]:

@@ -6,15 +6,32 @@ These helpers retain the account and placement contracts used by dispatch v2 (C-
 import contextlib
 import functools
 import logging
+import math
+import os
+import stat
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from lu_machinery import config_layer, host_context
+from lu_machinery.common import json_depth
 from lu_machinery.dispatcher import providers, store
 from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.orchestration import dispatch_isolation
 from lu_machinery.orchestration.task_record_store import REVIEW_TASK_FLAG_FIELDS
+
+WORKER_MEM_CAP_MODES = frozenset({"read-only", "workspace-write", "danger", "orchestrator"})
+ENV_WORKER_MEM_CAP_GIB = "DISPATCH_WORKER_MEM_CAP_GIB"
+ENV_WORKER_MEM_CAP_BY_MODE: dict[str, str] = {
+    "read-only": "DISPATCH_WORKER_MEM_CAP_READ_ONLY_GIB",
+    "workspace-write": "DISPATCH_WORKER_MEM_CAP_WORKSPACE_WRITE_GIB",
+    "danger": "DISPATCH_WORKER_MEM_CAP_DANGER_GIB",
+    "orchestrator": "DISPATCH_WORKER_MEM_CAP_ORCHESTRATOR_GIB",
+}
+_WORKER_MEM_CAP_MAX_GIB = 1024.0
+_GIB = 1024**3
 
 
 @contextlib.contextmanager
@@ -363,22 +380,179 @@ class LaunchRefused(ValueError):
         self.never_started = never_started
 
 
+def is_managed_host() -> bool:
+    """Whether this host carries the managed host binding (``host_context.DEFAULT_PATH``).
+
+    Standalone checkouts and CI lack ``/etc/machinery/host.v1.json`` and return False.
+    Any non-ENOENT error while inspecting the default binding fails closed to True.
+    """
+    try:
+        info = os.lstat(host_context.DEFAULT_PATH)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISCHR(info.st_mode):
+        try:
+            null = os.stat("/dev/null")
+            if stat.S_ISCHR(null.st_mode) and info.st_rdev == null.st_rdev:
+                return False
+        except OSError:
+            return True
+    return True
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant {token!r} is not allowed")
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate key {key!r}")
+        out[key] = value
+    return out
+
+
+def _validate_cap_gib(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name}={value!r} must be a positive finite number of GiB")
+    num = float(value)
+    if num <= 0.0 or num > _WORKER_MEM_CAP_MAX_GIB:
+        raise ValueError(f"{name}={value!r} must be > 0 and <= {_WORKER_MEM_CAP_MAX_GIB:g} GiB")
+    return num
+
+
+def _parse_cap_env_float(name: str, raw: str) -> float:
+    try:
+        parsed = float(raw)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r} must be a positive finite number of GiB") from None
+    return _validate_cap_gib(name, parsed)
+
+
+def load_worker_memory_caps_gib(env: Mapping[str, str] | None = None) -> dict[str, float]:
+    """Load effective per-mode worker memory caps in GiB from ``admission_limits.json`` plus env overrides.
+
+    Caps must be strictly positive finite numbers; disabled, zero, negative, or malformed values raise
+    ``ValueError`` or ``ConfigOverrideError`` so admission and launch fail closed.
+    """
+    from lu_machinery.orchestration import dispatch_admission
+
+    live = env is None
+    source: Mapping[str, str] = os.environ if live else env  # type: ignore[assignment]
+    section: Mapping[str, Any] = config_layer.load_config("admission_limits.json", env=source).data["admission"]
+    caps: dict[str, float] = {
+        str(mode): _validate_cap_gib(f"admission.worker_mem_cap_gib.{mode}", value)
+        for mode, value in section["worker_mem_cap_gib"].items()
+    }
+    env_names = (ENV_WORKER_MEM_CAP_GIB, *ENV_WORKER_MEM_CAP_BY_MODE.values())
+    file_path = dispatch_admission.admission_env_file(source, live=live)
+    file_values: dict[str, str] = {}
+    if file_path is not None:
+        from lu_machinery.common import user_config
+
+        try:
+            text = file_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            if not user_config.absent(file_path):
+                raise ValueError("the deployment env file cannot be read (FileNotFoundError)") from None
+        except (OSError, UnicodeError) as exc:
+            raise ValueError(f"the deployment env file cannot be read ({type(exc).__name__})") from None
+        else:
+            file_values = dispatch_admission.parse_admission_env(text, env_names)
+    effective_env = {**file_values, **{k: source[k] for k in env_names if k in source}}
+
+    raw_json = effective_env.get(ENV_WORKER_MEM_CAP_GIB)
+    if raw_json is not None and raw_json.strip():
+        try:
+            parsed = json_depth.loads(
+                raw_json,
+                max_depth=4,
+                parse_constant=_reject_json_constant,
+                object_pairs_hook=_no_duplicate_keys,
+            )
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f"{ENV_WORKER_MEM_CAP_GIB} is not a valid JSON object: {exc}") from None
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{ENV_WORKER_MEM_CAP_GIB} must be a JSON object mapping dispatch mode to GiB")
+        for key, value in parsed.items():
+            if not isinstance(key, str) or key not in WORKER_MEM_CAP_MODES:
+                raise ValueError(f"{ENV_WORKER_MEM_CAP_GIB} key {key!r} is not a valid dispatch mode")
+            caps[key] = _validate_cap_gib(f"{ENV_WORKER_MEM_CAP_GIB}[{key!r}]", value)
+
+    for mode, env_var in ENV_WORKER_MEM_CAP_BY_MODE.items():
+        raw_mode = effective_env.get(env_var)
+        if raw_mode is not None and raw_mode.strip():
+            caps[mode] = _parse_cap_env_float(env_var, raw_mode.strip())
+
+    return caps
+
+
+def worker_memory_cap_bytes(mode: str, env: Mapping[str, str] | None = None) -> int:
+    """Return the page-aligned cgroup ``memory.max`` byte limit for dispatch ``mode``."""
+    if mode not in WORKER_MEM_CAP_MODES:
+        raise ValueError(f"unknown worker mode for memory cap: {mode!r}")
+    gib = load_worker_memory_caps_gib(env)[mode]
+    page = os.sysconf("SC_PAGESIZE")
+    aligned = (round(gib * _GIB) // page) * page
+    if aligned < page:
+        raise ValueError(f"worker memory cap {gib!r} GiB for {mode!r} is below one memory page ({page} bytes)")
+    return aligned
+
+
+def worker_scope_memory_limits(
+    mode: str,
+    env: Mapping[str, str] | None = None,
+) -> dispatch_isolation.ScopeMemoryLimits:
+    """Build the per-worker cgroup memory limits (``MemoryHigh == MemoryMax``, swap 0, ``OOMPolicy=continue``)."""
+    cap_bytes = worker_memory_cap_bytes(mode, env)
+    return dispatch_isolation.ScopeMemoryLimits(
+        memory_max_bytes=cap_bytes,
+        memory_high_bytes=cap_bytes,
+        memory_swap_max_bytes=0,
+        oom_policy="continue",
+    )
+
+
 def spawn_supervisor(
     cmd: list[str], *, task_id: str, run_nonce: str, cwd: Path, stderr, stderr_log: Path, env: dict[str, str],
-    scope_limits: tuple[int, int, float] | None = None,
+    scope_limits: tuple[int, int, float] | dispatch_isolation.ScopeLimits | None = None,
 ):
     """Start the supervisor in ``lu-dispatch.slice`` or, when isolation is unavailable, with plain ``Popen``.
 
     Uses ``dispatch_isolation.spawn_detached_worker``: the
     returned pid is the supervisor in both cases, and the launch fields (``launch_mode``,
     ``launch_unit``, ``launch_fallback_reason``, ``launch_user_bus``) go into the record. A refused
-    fallback (a caller inside a driver scope) or an ambiguous scoped start raises
-    :class:`LaunchRefused` with the legacy failure code; it is never relaunched. ``scope_limits``
-    (``RuntimeMaxSec``, ``TimeoutStopSec``, the latest POSIX time the scope may start) bound an orchestrator
-    turn's scope, which never falls back.
+    fallback (a caller inside a driver scope or any mode on a managed host) or an ambiguous scoped start raises
+    :class:`LaunchRefused` with the failure code; it is never relaunched. ``scope_limits``
+    accepts either the legacy ``(RuntimeMaxSec, TimeoutStopSec, start_by)`` tuple for an orchestrator
+    turn or :class:`dispatch_isolation.ScopeLimits` carrying runtime and/or per-worker memory limits.
     """
-    bounded: dict[str, Any] = {} if scope_limits is None else dict(
-        allow_fallback=False, runtime_max_s=scope_limits[0], stop_timeout_s=scope_limits[1], start_by=scope_limits[2])
+    managed = is_managed_host()
+    bounded: dict[str, Any] = {}
+    if isinstance(scope_limits, dispatch_isolation.ScopeLimits):
+        if scope_limits.runtime_max_s is not None or scope_limits.stop_timeout_s is not None:
+            bounded.update(
+                allow_fallback=False,
+                runtime_max_s=scope_limits.runtime_max_s,
+                stop_timeout_s=scope_limits.stop_timeout_s,
+                start_by=scope_limits.start_by,
+            )
+        if scope_limits.memory is not None:
+            bounded["memory_limits"] = scope_limits.memory
+        if scope_limits.allow_fallback is not None:
+            bounded["allow_fallback"] = scope_limits.allow_fallback
+    elif scope_limits is not None:
+        bounded.update(
+            allow_fallback=False,
+            runtime_max_s=scope_limits[0],
+            stop_timeout_s=scope_limits[1],
+            start_by=scope_limits[2],
+        )
+    if managed:
+        bounded["allow_fallback"] = False
     try:
         process, launch = dispatch_isolation.spawn_detached_worker(
             cmd,
@@ -394,10 +568,21 @@ def spawn_supervisor(
         )
     except dispatch_isolation.DispatchIsolationError as exc:
         refused = str(exc).startswith("fallback-refused:")
-        code = "dispatch_fallback_refused" if refused else "dispatch_isolation_failed"
+        base_code = "dispatch_fallback_refused" if refused else "dispatch_isolation_failed"
+        if (
+            managed
+            and isinstance(exc, dispatch_isolation.LaunchNotStarted)
+            and not str(exc).startswith("orchestrator_lease_budget_short:")
+        ):
+            code = "worker_memory_cap_unverified"
+        else:
+            code = base_code
         message = f"dispatch isolation: {exc}"[:500]
-        raise LaunchRefused(message, {"status": "failed", "error": f"{code}: {message}"},
-                            never_started=isinstance(exc, dispatch_isolation.LaunchNotStarted)) from None
+        raise LaunchRefused(
+            message,
+            {"status": "failed", "error": f"{code}: {message}", "returncode_reason": base_code},
+            never_started=isinstance(exc, dispatch_isolation.LaunchNotStarted),
+        ) from None
     except (OSError, ValueError) as exc:
         # No supervisor process exists: fail like the legacy spawn instead of reporting a crash.
         message = f"Popen failed: {type(exc).__name__}: {exc}"[:500]

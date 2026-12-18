@@ -93,12 +93,17 @@ def test_no_override_keeps_every_admission_threshold_of_main(tmp_path: Path) -> 
         "worker_mem_decay_floor_gib": 0.25,
         "release_hold_s": 900.0,
         "test_slot_mem_gib": 0.5,
+        "pool_burst_margin_gib": 2.5,
         "write_admission_headroom_gib": 3.5,
         "write_scaler": None,
         "worker_mem_peak_window_s": 60,
-        "class_peak_percentile": 95.0,
+        "worker_class_peak_percentile": 50.0,
+        "test_slot_peak_percentile": 95.0,
         "class_peak_window_days": 7,
         "class_peak_min_samples": 20,
+        "memory_psi_max_avg10": 20.0,
+        "memory_psi_max_avg60": 15.0,
+        "memory_psi_max_age_s": 5.0,
         "disk_alert_interval_s": 21600.0,
         "disk_alert_retry_s": 900.0,
     }
@@ -116,10 +121,15 @@ def test_no_override_keeps_every_admission_threshold_of_main(tmp_path: Path) -> 
     assert config.DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB == _MAIN_RESERVE_MATRIX_GIB
     assert (
         config.DISPATCH_WORKER_MEM_RESERVE_PERCENTILE,
+        config.DISPATCH_WORKER_CLASS_PEAK_PERCENTILE,
+        config.DISPATCH_TEST_SLOT_PEAK_PERCENTILE,
         config.DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS,
         config.DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES,
         config.DISPATCH_WORKER_MEM_PEAK_WINDOW_S,
-    ) == (95.0, 7, 20, 60)
+        config.DISPATCH_MEMORY_PSI_MAX_AVG10,
+        config.DISPATCH_MEMORY_PSI_MAX_AVG60,
+        config.DISPATCH_MEMORY_PSI_MAX_AGE_S,
+    ) == (50.0, 50.0, 95.0, 7, 20, 60, 20.0, 15.0, 5.0)
     assert (adm.DISK_ALERT_INTERVAL_S, adm.DISK_ALERT_RETRY_S, adm.DISK_ALERT_CHANNEL) == (
         21600.0,
         900.0,
@@ -127,6 +137,7 @@ def test_no_override_keeps_every_admission_threshold_of_main(tmp_path: Path) -> 
     )
     assert adm._DEFAULT_RELEASE_HOLD_S == 900.0
     assert adm._DEFAULT_WORKER_MEM_RESERVE_GIB == 2.5
+    assert config.DISPATCH_POOL_BURST_MARGIN_GIB == 2.5
 
 
 def test_runtime_override_applies_on_next_read_without_restart(tmp_path: Path) -> None:
@@ -206,7 +217,13 @@ def test_decision_consumers_use_decision_thresholds_without_rereading_env(
         {
             "admission": {
                 "decay": {"peak_window_s": 10},
-                "class_peaks": {"percentile": 50.0, "window_days": 3, "min_samples": 2},
+                "class_peaks": {
+                    "worker_class_peak_percentile": 50.0,
+                    "test_slot_peak_percentile": 90.0,
+                    "window_days": 3,
+                    "min_samples": 2,
+                },
+                "memory_psi": {"max_avg10": 25.0, "max_avg60": 18.0, "max_sample_age_s": 4.0},
                 "disk_alert": {"interval_s": 120.0, "retry_s": 30.0},
             }
         },
@@ -214,7 +231,13 @@ def test_decision_consumers_use_decision_thresholds_without_rereading_env(
     monkeypatch.delenv(CONFIG_DIR_ENV, raising=False)
     limits = adm.load_thresholds({CONFIG_DIR_ENV: str(cfg_dir)})
     assert limits.worker_mem_peak_window_s == 10
-    assert (limits.class_peak_percentile, limits.class_peak_window_days, limits.class_peak_min_samples) == (50.0, 3, 2)
+    assert (
+        limits.worker_class_peak_percentile,
+        limits.test_slot_peak_percentile,
+        limits.class_peak_window_days,
+        limits.class_peak_min_samples,
+    ) == (50.0, 90.0, 3, 2)
+    assert (limits.memory_psi_max_avg10, limits.memory_psi_max_avg60, limits.memory_psi_max_age_s) == (25.0, 18.0, 4.0)
     assert (limits.disk_alert_interval_s, limits.disk_alert_retry_s) == (120.0, 30.0)
 
     tasks_dir = tmp_path / "tasks"
@@ -298,6 +321,14 @@ def test_decision_consumers_use_decision_thresholds_without_rereading_env(
         ({"admission": {"decay": {"margin": 0.5}}}, "admission.decay.margin"),
         ({"admission": {"disk_alert": {"retry_s": 0}}}, "admission.disk_alert.retry_s"),
         ({"admission": {"disk_alert": {"channel": "ops"}}}, "admission.disk_alert.channel"),
+        ({"admission": {"class_peaks": {"percentile": 95.0}}}, "admission.class_peaks.percentile"),
+        ({"admission": {"class_peaks": {"worker_class_peak_percentile": 0.0}}}, "admission.class_peaks.worker_class_peak_percentile"),
+        ({"admission": {"class_peaks": {"test_slot_peak_percentile": 101.0}}}, "admission.class_peaks.test_slot_peak_percentile"),
+        ({"admission": {"memory_psi": {"max_avg10": 101.0}}}, "admission.memory_psi.max_avg10"),
+        ({"admission": {"memory_psi": {"max_avg60": -1.0}}}, "admission.memory_psi.max_avg60"),
+        ({"admission": {"memory_psi": {"max_sample_age_s": 0.0}}}, "admission.memory_psi.max_sample_age_s"),
+        ({"admission": {"memory_psi": {"max_sample_age_s": 61.0}}}, "admission.memory_psi.max_sample_age_s"),
+        ({"admission": {"memory_psi": {"extra": 1}}}, "admission.memory_psi.extra"),
     ],
 )
 def test_malformed_admission_limits_override_fails_closed_with_file_and_key(
@@ -460,5 +491,133 @@ def test_importing_config_for_cto_safe_mode_does_not_require_admission_limits_js
     assert proc.returncode == 0, proc.stderr
     with pytest.raises(AttributeError):
         _ = config.NON_EXISTENT_ADMISSION_CONSTANT  # type: ignore[attr-defined]
+
+
+def test_worker_memory_caps_defaults_overrides_and_refusals(tmp_path: Path) -> None:
+    """Defect class: per-worker memory caps drift from approved defaults, ignore overrides, or allow disabling."""
+    from lu_machinery.dispatcher import admission
+
+    cfg_dir = _make_override_dir(tmp_path)
+    env = {CONFIG_DIR_ENV: str(cfg_dir)}
+    expected_defaults = {
+        "read-only": 8.0,
+        "workspace-write": 10.0,
+        "danger": 10.0,
+        "orchestrator": 8.0,
+    }
+    assert expected_defaults == config.DISPATCH_WORKER_MEM_CAP_GIB
+    assert admission.load_worker_memory_caps_gib(env) == expected_defaults
+    assert admission.worker_memory_cap_bytes("read-only", env) == 8 * 1024**3
+    assert admission.worker_memory_cap_bytes("workspace-write", env) == 10 * 1024**3
+    assert admission.worker_memory_cap_bytes("danger", env) == 10 * 1024**3
+    assert admission.worker_memory_cap_bytes("orchestrator", env) == 8 * 1024**3
+
+    # Runtime override deep-merges a targeted mode while keeping sibling modes intact.
+    _write_override(cfg_dir, {"admission": {"worker_mem_cap_gib": {"workspace-write": 12.0}}})
+    assert admission.load_worker_memory_caps_gib(env) == {**expected_defaults, "workspace-write": 12.0}
+
+    # Explicit JSON and per-mode env overrides take precedence over runtime overrides.
+    with_env = {
+        **env,
+        admission.ENV_WORKER_MEM_CAP_GIB: '{"read-only": 6.0}',
+        admission.ENV_WORKER_MEM_CAP_BY_MODE["orchestrator"]: "7.5",
+    }
+    assert admission.load_worker_memory_caps_gib(with_env) == {
+        "read-only": 6.0,
+        "workspace-write": 12.0,
+        "danger": 10.0,
+        "orchestrator": 7.5,
+    }
+
+    # Schema refuses zero, negative, null, bool, string disable tokens, and unknown modes.
+    for bad_payload, expected_key in (
+        ({"admission": {"worker_mem_cap_gib": None}}, "admission.worker_mem_cap_gib"),
+        ({"admission": {"worker_mem_cap_gib": {"read-only": 0}}}, "admission.worker_mem_cap_gib.read-only"),
+        ({"admission": {"worker_mem_cap_gib": {"workspace-write": -2}}}, "admission.worker_mem_cap_gib.workspace-write"),
+        ({"admission": {"worker_mem_cap_gib": {"danger": None}}}, "admission.worker_mem_cap_gib.danger"),
+        ({"admission": {"worker_mem_cap_gib": {"orchestrator": False}}}, "admission.worker_mem_cap_gib.orchestrator"),
+        ({"admission": {"worker_mem_cap_gib": {"read-only": "off"}}}, "admission.worker_mem_cap_gib.read-only"),
+        ({"admission": {"worker_mem_cap_gib": {"unknown": 8.0}}}, "admission.worker_mem_cap_gib.unknown"),
+    ):
+        _write_override(cfg_dir, bad_payload)
+        with pytest.raises(ConfigOverrideError) as exc_info:
+            admission.load_worker_memory_caps_gib(env)
+        assert exc_info.value.key_path == expected_key
+
+    # Reset valid override and verify env overrides refuse invalid or disabled caps.
+    (cfg_dir / "admission_limits.json").unlink()
+    for bad_env in (
+        {**env, admission.ENV_WORKER_MEM_CAP_GIB: "off"},
+        {**env, admission.ENV_WORKER_MEM_CAP_GIB: '{"read-only": 0}'},
+        {**env, admission.ENV_WORKER_MEM_CAP_GIB: '{"read-only": -1}'},
+        {**env, admission.ENV_WORKER_MEM_CAP_GIB: '{"read-only": null}'},
+        {**env, admission.ENV_WORKER_MEM_CAP_GIB: '{"unknown": 8}'},
+        {**env, admission.ENV_WORKER_MEM_CAP_BY_MODE["read-only"]: "0"},
+        {**env, admission.ENV_WORKER_MEM_CAP_BY_MODE["workspace-write"]: "off"},
+        {**env, admission.ENV_WORKER_MEM_CAP_BY_MODE["danger"]: "infinity"},
+        {**env, admission.ENV_WORKER_MEM_CAP_BY_MODE["orchestrator"]: "nan"},
+    ):
+        with pytest.raises(ValueError):
+            admission.load_worker_memory_caps_gib(bad_env)
+    with pytest.raises(ValueError, match="unknown worker mode"):
+        admission.worker_memory_cap_bytes("unknown-mode", env)
+
+
+def test_memory_psi_config_env_overrides_and_validation(tmp_path: Path) -> None:
+    """Defect class: memory PSI config or env overrides fail to apply or accept invalid thresholds."""
+    cfg_dir = _make_override_dir(tmp_path)
+    env = {CONFIG_DIR_ENV: str(cfg_dir)}
+    _write_override(cfg_dir, {"admission": {"memory_psi": {"max_avg10": 30.0, "max_avg60": 22.0, "max_sample_age_s": 8.0}}})
+    from_cfg = adm.load_thresholds(env)
+    assert (from_cfg.memory_psi_max_avg10, from_cfg.memory_psi_max_avg60, from_cfg.memory_psi_max_age_s) == (30.0, 22.0, 8.0)
+
+    from_env = adm.load_thresholds({
+        **env,
+        adm.ENV_MEMORY_PSI_MAX_AVG10: "100",
+        adm.ENV_MEMORY_PSI_MAX_AVG60: "100",
+        adm.ENV_MEMORY_PSI_MAX_AGE_S: "3.5",
+    })
+    assert (from_env.memory_psi_max_avg10, from_env.memory_psi_max_avg60, from_env.memory_psi_max_age_s) == (100.0, 100.0, 3.5)
+
+    for bad_env in (
+        {**env, adm.ENV_MEMORY_PSI_MAX_AVG10: "101"},
+        {**env, adm.ENV_MEMORY_PSI_MAX_AVG60: "-1"},
+        {**env, adm.ENV_MEMORY_PSI_MAX_AVG10: "nan"},
+        {**env, adm.ENV_MEMORY_PSI_MAX_AGE_S: "0"},
+        {**env, adm.ENV_MEMORY_PSI_MAX_AGE_S: "61"},
+    ):
+        with pytest.raises(ValueError):
+            adm.load_thresholds(bad_env)
+
+
+def test_pool_burst_margin_override_env_and_validation(tmp_path: Path) -> None:
+    """Defect class: pool_burst_margin_gib config or env overrides fail to apply or accept invalid values (#2960)."""
+    cfg_dir = _make_override_dir(tmp_path)
+    env = {CONFIG_DIR_ENV: str(cfg_dir)}
+    _write_override(cfg_dir, {"admission": {"pool_burst_margin_gib": 3.5}})
+    assert adm.load_thresholds(env).pool_burst_margin_gib == 3.5
+
+    # Explicit env override wins, including 0.0 to disable speculative burst padding.
+    assert adm.load_thresholds({**env, adm.ENV_POOL_BURST_MARGIN_GIB: "0"}).pool_burst_margin_gib == 0.0
+    assert adm.load_thresholds({**env, adm.ENV_POOL_BURST_MARGIN_GIB: "1.75"}).pool_burst_margin_gib == 1.75
+
+    for idx, bad_val in enumerate((-0.1, True, "2.5")):
+        bad_dir = tmp_path / f"bad_burst_{idx}"
+        bad_dir.mkdir(mode=0o700)
+        _write_override(bad_dir, {"admission": {"pool_burst_margin_gib": bad_val}})
+        with pytest.raises(ConfigOverrideError) as exc_info:
+            adm.load_thresholds({CONFIG_DIR_ENV: str(bad_dir)})
+        assert exc_info.value.key_path == "admission.pool_burst_margin_gib"
+
+    (cfg_dir / "admission_limits.json").unlink()
+    for bad_env in (
+        {**env, adm.ENV_POOL_BURST_MARGIN_GIB: "-1"},
+        {**env, adm.ENV_POOL_BURST_MARGIN_GIB: "nan"},
+        {**env, adm.ENV_POOL_BURST_MARGIN_GIB: "inf"},
+        {**env, adm.ENV_POOL_BURST_MARGIN_GIB: "bad"},
+    ):
+        with pytest.raises(ValueError):
+            adm.load_thresholds(bad_env)
+
 
 

@@ -14,6 +14,7 @@ CREATE TABLE driver_state.item (
     owner text,
     target_utc timestamptz,
     done_when text NOT NULL,
+    links jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(links) = 'array'),
     status text NOT NULL DEFAULT 'open',
     created_utc timestamptz NOT NULL DEFAULT now(),
     updated_utc timestamptz NOT NULL DEFAULT now()

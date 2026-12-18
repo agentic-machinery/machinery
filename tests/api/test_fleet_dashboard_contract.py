@@ -421,3 +421,170 @@ process.stdout.write(JSON.stringify({truncatedHtml, completeHtml}));
     data = json.loads(out)
     assert "Showing newest 25 of 32 unresolved dead-lettered jobs; 7 older jobs are omitted." in data["truncatedHtml"]
     assert "omitted" not in data["completeHtml"]
+
+
+def test_all_dashboard_pages_share_single_topbar_contract_and_highlight_current_page() -> None:
+    """Defect class: a Monitor HTML page omits the shared top bar contract, overrides header layout, or renders a divergent hardcoded nav bar."""
+    import re
+    from html.parser import HTMLParser
+
+    from lu_machinery.api.route_contracts import PAGE_CONTRACTS
+
+    class _HeaderContractParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.headers: list[dict[str, str | None]] = []
+            self.in_header = False
+            self.header_depth = 0
+            self.in_nav = False
+            self.in_style = False
+            self.styles: list[str] = []
+            self.nav_anchors: list[str] = []
+            self.nav_text_chunks: list[str] = []
+            self.header_classes: set[str] = set()
+            self.header_ids: set[str] = set()
+            self.has_h1 = False
+            self.has_purpose = False
+            self.has_refresh_button = False
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            attr_map = dict(attrs)
+            classes = set((attr_map.get("class") or "").split())
+            elem_id = attr_map.get("id")
+            if tag == "style":
+                self.in_style = True
+            if tag == "header":
+                self.headers.append(attr_map)
+                self.in_header = True
+                self.header_depth += 1
+            if self.in_header:
+                self.header_classes.update(classes)
+                if elem_id:
+                    self.header_ids.add(elem_id)
+                if tag == "h1":
+                    self.has_h1 = True
+                if tag == "p" and "purpose" in classes:
+                    self.has_purpose = True
+                if tag == "button" and "retry" in classes:
+                    self.has_refresh_button = True
+                if tag == "nav" and elem_id == "machinery-nav":
+                    self.in_nav = True
+                elif self.in_nav and tag == "a":
+                    self.nav_anchors.append(attr_map.get("href") or "")
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag == "style":
+                self.in_style = False
+            if tag == "nav" and self.in_nav:
+                self.in_nav = False
+            if tag == "header" and self.in_header:
+                self.header_depth -= 1
+                if self.header_depth == 0:
+                    self.in_header = False
+
+        def handle_data(self, data: str) -> None:
+            if self.in_style:
+                self.styles.append(data)
+            if self.in_nav:
+                self.nav_text_chunks.append(data)
+
+    dashboards_dir = machinery_path("api/dashboards")
+    html_files = sorted(p.name for p in dashboards_dir.glob("*.html"))
+    expected_files = sorted(page.file for page in PAGE_CONTRACTS)
+    assert html_files == expected_files, "Every dashboard HTML file must be registered in PAGE_CONTRACTS"
+    assert len(html_files) == 14
+
+    for filename in html_files:
+        text = (dashboards_dir / filename).read_text(encoding="utf-8")
+        parser = _HeaderContractParser()
+        parser.feed(text)
+        assert len(parser.headers) == 1, f"{filename}: must have exactly one <header>"
+        header_attrs = parser.headers[0]
+        assert "machinery-topbar" in (header_attrs.get("class") or "").split(), f"{filename}: missing machinery-topbar class"
+        assert "data-machinery-topbar" in header_attrs, f"{filename}: missing data-machinery-topbar attribute"
+        assert {"header-top", "title", "header-utils", "refresh", "header-nav", "pages", "chips"} <= parser.header_classes, (
+            f"{filename}: missing shared top-bar classes: {parser.header_classes}"
+        )
+        assert {"machinery-sites", "theme-toggle", "last-refresh", "machinery-nav", "chips"} <= parser.header_ids, (
+            f"{filename}: missing shared top-bar IDs: {parser.header_ids}"
+        )
+        assert parser.has_h1 and parser.has_purpose and parser.has_refresh_button, f"{filename}: incomplete shared top-bar chrome"
+        assert parser.nav_anchors == [], f"{filename}: hardcoded nav links found in #machinery-nav: {parser.nav_anchors}"
+        assert "".join(parser.nav_text_chunks).strip() == "__MACHINERY_NAV__", f"{filename}: #machinery-nav must contain only __MACHINERY_NAV__"
+        combined_style = "\n".join(parser.styles)
+        assert not re.search(r"(^|[\s,}])header(\s*[{.:])", combined_style, re.MULTILINE), (
+            f"{filename}: inline <style> must not override shared header styling"
+        )
+
+    # Verify Machinery.mountTopBar renders the exact same 14 navigation links across every page URL and highlights only the active page.
+    page_urls = [page.url for page in PAGE_CONTRACTS]
+    node_out = subprocess.run(
+        [
+            "node", "-e",
+            """
+const assert = require("node:assert/strict");
+const M = require("./machinery.js");
+const urls = JSON.parse(process.argv[1]);
+assert.equal(typeof M.mountTopBar, "function");
+assert.equal(typeof M.renderTopBarNav, "function");
+assert.equal(typeof M.normalizeTopBarPath, "function");
+
+const allRendered = urls.map(url => {
+  const nav = {
+    innerHTML: "",
+    querySelectorAll: () => [],
+    querySelector: () => null,
+  };
+  const attrs = new Map();
+  const classes = new Set();
+  const header = {
+    classList: { add: c => classes.add(c) },
+    setAttribute: (k, v) => attrs.set(k, v),
+  };
+  const doc = {
+    querySelector: sel => sel.startsWith("header") ? header : null,
+    getElementById: id => id === "machinery-nav" ? nav : null,
+  };
+  M.mountTopBar(doc, url);
+  assert.equal(attrs.get("data-topbar-mounted"), "true");
+  assert.ok(classes.has("machinery-topbar"));
+  const links = [...nav.innerHTML.matchAll(/<a href="([^"]+)"([^>]*)>([\\s\\S]*?)<\\/a>/g)]
+    .map(m => ({href: m[1], attrs: m[2], inner: m[3]}));
+  const current = links.filter(l => l.attrs.includes('aria-current="page"')).map(l => l.href);
+  const srCurrent = links.filter(l => l.inner.includes('(current page)')).map(l => l.href);
+  assert.deepEqual(current, [url], `wrong aria-current on ${url}`);
+  assert.deepEqual(srCurrent, [url], `wrong screen-reader current marker on ${url}`);
+  return links.map(l => l.href);
+});
+
+for (let i = 1; i < allRendered.length; i += 1) {
+  assert.deepEqual(allRendered[i], allRendered[0], `divergent top bar link list on ${urls[i]}`);
+}
+assert.equal(new Set(allRendered[0]).size, urls.length);
+assert.equal(M.normalizeTopBarPath("/"), "/machinery");
+assert.equal(M.normalizeTopBarPath("/index.html"), "/machinery");
+assert.equal(M.normalizeTopBarPath("/news.html"), "/news");
+process.stdout.write(JSON.stringify({count: allRendered[0].length, urls: allRendered[0]}));
+""",
+            json.dumps(page_urls),
+        ],
+        cwd=dashboards_dir,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    ).stdout
+    summary = json.loads(node_out)
+    assert summary["count"] == 14
+    assert set(summary["urls"]) == set(page_urls)
+
+    # Defect class (mobile cascade): desktop header selector must not out-specify @media (max-width: 640px) header { position: static; }.
+    css_text = (dashboards_dir / "machinery.css").read_text(encoding="utf-8")
+    assert "header.machinery-topbar" not in css_text, (
+        "machinery.css must not use higher-specificity header.machinery-topbar selector that overrides mobile @media header rule"
+    )
+    assert re.search(
+        r"@media\s*\(max-width:\s*640px\)\s*\{\s*header\s*\{[^}]*position:\s*static",
+        css_text,
+        re.DOTALL,
+    ), "machinery.css must preserve compact static mobile header rule at <=640px"

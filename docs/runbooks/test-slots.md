@@ -52,6 +52,18 @@ Code: `lu_machinery/common/test_slots.py`. Status: `.venv/bin/python -m lu_machi
   `docs/bug-autopsies/unleased-pytest-worker-fanout.md` under Verification.
 - The governor never raises an existing `PYTEST_XDIST_AUTO_NUM_WORKERS`, such as a driver scope's
   memory cap. A value of `0` keeps `-n auto` serial.
+- **Worker-cgroup slot clamping (#2960):** Because governed pytest runs execute inside their
+  worker's cgroup, `lu_machinery/common/test_slots.py` checks whether the process's own cgroup has a
+  finite `memory.max`. When it does, requested slots (both `-n auto` and explicit `-n`) are clamped
+  to `max(1, floor((memory.max - non_cache_use) / slot_charge))` before locking host slots and before
+  rewriting `-n` / `PYTEST_XDIST_AUTO_NUM_WORKERS`, where `non_cache_use` is `memory.current` minus
+  `active_file + inactive_file` from `memory.stat` and `slot_charge` comes from the published
+  `memory.v1` authority (or `DISPATCH_TEST_SLOT_MEM_GIB`, fallback 0.5 GiB). This prevents a
+  legitimate multi-slot pytest run from OOM-killing itself inside the worker's own memory cap.
+  For read-only workers running inside a cgroup namespace (`write_boundary`'s `bwrap --unshare-all`,
+  where `/proc/self/cgroup` reads `0::/`), `prepare_launcher_pool` resolves the worker cgroup
+  directory on the host and forwards it via `LU_WORKER_CGROUP_DIR` (validated strictly under
+  `/sys/fs/cgroup`).
 
 ## Shared memory admission
 

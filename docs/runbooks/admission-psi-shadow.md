@@ -1,10 +1,22 @@
-# Admission PSI shadow observations
+# Admission PSI gate and shadow observations
 
-Issue #10802 S2 adds local calibration observations to `dispatch_admission`.
-The memory, load, worker-cap, pool, test-slot, and disk decisions remain authoritative.
-The observer never authorizes workers, calls a provider, starts a service, or terminates processes.
+Issue #2960 promotes kernel **memory PSI** (`memory.some`) to an active, fail-closed admission gate on both main and peer hosts, while Issue #10802 S2's **CPU PSI** (`cpu.some`) hysteresis in `admission_shadow.py` remains observational (calibration/shadow-only and an input to the opt-in write-worker scaler).
+The memory, load, worker-cap, pool, test-slot, disk, orchestrator-cap, release-pause, and meter decisions remain authoritative.
 
-## Candidate signal
+## Active memory PSI gate (#2960)
+
+- **Main host (`dispatch_admission.py`):** Every local `evaluate()` reads `/proc/pressure/memory` once under the admission lock at decision time with no latch and no journal continuity. The legacy CPU-based `admission_shadow.transition()` never authorizes or refuses memory PSI.
+- **Thresholds (equality admits):**
+  - `memory.some` `avg10 > 20.0` (`admission.memory_psi.max_avg10`, env `DISPATCH_MEMORY_PSI_MAX_AVG10`)
+  - `memory.some` `avg60 > 15.0` (`admission.memory_psi.max_avg60`, env `DISPATCH_MEMORY_PSI_MAX_AVG60`)
+  - Exceeding either threshold refuses the start with retryable `memory_pressure_high` (exit 3), printing observed values and configured limits.
+- **Fail-closed unknown/stale readings:** Missing, unreadable, malformed, non-finite, out-of-range, or stale readings older than `5.0` s (`admission.memory_psi.max_sample_age_s`, env `DISPATCH_MEMORY_PSI_MAX_AGE_S`) refuse with retryable `memory_pressure_unknown` (exit 3).
+- **Modes and override ban:** Applies to every local dispatch mode (`read-only`, `workspace-write`, `danger`, `orchestrator`). `--force-admission` never overrides the memory PSI gate.
+- **Peer placement (`hands_serve.py`, `hands_ssh.py`, `placement.py`):** Peer `hello()` includes `memory_psi_some_avg10`, `memory_psi_some_avg60`, `memory_psi_some_avg300`, `memory_psi_some_total`, and `memory_psi_age_s`. Older peers omitting pressure fields or peers reporting unknown/stale (`> max_sample_age_s`) pressure are marked ineligible (`pressure_unknown`) while main remains usable; the 30-second snapshot age limit (`snapshot_max_age_s`) is preserved. Peers whose `memory.some` exceeds the same thresholds (`20.0` / `15.0` or active override) are refused with `memory_pressure_high`.
+- **Journal coverage:** `observe_pressure()` journals `mode`, `placed`, `refusal_reason`, `memory_psi_total`, and the non-negative `memory_psi_total_delta` (microseconds since the previous journal row) across writers, readers, orchestrators, and placed runs.
+- **Rollback via config:** Raise `admission.memory_psi.max_avg10` and `admission.memory_psi.max_avg60` in the runtime `admission_limits.json` override (or `DISPATCH_MEMORY_PSI_MAX_AVG10=100` / `DISPATCH_MEMORY_PSI_MAX_AVG60=100` in `dispatch-admission.env`) to relax threshold refusals without a release rollback; unreadable/corrupt `/proc/pressure/memory` remains fail-closed.
+
+## Candidate CPU shadow signal (observational only)
 
 The CPU `some` candidate refuses above 40% `avg10` or above 30% `avg60`.
 Recovery requires both values below 25% and 20%, respectively, for 60 seconds of observations.
@@ -184,7 +196,7 @@ and adjusts warm, measured scopes using their recent non-cache memory:
   `<provider>:<mode>` where `<mode>` is `read-only`, `orchestrator`, `workspace-write`, or
   `danger`. Malformed JSON, duplicate keys, non-finite numbers, negative values, or invalid
   key formats raise `ValueError` (fail closed, exit 2).
-- **Measured class reserves (#2311):** every admission that records peaks (dry runs and
+- **Measured class reserves (#2311, #2960):** every admission that records peaks (dry runs and
   other report-only callers do not) also keeps each worker run's highest sampled non-cache
   memory (`memory.current - active_file - inactive_file`, test bursts included) in
   `dispatch-admission-class-peaks.state` beside the task records. Each run has one entry,
@@ -192,19 +204,21 @@ and adjusts warm, measured scopes using their recent non-cache memory:
   identity. Entries outside the window are dropped on the next write; the window accepts
   entries up to one day ahead of the writer's or reader's clock, so evaluations on either
   side of midnight neither discard nor refuse each other's samples. Writers hold the same `dispatch-admission-hwm.lock` and replace the file
-  atomically. A class with at least `DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES` (20) runs in
-  the last `DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS` (7) days books
-  `max(ceil(p95 x DISPATCH_WORKER_MEM_DECAY_MARGIN), DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB)`
-  of those peaks (nearest-rank percentile `DISPATCH_WORKER_MEM_RESERVE_PERCENTILE`, 95) as
-  its initial reserve, including when that exceeds the matrix entry. Fewer runs, and
-  an absent, unreadable, symlinked, malformed or
-  more-than-a-day-ahead state file, keep the matrix entry (fail closed). Each admission
-  decision reads the state once and uses that snapshot for every reserve it books. The admission record names the incoming reserve's basis in
-  `worker_mem_reserve_basis` (`configured`, or `measured p95 of N runs in 7 d`), and a
-  memory refusal names it after the reserve class. Settings live in `lu_machinery/config.py`.
+  atomically. Percentiles are split in `admission_limits.json` under `admission.class_peaks`:
+  worker classes use `worker_class_peak_percentile` (`50`, p50) while test-slot pricing stays at
+  `test_slot_peak_percentile` (`95`, p95). A worker class with at least
+  `DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES` (20) runs in the last
+  `DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS` (7) days books
+  `max(ceil(p50 x DISPATCH_WORKER_MEM_DECAY_MARGIN), DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB)`
+  of those peaks as its initial reserve. Fewer runs (e.g., 19), and an absent, unreadable,
+  symlinked, malformed or more-than-a-day-ahead state file, keep the configured matrix entry
+  (fail closed); unmeasured workers keep the `2.5` GiB fallback reserve. Each admission
+  decision reads the state once and uses that snapshot for every reserve it books. The admission
+  record names the incoming reserve's basis in `worker_mem_reserve_basis` (`configured`, or
+  `measured p50 of N runs in 7 d`), and a memory refusal names it after the reserve class.
   Admission samples a run only when a dispatch is checked, so a peak between checks is missed;
   the margin covers that. A run that was never sampled is not counted.
-- **Warm-worker decay (`DISPATCH_WORKER_MEM_WARMUP_S` default `60`,
+- **Warm-worker reserve adjustment (`DISPATCH_WORKER_MEM_WARMUP_S` default `60`,
   `DISPATCH_WORKER_MEM_DECAY_MARGIN` default `1.25`,
   `DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB` default `0.25`):**
   - All known provider classes use the same formula once their scopes warm. Write-capable
@@ -219,7 +233,10 @@ and adjusts warm, measured scopes using their recent non-cache memory:
   - Admission keeps each live worker's peak from the current and previous 60-second
     windows (`DISPATCH_WORKER_MEM_PEAK_WINDOW_S` in `lu_machinery/config.py`). Once
     warm, the worker books
-    `min(initial_class_reserve, max(ceil(recent_peak * margin), floor))`. A sampled
+    `min(worker_memory_cap, max(ceil(recent_peak * margin), floor))`, bounded by its
+    per-worker `MemoryMax` cap (instead of being capped at its initial p50 reserve), so a
+    worker that grows above p50 reserves its actual headroom up to its kernel cap while a
+    quiet worker still decays below its initial reserve. A sampled
     peak affects checks for 60 to 120 seconds, depending on when the sample falls in
     its window. The peak comes from non-cache scope observations
     (`memory.current - active_file - inactive_file`). Linux cgroup v2 `memory.peak`

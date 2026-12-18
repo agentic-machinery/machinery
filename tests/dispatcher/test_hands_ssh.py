@@ -1164,3 +1164,79 @@ def test_non_private_target_refused_without_opening_a_socket(tmp_path: Path) -> 
     finally:
         watching[0] = False
     assert seen == []
+
+
+def test_hello_emits_memory_psi_and_ssh_defaults_omitted_fields_or_rejects_malformed(
+    peer: PeerHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: peer hello drops memory PSI, breaks legacy peers omitting pressure, or accepts malformed PSI values (#2960)."""
+    proc_root = tmp_path / "proc"
+    (proc_root / "pressure").mkdir(parents=True)
+    (proc_root / "pressure" / "memory").write_text(
+        "some avg10=4.25 avg60=2.50 avg300=1.00 total=98765\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        encoding="ascii",
+    )
+    real_memory_pressure = hs.memory_pressure
+    monkeypatch.setattr(peer.host, "_memory_current", lambda _: 0)
+    monkeypatch.setattr(hs, "sources_available", lambda: False)
+    monkeypatch.setattr(hs, "memory_pressure", lambda: real_memory_pressure(proc_root))
+    peer_hello = peer.host.hello()
+    assert peer_hello["memory_psi_some_avg10"] == 4.25
+    assert peer_hello["memory_psi_some_avg60"] == 2.5
+    assert peer_hello["memory_psi_some_avg300"] == 1.0
+    assert peer_hello["memory_psi_some_total"] == 98765
+    assert peer_hello["memory_psi_age_s"] == 0.0
+
+    # Missing /proc/pressure/memory degrades cleanly to None fields rather than failing hello.
+    empty_proc = tmp_path / "missing_proc"
+    monkeypatch.setattr(hs, "memory_pressure", lambda: real_memory_pressure(empty_proc))
+    unknown_hello = peer.host.hello()
+    assert unknown_hello["memory_psi_some_avg10"] is None
+    assert unknown_hello["memory_psi_some_avg60"] is None
+    assert unknown_hello["memory_psi_age_s"] is None
+
+    hands = SshHands.__new__(SshHands)
+    hands.server = SERVER
+    base_reply = dict(
+        ok=True, server=SERVER, protocol_version=1, wheel_sha256=WHEEL, available_cpu=2,
+        boot_id="12345678-1234-1234-1234-123456789abc", available_memory_bytes=128,
+        ops_slice_memory_bytes=0, runner_slice_memory_bytes=0, sources_available=False,
+    )
+    # Legacy peer omitting all pressure fields defaults cleanly to None without raising.
+    monkeypatch.setattr(hands, "_call", lambda _verb: (dict(base_reply), b""))
+    legacy_hello = hands.hello()
+    assert tuple(legacy_hello) == HELLO_FIELDS
+    assert legacy_hello["memory_psi_some_avg10"] is None
+    assert legacy_hello["memory_psi_some_avg60"] is None
+    assert legacy_hello["memory_psi_age_s"] is None
+
+    # Peer reporting valid pressure values passes validation.
+    valid_reply = {
+        **base_reply,
+        "memory_psi_some_avg10": 4.25,
+        "memory_psi_some_avg60": 2.5,
+        "memory_psi_some_avg300": 1.0,
+        "memory_psi_some_total": 98765,
+        "memory_psi_age_s": 0.0,
+    }
+    monkeypatch.setattr(hands, "_call", lambda _verb: (valid_reply, b""))
+    parsed = hands.hello()
+    assert parsed["memory_psi_some_avg10"] == 4.25
+    assert parsed["memory_psi_some_avg60"] == 2.5
+    assert parsed["memory_psi_some_total"] == 98765
+    assert parsed["memory_psi_age_s"] == 0.0
+
+    # Malformed non-None pressure values fail closed with placement_hello_invalid.
+    for bad_patch in (
+        {"memory_psi_some_avg10": "high"},
+        {"memory_psi_some_avg10": True},
+        {"memory_psi_some_avg10": 100.5},
+        {"memory_psi_some_avg60": -0.1},
+        {"memory_psi_some_avg60": float("nan")},
+        {"memory_psi_some_total": -1},
+        {"memory_psi_some_total": 1.5},
+        {"memory_psi_age_s": -0.5},
+    ):
+        monkeypatch.setattr(hands, "_call", lambda _verb, p=bad_patch: ({**valid_reply, **p}, b""))
+        with pytest.raises(pl.PlacementError, match="placement_hello_invalid"):
+            hands.hello()

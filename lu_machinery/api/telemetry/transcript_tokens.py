@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import time
@@ -13,7 +12,15 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from lu_machinery.common import json_depth
-from lu_machinery.lib.session_record import canonical_state_root, read_record, validate_session_id
+from lu_machinery.lib.session_record import (
+    CompactionEvent,
+    CompactionSummary,
+    canonical_state_root,
+    parse_claude_compactions,
+    read_record,
+    usage_input_tokens,
+    validate_session_id,
+)
 from lu_machinery.ops.digest_codex_rollout import subscription_homes
 
 
@@ -25,6 +32,11 @@ class TranscriptTelemetry:
     prev_tokens: int | None
     turn: int | None
     transcript_path: Path
+    compaction_count: int = 0
+    last_compact_pre_tokens: int | None = None
+    last_compact_post_tokens: int | None = None
+    last_post_compact_base_tokens: int | None = None
+    compaction_history: tuple[CompactionEvent, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,54 +68,20 @@ _CLOCK_SLACK_S = 60.0
 _NON_ALNUM = re.compile(r"[^A-Za-z0-9]")
 
 
-def _token_count(value: Any) -> int:
-    """Coerce one usage field to a token count; null or non-numeric counts as 0."""
-    if isinstance(value, bool):
-        return 0
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError, OverflowError):
-        return 0
-
-
-def _input_sum(usage: dict[str, Any]) -> int:
-    return (
-        _token_count(usage.get("input_tokens"))
-        + _token_count(usage.get("cache_read_input_tokens"))
-        + _token_count(usage.get("cache_creation_input_tokens"))
-    )
-
-
-def usage_input_tokens(usage: dict[str, Any]) -> int:
-    """Return the statusline-compatible input-token sum for one usage block.
-
-    With the advisor tool, top-level ``usage`` aggregates every executor pass and
-    ``iterations[]`` separates main passes (``message``) from the advisor's own
-    (``advisor_message``, not session context). The latest main pass is then the
-    real context size (#10476); without such entries the top-level sum applies.
-    """
-    iterations = usage.get("iterations")
-    if isinstance(iterations, list):
-        for entry in reversed(iterations):
-            if isinstance(entry, dict) and entry.get("type") == "message":
-                return _input_sum(entry)
-    return _input_sum(usage)
-
-
-def parse_transcript_tokens(path: Path) -> TranscriptTelemetry | None:
+def parse_transcript_tokens(path: Path, *, session_id: str | None = None) -> TranscriptTelemetry | None:
     """Return latest and previous assistant context totals from a JSONL transcript."""
     latest: int | None = None
     previous: int | None = None
     turn = 0
 
     try:
-        with path.open(encoding="utf-8") as handle:
+        with path.open(encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 try:
                     obj = json_depth.loads(line, max_depth=512)
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
                     continue
-                if obj.get("type") != "assistant":
+                if not isinstance(obj, dict) or obj.get("type") != "assistant":
                     continue
                 message = obj.get("message")
                 if not isinstance(message, dict):
@@ -122,11 +100,19 @@ def parse_transcript_tokens(path: Path) -> TranscriptTelemetry | None:
 
     if latest is None:
         return None
+    compactions = parse_claude_compactions(path, session_id=session_id)
     return TranscriptTelemetry(
         tokens=latest,
         prev_tokens=previous,
         turn=turn or None,
         transcript_path=path,
+        compaction_count=compactions.compaction_count if compactions is not None else 0,
+        last_compact_pre_tokens=compactions.last_pre_tokens if compactions is not None else None,
+        last_compact_post_tokens=compactions.last_post_tokens if compactions is not None else None,
+        last_post_compact_base_tokens=(
+            compactions.last_post_compact_base_tokens if compactions is not None else None
+        ),
+        compaction_history=compactions.history if compactions is not None else (),
     )
 
 
@@ -378,11 +364,30 @@ def session_context_telemetry(
 ) -> TranscriptTelemetry | None:
     """Resolve and parse telemetry for one explicit session transcript."""
     for path in resolve_transcript_paths(project_root, session=session):
-        telemetry = parse_transcript_tokens(path)
+        telemetry = parse_transcript_tokens(path, session_id=session)
         if telemetry is not None:
             return telemetry
     if (codex := codex_session_occupancy(session)) is not None and codex[1].tokens is not None:
         return TranscriptTelemetry(codex[1].tokens, codex[1].prev_tokens, codex[1].samples, codex[0])
+    return None
+
+
+def session_compaction_telemetry(
+    project_root: Path,
+    session: str,
+    *,
+    state_root: Path | None = None,
+) -> CompactionSummary | None:
+    """Resolve and parse Claude compaction history for one explicit session."""
+    resolved_root = state_root if state_root is not None else canonical_state_root(project_root)
+    record = read_record(session, state_root=resolved_root)
+    if record and isinstance(record.get("transcript_path"), str):
+        candidate = Path(record["transcript_path"])
+        if candidate.is_file():
+            return parse_claude_compactions(candidate, session_id=session)
+    exact = _claude_projects_dir() / _claude_project_dir_name(project_root) / f"{session}.jsonl"
+    if exact.is_file():
+        return parse_claude_compactions(exact, session_id=session)
     return None
 
 

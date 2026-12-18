@@ -10,7 +10,7 @@
 </head>
 <body>
 <a class="skip" href="#main">Skip to main content</a>
-<header>
+<header class="machinery-topbar" data-machinery-topbar>
   <div class="header-top">
     <div class="title">
       <h1>Journal</h1>
@@ -52,6 +52,7 @@
             <option value="escalation">escalation</option>
             <option value="correction">correction</option>
             <option value="note">note</option>
+            <option value="compact_recall">compact_recall (telemetry)</option>
           </select>
         </label>
         <label>Since
@@ -89,6 +90,7 @@ const TYPE_TONE = {
   escalation: "bad",
   correction: "warn",
   note: "muted",
+  compact_recall: "muted",
 };
 const UNAVAILABLE_MESSAGES = {
   cli_unavailable: "Journal unavailable: the driver-state CLI is not configured or could not be run.",
@@ -139,7 +141,7 @@ function pageQuery() {
 function journalQuery() {
   const query = new URLSearchParams();
   const page = pageQuery();
-  for (const key of ["project", "type", "since", "after_id", "limit", "offset"]) {
+  for (const key of ["project", "type", "since", "after_id", "limit", "offset", "include_telemetry"]) {
     const value = page.get(key);
     if (value) query.set(key, value);
   }

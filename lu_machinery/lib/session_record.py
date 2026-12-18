@@ -12,6 +12,7 @@ import shlex
 import sys
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -57,7 +58,193 @@ ALLOWED_RECORD_KEYS = {
     "actual_context_window_tokens",
     "actual_context_window_provenance",
     "last_update_provenance",
+    "compaction_count",
+    "last_compact_pre_tokens",
+    "last_compact_post_tokens",
+    "last_post_compact_base_tokens",
+    "compaction_history",
+    "post_compact_base_warning_tokens",
+    "compact_count_backstop",
 }
+COMPACTION_EVENT_KEYS = {
+    "pre_tokens",
+    "post_tokens",
+    "post_compact_base_tokens",
+    "trigger",
+    "timestamp",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class CompactionEvent:
+    """One Claude ``compact_boundary`` and its first post-compaction request size."""
+
+    pre_tokens: int | None
+    post_tokens: int | None
+    post_compact_base_tokens: int | None
+    trigger: str | None = None
+    timestamp: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pre_tokens": self.pre_tokens,
+            "post_tokens": self.post_tokens,
+            "post_compact_base_tokens": self.post_compact_base_tokens,
+            "trigger": self.trigger,
+            "timestamp": self.timestamp,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CompactionSummary:
+    """Ordered Claude compaction history extracted from one transcript."""
+
+    compaction_count: int
+    last_pre_tokens: int | None
+    last_post_tokens: int | None
+    last_post_compact_base_tokens: int | None
+    history: tuple[CompactionEvent, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "compaction_count": self.compaction_count,
+            "last_compact_pre_tokens": self.last_pre_tokens,
+            "last_compact_post_tokens": self.last_post_tokens,
+            "last_post_compact_base_tokens": self.last_post_compact_base_tokens,
+            "compaction_history": [event.to_dict() for event in self.history],
+        }
+
+
+def _non_negative_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _token_count(value: Any) -> int:
+    """Coerce one usage field to a non-negative token count; null or non-numeric counts as 0."""
+    if isinstance(value, bool):
+        return 0
+    try:
+        parsed = int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return parsed if parsed >= 0 else 0
+
+
+def _input_sum(usage: dict[str, Any]) -> int:
+    return (
+        _token_count(usage.get("input_tokens"))
+        + _token_count(usage.get("cache_read_input_tokens"))
+        + _token_count(usage.get("cache_creation_input_tokens"))
+    )
+
+
+def usage_input_tokens(usage: dict[str, Any]) -> int:
+    """Return the statusline-compatible input-token sum for one usage block.
+
+    With the advisor tool, top-level ``usage`` aggregates every executor pass and
+    ``iterations[]`` separates main passes (``message``) from the advisor's own
+    (``advisor_message``, not session context). The latest main pass is then the
+    real context size (#10476); without such entries the top-level sum applies.
+    """
+    iterations = usage.get("iterations")
+    if isinstance(iterations, list):
+        for entry in reversed(iterations):
+            if isinstance(entry, dict) and entry.get("type") == "message":
+                return _input_sum(entry)
+    return _input_sum(usage)
+
+
+def parse_claude_compactions(
+    path: Path,
+    *,
+    session_id: str | None = None,
+) -> CompactionSummary | None:
+    """Parse ordered Claude ``compact_boundary`` events and first post-compaction request sizes.
+
+    Returns ``None`` when ``path`` cannot be read so callers keep the state
+    explicitly unknown rather than fabricating a zero count or base size.
+    """
+    events: list[CompactionEvent] = []
+    awaiting_base = False
+    pending_session: str | None = None
+    try:
+        with path.open("rb") as handle:
+            for raw_line in handle:
+                if not raw_line.strip():
+                    continue
+                if b'"compact_boundary"' not in raw_line and (not awaiting_base or b'"usage"' not in raw_line):
+                    continue
+                line = raw_line.decode("utf-8", errors="replace")
+                try:
+                    obj = json_depth.loads(line, max_depth=512)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                raw_event_session = obj.get("sessionId") or obj.get("session_id")
+                event_session = raw_event_session if isinstance(raw_event_session, str) and raw_event_session else None
+                if session_id is not None and event_session is not None and event_session != session_id:
+                    continue
+                if obj.get("isSidechain"):
+                    continue
+                if obj.get("type") == "system" and obj.get("subtype") == "compact_boundary":
+                    meta = obj.get("compactMetadata")
+                    meta_dict = meta if isinstance(meta, dict) else {}
+                    raw_trigger = meta_dict.get("trigger")
+                    raw_timestamp = obj.get("timestamp")
+                    events.append(
+                        CompactionEvent(
+                            pre_tokens=_non_negative_int(meta_dict.get("preTokens")),
+                            post_tokens=_non_negative_int(meta_dict.get("postTokens")),
+                            post_compact_base_tokens=None,
+                            trigger=raw_trigger if isinstance(raw_trigger, str) and raw_trigger else None,
+                            timestamp=raw_timestamp if isinstance(raw_timestamp, str) and raw_timestamp else None,
+                        )
+                    )
+                    awaiting_base = True
+                    pending_session = event_session
+                    continue
+                if awaiting_base and obj.get("type") == "assistant" and obj.get("parent_tool_use_id") is None:
+                    if pending_session is not None and event_session is not None and event_session != pending_session:
+                        continue
+                    message = obj.get("message")
+                    usage = message.get("usage") if isinstance(message, dict) else None
+                    if not isinstance(usage, dict):
+                        continue
+                    tokens = usage_input_tokens(usage)
+                    if tokens <= 0:
+                        continue
+                    last = events[-1]
+                    events[-1] = CompactionEvent(
+                        pre_tokens=last.pre_tokens,
+                        post_tokens=last.post_tokens,
+                        post_compact_base_tokens=tokens,
+                        trigger=last.trigger,
+                        timestamp=last.timestamp,
+                    )
+                    awaiting_base = False
+                    pending_session = None
+    except OSError:
+        return None
+
+    if not events:
+        return CompactionSummary(
+            compaction_count=0,
+            last_pre_tokens=None,
+            last_post_tokens=None,
+            last_post_compact_base_tokens=None,
+            history=(),
+        )
+    last = events[-1]
+    return CompactionSummary(
+        compaction_count=len(events),
+        last_pre_tokens=last.pre_tokens,
+        last_post_tokens=last.post_tokens,
+        last_post_compact_base_tokens=last.post_compact_base_tokens,
+        history=tuple(events),
+    )
 
 
 class SessionRecordError(ValueError):
@@ -166,10 +353,41 @@ def _validate_record(record: Any, *, expected_session_id: str | None = None) -> 
         "actual_context_window_tokens",
         "auto_compact_capacity_tokens",
         "cold_start_budget_tokens",
+        "compaction_count",
+        "last_compact_pre_tokens",
+        "last_compact_post_tokens",
+        "last_post_compact_base_tokens",
+        "post_compact_base_warning_tokens",
+        "compact_count_backstop",
     ):
         value = record.get(field)
         if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
             raise SessionRecordError(f"session record field {field} must be a non-negative integer")
+    history = record.get("compaction_history")
+    if history is not None:
+        if not isinstance(history, list):
+            raise SessionRecordError("session record field compaction_history must be a list")
+        for idx, entry in enumerate(history):
+            if not isinstance(entry, dict):
+                raise SessionRecordError(f"session record compaction_history[{idx}] must be an object")
+            unknown_entry_keys = sorted(set(entry) - COMPACTION_EVENT_KEYS)
+            if unknown_entry_keys:
+                raise SessionRecordError(
+                    f"session record compaction_history[{idx}] contains unsupported fields: "
+                    f"{', '.join(unknown_entry_keys)}"
+                )
+            for token_field in ("pre_tokens", "post_tokens", "post_compact_base_tokens"):
+                tval = entry.get(token_field)
+                if tval is not None and (isinstance(tval, bool) or not isinstance(tval, int) or tval < 0):
+                    raise SessionRecordError(
+                        f"session record compaction_history[{idx}].{token_field} must be a non-negative integer"
+                    )
+            for str_field in ("trigger", "timestamp"):
+                sval = entry.get(str_field)
+                if sval is not None and not isinstance(sval, str):
+                    raise SessionRecordError(
+                        f"session record compaction_history[{idx}].{str_field} must be a string"
+                    )
     return dict(record)
 
 
@@ -334,6 +552,8 @@ def update_session(
             "cold_start_budget_tokens": profile["cold_start_budget_tokens"],
             "rollover_warning_percentages": profile["rollover_warning_percentages"],
             "rollover_mode": profile["rollover_mode"],
+            "post_compact_base_warning_tokens": profile.get("post_compact_base_warning_tokens"),
+            "compact_count_backstop": profile.get("compact_count_backstop"),
             "expected_profile_id": profile["expected_profile_id"],
             "expected_model_id": profile["expected_main_model_id"],
             "expected_context_window_tokens": expected_window,
@@ -359,8 +579,36 @@ def update_session(
         record["actual_context_window_tokens"] = None
         record["actual_context_window_provenance"] = "unavailable"
 
+    record.setdefault("compaction_count", None)
+    record.setdefault("last_compact_pre_tokens", None)
+    record.setdefault("last_compact_post_tokens", None)
+    record.setdefault("last_post_compact_base_tokens", None)
+    record.setdefault("compaction_history", [])
+    stored_transcript = record.get("transcript_path")
+    if isinstance(stored_transcript, str) and validate_transcript_path(stored_transcript):
+        transcript_file = Path(stored_transcript)
+        if transcript_file.is_file():
+            summary = parse_claude_compactions(transcript_file, session_id=session_id)
+            if summary is not None:
+                record.update(summary.to_dict())
+
     write_record(session_id, record, state_root=state_root)
     return record
+
+
+def sync_compaction_telemetry(
+    session_id: str,
+    *,
+    transcript_path: str | None = None,
+    state_root: Path | None = None,
+) -> dict[str, Any]:
+    """Refresh Claude compaction telemetry in the session record from its transcript."""
+    return update_session(
+        session_id,
+        transcript_path=transcript_path,
+        provenance="compaction-sync",
+        state_root=state_root,
+    )
 
 
 def append_to_env_file(

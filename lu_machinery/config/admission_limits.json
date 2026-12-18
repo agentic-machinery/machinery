@@ -41,10 +41,22 @@
       "grok:danger": 2.0,
       "opencode:danger": 2.0
     },
+    "worker_mem_cap_gib": {
+      "read-only": 8.0,
+      "workspace-write": 10.0,
+      "danger": 10.0,
+      "orchestrator": 8.0
+    },
     "class_peaks": {
-      "percentile": 95.0,
+      "worker_class_peak_percentile": 50.0,
+      "test_slot_peak_percentile": 95.0,
       "window_days": 7,
       "min_samples": 20
+    },
+    "memory_psi": {
+      "max_avg10": 20.0,
+      "max_avg60": 15.0,
+      "max_sample_age_s": 5.0
     },
     "decay": {
       "warmup_s": 60.0,
@@ -53,6 +65,7 @@
       "floor_gib": 0.25
     },
     "test_slot_mem_gib": 0.5,
+    "pool_burst_margin_gib": 2.5,
     "write_admission_headroom_gib": 3.5,
     "max_test_slot_queue": 4,
     "disk": {

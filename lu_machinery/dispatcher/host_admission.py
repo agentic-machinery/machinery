@@ -189,13 +189,14 @@ def evaluate(
 
 
 def allows(decision, force_reason):
-    """Force may override host checks, except the disk, subscription meter, fleet orchestrator cap, and release pause."""
+    """Force may override host checks, except disk, subscription meter, fleet orchestrator cap, release pause, and memory PSI."""
     return decision.admitted or (
         force_reason is not None and not (
             decision.disk_refused
             or decision.meter_refused
             or decision.orchestrator_cap_refused
             or decision.release_pause_refused
+            or decision.memory_pressure_refused
         )
     )
 
@@ -241,6 +242,8 @@ def _capacity_refusal_reason(decision: legacy.AdmissionDecision) -> RefusalReaso
         return RefusalReason.TURN_CAP
     if decision.meter_refused:
         return RefusalReason.SUBSCRIPTION_CAPACITY
+    if decision.memory_pressure_refused:
+        return RefusalReason.HOST_CAPACITY
     return None
 
 
@@ -373,9 +376,13 @@ def plan_placement(
         if snapshot.hello_ok and not dry_run:
             worker.reconcile_placement(tasks, hands, config.settings)
         snapshots[name] = snapshot
+    limits = legacy.load_thresholds()
     decision = placement.place(
         config.settings, task_class=task_class, snapshots=lambda: snapshots, open_charges=index.count,
         quarantined=index.quarantined, now=time.monotonic(), server=server, requires_sources=requires_sources,
+        memory_psi_max_avg10=limits.memory_psi_max_avg10,
+        memory_psi_max_avg60=limits.memory_psi_max_avg60,
+        memory_psi_max_age_s=limits.memory_psi_max_age_s,
     )
     return decision, config.servers[decision.server].worker_limit if decision.server != placement.MAIN else 0
 
