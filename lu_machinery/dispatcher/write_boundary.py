@@ -135,9 +135,9 @@ _BOUND_ROOTS = frozenset({"LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", "LU_PRODUCT_ROOT"
 
 # Native read-only workers use the host broker for named GitHub reads and their Fleet exchange.
 BROKER_ENV = "LU_WRITE_BOUNDARY_BROKER"
-_BROKER_VERBS = ("github-read", "fleet-publish", "fleet-deliveries")
+_BROKER_VERBS = ("github-read", "fleet-publish", "fleet-deliveries", "test-slots-release-verify")
 AGY_REVIEW_BROKER_ENV = "LU_AGY_REVIEW_BROKER"
-_AGY_REVIEW_VERBS = ("review-dispatch", "review-wait")
+_AGY_REVIEW_VERBS = ("review-dispatch", "review-wait", "test-slots-release-verify")
 _FLEET_CHANNEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _MAX_FINAL_BODY = 64 << 10
 # Named reads of the worker's own repository (the publisher's fixed GET templates); no security-alert reads.
@@ -1526,13 +1526,19 @@ class _Broker:
                 if request_id in self.seen:
                     raise _BrokerRefusal("the request id was already used: a request runs once")
                 self.seen.add(request_id)
-            with self.serial:
-                if self.closed:
-                    raise _BrokerRefusal("the read-only boundary is closing")
-                if self.agy_review:
-                    reply = self._review(verb, payload)
-                else:
-                    reply = getattr(self, "_" + verb.replace("-", "_"))(payload)
+            if verb == "test-slots-release-verify":
+                with self.state:
+                    if self.closed:
+                        raise _BrokerRefusal("the read-only boundary is closing")
+                reply = self._test_slots_release_verify(payload)
+            else:
+                with self.serial:
+                    if self.closed:
+                        raise _BrokerRefusal("the read-only boundary is closing")
+                    if self.agy_review:
+                        reply = self._review(verb, payload)
+                    else:
+                        reply = getattr(self, "_" + verb.replace("-", "_"))(payload)
         except _BrokerRefusal as exc:
             reply["stderr"] = f"write boundary broker refused: {exc}\n"
         except TimeoutError:
@@ -1543,6 +1549,13 @@ class _Broker:
             self.records.append({"verb": verb, "request_id": request_id, "returncode": reply["returncode"],
                                  "refused": reply["stderr"][:200] if reply["returncode"] == 2 else None})
         connection.sendall(json.dumps(reply).encode())
+
+    def _test_slots_release_verify(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Verify live release queue and holder tickets from the host PID namespace (no caller paths)."""
+        if payload:
+            raise _BrokerRefusal("test-slots-release-verify takes an empty payload")
+        state = test_slots.verified_release_state(os.environ)
+        return {"returncode": 0, "stdout": json.dumps(state, sort_keys=True), "stderr": ""}
 
     # -- launch-bound facts --------------------------------------------------------------------------------------
 
@@ -2483,7 +2496,7 @@ class _Boundary:
             env["CODEX_HOME"] = str(codex_home)
         if not snapshot_only:
             for name in (test_slots.ENABLE_ENV, test_slots.COUNT_ENV, test_slots.WAIT_ENV, test_slots.DIR_ENV,
-                         test_slots.HOLDER_ENV, test_slots.SESSION_ENV):
+                         test_slots.HOLDER_ENV, test_slots.SESSION_ENV, test_slots.PRIORITY_ENV):
                 env.pop(name, None)
             env.update(slot_env)
         if (store := _pre_commit_store(home, self.args.provider_env)) is not None and (found := _resolved(store)) is not None and found.is_dir():

@@ -1906,6 +1906,7 @@ def test_release_priority_launcher_strips_priority_env_and_works_with_host_bindi
     default_scratch = tmp_path / "default-scratch"
     monkeypatch.setattr(test_slots, "DEFAULT_SCRATCH_ROOT", default_scratch)
     monkeypatch.delenv(test_slots.DIR_ENV, raising=False)
+    monkeypatch.delenv(test_slots.SCRATCH_ROOT_ENV, raising=False)
 
     captured: list[tuple[list[str], dict[str, str], str]] = []
     real_exec_held = test_slots._exec_held
@@ -1957,17 +1958,24 @@ def test_release_priority_launcher_strips_priority_env_and_works_with_host_bindi
 def test_cross_userns_and_private_pid_ns_verify_or_yield_release_priority_safely(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Defect class: private-PID-ns readers honor forged worker-writable queue tickets or cross-userns observers mishandle /proc/locks verification."""
+    """Defect class: private-PID-ns readers honor native-worker-forged queue-release tickets without host-broker verification or cross-userns observers mishandle /proc/locks."""
+    import socket as stdlib_socket
+    import threading
+
     fake_pool = tmp_path / "p"
     (fake_pool / "queue").mkdir(parents=True, mode=0o700)
+    (fake_pool / "holders").mkdir(parents=True, mode=0o700)
     (fake_pool / test_slots.RELEASE_QUEUE_DIR).mkdir(parents=True, mode=0o700)
     normal_forged = fake_pool / "queue" / "00000000000000000001-spoof.ticket"
     release_ticket = fake_pool / test_slots.RELEASE_QUEUE_DIR / "00000000000000000002-rel.ticket"
+    worker_forged_rel = fake_pool / test_slots.RELEASE_QUEUE_DIR / "00000000000000000000-worker.ticket"
     n_fd = os.open(normal_forged, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
     r_fd = os.open(release_ticket, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    w_fd = os.open(worker_forged_rel, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
     try:
         fcntl.flock(n_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fcntl.flock(r_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(w_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         spoof_record: dict[str, object] = {
             "kind": "launcher",
             "priority": "release",
@@ -1984,17 +1992,67 @@ def test_cross_userns_and_private_pid_ns_verify_or_yield_release_priority_safely
             "ticket_fd": r_fd,
             "userns": "user:[9999999999]",
         }
+        worker_rel_record: dict[str, object] = {
+            "kind": "launcher",
+            "priority": "release",
+            "task_id": "unknown",
+            "pid": os.getpid(),
+            "ticket_fd": w_fd,
+            "userns": "user:[9999999999]",
+        }
         os.write(n_fd, json.dumps(spoof_record).encode("utf-8"))
         os.write(r_fd, json.dumps(rel_record).encode("utf-8"))
+        os.write(w_fd, json.dumps(worker_rel_record).encode("utf-8"))
 
-        # Private PID namespace observer (write_boundary --unshare-pid):
-        # 1) Never honors priority='release' or spoofed userns on a worker-writable pool/queue ticket.
-        # 2) Honors live tickets in host-controlled read-only pool/queue-release ahead of pool/queue.
+        # Private PID namespace observer WITHOUT broker: fails closed (all tickets stay normal).
         monkeypatch.setattr(test_slots, "user_namespaced", lambda: True)
         monkeypatch.setattr(test_slots, "_in_private_pid_namespace", lambda: True)
-        ordered = test_slots._ordered_queue(fake_pool, reap=False)
-        assert [(p.name, prio) for p, _, prio in ordered] == [
+        monkeypatch.delenv(test_slots.BROKER_ENV, raising=False)
+        monkeypatch.delenv(test_slots.AGY_REVIEW_BROKER_ENV, raising=False)
+        ordered_no_broker = test_slots._ordered_queue(fake_pool, reap=False)
+        assert all(prio == test_slots.PRIORITY_NORMAL for _, _, prio in ordered_no_broker)
+
+        # Private PID namespace observer WITH host broker: only broker-verified release tickets receive release rank;
+        # native-worker-forged queue-release ticket (000...0000-worker.ticket) and pool/queue spoof stay normal.
+        sock_path = tmp_path / "broker.sock"
+        server = stdlib_socket.socket(stdlib_socket.AF_UNIX, stdlib_socket.SOCK_STREAM)
+        dir_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            server.bind(f"/proc/self/fd/{dir_fd}/{sock_path.name}")
+        finally:
+            os.close(dir_fd)
+        server.listen(4)
+        server.settimeout(5.0)
+        seen_requests: list[dict[str, object]] = []
+
+        def serve_once() -> None:
+            try:
+                conn, _ = server.accept()
+                with conn:
+                    raw = b""
+                    while chunk := conn.recv(4096):
+                        raw += chunk
+                    seen_requests.append(json.loads(raw.decode("utf-8")))
+                    body = {"queue": [release_ticket.name], "holders": []}
+                    reply = {"returncode": 0, "stdout": json.dumps(body), "stderr": ""}
+                    conn.sendall(json.dumps(reply).encode("utf-8"))
+            finally:
+                server.close()
+
+        thread = threading.Thread(target=serve_once, daemon=True)
+        thread.start()
+        try:
+            ordered_with_broker = test_slots._ordered_queue(
+                fake_pool, reap=False, environ={test_slots.BROKER_ENV: str(sock_path)}
+            )
+        finally:
+            thread.join(timeout=5.0)
+        assert len(seen_requests) == 1
+        assert seen_requests[0]["verb"] == "test-slots-release-verify"
+        assert seen_requests[0]["payload"] == {}
+        assert [(p.name, prio) for p, _, prio in ordered_with_broker] == [
             (release_ticket.name, test_slots.PRIORITY_RELEASE),
+            (worker_forged_rel.name, test_slots.PRIORITY_NORMAL),
             (normal_forged.name, test_slots.PRIORITY_NORMAL),
         ]
 
@@ -2024,5 +2082,71 @@ def test_cross_userns_and_private_pid_ns_verify_or_yield_release_priority_safely
     finally:
         os.close(n_fd)
         os.close(r_fd)
+        os.close(w_fd)
+
+
+def test_release_waiter_remains_visible_to_host_transition_drain_check_without_double_counting(
+    tmp_path: Path, pool: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: a live release waiter registered in queue-release is missed by host_admission.test_slot_transition()'s queue drain check (F4)."""
+    synthetic_cg = _use_host_cgroup_if_worker(monkeypatch)
+    binding = _managed_host_binding(tmp_path, monkeypatch)
+    busy = test_slots.acquire(2, kind="pytest")
+    release_waiter: Child | None = None
+    try:
+        release_waiter = _start(
+            tmp_path, "rel-drain", 2, priority="release", host_cgroup=synthetic_cg, host_binding=binding
+        )
+        assert "priority release; queue position 1/1" in wait_for_line(release_waiter.queued)
+        # Drain check scans pool/queue directly: it MUST observe a live ticket while the release waiter is registered.
+        drain_tickets = test_slots._scan(pool / "queue", reap=False)
+        assert len(drain_tickets) == 1
+        assert drain_tickets[0][1].get("drain_only") is True
+        # Status and ordered queue deduplicate the drain marker so queue_depth stays 1 (not 2).
+        report = test_slots.status()
+        assert report["queue_depth"] == 1
+        assert report["release_queue_depth"] == 1
+        assert [(e["position"], e["priority"]) for e in report["queue"]] == [(1, "release")]
+        # verified_release_state (host arbitration API for write_boundary._Broker) reports the live release ticket.
+        verified = test_slots.verified_release_state()
+        assert len(verified["queue"]) == 1
+        # Once the release waiter acquires slots and finishes, both queue and queue-release drain completely.
+        busy.release()
+        assert wait_for_line(release_waiter.out).split()[0] == "2"
+        assert test_slots._scan(pool / "queue", reap=False) == []
+        assert test_slots._scan(pool / test_slots.RELEASE_QUEUE_DIR, reap=False) == []
+        assert len(test_slots.verified_release_state()["holders"]) == 1
+        release_waiter.finish()
+        assert test_slots.verified_release_state() == {"queue": [], "holders": []}
+        assert test_slots._scan(pool / "queue", reap=False) == []
+    finally:
+        busy.release()
+        if release_waiter is not None:
+            release_waiter.finish()
+
+
+def test_write_boundary_broker_serves_release_verification_and_rejects_payloads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: host broker refuses empty release verification, accepts caller-controlled payload paths, or leaks verification in a private PID namespace."""
+    from lu_machinery.dispatcher import write_boundary
+
+    assert "test-slots-release-verify" in write_boundary._BROKER_VERBS
+    assert "test-slots-release-verify" in write_boundary._AGY_REVIEW_VERBS
+    broker = write_boundary._Broker.__new__(write_boundary._Broker)
+    monkeypatch.setattr(
+        test_slots,
+        "verified_release_state",
+        lambda _env=None: {"queue": ["0001-rel.ticket"], "holders": ["0002-hold.ticket"]},
+    )
+    reply = broker._test_slots_release_verify({})
+    assert reply["returncode"] == 0
+    assert json.loads(reply["stdout"]) == {"queue": ["0001-rel.ticket"], "holders": ["0002-hold.ticket"]}
+    with pytest.raises(write_boundary._BrokerRefusal, match="empty payload"):
+        broker._test_slots_release_verify({"pool": "/tmp/spoof"})
+    monkeypatch.undo()
+    monkeypatch.setattr(test_slots, "_in_private_pid_namespace", lambda: True)
+    assert test_slots.verified_release_state() == {"queue": [], "holders": []}
+
 
 
