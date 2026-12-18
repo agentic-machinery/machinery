@@ -717,6 +717,235 @@ def cmd_seat_wait(args: argparse.Namespace) -> int:
     return EXIT_OK if ok else EXIT_ERROR
 
 
+def _bounded_turn_wait_timeout(value: str) -> float:
+    seconds = _wait_timeout(value)
+    if seconds > peer_relay.TURN_WAIT_MAX_TIMEOUT_S:
+        raise argparse.ArgumentTypeError(
+            f"timeout must be at most {peer_relay.TURN_WAIT_MAX_TIMEOUT_S} seconds per call"
+        )
+    return seconds
+
+
+def cmd_coordinator_relay(args: argparse.Namespace) -> int:
+    """Forward one bounded coordinator operation from a placed peer to main's SSH relay."""
+    if os.environ.get("LU_WRITE_BOUNDARY_BROKER"):
+        raise FleetCommsCliError("coordinator-relay is unavailable inside a read-only write boundary")
+    verb = args.relay_verb
+    task, nonce = args.task, args.nonce
+    if verb == "turn-dispatch":
+        body = _body_argument(args.prompt)
+        fields: dict[str, Any] = {
+            "idempotency_key": args.idempotency_key,
+            "agent": args.agent,
+            "model": args.model,
+            "mode": args.mode,
+        }
+        for key in (
+            "task_id", "effort", "repo", "base", "branch", "pinned_head", "expected_head", "pr",
+            "hard_timeout", "silence_timeout", "initial_response_timeout",
+            "claude_account", "codex_account", "agy_account", "account_reason", "provider", "data_class",
+            "max_budget_usd", "max_tokens", "research_role", "research_task_family", "research_track",
+            "language_lane", "review_profile", "risk", "review_author_model", "review_mode",
+            "task_card", "advisory_task", "advisory_role", "advisory_binding",
+            "trial_role", "trial_qualified_task", "advisor", "contributor_mode", "server", "rules",
+        ):
+            if (value := getattr(args, key, None)) is not None:
+                fields[key] = value
+        for key in (
+            "owned_path", "research_owned_path", "sparse_include", "subject_seat",
+            "subject_family", "allow_open_dependency", "input_from_task", "read_path",
+        ):
+            if value := getattr(args, key, None):
+                fields[key] = list(value)
+        for key in ("full_checkout", "refuse_on_overlap", "require_review_verdict", "dry_run"):
+            if getattr(args, key, False):
+                fields[key] = True
+        return peer_relay.coordinator_forward("turn-dispatch", fields, body, task=task, nonce=nonce)
+    if verb == "turn-wait":
+        fields = {"child_task": args.child_task, "timeout": args.timeout}
+        if args.run_nonce is not None:
+            fields["child_nonce"] = args.run_nonce
+        if args.reply:
+            fields["reply"] = True
+        return peer_relay.coordinator_forward("turn-wait", fields, task=task, nonce=nonce)
+    if verb in {"turn-status", "turn-cancel"}:
+        fields = {"child_task": args.child_task}
+        if args.run_nonce is not None:
+            fields["child_nonce"] = args.run_nonce
+        return peer_relay.coordinator_forward(verb, fields, task=task, nonce=nonce)
+    if verb == "stage-result":
+        fields = {
+            "child_task": args.child_task,
+            "child_nonce": args.run_nonce,
+            "target_task": args.target_task_id,
+        }
+        return peer_relay.coordinator_forward("stage-result", fields, task=task, nonce=nonce)
+    if verb == "turn-context":
+        fields = {}
+        if args.unknown:
+            fields["unknown"] = True
+        else:
+            fields["context_tokens"] = args.tokens
+        if args.reason is not None:
+            fields["reason"] = args.reason
+        if args.observed_at is not None:
+            fields["observed_at"] = args.observed_at
+        if args.window_tokens is not None:
+            fields["window_tokens"] = args.window_tokens
+        return peer_relay.coordinator_forward("turn-context", fields, task=task, nonce=nonce)
+    if verb == "handoff-receipt":
+        fields = {
+            "stream": args.stream,
+            "handoff_ref": args.handoff_ref,
+            "outcome": args.outcome,
+        }
+        return peer_relay.coordinator_forward("handoff-receipt", fields, task=task, nonce=nonce)
+    if verb == "driver-state":
+        if args.driver_state_verb == "show":
+            return peer_relay.coordinator_forward(
+                "driver-state-show", {"item_id": args.item_id}, task=task, nonce=nonce,
+            )
+        body = _body_argument(args.text)
+        return peer_relay.coordinator_forward(
+            "driver-state-note", {"item_id": args.item_id}, body, task=task, nonce=nonce,
+        )
+    if verb == "seat-receive":
+        fields = {}
+        if args.recipient is not None:
+            fields["recipient"] = args.recipient
+        return peer_relay.coordinator_forward("seat-receive", fields, task=task, nonce=nonce)
+    if verb == "seat-ack":
+        fields = {"delivery_id": args.delivery_id, "fence_token": args.fence_token}
+        if args.recipient is not None:
+            fields["recipient"] = args.recipient
+        return peer_relay.coordinator_forward("seat-ack", fields, task=task, nonce=nonce)
+    raise FleetCommsCliError(f"unsupported coordinator-relay verb: {verb}")
+
+
+def _add_coordinator_relay_parser(sub: Any) -> None:
+    relay = sub.add_parser(
+        "coordinator-relay",
+        help="Bounded coordinator actions forwarded from a placed peer to main over SSH (#2960)",
+        description=(
+            "Forward bounded coordinator verbs from a placed coordinator turn to main's peer relay.\n"
+            "Main binds every request to the active placed coordinator task, run nonce, and peer server."
+        ),
+        epilog=(
+            "Examples:\n"
+            f"  <project python> -I -m {_PACKAGE} coordinator-relay turn-status child-1 --run-nonce <nonce>\n"
+            f"  <project python> -I -m {_PACKAGE} coordinator-relay turn-wait child-1 --timeout 15\n"
+            f"  <project python> -I -m {_PACKAGE} coordinator-relay turn-context --tokens 120000\n"
+            "Outputs: JSON from main's relay on stdout.\n"
+            "Exit codes: 0 success, 1 terminal child failure, 2 usage error, 3 refused/unreachable, 124 wait timeout.\n"
+            f"Related: {_PACKAGE}.peer_relay; deliveries receive."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    relay.add_argument("--task", default=None, help="Coordinator task ID (default: LEARN_UKRAINIAN_DISPATCH_TASK_ID)")
+    relay.add_argument("--nonce", default=None, help="Coordinator run nonce (default: LU_INBOX_WORKER or relay scope)")
+    ops = relay.add_subparsers(dest="relay_verb", required=True)
+
+    td = ops.add_parser(
+        "turn-dispatch",
+        help="Idempotently dispatch a child worker on main under main's strict allowlist",
+    )
+    td.add_argument("--idempotency-key", required=True, help="Caller-supplied idempotency key for safe SSH retries")
+    td.add_argument("--agent", required=True, help="Worker agent, e.g. claude or agy")
+    td.add_argument("--model", required=True, help="Exact provider model ID")
+    td.add_argument("--mode", required=True, choices=("read-only", "workspace-write"), help="Child worker mode")
+    td.add_argument("--prompt", default="-", help="Prompt text or '-' to read stdin (default: '-')")
+    td.add_argument("--task-id", default=None, help="Optional child task ID")
+    for flag in (
+        "effort", "repo", "base", "branch", "pinned-head", "expected-head",
+        "claude-account", "codex-account", "agy-account", "account-reason", "provider",
+        "research-role", "research-task-family", "research-track", "language-lane",
+        "review-author-model", "review-mode", "task-card",
+        "advisory-task", "advisory-role", "advisory-binding", "trial-role", "trial-qualified-task",
+        "server",
+    ):
+        td.add_argument(f"--{flag}", default=None)
+    td.add_argument("--pr", type=int, default=None)
+    td.add_argument("--hard-timeout", type=_wait_timeout, default=None)
+    td.add_argument("--silence-timeout", type=int, default=None)
+    td.add_argument("--initial-response-timeout", type=int, default=None)
+    td.add_argument("--max-budget-usd", type=_wait_timeout, default=None)
+    td.add_argument("--max-tokens", type=int, default=None)
+    td.add_argument("--data-class", choices=("public-code", "public-docs", "private-code", "private-docs"), default=None)
+    td.add_argument("--review-profile", choices=("code", "infra", "ukrainian"), default=None)
+    td.add_argument("--risk", choices=("low", "medium", "high", "critical"), default=None)
+    td.add_argument("--advisor", choices=("opus",), default=None)
+    td.add_argument("--contributor-mode", choices=("on", "off"), default=None)
+    td.add_argument("--rules", choices=("short",), default=None)
+    for flag in (
+        "owned-path", "research-owned-path", "sparse-include", "subject-seat",
+        "subject-family", "allow-open-dependency", "input-from-task", "read-path",
+    ):
+        td.add_argument(f"--{flag}", action="append", default=[])
+    for flag in ("full-checkout", "refuse-on-overlap", "require-review-verdict", "dry-run"):
+        td.add_argument(f"--{flag}", action="store_true")
+    td.set_defaults(func=cmd_coordinator_relay)
+
+    tw = ops.add_parser("turn-wait", help="Poll one own child for at most 15 seconds per call")
+    tw.add_argument("child_task", help="Own child task ID")
+    tw.add_argument("--run-nonce", default=None, help="Expected child run nonce")
+    tw.add_argument(
+        "--timeout", type=_bounded_turn_wait_timeout, default=0.0,
+        help="Bounded wait in seconds (0..15, default: 0)",
+    )
+    tw.add_argument("--reply", action="store_true", help="Include sealed review reply (requires --run-nonce)")
+    tw.set_defaults(func=cmd_coordinator_relay)
+
+    for name, summary in (
+        ("turn-status", "Read status summary of one own child task"),
+        ("turn-cancel", "Cancel one own running child task"),
+    ):
+        sub_op = ops.add_parser(name, help=summary)
+        sub_op.add_argument("child_task", help="Own child task ID")
+        sub_op.add_argument("--run-nonce", default=None, help="Expected child run nonce")
+        sub_op.set_defaults(func=cmd_coordinator_relay)
+
+    sr = ops.add_parser("stage-result", help="Stage one own finished child's sealed result into another own child")
+    sr.add_argument("child_task", help="Finished own child source task ID")
+    sr.add_argument("--run-nonce", required=True, help="Exact run nonce of the finished child")
+    sr.add_argument("--to", dest="target_task_id", required=True, help="Running own child target task ID")
+    sr.set_defaults(func=cmd_coordinator_relay)
+
+    tc = ops.add_parser("turn-context", help="Report measured context tokens (or explicit unknown) for main handoff evaluation")
+    tc_group = tc.add_mutually_exclusive_group(required=True)
+    tc_group.add_argument("--tokens", type=int, default=None, help="Measured current context tokens (positive integer)")
+    tc_group.add_argument("--unknown", action="store_true", help="Report explicitly unknown context telemetry")
+    tc.add_argument("--reason", default=None, help="Typed snake_case reason when --unknown is set")
+    tc.add_argument("--observed-at", type=_wait_timeout, default=None, help="UTC epoch seconds of the measurement")
+    tc.add_argument("--window-tokens", type=int, default=None, help="Session context window tokens if reported")
+    tc.set_defaults(func=cmd_coordinator_relay)
+
+    hr = ops.add_parser("handoff-receipt", help="Record this coordinator turn's verified handoff receipt on main")
+    hr.add_argument("--stream", required=True, help="Canonical stream ID, e.g. epic:1122")
+    hr.add_argument("--handoff-ref", required=True, help="Verified driver-state handoff_note ID")
+    hr.add_argument("--outcome", choices=("done", "blocked", "handoff"), default="done")
+    hr.set_defaults(func=cmd_coordinator_relay)
+
+    ds = ops.add_parser("driver-state", help="Bounded driver-state show/note forwarded to main's CLI")
+    ds_ops = ds.add_subparsers(dest="driver_state_verb", required=True)
+    ds_show = ds_ops.add_parser("show", help="Show one driver-state item by ID or alias")
+    ds_show.add_argument("item_id", help="Item ID or alias, e.g. C-0001")
+    ds_show.set_defaults(func=cmd_coordinator_relay)
+    ds_note = ds_ops.add_parser("note", help="Append a history note to one driver-state item")
+    ds_note.add_argument("item_id", help="Item ID or alias, e.g. C-0001")
+    ds_note.add_argument("text", help="Note text or '-' to read stdin")
+    ds_note.set_defaults(func=cmd_coordinator_relay)
+
+    srec = ops.add_parser("seat-receive", help="Receive the next delivery from this coordinator's own seat inbox")
+    srec.add_argument("--recipient", default=None, help="Optional expected seat slot (must match main's resolved slot)")
+    srec.set_defaults(func=cmd_coordinator_relay)
+
+    sack = ops.add_parser("seat-ack", help="Acknowledge one delivery from this coordinator's own seat inbox")
+    sack.add_argument("delivery_id", help="Delivery ID returned by seat-receive")
+    sack.add_argument("--fence-token", type=int, required=True, help="Positive fence token from seat-receive")
+    sack.add_argument("--recipient", default=None, help="Optional expected seat slot (must match main's resolved slot)")
+    sack.set_defaults(func=cmd_coordinator_relay)
+
+
 def cmd_coordinator_watch(args: argparse.Namespace) -> int:
     """Run one deterministic coordinator reporting, routine-mail, and PR/CI watch cycle."""
     from lu_machinery.fleet_comms.coordinator_watch import run_coordinator_watch_cycle
@@ -764,7 +993,19 @@ def cmd_deliveries(args: argparse.Namespace) -> int:
         sys.stdout.write(_json_dump(payload))
         return EXIT_OK if payload["probe"] == "ok" else EXIT_ERROR
     if args.deliveries_command in {"receive", "ack"} and ((alias := _peer_relay(args)) is not None or broker):
+        coord_task = os.environ.get("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "").strip()
+        coord_nonce = (
+            peer_relay.extract_coordinator_worker_nonce(coord_task, args.worker_id)
+            if alias is not None and not broker and coord_task
+            else None
+        )
         if args.deliveries_command == "receive":
+            if alias is not None and coord_nonce is not None and args.recipient != args.worker_id:
+                if (args.lease_seconds, args.max_attempts) != (300, 3):
+                    raise FleetCommsCliError("a relayed coordinator receives with the default lease and attempts")
+                request = {"verb": "seat-receive", "task": coord_task, "nonce": coord_nonce,
+                           "recipient": args.recipient}
+                return peer_relay.forward(alias, request)
             if args.recipient != args.worker_id or (args.lease_seconds, args.max_attempts) != (300, 3):
                 raise FleetCommsCliError("a relayed worker receives as its task id (--recipient and --worker-id "
                                          "match), with the default lease and attempts")
@@ -772,6 +1013,10 @@ def cmd_deliveries(args: argparse.Namespace) -> int:
         else:
             if args.acknowledgment_artifact_id is not None:
                 raise FleetCommsCliError("a relayed ack takes no --acknowledgment-artifact-id")
+            if alias is not None and coord_nonce is not None:
+                request = {"verb": "seat-ack", "task": coord_task, "nonce": coord_nonce,
+                           "delivery_id": args.delivery_id, "fence_token": args.fence_token}
+                return peer_relay.forward(alias, request)
             request = {"verb": "ack", "task": args.worker_id, "delivery_id": args.delivery_id,
                        "fence_token": args.fence_token}
         if alias is not None and not broker:
@@ -1372,6 +1617,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
     _add_deliveries_parser(sub)
+    _add_coordinator_relay_parser(sub)
 
     seat_wait = sub.add_parser(
         "seat-wait",
