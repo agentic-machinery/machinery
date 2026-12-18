@@ -1045,7 +1045,7 @@ def check_review_budget(args, repository: dict, head_sha: str) -> None:
 
     try:
         dispatch_budget_check(repository["github"], number=args.pr, branch=args.branch, head=head_sha,
-                              task_root=store.tasks_dir())
+                              task_root=store.tasks_dir(), review_profile=getattr(args, "review_profile", None))
     except ReviewBudgetExhausted as exc:
         raise RefusalError(RefusalReason.REVIEW_BUDGET_EXHAUSTED, f"review dispatch refused: {exc}") from None
     except (RecordError, SweepError, OSError, subprocess.SubprocessError) as exc:

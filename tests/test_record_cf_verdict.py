@@ -1446,6 +1446,125 @@ def test_round_cap_applies_to_preflight_dispatch_and_record(
         assert calls == {"posts": 1, "statuses": 1}
 
 
+PRODUCT = "learn-ukrainian/learn-ukrainian.github.io"
+LESSON = "curriculum/l2-uk-en/a2/example.mdx"
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
+@pytest.mark.parametrize("spent,extension", [(3, False), (4, False), (5, False), (5, True), (6, True)])
+def test_product_content_rounds_share_code_heads_and_stop_at_six(monkeypatch, tmp_path, capsys, spent, extension):
+    """A profile switch, unpublished verdict or historical grant must not buy another charged head."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from lu_machinery.dispatcher import checks
+    from lu_machinery.review import round_extension
+    from tests.review.record_support import BRANCH, facts_for, recorded_verdict
+
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    facts = replace(facts_for({"google"}, changed_paths=(LESSON,)), repository=PRODUCT)
+    monkeypatch.setattr(recorder, "pr_review_facts", lambda *a, **kw: facts)
+    monkeypatch.setattr(recorder.GitHubAdapter, "pr_file_rows", lambda *_: [{"filename": LESSON, "status": "modified"}])
+    for index in range(spent):
+        task_id, head = f"previous-{index}", f"{index + 1:040x}"
+        write_task(tasks, task_id=task_id, repository=PRODUCT, pr=42, worktree_base_sha=head,
+                   review_profile="code" if index == 0 else "ukrainian", reply="VERDICT: REQUEST_CHANGES")
+        if index:
+            comments.append(recorded_verdict(head, "CHANGES_REQUESTED", task_id=task_id))
+    if extension:
+        comments.append({**comments[-1], "id": 123, "body": round_extension._body(PRODUCT, 42, EXTENSION_REASON)})
+
+    args = SimpleNamespace(pr=42, branch=BRANCH, review_profile="ukrainian")
+    status = recorder.budget_check_main(["--repository", PRODUCT, "--pr", "42", "--review-profile", "ukrainian"])
+    query = json.loads(capsys.readouterr().out)
+    if spent == 6:
+        assert status == 1 and "budget is 6 rounds" in query["refusal"]
+        with pytest.raises(ValueError, match="budget is 6 rounds"):
+            checks.check_review_budget(args, {"github": PRODUCT}, SHA)
+    else:
+        assert status == 0 and query["admitted"]
+        checks.check_review_budget(args, {"github": PRODUCT}, SHA)
+        assert query["unrecorded_rounds"] == [{"head": f"{1:040x}", "tasks": ["previous-0"]}]
+        assert (query["budget"], query["rounds_used"], query["final_round"]) == (6, spent, spent == 5)
+        assert "review_round_extension" not in query
+
+    excerpt = 'VESUM fixture tag: "example".'
+    captured_source_trace(tasks, output=excerpt)
+    write_task(tasks, repository=PRODUCT, pr=42, review_profile="ukrainian", sources_mcp_call_count=3,
+               reply="VERDICT: APPROVE\n\n```json\n" + json.dumps({"summary": "Correct.", "sources": excerpt}) + "\n```")
+    if spent == 6:
+        with pytest.raises(recorder.RecordError, match="budget is 6 rounds"):
+            recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+        assert calls == {"posts": 0, "statuses": 0}
+    else:
+        result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+        assert result["verdict"] == "APPROVED"
+        assert (result["budget"], result["rounds_used"], result["final_round"]) == (6, spent, spent == 5)
+        assert "review_round_extension" not in result
+        assert calls == {"posts": 1, "statuses": 1}
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
+@pytest.mark.parametrize("profile,path", [
+    (None, LESSON), ("code", LESSON), ("infra", LESSON), ("content", LESSON), ("ukrainian", "scripts/example.py"),
+    ("ukrainian", "registry/lexicon/atlas-runtime-release.json"), ("ukrainian", None),
+])
+def test_unproved_product_profile_cannot_open_fourth_round(monkeypatch, tmp_path, capsys, profile, path):
+    """A profile alone, content alone or an unavailable policy must never authorize a fourth round."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from lu_machinery.dispatcher import checks
+    from tests.review.record_support import BRANCH, facts_for, recorded_verdict
+
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    facts = replace(facts_for({"google"}, changed_paths=(path or LESSON,)), repository=PRODUCT)
+    monkeypatch.setattr(recorder, "pr_review_facts", lambda *a, **kw: facts)
+    if path is None:
+        monkeypatch.delenv("LU_PRODUCT_ROOT")
+    argv = ["--repository", PRODUCT, "--pr", "42"]
+    if profile:
+        argv.extend(["--review-profile", profile])
+    assert recorder.budget_check_main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["budget"] == 3
+    for index in range(3):
+        head = f"{index + 1:040x}"
+        write_task(tasks, task_id=f"prior-{index}", repository=PRODUCT, pr=42, worktree_base_sha=head)
+        comments.append(recorded_verdict(head, "CHANGES_REQUESTED", task_id=f"prior-{index}"))
+    assert recorder.budget_check_main(argv) == 1
+    assert "budget is 3 rounds" in json.loads(capsys.readouterr().out)["refusal"]
+    args = SimpleNamespace(pr=42, branch=BRANCH, review_profile=profile, language_lane=True)
+    with pytest.raises(ValueError, match="budget is 3 rounds"):
+        checks.check_review_budget(args, {"github": PRODUCT}, SHA)
+    if profile in ("code", None):
+        write_task(tasks, repository=PRODUCT, pr=42, review_profile=profile, review_language_lane=profile is None,
+                   reply="VERDICT: REQUEST_CHANGES\n\nThe edited example is incorrect.", sources_mcp_call_count=3)
+        with pytest.raises(recorder.RecordError, match="budget is 3 rounds"):
+            recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+        assert calls == {"posts": 0, "statuses": 0}
+
+
+@pytest.mark.usefixtures("configured_roots")
+@pytest.mark.parametrize("repository,head,paths", [
+    ("agentic-machinery/machinery", SHA, (LESSON,)),
+    ("kube-dojo/kube-dojo.github.io", SHA, (LESSON,)),
+    (PRODUCT, "f" * 40, (LESSON,)),
+    (PRODUCT, SHA, (LESSON, "scripts/review/check.py")),
+    (PRODUCT, SHA, ()),
+])
+def test_content_budget_cannot_escape_repository_head_or_scope(repository, head, paths):
+    """Content-like paths alone cannot override scalar policy across repositories or on ineligible heads."""
+    from dataclasses import replace
+
+    from tests.review.record_support import facts_for
+
+    facts = replace(facts_for({"google"}, changed_paths=paths), repository=repository, head_sha=head)
+    expected = 5 if repository.startswith("kube-dojo/") else 3
+    assert recorder._pr_review_rounds(repository, SHA, facts, "ukrainian") == expected
+
+
 def captured_source_trace(tasks, *, task_id="review-one", tool="verify_word", arguments=None, output="VESUM"):
     """A provider's completed Sources event, separate from the reviewer's reply."""
     path = tasks / "logs" / f"{task_id}.stdout.log"
