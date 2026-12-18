@@ -404,13 +404,22 @@ def _release_state_entry(state: dict[str, Any], version: str) -> dict[str, Any]:
             "post_release": {},
             "ready_notified": False,
             "halted": None,
+            "resume_generation": 0,
         }
         releases[version] = entry
     entry.setdefault("adopt", {})
     entry.setdefault("post_release", {})
     entry.setdefault("ready_notified", False)
     entry.setdefault("halted", None)
+    entry.setdefault("resume_generation", 0)
     return entry
+
+
+def _resume_generation(rel_state: Mapping[str, Any]) -> int:
+    raw = rel_state.get("resume_generation", 0)
+    if type(raw) is int and raw >= 0:
+        return raw
+    raise AdvanceStateError("state.json has invalid resume_generation")
 
 
 def _wheel_name(version: str) -> str:
@@ -643,8 +652,12 @@ def _stopped_message(version: str, step: str, reason: str) -> str:
     ])
 
 
-def _message_idempotency_key(version: str, kind: str, body: str) -> str:
+def _message_idempotency_key(version: str, kind: str, body: str, *, generation: int = 0) -> str:
+    if type(generation) is not int or generation < 0:
+        raise ValueError(f"generation must be a non-negative integer, got {generation!r}")
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+    if generation > 0:
+        return f"release-advance-{version}-{kind}-r{generation}-{digest}"
     return f"release-advance-{version}-{kind}-{digest}"
 
 
@@ -658,13 +671,15 @@ def _halt_and_notify(
     step: str,
     reason: str,
 ) -> AdvanceReport:
+    generation = _resume_generation(rel_state)
     body = _stopped_message(version, step, reason)
-    key = _message_idempotency_key(version, "stopped", body)
+    key = _message_idempotency_key(version, "stopped", body, generation=generation)
     rel_state["halted"] = {
         "step": step,
         "reason": _single_line(reason),
         "body": body,
         "key": key,
+        "generation": generation,
         "notified": False,
     }
     _save_state(state_dir, state)
@@ -698,6 +713,7 @@ def _advance_pr(
     repository: str,
     branch: str,
     pr: PullRequestInfo,
+    allow_pr_replacement: bool = False,
 ) -> AdvanceReport | None:
     """Advance one release PR by at most one step. Returns None when the PR is MERGED."""
     from lu_machinery.orchestration.integration_sweep import REJECTED, REQUIRED_CHECKS, lookup_verdict
@@ -722,10 +738,14 @@ def _advance_pr(
         raise AdvanceStopError(f"{step_prefix}_head", f"PR {repository}#{pr.number} has invalid head SHA")
     tracked_pr = pr_state.get("pr")
     if tracked_pr is not None and tracked_pr != pr.number:
-        raise AdvanceStopError(
-            f"{step_prefix}_pr",
-            f"release PR changed from #{tracked_pr} to #{pr.number}",
-        )
+        if allow_pr_replacement:
+            for head_key in ("head", "review_dispatched_head", "queued_head", "merge_state_waiting_head"):
+                pr_state.pop(head_key, None)
+        else:
+            raise AdvanceStopError(
+                f"{step_prefix}_pr",
+                f"release PR changed from #{tracked_pr} to #{pr.number}",
+            )
     tracked_head = pr_state.get("head")
     if isinstance(tracked_head, str) and tracked_head != head_sha:
         raise AdvanceStopError(
@@ -1107,11 +1127,13 @@ def advance_release(
             if resume:
                 halted_step = str(halted.get("step") or "")
                 rel_state["halted"] = None
-                for stage_key in ("adopt", "post_release"):
+                rel_state["resume_generation"] = _resume_generation(rel_state) + 1
+                stages_to_clear = ("post_release",) if halted_step.startswith("post_release") else ("adopt", "post_release")
+                for stage_key in stages_to_clear:
                     stage_state = rel_state.get(stage_key)
                     if isinstance(stage_state, dict):
-                        for head_key in ("head", "review_dispatched_head", "queued_head", "merge_state_waiting_head"):
-                            stage_state.pop(head_key, None)
+                        for tracked_key in ("pr", "head", "review_dispatched_head", "queued_head", "merge_state_waiting_head"):
+                            stage_state.pop(tracked_key, None)
                 if halted_step == "post_release_start" and isinstance(rel_state.get("post_release"), dict):
                     rel_state["post_release"].pop("started", None)
                 _save_state(resolved_state_dir, state)
@@ -1157,6 +1179,7 @@ def advance_release(
                 repository=ports.product_repo,
                 branch=adopt_branch,
                 pr=adopt_pr,
+                allow_pr_replacement=resume,
             )
             if adopt_result is not None:
                 return adopt_result
@@ -1203,6 +1226,7 @@ def advance_release(
                 repository=ports.machinery_repo,
                 branch=post_branch,
                 pr=post_pr,
+                allow_pr_replacement=resume,
             )
             if post_result is not None:
                 return post_result
