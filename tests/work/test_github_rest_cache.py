@@ -986,3 +986,65 @@ def test_concurrent_forbidden_reads_keep_the_http_status(make_cache):
         thread.join(timeout=3)
     assert all(not thread.is_alive() for thread in threads)
     assert errors == [403, 403]
+
+
+def test_list_open_prs_and_issue_states_short_circuit_on_rate_limit(make_cache, monkeypatch):
+    """Defect class: batch REST detail helpers keep hammering remaining PRs or issues after GitHubRestRateLimited."""
+    calls: list[str] = []
+
+    def transport(path, headers, timeout):
+        calls.append(path)
+        if path.startswith(f"repos/{REPO}/pulls?state=open"):
+            prs = [
+                {"number": idx, "title": f"PR {idx}", "state": "open", "draft": False, "head": {"ref": f"b{idx}", "sha": SHA}}
+                for idx in range(1, 6)
+            ]
+            return 200, {"etag": '"list-v1"'}, json.dumps(prs).encode()
+        return 429, {"retry-after": "120"}, b'{"message": "rate limit"}'
+
+    # Force sequential execution so short-circuit behavior is deterministic.
+    monkeypatch.setattr(github_rest, "_DETAIL_WORKERS", 1)
+    cache = make_cache(transport, clock=lambda: 1000.0)
+    rows = github_rest.list_open_prs(REPO, limit=10, timeout=10.0, cache=cache)
+    assert len(rows) == 5
+    assert all(row["detailReadComplete"] is False for row in rows)
+    # Only the list call + PR #1's detail call (which tripped 429) should have been attempted.
+    assert calls == [
+        f"repos/{REPO}/pulls?state=open&per_page=100&sort=created&direction=desc",
+        f"repos/{REPO}/pulls/1",
+    ]
+
+    calls.clear()
+    states = github_rest.issue_states(REPO, [10, 11, 12, 13], timeout=10.0, cache=cache)
+    assert states == {}
+    # Cached retry_after hold refuses locally on issue 10 and short-circuits 11..13 without hitting transport.
+    assert calls == []
+
+
+def test_rest_cache_with_caller_budget_reuses_304_without_charging(make_cache):
+    """Defect class: GitHubRestCache charges caller budget on 304 Not Modified or drops conditional If-None-Match."""
+    path = f"repos/{REPO}/pulls/7"
+    seen: list[str | None] = []
+
+    def transport(endpoint, headers, timeout):
+        assert endpoint == path
+        inm = headers.get("If-None-Match")
+        seen.append(inm)
+        if inm == '"pr7-v1"':
+            return 304, {"etag": '"pr7-v1"'}, b""
+        return 200, {"etag": '"pr7-v1"'}, json.dumps({"number": 7, "mergeable_state": "clean"}).encode()
+
+    budget = github_client.CallerBudget(max_core_calls=1, window_seconds=3600.0, core_headroom_floor=1500, name="rest")
+    cache = make_cache(transport, clock=lambda: 1000.0, caller_budget=budget)
+    first = cache.get_json(path, timeout=5.0)
+    assert first.status == 200 and first.not_modified is False
+    assert budget.charged_count(1000.0) == 1
+
+    # Once charged == max_core_calls (1/1), another call is refused locally; with cap=2, 304 never consumes slot 2.
+    budget2 = github_client.CallerBudget(max_core_calls=2, window_seconds=3600.0, core_headroom_floor=1500, name="rest2")
+    cache2 = make_cache(transport, clock=lambda: 1000.0, caller_budget=budget2)
+    for _ in range(3):
+        res = cache2.get_json(path, timeout=5.0)
+        assert res.status == 304 and res.not_modified is True and res.body == {"number": 7, "mergeable_state": "clean"}
+    assert budget2.charged_count(1000.0) == 0
+    assert seen == [None, '"pr7-v1"', '"pr7-v1"', '"pr7-v1"']

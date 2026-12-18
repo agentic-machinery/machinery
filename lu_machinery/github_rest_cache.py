@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import sqlite3
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -80,14 +81,25 @@ class RestPage(list):
 class GitHubRestCache:
     """Adapt common-client reads to the Monitor and Work projection contract."""
 
-    def __init__(self, client: github_client.GitHubClient | None = None) -> None:
+    def __init__(
+        self,
+        client: github_client.GitHubClient | None = None,
+        *,
+        caller_budget: github_client.CallerBudget | None = None,
+    ) -> None:
         self._client = client
+        self._caller_budget = caller_budget
 
     def get_json(self, path: str, *, timeout: float) -> RestResult:
         if timeout <= 0:
             raise GitHubRestTimeout(timeout)
         try:
-            client = self._client if self._client is not None else github_client.GitHubClient()
+            if self._client is not None:
+                client = self._client
+            elif self._caller_budget is not None:
+                client = github_client.GitHubClient(caller_budget=self._caller_budget)
+            else:
+                client = github_client.GitHubClient()
             result: github_client.Result = client.request("GET", path, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             raise GitHubRestTimeout(timeout) from exc
@@ -479,6 +491,8 @@ def _workflow_names_by_suite(
             return None
         try:
             result = cache.get_json(url, timeout=_time_left(deadline, timeout))
+        except GitHubRestRateLimited:
+            raise
         except (GitHubRestError, GitHubRestTimeout):
             return None
         if result.status == 404 or not isinstance(result.body, dict):
@@ -602,8 +616,27 @@ def list_open_prs(
     if not raw:
         return RestPage([], truncated=truncated, stale=raw.stale, age_seconds=raw.age_seconds)
     workers = max(1, min(_DETAIL_WORKERS, len(raw)))
+    rate_limited = threading.Event()
+
+    def _incomplete(item: dict[str, Any]) -> dict[str, Any]:
+        # List membership is known even when this pull's details are not.
+        projected = project_pull_request(
+            item,
+            pull=None,
+            check_runs=[],
+            statuses=[],
+            reviews=[],
+            comments=None,
+            reviews_complete=False,
+            checks_complete=False,
+            comments_complete=False,
+        )
+        projected["detailReadComplete"] = False
+        return projected
 
     def _one(item: dict[str, Any]) -> dict[str, Any]:
+        if rate_limited.is_set():
+            return _incomplete(item)
         try:
             return _detail_one(
                 store,
@@ -613,21 +646,11 @@ def list_open_prs(
                 timeout=timeout,
                 include_comments=include_comments,
             )
+        except GitHubRestRateLimited:
+            rate_limited.set()
+            return _incomplete(item)
         except (GitHubRestError, GitHubRestTimeout):
-            # List membership is known even when this pull's details are not.
-            projected = project_pull_request(
-                item,
-                pull=None,
-                check_runs=[],
-                statuses=[],
-                reviews=[],
-                comments=None,
-                reviews_complete=False,
-                checks_complete=False,
-                comments_complete=False,
-            )
-            projected["detailReadComplete"] = False
-            return projected
+            return _incomplete(item)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         rows = list(pool.map(_one, raw))
@@ -653,14 +676,20 @@ def issue_states(
     store = cache or shared_cache()
     found: dict[int, str] = {}
     deadline = time.monotonic() + timeout
+    rate_limited = threading.Event()
 
     def _one(number: int) -> tuple[int, str] | None:
+        if rate_limited.is_set():
+            return None
         try:
             left = _time_left(deadline, timeout)
         except GitHubRestTimeout:
             return None
         try:
             result = store.get_json(f"repos/{repo}/issues/{number}", timeout=left)
+        except GitHubRestRateLimited:
+            rate_limited.set()
+            return None
         except (GitHubRestTimeout, GitHubRestError):
             return None
         if result.stale or result.status == 404 or not isinstance(result.body, dict):

@@ -1165,3 +1165,110 @@ def test_held_turn_lease_surfaces_one_cto_alert_and_refuses_ttl_takeover_advice(
         current, _state = monitor_store.lease_projection("epic:11151")
         assert current.lease_id == f"turn-lease-{overdue_nonce}"
         assert client.stream("epic:11151")["lease"]["lease_digest"] == lease_digest(current)
+
+
+def test_stalled_work_backs_off_on_pool_exhausted_without_tight_get_user_loop(host):
+    """Defect class (AC-03): stalled_work retries GET user in a tight loop across repos and ticks under pool_exhausted."""
+    reset_at = int((NOW + timedelta(minutes=25)).timestamp())
+    identity_calls: list[str] = []
+    list_calls: list[str] = []
+
+    def exhausted_gh(args):
+        if getattr(args, "verb", None) == "read-identity":
+            identity_calls.append("read-identity")
+            raise mod.github_client.GitHubRateLimited(reset_at, "pool_exhausted")
+        if isinstance(args, list) and args[:3] == ["gh", "pr", "list"]:
+            repo = args[args.index("--repo") + 1]
+            list_calls.append(repo)
+            return json.dumps([])
+        raise AssertionError(f"unexpected gh call: {args!r}")
+
+    # Multi-repo scan: first repo hits pool_exhausted on GET user (read-identity); scan must stop
+    # immediately and NOT retry GET user or list_open_prs on the second repo.
+    stream_calls: list[int] = []
+    report = mod.scan(
+        host.tasks,
+        {SLUG: host.tmp_path, MACHINERY: host.tmp_path},
+        repos=REPOS,
+        now=NOW,
+        adapter_factory=lambda path: mod.GitHubAdapter(path, runner=exhausted_gh),
+        stream_fetcher=lambda: stream_calls.append(1) or [],
+    )
+    assert identity_calls == ["read-identity"]
+    assert list_calls == [SLUG]
+    assert stream_calls == [1]  # Local Monitor lease check still runs during GitHub backoff.
+    assert report["errors"] == [f"{SLUG}: GitHub rate limited (pool_exhausted)"]
+    assert report["rate_limited"] == {
+        "reason": "pool_exhausted",
+        "reset_at": reset_at,
+        "backoff_until": reset_at,
+    }
+
+    # Repeated tick() calls every 1-2 seconds before reset_at must skip cleanly without re-running GET user.
+    run_calls: list[datetime] = []
+
+    def run_once(args, *, now):
+        run_calls.append(now)
+        if int(now.timestamp()) < reset_at:
+            return mod.scan(
+                host.tasks,
+                {SLUG: host.tmp_path, MACHINERY: host.tmp_path},
+                repos=REPOS,
+                now=now,
+                adapter_factory=lambda path: mod.GitHubAdapter(path, runner=exhausted_gh),
+            )
+        return {"rows": [], "errors": []}
+
+    identity_calls.clear()
+    list_calls.clear()
+    host.monkeypatch.setattr(mod, "run", run_once)
+    state_file = host.tmp_path / "backoff-cadence.json"
+    args = argparse.Namespace(tasks_dir=host.tasks, state_file=state_file, route=False, cadence_seconds=1800)
+
+    first = mod.tick(args, now=NOW)
+    assert first["rate_limited"]["backoff_until"] == reset_at
+    assert identity_calls == ["read-identity"]
+    assert args.journal_lines == [f"stalled-work: error: {SLUG}: GitHub rate limited (pool_exhausted)"]
+
+    for offset_s in (1, 2, 5, 60, 600):
+        skipped = mod.tick(args, now=NOW + timedelta(seconds=offset_s))
+        assert skipped == {"skipped": "github_rate_limited", "backoff_until": reset_at}
+        assert args.journal_lines == []
+    assert len(run_calls) == 1
+    assert identity_calls == ["read-identity"]
+
+    # Once reset_at passes, tick() resumes cleanly, clears backoff, and checkpoints the cycle.
+    resumed = mod.tick(args, now=NOW + timedelta(minutes=25))
+    assert resumed == {"rows": [], "errors": []}
+    assert len(run_calls) == 2
+    saved = json.loads(state_file.read_text())
+    assert "github_backoff_until" not in saved
+    assert "report" in saved
+
+
+def test_stalled_work_caches_identity_once_per_scan_and_bounds_missing_or_far_reset(host):
+    """Defect class: stalled_work calls GET user per repo on healthy scans or wedges on implausible reset_at."""
+    identity_calls = 0
+
+    def healthy_gh(args):
+        nonlocal identity_calls
+        if getattr(args, "verb", None) == "read-identity":
+            identity_calls += 1
+            return json.dumps({"login": "fleet"})
+        return json.dumps([])
+
+    report = mod.scan(
+        host.tasks,
+        {SLUG: host.tmp_path, MACHINERY: host.tmp_path},
+        repos=REPOS,
+        now=NOW,
+        adapter_factory=lambda path: mod.GitHubAdapter(path, runner=healthy_gh),
+    )
+    assert report["errors"] == []
+    assert "rate_limited" not in report
+    assert identity_calls == 1
+
+    now_ts = int(NOW.timestamp())
+    assert mod._rate_limit_backoff_until(None, now=NOW) == now_ts + mod.RATE_LIMIT_DEFAULT_BACKOFF_SECONDS
+    assert mod._rate_limit_backoff_until(now_ts - 10, now=NOW) == now_ts + mod.RATE_LIMIT_DEFAULT_BACKOFF_SECONDS
+    assert mod._rate_limit_backoff_until(now_ts + 999_999, now=NOW) == now_ts + mod.RATE_LIMIT_MAX_BACKOFF_SECONDS

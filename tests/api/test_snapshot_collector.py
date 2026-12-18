@@ -2405,3 +2405,215 @@ def test_snapshot_collector_preserves_owner_wait_links_across_feed_and_brief(
     finally:
         collector.close()
     state_helpers.cache_invalidate()
+
+
+@pytest.mark.usefixtures("public_registry")
+def test_snapshot_collector_conditional_etag_revalidation_does_not_charge_core_budget(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Defect class (AC-01): snapshot_collector drops If-None-Match headers, errors on 304, or charges 304 against core budget."""
+    from lu_machinery import github_rest_cache
+    from lu_machinery.common import github_client
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
+
+    ctx = fixture_context(tmp_path)
+    cache_dir = tmp_path / "gh-cache"
+    now = [10_000.0]
+    sent: list[tuple[str, str | None]] = []
+    fixture_repo = FleetRepo(
+        key="public",
+        local_name="public",
+        github="fixture/public",
+        role="public-monorepo",
+        visibility="public",
+    )
+    monkeypatch.setattr(milestones_router, "load_fleet_repos", lambda: {"public": fixture_repo})
+    monkeypatch.setattr(
+        milestones_router,
+        "_confirmed",
+        lambda _ctx: frozenset({("public", "fixture/public")}),
+    )
+
+    def transport(method: str, endpoint: str, headers: dict[str, str], body: bytes | None, timeout: float) -> github_client.Response:
+        assert method == "GET"
+        inm = headers.get("If-None-Match")
+        sent.append((endpoint, inm))
+        if "milestones?" in endpoint:
+            if inm == '"ms-v1"':
+                return github_client.Response(
+                    304,
+                    {"etag": '"ms-v1"', "X-RateLimit-Remaining": "4500", "X-RateLimit-Reset": "13600"},
+                    b"",
+                )
+            return github_client.Response(
+                200,
+                {"etag": '"ms-v1"', "X-RateLimit-Remaining": "4499", "X-RateLimit-Reset": "13600"},
+                json.dumps([
+                    {"number": 1, "title": "M1", "state": "open", "open_issues": 1, "closed_issues": 2, "description": "d"}
+                ]).encode(),
+            )
+        if "issues?milestone=*" in endpoint:
+            if inm == '"ms-issues-v1"':
+                return github_client.Response(
+                    304,
+                    {"etag": '"ms-issues-v1"', "X-RateLimit-Remaining": "4500", "X-RateLimit-Reset": "13600"},
+                    b"",
+                )
+            return github_client.Response(
+                200,
+                {"etag": '"ms-issues-v1"', "X-RateLimit-Remaining": "4498", "X-RateLimit-Reset": "13600"},
+                json.dumps([
+                    {"number": 10, "title": "Issue 10", "state": "open", "milestone": {"number": 1}, "labels": []}
+                ]).encode(),
+            )
+        raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+    real_client = github_client.GitHubClient
+
+    def make_client(**kwargs: Any) -> github_client.GitHubClient:
+        return real_client(
+            cache_dir=cache_dir,
+            transport=transport,
+            clock=lambda: now[0],
+            env={"GH_HOST": "github.com", "GH_TOKEN": "fixture-token"},
+            **kwargs,
+        )
+
+    monkeypatch.setattr(github_client, "GitHubClient", make_client)
+    monkeypatch.setattr(milestones_router, "shared_cache", lambda: github_rest_cache.GitHubRestCache())
+    state_helpers.cache_invalidate()
+    state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(ctx), _public_reading())
+
+    budget = github_client.CallerBudget(max_core_calls=10, window_seconds=3600.0, core_headroom_floor=1500, name="snapshot_collector")
+    collector = SnapshotCollector(
+        ctx,
+        specs=(SNAPSHOT_SPECS_BY_KEY["milestones:default"],),
+        include_metrics=False,
+        github_caller_budget=budget,
+        github_client_factory=make_client,
+    )
+    try:
+        # First pass: uncached 200s populate ETags and charge the per-caller core budget.
+        collector._prep_milestones()
+        first_charged = budget.charged_count(now[0])
+        assert first_charged > 0
+        ms_key = state_helpers.ctx_scoped_ttl_key(ctx, "milestones")
+        first_stored = state_helpers.cache_get_stored(ms_key)
+        assert first_stored is not None and first_stored[0]["status"] == "ok"
+        assert all(inm is None for _, inm in sent)
+
+        # Force TTL expiry so _prep_milestones refreshes again against the same resources.
+        sent.clear()
+        state_helpers.cache_invalidate(ms_key)
+        now[0] += 360.0
+        collector._prep_milestones()
+
+        # Second pass: every request carried If-None-Match, received 304 Not Modified, reused cached payloads,
+        # and charged ZERO additional fresh core budget.
+        assert sent and all(inm in {'"ms-v1"', '"ms-issues-v1"'} for _, inm in sent)
+        assert budget.charged_count(now[0]) == first_charged
+        second_stored = state_helpers.cache_get_stored(ms_key)
+        assert second_stored is not None and second_stored[0]["status"] == "ok"
+        assert second_stored[0]["repositories"][0]["milestones"][0]["title"] == "M1"
+    finally:
+        collector.close()
+        state_helpers.cache_invalidate()
+
+
+@pytest.mark.usefixtures("public_registry")
+def test_snapshot_collector_enforces_per_caller_budget_and_headroom_floor_yielding_gracefully(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Defect class (AC-02): snapshot_collector ignores per-caller REST budget or headroom floor and drains shared core to zero."""
+    from lu_machinery import github_rest_cache
+    from lu_machinery.common import github_client
+
+    ctx = fixture_context(tmp_path)
+    cache_dir = tmp_path / "gh-cache"
+    now = [20_000.0]
+    transport_calls: list[str] = []
+
+    def transport(method: str, endpoint: str, headers: dict[str, str], body: bytes | None, timeout: float) -> github_client.Response:
+        transport_calls.append(endpoint)
+        return github_client.Response(
+            200,
+            {"etag": '"v1"', "X-RateLimit-Remaining": "4500", "X-RateLimit-Reset": "23600"},
+            b"[]",
+        )
+
+    real_client = github_client.GitHubClient
+
+    def make_client(**kwargs: Any) -> github_client.GitHubClient:
+        return real_client(
+            cache_dir=cache_dir,
+            transport=transport,
+            clock=lambda: now[0],
+            env={"GH_HOST": "github.com", "GH_TOKEN": "fixture-token"},
+            **kwargs,
+        )
+
+    monkeypatch.setattr(github_client, "GitHubClient", make_client)
+    monkeypatch.setattr(milestones_router, "shared_cache", lambda: github_rest_cache.GitHubRestCache())
+    state_helpers.cache_invalidate()
+    state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(ctx), _public_reading())
+
+    # Part A: per-caller budget exhausted (2/2 spent) -> collector yields gracefully and preserves last-good cache.
+    budget = github_client.CallerBudget(max_core_calls=2, window_seconds=3600.0, core_headroom_floor=1500, name="snapshot_collector")
+    budget.release(now[0], charged=True)
+    budget.release(now[0], charged=True)
+    assert budget.charged_count(now[0]) == 2
+
+    ms_key = state_helpers.ctx_scoped_ttl_key(ctx, "milestones")
+    last_good = {"status": "ok", "observed_at": "2026-12-18T00:00:00Z", "repositories": [{"key": "public", "milestones": []}]}
+    state_helpers.cache_set(ms_key, last_good)
+    planning_calls: list[str] = []
+    meter_calls: list[str] = []
+    monkeypatch.setattr(planning, "collect_issues", lambda: planning_calls.append("issues") or {})
+    monkeypatch.setattr(planning, "collect_meters", lambda: meter_calls.append("meters") or {})
+
+    collector = SnapshotCollector(
+        ctx,
+        specs=(SNAPSHOT_SPECS_BY_KEY["milestones:default"],),
+        include_metrics=False,
+        github_caller_budget=budget,
+        github_client_factory=make_client,
+    )
+    try:
+        # Force expiry on milestones cache check by bypassing age with a fresh empty key for planning.
+        collector._prep_milestones()
+        collector._prep_planning()
+        assert transport_calls == []
+        assert planning_calls == []
+        # Non-GitHub Prometheus meters still refresh even while GitHub core budget is yielded.
+        assert meter_calls == ["meters"]
+        assert state_helpers.cache_get_stored(ms_key)[0] == last_good
+    finally:
+        collector.close()
+
+    # Part B: shared core pool drops below collector headroom floor (1200 < 1500, still > 500 LANDING_RESERVE)
+    # -> background collector yields with zero transport calls, preserving headroom for interactive callers.
+    seed_client = make_client()
+    with seed_client._db() as db:
+        github_client._store_budget(db, seed_client.scope, "core", 1200, int(now[0]) + 3600, now=now[0])
+
+    fresh_budget = github_client.CallerBudget(max_core_calls=50, window_seconds=3600.0, core_headroom_floor=1500, name="snapshot_collector")
+    collector2 = SnapshotCollector(
+        ctx,
+        specs=(SNAPSHOT_SPECS_BY_KEY["milestones:default"],),
+        include_metrics=False,
+        github_caller_budget=fresh_budget,
+        github_client_factory=make_client,
+    )
+    try:
+        state_helpers.cache_invalidate(ms_key)
+        collector2._prep_milestones()
+        collector2._prep_planning()
+        assert transport_calls == []
+        assert planning_calls == []
+        # Interactive caller (no background headroom floor) is still admitted at remaining=1200.
+        interactive_res = make_client().request("GET", "repos/o/r/actions/workflows")
+        assert interactive_res.status == 200
+        assert transport_calls == ["repos/o/r/actions/workflows"]
+    finally:
+        collector2.close()
+        state_helpers.cache_invalidate()

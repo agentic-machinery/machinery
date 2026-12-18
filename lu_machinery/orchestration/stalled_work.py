@@ -77,7 +77,10 @@ _TURN_LEASE_RECOVERY_ADVICE = (
 )
 # A persistent scan error stays in the journal without a line on every keeper minute.
 _SUMMARY = timedelta(hours=1)
-_CHECKPOINT_KEYS = frozenset({"report", "route"})
+_CHECKPOINT_KEYS = frozenset({"report", "route", "github_backoff_until"})
+# Bounded cooldown when GitHub reports pool_exhausted / github_rate_limited without a usable future reset_at.
+RATE_LIMIT_DEFAULT_BACKOFF_SECONDS = 300
+RATE_LIMIT_MAX_BACKOFF_SECONDS = 3600
 _CLOSED_PRS_QUERY = """query($owner:String!, $name:String!, $cursor:String) {
   repository(owner:$owner, name:$name) {
     nameWithOwner
@@ -418,6 +421,33 @@ def _held_turn_lease_rows(
     return found
 
 
+def _rate_limit_backoff_until(reset_at: object, *, now: datetime) -> int:
+    """Compute a bounded UTC epoch backoff deadline from a GitHub rate-limit ``reset_at``."""
+    now_ts = int(now.timestamp())
+    if type(reset_at) is int and reset_at > now_ts:
+        return min(reset_at, now_ts + RATE_LIMIT_MAX_BACKOFF_SECONDS)
+    return now_ts + RATE_LIMIT_DEFAULT_BACKOFF_SECONDS
+
+
+def _extract_rate_limit(exc: BaseException) -> tuple[str, int | None] | None:
+    """Return ``(reason, reset_at)`` when ``exc`` reflects a GitHub rate-limit or pool-exhausted refusal."""
+    if isinstance(exc, github_client.GitHubRateLimited):
+        return (exc.reason or "github_rate_limited", exc.reset_at)
+    refusal = github_client.refusal_of(exc)
+    if refusal is not None:
+        return (refusal.reason or "github_rate_limited", refusal.reset_at)
+    cause = exc.__cause__
+    if isinstance(cause, github_client.GitHubRateLimited):
+        return (cause.reason or "github_rate_limited", cause.reset_at)
+    if isinstance(exc, SweepError):
+        lowered = str(exc).lower()
+        if "pool_exhausted" in lowered:
+            return ("pool_exhausted", None)
+        if "github_rate_limited" in lowered or "rate limit" in lowered:
+            return ("github_rate_limited", None)
+    return None
+
+
 def scan(
     tasks: Path,
     checkouts: Mapping[str, Path | None],
@@ -458,6 +488,18 @@ def scan(
         groups[slug].append(candidate)
     terminal_count = 0
     open_count = 0
+    cached_login: str | None = None
+    rate_limited_info: dict[str, Any] | None = None
+
+    def record_rate_limit(reason: str, reset_at: int | None) -> dict[str, Any]:
+        nonlocal rate_limited_info
+        backoff_until = _rate_limit_backoff_until(reset_at, now=now)
+        rate_limited_info = {
+            "reason": reason,
+            "reset_at": reset_at,
+            "backoff_until": backoff_until,
+        }
+        return rate_limited_info
 
     def add(candidate, kind, commit, since, pr=None):
         rows.append(
@@ -474,6 +516,8 @@ def scan(
         )
 
     for stored_slug, checkout in checkouts.items():
+        if rate_limited_info is not None:
+            break
         group = groups[stored_slug]
         terminal = [c for c in group if c.record.get("status") in TERMINAL]
         live = [c for c in group if c.record.get("status") not in TERMINAL]
@@ -493,8 +537,15 @@ def scan(
         adapter = adapter_factory(checkout)
         try:
             prs = adapter.list_open_prs(slug)
-            login = adapter.identity()
+            if cached_login is None:
+                cached_login = adapter.identity()
+            login = cached_login
         except (SweepError, RuntimeError, OSError, ValueError) as exc:
+            rl = _extract_rate_limit(exc)
+            if rl is not None:
+                record_rate_limit(*rl)
+                errors.append(f"{slug}: GitHub rate limited ({rl[0]})")
+                break
             errors.append(f"{slug}: GitHub evidence unavailable ({type(exc).__name__})")
             continue
         open_count += len(prs)
@@ -627,12 +678,35 @@ def scan(
         if pending_prs:
             # Squash merges do not make the old branch head an ancestor of main.
             # Existing merged-PR indexing supplies the exact head identity instead.
+            pager_rate_limit: list[tuple[str, int | None]] = []
+            raw_pager = closed_pull_pager(slug)
+
+            def _tracked_pager(
+                page_slug: str,
+                page_number: int,
+                *,
+                _pager=raw_pager,
+                _captured=pager_rate_limit,
+            ) -> list[dict[str, Any]]:
+                try:
+                    page_rows: list[dict[str, Any]] = _pager(page_slug, page_number)
+                    return page_rows
+                except (SweepError, RuntimeError, OSError, ValueError) as exc:
+                    rl = _extract_rate_limit(exc)
+                    if rl is not None:
+                        _captured.append(rl)
+                    raise
+
             merged = stale.build_pull_index(
                 slug,
                 oldest_start=min(c.task_start or since for c, _, since in pending_prs),
-                pager=closed_pull_pager(slug),
+                pager=_tracked_pager,
                 max_pages=stale.DEFAULT_MAX_PR_PAGES,
             )
+            if pager_rate_limit:
+                record_rate_limit(*pager_rate_limit[0])
+                errors.append(f"{slug}: GitHub rate limited ({pager_rate_limit[0][0]})")
+                break
             if merged.error or merged.covered_since is not None:
                 errors.append(f"{slug}: merged PR evidence incomplete")
             else:
@@ -675,7 +749,14 @@ def scan(
                 if (now - since).total_seconds() > GRACE_SECONDS:
                     add(matches[0] if matches else None, "changes_requested", pr["headRefOid"], since, pr["number"])
             except (SweepError, RuntimeError, OSError, ValueError) as exc:
+                rl = _extract_rate_limit(exc)
+                if rl is not None:
+                    record_rate_limit(*rl)
+                    errors.append(f"{slug} PR #{pr['number']}: GitHub rate limited ({rl[0]})")
+                    break
                 errors.append(f"{slug} PR #{pr['number']}: comments unavailable ({type(exc).__name__})")
+        if rate_limited_info is not None:
+            break
     if stream_fetcher is not None:
         try:
             streams = stream_fetcher()
@@ -686,7 +767,7 @@ def scan(
         else:
             rows.extend(_held_turn_lease_rows(candidates, streams, now=now, errors=errors))
     rows.sort(key=lambda row: (row["lane"], row["task_id"], row["kind"]))
-    return {
+    report: dict[str, Any] = {
         "rows": rows,
         "errors": errors,
         "unknown_tasks": sorted(unknown_tasks | needs_git_evidence),
@@ -695,6 +776,9 @@ def scan(
         "open_prs": open_count,
         "unbound_terminal_records": dict(sorted(unbound.items())),
     }
+    if rate_limited_info is not None:
+        report["rate_limited"] = rate_limited_info
+    return report
 
 
 def route(report: dict[str, Any], *, cycle: int, service: AuthorityService) -> list[str]:
@@ -893,7 +977,7 @@ def journal_lines(
         "rows": journal.get("rows"),
         "unknown_tasks": journal.get("unknown_tasks", []),
     }
-    if report.get("skipped") == "cadence":
+    if report.get("skipped") in {"cadence", "github_rate_limited"}:
         return [], state
     raw = report.get("errors")
     if isinstance(raw, list):
@@ -964,12 +1048,37 @@ def tick(args, *, now: datetime) -> dict[str, Any]:
         mode = "route" if args.route else "report"
         if last.get(mode) == cycle:
             return {"skipped": "cadence", "cycle": cycle}
-        report = run(args, now=now)
+        backoff_until = last.get("github_backoff_until")
+        if backoff_until is not None:
+            if int(now.timestamp()) < backoff_until:
+                return {"skipped": "github_rate_limited", "backoff_until": backoff_until}
+            last.pop("github_backoff_until", None)
+        try:
+            report = run(args, now=now)
+        except github_client.GitHubRateLimited as exc:
+            reason = exc.reason or "github_rate_limited"
+            report = {
+                "errors": [f"stalled scan rate limited ({reason})"],
+                "rate_limited": {
+                    "reason": reason,
+                    "reset_at": exc.reset_at,
+                    "backoff_until": _rate_limit_backoff_until(exc.reset_at, now=now),
+                },
+            }
         if type(report) is not dict:
             report = {"errors": ["stalled scan failed (ValueError)"]}
         lines, journal = journal_lines(report, last["journal"], now)
         last["journal"] = journal
-        if not report.get("errors"):
+        rate_limited = report.get("rate_limited")
+        if isinstance(rate_limited, dict):
+            backoff = rate_limited.get("backoff_until")
+            last["github_backoff_until"] = (
+                backoff
+                if type(backoff) is int and backoff >= 0
+                else _rate_limit_backoff_until(rate_limited.get("reset_at"), now=now)
+            )
+        elif not report.get("errors"):
+            last.pop("github_backoff_until", None)
             last[mode] = cycle
         _write_checkpoint(args.state_file, last)
         args.journal_lines = lines
