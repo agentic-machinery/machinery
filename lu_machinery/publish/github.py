@@ -397,7 +397,7 @@ def _workflow_input_accepted(kind: object, raw: object) -> bool:
 
 
 def _require_workspace_head(dest, ref, expected_head, reader, cwd, environment):
-    """Check the branch immediately before dispatch. The job guards against a later move."""
+    """Source the workflow from the protected default branch and the rehearsal from an open PR."""
     from lu_machinery.common.git_context import validate_plain_branch_name
 
     try:
@@ -410,20 +410,37 @@ def _require_workspace_head(dest, ref, expected_head, reader, cwd, environment):
             raise ValueError
     except (ValueError, gate.PublishBlocked):
         raise gate.PublishBlocked("OPSEC: workspace smoke requires the registered private repository.") from None
+    slug = dest.split("/", 1)[1]
+    root = f"repos/{slug}"
     try:
+        if type(ref) is not str or type(expected_head) is not str:
+            raise ValueError
         validate_plain_branch_name(ref, repo_root=cwd)
-        result = read(
-            "branch", repo=dest, branch=ref, runner=reader, cwd=cwd, env=environment,
-            capture_output=True, text=True, timeout=15,
-        )
-        if result.returncode:
+        repo = _dismiss_get(reader, root, cwd, environment)
+        if not isinstance(repo, dict) or repo["default_branch"] != ref:
             raise ValueError
-        branch = github_client.loads_strict_json(result.stdout)
-        sha = branch["commit"]["sha"]
-        if branch["name"] != ref or not isinstance(sha, str) or sha.lower() != expected_head.lower():
+        repo_id = repo["id"]
+        if not _repo_matches(repo, slug, active.repo.repository_id or repo_id) or repo_id <= 0:
             raise ValueError
+        branch = _dismiss_get(reader, f"{root}/branches/{quote(ref, safe='')}", cwd, environment)
+        if branch["name"] != ref or branch["protected"] is not True:
+            raise ValueError
+
+        # A PR association alone also matches historical commits. Require a current head
+        # and both repository identities. The trusted job must verify its checkout SHA.
+        pulls = _dismiss_get(reader, f"{root}/pulls?state=open&per_page=100", cwd, environment, pages=True)
+        for pull in pulls:
+            if pull["state"] != "open" or pull["head"]["sha"] != expected_head.lower():
+                continue
+            if all(
+                isinstance(row, dict) and type(row.get("id")) is int and row["id"] == repo_id
+                and _same_slug(row.get("full_name"), slug)
+                for row in (pull["head"]["repo"], pull["base"]["repo"])
+            ):
+                return
+        raise ValueError
     except (ValueError, KeyError, TypeError, RecursionError, OSError, subprocess.SubprocessError):
-        raise gate.PublishBlocked("OPSEC: workspace smoke branch head unverified or mismatched.") from None
+        raise gate.PublishBlocked("OPSEC: workspace smoke default branch or open PR head unverified.") from None
 
 
 def _validated_environment(env) -> dict[str, str]:
@@ -7221,8 +7238,8 @@ def _parse_args(argv):
             sub.description = (
                 "Start one allowlisted workflow on an explicit ref.\n"
                 "Inputs are that workflow file's workflow_dispatch inputs, passed as one JSON object.\n"
-                "personal-workspace-smoke.yml requires the registered private target and exactly one input,\n"
-                "expected_head, a 40-digit hexadecimal commit SHA matching the named branch."
+                "personal-workspace-smoke.yml uses the registered private target's protected default branch.\n"
+                "Its sole input, expected_head, must be the full 40-hex head SHA of an open PR from that repository."
             )
             sub.formatter_class = argparse.RawDescriptionHelpFormatter
             sub.epilog = (
@@ -7490,7 +7507,7 @@ def _parse_args(argv):
                 kwargs["help"] = {
                     "repo": "Repository owner/name, e.g. unit/public. Defaults to GH_REPO or Git origin.",
                     "workflow": "Required allowlisted workflow filename, e.g. ci.yml.",
-                    "ref": "Required dispatch ref, e.g. main. Workspace smoke requires a branch.",
+                    "ref": "Required dispatch ref, e.g. main. Workspace smoke requires the protected default branch.",
                     "inputs": "JSON object of declared inputs. Defaults to {} for workflows without required inputs.",
                 }[key]
             if verb == "repo-fork":
