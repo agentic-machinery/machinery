@@ -117,16 +117,16 @@ def _parse_moment(value: object) -> datetime | None:
     return moment.astimezone(UTC) if moment.tzinfo is not None else None
 
 
-def _positive_pace_deficit(pace_row: object) -> float:
+def _signed_pace_deficit(pace_row: object) -> float | None:
+    """The pool's signed pace deficit (negative when ahead of pace), or ``None`` when it is not known."""
     if (
         not isinstance(pace_row, Mapping)
         or pace_row.get("status") != "cool"
         or pace_row.get("stale") is True
         or pace_row.get("conserve") is True
     ):
-        return 0.0
-    value = _finite_number(pace_row.get("pace_deficit_pct_per_hour"))
-    return value if value is not None and value > 0.0 else 0.0
+        return None
+    return _finite_number(pace_row.get("pace_deficit_pct_per_hour"))
 
 
 def _future_reset(
@@ -162,7 +162,8 @@ def bind_agy_review_account(candidate: Any, snapshot: Mapping[str, object] | Non
     Gemini, or ``agents.gemini.claude_gpt_windows`` for Claude/GPT). The choice reads the routing-budget snapshot
     only: b needs its ``agy_accounts`` row (published only while the fleet has two AGY accounts), a fresh reading,
     and an open pool that is not ``near_cap``. When both accounts have fresh readings, the ranking is:
-    (1) highest positive ``pace_deficit_pct_per_hour``, (2) earliest future reset, (3) largest remaining room
+    (1) highest signed ``pace_deficit_pct_per_hour`` (the least ahead when both are ahead of pace; skipped
+    unless both paces are known), (2) earliest future reset, (3) largest remaining room
     (any fresh b when a's reading is unknown). The bound candidate's invocation names ``--agy-account b``, so
     the dispatch runs where its capacity was judged. This is an account choice for one seat, not a seat selection
     signal.
@@ -235,9 +236,9 @@ def bind_agy_review_account(candidate: Any, snapshot: Mapping[str, object] | Non
     if room_a is None or a_closed:
         return replace(candidate, invocation=f"{candidate.invocation} --agy-account b")
     min_room = 100.0 - credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT
-    def_b = _positive_pace_deficit(pace_b)
-    def_a = _positive_pace_deficit(pace_a)
-    if def_b != def_a:
+    def_b = _signed_pace_deficit(pace_b)
+    def_a = _signed_pace_deficit(pace_a)
+    if def_b is not None and def_a is not None and def_b != def_a:
         if def_b > def_a and room_b > min_room:
             return replace(candidate, invocation=f"{candidate.invocation} --agy-account b")
         if def_a > def_b and room_a > min_room:

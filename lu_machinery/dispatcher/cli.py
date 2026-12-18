@@ -716,10 +716,10 @@ def choose_account(args, agent: str, requested_mode: str | None = None) -> dict 
 
     A pinned label wins and records its ``--account-reason`` (``None`` when unstated). A review
     keeps the default account, the one the reviewer resolver judged the seat on. Any other
-    unpinned dispatch takes :func:`pool_pace.choose`: the eligible account furthest behind pace,
-    else the default. The record lists every candidate's inputs and goes on the task record; a
-    pace choice is also printed as one stderr line (a kept default is recorded, not printed). An AGY
-    dispatch has a choice only while the fleet has two AGY accounts (agy_accounts.json exists).
+    unpinned dispatch takes :func:`pool_pace.choose`: the eligible account furthest under its pace
+    (the least ahead when all are ahead), else the default. The record lists every candidate's
+    inputs and goes on the task record; a pace choice is also printed as one stderr line (a kept
+    default is recorded, not printed). An AGY dispatch has a choice only while the fleet has two AGY accounts (agy_accounts.json exists).
     ``requested_mode`` is the mode admission checks when it differs from ``args.mode`` (an orchestrator turn
     runs as workspace-write), so pace never picks a label admission then refuses.
     """

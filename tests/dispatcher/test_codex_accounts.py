@@ -162,4 +162,39 @@ def test_ineligible_pool_is_never_chosen_for_its_deficit():
     assert record["candidates"]["sub"]["excluded"] == "no_capacity"
 
 
+@pytest.mark.parametrize(("b_row", "refused", "age_s", "expected"), [
+    pytest.param({}, False, 0, ("b-sub", "pace", "largest_deficit"), id="eligible"),
+    pytest.param({"status": "near_cap"}, False, 0, ("sub", "pace", "largest_deficit"), id="near-cap"),
+    pytest.param({}, True, 0, ("sub", "pace", "largest_deficit"), id="refused"),
+    pytest.param({"status": "unknown", "pace_deficit_pct_per_hour": None}, False, 0,
+                 ("sub", "default", "pace_unknown:b-sub"), id="unknown-pace"),
+    pytest.param({}, False, 901, ("sub", "default", "budget_stale"), id="stale-snapshot"),
+])
+def test_least_ahead_codex_account_is_chosen_only_while_eligible(b_row, refused, age_s, expected):
+    """Defect class (#2906): ranking accounts that are ahead of pace lets an ineligible one win.
+
+    Both Codex accounts are ahead of pace and b-sub is the least ahead. It takes the dispatch only
+    while it is open, admitted, measured and current; an API credit pool nearer its pace never does.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from lu_machinery.dispatcher import pool_pace
+
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+
+    def pool(label, deficit, **row):
+        return {"route": {"agent": "codex", "account": label}, "status": "cool", "target_model": "rolling",
+                "pace_deficit_pct_per_hour": deficit, **row}
+
+    budget = {
+        "generated_at": (now - timedelta(seconds=age_s)).isoformat(),
+        "pools": {"codex:a": pool("sub", -0.55), "codex:b": {**pool("b-sub", -0.10), **b_row}},
+        "credit_pools": {"codex:a:api_credit": pool("api", -0.01, use="api_batch")},
+    }
+    record = pool_pace.choose(
+        "codex", "sub", budget, lambda label: "paused" if refused and label == "b-sub" else None, now=now)
+    assert (record["chosen"], record["source"], record["reason"]) == expected
+    assert "api" not in record["candidates"]
+
+
 pytestmark = pytest.mark.usefixtures("configured_roots")

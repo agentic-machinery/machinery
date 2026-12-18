@@ -6,12 +6,15 @@ counts stay unknown (not zero); unknown ranks after any observed value.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 
 from lu_machinery.fleet import credit_lane
 from lu_machinery.review import reviewer_scheduler as scheduler
+from lu_machinery.review.reviewer_resolver import REVIEW_CANDIDATES
+from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 
 def _candidate(name: str = "openai-frontier", route: str = "codex") -> SimpleNamespace:
@@ -108,3 +111,43 @@ def test_unknown_load_counts_rank_after_observed_counts():
     )
     unknown = _key(_snapshot({"remaining_pct": 50.0}, diagnostics={"stale": False}))
     assert observed < unknown
+
+
+@pytest.mark.usefixtures("configured_roots")
+@pytest.mark.parametrize(("a", "b", "b_pool", "b_reading", "account"), [
+    # Rows are (pace deficit, hours to reset, remaining %).
+    pytest.param((-0.55, 2, 90.0), (-0.10, 48, 40.0), {}, {}, "b", id="both-ahead-least-ahead-b"),
+    pytest.param((-0.10, 48, 40.0), (-0.55, 2, 90.0), {}, {}, "a", id="both-ahead-least-ahead-a"),
+    pytest.param((-0.20, 2, 90.0), (0.30, 48, 40.0), {}, {}, "b", id="behind-beats-ahead"),
+    pytest.param((-0.20, 48, 90.0), (-0.20, 2, 40.0), {}, {}, "b", id="tie-earliest-reset"),
+    pytest.param((-0.20, 48, 40.0), (-0.20, 48, 90.0), {}, {}, "b", id="tie-most-room"),
+    pytest.param((-0.20, 48, 40.0), (-0.20, 48, 40.0), {}, {}, "a", id="full-tie-keeps-a"),
+    pytest.param((None, 2, 90.0), (-0.10, 48, 40.0), {}, {}, "a", id="unknown-pace-falls-to-reset"),
+    pytest.param((-0.55, 2, 90.0), (-0.10, 48, 1.0), {}, {}, "a", id="b-without-room"),
+    pytest.param((-0.55, 48, 40.0), (-0.10, 2, 90.0), {"status": "near_cap"}, {}, "a", id="b-near-cap"),
+    pytest.param((-0.55, 48, 40.0), (-0.10, 2, 90.0), {"conserve": True}, {}, "a", id="b-plan-closed"),
+    pytest.param((-0.55, 48, 40.0), (-0.10, 2, 90.0), {}, {"freshness": "stale"}, "a", id="b-stale-reading"),
+])
+def test_agy_review_account_is_min_max_on_the_signed_pace(a, b, b_pool, b_reading, account):
+    """Defect class (#2906): negative pace deficits clamp to zero, so with both AGY accounts ahead of pace
+    the review goes by reset or room to the one further ahead, or an ineligible b wins on its deficit."""
+    now = datetime.now(UTC)
+
+    def reading(row, **extra):
+        return {"status": "cool", "remaining_pct": row[2], "freshness": "fresh", "stale": False,
+                "fetched_at": now.isoformat(), **extra}
+
+    def pool(row, **extra):
+        return {"status": "cool", "pace_deficit_pct_per_hour": row[0],
+                "weekly_resets_at": (now + timedelta(hours=row[1])).isoformat(), **extra}
+
+    snapshot = {
+        "diagnostics": {"stale": False},
+        "agents": {"gemini": reading(a)},
+        "agy_accounts": {"agy:gemini:b": reading(b, agy_account="b", **b_reading)},
+        "pools": {"agy:gemini": pool(a), "agy:gemini:b": pool(b, **b_pool)},
+    }
+    candidate = REVIEW_CANDIDATES["gemini-4-neon-high"]
+    bound = scheduler.bind_agy_review_account(candidate, snapshot)
+    expected = f"{candidate.invocation} --agy-account b" if account == "b" else candidate.invocation
+    assert bound.invocation == expected

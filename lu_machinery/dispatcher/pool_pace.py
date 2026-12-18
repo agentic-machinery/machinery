@@ -1,4 +1,4 @@
-"""The account an unpinned dispatch runs on: the eligible route furthest behind pace.
+"""The account an unpinned dispatch runs on: the eligible route furthest under its pace (min-max).
 
 Owner order 2026-12-05: every paid pool should be used up at its target, and the choice is code,
 never a person or a model. Monitor publishes each pool's pace on ``/api/state/routing-budget``:
@@ -8,14 +8,18 @@ reset models in ``lu_machinery/config/pool_pace.yaml``. ``pace_deficit_pct_per_h
 pool needs to reach its target minus its current burn; above zero the pool is behind.
 
 :func:`choose` reads that snapshot (cache-only, the same reader as the shadow funding selector) and
-picks, among the routes of the dispatch's agent, the one whose usable pools have the largest
-positive deficit. Hard filters come first: a used-up or reserved pool (``near_cap``) is unusable,
-and ``refusal(label)`` applies the same admission gates a pinned label meets (binding, plan and
+picks, among the routes of the dispatch's agent, the one whose usable pools have the highest signed
+deficit: the most behind pace or, when every route is ahead of pace, the least ahead, so no account
+runs dry while a sibling still has room (#2906). Equal deficits take the earliest future reset, then
+the most remaining room, then the default, then the first label in sorted order.
+
+Hard filters come first: a used-up or reserved pool (``near_cap``) is unusable, and
+``refusal(label)`` applies the same admission gates a pinned label meets (binding, plan and
 model pauses, credit period, recent rate limits). A credit pool that only API or batch jobs can
 spend (``use: api_batch``) is never a route. Anything unknown keeps the default account: an
-unreadable, old or malformed snapshot, a subscription pool whose pace is unknown, no route behind pace, or a
-tie that does not include the default. A tie including the default keeps the default; any other
-tie takes the first label in sorted order. The returned record lists every candidate's inputs.
+unreadable, old or malformed snapshot, or an eligible subscription pool whose pace is unknown. So does
+having no eligible route (``none_behind_pace``). The returned record lists every candidate's inputs; the
+sign of the chosen ``deficit_pct_per_hour`` tells a route behind pace from the least-ahead one.
 """
 
 from __future__ import annotations
@@ -169,10 +173,9 @@ def choose(
         candidate["deficit_pct_per_hour"] = best[0]
     if unknown:
         return keep_default("pace_unknown:" + ",".join(unknown))
-    behind = {label: item for label, item in ranked.items() if item[0] > 0}
-    if not behind:
+    if not ranked:
         return keep_default("none_behind_pace")
-    chosen = min(behind, key=lambda label: (*_rank_key(*behind[label]), 0 if label == default else 1, label))
+    chosen = min(ranked, key=lambda label: (*_rank_key(*ranked[label]), 0 if label == default else 1, label))
     record.update(chosen=chosen, source="pace", reason="largest_deficit")
     return record
 
