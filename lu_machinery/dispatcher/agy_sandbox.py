@@ -947,8 +947,8 @@ def _account_slot_args(env: Mapping[str, str], protected: tuple[Path, ...]) -> l
         raise Refused(f"test_slots_{exc.reason}") from None
     args = ["--perms", "0700", "--tmpfs", str(target)]
     for path in entries:
-        args += ["--ro-bind" if path.name == test_slots.MEMORY_FILE else "--bind", str(path), str(target / path.name)]
-    if entries[0].parent != target and any(path.name == test_slots.MEMORY_FILE for path in entries):
+        args += ["--ro-bind" if path.name in test_slots.READONLY_POOL_ENTRIES else "--bind", str(path), str(target / path.name)]
+    if entries[0].parent != target and any(path.name in test_slots.READONLY_POOL_ENTRIES for path in entries):
         # The account view inherits a writable root. Hide the original pool after pinning its entries.
         args += ["--tmpfs", str(entries[0].parent), "--remount-ro", str(entries[0].parent)]
     args += ["--remount-ro", str(target), "--unsetenv", test_slots.DIR_ENV, "--unsetenv", test_slots.SCRATCH_ROOT_ENV]

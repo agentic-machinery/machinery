@@ -1500,8 +1500,11 @@ def test_a_review_mounts_only_the_pool_entries_without_holding_slots(tmp_path, m
     target = test_slots._default_pool()
     assert mounts == [
         ("--ro-bind", tmp_path / "test-slots", target),
+        ("--bind", pool / "queue", target / "queue"),
+        ("--bind", pool / "holders", target / "holders"),
+        ("--ro-bind", pool / test_slots.RELEASE_QUEUE_DIR, target / test_slots.RELEASE_QUEUE_DIR),
         *(("--bind", pool / name, target / name)
-          for name in ("queue", "holders", "pool.lock", *(f"slot-{i:03d}.lock" for i in range(4)))),
+          for name in ("pool.lock", *(f"slot-{i:03d}.lock" for i in range(4)))),
     ]
     assert settings == {test_slots.ENABLE_ENV: "on", test_slots.COUNT_ENV: "4", test_slots.WAIT_ENV: "5.0"}
     assert receipt["test_slots"] == {"bound": False, "reason": "canary_unproven"}
