@@ -98,7 +98,16 @@ from typing import Any
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import MachineryConfigError, state_root
+from lu_machinery.lib.context_profiles import CONFIG_PATH as CONTEXT_PROFILES_PATH
+from lu_machinery.lib.context_profiles import ContextProfileError, get_profile
 from lu_machinery.lib.readonly_sqlite import open_readonly
+from lu_machinery.lib.session_record import (
+    SessionRecordError,
+    parse_claude_compactions,
+    read_record,
+    validate_session_id,
+    validate_transcript_path,
+)
 from lu_machinery.ops.driver_lanes import (
     EXIT_MARKER,
     RELAUNCH_ID_ENV,
@@ -123,7 +132,7 @@ _MACHINERY = Path(os.path.abspath(__file__)).parents[1].name
 STATE_ENV = "LU_CONTEXT_GUARD_STATE_DIR"
 CAPTURE_LINES = 80
 AGENT_COMMANDS = {"claude": "claude", "codex": "codex"}
-CLAUDE_PCT_RE = re.compile(r"ctx: [0-9.]+K/[0-9.]+K \((\d+)%\)")
+CLAUDE_PCT_RE = re.compile(r"ctx: ([0-9.]+)K/([0-9.]+)K \((\d+)%\)")
 CODEX_PCT_RE = re.compile(r"Context (\d+)% used")
 CLAUDE_BUSY_RE = re.compile(r"esc to interrupt|ing… \(")
 # A response line, optionally behind the CLI's response bullet. The guard's own
@@ -204,9 +213,37 @@ def done_lines(text: str) -> int:
     return sum(1 for line in text.splitlines() if DONE_LINE_RE.match(line))
 
 
+@dataclass(frozen=True)
+class ClaudeCompactionState:
+    """Observed Claude compaction count and latest post-compaction base for one pane agent."""
+
+    compaction_count: int | None
+    last_compact_pre_tokens: int | None
+    last_post_compact_base_tokens: int | None
+
+
 def context_pct(kind: str, text: str) -> int | None:
-    found = (CLAUDE_PCT_RE if kind == "claude" else CODEX_PCT_RE).findall(text)
-    return int(found[-1]) if found else None
+    """Extract the live context percentage from pane text.
+
+    For Claude, compute the percentage from ``usedK / budgetK`` rather than
+    trusting the parenthesized ``used_percentage``, which native Claude Code
+    can report relative to its ~400K auto-compact window on a 1M model.
+    """
+    if kind == "claude":
+        found = CLAUDE_PCT_RE.findall(text)
+        if not found:
+            return None
+        used_raw, budget_raw, _raw_pct = found[-1]
+        try:
+            used = float(used_raw)
+            budget = float(budget_raw)
+        except ValueError:
+            return None
+        if budget <= 0 or used < 0:
+            return None
+        return int(used * 100.0 / budget)
+    found_codex = CODEX_PCT_RE.findall(text)
+    return int(found_codex[-1]) if found_codex else None
 
 
 def launcher_exit(text: str, occurrence: str | None) -> tuple[int | None, str]:
@@ -448,6 +485,119 @@ class Tmux:
         except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
             raise TelemetryUnavailable(f"Codex compactions unknown: {type(exc).__name__}") from exc
 
+    def _agent_environ(self, pid: str) -> dict[str, str]:
+        """Read the bounded session-identity env keys from ``/proc/<pid>/environ``."""
+        wanted = {
+            "LEARN_UKRAINIAN_SESSION_ID",
+            "SESSION_SUPERVISOR_CAPSULE_PATH",
+            "LEARN_UKRAINIAN_TRANSCRIPT_PATH",
+        }
+        result: dict[str, str] = {}
+        try:
+            raw = (self.proc_root / pid / "environ").read_bytes()
+        except OSError:
+            return result
+        for entry in raw.split(b"\x00"):
+            if b"=" not in entry:
+                continue
+            key_bytes, val_bytes = entry.split(b"=", 1)
+            key = key_bytes.decode("utf-8", errors="ignore")
+            if key in wanted:
+                result[key] = val_bytes.decode("utf-8", errors="ignore")
+        return result
+
+    def _open_claude_transcript(self, pid: str) -> Path | None:
+        """Return a unique open non-Codex ``.jsonl`` transcript held by ``pid``, if any."""
+        paths: set[Path] = set()
+        try:
+            entries = list((self.proc_root / pid / "fd").iterdir())
+        except OSError:
+            return None
+        for fd in entries:
+            try:
+                path = fd.resolve(strict=True)
+            except OSError:
+                continue
+            if path.suffix == ".jsonl" and not path.name.startswith("rollout-"):
+                paths.add(path)
+        return paths.pop() if len(paths) == 1 else None
+
+    def claude_compaction_state(
+        self,
+        agent: str,
+        *,
+        state_root_dir: Path | None = None,
+    ) -> ClaudeCompactionState | None:
+        """Read exact Claude compaction state for ``agent`` (``<pid>@<start>``), or None if unavailable."""
+        if not self.process_exists(agent):
+            return None
+        pid = agent.split("@", 1)[0]
+        env = self._agent_environ(pid)
+        session_id: str | None = None
+        raw_sid = env.get("LEARN_UKRAINIAN_SESSION_ID", "")
+        if raw_sid and validate_session_id(raw_sid):
+            session_id = raw_sid
+        elif (capsule_raw := env.get("SESSION_SUPERVISOR_CAPSULE_PATH")) and validate_transcript_path(capsule_raw):
+            capsule_path = Path(capsule_raw)
+            allowed = True
+            if state_root_dir is not None:
+                capsules_root = (state_root_dir / ".agent" / "session-capsules").resolve()
+                try:
+                    allowed = capsule_path.resolve().is_relative_to(capsules_root)
+                except OSError:
+                    allowed = False
+            if allowed and capsule_path.is_file():
+                try:
+                    capsule = json_depth.loads(capsule_path.read_text(encoding="utf-8"), max_depth=8)
+                except (OSError, ValueError, RecursionError):
+                    capsule = None
+                native_sid = capsule.get("native_session_id") if isinstance(capsule, dict) else None
+                if isinstance(native_sid, str) and validate_session_id(native_sid):
+                    session_id = native_sid
+
+        record: dict[str, Any] | None = None
+        if session_id is not None and state_root_dir is not None:
+            with contextlib.suppress(SessionRecordError, OSError):
+                record = read_record(session_id, state_root=state_root_dir)
+
+        transcript_path: Path | None = None
+        if record and isinstance(record.get("transcript_path"), str) and validate_transcript_path(record["transcript_path"]):
+            candidate = Path(record["transcript_path"])
+            if candidate.is_file():
+                transcript_path = candidate
+        if transcript_path is None:
+            transcript_path = self._open_claude_transcript(pid)
+        if transcript_path is None:
+            env_transcript = env.get("LEARN_UKRAINIAN_TRANSCRIPT_PATH", "")
+            if env_transcript and validate_transcript_path(env_transcript):
+                candidate = Path(env_transcript)
+                if candidate.is_file():
+                    transcript_path = candidate
+
+        summary = (
+            parse_claude_compactions(transcript_path, session_id=session_id)
+            if transcript_path is not None
+            else None
+        )
+        if not self.process_exists(agent):
+            return None
+        if summary is not None:
+            return ClaudeCompactionState(
+                compaction_count=summary.compaction_count,
+                last_compact_pre_tokens=summary.last_pre_tokens,
+                last_post_compact_base_tokens=summary.last_post_compact_base_tokens,
+            )
+        if record is not None and (
+            record.get("compaction_count") is not None
+            or record.get("last_post_compact_base_tokens") is not None
+        ):
+            return ClaudeCompactionState(
+                compaction_count=record.get("compaction_count"),
+                last_compact_pre_tokens=record.get("last_compact_pre_tokens"),
+                last_post_compact_base_tokens=record.get("last_post_compact_base_tokens"),
+            )
+        return None
+
     def human_activity(self, session: str, window_s: int) -> str | None:
         """Why a human may be using ``session``, or None when no client of it had input within ``window_s``.
 
@@ -490,6 +640,7 @@ class Guard:
     # Saves the whole state; the forced relaunch calls it before the stop, so the scope it is about to end
     # survives a pass that the service timeout cuts off before the end-of-run save.
     checkpoint: Callable[[dict[str, Any]], None] = lambda _state: None
+    context_profiles_path: Path | None = None
     _exit_poll_remaining: float = field(default=0, init=False)
 
     def setting(self, key: str) -> int:
@@ -761,6 +912,96 @@ class Guard:
             ALERT,
         )
 
+    def _claude_warning_thresholds(self) -> tuple[int | None, int | None]:
+        """Return ``(post_compact_base_warning_tokens, compact_count_backstop)`` for native Claude."""
+        try:
+            profile = get_profile(
+                "native_claude",
+                config_path=self.context_profiles_path or CONTEXT_PROFILES_PATH,
+            )
+        except ContextProfileError as exc:
+            self.log(f"context_profiles unavailable ({exc}); post-compaction warnings skipped")
+            return None, None
+        raw_base = profile.get("post_compact_base_warning_tokens")
+        raw_backstop = profile.get("compact_count_backstop")
+        base_limit = (
+            raw_base if isinstance(raw_base, int) and not isinstance(raw_base, bool) and raw_base > 0 else None
+        )
+        backstop_limit = (
+            raw_backstop
+            if isinstance(raw_backstop, int) and not isinstance(raw_backstop, bool) and raw_backstop > 0
+            else None
+        )
+        return base_limit, backstop_limit
+
+    def _check_claude_compaction_warnings(
+        self,
+        lane: Lane,
+        s: dict[str, Any],
+        snap: PaneSnapshot,
+    ) -> str:
+        """Observe Claude post-compaction state and emit once-per-threshold warnings without spamming."""
+        if snap.agent is None:
+            return ""
+        state = self.tmux.claude_compaction_state(snap.agent, state_root_dir=self.repo_root)
+        if state is None:
+            return " compactions=unknown"
+        s["claude_compactions"] = state.compaction_count
+        s["post_compact_base_tokens"] = state.last_post_compact_base_tokens
+        base_label = (
+            str(state.last_post_compact_base_tokens)
+            if state.last_post_compact_base_tokens is not None
+            else "unknown"
+        )
+        extra = f" compactions={state.compaction_count} post_compact_base={base_label}"
+        base_limit, backstop_limit = self._claude_warning_thresholds()
+        warned: list[str] = s.setdefault("post_compact_warnings", [])
+        session_epoch = s.get("watch_since") or iso(self.now())
+
+        if (
+            base_limit is not None
+            and state.last_post_compact_base_tokens is not None
+            and state.last_post_compact_base_tokens > base_limit
+            and "post_compact_base" not in warned
+        ):
+            warned.append("post_compact_base")
+            stamp = iso(self.now())
+            self.log(
+                f"{lane.name} watch: post-compaction base warning "
+                f"({state.last_post_compact_base_tokens} > {base_limit})"
+            )
+            self.send(
+                "claude-cto",
+                f"CTO-ALERT {stamp}: {lane.name} post-compaction base is "
+                f"{state.last_post_compact_base_tokens} tokens (provisional threshold {base_limit}; "
+                f"compactions={state.compaction_count}, pre_tokens={state.last_compact_pre_tokens}). "
+                "Warning only; compaction and handoff rules unchanged.",
+                f"post-compact-base-{lane.name}-{session_epoch}",
+                ALERT,
+            )
+
+        if (
+            backstop_limit is not None
+            and state.compaction_count is not None
+            and state.compaction_count >= backstop_limit
+            and "compact_count_backstop" not in warned
+        ):
+            warned.append("compact_count_backstop")
+            stamp = iso(self.now())
+            self.log(
+                f"{lane.name} watch: compact_count_backstop warning "
+                f"({state.compaction_count} >= {backstop_limit})"
+            )
+            self.send(
+                "claude-cto",
+                f"CTO-ALERT {stamp}: {lane.name} compaction count reached {state.compaction_count} "
+                f"(compact_count_backstop={backstop_limit}; post_compact_base={base_label}). "
+                "Warning only; compaction and handoff rules unchanged.",
+                f"compact-count-backstop-{lane.name}-{session_epoch}",
+                ALERT,
+            )
+        return extra
+
     def _watch(
         self, lane: Lane, st: dict[str, Any], s: dict[str, Any], text: str, pct: int | None, snap: PaneSnapshot
     ) -> None:
@@ -795,9 +1036,14 @@ class Guard:
             # its predecessor's.
             s["watch_since"] = iso(self.now())
             s.pop("compactions", None)
+            s.pop("claude_compactions", None)
+            s.pop("post_compact_base_tokens", None)
+            s.pop("post_compact_warnings", None)
             s.pop("last_pct", None)
         extra = ""
-        if lane.kind == "codex":
+        if lane.kind == "claude":
+            extra = self._check_claude_compaction_warnings(lane, s, snap)
+        elif lane.kind == "codex":
             s.pop("last_pct", None)
             s["compactions"] = None
             try:

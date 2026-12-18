@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from lu_machinery.api.main import app
+from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.telemetry import response as telemetry_response
 from lu_machinery.api.telemetry import transcript_tokens
 from lu_machinery.lib.session_record import update_session
@@ -405,3 +406,151 @@ def test_transcripts_come_only_from_the_configured_claude_account(
     assert transcript_tokens.resolve_transcript_paths(project_root) == [own]
     assert transcript_tokens.resolve_transcript_paths(project_root, session="own") == [own]
     assert transcript_tokens.resolve_transcript_paths(project_root, session="default-account") == []
+
+
+def test_session_current_api_exposes_post_compaction_fields_and_explicit_nulls(
+    tmp_path: Path,
+    monkeypatch,
+    telemetry_enabled,
+) -> None:
+    """Defect class: Monitor /api/session/current omits compaction history, fabricates a base, or leaks paths."""
+    project_root = tmp_path / "learn-ukrainian"
+    state_dir = project_root / "docs" / "session-state"
+    state_dir.mkdir(parents=True)
+    (state_dir / "current.md").write_text("# Session\nActive.\n", encoding="utf-8")
+    monkeypatch.setattr(app.state, "ctx", fixture_context(project_root))
+    _select_root(monkeypatch, project_root)
+
+    session_id = "claude-compact-api"
+    transcript = tmp_path / "official" / f"{session_id}.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(
+        json.dumps(
+            {
+                "type": "system",
+                "subtype": "compact_boundary",
+                "sessionId": session_id,
+                "timestamp": "2026-12-18T17:00:00Z",
+                "compactMetadata": {"trigger": "auto", "preTokens": 367_084, "postTokens": 46_688},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    update_session(
+        session_id,
+        transcript_path=str(transcript),
+        observed_model="claude-opus-5-5",
+        profile_id="native_claude",
+        provenance="SessionStart",
+        state_root=project_root,
+    )
+
+    client = TestClient(app)
+    pending_resp = client.get(f"/api/session/current?format=json&session={session_id}")
+    assert pending_resp.status_code == 200
+    pending_body = pending_resp.json()
+    assert pending_body["compaction"] == {
+        "session_id": session_id,
+        "status": "awaiting-post-compact-request",
+        "compaction_count": 1,
+        "last_compact_pre_tokens": 367_084,
+        "last_compact_post_tokens": 46_688,
+        "last_post_compact_base_tokens": None,
+        "compaction_history": [
+            {
+                "pre_tokens": 367_084,
+                "post_tokens": 46_688,
+                "post_compact_base_tokens": None,
+                "trigger": "auto",
+                "timestamp": "2026-12-18T17:00:00Z",
+            }
+        ],
+        "post_compact_base_warning_tokens": 150_000,
+        "compact_count_backstop": 0,
+    }
+    assert str(transcript) not in pending_resp.text
+
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "sessionId": session_id,
+                    "parent_tool_use_id": None,
+                    "message": {
+                        "usage": {
+                            "input_tokens": 1_200,
+                            "cache_creation_input_tokens": 98_673,
+                            "cache_read_input_tokens": 20_000,
+                        }
+                    },
+                }
+            )
+            + "\n"
+        )
+        handle.write(
+            json.dumps(
+                {
+                    "type": "system",
+                    "subtype": "compact_boundary",
+                    "sessionId": session_id,
+                    "timestamp": "2026-12-18T17:15:00Z",
+                    "compactMetadata": {"trigger": "auto", "preTokens": 390_000, "postTokens": 52_000},
+                }
+            )
+            + "\n"
+        )
+        handle.write(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "sessionId": session_id,
+                    "parent_tool_use_id": None,
+                    "message": {
+                        "usage": {
+                            "input_tokens": 2_500,
+                            "cache_creation_input_tokens": 120_000,
+                            "cache_read_input_tokens": 40_000,
+                        }
+                    },
+                }
+            )
+            + "\n"
+        )
+
+    full_resp = client.get(f"/api/session/current?format=json&session={session_id}")
+    assert full_resp.status_code == 200
+    full_body = full_resp.json()
+    assert full_body["compaction"]["status"] == "ok"
+    assert full_body["compaction"]["compaction_count"] == 2
+    assert full_body["compaction"]["last_compact_pre_tokens"] == 390_000
+    assert full_body["compaction"]["last_compact_post_tokens"] == 52_000
+    assert full_body["compaction"]["last_post_compact_base_tokens"] == 162_500
+    assert [row["post_compact_base_tokens"] for row in full_body["compaction"]["compaction_history"]] == [
+        119_873,
+        162_500,
+    ]
+    assert full_body["_telemetry"]["compaction_count"] == 2
+    assert full_body["_telemetry"]["last_post_compact_base_tokens"] == 162_500
+
+    # Missing, invalid, unavailable, and corrupt sessions all degrade cleanly to explicit nulls.
+    no_param = client.get("/api/session/current?format=json").json()["compaction"]
+    assert no_param["status"] == "no-session-param"
+    assert no_param["compaction_count"] is None
+    assert no_param["last_post_compact_base_tokens"] is None
+
+    invalid = client.get("/api/session/current?format=json&session=bad..id!").json()["compaction"]
+    assert invalid["status"] == "invalid-session-id"
+    assert invalid["last_post_compact_base_tokens"] is None
+
+    missing = client.get("/api/session/current?format=json&session=unknown-session").json()["compaction"]
+    assert missing["status"] == "unavailable"
+    assert missing["last_post_compact_base_tokens"] is None
+
+    corrupt_path = project_root / ".agent" / "sessions" / "corrupt-compact.json"
+    corrupt_path.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_path.write_text("{broken", encoding="utf-8")
+    corrupt = client.get("/api/session/current?format=json&session=corrupt-compact").json()["compaction"]
+    assert corrupt["status"] == "session-record-error"
+    assert corrupt["last_post_compact_base_tokens"] is None
