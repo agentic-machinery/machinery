@@ -1461,7 +1461,6 @@ def test_coordinator_watch_ac01_ac02_ac03_end_to_end(
                         "review": "pending",
                         "merge_state": "clean",
                         "queue": None,
-                        "head_sha": "b" * 40,
                     },
                     {
                         # Draft PR with failed CI must NOT wake a coordinator.
@@ -1472,7 +1471,6 @@ def test_coordinator_watch_ac01_ac02_ac03_end_to_end(
                         "review": "pending",
                         "merge_state": "dirty",
                         "queue": None,
-                        "head_sha": "c" * 40,
                     },
                 ],
             },
@@ -1507,6 +1505,8 @@ def test_coordinator_watch_ac01_ac02_ac03_end_to_end(
     assert mach["report"]["schema"] == "coordinator-report.v1"
     assert mach["report"]["need"] == ""
     assert "PR #2950" in mach["report"]["landed"]
+    # Deterministic reports are attributed to coordinator-watch, never impersonating a live turn ID (F7).
+    assert all(r["sender"] == cw.WATCHER_SENDER for r in p1["reports_published"])
     # Verify every field of deterministic coordinator-report.v1 passes Monitor's exact _report_text contract!
     for field in ("landed", "moving", "stuck", "need"):
         assert _report_text(mach["report"][field]) is not None, field
@@ -1562,7 +1562,6 @@ def test_coordinator_watch_ac01_ac02_ac03_end_to_end(
                         "review": "success",
                         "merge_state": "clean",
                         "queue": None,
-                        "head_sha": "b" * 40,
                     },
                 ],
             },
@@ -1698,7 +1697,6 @@ def test_coordinator_watch_ac01_ac02_ac03_end_to_end(
                         "review": "success",
                         "merge_state": "dirty",
                         "queue": None,
-                        "head_sha": "d" * 40,
                     },
                 ],
             },
@@ -1720,13 +1718,14 @@ def test_coordinator_watch_ac01_ac02_ac03_end_to_end(
     mach6 = next(s for s in p6["streams"] if s["stream"] == mach_anchor)
     assert mach6["owner_status"] == "unavailable"
     assert mach6["owner_recipient"] is None
-    assert "unavailable" in mach6["report"]["need"].lower()
+    assert mach6["report"]["need"] == ""
+    assert "merge conflicts" in mach6["report"]["stuck"]
     assert len(p6["wakes"]) == 1
     assert p6["wakes"][0]["recipient"] == "claude-cto"
     assert p6["wakes"][0]["routed_to_fallback"] is True
     assert p6["wakes"][0]["event_kind"] == "pr_merge_conflict"
 
-    # Cycle 7 (Lost telemetry): explicitly labeled unknown, 1 deduped telemetry_degraded wake per stream, 0 on repeat!
+    # Cycle 7 (Lost telemetry): explicitly labeled unknown, ONE coalesced telemetry_degraded wake (F5), 0 on repeat!
     clock.advance(60.0)
     lost_snapshot = cw.PrTelemetrySnapshot(
         available=False,
@@ -1749,8 +1748,9 @@ def test_coordinator_watch_ac01_ac02_ac03_end_to_end(
     assert ok7 is True
     assert all(s["evidence_state"] == "unknown" for s in p7["streams"])
     assert all("unknown" in s["report"]["moving"].lower() for s in p7["streams"])
-    assert len(p7["wakes"]) == len(test_roster)
-    assert all(w["event_kind"] == "telemetry_degraded" for w in p7["wakes"])
+    assert len(p7["wakes"]) == 1
+    assert p7["wakes"][0]["event_kind"] == "telemetry_degraded"
+    assert sorted(p7["wakes"][0]["affected_streams"]) == sorted(test_roster)
 
     # Repeat lost telemetry cycle must NOT replay telemetry_degraded wakes.
     clock.advance(60.0)
@@ -1838,7 +1838,6 @@ def test_coordinator_watch_queue_ejection_failed_child_and_no_approval_or_merge_
                     "review": "success",
                     "merge_state": "clean",
                     "queue": {"position": 1, "state": "queued"},
-                    "head_sha": "e" * 40,
                 }],
             },
         ),
@@ -1892,7 +1891,6 @@ def test_coordinator_watch_queue_ejection_failed_child_and_no_approval_or_merge_
                     "review": "success",
                     "merge_state": "clean",
                     "queue": None,
-                    "head_sha": "e" * 40,
                 }],
             },
         ),
@@ -1918,3 +1916,323 @@ def test_coordinator_watch_queue_ejection_failed_child_and_no_approval_or_merge_
             body = json.loads(service.read_message_body(wake["message_id"]))
             assert body["schema"] == "coordinator-wake.v1"
             assert body["authority"] == "advisory_wake_only"
+
+
+def test_coordinator_watch_served_row_transitions_repeat_outages_retry_partial_http_and_truncated_reply(
+    isolated_env: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: served PR rows drop later CI failures or replay on merge_state flips (F1),
+    repeat telemetry outages reuse idempotency keys (F2), old failures wake CTO hourly (F3),
+    stale-header partial repo responses hide healthy-repo CI failures (F4), failed publishes lose
+    transitions (F6), or truncated Monitor HTTP replies crash the cycle (F8).
+    """
+    import http.server
+    import threading
+
+    from lu_machinery.fleet_comms import coordinator_watch as cw
+    from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
+
+    plane, tasks, config_dir = isolated_env
+    (config_dir / "fleet_communications.yaml").write_text("seat_wait:\n  min_ack_delay_seconds: 0\n", encoding="utf-8")
+    streams, reg_ok, _ = cw.load_registered_streams()
+    assert reg_ok is True
+    mach_anchor = next(anchor for anchor, spec in streams.items() if "epic:11254" in spec.stream_ids)
+    test_roster = {mach_anchor: streams[mach_anchor], "epic:7994": streams["epic:7994"]}
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    clock = FakeClock(start_utc=now)
+
+    def iso(delta_s: int) -> str:
+        return (now + timedelta(seconds=delta_s)).isoformat().replace("+00:00", "Z")
+
+    _write_task(tasks, "turn-r2-mach", status="running", run_nonce="1" * 32, orchestrator_stream_id="epic:11254")
+    (tasks / "turn-r2-child.json").write_text(
+        json.dumps({
+            "schema_version": 2,
+            "task_id": "turn-r2-child",
+            "run_nonce": "2" * 32,
+            "status": "running",
+            "mode": "workspace-write",
+            "parent_task_id": "turn-r2-mach",
+            "parent_run_nonce": "1" * 32,
+            "parent_stream": "epic:11254",
+            "started_at": iso(-600),
+        }),
+        encoding="utf-8",
+    )
+    leases = [{
+        "stream_id": "epic:11254",
+        "state": "active",
+        "holder_harness": TURN_HOLDER_HARNESS,
+        "holder_task_id": "turn-r2-mach",
+        "holder_instance_id": "1" * 32,
+        "expires_at": iso(14400),
+        "heartbeat_at": iso(-30),
+    }]
+
+    def pr_snap(delta_s: int, *, ci: str, merge_state: str, queue: dict[str, Any] | None = None) -> cw.PrTelemetrySnapshot:
+        return cw.PrTelemetrySnapshot(
+            available=True,
+            state="fresh",
+            reason=None,
+            observed_at=iso(delta_s),
+            repositories=(
+                {
+                    "key": "machinery",
+                    "repository": "agentic-machinery/machinery",
+                    "status": "ok",
+                    "pull_requests": [{
+                        "number": 2970,
+                        "task_reference": "turn-r2-child",
+                        "draft": False,
+                        "ci": ci,
+                        "review": "success",
+                        "merge_state": merge_state,
+                        "queue": queue,
+                    }],
+                },
+                {"key": "public", "repository": "learn-ukrainian/learn-ukrainian.github.io", "status": "ok", "pull_requests": []},
+            ),
+        )
+
+    # F1: Served row shape (no head_sha/_head_branch).
+    # Unchanged CI failure across merge_state flips (blocked -> unknown -> unstable -> behind) wakes ONLY ONCE!
+    snap_f1 = pr_snap(-10, ci="failure", merge_state="blocked")
+    r1, _ = cw.run_coordinator_watch_cycle(
+        root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+        roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+        pr_snapshot_loader=lambda: snap_f1, clock=clock.monotonic, utc_now=clock.utc_now,
+    )
+    assert len(r1["wakes"]) == 1 and r1["wakes"][0]["event_kind"] == "pr_ci_failed"
+    for idx, ms in enumerate(("unknown", "unstable", "behind"), start=1):
+        clock.advance(10.0)
+        snap_flip = pr_snap(-10 + idx * 10, ci="failure", merge_state=ms)
+        r_flip, _ = cw.run_coordinator_watch_cycle(
+            root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+            roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+            pr_snapshot_loader=lambda snap=snap_flip: snap, clock=clock.monotonic, utc_now=clock.utc_now,
+        )
+        assert r_flip["wakes"] == [], f"replayed wake on merge_state={ms}"
+
+    # CI clears (pending) then fails again on a new push -> delivers a SECOND wake (occ2)!
+    clock.advance(10.0)
+    snap_pending = pr_snap(30, ci="pending", merge_state="clean")
+    r_pend, _ = cw.run_coordinator_watch_cycle(
+        root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+        roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+        pr_snapshot_loader=lambda: snap_pending, clock=clock.monotonic, utc_now=clock.utc_now,
+    )
+    assert r_pend["wakes"] == []
+
+    clock.advance(10.0)
+    snap_fail2 = pr_snap(40, ci="failure", merge_state="clean")
+    r_fail2, _ = cw.run_coordinator_watch_cycle(
+        root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+        roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+        pr_snapshot_loader=lambda: snap_fail2, clock=clock.monotonic, utc_now=clock.utc_now,
+    )
+    assert len(r_fail2["wakes"]) == 1
+    assert r_fail2["wakes"][0]["event_kind"] == "pr_ci_failed"
+    assert ":occ2" in r_fail2["wakes"][0]["event_key"]
+
+    # F2: Telemetry outage -> recovery -> second identical outage creates TWO distinct deliveries in authority_deliveries!
+    def _count_outage_deliveries() -> int:
+        with AuthorityService(root=plane) as service:
+            row = service.store.connection.execute(
+                "SELECT COUNT(*) FROM authority_deliveries d "
+                "JOIN comms_messages m USING (message_id) "
+                "WHERE m.sender = 'coordinator-watch' AND m.kind = 'request' "
+                "AND d.recipient = 'claude-cto'"
+            ).fetchone()
+            return int(row[0])
+
+    lost = cw.PrTelemetrySnapshot(available=False, state="lost", reason="monitor_down", observed_at=None, repositories=())
+    clock.advance(10.0)
+    ro1, _ = cw.run_coordinator_watch_cycle(
+        root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+        roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+        pr_snapshot_loader=lambda: lost, clock=clock.monotonic, utc_now=clock.utc_now,
+    )
+    assert any(w["recipient"] == "claude-cto" and w["delivered"] is True for w in ro1["wakes"])
+    count_after_outage1 = _count_outage_deliveries()
+
+    # Recover
+    clock.advance(10.0)
+    snap_rec = pr_snap(60, ci="success", merge_state="clean", queue={"position": 1, "state": "queued"})
+    cw.run_coordinator_watch_cycle(
+        root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+        roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+        pr_snapshot_loader=lambda: snap_rec, clock=clock.monotonic, utc_now=clock.utc_now,
+    )
+
+    # Second identical outage must create a brand-new delivery row (occ2), not an idempotent replay!
+    clock.advance(10.0)
+    ro2, _ = cw.run_coordinator_watch_cycle(
+        root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+        roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+        pr_snapshot_loader=lambda: lost, clock=clock.monotonic, utc_now=clock.utc_now,
+    )
+    assert any(w["recipient"] == "claude-cto" and ":occ2" in w["event_key"] and w["delivered"] is True for w in ro2["wakes"])
+    assert _count_outage_deliveries() == count_after_outage1 + 1
+
+    # F6: Failed publish on queue-ejection cycle retries and delivers on the next healthy cycle!
+    clock.advance(10.0)
+    snap_requeued = pr_snap(80, ci="success", merge_state="clean", queue={"position": 1, "state": "queued"})
+    cw.run_coordinator_watch_cycle(
+        root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+        roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+        pr_snapshot_loader=lambda: snap_requeued, clock=clock.monotonic, utc_now=clock.utc_now,
+    )
+    real_pub = cw._publish_authority_message
+    monkeypatch.setattr(cw, "_publish_authority_message", lambda **_kw: (None, None, "publish_failed:OperationalError"))
+    clock.advance(10.0)
+    snap_ejected = pr_snap(90, ci="success", merge_state="clean", queue=None)
+    r_fail_pub, _ = cw.run_coordinator_watch_cycle(
+        root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+        roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+        pr_snapshot_loader=lambda: snap_ejected, clock=clock.monotonic, utc_now=clock.utc_now,
+    )
+    assert len(r_fail_pub["wakes"]) == 1 and r_fail_pub["wakes"][0]["delivered"] is False
+
+    # Next cycle with healthy store retries and delivers the queue-ejection wake!
+    monkeypatch.setattr(cw, "_publish_authority_message", real_pub)
+    clock.advance(10.0)
+    snap_ejected2 = pr_snap(100, ci="success", merge_state="clean", queue=None)
+    r_retry_ok, _ = cw.run_coordinator_watch_cycle(
+        root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+        roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+        pr_snapshot_loader=lambda: snap_ejected2, clock=clock.monotonic, utc_now=clock.utc_now,
+    )
+    assert len(r_retry_ok["wakes"]) == 1
+    assert r_retry_ok["wakes"][0]["event_kind"] == "pr_queue_ejected"
+    assert r_retry_ok["wakes"][0]["delivered"] is True
+
+    # F6 (outage retry): Failed publish on a telemetry outage retries and delivers on the next healthy cycle!
+    clock.advance(10.0)
+    monkeypatch.setattr(cw, "_publish_authority_message", lambda **_kw: (None, None, "publish_failed:OperationalError"))
+    r_outage_fail, _ = cw.run_coordinator_watch_cycle(
+        root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+        roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+        pr_snapshot_loader=lambda: lost, clock=clock.monotonic, utc_now=clock.utc_now,
+    )
+    assert any(w["event_kind"] == "telemetry_degraded" and w["delivered"] is False for w in r_outage_fail["wakes"])
+    monkeypatch.setattr(cw, "_publish_authority_message", real_pub)
+    clock.advance(10.0)
+    r_outage_retry, _ = cw.run_coordinator_watch_cycle(
+        root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+        roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+        pr_snapshot_loader=lambda: lost, clock=clock.monotonic, utc_now=clock.utc_now,
+    )
+    assert any(w["event_kind"] == "telemetry_degraded" and w["delivered"] is True for w in r_outage_retry["wakes"])
+
+    # F3: One failed child with no live lease over 3 hourly cycles produces 1 wake and 0 unfiled status reports!
+    _write_task(tasks, "turn-r2-words", status="done", run_nonce="8" * 32, orchestrator_stream_id="epic:7994")
+    (tasks / "turn-r2-failed.json").write_text(
+        json.dumps({
+            "schema_version": 2,
+            "task_id": "turn-r2-failed",
+            "run_nonce": "9" * 32,
+            "status": "failed",
+            "mode": "workspace-write",
+            "parent_task_id": "turn-r2-words",
+            "parent_run_nonce": "8" * 32,
+            "parent_stream": "epic:7994",
+            "started_at": iso(0),
+            "finished_at": iso(95),
+        }),
+        encoding="utf-8",
+    )
+    child_wakes = 0
+    for hour in range(3):
+        clock.advance(3700.0)
+        snap_h = pr_snap(100 + (hour + 1) * 3700, ci="success", merge_state="clean", queue=None)
+        rh, _ = cw.run_coordinator_watch_cycle(
+            root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+            roster_loader=lambda: ({"epic:7994": streams["epic:7994"]}, True, True),
+            lease_loader=lambda: [],
+            pr_snapshot_loader=lambda snap=snap_h: snap, clock=clock.monotonic, utc_now=clock.utc_now,
+        )
+        child_wakes += sum(1 for w in rh["wakes"] if w["event_kind"] == "child_task_failed")
+        assert rh["streams"][0]["report"]["need"] == ""
+    assert child_wakes == 1
+    with AuthorityService(root=plane) as service:
+        unfiled_status = service.store.connection.execute(
+            "SELECT COUNT(*) FROM authority_deliveries d "
+            "JOIN comms_messages m USING (message_id) "
+            "WHERE d.recipient = 'claude-cto' AND m.kind = 'status' AND d.state != 'acknowledged'"
+        ).fetchone()[0]
+    assert int(unfiled_status) == 0
+
+    # F4 & F8: Real local HTTP server testing (a) X-Snapshot-State: stale partial repo payload keeps healthy repo active,
+    # and (b) truncated HTTP reply shorter than Content-Length (IncompleteRead) returns typed lost snapshot without crashing.
+    partial_body = json.dumps({
+        "status": "ok",
+        "observed_at": iso(12000),
+        "repositories": [
+            {
+                "key": "machinery",
+                "repository": "agentic-machinery/machinery",
+                "status": "ok",
+                "pull_requests": [{
+                    "number": 2971,
+                    "task_reference": "turn-r2-child",
+                    "draft": False,
+                    "ci": "failure",
+                    "review": "success",
+                    "merge_state": "clean",
+                    "queue": None,
+                }],
+            },
+            {"key": "public", "repository": "learn-ukrainian/learn-ukrainian.github.io", "status": "unknown", "reason": "rate_limit", "pull_requests": []},
+        ],
+    }).encode("utf-8")
+    mode_box = {"mode": "partial"}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if mode_box["mode"] == "partial":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("X-Snapshot-State", "stale")
+                self.send_header("Content-Length", str(len(partial_body)))
+                self.end_headers()
+                self.wfile.write(partial_body)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("X-Snapshot-State", "fresh")
+                self.send_header("Content-Length", "500")
+                self.end_headers()
+                self.wfile.write(b'{"status": "ok", "truncated')
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_address[1]}"
+        # F4: Partial stale header still returns available=True so machinery PR #2971 CI failure wakes!
+        partial_snap = cw.fetch_pr_telemetry_from_monitor(base_url)
+        assert partial_snap.available is True
+        assert partial_snap.state == "partial"
+        clock.utc = now + timedelta(seconds=12010)
+        leases[0]["expires_at"] = iso(20000)
+        r_part, _ = cw.run_coordinator_watch_cycle(
+            root=plane, tasks_dir=tasks, apply=True, journal_writer=lambda _r: 1,
+            roster_loader=lambda: (test_roster, True, True), lease_loader=lambda: leases,
+            pr_snapshot_loader=lambda: partial_snap, clock=clock.monotonic, utc_now=clock.utc_now,
+        )
+        assert any(w["event_kind"] == "pr_ci_failed" and w["recipient"] == "turn-r2-mach" for w in r_part["wakes"])
+
+        # F8: Truncated reply returns typed lost snapshot instead of raising http.client.IncompleteRead.
+        mode_box["mode"] = "truncated"
+        trunc_snap = cw.fetch_pr_telemetry_from_monitor(base_url)
+        assert trunc_snap.available is False
+        assert trunc_snap.state == "lost"
+        assert "IncompleteRead" in (trunc_snap.reason or "")
+    finally:
+        server.shutdown()
+        server.server_close()

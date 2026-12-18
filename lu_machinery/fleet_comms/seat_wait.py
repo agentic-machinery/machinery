@@ -721,7 +721,11 @@ def _is_seat_worker(record: dict[str, Any]) -> bool:
 
 def _worker_state_path(plane_root: Path, recipient: str, tasks_dir: Path) -> Path:
     safe_recipient = re.sub(r"[^A-Za-z0-9._-]", "_", recipient)[:64] or "seat"
-    tasks_digest = hashlib.sha256(str(tasks_dir.resolve()).encode("utf-8")).hexdigest()[:16]
+    try:
+        resolved_tasks = str(tasks_dir.resolve())
+    except (OSError, RuntimeError) as exc:
+        raise WorkerWatcherError("task_store_io_error") from exc
+    tasks_digest = hashlib.sha256(resolved_tasks.encode("utf-8")).hexdigest()[:16]
     return plane_root / _WORKER_STATE_DIRNAME / f"{safe_recipient}-{tasks_digest}.json"
 
 

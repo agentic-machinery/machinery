@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -263,7 +264,14 @@ def fetch_pr_telemetry_from_monitor(
             header_state = (resp.headers.get("X-Snapshot-State") or "").strip().lower()
             body = resp.read().decode("utf-8")
         payload = json_depth.loads(body, max_depth=128)
-    except (urllib.error.URLError, TimeoutError, ValueError, RecursionError, OSError) as exc:
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        ValueError,
+        RecursionError,
+        OSError,
+    ) as exc:
         return PrTelemetrySnapshot(
             available=False,
             state="lost",
@@ -283,6 +291,18 @@ def fetch_pr_telemetry_from_monitor(
     repos_raw = payload.get("repositories")
     repos = tuple(r for r in repos_raw if isinstance(r, dict)) if isinstance(repos_raw, list) else ()
     if header_state == "stale":
+        # Monitor sets X-Snapshot-State: stale when any one fleet repository failed to load even while
+        # readable repositories are current. Keep readable repositories available for per-repo checks
+        # when payload status is ok and at least one repository loaded; _evaluate_pr_telemetry still
+        # rejects stale observed_at timestamps.
+        if payload.get("status") == "ok" and any(r.get("status") == "ok" for r in repos):
+            return PrTelemetrySnapshot(
+                available=True,
+                state="partial",
+                reason="pr_telemetry_partial",
+                observed_at=observed_at,
+                repositories=repos,
+            )
         return PrTelemetrySnapshot(
             available=False,
             state="stale",
@@ -524,7 +544,11 @@ def _recipient_standing_eligible(
 
 
 def _watch_state_path(plane_root: Path, tasks_dir: Path) -> Path:
-    tasks_digest = hashlib.sha256(str(tasks_dir.resolve()).encode("utf-8")).hexdigest()[:16]
+    try:
+        resolved_tasks = str(tasks_dir.resolve())
+    except (OSError, RuntimeError) as exc:
+        raise WorkerWatcherError("task_store_io_error") from exc
+    tasks_digest = hashlib.sha256(resolved_tasks.encode("utf-8")).hexdigest()[:16]
     return plane_root / _STATE_DIRNAME / f"watch-{tasks_digest}.json"
 
 
@@ -690,7 +714,15 @@ def classify_pr_ci_events(
     open_prs: list[dict[str, Any]],
     prior_pr_states: Mapping[str, Mapping[str, Any]],
 ) -> tuple[list[WatchEvent], dict[str, dict[str, Any]]]:
-    """Classify owned open PRs into normal traffic (no wake) vs genuine blocking/gate events."""
+    """Classify owned open PRs into normal traffic (no wake) vs genuine blocking/gate events.
+
+    Uses per-PR condition transition state with monotonic occurrence counters rather than
+    relying on fields absent from Monitor's served ``/api/git/pull-requests`` payload:
+    - An unchanged active failure keeps its occurrence ID across ``merge_state`` changes (no replay).
+    - Clearing a condition and failing again increments the occurrence ID (new wake delivered).
+    - Queue ejection stays active while the PR remains out of the queue until it re-enters or closes,
+      so a failed publish on one cycle retries cleanly on the next healthy cycle.
+    """
     events: list[WatchEvent] = []
     next_pr_states: dict[str, dict[str, Any]] = {}
     for pr in open_prs:
@@ -705,75 +737,90 @@ def classify_pr_ci_events(
         merge_state = pr.get("merge_state")
         queue = pr.get("queue") if isinstance(pr.get("queue"), dict) else None
         queue_state = str(queue.get("state") or "queued") if queue is not None else None
-        head_token = str(pr.get("head_sha") or pr.get("_head_branch") or f"ci={ci}:rev={review}:ms={merge_state}")
+
+        prior = prior_pr_states.get(pr_key) or {}
+        prior_in_queue = prior.get("in_queue") is True
+        raw_prior_conds = prior.get("conditions")
+        prior_conds: Mapping[str, Any] = raw_prior_conds if isinstance(raw_prior_conds, Mapping) else {}
+
+        def _prior_cond(kind: str, conds: Mapping[str, Any] = prior_conds) -> tuple[bool, int]:
+            entry = conds.get(kind)
+            if isinstance(entry, Mapping):
+                active = entry.get("active") is True
+                occ_raw = entry.get("occurrence")
+                occ = occ_raw if type(occ_raw) is int and occ_raw >= 0 else 0
+                return active, occ
+            return False, 0
+
+        if draft:
+            # Clear active states for drafts while preserving occurrence counters.
+            cleared_conds = {
+                kind: {"active": False, "occurrence": _prior_cond(kind)[1]}
+                for kind in (
+                    "pr_ci_failed",
+                    "pr_review_failed",
+                    "pr_merge_conflict",
+                    "pr_gate_blocked",
+                    "pr_queue_ejected",
+                )
+            }
+            next_pr_states[pr_key] = {
+                "in_queue": queue is not None and queue_state not in _BLOCKING_QUEUE_STATES,
+                "queue_state": queue_state,
+                "ci": ci,
+                "review": review,
+                "merge_state": merge_state,
+                "conditions": cleared_conds,
+            }
+            continue
+
+        prior_ejected_active, _ = _prior_cond("pr_queue_ejected")
+        healthy_in_queue = queue is not None and queue_state not in _BLOCKING_QUEUE_STATES
+        condition_specs: tuple[tuple[str, bool, str], ...] = (
+            ("pr_ci_failed", ci in _BLOCKING_CI_STATES, f"PR #{number} CI {ci}."),
+            ("pr_review_failed", review in _BLOCKING_REVIEW_STATES, f"PR #{number} review gate {review}."),
+            ("pr_merge_conflict", merge_state == "dirty", f"PR #{number} has merge conflicts."),
+            (
+                "pr_gate_blocked",
+                merge_state == "blocked" and ci == "success" and review == "success",
+                f"PR #{number} merge gate blocked despite green CI and review.",
+            ),
+            (
+                "pr_queue_ejected",
+                (queue is None and prior_in_queue)
+                or (queue_state in _BLOCKING_QUEUE_STATES)
+                or (prior_ejected_active and not healthy_in_queue),
+                f"PR #{number} left or failed in the merge queue.",
+            ),
+        )
+
+        next_conds: dict[str, dict[str, Any]] = {}
+        for kind, is_active, summary in condition_specs:
+            was_active, prev_occ = _prior_cond(kind)
+            if is_active:
+                occ = prev_occ if (was_active and prev_occ >= 1) else (prev_occ + 1)
+                next_conds[kind] = {"active": True, "occurrence": occ}
+                events.append(
+                    WatchEvent(
+                        stream=stream_anchor,
+                        event_kind=kind,
+                        event_key=f"pr:{pr_key}:{kind}:occ{occ}",
+                        summary=summary,
+                        pr_number=number,
+                        repository=repo,
+                    )
+                )
+            else:
+                next_conds[kind] = {"active": False, "occurrence": prev_occ}
 
         next_pr_states[pr_key] = {
-            "in_queue": queue is not None,
+            "in_queue": healthy_in_queue,
             "queue_state": queue_state,
             "ci": ci,
             "review": review,
             "merge_state": merge_state,
-            "head_token": head_token,
+            "conditions": next_conds,
         }
-        if draft:
-            continue
-
-        prior = prior_pr_states.get(pr_key) or {}
-        if ci in _BLOCKING_CI_STATES:
-            events.append(
-                WatchEvent(
-                    stream=stream_anchor,
-                    event_kind="pr_ci_failed",
-                    event_key=f"pr:{pr_key}:ci_failed:{head_token}",
-                    summary=f"PR #{number} CI {ci}.",
-                    pr_number=number,
-                    repository=repo,
-                )
-            )
-        if review in _BLOCKING_REVIEW_STATES:
-            events.append(
-                WatchEvent(
-                    stream=stream_anchor,
-                    event_kind="pr_review_failed",
-                    event_key=f"pr:{pr_key}:review_failed:{head_token}",
-                    summary=f"PR #{number} review gate {review}.",
-                    pr_number=number,
-                    repository=repo,
-                )
-            )
-        if merge_state == "dirty":
-            events.append(
-                WatchEvent(
-                    stream=stream_anchor,
-                    event_kind="pr_merge_conflict",
-                    event_key=f"pr:{pr_key}:merge_conflict:{head_token}",
-                    summary=f"PR #{number} has merge conflicts.",
-                    pr_number=number,
-                    repository=repo,
-                )
-            )
-        elif merge_state == "blocked" and ci == "success" and review == "success":
-            events.append(
-                WatchEvent(
-                    stream=stream_anchor,
-                    event_kind="pr_gate_blocked",
-                    event_key=f"pr:{pr_key}:gate_blocked:{head_token}",
-                    summary=f"PR #{number} merge gate blocked despite green CI and review.",
-                    pr_number=number,
-                    repository=repo,
-                )
-            )
-        if (queue is None and prior.get("in_queue") is True) or (queue_state in _BLOCKING_QUEUE_STATES):
-            events.append(
-                WatchEvent(
-                    stream=stream_anchor,
-                    event_kind="pr_queue_ejected",
-                    event_key=f"pr:{pr_key}:queue_ejected:{head_token}",
-                    summary=f"PR #{number} left or failed in the merge queue.",
-                    pr_number=number,
-                    repository=repo,
-                )
-            )
     return events, next_pr_states
 
 
@@ -1022,7 +1069,7 @@ def run_coordinator_watch_cycle(
     prior_reports: dict[str, dict[str, Any]] = dict(state.get("reports") or {})
     prior_pr_states: dict[str, dict[str, Any]] = dict(state.get("pr_states") or {})
     emitted_wakes: dict[str, dict[str, Any]] = dict(state.get("emitted_wakes") or {})
-    degraded_sources: dict[str, str] = dict(state.get("degraded_sources") or {})
+    degraded_sources: dict[str, Any] = dict(state.get("degraded_sources") or {})
 
     next_owners: dict[str, str | None] = dict(prior_owners)
     next_pr_states: dict[str, dict[str, Any]] = dict(prior_pr_states)
@@ -1031,6 +1078,115 @@ def run_coordinator_watch_cycle(
     wakes_emitted: list[dict[str, Any]] = []
     errors: list[str] = []
     eligible_owner_recipients: list[str] = []
+    stream_owners: dict[str, tuple[str, str | None]] = {}
+
+    def _update_degraded_source(
+        source_key: str,
+        *,
+        is_degraded: bool,
+        deg_state: str,
+        deg_reason: str,
+    ) -> tuple[bool, int]:
+        raw_entry = degraded_sources.get(source_key)
+        was_active = False
+        prev_state = ""
+        prev_occ = 0
+        if isinstance(raw_entry, Mapping):
+            was_active = raw_entry.get("active") is True
+            prev_state = str(raw_entry.get("state") or "")
+            occ_raw = raw_entry.get("occurrence")
+            prev_occ = occ_raw if type(occ_raw) is int and occ_raw >= 0 else 0
+        elif isinstance(raw_entry, str) and raw_entry:
+            was_active = True
+            prev_state = raw_entry
+            prev_occ = 1
+        if is_degraded:
+            occ = prev_occ if (was_active and prev_state == deg_state and prev_occ >= 1) else (prev_occ + 1)
+            degraded_sources[source_key] = {
+                "active": True,
+                "state": deg_state,
+                "reason": deg_reason,
+                "occurrence": occ,
+            }
+            return True, occ
+        if raw_entry is not None:
+            degraded_sources[source_key] = {
+                "active": False,
+                "state": "ok",
+                "reason": "",
+                "occurrence": prev_occ,
+            }
+        return False, prev_occ
+
+    def _emit_wake(
+        *,
+        stream_label: str,
+        stream_name: str,
+        target_recipient: str,
+        owner_status_label: str,
+        routed_to_fallback: bool,
+        event: WatchEvent,
+        affected_streams: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        dedupe_key = f"{event.event_key}@{target_recipient}"
+        if dedupe_key in emitted_wakes:
+            return None
+        if not _recipient_standing_eligible(target_recipient, plane_root=plane_root, tasks_dir=resolved_tasks_dir):
+            errors.append(f"{stream_label}:wake_recipient_ineligible:{target_recipient}")
+            return None
+        body_payload: dict[str, Any] = {
+            "schema": WAKE_SCHEMA_VERSION,
+            "stream": stream_label,
+            "stream_name": stream_name,
+            "event_kind": event.event_kind,
+            "event_key": event.event_key,
+            "owner_status": owner_status_label,
+            "routed_to_fallback": routed_to_fallback,
+            "summary": sanitize_report_sentence(event.summary),
+            "authority": "advisory_wake_only",
+        }
+        if affected_streams is not None:
+            body_payload["affected_streams"] = affected_streams
+        wake_body = json.dumps(body_payload, sort_keys=True, separators=(",", ":"))
+        wake_record: dict[str, Any] = {
+            "stream": stream_label,
+            "recipient": target_recipient,
+            "owner_status": owner_status_label,
+            "routed_to_fallback": routed_to_fallback,
+            "event_kind": event.event_kind,
+            "event_key": event.event_key,
+            "summary": sanitize_report_sentence(event.summary),
+            "delivered": False,
+        }
+        if affected_streams is not None:
+            wake_record["affected_streams"] = affected_streams
+        if apply and emit_wakes:
+            idem_hash = hashlib.sha256(dedupe_key.encode("utf-8")).hexdigest()[:24]
+            msg_id, deliv_id, wake_err = _publish_authority_message(
+                plane_root=plane_root,
+                sender=WATCHER_SENDER,
+                recipient=target_recipient,
+                kind="request",
+                body=wake_body,
+                correlation_id=f"coordinator-watch:{stream_label}:{event.event_kind}",
+                idempotency_key=f"coord-watch:{idem_hash}",
+                provenance={"Source": WATCHER_SENDER, "Via": "deterministic-event-wake"},
+            )
+            if wake_err is not None:
+                errors.append(f"{stream_label}:wake:{wake_err}")
+                wake_record["error"] = wake_err
+            else:
+                wake_record["delivered"] = True
+                wake_record["message_id"] = msg_id
+                wake_record["delivery_id"] = deliv_id
+                emitted_wakes[dedupe_key] = {
+                    "emitted_at": now_iso,
+                    "recipient": target_recipient,
+                    "stream": stream_label,
+                    "event_kind": event.event_kind,
+                    "message_id": msg_id,
+                }
+        return wake_record
 
     for anchor, spec in streams.items():
         # Pick the best lease across all stream IDs belonging to this registered stream.
@@ -1076,6 +1232,7 @@ def run_coordinator_watch_cycle(
         else:
             owner_status = "unavailable"
 
+        stream_owners[anchor] = (owner_status, current_owner)
         if current_owner is not None:
             next_owners[anchor] = current_owner
 
@@ -1105,7 +1262,7 @@ def run_coordinator_watch_cycle(
             evidence_state = "fresh"
 
         stream_events: list[WatchEvent] = []
-        if pr_snapshot.available and not pr_replayed and spec.repository not in unhealthy_repos:
+        if pr_snapshot.available and not pr_replayed and open_prs_by_anchor[anchor]:
             pr_events, updated_pr_states = classify_pr_ci_events(
                 stream_anchor=anchor,
                 open_prs=open_prs_by_anchor[anchor],
@@ -1113,59 +1270,6 @@ def run_coordinator_watch_cycle(
             )
             stream_events.extend(pr_events)
             next_pr_states.update(updated_pr_states)
-            # Clear any prior repo-PR degradation marker on recovery so a future new outage can alert once.
-            if degraded_sources.pop(f"pr:{anchor}", None) is not None:
-                for key in [k for k in emitted_wakes if k.startswith(f"telemetry:{anchor}:pr:")]:
-                    emitted_wakes.pop(key, None)
-        else:
-            deg_state = pr_snapshot.state if not pr_snapshot.available else "lost"
-            deg_reason = pr_snapshot.reason or unhealthy_repos.get(spec.repository) or "pr_telemetry_unavailable"
-            deg_key = f"pr:{anchor}"
-            if degraded_sources.get(deg_key) != deg_state and not pr_replayed:
-                degraded_sources[deg_key] = deg_state
-                stream_events.append(
-                    WatchEvent(
-                        stream=anchor,
-                        event_kind="telemetry_degraded",
-                        event_key=f"telemetry:{anchor}:pr:{deg_state}:{deg_reason}",
-                        summary=f"PR telemetry {deg_state} for {spec.name}.",
-                    )
-                )
-
-        if not tasks_available:
-            deg_key = f"tasks:{anchor}"
-            deg_val = tasks_reason or "task_store_io_error"
-            if degraded_sources.get(deg_key) != deg_val:
-                degraded_sources[deg_key] = deg_val
-                stream_events.append(
-                    WatchEvent(
-                        stream=anchor,
-                        event_kind="telemetry_degraded",
-                        event_key=f"telemetry:{anchor}:tasks:{deg_val}",
-                        summary=f"Task store evidence unknown for {spec.name}.",
-                    )
-                )
-        else:
-            if degraded_sources.pop(f"tasks:{anchor}", None) is not None:
-                for key in [k for k in emitted_wakes if k.startswith(f"telemetry:{anchor}:tasks:")]:
-                    emitted_wakes.pop(key, None)
-
-        if not leases_available:
-            deg_key = f"leases:{anchor}"
-            if degraded_sources.get(deg_key) != "unavailable":
-                degraded_sources[deg_key] = "unavailable"
-                stream_events.append(
-                    WatchEvent(
-                        stream=anchor,
-                        event_kind="telemetry_degraded",
-                        event_key=f"telemetry:{anchor}:leases:unavailable",
-                        summary=f"Stream lease evidence unknown for {spec.name}.",
-                    )
-                )
-        else:
-            if degraded_sources.pop(f"leases:{anchor}", None) is not None:
-                for key in [k for k in emitted_wakes if k.startswith(f"telemetry:{anchor}:leases:")]:
-                    emitted_wakes.pop(key, None)
 
         for failed in failed_children_by_anchor[anchor]:
             ftid = str(failed.get("task_id") or "")
@@ -1182,12 +1286,8 @@ def run_coordinator_watch_cycle(
                     )
                 )
 
-        needs_cto = ""
-        if owner_status in {"unavailable", "unknown"} and any(
-            ev.event_kind != "telemetry_degraded" for ev in stream_events
-        ):
-            needs_cto = f"Coordinator {owner_status} for {spec.name} with blocking events."
-
+        # Deterministic hourly status reports keep need empty (AC-01/AC-02) because deduplicated
+        # coordinator-wake.v1 requests carry every blocking escalation without waking the CTO hourly.
         report = build_coordinator_report(
             stream=spec,
             owner_status=owner_status,
@@ -1198,7 +1298,7 @@ def run_coordinator_watch_cycle(
             active_children_count=len(active_children_by_anchor[anchor]),
             open_prs=open_prs_by_anchor[anchor],
             blocking_events=stream_events,
-            needs_cto_decision=needs_cto,
+            needs_cto_decision="",
         )
 
         turn_key = (
@@ -1227,7 +1327,8 @@ def run_coordinator_watch_cycle(
         if not is_identical_within_cadence:
             report_action = "publish" if apply and publish_reports else "planned_publish"
             if apply and publish_reports:
-                report_sender = current_owner if current_owner is not None else WATCHER_SENDER
+                # Always attribute deterministic reports to coordinator-watch (never impersonate a turn ID).
+                report_sender = WATCHER_SENDER
                 cadence_bucket = int(now.timestamp() // max(1.0, effective_cadence))
                 idem_key = f"coord-report:{anchor}:{cadence_bucket}:{digest[:16]}"
                 msg_id, deliv_id, pub_err = _publish_authority_message(
@@ -1260,70 +1361,22 @@ def run_coordinator_watch_cycle(
                         "digest": digest[:16],
                     })
 
-        # Route each blocking event to the current eligible coordinator (or fallback if unavailable).
+        # Route each per-stream blocking event to the current eligible coordinator (or fallback if unavailable).
         stream_wakes: list[dict[str, Any]] = []
+        target_recipient = current_owner if current_owner is not None else fallback_recipient
+        routed_to_fallback = current_owner is None
         for event in stream_events:
-            target_recipient = current_owner if current_owner is not None else fallback_recipient
-            routed_to_fallback = current_owner is None
-            dedupe_key = f"{event.event_key}@{target_recipient}"
-            if dedupe_key in emitted_wakes:
-                continue
-            if not _recipient_standing_eligible(target_recipient, plane_root=plane_root, tasks_dir=resolved_tasks_dir):
-                errors.append(f"{anchor}:wake_recipient_ineligible:{target_recipient}")
-                continue
-            wake_body = json.dumps(
-                {
-                    "schema": WAKE_SCHEMA_VERSION,
-                    "stream": anchor,
-                    "stream_name": spec.name,
-                    "event_kind": event.event_kind,
-                    "event_key": event.event_key,
-                    "owner_status": owner_status,
-                    "routed_to_fallback": routed_to_fallback,
-                    "summary": sanitize_report_sentence(event.summary),
-                    "authority": "advisory_wake_only",
-                },
-                sort_keys=True,
-                separators=(",", ":"),
+            wake_record = _emit_wake(
+                stream_label=anchor,
+                stream_name=spec.name,
+                target_recipient=target_recipient,
+                owner_status_label=owner_status,
+                routed_to_fallback=routed_to_fallback,
+                event=event,
             )
-            wake_record: dict[str, Any] = {
-                "stream": anchor,
-                "recipient": target_recipient,
-                "owner_status": owner_status,
-                "routed_to_fallback": routed_to_fallback,
-                "event_kind": event.event_kind,
-                "event_key": event.event_key,
-                "summary": sanitize_report_sentence(event.summary),
-                "delivered": False,
-            }
-            if apply and emit_wakes:
-                idem_hash = hashlib.sha256(dedupe_key.encode("utf-8")).hexdigest()[:24]
-                msg_id, deliv_id, wake_err = _publish_authority_message(
-                    plane_root=plane_root,
-                    sender=WATCHER_SENDER,
-                    recipient=target_recipient,
-                    kind="request",
-                    body=wake_body,
-                    correlation_id=f"coordinator-watch:{anchor}:{event.event_kind}",
-                    idempotency_key=f"coord-watch:{idem_hash}",
-                    provenance={"Source": WATCHER_SENDER, "Via": "deterministic-event-wake"},
-                )
-                if wake_err is not None:
-                    errors.append(f"{anchor}:wake:{wake_err}")
-                    wake_record["error"] = wake_err
-                else:
-                    wake_record["delivered"] = True
-                    wake_record["message_id"] = msg_id
-                    wake_record["delivery_id"] = deliv_id
-                    emitted_wakes[dedupe_key] = {
-                        "emitted_at": now_iso,
-                        "recipient": target_recipient,
-                        "stream": anchor,
-                        "event_kind": event.event_kind,
-                        "message_id": msg_id,
-                    }
-            stream_wakes.append(wake_record)
-            wakes_emitted.append(wake_record)
+            if wake_record is not None:
+                stream_wakes.append(wake_record)
+                wakes_emitted.append(wake_record)
 
         stream_summaries.append({
             "stream": anchor,
@@ -1342,6 +1395,100 @@ def run_coordinator_watch_cycle(
             "report_message_id": published_msg_id,
             "wakes": stream_wakes,
         })
+
+    # Coalesced telemetry outage notifications (one wake per degraded source and recipient per occurrence).
+    def _emit_coalesced_outage(
+        *,
+        source_key: str,
+        is_degraded: bool,
+        deg_state: str,
+        deg_reason: str,
+        affected_anchors: list[str],
+        label_prefix: str,
+    ) -> None:
+        active_deg, occ = _update_degraded_source(
+            source_key,
+            is_degraded=is_degraded,
+            deg_state=deg_state,
+            deg_reason=deg_reason,
+        )
+        if not active_deg or not affected_anchors:
+            return
+        by_recipient: dict[str, list[str]] = {}
+        for anc in affected_anchors:
+            _, owner_rec = stream_owners.get(anc, ("unavailable", None))
+            recip = owner_rec if owner_rec is not None else fallback_recipient
+            by_recipient.setdefault(recip, []).append(anc)
+        for recip, anchors_for_recip in sorted(by_recipient.items()):
+            routed_fb = recip == fallback_recipient and all(
+                stream_owners.get(anc, ("unavailable", None))[1] is None for anc in anchors_for_recip
+            )
+            owner_lbl = (
+                "unavailable"
+                if routed_fb
+                else stream_owners.get(anchors_for_recip[0], ("eligible", recip))[0]
+            )
+            stream_lbl = anchors_for_recip[0] if len(anchors_for_recip) == 1 else "fleet"
+            event = WatchEvent(
+                stream=stream_lbl,
+                event_kind="telemetry_degraded",
+                event_key=f"telemetry:{source_key}:{deg_state}:{deg_reason}:occ{occ}",
+                summary=(
+                    f"{label_prefix} {deg_state} affecting {len(anchors_for_recip)} "
+                    f"{'stream' if len(anchors_for_recip) == 1 else 'streams'}."
+                ),
+            )
+            wake_record = _emit_wake(
+                stream_label=stream_lbl,
+                stream_name="Fleet" if stream_lbl == "fleet" else streams[stream_lbl].name,
+                target_recipient=recip,
+                owner_status_label=owner_lbl,
+                routed_to_fallback=routed_fb,
+                event=event,
+                affected_streams=sorted(anchors_for_recip),
+            )
+            if wake_record is not None:
+                wakes_emitted.append(wake_record)
+
+    all_anchors = sorted(streams)
+    if not pr_replayed:
+        _emit_coalesced_outage(
+            source_key="pr:global",
+            is_degraded=not pr_snapshot.available,
+            deg_state=pr_snapshot.state,
+            deg_reason=pr_snapshot.reason or "pr_telemetry_unavailable",
+            affected_anchors=all_anchors,
+            label_prefix="PR telemetry",
+        )
+        if pr_snapshot.available:
+            known_repo_keys = {spec.repository for spec in streams.values()} | set(unhealthy_repos)
+            for repo_key in sorted(known_repo_keys):
+                repo_anchors = [anc for anc, spec in streams.items() if spec.repository == repo_key]
+                _emit_coalesced_outage(
+                    source_key=f"pr:repo:{repo_key}",
+                    is_degraded=repo_key in unhealthy_repos,
+                    deg_state="lost",
+                    deg_reason=unhealthy_repos.get(repo_key, ""),
+                    affected_anchors=repo_anchors,
+                    label_prefix=f"PR telemetry for {repo_key}",
+                )
+
+    _emit_coalesced_outage(
+        source_key="tasks:global",
+        is_degraded=not tasks_available,
+        deg_state="unknown",
+        deg_reason=tasks_reason or "task_store_io_error",
+        affected_anchors=all_anchors,
+        label_prefix="Task store evidence",
+    )
+    _emit_coalesced_outage(
+        source_key="leases:global",
+        is_degraded=not leases_available,
+        deg_state="unknown",
+        deg_reason="leases_unavailable",
+        affected_anchors=all_anchors,
+        label_prefix="Stream lease evidence",
+    )
 
     # Sweep routine mail for fallback recipient and active eligible coordinators (preserving exact ownership).
     mail_recipients = list(dict.fromkeys([fallback_recipient, *eligible_owner_recipients, *extra_mail_recipients]))
