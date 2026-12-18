@@ -1979,7 +1979,8 @@ def test_short_rules_refusal_is_attributed_before_any_launch(tmp_path, monkeypat
     assert record["model"] == flags["model"] and record["run_nonce"]
 
 
-def test_stock_canary_cannot_enable_slot_growth_while_old_callers_can_start(admission_dispatch, tmp_path, monkeypatch):
+@pytest.mark.parametrize("activated", [False, True], ids=["legacy", "changed-candidate"])
+def test_stock_canary_cannot_enable_slot_growth_while_old_callers_can_start(admission_dispatch, tmp_path, monkeypatch, activated):
     """The pre-tag hold excludes dispatches but an already-running governor can take more slots."""
     import time
     from datetime import UTC, datetime, timedelta
@@ -1999,6 +2000,28 @@ def test_stock_canary_cannot_enable_slot_growth_while_old_callers_can_start(admi
     directory = _fake_pool(tmp_path / "slice", current=2**30, file_cache=0, high=64 * 2**30)
     monkeypatch.setenv("LU_SLICE_CGROUP", str(directory))
     monkeypatch.setenv(adm.ENV_TEST_SLOT_MEM_GIB, "0.5")
+    if activated:
+        from pathlib import Path
+
+        from lu_machinery.dispatcher import host_admission
+        from lu_machinery.orchestration import release_pause
+        from tests.common.test_test_slots import _proof_path
+
+        proof = _proof_path(tmp_path, monkeypatch)
+        installed = tmp_path / "installed"
+        root = Path(admission_memory.__file__).resolve().parents[1]
+        for relative in ("common/admission_memory.py", "common/test_slots.py",
+                         "dispatcher/host_admission.py", "orchestration/dispatch_admission.py"):
+            (installed / relative).parent.mkdir(parents=True, exist_ok=True)
+            (installed / relative).write_bytes((root / relative).read_bytes() + b"\n")
+        with monkeypatch.context() as prior:
+            prior.setattr(admission_memory, "__file__", str(installed / "common/admission_memory.py"))
+            prior.setattr(release_pause, "inspect_active_pauses", lambda root: [{"pause_id": "release"}])
+            with host_admission.test_slot_transition() as challenge:
+                proof.write_bytes(challenge)
+                proof.chmod(0o444)
+            assert admission_memory.current(pool, directory, 8) is not None
+        inode = (pool / admission_memory.NAME).stat().st_ino
     started = (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
     for i in range(3):
         task_id = f"warm{i}"
@@ -2029,3 +2052,5 @@ def test_stock_canary_cannot_enable_slot_growth_while_old_callers_can_start(admi
         assert record["mode"] == "read-only" and record["admission"]["admitted"]
         assert record["admission"]["pool_burst_gib"] == 4  # All eight, even with only one locked.
         assert not admission_memory.published(pool)
+        if activated:
+            assert (pool / admission_memory.NAME).stat().st_ino == inode

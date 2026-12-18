@@ -60,8 +60,9 @@ whole pool less measured bursts, capped by the reserve warm writers gave up.
 Only positive slot peaks enter that price. A new governor permits at most two
 resident slots, even if an earlier numeric debit remains. Older governors
 can still take the entire pool. Local admission and settlement invalidate
-obsolete debits in place. A dispatcher that conflicts with the host approval
-must leave a published debit untouched and refuse the launch. Standalone pools
+obsolete debits in place after a code, boot or slice change and resume legacy
+accounting. A different admission lock or slot count must leave a published
+debit untouched and refuse the launch. Standalone pools
 without the slice or a reservation file retain their CPU-only behavior.
 
 After activation on the shared memory slice the first two slots are already reserved. A larger

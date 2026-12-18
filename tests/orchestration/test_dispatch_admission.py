@@ -4469,7 +4469,7 @@ def test_untrusted_rollout_cannot_discount_or_refresh_over_a_surviving_holder(tm
             slot_pool.prepare_launcher_pool(os.environ)
         assert adm.probe_test_slots().locked is None
         original = debit.read_bytes()
-        foreign = defect in {"old-boot", "other-runtime", "other-slice", "wrong-pool-size"}
+        foreign = defect == "wrong-pool-size"
         for mode in ("read-only", "workspace-write"):
             decision = host_admission.evaluate(mode, sweep=False, thresholds=_LIMITS, agent="codex", disk_guard=False)
             assert decision.admitted and decision.slot_charge == 0

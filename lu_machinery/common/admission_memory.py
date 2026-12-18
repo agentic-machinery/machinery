@@ -156,12 +156,15 @@ def generation(pool: Path, directory: Path, size: int, *, expected: bytes | None
         matches = data[:64] == drain_challenge(pool, directory, size)
     except (OSError, ValueError):
         matches = False
-    if admission_lock is not None and (not matches or data.split()[1] != admission_id(admission_lock)):
-        # A foreign dispatcher cannot distinguish its own stale view from a live
-        # debit for another store, count, runtime or slice. Never withdraw it.
-        if published(pool):
+    if admission_lock is not None and published(pool):
+        # Only the owning store and pool size may retire a stale generation.
+        if data.split()[1] != admission_id(admission_lock):
             raise RuntimeError("test slot transition changed during admission")
-        return None
+        if not matches:
+            try:
+                read(pool, size)  # validate the published size under the pool mutex
+            except ValueError as exc:
+                raise RuntimeError("test slot transition changed during admission") from exc
     if not matches:
         return None
     # Restoring either file from a previous rollout must not resurrect its debit.
