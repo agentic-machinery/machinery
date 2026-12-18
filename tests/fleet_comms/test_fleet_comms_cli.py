@@ -130,9 +130,10 @@ def test_plane_status_cli_root_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPa
                 argv.append(action.option_strings[0])
             argv.append("1" if action.type is int or action.dest == "timeout" else "fixture")
         entrypoints.append((argv, parser.get_default("func").__name__))
-    assert len(entrypoints) == 33
+    assert len(entrypoints) == 34
     assert any(argv[:2] == ["deliveries", "wait"] for argv, _ in entrypoints)
     assert any(argv[:1] == ["seat-wait"] for argv, _ in entrypoints)
+    assert any(argv[:1] == ["coordinator-watch"] for argv, _ in entrypoints)
     for argv, handler_name in entrypoints:
         handler = Mock(side_effect=AssertionError("unsafe root reached command handler"))
         with monkeypatch.context() as guard:
@@ -558,3 +559,95 @@ def test_publish_same_key_different_payload_still_refused(
                 idempotency_key="retry-control",
             )
         assert service.store.connection.execute("SELECT COUNT(*) FROM comms_messages").fetchone()[0] == 1
+
+
+@pytest.mark.usefixtures("placeholder_seats_registered")
+def test_coordinator_watch_cli_dry_run_apply_and_write_boundary_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: coordinator-watch CLI writes during dry-run, skips write-boundary refusal, or drops model_calls=0."""
+    from lu_machinery.fleet_comms import coordinator_watch as cw
+    from lu_machinery.fleet_comms.authority import AuthorityService
+
+    root = tmp_path / "plane"
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(root))
+    monkeypatch.delenv("LU_WRITE_BOUNDARY_BROKER", raising=False)
+    monkeypatch.delenv("LU_FLEET_COMMS_RELAY", raising=False)
+    with AuthorityService(root=root):
+        pass
+
+    fresh_pr = cw.PrTelemetrySnapshot(
+        available=True,
+        state="fresh",
+        reason=None,
+        observed_at="2026-12-18T14:00:00Z",
+        repositories=(
+            {"key": "machinery", "repository": "agentic-machinery/machinery", "status": "ok", "pull_requests": []},
+            {"key": "public", "repository": "learn-ukrainian/learn-ukrainian.github.io", "status": "ok", "pull_requests": []},
+        ),
+    )
+    monkeypatch.setattr(cw, "fetch_pr_telemetry_from_monitor", lambda _url=None: fresh_pr)
+    monkeypatch.setattr(cw, "_load_leases_from_db", lambda _db=None: [])
+    monkeypatch.setattr(cw, "_utc_now", lambda: cw._parse_iso_utc("2026-12-18T14:01:00Z"))
+
+    # 1. Dry-run (default without --apply) emits coordinator-watch.v1 JSON with model_calls=0 and writes no messages.
+    rc_dry = main([
+        "coordinator-watch",
+        "--root",
+        str(root),
+        "--tasks-dir",
+        str(tasks),
+        "--no-mail-filing",
+    ])
+    assert rc_dry == EXIT_OK
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["schema_version"] == "coordinator-watch.v1"
+    assert dry_out["applied"] is False
+    assert dry_out["model_calls"] == 0
+    assert dry_out["content_included"] is False
+    assert dry_out["reports_published"] == []
+    assert dry_out["streams"]
+    with AuthorityService(root=root) as service:
+        assert service.store.connection.execute("SELECT COUNT(*) FROM comms_messages").fetchone()[0] == 0
+
+    # 2. --apply publishes deterministic hourly reports once; immediate repeat is quiet_repeat with 0 publishes/wakes.
+    rc_apply = main([
+        "coordinator-watch",
+        "--apply",
+        "--root",
+        str(root),
+        "--tasks-dir",
+        str(tasks),
+        "--no-mail-filing",
+    ])
+    assert rc_apply == EXIT_OK
+    apply_out = json.loads(capsys.readouterr().out)
+    assert apply_out["applied"] is True
+    assert apply_out["model_calls"] == 0
+    assert len(apply_out["reports_published"]) == len(apply_out["streams"])
+    assert apply_out["wakes"] == []
+
+    rc_repeat = main([
+        "coordinator-watch",
+        "--apply",
+        "--root",
+        str(root),
+        "--tasks-dir",
+        str(tasks),
+        "--no-mail-filing",
+    ])
+    assert rc_repeat == EXIT_OK
+    repeat_out = json.loads(capsys.readouterr().out)
+    assert repeat_out["reports_published"] == []
+    assert repeat_out["wakes"] == []
+    assert all(s["report_action"] == "quiet_repeat" for s in repeat_out["streams"])
+
+    # 3. Inside a read-only write boundary, coordinator-watch is refused with EXIT_ERROR.
+    monkeypatch.setenv("LU_WRITE_BOUNDARY_BROKER", "/tmp/unused.sock")
+    rc_broker = main(["coordinator-watch"])
+    assert rc_broker == EXIT_ERROR
+    assert "read-only workers" in capsys.readouterr().err

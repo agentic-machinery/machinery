@@ -717,6 +717,33 @@ def cmd_seat_wait(args: argparse.Namespace) -> int:
     return EXIT_OK if ok else EXIT_ERROR
 
 
+def cmd_coordinator_watch(args: argparse.Namespace) -> int:
+    """Run one deterministic coordinator reporting, routine-mail, and PR/CI watch cycle."""
+    from lu_machinery.fleet_comms.coordinator_watch import run_coordinator_watch_cycle
+
+    if os.environ.get("LU_WRITE_BOUNDARY_BROKER"):
+        raise FleetCommsCliError("read-only workers may only receive and ack their own deliveries without --root")
+    tasks_dir = Path(args.tasks_dir).expanduser() if args.tasks_dir else None
+    session_streams_db = Path(args.session_streams_db).expanduser() if args.session_streams_db else None
+    payload, ok = run_coordinator_watch_cycle(
+        root=_authority_root(args),
+        tasks_dir=tasks_dir,
+        session_streams_db=session_streams_db,
+        monitor_url=args.monitor_url,
+        fallback_recipient=args.fallback_recipient,
+        extra_mail_recipients=tuple(args.recipient or ()),
+        apply=bool(args.apply),
+        publish_reports=not bool(args.no_reports),
+        emit_wakes=not bool(args.no_wakes),
+        file_routine_mail=not bool(args.no_mail_filing),
+        cadence_seconds=args.cadence_seconds,
+        stale_after_seconds=args.stale_after_seconds,
+        seat_worker_id=args.worker_id,
+    )
+    sys.stdout.write(_json_dump(payload))
+    return EXIT_OK if ok else EXIT_ERROR
+
+
 def cmd_deliveries(args: argparse.Namespace) -> int:
     """Expose fenced delivery operations; read and receive return bodies to the lease holder."""
     from lu_machinery.control_plane.storage import ControlPlaneError
@@ -1394,6 +1421,46 @@ def build_parser() -> argparse.ArgumentParser:
         help="Delegate task-state directory (default: configured batch_state/tasks)",
     )
     seat_wait.set_defaults(func=cmd_seat_wait)
+
+    coord_watch = sub.add_parser(
+        "coordinator-watch",
+        help="Deterministic hourly coordinator reporting, routine mail filing, and owned PR/CI watching (#2953)",
+        description=(
+            "Run one deterministic coordinator supervision cycle with zero model calls and no\n"
+            "approval or merge mutations. Synthesizes coordinator-report.v1 status from authoritative\n"
+            "turn and child evidence for every registered stream, files configured routine mail via\n"
+            "lu-driver-state, and emits at most one deduplicated wake to the current eligible\n"
+            "coordinator on a genuine blocking exception, gate change, or telemetry outage."
+        ),
+        epilog=(
+            "Examples:\n"
+            f"  <project python> -I -m {_PACKAGE} coordinator-watch\n"
+            f"  <project python> -I -m {_PACKAGE} coordinator-watch --apply --monitor-url http://127.0.0.1:8765\n"
+            "Outputs: body-free coordinator-watch.v1 JSON with per-stream reports, telemetry state,\n"
+            "  mail filing summaries, and emitted wakes (model_calls is always 0). Dry run unless --apply.\n"
+            "Exit codes: 0 cycle completed (inspect ok/telemetry/errors), 2 usage error, 3 refused or unreadable store.\n"
+            f"Related: {_PACKAGE}.coordinator_watch; seat-wait; deliveries receive."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    coord_watch.add_argument(
+        "--apply",
+        action="store_true",
+        help="Publish reports, file routine mail, emit wakes, and persist watcher state (default: read-only dry run)",
+    )
+    coord_watch.add_argument("--root", default=None, help="Absolute authority directory (default: configured Fleet store)")
+    coord_watch.add_argument("--tasks-dir", default=None, help="Delegate task-state directory (default: configured batch_state/tasks)")
+    coord_watch.add_argument("--session-streams-db", default=None, help="Session-streams SQLite DB path for authoritative stream leases")
+    coord_watch.add_argument("--monitor-url", default=None, help="Monitor API base URL for /api/git/pull-requests (default: AB_MONITOR_URL or loopback :8765)")
+    coord_watch.add_argument("--fallback-recipient", default="claude-cto", help="Supervisory recipient for reports and owner-unavailable escalations (default: claude-cto)")
+    coord_watch.add_argument("--recipient", action="append", default=[], help="Additional inbox recipient to sweep for routine mail (repeatable)")
+    coord_watch.add_argument("--cadence-seconds", type=_wait_timeout, default=None, help="Override hourly report cadence in seconds (default: coordinator_reporting.yaml silence_minutes)")
+    coord_watch.add_argument("--stale-after-seconds", type=_wait_timeout, default=180.0, help="Max PR telemetry age in seconds before labeling stale (default: 180)")
+    coord_watch.add_argument("--worker-id", default=None, help="Optional caller worker ID for journal attribution")
+    coord_watch.add_argument("--no-reports", action="store_true", help="Skip publishing coordinator-report.v1 status messages")
+    coord_watch.add_argument("--no-wakes", action="store_true", help="Skip emitting coordinator wake deliveries")
+    coord_watch.add_argument("--no-mail-filing", action="store_true", help="Skip routine mail sweeping and filing")
+    coord_watch.set_defaults(func=cmd_coordinator_watch)
 
     plane = sub.add_parser(
         "plane-status",
