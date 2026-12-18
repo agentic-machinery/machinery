@@ -1222,6 +1222,9 @@ def test_stalled_work_backs_off_on_pool_exhausted_without_tight_get_user_loop(ho
     identity_calls.clear()
     list_calls.clear()
     host.monkeypatch.setattr(mod, "run", run_once)
+    monitor_streams: list[list[dict[str, object]]] = [[]]
+    monitor_calls: list[int] = []
+    host.monkeypatch.setattr(mod, "_fetch_remote_streams", lambda: monitor_calls.append(1) or list(monitor_streams[0]))
     state_file = host.tmp_path / "backoff-cadence.json"
     args = argparse.Namespace(tasks_dir=host.tasks, state_file=state_file, route=False, cadence_seconds=1800)
 
@@ -1230,12 +1233,52 @@ def test_stalled_work_backs_off_on_pool_exhausted_without_tight_get_user_loop(ho
     assert identity_calls == ["read-identity"]
     assert args.journal_lines == [f"stalled-work: error: {SLUG}: GitHub rate limited (pool_exhausted)"]
 
-    for offset_s in (1, 2, 5, 60, 600):
+    for offset_s in (1, 2, 5, 60):
         skipped = mod.tick(args, now=NOW + timedelta(seconds=offset_s))
-        assert skipped == {"skipped": "github_rate_limited", "backoff_until": reset_at}
+        assert skipped == {"skipped": "github_rate_limited", "backoff_until": reset_at, "rows": [], "errors": []}
         assert args.journal_lines == []
     assert len(run_calls) == 1
     assert identity_calls == ["read-identity"]
+
+    # F2 regression check: a dispatch-turn lease that becomes alertable mid-cooldown MUST still be detected and routed
+    # to claude-cto with zero GitHub calls and without changing github_backoff_until.
+    from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
+
+    lease_now = NOW + timedelta(minutes=5)
+    host.record(
+        "turn-mid-cooldown",
+        status="done",
+        mode="orchestrator",
+        orchestrator={"stream": "epic:2986"},
+        run_nonce="9" * 32,
+        worktree_branch=None,
+        finished_at=(lease_now - timedelta(minutes=3)).isoformat(),
+    )
+    monitor_streams[0] = [
+        {
+            "stream_id": "epic:2986",
+            "lease": {
+                "lease_digest": "e" * 64,
+                "generation": 1,
+                "state": "active",
+                "heartbeat_at": (lease_now - timedelta(minutes=4)).isoformat().replace("+00:00", "Z"),
+                "expires_at": (lease_now + timedelta(minutes=30)).isoformat().replace("+00:00", "Z"),
+                "holder": {"agent": "claude", "harness": TURN_HOLDER_HARNESS, "task_id": "turn-mid-cooldown"},
+            },
+        }
+    ]
+    plane = host.tmp_path / "fleet-cooldown"
+    host.monkeypatch.setattr(mod, "AuthorityService", lambda *, root: AuthorityService(root=plane))
+    route_args = argparse.Namespace(tasks_dir=host.tasks, state_file=state_file, route=True, cadence_seconds=1800)
+    mid_tick = mod.tick(route_args, now=lease_now)
+    assert mid_tick["skipped"] == "github_rate_limited"
+    assert mid_tick["backoff_until"] == reset_at
+    assert len(mid_tick["rows"]) == 1 and mid_tick["rows"][0]["kind"] == "held_turn_lease"
+    assert mid_tick["rows"][0]["task_id"] == "turn-mid-cooldown"
+    assert len(mid_tick.get("messages", [])) == 1
+    assert len(run_calls) == 1  # Still ZERO GitHub retries during cooldown.
+    assert identity_calls == ["read-identity"]
+    assert json.loads(state_file.read_text())["github_backoff_until"] == reset_at
 
     # Once reset_at passes, tick() resumes cleanly, clears backoff, and checkpoints the cycle.
     resumed = mod.tick(args, now=NOW + timedelta(minutes=25))

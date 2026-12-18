@@ -240,6 +240,10 @@ class VisibilityUnconfirmed(RuntimeError):
     """No complete, stable visibility decision for this build."""
 
 
+class _BudgetYielded(RuntimeError):
+    """A mid-refresh GitHub caller budget refusal aborted cache replacement to preserve last-good data."""
+
+
 def _capture_visibility(ctx: MonitorContext) -> VisibilityProof | None:
     """Bind the active registry to one complete GitHub reading, never just its timestamp."""
     registry = registry_public_pairs()
@@ -599,6 +603,7 @@ class SnapshotCollector:
             )
         )
         self._github_client_factory = github_client_factory
+        self._yielded_prep_groups: set[str] = set()
         self._next_due: dict[str, float] = {spec.key: 0.0 for spec in self.specs}
         self._next_metrics_due: float = 0.0
         self._next_host_load_due: float = 0.0
@@ -784,14 +789,27 @@ class SnapshotCollector:
         if stored_issues is None or stored_issues[1] >= planning.ISSUE_REFRESH_S:
             refusal = self._github_core_refusal()
             if refusal is not None:
+                self._yielded_prep_groups.add("planning")
                 logger.info(
                     "snapshot collector yielding planning issues refresh: reason=%s reset_at=%s",
                     refusal[0],
                     refusal[1],
                 )
             else:
-                with github_client.caller_budget_scope(self.github_caller_budget, process_wide=True):
-                    cache_get_or_compute(issues_key, planning.ISSUE_REFRESH_S, planning.collect_issues, force=True)
+                def _refresh_issues() -> Any:
+                    before_refusals = self.github_caller_budget.refusal_count()
+                    fresh = planning.collect_issues()
+                    if stored_issues is not None and self.github_caller_budget.refusal_count() > before_refusals:
+                        raise _BudgetYielded
+                    return fresh
+
+                try:
+                    with github_client.caller_budget_scope(self.github_caller_budget, process_wide=True):
+                        cache_get_or_compute(issues_key, planning.ISSUE_REFRESH_S, _refresh_issues, force=True)
+                    self._yielded_prep_groups.discard("planning")
+                except _BudgetYielded:
+                    self._yielded_prep_groups.add("planning")
+                    logger.info("snapshot collector yielded mid-refresh on planning issues; preserving cached data")
         meters_key = ctx_scoped_ttl_key(self.ctx, "planning", "meters", self.ctx.roots)
         stored_meters = cache_get_stored(meters_key)
         if stored_meters is None or stored_meters[1] >= planning.METER_REFRESH_S:
@@ -809,19 +827,33 @@ class SnapshotCollector:
         ):
             refusal = self._github_core_refusal()
             if refusal is not None:
+                self._yielded_prep_groups.add("milestones")
                 logger.info(
                     "snapshot collector yielding milestones refresh: reason=%s reset_at=%s",
                     refusal[0],
                     refusal[1],
                 )
                 return
-            with github_client.caller_budget_scope(self.github_caller_budget, process_wide=True):
-                cache_get_or_compute(
-                    ms_key,
-                    milestones_router.REFRESH_SECONDS,
-                    lambda: milestones_router.collect_milestones(confirmed=confirmed),
-                    force=True,
-                )
+
+            def _refresh_milestones() -> dict[str, Any]:
+                before_refusals = self.github_caller_budget.refusal_count()
+                fresh = milestones_router.collect_milestones(confirmed=confirmed)
+                if stored is not None and self.github_caller_budget.refusal_count() > before_refusals:
+                    raise _BudgetYielded
+                return fresh
+
+            try:
+                with github_client.caller_budget_scope(self.github_caller_budget, process_wide=True):
+                    cache_get_or_compute(
+                        ms_key,
+                        milestones_router.REFRESH_SECONDS,
+                        _refresh_milestones,
+                        force=True,
+                    )
+                self._yielded_prep_groups.discard("milestones")
+            except _BudgetYielded:
+                self._yielded_prep_groups.add("milestones")
+                logger.info("snapshot collector yielded mid-refresh on milestones; preserving cached data")
 
     def _milestones_history_due(self) -> bool:
         hist_key = ctx_scoped_ttl_key(self.ctx, "milestones_history")
@@ -838,26 +870,40 @@ class SnapshotCollector:
         hist_key = ctx_scoped_ttl_key(self.ctx, "milestones_history")
         today_utc = milestones_router._utc_now().astimezone(UTC).date().isoformat()
         confirmed = milestones_router._confirmed(self.ctx)
+        stored_hist = cache_get_stored(hist_key)
         if milestones_router._history_needs_refresh(
-            cache_get_stored(hist_key),
+            stored_hist,
             today_utc=today_utc,
             confirmed=confirmed,
         ):
             refusal = self._github_core_refusal()
             if refusal is not None:
+                self._yielded_prep_groups.add("milestones")
                 logger.info(
                     "snapshot collector yielding milestones history refresh: reason=%s reset_at=%s",
                     refusal[0],
                     refusal[1],
                 )
                 return
-            with github_client.caller_budget_scope(self.github_caller_budget, process_wide=True):
-                cache_get_or_compute(
-                    hist_key,
-                    milestones_router.HISTORY_REFRESH_SECONDS,
-                    lambda: milestones_router.collect_history(confirmed=confirmed),
-                    force=True,
-                )
+
+            def _refresh_history() -> dict[str, Any]:
+                before_refusals = self.github_caller_budget.refusal_count()
+                fresh = milestones_router.collect_history(confirmed=confirmed)
+                if stored_hist is not None and self.github_caller_budget.refusal_count() > before_refusals:
+                    raise _BudgetYielded
+                return fresh
+
+            try:
+                with github_client.caller_budget_scope(self.github_caller_budget, process_wide=True):
+                    cache_get_or_compute(
+                        hist_key,
+                        milestones_router.HISTORY_REFRESH_SECONDS,
+                        _refresh_history,
+                        force=True,
+                    )
+            except _BudgetYielded:
+                self._yielded_prep_groups.add("milestones")
+                logger.info("snapshot collector yielded mid-refresh on milestones history; preserving cached data")
 
     async def _run_bounded_sync_job(self, job_key: str, fn: Callable[[], Any], timeout_s: float) -> bool:
         """Run one blocking prep/maintenance callable with its own timeout and in-flight guard."""
@@ -995,9 +1041,81 @@ class SnapshotCollector:
             self._in_flight.discard(job_key)
             return False
 
+    def _render_cache_only_milestones(self, spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
+        """Render ``milestones:*`` strictly from stored caches without scheduling a GitHub refresh."""
+        payload = milestones_router.stored_milestones(self.ctx, schedule_refresh=False)
+        if spec.query == "view=monitor":
+            monitor = milestones_router.monitor_projects()
+            observed = monitor.repository_rows(payload["repositories"], "milestones")
+            observed_by_key = {row["monitor_key"]: row for row in observed if "monitor_key" in row}
+            named = [
+                observed_by_key.get(
+                    project.key,
+                    {
+                        "key": project.key,
+                        "monitor_key": project.key,
+                        "name": project.name,
+                        "private": False,
+                        "status": "unknown",
+                        "reason": "milestone_source_unavailable",
+                        "milestones": [],
+                    },
+                )
+                for project in monitor.named.values()
+            ]
+            history = payload["history"]
+            payload = {
+                **payload,
+                "monitor": monitor.catalog(),
+                "repositories": named + [row for row in observed if "monitor_key" not in row],
+                "history": {
+                    **history,
+                    "repositories": monitor.repository_rows(history["repositories"], "milestones"),
+                },
+            }
+        if payload["status"] == "pending":
+            headers = {
+                **milestones_router.snapshot_headers(
+                    None, milestones_router.FRESHNESS_BOUND_SECONDS, unavailable=True,
+                ),
+                "Retry-After": "3",
+            }
+        else:
+            headers = milestones_router.snapshot_headers(
+                payload["age_seconds"],
+                milestones_router.FRESHNESS_BOUND_SECONDS,
+                stale=payload["stale"],
+                unavailable=payload["status"] != "ok",
+            )
+        resp = milestones_router.JSONResponse(payload, headers=headers)
+        out_headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in resp.raw_headers}
+        return resp.status_code, out_headers, bytes(resp.body)
+
+    def _render_cache_only_planning(self, spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
+        """Render ``model-stats:planning*`` strictly from stored caches without scheduling a GitHub refresh."""
+        payload = model_stats_router.stored_planning(
+            self.ctx,
+            cache_only=True,
+            monitor=(spec.query == "view=monitor"),
+        )
+        resp = milestones_router.JSONResponse(payload, headers={"Cache-Control": "no-store"})
+        out_headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in resp.raw_headers}
+        return resp.status_code, out_headers, bytes(resp.body)
+
+    def _spec_github_yielded(self, spec: SnapshotSpec) -> bool:
+        if spec.key.startswith("milestones:") and "milestones" in self._yielded_prep_groups:
+            return True
+        if spec.key.startswith("model-stats:planning") and "planning" in self._yielded_prep_groups:
+            return True
+        return self._github_core_refusal() is not None
+
     async def _execute_spec(self, spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
         if self._job_runner is not None:
             return await self._job_runner(spec)
+        if spec.key.startswith("milestones:") and self._spec_github_yielded(spec):
+            return await asyncio.to_thread(self._render_cache_only_milestones, spec)
+        if spec.key.startswith("model-stats:planning") and self._spec_github_yielded(spec):
+            return await asyncio.to_thread(self._render_cache_only_planning, spec)
         app = self._ensure_app()
         trusted = not spec.key.endswith(":public")
         with github_client.caller_budget_scope(self.github_caller_budget):

@@ -337,14 +337,58 @@ class CallerBudget:
         self._lock = threading.Lock()
         self._charged: deque[float] = deque()
         self._in_flight = 0
+        self._refusals = 0
+        # Most conservative observed shared core (remaining, reset) for active window, updated under lock.
+        self._observed_core: tuple[int, int] | None = None
 
     def effective_core_floor(self) -> int:
         return max(LANDING_RESERVE, self.core_headroom_floor)
+
+    def _has_custom_headroom_floor(self) -> bool:
+        return self.core_headroom_floor > LANDING_RESERVE
+
+    def refusal_count(self) -> int:
+        with self._lock:
+            return self._refusals
+
+    def note_refusal(self) -> None:
+        with self._lock:
+            self._refusals += 1
 
     def _prune_locked(self, now: float) -> None:
         cutoff = now - self.window_seconds
         while self._charged and self._charged[0] <= cutoff:
             self._charged.popleft()
+        if self._observed_core is not None and self._observed_core[1] <= now:
+            self._observed_core = None
+
+    def _merged_core_locked(self, observed_core: tuple[int, int] | None, now: float) -> tuple[int, int] | None:
+        """Merge SQLite's core observation with this process's most conservative active observation."""
+        active_obs = observed_core if observed_core is not None and observed_core[1] > now else None
+        local = self._observed_core if self._observed_core is not None and self._observed_core[1] > now else None
+        if active_obs is None:
+            return local
+        if local is None:
+            return active_obs
+        if active_obs[1] > local[1]:
+            return active_obs
+        if active_obs[1] < local[1]:
+            return local
+        return (min(active_obs[0], local[0]), active_obs[1])
+
+    def _headroom_refusal_locked(self, observed_core: tuple[int, int] | None, now: float) -> tuple[str, int] | None:
+        merged = self._merged_core_locked(observed_core, now)
+        if merged is None:
+            return None
+        remaining, reset = merged
+        floor = self.effective_core_floor()
+        if self._has_custom_headroom_floor():
+            # Preserve at least `floor` remaining AFTER accounting for in-flight requests and this call.
+            if remaining - self._in_flight <= floor:
+                return ("core_below_landing_reserve", reset)
+        elif remaining - self._in_flight < floor:
+            return ("core_below_landing_reserve", reset)
+        return None
 
     def _reset_at_locked(self, now: float) -> int:
         if self._charged:
@@ -367,32 +411,50 @@ class CallerBudget:
             self._prune_locked(now)
             return max(0, self.max_core_calls - len(self._charged) - self._in_flight)
 
-    def peek_refusal(self, now: float) -> tuple[str, int] | None:
-        if self.max_core_calls is None:
-            return None
+    def peek_refusal(self, now: float, *, observed_core: tuple[int, int] | None = None) -> tuple[str, int] | None:
         with self._lock:
             self._prune_locked(now)
-            if len(self._charged) + self._in_flight >= self.max_core_calls:
-                return ("pool_exhausted", self._reset_at_locked(now))
-            return None
+            headroom = self._headroom_refusal_locked(observed_core, now)
+            cap: tuple[str, int] | None = None
+            if self.max_core_calls is not None and len(self._charged) + self._in_flight >= self.max_core_calls:
+                cap = ("pool_exhausted", self._reset_at_locked(now))
+            if headroom is not None and cap is not None:
+                return (headroom[0], max(headroom[1], cap[1]))
+            return headroom if headroom is not None else cap
 
-    def reserve(self, now: float) -> tuple[bool, int | None]:
-        if self.max_core_calls is None:
-            return True, None
+    def reserve(self, now: float, *, observed_core: tuple[int, int] | None = None) -> tuple[bool, tuple[str, int] | None]:
         with self._lock:
             self._prune_locked(now)
-            if len(self._charged) + self._in_flight >= self.max_core_calls:
-                return False, self._reset_at_locked(now)
+            headroom = self._headroom_refusal_locked(observed_core, now)
+            cap: tuple[str, int] | None = None
+            if self.max_core_calls is not None and len(self._charged) + self._in_flight >= self.max_core_calls:
+                cap = ("pool_exhausted", self._reset_at_locked(now))
+            if headroom is not None or cap is not None:
+                self._refusals += 1
+                if headroom is not None and cap is not None:
+                    return False, (headroom[0], max(headroom[1], cap[1]))
+                return False, headroom if headroom is not None else cap
             self._in_flight += 1
             return True, None
 
-    def release(self, now: float, *, charged: bool) -> None:
-        if self.max_core_calls is None:
-            return
+    def release(
+        self,
+        now: float,
+        *,
+        charged: bool,
+        observed_core: tuple[int, int] | None = None,
+        prior_core: tuple[int, int] | None = None,
+    ) -> None:
         with self._lock:
+            self._prune_locked(now)
+            if observed_core is not None and observed_core[1] > now:
+                self._observed_core = self._merged_core_locked(observed_core, now)
+            elif charged:
+                base = self._merged_core_locked(prior_core, now)
+                if base is not None:
+                    self._observed_core = (max(0, base[0] - 1), base[1])
             self._in_flight = max(0, self._in_flight - 1)
-            if charged:
-                self._prune_locked(now)
+            if charged and self.max_core_calls is not None:
                 self._charged.append(now)
 
     def snapshot(self, now: float | None = None) -> dict[str, Any]:
@@ -613,7 +675,7 @@ def _admission(db, scope, pools, call_class, now, *, caller_budget: CallerBudget
         core_floor=core_floor,
     )
     if call_class is None and "core" in pools and caller_budget is not None:
-        caller_refusal = caller_budget.peek_refusal(now)
+        caller_refusal = caller_budget.peek_refusal(now, observed_core=budgets.get("core"))
         if caller_refusal is not None:
             refusal = caller_refusal if refusal is None else (refusal[0], max(refusal[1], caller_refusal[1]))
     if run is not None and run.refusal is not None and call_class is None:
@@ -1930,10 +1992,18 @@ class GitHubClient:
                     parse_graphql_envelope(cached[0])
                 except GitHubGraphQLEnvelopeError:
                     cached = None
-            return cached, _admit(db, self.scope, normalized, now, caller_budget=budget_policy)
+            core_row = None
+            if resource == "core" and budget_policy is not None:
+                row = db.execute(
+                    "SELECT remaining,reset FROM budget WHERE scope=? AND resource='core'",
+                    (self.scope,),
+                ).fetchone()
+                if row is not None and not _observation_reset_ignored("core", row[1], now):
+                    core_row = (row[0], row[1])
+            return cached, _admit(db, self.scope, normalized, now, caller_budget=budget_policy), core_row
 
         try:
-            cached, refusal = self._read(admit)
+            cached, refusal, observed_core = self._read(admit)
         except GitHubUnpreparedRequest as refused:
             return _unprepared(refused.reason)
 
@@ -1951,6 +2021,8 @@ class GitHubClient:
 
         template = github_usage.endpoint_template(method, resource_path)
         if refusal is not None:
+            if budget_policy is not None and resource == "core" and normalized.settled_class() is None:
+                budget_policy.note_refusal()
             answer = deferred(*refusal)
             if normalized.settled_class() != "landing":
                 self._count(
@@ -1959,9 +2031,8 @@ class GitHubClient:
             return answer
         reserved_core_budget = False
         if budget_policy is not None and resource == "core" and normalized.settled_class() is None:
-            admitted, cap_reset = budget_policy.reserve(now)
-            if not admitted:
-                cap_refusal = ("pool_exhausted", cap_reset)
+            admitted, cap_refusal = budget_policy.reserve(now, observed_core=observed_core)
+            if not admitted and cap_refusal is not None:
                 answer = deferred(*cap_refusal)
                 self._count(
                     template, None, pool=resource, outcome="cache_hit" if answer.stale else "refused", limit=cap_refusal
@@ -1974,13 +2045,24 @@ class GitHubClient:
             if old_headers.get("etag"):
                 headers["If-None-Match"] = old_headers["etag"]
         sent_status: int | None = None
+        response_core: tuple[int, int] | None = None
         try:
             response = self._send(method, endpoint, headers, raw, timeout)
             sent_status = response.status
+            resp_headers = {k.lower(): v for k, v in response.headers.items()}
+            resp_pool = resp_headers.get("x-ratelimit-resource", resource)
+            resp_budget = _budget_headers(resp_headers)
+            if resp_pool == "core" and resp_budget is not None and not _observation_reset_ignored("core", resp_budget[1], now):
+                response_core = resp_budget
         finally:
             if reserved_core_budget and budget_policy is not None:
                 # 304 Not Modified does not consume GitHub core quota; 599 never reached GitHub.
-                budget_policy.release(now, charged=(sent_status not in (304, 599)))
+                budget_policy.release(
+                    now,
+                    charged=(sent_status not in (304, 599)),
+                    observed_core=response_core,
+                    prior_core=observed_core,
+                )
         h = {k.lower(): v for k, v in response.headers.items()}
         budget = _budget_headers(h)
         reset = None
@@ -4356,8 +4438,19 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
     request = _normalize_native(args, client.host, pools, stdin=kwargs.get("input"), cwd=_cwd(client))
     now = client.clock()
     budget_policy = client._effective_budget()
+    def admit_native(db):
+        core_row = None
+        if "core" in pools and budget_policy is not None:
+            row = db.execute(
+                "SELECT remaining,reset FROM budget WHERE scope=? AND resource='core'",
+                (client.scope,),
+            ).fetchone()
+            if row is not None and not _observation_reset_ignored("core", row[1], now):
+                core_row = (row[0], row[1])
+        return _admit(db, client.scope, request, now, caller_budget=budget_policy), core_row
+
     try:
-        refusal = client._read(lambda db: _admit(db, client.scope, request, now, caller_budget=budget_policy))
+        refusal, observed_core = client._read(admit_native)
     except GitHubUnpreparedRequest as refused:
         return _result_process(args, _unprepared(refused.reason), {}, kwargs)
     # The pool a count names: the one this command spends, else ``native`` when it may spend more than one.
@@ -4366,14 +4459,15 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
         github_usage.endpoint_template(request.method, request.path) if request.path else github_usage.command_label(args)
     )
     if refusal is not None:
+        if budget_policy is not None and "core" in pools and request.settled_class() is None:
+            budget_policy.note_refusal()
         if request.settled_class() != "landing":
             client._count(template, None, pool=pool, outcome="refused", limit=refusal)
         return _result_process(args, _limited(*refusal), {}, kwargs)
     reserved_core_budget = False
     if budget_policy is not None and "core" in pools and request.settled_class() is None:
-        admitted, cap_reset = budget_policy.reserve(now)
-        if not admitted:
-            cap_refusal = ("pool_exhausted", cap_reset)
+        admitted, cap_refusal = budget_policy.reserve(now, observed_core=observed_core)
+        if not admitted and cap_refusal is not None:
             client._count(template, None, pool=pool, outcome="refused", limit=cap_refusal)
             return _result_process(args, _limited(*cap_refusal), {}, kwargs)
         reserved_core_budget = True
@@ -4404,6 +4498,7 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
         check=False,
     )
     response = None
+    response_core: tuple[int, int] | None = None
     try:
         if executor is None:
             # An added frame is removed again: the ceiling bounds what the caller gets.
@@ -4424,9 +4519,20 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
             else None
         )
         response = framed[0] if framed is not None else None
+        if response is not None:
+            resp_headers = {k.lower(): v for k, v in response.headers.items()}
+            resp_pool = resp_headers.get("x-ratelimit-resource", "core" if "core" in pools else None)
+            resp_budget = _budget_headers(resp_headers)
+            if resp_pool == "core" and resp_budget is not None and not _observation_reset_ignored("core", resp_budget[1], now):
+                response_core = resp_budget
     finally:
         if reserved_core_budget and budget_policy is not None:
-            budget_policy.release(now, charged=(response is None or response.status != 304))
+            budget_policy.release(
+                now,
+                charged=(response is None or response.status != 304),
+                observed_core=response_core,
+                prior_core=observed_core,
+            )
     if injected and framed is not None:
         output = output[framed[1] :]
     counted = request.settled_class() != "landing"

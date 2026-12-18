@@ -988,37 +988,50 @@ def test_concurrent_forbidden_reads_keep_the_http_status(make_cache):
     assert errors == [403, 403]
 
 
-def test_list_open_prs_and_issue_states_short_circuit_on_rate_limit(make_cache, monkeypatch):
-    """Defect class: batch REST detail helpers keep hammering remaining PRs or issues after GitHubRestRateLimited."""
-    calls: list[str] = []
+def test_list_open_prs_and_issue_states_short_circuit_on_rate_limit(monkeypatch):
+    """Defect class (F1): batch REST detail helpers keep calling get_json on remaining PRs or issues after GitHubRestRateLimited."""
+    get_json_calls: list[str] = []
 
-    def transport(path, headers, timeout):
-        calls.append(path)
-        if path.startswith(f"repos/{REPO}/pulls?state=open"):
-            prs = [
-                {"number": idx, "title": f"PR {idx}", "state": "open", "draft": False, "head": {"ref": f"b{idx}", "sha": SHA}}
-                for idx in range(1, 6)
-            ]
-            return 200, {"etag": '"list-v1"'}, json.dumps(prs).encode()
-        return 429, {"retry-after": "120"}, b'{"message": "rate limit"}'
+    class RecordingCache(github_rest.GitHubRestCache):
+        def get_json(self, path: str, *, timeout: float) -> github_rest.RestResult:
+            get_json_calls.append(path)
+            if path.startswith(f"repos/{REPO}/pulls?state=open"):
+                prs = [
+                    {
+                        "number": idx,
+                        "title": f"PR {idx}",
+                        "state": "open",
+                        "draft": False,
+                        "head": {"ref": f"b{idx}", "sha": SHA},
+                    }
+                    for idx in range(1, 6)
+                ]
+                return github_rest.RestResult(
+                    status=200,
+                    body=prs,
+                    etag='"list-v1"',
+                    link_next=None,
+                    not_modified=False,
+                )
+            raise github_rest.GitHubRestRateLimited(1120, "pool_exhausted")
 
-    # Force sequential execution so short-circuit behavior is deterministic.
+    # Force sequential execution so short-circuit behavior is deterministic at the get_json boundary.
     monkeypatch.setattr(github_rest, "_DETAIL_WORKERS", 1)
-    cache = make_cache(transport, clock=lambda: 1000.0)
+    cache = RecordingCache()
     rows = github_rest.list_open_prs(REPO, limit=10, timeout=10.0, cache=cache)
     assert len(rows) == 5
     assert all(row["detailReadComplete"] is False for row in rows)
-    # Only the list call + PR #1's detail call (which tripped 429) should have been attempted.
-    assert calls == [
+    # Only the list call + PR #1's detail call should reach get_json; PRs #2..#5 must short-circuit before get_json.
+    assert get_json_calls == [
         f"repos/{REPO}/pulls?state=open&per_page=100&sort=created&direction=desc",
         f"repos/{REPO}/pulls/1",
     ]
 
-    calls.clear()
+    get_json_calls.clear()
     states = github_rest.issue_states(REPO, [10, 11, 12, 13], timeout=10.0, cache=cache)
     assert states == {}
-    # Cached retry_after hold refuses locally on issue 10 and short-circuits 11..13 without hitting transport.
-    assert calls == []
+    # Only issue #10 should reach get_json; issues #11..#13 must short-circuit before get_json.
+    assert get_json_calls == [f"repos/{REPO}/issues/10"]
 
 
 def test_rest_cache_with_caller_budget_reuses_304_without_charging(make_cache):

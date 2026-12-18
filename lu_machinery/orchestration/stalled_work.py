@@ -857,6 +857,30 @@ def route(report: dict[str, Any], *, cycle: int, service: AuthorityService) -> l
     return messages
 
 
+def _run_held_turn_leases_only(args, *, now: datetime) -> dict[str, Any]:
+    """Check and optionally route Monitor held dispatch-turn leases without making GitHub calls."""
+    candidates, errors = load_records(args.tasks_dir, now)
+    rows: list[dict[str, Any]] = []
+    try:
+        streams = _fetch_remote_streams()
+    except RemoteUnreachableError as exc:
+        errors.append(f"monitor: turn lease state unavailable ({exc.reason_code})")
+    except (RemoteSupervisorError, RuntimeError, OSError, ValueError) as exc:
+        errors.append(f"monitor: turn lease state unavailable ({type(exc).__name__})")
+    else:
+        rows.extend(_held_turn_lease_rows(candidates, streams, now=now, errors=errors))
+    rows.sort(key=lambda row: (row["lane"], row["task_id"], row["kind"]))
+    report: dict[str, Any] = {
+        "skipped": "github_rate_limited",
+        "rows": rows,
+        "errors": errors,
+    }
+    if args.route and rows:
+        with AuthorityService(root=None) as service:
+            report["messages"] = route(report, cycle=int(now.timestamp()) // args.cadence_seconds, service=service)
+    return report
+
+
 def run(args, *, now: datetime) -> dict[str, Any]:
     repos = load_fleet_repos()
     primary = state_root()
@@ -1051,6 +1075,13 @@ def tick(args, *, now: datetime) -> dict[str, Any]:
         backoff_until = last.get("github_backoff_until")
         if backoff_until is not None:
             if int(now.timestamp()) < backoff_until:
+                # Skip all GitHub probes during cooldown, but keep Monitor held-lease detection and routing active.
+                if getattr(args, "tasks_dir", None) is not None:
+                    lease_report = _run_held_turn_leases_only(args, now=now)
+                    lease_report["backoff_until"] = backoff_until
+                    if lease_report["errors"]:
+                        args.journal_lines = [f"stalled-work: error: {_one_line(err)}" for err in lease_report["errors"]]
+                    return lease_report
                 return {"skipped": "github_rate_limited", "backoff_until": backoff_until}
             last.pop("github_backoff_until", None)
         try:
