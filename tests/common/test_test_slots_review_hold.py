@@ -1024,3 +1024,39 @@ def test_review_drain_outlives_ticket_and_memory_authority(tmp_path, pool, monke
     assert adm.probe_test_slots().locked == 0
     with test_slots.acquire(2, kind="review", wait_s=0):
         assert test_slots.status()["slots_in_use"] == 2
+
+
+@pytest.mark.parametrize("via", ["env", "flag"])
+def test_a_sandboxed_run_cannot_claim_release_priority(pool: Path, via: str) -> None:
+    """Defect class: a real user-namespaced sandbox self-promotes to release priority even with LEARN_UKRAINIAN_DISPATCH_TASK_ID unset."""
+    sandbox = _bwrap_at_default(pool)
+    if sandbox is None:
+        pytest.skip("no unprivileged user-namespace sandbox (bwrap) on this host")
+    base = {key: value for key, value in _child_env().items() if key not in (*_POOL_SELECTORS, test_slots.TASK_ENV)}
+    extra_args = ["--priority", "release"] if via == "flag" else []
+    extra_env = {test_slots.PRIORITY_ENV: "release"} if via == "env" else {}
+    result = subprocess.run(
+        [
+            *sandbox,
+            sys.executable,
+            "-m",
+            "lu_machinery.common.test_slots",
+            "run",
+            "--slots",
+            "1",
+            *extra_args,
+            "--",
+            sys.executable,
+            "-c",
+            "print('ran with release priority')",
+        ],
+        cwd=REPO_ROOT,
+        env={**base, test_slots.WAIT_ENV: "1", **extra_env},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == test_slots.EXIT_REFUSED, result.stdout + result.stderr
+    assert "ran with release priority" not in result.stdout
+    assert "test_slots_priority_refused" in result.stderr

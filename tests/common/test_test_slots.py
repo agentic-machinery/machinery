@@ -36,6 +36,7 @@ HOLDER = textwrap.dedent(
     from lu_machinery.common import test_slots
 
     requested, out, release, ending = int(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
+    priority = sys.argv[5] if len(sys.argv) > 5 else "normal"
     queued = Path(str(out) + ".queued")
 
 
@@ -44,7 +45,7 @@ HOLDER = textwrap.dedent(
             queued.write_text(line + "\\n")
 
 
-    hold = test_slots.acquire(requested, kind="launcher", progress=progress)
+    hold = test_slots.acquire(requested, kind="launcher", progress=progress, priority=priority)
     out.write_text(f"{hold.count} {time.monotonic()}\\n")
     while not release.exists():
         time.sleep(0.02)
@@ -80,6 +81,7 @@ def pool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.delenv(test_slots.WAIT_ENV, raising=False)
     monkeypatch.delenv(test_slots.HOLDER_ENV, raising=False)
     monkeypatch.delenv(test_slots.TASK_ENV, raising=False)
+    monkeypatch.delenv(test_slots.PRIORITY_ENV, raising=False)
     return path
 
 
@@ -93,24 +95,39 @@ def _child_env(**extra: str) -> dict[str, str]:
     return env
 
 
-def _proof_bootstrap(elapsed_ns: int = 0) -> str:
+def _proof_bootstrap(elapsed_ns: int = 0, *, host_cgroup: bool = False) -> str:
     """Give child governors the same synthetic system directory as the test process."""
     from lu_machinery.common import admission_memory
 
     clock = (f"import time; from time import monotonic_ns; time.monotonic_ns = lambda: monotonic_ns() + {elapsed_ns}; "
              if elapsed_ns else "")
+    cgroup = (
+        "test_slots._proc_cgroup_path = lambda pid='self': '/user.slice/session-test.scope'; "
+        if host_cgroup
+        else ""
+    )
     return (
         "from pathlib import Path; from lu_machinery.common import test_slots; "
         f"test_slots._memory['generation'].__globals__['DRAIN_PROOF'] = Path({str(admission_memory.DRAIN_PROOF)!r}); "
         + clock
+        + cgroup
     )
 
 
 def _start(tmp_path: Path, name: str, requested: int, *, ending: str = "release",
-           elapsed_ns: int = 0, **env: str) -> Child:
+           elapsed_ns: int = 0, priority: str = "normal", host_cgroup: bool = False, **env: str) -> Child:
     out, release = tmp_path / f"{name}.out", tmp_path / f"{name}.release"
     process = subprocess.Popen(
-        [sys.executable, "-c", _proof_bootstrap(elapsed_ns) + HOLDER, str(requested), str(out), str(release), ending],
+        [
+            sys.executable,
+            "-c",
+            _proof_bootstrap(elapsed_ns, host_cgroup=host_cgroup) + HOLDER,
+            str(requested),
+            str(out),
+            str(release),
+            ending,
+            priority,
+        ],
         cwd=REPO_ROOT,
         env=_child_env(**env),
         text=True,
@@ -319,6 +336,7 @@ def test_ci_runs_unchanged_unless_explicitly_enabled(ci: str | None, setting: st
         (test_slots.WAIT_ENV, "nan"),
         (test_slots.WAIT_ENV, "soon"),
         (test_slots.DIR_ENV, "relative/pool"),
+        (test_slots.PRIORITY_ENV, "urgent"),
     ],
 )
 def test_invalid_configuration_is_refused(name: str, value: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -524,13 +542,16 @@ def test_status_reports_holders_by_task_and_the_queue_without_paths(
     assert report["schema"] == "test-slots.status.v1"
     assert (report["enabled"], report["pool_exists"], report["pool_size"]) == (True, True, 2)
     assert (report["slots_in_use"], report["slots_free"], report["queue_depth"]) == (1, 1, 1)
+    assert report["release_queue_depth"] == 0
     assert report["location"] == "override" and report["error"] is None
     [holder] = report["holders"]
-    assert set(holder) == {"task_id", "kind", "pid", "requested", "slots", "held_s", "waited_s"}
-    assert (holder["task_id"], holder["kind"], holder["slots"], holder["pid"]) == ("impl-42", "pytest", 1, os.getpid())
+    assert set(holder) == {"task_id", "kind", "priority", "pid", "requested", "slots", "held_s", "waited_s"}
+    assert (holder["task_id"], holder["kind"], holder["priority"], holder["slots"], holder["pid"]) == (
+        "impl-42", "pytest", "normal", 1, os.getpid()
+    )
     [entry] = report["queue"]
-    assert set(entry) == {"position", "task_id", "kind", "pid", "requested", "waiting_s"}
-    assert (entry["position"], entry["task_id"], entry["requested"]) == (1, "unknown", 2)
+    assert set(entry) == {"position", "task_id", "kind", "priority", "pid", "requested", "waiting_s"}
+    assert (entry["position"], entry["task_id"], entry["priority"], entry["requested"]) == (1, "unknown", "normal", 2)
     assert report["longest_wait_s"] == entry["waiting_s"] >= 0
     text = json.dumps(report)
     assert str(pool) not in text and str(tmp_path) not in text and "/" not in text
@@ -1512,5 +1533,402 @@ def test_cgroup_namespace_root_uses_validated_worker_cgroup_env_and_launcher_exp
     monkeypatch.setattr(test_slots, "_own_cgroup_dir", lambda **_kw: worker_cg)
     _, settings = test_slots.prepare_launcher_pool(os.environ)
     assert settings[test_slots.WORKER_CGROUP_ENV] == str(worker_cg)
+
+
+# ---- release-cut queue priority (#2915) -----------------------------------------------------------------------
+
+
+def _use_host_cgroup_if_worker(monkeypatch: pytest.MonkeyPatch) -> bool:
+    """When pytest itself runs inside a host worker cgroup, simulate a host driver cgroup for positive release tests."""
+    if not test_slots._in_worker_cgroup(os.environ):
+        return False
+    monkeypatch.setattr(test_slots, "_proc_cgroup_path", lambda _pid="self": "/user.slice/session-test.scope")
+    return True
+
+
+def test_release_priority_waits_ahead_of_normal_waiters_without_preempting_holder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: a queued release cut starves behind earlier normal waiters or preempts an active holder."""
+    synthetic_cg = _use_host_cgroup_if_worker(monkeypatch)
+    busy = test_slots.acquire(2, kind="pytest")
+    normal_1 = normal_2 = release_1 = None
+    try:
+        normal_1 = _start(tmp_path, "normal1", 2, host_cgroup=synthetic_cg)
+        assert "queue position 1/1" in wait_for_line(normal_1.queued)
+        normal_2 = _start(tmp_path, "normal2", 2, host_cgroup=synthetic_cg)
+        assert "queue position 2/2" in wait_for_line(normal_2.queued)
+        release_1 = _start(tmp_path, "release1", 2, priority="release", host_cgroup=synthetic_cg)
+        release_line = wait_for_line(release_1.queued)
+        assert "priority release; queue position 1/3" in release_line
+        # Active holder is never preempted while release_1 waits at position 1.
+        assert not release_1.out.exists()
+        assert not normal_1.out.exists()
+        assert not normal_2.out.exists()
+        report = test_slots.status()
+        assert report["slots_in_use"] == 2
+        assert report["release_queue_depth"] == 1
+        assert [(e["position"], e["priority"], e["requested"]) for e in report["queue"]] == [
+            (1, "release", 2),
+            (2, "normal", 2),
+            (3, "normal", 2),
+        ]
+        # Release active holder -> release_1 acquires FIRST, then normal_1, then normal_2 (FCFS among normals).
+        busy.release()
+        rel_count, rel_at = wait_for_line(release_1.out).split()
+        assert rel_count == "2"
+        assert not normal_1.out.exists() and not normal_2.out.exists()
+        assert test_slots.status()["holders"][0]["priority"] == "release"
+        release_1.finish()
+        n1_count, n1_at = wait_for_line(normal_1.out).split()
+        assert n1_count == "2" and float(n1_at) >= float(rel_at)
+        assert not normal_2.out.exists()
+        normal_1.finish()
+        n2_count, n2_at = wait_for_line(normal_2.out).split()
+        assert n2_count == "2" and float(n2_at) >= float(n1_at)
+    finally:
+        busy.release()
+        for child in (release_1, normal_1, normal_2):
+            if child is not None:
+                child.finish()
+
+
+def test_multiple_release_waiters_stay_fcfs_and_small_normal_cannot_bypass_large_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: multiple release waiters lose FCFS ordering or a small normal waiter bypasses a larger release waiter."""
+    synthetic_cg = _use_host_cgroup_if_worker(monkeypatch)
+    busy = test_slots.acquire(1, kind="pytest")  # 1 of 2 slots free!
+    release_big = release_second = normal_small = None
+    try:
+        release_big = _start(tmp_path, "rel-big", 2, priority="release", host_cgroup=synthetic_cg)
+        assert "priority release; queue position 1/1" in wait_for_line(release_big.queued)
+        release_second = _start(tmp_path, "rel-second", 1, priority="release", host_cgroup=synthetic_cg)
+        assert "priority release; queue position 2/2" in wait_for_line(release_second.queued)
+        normal_small = _start(tmp_path, "norm-small", 1, priority="normal", host_cgroup=synthetic_cg)
+        assert "queue position 3/3" in wait_for_line(normal_small.queued)
+        report = test_slots.status()
+        assert report["release_queue_depth"] == 2
+        assert [(e["position"], e["priority"], e["requested"]) for e in report["queue"]] == [
+            (1, "release", 2),
+            (2, "release", 1),
+            (3, "normal", 1),
+        ]
+        # 1 slot is free, yet neither release_second nor normal_small may bypass release_big.
+        assert not release_big.out.exists()
+        assert not release_second.out.exists()
+        assert not normal_small.out.exists()
+        busy.release()
+        big_count, big_at = wait_for_line(release_big.out).split()
+        assert big_count == "2"
+        assert not release_second.out.exists() and not normal_small.out.exists()
+        release_big.finish()
+        sec_count, sec_at = wait_for_line(release_second.out).split()
+        assert sec_count == "1" and float(sec_at) >= float(big_at)
+        release_second.finish()
+        norm_count, norm_at = wait_for_line(normal_small.out).split()
+        assert norm_count == "1" and float(norm_at) >= float(sec_at)
+    finally:
+        busy.release()
+        for child in (release_big, release_second, normal_small):
+            if child is not None:
+                child.finish()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "dispatch_task_env",
+        "user_namespaced",
+        "worker_cgroup_slice",
+        "worker_cgroup_hand",
+        "worker_cgroup_unreadable",
+        "worker_cgroup_env_hint",
+        "review_kind",
+    ],
+)
+def test_untrusted_callers_cannot_claim_release_priority_via_env_cli_or_api(
+    tmp_path: Path, pool: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    """Defect class: an untrusted dispatched worker, sandboxed process, worker cgroup or review hold self-promotes to release priority."""
+    monkeypatch.setattr(test_slots, "_host_binding_present", lambda *_a, **_kw: False)
+    if case != "user_namespaced":
+        monkeypatch.setattr(test_slots, "user_namespaced", lambda: False)
+    if case not in {"worker_cgroup_slice", "worker_cgroup_hand", "worker_cgroup_unreadable"}:
+        monkeypatch.setattr(test_slots, "_proc_cgroup_path", lambda _pid="self": "/user.slice/session-test.scope")
+
+    kind = "launcher"
+    if case == "dispatch_task_env":
+        monkeypatch.setenv(test_slots.TASK_ENV, "impl-untrusted-99")
+    elif case == "user_namespaced":
+        monkeypatch.setattr(test_slots, "user_namespaced", lambda: True)
+    elif case == "worker_cgroup_slice":
+        monkeypatch.setattr(
+            test_slots,
+            "_proc_cgroup_path",
+            lambda _pid="self": "/user.slice/user-1000.slice/user@1000.service/lu.slice/lu-dispatch.slice/lu-worker-x.scope",
+        )
+    elif case == "worker_cgroup_hand":
+        monkeypatch.setattr(
+            test_slots,
+            "_proc_cgroup_path",
+            lambda _pid="self": "/user.slice/user-1000.slice/user@1000.service/app.slice/lu-hand-rdeadbeef-1.service",
+        )
+    elif case == "worker_cgroup_unreadable":
+        monkeypatch.setattr(test_slots, "_proc_cgroup_path", lambda _pid="self": None)
+    elif case == "worker_cgroup_env_hint":
+        monkeypatch.setenv(
+            test_slots.WORKER_CGROUP_ENV,
+            "/sys/fs/cgroup/user.slice/user-1000.slice/lu.slice/lu-dispatch.slice/lu-worker-x.scope",
+        )
+    elif case == "review_kind":
+        kind = "review"
+
+    with pytest.raises(test_slots.SlotError) as api_refused:
+        test_slots.acquire(1, kind=kind, priority="release", wait_s=0.1)
+    assert api_refused.value.reason == "priority_refused"
+
+    monkeypatch.setenv(test_slots.PRIORITY_ENV, "release")
+    with pytest.raises(test_slots.SlotError) as env_refused:
+        test_slots.acquire(1, kind=kind, wait_s=0.1)
+    assert env_refused.value.reason == "priority_refused"
+
+    if case != "review_kind":
+        ran = tmp_path / "should-not-run"
+        code = test_slots.main(
+            [
+                "run",
+                "--priority",
+                "release",
+                "--",
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(ran)!r}).write_text('ran')",
+            ]
+        )
+        captured = capsys.readouterr()
+        assert code == test_slots.EXIT_REFUSED == 75
+        assert not ran.exists()
+        assert "test_slots_priority_refused" in captured.err
+        verdict = json.loads(next(line for line in captured.err.splitlines() if line.startswith('{"test_slots"')))
+        assert verdict == {"test_slots": {"outcome": "refused", "reason": "priority_refused"}}
+    assert test_slots.status()["queue"] == []
+
+
+@pytest.mark.parametrize(
+    "forgery",
+    [
+        "missing_ticket_fd",
+        "wrong_pid_root",
+        "wrong_fd",
+        "review_kind",
+        "worker_cgroup_pid",
+        "worker_task_env_pid",
+    ],
+)
+def test_forged_release_queue_metadata_is_downgraded_fail_closed(
+    tmp_path: Path, pool: Path, monkeypatch: pytest.MonkeyPatch, forgery: str
+) -> None:
+    """Defect class: a rogue process forging priority='release' in a queue ticket jumps ahead of real waiters or DoSes the pool."""
+    synthetic_cg = _use_host_cgroup_if_worker(monkeypatch)
+    busy = test_slots.acquire(2, kind="pytest")
+    forged_fd: int | None = None
+    forged_path: Path | None = None
+    forger_proc: subprocess.Popen[str] | None = None
+    real_release: Child | None = None
+    try:
+        queue_dir = pool / "queue"
+        forged_path = queue_dir / "00000000000000000001-forged.ticket"
+        if forgery == "worker_task_env_pid":
+            # A real dispatched worker process holding a real flock on a forged release ticket with its own pid & fd.
+            ready = tmp_path / "forger.ready"
+            forger_script = textwrap.dedent(
+                """\
+                import fcntl, json, os, sys, time
+                from pathlib import Path
+                path, ready = Path(sys.argv[1]), Path(sys.argv[2])
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                rec = {"kind": "launcher", "priority": "release", "task_id": "unknown", "pid": os.getpid(),
+                       "ticket_fd": fd, "requested": 1, "queued_at": time.time(), "userns": ""}
+                os.write(fd, json.dumps(rec).encode("utf-8"))
+                ready.write_text("ready\\n")
+                time.sleep(60)
+                """
+            )
+            forger_proc = subprocess.Popen(
+                [sys.executable, "-c", forger_script, str(forged_path), str(ready)],
+                cwd=REPO_ROOT,
+                env=_child_env(**{test_slots.TASK_ENV: "impl-forger-7"}),
+                text=True,
+            )
+            wait_for_line(ready, stop_if=lambda: forger_proc.poll() is not None)
+        else:
+            forged_fd = os.open(forged_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            fcntl.flock(forged_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            record: dict[str, object] = {
+                "kind": "review" if forgery == "review_kind" else "launcher",
+                "priority": "release",
+                "task_id": "unknown",
+                "pid": 1 if forgery == "wrong_pid_root" else os.getpid(),
+                "requested": 1,
+                "queued_at": time.time(),
+                "userns": test_slots._user_namespace(),
+            }
+            if forgery != "missing_ticket_fd":
+                record["ticket_fd"] = forged_fd + 100 if forgery == "wrong_fd" else forged_fd
+            os.write(forged_fd, json.dumps(record).encode("utf-8"))
+            if forgery == "worker_cgroup_pid":
+                real_cgroup = test_slots._proc_cgroup_path
+                monkeypatch.setattr(
+                    test_slots,
+                    "_proc_cgroup_path",
+                    lambda pid="self": (
+                        "/user.slice/lu.slice/lu-dispatch.slice/lu-worker-forger.scope"
+                        if pid == os.getpid()
+                        else real_cgroup(pid)
+                    ),
+                )
+
+        # Status never errors and downgrades the forged ticket to normal priority.
+        report = test_slots.status()
+        assert report["error"] is None
+        assert report["release_queue_depth"] == 0
+        assert len(report["queue"]) == 1
+        assert report["queue"][0]["priority"] == "normal"
+
+        # A real verified release waiter STILL jumps ahead of the forged 00000000000000000001 ticket.
+        real_release = _start(tmp_path, "real-rel", 2, priority="release", host_cgroup=synthetic_cg)
+        queued_line = wait_for_line(real_release.queued)
+        if forgery == "worker_cgroup_pid":
+            assert "priority release; queue position" in queued_line
+        else:
+            assert "priority release; queue position 1/2" in queued_line
+        report_with_real = test_slots.status()
+        assert report_with_real["release_queue_depth"] == 1
+        assert [(e["position"], e["priority"]) for e in report_with_real["queue"]] == [
+            (1, "release"),
+            (2, "normal"),
+        ]
+        if forgery != "worker_cgroup_pid":
+            # Even while the forged 00000000000000000001 ticket stays locked, real_release acquires the freed slots.
+            busy.release()
+            assert wait_for_line(real_release.out).split()[0] == "2"
+    finally:
+        if forger_proc is not None:
+            forger_proc.kill()
+            forger_proc.wait(timeout=30)
+        if forged_fd is not None:
+            os.close(forged_fd)
+        if forged_path is not None:
+            with contextlib.suppress(OSError):
+                forged_path.unlink()
+        busy.release()
+        if real_release is not None:
+            real_release.finish()
+
+
+def test_release_priority_launcher_strips_priority_env_and_works_with_host_binding_isolation(
+    tmp_path: Path, pool: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: test_slots run --priority release fails after entering host-binding isolation or leaks LU_TEST_SLOTS_PRIORITY to children."""
+    _use_host_cgroup_if_worker(monkeypatch)
+    monkeypatch.setattr(test_slots, "user_namespaced", lambda: False)
+    binding_dir = tmp_path / "etc-machinery"
+    binding_dir.mkdir(mode=0o755)
+    binding_path = binding_dir / "host.v1.json"
+    binding_path.write_text('{"schema": "machinery.host.v1"}\n', encoding="utf-8")
+    default_scratch = tmp_path / "default-scratch"
+
+    captured: list[tuple[list[str], dict[str, str], str]] = []
+    real_exec_held = test_slots._exec_held
+
+    def fake_join(_path: Path, *, pool_mounts: tuple[str, ...] = ()) -> None:
+        # Simulate _enter_isolated_namespace putting the process into a user namespace with bound default pool.
+        monkeypatch.setattr(test_slots, "user_namespaced", lambda: True)
+        monkeypatch.setattr(test_slots, "launcher_bound", lambda p: p == test_slots._default_pool())
+
+    def fake_exec(cmd: list[str], env: dict[str, str], **_kw: object) -> int:
+        captured.append((list(cmd), dict(env), "exec"))
+        return 0
+
+    held_priorities: list[str] = []
+
+    def tracking_exec_held(cmd: list[str], env: dict[str, str], hold: test_slots.Hold, auto_cap: int | None) -> int:
+        held_priorities.append(hold.priority)
+        try:
+            return real_exec_held(cmd, env, hold, auto_cap)
+        finally:
+            hold.release()
+
+    monkeypatch.setattr(test_slots, "DEFAULT_HOST_CONTEXT_PATH", binding_path)
+    monkeypatch.setattr(test_slots, "DEFAULT_SCRATCH_ROOT", default_scratch)
+    monkeypatch.setattr(test_slots, "_join_isolated_namespace", fake_join)
+    monkeypatch.setattr(test_slots, "_exec", fake_exec)
+    monkeypatch.setattr(test_slots, "_exec_held", tracking_exec_held)
+    monkeypatch.setenv(test_slots.PRIORITY_ENV, "release")
+
+    rc = test_slots.main(["run", "--slots", "1", "--priority", "release", "--", sys.executable, "-c", "pass"])
+    assert rc == 0
+    assert held_priorities == [test_slots.PRIORITY_RELEASE]
+    cmd, child_env, _ = captured.pop()
+    assert cmd == [sys.executable, "-c", "pass"]
+    assert test_slots.PRIORITY_ENV not in child_env
+
+    # prepare_launcher_pool neutralizes an ambient LU_TEST_SLOTS_PRIORITY=release to normal, and omits it when unset.
+    monkeypatch.setattr(test_slots, "user_namespaced", lambda: False)
+    _, settings_with_env = test_slots.prepare_launcher_pool(os.environ)
+    assert settings_with_env[test_slots.PRIORITY_ENV] == test_slots.PRIORITY_NORMAL
+    monkeypatch.delenv(test_slots.PRIORITY_ENV, raising=False)
+    _, settings_without_env = test_slots.prepare_launcher_pool(os.environ)
+    assert test_slots.PRIORITY_ENV not in settings_without_env
+
+
+def test_cross_userns_and_private_pid_ns_verify_or_yield_release_priority_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: cross-userns observers either falsely downgrade a real release cut on PermissionError or accept a forged non-holder PID."""
+    ticket = tmp_path / "00000000000000000002-rel.ticket"
+    fd = os.open(ticket, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        record: dict[str, object] = {
+            "kind": "launcher",
+            "priority": "release",
+            "task_id": "unknown",
+            "pid": os.getpid(),
+            "ticket_fd": fd,
+            "userns": "user:[9999999999]",
+        }
+        # Cross-userns observer in host PID namespace: PermissionError on fdinfo/environ falls back to /proc/locks.
+        monkeypatch.setattr(test_slots, "user_namespaced", lambda: True)
+        monkeypatch.setattr(test_slots, "_in_private_pid_namespace", lambda: False)
+        monkeypatch.setattr(test_slots, "_proc_cgroup_path", lambda _pid="self": "/user.slice/lu-driver.slice/cto.scope")
+        real_open = open
+
+        def deny_proc(file: object, *args: object, **kwargs: object):
+            if str(file).startswith(f"/proc/{os.getpid()}/"):
+                raise PermissionError(errno.EACCES, "cross-userns denied")
+            return real_open(file, *args, **kwargs)  # type: ignore[call-overload]
+
+        monkeypatch.setattr("builtins.open", deny_proc)
+        # Own process really holds FLOCK WRITE on ticket in /proc/locks -> verified as release.
+        assert test_slots._effective_ticket_priority(ticket, record) == test_slots.PRIORITY_RELEASE
+        # Forged PID that does NOT hold FLOCK WRITE in /proc/locks -> downgraded fail-closed to normal.
+        monkeypatch.setattr(test_slots, "_proc_locks_holds_write", lambda _pid, _path: False)
+        assert test_slots._effective_ticket_priority(ticket, record) == test_slots.PRIORITY_NORMAL
+        # Host observer (not user_namespaced) never tolerates PermissionError -> downgraded fail-closed to normal.
+        monkeypatch.setattr(test_slots, "user_namespaced", lambda: False)
+        assert test_slots._effective_ticket_priority(ticket, record) == test_slots.PRIORITY_NORMAL
+
+        # Private PID namespace observer (e.g. write_boundary --unshare-pid): rejects same-sandbox tickets, yields to external host tickets.
+        monkeypatch.setattr(test_slots, "user_namespaced", lambda: True)
+        monkeypatch.setattr(test_slots, "_in_private_pid_namespace", lambda: True)
+        monkeypatch.setattr(test_slots, "_user_namespace", lambda: "user:[1111111111]")
+        assert test_slots._effective_ticket_priority(ticket, record) == test_slots.PRIORITY_RELEASE
+        assert test_slots._effective_ticket_priority(ticket, {**record, "userns": "user:[1111111111]"}) == test_slots.PRIORITY_NORMAL
+        assert test_slots._effective_ticket_priority(ticket, {**record, "userns": ""}) == test_slots.PRIORITY_NORMAL
+    finally:
+        os.close(fd)
 
 
