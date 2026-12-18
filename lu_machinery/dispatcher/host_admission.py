@@ -988,9 +988,10 @@ def _capacity_lock(placed: bool):
                     if acquired:
                         yield pool
                         return
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise legacy.AdmissionLockTimeout("test slot capacity lock busy")
-                time.sleep(0.05)
+                time.sleep(min(test_slots.POLL_S, remaining))
         except test_slots.SlotError as exc:
             raise legacy.AdmissionLockTimeout("test slot capacity lock unavailable") from exc
 

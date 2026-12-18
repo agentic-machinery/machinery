@@ -4101,6 +4101,13 @@ def test_cold_writer_and_extra_slots_cannot_both_spend_last_room(tmp_path, probe
         assert admission_memory.read(slot_pool.pool_dir(), 8).workers == int(0.6 * _GIB)
     initial = evaluate("workspace-write")
     assert initial.admitted
+    with slot_pool._pool_mutex(slot_pool.pool_dir()) as owned, monkeypatch.context() as busy:
+        assert owned
+        busy.setattr(adm, "DEFAULT_LOCK_TIMEOUT_S", 0.001)
+        with (pytest.raises(host_admission.Refused, match="test slot capacity lock busy"),
+              reserve("contended", "workspace-write", initial)):
+            pytest.fail("busy capacity lock allowed a writer")
+        assert not (tasks / "contended.json").exists()
     with slot_pool.acquire(2, kind="pytest", wait_s=0, task_id="ordinary"):
         if writer_first:
             real_write = store._write
