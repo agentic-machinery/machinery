@@ -59,6 +59,7 @@ from lu_machinery.common.repo_root import (
     PRODUCT_ROOT_ENV,
     product_tree_path,
 )
+from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
 
 # The post-release PR's title. A range holding only these PRs is unchanged.
 BUMP_TITLE = "chore(release): record {released} and start {next}"
@@ -76,13 +77,8 @@ SLOT_WAIT_MAX_ATTEMPTS = 3
 SLOT_WAIT_BACKOFF_BASE_S = 15.0
 SLOT_WAIT_BACKOFF_CAP_S = 60.0
 _EXEC_TIMEOUT_GRACE_S = 60
+_EXEC_SENTINEL_MAX_BYTES = 1024
 _SLOT_QUEUE_OUTPUT_LIMIT = 4096
-_SLOT_NON_RETRYABLE_REASONS = frozenset({
-    "invalid_configuration",
-    "pool_override_refused",
-    "session_unverified",
-    "namespace_unavailable",
-})
 _SLOT_ENV_PASSTHROUGH = (
     test_slots.ENABLE_ENV,
     test_slots.COUNT_ENV,
@@ -294,14 +290,79 @@ def _slot_backoff_delay(attempt: int, *, base_s: float, cap_s: float) -> float:
     return float(min(cap_s, base_s * (2 ** max(0, attempt - 1))))
 
 
-def _read_exec_sentinel(path: Path) -> dict[str, object] | None:
-    if not path.is_file():
+def _read_and_unlink_exec_sentinel(work_dir: Path, sentinel_name: str) -> dict[str, bool] | None:
+    """Safely read and remove a bounded timeout marker under ``work_dir`` without following links."""
+    try:
+        dir_fd = os.open(work_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    raw: bytes | None = None
+    try:
+        fd: int | None = None
+        try:
+            fd = safe_open_below(dir_fd, sentinel_name, os.O_RDONLY)
+        except (FileNotFoundError, UnsafeEntryError, OSError):
+            fd = None
+        if fd is not None:
+            try:
+                chunks: list[bytes] = []
+                total = 0
+                exceeded = False
+                while True:
+                    chunk = os.read(fd, _EXEC_SENTINEL_MAX_BYTES + 1 - total)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > _EXEC_SENTINEL_MAX_BYTES:
+                        exceeded = True
+                        break
+                    chunks.append(chunk)
+                raw = None if exceeded else b"".join(chunks)
+            except OSError:
+                raw = None
+            finally:
+                os.close(fd)
+        with suppress(OSError):
+            os.unlink(sentinel_name, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    if raw is None:
         return None
     try:
-        parsed = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=8)
-    except (OSError, ValueError):
+        parsed = json_depth.loads(raw.decode("utf-8"), max_depth=4)
+    except (UnicodeDecodeError, ValueError):
         return None
-    return parsed if isinstance(parsed, dict) else None
+    if not isinstance(parsed, dict):
+        return None
+    started = parsed.get("started")
+    timed_out = parsed.get("timed_out")
+    if type(started) is not bool or type(timed_out) is not bool:
+        return None
+    return {"started": started, "timed_out": timed_out}
+
+
+def _resolve_slot_wait_timeout(
+    env: Mapping[str, str],
+    *,
+    explicit: float | None,
+    cut_override: float | None,
+    host_env: Mapping[str, str] | None = None,
+) -> float:
+    """Resolve per-attempt slot-wait budget: explicit arg > Cut override > env > host env > default."""
+    for candidate in (explicit, cut_override):
+        if candidate is not None:
+            wait_s = float(candidate)
+            if not math.isfinite(wait_s) or wait_s < 0:
+                raise CutError(f"{test_slots.WAIT_ENV} must be a non-negative number of seconds")
+            return wait_s
+    ambient = os.environ if host_env is None else host_env
+    for source in (env, ambient):
+        if test_slots.WAIT_ENV in source and source[test_slots.WAIT_ENV].strip():
+            try:
+                return test_slots.wait_timeout(source)
+            except test_slots.SlotError as exc:
+                raise CutError(f"{test_slots.WAIT_ENV} invalid: {exc.detail}") from None
+    return SLOT_WAIT_ATTEMPT_TIMEOUT_S
 
 
 def _build_slot_deferred_result(
@@ -2210,7 +2271,7 @@ class Cut:
     runtime_python: Path | None = None
     review_outcomes: dict[str, ReleasePrReviewOutcome | str] = field(default_factory=dict)
     product_test_exec_timeout_s: float = PRODUCT_TESTS_EXEC_TIMEOUT_S
-    slot_wait_timeout_s: float = SLOT_WAIT_ATTEMPT_TIMEOUT_S
+    slot_wait_timeout_s: float | None = None
     slot_wait_max_attempts: int = SLOT_WAIT_MAX_ATTEMPTS
     slot_wait_backoff_base_s: float = SLOT_WAIT_BACKOFF_BASE_S
     slot_wait_backoff_cap_s: float = SLOT_WAIT_BACKOFF_CAP_S
@@ -2231,6 +2292,9 @@ class Cut:
         with (self.work / "cut.log").open("a", encoding="utf-8") as handle:
             handle.write(line if line.endswith("\n") else line + "\n")
 
+    def _sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
     def _record_slot_deferred(self, deferred: SlotDeferredResult) -> None:
         self.deferred_result = deferred
         self._append_cut_log("release-cut slot-deferred: " + json.dumps(deferred.to_dict(), sort_keys=True))
@@ -2241,18 +2305,18 @@ class Cut:
     ) -> subprocess.CompletedProcess[str]:
         command = [str(part) for part in argv]
         child_env = dict(env) if env is not None else self.env()
-        input_text = stdin.decode() if stdin is not None else None
         with (self.work / "cut.log").open("a", encoding="utf-8") as handle:
             handle.write(f"$ {shlex.join(command)}\n")
             # An argv list built in this module from fixed verbs and checked values; no shell runs.
             if kill_group:
+                # Capture raw bytes and decode with replacement so a timeout mid-UTF-8 character never drops output.
                 with subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-                    command, cwd=cwd or self.work, env=child_env, text=True, start_new_session=True,
-                    stdin=subprocess.PIPE if input_text is not None else None,
+                    command, cwd=cwd or self.work, env=child_env, start_new_session=True,
+                    stdin=subprocess.PIPE if stdin is not None else None,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 ) as child:
                     try:
-                        stdout, stderr = child.communicate(input=input_text, timeout=timeout)
+                        raw_out, raw_err = child.communicate(input=stdin, timeout=timeout)
                     except subprocess.TimeoutExpired as exc:
                         # The unreaped leader holds the process group ID, even if npm has already exited.
                         if child.returncode is None:
@@ -2261,9 +2325,12 @@ class Cut:
                         fallback_out = _decode_output(exc.stdout)
                         fallback_err = _decode_output(exc.stderr)
                         try:
-                            drained_out, drained_err = child.communicate(timeout=5)
+                            drained_raw_out, drained_raw_err = child.communicate(timeout=5)
                         except (subprocess.TimeoutExpired, OSError):
                             drained_out, drained_err = "", ""
+                        else:
+                            drained_out = _decode_output(drained_raw_out)
+                            drained_err = _decode_output(drained_raw_err)
                         stdout_text = drained_out or fallback_out
                         stderr_text = drained_err or fallback_err
                         handle.write(stdout_text + stderr_text + f"(timed out after {timeout:g}s)\n")
@@ -2278,9 +2345,10 @@ class Cut:
                         raise
                     # This constructor stores the captured output and exit status.
                     result = subprocess.CompletedProcess(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-                        command, child.returncode, stdout, stderr,
+                        command, child.returncode, _decode_output(raw_out), _decode_output(raw_err),
                     )
             else:
+                input_text = stdin.decode() if stdin is not None else None
                 try:
                     result = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                         command, cwd=cwd or self.work, env=child_env, input=input_text,
@@ -3301,12 +3369,7 @@ class Cut:
                             timeout=timeout, check=False, kill_group=True)
 
         slot_count, slot_python = slots
-        if slot_wait_timeout is not None:
-            wait_s = float(slot_wait_timeout)
-        elif test_slots.WAIT_ENV in env:
-            wait_s = test_slots.wait_timeout(env)
-        else:
-            wait_s = float(self.slot_wait_timeout_s)
+        wait_s = _resolve_slot_wait_timeout(env, explicit=slot_wait_timeout, cut_override=self.slot_wait_timeout_s)
         max_attempts = max(1, int(self.slot_wait_max_attempts))
         slot_env = {**env, "TMPDIR": "/tmp"}
         for key in _SLOT_ENV_PASSTHROUGH:
@@ -3329,7 +3392,8 @@ class Cut:
         queue_chunks: list[str] = []
 
         for attempt in range(1, max_attempts + 1):
-            sentinel = self.work / f".exec-timeout-{secrets.token_hex(6)}.json"
+            sentinel_name = f".exec-timeout-{secrets.token_hex(6)}.json"
+            sentinel = self.work / sentinel_name
             timed_argv: list[str | Path] = [
                 slot_python, "-I", "-c", _RUN_TIMED_COMMAND, f"{exec_timeout_s:g}", sentinel, *argv,
             ]
@@ -3342,8 +3406,7 @@ class Cut:
                 captured = (_decode_output(exc.stdout) + _decode_output(exc.stderr)).strip()
                 if captured:
                     queue_chunks.append(captured)
-                state = _read_exec_sentinel(sentinel)
-                sentinel.unlink(missing_ok=True)
+                state = _read_and_unlink_exec_sentinel(self.work, sentinel_name)
                 if state is None:
                     deferred = _build_slot_deferred_result(
                         step=self.step,
@@ -3363,8 +3426,7 @@ class Cut:
                     ) from exc
                 raise
 
-            state = _read_exec_sentinel(sentinel)
-            sentinel.unlink(missing_ok=True)
+            state = _read_and_unlink_exec_sentinel(self.work, sentinel_name)
             if state is not None and state.get("timed_out") is True:
                 # Exception constructor only; reports post-acquisition execution timeout without spawning a process.
                 raise subprocess.TimeoutExpired(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
@@ -3378,12 +3440,13 @@ class Cut:
                 captured = (result.stdout + result.stderr).strip()
                 if captured:
                     queue_chunks.append(captured)
-                if refusal_reason in _SLOT_NON_RETRYABLE_REASONS:
-                    raise CutError(f"{self.step}: test_slots refused ({refusal_reason}); see cut.log")
-                reason = refusal_reason or "wait_timeout"
+                # Only a typed wait_timeout refusal is retryable queue contention; pool/config errors fail fast.
+                if refusal_reason != "wait_timeout":
+                    label = refusal_reason or "unreadable_refusal"
+                    raise CutError(f"{self.step}: test_slots refused ({label}); see cut.log")
                 deferred = _build_slot_deferred_result(
                     step=self.step,
-                    reason=reason,
+                    reason="wait_timeout",
                     attempts=attempt,
                     slot_wait_timeout_s=wait_s,
                     total_waited_s=round(time.monotonic() - wait_started, 3),
@@ -3396,7 +3459,7 @@ class Cut:
                     )
                     self.say(
                         f"{self.step}: slot acquisition deferred on attempt {attempt}/{max_attempts} "
-                        f"({reason}; blocking holder(s): {deferred.holder_summary()}); retrying in {delay:g}s"
+                        f"(wait_timeout; blocking holder(s): {deferred.holder_summary()}); retrying in {delay:g}s"
                     )
                     self._append_cut_log(
                         "release-cut slot-wait retry: "
@@ -3406,12 +3469,12 @@ class Cut:
                         )
                     )
                     if delay > 0:
-                        time.sleep(delay)
+                        self._sleep(delay)
                     continue
                 self._record_slot_deferred(deferred)
                 raise CutDeferredError(
                     f"{self.step} deferred after {attempt}/{max_attempts} slot-wait attempt(s) "
-                    f"({deferred.total_waited_s:g}s waited, {reason}); "
+                    f"({deferred.total_waited_s:g}s waited, wait_timeout); "
                     f"blocking holder(s): {deferred.holder_summary()}; see cut.log",
                     deferred=deferred,
                 )
