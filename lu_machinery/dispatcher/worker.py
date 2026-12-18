@@ -3420,6 +3420,17 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
         return
     text = parsed.text
     if code != 0 or parsed.error:
+        if (spec.agent == "agy" and record.get("require_review_verdict") is True
+                and (rejection := getattr(parsed, "schema_rejection", None))):
+            if placed_oom_kill > 0:
+                _apply_oom_attribution(
+                    record, "failed", "review_structured_reply_invalid",
+                    oom_kill_delta=placed_oom_kill, cap_bytes=placed_cap_bytes, peak_bytes=placed_peak_bytes,
+                    provider_failed=False,
+                )
+            record["schema_rejection_detail"] = rejection
+            run.fail("review_structured_reply_invalid")
+            return
         if placed_oom_kill > 0:
             oom_status, oom_error = _apply_oom_attribution(
                 record, "crashed" if code < 0 else "failed", failure(parsed.error or "provider exited unsuccessfully"),
@@ -3427,11 +3438,6 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
                 provider_failed=True,
             )
             run.abandon(oom_status, oom_error)
-            return
-        if (spec.agent == "agy" and record.get("require_review_verdict") is True
-                and (rejection := getattr(parsed, "schema_rejection", None))):
-            record["schema_rejection_detail"] = rejection
-            run.fail("review_structured_reply_invalid")
             return
         if code >= 0 and not parsed.incomplete and parsed.provider_terminal_error_code is not None:
             record["provider_terminal_error_code"] = parsed.provider_terminal_error_code
@@ -4194,7 +4200,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
         # gates as success. Read-only failures cannot be rescued by merged delivery. A run that ended
         # with its work still open (a child task or background command) did not finish, so merged work
         # is not its result (#12156).
-        provider_failed = status in {"failed", "crashed", "no_deliverable"}
+        provider_failed = status in {"failed", "crashed", "no_deliverable"} and schema_rejection is None
         record["provider_terminal_failure"] = status == "failed" and not parsed.incomplete
         if status != "done":
             error = parsed.error or (

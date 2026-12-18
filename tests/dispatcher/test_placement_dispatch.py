@@ -1765,9 +1765,9 @@ def test_agy_placement_rejects_changed_or_misaddressed_inputs(world, tmp_path, a
     assert not world.hands.provider_execs
 
 
-@pytest.mark.parametrize("case", ["wrong-account", "wrong-inputs", "wrong-model", "schema", "valid"])
+@pytest.mark.parametrize("case", ["wrong-account", "wrong-inputs", "wrong-model", "schema", "schema-oom", "valid"])
 def test_agy_placement_requires_matching_receipt_model_and_structured_result(world, account_b, case):
-    """Defect class: the peer reply bypasses AGY account, input, model or structured review checks."""
+    """Defect class: the peer reply bypasses AGY account, input, model or structured review checks (or OOM relabels a schema rejection)."""
     def launch(h, n):
         run = world.hands.runs[h]
         receipt = {"schema": 1, "task_id": TASK, "mode": "read-only", "status": "ran", "canary": {"passed": True},
@@ -1775,12 +1775,20 @@ def test_agy_placement_requires_matching_receipt_model_and_structured_result(wor
                    "agy_account": "a" if case == "wrong-account" else "b", "inputs": [{}] if case == "wrong-inputs" else []}
         model = "claude-opus-5-5-high" if case == "wrong-model" else "gemini-4-neon-high"
         payload = {"schema_version": "code-review-findings.v1"}
-        if case != "schema":
+        if case not in {"schema", "schema-oom"}:
             payload.update(overall={"correctness": "correct", "confidence": 0.9, "explanation": "Approved.",
                                     "review_complete": True}, findings=[])
         result = {"status": "SUCCESS", "response": "ignore this text", "structured_output": payload}
         stream = json.dumps({"event": "init", "model": model}) + "\n" + json.dumps({"event": "result", "result": result})
-        return placement.FakeProvider({"stdout": stream.encode(), "stderr": b"", "receipt": json.dumps(receipt).encode()})
+        memory = (
+            {"oom_kill": 1, "memory_peak_bytes": 7_500_000_000, "memory_max_bytes": 8 * 1024**3}
+            if case == "schema-oom"
+            else None
+        )
+        return placement.FakeProvider(
+            {"stdout": stream.encode(), "stderr": b"", "receipt": json.dumps(receipt).encode()},
+            memory=memory,
+        )
 
     world.hands.provider = launch
     world.enable(("agy:read-only",))
@@ -1800,6 +1808,10 @@ def test_agy_placement_requires_matching_receipt_model_and_structured_result(wor
             assert record["error"] == "review_structured_reply_invalid"
             expected = "agy_model_identity_unverified" if case == "wrong-model" else "does not match schema"
             assert expected in record["schema_rejection_detail"]
+            if case == "schema-oom":
+                assert "kill_reason" not in record
+                assert record["worker_memory_oom"]["oom_kill_count"] == 1
+                assert record["worker_memory_warning"].startswith("worker_memory_cap_oom:")
 
 
 def test_agy_peer_refuses_unavailable_login_and_does_not_substitute_the_default(account_b, tmp_path):
