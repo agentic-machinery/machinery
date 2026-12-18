@@ -1029,6 +1029,7 @@ def test_review_drain_outlives_ticket_and_memory_authority(tmp_path, pool, monke
 @pytest.mark.parametrize("via", ["env", "flag"])
 def test_a_sandboxed_run_cannot_claim_release_priority(pool: Path, via: str) -> None:
     """Defect class: a real user-namespaced sandbox self-promotes to release priority even with LEARN_UKRAINIAN_DISPATCH_TASK_ID unset."""
+    test_slots._open_pool(os.environ)
     sandbox = _bwrap_at_default(pool)
     if sandbox is None:
         pytest.skip("no unprivileged user-namespace sandbox (bwrap) on this host")
