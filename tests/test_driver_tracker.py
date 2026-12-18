@@ -600,6 +600,10 @@ def test_owner_wait_link_accepts_safe_urls_and_rejects_unsafe_schemes():
         "label": "/machinery#alerts",
         "url": "/machinery#alerts",
     }
+    assert tracker.owner_wait_link("/files/reports/My%20Report.html") == {
+        "label": "/files/reports/My%20Report.html",
+        "url": "/files/reports/My%20Report.html",
+    }
     assert tracker.owner_wait_link("PR #2939=https://github.com/agentic-machinery/machinery/pull/2939") == {
         "label": "PR #2939",
         "url": "https://github.com/agentic-machinery/machinery/pull/2939",
@@ -656,6 +660,9 @@ def test_owner_wait_link_accepts_safe_urls_and_rejects_unsafe_schemes():
         "Inspect the Monitor dashboard layout",
         "Open https://example.test/brief and decide",
         "Check /projects before next release",
+        "Look at the homepage before launch",
+        "Approve GH-2976",
+        "Approve pull 2976",
     ],
 )
 def test_owner_wait_add_refuses_page_reference_without_link(monkeypatch, capsys, summary):
@@ -763,6 +770,8 @@ def test_owner_wait_links_persist_update_and_fallback_on_unmigrated_schema(monke
                 return FakeCursor()
             if "SELECT kind, status, links FROM driver_state.item WHERE id=%s FOR UPDATE" in q:
                 return FakeCursor(self.items.get(params[0]))
+            if "SELECT links FROM driver_state.item WHERE id=%s" in q:
+                return FakeCursor(self.items.get(params[0]))
             if q.startswith("UPDATE driver_state.item SET links=%s"):
                 row = self.items[params[1]]
                 row["links"] = list(params[0].obj)
@@ -819,9 +828,26 @@ def test_owner_wait_links_persist_update_and_fallback_on_unmigrated_schema(monke
     replaced = json.loads(capsys.readouterr().out)
     assert replaced["links"] == [{"label": "Brief", "url": "https://example.test/brief"}]
 
-    # Closed ask cannot have links updated.
+    # F2: Retrying owner-wait add with an existing alias and new --link merges links instead of discarding them.
+    assert tracker.main([
+        "owner-wait", "add", "--lane", "machinery", "--alias", "ask-pr", "--subject", "machinery#2939/pr",
+        "--summary", "Review PR #2939 before deploy", "--link", "Report=/files/reports/My%20Report.html",
+    ]) == 0
+    assert capsys.readouterr().out == "C-0001\n"
+    assert tracker.main(["owner-wait", "list", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["items"][0]["links"] == [
+        {"label": "Brief", "url": "https://example.test/brief"},
+        {"label": "Report", "url": "/files/reports/My%20Report.html"},
+    ]
+
+    # Closed ask cannot have new links attached via owner-wait link or alias retry.
     conn.items["C-0001"]["status"] = "done"
     assert tracker.main(["owner-wait", "link", "C-0001", "--link", "/projects"]) == 2
+    assert "closed owner wait" in capsys.readouterr().err
+    assert tracker.main([
+        "owner-wait", "add", "--lane", "machinery", "--alias", "ask-pr", "--subject", "machinery#2939/pr",
+        "--summary", "Review PR #2939 before deploy", "--link", "/projects",
+    ]) == 2
     assert "closed owner wait" in capsys.readouterr().err
 
     # Unmigrated DB under restricted role: list still works with [], non-link add works, --link gives typed error.
@@ -885,12 +911,21 @@ def test_owner_wait_links_persist_and_update_in_postgres(tracker_db, capsys):
         "owner-wait", "add", "--lane", "cto", "--alias", "ask-existing", "--subject", "rollout-check",
         "--summary", "Approve the rollout plan",
     ).out.strip()
+    # F2: retrying owner-wait add on an existing alias with --link attaches the link.
+    retried_id = run(
+        "owner-wait", "add", "--lane", "cto", "--alias", "ask-existing", "--subject", "rollout-check",
+        "--summary", "Approve the rollout plan", "--link", "Report=/files/reports/My%20Report.html",
+    ).out.strip()
+    assert retried_id == plain_id
     attached = json.loads(
         run("owner-wait", "link", plain_id, "--link", "Private page=https://example.test/private-page").out
     )
     assert attached == {
         "id": plain_id,
-        "links": [{"label": "Private page", "url": "https://example.test/private-page"}],
+        "links": [
+            {"label": "Report", "url": "/files/reports/My%20Report.html"},
+            {"label": "Private page", "url": "https://example.test/private-page"},
+        ],
     }
     replaced = json.loads(
         run("owner-wait", "link", plain_id, "--replace", "--link", "Updated=/journal?since=24h").out

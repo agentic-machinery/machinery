@@ -658,7 +658,10 @@ def _validate_owner_wait_link_url(value: Any) -> str | None:
         if parsed.scheme or parsed.netloc or not parsed.path.startswith("/"):
             return None
         decoded_path = unquote(parsed.path)
-        if "\\" in decoded_path or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in decoded_path):
+        if "\\" in decoded_path or any(
+            ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) in _LINK_DISALLOWED_UNICODE_CATS
+            for ch in decoded_path
+        ):
             return None
         if any(seg in {".", ".."} for seg in parsed.path.split("/")) or any(
             seg in {".", ".."} for seg in decoded_path.split("/")

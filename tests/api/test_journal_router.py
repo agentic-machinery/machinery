@@ -1130,6 +1130,7 @@ def test_owner_waits_api_exposes_validated_links_and_redacts_hidden_or_unsafe(
                 links=[
                     {"label": "PR #2939", "url": "https://github.com/fixture/machinery/pull/2939"},
                     {"label": "Projects", "url": "/projects"},
+                    {"label": "Report", "url": "/files/reports/My%20Report.html"},
                     {"label": "Hidden leak", "url": "https://github.com/fixture/public/pull/9"},
                 ],
             ),
@@ -1154,6 +1155,7 @@ def test_owner_waits_api_exposes_validated_links_and_redacts_hidden_or_unsafe(
     assert default_resp.json()["items"][0]["links"] == [
         {"label": "PR #2939", "url": "https://github.com/fixture/machinery/pull/2939"},
         {"label": "Projects", "url": "/projects"},
+        {"label": "Report", "url": "/files/reports/My%20Report.html"},
         {"label": "Hidden leak", "url": "https://github.com/fixture/public/pull/9"},
     ]
     assert monitor_resp.status_code == 200
@@ -1162,6 +1164,7 @@ def test_owner_waits_api_exposes_validated_links_and_redacts_hidden_or_unsafe(
     assert mon_items[0]["links"] == [
         {"label": "PR #2939", "url": "https://github.com/fixture/machinery/pull/2939"},
         {"label": "Projects", "url": "/projects"},
+        {"label": "Report", "url": "/files/reports/My%20Report.html"},
     ]
     assert mon_items[1]["lane"] == "Withheld"
     assert mon_items[1]["links"] == []
@@ -1194,11 +1197,17 @@ def test_owner_waits_api_exposes_validated_links_and_redacts_hidden_or_unsafe(
 
 
 def test_owner_waits_dashboard_renders_clickable_links_via_dom_without_xss() -> None:
-    """Defect class: XSS injection through owner-wait links/labels or missing clickable DOM nodes and rel attributes."""
+    """Defect class: XSS injection through owner-wait links/labels, missing clickable DOM nodes/rel attributes, or one bad link hiding all asks."""
+    import re
+
     dashboards = Path(journal_router.__file__).with_name("dashboards")
     css = (dashboards / "machinery.css").read_text(encoding="utf-8")
     assert ".owner-wait-link" in css
-    assert "min-height: 44px" in css
+    # F4: Assert 44 px phone touch target specifically on .owner-wait-link inside the <=640px media block.
+    assert re.search(
+        r"@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*?\.owner-wait-link\s*\{[^}]*min-height:\s*44px",
+        css,
+    )
 
     node_code = (
         "const assert = require('node:assert/strict');\n"
@@ -1303,24 +1312,52 @@ const item = {
   links: [
     {label: 'PR <b>#2939</b>', url: 'https://github.com/agentic-machinery/machinery/pull/2939'},
     {label: 'Projects page', url: '/projects'},
+    {label: 'My Report', url: '/files/reports/My%20Report.html'},
   ],
   resolved_at: null,
 };
+const otherItem = {
+  id: 'C-2940',
+  lane: 'cto',
+  what: 'Choose the release date',
+  since: '2026-12-18T11:35:00Z',
+  blocks: {items: [], public: [], private_count: 0},
+  links: [],
+  resolved_at: null,
+};
 
-// Reject unsafe schemes in ownerWaitReading and safeOwnerWaitHref.
+// F1: Encoded spaces in Monitor-relative paths must be accepted across browser validation.
+assert.deepEqual(M.safeOwnerWaitHref('/files/reports/My%20Report.html'), {
+  href: '/files/reports/My%20Report.html', external: false,
+});
+
+// Reject unsafe schemes in safeOwnerWaitHref; an individual unrenderable link must NOT invalidate unrelated asks.
 for (const bad of ['javascript:alert(1)', 'data:text/html,<h1>x</h1>', '//evil.test/x', '/home/ops/x', '/../etc/passwd']) {
   assert.equal(M.safeOwnerWaitHref(bad), null, `must reject ${bad}`);
-  const badReading = {
+  const mixedReading = {
     data: {
       response_schema_version: 'owner_waits.v1', availability: 'available',
-      as_of: '2026-12-18T11:59:50Z', total: 1,
-      items: [{...item, links: [{label: 'Bad', url: bad}]}],
+      as_of: '2026-12-18T11:59:50Z', total: 2,
+      items: [{...item, links: [{label: 'Bad', url: bad}, {label: 'Projects', url: '/projects'}]}, otherItem],
     },
     state: 'fresh', receivedAt: now, ageHeader: '0', boundHeader: '60',
     dateHeader: new Date(now).toUTCString(),
   };
-  assert.equal(M.ownerWaitReading(badReading).state, 'invalid');
+  const parsedMixed = M.ownerWaitReading(mixedReading);
+  assert.equal(parsedMixed.state, undefined);
+  assert.equal(parsedMixed.items.length, 2);
 }
+
+// Structurally non-array links field still marks the reading invalid.
+assert.equal(M.ownerWaitReading({
+  data: {
+    response_schema_version: 'owner_waits.v1', availability: 'available',
+    as_of: '2026-12-18T11:59:50Z', total: 1,
+    items: [{...item, links: 'not-an-array'}],
+  },
+  state: 'fresh', receivedAt: now, ageHeader: '0', boundHeader: '60',
+  dateHeader: new Date(now).toUTCString(),
+}).state, 'invalid');
 
 // Direct DOM builder drops unsafe URLs even if passed directly.
 const hostileNodes = M.buildOwnerWaitNodes({
@@ -1348,14 +1385,15 @@ try {
   M.updateOwnerWaitsFromBrief({
     data: {
       response_schema_version: 'owner_waits.v1', availability: 'available',
-      as_of: '2026-12-18T11:59:50Z', total: 1, items: [item],
+      as_of: '2026-12-18T11:59:50Z', total: 2,
+      items: [{...item, links: [...item.links, {label: 'Dropped', url: 'javascript:alert(1)'}]}, otherItem],
     },
     state: 'fresh', receivedAt: now, ageHeader: '0', boundHeader: '60',
     dateHeader: new Date(now).toUTCString(),
   });
 
   const leadLinks = lead.querySelectorAll('a.owner-wait-link');
-  assert.equal(leadLinks.length, 2);
+  assert.equal(leadLinks.length, 3);
   assert.equal(leadLinks[0].getAttribute('href'), 'https://github.com/agentic-machinery/machinery/pull/2939');
   assert.equal(leadLinks[0].getAttribute('rel'), 'noopener noreferrer');
   assert.equal(leadLinks[0].getAttribute('target'), '_blank');
@@ -1363,11 +1401,14 @@ try {
   assert.equal(leadLinks[1].getAttribute('href'), '/projects');
   assert.equal(leadLinks[1].getAttribute('rel'), null);
   assert.equal(leadLinks[1].getAttribute('target'), null);
+  assert.equal(leadLinks[2].getAttribute('href'), '/files/reports/My%20Report.html');
 
   const listLinks = listEl.querySelectorAll('a.owner-wait-link');
-  assert.equal(listLinks.length, 2);
+  assert.equal(listLinks.length, 3);
   assert.equal(listLinks[0].getAttribute('href'), 'https://github.com/agentic-machinery/machinery/pull/2939');
   assert.equal(listLinks[1].getAttribute('href'), '/projects');
+  assert.equal(listLinks[2].getAttribute('href'), '/files/reports/My%20Report.html');
+  assert.match(listEl.textContent, /Choose the release date/);
 
   // HTML string fallback also escapes hostile labels and includes rel="noopener noreferrer".
   const html = M.renderOwnerWait({

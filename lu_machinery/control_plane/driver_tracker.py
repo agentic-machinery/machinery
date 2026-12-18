@@ -73,7 +73,7 @@ _PAGE_REF_URL_RE = re.compile(
     re.IGNORECASE,
 )
 _PAGE_REF_KEYWORD_RE = re.compile(
-    r"\b(?:web\s*pages?|pages?|web\s*sites?|sites?|dashboards?|pull\s+requests?|prs?|issues?"
+    r"\b(?:web\s*pages?|home\s*pages?|pages?|web\s*sites?|sites?|dashboards?|pull\s+requests?|pull\s+#?[1-9][0-9]*|prs?|gh-[1-9][0-9]*|issues?"
     r"|docs?|documents?|documentation|runbooks?|wiki|readmes?|urls?|links?)\b"
     r"|\b[a-z0-9][a-z0-9._-]*#[1-9][0-9]*\b"
     r"|(?:^|[\s(])#[1-9][0-9]*\b",
@@ -750,7 +750,10 @@ def _is_safe_monitor_relative_path(url: str) -> bool:
     if parsed.scheme or parsed.netloc or not parsed.path.startswith("/"):
         return False
     decoded_path = unquote(parsed.path)
-    if "\\" in decoded_path or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in decoded_path):
+    if "\\" in decoded_path or any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) in _LINK_DISALLOWED_UNICODE_CATS
+        for ch in decoded_path
+    ):
         return False
     if any(seg in {".", ".."} for seg in parsed.path.split("/")) or any(
         seg in {".", ".."} for seg in decoded_path.split("/")
@@ -922,14 +925,29 @@ def owner_wait_add(conn: psycopg.Connection[DictRow], args: argparse.Namespace) 
     # This low-volume write path checks both the global retry alias and the open subject.
     conn.execute("SELECT pg_advisory_xact_lock(hashtext('driver_state.owner_wait'), 0)")
     existing = conn.execute(
-        "SELECT id, kind, source_ref FROM driver_state.item WHERE id=%s OR alias=%s", (args.alias, args.alias)
+        "SELECT id, kind, source_ref, status FROM driver_state.item WHERE id=%s OR alias=%s",
+        (args.alias, args.alias),
     ).fetchone()
     if existing is not None:
         if existing["kind"] != "owner_wait":
             raise ValueError(f"alias already exists: {args.alias}")
         if existing["source_ref"] not in {None, args.subject}:
             raise ValueError("this owner-wait alias belongs to a different subject")
-        return cast(str, existing["id"])
+        existing_id = cast(str, existing["id"])
+        if links:
+            if existing["status"] in {"done", "dropped"}:
+                if _item_has_links_column(conn):
+                    stored_row = conn.execute(
+                        "SELECT links FROM driver_state.item WHERE id=%s", (existing_id,)
+                    ).fetchone()
+                    stored_urls = {entry["url"] for entry in _normalize_stored_links((stored_row or {}).get("links"))}
+                    if any(link["url"] not in stored_urls for link in links):
+                        raise ValueError("cannot attach links to a closed owner wait")
+                else:
+                    raise ValueError("cannot attach links to a closed owner wait")
+            else:
+                owner_wait_update_links(conn, existing_id, links, replace=False)
+        return existing_id
     duplicate = conn.execute(
         "SELECT id FROM driver_state.item WHERE kind='owner_wait' AND source_ref=%s "
         "AND status NOT IN ('done','dropped') ORDER BY created_utc, id LIMIT 1",

@@ -120,6 +120,7 @@
   const GITHUB_ISSUE_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}\/issues\/[1-9][0-9]{0,9}$/;
   const OWNER_WAIT_LINK_HOST_FS_RE = /^\/(?:home|users|volumes|private|opt|srv|tmp|var|etc|proc|root)(?:\/|$)/i;
   const OWNER_WAIT_LINK_UNSAFE_CHARS_RE = /[\s\x00-\x1f\x7f\\\u202a-\u202e\u2066-\u2069\u200e\u200f\u2028\u2029]/;
+  const OWNER_WAIT_LINK_DECODED_UNSAFE_RE = /[\x00-\x1f\x7f\\\u202a-\u202e\u2066-\u2069\u200e\u200f\u2028\u2029]/;
 
   function safeOwnerWaitHref(value) {
     if (typeof value !== "string" || !value || value !== value.trim() || value.length > 2048) return null;
@@ -129,7 +130,7 @@
       const pathOnly = value.split(/[?#]/, 1)[0];
       let decoded = pathOnly;
       try { decoded = decodeURIComponent(pathOnly); } catch { return null; }
-      if (decoded.includes("\\") || OWNER_WAIT_LINK_UNSAFE_CHARS_RE.test(decoded)) return null;
+      if (decoded.includes("\\") || OWNER_WAIT_LINK_DECODED_UNSAFE_RE.test(decoded)) return null;
       if (pathOnly.split("/").some(seg => seg === "." || seg === "..")) return null;
       if (decoded.split("/").some(seg => seg === "." || seg === "..")) return null;
       if (OWNER_WAIT_LINK_HOST_FS_RE.test(decoded)) return null;
@@ -209,12 +210,7 @@
       || !Array.isArray(data.items) || data.total !== data.items.length
       || data.items.some(item => {
         const since = ownerWaitInstant(item?.since);
-        const linksBad = item?.links !== undefined && (
-          !Array.isArray(item.links)
-          || item.links.some(link => !link || typeof link !== "object"
-            || typeof link.label !== "string" || !link.label.trim()
-            || safeOwnerWaitHref(link.url) === null)
-        );
+        const linksBad = item?.links !== undefined && !Array.isArray(item.links);
         return since === null || since > asOf || item.resolved_at !== null || linksBad
           || typeof item.what !== "string" || !item.what.trim() || typeof item.lane !== "string" || !item.lane.trim();
       })) return {state: "invalid"};
