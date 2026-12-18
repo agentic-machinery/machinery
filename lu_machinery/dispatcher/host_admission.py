@@ -996,6 +996,53 @@ def _capacity_lock(placed: bool):
             raise legacy.AdmissionLockTimeout("test slot capacity lock unavailable") from exc
 
 
+@contextlib.contextmanager
+def test_slot_transition():
+    """Release operator only. Keep both gates closed through attestation and first debit.
+
+    The release must independently verify every entry point and quiesce callers
+    outside dispatch. Neither an empty pool nor the canary hold proves that.
+    """
+    from lu_machinery.orchestration.release_pause import inspect_active_pauses
+
+    with _capacity_lock(placed=False) as pool:
+        if pool is None or not test_slots.enabled():
+            raise RuntimeError("shared test pool required")
+        size = test_slots.pool_size()
+        directory = legacy.pool_headroom.default_pool_cgroup()
+        tasks = tasks_dir()
+
+        def verify_drain():
+            pauses = inspect_active_pauses(tasks)
+            if (len(pauses) != 1
+                    or any(state.get("status") in legacy.ACTIVE_STATUSES and not legacy.is_placed(state)
+                           for state in legacy.strict_task_inventory_in(tasks, include_archive=False))
+                    or test_slots.locked_slots(pool, size)
+                    or test_slots._scan(pool / "holders", reap=False)
+                    or test_slots._scan(pool / "queue", reap=False)):
+                raise RuntimeError("test slot transition needs a paused, drained host")
+            return pauses[0]["pause_id"], admission_memory.admission_id(tasks / legacy.LOCK_FILE_NAME)
+
+        pause_id, lock_id = verify_drain()
+        with admission_memory.authority(pool, publish=True) as fd:
+            os.ftruncate(fd, 0)
+        challenge = b" ".join((admission_memory.drain_challenge(pool, directory, size), lock_id,
+                               uuid.uuid4().hex.encode("ascii"))) + b"\n"
+        yield challenge
+        if verify_drain() != (pause_id, lock_id):
+            raise RuntimeError("test slot transition lost its admission fence")
+        sampled_ns = time.monotonic_ns()
+        limits, _ = legacy.measured_class_reserves(legacy.load_thresholds(), tasks, now=datetime.now(UTC), transition=True)
+        memory = legacy.probe_pool(0).memory
+        if memory is None or limits.test_slot_mem_gib <= 0:
+            raise RuntimeError("test slot transition needs live memory counters")
+        admission_memory.publish(
+            pool, directory, sampled_ns=sampled_ns, size=size, charge=math.ceil(limits.test_slot_mem_gib * 1024**3),
+            workers=0, ceiling=memory.limit if memory.limit is not None else admission_memory.UNLIMITED,
+            headroom=int(limits.write_admission_headroom_gib * 1024**3), expected=challenge,
+        )
+
+
 def _publish_capacity(pool: Path, decision: legacy.AdmissionDecision, sampled_ns: int, *, incoming: bool = True) -> None:
     """Pre-debit the incoming cold reserve before its hold becomes visible.
 
@@ -1004,14 +1051,17 @@ def _publish_capacity(pool: Path, decision: legacy.AdmissionDecision, sampled_ns
     """
     memory = decision.pool.memory if decision.pool else None
     limits = decision.thresholds
-    # A host without an established debit retains the legacy disabled or
-    # skipped pool path. Neither case publishes permission for extra claims.
-    if (memory is None or not test_slots.enabled(os.environ)) and not admission_memory.published(pool):
+    directory = legacy.pool_headroom.default_pool_cgroup()
+    size = test_slots.pool_size()
+    if admission_memory.current(pool, directory, size, admission_lock=tasks_dir() / legacy.LOCK_FILE_NAME) is None:
+        if decision.slot_charge:
+            raise legacy.AdmissionLockTimeout("test slot transition changed during admission")
+        admission_memory.withdraw(pool)
         return
     if not decision.pool or memory is None or not limits or decision.slot_charge <= 0:
         raise legacy.AdmissionLockTimeout("shared test memory authority unavailable")
     admission_memory.publish(
-        pool, legacy.pool_headroom.default_pool_cgroup(), sampled_ns=sampled_ns, size=test_slots.pool_size(),
+        pool, directory, sampled_ns=sampled_ns, size=size,
         charge=decision.slot_charge, workers=decision.worker_budget + (decision.pool.reserve_bytes if incoming else 0),
         ceiling=memory.limit if memory.limit is not None else admission_memory.UNLIMITED,
         headroom=int(limits.write_admission_headroom_gib * 1024**3),

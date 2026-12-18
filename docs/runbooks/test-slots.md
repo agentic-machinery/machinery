@@ -55,12 +55,21 @@ Code: `lu_machinery/common/test_slots.py`. Status: `.venv/bin/python -m lu_machi
 
 ## Shared memory admission
 
-On the shared memory slice the first two slots are already reserved. A larger
+Before activation, dispatch retains the 0.1.136 reservation. It charges the
+whole pool less measured bursts, capped by the reserve warm writers gave up.
+Only positive slot peaks enter that price. A new governor permits at most two
+resident slots, even if an earlier numeric debit remains. Older governors
+can still take the entire pool. Local admission and settlement invalidate
+obsolete debits in place after a code, boot or slice change and resume legacy
+accounting. A different admission lock or slot count must leave a published
+debit untouched and refuse the launch. Standalone pools
+without the slice or a reservation file retain their CPU-only behavior.
+
+After activation on the shared memory slice the first two slots are already reserved. A larger
 request or another concurrent test may need more memory, even with CPUs free.
 Only the FIFO head tries for it. It keeps its position until both resources fit,
 it cancels, or the existing wait limit expires. The managed pool accepts at most
-eight slots. Standalone pools without the slice or a reservation file retain
-their CPU-only behavior.
+eight slots.
 
 Dispatch takes the admission lock and then `pool.lock` through publication of
 each local worker hold. Under both locks it updates the private `memory.v1`
@@ -90,13 +99,37 @@ until the next trusted publication. See [dispatcher accounting](admission-psi-sh
 
 ### Installed transition
 
-The coordinator and CTO own enablement. Keep admission paused through the
-runtime switch, drain old callers and surviving locks, and verify that dispatch,
-direct-by-path governors, pytest plugins, review boundaries and account launchers
-all use the upgraded code, one pool and the same slot count. Mixed peak history
-is readable, but an older governor cannot enforce the new growth check.
-Do not enable discounted admission while an old caller can still acquire slots.
-Roll back under the same drain. Do not remove live locks or replace a bound inode.
+The coordinator and CTO own each host transition. Preserve the active CTO
+session. If it can still issue old claims, defer activation. Keep the release
+pause and the independent block on test starts through the switch and proof.
+The pre-tag canary hold permits old callers to keep running.
+
+1. Drain workers, waiters, direct callers and descendants. Verify their exit
+   independently, including processes that have yet to request a slot.
+   Inventory dispatch and settlement, direct-by-path governors, pytest plugins,
+   review boundaries and account launchers. All must resolve the approved
+   accounting code, one pool, one slice and the same count. Record the release
+   identity and the inventory privately. Stop on any unknown or mixed caller.
+2. From the installed dispatcher in its normal host context, enter
+   `with host_admission.test_slot_transition() as challenge`. This holds
+   admission then the pool mutex, checks the pause, local tasks, tickets and
+   kernel locks, and withdraws any old debit. Keep this context open.
+3. Only after positive external drain verification may the operator install
+   the exact challenge bytes, including the final newline, at
+   `admission_memory.DRAIN_PROOF` as a fresh root-owned, single-link regular
+   file of mode `0444` in the protected system directory. Never grant a
+   worker write access. Exit the context normally to recheck the drain
+   and publish the first debit under both locks. On interruption or error
+   keep starts fenced and repeat with a fresh challenge.
+
+The opaque numeric boot field binds this approval to the boot, admission and pool locks, slice, debit inode,
+size and SHA-256 digests of the four accounting modules. Byte-identical copies
+in other environments on this host share the approval. The twelve numeric
+fields and read-only projection stay unchanged for approved callers. A
+different checkout running `test_slots run` in isolation sees an empty
+read-only file and can still use the two resident slots. Replacing the proof,
+rebooting or changing the accounting code requires a new transition. Never
+copy approval across hosts.
 
 Before reopening, verify a local admission refreshes the numeric file, both
 sandbox views pin it read-only and use the host lock inodes, a normal two-slot
@@ -105,7 +138,16 @@ overbook. Check an idle queue head can proceed after a worker settles without
 a new launch, a stale generation blocks growth, a surviving holder keeps
 its charge, and exhausted memory and CPU still refuse. Compare actual slot
 calibration, committed memory, queue waits and refusals with the pre-switch
-sample. A source build alone gives no installed evidence.
+sample. Use isolated verification while ordinary starts remain fenced.
+A source build alone gives no installed evidence.
+
+For rollback, pause and drain again **before** allowing any older caller.
+The operator removes the approval. Under admission then the pool mutex
+call `admission_memory.withdraw(pool)` and confirm the same projected inode
+is empty. Never remove live locks or replace a bound inode. Verify conservative
+accounting and blocked extra growth with the gated governor, then restore
+the prior runtime consistently and verify the legacy reservation before
+reopening. Keep the pause if any check fails.
 
 ## Who uses it
 

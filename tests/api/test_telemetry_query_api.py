@@ -851,17 +851,303 @@ assert.match(xssHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
     assert ran.returncode == 0, ran.stdout + ran.stderr
 
 
+def _run_telemetry_browser_probe(
+    chrome: str,
+    *,
+    html: str,
+    css_bytes: bytes,
+    js_bytes: bytes,
+    trace_payload: bytes,
+    readiness_timeout_s: float = 90.0,
+) -> dict[str, object]:
+    """Load telemetry.html in headless Chrome (1280px and 390px iframes) and wait for its readiness POST.
+
+    Uses an explicit readiness callback (/probe-result or /probe-error) plus a process-exit watcher
+    instead of --virtual-time-budget/--dump-dom so completion does not burn virtual timer ticks or
+    race a short fixed wall-clock timeout under CI load. The 90s watchdog stays below the 120s CI
+    per-test timeout so diagnostics and Chrome process-group teardown always complete first.
+    """
+    import http.server
+    import os
+    import signal
+    import tempfile
+    import threading
+
+    telemetry_bytes = html.replace("__MACHINERY_NAV__", "").encode("utf-8")
+    empty_errors = json.dumps({
+        "caller_scope": "trusted",
+        "provenance": {"source": ["telemetry-event.v2:public"]},
+        "freshness": {"events_last_ts": None, "dataset_last_ts": None},
+        "denominators": {"events_considered": 0, "events_read": 0, "log_complete": True, "log_loss": {}},
+        "result": {
+            "failures_by_stage": {}, "failures_by_code": {}, "unknown_by_stage": {}, "unknown_by_reason": {},
+            "review_outcomes": {"approved": 0, "changes_requested": 0, "unrecorded": 0}, "delegated": 0,
+            "failures": [], "failures_total": 0, "filter": {"stage": None, "failure_code": None}, "events_by_host": {},
+        },
+    }).encode("utf-8")
+    empty_cap = json.dumps({
+        "caller_scope": "trusted",
+        "provenance": {"source": ["telemetry-event.v2:public"]},
+        "freshness": {"events_last_ts": None, "dataset_last_ts": None},
+        "denominators": {"events_considered": 0, "log_complete": True},
+        "result": {"state": "unknown", "settlements_by_host": {}},
+    }).encode("utf-8")
+    empty_servers = json.dumps({
+        "availability": "ok",
+        "provenance": {"source": ["prometheus:node"]},
+        "result": {"servers": []},
+    }).encode("utf-8")
+    empty_tasks = json.dumps({
+        "caller_scope": "trusted",
+        "provenance": {"source": ["telemetry-event.v2:public"]},
+        "freshness": {"events_last_ts": None, "dataset_last_ts": None},
+        "denominators": {"events_considered": 0, "log_complete": True},
+        "result": {"tasks": [], "host_ids": [], "total_tasks": 0, "tasks_truncated": False},
+    }).encode("utf-8")
+    empty_owner_waits = json.dumps({
+        "response_schema_version": "owner_waits.v1",
+        "availability": "available",
+        "as_of": "2026-12-11T10:00:00Z",
+        "items": [],
+        "total": 0,
+    }).encode("utf-8")
+    probe_host = (
+        b"<!doctype html><html><head><meta charset='utf-8'></head><body style='margin:0'>"
+        b"<iframe id='desktop' src='/telemetry?task_id=t-layout' style='width:1280px;height:900px;border:0'></iframe>"
+        b"<iframe id='mobile' src='/telemetry?task_id=t-layout' style='width:390px;height:900px;border:0'></iframe>"
+        b"<pre id='probe-out'></pre>"
+        b"<script>"
+        b"let finished = false;"
+        b"function postSignal(path, body) {"
+        b"  if (finished) return;"
+        b"  finished = true;"
+        b"  fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body, keepalive: true});"
+        b"}"
+        b"function reportError(msg) {"
+        b"  postSignal('/probe-error', JSON.stringify({error: String(msg || 'unknown probe error')}));"
+        b"}"
+        b"window.addEventListener('error', ev => reportError(ev.message || 'window error'));"
+        b"window.addEventListener('unhandledrejection', ev => reportError(ev.reason || 'unhandled rejection'));"
+        b"function frameStatus(id) {"
+        b"  const f = document.getElementById(id);"
+        b"  const doc = f && f.contentDocument;"
+        b"  if (!doc || doc.readyState !== 'complete' || !doc.location || doc.location.pathname !== '/telemetry') return '';"
+        b"  return (doc.getElementById('telemetry-status')?.textContent || '').trim();"
+        b"}"
+        b"function measure(id) {"
+        b"  const f = document.getElementById(id);"
+        b"  const win = f && f.contentWindow;"
+        b"  const doc = f && f.contentDocument;"
+        b"  if (!win || !doc || doc.readyState !== 'complete') return null;"
+        b"  if (!doc.location || doc.location.pathname !== '/telemetry') return null;"
+        b"  const p = doc.querySelector('.pipeline');"
+        b"  const details = doc.querySelector('#trace-content td[data-label=Details]');"
+        b"  const stages = p ? Array.from(p.querySelectorAll('.pstage')) : [];"
+        b"  if (!p || !stages.length || !details) return null;"
+        b"  const cs = win.getComputedStyle(p);"
+        b"  const bounds = details.getBoundingClientRect();"
+        b"  return {"
+        b"    innerWidth: win.innerWidth,"
+        b"    count: stages.length,"
+        b"    tops: stages.map(el => Math.round(el.getBoundingClientRect().top)),"
+        b"    overflowX: cs.overflowX,"
+        b"    scrollWidth: p.scrollWidth,"
+        b"    clientWidth: p.clientWidth,"
+        b"    traceDetails: details.textContent,"
+        b"    detailsOnScreen: bounds.left >= 0 && bounds.right <= doc.documentElement.clientWidth"
+        b"      && details.scrollWidth <= details.clientWidth"
+        b"  };"
+        b"}"
+        b"function tryFinish() {"
+        b"  if (finished) return true;"
+        b"  const d = measure('desktop');"
+        b"  const m = measure('mobile');"
+        b"  if (d && m) {"
+        b"    const payload = JSON.stringify({desktop: d, mobile: m});"
+        b"    document.getElementById('probe-out').textContent = payload;"
+        b"    postSignal('/probe-result', payload);"
+        b"    return true;"
+        b"  }"
+        b"  const settled = s => s.includes('Loaded trace for t-layout.') || s.includes('Failed to load') || s.includes('not found');"
+        b"  for (const [id, measured] of [['desktop', d], ['mobile', m]]) {"
+        b"    if (!measured) {"
+        b"      const st = frameStatus(id);"
+        b"      if (settled(st)) {"
+        b"        reportError(`${id} trace settled without pipeline/details (${st})`);"
+        b"        return true;"
+        b"      }"
+        b"    }"
+        b"  }"
+        b"  return false;"
+        b"}"
+        b"function watchFrame(id) {"
+        b"  const f = document.getElementById(id);"
+        b"  const attach = () => {"
+        b"    if (tryFinish()) return;"
+        b"    const win = f.contentWindow;"
+        b"    const doc = f.contentDocument;"
+        b"    if (win) {"
+        b"      win.addEventListener('error', ev => reportError(`${id}: ${ev.message}`));"
+        b"      win.addEventListener('unhandledrejection', ev => reportError(`${id}: ${ev.reason}`));"
+        b"    }"
+        b"    if (doc && doc.body) {"
+        b"      const obs = new MutationObserver(() => { if (tryFinish()) obs.disconnect(); });"
+        b"      obs.observe(doc.body, {childList: true, subtree: true, characterData: true});"
+        b"    }"
+        b"  };"
+        b"  f.addEventListener('load', attach);"
+        b"  if (f.contentDocument && f.contentDocument.readyState === 'complete') attach();"
+        b"}"
+        b"watchFrame('desktop');"
+        b"watchFrame('mobile');"
+        b"</script></body></html>"
+    )
+
+    state_lock = threading.Lock()
+    probe_state: dict[str, str | None] = {"payload": None, "error": None}
+    seen_paths: list[str] = []
+    ready_event = threading.Event()
+
+    class _FixtureHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            with state_lock:
+                seen_paths.append(f"GET {path}")
+            routes: dict[str, tuple[str, bytes]] = {
+                "/probe": ("text/html; charset=utf-8", probe_host),
+                "/telemetry": ("text/html; charset=utf-8", telemetry_bytes),
+                "/machinery.css": ("text/css; charset=utf-8", css_bytes),
+                "/machinery.js": ("application/javascript; charset=utf-8", js_bytes),
+                "/api/telemetry/v1/trace": ("application/json", trace_payload),
+                "/api/telemetry/v1/errors": ("application/json", empty_errors),
+                "/api/telemetry/v1/capacity": ("application/json", empty_cap),
+                "/api/telemetry/v1/servers": ("application/json", empty_servers),
+                "/api/telemetry/v1/tasks": ("application/json", empty_tasks),
+                "/api/telemetry/v1/tests": ("application/json", b"{}"),
+                "/api/telemetry/v1/triggers": ("application/json", b"{}"),
+                "/api/ops/v1/owner-waits": ("application/json", b'{"items":[]}'),
+                "/api/state/owner-waits/v1": ("application/json", empty_owner_waits),
+                "/api/meta": ("application/json", b"{}"),
+            }
+            if path.startswith("/api/telemetry/v1/trace/"):
+                path = "/api/telemetry/v1/trace"
+            if path in routes:
+                ctype, payload = routes[path]
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else ""
+            should_signal = False
+            with state_lock:
+                seen_paths.append(f"POST {path}")
+                if path == "/probe-result" and probe_state["payload"] is None:
+                    probe_state["payload"] = body
+                    should_signal = True
+                elif path == "/probe-error" and probe_state["error"] is None:
+                    probe_state["error"] = body
+                    should_signal = True
+            self.send_response(204)
+            self.end_headers()
+            if should_signal:
+                ready_event.set()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FixtureHandler)
+    port = server.server_address[1]
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    started = time.monotonic()
+    exit_code: int | None = None
+    stderr_text = ""
+    try:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="ct_") as short_dir:
+            chrome_env = {**os.environ, "TMPDIR": short_dir, "XDG_CONFIG_HOME": short_dir, "XDG_CACHE_HOME": short_dir}
+            stderr_path = Path(short_dir) / "chrome.stderr"
+            with stderr_path.open("wb") as stderr_file:
+                proc = subprocess.Popen(
+                    [
+                        chrome,
+                        "--headless=new",
+                        "--disable-gpu",
+                        "--no-sandbox",
+                        "--disable-background-networking",
+                        "--disable-component-update",
+                        "--disable-sync",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        "--disable-extensions",
+                        "--disable-dev-shm-usage",
+                        "--remote-debugging-port=0",
+                        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost , EXCLUDE ::1",
+                        f"--user-data-dir={short_dir}/u",
+                        "--window-size=1400,1900",
+                        f"http://127.0.0.1:{port}/probe",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr_file,
+                    env=chrome_env,
+                    start_new_session=True,
+                )
+                try:
+                    def _watch_proc() -> None:
+                        proc.wait()
+                        ready_event.set()
+
+                    watcher = threading.Thread(target=_watch_proc, daemon=True)
+                    watcher.start()
+                    ready_event.wait(timeout=readiness_timeout_s)
+                    exit_code = proc.poll()
+                finally:
+                    if proc.poll() is None:
+                        try:
+                            os.killpg(proc.pid, signal.SIGTERM)
+                            proc.wait(timeout=5)
+                        except (OSError, subprocess.TimeoutExpired):
+                            try:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                                proc.wait(timeout=5)
+                            except (OSError, subprocess.TimeoutExpired):
+                                pass
+            stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")[-1500:]
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=5)
+
+    elapsed_s = time.monotonic() - started
+    with state_lock:
+        payload_text = probe_state["payload"]
+        error_text = probe_state["error"]
+        requests_seen = list(seen_paths)
+    assert error_text is None, (
+        f"telemetry browser probe reported error after {elapsed_s:.2f}s: {error_text} "
+        f"(requests={requests_seen}, stderr={stderr_text!r})"
+    )
+    assert payload_text is not None and payload_text.strip(), (
+        f"telemetry browser probe did not reach readiness within {readiness_timeout_s:.0f}s "
+        f"(elapsed={elapsed_s:.2f}s, exit_code={exit_code}, requests={requests_seen}, stderr={stderr_text!r})"
+    )
+    return json.loads(payload_text)
+
+
 def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels() -> None:
     """Defect class: telemetry.html buries failures below a blank picker, wraps 6 pipeline stages onto
     multiple rows or drops horizontal scrolling at mobile widths (F10), hides per-dataset source/age metadata,
     conflates missing telemetry coverage with healthy zero counts (F13), omits model-stats provenance on weekly
     process report metrics/bottlenecks (F14), omits clickable filters beyond 10 failure codes (F15), coerces
     missing counts to 0, or prints raw 'agy' / 'Slice 4' labels."""
-    import http.server
-    import os
     import shutil
-    import tempfile
-    import threading
 
     dashboards = machinery_path("api/dashboards")
     html = (dashboards / "telemetry.html").read_text(encoding="utf-8")
@@ -874,8 +1160,8 @@ def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels() -> 
     assert "Slice 4" not in html
 
     # F7/F10: Render the ACTUAL production telemetry.html (real renderTrace(), machinery.css, machinery.js)
-    # in headless Chrome inside real 1280px and 390px iframes using a short isolated temp dir so Chrome
-    # runs reliably under deep managed pytest scratch paths without socket-path overflow.
+    # in headless Chrome inside real 1280px and 390px iframes, waiting on an explicit /probe-result readiness
+    # POST rather than --virtual-time-budget/--dump-dom behind a fixed 30s timeout.
     chrome = (
         shutil.which("google-chrome")
         or shutil.which("chromium")
@@ -884,7 +1170,6 @@ def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels() -> 
     )
     assert chrome is not None, "headless browser binary required for computed pipeline layout check"
 
-    telemetry_bytes = html.replace("__MACHINERY_NAV__", "").encode("utf-8")
     css_bytes = (dashboards / "machinery.css").read_bytes()
     js_bytes = (dashboards / "machinery.js").read_bytes()
     trace_payload = json.dumps({
@@ -918,160 +1203,15 @@ def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels() -> 
             "records": None,
         },
     }).encode("utf-8")
-    empty_errors = json.dumps({
-        "caller_scope": "trusted",
-        "provenance": {"source": ["telemetry-event.v2:public"]},
-        "freshness": {"events_last_ts": None, "dataset_last_ts": None},
-        "denominators": {"events_considered": 0, "events_read": 0, "log_complete": True, "log_loss": {}},
-        "result": {
-            "failures_by_stage": {}, "failures_by_code": {}, "unknown_by_stage": {}, "unknown_by_reason": {},
-            "review_outcomes": {"approved": 0, "changes_requested": 0, "unrecorded": 0}, "delegated": 0,
-            "failures": [], "failures_total": 0, "filter": {"stage": None, "failure_code": None}, "events_by_host": {},
-        },
-    }).encode("utf-8")
-    empty_cap = json.dumps({
-        "caller_scope": "trusted",
-        "provenance": {"source": ["telemetry-event.v2:public"]},
-        "freshness": {"events_last_ts": None, "dataset_last_ts": None},
-        "denominators": {"events_considered": 0, "log_complete": True},
-        "result": {"state": "unknown", "settlements_by_host": {}},
-    }).encode("utf-8")
-    empty_servers = json.dumps({
-        "availability": "ok",
-        "provenance": {"source": ["prometheus:node"]},
-        "result": {"servers": []},
-    }).encode("utf-8")
-    empty_tasks = json.dumps({
-        "caller_scope": "trusted",
-        "provenance": {"source": ["telemetry-event.v2:public"]},
-        "freshness": {"events_last_ts": None, "dataset_last_ts": None},
-        "denominators": {"events_considered": 0, "log_complete": True},
-        "result": {"tasks": [], "host_ids": [], "total_tasks": 0, "tasks_truncated": False},
-    }).encode("utf-8")
-    probe_host = (
-        b"<!doctype html><html><head><meta charset='utf-8'></head><body style='margin:0'>"
-        b"<iframe id='desktop' src='/telemetry?task_id=t-layout' style='width:1280px;height:900px;border:0'></iframe>"
-        b"<iframe id='mobile' src='/telemetry?task_id=t-layout' style='width:390px;height:900px;border:0'></iframe>"
-        b"<pre id='probe-out'></pre>"
-        b"<script>"
-        b"function measure(id) {"
-        b"  const f = document.getElementById(id);"
-        b"  const win = f && f.contentWindow;"
-        b"  const doc = f && f.contentDocument;"
-        b"  if (!win || !doc) return null;"
-        b"  const p = doc.querySelector('.pipeline');"
-        b"  const details = doc.querySelector('#trace-content td[data-label=Details]');"
-        b"  const stages = p ? Array.from(p.querySelectorAll('.pstage')) : [];"
-        b"  if (!p || !stages.length || !details) return null;"
-        b"  const cs = win.getComputedStyle(p);"
-        b"  const bounds = details.getBoundingClientRect();"
-        b"  return {"
-        b"    innerWidth: win.innerWidth,"
-        b"    count: stages.length,"
-        b"    tops: stages.map(el => Math.round(el.getBoundingClientRect().top)),"
-        b"    overflowX: cs.overflowX,"
-        b"    scrollWidth: p.scrollWidth,"
-        b"    clientWidth: p.clientWidth,"
-        b"    traceDetails: details.textContent,"
-        b"    detailsOnScreen: bounds.left >= 0 && bounds.right <= doc.documentElement.clientWidth"
-        b"      && details.scrollWidth <= details.clientWidth"
-        b"  };"
-        b"}"
-        b"function tryFinish() {"
-        b"  const d = measure('desktop');"
-        b"  const m = measure('mobile');"
-        b"  if (d && m) {"
-        b"    document.getElementById('probe-out').textContent = JSON.stringify({desktop: d, mobile: m});"
-        b"    return true;"
-        b"  }"
-        b"  return false;"
-        b"}"
-        b"function watchFrame(id) {"
-        b"  const f = document.getElementById(id);"
-        b"  const attach = () => {"
-        b"    if (tryFinish()) return;"
-        b"    const doc = f.contentDocument;"
-        b"    if (doc && doc.body) {"
-        b"      const obs = new MutationObserver(() => { if (tryFinish()) obs.disconnect(); });"
-        b"      obs.observe(doc.body, {childList: true, subtree: true});"
-        b"    }"
-        b"  };"
-        b"  f.addEventListener('load', attach);"
-        b"  if (f.contentDocument && f.contentDocument.readyState === 'complete') attach();"
-        b"}"
-        b"watchFrame('desktop');"
-        b"watchFrame('mobile');"
-        b"</script></body></html>"
+    measured = _run_telemetry_browser_probe(
+        chrome,
+        html=html,
+        css_bytes=css_bytes,
+        js_bytes=js_bytes,
+        trace_payload=trace_payload,
     )
-
-    class _FixtureHandler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            path = self.path.split("?", 1)[0]
-            routes: dict[str, tuple[str, bytes]] = {
-                "/probe": ("text/html; charset=utf-8", probe_host),
-                "/telemetry": ("text/html; charset=utf-8", telemetry_bytes),
-                "/machinery.css": ("text/css; charset=utf-8", css_bytes),
-                "/machinery.js": ("application/javascript; charset=utf-8", js_bytes),
-                "/api/telemetry/v1/trace": ("application/json", trace_payload),
-                "/api/telemetry/v1/errors": ("application/json", empty_errors),
-                "/api/telemetry/v1/capacity": ("application/json", empty_cap),
-                "/api/telemetry/v1/servers": ("application/json", empty_servers),
-                "/api/telemetry/v1/tasks": ("application/json", empty_tasks),
-                "/api/telemetry/v1/tests": ("application/json", b"{}"),
-                "/api/telemetry/v1/triggers": ("application/json", b"{}"),
-                "/api/ops/v1/owner-waits": ("application/json", b'{"items":[]}'),
-                "/api/meta": ("application/json", b"{}"),
-            }
-            if path.startswith("/api/telemetry/v1/trace/"):
-                path = "/api/telemetry/v1/trace"
-            if path in routes:
-                ctype, payload = routes[path]
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-            else:
-                self.send_response(404)
-                self.end_headers()
-
-        def log_message(self, format: str, *args: object) -> None:
-            return
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FixtureHandler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="ct_") as short_dir:
-            chrome_env = {**os.environ, "TMPDIR": short_dir, "XDG_CONFIG_HOME": short_dir, "XDG_CACHE_HOME": short_dir}
-            dom_run = subprocess.run(
-                [
-                    chrome,
-                    "--headless=new",
-                    "--disable-gpu",
-                    "--no-sandbox",
-                    f"--user-data-dir={short_dir}/u",
-                    "--window-size=1400,1900",
-                    "--virtual-time-budget=5000",
-                    "--dump-dom",
-                    f"http://127.0.0.1:{port}/probe",
-                ],
-                capture_output=True,
-                text=True,
-                env=chrome_env,
-                check=False,
-                timeout=30,
-            )
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-    assert dom_run.returncode == 0, dom_run.stderr
-    out_match = re.search(r"<pre[^>]*id=\"probe-out\"[^>]*>([\s\S]*?)</pre>", dom_run.stdout)
-    assert out_match is not None and out_match.group(1).strip(), dom_run.stdout
-    measured = json.loads(out_match.group(1))
     desktop, mobile = measured["desktop"], measured["mobile"]
+    assert isinstance(desktop, dict) and isinstance(mobile, dict)
     assert desktop["innerWidth"] == 1280, desktop
     assert mobile["innerWidth"] == 390, mobile
     for label, view in (("desktop", desktop), ("mobile", mobile)):
