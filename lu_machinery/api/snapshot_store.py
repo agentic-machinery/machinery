@@ -1882,6 +1882,10 @@ def _apply_dynamic_aging(
             diag["stale"] = True
             data["diagnostics"] = diag
             data = _withdraw_stale_routing_budget(data)
+        # Lazy: readers that never serve a budget stay light.
+        from lu_machinery.api import pool_burn_attribution  # noqa: PLC0415
+
+        pool_burn_attribution.serve_rows(data, named=options.get("trusted") is True, now=now, expired=expired)
         body = json.dumps(data, separators=(",", ":")).encode("utf-8")
         return body, compute_etag(body), expired
 
@@ -2152,7 +2156,7 @@ class SnapshotServeMiddleware:
                 else "snapshot_not_ready",
             )
         else:
-            extra_options = dict(options)
+            extra_options = {**options, "trusted": is_trusted}
             injected_telemetry = False
             if spec.aging_kind == "orient":
                 orient_telemetry = await _resolve_orient_session_telemetry(request)

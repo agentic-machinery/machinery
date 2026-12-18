@@ -25,6 +25,7 @@ from lu_machinery.api import (
     planning,
     snapshot_collector,
     state_helpers,
+    state_router,
     telemetry_router,
 )
 from lu_machinery.api import (
@@ -2205,3 +2206,93 @@ def test_collector_end_to_end_serves_coordinator_delivery_projection_writer_attr
     finally:
         collector.close()
     state_helpers.cache_invalidate()
+
+
+@pytest.mark.parametrize(("stored_ago_s", "read_ago_s", "state", "burn", "consumers"), [
+    (50, 100, "known", 7.0, True),
+    (420, 100, "known", 7.0, True),  # 520 s old: the time before collection counts once, not twice
+    (50, 860, "stale", None, True),  # the copy is fresh; the reading inside it passed its bound while stored
+    (960, 5, "stale", None, False),
+])
+@pytest.mark.parametrize("mode", ["snapshot", "legacy"])
+def test_served_burn_ages_and_names_tasks_only_to_the_loopback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, stored_ago_s: int, read_ago_s: int,
+    state: str, burn: float | None, consumers: bool,
+) -> None:
+    """Defect class: a stored budget repeats an old burn as current, or a remote caller keeps reading the name of a
+    task whose repository has since become private."""
+    ctx = fixture_context(tmp_path)
+    (ctx.roots.batch_state_dir / "tasks").mkdir(parents=True, exist_ok=True)
+    now = datetime.now(UTC)
+    value = {
+        "generated_at": (now - timedelta(seconds=stored_ago_s)).isoformat(), "diagnostics": {"stale": False, "data_age_s": 0, "stale_threshold_s": 900},
+        "pools": {"codex:a": {}}, "pool_burn": {"tasks": [], "pools": {"codex:a": {
+            "reading_state": "known", "remaining_pct": 60.0, "reading_age_s": read_ago_s,
+            "read_at": (now - timedelta(seconds=stored_ago_s + read_ago_s)).isoformat(), "resets_at": None,
+            "burn": {name: {"pp_per_hour": 7.0, "reason": None} for name in ("15m", "1h")},
+            "consumers": {"measured_tasks": 1, "unmeasured_tasks": 0, "last_hour_tokens": 9, "top_consumers": [{
+                "task_id": "once-public-run", "public": True, "lane": "epic:2955", "model": "gpt-6.2-sol",
+                "role": "worker", "harness": "codex", "share_pct": 100.0, "last_hour_tokens": 9}]},
+        }}},
+    }
+    observed = state_router._RoutingBudgetGeneration(None, "", state_helpers._ttl_clock() - stored_ago_s)
+    monkeypatch.setattr(state_router, "cache_get_stored", lambda _key: ((observed, value), float(stored_ago_s)))
+    monkeypatch.setattr(state_router, "schedule_cache_refresh", lambda *_args, **_kwargs: None)
+    if mode == "snapshot":
+        legacy = create_app(ctx, snapshot_mode="legacy", collector_mode="off", disable_background_loops=True)
+        collector = SnapshotCollector(ctx, app=legacy)
+        assert asyncio.run(collector.collect_one(SNAPSHOT_SPECS_BY_KEY["routing-budget:dispatch"]))
+        collector.close()
+    app = create_app(ctx, snapshot_mode=mode, collector_mode="external" if mode == "snapshot" else "off",
+                     disable_background_loops=True)
+    # No lifespan: startup would warm a budget of its own.
+    local = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+    remote = TestClient(app, client=("198.51.100.1", 50000))
+    for client, named in ((local, True), (remote, False)):
+        response = client.get("/api/state/routing-budget")
+        assert response.status_code == 200, response.text
+        row = response.json()["pools"]["codex:a"]["measured_burn"]
+        assert (row["reading_state"], row["burn"]["1h"]["pp_per_hour"]) == (state, burn)
+        assert row["reading_age_s"] == pytest.approx(stored_ago_s + read_ago_s, abs=5)
+        assert (row["remaining_pct"] is None) is (burn is None)
+        assert (row["consumers"] is not None) is consumers
+        shown = named and consumers
+        assert ("once-public-run" in response.text, "epic:2955" in response.text) == (shown, shown)
+        if consumers:
+            assert row["consumers"]["top_consumers"][0]["share_pct"] == 100.0
+
+
+def test_per_task_burn_series_reach_only_the_loopback_scrape(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Defect class: the shared scrape names a task, or the exporter shows a pool before any budget exists as zero."""
+    ctx = fixture_context(tmp_path)
+    key = state_router._ctx_cache_key(ctx, "routing-budget", "dispatch", 0)
+
+    class Silent:
+        def __init__(self, *_args: object, **_kwargs: object) -> None: ...
+
+        def collect(self) -> tuple[()]:
+            return ()
+
+    for owner, name in ((snapshot_collector, "CommsCollector"), (snapshot_collector, "FleetGitCollector"),
+                        (snapshot_collector.subscriptions, "PoolPaceCollector")):
+        monkeypatch.setattr(owner, name, Silent)
+
+    public, _local = snapshot_collector._collect_prometheus_metrics(ctx)
+    assert b'monitor_pool_burn_reading_state{pool="codex:a",state="unknown"} 1.0' in public
+    assert b"monitor_pool_burn_pp_per_hour{" not in public
+
+    task = {"task_id": "turn-private", "run_nonce": "nonce-1234", "pool": "codex:a", "account": "a",
+            "model": "gpt-6.2-sol", "role": "coordinator", "lane": None, "harness": "codex",
+            "usage_state": "incremental", "usage_reason": None, "input_tokens": 9, "uncached_input_tokens": 1,
+            "output_tokens": None, "reasoning_tokens": None, "last_hour_tokens": 9, "estimated": False}
+    burn = {"pools": {"codex:a": {
+        "reading_state": "known", "reading_age_s": 5.0, "remaining_pct": 60.0, "consumers": None,
+        "burn": {"15m": {"pp_per_hour": 4.0, "reason": None}, "1h": {"pp_per_hour": None, "reason": "no_baseline"}},
+    }}, "tasks": [task]}
+    observed = state_router._RoutingBudgetGeneration(None, "", state_router.state_helpers._ttl_clock())
+    state_router.cache_set(key, (observed, {"pool_burn": burn}))
+    public, local = snapshot_collector._collect_prometheus_metrics(ctx)
+    assert b'monitor_pool_burn_pp_per_hour{pool="codex:a",window="15m"} 4.0' in public
+    assert b'monitor_pool_burn_known{pool="codex:a",window="1h"} 0.0' in public
+    assert b"turn-private" not in public and b"monitor_task_" not in public
+    assert b'task="turn-private"' in local and b'kind="uncached_input"' in local and b'kind="output"' not in local
