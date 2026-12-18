@@ -422,6 +422,35 @@ def test_pool_pace_choose_breaks_deficit_ties_by_earliest_reset_then_room() -> N
     assert (rec_room["chosen"], rec_room["source"]) == ("b", "pace")
 
 
+@pytest.mark.parametrize(("a", "b", "default", "chosen"), [
+    pytest.param((-0.55, 48, 50.0), (-0.10, 48, 50.0), "a", "b", id="both-ahead-least-ahead-wins"),
+    pytest.param((-0.10, 48, 50.0), (-0.55, 2, 10.0), "b", "a", id="least-ahead-beats-reset-room-and-default"),
+    pytest.param((-0.20, 2, 10.0), (0.30, 48, 50.0), "a", "b", id="behind-beats-ahead"),
+    pytest.param((-0.20, 48, 10.0), (-0.20, 2, 50.0), "a", "b", id="tie-earliest-reset"),
+    pytest.param((-0.20, 48, 50.0), (-0.20, 48, 10.0), "a", "b", id="tie-most-room"),
+    pytest.param((-0.20, 48, 50.0), (-0.20, 48, 50.0), "b", "b", id="full-tie-keeps-default"),
+])
+def test_pool_pace_choose_is_min_max_when_accounts_are_ahead_of_pace(
+    a: tuple[float, int, float], b: tuple[float, int, float], default: str, chosen: str,
+) -> None:
+    """Defect class (#2906): a non-positive pace deficit is dropped, so every unpinned dispatch lands on the
+    default account until it runs dry while its sibling still has room. Rows are (deficit, hours to reset, used)."""
+    now = dt.datetime(2026, 12, 18, 12, 0, tzinfo=dt.UTC)
+    pools = {
+        f"claude:{label}": {
+            "route": {"agent": "claude", "account": label}, "status": "cool", "target_model": "fixed_anchor",
+            "pace_deficit_pct_per_hour": deficit, "used_pct": used,
+            "weekly_resets_at": (now + dt.timedelta(hours=hours)).isoformat(),
+        }
+        for label, (deficit, hours, used) in (("a", a), ("b", b))
+    }
+    record = pool_pace.choose(
+        "claude", default, {"generated_at": now.isoformat(), "pools": pools}, lambda _label: None, now=now)
+    assert (record["chosen"], record["source"], record["reason"]) == (chosen, "pace", "largest_deficit")
+    assert {label: row["deficit_pct_per_hour"] for label, row in record["candidates"].items()} == {"a": a[0], "b": b[0]}
+    assert f"a {a[0]:+.3f}%/h; b {b[0]:+.3f}%/h" in pool_pace.summary(record)
+
+
 def test_pool_pace_schema_validates_new_keys_and_refuses_unknown_keys(tmp_path: Path) -> None:
     """CTO grant condition defect class: adding new pool_pace.yaml keys loosens strict key checking
     and allows typos or unknown keys through config_layer schema validation."""
