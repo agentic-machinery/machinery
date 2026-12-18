@@ -93,6 +93,7 @@ def test_no_override_keeps_every_admission_threshold_of_main(tmp_path: Path) -> 
         "worker_mem_decay_floor_gib": 0.25,
         "release_hold_s": 900.0,
         "test_slot_mem_gib": 0.5,
+        "pool_burst_margin_gib": 2.5,
         "write_admission_headroom_gib": 3.5,
         "write_scaler": None,
         "worker_mem_peak_window_s": 60,
@@ -136,6 +137,7 @@ def test_no_override_keeps_every_admission_threshold_of_main(tmp_path: Path) -> 
     )
     assert adm._DEFAULT_RELEASE_HOLD_S == 900.0
     assert adm._DEFAULT_WORKER_MEM_RESERVE_GIB == 2.5
+    assert config.DISPATCH_POOL_BURST_MARGIN_GIB == 2.5
 
 
 def test_runtime_override_applies_on_next_read_without_restart(tmp_path: Path) -> None:
@@ -583,6 +585,36 @@ def test_memory_psi_config_env_overrides_and_validation(tmp_path: Path) -> None:
         {**env, adm.ENV_MEMORY_PSI_MAX_AVG10: "nan"},
         {**env, adm.ENV_MEMORY_PSI_MAX_AGE_S: "0"},
         {**env, adm.ENV_MEMORY_PSI_MAX_AGE_S: "61"},
+    ):
+        with pytest.raises(ValueError):
+            adm.load_thresholds(bad_env)
+
+
+def test_pool_burst_margin_override_env_and_validation(tmp_path: Path) -> None:
+    """Defect class: pool_burst_margin_gib config or env overrides fail to apply or accept invalid values (#2960)."""
+    cfg_dir = _make_override_dir(tmp_path)
+    env = {CONFIG_DIR_ENV: str(cfg_dir)}
+    _write_override(cfg_dir, {"admission": {"pool_burst_margin_gib": 3.5}})
+    assert adm.load_thresholds(env).pool_burst_margin_gib == 3.5
+
+    # Explicit env override wins, including 0.0 to disable speculative burst padding.
+    assert adm.load_thresholds({**env, adm.ENV_POOL_BURST_MARGIN_GIB: "0"}).pool_burst_margin_gib == 0.0
+    assert adm.load_thresholds({**env, adm.ENV_POOL_BURST_MARGIN_GIB: "1.75"}).pool_burst_margin_gib == 1.75
+
+    for idx, bad_val in enumerate((-0.1, True, "2.5")):
+        bad_dir = tmp_path / f"bad_burst_{idx}"
+        bad_dir.mkdir(mode=0o700)
+        _write_override(bad_dir, {"admission": {"pool_burst_margin_gib": bad_val}})
+        with pytest.raises(ConfigOverrideError) as exc_info:
+            adm.load_thresholds({CONFIG_DIR_ENV: str(bad_dir)})
+        assert exc_info.value.key_path == "admission.pool_burst_margin_gib"
+
+    (cfg_dir / "admission_limits.json").unlink()
+    for bad_env in (
+        {**env, adm.ENV_POOL_BURST_MARGIN_GIB: "-1"},
+        {**env, adm.ENV_POOL_BURST_MARGIN_GIB: "nan"},
+        {**env, adm.ENV_POOL_BURST_MARGIN_GIB: "inf"},
+        {**env, adm.ENV_POOL_BURST_MARGIN_GIB: "bad"},
     ):
         with pytest.raises(ValueError):
             adm.load_thresholds(bad_env)

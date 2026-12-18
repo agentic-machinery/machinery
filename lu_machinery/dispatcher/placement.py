@@ -729,7 +729,9 @@ def place(
     A missing, stale or unhealthy snapshot makes that server ineligible with its reason; unknown state is never
     read as spare capacity. A server must fit the class's reserves before its weight ranks it: weights order
     eligible servers and never change what a task needs. An explicit ``server`` (main included) is honoured or
-    refused, never replaced. Ties go to main.
+    refused, never replaced. When no explicit ``server`` is requested, eligible peers with admission headroom
+    are preferred over main (fill-peer-first), reserving main for main-only work or fallback when every peer
+    is full, ineligible, or unreachable.
     """
     if not settings.enabled:
         if canary or server not in (None, MAIN):
@@ -803,8 +805,11 @@ def place(
         if server not in scores:
             raise PlacementError("placement_server_ineligible", f"{server}: {refused.get(server, 'unknown')}")
         return Decision(server, "--server", scores, refused)
-    best = max(scores.items(), key=lambda item: (item[1], item[0] == MAIN))
-    return Decision(best[0], "highest score" if best[0] != MAIN else "main wins or ties", scores, refused)
+    eligible_peers = [(name, score) for name, score in scores.items() if name != MAIN]
+    if eligible_peers:
+        best_peer = max(eligible_peers, key=lambda item: item[1])[0]
+        return Decision(best_peer, "peer preferred", scores, refused)
+    return Decision(MAIN, "main fallback" if refused else "no peers configured", scores, refused)
 
 
 # ------------------------------------------------------------------------------------------------ charges

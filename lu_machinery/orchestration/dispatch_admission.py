@@ -32,36 +32,49 @@ memory pool (#2107), along with release and applicable meter holds.
 * **``MemAvailable``** from ``/proc/meminfo`` at or above the floor.
 * **CPU:** the 1-minute load average divided by ``os.cpu_count()`` at or below
   the limit.
-* **Shared pool headroom (#9975, #2107, #2121).** ``lu.slice`` is the capped
+* **Shared pool headroom (#9975, #2107, #2121, #2960).** ``lu.slice`` is the capped
   pool drivers and workers share. Its committed memory plus the incoming
   worker's calibrated reserve must stay at or below its ``memory.high``; a
   write-capable dispatch (write worker or orchestrator turn) must also leave
   :data:`ENV_WRITE_ADMISSION_HEADROOM_GIB` free for read-only work.
-  Committed is the pool's non-reclaimable use (``memory.current`` minus file
-  cache from ``memory.stat``) plus, for every live worker of any mode
-  (orchestrator turns and admission holds included), the part of its effective
-  reserve it does not use yet, plus one shared test-burst pool. Initial reserves
-  come from the configurable ``(provider, mode)`` matrix
+  Committed is the pool's measured non-reclaimable use (``memory.current`` minus
+  file cache from ``memory.stat``) plus unmeasured/pre-launch holds (counted at
+  their full reserve so concurrent cold starts and unreadable scopes fail closed),
+  plus a bounded burst margin (:data:`ENV_POOL_BURST_MARGIN_GIB`, default 2.5 GiB)
+  capping the combined unused reserves of already-measured live workers and any
+  idle shared test-burst pool so N live workers cannot stack unused reserves above
+  real capacity, plus any actively locked test-slot charges minus verified-holder
+  credit. Initial reserves come from the configurable ``(provider, mode)`` matrix
   (:data:`ENV_WORKER_MEM_RESERVE_MATRIX_GIB`), adjusted to a class's measured
-  worker peaks (:func:`measured_class_reserves`: the p95 of the last 7 days'
-  runs times the decay margin, once a class has 20 runs; #2311). Write-capable classes
-  (``workspace-write``, ``danger``) decay only while the host test-slot pool
+  worker peaks (:func:`measured_class_reserves`: nearest-rank p50
+  ``worker_class_peak_percentile`` of the last 7 days' runs times the decay
+  margin, once a class has 20 runs; #2311, #2960). Write-capable classes
+  (``workspace-write``, ``danger``) adjust only while the host test-slot pool
   attributes their test bursts: samples taken while they hold test slots stay
-  out of their recent peak. On the shared host two slots are resident and
-  additional locked slots remain charged until the last holder exits. Only
-  verified holders can earn credit for growth. Per-slot peaks use the same calibration, falling back to
-  :data:`ENV_TEST_SLOT_MEM_GIB` until enough runs have been sampled. Once a
-  scoped worker of a known class has run at least :data:`ENV_WORKER_MEM_WARMUP_S`
-  seconds since ``provider_started_at`` with readable non-cache cgroup memory,
-  its reserve decays toward ``max(recent_nonreclaimable_peak * margin, floor)``
-  using the current and previous sample windows stored atomically in
-  :data:`POOL_HWM_STATE_NAME` (capped at its initial class reserve; raw cgroup
-  ``memory.peak`` includes reclaimable page cache and is not used). Unknown
-  providers or modes, malformed orchestrator metadata, and launched workers
-  whose scope cgroup cannot be read fail closed to the full fallback reserve
-  (:data:`ENV_WORKER_MEM_RESERVE_GIB`). Missing pool cgroup files (CI, macOS)
-  skip this check; the reason is logged and recorded
-  (:mod:`scripts.orchestration.pool_headroom`).
+  out of their recent peak, and burst accounting anchors each calibrated write
+  class to its p95/matrix ``burst_baseline`` rather than its p50 cold booking.
+  On the shared host two slots are resident and additional locked slots remain
+  charged until the last holder exits; only verified holders earn credit for
+  growth, and per-slot peaks stay calibrated at p95 (``test_slot_peak_percentile``),
+  falling back to :data:`ENV_TEST_SLOT_MEM_GIB` until enough runs have been
+  sampled. Once a scoped worker of a known class has run at least
+  :data:`ENV_WORKER_MEM_WARMUP_S` seconds since ``provider_started_at`` with
+  readable non-cache cgroup memory, its reserve adjusts to
+  ``min(MemoryMax, max(recent_nonreclaimable_peak * margin, floor))`` using the
+  current and previous sample windows stored atomically in
+  :data:`POOL_HWM_STATE_NAME` (bounded by the worker's per-worker ``MemoryMax``
+  cap rather than its p50 initial reserve; raw cgroup ``memory.peak`` includes
+  reclaimable page cache and is not used). Unknown providers or modes, malformed
+  orchestrator metadata, and launched workers whose scope cgroup cannot be read
+  fail closed to the full fallback reserve (:data:`ENV_WORKER_MEM_RESERVE_GIB`).
+  Missing pool cgroup files (CI, macOS) skip this check; the reason is logged
+  and recorded (:mod:`scripts.orchestration.pool_headroom`).
+* **Kernel memory PSI gate (#2960).** Every local :func:`evaluate` reads
+  ``/proc/pressure/memory`` once at decision time and fails closed when
+  ``memory.some`` exceeds ``memory_psi_max_avg10`` / ``memory_psi_max_avg60``
+  (``memory_pressure_high``) or when the reading is missing, malformed,
+  non-finite, or older than ``memory_psi_max_age_s`` (``memory_pressure_unknown``);
+  ``--force-admission`` cannot override it.
 * **Host test-slot queue (#10662).** Worker pytest runs and the pre-push gate
   wait in one FIFO queue for host test slots (:mod:`scripts.common.test_slots`).
   More waiting runs than ``DISPATCH_MAX_TEST_SLOT_QUEUE`` means the host's CPUs
@@ -127,8 +140,9 @@ Before its costly preflights, a dispatch that would spawn on this host calls
 :func:`precheck`: memory and load only, and able only to refuse,
 so an overloaded host turns a dispatch away cheaply (#10799). It steps aside
 for a full disk, whose hard stop stays with :func:`evaluate`.
-Both paths append bounded PSI shadow observations (#10802); candidate PSI
-decisions never change any enforcement check. See ``admission_shadow``.
+Both paths append bounded PSI shadow observations (#10802); candidate CPU PSI
+decisions never change any enforcement check (kernel memory PSI is enforced
+independently as a fail-closed gate above). See ``admission_shadow``.
 
 Stdlib-only apart from sibling helpers, so capacity_pick and delegate can
 import it cheaply.
@@ -234,6 +248,7 @@ ENV_WORKER_MEM_WARMUP_S = "DISPATCH_WORKER_MEM_WARMUP_S"
 ENV_WORKER_MEM_DECAY_MARGIN = "DISPATCH_WORKER_MEM_DECAY_MARGIN"
 ENV_WORKER_MEM_DECAY_FLOOR_GIB = "DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB"
 ENV_TEST_SLOT_MEM_GIB = "DISPATCH_TEST_SLOT_MEM_GIB"
+ENV_POOL_BURST_MARGIN_GIB = "DISPATCH_POOL_BURST_MARGIN_GIB"
 ENV_WRITE_ADMISSION_HEADROOM_GIB = "DISPATCH_WRITE_ADMISSION_HEADROOM_GIB"
 ENV_MAX_TEST_SLOT_QUEUE = "DISPATCH_MAX_TEST_SLOT_QUEUE"
 ENV_DISK_REAP_USED_PERCENT = "DISPATCH_DISK_REAP_USED_PERCENT"
@@ -335,6 +350,7 @@ _THRESHOLD_ENV_NAMES = (
     ENV_WORKER_MEM_DECAY_MARGIN,
     ENV_WORKER_MEM_DECAY_FLOOR_GIB,
     ENV_TEST_SLOT_MEM_GIB,
+    ENV_POOL_BURST_MARGIN_GIB,
     ENV_WRITE_ADMISSION_HEADROOM_GIB,
     ENV_MAX_TEST_SLOT_QUEUE,
     ENV_DISK_REAP_USED_PERCENT,
@@ -449,6 +465,7 @@ class Thresholds:
     worker_mem_decay_floor_gib: float = config.DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB
     release_hold_s: float = _DEFAULT_RELEASE_HOLD_S
     test_slot_mem_gib: float = config.DISPATCH_TEST_SLOT_MEM_GIB
+    pool_burst_margin_gib: float = config.DISPATCH_POOL_BURST_MARGIN_GIB
     write_admission_headroom_gib: float = config.DISPATCH_WRITE_ADMISSION_HEADROOM_GIB
     write_scaler: WriteScalerConfig | None = None
     # Measured class reserves (#2311, #2960), warm-worker peak buckets, memory PSI gate, and disk-alert cadence:
@@ -492,6 +509,7 @@ class Thresholds:
             (ENV_WORKER_MEM_DECAY_MARGIN, self.worker_mem_decay_margin, 1.0),
             (ENV_WORKER_MEM_DECAY_FLOOR_GIB, self.worker_mem_decay_floor_gib, 0.0),
             (ENV_TEST_SLOT_MEM_GIB, self.test_slot_mem_gib, 0.0),
+            (ENV_POOL_BURST_MARGIN_GIB, self.pool_burst_margin_gib, 0.0),
             (ENV_WRITE_ADMISSION_HEADROOM_GIB, self.write_admission_headroom_gib, 0.0),
         ):
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < minimum:
@@ -985,6 +1003,7 @@ class AdmissionDecision:
             "pool_unmeasured_workers": self.pool_unmeasured_workers,
             "pool_decayed_workers": self.pool_decayed_workers,
             "pool_burst_gib": round(self.pool_burst_bytes / _GIB, 2) if self.pool_burst_bytes is not None else None,
+            "pool_burst_margin_gib": limits.pool_burst_margin_gib if limits else None,
             "pool_decayed_write_workers": self.pool_decayed_write_workers,
             "pool_admission_limit_gib": (
                 round(self.pool_admission_limit_bytes / _GIB, 2) if self.pool_admission_limit_bytes is not None else None
@@ -1119,6 +1138,7 @@ def config_defaults(environ: Mapping[str, str] | None = None) -> Thresholds:
         worker_mem_decay_floor_gib=float(decay["floor_gib"]),
         release_hold_s=float(section["release_hold_s"]),
         test_slot_mem_gib=float(section["test_slot_mem_gib"]),
+        pool_burst_margin_gib=float(section["pool_burst_margin_gib"]),
         write_admission_headroom_gib=float(section["write_admission_headroom_gib"]),
         write_scaler=scaler,
         worker_mem_peak_window_s=int(decay["peak_window_s"]),
@@ -1408,6 +1428,9 @@ def load_thresholds(
         ),
         release_hold_s=_env_number(env, ENV_RELEASE_HOLD_S, defaults.release_hold_s, integer=False),
         test_slot_mem_gib=_env_number(env, ENV_TEST_SLOT_MEM_GIB, defaults.test_slot_mem_gib, integer=False),
+        pool_burst_margin_gib=_env_number(
+            env, ENV_POOL_BURST_MARGIN_GIB, defaults.pool_burst_margin_gib, integer=False
+        ),
         write_admission_headroom_gib=_env_number(
             env, ENV_WRITE_ADMISSION_HEADROOM_GIB, defaults.write_admission_headroom_gib, integer=False
         ),
@@ -1732,10 +1755,13 @@ class WorkerReserveAccounting:
 
 @dataclass(frozen=True)
 class PoolPendingSummary:
-    """Aggregate reserve accounting across every live worker in ``lu.slice`` (#2121).
+    """Aggregate reserve accounting across every live worker in ``lu.slice`` (#2121, #2960).
 
-    ``pending_bytes`` includes ``burst_pool_bytes``: the shared test-burst pool booked once for every warm write
-    worker (admission-reserve-fix).
+    ``pending_bytes`` sums unmeasured/pre-launch holds, the bounded speculative margin
+    (``min(measured_worker_pending + idle_burst_pool, pool_burst_margin_gib)``), and any
+    actively locked lock-census test-slot charges minus verified-holder credit.
+    ``burst_pool_bytes`` holds the burst-pool component (actively locked slots plus the
+    bounded idle burst share).
     """
 
     pending_bytes: int
@@ -2286,9 +2312,12 @@ def account_live_worker(
     - With ``burst_accounting`` a scoped write-capable worker adjusts the same way. While it
       holds test slots (``in_test_burst``) its current sample stays out of its recent peak, so a test burst
       does not become its standing reserve. The last steady estimate stays available until sampling resumes.
-      A worker never sampled outside a test burst keeps its class reserve. The
-      pending reserve a decayed write worker gives up, ``max(initial - measured, 0) - pending``, is reported as
-      ``burst_released_bytes`` for the shared burst pool when ``effective < initial``.
+      A worker never sampled outside a test burst keeps its class reserve. Write burst accounting compares the
+      warm worker's ``effective`` reserve against ``burst_baseline = max(worker_burst_baselines[reserve_class],
+      initial)`` (anchoring calibrated write classes at their p95/matrix baseline even when cold worker booking
+      uses p50): when warm and ``effective < burst_baseline``, ``burst_decayed`` is ``True`` and
+      ``burst_released_bytes = max(burst_baseline - measured, 0) - max(effective - measured, 0)`` feeds
+      :func:`summarize_pool_pending`'s bounded burst accounting.
     """
     reserve_class, initial_gib = worker_state_reserve_class(state, limits)
     initial_bytes = int(initial_gib * _GIB)
@@ -2384,12 +2413,16 @@ def summarize_pool_pending(
     record_hwm: bool = False,
     slots: SlotQueueProbe | None = None,
 ) -> PoolPendingSummary:
-    """Summarize calibrated reserves and pending bytes across all live workers (#2121).
+    """Summarize calibrated reserves and bounded burst pending bytes across all live workers (#2121, #2960).
 
-    A shared host charges max(resident, locked) slots, independent of how much
-    the warm workers decayed. Credit is local to a verified holder and bounded
-    by its slot count. A legacy probe with no lock census retains its existing
-    full-pool booking. Without a readable slot pool writers keep cold reserves.
+    Unmeasured workers (pre-launch admission holds and unreadable scopes) keep their full reserve.
+    For already-measured live workers whose real non-cache RSS is already in ``lu.slice``, their
+    combined unused reserves plus any idle shared test-burst pool are bounded by
+    ``limits.pool_burst_margin_gib`` so N live workers cannot stack unused reserves above real
+    capacity. Actively locked lock-census test slots (``slots.locked > 0``) remain charged in full
+    minus verified-holder credit so dispatch admission stays consistent with ``admission_memory``.
+    Without a readable slot pool writers keep cold per-worker reserves, still bounded by the pool
+    burst margin once measured.
     """
     clock = now or datetime.now(UTC)
     worker_list = tuple(workers)
@@ -2464,7 +2497,11 @@ def summarize_pool_pending(
     burst_writes = [entry for entry in entries if entry.burst_decayed and _reserve_class_write(entry.reserve_class)]
     baselines = dict(limits.worker_burst_baselines)
     ceilings = dict(limits.burst_credit_ceilings)
-    burst_pool = 0
+    unmeasured_pending = sum(entry.pending_bytes for entry in entries if entry.unmeasured)
+    measured_pending = sum(entry.pending_bytes for entry in entries if not entry.unmeasured)
+    max_burst_margin = int(limits.pool_burst_margin_gib * _GIB)
+    locked_burst = 0
+    idle_burst = 0
     charge = 0
     if slots is not None and slots.locked is not None and slots.pool_size is not None:
         # Never lower the price while locks survive, even if the calibration changes or a ticket vanishes.
@@ -2480,7 +2517,9 @@ def summarize_pool_pending(
                 max(baselines.get(entry.reserve_class, entry.initial_reserve_bytes), entry.initial_reserve_bytes),
             )
         )
-        burst_pool = gross - min(credit, slots.locked * charge)
+        applied_credit = min(credit, slots.locked * charge)
+        locked_burst = max(slots.locked * charge - applied_credit, 0)
+        idle_burst = max((gross - applied_credit) - locked_burst, 0)
     elif burst_accounting and slots is not None and slots.pool_size is not None:
         released = sum(entry.burst_released_bytes for entry in burst_writes)
         bursting = sum(
@@ -2492,9 +2531,12 @@ def summarize_pool_pending(
             )
         )
         budget = int(slots.pool_size * limits.test_slot_mem_gib * _GIB)
-        burst_pool = min(max(budget - bursting, 0), released)
+        idle_burst = min(max(budget - bursting, 0), released)
+    bounded_measured_pending = min(measured_pending, max_burst_margin)
+    bounded_idle_burst = min(idle_burst, max_burst_margin - bounded_measured_pending)
+    burst_pool = locked_burst + bounded_idle_burst
     return PoolPendingSummary(
-        pending_bytes=sum(entry.pending_bytes for entry in entries) + burst_pool,
+        pending_bytes=unmeasured_pending + bounded_measured_pending + burst_pool,
         measured_nonreclaimable_bytes=sum(
             entry.measured_nonreclaimable_bytes for entry in entries if entry.measured_nonreclaimable_bytes is not None
         ),

@@ -1877,16 +1877,18 @@ def test_unmeasured_worker_keeps_full_reserve(tmp_path, probe, monkeypatch):
     pending_list = [entry.pending_bytes for entry in summary.workers]
     assert summary.decayed_workers == 0
     assert summary.unmeasured_workers == 3
-    # Expected pending: bad-orch 2.25 + broken-stat 2.5 + fresh-launch 2.35 + future-start 0.35
-    # + missing-cgroup 2.5 + no-launch-ts 0.35 + plain-fallback 2.5 = 12.80 GiB.
-    assert summary.pending_bytes / _GIB == pytest.approx(12.80, abs=0.02)
+    # Every worker fails closed individually (3 unmeasured at 2.5 GiB = 7.5 GiB; 4 measured non-decayed sum to 5.3 GiB),
+    # while the aggregate pool caps measured speculative headroom at pool_burst_margin_gib (2.5 GiB) -> 10.0 GiB total.
+    assert sum(pending_list) / _GIB == pytest.approx(12.80, abs=0.02)
+    assert summary.pending_bytes / _GIB == pytest.approx(10.0, abs=0.02)
     assert pending_list.count(int(2.5 * _GIB)) == 3
 
     # Unknown provider for the incoming worker also fails closed to worker_mem_reserve_gib (2.5 GiB).
+    _fake_pool(pool, current=12 * _GIB, file_cache=0, high=24 * _GIB)
     decision = adm.evaluate(
         "read-only", tasks, pid_alive=lambda _pid: True, thresholds=_LIMITS, now=now, agent="unknown-local",
     )
-    assert not decision.admitted  # 10 + 12.80 + 2.5 = 25.30 > 24.0
+    assert not decision.admitted  # 12 + 10.0 + 2.5 = 24.5 > 24.0
     record = decision.to_record()
     assert record["worker_mem_reserve_class"] == "default"
     assert record["worker_mem_reserve_gib"] == 2.5
@@ -1963,18 +1965,17 @@ def test_write_worker_burst_still_refuses_above_memory_high(tmp_path, probe, mon
     )
     limits = replace(_LIMITS, max_live_write_workers=10)
 
-    # Sample 1 (idle before any burst): Pending = 2*2.1 + 2*2.2 + 2.5 = 11.1 GiB; committed = 23.1 GiB.
-    # Incoming claude:workspace-write (+2.5 GiB) -> 25.6 GiB > 24.0 GiB MemoryHigh -> REFUSED.
+    # Sample 1 (idle at 12.0 GiB real non-cache): measured workers' 8.6 GiB raw pending is bounded to
+    # pool_burst_margin_gib (2.5 GiB) + 2.5 GiB spawning hold = 5.0 GiB; 12.0 + 5.0 + 2.5 = 19.5 <= 20.5 -> admitted.
     decision = adm.evaluate(
         "workspace-write", tasks, pid_alive=lambda _pid: True, thresholds=limits, now=now, agent="claude",
     )
-    assert not decision.admitted
-    [failure] = decision.failures
-    assert "lu.slice committed memory 23.1 GiB" in failure
-    assert "plus a 2.5 GiB worker reserve (claude:workspace-write) exceeds MemoryHigh 24.0 GiB" in failure
+    assert decision.admitted
     assert decision.to_record()["pool_decayed_workers"] == 0
+    assert decision.to_record()["pool_committed_gib"] == pytest.approx(17.0, abs=0.05)
 
-    # Sample 2 (during active 2.0 GiB burst, pool rises by 3.2 GiB to 15.2 GiB): committed stays 23.1 GiB -> REFUSED.
+    # Sample 2 (during active 2.0 GiB burst, real pool rises to 15.2 GiB): 15.2 + 5.0 = 20.2 GiB;
+    # incoming claude:workspace-write (+2.5 GiB) -> 22.7 GiB > 20.5 GiB write ceiling -> REFUSED.
     _fake_pool(pool, current=int(15.2 * _GIB), file_cache=0, high=24 * _GIB)
     for idx in range(2):
         _fake_pool(
@@ -1986,8 +1987,11 @@ def test_write_worker_burst_still_refuses_above_memory_high(tmp_path, probe, mon
         now=now + timedelta(seconds=30), agent="claude",
     )
     assert not burst_decision.admitted
+    [failure] = burst_decision.failures
+    assert "lu.slice committed memory 20.2 GiB" in failure
+    assert "plus a 2.5 GiB worker reserve (claude:workspace-write) exceeds MemoryHigh 24.0 GiB" in failure
     assert burst_decision.to_record()["pool_decayed_workers"] == 0
-    assert burst_decision.to_record()["pool_committed_gib"] == pytest.approx(23.1, abs=0.05)
+    assert burst_decision.to_record()["pool_committed_gib"] == pytest.approx(20.2, abs=0.05)
 
 
 def _burst_slots(*holders: str) -> adm.SlotQueueProbe:
@@ -2028,12 +2032,13 @@ def test_replay_2026_12_06_warm_writers_leave_room_for_canaries_and_reviews(tmp_
     limits = replace(adm.config_defaults(), max_live_write_workers=24, min_mem_available_gib=3.5)
     alive = lambda _pid: True  # noqa: E731
 
-    # The old booking (write classes never decay: no test-slot burst accounting) reproduces the incident.
+    # Even with the test-slot pool disabled, bounded burst accounting prevents 21 measured workers from
+    # stacking 31+ GiB of unused reserves on top of 11 GiB real non-cache use (11 + 2.5 = 13.5 GiB).
     monkeypatch.setattr(adm, "probe_test_slots", lambda: adm.SlotQueueProbe(skipped="pool disabled"))
-    legacy = adm.evaluate("read-only", tasks, pid_alive=alive, thresholds=limits, now=now, agent="claude",
-                          record_shadow=False)
-    assert not legacy.admitted
-    assert legacy.to_record()["pool_committed_gib"] > 42.0
+    no_slots = adm.evaluate("read-only", tasks, pid_alive=alive, thresholds=limits, now=now, agent="claude",
+                            record_shadow=False)
+    assert no_slots.admitted
+    assert no_slots.to_record()["pool_committed_gib"] == pytest.approx(13.5, abs=0.02)
 
     monkeypatch.setattr(adm, "probe_test_slots", lambda: _burst_slots())
     summary = adm.summarize_pool_pending(
@@ -2042,16 +2047,16 @@ def test_replay_2026_12_06_warm_writers_leave_room_for_canaries_and_reviews(tmp_
     )
     assert summary.decayed_workers == 21
     assert summary.decayed_write_workers == 16
-    # Each warm worker books max(ceil(hwm * 1.25), 0.25 GiB); the burst pool books min(8 slots * 0.5 GiB - 0 GiB
-    # already bursting, reserve given up by the 16 writers) = 4 GiB once, instead of up to 2.5 GiB per idle writer.
+    # Measured workers' unused reserves (2.07 GiB) + idle burst pool (4 GiB raw) are bounded together to
+    # pool_burst_margin_gib (2.5 GiB), so committed is 11 + 2.5 = 13.5 GiB.
     worker_pending = sum(
         max(max(math.ceil(int(gib * _GIB) * 1.25), int(0.25 * _GIB)) - int(gib * _GIB), 0)
         for _mode, _agent, gib in _LIVE_2026_12_06
     )
-    assert summary.burst_pool_bytes == 4 * _GIB
-    assert summary.pending_bytes == worker_pending + 4 * _GIB
+    assert summary.pending_bytes == int(limits.pool_burst_margin_gib * _GIB)
+    assert summary.burst_pool_bytes == int(limits.pool_burst_margin_gib * _GIB) - worker_pending
     committed = 11 * _GIB + summary.pending_bytes
-    assert committed / _GIB == pytest.approx(17.07, abs=0.01)
+    assert committed / _GIB == pytest.approx(13.5, abs=0.01)
 
     # The canary's three routes and two Claude reviews are admitted one after another through the code path.
     for idx, agent in enumerate(("agy", "codex", "claude", "claude", "claude")):
@@ -2059,13 +2064,16 @@ def test_replay_2026_12_06_warm_writers_leave_room_for_canaries_and_reviews(tmp_
         assert decision.admitted, (agent, decision.failures)
         _record(tasks, f"canary-or-review-{idx}", pid=None, status="spawning", mode="read-only", agent=agent,
                 started_at=now.isoformat())
-    # 17.07 + 0.6 + 0.6 + 1.5 + 1.5 + 1.5 = 22.77 GiB <= 24 GiB MemoryHigh.
+    # 13.5 + 0.6 + 0.6 + 1.5 + 1.5 + 1.5 = 19.2 GiB <= 24 GiB MemoryHigh.
     assert decision.pool_committed_bytes is not None
-    assert (decision.pool_committed_bytes + int(1.5 * _GIB)) / _GIB == pytest.approx(22.77, abs=0.01)
+    assert (decision.pool_committed_bytes + int(1.5 * _GIB)) / _GIB == pytest.approx(19.2, abs=0.01)
 
-    # With the same workers the fixed 4 GiB burst pool leaves too little room for a writer.
+    # With a wider burst margin (exercising per-slot calibration directly), 20 low test-slot samples drop
+    # test_slot_mem_gib from 0.5 GiB (4 GiB raw pool) to 0.25 GiB (2 GiB raw pool) and admit the writer.
+    wide_limits = replace(limits, pool_burst_margin_gib=16.0)
+
     def write():
-        return adm.evaluate("workspace-write", tasks, pid_alive=alive, thresholds=limits, now=now,
+        return adm.evaluate("workspace-write", tasks, pid_alive=alive, thresholds=wide_limits, now=now,
                             agent="codex", record_shadow=False)
 
     _fake_pool(pool, current=8 * _GIB, file_cache=0, high=24 * _GIB)
@@ -3821,8 +3829,15 @@ def test_measured_peaks_over_ceiling_still_refuse(tmp_path, probe, monkeypatch):
     derived, _ = adm.measured_class_reserves(limits, tasks, now=now)
     adm.summarize_pool_pending(workers, derived, pool, now=now, tasks_dir=tasks, record_hwm=True, slots=_burst_slots())
     _fake_pool(pool / "lu-dispatch.slice" / "large.scope", current=4 * _GIB, file_cache=0)
-    summary = adm.summarize_pool_pending(workers, derived, pool, now=now, tasks_dir=tasks, slots=_burst_slots("large"))
+    summary = adm.summarize_pool_pending(
+        workers, replace(derived, pool_burst_margin_gib=8.0), pool, now=now, tasks_dir=tasks,
+        slots=_burst_slots("large"),
+    )
     assert summary.decayed_write_workers == 3 and summary.burst_pool_bytes == 4 * _GIB
+    bounded = adm.summarize_pool_pending(
+        workers, derived, pool, now=now, tasks_dir=tasks, slots=_burst_slots("large"),
+    )
+    assert bounded.decayed_write_workers == 3 and bounded.pending_bytes == int(derived.pool_burst_margin_gib * _GIB)
 
 
 def test_class_reserve_falls_back_to_matrix_when_history_thin_or_unreadable(tmp_path, monkeypatch):
@@ -4077,22 +4092,27 @@ def test_measured_warm_wave_recovers_writer_without_spending_reader_room(tmp_pat
     with monkeypatch.context() as legacy:
         legacy.setattr(adm, "probe_test_slots", _burst_slots)
         before = evaluate()
-    assert not before.admitted
-    assert before.pool_burst_bytes == 12.65625 * _GIB
-    assert before.pool_committed_bytes + before.pool.reserve_bytes == 23.125 * _GIB
+    # Both legacy and idle lock-census paths bound idle speculative headroom to pool_burst_margin_gib (2.5 GiB).
+    assert before.admitted, before.failures
+    assert before.pool_pending_bytes == int(limits.pool_burst_margin_gib * _GIB)
+    assert before.pool_burst_bytes == int(limits.pool_burst_margin_gib * _GIB) - 5 * (3 * _GIB // 32)
     decision = evaluate()
     assert decision.admitted, decision.failures
-    assert decision.pool_burst_bytes == 2 * math.ceil(3.13 * _GIB)
-    assert decision.pool_pending_bytes == 5 * (3 * _GIB // 32) + decision.pool_burst_bytes
+    assert decision.pool_pending_bytes == int(limits.pool_burst_margin_gib * _GIB)
+    assert decision.pool_burst_bytes == int(limits.pool_burst_margin_gib * _GIB) - 5 * (3 * _GIB // 32)
     assert decision.pool_incoming_reserve_gib == 3.0
     assert decision.pool_admission_limit_bytes == 20.5 * _GIB
+    # Once 2 test slots are actively locked under lock-census, both locked slots are charged in full.
     with slot_pool.acquire(2, kind="pytest", wait_s=0):
-        assert evaluate().pool_committed_bytes == decision.pool_committed_bytes
+        active = evaluate()
+        assert active.admitted, active.failures
+        assert active.pool_burst_bytes == 2 * math.ceil(3.13 * _GIB)
+        assert active.pool_pending_bytes == 5 * (3 * _GIB // 32) + active.pool_burst_bytes
     probe["probe"] = replace(_healthy_probe(), load1=13)
     assert "per CPU" in evaluate().failures[0]
     probe["probe"] = _healthy_probe()
-    _fake_pool(pool, current=11 * _GIB, file_cache=0, high=24 * _GIB)
-    assert not evaluate().admitted
+    _fake_pool(pool, current=16 * _GIB, file_cache=0, high=24 * _GIB)
+    assert not evaluate().admitted  # 16 + 2.5 + 3.0 = 21.5 > 20.5 write ceiling
 
 
 @pytest.mark.parametrize("writer_first", [False, True])
@@ -4234,21 +4254,21 @@ def test_settled_zero_growth_counts_without_poisoning_legacy_class_history(tmp_p
 
 
 @pytest.mark.parametrize(("mode", "used", "committed", "burst", "incoming", "cpu", "after"), [
-    ("workspace-write", 5.6, 20.3, 13.1, 3.00, 0.7, 16.46),
-    ("workspace-write", 5.6, 17.501, 10.4, 3.00, 0.7, 16.361),
-    ("workspace-write", 9.9, 19.7, 8.5, 3.00, 1.11, 20.46),
-    ("read-only", 7.5, 24.3, 13.1, 1.16, 0.7, 18.62),
+    ("workspace-write", 5.6, 20.3, 13.1, 3.00, 0.7, 12.075),
+    ("workspace-write", 5.6, 17.501, 10.4, 3.00, 0.7, 11.976),
+    ("workspace-write", 9.9, 19.7, 8.5, 3.00, 1.11, 16.075),
+    ("read-only", 7.5, 24.3, 13.1, 1.16, 0.7, 14.235),
 ])
 def test_recorded_refusals_keep_cpu_guard_with_idle_slots(
     tmp_path, probe, slot_pool, monkeypatch, mode, used, committed, burst, incoming, cpu, after,
 ):
     """Idle slot overbooking must not mask a real CPU refusal.
 
-    Anonymized rounded diagnostics, not concurrency evidence. The just-over case
-    prints 17.5 + 3.0 = 20.5. Zero locked slots, five warm scopes and the
-    remaining cold reservation are synthetic controls, not observed identities.
+    Anonymized rounded diagnostics, not concurrency evidence. Zero locked slots,
+    five warm scopes and the remaining cold reservation are synthetic controls,
+    not observed identities.
     """
-    now = datetime.now(UTC)
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
     tasks = tmp_path / "tasks"
     pool = _fake_pool(tmp_path / "lu.slice", current=int(used * _GIB), file_cache=0, high=24 * _GIB)
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
@@ -4270,16 +4290,18 @@ def test_recorded_refusals_keep_cpu_guard_with_idle_slots(
         ),
     )
 
-    def evaluate():
-        return adm.evaluate(mode, tasks, thresholds=limits, now=now, agent="request",
+    def evaluate(use_limits=limits):
+        return adm.evaluate(mode, tasks, thresholds=use_limits, now=now, agent="request",
                             pid_alive=lambda _: True, disk_guard=False, record_shadow=False)
 
     with monkeypatch.context() as legacy:
         legacy.setattr(adm, "probe_test_slots", _burst_slots)
-        old = evaluate()
-    assert not old.admitted and any("committed memory" in f for f in old.failures)
-    assert old.pool_committed_bytes / _GIB == pytest.approx(committed, abs=1e-8)
-    assert old.pool_burst_bytes / _GIB == pytest.approx(burst, abs=1e-8)
+        old_unbounded = evaluate(replace(limits, pool_burst_margin_gib=32.0))
+        old_bounded = evaluate()
+    assert not old_unbounded.admitted and any("committed memory" in f for f in old_unbounded.failures)
+    assert old_unbounded.pool_committed_bytes / _GIB == pytest.approx(committed, abs=1e-8)
+    assert old_unbounded.pool_burst_bytes / _GIB == pytest.approx(burst, abs=1e-8)
+    assert old_bounded.admitted is (cpu <= 1)
     new = evaluate()
     assert new.pool_admission_limit_bytes == (24 if mode == "read-only" else 20.5) * _GIB
     assert (new.pool_committed_bytes + new.pool.reserve_bytes) / _GIB == pytest.approx(after, abs=1e-8)
@@ -5091,13 +5113,20 @@ def test_p50_above_median_warm_writers_keep_lock_census_credit_and_legacy_burst_
             claims[unit] = (pid, 2)
             holders.append({"task_id": unit, "slots": 2})
 
-        # Seed steady HWM outside test bursts and check the legacy no-census burst pool while idle.
+        # Seed steady HWM outside test bursts and check both bounded default and unclipped legacy burst-pool anchor.
         idle_legacy = adm.summarize_pool_pending(
             workers, calibrated, pool, now=now, tasks_dir=tasks, record_hwm=True,
             slots=adm.SlotQueueProbe(depth=0, pool_size=8, holders=(), holder_task_ids=frozenset()),
         )
         assert idle_legacy.decayed_write_workers == 4
-        assert idle_legacy.burst_pool_bytes == 8 * _GIB
+        assert idle_legacy.pending_bytes == int(calibrated.pool_burst_margin_gib * _GIB)
+        assert idle_legacy.burst_pool_bytes > 0
+        idle_wide = adm.summarize_pool_pending(
+            workers, replace(calibrated, pool_burst_margin_gib=16.0), pool, now=now, tasks_dir=tasks,
+            record_hwm=False,
+            slots=adm.SlotQueueProbe(depth=0, pool_size=8, holders=(), holder_task_ids=frozenset()),
+        )
+        assert idle_wide.burst_pool_bytes == 8 * _GIB
 
         # Now each warm writer holds 2 verified test slots with 1.6 GiB of burst memory resident in its scope.
         for idx in range(4):
@@ -5132,3 +5161,116 @@ def test_p50_above_median_warm_writers_keep_lock_census_credit_and_legacy_burst_
         assert outcome.summary.decayed_write_workers == 4
         assert abs(outcome.summary.burst_pool_bytes - int(expected_census_burst_gib * _GIB)) <= 8
         assert outcome.summary.pending_bytes == outcome.summary.burst_pool_bytes
+
+
+def test_1918_utc_over_reservation_regression_admits_under_bounded_burst_and_fails_closed_at_ceiling_or_psi(
+    tmp_path, probe, monkeypatch,
+):
+    """Defect class: stacking N unused worker reserves and a 12.5+ GiB idle burst pool refuses starts at low real memory (#2960)."""
+    now = datetime(2026, 12, 18, 19, 18, tzinfo=UTC)
+    settled = (now - timedelta(minutes=10)).isoformat()
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    # Reproduce the 19:18 UTC incident: 4.4 GiB measured non-cache in a 24.0 GiB lu.slice (20.5 GiB write ceiling),
+    # 3 warm write workers (~0.4 GiB each) with high p95 burst baselines (~4.56 GiB) and 3.13 GiB/slot p95 test-slot
+    # pricing that previously stacked 12.5+ GiB of shared test-burst pool (13.1 GiB pending -> 17.5 + 4.56 > 20.5).
+    pool = _fake_pool(tmp_path / "lu.slice", current=int(4.4 * _GIB), file_cache=0, high=24 * _GIB)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    probe["probe"] = adm.HostProbe(int(19.0 * _GIB), 2.0, 8, True, load5=1.5)
+    healthy_psi = adm.MemoryPressureSample(avg10=0.5, avg60=0.2, avg300=0.1, total=50, sampled_at=time.monotonic())
+    monkeypatch.setattr(adm, "probe_memory_pressure", lambda: healthy_psi)
+
+    samples = {
+        **{f"w-{i:02d}": ("claude:workspace-write", int((0.5 if i < 12 else 3.64) * _GIB)) for i in range(20)},
+        **{f"slot-{i:02d}": ("test-slot", int(2.5 * _GIB)) for i in range(20)},
+    }
+    adm._record_class_peaks(tasks, samples, now=now, window_days=7)
+
+    for idx in range(3):
+        unit = f"warm-w{idx}"
+        _record(
+            tasks, unit, pid=200 + idx, mode="workspace-write", agent="claude",
+            launch_mode="scope", launch_unit=unit, started_at=settled, provider_started_at=settled,
+        )
+        _fake_pool(pool / "lu-dispatch.slice" / f"{unit}.scope", current=int(0.4 * _GIB), file_cache=0)
+
+    limits = replace(adm.config_defaults(), max_live_write_workers=12)
+    monkeypatch.setattr(adm, "probe_test_slots", lambda: _burst_slots())
+
+    # 1) Legacy no-census path (the 19:18 UTC host path): bounded to pool_burst_margin_gib (2.5 GiB) -> ADMITS.
+    admitted = adm.evaluate(
+        "workspace-write", tasks, pid_alive=lambda _p: True, thresholds=limits, now=now,
+        agent="claude", disk_guard=False,
+    )
+    assert admitted.admitted, admitted.failures
+    assert admitted.pool_pending_bytes == int(2.5 * _GIB)
+    assert admitted.pool_committed_bytes == int(4.4 * _GIB) + int(2.5 * _GIB)
+    assert admitted.to_record()["pool_burst_margin_gib"] == 2.5
+    assert admitted.to_record()["pool_committed_gib"] == pytest.approx(6.9, abs=0.05)
+
+    # 2) Idle lock-census path (slots.locked == 0 with 3.13 GiB/slot charge): also bounded to 2.5 GiB -> ADMITS.
+    idle_census = adm.SlotQueueProbe(depth=0, pool_size=8, holder_task_ids=frozenset(), locked=0, held_charge=0)
+    with monkeypatch.context() as census_ctx:
+        census_ctx.setattr(adm, "probe_test_slots", lambda: idle_census)
+        admitted_census = adm.evaluate(
+            "workspace-write", tasks, pid_alive=lambda _p: True, thresholds=limits, now=now,
+            agent="claude", disk_guard=False, record_shadow=False,
+        )
+    assert admitted_census.admitted, admitted_census.failures
+    assert admitted_census.pool_pending_bytes == int(2.5 * _GIB)
+
+    # 3) Stacking 10 measured live workers (cold/young, 2.0+ GiB raw unused each) still cannot exceed 2.5 GiB margin.
+    young = (now - timedelta(seconds=10)).isoformat()
+    for idx in range(7):
+        unit = f"young-w{idx}"
+        _record(
+            tasks, unit, pid=300 + idx, mode="workspace-write", agent="codex",
+            launch_mode="scope", launch_unit=unit, started_at=young, provider_started_at=young,
+        )
+        _fake_pool(pool / "lu-dispatch.slice" / f"{unit}.scope", current=int(0.3 * _GIB), file_cache=0)
+    admitted_ten = adm.evaluate(
+        "workspace-write", tasks, pid_alive=lambda _p: True, thresholds=limits, now=now,
+        agent="codex", disk_guard=False, record_shadow=False,
+    )
+    assert admitted_ten.admitted, admitted_ten.failures
+    assert admitted_ten.pool_pending_bytes == int(2.5 * _GIB)
+
+    # 4) Still fails closed when real measured memory + bounded burst + incoming exceeds write ceiling (20.5 GiB),
+    #    while read-only reviews still fit in the 3.5 GiB read-only headroom below MemoryHigh (24.0 GiB).
+    _fake_pool(pool, current=int(16.0 * _GIB), file_cache=0, high=24 * _GIB)
+    refused_writer = adm.evaluate(
+        "workspace-write", tasks, pid_alive=lambda _p: True, thresholds=limits, now=now,
+        agent="codex", disk_guard=False, record_shadow=False,
+    )
+    assert not refused_writer.admitted  # 16.0 + 2.5 + 2.5 = 21.0 > 20.5
+    assert any("committed memory" in f for f in refused_writer.failures)
+    admitted_reader = adm.evaluate(
+        "read-only", tasks, pid_alive=lambda _p: True, thresholds=limits, now=now,
+        agent="claude", disk_guard=False, record_shadow=False,
+    )
+    assert admitted_reader.admitted, admitted_reader.failures  # 16.0 + 2.5 + 1.5 = 20.0 <= 24.0
+
+    # 5) Fails closed when real measured memory + bounded burst + incoming exceeds MemoryHigh for read-only.
+    _fake_pool(pool, current=int(20.5 * _GIB), file_cache=0, high=24 * _GIB)
+    refused_reader = adm.evaluate(
+        "read-only", tasks, pid_alive=lambda _p: True, thresholds=limits, now=now,
+        agent="claude", disk_guard=False, record_shadow=False,
+    )
+    assert not refused_reader.admitted  # 20.5 + 2.5 + 1.5 = 24.5 > 24.0
+
+    # 6) Fails closed on high or unknown memory PSI even at 4.4 GiB measured memory (not overridable by --force-admission).
+    _fake_pool(pool, current=int(4.4 * _GIB), file_cache=0, high=24 * _GIB)
+    for bad_psi, expected_reason in (
+        (adm.MemoryPressureSample(avg10=20.01, avg60=5.0, avg300=1.0, total=100, sampled_at=time.monotonic()), adm.MEMORY_PRESSURE_HIGH),
+        (adm.MemoryPressureSample(sampled_at=time.monotonic(), error="missing"), adm.MEMORY_PRESSURE_UNKNOWN),
+    ):
+        with monkeypatch.context() as psi_ctx:
+            psi_ctx.setattr(adm, "probe_memory_pressure", lambda s=bad_psi: s)
+            psi_ref = adm.evaluate(
+                "workspace-write", tasks, pid_alive=lambda _p: True, thresholds=limits, now=now,
+                agent="claude", disk_guard=False, record_shadow=False,
+            )
+        assert not psi_ref.admitted
+        assert psi_ref.memory_pressure_refused is True
+        assert psi_ref.memory_pressure_reason == expected_reason
+        assert not host_admission.allows(psi_ref, "override")

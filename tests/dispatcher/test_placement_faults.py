@@ -2451,3 +2451,59 @@ def test_peer_memory_psi_unknown_stale_and_threshold_boundaries_keep_main_usable
             pl.place(settings, task_class=cls, snapshots=lambda s=hot: s, open_charges=lambda _: 0,
                      quarantined=lambda _: False, now=100.0, server=SERVER)
 
+
+def test_fill_peer_first_prefers_eligible_peer_over_roomier_main_and_falls_back_cleanly(
+    settings: pl.PlacementSettings,
+) -> None:
+    """Defect class: roomier main beats an eligible peer with headroom under default placement (#2960)."""
+    cls = pl.ClassReserve("review", 2, 2.0)
+    roomy_main = _snap("main", mem=32, cpu=16.0, weight="normal")
+
+    # Even when main has much more free memory/CPU than host-peer (and even at less_often or fit==1.0),
+    # default placement (server=None) must prefer host-peer while it has headroom.
+    for weight, mem, cpu in (("prefer", 4, 4.0), ("normal", 4, 4.0), ("less_often", 2, 2.0)):
+        snaps = {"main": roomy_main, "host-peer": _snap("host-peer", mem=mem, cpu=cpu, weight=weight)}
+        decision = pl.place(
+            settings, task_class=cls, snapshots=lambda s=snaps: s,
+            open_charges=lambda _: 0, quarantined=lambda _: False, now=100.0,
+        )
+        assert decision.server == "host-peer"
+        assert decision.reason == "peer preferred"
+        assert decision.scores["main"] > decision.scores["host-peer"]
+
+    # Among multiple eligible peers, weight * fit still ranks peers (both beat main).
+    two_peers = {
+        "main": roomy_main,
+        "host-peer": _snap("host-peer", mem=4, cpu=4.0, weight="normal"),
+        "peer-b": _snap("peer-b", mem=8, cpu=8.0, weight="prefer"),
+    }
+    multi = pl.place(
+        settings, task_class=cls, snapshots=lambda: two_peers,
+        open_charges=lambda _: 0, quarantined=lambda _: False, now=100.0,
+    )
+    assert multi.server == "peer-b" and multi.reason == "peer preferred"
+
+    # Fallbacks: full, worker_limit, unreachable (None), high PSI, or missing Sources return main.
+    for label, peer_snap, charges, req_sources, expected_refusal in (
+        ("full", _snap("host-peer", mem=1, cpu=4.0, weight="prefer"), 0, False, "does_not_fit"),
+        ("limit", _snap("host-peer", mem=8, cpu=8.0, limit=2, weight="prefer"), 2, False, "worker_limit"),
+        ("unreachable", None, 0, False, "snapshot_missing"),
+        ("high_psi", _snap("host-peer", mem=8, cpu=8.0, psi_avg10=25.0, psi_avg60=5.0), 0, False, "memory_pressure_high"),
+        ("no_sources", _snap("host-peer", mem=8, cpu=8.0), 0, True, "sources_unavailable"),
+    ):
+        snaps = {"main": roomy_main, "host-peer": peer_snap}
+        fallback = pl.place(
+            settings, task_class=cls, snapshots=lambda s=snaps: s,
+            open_charges=lambda _, c=charges: c, quarantined=lambda _: False,
+            now=100.0, requires_sources=req_sources,
+        )
+        assert fallback.server == "main", label
+        assert fallback.refused == {"host-peer": expected_refusal}, label
+
+    # Explicit --server main still wins without touching peer snapshots.
+    explicit_main = pl.place(
+        settings, task_class=cls, snapshots=lambda: (_ for _ in ()).throw(AssertionError("read snapshot")),
+        open_charges=lambda _: 0, quarantined=lambda _: False, now=100.0, server="main",
+    )
+    assert explicit_main.server == "main" and explicit_main.reason == "--server"
+
