@@ -66,6 +66,8 @@ _ROUTER = f"{_MACHINERY}/api/rules_router.py"
 CORE_REL = f"{RULES_DIR_REL}/core.md"
 # Dispatch-only resources. Never register these in SEATS (launcher, environment and API).
 REVIEWER_REL = f"{RULES_DIR_REL}/reviewer.md"
+START_REL = f"{RULES_DIR_REL}/start.md"
+COORDINATOR_REL = f"{RULES_DIR_REL}/coordinator.md"
 SHORT_REL = f"{RULES_DIR_REL}/short-rules.md"
 SHORT_SHA256 = "d8b15fb24ab8972419653cfeea348086f0024e1a0afef979940b07adabb3d4d8"
 CONTENT_ADDENDUM_REL = f"{RULES_DIR_REL}/core-curriculum.md"
@@ -245,7 +247,12 @@ def start_pages_enabled() -> bool:
 
 
 # Only registered roles participate. A role can have several ordered pages.
-_START_PAGES = {"reviewer": (REVIEWER_REL,)}
+_START_PAGES = {
+    "reviewer": (REVIEWER_REL,),
+    "coordinator": (START_REL, COORDINATOR_REL),
+    "worker": (START_REL,),
+    "research": (START_REL,),
+}
 
 
 def start_page(role: str, seat: str) -> str | None:
@@ -262,8 +269,20 @@ def page_sources(page: str) -> tuple[str, ...]:
     return (*_START_PAGES[role], CONTENT_ADDENDUM_REL) if role != page else _START_PAGES[role]
 
 
-def page_block(page: str) -> str:
-    return _block(page, assemble(page_sources(page)))
+def page_block(page: str, *, welcome: dict[str, str] | None = None) -> str:
+    sources = page_sources(page)
+    if sources[0] != START_REL:
+        return _block(page, assemble(sources))
+    # Only the welcome page is a template. Braces in product rules are literal.
+    if not welcome:
+        raise RulesCoreError("missing start context")
+    try:
+        text = assemble((START_REL,)).format_map(welcome)
+    except (KeyError, ValueError, IndexError, AttributeError) as exc:
+        raise RulesCoreError("invalid welcome template") from exc
+    if len(sources) > 1:
+        text += FILE_SEP + assemble(sources[1:])
+    return _block(page, text)
 
 
 def dispatch_short_block() -> str:

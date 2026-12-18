@@ -19,6 +19,39 @@ Bound reviews also record the source hashes and complete prompt hash.
 Compare the same kind of review and harness, counting rounds per change, first-round
 approvals and reported usage. Missing usage stays unknown.
 
+## Coordinator and common starts
+
+With the same `start-pages` file, open [start.md](start.md) for a worker or
+read-only researcher and follow it with [coordinator.md](coordinator.md) for
+an orchestrator turn. The dispatcher recognizes the turn before its write-mode
+launch. A driver label on ordinary work gives no turn authority. The explicit
+`--rules short` trial keeps its separate eligibility checks and pinned text.
+Savant still takes only its classified public input. The CTO seat is unchanged.
+
+The welcome page catches up on this dispatch. It uses the project key, task ID,
+start commit, UTC time and dispatching task or caller label. An unaddressable
+caller gets a reply through the brief. Project activity outside this dispatch is
+unknown until checked. A coordinator starts with the lane handoff. Brief text,
+commit messages, other tasks' records and file names stay out of the system page.
+
+Compare `rules_seat`, `start_page` and `start_page_sha256` as for reviews. The
+hash includes the rendered snapshot and any content addendum. The snapshot
+travels in the task options. Compare by role and harness, since even two starts
+from one release can have different hashes. Removing the flag restores the core
+and the previous skill delivery for new tasks. Already admitted pages stay pinned.
+
+| Before | Where it went |
+| --- | --- |
+| P0, P3. Evidence, uncertainty and delivery | Kept in the catch-up and coordinator rules 1 and 3. Look up delivery proof and the handoff record in full-send. |
+| P1, P2. Roles, briefs, capacity and model choice | Kept in the task scope and coordinator rules 2 and 7. The dispatcher checks grants and turn admission. Look up routing and capacity in drive-epic. |
+| P4. Git, review, landing and cleanup | Protected in “What we protect” and coordinator rule 6. The review policy controls the Low exception. The resolver, recorder and publisher check eligibility. Look up the sequence and cleanup in full-send. |
+| P5, P9. Ukrainian sources and teaching | Protected in “What we protect” and coordinator rule 4. Look up the checks in verify-ukrainian and core P5. Content seats keep their curriculum addendum. For provenance, historical context and immersion use core P9. |
+| P6. Money, accounts, access, data and publication | Protected in “What we protect” and the coordinator's decision limits. These decisions still need permission. A page grants none. |
+| P7. Continuity | Kept in the pause reminder. Look up the turn receipt and handoff in drive-epic. |
+| P8. Secrets, people and private text | Protected in “What we protect” and coordinator rule 9. Never assume a guard can catch every disclosure. |
+| Unconditional rules | Protected in the welcome page's order boundary and the limits on changing other people's work. The dispatcher supplies standard clauses on structured writes. Open core.md for detailed checks, interpreter and lease rules. |
+| Full catalog and repeated procedures | Removed from the opening text. The launch gives the installed shared root and own-records limit. Named skills and the full core remain available there. |
+
 ## Reviewer rules
 
 The numbered rules below are in “What keeps it fair”. The
