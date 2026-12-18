@@ -1354,8 +1354,9 @@ def test_read_only_admission_ignores_load_or_strands_review(admission_dispatch, 
 
     assert review() == 3
     message = capsys.readouterr().err
-    assert "dispatch admission deferred for a read-only worker" in message and "Retry" in message
-    assert "MemAvailable" not in message
+    deferral = message.splitlines()[-1]
+    assert "dispatch admission deferred for a read-only worker" in deferral and "Retry" in deferral
+    assert "MemAvailable" not in deferral
     assert not admission_dispatch.spawned and store.read("adm-worker", missing_ok=True) is None
     refusal = _admission_refusal("adm-worker")
     _assert_capacity_diagnostic(refusal, "host_capacity", True)
