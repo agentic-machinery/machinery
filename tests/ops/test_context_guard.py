@@ -1852,3 +1852,39 @@ def test_raw_claude_used_percentage_for_400k_autocompact_cannot_trigger_70pct_ha
     assert h.state["infra-muse"]["phase"] == "handoff"
     assert len(h.fake.typed("infra-muse")) == 1
     assert h.fake.typed("infra-muse")[0].startswith("HANDOFF NOW")
+
+
+def test_truncated_utf8_in_claude_transcript_does_not_abort_guard_handoff(tmp_path: Path) -> None:
+    """Defect class: an undecodable truncated UTF-8 byte in a live Claude transcript aborts the guard tick before handoff."""
+    h = Harness(tmp_path, **{"infra-muse": claude_pane(70)})
+    sid = "claude-truncated-utf8"
+    boundary: dict[str, object] = {
+        "type": "system",
+        "subtype": "compact_boundary",
+        "sessionId": sid,
+        "timestamp": "2026-12-18T17:00:00Z",
+        "compactMetadata": {"trigger": "auto", "preTokens": 367_084, "postTokens": 46_688},
+    }
+    first_req: dict[str, object] = {
+        "type": "assistant",
+        "sessionId": sid,
+        "parent_tool_use_id": None,
+        "message": {
+            "usage": {
+                "input_tokens": 1_200,
+                "cache_creation_input_tokens": 98_673,
+                "cache_read_input_tokens": 20_000,
+            }
+        },
+    }
+    transcript = _write_claude_session_proc(h, "infra-muse", sid, [boundary, first_req])
+    # Simulate an active append interrupted mid-character on a non-ASCII (e.g. Cyrillic) byte sequence.
+    with transcript.open("ab") as handle:
+        handle.write(b'{"type":"assistant","message":{"usage":{"input_tokens":10}},"text":"\xd0')
+
+    h.tick("infra-muse")
+    assert h.state["infra-muse"]["claude_compactions"] == 1
+    assert h.state["infra-muse"]["post_compact_base_tokens"] == 119_873
+    assert h.state["infra-muse"]["phase"] == "handoff"
+    assert len(h.fake.typed("infra-muse")) == 1
+    assert h.fake.typed("infra-muse")[0].startswith("HANDOFF NOW")

@@ -75,7 +75,7 @@ def parse_transcript_tokens(path: Path, *, session_id: str | None = None) -> Tra
     turn = 0
 
     try:
-        with path.open(encoding="utf-8") as handle:
+        with path.open(encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 try:
                     obj = json_depth.loads(line, max_depth=512)

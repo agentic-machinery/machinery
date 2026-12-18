@@ -945,7 +945,7 @@ class Guard:
             return ""
         state = self.tmux.claude_compaction_state(snap.agent, state_root_dir=self.repo_root)
         if state is None:
-            return ""
+            return " compactions=unknown"
         s["claude_compactions"] = state.compaction_count
         s["post_compact_base_tokens"] = state.last_post_compact_base_tokens
         base_label = (

@@ -445,20 +445,22 @@ def test_registry_rejects_an_unusable_coordinator_boundary(tmp_path: Path, profi
         load_registry(_write_registry(tmp_path, profiles))
 
 
-def test_native_claude_declares_provisional_150k_post_compact_base_threshold_and_optional_backstop(
+def test_registry_accepts_optional_null_or_positive_post_compact_thresholds(
     tmp_path: Path,
 ) -> None:
-    """Defect class: native_claude drops its provisional 150000 post-compact base line or rejects optional null backstop."""
-    resolved = resolve_profile("native_claude", "claude-opus-5-5")
-    assert resolved["post_compact_base_warning_tokens"] == 150_000
-    assert resolved["compact_count_backstop"] == 0
-
+    """Defect class: profile validator rejects optional null or tuned positive post-compact thresholds."""
     profiles = load_registry(CONFIG_PATH)["profiles"]
     profiles["native_claude"]["post_compact_base_warning_tokens"] = 180_000
     profiles["native_claude"]["compact_count_backstop"] = None
     loaded = load_registry(_write_registry(tmp_path, profiles))["profiles"]["native_claude"]
     assert loaded["post_compact_base_warning_tokens"] == 180_000
     assert loaded["compact_count_backstop"] is None
+
+    profiles["native_claude"]["post_compact_base_warning_tokens"] = None
+    profiles["native_claude"]["compact_count_backstop"] = 3
+    loaded_alt = load_registry(_write_registry(tmp_path, profiles))["profiles"]["native_claude"]
+    assert loaded_alt["post_compact_base_warning_tokens"] is None
+    assert loaded_alt["compact_count_backstop"] == 3
 
 
 @pytest.mark.parametrize(

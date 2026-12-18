@@ -170,10 +170,13 @@ def parse_claude_compactions(
     awaiting_base = False
     pending_session: str | None = None
     try:
-        with path.open(encoding="utf-8") as handle:
-            for line in handle:
-                if not line.strip():
+        with path.open("rb") as handle:
+            for raw_line in handle:
+                if not raw_line.strip():
                     continue
+                if b'"compact_boundary"' not in raw_line and (not awaiting_base or b'"usage"' not in raw_line):
+                    continue
+                line = raw_line.decode("utf-8", errors="replace")
                 try:
                     obj = json_depth.loads(line, max_depth=512)
                 except (ValueError, RecursionError):
