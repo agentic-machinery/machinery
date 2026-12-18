@@ -25,6 +25,7 @@ from lu_machinery.dispatcher.admission import review_typed
 from lu_machinery.fleet_comms.artifacts import ArtifactStore, ArtifactStoreError
 from lu_machinery.fleet_comms.efficiency_metrics import load_fleet_seat_roster
 from lu_machinery.lib.session_record import read_record as read_session_record
+from lu_machinery.orchestration.coordinator_handoff import turn_context_percent
 from lu_machinery.orchestration.dispatch_admission import (
     WRITE_CAPABLE_MODES,
     is_unspawned_terminal_record,
@@ -323,6 +324,17 @@ def _context_for_session(ctx: MonitorContext, session: object, now: datetime) ->
         return None, None
 
 
+def _context_for_turn(ctx: MonitorContext, turn: dict[str, Any], now: datetime) -> float | None:
+    """A running turn's context, from the native session its full record names; snapshots omit that path."""
+    if turn.get("status") != "running":
+        return None
+    try:
+        record = task_store.read(turn["task_id"], turn["run_nonce"], tasks_root=ctx.roots.resolved_tasks_dir)
+        return turn_context_percent(record, now=now.timestamp()) if record else None
+    except (OSError, ValueError):
+        return None
+
+
 def _public_check(rec: Mapping[str, Any], slugs: set[str]) -> tuple[bool, str | None]:
     t = telemetry_emit.ticket_reference(rec.get("ticket"))
     t_pub = t if t and t != "none" and t.partition("#")[0].lower() in slugs else None
@@ -529,8 +541,10 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
         repository = spec.get("repository")
         public_repo = repos.get(repository) if isinstance(repository, str) else None
         milestone_stream = spec.get("milestone_stream", anchor)
-        context_session = turn.get("provider_session_id") if turn else lease.get("session_id") if state == "running" else None
+        context_session = lease.get("session_id") if state == "running" and not turn else None
         session_model, context_percent = _context_for_session(ctx, context_session, now)
+        if turn:
+            context_percent = _context_for_turn(ctx, turn, now)
         epics = {int(s[5:]) for s in spec["stream_ids"] if isinstance(s, str) and s.startswith("epic:") and s[5:].isdigit()}
         waits = [{"on": "owner", "since": panel_values.timestamp(i.get("since")), "source": "owner_wait", "summary": i.get("what")} for i in ((owner_waits.get("items") or ()) if waits_avail and isinstance(owner_waits, Mapping) else ()) if isinstance(i, Mapping) and ((cto and i.get("lane") in {"cto", "claude-cto"}) or (isinstance(repository, str) and any(isinstance(b, Mapping) and b.get("repo") == repository and b.get("number") in epics for b in ((i.get("blocks") or {}).get("public") if isinstance(i.get("blocks"), Mapping) else ()) or ())))]
         if report and (wt := report.get("need") or report.get("stuck") or (report["moving"] if re.match(r"^waiting\b", report.get("moving") or "", re.IGNORECASE) else "")):

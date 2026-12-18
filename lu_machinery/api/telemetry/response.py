@@ -16,6 +16,7 @@ from lu_machinery.lib.session_record import SessionRecordError, validate_session
 from .footer import PREMIUM_THRESHOLD_TOKENS, render_footer
 from .transcript_tokens import (
     TranscriptTelemetry,
+    codex_session_occupancy,
     current_context_telemetry,
     read_session_record,
     session_context_telemetry,
@@ -193,6 +194,9 @@ def build_telemetry_payload(
         fallback = _notebook_presence_payload(session_id)
         if fallback is not None:
             return fallback
+        if (codex := codex_session_occupancy(session_id)) is not None and codex[1].reason is not None:
+            # The session exists, but its current size is stale, ambiguous or unmeasured: say which.
+            return _unavailable_session_payload(f"context-{codex[1].reason.replace('_', '-')}")
         return _unavailable_session_payload("session-transcript-not-found")
 
     newest = current_context_telemetry(config.PROJECT_ROOT)

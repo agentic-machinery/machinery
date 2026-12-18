@@ -57,6 +57,22 @@ looks like a domain or filename. The latest valid report for the current turn su
 the work, blocker and report time in Overview. The expected streams and allowed reporting silence
 are in `lu_machinery/config/coordinator_reporting.yaml`.
 
+## Hand off near 200,000 context tokens
+
+Run this after each settled child and before each new dispatch (the nonce is `run_nonce` in your record):
+
+```bash
+.venv/bin/python -m lu_machinery.orchestration.orchestrator_control coordinator-context \
+  --task-id "$LEARN_UKRAINIAN_DISPATCH_TASK_ID" --run-nonce <nonce>
+```
+
+- `action: continue`: go on. An `unknown` context names its reason and never asks for a handoff.
+- `action: handoff`: finish the decision in hand and dispatch nothing new. Write your one handoff note with
+  the `active_children` wait handles and `settled_children` evidence from `request`, then record the receipt
+  with `--outcome handoff` and end. Repeating the check returns the same request.
+- The check starts no turn and changes no lease. The CTO dispatches the successor, which must win the
+  stream claim first; the claim stays held while a child you handed on still runs.
+
 ## What a turn may and may not do
 
 - May: dispatch workers (each owns its chain, rules core P1), stage sealed results of its own

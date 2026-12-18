@@ -273,6 +273,32 @@ def test_coordinator_context_requires_a_fresh_exact_session_record(tmp_path):
     assert coordinators._context_for_session(ctx, session, now + timedelta(minutes=10)) == ("gpt-6.2-sol", None)
 
 
+def test_a_running_codex_turn_shows_its_rollout_context(monkeypatch, tmp_path):
+    """Defect class: a live Sol turn shows unknown because its record names no provider session (#2952)."""
+    ctx = fixture_context(tmp_path)
+    now = datetime.now(UTC)
+    tasks = ctx.roots.resolved_tasks_dir
+    thread = "019b2f00-1111-7222-8333-444455556666"
+    rollout = tmp_path / "home/.codex/sessions/2026/12/18" / f"rollout-2026-12-18T00-00-00-{thread}.jsonl"
+    stdout = tasks / "logs/turn-sol.stdout.log"
+    for path in (rollout, stdout):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    stdout.write_text(json.dumps({"type": "thread.started", "thread_id": thread}) + "\n")
+    rollout.write_text("".join(json.dumps(row) + "\n" for row in [
+        {"type": "session_meta", "payload": {"id": thread}},
+        {"type": "event_msg", "timestamp": now.isoformat(), "payload": {"type": "token_count", "info": {
+            "last_token_usage": {"input_tokens": 425_043}, "model_context_window": 500_000}}}]))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    turn = {"schema_version": 2, "task_id": "turn-sol", "run_nonce": "a" * 32, "status": "running", "agent": "codex",
+            "model": "gpt-6.2-sol", "log_paths": {"stdout": str(stdout)}}
+    (tasks / "turn-sol.json").write_text(json.dumps(turn))
+    projected = {key: turn[key] for key in ("task_id", "run_nonce", "status")}  # a snapshot row omits the log path
+
+    assert coordinators._context_for_turn(ctx, projected, now) == 85.0
+    assert coordinators._context_for_turn(ctx, projected, now + timedelta(minutes=10)) is None
+    assert coordinators._context_for_turn(ctx, {**projected, "status": "done"}, now) is None
+
+
 def test_session_streams_health_and_plane_continuity() -> None:
     client = _client()
     h = client.get("/api/session-streams/v1/health")

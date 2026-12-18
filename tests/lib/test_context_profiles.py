@@ -16,6 +16,7 @@ from lu_machinery.lib.context_profiles import (
     CONFIG_PATH,
     ContextProfileError,
     load_registry,
+    resolve_coordinator_profile,
     resolve_profile,
 )
 from tests.agents_extensions.test_context_hook_state_writes import (
@@ -404,3 +405,41 @@ def test_native_warning_captures_decisions_without_triggering_restart(hook_case)
     assert "Save current decisions" in message and "mint" in message
     assert "HANDOFF-DONE" not in message and "restart" not in message
     assert run_hook(hook_case, "context-rollover-guard.sh") == ""
+
+
+@pytest.mark.parametrize(("agent", "model", "profile_id"), [
+    ("codex", CURRENT_SOL, "native_codex"),
+    ("claude", "claude-opus-5-5", "native_claude"),
+    ("agy", "gemini-4-neon-high", "native_agy"),
+])
+def test_each_coordinator_harness_binds_one_200k_boundary(agent, model, profile_id) -> None:
+    """Defect class: a coordinator harness runs without the agreed boundary, or with another one (#2952)."""
+    profile = resolve_coordinator_profile(agent, model)
+    assert profile is not None
+    assert (profile["profile_id"], profile["coordinator_handoff_tokens"]) == (profile_id, 200_000)
+
+
+def test_coordinator_boundary_leaves_cto_and_worker_profiles_alone() -> None:
+    """Defect class: the CTO seat, another route or a crossed agent and model inherits the coordinator boundary."""
+    profiles = load_registry(CONFIG_PATH)["profiles"]
+    bound = {key for key, profile in profiles.items() if "coordinator_handoff_tokens" in profile}
+    assert bound == {"native_codex", "native_claude", "native_agy"}
+    for agent, model in (("codex", "gpt-6.3-astra"), ("codex", "claude-opus-5-5"), ("agy", "claude-opus-5-5"),
+                         ("cursor", CURRENT_SOL), ("codex", None), (None, CURRENT_SOL)):
+        assert resolve_coordinator_profile(agent, model) is None
+    # The policies every other consumer of these two profiles reads are unchanged.
+    assert profiles["native_codex"]["rollover_warning_percentages"] == [75.0, 85.0, 92.0]
+    assert profiles["native_claude"]["rollover_warning_percentages"] == [25.0, 30.0, 35.0]
+    assert profiles["native_codex_cto"]["auto_compact_capacity_tokens"] == 450_000
+
+
+@pytest.mark.parametrize(("profile_id", "value"), [
+    ("native_codex", 0), ("native_codex", True), ("native_codex", 272_000), ("native_codex", "200000"),
+    ("native_codex_cto", 200_000), ("sol_lead", 200_000), ("fallback", 200_000),
+])
+def test_registry_rejects_an_unusable_coordinator_boundary(tmp_path: Path, profile_id, value) -> None:
+    """Defect class: a boundary that can never or always fire, or one on a seat with its own policy, loads."""
+    profiles = load_registry(CONFIG_PATH)["profiles"]
+    profiles[profile_id]["coordinator_handoff_tokens"] = value
+    with pytest.raises(ContextProfileError, match="coordinator_handoff_tokens"):
+        load_registry(_write_registry(tmp_path, profiles))

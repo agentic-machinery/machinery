@@ -763,6 +763,19 @@ def cmd_inbox(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_coordinator_context(args: argparse.Namespace) -> int:
+    from lu_machinery.orchestration import coordinator_handoff
+
+    try:
+        decision = coordinator_handoff.check(args.task_id, args.run_nonce)
+    except (OSError, ValueError) as exc:
+        # Path-free: an OSError's text can name a private location.
+        print(json.dumps({"error": str(exc) if isinstance(exc, ValueError) else type(exc).__name__}))
+        return 2
+    print(json.dumps(decision, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -893,6 +906,23 @@ def build_parser() -> argparse.ArgumentParser:
     inbox.add_argument("--max-log-chars", type=int, default=1200)
     inbox.add_argument("--format", choices=["markdown", "json"], default="markdown")
     inbox.set_defaults(func=cmd_inbox)
+
+    context = sub.add_parser(
+        "coordinator-context",
+        help="Check a running coordinator turn's context and request its one handoff at the boundary.",
+        description="Compare a coordinator turn's current context with its profile's handoff boundary.\n"
+        "A verified crossing publishes one durable request naming the turn's active children.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"Example:\n  .venv/bin/python -m {_PACKAGE}.orchestrator_control coordinator-context "
+        "--task-id \"$LEARN_UKRAINIAN_DISPATCH_TASK_ID\" --run-nonce NONCE\n"
+        "Outputs: JSON with action continue, handoff or none. An unknown context says why and continues.\n"
+        "Side effects: at most one request file per run in <task-id>.artifacts/. Starts no turn, changes no lease.\n"
+        "Exit codes: 0 decision printed; 2 refused: unknown task or nonce, or not a coordinator turn.\n"
+        "Related: dispatch handoff-receipt --outcome handoff.",
+    )
+    context.add_argument("--task-id", required=True, help="The turn's dispatch task ID, e.g. turn-practice-1")
+    context.add_argument("--run-nonce", required=True, help="The turn's run nonce, returned by dispatch")
+    context.set_defaults(func=cmd_coordinator_context)
     return parser
 
 
