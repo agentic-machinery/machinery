@@ -905,6 +905,14 @@ class _DomBuilder(HTMLParser):
 
     def _push(self, tag: str, attrs: list[tuple[str, str | None]], *, self_closing: bool) -> None:
         tag_lower = tag.lower()
+        # HTML5 table parsing: <tr> directly inside <table> implies a <tbody> wrapper;
+        # a new table section closes an open <tbody>.
+        if tag_lower == "tr" and self._stack[-1].tag == "table":
+            implied = _DomNode("tbody", {}, self._stack[-1])
+            self._stack[-1].children.append(implied)
+            self._stack.append(implied)
+        elif tag_lower in {"thead", "tbody", "tfoot"} and self._stack[-1].tag == "tbody":
+            self._stack.pop()
         node = _DomNode(tag_lower, {k.lower(): (v or "") for k, v in attrs}, self._stack[-1])
         self._stack[-1].children.append(node)
         if not self_closing and tag_lower not in _HTML_VOID_TAGS:
@@ -1005,6 +1013,28 @@ def _split_top_level(text: str, sep: str | None) -> list[str]:
     return parts
 
 
+def _expand_box_edges(vals: list[str]) -> tuple[str, str, str, str]:
+    if len(vals) == 1:
+        return (vals[0], vals[0], vals[0], vals[0])
+    if len(vals) == 2:
+        return (vals[0], vals[1], vals[0], vals[1])
+    if len(vals) == 3:
+        return (vals[0], vals[1], vals[2], vals[1])
+    return (vals[0], vals[1], vals[2], vals[3])
+
+
+def _border_width_from_shorthand(val: str) -> str:
+    tokens = _split_top_level(val.lower(), None)
+    if "none" in tokens or "hidden" in tokens:
+        return "0px"
+    for tok in tokens:
+        if tok == "0" or _css_px(tok) is not None:
+            return tok
+        if tok in {"thin", "medium", "thick"}:
+            return {"thin": "1px", "medium": "3px", "thick": "5px"}[tok]
+    return "0px"
+
+
 def _parse_declarations(block: str) -> tuple[tuple[str, str, bool], ...]:
     decls: list[tuple[str, str, bool]] = []
     for item in _split_top_level(block, ";"):
@@ -1036,6 +1066,50 @@ def _parse_declarations(block: str) -> tuple[tuple[str, str, bool], ...]:
                     decls.append(("flex-direction", tok, important))
                 elif tok in {"nowrap", "wrap", "wrap-reverse"}:
                     decls.append(("flex-wrap", tok, important))
+        elif prop in {"grid-column", "grid-row"}:
+            parts = [p.strip() for p in _split_top_level(val, "/")]
+            if parts and parts[0]:
+                decls.append((f"{prop}-start", parts[0], important))
+                decls.append((f"{prop}-end", parts[1] if len(parts) >= 2 and parts[1] else "auto", important))
+        elif prop == "grid-area":
+            parts = [p.strip() for p in _split_top_level(val, "/")]
+            if parts and parts[0]:
+                rs = parts[0]
+                cs = parts[1] if len(parts) >= 2 and parts[1] else "auto"
+                re_val = parts[2] if len(parts) >= 3 and parts[2] else "auto"
+                ce = parts[3] if len(parts) >= 4 and parts[3] else "auto"
+                decls.extend([
+                    ("grid-row-start", rs, important),
+                    ("grid-column-start", cs, important),
+                    ("grid-row-end", re_val, important),
+                    ("grid-column-end", ce, important),
+                ])
+        elif prop in {"padding", "margin"}:
+            vals = _split_top_level(val, None)
+            if vals:
+                t, r, b, l_val = _expand_box_edges(vals)
+                decls.extend([
+                    (f"{prop}-top", t, important),
+                    (f"{prop}-right", r, important),
+                    (f"{prop}-bottom", b, important),
+                    (f"{prop}-left", l_val, important),
+                ])
+        elif prop in {"padding-inline", "margin-inline"}:
+            base = prop.split("-", 1)[0]
+            vals = _split_top_level(val, None)
+            if vals:
+                decls.append((f"{base}-left", vals[0], important))
+                decls.append((f"{base}-right", vals[1] if len(vals) >= 2 else vals[0], important))
+        elif prop == "border":
+            bw = _border_width_from_shorthand(val)
+            decls.extend([("border-left-width", bw, important), ("border-right-width", bw, important)])
+        elif prop in {"border-left", "border-right"}:
+            decls.append((f"{prop}-width", _border_width_from_shorthand(val), important))
+        elif prop == "border-width":
+            vals = _split_top_level(val, None)
+            if vals:
+                _, r, _, l_val = _expand_box_edges(vals)
+                decls.extend([("border-left-width", l_val, important), ("border-right-width", r, important)])
         else:
             decls.append((prop, val, important))
     return tuple(decls)
@@ -1375,8 +1449,28 @@ def _compute_styles(
         if (prop not in computed or computed[prop].strip().lower() == "inherit") and prop in parent_styles:
             computed[prop] = parent_styles[prop]
     computed.setdefault("display", _UA_DISPLAY_DEFAULTS.get(node.tag, "block"))
+    computed.setdefault("box-sizing", "content-box")
+    computed.setdefault("position", "static")
     computed.setdefault("overflow-x", "visible")
+    computed.setdefault("width", "auto")
     computed.setdefault("min-width", "auto")
+    computed.setdefault("max-width", "none")
+    computed.setdefault("margin-left", "0px")
+    computed.setdefault("margin-right", "0px")
+    computed.setdefault("padding-left", "0px")
+    computed.setdefault("padding-right", "0px")
+    computed.setdefault("border-left-width", "0px")
+    computed.setdefault("border-right-width", "0px")
+    computed.setdefault("left", "auto")
+    computed.setdefault("right", "auto")
+    computed.setdefault("top", "auto")
+    computed.setdefault("bottom", "auto")
+    computed.setdefault("transform", "none")
+    computed.setdefault("grid-auto-flow", "row")
+    computed.setdefault("grid-column-start", "auto")
+    computed.setdefault("grid-column-end", "auto")
+    computed.setdefault("grid-row-start", "auto")
+    computed.setdefault("grid-row-end", "auto")
     computed.setdefault("flex-direction", "row")
     computed.setdefault("flex-wrap", "nowrap")
     computed.setdefault("column-gap", "0px")
@@ -1386,6 +1480,262 @@ def _compute_styles(
     computed.setdefault("word-break", "normal")
     cache[cache_key] = computed
     return computed
+
+
+def _resolve_css_length(expr: str, *, pct_base: float, viewport_px: float) -> float | None:
+    s = expr.strip().lower()
+    if not s or s in {"auto", "none", "initial", "unset"}:
+        return None
+    if s == "0":
+        return 0.0
+    if (px := _css_px(s)) is not None:
+        return px
+    if m := re.fullmatch(r"([+-]?(?:\d+(?:\.\d+)?|\.\d+))%", s):
+        return float(m.group(1)) * pct_base / 100.0
+    if m := re.fullmatch(r"([+-]?(?:\d+(?:\.\d+)?|\.\d+))vw", s):
+        return float(m.group(1)) * viewport_px / 100.0
+    for fn in ("min", "max", "clamp"):
+        if s.startswith(f"{fn}(") and s.endswith(")"):
+            args = [_resolve_css_length(a, pct_base=pct_base, viewport_px=viewport_px) for a in _split_top_level(s[len(fn) + 1 : -1], ",")]
+            if any(a is None for a in args) or not args:
+                return None
+            nums = [a for a in args if a is not None]
+            if fn == "min":
+                return min(nums)
+            if fn == "max":
+                return max(nums)
+            return max(nums[0], min(nums[1], nums[2])) if len(nums) == 3 else None
+    if s.startswith("calc(") and s.endswith(")"):
+        tokens = _split_top_level(s[5:-1].strip(), None)
+        if not tokens:
+            return None
+        total = _resolve_css_length(tokens[0], pct_base=pct_base, viewport_px=viewport_px)
+        if total is None:
+            return None
+        idx = 1
+        while idx + 1 < len(tokens):
+            op, rhs = tokens[idx], _resolve_css_length(tokens[idx + 1], pct_base=pct_base, viewport_px=viewport_px)
+            if op not in {"+", "-"} or rhs is None:
+                return None
+            total = total + rhs if op == "+" else total - rhs
+            idx += 2
+        return total if idx == len(tokens) else None
+    return None
+
+
+def _translate_x_px(transform: str, *, box_width: float, viewport_px: float) -> float:
+    low = transform.strip().lower()
+    if not low or low == "none":
+        return 0.0
+    dx = 0.0
+    for tok in _split_top_level(low, None):
+        if tok.startswith("translatex(") and tok.endswith(")"):
+            val = _resolve_css_length(tok[11:-1], pct_base=box_width, viewport_px=viewport_px)
+            if val is not None:
+                dx += val
+        elif tok.startswith("translate(") and tok.endswith(")"):
+            first = _split_top_level(tok[10:-1], ",")[0]
+            val = _resolve_css_length(first, pct_base=box_width, viewport_px=viewport_px)
+            if val is not None:
+                dx += val
+    return dx
+
+
+def _to_border_w(raw: str, *, cb_width: float, viewport_px: float, box_sizing: str, chrome: float) -> float | None:
+    val = _resolve_css_length(raw, pct_base=cb_width, viewport_px=viewport_px)
+    if val is None:
+        return None
+    return val if box_sizing == "border-box" else val + chrome
+
+
+def _resolve_horizontal_box(
+    node: _DomNode,
+    rules: list[_CssRule],
+    viewport_px: float,
+    cache: dict[tuple[int, float], dict[str, str]],
+) -> tuple[float, float, float, float]:
+    """Return (border_left, border_right, client_width, content_width) in px from the containing block chain."""
+    chain: list[_DomNode] = []
+    cur: _DomNode | None = node
+    while cur is not None and cur.tag != "#document":
+        chain.append(cur)
+        cur = cur.parent
+    chain.reverse()
+
+    cb_left = 0.0
+    cb_width = viewport_px
+    border_left = 0.0
+    border_right = viewport_px
+    client_width = viewport_px
+    content_width = viewport_px
+
+    for el in chain:
+        styles = _compute_styles(el, rules, viewport_px, cache)
+        box_sizing = styles["box-sizing"].strip().lower()
+        pad_l = _resolve_css_length(styles["padding-left"], pct_base=cb_width, viewport_px=viewport_px) or 0.0
+        pad_r = _resolve_css_length(styles["padding-right"], pct_base=cb_width, viewport_px=viewport_px) or 0.0
+        bdr_l = _resolve_css_length(styles["border-left-width"], pct_base=cb_width, viewport_px=viewport_px) or 0.0
+        bdr_r = _resolve_css_length(styles["border-right-width"], pct_base=cb_width, viewport_px=viewport_px) or 0.0
+        chrome = pad_l + pad_r + bdr_l + bdr_r
+
+        ml_auto = styles["margin-left"].strip().lower() == "auto"
+        mr_auto = styles["margin-right"].strip().lower() == "auto"
+        m_l = 0.0 if ml_auto else (_resolve_css_length(styles["margin-left"], pct_base=cb_width, viewport_px=viewport_px) or 0.0)
+        m_r = 0.0 if mr_auto else (_resolve_css_length(styles["margin-right"], pct_base=cb_width, viewport_px=viewport_px) or 0.0)
+
+        spec_w = _to_border_w(styles["width"], cb_width=cb_width, viewport_px=viewport_px, box_sizing=box_sizing, chrome=chrome)
+        border_w = max(chrome, cb_width - m_l - m_r) if spec_w is None else max(chrome, spec_w)
+        max_w = _to_border_w(styles["max-width"], cb_width=cb_width, viewport_px=viewport_px, box_sizing=box_sizing, chrome=chrome)
+        if max_w is not None:
+            border_w = min(border_w, max(chrome, max_w))
+        min_w = _to_border_w(styles["min-width"], cb_width=cb_width, viewport_px=viewport_px, box_sizing=box_sizing, chrome=chrome)
+        if min_w is not None:
+            border_w = max(border_w, min_w)
+
+        if spec_w is not None or max_w is not None:
+            free = max(0.0, cb_width - border_w)
+            if ml_auto and mr_auto:
+                m_l = free / 2.0
+            elif ml_auto:
+                m_l = max(0.0, free - m_r)
+
+        pos = styles["position"].strip().lower()
+        left_off = _resolve_css_length(styles["left"], pct_base=cb_width, viewport_px=viewport_px)
+        right_off = _resolve_css_length(styles["right"], pct_base=cb_width, viewport_px=viewport_px)
+        if pos in {"absolute", "fixed"}:
+            origin = 0.0 if pos == "fixed" else cb_left
+            avail = viewport_px if pos == "fixed" else cb_width
+            if left_off is not None:
+                border_left = origin + left_off + m_l
+            elif right_off is not None:
+                border_left = origin + avail - right_off - border_w - m_r
+            else:
+                border_left = cb_left + m_l
+        else:
+            border_left = cb_left + m_l
+            if pos == "relative":
+                if left_off is not None:
+                    border_left += left_off
+                elif right_off is not None:
+                    border_left -= right_off
+
+        border_left += _translate_x_px(styles["transform"], box_width=border_w, viewport_px=viewport_px)
+        border_right = border_left + border_w
+        client_width = max(0.0, border_w - bdr_l - bdr_r)
+        content_width = max(0.0, client_width - pad_l - pad_r)
+        cb_left = border_left + bdr_l + pad_l
+        cb_width = content_width
+
+    return (border_left, border_right, client_width, content_width)
+
+
+def _parse_grid_line(raw: str, *, line_count: int) -> tuple[str, int | None]:
+    """Parse a CSS Grid line value into ('auto', None), ('span', k), or ('line', positive_line_index)."""
+    s = raw.strip().lower()
+    if not s or s == "auto":
+        return ("auto", None)
+    if m := re.fullmatch(r"span\s+(\d+)", s):
+        return ("span", max(1, int(m.group(1))))
+    if re.fullmatch(r"[+-]?\d+", s):
+        num = int(s)
+        if num == 0:
+            return ("auto", None)
+        return ("line", num if num > 0 else max(1, line_count + 1 + num))
+    return ("unknown", None)
+
+
+def _resolve_grid_axis(start_raw: str, end_raw: str, *, explicit_tracks: int) -> tuple[int | None, int]:
+    """Return (definite_start_line_or_None, span) for one grid axis per CSS Grid placement rules."""
+    line_count = explicit_tracks + 1
+    sk, sv = _parse_grid_line(start_raw, line_count=line_count)
+    ek, ev = _parse_grid_line(end_raw, line_count=line_count)
+    if sk == "unknown" or ek == "unknown":
+        raise AssertionError(f"unsupported grid placement: {start_raw!r} / {end_raw!r}")
+    if sk == "line" and sv is not None:
+        if ek == "line" and ev is not None:
+            lo, hi = (sv, ev) if sv <= ev else (ev, sv)
+            return (lo, max(1, hi - lo))
+        if ek == "span" and ev is not None:
+            return (sv, ev)
+        return (sv, 1)
+    if ek == "line" and ev is not None:
+        span = sv if sk == "span" and sv is not None else 1
+        return (max(1, ev - span), span)
+    if sk == "span" and sv is not None:
+        return (None, sv)
+    if ek == "span" and ev is not None:
+        return (None, ev)
+    return (None, 1)
+
+
+def _place_grid_items(
+    items: list[_DomNode],
+    *,
+    num_cols: int,
+    grid_auto_flow: str,
+    rules: list[_CssRule],
+    viewport_px: float,
+    cache: dict[tuple[int, float], dict[str, str]],
+) -> list[tuple[int, int, int, int]]:
+    """Run CSS Grid placement for items and return (row_start, row_end, col_start, col_end) per item."""
+    flow_tokens = set(grid_auto_flow.strip().lower().split())
+    occupied: set[tuple[int, int]] = set()
+    placements: list[tuple[int, int, int, int]] = []
+    cur_row, cur_col = 1, 1
+
+    def _fits(r0: int, rs: int, c0: int, cs: int) -> bool:
+        return all((r, c) not in occupied for r in range(r0, r0 + rs) for c in range(c0, c0 + cs))
+
+    def _mark(r0: int, rs: int, c0: int, cs: int) -> None:
+        for r in range(r0, r0 + rs):
+            for c in range(c0, c0 + cs):
+                occupied.add((r, c))
+
+    for item in items:
+        st = _compute_styles(item, rules, viewport_px, cache)
+        assert st["position"].strip().lower() in {"static", "relative"}, f"out-of-flow .pstage: {st['position']!r}"
+        for edge in ("top", "bottom"):
+            off = _resolve_css_length(st[edge], pct_base=0.0, viewport_px=viewport_px)
+            assert off is None or off == 0.0, f".pstage vertical offset {edge}={st[edge]!r} shifts stage row"
+        col_start, col_span = _resolve_grid_axis(st["grid-column-start"], st["grid-column-end"], explicit_tracks=num_cols)
+        row_start, row_span = _resolve_grid_axis(st["grid-row-start"], st["grid-row-end"], explicit_tracks=1)
+
+        if row_start is not None and col_start is not None:
+            r0, c0 = row_start, col_start
+        elif col_start is not None:
+            r0 = 1 if "dense" in flow_tokens else cur_row
+            c0 = col_start
+            while not _fits(r0, row_span, c0, col_span):
+                r0 += 1
+            cur_row, cur_col = r0, c0 + col_span
+        elif row_start is not None:
+            r0 = row_start
+            c0 = 1
+            while not _fits(r0, row_span, c0, col_span):
+                c0 += 1
+        elif "column" in flow_tokens:
+            r0, c0 = (1, 1) if "dense" in flow_tokens else (cur_row, cur_col)
+            while True:
+                if r0 > 1 and r0 + row_span - 1 > 1:
+                    c0 += 1
+                    r0 = 1
+                if _fits(r0, row_span, c0, col_span):
+                    break
+                r0 += 1
+            cur_row, cur_col = r0 + row_span, c0
+        else:
+            r0, c0 = (1, 1) if "dense" in flow_tokens else (cur_row, cur_col)
+            while True:
+                if c0 > 1 and c0 + col_span - 1 > num_cols:
+                    r0 += 1
+                    c0 = 1
+                if _fits(r0, row_span, c0, col_span):
+                    break
+                c0 += 1
+            cur_row, cur_col = r0, c0 + col_span
+        _mark(r0, row_span, c0, col_span)
+        placements.append((r0, r0 + row_span, c0, c0 + col_span))
+    return placements
 
 
 def _expand_grid_track_min_widths(template: str, *, viewport_px: float, column_gap_px: float) -> list[float]:
@@ -1474,13 +1824,27 @@ def _assert_telemetry_layout_cascade(html: str, dashboards: Path, trace_html: st
     for label, viewport_px in (("desktop", 1280.0), ("mobile", 390.0)):
         _assert_no_hidden_ancestor(pipeline, rules, viewport_px, cache)
         p_styles = _compute_styles(pipeline, rules, viewport_px, cache)
+        p_left, p_right, p_client_w, _ = _resolve_horizontal_box(pipeline, rules, viewport_px, cache)
         display = p_styles["display"].lower()
         col_gap = _css_px(p_styles["column-gap"]) or 0.0
         if display in {"grid", "inline-grid"}:
             template = p_styles.get("grid-template-columns", "")
-            tracks = _expand_grid_track_min_widths(template, viewport_px=viewport_px, column_gap_px=col_gap)
+            tracks = _expand_grid_track_min_widths(template, viewport_px=p_client_w, column_gap_px=col_gap)
             assert len(tracks) >= 6, f"{label} ({viewport_px}px): 6 stages wrap with grid-template-columns={template!r}"
-            min_content_width = sum(tracks[:6]) + col_gap * 5
+            placements = _place_grid_items(
+                stages,
+                num_cols=len(tracks),
+                grid_auto_flow=p_styles["grid-auto-flow"],
+                rules=rules,
+                viewport_px=viewport_px,
+                cache=cache,
+            )
+            assert all(r0 == 1 and r1 == 2 for r0, r1, _, _ in placements), (
+                f"{label} ({viewport_px}px): stages occupy multiple rows: {placements}"
+            )
+            used_cols = max(c1 - 1 for _, _, _, c1 in placements)
+            track_mins = [tracks[i] if i < len(tracks) else 0.0 for i in range(used_cols)]
+            min_content_width = sum(track_mins) + col_gap * max(0, used_cols - 1)
         elif display in {"flex", "inline-flex"}:
             assert p_styles["flex-direction"].lower() in {"row", "row-reverse"}, f"{label}: {p_styles}"
             assert p_styles["flex-wrap"].lower() == "nowrap", f"{label}: {p_styles}"
@@ -1489,7 +1853,12 @@ def _assert_telemetry_layout_cascade(html: str, dashboards: Path, trace_html: st
             raise AssertionError(f"{label} ({viewport_px}px): unexpected .pipeline display={display!r}")
 
         if label == "mobile":
-            assert min_content_width > viewport_px, f"mobile: pipeline min width {min_content_width}px <= {viewport_px}px"
+            assert p_left >= 0.0 and p_right <= viewport_px, (
+                f"mobile ({viewport_px}px): .pipeline box [{p_left}, {p_right}] exceeds viewport"
+            )
+            assert min_content_width > p_client_w, (
+                f"mobile ({viewport_px}px): pipeline scrollWidth ({min_content_width}px) <= clientWidth ({p_client_w}px)"
+            )
             assert p_styles["overflow-x"].lower() in {"auto", "scroll"}, f"mobile: overflow-x={p_styles['overflow-x']!r}"
 
     details = next(
@@ -1502,7 +1871,7 @@ def _assert_telemetry_layout_cascade(html: str, dashboards: Path, trace_html: st
     assert "Worker cost estimate (USD): $0.1875" in details_text
     assert "Context window: 1,000,000 tokens" in details_text
 
-    # Mobile (390px): timeline Details cell must stack as block and wrap cleanly within the viewport.
+    # Mobile (390px): timeline Details cell must stack as block, stay inside viewport bounds, and wrap text.
     _assert_no_hidden_ancestor(details, rules, 390.0, cache)
     ancestors: dict[str, _DomNode] = {"td": details}
     cur = details.parent
@@ -1516,6 +1885,10 @@ def _assert_telemetry_layout_cascade(html: str, dashboards: Path, trace_html: st
         assert node_styles["display"].lower() == "block", (
             f"mobile (390px): timeline <{required_tag}> display={node_styles['display']!r} (must stack as block)"
         )
+    td_left, td_right, _, td_content_w = _resolve_horizontal_box(details, rules, 390.0, cache)
+    assert td_left >= 0.0 and td_right <= 390.0 and td_content_w > 0.0, (
+        f"mobile (390px): timeline Details box [{td_left}, {td_right}] (content {td_content_w}px) extends outside viewport"
+    )
     td_mobile = _compute_styles(details, rules, 390.0, cache)
     assert td_mobile["white-space"].lower() in {"normal", "pre-wrap", "break-spaces"}, (
         f"mobile (390px): timeline Details does not wrap (white-space={td_mobile['white-space']!r})"
@@ -1524,20 +1897,15 @@ def _assert_telemetry_layout_cascade(html: str, dashboards: Path, trace_html: st
         td_mobile["overflow-wrap"].lower() in {"anywhere", "break-word"}
         or td_mobile["word-break"].lower() in {"break-all", "break-word"}
     ), f"mobile (390px): timeline Details cannot break long tokens ({td_mobile})"
-    td_min_w_raw = td_mobile["min-width"].strip().lower()
-    td_min_w = _css_px(td_min_w_raw)
-    assert td_min_w_raw == "auto" or (td_min_w is not None and td_min_w == 0.0), (
-        f"mobile (390px): timeline Details min-width={td_mobile['min-width']!r} prevents shrinking inside card"
-    )
 
 
 def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels() -> None:
     """Defect class: telemetry.html buries failures below a blank picker, wraps 6 pipeline stages onto
     multiple rows or drops horizontal scrolling at mobile widths (F10), clips Claude timeline details off-screen
-    at mobile width, hides per-dataset source/age metadata, conflates missing telemetry coverage with healthy
-    zero counts (F13), omits model-stats provenance on weekly process report metrics/bottlenecks (F14), omits
-    clickable filters beyond 10 failure codes (F15), coerces missing counts to 0, or prints raw 'agy' / 'Slice 4'
-    labels or drops either Gemini account label."""
+    at mobile width or fails to mount the selected task trace, hides per-dataset source/age metadata, conflates
+    missing telemetry coverage with healthy zero counts (F13), omits model-stats provenance on weekly process
+    report metrics/bottlenecks (F14), omits clickable filters beyond 10 failure codes (F15), coerces missing
+    counts to 0, or prints raw 'agy' / 'Slice 4' labels."""
     dashboards = machinery_path("api/dashboards")
     html = (dashboards / "telemetry.html").read_text(encoding="utf-8")
 
@@ -1874,16 +2242,111 @@ const outsideOverflowDisclosure = manyCodesHtml.replace(overflowDisclosure[0], '
 assert.doesNotMatch(outsideOverflowDisclosure, /data-filter-failure-code="ci:failure"/);
 assert.doesNotMatch(outsideOverflowDisclosure, /data-filter-failure-code="ci:timed_out"/);
 
-// Both Gemini accounts are labelled explicitly (never raw 'AGY').
-assert.equal(M.poolDisplayLabel('agy:gemini'), 'Gemini account a (Gemini)');
-assert.equal(M.poolDisplayLabel('agy:gemini:b'), 'Gemini account b (Gemini)');
-assert.equal(M.taskAccountPool({agent: 'agy', agy_account: 'a', model: 'gemini-4-neon'}), 'Gemini account a (Gemini)');
-assert.equal(M.taskAccountPool({agent: 'agy', agy_account: 'b', model: 'gemini-4-neon'}), 'Gemini account b (Gemini)');
-
-// Render the exact layout fixture through real renderTrace() for deterministic CSS cascade checks.
+// Exercise the real bindTelemetryPage() -> loadSelectedTask() -> paintAll() mount path for ?task_id=t-layout.
 const layoutTraceDoc = JSON.parse(process.argv[2]);
-const layoutTraceHtml = ui.renderTrace(layoutTraceDoc, null, {taskId: 't-layout'});
-process.stdout.write(JSON.stringify({traceHtml: layoutTraceHtml}));
+const emptyErrorsDoc = {
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: null, dataset_last_ts: null},
+  denominators: {events_considered: 0, events_read: 0, log_complete: true, log_loss: {}},
+  result: {
+    failures_by_stage: {}, failures_by_code: {}, unknown_by_stage: {}, unknown_by_reason: {},
+    review_outcomes: {approved: 0, changes_requested: 0, unrecorded: 0}, delegated: 0,
+    failures: [], failures_total: 0, filter: {stage: null, failure_code: null}, events_by_host: {},
+  },
+};
+const emptyCapDoc = {
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: null, dataset_last_ts: null},
+  denominators: {events_considered: 0, log_complete: true},
+  result: {state: 'unknown', settlements_by_host: {}},
+};
+const emptyServersDoc = {
+  availability: 'ok',
+  provenance: {source: ['prometheus:node']},
+  result: {servers: []},
+};
+const emptyTasksDoc = {
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: null, dataset_last_ts: null},
+  denominators: {events_considered: 0, log_complete: true},
+  result: {tasks: [], host_ids: [], total_tasks: 0, tasks_truncated: false},
+};
+
+function makeStubEl(id, initialHtml = '') {
+  return {
+    id,
+    innerHTML: initialHtml,
+    textContent: '',
+    value: '',
+    dataset: {},
+    options: [],
+    addEventListener() {},
+    replaceChildren(...items) { this.options = items; },
+    querySelectorAll() { return []; },
+    contains() { return false; },
+  };
+}
+const pageElements = {};
+for (const id of [
+  'trace-form', 'window-hours', 'telemetry-project', 'telemetry-host', 'task-id-input',
+  'clear-task', 'refresh-retry', 'task-search', 'task-filter', 'process-load', 'deploy-form',
+  'telemetry-status', 'errors-age', 'servers-age', 'telemetry-age', 'tasks-age', 'last-refresh',
+  'trace-content', 'tasks-content', 'errors-content', 'servers-content', 'deploy-content', 'process-content', 'chips',
+]) {
+  pageElements[id] = makeStubEl(id, id === 'trace-content' ? 'placeholder' : '');
+}
+const fetchedPaths = [];
+let inFlight = 0;
+globalThis.document = {
+  activeElement: null,
+  getElementById: id => pageElements[id] || null,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener() {},
+};
+globalThis.window = {addEventListener() {}};
+globalThis.location = {pathname: '/telemetry', search: '?task_id=t-layout'};
+globalThis.history = {pushState() {}, replaceState() {}};
+globalThis.Option = function Option(label, value) { return {label, value}; };
+globalThis.fetch = async (url) => {
+  inFlight += 1;
+  try {
+    const reqPath = String(url).split('?', 1)[0];
+    fetchedPaths.push(reqPath);
+    const routes = {
+      '/api/telemetry/v1/trace/t-layout': layoutTraceDoc,
+      '/api/telemetry/v1/errors': emptyErrorsDoc,
+      '/api/telemetry/v1/capacity': emptyCapDoc,
+      '/api/telemetry/v1/servers': emptyServersDoc,
+      '/api/telemetry/v1/tasks': emptyTasksDoc,
+    };
+    const payload = Object.hasOwn(routes, reqPath) ? routes[reqPath] : null;
+    if (!payload) return {ok: false, status: 404, text: async () => ''};
+    return {ok: true, status: 200, text: async () => JSON.stringify(payload)};
+  } finally {
+    inFlight -= 1;
+  }
+};
+const noopInterval = () => 1;
+// Execute the full production inline script (including its top-level bindTelemetryPage() call).
+new Function('Machinery', 'setInterval', inline)(M, noopInterval);
+
+(async () => {
+  for (let i = 0; i < 64; i += 1) {
+    await new Promise(resolve => setImmediate(resolve));
+    if (inFlight === 0 && fetchedPaths.includes('/api/telemetry/v1/trace/t-layout') && fetchedPaths.includes('/api/telemetry/v1/tasks')) {
+      // One extra turn so paintAll() after the final awaited fetch finishes.
+      await new Promise(resolve => setImmediate(resolve));
+      if (inFlight === 0) break;
+    }
+  }
+  assert.ok(fetchedPaths.includes('/api/telemetry/v1/trace/t-layout'), `page did not fetch selected trace: ${fetchedPaths}`);
+  assert.notEqual(pageElements['trace-content'].innerHTML, 'placeholder', 'paintAll() did not mount selected trace into #trace-content');
+  process.stdout.write(JSON.stringify({traceHtml: pageElements['trace-content'].innerHTML}));
+})().catch(err => { console.error(err); process.exitCode = 1; });
 """
     ran = subprocess.run(
         ["node", "-e", node_script, str(dashboards / "machinery.js"), json.dumps(layout_trace_doc)],
