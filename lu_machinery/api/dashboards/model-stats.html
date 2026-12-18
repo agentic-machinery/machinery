@@ -39,11 +39,8 @@
   @media (min-width: 641px) {
     section[id], details[id], h2.part { scroll-margin-top: var(--sticky-offset, 96px); }
   }
-  @media (max-width: 640px) {
-    header { position: static; }
-  }
   @media (max-width: 599px) {
-    header, main { padding-inline: 10px; }
+    main { padding-inline: 10px; }
     section, details.collapse-part { padding-inline: 10px; }
     .filters { margin-left: 0; }
   }
@@ -156,7 +153,7 @@
 </head>
 <body>
 <a class="skip" href="#main">Skip to main content</a>
-<header>
+<header class="machinery-topbar" data-machinery-topbar>
   <div class="header-top">
     <div class="title">
       <h1>Model statistics</h1>
@@ -165,10 +162,15 @@
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
       <div id="theme-toggle"></div>
+      <div class="refresh">
+        <span class="muted" id="last-refresh"></span>
+        <button type="button" class="retry" id="refresh-retry" hidden aria-label="Retry refresh">Retry</button>
+      </div>
     </div>
   </div>
   <div class="header-nav">
     <nav class="pages" id="machinery-nav" aria-label="Pages">__MACHINERY_NAV__</nav>
+    <div class="chips" id="chips"></div>
   </div>
 </header>
 <main id="main" tabindex="-1">
@@ -1896,6 +1898,13 @@ function setUnavailableState(message, shortReason, isError = true) {
   }
   for (const id of PERIOD_META_IDS) { const el = $(id); if (el) el.textContent = `Unknown (${shortReason})`; }
   if ($("waste-note")) $("waste-note").hidden = true;
+  const refreshEl = $("last-refresh");
+  if (refreshEl) {
+    const stamp = typeof Machinery.clockUtc === "function" ? Machinery.clockUtc() : "";
+    refreshEl.textContent = isError ? (stamp ? `Couldn't refresh, ${stamp}` : "Couldn't refresh") : "Collecting…";
+  }
+  const retryEl = $("refresh-retry");
+  if (retryEl) retryEl.hidden = !isError;
 }
 function updatePartSummaries(data) {
   const setMeta = (id, text) => { const el = $(id); if (el) el.textContent = text; };
@@ -2144,6 +2153,13 @@ async function load() {
   render();
   renderLevels();
   if (typeof location === "object" && location && location.hash) openTargetForHash(location.hash, true);
+  const refreshStatus = document.getElementById("last-refresh");
+  if (refreshStatus) {
+    const stamp = typeof Machinery.clockUtc === "function" ? Machinery.clockUtc() : "";
+    refreshStatus.textContent = stamp ? `Updated ${stamp}` : "Updated";
+  }
+  const retryBtn = document.getElementById("refresh-retry");
+  if (retryBtn) retryBtn.hidden = true;
   const samples = await samplesPromise;
   if (generation !== loadGeneration || current === null) return;
   const pageWindow = sampleStamp(data.window);
@@ -2154,6 +2170,8 @@ async function load() {
   }
 }
 $("window").addEventListener("change", load);
+const _retryHeaderBtn = document.getElementById("refresh-retry");
+if (_retryHeaderBtn) _retryHeaderBtn.addEventListener("click", load);
 $("model").addEventListener("change", () => { render(); renderLevels(); });
 $("pareto-class").addEventListener("change", () => { if (current) { renderCharts(); updateTableScroll(); } });
 $("pareto-x").addEventListener("change", () => { if (current) { renderCharts(); updateTableScroll(); } });

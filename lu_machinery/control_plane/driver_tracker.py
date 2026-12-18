@@ -89,6 +89,13 @@ JOURNAL_TYPES = (
     "escalation",
     "correction",
     "note",
+    "compact_recall",
+)
+COMPACT_RECALL_TYPE = "compact_recall"
+_COMPACT_RECALL_SQL = (
+    "(entry_type = 'compact_recall' "
+    "OR COALESCE(source_key, '') LIKE 'claude-compact:%%' "
+    "OR (entry_type = 'note' AND headline = 'Claude compact recall'))"
 )
 RENDER_LIMIT = 40_000
 TERMINAL_TASK_STATUSES = {
@@ -1319,6 +1326,19 @@ def journal_parser(subs: argparse._SubParsersAction) -> None:
     listing.add_argument("--after-id", type=int, help="Exclusive ID lower bound")
     listing.add_argument("--limit", type=int, default=50, help="1 to 100 entries, default 50")
     listing.add_argument("--offset", type=int, default=0, help="Skip this many matching entries")
+    listing.add_argument(
+        "--include-telemetry",
+        action="store_true",
+        help="Include operational telemetry rows such as compact_recall (excluded by default)",
+    )
+
+
+def news_parser(subs: argparse._SubParsersAction) -> None:
+    from lu_machinery.control_plane import news_store
+
+    news = subs.add_parser("news", help="Store, judge, list, ingest, and clean project news and advisories.")
+    commands = news.add_subparsers(dest="news_verb", required=True)
+    news_store.add_news_subparsers(commands)
 
 
 def validate_journal(args: argparse.Namespace) -> None:
@@ -1402,15 +1422,24 @@ def list_journal(conn: psycopg.Connection[DictRow], args: argparse.Namespace) ->
     conn.read_only = True
     conditions = []
     params = []
+    include_telemetry = bool(getattr(args, "include_telemetry", False))
     for condition, value in (
         ("project = %s", args.project),
-        ("entry_type = %s", args.type),
         ("occurred_at >= %s", args.since),
         ("id > %s", args.after_id),
     ):
         if value is not None:
             conditions.append(condition)
             params.append(value)
+    if args.type == COMPACT_RECALL_TYPE:
+        # Explicit compact_recall filter returns both tagged rows and legacy claude-compact:* notes.
+        conditions.append(_COMPACT_RECALL_SQL)
+    else:
+        if args.type is not None:
+            conditions.append("entry_type = %s")
+            params.append(args.type)
+        if not include_telemetry:
+            conditions.append("NOT " + _COMPACT_RECALL_SQL)
     where = " WHERE " + " AND ".join(conditions) if conditions else ""
     counts = conn.execute(
         "SELECT count(*) AS total, max(id) AS latest_id FROM driver_state.journal_entries" + where,
@@ -1552,6 +1581,7 @@ def parser() -> argparse.ArgumentParser:
             )
     journal_parser(subs)
     owner_wait_parser(subs)
+    news_parser(subs)
     return p
 
 
@@ -1559,6 +1589,10 @@ def execute(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> tupl
     if args.verb == "journal":
         output = add_journal(conn, args) if args.journal_verb == "add" else list_journal(conn, args)
         return output, 0
+    if args.verb == "news":
+        from lu_machinery.control_plane import news_store
+
+        return news_store.execute_news(conn, args), 0
     if args.verb == "owner-wait":
         if args.owner_wait_verb == "list":
             return owner_wait_list(conn), 0
@@ -1679,6 +1713,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.verb == "journal":
             validate_journal(args)
+        if args.verb == "news":
+            from lu_machinery.control_plane import news_store
+
+            news_store.validate_news_args(args)
+            if args.news_verb == "ingest" and args.dry_run:
+                output = news_store.execute_news(None, args)
+                print(json.dumps(output, default=str, sort_keys=True))
+                return 0
         if args.verb == "owner-wait":
             validate_owner_wait(args)
         if args.verb == "check" and args.tasks_dir is None:
@@ -1701,7 +1743,7 @@ def main(argv: list[str] | None = None) -> int:
             f"driver-state: database operation failed (SQLSTATE {exc.sqlstate or 'unavailable'}); continue other work",
             file=sys.stderr,
         )
-        return 3 if args.verb in {"journal", "owner-wait"} else 2
+        return 3 if args.verb in {"journal", "owner-wait", "news"} else 2
     except (ValueError, OSError, KeyError, TypeError) as exc:
         # Deliberate validation errors contain no connection or file contents.
         # OS/parser exceptions may contain private paths/data; keep those redacted.

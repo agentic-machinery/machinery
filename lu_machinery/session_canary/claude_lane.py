@@ -197,13 +197,34 @@ def _journal(seat: Seat, state: dict) -> None:
     event = state["event"]
     phase = "opened" if state["status"] == "pending" else "result"
     observation = {key: state[key] for key in ("event", "count", "status", "score", "context_tokens")}
-    observation.update(lane=seat.lane, generation=seat.generation, session=_digest(seat.session), total=10)
+    observation.update(
+        lane=seat.lane,
+        generation=seat.generation,
+        session=_digest(seat.session),
+        total=10,
+        telemetry_kind="compact_recall",
+    )
+    body = json.dumps(observation, sort_keys=True)
+    source_key = f"claude-compact:{event}:{phase}"
+    env = {**os.environ, "LU_INBOX_WORKER": f"claude-{seat.lane}-{seat.session}"}
     result = run_command(
-        [cli, "journal", "add", "--project", "fleet", "--type", "note", "--headline", "Claude compact recall",
-         "--source-key", f"claude-compact:{event}:{phase}", "--body", json.dumps(observation, sort_keys=True)],
-        env={**os.environ, "LU_INBOX_WORKER": f"claude-{seat.lane}-{seat.session}"},
+        [cli, "journal", "add", "--project", "fleet", "--type", "compact_recall", "--headline", "Claude compact recall",
+         "--source-key", source_key, "--body", body],
+        env=env,
         cwd=Path.cwd(), timeout_s=3,
     )
+    if (
+        result.returncode
+        and ("invalid choice" in (result.stderr or "") or "SQLSTATE 23514" in (result.stderr or ""))
+    ):
+        # Compatibility fallback for older CLI wrappers or unmigrated DB constraints;
+        # source_key and telemetry_kind keep these rows hidden from the default human journal feed.
+        result = run_command(
+            [cli, "journal", "add", "--project", "fleet", "--type", "note", "--headline", "Claude compact recall",
+             "--source-key", source_key, "--body", body],
+            env=env,
+            cwd=Path.cwd(), timeout_s=3,
+        )
     if result.returncode or not result.stdout.strip().isdigit():
         raise RecallError("journal_unavailable")
 

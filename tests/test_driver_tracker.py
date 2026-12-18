@@ -935,3 +935,126 @@ def test_owner_wait_links_persist_and_update_in_postgres(tracker_db, capsys):
     # Closing the ask prevents further link mutations.
     run("owner-wait", "resolve", plain_id, "--reason", "Answered")
     assert "closed owner wait" in run("owner-wait", "link", plain_id, "--link", "/projects", code=2).err
+
+
+def test_journal_default_list_hides_compact_recall_and_legacy_notes_while_preserving_data(
+    tmp_path, monkeypatch, capsys
+):
+    """Defect class: compact_recall and legacy 'Claude compact recall' notes pollute the default journal feed or get deleted."""
+    import shutil
+    import subprocess
+    import sys
+
+    from tests.control_plane.test_news_store import _create_short_pg_socket_dir
+
+    base_dsn = os.environ.get("LEARN_UKRAINIAN_CP_PG_DSN")
+    local_cluster = None
+    bindir = None
+    sock_dir = None
+    started = False
+    base_dsn_created = False
+
+    if not base_dsn:
+        initdb = shutil.which("initdb")
+        if initdb is None:
+            cands = sorted(Path("/usr/lib/postgresql").glob("*/bin/initdb"))
+            initdb = str(cands[-1]) if cands else None
+        if initdb is None or os.geteuid() == 0 or sys.platform != "linux":
+            pytest.skip("Isolated Postgres test requires LEARN_UKRAINIAN_CP_PG_DSN or local Linux postgres binaries")
+        bindir = Path(initdb).parent
+        local_cluster = tmp_path / "pgdata"
+        sock_dir = _create_short_pg_socket_dir(tmp_path)
+        log = tmp_path / "pg.log"
+        base_dsn_created = True
+        base_dsn = make_conninfo(host=str(sock_dir), dbname="postgres", user="fixture")
+
+    suffix = uuid4().hex[:12]
+    db_name = f"journal_recall_{suffix}"
+    role_name = f"journal_role_{suffix}"
+    dsn = make_conninfo(base_dsn, dbname=db_name)
+    try:
+        if base_dsn_created and bindir is not None and local_cluster is not None and sock_dir is not None:
+            subprocess.run(
+                [str(bindir / "initdb"), "-D", str(local_cluster), "-A", "trust", "-U", "fixture", "--no-locale", "--encoding=UTF8"],
+                check=True, capture_output=True, timeout=30,
+            )
+            subprocess.run(
+                [str(bindir / "pg_ctl"), "-D", str(local_cluster), "-l", str(log),
+                 "-o", f"-F -k {sock_dir} -c listen_addresses=''", "-w", "start"],
+                check=True, capture_output=True, timeout=30,
+            )
+            started = True
+        with psycopg.connect(base_dsn, autocommit=True) as admin:
+            admin.execute(sql.SQL("CREATE ROLE {}").format(sql.Identifier(role_name)))
+            admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
+        with psycopg.connect(dsn) as setup:
+            setup.execute(_SCHEMA.read_text(encoding="utf-8"))
+            setup.execute(sql.SQL("GRANT USAGE ON SCHEMA driver_state TO {}").format(sql.Identifier(role_name)))
+            setup.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA driver_state TO {}").format(sql.Identifier(role_name)))
+            setup.execute(sql.SQL("GRANT USAGE ON ALL SEQUENCES IN SCHEMA driver_state TO {}").format(sql.Identifier(role_name)))
+        monkeypatch.setenv("LU_DRIVER_STATE_DSN", make_conninfo(dsn, options=f"-c role={role_name}"))
+        monkeypatch.setenv("LU_INBOX_WORKER", "claude-cto-session")
+
+        def run(*argv: str) -> str:
+            assert tracker.main(list(argv)) == 0
+            out, err = capsys.readouterr()
+            assert err == ""
+            return out
+
+        human_id = int(
+            run(
+                "journal", "add", "--project", "machinery", "--type", "landed",
+                "--headline", "Shipped Monitor UI fixes", "--body", "Human-visible milestone.",
+                "--occurred-at", "2026-12-18T10:00:00Z",
+            ).strip()
+        )
+        legacy_id = int(
+            run(
+                "journal", "add", "--project", "fleet", "--type", "note",
+                "--headline", "Claude compact recall",
+                "--source-key", "claude-compact:legacy-event-1:result",
+                "--body", '{"count":1,"event":"legacy-event-1","score":10,"status":"PASS"}',
+                "--occurred-at", "2026-12-18T10:05:00Z",
+            ).strip()
+        )
+        tagged_id = int(
+            run(
+                "journal", "add", "--project", "fleet", "--type", "compact_recall",
+                "--headline", "Claude compact recall",
+                "--source-key", "claude-compact:new-event-2:result",
+                "--body", '{"count":2,"event":"new-event-2","score":9,"status":"PASS","telemetry_kind":"compact_recall"}',
+                "--occurred-at", "2026-12-18T10:10:00Z",
+            ).strip()
+        )
+
+        # Default human feed excludes both new compact_recall and legacy Claude compact recall notes.
+        default_feed = json.loads(run("journal", "list", "--json"))
+        assert default_feed["total"] == 1
+        assert [e["id"] for e in default_feed["entries"]] == [human_id]
+
+        # Explicit --type note also excludes legacy Claude compact recall telemetry noise by default.
+        notes_only = json.loads(run("journal", "list", "--json", "--type", "note"))
+        assert notes_only["total"] == 0
+        assert notes_only["entries"] == []
+
+        # Explicit --type compact_recall preserves and returns BOTH new and legacy compaction recall rows.
+        recall_only = json.loads(run("journal", "list", "--json", "--type", "compact_recall"))
+        assert recall_only["total"] == 2
+        assert [e["id"] for e in recall_only["entries"]] == [tagged_id, legacy_id]
+
+        # Explicit --include-telemetry returns all rows (human + operational telemetry).
+        all_rows = json.loads(run("journal", "list", "--json", "--include-telemetry"))
+        assert all_rows["total"] == 3
+        assert [e["id"] for e in all_rows["entries"]] == [tagged_id, legacy_id, human_id]
+    finally:
+        if not base_dsn_created or started:
+            with psycopg.connect(base_dsn, autocommit=True) as admin:
+                admin.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(db_name)))
+                admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role_name)))
+        if started and local_cluster is not None and bindir is not None:
+            subprocess.run(
+                [str(bindir / "pg_ctl"), "-D", str(local_cluster), "-m", "immediate", "-w", "stop"],
+                check=False, capture_output=True, timeout=30,
+            )
+        if sock_dir is not None:
+            shutil.rmtree(sock_dir, ignore_errors=True)
