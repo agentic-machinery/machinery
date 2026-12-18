@@ -331,6 +331,74 @@ class Snapshot:
     worker_limit: int = 0
     classes: frozenset[str] = frozenset()
     sources_available: bool = False
+    memory_psi_some_avg10: float | None = None
+    memory_psi_some_avg60: float | None = None
+    memory_psi_some_avg300: float | None = None
+    memory_psi_some_total: int | None = None
+    memory_psi_age_s: float | None = None
+
+
+def _hello_pressure(hello: Mapping[str, object]) -> tuple[float | None, float | None, float | None, int | None, float | None]:
+    """Extract validated peer memory PSI fields from ``hello``; any missing or invalid value becomes unknown."""
+    raw_avg10 = hello.get("memory_psi_some_avg10")
+    raw_avg60 = hello.get("memory_psi_some_avg60")
+    raw_avg300 = hello.get("memory_psi_some_avg300")
+    raw_total = hello.get("memory_psi_some_total")
+    raw_age = hello.get("memory_psi_age_s")
+    if (
+        isinstance(raw_avg10, bool) or not isinstance(raw_avg10, int | float)
+        or isinstance(raw_avg60, bool) or not isinstance(raw_avg60, int | float)
+        or isinstance(raw_age, bool) or not isinstance(raw_age, int | float)
+    ):
+        return None, None, None, None, None
+    avg10, avg60, age_s = float(raw_avg10), float(raw_avg60), float(raw_age)
+    if (
+        not math.isfinite(avg10) or not 0.0 <= avg10 <= 100.0
+        or not math.isfinite(avg60) or not 0.0 <= avg60 <= 100.0
+        or not math.isfinite(age_s) or age_s < 0.0
+    ):
+        return None, None, None, None, None
+    avg300: float | None = None
+    if raw_avg300 is not None:
+        if isinstance(raw_avg300, bool) or not isinstance(raw_avg300, int | float):
+            return None, None, None, None, None
+        avg300_f = float(raw_avg300)
+        if not math.isfinite(avg300_f) or not 0.0 <= avg300_f <= 100.0:
+            return None, None, None, None, None
+        avg300 = avg300_f
+    total: int | None = None
+    if raw_total is not None:
+        if isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total < 0:
+            return None, None, None, None, None
+        total = raw_total
+    return avg10, avg60, avg300, total, age_s
+
+
+def _snapshot_pressure_refusal(
+    snap: Snapshot,
+    *,
+    max_avg10: float,
+    max_avg60: float,
+    max_age_s: float,
+) -> str | None:
+    """Fail-closed peer memory PSI check (#2960): ``pressure_unknown`` or ``memory_pressure_high``, else ``None``."""
+    avg10, avg60, age_s = snap.memory_psi_some_avg10, snap.memory_psi_some_avg60, snap.memory_psi_age_s
+    if (
+        isinstance(avg10, bool) or not isinstance(avg10, int | float)
+        or isinstance(avg60, bool) or not isinstance(avg60, int | float)
+        or isinstance(age_s, bool) or not isinstance(age_s, int | float)
+    ):
+        return "pressure_unknown"
+    avg10_f, avg60_f, age_f = float(avg10), float(avg60), float(age_s)
+    if (
+        not math.isfinite(avg10_f) or not 0.0 <= avg10_f <= 100.0
+        or not math.isfinite(avg60_f) or not 0.0 <= avg60_f <= 100.0
+        or not math.isfinite(age_f) or age_f < 0.0 or age_f > max_age_s
+    ):
+        return "pressure_unknown"
+    if avg10_f > max_avg10 or avg60_f > max_avg60:
+        return "memory_pressure_high"
+    return None
 
 
 @dataclass(frozen=True)
@@ -508,8 +576,16 @@ class PlacementConfiguration:
         )
         if compatible and type(available) is int and type(runner_use) is int and isinstance(cpu, int | float):
             memory = max(0, available - max(0, entry.runner_reserve_bytes - runner_use))
-            return Snapshot(hands.server, taken_at, True, memory, cpu, entry.weight, entry.worker_limit,
-                            frozenset(entry.classes), sources_available=hello.get("sources_available") is True)
+            psi_avg10, psi_avg60, psi_avg300, psi_total, psi_age = _hello_pressure(hello)
+            return Snapshot(
+                hands.server, taken_at, True, memory, cpu, entry.weight, entry.worker_limit,
+                frozenset(entry.classes), sources_available=hello.get("sources_available") is True,
+                memory_psi_some_avg10=psi_avg10,
+                memory_psi_some_avg60=psi_avg60,
+                memory_psi_some_avg300=psi_avg300,
+                memory_psi_some_total=psi_total,
+                memory_psi_age_s=psi_age,
+            )
         return Snapshot(hands.server, taken_at, False, 0, 0, entry.weight, entry.worker_limit,
                         frozenset(entry.classes))
 
@@ -644,6 +720,9 @@ def place(
     canary_override: bool = False,
     requires_sources: bool = False,
     server: str | None = None,
+    memory_psi_max_avg10: float | None = None,
+    memory_psi_max_avg60: float | None = None,
+    memory_psi_max_age_s: float | None = None,
 ) -> Decision:
     """Choose where one task runs. Off by default: no snapshot (no SSH) is read and main is returned.
 
@@ -661,6 +740,17 @@ def place(
     if server == MAIN:
         # Explicit main never depends on another server's state: no snapshot, charge or quarantine is read.
         return Decision(MAIN, "--server")
+    from lu_machinery import config as _config
+
+    psi_max_avg10 = (
+        _config.DISPATCH_MEMORY_PSI_MAX_AVG10 if memory_psi_max_avg10 is None else float(memory_psi_max_avg10)
+    )
+    psi_max_avg60 = (
+        _config.DISPATCH_MEMORY_PSI_MAX_AVG60 if memory_psi_max_avg60 is None else float(memory_psi_max_avg60)
+    )
+    psi_max_age_s = (
+        _config.DISPATCH_MEMORY_PSI_MAX_AGE_S if memory_psi_max_age_s is None else float(memory_psi_max_age_s)
+    )
     taken = snapshots()
     scores: dict[str, float] = {}
     refused: dict[str, str] = {}
@@ -695,6 +785,12 @@ def place(
             refused[name] = "sources_unavailable"
         elif open_charges(name) >= snap.worker_limit:
             refused[name] = "worker_limit"
+        elif (
+            pressure_refusal := _snapshot_pressure_refusal(
+                snap, max_avg10=psi_max_avg10, max_avg60=psi_max_avg60, max_age_s=psi_max_age_s,
+            )
+        ) is not None:
+            refused[name] = pressure_refusal
         elif fit(snap) < 1.0:
             refused[name] = "does_not_fit"
         elif snap.weight == "manual_only":

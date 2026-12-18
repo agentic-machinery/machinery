@@ -323,8 +323,16 @@ def test_settings_unknown_key_or_wrong_type_is_refused_not_ignored() -> None:
 
 
 def _snap(server: str, *, at: float = 100.0, mem: int = 8, cpu: float = 8.0, weight: str = "prefer",
-          limit: int = 2, hello: bool = True) -> pl.Snapshot:
-    return pl.Snapshot(server, at, hello, mem, cpu, weight, limit, frozenset({"review"}))
+          limit: int = 2, hello: bool = True,
+          psi_avg10: float | None = 0.0, psi_avg60: float | None = 0.0,
+          psi_age_s: float | None = 0.0) -> pl.Snapshot:
+    return pl.Snapshot(
+        server, at, hello, mem, cpu, weight, limit, frozenset({"review"}),
+        memory_psi_some_avg10=psi_avg10, memory_psi_some_avg60=psi_avg60,
+        memory_psi_some_avg300=0.0 if psi_avg10 is not None else None,
+        memory_psi_some_total=0 if psi_avg10 is not None else None,
+        memory_psi_age_s=psi_age_s,
+    )
 
 
 def test_sol7_1_missing_or_stale_snapshot_is_ineligible_not_spare_capacity(settings: pl.PlacementSettings) -> None:
@@ -2402,4 +2410,44 @@ def test_peer_seal_without_memory_fields_imports_as_unknown_and_with_memory_impo
         bad_world = World(bad_dir, clock, settings, pl.FakeProvider(outputs(), memory=bad_memory))
         with pytest.raises(pl.PlacementImportRefused, match="seal_invalid"):
             finish(bad_world)
+
+
+def test_peer_memory_psi_unknown_stale_and_threshold_boundaries_keep_main_usable(
+    settings: pl.PlacementSettings,
+) -> None:
+    """Defect class: peer omitting/unknown/stale/high memory PSI is selected or breaks main or lowers the 30s snapshot limit (#2960)."""
+    cls = pl.ClassReserve("review", 1, 1.0)
+    main = _snap("main", mem=2, cpu=2.0, weight="normal")
+
+    # Peer omitting pressure fields -> pressure_unknown, falls back to main.
+    omitted = {"main": main, SERVER: _snap(SERVER, psi_avg10=None, psi_avg60=None, psi_age_s=None)}
+    d_omitted = pl.place(settings, task_class=cls, snapshots=lambda: omitted, open_charges=lambda _: 0,
+                         quarantined=lambda _: False, now=100.0)
+    assert d_omitted.server == "main" and d_omitted.refused == {SERVER: "pressure_unknown"}
+
+    # Peer reporting stale pressure (>5s) -> pressure_unknown, while 25s-old snapshot within 30s limit with fresh pressure stays eligible!
+    stale_psi = {"main": main, SERVER: _snap(SERVER, at=95.0, psi_avg10=1.0, psi_avg60=1.0, psi_age_s=5.01)}
+    d_stale_psi = pl.place(settings, task_class=cls, snapshots=lambda: stale_psi, open_charges=lambda _: 0,
+                           quarantined=lambda _: False, now=100.0)
+    assert d_stale_psi.server == "main" and d_stale_psi.refused == {SERVER: "pressure_unknown"}
+
+    within_30s_snap = {"main": main, SERVER: _snap(SERVER, at=75.0, psi_avg10=20.0, psi_avg60=15.0, psi_age_s=5.0)}
+    d_boundary = pl.place(settings, task_class=cls, snapshots=lambda: within_30s_snap, open_charges=lambda _: 0,
+                          quarantined=lambda _: False, now=100.0)
+    assert d_boundary.server == SERVER
+
+    over_30s_snap = {"main": main, SERVER: _snap(SERVER, at=69.0, psi_avg10=0.0, psi_avg60=0.0, psi_age_s=0.0)}
+    d_old_snap = pl.place(settings, task_class=cls, snapshots=lambda: over_30s_snap, open_charges=lambda _: 0,
+                          quarantined=lambda _: False, now=100.0)
+    assert d_old_snap.server == "main" and d_old_snap.refused == {SERVER: "snapshot_stale"}
+
+    # Peer above 20.00 avg10 or 15.00 avg60 -> memory_pressure_high, falls back to main (or refuses explicit --server).
+    for avg10, avg60 in ((20.01, 15.0), (20.0, 15.01)):
+        hot = {"main": main, SERVER: _snap(SERVER, psi_avg10=avg10, psi_avg60=avg60, psi_age_s=0.0)}
+        d_hot = pl.place(settings, task_class=cls, snapshots=lambda s=hot: s, open_charges=lambda _: 0,
+                         quarantined=lambda _: False, now=100.0)
+        assert d_hot.server == "main" and d_hot.refused == {SERVER: "memory_pressure_high"}
+        with pytest.raises(pl.PlacementError, match=f"{SERVER}: memory_pressure_high"):
+            pl.place(settings, task_class=cls, snapshots=lambda s=hot: s, open_charges=lambda _: 0,
+                     quarantined=lambda _: False, now=100.0, server=SERVER)
 

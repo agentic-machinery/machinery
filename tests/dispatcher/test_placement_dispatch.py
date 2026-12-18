@@ -139,8 +139,13 @@ class Hands(placement.InProcessHands):
 
     def hello(self):
         self.hello_calls += 1
-        return {"protocol_version": 1, "wheel_sha256": WHEEL, "boot_id": "test-boot", "available_memory_bytes": 128,
-                "available_cpu": 4, "ops_slice_memory_bytes": 0, "runner_slice_memory_bytes": 8, **self.capabilities}
+        return {
+            "protocol_version": 1, "wheel_sha256": WHEEL, "boot_id": "test-boot", "available_memory_bytes": 128,
+            "available_cpu": 4, "ops_slice_memory_bytes": 0, "runner_slice_memory_bytes": 8,
+            "memory_psi_some_avg10": 0.0, "memory_psi_some_avg60": 0.0, "memory_psi_some_avg300": 0.0,
+            "memory_psi_some_total": 0, "memory_psi_age_s": 0.0,
+            **self.capabilities,
+        }
 
     def prepare(self, h, task_id, nonce, spec):
         assert spec["origin_url"] == self.origin
@@ -1932,4 +1937,38 @@ def test_placed_settlement_attributes_peer_oom_on_failure_and_warns_on_success(w
         assert record["error"].startswith("worker_memory_cap_oom:")
         assert str(cap_bytes) in record["error"]
         assert str(peak_bytes) in record["error"]
+
+
+def test_peer_hello_without_pressure_marks_peer_ineligible_while_main_stays_usable(
+    world, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: peer hello omitting pressure fields or reporting high pressure either places on peer or blocks main (#2960)."""
+    world.enable(("codex:read-only",), weight="prefer")
+    # Legacy peer hello without pressure fields -> peer marked pressure_unknown, auto-placement falls back cleanly to main.
+    legacy_hello = {
+        "protocol_version": 1, "wheel_sha256": WHEEL, "boot_id": "test-boot",
+        "available_memory_bytes": 128, "available_cpu": 4,
+        "ops_slice_memory_bytes": 0, "runner_slice_memory_bytes": 8,
+    }
+    monkeypatch.setattr(world.hands, "hello", lambda: legacy_hello)
+    code, output = world.dispatch()
+    assert code == 0, output.err
+    rec = store.read(TASK)
+    assert rec is not None
+    assert rec["placement"]["server"] == placement.MAIN
+    assert rec["placement"]["refused"][PEER] == "pressure_unknown"
+
+    # Explicit --server peer must refuse with pressure_unknown.
+    code_explicit, out_explicit = world.dispatch("--task-id", "explicit-peer", "--server", PEER)
+    assert code_explicit == 2 and "pressure_unknown" in out_explicit.err
+
+    # Peer above memory PSI threshold refuses explicit --server with memory_pressure_high.
+    hot_hello = {
+        **legacy_hello,
+        "memory_psi_some_avg10": 20.01, "memory_psi_some_avg60": 5.0,
+        "memory_psi_some_avg300": 1.0, "memory_psi_some_total": 100, "memory_psi_age_s": 0.0,
+    }
+    monkeypatch.setattr(world.hands, "hello", lambda: hot_hello)
+    code_hot, out_hot = world.dispatch("--task-id", "hot-peer", "--server", PEER)
+    assert code_hot == 2 and "memory_pressure_high" in out_hot.err
 

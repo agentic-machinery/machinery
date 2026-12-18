@@ -487,6 +487,10 @@ def write_scaler(monkeypatch, tmp_path):
     _full_disk(monkeypatch, 50.0)
     proc = tmp_path / "scaler-proc"
     (proc / "pressure").mkdir(parents=True)
+    (proc / "pressure" / "memory").write_text(
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        encoding="ascii",
+    )
     monkeypatch.setattr(admission, "PROC_ROOT", proc)
     journal = tmp_path / "scaler-journal"
     monkeypatch.setenv("DISPATCH_PSI_SHADOW_DIR", str(journal))
