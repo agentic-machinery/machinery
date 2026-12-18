@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from textwrap import dedent
 from types import SimpleNamespace
 
 import coverage
@@ -205,21 +207,44 @@ def test_environment_help_cannot_install_into_the_running_interpreter():
 def test_timed_traceback_cannot_segfault_during_covered_ast_unparse(tmp_path):
     """CPython's GIL-free watchdog can follow freed frames during AST scanning."""
     trace = tmp_path / "trace.log"
-    program = (
-        "import ast, faulthandler, resource, runpy\n"
-        "resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
-        f"runpy.run_path({str(machinery_path("ci/coverage_ref_environment.py"))!r})['install']()\n"
-        "import coverage\n"
-        "cov = coverage.Coverage(config_file=False, branch=True, source=['scripts'])\n"
-        "cov.start()\n"
-        "node = ast.parse('a.b(c.d()).e.f(g.h()).i', mode='eval')\n"
-        f"with open({str(trace)!r}, 'w') as stream:\n"
-        "    faulthandler.dump_traceback_later(.001, repeat=True, file=stream)\n"
-        "    for _ in range(10_000):\n"
-        "        assert ast.unparse(node) == 'a.b(c.d()).e.f(g.h()).i'\n"
-        "    faulthandler.cancel_dump_traceback_later()\n"
-        "cov.stop(); cov.save()\n"
-        "print('scan survived')\n"
+    program = dedent(
+        f"""
+        import ast, faulthandler, resource, runpy, threading
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        runpy.run_path({str(machinery_path("ci/coverage_ref_environment.py"))!r})['install']()
+        import coverage
+
+        dumped = threading.Event()
+        real_dump = faulthandler.dump_traceback
+
+        def dump_and_signal(**kwargs):
+            real_dump(**kwargs)
+            dumped.set()
+
+        faulthandler.dump_traceback = dump_and_signal
+
+        # The unparser calls repr on a numeric literal. Keep its frames live
+        # until the real watchdog has written the first all-thread traceback.
+        class TimedLiteral(int):
+            def __repr__(self):
+                faulthandler.dump_traceback_later(.001, repeat=True, file=stream)
+                assert dumped.wait(10), 'watchdog did not dump during unparse'
+                return super().__repr__()
+
+        node = ast.parse('a.b(c.d()).e.f(g.h()).i', mode='eval')
+        cov = coverage.Coverage(config_file=False, branch=True, source=['ast', '_ast_unparse'])
+        cov.start()
+        with open({str(trace)!r}, 'w') as stream:
+            assert ast.unparse(ast.Constant(TimedLiteral(1))) == '1'
+            # Keep exercising frame churn with the repeating watchdog armed.
+            for _ in range(10_000):
+                assert ast.unparse(node) == 'a.b(c.d()).e.f(g.h()).i'
+            faulthandler.cancel_dump_traceback_later()
+        cov.stop()
+        cov.save()
+        assert cov.get_data().arcs(ast.__file__), 'ast was not covered'
+        print('scan survived')
+        """
     )
     env = {key: value for key, value in os.environ.items() if not key.startswith("COVERAGE_")}
     env["COVERAGE_FILE"] = str(tmp_path / ".coverage")
@@ -228,7 +253,7 @@ def test_timed_traceback_cannot_segfault_during_covered_ast_unparse(tmp_path):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout == "scan survived\n"
-    assert "ast.py" in trace.read_text()
+    assert re.search(r'/ast\.py", line \d+ in unparse\b', trace.read_text())
 
 
 def test_traceback_replacement_repeat_and_cancel_never_dump_a_stale_test(tmp_path, monkeypatch):
