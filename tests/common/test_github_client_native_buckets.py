@@ -1608,15 +1608,18 @@ def test_caller_budget_reserves_shared_headroom_across_concurrent_workers_and_ex
         )
 
     class SynchronizedBudget(gh.CallerBudget):
-        """Force all four threads to reach the atomic reserve() call together after advisory admission."""
+        """Force all four threads to reserve together and hold the first reservation in flight until all decide."""
 
         def __init__(self, *, parties: int, **kwargs):
             super().__init__(**kwargs)
-            self._reserve_barrier = threading.Barrier(parties, timeout=5)
+            self._pre_reserve_barrier = threading.Barrier(parties, timeout=5)
+            self._post_reserve_barrier = threading.Barrier(parties, timeout=5)
 
         def reserve(self, current_now: float, *, observed_core=None):
-            self._reserve_barrier.wait()
-            return super().reserve(current_now, observed_core=observed_core)
+            self._pre_reserve_barrier.wait()
+            decision = super().reserve(current_now, observed_core=observed_core)
+            self._post_reserve_barrier.wait()
+            return decision
 
     budget = SynchronizedBudget(
         parties=4,
