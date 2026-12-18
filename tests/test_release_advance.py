@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import fcntl
 import hashlib
 import json
+import os
 import subprocess
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -21,7 +24,7 @@ MACHINERY_REPO = "agentic-machinery/machinery"
 FLEET_LOGIN = "fleet-bot"
 
 # Real recorded release metadata for 0.1.133 and 0.1.134.
-REL_133_COMMIT = "7c7d61d3f049d38bb6b5726fd7023b877645a3c6"
+REL_133_COMMIT = "11820e1f6f9441614bf35d1b2eb8988b17d4f895"
 REL_133_WHEEL = "e3d77608005754b3959e98e38d07d8213d9f7030aa56c266da283245c15afe63"
 REL_133_SDIST = "d99c57d968bba54591fc9eefb78d095143fcaf18aefb9df3b23e5ea68e454f9a"
 REL_133_SUMS = "2b1a7445ded0f6f608adb27115e89277f1e4925e9197cd0c22f0687a7f76ffdb"
@@ -34,6 +37,23 @@ REL_134_SDIST = "1d82b2b9353153b50112b3cd551455cafc587580ae4c2453e96c2e8d68f7f1d
 REL_134_SUMS = "6e4d9a28f716ef2430fc471534e3aaca1fab706ff4895fc556d71247a31a0bfb"
 REL_134_ADOPT_HEAD = "2a66254324c426802467591bb288c7da17a661ed"
 REL_134_POST_HEAD = "759fb78fa66d649117c89b28adbb298e1a292c02"
+
+# What each recorded tag peels to on GitHub.
+RECORDED_TAG_COMMITS = {"v0.1.133": REL_133_COMMIT, "v0.1.134": REL_134_COMMIT}
+RECORDED_WHEELS = {"0.1.133": REL_133_WHEEL, "0.1.134": REL_134_WHEEL}
+
+
+def _wheel_url(version: str) -> str:
+    return f"https://github.com/{MACHINERY_REPO}/releases/download/v{version}/lu_machinery-{version}-py3-none-any.whl"
+
+
+def _lock_text(version: str, *, url: str | None = None, wheel: str | None = None) -> str:
+    pinned = url or _wheel_url(version)
+    return (
+        'version = 1\n\n[[package]]\nname = "fastapi"\nversion = "0.1.0"\n\n'
+        f'[[package]]\nname = "lu-machinery"\nversion = "{version}"\nsource = {{ url = "{pinned}" }}\n'
+        f'wheels = [\n    {{ url = "{pinned}", hash = "sha256:{wheel or RECORDED_WHEELS[version]}" }},\n]\n'
+    )
 
 
 def _make_release(
@@ -245,6 +265,23 @@ def _failing_rollup(head: str) -> dict[str, Any]:
     }
 
 
+def _git(repo: Path, *args: str) -> str:
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    return subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+        env=env, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _live_ports(root: Path, *, machinery_remote: str | None = None) -> release_advance.LiveAdvancePorts:
+    root.mkdir(parents=True, exist_ok=True)
+    return release_advance.LiveAdvancePorts(
+        machinery_repo=MACHINERY_REPO, product_repo=PRODUCT_REPO, machinery_checkout=root, primary=root,
+        runtime_python=root / "python", task_root=root, alert=False, machinery_remote=machinery_remote,
+    )
+
+
 class ReplayPorts:
     """In-memory replay harness backed by real on-disk review records and real gate functions."""
 
@@ -266,6 +303,19 @@ class ReplayPorts:
         self.fail_notify = False
         self.events: list[tuple[str, Any]] = []
         self.messages: list[tuple[str, str]] = []
+        self.machinery_remote: Path | None = None  # a real repository replaces the recorded tag commit
+        self.product_checkout: Path | None = None  # a real repository replaces the recorded lock
+
+    def release_tag_commit(self, tag: str) -> str:
+        if self.machinery_remote is None:
+            return RECORDED_TAG_COMMITS[tag]
+        return _live_ports(self.task_root, machinery_remote=str(self.machinery_remote)).release_tag_commit(tag)
+
+    def product_uv_lock(self) -> str:
+        if self.product_checkout is None:
+            assert self.release is not None
+            return _lock_text(self.release.version)
+        return _git(self.product_checkout, "show", "main:uv.lock")
 
     def release_cut_busy(self) -> bool:
         return self.cut_busy
@@ -877,7 +927,7 @@ def test_already_installed_and_mismatched_release_digests_behave_safely(tmp_path
         _post_pr("0.1.134", 2904, REL_134_POST_HEAD, state="MERGED")
     ]
     r_bad = release_advance.advance_release(ports_bad, state_dir=tmp_path / "state-bad", environ=env)
-    assert (r_bad.status, r_bad.step, r_bad.notified) == ("stopped", "ready_to_install", True)
+    assert (r_bad.status, r_bad.step, r_bad.notified) == ("stopped", "release_provenance", True)
     assert "does not match" in r_bad.detail
     assert len(ports_bad.messages) == 1
     assert "stopped on lu-machinery 0.1.134" in ports_bad.messages[0][1]
@@ -1143,3 +1193,200 @@ def test_fork_pr_using_release_branch_name_does_not_block_post_release(tmp_path:
     report = release_advance.advance_release(ports, state_dir=tmp_path / "state-fork", environ=env)
     assert (report.status, report.step) == ("advanced", "post_release_start")
     assert ports.events == [("start_post_release", "claude/claude-opus-5-5")]
+
+
+def _machinery_history(repo: Path) -> dict[str, str]:
+    """A real ``main`` with two direct commits and one merged PR branch, plus an unmerged branch."""
+    repo.mkdir()
+    _git(repo, "init", "--quiet", "--initial-branch=main")
+
+    def commit(subject: str) -> str:
+        _git(repo, "commit", "--quiet", "--allow-empty", "-m", subject)
+        return _git(repo, "rev-parse", "HEAD")
+
+    commits = {"release": commit("release")}
+    _git(repo, "switch", "--quiet", "-c", "pr")
+    commits["merged_pr_branch"] = commit("PR-branch commit that was never main")
+    _git(repo, "switch", "--quiet", "main")
+    _git(repo, "merge", "--quiet", "--no-ff", "-m", "merge PR", "pr")
+    commits["later_main"] = commit("later main commit")
+    _git(repo, "switch", "--quiet", "-c", "unmerged")
+    commits["unmerged_branch"] = commit("never merged")
+    _git(repo, "switch", "--quiet", "main")
+    return commits
+
+
+def _release_134(commit: str) -> release_advance.ReleaseInfo:
+    return _make_release("0.1.134", commit=commit, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS)
+
+
+def _ports_at_stage(root: Path, stage: str, release: release_advance.ReleaseInfo, remote: Path) -> ReplayPorts:
+    """Ports whose next step, when provenance holds, is ``dispatch_review``, ``queue_pr`` or the ready message."""
+    ports = ReplayPorts(task_root=root / f"tasks-{stage}", release=release, installed="0.1.133")
+    ports.machinery_remote = remote
+    state = "MERGED" if stage == "ready" else "OPEN"
+    ports.prs[(PRODUCT_REPO, "release/lu-machinery-0.1.134")] = [
+        _adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD, state=state)
+    ]
+    ports.prs[(MACHINERY_REPO, "release/start-0.1.135")] = [
+        _post_pr("0.1.134", 2904, REL_134_POST_HEAD, state=state)
+    ]
+    ports.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD)
+    ports.rollups[(PRODUCT_REPO, 14041)] = _green_rollup(REL_134_ADOPT_HEAD)
+    if stage == "queue_pr":
+        ports.comments[(PRODUCT_REPO, 14041)] = [_approved_comment(sha=REL_134_ADOPT_HEAD, task="rev-ok")]
+    return ports
+
+
+def _advance_at_stage(ports: ReplayPorts, root: Path, stage: str) -> release_advance.AdvanceReport:
+    env = {release_advance.CONFIG_ENV: str(root / "missing-config.json")}
+    return release_advance.advance_release(ports, state_dir=root / f"state-{stage}", environ=env)
+
+
+STAGES = ("dispatch_review", "queue_pr", "ready")
+
+
+@pytest.mark.parametrize("annotated", [True, False], ids=["annotated", "lightweight"])
+def test_tag_on_main_first_parent_history_advances_every_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, annotated: bool,
+) -> None:
+    """Defect class: a valid tag refused, an annotated tag compared unpeeled, or scratch repositories left behind."""
+    remote = tmp_path / "machinery"
+    commits = _machinery_history(remote)
+    _git(remote, "tag", *(("-a", "-m", "release") if annotated else ()), "v0.1.134", commits["release"])
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+
+    for stage in STAGES:
+        ports = _ports_at_stage(tmp_path, stage, _release_134(commits["release"]), remote)
+        report = _advance_at_stage(ports, tmp_path, stage)
+        assert [kind for kind, _ in ports.events] == ["notify" if stage == "ready" else stage], report
+    assert f"release commit: {commits['release']}" in ports.messages[0][1]
+    assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("case", "detail"),
+    [
+        ("unmerged_branch", "first-parent"),
+        ("merged_pr_branch", "first-parent"),
+        ("moved_tag", "must name tag"),
+        ("missing_tag", "is missing"),
+        ("tag_on_tree", "does not name a commit"),
+        ("notes_without_commit", "found none"),
+        ("notes_with_two_commits", "must name tag"),
+        ("notes_without_identity", "no Identity section"),
+        ("identity_without_wheel", "no digest for lu_machinery-0.1.134-py3-none-any.whl"),
+        ("identity_without_sdist", "no digest for lu_machinery-0.1.134.tar.gz"),
+    ],
+)
+def test_unproven_release_stops_before_review_enqueue_or_ready(tmp_path: Path, case: str, detail: str) -> None:
+    """Defect class: advancing a release whose tag, notes commit or noted digests do not prove it came from main."""
+    remote = tmp_path / "machinery"
+    commits = _machinery_history(remote)
+    tagged = {
+        "unmerged_branch": commits["unmerged_branch"],
+        "merged_pr_branch": commits["merged_pr_branch"],
+        "moved_tag": commits["later_main"],
+        "tag_on_tree": "main^{tree}",
+    }.get(case, commits["release"])
+    if case != "missing_tag":
+        _git(remote, "tag", "v0.1.134", tagged)
+    # Only the named defect is present: a branch case has matching notes, a moved tag keeps the old ones.
+    release = _release_134(commits.get(case, commits["release"]))
+    commit_line = f"- Commit: `{commits['release']}`\n"
+    notes = {
+        "notes_without_commit": release.body.replace(commit_line, ""),
+        "notes_with_two_commits": f"- Commit: `{commits['later_main']}`\n{release.body}",
+        "notes_without_identity": release.body.partition("## Identity")[0],
+        "identity_without_wheel": release.body.replace(f"{REL_134_WHEEL}  ", ""),
+        "identity_without_sdist": release.body.replace(f"{REL_134_SDIST}  ", ""),
+    }.get(case, release.body)
+    release = dataclasses.replace(release, body=notes)
+
+    for stage in STAGES:
+        ports = _ports_at_stage(tmp_path, stage, release, remote)
+        report = _advance_at_stage(ports, tmp_path, stage)
+        assert (report.status, report.step) == ("stopped", "release_provenance")
+        assert detail in report.detail
+        assert [kind for kind, _ in ports.events] == ["notify"]
+        assert "stopped on lu-machinery 0.1.134" in ports.messages[0][1]
+
+
+def test_tag_fetch_failure_retries_on_the_next_tick_without_halting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: a network failure halting the release, or being taken as proof of provenance."""
+    remote = tmp_path / "machinery"
+    commits = _machinery_history(remote)
+    _git(remote, "tag", "v0.1.134", commits["release"])
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    ports = _ports_at_stage(tmp_path, "ready", _release_134(commits["release"]), tmp_path / "unreachable")
+
+    with pytest.raises(release_advance.AdvanceProbeError, match="cannot fetch main and release tag"):
+        _advance_at_stage(ports, tmp_path, "ready")
+    assert ports.events == []
+    assert list(scratch.iterdir()) == []
+
+    ports.machinery_remote = remote
+    assert _advance_at_stage(ports, tmp_path, "ready").status == "ready"
+
+
+@pytest.mark.parametrize(
+    ("lock", "detail"),
+    [
+        (_lock_text("0.1.134"), None),
+        (_lock_text("0.1.134", url=_wheel_url("0.1.134").replace(MACHINERY_REPO, "someone/fork")), "wheel URL"),
+        (_lock_text("0.1.134").replace('version = "0.1.134"', 'version = "0.1.133"'), "pins lu-machinery 0.1.133"),
+        (_lock_text("0.1.134", wheel="0" * 64), "wheel hash"),
+        (_lock_text("0.1.134").replace('name = "lu-machinery"', 'name = "other"'), "0 lu-machinery entries"),
+        ("not [toml", "not valid TOML"),
+    ],
+    ids=["match", "url", "version", "sha256", "missing", "malformed"],
+)
+def test_ready_message_requires_the_product_lock_to_pin_the_release_wheel(
+    tmp_path: Path, lock: str, detail: str | None,
+) -> None:
+    """Defect class: "ready to install" for a wheel that the adopted product main does not pin."""
+    remote = tmp_path / "machinery"
+    commits = _machinery_history(remote)
+    _git(remote, "tag", "v0.1.134", commits["release"])
+    product = tmp_path / "product"
+    product.mkdir()
+    _git(product, "init", "--quiet", "--initial-branch=main")
+    (product / "uv.lock").write_text(lock, encoding="utf-8")
+    _git(product, "add", "uv.lock")
+    _git(product, "commit", "--quiet", "-m", "adopt")
+    ports = _ports_at_stage(tmp_path, "ready", _release_134(commits["release"]), remote)
+    ports.product_checkout = product
+
+    report = _advance_at_stage(ports, tmp_path, "ready")
+    assert len(ports.messages) == 1
+    if detail is None:
+        assert report.status == "ready"
+    else:
+        assert (report.status, report.step) == ("stopped", "product_pin")
+        assert detail in report.detail
+        assert "ready to install" not in ports.messages[0][1]
+
+
+@pytest.mark.parametrize(
+    ("stderr", "error"),
+    [
+        ("gh: Not Found (HTTP 404)", release_advance.AdvanceStopError),
+        ("gh: Bad Gateway (HTTP 502)", release_advance.AdvanceProbeError),
+    ],
+)
+def test_live_product_lock_read_stops_when_absent_and_retries_when_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stderr: str, error: type[Exception],
+) -> None:
+    """Defect class: a GitHub outage halting the release, or a missing product lock retried forever."""
+    ports = _live_ports(tmp_path)
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 1, "", stderr),
+    )
+    with pytest.raises(error):
+        ports.product_uv_lock()

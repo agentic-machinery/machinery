@@ -761,6 +761,32 @@ body at `$WORK/post-release-body.md`:
 Installing the wheelhouse files on the host is a host operation, outside this
 repository.
 
+### Provenance checks before install
+
+`release_cut advance` lands the two release PRs and reports "ready to install"
+([runbook](runbooks/release-advance.md)). On every run that can act on a
+release, before it dispatches a review or enqueues a PR, it proves where the
+release came from:
+
+- It fetches `main` and the exact tag into a temporary bare repository and
+  peels the tag, annotated or lightweight. The commit must appear in
+  `git rev-list --first-parent` of `main`. Plain ancestry is not enough: it
+  would also accept a commit from a merged PR branch that was never `main`.
+- The release notes must name that commit in their one `- Commit:` line, and
+  their Identity section must hold the digests of the uploaded wheel and sdist.
+
+Before the "ready to install" message, the `lu-machinery` entry in `uv.lock` on
+product `main` must pin the release's version, wheel URL and wheel SHA-256.
+This pin is independent of the release page: it went through the adopt PR.
+
+A mismatch or missing evidence stops the release with one message and needs
+`--resume` after the repair. A failed fetch or GitHub read changes nothing, and
+the next scheduled run tries again.
+
+These checks detect a moved or forged tag; they do not prevent one. A GitHub
+ruleset that restricts who can create, move or delete `v*` tags is a
+repository security setting that only the owner can change.
+
 ### Residual hand checks
 
 Owner: `claude-cto`. These checks are not yet in the command. They stay
