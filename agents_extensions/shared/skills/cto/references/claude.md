@@ -106,14 +106,19 @@ continue with whatever does not depend on it.
 After startup reconciliation, mint the ten private judgments in
 [Claude recall](../../thread-rollover/references/health.md#claude-judgment-recall).
 Refresh them whenever an instruction, decision, hold, worker priority or next action changes.
-Keep the tracker current. Warnings at 25%, 30% and 35% of the model window leave room for
-Claude Code's own compaction buffer. Save state and keep working in small steps.
+Let native compaction run (about 367K tokens on 1M models, per the Claude Code docs at
+`code.claude.com/docs/en/model-config`, "Default auto-compact thresholds"). Warnings at 25%,
+30%, and 35% of the model window remain save-state points: keep the tracker current, save state,
+and keep working in small steps.
 
-After any compaction, answer the SessionStart questions from memory as your first action.
-Until PASS, defer the startup reminder, tracker, handoff, inbox, worker and stream reads.
-Only after PASS, reread this file, run `render` and `check`, read the newest note, and verify
-the lease and live workers before acting. A failed score signals the existing handover below.
-Stop on missing or invalid evidence and report the reason. Never repair a lease while scoring.
+After each compaction, pass the recall test first by answering the SessionStart questions from
+memory. Until PASS, defer the startup reminder, tracker, handoff, inbox, worker and stream reads.
+Only after PASS, reread this file, reread the tracker (`render` and `check`) and newest handoff
+note, and verify the lease and live workers before acting. Hand off using
+[Hand over](#hand-over) below when the recall test fails, when the post-compaction starting
+context exceeds about 100K tokens (the `native_claude` cold-start budget in
+`lu_machinery/config/context_profiles.yaml`), or on quality symptoms. Stop on missing or invalid
+evidence and report the reason. Never repair a lease while scoring.
 
 ## Hand over
 
