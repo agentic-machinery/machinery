@@ -1811,12 +1811,13 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
         delimiter = command.index("--")
         root = []
         for entry in sorted(os.scandir("/"), key=lambda entry: entry.name):
-            if entry.name not in {"dev", "tmp"}:
+            if entry.name not in {"dev", "proc", "tmp"}:
                 root += (["--symlink", os.readlink(entry.path), entry.path] if entry.is_symlink()
                          else ["--ro-bind", entry.path, entry.path])
         runtime = Path("/run/user", str(os.getuid()))
         assert command[:delimiter] == [
-            str(sandbox), "--die-with-parent", "--unshare-net", *root, "--dev", "/dev", "--remount-ro", "/dev",
+            str(sandbox), "--die-with-parent", "--unshare-net", "--unshare-pid", *root, "--proc", "/proc",
+            "--dev", "/dev", "--remount-ro", "/dev",
             "--perms", "0700", "--tmpfs", "/dev/shm",
             "--perms", "0700", "--tmpfs", "/tmp", "--bind", str(work), str(work),
             *(["--perms", "0700", "--tmpfs", str(runtime)] if runtime.is_dir() else []),
