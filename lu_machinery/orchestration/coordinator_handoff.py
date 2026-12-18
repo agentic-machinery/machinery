@@ -130,12 +130,21 @@ def _children(record: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[s
         return None
     active, settled = [], []
     for child in scan["children"]:
-        row = {key: child[key] for key in ("task_id", "run_nonce", "status")}
-        if child["task_id"] in scan["live"]:
+        # Judge each run by its own record: a relaunched task id also has a superseded run.
+        try:
+            proof = store.read_for_wait(child["task_id"], child["run_nonce"])
+        except ValueError:  # replaced since the scan
+            return None
+        if proof is None:
+            return None
+        row = {key: proof.get(key) for key in ("task_id", "run_nonce", "status")}
+        state = "live" if row["status"] in store.ACTIVE else worker._terminal_child_unsettled_state(proof)
+        if state == "live":
             active.append(row)
-            continue
-        proof = store.read(child["task_id"], child["run_nonce"]) or {}
-        settled.append({**row, **{key: proof[key] for key in _EVIDENCE if proof.get(key) is not None}})
+        elif state is None:
+            settled.append({**row, **{key: proof[key] for key in _EVIDENCE if proof.get(key) is not None}})
+        else:
+            return None
     return active, settled
 
 

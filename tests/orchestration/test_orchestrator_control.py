@@ -13,6 +13,7 @@ from lu_machinery.dispatcher import store, worker
 from lu_machinery.dispatcher.cli import build_parser as build_dispatch_parser
 from lu_machinery.orchestration import coordinator_handoff
 from lu_machinery.orchestration import orchestrator_control as oc
+from lu_machinery.orchestration.dispatch_admission import ORPHANED_HOLD_REASON
 from tests.helpers.product_tree import configured_roots as configured_roots
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
@@ -487,6 +488,22 @@ def test_the_request_keeps_active_wait_handles_and_settled_evidence(turn, capsys
     assert request["settled_children"] == [{
         "task_id": "child-2", "run_nonce": "2" * 32, "status": "done", "result_sha256": "b" * 64,
         "finished_at": "2026-12-18T00:00:00Z"}]
+
+
+@pytest.mark.parametrize("retry", ["running", "done"])
+def test_a_relaunched_child_keeps_each_run_apart(turn, capsys, monkeypatch, retry):
+    """Defect class: a child's superseded run is handed on as active, or its old nonce refuses the request."""
+    turn("codex", "gpt-6.2-sol", 425_043)
+    _child("child-1", "crashed", returncode_reason=ORPHANED_HOLD_REASON, pid=None)
+    store.archive_superseded(store.record_path("child-1"))
+    settled = {"launch_mode": "scope", "launch_unit": "lu-worker-child-1", "pid": 2**22 + 1, "process_start": "boot:1"}
+    _child("child-1", retry, **{"run_nonce": "c" * 32, **(settled if retry == "done" else {})})
+    monkeypatch.setattr(worker, "_provider_alive", lambda _record: False)  # its processes are proven gone
+    request = _check(capsys)["request"]
+    old = {"task_id": "child-1", "run_nonce": "1" * 32, "status": "crashed"}
+    new = {"task_id": "child-1", "run_nonce": "c" * 32, "status": retry}
+    assert request["active_children"] == ([new] if retry == "running" else [])
+    assert sorted(request["settled_children"], key=lambda row: row["run_nonce"]) == ([old] if retry == "running" else [old, new])
 
 
 def test_an_unproven_child_defers_the_request_until_it_is_proven(turn, capsys):
