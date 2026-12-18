@@ -1885,7 +1885,7 @@ def _apply_dynamic_aging(
         # Lazy: readers that never serve a budget stay light.
         from lu_machinery.api import pool_burn_attribution  # noqa: PLC0415
 
-        pool_burn_attribution.serve_rows(data, named=options.get("trusted") is True, age_s=age_s, expired=expired)
+        pool_burn_attribution.serve_rows(data, named=options.get("trusted") is True, now=now, expired=expired)
         body = json.dumps(data, separators=(",", ":")).encode("utf-8")
         return body, compute_etag(body), expired
 

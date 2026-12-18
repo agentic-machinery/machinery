@@ -561,25 +561,27 @@ def aged(result: object, age_s: float) -> dict[str, Any]:
     """A stored result served ``age_s`` later: past the reading bound its numbers are withdrawn, not repeated."""
     stored = panel_values.mapping(result)
     expired = age_s > quota_history.ROUTING_BUDGET_MAX_AGE_S
-    pools = {pool: _aged_row(row, age_s, expired=expired)
-             for pool, row in panel_values.mapping(stored.get("pools")).items()}
+    pools = {}
+    for pool, row in panel_values.mapping(stored.get("pools")).items():
+        age = panel_values.number(row.get("reading_age_s"))
+        pools[pool] = _row_at_age(row, None if age is None else age + age_s, expired=expired)
     return {"pools": pools, "tasks": [] if expired else stored.get("tasks") or []}
 
 
-def _aged_row(row: Mapping[str, Any], age_s: float, *, expired: bool) -> dict[str, Any]:
-    age = panel_values.number(row.get("reading_age_s"))
-    served = {**row, "reading_age_s": None if age is None else round(age + age_s, 1)}
+def _row_at_age(row: Mapping[str, Any], age: float | None, *, expired: bool) -> dict[str, Any]:
+    served = {**row, "reading_age_s": None if age is None else round(age, 1)}
     if row.get("reading_state") == "known" and (
-            expired or age is None or age + age_s > quota_history.ROUTING_BUDGET_MAX_AGE_S):
+            expired or age is None or not 0 <= age <= quota_history.ROUTING_BUDGET_MAX_AGE_S):
         served.update(reading_state="stale", remaining_pct=None, burn=_no_burn("reading_stale"))
     if expired:
         served["consumers"] = None
     return served
 
 
-def serve_rows(budget: Mapping[str, Any], *, named: bool, age_s: float = 0.0, expired: bool = False) -> None:
+def serve_rows(budget: Mapping[str, Any], *, named: bool, now: float, expired: bool = False) -> None:
     """Bring ``measured_burn`` in a projected routing budget up to the moment and the caller it is served to.
 
+    The age comes from the reading's own time: a stored copy was already aged once when it was collected.
     Only a trusted loopback caller gets task names and lanes (``named``). A stored copy outlives the GitHub
     reading that showed a repository public, so no other caller is given a name that would need revoking.
     """
@@ -587,7 +589,9 @@ def serve_rows(budget: Mapping[str, Any], *, named: bool, age_s: float = 0.0, ex
         burn = pool_row.get("measured_burn") if isinstance(pool_row, dict) else None
         if not isinstance(burn, dict):
             continue
-        pool_row["measured_burn"] = served = _aged_row(burn, age_s, expired=expired)
+        read_at = quota_history._moment(burn.get("read_at"))
+        age = None if read_at is None else now - read_at.timestamp()
+        pool_row["measured_burn"] = served = _row_at_age(burn, age, expired=expired)
         if not named and isinstance(consumers := served.get("consumers"), dict):
             served["consumers"] = {**consumers, "top_consumers": [
                 {**item, "task": PRIVATE_TASK, "lane": None}

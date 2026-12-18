@@ -2210,6 +2210,7 @@ def test_collector_end_to_end_serves_coordinator_delivery_projection_writer_attr
 
 @pytest.mark.parametrize(("stored_ago_s", "read_ago_s", "state", "burn", "consumers"), [
     (50, 100, "known", 7.0, True),
+    (420, 100, "known", 7.0, True),  # 520 s old: the time before collection counts once, not twice
     (50, 860, "stale", None, True),  # the copy is fresh; the reading inside it passed its bound while stored
     (960, 5, "stale", None, False),
 ])
@@ -2224,7 +2225,7 @@ def test_served_burn_ages_and_names_tasks_only_to_the_loopback(
     (ctx.roots.batch_state_dir / "tasks").mkdir(parents=True, exist_ok=True)
     now = datetime.now(UTC)
     value = {
-        "generated_at": now.isoformat(), "diagnostics": {"stale": False, "data_age_s": 0, "stale_threshold_s": 900},
+        "generated_at": (now - timedelta(seconds=stored_ago_s)).isoformat(), "diagnostics": {"stale": False, "data_age_s": 0, "stale_threshold_s": 900},
         "pools": {"codex:a": {}}, "pool_burn": {"tasks": [], "pools": {"codex:a": {
             "reading_state": "known", "remaining_pct": 60.0, "reading_age_s": read_ago_s,
             "read_at": (now - timedelta(seconds=stored_ago_s + read_ago_s)).isoformat(), "resets_at": None,
@@ -2234,17 +2235,14 @@ def test_served_burn_ages_and_names_tasks_only_to_the_loopback(
                 "role": "worker", "harness": "codex", "share_pct": 100.0, "last_hour_tokens": 9}]},
         }}},
     }
+    observed = state_router._RoutingBudgetGeneration(None, "", state_helpers._ttl_clock() - stored_ago_s)
+    monkeypatch.setattr(state_router, "cache_get_stored", lambda _key: ((observed, value), float(stored_ago_s)))
+    monkeypatch.setattr(state_router, "schedule_cache_refresh", lambda *_args, **_kwargs: None)
     if mode == "snapshot":
-        writer = SnapshotStoreWriter(snapshot_db_path(ctx))
-        writer.write_snapshot(
-            key="routing-budget:dispatch", status_code=200, content_type="application/json",
-            body=json.dumps(state_router._public_routing_budget(value)).encode(),
-            collected_at=time.time() - stored_ago_s, stale_after_s=900.0)
-        writer.close()
-    else:
-        observed = state_router._RoutingBudgetGeneration(None, "", state_helpers._ttl_clock() - stored_ago_s)
-        monkeypatch.setattr(state_router, "cache_get_stored", lambda _key: ((observed, value), float(stored_ago_s)))
-        monkeypatch.setattr(state_router, "schedule_cache_refresh", lambda *_args, **_kwargs: None)
+        legacy = create_app(ctx, snapshot_mode="legacy", collector_mode="off", disable_background_loops=True)
+        collector = SnapshotCollector(ctx, app=legacy)
+        assert asyncio.run(collector.collect_one(SNAPSHOT_SPECS_BY_KEY["routing-budget:dispatch"]))
+        collector.close()
     app = create_app(ctx, snapshot_mode=mode, collector_mode="external" if mode == "snapshot" else "off",
                      disable_background_loops=True)
     # No lifespan: startup would warm a budget of its own.

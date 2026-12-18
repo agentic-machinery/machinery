@@ -3718,7 +3718,7 @@ def _serve_routing_budget(
         _aged_routing_budget(value, elapsed_s, claude_fields=claude_fields),
         subscription_age_s=elapsed_s if include_subscriptions else None,
     )
-    pool_burn_attribution.serve_rows(payload, named=named)  # already aged with the rest of the budget
+    pool_burn_attribution.serve_rows(payload, named=named, now=datetime.now(UTC).timestamp())
     response = _routing_budget_response(payload)
     if observed.restored:
         response.headers["X-Snapshot-Restored"] = "true"
