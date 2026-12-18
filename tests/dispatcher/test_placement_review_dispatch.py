@@ -15,6 +15,7 @@ from lu_machinery.dispatcher import cli, git, ownership, worker
 from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.orchestration import fleet_repos, pr_ownership
 from lu_machinery.review import closeout_cli, record_cf_verdict
+from tests.helpers.product_tree import configured_roots as configured_roots
 
 TASK = "placed-writer"
 NONCE = "a" * 32
@@ -58,7 +59,8 @@ def test_review_relay_finds_bound_checkout_without_shell_roots(authority, tmp_pa
     monkeypatch.setattr(os, "environ", os.environ.copy())  # the one-shot relay projects roots into its process
     monkeypatch.chdir(tmp_path)
 
-    def budget(repository, number, *, head):
+    def budget(repository, number, *, head, review_profile):
+        assert review_profile is None
         assert (repository, number, head) == (REPO, 17, HEAD)
         assert Path.cwd() == Path(layout.data["repos"][repo])
         return {"admitted": True}
@@ -208,11 +210,57 @@ def test_wait_refuses_a_head_that_moves_during_settlement(authority, tmp_path, m
     assert json.loads(capsys.readouterr().out)["error"] == "relay_review_head_moved"
 
 
+@pytest.mark.usefixtures("configured_roots")
+def test_placed_budget_cannot_lose_profile_or_reset_published_heads(authority, tmp_path, monkeypatch, capsys):
+    """A placed query must see the authority's PR comments even with no local review records."""
+    from dataclasses import replace
+
+    from tests.review.record_support import facts_for, recorded_verdict
+
+    product = "learn-ukrainian/learn-ukrainian.github.io"
+    parent = tmp_path / f"{TASK}.json"
+    parent.write_text(json.dumps({**json.loads(parent.read_text()), "repo": "public", "repository": product}))
+    active = fleet_repos.ActiveFleetRepo(repo=fleet_repos.load_fleet_repos()["public"], active_github=product,
+                                         selector_value=product, selector_digest="0" * 64)
+    monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda *a, **kw: active)
+    monkeypatch.setattr(git, "resolve_repo", lambda _: (tmp_path, {}))
+    monkeypatch.setattr(record_cf_verdict, "_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(record_cf_verdict, "_review_repository_root", lambda *_: tmp_path)
+    monkeypatch.setattr(record_cf_verdict, "_run_json", lambda *_: dict(authority))
+    facts = replace(facts_for({"google"}, changed_paths=("curriculum/example.md",)), repository=product, head_sha=HEAD)
+    monkeypatch.setattr(record_cf_verdict, "pr_review_facts", lambda *a, **kw: facts)
+    comments = [recorded_verdict(f"{n:040x}", "CHANGES_REQUESTED", task_id=f"review-{n}") for n in range(5)]
+    monkeypatch.setattr(record_cf_verdict.GitHubAdapter, "identity", lambda _: "fleet")
+    monkeypatch.setattr(record_cf_verdict.GitHubAdapter, "comments", lambda *_: comments)
+    monkeypatch.setattr(record_cf_verdict, "_repair_round", lambda **_: None)
+    monkeypatch.setenv("LU_PLACED_WORKTREE", str(tmp_path))
+    monkeypatch.setenv(ownership.TASK_ID_ENV, TASK)
+    monkeypatch.setenv(peer_relay.RELAY_ENV, "test-authority")
+    monkeypatch.setattr(peer_relay, "task_scope", lambda *_: {"run_nonce": NONCE})
+    monkeypatch.setattr(peer_relay, "placed_head", lambda: HEAD)
+
+    def ssh(alias, request, body):
+        with monkeypatch.context() as context:
+            context.delenv("LU_PLACED_WORKTREE")
+            context.delenv(peer_relay.RELAY_ENV)
+            code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO())
+            output = capsys.readouterr()
+        return subprocess.CompletedProcess([], code, output.out.encode(), output.err.encode())
+
+    monkeypatch.setattr(peer_relay, "_ssh", ssh)
+    argv = ["--repository", product, "--pr", "17"]
+    assert record_cf_verdict.budget_check_main([*argv, "--review-profile", "ukrainian"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert (result["head"], result["budget"], result["rounds_used"], result["final_round"]) == (HEAD, 6, 5, True)
+    assert record_cf_verdict.budget_check_main(argv) == 1
+    assert "budget is 3 rounds" in json.loads(capsys.readouterr().out)["refusal"]
+
+
 def test_budget_check_keeps_the_pin_on_its_second_forge_read(authority, tmp_path, monkeypatch, capsys):
     """Defect class: the budget command judges a newer head after the earlier relay check."""
     monkeypatch.setattr(git, "resolve_repo", lambda key: (tmp_path, {}))
 
-    def budget(repo, pr, *, head=None):
+    def budget(repo, pr, *, head=None, review_profile=None):
         authority["headRefOid"] = "c" * 40
         if head == HEAD:
             raise record_cf_verdict.RecordError("PR head changed")
