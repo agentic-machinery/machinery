@@ -222,14 +222,52 @@ def _first_symlink(root: Path, path: Path) -> Path:
     return path
 
 
+def _expand_npm_tokens(args: Sequence[str]) -> list[str]:
+    """Expand ``--opt=val`` tokens the way npm's nopt splits them before ``--``.
+
+    ``nopt`` splits every option containing ``=`` at the first ``=`` into two
+    tokens ``[opt, val]`` and re-parses ``val`` on the next iteration if ``opt``
+    is a boolean option. Known value-taking options (``VALUE_OPTIONS``) always
+    consume ``val`` unless ``val`` is a ``--`` terminator; every other
+    ``--opt=val`` is split so ``val`` is still inspected as a possible
+    subcommand, initializer name, or nested option.
+    """
+    expanded: list[str] = []
+    queue = list(args)
+    ended = False
+    index = 0
+    while index < len(queue):
+        token = queue[index]
+        index += 1
+        if ended:
+            expanded.append(token)
+            continue
+        if len(token) >= 2 and set(token) == {"-"}:
+            ended = True
+            expanded.append(token)
+            continue
+        if token.startswith("-") and token != "-" and "=" in token:
+            opt, _, val = token.partition("=")
+            if opt in VALUE_OPTIONS and not (len(val) >= 2 and set(val) == {"-"}):
+                expanded.append(token)
+                continue
+            expanded.append(opt)
+            queue.insert(index, val)
+            continue
+        expanded.append(token)
+    return expanded
+
+
 def _kinds(args: Sequence[str]) -> list[str]:
     """Classify each argument without knowing npm's option table.
 
     ``flag``: a version/help flag that cannot be another option's value;
     ``option``/``value-option``/``bare-option``: an option token (a bare one may
     take the next word as its value, unless it may itself be a value);
-    ``value``: certainly a value; ``maybe-value``: follows a bare option;
-    ``positional``: certainly not a value; ``end``: npm's ``--`` terminator.
+    ``value``: certainly a value (including ``true``/``false`` after any option
+    or flag, matching nopt's boolean lookahead); ``maybe-value``: follows a bare
+    option; ``positional``: certainly not a value; ``end``: npm's ``--``
+    terminator.
     """
     kinds: list[str] = []
     previous = ""
@@ -239,7 +277,7 @@ def _kinds(args: Sequence[str]) -> list[str]:
             kind = "positional"
         elif len(token) >= 2 and set(token) == {"-"}:
             kind, ended = "end", True
-        elif previous == "value-option":
+        elif previous == "value-option" or (previous in ("bare-option", "flag") and token in ("true", "false")):
             kind = "value"
         elif token.startswith("-") and token != "-":
             certain = previous not in ("bare-option", "value-option")
@@ -261,19 +299,26 @@ def _kinds(args: Sequence[str]) -> list[str]:
 
 
 def _early_exit(tool: str, args: Sequence[str], kinds: Sequence[str]) -> bool:
-    """True when npm/npx certainly prints its version or usage and stops."""
+    """True when npm/npx certainly prints its version or usage and stops.
+
+    Only exact 1-argument forms (``npx --version``, ``npm -v``, ``npm --help``)
+    and exact 2-argument ``npm`` help/version forms with one non-boolean,
+    non-option command word (``npm exec --help``, ``npm -h ci``) qualify, so
+    nopt boolean lookahead (``--version false``), ``=`` splitting, or
+    case/dash-insensitive ``-no-version``/``--NO-usage`` negations can never
+    disable the flag and proceed to execution.
+    """
     if tool == "npx":
         return len(args) == 1 and kinds[0] == "flag"
-    head = [(token, kind) for token, kind in zip(args, kinds, strict=True)]
-    if "end" in kinds:
-        head = head[: kinds.index("end")]
-    if not any(kind == "flag" for _, kind in head):
-        return False
-    # ``--version false``, ``--no-usage`` or ``-v=false`` can switch the flag back off.
-    return not any(
-        token in ("true", "false") or token.startswith("--no-") or (token.startswith("-") and "=" in token)
-        for token, _ in head
-    )
+    if len(args) == 1:
+        return args[0] in EARLY_EXIT_FLAGS
+    if len(args) == 2:
+        first, second = args
+        if first in EARLY_EXIT_FLAGS and not second.startswith("-") and second not in ("true", "false"):
+            return True
+        if second in EARLY_EXIT_FLAGS and not first.startswith("-") and first not in ("true", "false"):
+            return True
+    return False
 
 
 def _names_package_manager(word: str) -> bool:
@@ -299,14 +344,15 @@ def _npm_subcommand_candidates(args: Sequence[str], kinds: Sequence[str]) -> tup
     return words, candidates
 
 
-def _is_exec_call(tool: str, args: Sequence[str], kinds: Sequence[str]) -> bool:
+def _is_exec_call(tool: str, args: Sequence[str]) -> bool:
     """True when ``tool ARGS`` is an ``npx`` or ``npm exec``/``exe``/``x`` invocation (excluding early exits)."""
-    if _early_exit(tool, args, kinds):
-        return False
     if tool == "npx":
-        return True
-    _, candidates = _npm_subcommand_candidates(args, kinds)
-    return any(args[index] in EXEC_COMMANDS for index in candidates)
+        return not _early_exit(tool, args, _kinds(args))
+    if _early_exit(tool, args, _kinds(args)):
+        return False
+    expanded = _expand_npm_tokens(args)
+    _, candidates = _npm_subcommand_candidates(expanded, _kinds(expanded))
+    return any(expanded[index] in EXEC_COMMANDS for index in candidates)
 
 
 def _find_local_bin(program: str, start: Path) -> Path | None:
@@ -419,10 +465,9 @@ def _parse_exec(launcher: str, args: Sequence[str]) -> tuple[_ExecCall | None, s
 
 def fetch_refusal(tool: str, args: Sequence[str], cwd: Path | None = None) -> str | None:
     """Refuse remote-fetching ``npx``, ``npm exec``/``exe``/``x`` or ``npm init <name>`` in any directory."""
-    kinds = _kinds(args)
-    if _early_exit(tool, args, kinds):
+    if _early_exit(tool, args, _kinds(args)):
         return None
-    if _is_exec_call(tool, args, kinds):
+    if _is_exec_call(tool, args):
         launcher = "npx" if tool == "npx" else "npm exec"
         parsed, error = _parse_exec(launcher, args)
         if error is not None:
@@ -456,14 +501,21 @@ def fetch_refusal(tool: str, args: Sequence[str], cwd: Path | None = None) -> st
             )
         return None
     if tool == "npm":
-        words, candidates = _npm_subcommand_candidates(args, kinds)
-        init_candidates = [index for index in candidates if args[index] in INIT_COMMANDS]
+        expanded = _expand_npm_tokens(args)
+        expanded_kinds = _kinds(expanded)
+        words, candidates = _npm_subcommand_candidates(expanded, expanded_kinds)
+        init_candidates = [index for index in candidates if expanded[index] in INIT_COMMANDS]
         if init_candidates and len(words) > 1:
-            cmd = args[init_candidates[0]]
-            extra = next(args[index] for index in words if index != init_candidates[0])
+            cmd = expanded[init_candidates[0]]
+            extra = next(expanded[index] for index in words if index != init_candidates[0])
+            hint = (
+                " (if running a local script such as `npm run create`, put options after the subcommand)"
+                if init_candidates[0] != words[0] or expanded_kinds[init_candidates[0]] == "maybe-value"
+                else ""
+            )
             return (
                 f"`npm {cmd} {extra}` fetches and executes a remote initializer package (`create-*`); "
-                "only bare `npm init` or `npm init -y` is allowed without fetching."
+                f"only bare `npm init` or `npm init -y` is allowed without fetching{hint}."
             )
     return None
 
@@ -497,24 +549,25 @@ def _exec_refusal(launcher: str, args: Sequence[str]) -> str | None:
 
 def refusal_reason(tool: str, args: Sequence[str]) -> str | None:
     """Why ``tool ARGS`` is not clearly read-only, or None when it is."""
-    kinds = _kinds(args)
-    if _early_exit(tool, args, kinds):
+    if _early_exit(tool, args, _kinds(args)):
         return None
     if tool == "npx":
         return _exec_refusal("npx", args)
-    words, candidates = _npm_subcommand_candidates(args, kinds)
-    if any(args[index] in EXEC_COMMANDS for index in candidates):
+    expanded = _expand_npm_tokens(args)
+    kinds = _kinds(expanded)
+    words, candidates = _npm_subcommand_candidates(expanded, kinds)
+    if any(expanded[index] in EXEC_COMMANDS for index in candidates):
         return _exec_refusal("npm exec", args)
-    destructive = [token for token in args if token in DESTRUCTIVE_WORDS]
+    destructive = [token for token in expanded if token in DESTRUCTIVE_WORDS]
     if destructive:
         return (
             f"`{destructive[0]}` is an npm command that rewrites node_modules; the guard refuses it "
             "wherever it appears in the arguments rather than guess which word is the subcommand."
         )
-    if "audit" in args and "fix" in args:
+    if "audit" in expanded and "fix" in expanded:
         return "`audit fix` rewrites node_modules."
     for position, index in enumerate(words):
-        word = args[index]
+        word = expanded[index]
         if word not in READ_ONLY_COMMANDS:
             if kinds[index] == "maybe-value" or position > 0:
                 return (
@@ -523,7 +576,7 @@ def refusal_reason(tool: str, args: Sequence[str]) -> str | None:
                 )
             return f"`{word}` is not on the guard's read-only allowlist."
         allowed = READ_ONLY_COMMANDS[word]
-        following = args[words[position + 1]] if position + 1 < len(words) else None
+        following = expanded[words[position + 1]] if position + 1 < len(words) else None
         if allowed is not None and following is not None and following not in allowed:
             return f"`{word} {following}` is not on the guard's read-only allowlist."
         if kinds[index] == "positional":
@@ -585,7 +638,7 @@ def main(argv: Sequence[str] | None = None, *, cwd: Path | None = None) -> int:
         if reason is not None:
             print(refusal_message(tool, rest, links, reason), file=sys.stderr)
             return 1
-    if _is_exec_call(tool, rest, _kinds(rest)):
+    if _is_exec_call(tool, rest):
         print(EXEC_ISOLATE_CACHE_TOKEN)
     return 0
 

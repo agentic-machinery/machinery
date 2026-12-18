@@ -19,8 +19,8 @@ import pytest
 
 from lu_machinery.agent_runtime import npm_guard
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-SHIMS_DIR = REPO_ROOT / "lu_machinery" / "agent_runtime" / "shims"
+GUARD_PATH = Path(npm_guard.__file__).resolve()
+SHIMS_DIR = GUARD_PATH.parent / "shims"
 NPM_SHIM = SHIMS_DIR / "npm"
 NPX_SHIM = SHIMS_DIR / "npx"
 
@@ -28,7 +28,28 @@ NPX_SHIM = SHIMS_DIR / "npx"
 def _real_tool_path() -> str:
     shim_dirs = {("agent_runtime", "shims"), ("dispatcher", "npm_shims")}
     raw = os.environ.get("AGENT_ORIGINAL_PATH", os.environ.get("PATH", os.defpath))
-    return os.pathsep.join(entry for entry in raw.split(os.pathsep) if entry and Path(entry).resolve().parts[-2:] not in shim_dirs)
+    entries = [
+        entry
+        for entry in raw.split(os.pathsep)
+        if entry and Path(entry).resolve().parts[-2:] not in shim_dirs
+    ]
+    tool_path = os.pathsep.join(entries)
+    real_npm = shutil.which("npm", path=tool_path)
+    if real_npm is not None and shutil.which("npx", path=tool_path) is None:
+        # CI's minimal toolchain links `node` and `npm` without `npx`, while
+        # `npx` sits beside the first symlink hop of `npm` (not its resolved
+        # `lib/node_modules/npm/bin/npm-cli.js` target).
+        npm_path = Path(real_npm)
+        candidate_dirs: list[Path] = []
+        if npm_path.is_symlink():
+            one_hop = Path(os.path.normpath(npm_path.parent / os.readlink(npm_path)))
+            candidate_dirs.append(one_hop.parent)
+        candidate_dirs.append(npm_path.resolve().parent)
+        for candidate_dir in candidate_dirs:
+            if (candidate_dir / "npx").is_file():
+                tool_path = os.pathsep.join([str(candidate_dir), tool_path])
+                break
+    return tool_path
 
 
 def _make_local_bin(root: Path, name: str, script: str | None = None) -> Path:
@@ -214,6 +235,28 @@ REFUSED_FETCH_CASES: list[tuple[str, list[str]]] = [
     ("npm", ["cre", "x"]),
     ("npm", ["crea", "x"]),
     ("npm", ["creat", "x"]),
+    # F1(a): boolean value after version/help flags (nopt boolean lookahead).
+    ("npm", ["--version", "false", "exec", "-y", "tsc"]),
+    ("npm", ["--version", "false", "exec", "tsc"]),
+    ("npm", ["--help", "false", "exec", "-y", "tsc"]),
+    ("npm", ["-v", "false", "exec", "-y", "tsc"]),
+    ("npm", ["-h", "false", "x", "-y", "tsc"]),
+    ("npm", ["--version", "false", "init", "foo"]),
+    ("npm", ["--version", "false", "create", "foo"]),
+    # F1(b): =word on boolean options (nopt splits opt=word and pushes word to remain).
+    ("npm", ["--yes=exec", "tsc"]),
+    ("npm", ["--yes=x", "tsc"]),
+    ("npm", ["--silent=exec", "tsc"]),
+    ("npm", ["--yes=init", "foo"]),
+    ("npm", ["init", "--yes=foo"]),
+    ("npm", ["init", "-y=foo"]),
+    ("npm", ["--yes=--yes=exec", "tsc"]),
+    # F1(c): case/dash-insensitive nopt negation disabling -v/-h early exit.
+    ("npm", ["exec", "-y", "tsc", "-v", "-no-version"]),
+    ("npm", ["exec", "-y", "tsc", "--version", "---no-version"]),
+    ("npm", ["exec", "-y", "tsc", "--version", "--NO-version"]),
+    ("npm", ["exec", "-y", "tsc", "-h", "-no-usage"]),
+    ("npm", ["init", "foo", "-h", "-no-usage"]),
 ]
 
 
@@ -320,7 +363,7 @@ def test_allowed_local_bin_exec_emits_cache_token_and_preserves_args_and_exit_co
 
     # Guard direct check: returns 0 and emits the fixed cache-isolation token.
     guard_run = subprocess.run(
-        [sys.executable, "-I", "-S", str(REPO_ROOT / "lu_machinery/agent_runtime/npm_guard.py"), tool, *args],
+        [sys.executable, "-I", "-S", str(GUARD_PATH), tool, *args],
         cwd=run_cwd,
         capture_output=True,
         text=True,
@@ -383,9 +426,11 @@ def test_plain_vs_linked_worktree_policy_split(tmp_path: Path, capsys: pytest.Ca
         assert rc == 0, f"plain {tool} {args} failed: {captured.err}"
         assert (captured.out.strip() == npm_guard.EXEC_ISOLATE_CACHE_TOKEN) is expect_token
 
-    # Linked worktree keeps npm ci, npm init -y, and non-allowlisted local programs (eslint) refused.
+    # Linked worktree keeps npm ci, npm init -y, nopt bypass shapes, and non-allowlisted local programs (eslint) refused.
     for tool, args in (
         ("npm", ["ci"]),
+        ("npm", ["ci", "-v", "-no-version"]),
+        ("npm", ["--yes=ci", "ls"]),
         ("npm", ["init", "-y"]),
         ("npx", ["--no", "--", "eslint", "."]),
     ):
@@ -573,3 +618,28 @@ def test_real_npm_shim_cache_pin_blocks_cached_foreign_tsc_and_preserves_npm_run
         )
         assert cfg_upper.returncode == 0, cfg_upper.stderr
         assert cfg_upper.stdout.strip() == str(poisoned_cache)
+
+        # Step 6: nopt parser bypass shapes (F1 groups a, b, c) are refused by shims/npm
+        # before reaching real npm 10.9.9, even in an empty plain project with a live registry.
+        empty_plain = tmp_path / "empty-plain"
+        empty_plain.mkdir()
+        nopt_bypass_cases = [
+            ["--version", "false", "exec", "-y", "tsc"],
+            ["--yes=exec", "tsc"],
+            ["init", "--yes=tsc"],
+            ["exec", "-y", "tsc", "-v", "-no-version"],
+            ["exec", "-y", "tsc", "--version", "--NO-version"],
+            ["init", "tsc", "-h", "-no-usage"],
+        ]
+        for bypass_args in nopt_bypass_cases:
+            bypass_run = subprocess.run(
+                [str(NPM_SHIM), *bypass_args],
+                cwd=empty_plain,
+                env={**base_shim_env, "NPM_CONFIG_CACHE": str(poisoned_cache)},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert bypass_run.returncode == 1, f"expected refusal for npm {bypass_args}: {bypass_run.stdout}"
+            assert "shim refused" in bypass_run.stderr
+            assert not foreign_marker.exists(), f"foreign tsc ran for npm {bypass_args}"
