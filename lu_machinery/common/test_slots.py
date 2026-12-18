@@ -72,6 +72,7 @@ import re
 import runpy
 import secrets
 import selectors
+import socket
 import stat
 import subprocess
 import sys
@@ -130,6 +131,11 @@ _RELEASE_PRIORITY_KINDS = frozenset({"gate", "pytest", "launcher"})
 RELEASE_QUEUE_DIR = "queue-release"
 RELEASE_HELD_SUFFIX = ".held"
 READONLY_POOL_ENTRIES = frozenset({MEMORY_FILE, RELEASE_QUEUE_DIR})
+BROKER_ENV = "LU_WRITE_BOUNDARY_BROKER"
+AGY_REVIEW_BROKER_ENV = "LU_AGY_REVIEW_BROKER"
+_BROKER_RELEASE_VERIFY_VERB = "test-slots-release-verify"
+_BROKER_TIMEOUT_S = 2.0
+_BROKER_MAX_REPLY_BYTES = 65536
 _WORKER_CGROUP_EXACT = frozenset({"lu-dispatch.slice"})
 _WORKER_CGROUP_PREFIXES = ("lu-worker-", "lu-hand-")
 _MAX_ENVIRON_BYTES = 1024 * 1024
@@ -766,10 +772,16 @@ def _pool_mutex(pool: Path) -> Iterator[bool]:
         os.close(fd)  # closing the descriptor releases the lock
 
 
-def _publish(directory: Path, record: dict[str, object], *, dir_fd: int | None = None) -> tuple[Path, int]:
+def _publish(
+    directory: Path,
+    record: dict[str, object],
+    *,
+    dir_fd: int | None = None,
+    name: str | None = None,
+) -> tuple[Path, int]:
     """Lock a complete record, then rename it into place: no observer can mistake it for a dead one."""
     pending_name = f".{uuid.uuid4().hex}.pending"
-    ticket_name = f"{time.monotonic_ns():020d}-{uuid.uuid4().hex}.ticket"
+    ticket_name = name or f"{time.monotonic_ns():020d}-{uuid.uuid4().hex}.ticket"
     pending: Path | str = pending_name if dir_fd is not None else directory / pending_name
     fd = os.open(pending, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
     try:
@@ -943,7 +955,66 @@ def _pid_task_env_status(pid: int) -> str:
     return "clean"
 
 
-def _verify_release_queue_ticket(path: Path, record: Mapping[str, object]) -> str:
+def _broker_verified_release_state(
+    env: Mapping[str, str] | None = None,
+) -> tuple[frozenset[str], frozenset[str]] | None:
+    """Query the host write-boundary or AGY review broker for verified release tickets, or ``None`` fail-closed."""
+    source = os.environ if env is None else env
+    endpoint = source.get(BROKER_ENV, "").strip() or source.get(AGY_REVIEW_BROKER_ENV, "").strip()
+    if not endpoint:
+        return None
+    request = json.dumps(
+        {"verb": _BROKER_RELEASE_VERIFY_VERB, "request_id": uuid.uuid4().hex, "payload": {}}
+    ).encode("ascii")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(_BROKER_TIMEOUT_S)
+            directory, name = os.path.split(endpoint)
+            if directory and len(os.fsencode(endpoint)) >= 100:
+                dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                try:
+                    connection.connect(f"/proc/self/fd/{dir_fd}/{name}")
+                finally:
+                    os.close(dir_fd)
+            else:
+                connection.connect(endpoint)
+            connection.sendall(request)
+            connection.shutdown(socket.SHUT_WR)
+            chunks: list[bytes] = []
+            total = 0
+            while chunk := connection.recv(4096):
+                total += len(chunk)
+                if total > _BROKER_MAX_REPLY_BYTES:
+                    return None
+                chunks.append(chunk)
+        reply = _json_loads(b"".join(chunks), max_depth=32)
+        if not isinstance(reply, dict) or reply.get("returncode") != 0:
+            return None
+        stdout = reply.get("stdout")
+        if not isinstance(stdout, str):
+            return None
+        body = _json_loads(stdout.encode("utf-8"), max_depth=16)
+        if not isinstance(body, dict):
+            return None
+        queue_names, holder_names = body.get("queue"), body.get("holders")
+        if (
+            not isinstance(queue_names, list)
+            or not isinstance(holder_names, list)
+            or not all(isinstance(name, str) for name in queue_names)
+            or not all(isinstance(name, str) for name in holder_names)
+        ):
+            return None
+        return frozenset(queue_names), frozenset(holder_names)
+    except (OSError, ValueError, UnicodeError):
+        return None
+
+
+def _verify_release_queue_ticket(
+    path: Path,
+    record: Mapping[str, object],
+    *,
+    broker_verified: frozenset[str] | None = None,
+) -> str:
     """Verify a live ticket in ``queue-release``; downgrade malformed or worker-forged entries to ``normal``.
 
     Never raises on forged or malformed queue metadata so a rogue ticket cannot DoS the pool.
@@ -957,9 +1028,9 @@ def _verify_release_queue_ticket(path: Path, record: Mapping[str, object]) -> st
     if type(pid) is not int or pid <= 0 or type(ticket_fd) is not int or ticket_fd < 0:
         return PRIORITY_NORMAL
     if _in_private_pid_namespace():
-        # Inside a private PID namespace (e.g. write_boundary --unshare-pid), queue-release is mounted
-        # read-only (--ro-bind) by the trusted launcher, so no sandboxed worker can create or mutate entries here.
-        return PRIORITY_RELEASE
+        # Inside a private PID namespace (e.g. write_boundary --unshare-pid), host PIDs are hidden from /proc
+        # and native workspace-write workers share the host UID. Require host-broker arbitration and fail closed.
+        return PRIORITY_RELEASE if broker_verified is not None and path.name in broker_verified else PRIORITY_NORMAL
     if not _proc_owned_by_self(pid):
         return PRIORITY_NORMAL
     if _in_worker_cgroup(pid=pid):
@@ -971,7 +1042,13 @@ def _verify_release_queue_ticket(path: Path, record: Mapping[str, object]) -> st
     return PRIORITY_RELEASE
 
 
-def _effective_holder_priority(pool: Path, path: Path, record: Mapping[str, object]) -> str:
+def _effective_holder_priority(
+    pool: Path,
+    path: Path,
+    record: Mapping[str, object],
+    *,
+    broker_verified_holders: frozenset[str] | None = None,
+) -> str:
     """Report ``release`` for a holder only when both its host-immutable attestation and ticket verify."""
     if record.get("priority") != PRIORITY_RELEASE:
         return PRIORITY_NORMAL
@@ -992,7 +1069,35 @@ def _effective_holder_priority(pool: Path, path: Path, record: Mapping[str, obje
         os.close(fd)
     if attestation.get("ticket") != path.name or not hmac.compare_digest(str(attestation.get("nonce", "")), nonce):
         return PRIORITY_NORMAL
-    return _verify_release_queue_ticket(path, record)
+    return _verify_release_queue_ticket(path, record, broker_verified=broker_verified_holders)
+
+
+def verified_release_state(environ: Mapping[str, str] | None = None) -> dict[str, list[str]]:
+    """Host-side arbitration view for private-PID sandboxes: verified release queue and holder ticket names.
+
+    Read-only and never takes ``pool.lock``. Returns empty lists when the pool is absent or unreadable.
+    """
+    env = os.environ if environ is None else environ
+    if _in_private_pid_namespace():
+        return {"queue": [], "holders": []}
+    try:
+        selected = pool_dir(env)
+        path = _bound_pool(selected) or _verified_directory(selected, create=False)
+        if path is None:
+            return {"queue": [], "holders": []}
+        queue_verified = sorted(
+            ticket.name
+            for ticket, record in _scan(path / RELEASE_QUEUE_DIR, reap=False)
+            if _verify_release_queue_ticket(ticket, record) == PRIORITY_RELEASE
+        )
+        holders_verified = sorted(
+            ticket.name
+            for ticket, record in _scan(path / "holders", reap=False)
+            if _effective_holder_priority(path, ticket, record) == PRIORITY_RELEASE
+        )
+        return {"queue": queue_verified, "holders": holders_verified}
+    except (SlotError, OSError):
+        return {"queue": [], "holders": []}
 
 
 def _ordered_queue(
@@ -1001,11 +1106,15 @@ def _ordered_queue(
     reap: bool,
     own: Path | None = None,
     own_priority: str = PRIORITY_NORMAL,
+    environ: Mapping[str, str] | None = None,
+    broker_verified_queue: frozenset[str] | None = None,
 ) -> list[tuple[Path, dict[str, object], str]]:
     """Live queue tickets in acquisition order: verified ``queue-release`` FCFS, then ``queue`` FCFS.
 
     Tickets in ``queue`` always stay ``normal`` regardless of their JSON contents so a worker with
     write access to ``queue`` can never promote its own or another waiter's ticket to ``release``.
+    Drain-only companion markers in ``queue`` paired with a live ``queue-release`` ticket keep release
+    waiters visible to ``host_admission.test_slot_transition()`` without double-counting them here.
     """
     normal_live = _scan(pool / "queue", reap=reap, own=own if own_priority == PRIORITY_NORMAL else None)
     release_live = _scan(
@@ -1013,11 +1122,29 @@ def _ordered_queue(
         reap=reap and not user_namespaced(),
         own=own if own_priority == PRIORITY_RELEASE else None,
     )
-    if len(normal_live) + len(release_live) > MAX_TICKETS:
+    release_names = {path.name for path, _ in release_live}
+    filtered_normal = [
+        (path, record)
+        for path, record in normal_live
+        if not (
+            record.get("drain_only") is True
+            and record.get("release_ticket") == path.name
+            and path.name in release_names
+        )
+    ]
+    if len(filtered_normal) + len(release_live) > MAX_TICKETS:
         raise SlotError("pool_unavailable", f"more than {MAX_TICKETS} live tickets; no further run may queue")
-    annotated = [(path, record, PRIORITY_NORMAL) for path, record in normal_live]
+    verified_queue = broker_verified_queue
+    if release_live and _in_private_pid_namespace() and verified_queue is None:
+        broker_state = _broker_verified_release_state(environ)
+        verified_queue = broker_state[0] if broker_state is not None else frozenset()
+    annotated = [(path, record, PRIORITY_NORMAL) for path, record in filtered_normal]
     annotated.extend(
-        (path, record, own_priority if path == own else _verify_release_queue_ticket(path, record))
+        (
+            path,
+            record,
+            own_priority if path == own else _verify_release_queue_ticket(path, record, broker_verified=verified_queue),
+        )
         for path, record in release_live
     )
     annotated.sort(key=lambda item: (_PRIORITY_RANK[item[2]], item[0].name))
@@ -1322,8 +1449,31 @@ def _acquire(
     queue_dir = pool / RELEASE_QUEUE_DIR if effective_priority == PRIORITY_RELEASE else pool / "queue"
     queue_dir_fd = release_dir_fd if effective_priority == PRIORITY_RELEASE else None
     started = time.monotonic()
+    drain_ticket: Path | None = None
+    drain_fd: int | None = None
     try:
-        ticket, ticket_fd = _publish(queue_dir, identity, dir_fd=queue_dir_fd)
+        if effective_priority == PRIORITY_RELEASE:
+            # Register a drain-visible liveness ticket in pool/queue BEFORE publishing to queue-release so
+            # host_admission.test_slot_transition() always observes registered release waiters without a race window.
+            ticket_name = f"{time.monotonic_ns():020d}-{uuid.uuid4().hex}.ticket"
+            drain_identity = {
+                "kind": kind,
+                "priority": PRIORITY_NORMAL,
+                "drain_only": True,
+                "release_ticket": ticket_name,
+                "task_id": identity["task_id"],
+                "pid": identity["pid"],
+                "requested": identity["requested"],
+                "queued_at": identity["queued_at"],
+            }
+            drain_ticket, drain_fd = _publish(pool / "queue", drain_identity, name=ticket_name)
+            try:
+                ticket, ticket_fd = _publish(queue_dir, identity, dir_fd=queue_dir_fd, name=ticket_name)
+            except BaseException:
+                _discard(drain_ticket, drain_fd)
+                raise
+        else:
+            ticket, ticket_fd = _publish(queue_dir, identity, dir_fd=queue_dir_fd)
     except OSError as error:
         raise SlotError("pool_unavailable", f"cannot join the queue ({type(error).__name__})") from None
     last_report: tuple[int, int] | None = None
@@ -1337,7 +1487,7 @@ def _acquire(
                     live = [
                         path
                         for path, _, _ in _ordered_queue(
-                            pool, reap=True, own=ticket, own_priority=effective_priority
+                            pool, reap=True, own=ticket, own_priority=effective_priority, environ=env
                         )
                     ]
                     if ticket not in live:
@@ -1365,6 +1515,8 @@ def _acquire(
                                 ticket,
                                 ticket_fd,
                                 release_dir_fd=queue_dir_fd,
+                                drain_ticket=drain_ticket,
+                                drain_fd=drain_fd,
                             )
             waited = time.monotonic() - started
             if deciding and ((position, depth) != last_report or time.monotonic() - reported_at >= REPORT_EVERY_S):
@@ -1382,9 +1534,13 @@ def _acquire(
             time.sleep(min(POLL_S, max(0.0, limit - waited)))
     except OSError as error:
         _discard(ticket, ticket_fd, dir_fd=queue_dir_fd)
+        if drain_ticket is not None and drain_fd is not None:
+            _discard(drain_ticket, drain_fd)
         raise SlotError("pool_unavailable", f"the pool could not be read ({type(error).__name__})") from None
     except BaseException:
         _discard(ticket, ticket_fd, dir_fd=queue_dir_fd)
+        if drain_ticket is not None and drain_fd is not None:
+            _discard(drain_ticket, drain_fd)
         raise
 
 
@@ -1400,6 +1556,8 @@ def _hold(
     ticket_fd: int,
     *,
     release_dir_fd: int | None = None,
+    drain_ticket: Path | None = None,
+    drain_fd: int | None = None,
 ) -> Hold:
     """Publish the holder record and leave the queue while the queue decision is still serialized.
 
@@ -1466,6 +1624,8 @@ def _hold(
             os.close(fd)
         raise
     _discard(ticket, ticket_fd, dir_fd=release_dir_fd)
+    if drain_ticket is not None and drain_fd is not None:
+        _discard(drain_ticket, drain_fd)
     return Hold(
         count=count,
         requested=int(identity["requested"]),  # type: ignore[call-overload]
@@ -1967,11 +2127,23 @@ def status(environ: Mapping[str, str] | None = None) -> dict[str, object]:
         claimed = {index for record in records if isinstance(record.get("slots"), list)
                    for value in record["slots"] if (index := _whole(value)) is not None}
         draining = sum(1 for index in range(size) if index not in claimed and _slot_locked(path, index))
+        broker_queue: frozenset[str] | None = None
+        broker_holders: frozenset[str] | None = None
+        if _in_private_pid_namespace() and (
+            any(record.get("priority") == PRIORITY_RELEASE for record in records)
+            or any(True for _ in _scan(path / RELEASE_QUEUE_DIR, reap=False))
+        ):
+            broker_state = _broker_verified_release_state(env)
+            broker_queue, broker_holders = (
+                broker_state if broker_state is not None else (frozenset(), frozenset())
+            )
         holders = [
             {
                 "task_id": _task_label(record.get("task_id")),
                 "kind": _kind(record.get("kind")),
-                "priority": _effective_holder_priority(path, ticket_path, record),
+                "priority": _effective_holder_priority(
+                    path, ticket_path, record, broker_verified_holders=broker_holders
+                ),
                 "pid": _whole(record.get("pid")),
                 "requested": _whole(record.get("requested")),
                 "slots": _whole(record.get("held")),
@@ -1990,7 +2162,9 @@ def status(environ: Mapping[str, str] | None = None) -> dict[str, object]:
                 "requested": _whole(record.get("requested")),
                 "waiting_s": _age(record.get("queued_at"), now),
             }
-            for position, (_, record, prio) in enumerate(_ordered_queue(path, reap=False), start=1)
+            for position, (_, record, prio) in enumerate(
+                _ordered_queue(path, reap=False, environ=env, broker_verified_queue=broker_queue), start=1
+            )
         ]
         in_use = sum(holder["slots"] or 0 for holder in holders)
         report.update(
