@@ -205,6 +205,7 @@ SCHEMAS = {
 # There is no second copy of that schema. A string input is admitted only when its
 # name is a PATTERNS key (coverage-ref's sha, deploy-pages' run_id and run_attempt). Any other declared input makes
 # that workflow refuse every dispatch.
+_WORKSPACE_SMOKE = "personal-workspace-smoke.yml"
 _NO_INPUT_WORKFLOWS = frozenset({
     "publish-machinery-shfmt.yml",
     "rebind-smoke-report.yml",
@@ -212,6 +213,7 @@ _NO_INPUT_WORKFLOWS = frozenset({
     "test-prune-evidence.yml",
 })
 WORKFLOWS = frozenset({
+    _WORKSPACE_SMOKE,
     "ci.yml",
     "deploy-pages.yml",
     "pytest-slow-nightly.yml",
@@ -342,6 +344,9 @@ def _workflow_input_schema(workflow: str, *, product_root: Path | None = None) -
     if workflow in _NO_INPUT_WORKFLOWS:
         # These fleet workflows live in destination repositories and take no manual inputs.
         return {}
+    if workflow == _WORKSPACE_SMOKE:
+        # Destination-owned contract. Do not admit expected_head in product YAML.
+        return {"expected_head": ("sha", True)}
     from lu_machinery.common.repo_root import ProductRootError
     from lu_machinery.common.repo_root import product_root as resolve_product_root
 
@@ -389,6 +394,36 @@ def _workflow_input_accepted(kind: object, raw: object) -> bool:
         and isinstance(raw, str)
         and re.fullmatch(PATTERNS[kind], raw) is not None
     )
+
+
+def _require_workspace_head(dest, ref, expected_head, reader, cwd, environment):
+    """Check the branch immediately before dispatch. The job guards against a later move."""
+    from lu_machinery.common.git_context import validate_plain_branch_name
+
+    try:
+        # A profile cannot relabel a different private repository as infra-private.
+        for catalog in (gate.catalog(), gate._packaged_catalog()):
+            active = _fleet_catalog_row(dest, env=environment, repos=_catalog_fleet_repos(catalog))
+            if active is None or active.repo.key != "infra-private":
+                raise ValueError
+        if not gate.is_private(dest):
+            raise ValueError
+    except (ValueError, gate.PublishBlocked):
+        raise gate.PublishBlocked("OPSEC: workspace smoke requires the registered private repository.") from None
+    try:
+        validate_plain_branch_name(ref, repo_root=cwd)
+        result = read(
+            "branch", repo=dest, branch=ref, runner=reader, cwd=cwd, env=environment,
+            capture_output=True, text=True, timeout=15,
+        )
+        if result.returncode:
+            raise ValueError
+        branch = github_client.loads_strict_json(result.stdout)
+        sha = branch["commit"]["sha"]
+        if branch["name"] != ref or not isinstance(sha, str) or sha.lower() != expected_head.lower():
+            raise ValueError
+    except (ValueError, KeyError, TypeError, RecursionError, OSError, subprocess.SubprocessError):
+        raise gate.PublishBlocked("OPSEC: workspace smoke branch head unverified or mismatched.") from None
 
 
 def _validated_environment(env) -> dict[str, str]:
@@ -6270,6 +6305,8 @@ def publish(
     if verb == "pr-merge" and (refusal := cto_safe_mode.refusal("pr-merge", {**os.environ, **(env or {})})):
         # The CTO seat in safe mode lands nothing; dispatched workers keep landing their own PRs.
         raise gate.PublishBlocked(refusal)
+    if verb == "workflow-run" and fields.get("workflow") == _WORKSPACE_SMOKE and isinstance(fields.get("inputs"), dict):
+        fields["inputs"] = dict(fields["inputs"])
     _validate(verb, fields)
     fields = {
         key: tuple(value) if SCHEMAS[verb][1][key] in {"texts", "assets"} else value for key, value in fields.items()
@@ -6736,6 +6773,10 @@ def publish(
         elif verb == "run-rerun":
             pass
         elif verb == "workflow-run":
+            if fields["workflow"] == _WORKSPACE_SMOKE:
+                _require_workspace_head(
+                    dest, fields["ref"], fields["inputs"]["expected_head"], readiness_runner, cwd, environment,
+                )
             argv.insert(3, fields["workflow"])
             option("ref")
             for name, value in fields.get("inputs", {}).items():
@@ -7179,7 +7220,9 @@ def _parse_args(argv):
         if verb == "workflow-run":
             sub.description = (
                 "Start one allowlisted workflow on an explicit ref.\n"
-                "Inputs are that workflow file's workflow_dispatch inputs, passed as one JSON object."
+                "Inputs are that workflow file's workflow_dispatch inputs, passed as one JSON object.\n"
+                "personal-workspace-smoke.yml requires the registered private target and exactly one input,\n"
+                "expected_head, a 40-digit hexadecimal commit SHA matching the named branch."
             )
             sub.formatter_class = argparse.RawDescriptionHelpFormatter
             sub.epilog = (
@@ -7443,6 +7486,13 @@ def _parse_args(argv):
             )
         for key, kind in schema.items():
             kwargs = {"default": argparse.SUPPRESS, "help": f"{key.replace('_', ' ')} ({kind}); omitted by default"}
+            if verb == "workflow-run":
+                kwargs["help"] = {
+                    "repo": "Repository owner/name, e.g. unit/public. Defaults to GH_REPO or Git origin.",
+                    "workflow": "Required allowlisted workflow filename, e.g. ci.yml.",
+                    "ref": "Required dispatch ref, e.g. main. Workspace smoke requires a branch.",
+                    "inputs": "JSON object of declared inputs. Defaults to {} for workflows without required inputs.",
+                }[key]
             if verb == "repo-fork":
                 kwargs["action"] = StoreOnce
                 kwargs["help"] = "Required GitHub owner/name, such as kube-dojo/kubedojo-labs. No default."
@@ -7596,7 +7646,8 @@ def _parse_args(argv):
             elif kind == "count":
                 kwargs["type"] = int
             if kind == "workflow_inputs":
-                kwargs["type"] = loads
+                # The workflow may follow --inputs. Choose its decoder after parsing.
+                kwargs["action"] = "append"
             if kind in ENUMS:
                 kwargs["choices"] = sorted(ENUMS[kind])
             sub.add_argument("--" + key.replace("_", "-"), **kwargs)
@@ -7671,7 +7722,20 @@ def _parse_args(argv):
         action="store_true",
         help="Wrap paginated pages in an array (default off; unsupported for shaped diagnostic reads)",
     )
-    return vars(parser.parse_args(argv))
+    args = vars(parser.parse_args(argv))
+    if args["verb"] == "workflow-run" and "inputs" in args:
+        values = args["inputs"]
+        try:
+            if args.get("workflow") == _WORKSPACE_SMOKE:
+                if len(values) != 1:
+                    parser.error("repeated workflow inputs")
+                args["inputs"] = github_client.loads_strict_json(values[0], max_depth=512)
+            else:
+                for value in values:
+                    args["inputs"] = loads(value)
+        except (ValueError, RecursionError, argparse.ArgumentTypeError):
+            parser.error("invalid workflow inputs")
+    return args
 
 
 def _run_args(args, *, runner=None):

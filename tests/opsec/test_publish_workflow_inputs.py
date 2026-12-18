@@ -27,6 +27,116 @@ from tests.opsec_fixtures import make_tooling
 from tests.opsec_fixtures import synthetic_rules as synthetic_rules
 
 SHA = "0123456789abcdefABCDEF0123456789abcdef01"
+SMOKE = "personal-workspace-smoke.yml"
+
+
+@pytest.fixture(params=["publisher", "cli"])
+def smoke_dispatch(request, synthetic_opsec, fake_catalog, monkeypatch):
+    monkeypatch.setenv("GH_HOST", "github.com")
+    monkeypatch.setenv("GH_REPO", "unit/public")
+
+    def dispatch(sender, *, repo="unit/private", ref="reviewed/topic", **fields):
+        if request.param == "cli":
+            args = ["workflow-run", "--repo", repo, "--workflow", SMOKE, "--ref", ref]
+            if "inputs" in fields:
+                args += ["--inputs", json.dumps(fields["inputs"])]
+            return pub.main(args, runner=sender)
+        try:
+            return pub.publish("workflow-run", repo=repo, workflow=SMOKE, ref=ref, runner=sender, **fields).returncode
+        except gate.PublishBlocked:
+            return 2
+
+    return dispatch
+
+
+BRANCH_GET = ["gh", "api", "--method", "GET", "repos/unit/private/branches/reviewed%2Ftopic?per_page=100"]
+
+
+def test_workspace_smoke_binds_dispatch_to_checked_branch_and_preserves_input(smoke_dispatch):
+    calls = []
+    inputs = {"expected_head": SHA}
+
+    def sender(args, **kwargs):
+        calls.append(args)
+        if args == BRANCH_GET:
+            # The caller's dictionary must not change the checked request during the read.
+            inputs["expected_head"] = "b" * 40
+            branch = {"name": "reviewed/topic", "commit": {"sha": SHA.lower()}}
+            return subprocess.CompletedProcess(args, 0, json.dumps(branch), "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    assert smoke_dispatch(sender, repo="github.com/Unit/Private", inputs=inputs) == 0
+    assert calls == [BRANCH_GET, [
+        "gh", "workflow", "run", SMOKE, "--repo", "unit/private",
+        "--ref=reviewed/topic", f"--raw-field=expected_head={SHA}",
+    ]]
+
+
+@pytest.mark.parametrize("fields", [
+    {},
+    {"inputs": {}},
+    {"inputs": {"sha": SHA}},
+    {"inputs": {"expected_head": SHA, "extra": True}},
+    {"inputs": None},
+    {"inputs": [SHA]},
+    *[{"inputs": {"expected_head": value}} for value in (SHA[:-1], SHA + "0", "z" * 40, SHA + "\n", 1, None, True)],
+    {"ref": "main/../topic", "inputs": {"expected_head": SHA}},
+    {"repo": "unit/public", "inputs": {"expected_head": SHA}},
+    {"repo": "unit/unregistered", "inputs": {"expected_head": SHA}},
+    {"repo": "example.test/unit/private", "inputs": {"expected_head": SHA}},
+])
+def test_workspace_smoke_rejects_wrong_target_or_untyped_head_before_any_read(smoke_dispatch, fields):
+    assert smoke_dispatch(lambda *a, **kw: pytest.fail("unexpected transport"), **fields) == 2
+
+
+@pytest.mark.parametrize("options", [
+    ["--inputs", '{"expected_head":"bad","expected_head":"' + SHA + '"}'],
+    ["--inputs", "{}", "--inputs", json.dumps({"expected_head": SHA})],
+    ["--inputs", json.dumps({"expected_head": SHA}), "--raw-field", "extra=true"],
+])
+def test_workspace_smoke_cli_refuses_duplicate_heads_and_raw_fields(options):
+    with pytest.raises(SystemExit) as exc:
+        pub.main(
+            ["workflow-run", *options, "--repo", "unit/private", "--workflow", SMOKE, "--ref", "main"],
+            runner=lambda *a, **kw: pytest.fail("unexpected transport"),
+        )
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("catalog", [
+    {**CATALOG, "infra-private": {**CATALOG["infra-private"], "visibility": "public"}},
+    {"public": CATALOG["public"], "other": CATALOG["infra-private"]},
+])
+def test_workspace_smoke_profile_cannot_redirect_to_public_or_other_private_row(smoke_dispatch, monkeypatch, catalog):
+    monkeypatch.setattr(gate, "_packaged_catalog", lambda: catalog)
+    assert smoke_dispatch(lambda *a, **kw: pytest.fail("unexpected transport"), inputs={"expected_head": SHA}) == 2
+
+
+@pytest.mark.parametrize("status,body", [
+    (0, {"name": "reviewed/topic", "commit": {"sha": "a" * 40}}),
+    (0, {"name": "renamed", "commit": {"sha": SHA}}),
+    (0, {"name": "reviewed/topic", "commit": {"sha": None}}),
+    (0, {}),
+    (1, {"name": "reviewed/topic", "commit": {"sha": SHA}}),
+])
+def test_workspace_smoke_cannot_dispatch_on_mismatched_or_unproved_branch(smoke_dispatch, status, body):
+    calls = []
+
+    def sender(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, status, json.dumps(body), "")
+
+    assert smoke_dispatch(sender, inputs={"expected_head": SHA}) == 2
+    assert calls == [BRANCH_GET]
+
+
+@pytest.mark.parametrize("workflow", ["coverage-ref.yml", "ci.yml", "security.yml"])
+def test_expected_head_cannot_expand_other_workflow_inputs(workflow):
+    with pytest.raises(gate.PublishBlocked, match="invalid publisher field inputs"):
+        pub.publish(
+            "workflow-run", repo="unit/public", workflow=workflow, ref="main", inputs={"expected_head": SHA},
+            runner=lambda *a, **kw: pytest.fail("unexpected transport"),
+        )
 
 
 @pytest.mark.parametrize("entrypoint", ["publisher", "cli"])
