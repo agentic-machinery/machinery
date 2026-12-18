@@ -222,15 +222,33 @@ def _first_symlink(root: Path, path: Path) -> Path:
     return path
 
 
+def _has_ambiguous_dash_value(args: Sequence[str]) -> str | None:
+    """Return the first ``-opt=--`` (two or more dashes as ``=`` value) before ``--``, else None.
+
+    In npm's ``nopt``, ``--opt=--`` can either be consumed by an earlier value
+    option or split into ``--opt`` plus a ``--`` terminator depending on the
+    preceding option's type, so refusing it before ``--`` fails closed.
+    """
+    for token in args:
+        if len(token) >= 2 and set(token) == {"-"}:
+            break
+        if token.startswith("-") and token != "-" and "=" in token:
+            val = token.partition("=")[2]
+            if len(val) >= 2 and set(val) == {"-"}:
+                return token
+    return None
+
+
 def _expand_npm_tokens(args: Sequence[str]) -> list[str]:
     """Expand ``--opt=val`` tokens the way npm's nopt splits them before ``--``.
 
     ``nopt`` splits every option containing ``=`` at the first ``=`` into two
     tokens ``[opt, val]`` and re-parses ``val`` on the next iteration if ``opt``
-    is a boolean option. Known value-taking options (``VALUE_OPTIONS``) always
-    consume ``val`` unless ``val`` is a ``--`` terminator; every other
-    ``--opt=val`` is split so ``val`` is still inspected as a possible
-    subcommand, initializer name, or nested option.
+    is a boolean option. Tokens already consumed by a preceding certain
+    ``value-option`` (such as ``--prefix --yes=ls``) and ``=`` values of
+    ``VALUE_OPTIONS`` are kept intact; every other ``--opt=val`` is split so
+    ``val`` is still inspected as a possible subcommand, initializer name, or
+    nested option.
     """
     expanded: list[str] = []
     queue = list(args)
@@ -246,9 +264,12 @@ def _expand_npm_tokens(args: Sequence[str]) -> list[str]:
             ended = True
             expanded.append(token)
             continue
+        if expanded and _kinds(expanded)[-1] == "value-option":
+            expanded.append(token)
+            continue
         if token.startswith("-") and token != "-" and "=" in token:
             opt, _, val = token.partition("=")
-            if opt in VALUE_OPTIONS and not (len(val) >= 2 and set(val) == {"-"}):
+            if opt in VALUE_OPTIONS:
                 expanded.append(token)
                 continue
             expanded.append(opt)
@@ -277,7 +298,7 @@ def _kinds(args: Sequence[str]) -> list[str]:
             kind = "positional"
         elif len(token) >= 2 and set(token) == {"-"}:
             kind, ended = "end", True
-        elif previous == "value-option" or (previous in ("bare-option", "flag") and token in ("true", "false")):
+        elif previous == "value-option" or (previous == "flag" and token in ("true", "false")):
             kind = "value"
         elif token.startswith("-") and token != "-":
             certain = previous not in ("bare-option", "value-option")
@@ -467,6 +488,13 @@ def fetch_refusal(tool: str, args: Sequence[str], cwd: Path | None = None) -> st
     """Refuse remote-fetching ``npx``, ``npm exec``/``exe``/``x`` or ``npm init <name>`` in any directory."""
     if _early_exit(tool, args, _kinds(args)):
         return None
+    if tool == "npm":
+        ambiguous = _has_ambiguous_dash_value(args)
+        if ambiguous is not None:
+            return (
+                f"`{ambiguous}` uses `--` as an option value before `--`, which is ambiguous under "
+                "npm's option parser; put program arguments after a standalone `--`."
+            )
     if _is_exec_call(tool, args):
         launcher = "npx" if tool == "npx" else "npm exec"
         parsed, error = _parse_exec(launcher, args)
@@ -553,6 +581,12 @@ def refusal_reason(tool: str, args: Sequence[str]) -> str | None:
         return None
     if tool == "npx":
         return _exec_refusal("npx", args)
+    ambiguous = _has_ambiguous_dash_value(args)
+    if ambiguous is not None:
+        return (
+            f"`{ambiguous}` uses `--` as an option value before `--`, which is ambiguous under "
+            "npm's option parser; put program arguments after a standalone `--`."
+        )
     expanded = _expand_npm_tokens(args)
     kinds = _kinds(expanded)
     words, candidates = _npm_subcommand_candidates(expanded, kinds)

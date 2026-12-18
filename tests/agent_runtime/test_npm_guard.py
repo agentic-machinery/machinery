@@ -257,6 +257,14 @@ REFUSED_FETCH_CASES: list[tuple[str, list[str]]] = [
     ("npm", ["exec", "-y", "tsc", "--version", "--NO-version"]),
     ("npm", ["exec", "-y", "tsc", "-h", "-no-usage"]),
     ("npm", ["init", "foo", "-h", "-no-usage"]),
+    # F1 Round 2: value-option consuming = token, ambiguous -opt=--, boolean literal after shorthand.
+    ("npm", ["--prefix", "--yes=ls", "exec", "-y", "tsc"]),
+    ("npm", ["--prefix", "--yes=ls", "init", "-y", "foo"]),
+    ("npm", ["--omit", "--prefix=--", "--yes=false", "exec", "-y", "tsc"]),
+    ("npm", ["--loglevel", "--prefix=--", "--yes", "exec", "tsc"]),
+    ("npm", ["--loglevel", "--prefix=--", "--yes=exec", "tsc"]),
+    ("npm", ["init", "-y", "-s", "true"]),
+    ("npm", ["init", "-y", "-d", "false"]),
 ]
 
 
@@ -630,6 +638,11 @@ def test_real_npm_shim_cache_pin_blocks_cached_foreign_tsc_and_preserves_npm_run
             ["exec", "-y", "tsc", "-v", "-no-version"],
             ["exec", "-y", "tsc", "--version", "--NO-version"],
             ["init", "tsc", "-h", "-no-usage"],
+            ["--prefix", "--yes=ls", "exec", "-y", "tsc"],
+            ["--omit", "--prefix=--", "--yes=false", "exec", "-y", "tsc"],
+            ["--loglevel", "--prefix=--", "--yes", "exec", "tsc"],
+            ["init", "-y", "-s", "true"],
+            ["init", "-y", "-d", "false"],
         ]
         for bypass_args in nopt_bypass_cases:
             bypass_run = subprocess.run(
