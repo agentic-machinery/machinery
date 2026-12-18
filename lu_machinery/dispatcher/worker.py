@@ -590,8 +590,16 @@ def _record_failed_launch(path: Path, spec: TaskSpec, record: dict, exc: BaseExc
         fields = (dict(exc.fields) if isinstance(exc, admission.LaunchRefused) else
                   dict(status="failed" if current.get("pid") is None else "crashed",
                        error="supervisor launch failed"))
-        reason = (fields["error"].split(":", 1)[0] if isinstance(exc, admission.LaunchRefused) else
-                  "spawn_setup_failed" if current.get("pid") is None else "supervisor_launch_failed")
+        explicit_reason = fields.get("returncode_reason") if isinstance(exc, admission.LaunchRefused) else None
+        reason = (
+            explicit_reason
+            if isinstance(explicit_reason, str) and explicit_reason
+            else fields["error"].split(":", 1)[0]
+            if isinstance(exc, admission.LaunchRefused)
+            else "spawn_setup_failed"
+            if current.get("pid") is None
+            else "supervisor_launch_failed"
+        )
         if not isinstance(exc, admission.LaunchRefused):
             fields["error"] = f"{reason}: {type(exc).__name__}"
         if reason in {
@@ -653,7 +661,7 @@ def start(spec: TaskSpec, record: dict, prompt: bytes, hard_timeout: float, *, p
         record["admission_hold"] = new_admission_hold(record["run_nonce"])
     path = store.record_path(spec.task_id)
     _, stderr_path = store.name_stream_logs(record, path)
-    mode = getattr(spec, "mode", None) or record.get("mode")
+    cap_mode = _worker_cap_mode(record, getattr(spec, "mode", None) or record.get("mode"))
     memory_limits: dispatch_isolation.ScopeMemoryLimits | None = None
     try:
         if progress is not None:
@@ -666,14 +674,18 @@ def start(spec: TaskSpec, record: dict, prompt: bytes, hard_timeout: float, *, p
         except FileExistsError as exc:
             if not _submitted_prompt_already_published(record, prompt, exc.filename):
                 raise
-        if isinstance(mode, str):
+        if isinstance(cap_mode, str):
             try:
-                memory_limits = admission.worker_scope_memory_limits(mode)
+                memory_limits = admission.worker_scope_memory_limits(cap_mode)
             except (OSError, ValueError) as exc:
                 message = f"worker memory cap config invalid: {exc}"[:500]
                 raise admission.LaunchRefused(
                     message,
-                    {"status": "failed", "error": f"worker_memory_cap_unverified: {message}"},
+                    {
+                        "status": "failed",
+                        "error": f"worker_memory_cap_unverified: {message}",
+                        "returncode_reason": "dispatch_isolation_failed",
+                    },
                     never_started=True,
                 ) from None
         effective_scope_limits: dispatch_isolation.ScopeLimits | tuple[int, int, float] | None
@@ -2722,6 +2734,13 @@ def _raise_child_oom_score_adj(pid: int | None) -> None:
         return
 
 
+def _worker_cap_mode(record: Mapping[str, object], mode: object) -> str | None:
+    """Resolve the memory-cap mode for ``record`` (orchestrator turns carry ``record['orchestrator']``)."""
+    if record.get("orchestrator") is not None:
+        return "orchestrator"
+    return mode if isinstance(mode, str) else None
+
+
 def _verify_worker_memory_cap(record: Mapping[str, object], mode: str) -> str | None:
     """Verify the supervisor's own cgroup ``memory.max`` and ``memory.swap.max`` before starting any provider.
 
@@ -2735,13 +2754,24 @@ def _verify_worker_memory_cap(record: Mapping[str, object], mode: str) -> str | 
         if managed:
             return "worker_memory_cap_unverified: worker launched without a capped cgroup scope on a managed host"
         return None
+    own_cg = dispatch_isolation.own_cgroup_path()
+    launch_unit = record.get("launch_unit")
+    if (
+        not managed
+        and isinstance(launch_unit, str)
+        and launch_unit
+        and (own_cg is None or (own_cg.name != launch_unit and own_cg.name != f"{launch_unit}.scope"))
+    ):
+        # Unmanaged host/CI test double (e.g. a plain process claiming a scope unit without systemd).
+        return None
+    cap_mode = _worker_cap_mode(record, mode) or mode
     expected_max = record.get("worker_memory_cap_bytes")
     expected_swap = record.get("worker_memory_swap_max_bytes", 0)
     if expected_max is None:
         if not managed:
             return None
         try:
-            expected_max = admission.worker_memory_cap_bytes(mode)
+            expected_max = admission.worker_memory_cap_bytes(cap_mode)
         except (OSError, ValueError) as exc:
             return f"worker_memory_cap_unverified: {exc}"
     if type(expected_max) is not int or expected_max <= 0:
@@ -2749,7 +2779,7 @@ def _verify_worker_memory_cap(record: Mapping[str, object], mode: str) -> str | 
     if type(expected_swap) is not int or expected_swap < 0:
         return "worker_memory_cap_unverified: invalid expected memory.swap.max"
     mismatch = dispatch_isolation.verify_cgroup_memory_cap(
-        dispatch_isolation.own_cgroup_path(),
+        own_cg,
         expected_max_bytes=expected_max,
         expected_swap_max_bytes=expected_swap,
     )
@@ -2775,12 +2805,14 @@ def _apply_oom_attribution(
     oom_kill_delta: int,
     cap_bytes: int | None,
     peak_bytes: int | None,
+    provider_failed: bool = True,
 ) -> tuple[str, str | None]:
     """Record cgroup memory peak and typed OOM attribution at settlement (#2960).
 
-    If ``oom_kill`` increased and the provider failed, record typed ``worker_memory_cap_oom``
-    with cap and peak bytes; if ``oom_kill`` increased while the provider succeeded, preserve the
-    task status and record a warning.
+    If ``oom_kill`` increased and the provider itself failed, record typed ``worker_memory_cap_oom``
+    with cap and peak bytes (without disturbing ``provider_terminal_failure``); if ``oom_kill``
+    increased while the provider succeeded or a non-provider gate refused the run, preserve the
+    existing status and error and record a warning.
     """
     if peak_bytes is not None:
         record["worker_memory_peak_bytes"] = peak_bytes
@@ -2793,22 +2825,16 @@ def _apply_oom_attribution(
         "cap_bytes": cap_bytes,
         "peak_bytes": peak_bytes,
     }
-    if status == "done":
-        record["worker_memory_warning"] = (
-            f"worker_memory_cap_oom: cgroup oom_kill={oom_kill_delta} "
-            f"cap_bytes={cap_str} peak_bytes={peak_str} (provider succeeded)"
-        )
-        return status, error
-    if status in {"failed", "crashed", "no_deliverable"}:
+    if provider_failed and status in {"failed", "crashed", "no_deliverable"}:
         record["kill_reason"] = "worker_memory_cap_oom"
-        record["provider_terminal_failure"] = False
         return (
             "failed",
             f"worker_memory_cap_oom: cgroup oom_kill={oom_kill_delta} cap_bytes={cap_str} peak_bytes={peak_str}",
         )
+    detail = "provider succeeded" if status == "done" else f"task status {status}"
     record["worker_memory_warning"] = (
         f"worker_memory_cap_oom: cgroup oom_kill={oom_kill_delta} "
-        f"cap_bytes={cap_str} peak_bytes={peak_str} (task status {status})"
+        f"cap_bytes={cap_str} peak_bytes={peak_str} ({detail})"
     )
     return status, error
 
@@ -3379,6 +3405,7 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             _apply_oom_attribution(
                 record, "timeout", "placed provider deadline exceeded",
                 oom_kill_delta=placed_oom_kill, cap_bytes=placed_cap_bytes, peak_bytes=placed_peak_bytes,
+                provider_failed=False,
             )
         run.abandon("timeout", "placed provider deadline exceeded")
         return
@@ -3387,6 +3414,7 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             _apply_oom_attribution(
                 record, "rate_limited", failure(parsed.error),
                 oom_kill_delta=placed_oom_kill, cap_bytes=placed_cap_bytes, peak_bytes=placed_peak_bytes,
+                provider_failed=False,
             )
         run.abandon("rate_limited", failure(parsed.error))
         return
@@ -3396,6 +3424,7 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             oom_status, oom_error = _apply_oom_attribution(
                 record, "crashed" if code < 0 else "failed", failure(parsed.error or "provider exited unsuccessfully"),
                 oom_kill_delta=placed_oom_kill, cap_bytes=placed_cap_bytes, peak_bytes=placed_peak_bytes,
+                provider_failed=True,
             )
             run.abandon(oom_status, oom_error)
             return
@@ -3413,11 +3442,19 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             oom_status, oom_error = _apply_oom_attribution(
                 record, "no_deliverable", "provider returned no successful final response",
                 oom_kill_delta=placed_oom_kill, cap_bytes=placed_cap_bytes, peak_bytes=placed_peak_bytes,
+                provider_failed=True,
             )
             run.abandon(oom_status, oom_error)
             return
         run.abandon("no_deliverable", "provider returned no successful final response")
         return
+    if placed_oom_kill > 0:
+        # The provider exited 0 with non-empty text; any subsequent refusal is a gate refusal, not a provider OOM.
+        _apply_oom_attribution(
+            record, "done", None,
+            oom_kill_delta=placed_oom_kill, cap_bytes=placed_cap_bytes, peak_bytes=placed_peak_bytes,
+            provider_failed=False,
+        )
     if providers.is_ukrainian_content_task(spec.options):
         # A probe is never evidence for a result. The actual provider may have failed to initialize
         # later, or returned plausible text without any Sources read. Keep deferred delivery fenced.
@@ -3464,11 +3501,6 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             refusal = "review_structured_reply_invalid"
         run.fail(refusal)
         return
-    if placed_oom_kill > 0:
-        _apply_oom_attribution(
-            record, "done", None,
-            oom_kill_delta=placed_oom_kill, cap_bytes=placed_cap_bytes, peak_bytes=placed_peak_bytes,
-        )
     if spec.mode == "workspace-write":
         if run.imported_output(n, placement.COMMITS_BLOB) is None:
             run.abandon("no_deliverable", "placement_commits_missing")
@@ -3662,6 +3694,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
     cancel_signal: int | None = None
     scope_runtime_timeout: bool | None = None
     initial_oom_kill: int | None = None
+    provider_failed = False
     record_damaged = False  # a TaskRecordError was seen: a later cancel status never erases that for the release
 
     def _client_cancel_marked() -> bool:
@@ -4161,6 +4194,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
         # gates as success. Read-only failures cannot be rescued by merged delivery. A run that ended
         # with its work still open (a child task or background command) did not finish, so merged work
         # is not its result (#12156).
+        provider_failed = status in {"failed", "crashed", "no_deliverable"}
         record["provider_terminal_failure"] = status == "failed" and not parsed.incomplete
         if status != "done":
             error = parsed.error or (
@@ -4312,6 +4346,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                         oom_kill_delta=oom_delta,
                         cap_bytes=cap_bytes,
                         peak_bytes=final_mem["memory_peak_bytes"],
+                        provider_failed=provider_failed and not record_damaged,
                     )
             record["allowance"] = _allowance(record, "finish")
             record.update(

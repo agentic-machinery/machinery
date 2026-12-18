@@ -105,6 +105,7 @@ HOLDER_ENV = "LU_TEST_SLOTS_HOLDER"
 SESSION_ENV = "LU_TEST_SLOTS_SESSION"
 TASK_ENV = "LEARN_UKRAINIAN_DISPATCH_TASK_ID"
 XDIST_AUTO_ENV = "PYTEST_XDIST_AUTO_NUM_WORKERS"
+WORKER_CGROUP_ENV = "LU_WORKER_CGROUP_DIR"
 SLOT_CHARGE_ENV = "DISPATCH_TEST_SLOT_MEM_GIB"
 DEFAULT_SLOT_CHARGE_BYTES = 512 * 1024 * 1024  # 0.5 GiB fallback matching admission_limits.json test_slot_mem_gib
 MIN_DEFAULT_SLOTS = 2
@@ -202,12 +203,37 @@ def auto_worker_cap(environ: Mapping[str, str] | None = None) -> int | None:
         return None
 
 
+def _validated_cgroup_env_dir(raw: str, cgroup_root: Path) -> Path | None:
+    """Validate a launcher-provided cgroup directory stays strictly inside ``cgroup_root``."""
+    value = raw.strip()
+    if not value or not value.startswith("/") or "\x00" in value:
+        return None
+    parts = Path(value).parts
+    if ".." in parts:
+        return None
+    try:
+        root_real = Path(os.path.realpath(cgroup_root))
+        candidate_real = Path(os.path.realpath(value))
+        candidate_real.relative_to(root_real)
+    except (OSError, ValueError):
+        return None
+    if candidate_real == root_real:
+        return None
+    return candidate_real
+
+
 def _own_cgroup_dir(
     *,
     cgroup_root: Path = Path("/sys/fs/cgroup"),
     proc_cgroup: Path = Path("/proc/self/cgroup"),
+    env: Mapping[str, str] | None = None,
 ) -> Path | None:
-    """Return this process's cgroup v2 directory under ``cgroup_root``, or ``None`` if unavailable."""
+    """Return this process's cgroup v2 directory under ``cgroup_root``, or ``None`` if unavailable.
+
+    Inside a cgroup namespace (such as ``write_boundary``'s ``bwrap --unshare-all``), ``/proc/self/cgroup``
+    reads ``0::/`` while ``/sys/fs/cgroup`` still shows the host hierarchy. When that happens, fall back to
+    the launcher-projected ``LU_WORKER_CGROUP_DIR`` validated strictly under ``cgroup_root``.
+    """
     try:
         text = proc_cgroup.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
@@ -215,7 +241,14 @@ def _own_cgroup_dir(
     paths = [line[3:] for line in text.splitlines() if line.startswith("0::")]
     if len(paths) != 1 or not paths[0].startswith("/") or ".." in paths[0].split("/"):
         return None
-    return cgroup_root / paths[0].lstrip("/")
+    rel = paths[0].lstrip("/")
+    if not rel:
+        source = os.environ if env is None else env
+        hint = source.get(WORKER_CGROUP_ENV, "")
+        if hint:
+            return _validated_cgroup_env_dir(hint, cgroup_root)
+        return cgroup_root
+    return cgroup_root / rel
 
 
 def _slot_charge_bytes(
@@ -257,7 +290,7 @@ def cgroup_slot_cap(
     run inside a worker cgroup does not OOM-kill itself against the worker's own memory cap.
     """
     env = os.environ if environ is None else environ
-    directory = _own_cgroup_dir() if cgroup_dir is None else cgroup_dir
+    directory = _own_cgroup_dir(env=env) if cgroup_dir is None else cgroup_dir
     if directory is None:
         return None
     try:
@@ -533,6 +566,15 @@ def prepare_launcher_pool(env: Mapping[str, str], *, mask_unverified: bool = Fal
     """Prepare the host entries a launcher may bind and their governed execution settings."""
     size = pool_size(env)
     settings = {ENABLE_ENV: "on", COUNT_ENV: str(size), WAIT_ENV: str(wait_timeout(env))}
+    cg_root = Path("/sys/fs/cgroup")
+    worker_cg = _own_cgroup_dir(cgroup_root=cg_root, env=env)
+    if worker_cg is not None and worker_cg != cg_root:
+        try:
+            raw_max = (worker_cg / "memory.max").read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            raw_max = ""
+        if raw_max.isdigit() and int(raw_max) > 0:
+            settings[WORKER_CGROUP_ENV] = str(worker_cg)
     pool = _open_pool(env)
     # Each slot needs one bwrap option and two absolute paths. Leave half the argv budget for
     # the boundary's other mounts, environment, and provider invocation.

@@ -1469,3 +1469,48 @@ def test_worker_cgroup_clamps_eight_slot_request_for_auto_and_explicit_n(
     assert captured["command"] == ["pytest", "-n", str(expected_slots), "-q", "tests/example.py"]
     assert captured["auto"] == str(expected_slots)
 
+
+def test_cgroup_namespace_root_uses_validated_worker_cgroup_env_and_launcher_exports_it(
+    tmp_path, pool, monkeypatch
+):
+    """Defect class: inside write_boundary's bwrap --unshare-all (/proc/self/cgroup reads '0::/'), worker slot clamping silently turns off (F3)."""
+    cg_root = tmp_path / "cgroup"
+    worker_cg = cg_root / "user.slice" / "lu-dispatch-ro.scope"
+    worker_cg.mkdir(parents=True)
+    cap_bytes = 4 * 1024**3
+    (worker_cg / "memory.max").write_text(f"{cap_bytes}\n", encoding="ascii")
+    (worker_cg / "memory.current").write_text(f"{2 * 1024**3}\n", encoding="ascii")
+    (worker_cg / "memory.stat").write_text("active_file 0\ninactive_file 0\n", encoding="ascii")
+
+    proc_cg = tmp_path / "proc_cgroup"
+    proc_cg.write_text("0::/\n", encoding="utf-8")
+
+    # Without the launcher hint, '0::/' resolves to cg_root (no memory.max -> None).
+    assert test_slots._own_cgroup_dir(cgroup_root=cg_root, proc_cgroup=proc_cg, env={}) == cg_root
+
+    # With LU_WORKER_CGROUP_DIR pointing inside cg_root, _own_cgroup_dir resolves the real worker cgroup.
+    env_with_hint = {
+        test_slots.WORKER_CGROUP_ENV: str(worker_cg),
+        test_slots.SLOT_CHARGE_ENV: "1.0",
+    }
+    resolved = test_slots._own_cgroup_dir(cgroup_root=cg_root, proc_cgroup=proc_cg, env=env_with_hint)
+    assert resolved == worker_cg
+    assert test_slots.cgroup_slot_cap(env_with_hint, cgroup_dir=resolved) == 2
+
+    # Out-of-root and traversal hints fail closed to None.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    assert test_slots._own_cgroup_dir(
+        cgroup_root=cg_root, proc_cgroup=proc_cg, env={test_slots.WORKER_CGROUP_ENV: str(outside)},
+    ) is None
+    assert test_slots._own_cgroup_dir(
+        cgroup_root=cg_root, proc_cgroup=proc_cg,
+        env={test_slots.WORKER_CGROUP_ENV: f"{cg_root}/../outside"},
+    ) is None
+
+    # prepare_launcher_pool exports LU_WORKER_CGROUP_DIR when host cgroup has a finite memory.max.
+    monkeypatch.setattr(test_slots, "_own_cgroup_dir", lambda **_kw: worker_cg)
+    _, settings = test_slots.prepare_launcher_pool(os.environ)
+    assert settings[test_slots.WORKER_CGROUP_ENV] == str(worker_cg)
+
+

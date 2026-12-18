@@ -572,6 +572,8 @@ class Host:
             doc = json_depth.loads(raw.decode("utf-8"), max_depth=8)
         except (ValueError, RecursionError, UnicodeDecodeError):
             return "read-only"
+        if isinstance(doc, dict) and doc.get("orchestrator"):
+            return "orchestrator"
         mode = doc.get("mode") if isinstance(doc, dict) else None
         if isinstance(mode, str) and mode in admission.WORKER_MEM_CAP_MODES:
             return mode

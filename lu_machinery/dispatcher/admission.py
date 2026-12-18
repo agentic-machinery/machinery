@@ -567,6 +567,8 @@ def spawn_supervisor(
             **bounded,
         )
     except dispatch_isolation.DispatchIsolationError as exc:
+        refused = str(exc).startswith("fallback-refused:")
+        base_code = "dispatch_fallback_refused" if refused else "dispatch_isolation_failed"
         if (
             managed
             and isinstance(exc, dispatch_isolation.LaunchNotStarted)
@@ -574,11 +576,13 @@ def spawn_supervisor(
         ):
             code = "worker_memory_cap_unverified"
         else:
-            refused = str(exc).startswith("fallback-refused:")
-            code = "dispatch_fallback_refused" if refused else "dispatch_isolation_failed"
+            code = base_code
         message = f"dispatch isolation: {exc}"[:500]
-        raise LaunchRefused(message, {"status": "failed", "error": f"{code}: {message}"},
-                            never_started=isinstance(exc, dispatch_isolation.LaunchNotStarted)) from None
+        raise LaunchRefused(
+            message,
+            {"status": "failed", "error": f"{code}: {message}", "returncode_reason": base_code},
+            never_started=isinstance(exc, dispatch_isolation.LaunchNotStarted),
+        ) from None
     except (OSError, ValueError) as exc:
         # No supervisor process exists: fail like the legacy spawn instead of reporting a crash.
         message = f"Popen failed: {type(exc).__name__}: {exc}"[:500]

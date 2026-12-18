@@ -2095,7 +2095,96 @@ def test_managed_host_refuses_uncapped_popen_fallback_with_worker_memory_cap_unv
     state = json.loads(path.read_text())
     _assert_pre_start_refusal(state, "worker_placement")
     assert state["error"].startswith("worker_memory_cap_unverified: ")
-    assert state["returncode_reason"] == "worker_memory_cap_unverified"
+    assert state["returncode_reason"] == "dispatch_isolation_failed"
+
+
+@pytest.mark.parametrize("refusal_kind", ["isolation_probe", "invalid_cap_config"])
+def test_managed_host_memory_cap_refusals_release_orchestrator_turn_lease(
+    tmp_path, monkeypatch, refusal_kind
+):
+    """Defect class: managed-host pre-start memory cap refusals leak the orchestrator turn's stream lease (F1)."""
+    from lu_machinery.dispatcher import admission, host_admission
+    from lu_machinery.orchestration import dispatch_isolation
+
+    monkeypatch.setattr(admission, "is_managed_host", lambda: True)
+    if refusal_kind == "isolation_probe":
+        monkeypatch.setattr(
+            dispatch_isolation,
+            "probe_isolation",
+            lambda *_a, **_kw: dispatch_isolation.ProbeResult(ready=False, reason="user-manager: unavailable"),
+        )
+    else:
+        monkeypatch.setenv("DISPATCH_WORKER_MEM_CAP_ORCHESTRATOR_GIB", "0")
+
+    spec, record, path = _spawn_refused_record(tmp_path, monkeypatch, f"turn-cap-{refusal_kind}")
+    stream = "epic:7"
+    envelope = {"lease": {"holder": {"instance_id": record["run_nonce"], "task_id": record["task_id"]}}}
+    record["schema_version"] = 2
+    record["orchestrator"] = {"stream": stream}
+    record["mode"] = "workspace-write"
+    record["turn_lease"] = envelope
+    progress: dict[str, bool] = {"record": False, "started": False, "refused_before_start": False}
+
+    with pytest.raises(admission.LaunchRefused) as exc_info:
+        worker.start(spec, record, b"prompt", 60, progress=progress)
+
+    assert exc_info.value.never_started is True
+    assert progress["refused_before_start"] is True
+    state = json.loads(path.read_text())
+    assert state["error"].startswith("worker_memory_cap_unverified: ")
+    assert state["returncode_reason"] in host_admission._UNSTARTED_LAUNCH_REASONS
+    assert host_admission._launch_failed_unstarted(
+        record["task_id"], record["run_nonce"], stream, envelope,
+    ) is True
+
+
+def test_orchestrator_turn_uses_orchestrator_cap_and_unmanaged_scope_double_is_not_falsely_refused(
+    tmp_path, monkeypatch
+):
+    """Defect class: orchestrator turns (record['orchestrator'] with mode='workspace-write') pick the 10 GiB cap, or unmanaged scope doubles fail readback."""
+    from lu_machinery.dispatcher import admission
+    from lu_machinery.orchestration import dispatch_isolation
+
+    captured: dict[str, object] = {}
+
+    def fake_spawn(*_a, **kw):
+        captured["scope_limits"] = kw.get("scope_limits")
+        raise admission.LaunchRefused(
+            "stop-after-capture",
+            {"status": "failed", "error": "dispatch_isolation_failed: stop"},
+            never_started=True,
+        )
+
+    monkeypatch.setattr(admission, "spawn_supervisor", fake_spawn)
+    spec, record, _ = _spawn_refused_record(tmp_path, monkeypatch, "orch-cap-mode")
+    record["orchestrator"] = {"stream": "machinery"}
+    record["mode"] = "workspace-write"
+    with pytest.raises(admission.LaunchRefused):
+        worker.start(spec, record, b"prompt", 60)
+
+    limits = captured["scope_limits"]
+    assert isinstance(limits, dispatch_isolation.ScopeLimits)
+    assert limits.memory is not None
+    assert limits.memory.memory_max_bytes == admission.worker_memory_cap_bytes("orchestrator")
+    assert limits.memory.memory_max_bytes < admission.worker_memory_cap_bytes("workspace-write")
+
+    # Unmanaged test double (launch_unit does not match host cgroup) skips readback, while managed hosts still refuse.
+    fake_runner_cg = tmp_path / "runner.slice"
+    fake_runner_cg.mkdir()
+    (fake_runner_cg / "memory.max").write_text("max\n", encoding="ascii")
+    (fake_runner_cg / "memory.swap.max").write_text("max\n", encoding="ascii")
+    monkeypatch.setattr(dispatch_isolation, "own_cgroup_path", lambda **_kw: fake_runner_cg)
+    scope_rec = {
+        "launch_mode": "scope",
+        "launch_unit": "lu-dispatch-turn-1-abcdef",
+        "worker_memory_cap_bytes": 8 * 1024**3,
+        "worker_memory_swap_max_bytes": 0,
+    }
+    monkeypatch.setattr(admission, "is_managed_host", lambda: False)
+    assert worker._verify_worker_memory_cap(scope_rec, "workspace-write") is None
+    monkeypatch.setattr(admission, "is_managed_host", lambda: True)
+    refusal = worker._verify_worker_memory_cap(scope_rec, "workspace-write")
+    assert refusal is not None and refusal.startswith("worker_memory_cap_unverified:")
 
 
 @pytest.mark.parametrize(
@@ -2261,4 +2350,89 @@ def test_supervisor_oom_attribution_on_failure_and_warning_on_success(
         assert settled["error"].startswith("worker_memory_cap_oom:")
         assert str(cap_bytes) in settled["error"]
         assert str(peak_bytes) in settled["error"]
+
+
+def test_supervisor_oom_preserves_receipt_refusal_on_provider_exit_zero_and_keeps_provider_terminal_failure(
+    tmp_path, monkeypatch
+):
+    """Defect class: post-provider gate refusals after an earlier OOM are overwritten as worker_memory_cap_oom, or provider_terminal_failure is cleared (F2)."""
+    from lu_machinery.dispatcher import environment
+    from lu_machinery.dispatcher.providers import claude
+    from lu_machinery.orchestration import dispatch_isolation
+
+    cap_bytes = 10 * 1024**3
+    peak_bytes = 9_900_000_000
+    cg = tmp_path / "worker.scope"
+    cg.mkdir()
+    (cg / "memory.max").write_text(f"{cap_bytes}\n", encoding="ascii")
+    (cg / "memory.swap.max").write_text("0\n", encoding="ascii")
+    (cg / "memory.peak").write_text(f"{512 * 1024**2}\n", encoding="ascii")
+    (cg / "memory.events").write_text("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n", encoding="ascii")
+
+    events = [
+        {"type": "system", "subtype": "init", "model": _SONNET},
+        {"type": "assistant", "parent_tool_use_id": None, "message": {"model": _SONNET}},
+        {"type": "result", "subtype": "success", "is_error": False, "result": "review text without verdict line",
+         "modelUsage": {_SONNET: {"canonicalModel": _SONNET}}},
+    ]
+    stream = "\n".join(map(json.dumps, events))
+    code = (
+        "import pathlib, sys\n"
+        "sys.stdin.read()\n"
+        f"cg = pathlib.Path({str(cg)!r})\n"
+        f"(cg / 'memory.peak').write_text('{peak_bytes}\\n')\n"
+        "(cg / 'memory.events').write_text('low 0\\nhigh 1\\nmax 1\\noom 1\\noom_kill 1\\n')\n"
+        f"print({stream!r})\n"
+    )
+    tasks = tmp_path / "tasks"
+    (tasks / "logs").mkdir(parents=True)
+    scratch_base = tmp_path / "scratch"
+    scratch_base.mkdir()
+    monkeypatch.setattr(environment, "TASK_SCRATCH_BASE", scratch_base)
+    monkeypatch.setattr(environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.delenv("TRACEPARENT", raising=False)
+    monkeypatch.setattr(dispatch_isolation, "own_cgroup_path", lambda **_kw: cg)
+    monkeypatch.setattr(claude, "build", lambda spec, env: Invocation([sys.executable, "-c", code], b"", env, None))
+    monkeypatch.setattr(worker, "_reap_settled", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker.headroom, "check_plan", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker.headroom, "check_runtime", lambda *_a, **_kw: None)
+    monkeypatch.setattr(git, "pin_settlement_registry", lambda: None)
+    monkeypatch.setattr(git, "snapshot_delivery", lambda *_a: {})
+    monkeypatch.setattr(worker, "_enforce_delivery", lambda *_a: None)
+    monkeypatch.setattr(worker, "_receipt_failure", lambda *_a, **_kw: "review_missing_verdict_line")
+
+    spec = TaskSpec(
+        "oom-receipt-refusal", "claude", _SONNET, None, "workspace-write",
+        tmp_path, tmp_path / "input.prompt", tasks / "oom-receipt-refusal.result",
+    )
+    spec.prompt_file.write_bytes(b"prompt")
+    record = store.new_record(
+        spec, {"key": "public", "github": "example/repo"}, "main", "a" * 40, {"research_owned_path": []},
+    )
+    record.update(
+        prompt_file=str(tasks / "oom-receipt-refusal.prompt"),
+        launch_mode="scope",
+        worker_memory_cap_bytes=cap_bytes,
+        worker_memory_swap_max_bytes=0,
+    )
+    path = store.create(record, b"prompt")
+    worker.supervise(path, {}, 10)
+
+    settled = json.loads(path.read_text())
+    assert settled["status"] == "failed"
+    assert settled["error"] == "review_missing_verdict_line"
+    assert "kill_reason" not in settled
+    assert settled["worker_memory_oom"]["oom_kill_count"] == 1
+    assert settled["worker_memory_warning"].startswith("worker_memory_cap_oom:")
+
+    # Direct check: provider_terminal_failure stays True when provider itself failed with OOM so merged-delivery rescue still runs.
+    rec_fail = {"provider_terminal_failure": True}
+    st, err = worker._apply_oom_attribution(
+        rec_fail, "failed", "provider exited unsuccessfully",
+        oom_kill_delta=1, cap_bytes=cap_bytes, peak_bytes=peak_bytes, provider_failed=True,
+    )
+    assert st == "failed" and err is not None and err.startswith("worker_memory_cap_oom:")
+    assert rec_fail["provider_terminal_failure"] is True
+    assert rec_fail["kill_reason"] == "worker_memory_cap_oom"
 

@@ -60,6 +60,10 @@ Code: `lu_machinery/common/test_slots.py`. Status: `.venv/bin/python -m lu_machi
   `active_file + inactive_file` from `memory.stat` and `slot_charge` comes from the published
   `memory.v1` authority (or `DISPATCH_TEST_SLOT_MEM_GIB`, fallback 0.5 GiB). This prevents a
   legitimate multi-slot pytest run from OOM-killing itself inside the worker's own memory cap.
+  For read-only workers running inside a cgroup namespace (`write_boundary`'s `bwrap --unshare-all`,
+  where `/proc/self/cgroup` reads `0::/`), `prepare_launcher_pool` resolves the worker cgroup
+  directory on the host and forwards it via `LU_WORKER_CGROUP_DIR` (validated strictly under
+  `/sys/fs/cgroup`).
 
 ## Shared memory admission
 
