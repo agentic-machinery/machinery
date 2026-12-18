@@ -1690,3 +1690,165 @@ def test_exit_is_not_typed_into_an_agent_the_tick_did_not_snapshot(tmp_path: Pat
     assert h.state["infra-muse"].get("quit_sent") is None
     expected = "pane changed before /exit" if change == "agent-replaced" else "telemetry unavailable (process table"
     assert expected in h.logs[-1]
+
+
+def _write_claude_session_proc(
+    h: Harness,
+    session_name: str,
+    claude_session_id: str,
+    events: list[dict[str, object]],
+) -> Path:
+    """Bind a Claude pane process in fake ``/proc`` to a session record and JSONL transcript."""
+    from lu_machinery.lib.session_record import update_session
+
+    transcript = h.rollouts / f"{claude_session_id}.jsonl"
+    transcript.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+    h.guard.repo_root.mkdir(parents=True, exist_ok=True)
+    update_session(
+        claude_session_id,
+        transcript_path=str(transcript),
+        observed_model="claude-opus-5-5",
+        profile_id="native_claude",
+        provenance="SessionStart",
+        state_root=h.guard.repo_root,
+    )
+    pid = h.pane(session_name).agent_pid
+    env_file = h.proc_root / pid / "environ"
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    env_file.write_bytes(f"LEARN_UKRAINIAN_SESSION_ID={claude_session_id}\x00".encode())
+    return transcript
+
+
+def test_claude_post_compact_base_and_backstop_warn_once_without_spam_or_handoff(tmp_path: Path) -> None:
+    """Defect class: context_guard misses or spams post-compaction base (>150K) and compact_count_backstop warnings."""
+    import yaml
+
+    from lu_machinery.lib.context_profiles import CONFIG_PATH, load_registry
+
+    h = Harness(tmp_path, **{"infra-muse": claude_pane(20)})
+    sid = "claude-post-compact-warn"
+    boundary_1: dict[str, object] = {
+        "type": "system",
+        "subtype": "compact_boundary",
+        "sessionId": sid,
+        "timestamp": "2026-12-18T17:00:00Z",
+        "compactMetadata": {"trigger": "auto", "preTokens": 367_084, "postTokens": 46_688},
+    }
+    # Pending post-compaction request -> stays quiet (unknown base never warns).
+    transcript = _write_claude_session_proc(h, "infra-muse", sid, [boundary_1])
+    h.tick("infra-muse")
+    assert h.sent == []
+    assert h.state["infra-muse"]["post_compact_base_tokens"] is None
+
+    # First post-compaction request below 150K (119,873 tokens) -> stays quiet.
+    below_req: dict[str, object] = {
+        "type": "assistant",
+        "sessionId": sid,
+        "parent_tool_use_id": None,
+        "message": {
+            "usage": {
+                "input_tokens": 1_200,
+                "cache_creation_input_tokens": 98_673,
+                "cache_read_input_tokens": 20_000,
+            }
+        },
+    }
+    transcript.write_text(json.dumps(boundary_1) + "\n" + json.dumps(below_req) + "\n", encoding="utf-8")
+    h.advance(5)
+    h.tick("infra-muse")
+    assert h.sent == []
+    assert h.state["infra-muse"]["post_compact_base_tokens"] == 119_873
+    assert h.state["infra-muse"]["phase"] == "watch"
+
+    # Second compaction with post-compaction base 162,500 (> 150,000 provisional threshold) -> warns ONCE only.
+    boundary_2: dict[str, object] = {
+        "type": "system",
+        "subtype": "compact_boundary",
+        "sessionId": sid,
+        "timestamp": "2026-12-18T17:20:00Z",
+        "compactMetadata": {"trigger": "auto", "preTokens": 385_000, "postTokens": 51_000},
+    }
+    above_req: dict[str, object] = {
+        "type": "assistant",
+        "sessionId": sid,
+        "parent_tool_use_id": None,
+        "message": {
+            "usage": {
+                "input_tokens": 2_500,
+                "cache_creation_input_tokens": 120_000,
+                "cache_read_input_tokens": 40_000,
+            }
+        },
+    }
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(boundary_2) + "\n" + json.dumps(above_req) + "\n")
+    h.advance(5)
+    h.tick("infra-muse")
+    assert len(h.sent) == 1
+    assert h.sent[0][0] == "claude-cto"
+    assert "post-compaction base is 162500 tokens" in h.sent[0][1]
+    assert h.fake.typed("infra-muse") == []
+    assert h.state["infra-muse"]["phase"] == "watch"
+
+    # Subsequent ticks do not spam repeated warnings for the same threshold.
+    h.advance(5)
+    h.tick("infra-muse")
+    h.advance(5)
+    h.tick("infra-muse")
+    assert len(h.sent) == 1
+
+    # Enabling compact_count_backstop=2 warns once for the count backstop and does not repeat on later ticks.
+    profiles = load_registry(CONFIG_PATH)["profiles"]
+    profiles["native_claude"]["compact_count_backstop"] = 2
+    custom_profiles = tmp_path / "context_profiles.yaml"
+    custom_profiles.write_text(
+        yaml.safe_dump({"version": 1, "profiles": profiles}, sort_keys=False),
+        encoding="utf-8",
+    )
+    h.guard.context_profiles_path = custom_profiles
+    h.advance(5)
+    h.tick("infra-muse")
+    assert len(h.sent) == 2
+    assert "compaction count reached 2" in h.sent[1][1]
+    assert h.fake.typed("infra-muse") == []
+    assert h.state["infra-muse"]["phase"] == "watch"
+
+    h.advance(5)
+    h.tick("infra-muse")
+    assert len(h.sent) == 2
+
+
+def test_raw_claude_used_percentage_for_400k_autocompact_cannot_trigger_70pct_handoff_on_1m_model(
+    tmp_path: Path,
+) -> None:
+    """Defect class: raw Claude used_percentage relative to the ~400K auto-compact window triggers a 725K/70% handoff on a 1M model."""
+    # Native Claude reports 70% at 280K and 92% at 367K relative to its ~400K auto-compact window,
+    # while the model's real 1M window is only 28% / 36% full.
+    pane_at_280k = ">\n  ctx: 280K/1000K (70%)"
+    pane_at_367k = ">\n  ctx: 367K/1000K (92%)"
+    pane_at_725k = ">\n  ctx: 725K/1000K (73%)"
+
+    assert cg.context_pct("claude", pane_at_280k) == 28
+    assert cg.context_pct("claude", pane_at_367k) == 36
+    assert cg.context_pct("claude", pane_at_725k) == 72
+
+    h = Harness(tmp_path, **{"infra-muse": Pane(text=pane_at_280k, agent="claude")})
+    h.tick("infra-muse")
+    assert h.state["infra-muse"]["phase"] == "watch"
+    assert h.fake.typed("infra-muse") == []
+    assert h.sent == []
+
+    h.pane("infra-muse").text = pane_at_367k
+    h.advance(5)
+    h.tick("infra-muse")
+    assert h.state["infra-muse"]["phase"] == "watch"
+    assert h.fake.typed("infra-muse") == []
+    assert h.sent == []
+
+    # True 725K usage on the 1M model still triggers the 70% handoff threshold normally.
+    h.pane("infra-muse").text = pane_at_725k
+    h.advance(5)
+    h.tick("infra-muse")
+    assert h.state["infra-muse"]["phase"] == "handoff"
+    assert len(h.fake.typed("infra-muse")) == 1
+    assert h.fake.typed("infra-muse")[0].startswith("HANDOFF NOW")

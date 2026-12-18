@@ -17,6 +17,7 @@ from lu_machinery.lib.session_record import (
     canonical_state_root,
     get_record_path,
     read_record,
+    sync_compaction_telemetry,
     update_session,
     validate_session_id,
     validate_transcript_path,
@@ -299,3 +300,127 @@ def test_write_record_refuses_symlinked_agent_parent(tmp_path: Path) -> None:
     with pytest.raises(SessionRecordError, match="symlink"):
         write_record("sym-agent", record, state_root=state_root)
     assert list((outside / "sessions").iterdir()) == []
+
+
+def test_session_record_persists_ordered_compaction_history_and_null_until_first_post_request(
+    tmp_path: Path,
+) -> None:
+    """Defect class: session record loses compaction history order or fabricates a base before the post-compact request."""
+    transcript = tmp_path / "transcripts" / "claude-compact.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(
+        json.dumps(
+            {
+                "type": "system",
+                "subtype": "compact_boundary",
+                "sessionId": "claude-compact",
+                "timestamp": "2026-12-18T17:00:00Z",
+                "compactMetadata": {"trigger": "auto", "preTokens": 367_084, "postTokens": 46_688},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    pending = update_session(
+        "claude-compact",
+        transcript_path=os.fspath(transcript),
+        observed_model="claude-opus-5-5",
+        profile_id="native_claude",
+        provenance="session-start",
+        state_root=tmp_path,
+    )
+    assert pending["compaction_count"] == 1
+    assert pending["last_compact_pre_tokens"] == 367_084
+    assert pending["last_compact_post_tokens"] == 46_688
+    assert pending["last_post_compact_base_tokens"] is None
+    assert pending["post_compact_base_warning_tokens"] == 150_000
+    assert pending["compact_count_backstop"] == 0
+    assert pending["compaction_history"] == [
+        {
+            "pre_tokens": 367_084,
+            "post_tokens": 46_688,
+            "post_compact_base_tokens": None,
+            "trigger": "auto",
+            "timestamp": "2026-12-18T17:00:00Z",
+        }
+    ]
+
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "sessionId": "claude-compact",
+                    "parent_tool_use_id": None,
+                    "message": {
+                        "usage": {
+                            "input_tokens": 1_200,
+                            "cache_creation_input_tokens": 98_673,
+                            "cache_read_input_tokens": 20_000,
+                        }
+                    },
+                }
+            )
+            + "\n"
+        )
+    after_first = sync_compaction_telemetry("claude-compact", state_root=tmp_path)
+    assert after_first["compaction_count"] == 1
+    assert after_first["last_post_compact_base_tokens"] == 119_873
+
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "type": "system",
+                    "subtype": "compact_boundary",
+                    "sessionId": "claude-compact",
+                    "timestamp": "2026-12-18T17:20:00Z",
+                    "compactMetadata": {"trigger": "auto", "preTokens": 385_000, "postTokens": 51_000},
+                }
+            )
+            + "\n"
+        )
+        handle.write(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "sessionId": "claude-compact",
+                    "parent_tool_use_id": None,
+                    "message": {
+                        "usage": {
+                            "input_tokens": 2_200,
+                            "cache_creation_input_tokens": 112_000,
+                            "cache_read_input_tokens": 50_000,
+                        }
+                    },
+                }
+            )
+            + "\n"
+        )
+    after_second = sync_compaction_telemetry("claude-compact", state_root=tmp_path)
+    assert after_second["compaction_count"] == 2
+    assert after_second["last_compact_pre_tokens"] == 385_000
+    assert after_second["last_compact_post_tokens"] == 51_000
+    assert after_second["last_post_compact_base_tokens"] == 164_200
+    assert [row["pre_tokens"] for row in after_second["compaction_history"]] == [367_084, 385_000]
+    assert [row["post_compact_base_tokens"] for row in after_second["compaction_history"]] == [119_873, 164_200]
+    assert read_record("claude-compact", state_root=tmp_path) == after_second
+
+
+def test_session_record_rejects_unapproved_or_malformed_compaction_history_fields(tmp_path: Path) -> None:
+    """Defect class: unapproved secret-bearing or malformed fields sneak into session records via compaction_history."""
+    record = update_session(
+        "bad-history",
+        profile_id="native_claude",
+        observed_model="claude-opus-5-5",
+        provenance="session-start",
+        state_root=tmp_path,
+    )
+    record["compaction_history"] = [{"pre_tokens": 367_084, "secret_prompt": "must-reject"}]
+    with pytest.raises(SessionRecordError, match="unsupported fields: secret_prompt"):
+        write_record("bad-history", record, state_root=tmp_path)
+
+    record["compaction_history"] = [{"pre_tokens": True, "post_compact_base_tokens": -1}]
+    with pytest.raises(SessionRecordError, match="non-negative integer"):
+        write_record("bad-history", record, state_root=tmp_path)
