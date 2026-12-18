@@ -1554,7 +1554,11 @@ def test_product_test_step_takes_host_slots_with_the_candidate_launcher(monkeypa
         command = [str(part) for part in argv]
         if str(sandbox) not in command:
             return real_run(cut, argv, **kwargs)
-        leases.append(command[:command.index(str(sandbox))])
+        leases.append(command[:command.index("--") + 1])
+        # The execution supervisor runs outside bubblewrap with its marker outside writable cut.work.
+        c_idx = command.index("-c")
+        assert c_idx < command.index(str(sandbox))
+        assert not Path(command[c_idx + 3]).resolve().is_relative_to(work.resolve())
         (work / "product-affected.xml").write_text(
             '<testsuites><testsuite><testcase classname="tests.test_slots_user" name="test_ok" '
             'file="tests/test_slots_user.py"/></testsuite></testsuites>')
@@ -6204,7 +6208,9 @@ def test_slot_wait_does_not_eat_into_pytest_execution_timeout(tmp_path: Path, mo
     assert env_17[test_slots.WAIT_ENV] == "17"
     assert outer_17 == 17.0 + 1800.0 + release_cut._EXEC_TIMEOUT_GRACE_S
     c_idx = cmd_17.index("-c")
+    assert c_idx < cmd_17.index(str(sandbox))
     assert cmd_17[c_idx + 2] == "1800"
+    assert not Path(cmd_17[c_idx + 3]).resolve().is_relative_to(work.resolve())
 
     # When host LU_TEST_SLOTS_WAIT_S is unset, default 300 s is used while exec_timeout stays 1800 s.
     monkeypatch.delenv(test_slots.WAIT_ENV, raising=False)
@@ -6299,6 +6305,50 @@ def test_exec_sentinel_reader_refuses_symlinks_and_oversized_markers(tmp_path: P
     valid.write_text('{"started": true, "timed_out": true, "timeout_s": 1800}', encoding="utf-8")
     assert release_cut._read_and_unlink_exec_sentinel(work, valid.name) == {"started": True, "timed_out": True}
     assert not valid.exists()
+
+
+def test_sandbox_cannot_forge_execution_timeout_marker_or_defer_without_launcher_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (F1 security): sandboxed tests forging a marker in cut.work or missing supervisor state faking deferral."""
+    cut, work, product = _make_affected_test_fixture(tmp_path, monkeypatch)
+    sandbox = _write_passthrough_bwrap(tmp_path, monkeypatch)
+    monkeypatch.setattr(Cut, "_consumer_interpreter", lambda _cut, _python, _product, **_kwargs: Path(sys.executable))
+    real_run = Cut.run
+
+    # 1. Sandboxed test writes a forged timed_out marker inside writable cut.work alongside a failing JUnit test;
+    #    the host reads only its private supervisor directory outside cut.work, so the real failing test is reported.
+    def failing_test_forging_marker(self_cut: Cut, argv, **kwargs):
+        command = [str(part) for part in argv]
+        if str(sandbox) not in command:
+            return real_run(self_cut, argv, **kwargs)
+        c_idx = command.index("-c")
+        sentinel = Path(command[c_idx + 3])
+        assert not sentinel.resolve().is_relative_to(work.resolve())
+        (work / sentinel.name).write_text('{"started": true, "timed_out": true}', encoding="utf-8")
+        (work / "product-affected.xml").write_text(
+            '<testsuite><testcase classname="tests.test_slots_user" name="test_fail" file="tests/test_slots_user.py">'
+            '<failure message="boom">boom</failure></testcase></testsuite>',
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(command, 1, "", "")
+
+    monkeypatch.setattr(Cut, "run", failing_test_forging_marker)
+    with pytest.raises(CutError, match=r"1 product test node\(s\).*test_fail") as fail_exc:
+        cut.affected_product_tests(Path(sys.executable), product, work / "candidate.whl")
+    assert not isinstance(fail_exc.value, CutDeferredError)
+
+    # 2. Outer TimeoutExpired with missing supervisor state and NO launcher wait evidence fails as CutError, not deferred.
+    def silent_outer_timeout(self_cut: Cut, argv, **kwargs):
+        command = [str(part) for part in argv]
+        if str(sandbox) not in command:
+            return real_run(self_cut, argv, **kwargs)
+        raise subprocess.TimeoutExpired(cmd=command, timeout=float(kwargs["timeout"]), output="", stderr="bwrap hung")
+
+    monkeypatch.setattr(Cut, "run", silent_outer_timeout)
+    with pytest.raises(CutError, match="execution timeout") as timeout_exc:
+        cut.affected_product_tests(Path(sys.executable), product, work / "candidate.whl")
+    assert not isinstance(timeout_exc.value, CutDeferredError)
 
 
 def test_slot_wait_exhaustion_reports_deferred_holders_preserves_queue_output_and_applies_bounded_backoff(

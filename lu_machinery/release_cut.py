@@ -283,6 +283,11 @@ def _parse_slot_refusal(stderr: str) -> str | None:
     return None
 
 
+def _launcher_confirmed_slot_wait(stderr: str) -> bool:
+    """Whether ``test_slots`` stderr independently confirms the process was waiting for slots."""
+    return _parse_slot_refusal(stderr) == "wait_timeout" or "TEST SLOTS: waiting for " in stderr
+
+
 def _slot_backoff_delay(attempt: int, *, base_s: float, cap_s: float) -> float:
     """Bounded exponential backoff between slot-wait attempts (1-indexed attempt)."""
     if base_s <= 0 or cap_s <= 0:
@@ -3383,6 +3388,7 @@ class Cut:
             "--unsetenv", test_slots.HOLDER_ENV,
             "--unsetenv", test_slots.SESSION_ENV,
             "--unsetenv", test_slots.TASK_ENV,
+            "--unsetenv", "_LU_RELEASE_CUT_KILL_PGRP",
         ]
         lease: list[str | Path] = [
             slot_python, "-I", "-m", "lu_machinery.common.test_slots", "run", "--slots", str(slot_count), "--",
@@ -3391,24 +3397,71 @@ class Cut:
         outer_timeout = max(1.0, wait_s + exec_timeout_s + _EXEC_TIMEOUT_GRACE_S)
         wait_started = time.monotonic()
         queue_chunks: list[str] = []
+        work_resolved = self.work.resolve()
 
-        for attempt in range(1, max_attempts + 1):
-            sentinel_name = f".exec-timeout-{secrets.token_hex(6)}.json"
-            sentinel = self.work / sentinel_name
-            timed_argv: list[str | Path] = [
-                slot_python, "-I", "-c", _RUN_TIMED_COMMAND, f"{exec_timeout_s:g}", sentinel, *argv,
-            ]
-            command: list[str | Path] = [*lease, *boundary, "--", *timed_argv]
-            try:
-                result = self.run(
-                    command, cwd=cwd, env=slot_env, timeout=outer_timeout, check=False, kill_group=True,
-                )
-            except subprocess.TimeoutExpired as exc:
-                captured = (_decode_output(exc.stdout) + _decode_output(exc.stderr)).strip()
-                if captured:
-                    queue_chunks.append(captured)
-                state = _read_and_unlink_exec_sentinel(self.work, sentinel_name)
-                if state is None:
+        # Run the execution-timeout supervisor outside bubblewrap with its marker in a host-private directory
+        # outside self.work, so sandboxed product tests have no write access to outcome markers.
+        with tempfile.TemporaryDirectory(prefix="lu-release-cut-exec-", dir=self.work.parent) as supervisor_tmp:
+            supervisor_dir = Path(supervisor_tmp)
+            os.chmod(supervisor_dir, 0o700)
+            if supervisor_dir.resolve().is_relative_to(work_resolved):
+                raise CutError("execution supervisor directory must stay outside cut.work")
+
+            for attempt in range(1, max_attempts + 1):
+                sentinel_name = f".exec-timeout-{secrets.token_hex(6)}.json"
+                sentinel = supervisor_dir / sentinel_name
+                command: list[str | Path] = [
+                    *lease,
+                    slot_python, "-I", "-c", _RUN_TIMED_COMMAND, f"{exec_timeout_s:g}", sentinel,
+                    *boundary, "--", *argv,
+                ]
+                try:
+                    result = self.run(
+                        command, cwd=cwd, env=slot_env, timeout=outer_timeout, check=False, kill_group=True,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    stderr_text = _decode_output(exc.stderr)
+                    captured = (_decode_output(exc.stdout) + stderr_text).strip()
+                    if captured:
+                        queue_chunks.append(captured)
+                    state = _read_and_unlink_exec_sentinel(supervisor_dir, sentinel_name)
+                    if state is None and _launcher_confirmed_slot_wait(stderr_text):
+                        deferred = _build_slot_deferred_result(
+                            step=self.step,
+                            reason="wait_timeout",
+                            attempts=attempt,
+                            slot_wait_timeout_s=wait_s,
+                            total_waited_s=round(time.monotonic() - wait_started, 3),
+                            status=test_slots.status(environ=slot_env),
+                            queue_output="\n".join(queue_chunks)[-_SLOT_QUEUE_OUTPUT_LIMIT:],
+                        )
+                        self._record_slot_deferred(deferred)
+                        raise CutDeferredError(
+                            f"{self.step} deferred after {attempt} slot-wait attempt(s) "
+                            f"({deferred.total_waited_s:g}s waited; outer wait timeout); "
+                            f"blocking holder(s): {deferred.holder_summary()}; see cut.log",
+                            deferred=deferred,
+                        ) from exc
+                    raise
+
+                state = _read_and_unlink_exec_sentinel(supervisor_dir, sentinel_name)
+                if state is not None and state.get("timed_out") is True:
+                    # Exception constructor only; reports post-acquisition execution timeout without spawning a process.
+                    raise subprocess.TimeoutExpired(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                        cmd=[str(part) for part in command],
+                        timeout=exec_timeout_s,
+                        output=result.stdout,
+                        stderr=result.stderr,
+                    )
+                if result.returncode == test_slots.EXIT_REFUSED and state is None:
+                    refusal_reason = _parse_slot_refusal(result.stderr)
+                    captured = (result.stdout + result.stderr).strip()
+                    if captured:
+                        queue_chunks.append(captured)
+                    # Only a typed wait_timeout refusal is retryable queue contention; pool/config errors fail fast.
+                    if refusal_reason != "wait_timeout":
+                        label = refusal_reason or "unreadable_refusal"
+                        raise CutError(f"{self.step}: test_slots refused ({label}); see cut.log")
                     deferred = _build_slot_deferred_result(
                         step=self.step,
                         reason="wait_timeout",
@@ -3418,68 +3471,32 @@ class Cut:
                         status=test_slots.status(environ=slot_env),
                         queue_output="\n".join(queue_chunks)[-_SLOT_QUEUE_OUTPUT_LIMIT:],
                     )
+                    if attempt < max_attempts:
+                        delay = _slot_backoff_delay(
+                            attempt, base_s=self.slot_wait_backoff_base_s, cap_s=self.slot_wait_backoff_cap_s,
+                        )
+                        self.say(
+                            f"{self.step}: slot acquisition deferred on attempt {attempt}/{max_attempts} "
+                            f"(wait_timeout; blocking holder(s): {deferred.holder_summary()}); retrying in {delay:g}s"
+                        )
+                        self._append_cut_log(
+                            "release-cut slot-wait retry: "
+                            + json.dumps(
+                                {"attempt": attempt, "max_attempts": max_attempts, "backoff_s": delay, **deferred.to_dict()},
+                                sort_keys=True,
+                            )
+                        )
+                        if delay > 0:
+                            self._sleep(delay)
+                        continue
                     self._record_slot_deferred(deferred)
                     raise CutDeferredError(
-                        f"{self.step} deferred after {attempt} slot-wait attempt(s) "
-                        f"({deferred.total_waited_s:g}s waited; outer wait timeout); "
+                        f"{self.step} deferred after {attempt}/{max_attempts} slot-wait attempt(s) "
+                        f"({deferred.total_waited_s:g}s waited, wait_timeout); "
                         f"blocking holder(s): {deferred.holder_summary()}; see cut.log",
                         deferred=deferred,
-                    ) from exc
-                raise
-
-            state = _read_and_unlink_exec_sentinel(self.work, sentinel_name)
-            if state is not None and state.get("timed_out") is True:
-                # Exception constructor only; reports post-acquisition execution timeout without spawning a process.
-                raise subprocess.TimeoutExpired(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-                    cmd=[str(part) for part in command],
-                    timeout=exec_timeout_s,
-                    output=result.stdout,
-                    stderr=result.stderr,
-                )
-            if result.returncode == test_slots.EXIT_REFUSED and state is None:
-                refusal_reason = _parse_slot_refusal(result.stderr)
-                captured = (result.stdout + result.stderr).strip()
-                if captured:
-                    queue_chunks.append(captured)
-                # Only a typed wait_timeout refusal is retryable queue contention; pool/config errors fail fast.
-                if refusal_reason != "wait_timeout":
-                    label = refusal_reason or "unreadable_refusal"
-                    raise CutError(f"{self.step}: test_slots refused ({label}); see cut.log")
-                deferred = _build_slot_deferred_result(
-                    step=self.step,
-                    reason="wait_timeout",
-                    attempts=attempt,
-                    slot_wait_timeout_s=wait_s,
-                    total_waited_s=round(time.monotonic() - wait_started, 3),
-                    status=test_slots.status(environ=slot_env),
-                    queue_output="\n".join(queue_chunks)[-_SLOT_QUEUE_OUTPUT_LIMIT:],
-                )
-                if attempt < max_attempts:
-                    delay = _slot_backoff_delay(
-                        attempt, base_s=self.slot_wait_backoff_base_s, cap_s=self.slot_wait_backoff_cap_s,
                     )
-                    self.say(
-                        f"{self.step}: slot acquisition deferred on attempt {attempt}/{max_attempts} "
-                        f"(wait_timeout; blocking holder(s): {deferred.holder_summary()}); retrying in {delay:g}s"
-                    )
-                    self._append_cut_log(
-                        "release-cut slot-wait retry: "
-                        + json.dumps(
-                            {"attempt": attempt, "max_attempts": max_attempts, "backoff_s": delay, **deferred.to_dict()},
-                            sort_keys=True,
-                        )
-                    )
-                    if delay > 0:
-                        self._sleep(delay)
-                    continue
-                self._record_slot_deferred(deferred)
-                raise CutDeferredError(
-                    f"{self.step} deferred after {attempt}/{max_attempts} slot-wait attempt(s) "
-                    f"({deferred.total_waited_s:g}s waited, wait_timeout); "
-                    f"blocking holder(s): {deferred.holder_summary()}; see cut.log",
-                    deferred=deferred,
-                )
-            return result
+                return result
         raise AssertionError("unreachable")  # pragma: no cover
 
     def consumer_collection(
