@@ -443,14 +443,12 @@ def _load_expected_streams() -> tuple[list[ExpectedStream] | None, str | None]:
 
 
 def _anchor_timestamp(record: Mapping[str, Any]) -> datetime | None:
-    """UTC timestamp placing a coordinator shift in one reporting day without double-counting."""
-    status = record.get("status")
-    order = (
-        ("started_at", "requested_at", "finished_at")
-        if status in _ACTIVE_STATUSES
-        else ("finished_at", "started_at", "requested_at")
-    )
-    for key in order:
+    """UTC timestamp placing a coordinator shift in one reporting day without shifting at settlement.
+
+    Uses ``started_at`` (then ``requested_at``, then ``finished_at``) regardless of status so a shift
+    that crosses 00:00 UTC stays in the day it started on across active-to-terminal replays.
+    """
+    for key in ("started_at", "requested_at", "finished_at"):
         parsed = _parse_utc(record.get(key))
         if parsed is not None:
             return parsed
@@ -692,18 +690,15 @@ def _review_rounds_index(
         return {}, False, "review_sources_unavailable"
 
     approved_rounds: dict[tuple[str, int], int] = {}
-    fallback_rounds: dict[tuple[str, int], int] = {}
     for event in telemetry_events or ():
-        if event.get("event_type") != emit.REVIEW_EVENT:
+        if event.get("event_type") != emit.REVIEW_EVENT or event.get("verdict") != "APPROVED":
             continue
         repo_key = _normalize_repo_key(event.get("repo"), None, repos)
         pr = event.get("pr")
         rnd = event.get("review_round")
         if repo_key and type(pr) is int and pr > 0 and type(rnd) is int and rnd > 0:
             key = (repo_key, pr)
-            fallback_rounds[key] = max(fallback_rounds.get(key, 0), rnd)
-            if event.get("verdict") == "APPROVED":
-                approved_rounds[key] = max(approved_rounds.get(key, 0), rnd)
+            approved_rounds[key] = max(approved_rounds.get(key, 0), rnd)
 
     by_pr_pubs: dict[tuple[str, int], list[tuple[datetime, str, str]]] = defaultdict(list)
     for entries in (publications or {}).values():
@@ -729,7 +724,7 @@ def _review_rounds_index(
                 pub_rounds[key] = len(seen_heads)
                 break
 
-    merged: dict[tuple[str, int], int] = {**fallback_rounds, **pub_rounds, **approved_rounds}
+    merged: dict[tuple[str, int], int] = {**pub_rounds, **approved_rounds}
     return merged, True, None
 
 
@@ -777,9 +772,9 @@ def _read_fleet_comms_reports(
 
     reports_by_task: dict[str, list[CoordinatorReportMessage]] = {tid: [] for tid in task_ids}
     task_id_set = set(task_ids)
-    # Pad query start slightly to cover shifts that started before UTC midnight and finished inside the day.
-    query_start = (window_start - timedelta(days=1)).isoformat()
-    query_end = window_end.isoformat()
+    # Pad query end slightly so shifts starting before UTC midnight and finishing after midnight keep their reports.
+    query_start = window_start.isoformat()
+    query_end = (window_end + timedelta(days=1)).isoformat()
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
         conn.row_factory = sqlite3.Row
@@ -1174,7 +1169,7 @@ def build_coordinator_shifts(
             else:
                 missed_reports = None
                 repeated_blockers = None
-                results_landed = merged_count
+                results_landed = None
 
             if corrections_available and corrections_map is not None:
                 raw_corr = corrections_map.get(entry_key)

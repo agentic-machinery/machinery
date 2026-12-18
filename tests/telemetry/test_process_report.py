@@ -754,31 +754,32 @@ def test_coordinator_shifts_utc_boundaries_duplicate_receipts_and_receipt_states
         csr.ExpectedStream("epic:7994", "A1 lessons"),
         csr.ExpectedStream("epic:2836", "Folk"),
     ]
-    # Shifted UTC boundary: 2026-12-18T01:30:00+02:00 == 2026-12-17T23:30:00Z -> IN day 2026-12-17.
+    # Shifted UTC boundary: 2026-12-18T01:30:00+02:00 == 2026-12-17T23:30:00Z -> IN day 2026-12-17,
+    # even when it finishes across UTC midnight on 2026-12-18T00:15:00Z.
     in_day_shifted = _shift_record(
         "turn-in-shifted", "a" * 32, stream="epic:11254", agent="codex", model="gpt-6.2-sol",
-        started_at="2026-12-17T22:00:00+00:00", finished_at="2026-12-18T01:30:00+02:00",
+        started_at="2026-12-18T01:30:00+02:00", finished_at="2026-12-18T00:15:00+00:00",
         usage={"input_tokens": 2000, "cached_input_tokens": 500, "output_tokens": 100},
     )
     _write_task_json(tasks / "turn-in-shifted.json", in_day_shifted)
     # Identical replayed receipt in archive -> must collapse once, never double-count tokens.
-    _write_task_json(archive / "turn-in-shifted.20261217T233100Z.archived.json", in_day_shifted)
+    _write_task_json(archive / "turn-in-shifted.20261218T001600Z.archived.json", in_day_shifted)
 
     # Shifted UTC boundary: 2026-12-17T22:30:00-02:00 == 2026-12-18T00:30:00Z -> OUTSIDE day 2026-12-17.
     _write_task_json(
         tasks / "turn-next-day-shifted.json",
         _shift_record(
             "turn-next-day-shifted", "b" * 32, stream="epic:11254", agent="codex", model="gpt-6.2-sol",
-            started_at="2026-12-17T21:00:00-02:00", finished_at="2026-12-17T22:30:00-02:00",
+            started_at="2026-12-17T22:30:00-02:00", finished_at="2026-12-17T23:30:00-02:00",
             usage={"input_tokens": 9_000_000, "cached_input_tokens": 0, "output_tokens": 9000},
         ),
     )
-    # Prior day boundary: 2026-12-16T23:59:59Z -> OUTSIDE day 2026-12-17.
+    # Prior day boundary: started 2026-12-16T23:59:59Z -> OUTSIDE day 2026-12-17 (anchored to 2026-12-16).
     _write_task_json(
         tasks / "turn-prev-day.json",
         _shift_record(
             "turn-prev-day", "c" * 32, stream="epic:11254", agent="codex", model="gpt-6.2-sol",
-            started_at="2026-12-16T23:00:00+00:00", finished_at="2026-12-16T23:59:59+00:00",
+            started_at="2026-12-16T23:59:59+00:00", finished_at="2026-12-17T00:45:00+00:00",
             usage={"input_tokens": 8_000_000, "cached_input_tokens": 0, "output_tokens": 8000},
         ),
     )
@@ -851,6 +852,31 @@ def test_coordinator_shifts_utc_boundaries_duplicate_receipts_and_receipt_states
     assert by_id["turn-failed"]["receipt_state"] == "failed"
     assert by_id[None]["stream"] == "epic:2836" and by_id[None]["receipt_state"] == "unreported"
 
+    # Settling turn-running across midnight on 2026-12-18 keeps it anchored to 2026-12-17 (no vanish on replay).
+    _write_task_json(
+        tasks / "turn-running.json",
+        _shift_record(
+            "turn-running", "e" * 32, stream="epic:7994", agent="agy", model="gemini-4-neon-high",
+            status="done", started_at="2026-12-17T20:00:00+00:00", finished_at="2026-12-18T01:15:00+00:00",
+            usage={"input_tokens": 100, "cache_read_tokens": 200, "output_tokens": 50},
+        ),
+    )
+    settled_replay = csr.build_coordinator_shifts(
+        state, until=datetime(2026, 12, 18, 6, 0, tzinfo=UTC), report_day="2026-12-17",
+        expected_streams=expected,
+    )
+    assert settled_replay["denominator"]["recorded_shifts"] == 4
+    assert settled_replay["denominator"]["by_receipt_state"] == {
+        "final": 2, "current": 0, "failed": 1, "unreported": 1, "ambiguous": 1,
+    }
+    settled_by_id = {row["task_id"]: row for row in settled_replay["shifts"]}
+    assert settled_by_id["turn-running"]["receipt_state"] == "final"
+    next_day = csr.build_coordinator_shifts(
+        state, until=datetime(2026, 12, 19, 6, 0, tzinfo=UTC), report_day="2026-12-18",
+        expected_streams=expected,
+    )
+    assert "turn-running" not in {row["task_id"] for row in next_day["shifts"]}
+
 
 def test_coordinator_shifts_compare_output_vs_cost_across_families_and_label_unavailable_sources(
     batch_state: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
@@ -907,23 +933,37 @@ def test_coordinator_shifts_compare_output_vs_cost_across_families_and_label_una
                 "started_at": "2026-11-28T08:10:00+00:00", "finished_at": "2026-11-28T09:00:00+00:00",
             },
         )
-    # Review round telemetry for the 3 merged PRs: Sol PRs took 2 and 4 rounds (mean 3.0); Opus PR took 1 round.
+    # Review round telemetry: Sol PRs 701 & 702 approved (rounds 2 & 4 -> mean 3.0); Opus PR 703 approved (round 1);
+    # PR 704 has only CHANGES_REQUESTED (no approval on record) -> must stay unknown, never counted as approval round.
     rev_events = [
         (datetime(2026, 11, 28, 8, 50, tzinfo=UTC), emit_mod.review_round_event(
             {"task_id": f"rev-{pr}", "run_nonce": f"r{pr}", "repo": "pub"},
-            pr=pr, reviewed_sha=f"{pr:040x}", review_round=rnd, verdict="APPROVED",
+            pr=pr, reviewed_sha=f"{pr:040x}", review_round=rnd, verdict=verdict,
             now=datetime(2026, 11, 28, 8, 50, tzinfo=UTC), repos=REPOS,
         ))
-        for pr, rnd in ((701, 2), (702, 4), (703, 1))
+        for pr, rnd, verdict in (
+            (701, 2, "APPROVED"),
+            (702, 4, "APPROVED"),
+            (703, 1, "APPROVED"),
+            (704, 2, "CHANGES_REQUESTED"),
+        )
     ]
     _write(batch_state, rev_events)
+    unapproved_index, _, _ = csr._review_rounds_index([ev for _at, ev in rev_events], None, REPOS)
+    assert ("pub", 704) not in unapproved_index and unapproved_index[("pub", 703)] == 1
 
-    # First run WITHOUT Fleet Comms DB -> missed_reports, repeated_blockers and owner_corrections MUST be unknown (None).
+    # First run WITHOUT Fleet Comms DB -> owner_visible_results_landed, missed_reports, repeated_blockers and
+    # owner_corrections MUST all be unknown (None), while prs_merged remains known from task records.
     no_comms = _report(batch_state, coordinator_expected_streams=expected)["result"]["coordinator_shifts"]
     assert no_comms["report_day"] == "2026-11-28"
     assert no_comms["sources"]["coordinator_reports"]["available"] is False
     assert no_comms["sources"]["owner_corrections"] == {"available": False, "reason": "no_recorded_source"}
+    assert no_comms["totals"]["output"]["owner_visible_results_landed"]["total"] is None
+    assert no_comms["totals"]["output"]["owner_visible_results_landed"]["complete"] is False
+    assert no_comms["by_coordinator_family"]["neon"]["output"]["owner_visible_results_landed"]["total"] is None
+    assert no_comms["by_coordinator_family"]["sol"]["output"]["prs_merged"]["total"] == 2
     for row in no_comms["shifts"]:
+        assert row["output"]["owner_visible_results_landed"] is None
         assert row["output"]["missed_reports"] is None
         assert row["output"]["repeated_blockers"] is None
         assert row["output"]["owner_corrections"] is None
