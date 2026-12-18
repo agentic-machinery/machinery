@@ -1221,9 +1221,13 @@ def _dispatch(args) -> int:
         if page and not reviewer:
             # Price the fixed-width fields before the placement decision, as for the nonce below.
             preview.update(start_head="0" * 12, start_page_sha256="0" * 64)
+        if orchestrator is not None:
+            preview.update(orchestrator_stream=orchestrator["stream"], orchestrator_run_nonce="0" * 32)
         probe = TaskSpec(task_id, agent, worktree=repo, prompt_file=prompt_path, final_file=path.with_suffix(".result"),
                          options=preview, effort=args.effort, **fields)
         record = dict(linkage, initiator=args.initiator, owned_paths=args.owned_path, repo=info["key"], run_nonce="0" * 32)
+        if orchestrator is not None:
+            record["orchestrator"] = orchestrator
         record.update(zip(("hard_timeout", "silence_timeout", "initial_response_timeout"), deadlines(vars(args)), strict=True))
         placement.pack_launch(probe, record, merged, placement_config.settings.upload_budget_bytes)
 
@@ -1242,13 +1246,14 @@ def _dispatch(args) -> int:
         from lu_machinery.dispatcher.providers.opencode import main_only_endpoint
 
         placeable = (public and (args.mode == "read-only" or writable) and agent in placement.PLACED_AGENTS
-                     and orchestrator is None and not binding and not args.cwd
+                     and not binding and not args.cwd
                      and not str(args.data_class or "").startswith("private-")
                      and not (agent == "opencode" and (args.provider == SAVANT_PROVIDER
                                                        or main_only_endpoint(args.provider))))
         placement_config = placement.PlacementConfiguration.load()
+        job_mode = "orchestrator" if orchestrator is not None else args.mode
         placement_decision, peer_limit = host_admission.plan_placement(
-            server, config=placement_config, job_class=f"{agent}:{args.mode}", eligible=placeable, dry_run=args.dry_run,
+            server, config=placement_config, job_class=f"{agent}:{job_mode}", eligible=placeable, dry_run=args.dry_run,
             check_upload=check_upload, record_path=path, requires_sources=requires_sources,
             takeover=args.mode == "workspace-write" and (args.branch is not None or args.pr is not None),
         )
@@ -1620,13 +1625,14 @@ def _dispatch(args) -> int:
             **({"placed": True} if placed else {}),
         )
     if orchestrator is not None:
-        # A turn never falls back to a plain process (its run is bounded only by its scope), so a host that
-        # cannot isolate it refuses before its stream's lease is claimed. reserve() claims that lease; a dry run
-        # only reads it, writing nothing.
+        # A local turn never falls back to a plain process (its run is bounded only by its scope), so a host that
+        # cannot isolate it refuses before its stream's lease is claimed. A placed turn runs in its own peer
+        # systemd service with MemoryMax and RuntimeMaxSec verified by hands_serve. reserve() claims the stream
+        # lease; a dry run only reads it, writing nothing.
         from lu_machinery.orchestration import dispatch_isolation
 
         with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
-            if not (probed := dispatch_isolation.probe_isolation()).ready:
+            if not placed and not (probed := dispatch_isolation.probe_isolation()).ready:
                 raise host_admission.Refused(f"❌ orchestrator_isolation_unavailable: {probed.reason or 'unknown'}; "
                                              "a turn runs only in its own bounded scope", 3)
             if args.dry_run and (busy := host_admission.turn_lease_probe(orchestrator["stream"])):

@@ -2056,7 +2056,7 @@ def test_stock_canary_cannot_enable_slot_growth_while_old_callers_can_start(admi
         assert record["mode"] == "read-only" and record["admission"]["admitted"]
         limits = adm.load_thresholds()
         measured_pending_gib = 3 * (limits.worker_mem_decay_floor_gib - 2**27 / 2**30)
-        expected_bounded_burst_gib = round(limits.pool_burst_margin_gib - measured_pending_gib, 2)
+        expected_bounded_burst_gib = round(max(0.0, limits.pool_burst_margin_gib - measured_pending_gib), 2)
         assert record["admission"]["pool_pending_gib"] == limits.pool_burst_margin_gib
         assert record["admission"]["pool_burst_gib"] == expected_bounded_burst_gib
         # Under a wide burst margin, the legacy no-census path still prices all eight slots (4 GiB)

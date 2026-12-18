@@ -38,13 +38,14 @@ memory pool (#2107), along with release and applicable meter holds.
   write-capable dispatch (write worker or orchestrator turn) must also leave
   :data:`ENV_WRITE_ADMISSION_HEADROOM_GIB` free for read-only work.
   Committed is the pool's measured non-reclaimable use (``memory.current`` minus
-  file cache from ``memory.stat``) plus unmeasured/pre-launch holds (counted at
-  their full reserve so concurrent cold starts and unreadable scopes fail closed),
-  plus a bounded burst margin (:data:`ENV_POOL_BURST_MARGIN_GIB`, default 2.5 GiB)
-  capping the combined unused reserves of already-measured live workers and any
-  idle shared test-burst pool so N live workers cannot stack unused reserves above
-  real capacity, plus any actively locked test-slot charges minus verified-holder
-  credit. Initial reserves come from the configurable ``(provider, mode)`` matrix
+  file cache from ``memory.stat``) plus unmeasured/pre-launch holds and
+  cold/fail-closed measured workers (within ``worker_mem_warmup_s``, missing/corrupt
+  HWM or timestamp, or write workers without a readable test-slot pool), plus a
+  bounded burst margin (:data:`ENV_POOL_BURST_MARGIN_GIB`, default 0.0 GiB)
+  capping the combined unused reserves of already-warm workers (``entry.warm``)
+  and any idle shared test-burst pool so warm workers and idle burst pools are
+  charged strictly at measured use rather than held in advance, plus any actively
+  locked lock-census test-slot charges minus verified-holder credit. Initial reserves come from the configurable ``(provider, mode)`` matrix
   (:data:`ENV_WORKER_MEM_RESERVE_MATRIX_GIB`), adjusted to a class's measured
   worker peaks (:func:`measured_class_reserves`: nearest-rank p50
   ``worker_class_peak_percentile`` of the last 7 days' runs times the decay
@@ -1751,17 +1752,19 @@ class WorkerReserveAccounting:
     # Warm write worker below its p95/matrix burst baseline: eligible for shared test-burst accounting even
     # when its warm steady reserve exceeds its p50 initial cold booking (#2960).
     burst_decayed: bool = False
+    # True once a measured decayable worker has passed warmup_s with a readable HWM sample (#2960).
+    warm: bool = False
 
 
 @dataclass(frozen=True)
 class PoolPendingSummary:
     """Aggregate reserve accounting across every live worker in ``lu.slice`` (#2121, #2960).
 
-    ``pending_bytes`` sums unmeasured/pre-launch holds, the bounded speculative margin
-    (``min(measured_worker_pending + idle_burst_pool, pool_burst_margin_gib)``), and any
-    actively locked lock-census test-slot charges minus verified-holder credit.
-    ``burst_pool_bytes`` holds the burst-pool component (actively locked slots plus the
-    bounded idle burst share).
+    ``pending_bytes`` sums unmeasured/pre-launch holds and cold/fail-closed measured
+    workers, the bounded speculative margin (``min(warm_worker_pending + idle_burst_pool,
+    pool_burst_margin_gib)``, default ``0.0`` GiB), and any actively locked lock-census
+    test-slot charges minus verified-holder credit. ``burst_pool_bytes`` holds the
+    burst-pool component (actively locked slots plus the bounded idle burst share).
     """
 
     pending_bytes: int
@@ -2375,6 +2378,7 @@ def account_live_worker(
             if burst_decayed else 0
         ),
         burst_decayed=burst_decayed,
+        warm=warm,
     )
 
 
@@ -2413,16 +2417,19 @@ def summarize_pool_pending(
     record_hwm: bool = False,
     slots: SlotQueueProbe | None = None,
 ) -> PoolPendingSummary:
-    """Summarize calibrated reserves and bounded burst pending bytes across all live workers (#2121, #2960).
+    """Summarize calibrated reserves and real-use burst pending bytes across all live workers (#2121, #2960).
 
-    Unmeasured workers (pre-launch admission holds and unreadable scopes) keep their full reserve.
-    For already-measured live workers whose real non-cache RSS is already in ``lu.slice``, their
-    combined unused reserves plus any idle shared test-burst pool are bounded by
-    ``limits.pool_burst_margin_gib`` so N live workers cannot stack unused reserves above real
-    capacity. Actively locked lock-census test slots (``slots.locked > 0``) remain charged in full
-    minus verified-holder credit so dispatch admission stays consistent with ``admission_memory``.
-    Without a readable slot pool writers keep cold per-worker reserves, still bounded by the pool
-    burst margin once measured.
+    Unmeasured workers (pre-launch admission holds and unreadable scopes) and cold/fail-closed
+    measured workers (still within ``worker_mem_warmup_s``, missing/corrupt HWM or timestamp, or
+    write workers without a readable test-slot pool) keep their full cold pending reserve so
+    rapid cold starts and unreadable telemetry still fail closed. For already-warm measured
+    workers (``entry.warm``) whose real non-cache RSS is already in ``lu.slice``, their combined
+    unused warm reserves plus any idle shared test-burst pool are bounded by
+    ``limits.pool_burst_margin_gib`` (default ``0.0`` GiB, so warm-worker reserves and the idle
+    shared test-burst pool are charged at measured use rather than held in advance; a positive
+    operator override caps speculative padding at that margin). Actively locked lock-census test
+    slots (``slots.locked > 0``) remain charged in full minus verified-holder credit so dispatch
+    admission stays consistent with ``admission_memory``.
     """
     clock = now or datetime.now(UTC)
     worker_list = tuple(workers)
@@ -2497,8 +2504,8 @@ def summarize_pool_pending(
     burst_writes = [entry for entry in entries if entry.burst_decayed and _reserve_class_write(entry.reserve_class)]
     baselines = dict(limits.worker_burst_baselines)
     ceilings = dict(limits.burst_credit_ceilings)
-    unmeasured_pending = sum(entry.pending_bytes for entry in entries if entry.unmeasured)
-    measured_pending = sum(entry.pending_bytes for entry in entries if not entry.unmeasured)
+    cold_pending = sum(entry.pending_bytes for entry in entries if entry.unmeasured or not entry.warm)
+    warm_pending = sum(entry.pending_bytes for entry in entries if not entry.unmeasured and entry.warm)
     max_burst_margin = int(limits.pool_burst_margin_gib * _GIB)
     locked_burst = 0
     idle_burst = 0
@@ -2532,11 +2539,11 @@ def summarize_pool_pending(
         )
         budget = int(slots.pool_size * limits.test_slot_mem_gib * _GIB)
         idle_burst = min(max(budget - bursting, 0), released)
-    bounded_measured_pending = min(measured_pending, max_burst_margin)
-    bounded_idle_burst = min(idle_burst, max_burst_margin - bounded_measured_pending)
+    bounded_warm_pending = min(warm_pending, max_burst_margin)
+    bounded_idle_burst = min(idle_burst, max_burst_margin - bounded_warm_pending)
     burst_pool = locked_burst + bounded_idle_burst
     return PoolPendingSummary(
-        pending_bytes=unmeasured_pending + bounded_measured_pending + burst_pool,
+        pending_bytes=cold_pending + bounded_warm_pending + burst_pool,
         measured_nonreclaimable_bytes=sum(
             entry.measured_nonreclaimable_bytes for entry in entries if entry.measured_nonreclaimable_bytes is not None
         ),

@@ -580,31 +580,44 @@ class Host:
             metas[item.removesuffix(".json")] = doc
         return metas
 
-    def _spec_mode(self, run: Path) -> str:
-        """Read the uploaded launch spec's dispatch mode for memory capping, defaulting conservatively to read-only."""
+    def _spec_launch_policy(self, run: Path) -> tuple[str, int | None]:
+        """Read the uploaded launch spec's dispatch mode and optional orchestrator ``RuntimeMaxSec``."""
         spec_path = run / "inputs" / "data" / "spec"
         try:
             fd = _open_regular(spec_path.parent, spec_path.name)
         except (OSError, Refusal):
-            return "read-only"
+            return "read-only", None
         try:
             raw = os.read(fd, self.settings.put_quota_bytes + 1)
         except OSError:
-            return "read-only"
+            return "read-only", None
         finally:
             os.close(fd)
         if len(raw) > self.settings.put_quota_bytes:
-            return "read-only"
+            return "read-only", None
         try:
             doc = json_depth.loads(raw.decode("utf-8"), max_depth=8)
         except (ValueError, RecursionError, UnicodeDecodeError):
-            return "read-only"
+            return "read-only", None
         if isinstance(doc, dict) and doc.get("orchestrator"):
-            return "orchestrator"
+            runtime_max_s: int | None = None
+            raw_timeout = doc.get("hard_timeout")
+            if (
+                not isinstance(raw_timeout, bool)
+                and isinstance(raw_timeout, int | float)
+                and math.isfinite(raw_timeout)
+                and 0 < raw_timeout <= 86400
+            ):
+                runtime_max_s = math.ceil(float(raw_timeout)) + self.settings.stop_timeout_s
+            return "orchestrator", runtime_max_s
         mode = doc.get("mode") if isinstance(doc, dict) else None
         if isinstance(mode, str) and mode in admission.WORKER_MEM_CAP_MODES:
-            return mode
-        return "read-only"
+            return mode, None
+        return "read-only", None
+
+    def _spec_mode(self, run: Path) -> str:
+        """Read the uploaded launch spec's dispatch mode for memory capping, defaulting conservatively to read-only."""
+        return self._spec_launch_policy(run)[0]
 
     def start(self, h: str, n: int, digest: str) -> dict[str, Any]:
         """Register and start launch ``n`` as one step under the host lock; a stop or release waits for it."""
@@ -613,20 +626,19 @@ class Host:
             launch = self.launch_dir(h, n)
             if _synced(launch):
                 raise Refusal("launch_exists")
+            spec_mode, runtime_max_s = self._spec_launch_policy(run)
             try:
-                memory_limits = admission.worker_scope_memory_limits(self._spec_mode(run))
+                memory_limits = admission.worker_scope_memory_limits(spec_mode)
             except (OSError, ValueError):
                 raise Refusal("worker_memory_cap_unverified") from None
-            placement._write_json(
-                launch / "launch.json",
-                {
-                    "launch_digest": digest,
-                    "memory_cap_bytes": memory_limits.memory_max_bytes,
-                    "memory_swap_max_bytes": memory_limits.memory_swap_max_bytes,
-                },
-                root=self.root,
-                exclusive=True,
-            )
+            launch_doc: dict[str, Any] = {
+                "launch_digest": digest,
+                "memory_cap_bytes": memory_limits.memory_max_bytes,
+                "memory_swap_max_bytes": memory_limits.memory_swap_max_bytes,
+            }
+            if runtime_max_s is not None:
+                launch_doc["runtime_max_s"] = runtime_max_s
+            placement._write_json(launch / "launch.json", launch_doc, root=self.root, exclusive=True)
             placement._mkdir_durable(launch / "out", self.root)
             python, settings = sys.executable, str(self.settings_path)
             if not SAFE_PATH.fullmatch(python):
@@ -635,9 +647,11 @@ class Host:
             def command(verb: str) -> str:
                 return f"{python} -I -m {_UNIT_SELF} --settings {settings} {verb} {h} {n}"
 
+            runtime_prop = (f"--property=RuntimeMaxSec={runtime_max_s}",) if runtime_max_s is not None else ()
             done = self._systemd(
                 "systemd-run", "--collect", "--quiet", f"--unit={placement.unit_name(h, n)}",
                 f"--working-directory={run}", f"--property=TimeoutStopSec={self.settings.stop_timeout_s}",
+                *runtime_prop,
                 *memory_limits.systemd_properties(),
                 f"--property=ExecStartPre={command('gate')}", f"--property=ExecStopPost={command('seal')}",
                 "--", python, "-I", "-m", _UNIT_SELF, "--settings", settings, "exec", h, str(n))

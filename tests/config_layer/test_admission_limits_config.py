@@ -72,11 +72,11 @@ def test_no_override_keeps_every_admission_threshold_of_main(tmp_path: Path) -> 
     thresholds = adm.load_thresholds(env)
     assert adm.config_defaults(env) == thresholds
     # Thresholds constructed from dataclass defaults agree with packaged config_defaults.
-    assert adm.Thresholds(max_live_write_workers=2, min_mem_available_gib=8.5, max_load_per_cpu=1.0) == thresholds
+    assert adm.Thresholds(max_live_write_workers=2, min_mem_available_gib=4.0, max_load_per_cpu=1.0) == thresholds
 
     expected = {
         "max_live_write_workers": 2,
-        "min_mem_available_gib": 8.5,
+        "min_mem_available_gib": 4.0,
         "max_load_per_cpu": 1.0,
         "worker_mem_reserve_gib": 2.5,
         "max_test_slot_queue": 4,
@@ -93,7 +93,7 @@ def test_no_override_keeps_every_admission_threshold_of_main(tmp_path: Path) -> 
         "worker_mem_decay_floor_gib": 0.25,
         "release_hold_s": 900.0,
         "test_slot_mem_gib": 0.5,
-        "pool_burst_margin_gib": 2.5,
+        "pool_burst_margin_gib": 0.0,
         "write_admission_headroom_gib": 3.5,
         "write_scaler": None,
         "worker_mem_peak_window_s": 60,
@@ -137,7 +137,7 @@ def test_no_override_keeps_every_admission_threshold_of_main(tmp_path: Path) -> 
     )
     assert adm._DEFAULT_RELEASE_HOLD_S == 900.0
     assert adm._DEFAULT_WORKER_MEM_RESERVE_GIB == 2.5
-    assert config.DISPATCH_POOL_BURST_MARGIN_GIB == 2.5
+    assert config.DISPATCH_POOL_BURST_MARGIN_GIB == 0.0
 
 
 def test_runtime_override_applies_on_next_read_without_restart(tmp_path: Path) -> None:

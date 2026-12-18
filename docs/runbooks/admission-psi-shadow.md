@@ -12,9 +12,24 @@ The memory, load, worker-cap, pool, test-slot, disk, orchestrator-cap, release-p
   - Exceeding either threshold refuses the start with retryable `memory_pressure_high` (exit 3), printing observed values and configured limits.
 - **Fail-closed unknown/stale readings:** Missing, unreadable, malformed, non-finite, out-of-range, or stale readings older than `5.0` s (`admission.memory_psi.max_sample_age_s`, env `DISPATCH_MEMORY_PSI_MAX_AGE_S`) refuse with retryable `memory_pressure_unknown` (exit 3).
 - **Modes and override ban:** Applies to every local dispatch mode (`read-only`, `workspace-write`, `danger`, `orchestrator`). `--force-admission` never overrides the memory PSI gate.
-- **Peer placement (`hands_serve.py`, `hands_ssh.py`, `placement.py`):** Peer `hello()` includes `memory_psi_some_avg10`, `memory_psi_some_avg60`, `memory_psi_some_avg300`, `memory_psi_some_total`, and `memory_psi_age_s`. Older peers omitting pressure fields or peers reporting unknown/stale (`> max_sample_age_s`) pressure are marked ineligible (`pressure_unknown`) while main remains usable; the 30-second snapshot age limit (`snapshot_max_age_s`) is preserved. Peers whose `memory.some` exceeds the same thresholds (`20.0` / `15.0` or active override) are refused with `memory_pressure_high`.
+- **Peer placement (`hands_serve.py`, `hands_ssh.py`, `placement.py`):** Peer `hello()` includes `memory_psi_some_avg10`, `memory_psi_some_avg60`, `memory_psi_some_avg300`, `memory_psi_some_total`, and `memory_psi_age_s`. Older peers omitting pressure fields or peers reporting unknown/stale (`> max_sample_age_s`) pressure are marked ineligible (`pressure_unknown`) while main remains usable; the 30-second snapshot age limit (`snapshot_max_age_s`) is preserved. Peers whose `memory.some` exceeds the same thresholds (`20.0` / `15.0` or active override) are refused with `memory_pressure_high`. Default placement prefers eligible peers with admission headroom over main (fill-peer-first), reserving main for main-only work (`--branch`/`--pr` writes, private repositories, Ukrainian work without Sources) or fallback when every peer is full, ineligible, or unreachable.
+- **Fixed real-free-memory floor (`admission.min_mem_available_gib`, default `4.0` GiB, env `DISPATCH_MIN_MEM_AVAILABLE_GIB`):**
+  - Derived budget for keeping the host kernel, control-plane services (Monitor, Fleet Comms, SSH/systemd), and scheduled backups responsive while per-worker `MemoryMax` caps (#2960) and the fail-closed memory PSI gate contain outliers:
+    - `1.5 GiB` kernel direct-reclaim and page-cache/slab cushion (prevents `kswapd` stalls and filesystem/SQLite metadata thrash);
+    - `1.5 GiB` transient burst headroom for out-of-slice control-plane services (Monitor, backups, SSH sessions);
+    - `1.0 GiB` cold-start allocation ramp cushion for a newly admitted worker before the 10-second PSI window reacts.
+  - Enforced on **main** (`MemAvailable < min_mem_available_gib` refuses write-capable dispatches in `dispatch_admission.host_failures`) and on **peer** placement (`placement.place` refuses peers below `min_mem_available_bytes` with `below_memory_floor` and requires `free_memory - min_mem_available_bytes >= task_class.memory`, otherwise `does_not_fit`).
+- **Placed coordinator (orchestrator) turns (#2960 AC-04):** Coordinator turns (`--mode orchestrator --stream epic:<N>`) are placeable on peers whose `placement.json` declares `<agent>:orchestrator` (`agy`, `claude`, or `codex`) and lists it in the peer's `classes` under the same fill-peer-first, real-free-memory floor, and fail-closed PSI admission. On the peer, `hands_serve` applies the `orchestrator` memory cap (`MemoryHigh == MemoryMax == 8 GiB`, `MemorySwapMax=0`, `OOMPolicy=continue`) and a lease-aligned `RuntimeMaxSec` (`ceil(hard_timeout) + stop_timeout_s`). Placed turns use the bounded `peer_relay` coordinator verbs for child dispatch/wait/status/cancel, driver-state notes, seat inbox, context handoff, and handoff receipts; at settlement the peer seals an `orchestrator-tree` checkout proof (any dirty file or commit ahead settles `no_deliverable` with `orchestrator_product_write`), and main withholds Monitor stream-lease release (`placed_charge_open`) until the peer's placement charge is confirmed released.
 - **Journal coverage:** `observe_pressure()` journals `mode`, `placed`, `refusal_reason`, `memory_psi_total`, and the non-negative `memory_psi_total_delta` (microseconds since the previous journal row) across writers, readers, orchestrators, and placed runs.
 - **Rollback via config:** Raise `admission.memory_psi.max_avg10` and `admission.memory_psi.max_avg60` in the runtime `admission_limits.json` override (or `DISPATCH_MEMORY_PSI_MAX_AVG10=100` / `DISPATCH_MEMORY_PSI_MAX_AVG60=100` in `dispatch-admission.env`) to relax threshold refusals without a release rollback; unreadable/corrupt `/proc/pressure/memory` remains fail-closed.
+
+### Post-install verification recipe (#2960 AC-03 & AC-05)
+
+After installing a release containing these changes on main and peer hosts:
+
+1. **AC-03 live worker kernel cap readback:** While any dispatched worker (main transient scope or peer `lu-hand-*` service) is running, inspect its cgroup `memory.max`, `memory.high`, and `memory.swap.max` (`systemctl --user show <unit> -p MemoryHigh -p MemoryMax -p MemorySwapMax -p OOMPolicy` and the cgroup's `memory.max` / `memory.swap.max`) and confirm finite mode-matching caps (8 GiB read-only/orchestrator, 10 GiB workspace-write/danger, swap 0) and that child `pytest` processes share that cgroup.
+2. **AC-05 before/after concurrency & stability:** Compare concurrent live workers and admission refusal counts from the admission shadow journal (`batch_state/admission-shadow/YYYY-MM-DD.jsonl`) and Monitor `/api/telemetry/v1/servers` before and after install; verify zero OOM kills outside a worker's own cgroup (`journalctl` / `dmesg` and service restart counters) and no sustained `memory.some` PSI stall above `avg60 > 15%`.
+3. **AC-05 peer floor load test:** On the peer host, admit concurrent workers until peer placement refuses with `below_memory_floor` or `does_not_fit` at the configured `min_mem_available_gib` floor (`4.0 GiB` default), confirm new work stops at the floor (falling back to main or refusing explicit `--server`), and confirm SSH, systemd user manager, Monitor telemetry, and active workers remain responsive with no host OOM kill.
 
 ## Candidate CPU shadow signal (observational only)
 
@@ -249,15 +264,13 @@ and adjusts warm, measured scopes using their recent non-cache memory:
     writing. Corrupt state uses full class reserves for that decision and is rebuilt
     from current samples by the next writer. An unsafe or unreadable file and a state
     timestamp ahead of the clock also use full class reserves.
-- **Shared test memory** (`DISPATCH_TEST_SLOT_MEM_GIB`, fallback `0.5`). A capped host
-  keeps one two-slot verification resident (one slot on a one-slot pool). At each
-  admission it books the larger of that count and the number of locked slots,
-  multiplied by the per-slot charge. A colder or smaller class mix cannot cap that
-  booking. This covers the first verification even before any writer warms up.
-  Further slots incur the full additional charge before the test starts.
-  [The slot governor](test-slots.md#shared-memory-admission) serializes this
-  decision with new local workers, including readers and orchestrator turns.
-  A legacy observation without a lock census retains the prior full-pool formula.
+- **Shared test memory and real-use burst margin** (`DISPATCH_TEST_SLOT_MEM_GIB`, fallback `0.5`; `DISPATCH_POOL_BURST_MARGIN_GIB`, default `0.0`).
+  - Already-warm measured live workers (`entry.warm == True`, past `worker_mem_warmup_s` with readable non-cache cgroup memory and HWM) already have their real non-cache RSS counted in `lu.slice`'s `memory.nonreclaimable`. Their combined unused warm reserves (`warm_pending`) plus any idle shared test-burst pool (`idle_burst`) are capped by `admission.pool_burst_margin_gib` (`DISPATCH_POOL_BURST_MARGIN_GIB`, default `0.0` GiB):
+    - `bounded_warm_pending = min(warm_pending, pool_burst_margin_gib)`
+    - `bounded_idle_burst = min(idle_burst, pool_burst_margin_gib - bounded_warm_pending)`
+  - At the default `0.0` GiB margin, both warm-worker unused reserves and the idle shared test-burst pool contribute `0.0` GiB of advance reservation — they are charged strictly at measured non-cache use in `lu.slice`, while the fixed real-free-memory floor (`min_mem_available_gib`, default `4.0` GiB), per-worker `MemoryMax` caps, and the fail-closed memory PSI gate bound growth. Raising `DISPATCH_POOL_BURST_MARGIN_GIB` above `0.0` restores a bounded advance cushion up to that margin without a code change.
+  - Unmeasured workers (pid-less `spawning` pre-launch admission holds and unreadable scopes) and cold/fail-closed measured workers (within `worker_mem_warmup_s`, missing/corrupt HWM or timestamp, or write workers without a readable test-slot pool) keep their full cold reserve (`cold_pending`) so rapid cold starts and unreadable telemetry fail closed.
+  - Under an active lock census (`admission_memory` enabled), actively locked test slots (`slots.locked > 0`) still charge `max(slots.locked * charge - applied_credit, 0)` in `locked_burst` so dispatch admission stays consistent with [the slot governor](test-slots.md#shared-memory-admission); idle resident slots (`slots.locked == 0`) and legacy no-census burst budgets fall under `bounded_idle_burst` (`0.0` GiB at the default margin).
 - **Measured credit.** Only a decayed writer below both its configured and its initial
   reserve earns credit. Subtract at most its own slots times the charge, and only from
   its non-cache use above its effective reserve. Require a unique worker and scope,
@@ -273,13 +286,22 @@ and adjusts warm, measured scopes using their recent non-cache memory:
   supersedes the zero. At 20 runs in seven days apply the class p95, 1.25 margin
   and 0.25 GiB floor, rounding up to hundredths of a GiB.
 - **Synthetic replay.** For five warm writers using 0.375 GiB each with 3 GiB cold
-  reserves, steady pending is 5 × (0.46875 − 0.375) = 0.46875 GiB. With a 3.13 GiB
-  slot charge, the old 25.04 GiB budget restored all 12.65625 GiB released by decay.
-  At 7 GiB non-cache, committed plus a 3 GiB incoming writer was
-  7 + 0.46875 + 12.65625 + 3 = 23.125 GiB. The resident booking gives
-  7 + 0.46875 + 6.26 + 3 ≈ 16.72875 GiB against 24 − 3.5 = 20.5 GiB.
-  Raising use to 11 GiB yields 20.72875 GiB and refuses. Each slot rounds up to
-  the next byte. See `test_measured_warm_wave_recovers_writer_without_spending_reader_room`.
+  reserves, raw steady pending is 5 × (0.46875 − 0.375) = 0.46875 GiB. With a 3.13 GiB
+  slot charge, the legacy unbounded 25.04 GiB budget restored all 12.65625 GiB released
+  by decay, so at 7 GiB non-cache use committed plus a 3 GiB incoming writer was
+  7 + 0.46875 + 12.65625 + 3 = 23.125 GiB (refused against the 24 − 3.5 = 20.5 GiB write
+  ceiling). With `DISPATCH_POOL_BURST_MARGIN_GIB=0.0` (the real-use default), idle
+  speculative pending is `0.0` GiB on both the legacy and idle lock-census paths, so
+  committed plus the 3 GiB incoming writer is `7 + 0 + 3 = 10.0 GiB <= 20.5 GiB`
+  (admitted); raising measured non-cache use to `18.0 GiB` yields `18.0 + 0 + 3.0 = 21.0 GiB`
+  and refuses while leaving read-only headroom below `24.0 GiB`. With an explicit
+  `DISPATCH_POOL_BURST_MARGIN_GIB=2.5` override, idle speculative pending is capped at
+  `2.5 GiB` (`0.46875 GiB` measured pending + `2.03125 GiB` idle burst), giving
+  `7 + 2.5 + 3 = 12.5 GiB` (refused at `16.0 GiB` non-cache use: `16.0 + 2.5 + 3.0 = 21.5 GiB`).
+  Once 2 lock-census test slots are actively locked (`slots.locked == 2`), both locked slots
+  incur `2 × ceil(3.13 GiB) ≈ 6.26 GiB` minus verified-holder credit. See
+  `test_measured_warm_wave_recovers_writer_without_spending_reader_room` and
+  `test_1918_utc_over_reservation_regression_admits_under_bounded_burst_and_fails_closed_at_ceiling_or_psi`.
 - **Read-only headroom (`DISPATCH_WRITE_ADMISSION_HEADROOM_GIB`, default `3.5`):** A
   write-capable dispatch (a write worker or an orchestrator turn) is refused once committed
   memory plus its reserve would exceed `memory.high` minus this headroom. Read-only workers

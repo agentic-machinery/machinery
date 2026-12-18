@@ -383,6 +383,7 @@ def plan_placement(
         memory_psi_max_avg10=limits.memory_psi_max_avg10,
         memory_psi_max_avg60=limits.memory_psi_max_avg60,
         memory_psi_max_age_s=limits.memory_psi_max_age_s,
+        min_mem_available_bytes=int(limits.min_mem_available_gib * 1024**3),
     )
     return decision, config.servers[decision.server].worker_limit if decision.server != placement.MAIN else 0
 
