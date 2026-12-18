@@ -2267,7 +2267,8 @@ class Cut:
                         stdout_text = drained_out or fallback_out
                         stderr_text = drained_err or fallback_err
                         handle.write(stdout_text + stderr_text + f"(timed out after {timeout:g}s)\n")
-                        raise subprocess.TimeoutExpired(
+                        # Exception constructor only; preserves drained output without spawning a process.
+                        raise subprocess.TimeoutExpired(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                             cmd=exc.cmd, timeout=exc.timeout, output=stdout_text, stderr=stderr_text,
                         ) from exc
                     except BaseException:
@@ -2289,7 +2290,8 @@ class Cut:
                     stdout_text = _decode_output(exc.stdout)
                     stderr_text = _decode_output(exc.stderr)
                     handle.write(stdout_text + stderr_text + f"(timed out after {timeout:g}s)\n")
-                    raise subprocess.TimeoutExpired(
+                    # Exception constructor only; preserves decoded output without spawning a process.
+                    raise subprocess.TimeoutExpired(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                         cmd=exc.cmd, timeout=exc.timeout, output=stdout_text, stderr=stderr_text,
                     ) from exc
             handle.write(result.stdout + result.stderr + f"(exit {result.returncode})\n")
@@ -3364,7 +3366,8 @@ class Cut:
             state = _read_exec_sentinel(sentinel)
             sentinel.unlink(missing_ok=True)
             if state is not None and state.get("timed_out") is True:
-                raise subprocess.TimeoutExpired(
+                # Exception constructor only; reports post-acquisition execution timeout without spawning a process.
+                raise subprocess.TimeoutExpired(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                     cmd=[str(part) for part in command],
                     timeout=exec_timeout_s,
                     output=result.stdout,
