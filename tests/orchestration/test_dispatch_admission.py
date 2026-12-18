@@ -1300,27 +1300,48 @@ def test_read_only_admission_ignores_load(tmp_path, probe, mode):
     """Every local non-write mode must defer above the configured limit, even with pool headroom."""
     tasks = tmp_path / "tasks"
     limits = replace(_LIMITS, max_live_write_workers=0)
-    probe["probe"] = adm.HostProbe(mem_available_bytes=1, load1=14.0, cpu_count=8, proc_available=True)
+    probe["probe"] = adm.HostProbe(mem_available_bytes=64 * _GIB, load1=14.0, cpu_count=8, proc_available=True)
     busy = adm.evaluate(mode, tasks, thresholds=limits)
     assert not busy.admitted
     assert busy.to_record()["load_defer"] == "above_limit"
     # Monitor compares the two memory fields to attribute a refusal, even for an override.
-    assert busy.to_record()["min_mem_available_gib"] is None
-    assert busy.to_record(force_reason="override")["min_mem_available_gib"] is None
+    assert busy.to_record()["min_mem_available_gib"] == limits.min_mem_available_gib
+    assert busy.to_record(force_reason="override")["min_mem_available_gib"] == limits.min_mem_available_gib
     assert "load 1.75 per CPU" in busy.refusal_line()
     assert "Retry" in busy.refusal_line() and "1.5" in busy.refusal_line()
     assert "MemAvailable" not in busy.refusal_line()
     refusal, _ = adm.read_only_routes_admission(tasks, ["codex", "claude"], thresholds=limits)
     assert refusal and "load 1.75 per CPU" in refusal
 
-    # Neither the write cap nor its memory floor holds a reader when load recovers.
+    # The write cap does not hold a reader when load recovers and MemAvailable is above the floor.
     for load1 in (12.0, 10.0):
         probe["probe"] = replace(probe["probe"], load1=load1)
         allowed = adm.evaluate(mode, tasks, thresholds=limits)
         assert allowed.admitted and allowed.to_record()["load_defer"] is None
-        assert allowed.to_record()["min_mem_available_gib"] is None
+        assert allowed.to_record()["min_mem_available_gib"] == limits.min_mem_available_gib
         assert allowed.to_record()["load_per_cpu"] == load1 / 8
-        assert "live write workers" not in allowed.summary() and "MemAvailable" not in allowed.summary()
+        assert "live write workers" not in allowed.summary()
+        assert f"MemAvailable 64.0 GiB (floor {limits.min_mem_available_gib:g} GiB)" in allowed.summary()
+
+
+@pytest.mark.parametrize("mode", ["read-only", "research"])
+def test_read_only_admission_refuses_below_mem_available_floor(tmp_path, probe, mode):
+    """Defect class: read-only starts on main bypass the fixed MemAvailable floor and exhaust host headroom once warm/idle burst reserves are charged at measured use (#2960 F3)."""
+    tasks = tmp_path / "tasks"
+    defaults = adm.load_thresholds({})
+    assert defaults.min_mem_available_gib == 4.0
+
+    probe["probe"] = adm.HostProbe(mem_available_bytes=int(3.9 * _GIB), load1=0.0, cpu_count=8, proc_available=True)
+    refused = adm.evaluate(mode, tasks, thresholds=defaults)
+    assert not refused.admitted
+    assert any("MemAvailable 3.9 GiB is below the floor of 4 GiB" in f for f in refused.failures)
+    assert refused.to_record()["min_mem_available_gib"] == 4.0
+    assert refused.to_record()["load_defer"] is None
+
+    probe["probe"] = adm.HostProbe(mem_available_bytes=int(4.0 * _GIB), load1=0.0, cpu_count=8, proc_available=True)
+    admitted = adm.evaluate(mode, tasks, thresholds=defaults)
+    assert admitted.admitted, admitted.failures
+    assert "MemAvailable 4.0 GiB (floor 4 GiB)" in admitted.summary()
 
 
 @pytest.mark.parametrize(("load1", "cpus"), [(None, 8), (1.0, None), (1.0, 0), (math.nan, 8), (math.inf, 8), (-1.0, 8)])

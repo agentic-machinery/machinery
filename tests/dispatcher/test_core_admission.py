@@ -1343,7 +1343,7 @@ def test_read_only_admission_ignores_load_or_strands_review(admission_dispatch, 
     from lu_machinery.orchestration import dispatch_admission
 
     monkeypatch.setenv("DISPATCH_MAX_LOAD_PER_CPU", "1")
-    healthy = dispatch_admission.HostProbe(mem_available_bytes=1, load1=8.0, cpu_count=8, proc_available=True)
+    healthy = dispatch_admission.HostProbe(mem_available_bytes=64 * 1024**3, load1=8.0, cpu_count=8, proc_available=True)
     blocked = dataclasses.replace(healthy, load1=load1)
     samples = iter([healthy, blocked] if load1 is not None else [blocked])
     monkeypatch.setattr(dispatch_admission, "probe_host", lambda: next(samples, healthy))

@@ -272,14 +272,8 @@ class Hands(placement.InProcessHands):
         if self.exec_refusal:
             assert files.keys() == {"stderr"} and self.exec_refusal in files["stderr"].decode()
         else:
-            is_orchestrator = "orchestrator" in json.loads(blobs["spec"])
-            if self.write is None:
-                expected_files = {*placement.PARSER_INPUTS, placement.RECEIPT_BLOB, placement.DELIVERY_BLOB}
-            elif is_orchestrator:
-                expected_files = {*placement.PARSER_INPUTS, placement.ORCHESTRATOR_TREE_BLOB}
-            else:
-                expected_files = {*placement.PARSER_INPUTS, placement.COMMITS_BLOB}
-            assert files.keys() == expected_files
+            assert files.keys() == ({*placement.PARSER_INPUTS, placement.RECEIPT_BLOB, placement.DELIVERY_BLOB}
+                                    if self.write is None else {*placement.PARSER_INPUTS, placement.COMMITS_BLOB})
         seal = json.loads((launch / "seal").read_bytes())
         assert (seal["launch_digest"], seal["invocation_id"], seal["exit_status"]) == (digest, "a" * 32, exit_status)
         assert seal["files"] == {name: {"size": len(body), "sha256": store.digest(body)} for name, body in files.items()}
@@ -1631,7 +1625,8 @@ def test_placed_write_launch_requires_the_push_scanner_and_the_relay(tmp_path, m
 
 
 def test_orchestrator_turn_is_never_placed_on_a_peer(world, monkeypatch):
-    """Defect class: a peer advertising only workspace-write must refuse orchestrator turns unless <agent>:orchestrator is enabled."""
+    """Defect class: a mode that dispatch normalizes to workspace-write (an orchestrator turn) became placeable,
+    though a turn needs main's Monitor lease and Fleet Comms."""
     world.enable(("codex:workspace-write",))
     monkeypatch.setattr(cli, "_orchestrator_entry", lambda *_a, **_k: {"stream": "epic:9"})
     code, output = world.dispatch("--server", PEER, "--mode", "orchestrator", "--base", "origin/main", "--dry-run",
@@ -2082,143 +2077,5 @@ def test_peer_memory_floor_admits_until_floor_and_falls_back_to_main(
 
     code_exp, out_exp = world.dispatch("--task-id", "load-floor-exp", "--server", PEER, "--mode", "workspace-write", "--base", "origin/main", "--dry-run")
     assert code_exp == 2 and "below_memory_floor" in out_exp.err
-
-
-def test_placed_orchestrator_turn_memory_cap_clean_tree_and_lease_gate(
-    world, local_origin, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Defect class: coordinator turns cannot be placed safely on a peer with MemoryMax, RuntimeMaxSec, clean-tree check, and lease fencing (#2960 AC-04)."""
-    from tests.dispatcher.test_hands_ssh import PeerHost
-
-    # 1) Automatic placement selects PEER when <agent>:orchestrator is enabled, while still enforcing the Monitor stream lease.
-    world.enable(("codex:orchestrator", "agy:orchestrator"), weight="normal")
-    monkeypatch.setattr(cli, "_orchestrator_entry", lambda *_a, **_k: {"stream": "epic:42"})
-    monkeypatch.setattr(
-        environment, "orchestrator_identity",
-        lambda *_a, **_kw: SimpleNamespace(slot="test-slot", session_epic="test", lane="test-lane"),
-    )
-    monkeypatch.setattr(cli.host_admission, "turn_lease_probe", lambda _stream: "orchestrator_lease_busy: held")
-    busy_code, busy_out = world.dispatch(
-        "--task-id", "turn-auto-busy", "--mode", "orchestrator", "--base", "origin/main", "--dry-run",
-    )
-    assert busy_code == 3 and "orchestrator_lease_busy" in busy_out.err
-    monkeypatch.setattr(cli.host_admission, "turn_lease_probe", lambda _stream: None)
-    code, output = world.dispatch(
-        "--task-id", "turn-auto-peer", "--mode", "orchestrator", "--base", "origin/main", "--dry-run",
-    )
-    assert code == 0, output.err
-    plan = json.loads(output.out)
-    assert plan["server"] == PEER and plan["placement"]["reason"] == "peer preferred"
-
-    # 2) validate_request accepts valid orchestrator spec and rejects smuggling/mismatch/invalid agent.
-    nonce = "0123456789abcdef0123456789abcdef"
-    valid_orch = {
-        "version": 1, "task_id": "turn-val", "run_nonce": nonce, "agent": "codex", "model": MODEL,
-        "effort": "high", "mode": "workspace-write", "provider": None,
-        "claude_account": None, "codex_account": None, "recipient": None,
-        "orchestrator": {"stream": "epic:42"},
-        "options": {
-            "placement_github_networks": "192.0.2.0/24",
-            "orchestrator_stream": "epic:42",
-            "orchestrator_run_nonce": nonce,
-        },
-        "hard_timeout": 900, "silence_timeout": 300, "initial_response_timeout": 120,
-    }
-    placement.validate_request({"spec": json.dumps(valid_orch).encode(), "prompt": b"brief"}, "turn-val", nonce)
-    for _bad_name, patch in (
-        ("smuggled-option", {"orchestrator": None}),
-        ("nonce-mismatch", {"options": {
-            "placement_github_networks": "192.0.2.0/24",
-            "orchestrator_stream": "epic:42",
-            "orchestrator_run_nonce": "f" * 32,
-        }}),
-        ("bad-stream", {
-            "orchestrator": {"stream": "bad"},
-            "options": {
-                "placement_github_networks": "192.0.2.0/24",
-                "orchestrator_stream": "bad",
-                "orchestrator_run_nonce": nonce,
-            },
-        }),
-        ("owned-paths-present", {"owned_paths": ["lu_machinery/"]}),
-        ("non-write-agent", {"agent": "grok"}),
-    ):
-        bad = dict(valid_orch)
-        for key, value in patch.items():
-            if value is None:
-                bad.pop(key, None)
-            else:
-                bad[key] = value
-        with pytest.raises(placement.PlacementError, match="placement_request_invalid"):
-            placement.validate_request({"spec": json.dumps(bad).encode(), "prompt": b"brief"}, "turn-val", nonce)
-
-    # 3) Peer hands_serve enforces orchestrator MemoryMax (8 GiB) and RuntimeMaxSec on systemd-run.
-    peer = PeerHost(tmp_path / "peer-orch", monkeypatch)
-    orch_spec = {
-        "version": 1, "task_id": "cto-test-run", "mode": "workspace-write",
-        "orchestrator": {"stream": "epic:42"}, "hard_timeout": 900,
-    }
-    started = peer.launch(1, inputs={"spec": json.dumps(orch_spec).encode()})
-    assert started["ok"], started
-    systemd_run_calls = [call for call in peer.calls() if call[0] == "systemd-run"]
-    assert len(systemd_run_calls) == 1
-    argv = systemd_run_calls[0]
-    expected_cap = 8 * 1024**3
-    expected_runtime_max = 900 + peer.host.settings.stop_timeout_s
-    assert f"--property=MemoryHigh={expected_cap}" in argv
-    assert f"--property=MemoryMax={expected_cap}" in argv
-    assert "--property=MemorySwapMax=0" in argv
-    assert "--property=OOMPolicy=continue" in argv
-    assert f"--property=RuntimeMaxSec={expected_runtime_max}" in argv
-    h = placement.run_hash("cto-test-run", "0123456789abcdef0123456789abcdef")
-    launch_doc = json.loads((peer.host.launch_dir(h, 1) / "launch.json").read_text(encoding="utf-8"))
-    assert launch_doc["memory_cap_bytes"] == expected_cap
-    assert launch_doc["runtime_max_s"] == expected_runtime_max
-
-    # 4) End-to-end placed orchestrator clean-tree vs dirty-tree / moved-head settlement.
-    head = run_git(world.repo, "rev-parse", "HEAD")
-    tree_clean = tmp_path / "clean.json"
-    worker._write_placed_orchestrator_tree(world.repo, head, tree_clean)
-    assert worker._placed_orchestrator_tree_clean(tree_clean.read_bytes(), {"worktree_start_sha": head}) is True
-    assert worker._placed_orchestrator_tree_clean(tree_clean.read_bytes(), {"worktree_start_sha": "0" * 40}) is False
-
-    (world.repo / "stray.txt").write_text("dirty\n", encoding="utf-8")
-    tree_dirty = tmp_path / "dirty.json"
-    worker._write_placed_orchestrator_tree(world.repo, head, tree_dirty)
-    assert worker._placed_orchestrator_tree_clean(tree_dirty.read_bytes(), {"worktree_start_sha": head}) is False
-    (world.repo / "stray.txt").unlink()
-
-    # 5) _release_stream withholds Monitor lease release while a placed orchestrator charge remains open.
-    from lu_machinery.dispatcher import host_admission
-
-    released_calls: list[dict[str, object]] = []
-    monkeypatch.setattr(worker, "_provider_alive", lambda _rec: False)
-    monkeypatch.setattr(
-        host_admission, "release_turn",
-        lambda lease, **kw: (released_calls.append({"lease": lease, **kw}), None)[1],
-    )
-    charge = placement.Charge(PEER, "turn-leased", nonce, placement.run_hash("turn-leased", nonce), 1, "x")
-    world.index.durable_root.mkdir(parents=True, exist_ok=True)
-    world.index.open(charge)
-    orch_record = {
-        "schema_version": 2, "task_id": "turn-leased", "run_nonce": nonce, "status": "done",
-        "launch_mode": "scope",
-        "orchestrator": {"stream": "epic:42"},
-        host_admission.TURN_LEASE_KEY: {"token": "tok-1", "stream": "epic:42"},
-        "placement": {"server": PEER},
-    }
-    store.replace(orch_record)
-    assert worker._release_stream(orch_record, evidence_lost=False) is False  # allow-hardcoded-epic: synthetic fixture stream
-    assert not released_calls
-    held = store.read("turn-leased", nonce)
-    assert held["turn_lease_disposition"] == "held"
-    assert held["turn_lease_disposition_reason"] == "placed_charge_open"
-
-    # Once the placement charge is removed (peer quiesced/settled), _release_stream releases the lease.
-    world.index.remove(PEER, "turn-leased", nonce)
-    assert worker._release_stream(orch_record, evidence_lost=False) is True  # allow-hardcoded-epic: synthetic fixture stream
-    assert len(released_calls) == 1 and released_calls[0]["stream"] == "epic:42"  # allow-hardcoded-epic: synthetic fixture stream
-    done_rec = store.read("turn-leased", nonce)
-    assert done_rec["turn_lease_disposition"] == "released"
 
 

@@ -820,6 +820,12 @@ class AdmissionDecision:
         if self.thresholds is None or self.probe is None or self.mode not in WRITE_CAPABLE_MODES:
             parts = [f"mode {self.mode}: live workers {len(self.live_worker_ids)} of every mode"]
             if self.probe is not None and self.thresholds is not None:
+                mem = self.probe.mem_available_gib
+                parts.append(
+                    f"MemAvailable {mem:.1f} GiB (floor {self.thresholds.min_mem_available_gib:g} GiB)"
+                    if mem is not None
+                    else "MemAvailable unknown"
+                )
                 load = self.probe.load_per_cpu
                 parts.append(
                     f"load {load:.2f} per CPU (limit {self.thresholds.max_load_per_cpu:g})"
@@ -975,9 +981,7 @@ class AdmissionDecision:
             "orchestrator_cap_refused": self.orchestrator_cap_refused,
             "release_pause_refused": self.release_pause_refused,
             "mem_available_gib": round(mem, 2) if mem is not None else None,
-            "min_mem_available_gib": (
-                limits.min_mem_available_gib if limits and self.mode in WRITE_CAPABLE_MODES else None
-            ),
+            "min_mem_available_gib": limits.min_mem_available_gib if limits and probe is not None else None,
             "load1": probe.load1 if probe else None,
             "cpu_count": probe.cpu_count if probe else None,
             "load_per_cpu": round(load, 3) if load is not None else None,
@@ -4356,7 +4360,7 @@ def scan_task_records(
 
 
 def _read_only_load(limits: Thresholds) -> tuple[HostProbe, LoadDefer | None, str]:
-    """Use the write load limit without imposing the write memory floor on readers."""
+    """Check the host load limit for local non-write starts."""
     probe = probe_host()
     load = probe.load_per_cpu
     if load is None or not math.isfinite(load) or load < 0 or (probe.cpu_count or 0) <= 0:
@@ -4375,15 +4379,22 @@ def _read_only_load(limits: Thresholds) -> tuple[HostProbe, LoadDefer | None, st
     )
 
 
-def host_failures(probe: HostProbe, limits: Thresholds) -> list[str]:
-    """The memory-floor and load-limit failures for ``probe``; an unknown value never fails."""
-    failures: list[str] = []
+def _memory_floor_failure(probe: HostProbe, limits: Thresholds) -> str | None:
+    """Refusal text when ``MemAvailable`` is below the fixed floor; ``None`` when above or unknown."""
     mem = probe.mem_available_gib
     if mem is not None and mem < limits.min_mem_available_gib:
-        failures.append(
+        return (
             f"MemAvailable {mem:.1f} GiB is below the floor of {limits.min_mem_available_gib:g} GiB "
             f"({ENV_MIN_MEM_AVAILABLE_GIB}={limits.min_mem_available_gib:g})"
         )
+    return None
+
+
+def host_failures(probe: HostProbe, limits: Thresholds) -> list[str]:
+    """The memory-floor and load-limit failures for ``probe``; an unknown value never fails."""
+    failures: list[str] = []
+    if (mem_failure := _memory_floor_failure(probe, limits)) is not None:
+        failures.append(mem_failure)
     load = probe.load_per_cpu
     if load is not None and load > limits.max_load_per_cpu:
         failures.append(
@@ -5089,6 +5100,8 @@ def evaluate(
         probe, load_defer, load_failure = _read_only_load(limits)
         if load_defer is not None:
             failures.append(load_failure)
+        if (mem_failure := _memory_floor_failure(probe, limits)) is not None:
+            failures.append(mem_failure)
         memory_psi = probe_memory_pressure()
         memory_pressure_reason, memory_pressure_failure = check_memory_pressure(memory_psi, limits)
         memory_pressure_refused = memory_pressure_failure is not None

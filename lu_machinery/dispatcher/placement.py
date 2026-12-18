@@ -64,8 +64,6 @@ SOURCES_BLOB = "sources-capture"
 DELIVERY_BLOB = "final-delivery"
 # A placed write run's deliverable: a Git bundle of the commits it made on its start head, which main lands.
 COMMITS_BLOB = "commits"
-# A placed orchestrator turn's checkout proof: clean working tree still at its start commit (writes nothing).
-ORCHESTRATOR_TREE_BLOB = "orchestrator-tree"
 _JSON_MAX_DEPTH = 64
 _RECORD_TEXT_MAX = 1024  # at most this much of a remote refusal's text enters the record's error
 SETTINGS_ENV = "LU_PLACEMENT_SETTINGS"
@@ -79,13 +77,7 @@ PLACED_WRITE_AGENTS = frozenset({"agy", "claude", "codex"})
 PLACED_MODES = ("read-only", "workspace-write")
 _SOURCES_OPTIONS = frozenset({"language_lane", "research_task_family", "research_track"})
 _SHORT_OPTIONS = frozenset({"rules", "rules_sha256", "research_role"})
-_ORCHESTRATOR_OPTIONS = frozenset({"orchestrator_stream", "orchestrator_run_nonce"})
-_ORCHESTRATOR_STREAM = re.compile(r"epic:[0-9]+")
-_ORCHESTRATOR_FORBIDDEN_OPTIONS = frozenset({
-    "pr", "require_review_verdict", "review_profile", "review_mode", "review_author_model", "risk",
-    "rules", "rules_sha256",
-})
-PLACED_OPTIONS = _SOURCES_OPTIONS | _SHORT_OPTIONS | _ORCHESTRATOR_OPTIONS | frozenset({
+PLACED_OPTIONS = _SOURCES_OPTIONS | _SHORT_OPTIONS | frozenset({
     "start_page", "start_page_sha256", "start_time", "start_project", "start_sender", "start_head",
     "data_class", "max_budget_usd", "max_tokens", "pr", "require_review_verdict", "review_profile",
     "review_mode", "review_author_model", "risk", "placement_github_networks"})
@@ -536,8 +528,8 @@ class PlacementConfiguration:
         for name, values in row["classes"].items():
             reserve = _fields(values, "memory_bytes cpu")
             agent, _, mode = name.partition(":")
-            if (not re.fullmatch(r"[a-z][a-z0-9_-]*:(?:read-only|workspace-write|orchestrator)", name)
-                    or (mode in {"workspace-write", "orchestrator"} and agent not in PLACED_WRITE_AGENTS)
+            if (not re.fullmatch(r"[a-z][a-z0-9_-]*:(?:read-only|workspace-write)", name)
+                    or (mode == "workspace-write" and agent not in PLACED_WRITE_AGENTS)
                     or not _number(reserve["memory_bytes"], minimum=1, integer=True)
                     or not _number(reserve["cpu"], minimum=0) or reserve["cpu"] <= 0):
                 raise PlacementError("placement_settings_invalid", "invalid worker class reserve")
@@ -1031,12 +1023,6 @@ def pack_launch(spec, record: Mapping[str, Any], staged: dict[str, bytes], budge
         options["placement_github_networks"] = " ".join(map(str, write_boundary.github_networks()))
     except write_boundary.Refused:
         raise PlacementError("placement_github_networks_unavailable") from None
-    orchestrator = record.get("orchestrator")
-    if orchestrator is not None:
-        request["orchestrator"] = orchestrator
-    else:
-        for key in _ORCHESTRATOR_OPTIONS:
-            options.pop(key, None)
     request.update(version=1, recipient=target[0] if target else None, options=options)
     blobs = {"prompt": spec.prompt_file.read_bytes()}
     if spec.agent == "agy":
@@ -1111,7 +1097,7 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
     required = {"version", "task_id", "run_nonce", "mode", "agent", "model", "effort", "provider", "claude_account",
                 "codex_account", "recipient", "options", "hard_timeout", "silence_timeout", "initial_response_timeout"}
     extra = set(blobs) - {"spec", "prompt", "output-schema"}
-    required.update(request.keys() & {"owned_paths", "staged_inputs", "orchestrator"})
+    required.update(request.keys() & {"owned_paths", "staged_inputs"})
     _owned_paths(request)
     _validate_staged(request, blobs, extra)
     if request.get("agent") == "agy":
@@ -1146,18 +1132,6 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
         raise PlacementError("placement_request_invalid")
     if request["recipient"] is not None and (not _ID.fullmatch(request["recipient"]) or request["recipient"] == task_id):
         raise PlacementError("placement_request_invalid", "invalid recipient")
-    if "orchestrator" in request:
-        orch = request["orchestrator"]
-        if (request["mode"] != "workspace-write" or request["agent"] not in PLACED_WRITE_AGENTS
-                or not isinstance(orch, dict) or set(orch) != {"stream"}
-                or not isinstance(orch["stream"], str) or not _ORCHESTRATOR_STREAM.fullmatch(orch["stream"])
-                or "owned_paths" in request
-                or request["options"].get("orchestrator_stream") != orch["stream"]
-                or request["options"].get("orchestrator_run_nonce") != nonce
-                or _ORCHESTRATOR_FORBIDDEN_OPTIONS.intersection(request["options"])):
-            raise PlacementError("placement_request_invalid", "invalid orchestrator request")
-    elif _ORCHESTRATOR_OPTIONS.intersection(request["options"]):
-        raise PlacementError("placement_request_invalid", "orchestrator options require orchestrator record")
     if (request["options"].get("data_class", "").startswith("private-")
             or request["provider"] == write_boundary.SAVANT_PROVIDER):
         raise PlacementError("placement_request_invalid", "provider input needs local handling")
@@ -1831,7 +1805,7 @@ class PlacementRun:
             raise PlacementError("placement_import_io", type(exc).__name__) from exc
 
     def imported_output(self, n: int, name: str) -> bytes | None:
-        if name not in (*PARSER_INPUTS, COMMITS_BLOB, ORCHESTRATOR_TREE_BLOB, SOURCES_BLOB):
+        if name not in (*PARSER_INPUTS, COMMITS_BLOB, SOURCES_BLOB):
             raise ValueError(f"not a provider output: {name}")
         launch = self.read()["launches"][str(n)]
         if launch["state"] != "imported":
@@ -1874,7 +1848,7 @@ class PlacementRun:
                 raise PlacementImportRefused("seal_invalid", repr(name))
             if name in (*PARSER_INPUTS, SOURCES_BLOB) and entry["size"] > self.settings.parser_input_bytes:
                 raise PlacementImportRefused("parser_input_too_large", name)
-            if name in (RECEIPT_BLOB, DELIVERY_BLOB, ORCHESTRATOR_TREE_BLOB) and entry["size"] > self.settings.control_doc_bytes:
+            if name in (RECEIPT_BLOB, DELIVERY_BLOB) and entry["size"] > self.settings.control_doc_bytes:
                 raise PlacementImportRefused("control_doc_too_large", name)
             total += entry["size"]
         # Main's own budget, checked before the first blob byte is written.
@@ -1902,7 +1876,7 @@ class PlacementRun:
                 state="imported", exit_status=exit_status, boundary=boundary, memory=memory,
                 files={name: {"size": entry["size"], "sha256": entry["sha256"]}
                        for name, entry in files.items()
-                       if name in (*PARSER_INPUTS, DELIVERY_BLOB, COMMITS_BLOB, ORCHESTRATOR_TREE_BLOB, SOURCES_BLOB)})
+                       if name in (*PARSER_INPUTS, DELIVERY_BLOB, COMMITS_BLOB, SOURCES_BLOB)})
         return exit_status
 
     def _verify_receipt(self, record: Mapping[str, Any], launch: Mapping[str, Any], staged: Path) -> object:

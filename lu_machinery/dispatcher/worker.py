@@ -1314,12 +1314,6 @@ def _release_stream(record: dict, *, evidence_lost: bool) -> bool:
     try:
         if published.get("launch_mode") != "scope":
             withheld = "launch_mode_not_scope"
-        elif (placed_server := _placed_server(published)) is not None and (
-            placement.ChargeIndex(placement.state_directory(store.tasks_dir())).lookup(
-                placed_server, published["task_id"], published["run_nonce"],
-            ) is not None
-        ):
-            withheld = "placed_charge_open"
         elif (services := dispatch_isolation.listed_task_services(published)) != []:
             withheld = ("task_services_unreadable" if services is None
                         else f"task_services_present: {', '.join(services)}")
@@ -3193,47 +3187,10 @@ def _placed_write_start(worktree: Path, *, requires_sources: bool = False) -> st
 
 
 def _finish_placed_write(record: dict, worktree: Path, start: str, run_dir: Path) -> None:
-    """After the provider's process group has ended (``communicate``, ``_end_lingering``): seal its commits
-    (or clean checkout proof for a placed orchestrator turn) for main and remove its scratch."""
-    if "orchestrator" in record:
-        _write_placed_orchestrator_tree(worktree, start, run_dir / placement.ORCHESTRATOR_TREE_BLOB)
-    else:
-        _bundle_placed_commits(worktree, start, run_dir / placement.COMMITS_BLOB)
+    """After the provider's process group has ended (``communicate``, ``_end_lingering``): seal its commits for main
+    and remove its scratch."""
+    _bundle_placed_commits(worktree, start, run_dir / placement.COMMITS_BLOB)
     scratch.settle(record, lambda: True)
-
-
-def _write_placed_orchestrator_tree(worktree: Path, start: str, destination: Path) -> None:
-    """Record whether a placed orchestrator turn left its peer checkout clean and still at ``start``."""
-    try:
-        dirty = bool(git._verification_git(worktree, "status", "--porcelain", "--untracked-files=all"))
-        head = git._verification_git(worktree, "rev-parse", "--verify", "HEAD^{commit}")
-        payload: dict[str, object] = {"start": start, "head": head, "dirty": dirty}
-    except (OSError, ValueError, subprocess.SubprocessError):
-        payload = {"start": start, "head": None, "dirty": True}
-    try:
-        destination.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
-    except OSError as exc:
-        destination.unlink(missing_ok=True)
-        print(f"placement: orchestrator_tree_write_failed: {type(exc).__name__}", file=sys.stderr)
-
-
-def _placed_orchestrator_tree_clean(blob: bytes | None, record: Mapping[str, object]) -> bool:
-    """True only when the sealed peer checkout proof confirms zero edits and ``HEAD == start``."""
-    if blob is None:
-        return False
-    expected_start = record.get("worktree_start_sha", record.get("worktree_base_sha"))
-    if not isinstance(expected_start, str) or not expected_start:
-        return False
-    try:
-        doc = json_depth.loads(blob.decode("utf-8"), max_depth=4)
-    except (UnicodeDecodeError, ValueError, RecursionError):
-        return False
-    return (
-        isinstance(doc, dict)
-        and doc.get("dirty") is False
-        and doc.get("start") == expected_start
-        and doc.get("head") == expected_start
-    )
 
 
 def _bundle_placed_commits(worktree: Path, start: str, bundle: Path) -> None:
@@ -3551,16 +3508,6 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
         run.fail(refusal)
         return
     if spec.mode == "workspace-write":
-        if "orchestrator" in record:
-            if not _placed_orchestrator_tree_clean(run.imported_output(n, placement.ORCHESTRATOR_TREE_BLOB), record):
-                run.abandon(
-                    "no_deliverable",
-                    "orchestrator_product_write: the placed turn's peer worktree left its start commit, "
-                    "has changes, or its state is unknown",
-                )
-                return
-            run.commit(spec.final_file, response=text.encode())
-            return
         if run.imported_output(n, placement.COMMITS_BLOB) is None:
             run.abandon("no_deliverable", "placement_commits_missing")
             return
