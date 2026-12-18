@@ -1278,9 +1278,18 @@ def test_launcher_rejects_non_numeric_authority_and_live_out_of_range_slot(pool,
         test_slots.prepare_launcher_pool(os.environ)
 
 
-def test_managed_runner_cannot_write_capacity_through_either_pool_path(tmp_path, pool, monkeypatch):
+@pytest.mark.parametrize("matching", [True, False])
+def test_managed_runner_cannot_write_capacity_through_either_pool_path(tmp_path, pool, monkeypatch, matching):
     """An ordinary isolated test can claim extra slots but cannot change the governor's capacity."""
     _capacity_fixture(tmp_path, monkeypatch, ceiling=6)
+    original = (pool / test_slots.MEMORY_FILE).read_bytes()
+    if not matching:
+        # A different host generation, with otherwise sufficient counters.
+        import shutil
+
+        other = shutil.copytree(tmp_path / "slice", tmp_path / "different-slice")
+        monkeypatch.setenv("LU_SLICE_CGROUP", str(other))
+    count = "4" if matching else "2"
     binding = tmp_path / "etc-machinery" / "host.v1.json"
     binding.parent.mkdir()
     binding.write_text("{}")
@@ -1293,13 +1302,18 @@ projected = slots.pool_dir() / slots.MEMORY_FILE
 assert os.statvfs(projected).f_flag & os.ST_RDONLY
 original = Path(sys.argv[1]) / slots.MEMORY_FILE
 assert not original.exists() or os.statvfs(original).f_flag & os.ST_RDONLY
-assert slots.inherited_hold() == 4 and slots.status()['slots_in_use'] == 4
+count = int(sys.argv[2])
+assert slots.inherited_hold() == slots.status()['slots_in_use'] == count
+assert bool(projected.read_bytes()) == (count == 4)
+if count == 2:
+    assert not slots.memory_available(slots.pool_dir(), os.environ, 8, 1)
 """
     result = subprocess.run(
-        _synthetic_binding_runner(binding, "--slots", "4", "--", sys.executable, "-c", child, str(pool)),
+        _synthetic_binding_runner(binding, "--slots", count, "--", sys.executable, "-c", child, str(pool), count),
         cwd=REPO_ROOT, env=_child_env(LU_TEST_SLOTS_WAIT_S="0"), capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 0, result.stderr
+    assert (pool / test_slots.MEMORY_FILE).read_bytes() == original
 
 
 def test_idle_governor_refreshes_live_capacity_without_an_unrelated_launch(tmp_path, pool, monkeypatch):

@@ -60,8 +60,9 @@ whole pool less measured bursts, capped by the reserve warm writers gave up.
 Only positive slot peaks enter that price. A new governor permits at most two
 resident slots, even if an earlier numeric debit remains. Older governors
 can still take the entire pool. Local admission and settlement invalidate
-obsolete debits in place. Standalone pools without the slice or a reservation
-file retain their CPU-only behavior.
+obsolete debits in place. A dispatcher that conflicts with the host approval
+must leave a published debit untouched and refuse the launch. Standalone pools
+without the slice or a reservation file retain their CPU-only behavior.
 
 After activation on the shared memory slice the first two slots are already reserved. A larger
 request or another concurrent test may need more memory, even with CPUs free.
@@ -106,7 +107,7 @@ The pre-tag canary hold permits old callers to keep running.
    independently, including processes that have yet to request a slot.
    Inventory dispatch and settlement, direct-by-path governors, pytest plugins,
    review boundaries and account launchers. All must resolve the approved
-   installed tree, one pool, one slice and the same count. Record the release
+   accounting code, one pool, one slice and the same count. Record the release
    identity and the inventory privately. Stop on any unknown or mixed caller.
 2. From the installed dispatcher in its normal host context, enter
    `with host_admission.test_slot_transition() as challenge`. This holds
@@ -121,10 +122,13 @@ The pre-tag canary hold permits old callers to keep running.
    keep starts fenced and repeat with a fresh challenge.
 
 The opaque numeric boot field binds this approval to the boot, admission and pool locks, slice, debit inode,
-size and installed code identities. The twelve numeric fields and read-only
-projection stay unchanged. A reader without the matching live proof cannot
-grow. Replacing the proof, rebooting or switching runtime requires a new
-transition. Never copy approval across installations.
+size and SHA-256 digests of the four accounting modules. Byte-identical copies
+in other environments on this host share the approval. The twelve numeric
+fields and read-only projection stay unchanged for approved callers. A
+different checkout running `test_slots run` in isolation sees an empty
+read-only file and can still use the two resident slots. Replacing the proof,
+rebooting or changing the accounting code requires a new transition. Never
+copy approval across hosts.
 
 Before reopening, verify a local admission refreshes the numeric file, both
 sandbox views pin it read-only and use the host lock inodes, a normal two-slot

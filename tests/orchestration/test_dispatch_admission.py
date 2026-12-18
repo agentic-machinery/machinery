@@ -4469,9 +4469,16 @@ def test_untrusted_rollout_cannot_discount_or_refresh_over_a_surviving_holder(tm
             slot_pool.prepare_launcher_pool(os.environ)
         assert adm.probe_test_slots().locked is None
         original = debit.read_bytes()
+        foreign = defect in {"old-boot", "other-runtime", "other-slice", "wrong-pool-size"}
         for mode in ("read-only", "workspace-write"):
             decision = host_admission.evaluate(mode, sweep=False, thresholds=_LIMITS, agent="codex", disk_guard=False)
             assert decision.admitted and decision.slot_charge == 0
+            if foreign:
+                with (pytest.raises(host_admission.Refused, match="transition changed"),
+                      host_admission.reserve("new", mode, decision, agent="codex", disk_guard=lambda: False)):
+                    pytest.fail("foreign dispatcher touched a live pool")
+                assert debit.read_bytes() == original
+                continue
             with host_admission.reserve("new", mode, decision, agent="codex", disk_guard=lambda: False):
                 assert debit.read_bytes() == b""
                 debit.write_bytes(original)
@@ -4479,8 +4486,12 @@ def test_untrusted_rollout_cannot_discount_or_refresh_over_a_surviving_holder(tm
             debit.write_bytes(original)
         _record(tasks, "settled", status="done")
         host_admission.refresh_after_settlement("settled", "nonce-settled", thresholds=_LIMITS)
-        assert debit.read_bytes() == b""
+        assert debit.read_bytes() == (original if foreign else b"")
         assert len(slot_pool.locked_slots(pool, 8)) == 3
+        if foreign:
+            with pytest.raises(slot_pool.SlotError, match="pool_unavailable"):
+                slot_pool.prepare_launcher_pool(os.environ)
+            return
         entries, _ = slot_pool.prepare_launcher_pool(os.environ)
         assert debit in entries and proof not in entries
 
@@ -4550,7 +4561,33 @@ def test_transition_requires_quiescence_authority_and_first_publication_under_bo
         assert adm.probe_test_slots().locked == 8
 
 
-def test_redirected_admission_lock_cannot_replace_the_host_debit(tmp_path, probe, slot_pool, monkeypatch):
+def test_identical_governors_share_approval_but_changed_code_cannot_grow(tmp_path, probe, slot_pool, monkeypatch):
+    """A second wheel or checkout must not strand the FIFO head just because its inodes differ."""
+    import runpy
+    import shutil
+
+    directory = _fake_pool(tmp_path / "slice", current=_GIB, file_cache=0, high=64 * _GIB)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(directory))
+    monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
+    proof = _activate_slots(tmp_path, monkeypatch)
+    root = Path(slot_pool.__file__).resolve().parents[1]
+    copy = tmp_path / "second"
+    for relative in ("common/admission_memory.py", "common/test_slots.py", "common/json_depth.py",
+                     "dispatcher/host_admission.py", "orchestration/dispatch_admission.py"):
+        (copy / relative).parent.mkdir(exist_ok=True, parents=True)
+        shutil.copyfile(root / relative, copy / relative)
+    reader = runpy.run_path(str(copy / "common/test_slots.py"))
+    reader["_memory"]["generation"].__globals__["DRAIN_PROOF"] = proof
+    assert slot_pool.pool_dir() / slot_pool.MEMORY_FILE in reader["prepare_launcher_pool"](os.environ)[0]
+    with reader["acquire"](3, kind="pytest", wait_s=0):
+        assert adm.probe_test_slots().locked == 3
+    (copy / "dispatcher/host_admission.py").write_text("# other version")
+    with pytest.raises(reader["SlotError"], match="wait_timeout"):
+        reader["acquire"](3, kind="pytest", wait_s=0)
+
+
+@pytest.mark.parametrize("redirect", ["store", "count", "both"])
+def test_redirected_admission_lock_cannot_replace_the_host_debit(tmp_path, probe, slot_pool, monkeypatch, redirect):
     """Worker environment pointing to an empty task store must not erase the real workers' reserves."""
     from lu_machinery.common import admission_memory
     from lu_machinery.dispatcher import store
@@ -4561,7 +4598,9 @@ def test_redirected_admission_lock_cannot_replace_the_host_debit(tmp_path, probe
     _activate_slots(tmp_path, monkeypatch)
     path = slot_pool.pool_dir() / admission_memory.NAME
     original = path.read_bytes()
-    other = tmp_path / "other-tasks"
+    other = tmp_path / ("tasks" if redirect == "count" else "other-tasks")
+    if redirect != "store":
+        monkeypatch.setenv(slot_pool.COUNT_ENV, "7")
     monkeypatch.setattr(host_admission, "tasks_dir", lambda: other)
     monkeypatch.setattr(store, "tasks_dir", lambda: other)
     decision = host_admission.evaluate("read-only", sweep=False, thresholds=_LIMITS, agent="codex", disk_guard=False)
@@ -4569,3 +4608,11 @@ def test_redirected_admission_lock_cannot_replace_the_host_debit(tmp_path, probe
           host_admission.reserve("other", "read-only", decision, agent="codex", disk_guard=lambda: False)):
         pytest.fail("wrong admission lock")
     assert path.read_bytes() == original and not (other / "other.json").exists()
+    host_admission.refresh_after_settlement("other", "unused", unused=True, thresholds=_LIMITS)
+    assert path.read_bytes() == original
+    from lu_machinery.orchestration import release_pause
+
+    _record(other, "settled", status="done")
+    monkeypatch.setattr(release_pause, "inspect_active_pauses", lambda root: [{"pause_id": "release"}])
+    host_admission.refresh_after_settlement("settled", "nonce-settled", thresholds=_LIMITS)
+    assert path.read_bytes() == original

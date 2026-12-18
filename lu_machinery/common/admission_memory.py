@@ -110,16 +110,15 @@ def _boot() -> int:
 
 
 def drain_challenge(pool: Path, directory: Path, size: int) -> bytes:
-    """Bind the operator's attestation to one installed tree and one kernel generation."""
+    """Bind to the exact accounting code, including byte-identical copies, and one host generation."""
     root = Path(__file__).resolve().parents[1]
     digest = hashlib.sha256(f"test-slots.v1 {_boot()} {size}".encode("ascii"))
-    for path in (root, pool / "pool.lock", directory):
+    for path in (pool / "pool.lock", directory):
         info = path.stat()
         digest.update(f" {info.st_dev}:{info.st_ino}".encode("ascii"))
     for relative in ("common/admission_memory.py", "common/test_slots.py",
                      "dispatcher/host_admission.py", "orchestration/dispatch_admission.py"):
-        info = (root / relative).stat()
-        digest.update(f" {info.st_dev}:{info.st_ino}:{info.st_ctime_ns}".encode("ascii"))
+        digest.update(hashlib.sha256((root / relative).read_bytes()).digest())
     return digest.hexdigest().encode("ascii")
 
 
@@ -149,11 +148,21 @@ def generation(pool: Path, directory: Path, size: int, *, expected: bytes | None
         finally:
             os.close(fd)
         if (not re.fullmatch(rb"[0-9a-f]{64} [0-9a-f]{64} [0-9a-f]{32}\n", data)
-                or (expected is not None and data != expected)
-                or (admission_lock is not None and data.split()[1] != admission_id(admission_lock))
-                or data[:64] != drain_challenge(pool, directory, size)):
+                or (expected is not None and data != expected)):
             return None
     except (OSError, ValueError):
+        return None
+    try:
+        matches = data[:64] == drain_challenge(pool, directory, size)
+    except (OSError, ValueError):
+        matches = False
+    if admission_lock is not None and (not matches or data.split()[1] != admission_id(admission_lock)):
+        # A foreign dispatcher cannot distinguish its own stale view from a live
+        # debit for another store, count, runtime or slice. Never withdraw it.
+        if published(pool):
+            raise RuntimeError("test slot transition changed during admission")
+        return None
+    if not matches:
         return None
     # Restoring either file from a previous rollout must not resurrect its debit.
     # A missing established debit is a read error, not a legacy pool.
