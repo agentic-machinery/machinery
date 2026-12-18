@@ -41,7 +41,8 @@ class RecallError(ValueError):
 
 def candidate() -> bool:
     return bool(
-        os.getenv("SESSION_EPIC") and os.getenv("SESSION_STREAM_HARNESS") == "claude-code"
+        (os.getenv("SESSION_EPIC") or os.getenv("SESSION_SEAT") == "cto")
+        and os.getenv("SESSION_STREAM_HARNESS") == "claude-code"
         and not any(os.getenv(key) for key in _EXCLUDED)
     )
 
@@ -88,14 +89,20 @@ def _seat(payload: dict | None) -> Seat:
         or not Path(payload["cwd"]).is_absolute() or not Path(payload["cwd"]).resolve().is_relative_to(root)
     ):
         raise RecallError("foreign_event")
-    models = {
-        model.removesuffix("[1m]") for model in (
-            os.environ["LEARN_UKRAINIAN_REQUESTED_MODEL_ID"], record.get("observed_model_id"),
-            payload.get("model") if payload else None,
-        ) if model
-    }
-    if len(models) != 1 or models.pop() not in {"claude-opus-5-5", "claude-sonnet-5-5"}:
+    # Native startup and resume can omit model. Compact must independently
+    # attest it, and every supplied observation must match the launch.
+    requested = os.environ.get("LEARN_UKRAINIAN_REQUESTED_MODEL_ID", "").removesuffix("[1m]")
+    if requested not in {"claude-opus-5-5", "claude-sonnet-5-5"}:
         raise RecallError("unverified_model")
+    observed = record.get("observed_model_id", requested)
+    if not isinstance(observed, str) or observed.removesuffix("[1m]") != requested:
+        raise RecallError("unverified_model")
+    if payload is not None and (payload["source"] == "compact" or "model" in payload):
+        model = payload.get("model")
+        if isinstance(model, dict):
+            model = model.get("id")
+        if not isinstance(model, str) or model.removesuffix("[1m]") != requested:
+            raise RecallError("unverified_model")
     lease = lease_from_environment()
     if (lease.holder.agent != "claude" or lease.holder.harness != "claude-code"
             or stream_lane(lease.stream_id) != epic):
@@ -109,7 +116,7 @@ def _seat(payload: dict | None) -> Seat:
         shared_hydration._collect_stream_evidence(lease.stream_id, deadline=time.monotonic() + 2)
     except LookupError as exc:
         raise RecallError("inactive_generation") from exc
-    binding = lease_digest(lease)
+    binding = _digest(lease_digest(lease), requested)
     return Seat(sid, "cto" if cto else epic, lease.generation, binding, transcript, record)
 
 
@@ -118,9 +125,12 @@ def _read(fd: int, sid: str) -> dict:
     if entry is None:
         return {}
     raw, mode = entry
-    wrapper = json_depth.loads(raw, max_depth=8)
-    state = wrapper["state"]
-    if mode != 0o600 or not isinstance(state, dict) or wrapper["sha256"] != _digest(sid, state):
+    try:
+        wrapper = json_depth.loads(raw, max_depth=8)
+    except ValueError as exc:
+        raise RecallError("corrupt_recall") from exc
+    state = wrapper.get("state") if isinstance(wrapper, dict) else None
+    if mode != 0o600 or not isinstance(state, dict) or wrapper.get("sha256") != _digest(sid, state):
         raise RecallError("corrupt_recall")
     return state
 
@@ -221,12 +231,18 @@ def _measurement(seat: Seat, state: dict) -> int | str:
             if b'"compact_boundary"' not in line:
                 continue
             row = json_depth.loads(line, max_depth=64)
-            if row.get("type") != "system" or row.get("subtype") != "compact_boundary":
+            if not isinstance(row, dict) or row.get("type") != "system" or row.get("subtype") != "compact_boundary":
                 continue
             if row.get("sessionId") != seat.session or row.get("isSidechain"):
                 raise RecallError("foreign_boundary")
-            key = str(uuid.UUID(row["uuid"]))
-            tokens = row["compactMetadata"].get("preTokens")
+            if not isinstance(row.get("uuid"), str):
+                raise RecallError("invalid_boundary")
+            try:
+                key = str(uuid.UUID(row["uuid"]))
+            except ValueError as exc:
+                raise RecallError("invalid_boundary") from exc
+            metadata = row.get("compactMetadata")
+            tokens = metadata.get("preTokens") if isinstance(metadata, dict) else None
             if seen and seen != {key: tokens}:
                 raise RecallError("ambiguous_boundary")
             seen[key] = tokens

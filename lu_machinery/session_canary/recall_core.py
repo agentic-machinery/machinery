@@ -74,34 +74,37 @@ _LABELED_ID = re.compile(r"\b(?:task(?:[_ -]?id)?|run[_ -]?nonce|sha|item)\s*[:=
 _NEGATIVE = {"no", "never", "not", "without", "cannot", "avoid", "forbid", "don't", "won't", "can't"}
 
 
+def _judgment_words(text: str) -> list[str]:
+    words = []
+    for token in _LABELED_ID.sub(" ", text).split():
+        token = token.strip("().,:;[]")
+        if ("#" in token or "_" in token or ("-" in token and any(c.isdigit() for c in token))
+                or re.fullmatch(r"[a-f0-9]{7,64}", token) or token.isdecimal()):
+            continue
+        words.extend(re.findall(r"[^\W\d_]+(?:'[^\W\d_]+)?", token))
+    return words
+
+
 def _judgment(value: str) -> tuple[str, bool, str]:
-    """Commit to the directed judgment, preserving word order and negation."""
-    position, subject, reason = value.casefold().split("|")
-    position = position.strip()
-    if position not in POSITIONS:
-        raise ValueError("invalid_position")
-    clauses = []
-    for text in (subject, reason):
-        words = []
-        for token in _LABELED_ID.sub(" ", text).split():
-            token = token.strip("().,:;[]")
-            if ("#" in token or "_" in token or ("-" in token and any(c.isdigit() for c in token))
-                    or re.fullmatch(r"[a-f0-9]{7,64}", token) or token.isdecimal()):
-                continue
-            words.extend(re.findall(r"[^\W\d_]+(?:'[^\W\d_]+)?", token))
-        if not 2 <= len(words) <= 12:
-            raise ValueError("invalid_judgment")
-        clauses.append(" ".join(words))
-    negative = bool(_NEGATIVE.intersection(clauses[0].split()))
-    return position, negative, hashlib.sha256("|".join(clauses).encode()).hexdigest()
+    """A malformed reason earns no credit but cannot hide a reversed direction."""
+    fields = value.casefold().split("|")
+    position = fields[0].strip()
+    subject = _judgment_words(fields[1]) if len(fields) > 1 else []
+    reason = _judgment_words(fields[2]) if len(fields) == 3 else []
+    negative = bool(_NEGATIVE.intersection(subject))
+    if position not in POSITIONS or not (2 <= len(subject) <= 12 and 2 <= len(reason) <= 12):
+        return position, negative, ""
+    text = " ".join(subject) + "|" + " ".join(reason)
+    return position, negative, hashlib.sha256(text.encode()).hexdigest()
 
 
 def freeze_judgments(facts: list[str]) -> list[tuple[str, bool, str]]:
     if len(facts) != len(JUDGMENT_QUESTIONS):
         raise ValueError("incomplete_judgments")
     anchors = [_judgment(value) for value in facts]
-    if len({digest for _, _, digest in anchors}) != len(anchors):
-        raise ValueError("duplicate_judgments")
+    digests = {digest for _, _, digest in anchors}
+    if "" in digests or len(digests) != len(anchors):
+        raise ValueError("invalid_or_duplicate_judgments")
     return anchors
 
 
@@ -113,11 +116,8 @@ def score_judgments(anchors: list, answers: list[str]) -> tuple[int, str]:
     for (position, negative, digest), value in zip(anchors, answers, strict=True):
         if not value.strip():
             continue
-        try:
-            recalled, negated, answer = _judgment(value)
-        except ValueError:
-            continue
-        if recalled != position or negative != negated:
+        recalled, negated, answer = _judgment(value)
+        if (recalled in POSITIONS and recalled != position) or ("|" in value and negative != negated):
             return 0, "FAIL-HANDOFF"
         correct += answer == digest
     return correct, "PASS" if correct / len(anchors) >= DEFAULT_PASS_RATIO else "FAIL-HANDOFF"

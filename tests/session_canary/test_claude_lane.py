@@ -236,3 +236,39 @@ def test_model_change_between_compact_and_scoring_cannot_pass(launch, monkeypatc
     with pytest.raises(lane.RecallError, match="unverified_model"):
         lane._seat(None)
     assert lane.awaiting_score(launch.sid)
+
+
+def test_null_compact_metadata_leaves_an_unknown_measurement_without_losing_valid_recall(launch):
+    lane.mint(lane._seat(None), FACTS)
+    event = _issue(launch)
+    marker = {"type": "system", "subtype": "compact_boundary", "uuid": str(uuid.uuid4()),
+              "sessionId": launch.sid, "compactMetadata": None}
+    launch.transcript.write_text('["compact_boundary"]\n' + json.dumps(marker) + "\n")
+    assert lane.score(lane._seat(None), event, FACTS)[0] == 0
+    assert '"context_tokens": "unknown"' in launch.journal.read_text().splitlines()[-1]
+
+
+@pytest.mark.parametrize("raw", ["null", "[]", "{}", "{"])
+def test_invalid_private_wrapper_always_reports_corrupt_recall(launch, raw):
+    lane.mint(lane._seat(None), FACTS)
+    launch.state.write_text(raw)
+    with pytest.raises(lane.RecallError, match="corrupt_recall"):
+        lane.awaiting_score(launch.sid)
+
+
+def test_native_compact_requires_model_even_when_startup_omits_it(launch):
+    # The native startup and resume events can omit a model. Compact supplies it.
+    record = launch.state.with_suffix(".json")
+    data = json.loads(record.read_text())
+    del data["observed_model_id"]
+    record.write_text(json.dumps(data))
+    lane.mint(lane._seat(None), FACTS)
+    del launch.payload["model"]
+    with pytest.raises(lane.RecallError, match="unverified_model"):
+        _issue(launch)
+    for model in ("", None, {}, {"id": 5}, {"id": "claude-sonnet-5-5"}):
+        launch.payload["model"] = model
+        with pytest.raises(lane.RecallError, match="unverified_model"):
+            _issue(launch)
+    launch.payload["model"] = {"id": "claude-opus-5-5"}
+    assert lane.score(lane._seat(None), _issue(launch), FACTS)[0] == 0

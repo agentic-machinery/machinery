@@ -433,3 +433,12 @@ def test_judgment_recall_neither_requires_nor_rewards_durable_identifiers():
     assert gl.score_judgments(frozen, [*facts[:9], facts[-1].replace("pause", "do not pause")])[1] == "FAIL-HANDOFF"
     with pytest.raises(ValueError):
         gl.freeze_judgments([facts[0]] * 10)
+
+
+@pytest.mark.parametrize("reason", ["now", "C-1024", "very " * 13, ""])
+def test_contradiction_cannot_be_disguised_as_abstention_by_invalid_reason(reason):
+    facts = [f"hold | pause {topic} | protect existing clients"
+             for topic in ("launch", "deploy", "route", "freeze", "writes", "alert", "inputs", "reads", "work", "recovery")]
+    frozen = gl.freeze_judgments(facts)
+    for reversal in ("go | pause recovery", "hold | do not pause recovery"):
+        assert gl.score_judgments(frozen, [*facts[:9], f"{reversal} | {reason}"]) == (0, "FAIL-HANDOFF")
