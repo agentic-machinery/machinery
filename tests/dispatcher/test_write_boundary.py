@@ -273,6 +273,9 @@ def test_review_runs_named_pytest_with_a_real_shared_slot_and_task_local_interpr
     monkeypatch.setenv("PYTHONPATH", str(Path(write_boundary.__file__).parents[2]))
     with test_slots.acquire(1, kind="pytest", task_id="fixture"):
         inode = (pool / "slot-000.lock").stat()
+    authority = pool / test_slots.MEMORY_FILE
+    authority.touch(mode=0o600)
+    authority_inode = authority.stat()
     (worktree / "conftest.py").write_text(f"""
 from pathlib import Path
 from lu_machinery.common import test_slots
@@ -297,6 +300,9 @@ def test_host_slot():
         pass
     state = test_slots.status()
     assert [(h["task_id"], h["kind"], h["slots"]) for h in state["holders"]] == [("wb-test", "pytest", 1)]
+    authority = test_slots.pool_dir() / test_slots.MEMORY_FILE
+    assert os.statvfs(authority).f_flag & os.ST_RDONLY
+    assert (authority.stat().st_dev, authority.stat().st_ino) == ({authority_inode.st_dev}, {authority_inode.st_ino})
     lock = (test_slots.pool_dir() / "slot-000.lock").stat()
     assert (lock.st_dev, lock.st_ino) == ({inode.st_dev}, {inode.st_ino})
 """)

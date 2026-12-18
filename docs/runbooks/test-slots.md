@@ -53,6 +53,60 @@ Code: `lu_machinery/common/test_slots.py`. Status: `.venv/bin/python -m lu_machi
 - The governor never raises an existing `PYTEST_XDIST_AUTO_NUM_WORKERS`, such as a driver scope's
   memory cap. A value of `0` keeps `-n auto` serial.
 
+## Shared memory admission
+
+On the shared memory slice the first two slots are already reserved. A larger
+request or another concurrent test may need more memory, even with CPUs free.
+Only the FIFO head tries for it. It keeps its position until both resources fit,
+it cancels, or the existing wait limit expires. The managed pool accepts at most
+eight slots. Standalone pools without the slice or a reservation file retain
+their CPU-only behavior.
+
+Dispatch takes the admission lock and then `pool.lock` through publication of
+each local worker hold. Under both locks it updates the private `memory.v1`
+file **in place** before creating the hold. A crash between those writes can
+overcharge until refresh. A test takes only `pool.lock` through slot acquisition
+and holder publication. Each locked slot counts even before growth or after
+the issuing ticket disappears. The last descriptor releases the reservation.
+
+The file contains only numbers. It binds a monotonic sample to the boot generation, mutex and
+slice device and inode numbers, pool size, slot charge, total effective worker
+reserves including the incoming worker, memory ceiling and reader headroom.
+Sandbox launchers project that inode read-only. They never need the task store.
+For growth beyond the resident slots, the governor checks the live slice's
+non-cache use plus those full worker reserves, all resulting slots and reader
+headroom against both the live and published limits. It takes no attribution
+credit in a test process. Missing or malformed data, a different generation,
+an incompatible format, a future timestamp or a sample already over 60 seconds
+old at publication prevents growth. A valid worker debit persists across idle
+periods. The queue head reads current counters under the lock on every attempt.
+It can progress without another dispatch. Age alone never frees a live lock.
+
+After local terminal publication the supervisor leaves the task lock, takes
+the same admission and pool locks and checks the exact run before recomputing
+the remaining worker reserves. An unused prelaunch hold can refresh after
+its verified removal. Failed refreshes can leave a conservative overcharge
+until the next trusted publication. See [dispatcher accounting](admission-psi-shadow.md#calibrated-luslice-worker-memory-reserves-2121-2219).
+
+### Installed transition
+
+The coordinator and CTO own enablement. Keep admission paused through the
+runtime switch, drain old callers and surviving locks, and verify that dispatch,
+direct-by-path governors, pytest plugins, review boundaries and account launchers
+all use the upgraded code, one pool and the same slot count. Mixed peak history
+is readable, but an older governor cannot enforce the new growth check.
+Do not enable discounted admission while an old caller can still acquire slots.
+Roll back under the same drain. Do not remove live locks or replace a bound inode.
+
+Before reopening, verify a local admission refreshes the numeric file, both
+sandbox views pin it read-only and use the host lock inodes, a normal two-slot
+verification runs, and simultaneous extra claims and cold launches cannot
+overbook. Check an idle queue head can proceed after a worker settles without
+a new launch, a stale generation blocks growth, a surviving holder keeps
+its charge, and exhausted memory and CPU still refuse. Compare actual slot
+calibration, committed memory, queue waits and refusals with the pre-switch
+sample. A source build alone gives no installed evidence.
+
 ## Who uses it
 
 | Caller | How |

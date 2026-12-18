@@ -29,6 +29,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from lu_machinery.common.admission_memory import file_cache_bytes, pool_cgroup
+
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 POOL_SLICE = "lu.slice"
 # Same override name as scripts/ops/lu_slice_apply.sh.
@@ -108,11 +110,7 @@ class PoolCheck:
 def default_pool_cgroup(environ: Mapping[str, str] | None = None) -> Path:
     """This user's ``lu.slice`` cgroup directory, or ``$LU_SLICE_CGROUP``."""
     env = os.environ if environ is None else environ
-    override = env.get(ENV_LU_SLICE_CGROUP, "").strip()
-    if override:
-        return Path(override)
-    uid = os.getuid()
-    return CGROUP_ROOT / f"user.slice/user-{uid}.slice/user@{uid}.service" / POOL_SLICE
+    return pool_cgroup(env, root=CGROUP_ROOT)
 
 
 def cgroup_dir(control_group: str | None) -> Path | None:
@@ -120,25 +118,6 @@ def cgroup_dir(control_group: str | None) -> Path | None:
     if not control_group or not control_group.startswith("/") or ".." in control_group.split("/"):
         return None
     return CGROUP_ROOT / control_group.lstrip("/")
-
-
-def file_cache_bytes(directory: Path) -> int | None:
-    """``active_file + inactive_file`` from ``memory.stat``; ``None`` when unreadable."""
-    try:
-        text = (directory / "memory.stat").read_text(encoding="ascii", errors="replace")
-    except OSError:
-        return None
-    stats: dict[str, int] = {}
-    for line in text.splitlines():
-        fields = line.split()
-        if len(fields) == 2 and fields[0] in {"active_file", "inactive_file"}:
-            try:
-                stats[fields[0]] = int(fields[1])
-            except ValueError:
-                return None
-    if len(stats) != 2:
-        return None
-    return stats["active_file"] + stats["inactive_file"]
 
 
 def _read_limit(path: Path, slice_name: str) -> int | None | str:
@@ -169,12 +148,14 @@ def read_slice_memory(directory: Path) -> SliceMemory | str:
     name = directory.name or str(directory)
     try:
         raw = (directory / "memory.current").read_text(encoding="ascii").strip()
-    except OSError as exc:
-        return f"{name} memory.current unavailable: {exc.strerror or type(exc).__name__}"
+    except (OSError, UnicodeError) as exc:
+        return f"{name} memory.current unavailable: {type(exc).__name__}"
     try:
         current = int(raw)
     except ValueError:
         return f"{name} memory.current is not a number"
+    if current < 0:
+        return f"{name} memory.current is negative"
     cache = file_cache_bytes(directory)
     if cache is None:
         return f"{name} memory.stat has no active_file/inactive_file"

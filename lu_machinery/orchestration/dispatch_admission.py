@@ -47,9 +47,9 @@ memory pool (#2107), along with release and applicable meter holds.
   runs times the decay margin, once a class has 20 runs; #2311). Write-capable classes
   (``workspace-write``, ``danger``) decay only while the host test-slot pool
   attributes their test bursts: samples taken while they hold test slots stay
-  out of their recent peak, and the bursts they gave up are booked once, as
-  ``min(max(slots * per-slot reserve - burst already measured, 0), reserve given
-  up)``. Per-slot peaks use the same calibration, falling back to
+  out of their recent peak. On the shared host two slots are resident and
+  additional locked slots remain charged until the last holder exits. Only
+  verified holders can earn credit for growth. Per-slot peaks use the same calibration, falling back to
   :data:`ENV_TEST_SLOT_MEM_GIB` until enough runs have been sampled. Once a
   scoped worker of a known class has run at least :data:`ENV_WORKER_MEM_WARMUP_S`
   seconds since ``provider_started_at`` with readable non-cache cgroup memory,
@@ -163,7 +163,7 @@ from typing import Any
 if __package__ in (None, ""):  # run as a file: put the repository root on sys.path
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from lu_machinery import config, config_layer
-from lu_machinery.common import json_depth, test_slots, user_config
+from lu_machinery.common import admission_memory, json_depth, test_slots, user_config
 from lu_machinery.orchestration import admission_shadow, pool_headroom, product_policy, task_record_store, worktree_prep
 from lu_machinery.orchestration.dispatch_isolation import SLICE_UNIT, slice_usage_clause
 
@@ -273,6 +273,8 @@ POOL_HWM_LOCK_NAME = "dispatch-admission-hwm.lock"
 # Measured class reserves (#2311): each worker run's highest sampled non-cache memory, per reserve class and day,
 # written by the same sampler under the same lock. No .json suffix.
 CLASS_PEAKS_STATE_NAME = "dispatch-admission-class-peaks.state"
+# Older readers reject the entire class history on a zero test-slot peak.
+_SLOT_ZEROS = "dispatch-admission-slot-zeros.state"
 _TEST_SLOT_PEAK = "test-slot"  # Disjoint from every provider:mode matrix key.
 _CLASS_PEAKS_DAY_S = 86400
 _CLASS_PEAKS_DIGEST_RE = re.compile(r"[0-9a-f]{16}")
@@ -552,6 +554,11 @@ class SlotQueueProbe:
     queued: tuple[dict[str, Any], ...] = ()
     # Pool accounting (admission-reserve-fix): every holder's task id, or None when unknown.
     holder_task_ids: frozenset[str] | None = None
+    # None denotes an older or standalone pool without serialized memory claims.
+    locked: int | None = None
+    held_charge: int = 0
+    claims: dict[str, tuple[int, int]] = field(default_factory=dict)
+    memory_error: bool = False
 
     @property
     def burst_accounting(self) -> bool:
@@ -619,6 +626,8 @@ class AdmissionDecision:
     pool_decayed_workers: int | None = None
     # The shared test-burst pool, warm write workers, the limit checked and a config warning (admission-reserve-fix).
     pool_burst_bytes: int | None = None
+    slot_charge: int = 0
+    worker_budget: int = 0
     pool_decayed_write_workers: int | None = None
     pool_admission_limit_bytes: int | None = None
     pool_feasibility_warning: str | None = None
@@ -1390,6 +1399,7 @@ class PoolPendingSummary:
     workers: tuple[WorkerReserveAccounting, ...] = ()
     burst_pool_bytes: int = 0
     decayed_write_workers: int = 0
+    slot_charge: int = 0
 
 
 def _worker_hwm_key(state: Mapping[str, Any]) -> str | None:
@@ -1667,8 +1677,13 @@ def _class_peak_days(now: datetime, *, window_days: int) -> tuple[int, int]:
     return day - window_days + 1, day + 1
 
 
+def _peak_digest(key: str) -> str:
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
 def _record_class_peaks(
     tasks_dir: Path, samples: Mapping[str, tuple[str, int]], *, now: datetime, window_days: int,
+    active_slots: set[str] | None = None,
 ) -> None:
     """Keep each worker run's highest sampled non-cache memory per reserve class for the measured window (#2311).
 
@@ -1678,7 +1693,7 @@ def _record_class_peaks(
     Entries are idempotent per run, so a run that settles keeps the last peak recorded for it, and a run never
     sampled is absent: the derived reserve counts measured runs only.
     """
-    if not samples or not tasks_dir.is_dir():
+    if not tasks_dir.is_dir() or (not samples and not (tasks_dir / _SLOT_ZEROS).exists()):
         return
     state_path = tasks_dir / CLASS_PEAKS_STATE_NAME
     lock_fd = _acquire_hwm_lock(tasks_dir / POOL_HWM_LOCK_NAME)
@@ -1702,13 +1717,30 @@ def _record_class_peaks(
         for (_day, reserve_class, digest), key, value in kept:
             first = entry_for_run.setdefault((reserve_class, digest), key)
             updated[first] = max(updated.get(first, 0), value)
+        # Keep zeros apart so a mixed installation retains all positive history. A 1
+        # means the hold is still sampling, a 0 means settled without observed growth.
+        zeros_path = tasks_dir / _SLOT_ZEROS
+        previous, _, _ = _read_hwm_state_file(zeros_path)
+        zeros = {}
+        for key, pending in (previous or {}).items():
+            parsed = _parse_class_peak_key(key)
+            if (parsed and parsed[1] == _TEST_SLOT_PEAK and oldest <= parsed[0] <= newest
+                    and pending in (0, 1) and parsed[1:] not in entry_for_run):
+                entry_for_run[parsed[1:]] = key
+                zeros[key] = pending if active_slots is None else int(parsed[2] in active_slots)
         day = _class_peak_day(now)
         for run_key, (reserve_class, sample) in samples.items():
-            digest = hashlib.sha256(run_key.encode("utf-8")).hexdigest()[:16]
+            digest = _peak_digest(run_key)
             entry = entry_for_run.setdefault((reserve_class, digest), f"{day}/{reserve_class}/{digest}")
+            if reserve_class == _TEST_SLOT_PEAK and sample == 0 and entry not in updated:
+                zeros[entry] = int(active_slots is not None and digest in active_slots)
+                continue
+            zeros.pop(entry, None)
             updated[entry] = max(updated.get(entry, 0), sample)
         if not _write_admission_state_atomic(state_path, updated):
             _logger.warning("dispatch admission: could not update %s; class peaks not recorded", CLASS_PEAKS_STATE_NAME)
+        elif previous is not None and zeros != previous and not _write_admission_state_atomic(zeros_path, zeros):
+            _logger.warning("dispatch admission: zero-growth peaks not recorded")
     finally:
         with contextlib.suppress(OSError):
             os.close(lock_fd)
@@ -1722,7 +1754,7 @@ def measured_class_reserves(
     A class with at least ``limits.class_peak_min_samples`` recorded runs in the last
     ``limits.class_peak_window_days`` days books
     ``max(ceil(pNN * worker_mem_decay_margin), worker_mem_decay_floor_gib)`` of their peaks (nearest-rank
-    percentile ``limits.class_peak_percentile``). Apply the same rule to positive per-slot burst peaks.
+    percentile ``limits.class_peak_percentile``). Apply the same rule to per-slot peaks, including settled zeros.
     Every other class, and every class when the state is absent,
     unreadable, malformed or more than a day ahead of the clock, keeps its configured matrix reserve (fail closed).
     Resolve it once per admission decision and pass the result to every reserve consumer of that decision.
@@ -1749,6 +1781,15 @@ def measured_class_reserves(
             return limits, {}
         if parsed[0] >= oldest and (parsed[1] in matrix or parsed[1] == _TEST_SLOT_PEAK):
             peaks.setdefault(parsed[1], []).append(value)
+    # A positive sample wins even across a crash between the two file replacements.
+    zeros, _, _ = _read_hwm_state_file(tasks_dir / _SLOT_ZEROS)
+    seen = {key.rsplit("/", 1)[1] for key in existing if f"/{_TEST_SLOT_PEAK}/" in key}
+    for key, pending in (zeros or {}).items():
+        parsed = _parse_class_peak_key(key)
+        if (pending == 0 and parsed and parsed[1] == _TEST_SLOT_PEAK and oldest <= parsed[0] <= newest
+                and parsed[2] not in seen):
+            peaks.setdefault(_TEST_SLOT_PEAK, []).append(0)
+            seen.add(parsed[2])
     derived = dict(matrix)
     slot_gib = limits.test_slot_mem_gib
     ceilings = {}
@@ -1910,6 +1951,31 @@ def account_live_worker(
     )
 
 
+def _attributed_slots(
+    state: Mapping[str, Any], workers: tuple[Mapping[str, Any], ...], slots: SlotQueueProbe, pool_dir: Path,
+) -> int:
+    """A ticket label alone cannot prove that the claimed slots grew this scope."""
+    task = state.get("task_id")
+    unit = state.get("launch_unit")
+    if (not isinstance(task, str) or task == "unknown" or not _worker_hwm_key(state)
+            or sum(w.get("task_id") == task for w in workers) != 1):
+        return 0
+    if slots.locked is None:
+        counts = [h.get("slots") for h in slots.holders if h.get("task_id") == task]
+        if len(counts) == 1 and type(count := counts[0]) is int and 0 < count <= (slots.pool_size or 0):
+            return count
+        return 0
+    claim = slots.claims.get(task)
+    if (not claim or not isinstance(unit, str) or not _SCOPE_UNIT_RE.fullmatch(unit)
+            or sum(w.get("launch_unit") == unit for w in workers) != 1):
+        return 0
+    try:
+        pids = (pool_dir / SLICE_UNIT / f"{unit}.scope" / "cgroup.procs").read_text(encoding="ascii")
+    except (OSError, UnicodeError):
+        return 0
+    return claim[1] if str(claim[0]) in pids.splitlines() else 0
+
+
 def summarize_pool_pending(
     workers: Iterable[Mapping[str, Any]],
     limits: Thresholds,
@@ -1922,13 +1988,10 @@ def summarize_pool_pending(
 ) -> PoolPendingSummary:
     """Summarize calibrated reserves and pending bytes across all live workers (#2121).
 
-    With ``slots`` that attribute test bursts (:attr:`SlotQueueProbe.burst_accounting`), warm write workers decay
-    toward their recent peak outside test bursts, and one shared pool books their test bursts
-    (admission-reserve-fix): ``pool_size * test_slot_mem_gib``, less the burst memory the decayed write workers
-    already use above their decayed reserves (measured, so already in the pool's use), and never more than the
-    pending reserve their decay gave up. Committed memory therefore never drops when slots are taken before
-    memory grows, and never exceeds the un-decayed booking. Without such ``slots`` write workers keep their
-    full class reserve.
+    A shared host charges max(resident, locked) slots, independent of how much
+    the warm workers decayed. Credit is local to a verified holder and bounded
+    by its slot count. A legacy probe with no lock census retains its existing
+    full-pool booking. Without a readable slot pool writers keep cold reserves.
     """
     clock = now or datetime.now(UTC)
     worker_list = tuple(workers)
@@ -1943,6 +2006,10 @@ def summarize_pool_pending(
     in_burst = [
         _reserve_class_write(reserve_class) and str(state.get("task_id")) in (holders or frozenset())
         for state, reserve_class in zip(worker_list, classes, strict=True)
+    ]
+    attributed = [
+        _attributed_slots(state, worker_list, slots, pool_dir) if slots and in_burst[idx] else 0
+        for idx, state in enumerate(worker_list)
     ]
     # Keep recent write samples while burst accounting is unknown, but do not add new samples.
     tracked_index = [
@@ -1971,13 +2038,17 @@ def summarize_pool_pending(
                 continue
             samples[key] = (classes[idx], sample)
             steady = (hwm_by_key or {}).get(key)
-            if not in_burst[idx] or slots is None or steady is None or sample <= steady:
-                continue
-            # Use only an unambiguous hold. Idle tickets and missing baselines are not zero-byte tests.
-            counts = [h.get("slots") for h in slots.holders if h.get("task_id") == state["task_id"]]
-            if len(counts) == 1 and type(count := counts[0]) is int and 0 < count <= (slots.pool_size or 0):
-                samples[f"slot/{key}"] = (_TEST_SLOT_PEAK, (sample - steady + count - 1) // count)
-        _record_class_peaks(tasks_dir, samples, now=clock, window_days=limits.class_peak_window_days)
+            count = attributed[idx]
+            if count and steady is not None:
+                samples[f"slot/{key}"] = (_TEST_SLOT_PEAK, (max(0, sample - steady) + count - 1) // count)
+        active_slots = None
+        if burst_accounting and slots and (slots.locked in (None, 0) or slots.claims):
+            active_slots = {
+                _peak_digest(f"slot/{key}") for idx, state in enumerate(worker_list)
+                if in_burst[idx] and (key := _worker_hwm_key(state)) is not None
+            }
+        _record_class_peaks(tasks_dir, samples, now=clock, window_days=limits.class_peak_window_days,
+                            active_slots=active_slots)
     entries = tuple(
         account_live_worker(
             state,
@@ -1994,7 +2065,21 @@ def summarize_pool_pending(
     )
     decayed_writes = [entry for entry in entries if entry.decayed and _reserve_class_write(entry.reserve_class)]
     burst_pool = 0
-    if burst_accounting and slots is not None and slots.pool_size is not None:
+    charge = 0
+    if slots is not None and slots.locked is not None and slots.pool_size is not None:
+        # Never lower the price while locks survive, even if the calibration changes or a ticket vanishes.
+        charge = max(math.ceil(limits.test_slot_mem_gib * _GIB), slots.held_charge)
+        resident = min(slots.pool_size, admission_memory.RESIDENT)
+        gross = max(resident, slots.locked) * charge
+        ceilings = dict(limits.burst_credit_ceilings)
+        credit = sum(
+            min(count * charge, max((entry.measured_nonreclaimable_bytes or 0) - entry.effective_reserve_bytes, 0))
+            for count, entry in zip(attributed, entries, strict=True)
+            if count and entry.decayed
+            and entry.effective_reserve_bytes < ceilings.get(entry.reserve_class, entry.initial_reserve_bytes)
+        )
+        burst_pool = gross - min(credit, slots.locked * charge)
+    elif burst_accounting and slots is not None and slots.pool_size is not None:
         released = sum(entry.burst_released_bytes for entry in decayed_writes)
         ceilings = dict(limits.burst_credit_ceilings)
         bursting = sum(
@@ -2014,6 +2099,7 @@ def summarize_pool_pending(
         workers=entries,
         burst_pool_bytes=burst_pool,
         decayed_write_workers=len(decayed_writes),
+        slot_charge=charge,
     )
 
 
@@ -2032,30 +2118,53 @@ def pool_pending_bytes(
     )
 
 
+def skip_host_slots() -> bool:
+    return bool(
+        os.environ.get("PYTEST_CURRENT_TEST")
+        and os.environ.get("LU_TEST_DISPATCH_HEALTHY_HOST") == "1"
+        and not os.environ.get(test_slots.DIR_ENV)
+    )
+
+
 def probe_test_slots() -> SlotQueueProbe:
     """Runs waiting in the host test-slot queue (#10662). The seam slot-queue tests replace.
 
     Under pytest with the healthy-host fixture, the host's pool is not read unless
     ``LU_TEST_SLOTS_DIR`` points the test at a private pool.
     """
-    if (
-        os.environ.get("PYTEST_CURRENT_TEST")
-        and os.environ.get("LU_TEST_DISPATCH_HEALTHY_HOST") == "1"
-        and not os.environ.get(test_slots.DIR_ENV)
-    ):
+    if skip_host_slots():
         return SlotQueueProbe(skipped=TEST_HOST_POOL_SKIP)
     report = test_slots.status()
     error = report["error"]
     if error:
         return SlotQueueProbe(skipped=f"{error['reason']}: {error['detail']}")  # type: ignore[index]
-    if not report["enabled"]:
-        return SlotQueueProbe(skipped="pool disabled")
     holders = report["holders"]
+    size = int(report["pool_size"])  # type: ignore[call-overload]
+    locked = None
+    claims = {}
+    held_charge = 0
+    try:
+        pool = test_slots.pool_dir()
+        if not report["enabled"] and not admission_memory.published(pool):
+            return SlotQueueProbe(skipped="pool disabled")
+        if admission_memory.managed(pool, os.environ):
+            indices = test_slots.locked_slots(pool, size)
+            locked = len(indices)
+            if locked:
+                claims = test_slots.verified_claims(pool, indices)
+                try:
+                    held_charge = admission_memory.read(pool, size).charge
+                except (FileNotFoundError, ValueError):
+                    if locked > admission_memory.RESIDENT:
+                        raise
+    except (OSError, test_slots.SlotError, ValueError):
+        return SlotQueueProbe(skipped="test memory authority unavailable", memory_error=True)
     return SlotQueueProbe(
         depth=int(report["queue_depth"]), pool_size=int(report["pool_size"]),  # type: ignore[call-overload]
         holders=tuple(holders[:admission_shadow.MAX_ATTRIBUTED]),  # type: ignore[index, arg-type]
         queued=tuple(report["queue"][:admission_shadow.MAX_ATTRIBUTED]),  # type: ignore[index, arg-type]
         holder_task_ids=_holder_task_ids(holders),
+        locked=locked, held_charge=held_charge, claims=claims,
     )
 
 
@@ -4502,6 +4611,8 @@ def read_only_routes_admission(
     )
     memory = outcome.pool.memory
     if outcome.summary is None or memory is None or memory.limit is None:
+        if outcome.failure:
+            return outcome.failure, outcome.failure
         return None, f"shared pool not measured ({outcome.pool.skipped or 'no memory.high'})"
     committed = memory.nonreclaimable + outcome.summary.pending_bytes
     need = ", ".join(f"{reserve_class} {gib:g}" for reserve_class, gib in reserves)
@@ -4531,6 +4642,8 @@ def _pool_fields(outcome: PoolOutcome) -> dict[str, Any]:
         "pool_unmeasured_workers": summary.unmeasured_workers if summary is not None else None,
         "pool_decayed_workers": summary.decayed_workers if summary is not None else None,
         "pool_burst_bytes": summary.burst_pool_bytes if summary is not None else None,
+        "slot_charge": summary.slot_charge if summary else 0,
+        "worker_budget": sum(w.effective_reserve_bytes for w in summary.workers) if summary else 0,
         "pool_decayed_write_workers": summary.decayed_write_workers if summary is not None else None,
         "pool_admission_limit_bytes": outcome.admission_limit_bytes,
         "pool_feasibility_warning": outcome.feasibility_warning,
@@ -4618,7 +4731,18 @@ def _pool_check(
         # carries the reason through summary().
         log = _logger.debug if pool.skipped == TEST_HOST_POOL_SKIP else _logger.warning
         log("dispatch admission: shared pool check skipped: %s", pool.skipped)
+        if pool.skipped != TEST_HOST_POOL_SKIP and not skip_host_slots():
+            try:
+                active = admission_memory.published(test_slots.pool_dir())
+            except (OSError, test_slots.SlotError):
+                active = True
+            if active:
+                return PoolOutcome(pool, None, reserve_class, incoming_reserve_gib, "test memory authority unavailable")
         return PoolOutcome(pool, None, reserve_class, incoming_reserve_gib, reserve_basis=basis)
+    snapshot = slots() if slots is not None else None
+    if snapshot and (snapshot.memory_error or (snapshot.skipped and snapshot.skipped != TEST_HOST_POOL_SKIP
+                                                and snapshot.skipped != "pool disabled")):
+        return PoolOutcome(pool, None, reserve_class, incoming_reserve_gib, "test memory authority unavailable")
     summary = summarize_pool_pending(
         workers,
         limits,
@@ -4626,8 +4750,7 @@ def _pool_check(
         now=now,
         tasks_dir=tasks_dir,
         record_hwm=record_hwm,
-        slots=slots() if slots is not None and any(_reserve_class_write(
-            worker_state_reserve_class(state, limits)[0]) for state in workers) else None,
+        slots=snapshot,
     )
     pending = summary.pending_bytes
     if memory.limit is None:

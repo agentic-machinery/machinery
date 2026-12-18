@@ -4165,6 +4165,11 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             if placed_run is not None:
                 reconcile_placement(path.parent, placed_run.hands, placed_run.settings,
                                     settled_run=(record["task_id"], record["run_nonce"]))
+            elif not record_lost and not record_damaged and placed_server is None:
+                # Outside task_state_lock, before the final stream release.
+                from lu_machinery.dispatcher import host_admission
+
+                host_admission.refresh_after_settlement(record["task_id"], record["run_nonce"])
             # A child of a settled turn re-runs that turn's release. The turn's own release stays last.
             if "orchestrator" not in record:
                 _release_parent_stream_if_settled(record)
