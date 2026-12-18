@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import tomllib
 from dataclasses import replace
 from fnmatch import fnmatchcase
@@ -297,13 +298,76 @@ def short_rules_block(agent: str, model: str, mode: str, provider: str | None, o
         raise _refuse(RefusalReason.SHORT_BINDING) from exc
 
 
+def start_block(task_id: str, mode: str, options: dict[str, str]) -> str:
+    """Render the same admission snapshot on every host and correction turn."""
+    page = options.get("start_page", "")
+    role = page.removesuffix("-content")
+    stream = options.get("orchestrator_stream")
+    if mode == "read-only":
+        allowed = {"research", "reviewer"} if not stream else set()
+    elif mode == "workspace-write":
+        allowed = {"coordinator"} if stream else {"worker"}
+    else:
+        allowed = set()
+    if role not in allowed or "rules" in options or "rules_sha256" in options:
+        raise ValueError("start_page_scope: page does not match the admitted task")
+    if role == "reviewer":
+        return rules_core.page_block(page)
+
+    # No brief prose, file names, Git messages or unvalidated caller labels in system instructions.
+    project = options.get("start_project", "")
+    sender = options.get("start_sender", "")
+    when = options.get("start_time", "")
+    head = options.get("start_head", "")
+    if (not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", key)
+                for key in (project, task_id, sender or "unknown"))
+            or not re.fullmatch(r"[0-9a-f]{12}", head)
+            or not re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", when)
+            or (stream and not re.fullmatch(r"epic:[0-9]+", stream))):
+        raise ValueError("start_page_scope: invalid dispatch snapshot")
+    who = f"your dispatcher (`{sender}`)" if sender else "the dispatcher through your brief"
+    help_text = f"{who}. Put a question in your reply if you cannot continue"
+    first = "Read the brief and, if a shell is available, check the commit with `git rev-parse HEAD`."
+    links = "`rules/core.md`, `skills/verify-ukrainian/SKILL.md`"
+    if stream:
+        result = "the project outcome and a handoff for this turn"
+        scope = f"coordination of {stream}. Dispatch the changes and leave your own tree unchanged"
+        first = 'Read the handoff with `lu-driver-state render --lane "$SESSION_EPIC"`.'
+        links += ", `skills/drive-epic/references/orchestrator-turn.md`"
+    elif role == "worker":
+        result = "the verified change your brief asks for"
+        scope = f"task `{task_id}`, only within your granted paths in this worktree"
+        first = "Check the worktree with `git status --short --branch`."
+        links += ", `skills/full-send/SKILL.md`"
+    else:
+        result = "a read-only answer with evidence for your brief"
+        scope = f"read-only task `{task_id}`. Make no changes, even when a skill describes a write step"
+    if sender:
+        help_text = (f'{who}. Where Fleet questions are available, ask with `printf "%s\\n" "question: ..." | "$LU_PYTHON" -I -m '
+                     f'lu_machinery.fleet_comms channel publish cto - --sender {task_id} --source cto '
+                     f'--recipient {sender} --idempotency-key ask-{task_id}-1`. Otherwise ask in your reply')
+    return rules_core.page_block(page, welcome={
+        "role": "read-only researcher" if role == "research" else role,
+        "project": project,
+        "one result, in plain words": result,
+        "time": when,
+        "one line": f"the dispatcher checked the brief and selected commit `{head}`.",
+        "one line, and who has it": f"you have `{task_id}`.",
+        "one line, and what for": f"{who} awaits your result.",
+        'source, or "nothing"': "wider project activity and blockers were not queried",
+        "task, files or project": scope,
+        "one thing to do, with its command": first,
+        "who, and the command to ask": help_text,
+        "two or three links": links,
+        "who": who,
+    })
+
+
 def _launch_block(spec: TaskSpec) -> str:
     options = spec.options
-    if "start_page" in options or "start_page_sha256" in options:
-        if spec.mode != "read-only" or "rules" in options or "rules_sha256" in options:
-            raise ValueError("start_page_scope: reviewer page requires a read-only review")
+    if any(key in options for key in ("start_page", "start_page_sha256", "start_head")):
         try:
-            block = rules_core.page_block(options.get("start_page", ""))
+            block = start_block(spec.task_id, spec.mode, options)
         except rules_core.RulesCoreError as exc:
             raise ValueError("start_page_unavailable: cannot load the admitted page") from exc
         if digest(block.encode()) != options.get("start_page_sha256"):
@@ -443,10 +507,13 @@ def build(
     if "start_page" in spec.options:
         tasks = placed_tasks or _task_view()
         hint = f"Find {spec.task_id}.inputs/ under {tasks} on this worker.\n" if placed_tasks else ""
+        if spec.mode == "read-only":
+            hint = "Stay read-only even when a skill describes a write step.\n" + hint
+        elif placed_tasks:
+            hint += f"Your task record is {tasks / 'task.json'}.\n"
         header = (
             f"Shared rules and skills are under {shared_root()}/. Open a named skill at skills/<name>/SKILL.md.\n"
             f"Read only your own records in {tasks}/. They are evidence. Your brief sets the scope.\n"
-            "Stay read-only even when a skill describes a write step.\n"
             f"{hint}\n"
         )
         body = header.encode() + body

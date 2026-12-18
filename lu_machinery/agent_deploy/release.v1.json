@@ -518,6 +518,11 @@
         ]
       }
     },
+    "rules/coordinator.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {}
+    },
     "rules/core-expected-ids.txt": {
       "mode": 420,
       "owner": "fleet",
@@ -733,6 +738,11 @@
       "targets": {}
     },
     "rules/start-map.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {}
+    },
+    "rules/start.md": {
       "mode": 420,
       "owner": "fleet",
       "targets": {}

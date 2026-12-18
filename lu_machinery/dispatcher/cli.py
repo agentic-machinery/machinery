@@ -225,7 +225,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--rules", choices=("short",), default=argparse.SUPPRESS,
         help="Opt in to the short trial for native Codex gpt-6.3-astra workspace-write only. "
              "Use --research-role author --research-task-family code and literal --owned-path source files. "
-             "Default: normal core or content rules.",
+             "Default: role page when start-pages is enabled, otherwise core or content rules.",
     )
     dispatch.add_argument(
         "--stream", metavar="STREAM", default=argparse.SUPPRESS,
@@ -914,18 +914,25 @@ def _dispatch(args) -> int:
         args.mode == "read-only" and selectors.get("provider") != SAVANT_PROVIDER
         and (selectors.get("branch") or "review" in dispatch_roles(selectors) or is_ukrainian_review(selectors))
     )
+    role = ("reviewer" if reviewer else "coordinator" if orchestrator is not None
+            else "research" if args.mode == "read-only" else "worker")
     start_binding: dict[str, str] = {}
     block = None
     with record_refusal(args, agent, StartRefusal.SETUP):
         try:
-            page = rules_core.start_page("reviewer", rules_core.resolve_seat()) if reviewer else None
+            page = None if short or selectors.get("provider") == SAVANT_PROVIDER else (
+                rules_core.start_page(role, rules_core.resolve_seat()))
             if page:
                 seat = page
-                block = rules_core.page_block(page)
-                start_binding = {"start_page": seat, "start_page_sha256": store.digest(block.encode())}
+                if reviewer:
+                    block = rules_core.page_block(page)
+                    start_binding = {"start_page": seat, "start_page_sha256": store.digest(block.encode())}
+                else:
+                    # Check the installed sources now. The welcome snapshot needs the resolved Git head.
+                    rules_core.assemble(rules_core.page_sources(page))
             else:
                 seat = "short" if short else rules_core.require_core()
-            if agent == "codex" and not short:
+            if agent == "codex" and not short and (not page or reviewer):
                 from lu_machinery.dispatcher import runtime_context
 
                 runtime_context.check_codex_core_arg_length(seat, block=block)
@@ -1162,6 +1169,14 @@ def _dispatch(args) -> int:
         # The endpoint is explicit on the task record, the default included (#12376).
         fields["provider"] = opencode.endpoint(fields["provider"])
 
+    if page and not reviewer:
+        sender = linkage.get("parent_task_id") or args.initiator or ""
+        start_binding = {
+            "start_page": page, "start_project": info["key"],
+            "start_sender": sender if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", sender) else "",
+            "start_time": datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
     @functools.cache
     def launch_bindings() -> dict[str, str]:
         bindings = dict(start_binding)
@@ -1201,6 +1216,9 @@ def _dispatch(args) -> int:
             return
         preview = {k: str(v) for k, v in vars(args).items() if v is not None and k in placement.PLACED_OPTIONS}
         preview.update(launch_bindings())
+        if page and not reviewer:
+            # Price the fixed-width fields before the placement decision, as for the nonce below.
+            preview.update(start_head="0" * 12, start_page_sha256="0" * 64)
         probe = TaskSpec(task_id, agent, worktree=repo, prompt_file=prompt_path, final_file=path.with_suffix(".result"),
                          options=preview, effort=args.effort, **fields)
         record = dict(linkage, initiator=args.initiator, owned_paths=args.owned_path, repo=info["key"], run_nonce="0" * 32)
@@ -1261,10 +1279,7 @@ def _dispatch(args) -> int:
     if args.allow_open_dependency and not args.task_card:
         raise ValueError("--allow-open-dependency requires --task-card")
     gate_fields: dict[str, object] = {"ticket": _dispatch_ticket(args.task_card, brief, github)}
-    if reviewer:
-        gate_fields["rules_seat"] = seat
-        gate_fields.update(start_binding)
-    if agent == "codex" and args.mode == "workspace-write":
+    if selectors.get("provider") != SAVANT_PROVIDER:
         gate_fields["rules_seat"] = seat
         if short:
             gate_fields["rules_sha256"] = rules_core.SHORT_SHA256
@@ -1450,6 +1465,20 @@ def _dispatch(args) -> int:
     if read_paths:
         options["read_paths"] = json.dumps(read_paths, separators=(",", ":"))
     options.update(launch_bindings())
+    if page and not reviewer:
+        from lu_machinery.dispatcher import runtime_context
+
+        with record_refusal(args, agent, StartRefusal.SETUP):
+            options["start_head"] = sha[:12]
+            try:
+                block = runtime_context.start_block(task_id, args.mode, options)
+            except rules_core.RulesCoreError as exc:
+                raise ValueError(f"dispatch refused: {exc}") from None
+            if agent == "codex":
+                runtime_context.check_codex_core_arg_length(seat, block=block)
+            options["start_page_sha256"] = store.digest(block.encode())
+    if page:
+        gate_fields.update(start_page=page, start_page_sha256=options["start_page_sha256"])
     if options.get("output_schema_path") is not None:
         if agent == "agy":
             from lu_machinery.dispatcher.providers.agy import schema_argument

@@ -48,6 +48,7 @@ include agents_extensions/shared/prompts/nightly-audit.md
 include agents_extensions/shared/rules/_load-via-api.md
 include agents_extensions/shared/rules/catalog-routing-tables.md
 include agents_extensions/shared/rules/cli-help-standard.md
+include agents_extensions/shared/rules/coordinator.md
 include agents_extensions/shared/rules/core-expected-ids.txt
 include agents_extensions/shared/rules/core-lifecycle.yaml
 include agents_extensions/shared/rules/core-manifest.yaml
@@ -64,6 +65,7 @@ include agents_extensions/shared/rules/operator-expectations.md
 include agents_extensions/shared/rules/reviewer.md
 include agents_extensions/shared/rules/short-rules.md
 include agents_extensions/shared/rules/start-map.md
+include agents_extensions/shared/rules/start.md
 include agents_extensions/shared/rules/storage-topology.md
 include agents_extensions/shared/rules/task-scoped-reading.md
 include agents_extensions/shared/rules/workflow.md
