@@ -2,8 +2,9 @@
 
 A governed test run takes slots from one pool before it starts its processes and returns them when it ends.
 It asks for its xdist worker count (one for a serial run), capped at the pool size so every request can be met,
-and waits in a first-come-first-served queue, printing its position, until that many slots are free. Only the
-head of the queue takes slots, so a large request is never starved by smaller ones behind it.
+and waits in a priority-tiered first-come-first-served queue (trusted ``release`` cuts ahead of ``normal`` runs,
+FCFS within each tier), printing its position, until that many slots are free. Only the head of the queue takes
+slots, so a large request is never starved by smaller ones behind it, and running holders are never preempted.
 
 ``flock`` is the only liveness proof. Each slot is a lock file, and each waiting or holding run keeps its ticket
 locked. The kernel drops a lock when its process exits, including on SIGKILL, so a crashed run frees its slots
@@ -45,6 +46,7 @@ Environment:
   LU_TEST_SLOTS_DIR     absolute pool directory, for tests and experiments.
   LU_TEST_SLOTS_HOLDER  set by a holder for its descendants, which then run inside its slots.
   LU_TEST_SLOTS_SESSION set by the test run that holds a review hold's turn, for its own descendants to prove it.
+  LU_TEST_SLOTS_PRIORITY queue priority tier: ``normal`` (default) or ``release`` (trusted host release cuts only).
   LU_TEST_THREAD_CAP    off preserves native thread settings; otherwise governed runs apply native thread caps.
 
 Users: the dispatch pytest plugin (``scripts/ci/pytest_dispatch_cap.py``), the pre-push gate's pytest stage,
@@ -103,6 +105,7 @@ WAIT_ENV = "LU_TEST_SLOTS_WAIT_S"
 DIR_ENV = "LU_TEST_SLOTS_DIR"
 HOLDER_ENV = "LU_TEST_SLOTS_HOLDER"
 SESSION_ENV = "LU_TEST_SLOTS_SESSION"
+PRIORITY_ENV = "LU_TEST_SLOTS_PRIORITY"
 TASK_ENV = "LEARN_UKRAINIAN_DISPATCH_TASK_ID"
 XDIST_AUTO_ENV = "PYTEST_XDIST_AUTO_NUM_WORKERS"
 WORKER_CGROUP_ENV = "LU_WORKER_CGROUP_DIR"
@@ -119,6 +122,14 @@ LINK_LIMIT = 40  # links followed while verifying the pool directory, as Linux's
 STATUS_SCHEMA = "test-slots.status.v1"
 EXIT_REFUSED = 75  # EX_TEMPFAIL: the command did not run; retry once slots free up
 KINDS = frozenset({"gate", "pytest", "launcher", "review"})
+PRIORITY_NORMAL = "normal"
+PRIORITY_RELEASE = "release"
+PRIORITIES = frozenset({PRIORITY_NORMAL, PRIORITY_RELEASE})
+_PRIORITY_RANK = {PRIORITY_RELEASE: 0, PRIORITY_NORMAL: 1}
+_RELEASE_PRIORITY_KINDS = frozenset({"gate", "pytest", "launcher"})
+_WORKER_CGROUP_EXACT = frozenset({"lu-dispatch.slice"})
+_WORKER_CGROUP_PREFIXES = ("lu-worker-", "lu-hand-")
+_MAX_ENVIRON_BYTES = 1024 * 1024
 SESSION_SUFFIX = ".session"  # a review hold's session lock, beside its holder ticket
 TURN_SUFFIX = ".turn"  # every run of a review hold's current turn holds it shared
 NONCE_BYTES = 16  # the nonce minted for each hold, recorded in its ticket and its slot files
@@ -136,7 +147,8 @@ _AUTO_VALUES = frozenset({"auto", "logical"})
 
 class SlotError(Exception):
     """A typed refusal. ``reason`` is ``invalid_configuration``, ``pool_unavailable``, ``wait_timeout``,
-    ``pool_override_refused`` (a sandboxed run chose the pool), ``session_unverified`` (a review turn's
+    ``pool_override_refused`` (a sandboxed run chose the pool), ``priority_refused`` (an untrusted,
+    dispatched or sandboxed run claimed release priority), ``session_unverified`` (a review turn's
     session value that does not prove this run descends from the run holding the turn), ``hold_ended`` (an
     xdist worker whose run's live hold ended before the worker could join it) or ``namespace_unavailable``
     (the host binding directory is present and cannot be hidden in a mount namespace).
@@ -188,6 +200,79 @@ def wait_timeout(environ: Mapping[str, str] | None = None) -> float:
     if not math.isfinite(seconds) or seconds < 0:
         raise SlotError("invalid_configuration", f"{WAIT_ENV} must be a non-negative number of seconds")
     return seconds
+
+
+def priority(environ: Mapping[str, str] | None = None) -> str:
+    """Configured queue priority tier from :data:`PRIORITY_ENV` (default ``normal``)."""
+    env = os.environ if environ is None else environ
+    value = env.get(PRIORITY_ENV, "").strip().lower()
+    if not value:
+        return PRIORITY_NORMAL
+    if value not in PRIORITIES:
+        raise SlotError("invalid_configuration", f"{PRIORITY_ENV} must be normal or release")
+    return value
+
+
+def _is_worker_cgroup_path(raw: str) -> bool:
+    """Whether a cgroup v2 path belongs to a dispatched worker slice or unit."""
+    return any(part in _WORKER_CGROUP_EXACT or part.startswith(_WORKER_CGROUP_PREFIXES) for part in Path(raw).parts)
+
+
+def _proc_cgroup_path(pid: int | str = "self") -> str | None:
+    """The unified cgroup v2 path of ``pid`` from ``/proc/<pid>/cgroup``, or ``None`` when unreadable."""
+    try:
+        text = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    paths = [line[3:] for line in text.splitlines() if line.startswith("0::")]
+    if len(paths) != 1 or not paths[0].startswith("/") or ".." in paths[0].split("/"):
+        return None
+    return paths[0]
+
+
+def _in_worker_cgroup(env: Mapping[str, str] | None = None, *, pid: int | str = "self") -> bool:
+    """Whether ``pid`` runs inside a dispatched worker cgroup (fail-closed when unreadable)."""
+    cgroup_path = _proc_cgroup_path(pid)
+    if cgroup_path is None or _is_worker_cgroup_path(cgroup_path):
+        return True
+    if pid == "self":
+        source = os.environ if env is None else env
+        hint = source.get(WORKER_CGROUP_ENV, "").strip()
+        if hint and _is_worker_cgroup_path(hint):
+            return True
+    return False
+
+
+def _authorize_release_priority(env: Mapping[str, str], *, kind: str, allow_namespaced: bool = False) -> None:
+    """Refuse release priority unless this process is an un-sandboxed, non-worker host caller."""
+    if kind not in _RELEASE_PRIORITY_KINDS:
+        raise SlotError("priority_refused", f"release priority is not allowed for {kind} holds")
+    if env.get(TASK_ENV, "").strip():
+        raise SlotError("priority_refused", f"dispatched workers ({TASK_ENV}) cannot claim release priority")
+    if not allow_namespaced and user_namespaced():
+        raise SlotError("priority_refused", "a sandboxed run cannot claim release priority")
+    if _in_worker_cgroup(env):
+        raise SlotError("priority_refused", "a dispatched worker cgroup cannot claim release priority")
+
+
+def _resolve_priority(
+    requested: str | None,
+    *,
+    env: Mapping[str, str],
+    kind: str,
+    allow_namespaced: bool = False,
+) -> str:
+    configured = priority(env)
+    if requested is None:
+        selected = configured
+    else:
+        normalized = requested.strip().lower() if isinstance(requested, str) else ""
+        if normalized not in PRIORITIES:
+            raise SlotError("invalid_configuration", "priority must be normal or release")
+        selected = normalized
+    if selected == PRIORITY_RELEASE:
+        _authorize_release_priority(env, kind=kind, allow_namespaced=allow_namespaced)
+    return selected
 
 
 def auto_worker_cap(environ: Mapping[str, str] | None = None) -> int | None:
@@ -566,6 +651,8 @@ def prepare_launcher_pool(env: Mapping[str, str], *, mask_unverified: bool = Fal
     """Prepare the host entries a launcher may bind and their governed execution settings."""
     size = pool_size(env)
     settings = {ENABLE_ENV: "on", COUNT_ENV: str(size), WAIT_ENV: str(wait_timeout(env))}
+    if env.get(PRIORITY_ENV, "").strip():
+        settings[PRIORITY_ENV] = PRIORITY_NORMAL
     cg_root = Path("/sys/fs/cgroup")
     worker_cg = _own_cgroup_dir(cgroup_root=cg_root, env=env)
     if worker_cg is not None and worker_cg != cg_root:
@@ -626,7 +713,7 @@ def _publish(directory: Path, record: dict[str, object]) -> tuple[Path, int]:
     fd = os.open(pending, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if directory.name == "holders":
+        if directory.name in {"holders", "queue"}:
             record = {**record, "ticket_fd": fd}
         os.write(fd, json.dumps(record, sort_keys=True).encode("utf-8"))
         ticket = directory / f"{time.monotonic_ns():020d}-{uuid.uuid4().hex}.ticket"
@@ -697,6 +784,142 @@ def _scan(directory: Path, *, reap: bool, own: Path | None = None) -> list[tuple
     if len(live) > MAX_TICKETS:
         raise SlotError("pool_unavailable", f"more than {MAX_TICKETS} live tickets; no further run may queue")
     return live
+
+
+def _in_private_pid_namespace() -> bool:
+    """Whether this process runs in an unprivileged private PID namespace where host PIDs are hidden."""
+    if not user_namespaced():
+        return False
+    try:
+        return os.lstat("/proc/1").st_uid == os.geteuid()
+    except OSError:
+        return True
+
+
+def _proc_owned_by_self(pid: int) -> bool:
+    try:
+        return os.lstat(f"/proc/{pid}").st_uid == os.geteuid()
+    except OSError:
+        return False
+
+
+def _proc_locks_holds_write(pid: int, path: Path) -> bool:
+    """Whether ``/proc/locks`` records an exclusive ``FLOCK`` held by ``pid`` on ``path``."""
+    try:
+        info = os.lstat(path)
+        lines = Path("/proc/locks").read_text(encoding="ascii", errors="replace").splitlines()
+    except OSError:
+        return False
+    wanted = (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
+    for line in lines:
+        fields = line.split()
+        if "->" in fields or "FLOCK" not in fields or "WRITE" not in fields:
+            continue
+        try:
+            idx = fields.index("WRITE")
+            lock_pid = int(fields[idx + 1])
+            major, minor, inode = fields[idx + 2].split(":")
+            if lock_pid == pid and (int(major, 16), int(minor, 16), int(inode)) == wanted:
+                return True
+        except (ValueError, IndexError):
+            continue
+    return False
+
+
+def _holds_lock_alone_status(pid: int, fd: int, path: Path) -> str:
+    """Verify ``fd`` of ``pid`` holds the exclusive ``flock`` on ``path``: ``ok``, ``cross_userns`` or ``no``."""
+    try:
+        info = os.lstat(path)
+        with open(f"/proc/{pid}/fdinfo/{fd}", encoding="ascii", errors="replace") as handle:
+            lines = handle.read().splitlines()
+    except PermissionError:
+        if user_namespaced() and _proc_owned_by_self(pid) and _proc_locks_holds_write(pid, path):
+            return "cross_userns"
+        return "no"
+    except OSError:
+        return "no"
+    wanted = (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
+    for line in lines:
+        # lock:  1: FLOCK  ADVISORY  WRITE <pid> <major>:<minor>:<inode> 0 EOF; a waiting request carries "->"
+        fields = line.split()
+        if fields[:1] != ["lock:"] or "->" in fields or "FLOCK" not in fields or "WRITE" not in fields:
+            continue
+        try:
+            major, minor, inode = fields[fields.index("WRITE") + 2].split(":")
+            if (int(major, 16), int(minor, 16), int(inode)) == wanted:
+                return "ok"
+        except (ValueError, IndexError):
+            continue
+    return "no"
+
+
+def _pid_task_env_status(pid: int) -> str:
+    """Whether ``pid`` carries a non-empty :data:`TASK_ENV`: ``clean``, ``cross_userns`` or ``worker``."""
+    if pid == os.getpid():
+        return "worker" if os.environ.get(TASK_ENV, "").strip() else "clean"
+    prefix = f"{TASK_ENV}=".encode("ascii")
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as handle:
+            data = handle.read(_MAX_ENVIRON_BYTES + 1)
+    except PermissionError:
+        return "cross_userns" if user_namespaced() and _proc_owned_by_self(pid) else "worker"
+    except OSError:
+        return "worker"
+    if len(data) > _MAX_ENVIRON_BYTES:
+        return "worker"
+    for entry in data.split(b"\x00"):
+        if entry.startswith(prefix) and entry[len(prefix) :].strip():
+            return "worker"
+    return "clean"
+
+
+def _effective_ticket_priority(path: Path, record: Mapping[str, object]) -> str:
+    """Return ``release`` only when a live ticket's priority claim verifies; otherwise downgrade to ``normal``.
+
+    Never raises on forged or malformed queue metadata so a rogue ticket cannot DoS the pool.
+    """
+    if record.get("priority") != PRIORITY_RELEASE:
+        return PRIORITY_NORMAL
+    if record.get("kind") not in _RELEASE_PRIORITY_KINDS:
+        return PRIORITY_NORMAL
+    pid, ticket_fd = record.get("pid"), record.get("ticket_fd")
+    if type(pid) is not int or pid <= 0 or type(ticket_fd) is not int or ticket_fd < 0:
+        return PRIORITY_NORMAL
+    if _in_private_pid_namespace():
+        # Inside a private PID namespace (e.g. write_boundary --unshare-pid), host PIDs are hidden from /proc.
+        # Reject any ticket from this sandbox's own user namespace (a sandbox can never hold release priority),
+        # and yield to external host release tickets.
+        own_ns = _user_namespace()
+        ticket_ns = record.get("userns")
+        if not isinstance(ticket_ns, str) or not ticket_ns or (own_ns and ticket_ns == own_ns):
+            return PRIORITY_NORMAL
+        return PRIORITY_RELEASE
+    if not _proc_owned_by_self(pid):
+        return PRIORITY_NORMAL
+    if _in_worker_cgroup(pid=pid):
+        return PRIORITY_NORMAL
+    if _holds_lock_alone_status(pid, ticket_fd, path) == "no":
+        return PRIORITY_NORMAL
+    if _pid_task_env_status(pid) == "worker":
+        return PRIORITY_NORMAL
+    return PRIORITY_RELEASE
+
+
+def _ordered_queue(
+    directory: Path,
+    *,
+    reap: bool,
+    own: Path | None = None,
+    own_priority: str = PRIORITY_NORMAL,
+) -> list[tuple[Path, dict[str, object], str]]:
+    """Live queue tickets in acquisition order: verified ``release`` tickets FCFS, then ``normal`` tickets FCFS."""
+    live = _scan(directory, reap=reap, own=own)
+    annotated = [
+        (path, record, own_priority if path == own else _effective_ticket_priority(path, record))
+        for path, record in live
+    ]
+    annotated.sort(key=lambda item: (_PRIORITY_RANK[item[2]], item[0].name))
+    return annotated
 
 
 def _reap_pending(directory: Path) -> None:
@@ -851,12 +1074,14 @@ class Hold:
         descriptors: tuple[int, ...] = (),
         companions: tuple[Path, ...] = (),
         session_environment: Mapping[str, str] | None = None,
+        priority: str = PRIORITY_NORMAL,
     ) -> None:
         self.count = count
         self.requested = requested
         self.pool_size = pool_size
         self.waited = waited
         self.queue_position = queue_position
+        self.priority = priority
         self._record = record
         self._nonce = nonce
         self._descriptors = descriptors
@@ -918,18 +1143,48 @@ def acquire(
     wait_s: float | None = None,
     progress: Callable[[str], None] | None = None,
     environ: Mapping[str, str] | None = None,
+    priority: str | None = None,
 ) -> Hold:
-    """Wait in FIFO order for ``min(requested, pool size)`` slots and hold them.
+    """Wait in priority-tiered FIFO order for ``min(requested, pool size)`` slots and hold them.
 
-    Raises :class:`SlotError` on invalid configuration, an unusable pool directory, or a wait longer than
-    ``wait_s`` (default :data:`WAIT_ENV`). The caller decides whether the pool is :func:`enabled`.
+    Trusted host ``release`` requests wait ahead of ``normal`` runs without preempting active holders;
+    equal-priority waiters remain FCFS and only the queue head takes slots. Raises :class:`SlotError` on
+    invalid configuration, unauthorized release priority (``priority_refused``), an unusable pool directory,
+    or a wait longer than ``wait_s`` (default :data:`WAIT_ENV`). The caller decides whether the pool is
+    :func:`enabled`.
     """
+    return _acquire(
+        requested,
+        kind=kind,
+        task_id=task_id,
+        wait_s=wait_s,
+        progress=progress,
+        environ=environ,
+        requested_priority=priority,
+        allow_namespaced_release=False,
+    )
+
+
+def _acquire(
+    requested: int,
+    *,
+    kind: str,
+    task_id: str | None = None,
+    wait_s: float | None = None,
+    progress: Callable[[str], None] | None = None,
+    environ: Mapping[str, str] | None = None,
+    requested_priority: str | None = None,
+    allow_namespaced_release: bool = False,
+) -> Hold:
     if kind not in KINDS:
         raise ValueError(f"unknown slot holder kind: {kind!r}")
     env = os.environ if environ is None else environ
     enabled(env)  # invalid settings refuse even an explicit request
     size = pool_size(env)
     configured_wait = wait_timeout(env)
+    effective_priority = _resolve_priority(
+        requested_priority, env=env, kind=kind, allow_namespaced=allow_namespaced_release
+    )
     limit = configured_wait if wait_s is None else wait_s
     pool = _open_pool(env)
     count = min(max(1, int(requested)), size)
@@ -939,6 +1194,7 @@ def acquire(
     report = progress or _print_progress
     identity = {
         "kind": kind,
+        "priority": effective_priority,
         "task_id": _task_label(task_id if task_id is not None else env.get(TASK_ENV)),
         "pid": os.getpid(),
         "userns": _user_namespace(),  # only runs in this namespace join a non-review hold from a sandbox (#557)
@@ -953,11 +1209,17 @@ def acquire(
     last_report: tuple[int, int] | None = None
     reported_at = started
     first_position = 0
+    priority_note = f"priority {effective_priority}; " if effective_priority != PRIORITY_NORMAL else ""
     try:
         while True:
             with _pool_mutex(pool) as deciding:
                 if deciding:
-                    live = [path for path, _ in _scan(pool / "queue", reap=True, own=ticket)]
+                    live = [
+                        path
+                        for path, _, _ in _ordered_queue(
+                            pool / "queue", reap=True, own=ticket, own_priority=effective_priority
+                        )
+                    ]
                     if ticket not in live:
                         raise SlotError("pool_unavailable", "this run's queue ticket disappeared")
                     position, depth = live.index(ticket) + 1, len(live)
@@ -973,7 +1235,7 @@ def acquire(
             waited = time.monotonic() - started
             if deciding and ((position, depth) != last_report or time.monotonic() - reported_at >= REPORT_EVERY_S):
                 report(
-                    f"TEST SLOTS: waiting for {count} of {size} slot(s); queue position {position}/{depth}; "
+                    f"TEST SLOTS: waiting for {count} of {size} slot(s); {priority_note}queue position {position}/{depth}; "
                     f"waited {waited:.1f}s (limit {limit:g}s)"
                 )
                 last_report, reported_at = (position, depth), time.monotonic()
@@ -1060,6 +1322,7 @@ def _hold(
         nonce=nonce,
         descriptors=(*descriptors, holder_fd),
         companions=companions,
+        priority=str(identity.get("priority", PRIORITY_NORMAL)),
     )
 
 
@@ -1402,25 +1665,7 @@ def _holds_lock_alone(pid: int, fd: int, path: Path) -> bool:
     ``/proc/<pid>/fdinfo/<fd>`` lists only the locks of that open file, so another descriptor of the same file,
     even in the same process, never passes.
     """
-    try:
-        info = os.lstat(path)
-        with open(f"/proc/{pid}/fdinfo/{fd}", encoding="ascii", errors="replace") as handle:
-            lines = handle.read().splitlines()
-    except OSError:
-        return False
-    wanted = (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
-    for line in lines:
-        # lock:  1: FLOCK  ADVISORY  WRITE <pid> <major>:<minor>:<inode> 0 EOF; a waiting request carries "->"
-        fields = line.split()
-        if fields[:1] != ["lock:"] or "->" in fields or "FLOCK" not in fields or "WRITE" not in fields:
-            continue
-        try:
-            major, minor, inode = fields[fields.index("WRITE") + 2].split(":")
-            if (int(major, 16), int(minor, 16), int(inode)) == wanted:
-                return True
-        except (ValueError, IndexError):
-            continue
-    return False
+    return _holds_lock_alone_status(pid, fd, path) == "ok"
 
 
 def _verify_turn_token(token: str, session: Path) -> None:
@@ -1536,6 +1781,7 @@ def status(environ: Mapping[str, str] | None = None) -> dict[str, object]:
         "slots_draining": 0,
         "slots_free": None,
         "queue_depth": 0,
+        "release_queue_depth": 0,
         "longest_wait_s": 0.0,
         "holders": [],
         "queue": [],
@@ -1544,6 +1790,7 @@ def status(environ: Mapping[str, str] | None = None) -> dict[str, object]:
     try:
         report["enabled"] = enabled(env)
         size = pool_size(env)
+        priority(env)
         report.update(pool_size=size, slots_free=size, wait_timeout_s=wait_timeout(env))
         selected = pool_dir(env)
         path = _bound_pool(selected) or _verified_directory(selected, create=False)  # verifies, creates nothing
@@ -1561,7 +1808,8 @@ def status(environ: Mapping[str, str] | None = None) -> dict[str, object]:
             raise SlotError("pool_unavailable", "the pool directory is not private to this user")
         report["pool_exists"] = True
         now = time.time()
-        records = [record for _, record in _scan(path / "holders", reap=False)]
+        holder_entries = _scan(path / "holders", reap=False)
+        records = [record for _, record in holder_entries]
         claimed = {index for record in records if isinstance(record.get("slots"), list)
                    for value in record["slots"] if (index := _whole(value)) is not None}
         draining = sum(1 for index in range(size) if index not in claimed and _slot_locked(path, index))
@@ -1569,24 +1817,26 @@ def status(environ: Mapping[str, str] | None = None) -> dict[str, object]:
             {
                 "task_id": _task_label(record.get("task_id")),
                 "kind": _kind(record.get("kind")),
+                "priority": _effective_ticket_priority(ticket_path, record),
                 "pid": _whole(record.get("pid")),
                 "requested": _whole(record.get("requested")),
                 "slots": _whole(record.get("held")),
                 "held_s": _age(record.get("acquired_at"), now),
                 "waited_s": round(max(0.0, _number(record.get("waited_s")) or 0.0), 1),
             }
-            for record in records
+            for ticket_path, record in holder_entries
         ]
         queue = [
             {
                 "position": position,
                 "task_id": _task_label(record.get("task_id")),
                 "kind": _kind(record.get("kind")),
+                "priority": prio,
                 "pid": _whole(record.get("pid")),
                 "requested": _whole(record.get("requested")),
                 "waiting_s": _age(record.get("queued_at"), now),
             }
-            for position, (_, record) in enumerate(_scan(path / "queue", reap=False), start=1)
+            for position, (_, record, prio) in enumerate(_ordered_queue(path / "queue", reap=False), start=1)
         ]
         in_use = sum(holder["slots"] or 0 for holder in holders)
         report.update(
@@ -1596,6 +1846,7 @@ def status(environ: Mapping[str, str] | None = None) -> dict[str, object]:
             slots_draining=draining,
             slots_free=max(0, size - in_use - draining),
             queue_depth=len(queue),
+            release_queue_depth=sum(1 for entry in queue if entry["priority"] == PRIORITY_RELEASE),
             longest_wait_s=max((entry["waiting_s"] for entry in queue), default=0.0),
         )
     except SlotError as error:
@@ -1920,6 +2171,7 @@ def _apply_thread_caps(env: dict[str, str]) -> dict[str, str]:
 
 
 def _exec_held(command: list[str], env: dict[str, str], hold: Hold, auto_cap: int | None) -> int:
+    env.pop(PRIORITY_ENV, None)
     env.update(hold.environment())
     env = _apply_thread_caps(env)
     mem_cap = cgroup_slot_cap(env)
@@ -1995,15 +2247,23 @@ def _run(arguments: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     auto_cap = auto_worker_cap(env)
     try:
         is_enabled = enabled(env)
+        requested_priority = _resolve_priority(arguments.priority, env=env, kind="launcher")
         if _host_binding_present():
             env = _enter_isolated_namespace(env, is_enabled=is_enabled)
         if not is_enabled:
+            env.pop(PRIORITY_ENV, None)
             return _exec(command, env)
         size = pool_size(env)
         hold = join_inherited(env)
         if hold is None:
             requested = arguments.slots if arguments.slots is not None else requested_processes(command, size, auto_cap)
-            hold = acquire(requested, kind="launcher", environ=env)
+            hold = _acquire(
+                requested,
+                kind="launcher",
+                environ=env,
+                requested_priority=requested_priority,
+                allow_namespaced_release=(requested_priority == PRIORITY_RELEASE),
+            )
     except SlotError as error:
         return _refuse(error)
     return _exec_held(command, env, hold, auto_cap)
@@ -2015,20 +2275,24 @@ def _print_status(report: dict[str, object]) -> int:
         print(f"test slots: unavailable ({error['reason']}: {error['detail']})")  # type: ignore[index]
         return 1
     state = "enabled" if report["enabled"] else "disabled"
+    release_queued = report.get("release_queue_depth") or 0
+    release_note = f", {release_queued} release" if release_queued else ""
     print(
         f"test slots: {state}; {report['slots_in_use']} of {report['pool_size']} slots in use; "
-        f"queue {report['queue_depth']} (longest wait {report['longest_wait_s']}s); "
+        f"queue {report['queue_depth']} (longest wait {report['longest_wait_s']}s{release_note}); "
         f"wait limit {report['wait_timeout_s']:g}s"
     )
     for holder in report["holders"]:  # type: ignore[attr-defined]
+        prio = f" [{holder['priority']}]" if holder.get("priority") == PRIORITY_RELEASE else ""
         print(
-            f"  holder {holder['task_id']} {holder['kind']}: {holder['slots']} slot(s), held {holder['held_s']}s, "
+            f"  holder {holder['task_id']} {holder['kind']}{prio}: {holder['slots']} slot(s), held {holder['held_s']}s, "
             f"waited {holder['waited_s']}s, pid {holder['pid']}"
         )
     for entry in report["queue"]:  # type: ignore[attr-defined]
+        prio = entry.get("priority", PRIORITY_NORMAL)
         print(
-            f"  queued {entry['position']}. {entry['task_id']} {entry['kind']}: requests {entry['requested']}, "
-            f"waiting {entry['waiting_s']}s, pid {entry['pid']}"
+            f"  queued {entry['position']}. {entry['task_id']} {entry['kind']} [{prio}]: "
+            f"requests {entry['requested']}, waiting {entry['waiting_s']}s, pid {entry['pid']}"
         )
     return 0
 
@@ -2050,11 +2314,12 @@ def main(argv: list[str] | None = None) -> int:
             f"  .venv/bin/python {entry} run --slots 2 -- bash scripts/some_suite.sh\n"
             f"  .venv/bin/python {entry} status --json\n\n"
             "Environment: LU_TEST_SLOTS (on|off; default on, off under CI=true), LU_TEST_SLOTS_COUNT (pool size;\n"
-            "default half the CPUs rounded down, at least 2), LU_TEST_SLOTS_WAIT_S (default 3600), LU_TEST_SLOTS_DIR.\n"
+            "default half the CPUs rounded down, at least 2), LU_TEST_SLOTS_WAIT_S (default 3600), LU_TEST_SLOTS_DIR,\n"
+            "LU_TEST_SLOTS_PRIORITY (normal|release; default normal; release refused for workers and sandboxes).\n"
             "LU_TEST_THREAD_CAP (off preserves native thread settings; otherwise applies native thread caps).\n\n"
             "Outputs: lock and ticket files in the private pool directory; progress lines on stderr while waiting.\n"
             "Exit codes: run: the command's own exit code; 75 refused (wait timeout, unusable pool, invalid\n"
-            "configuration, unavailable namespace) and the command did not run; 127 command not found. status: 0, or 1 when the pool\n"
+            "configuration, unauthorized priority, unavailable namespace) and the command did not run; 127 command not found. status: 0, or 1 when the pool\n"
             "cannot be read.\n"
             "Related: docs/runbooks/test-slots.md; GET /api/ops/v1/test-slots; issue #10662."
         ),
@@ -2063,7 +2328,7 @@ def main(argv: list[str] | None = None) -> int:
     run = commands.add_parser(
         "run",
         help="hold slots, then exec the command so it holds them until it exits",
-        description="Wait for slots in FIFO order, cap the command's xdist workers at the slots held, then exec it.",
+        description="Wait for slots in priority-tiered FIFO order, cap the command's xdist workers at the slots held, then exec it.",
     )
     run.add_argument(
         "--slots",
@@ -2072,6 +2337,13 @@ def main(argv: list[str] | None = None) -> int:
         metavar="N",
         help="slots to request; default: the command's -n/--numprocesses value, the pool size for -n auto "
         "(or a lower PYTEST_XDIST_AUTO_NUM_WORKERS already set), otherwise 1 (capped at the pool size)",
+    )
+    run.add_argument(
+        "--priority",
+        choices=sorted(PRIORITIES),
+        default=None,
+        help="queue priority tier: 'normal' (default) or 'release' (trusted host release cuts only; "
+        "waits ahead of normal runs without preempting active holders; refused for dispatched workers and sandboxes)",
     )
     run.add_argument("command", nargs=argparse.REMAINDER, help="the command to run, after --")
     view = commands.add_parser("status", help="read-only view of holders, the queue and wait times")
