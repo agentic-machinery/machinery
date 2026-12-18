@@ -32,7 +32,7 @@ from lu_machinery.lib.context_profiles import resolve_coordinator_profile
 from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
 
 REQUEST_SCHEMA = "lu.coordinator-context-handoff.v1"
-_MAX_REPORTED_TOKENS = 100_000_000
+_MAX_CONTEXT_COUNT = 100_000_000
 _SAFE_REASON = re.compile(r"[a-z][a-z0-9_]{0,63}")
 # What a settled child's record proves, so the successor need not re-derive it.
 _EVIDENCE = ("result_sha256", "head_sha", "delivery_pr", "delivery_merge_sha", "finished_at")
@@ -173,7 +173,7 @@ def reported_occupancy(
         observed = float(observed_at)
     window: int | None = None
     if window_tokens is not None:
-        if isinstance(window_tokens, bool) or not isinstance(window_tokens, int) or not 0 < window_tokens <= _MAX_REPORTED_TOKENS:
+        if isinstance(window_tokens, bool) or not isinstance(window_tokens, int) or not 0 < window_tokens <= _MAX_CONTEXT_COUNT:
             raise ValueError("coordinator_context_window_invalid")
         window = window_tokens
     if context_tokens is None:
@@ -184,7 +184,7 @@ def reported_occupancy(
         else:
             raise ValueError("coordinator_context_reason_invalid")
         return ContextOccupancy(None, safe_reason, observed, window_tokens=window)
-    if isinstance(context_tokens, bool) or not isinstance(context_tokens, int) or not 0 < context_tokens <= _MAX_REPORTED_TOKENS:
+    if isinstance(context_tokens, bool) or not isinstance(context_tokens, int) or not 0 < context_tokens <= _MAX_CONTEXT_COUNT:
         raise ValueError("coordinator_context_tokens_invalid")
     if reason is not None:
         raise ValueError("coordinator_context_reason_unexpected")

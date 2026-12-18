@@ -1118,12 +1118,7 @@ def _coordinator_turn_dispatch(server: str, request: Mapping[str, Any], body: st
 
     record, reservation = _reserve()
     if reservation["outcome"] == "in_progress":
-        deadline = time.monotonic() + 5.0
-        while reservation["outcome"] == "in_progress" and time.monotonic() < deadline:
-            time.sleep(0.2)
-            record, reservation = _reserve()
-        if reservation["outcome"] == "in_progress":
-            raise Refused("relay_dispatch_in_progress", retry_after_s=2)
+        raise Refused("relay_dispatch_in_progress", retry_after_s=2)
     if reservation["outcome"] == "replay":
         return _emit_json_bounded({
             "task_id": reservation["task_id"],
