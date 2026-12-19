@@ -140,7 +140,8 @@ class Hands(placement.InProcessHands):
     def hello(self):
         self.hello_calls += 1
         return {
-            "protocol_version": 1, "wheel_sha256": WHEEL, "boot_id": "test-boot", "available_memory_bytes": 128,
+            "protocol_version": 1, "wheel_sha256": WHEEL, "boot_id": "test-boot",
+            "available_memory_bytes": 12 * 1024**3,
             "available_cpu": 4, "ops_slice_memory_bytes": 0, "runner_slice_memory_bytes": 8,
             "memory_psi_some_avg10": 0.0, "memory_psi_some_avg60": 0.0, "memory_psi_some_avg300": 0.0,
             "memory_psi_some_total": 0, "memory_psi_age_s": 0.0,
@@ -355,8 +356,8 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
             "bind_address": "10.20.30.1", "private_network_subnet_cidr": "10.20.30.0/24",
             "servers": {PEER: {"address": "10.20.30.2", "host_key_alias": "fixture", "identity_file": str(tmp_path / "key"),
                                "known_hosts_file": str(tmp_path / "known_hosts"), "weight": weight, "worker_limit": 1,
-                               "classes": list(classes), "runner_reserve_bytes": 16}},
-            "classes": {name: {"memory_bytes": 64, "cpu": 1} for name in classes},
+                               "classes": list(classes), "runner_reserve_bytes": 1024**3}},
+            "classes": {name: {"memory_bytes": 2 * 1024**3, "cpu": 1} for name in classes},
         }))
         if not use_default:
             monkeypatch.setenv(placement.SETTINGS_ENV, str(config))
@@ -456,17 +457,24 @@ def test_busy_main_cannot_veto_idle_peer_write(world, local_origin, monkeypatch,
     assert store.read(TASK)["server"] == PEER and world.index.count(PEER) == 1
 
 
-@pytest.mark.parametrize("resource", ["available_memory_bytes", "available_cpu"])
-def test_peer_shortfall_cannot_be_covered_by_idle_main(world, monkeypatch, resource):
-    """A peer below its class reserve is never selected, even by an explicit request."""
+@pytest.mark.parametrize(
+    ("resource", "value", "expected_reason"),
+    [
+        ("available_memory_bytes", 0, "below_memory_floor"),
+        ("available_memory_bytes", 5 * 1024**3, "does_not_fit"),
+        ("available_cpu", 0, "does_not_fit"),
+    ],
+)
+def test_peer_shortfall_cannot_be_covered_by_idle_main(world, monkeypatch, resource, value, expected_reason):
+    """A peer below the memory floor or its class reserve is never selected, even by an explicit request."""
     world.enable(weight="normal")
     hello = world.hands.hello()
-    monkeypatch.setattr(world.hands, "hello", lambda: {**hello, resource: 0})
+    monkeypatch.setattr(world.hands, "hello", lambda: {**hello, resource: value})
     code, output = world.dispatch("--dry-run")
     assert code == 0, output.err
-    assert json.loads(output.out)["placement"]["refused"] == {PEER: "does_not_fit"}
+    assert json.loads(output.out)["placement"]["refused"] == {PEER: expected_reason}
     code, output = world.dispatch("--server", PEER, "--dry-run")
-    assert code == 2 and "does_not_fit" in output.err
+    assert code == 2 and expected_reason in output.err
 
 
 @pytest.mark.parametrize("case", ["branch", "pr", "fifo", "write-inputs", "symlink", "not-directory", "link", "hardlink", "unreadable",
@@ -1947,7 +1955,7 @@ def test_peer_hello_without_pressure_marks_peer_ineligible_while_main_stays_usab
     # Legacy peer hello without pressure fields -> peer marked pressure_unknown, auto-placement falls back cleanly to main.
     legacy_hello = {
         "protocol_version": 1, "wheel_sha256": WHEEL, "boot_id": "test-boot",
-        "available_memory_bytes": 128, "available_cpu": 4,
+        "available_memory_bytes": 12 * 1024**3, "available_cpu": 4,
         "ops_slice_memory_bytes": 0, "runner_slice_memory_bytes": 8,
     }
     monkeypatch.setattr(world.hands, "hello", lambda: legacy_hello)
@@ -2032,4 +2040,42 @@ def test_fill_server2_first_default_placement_and_main_pinning(
     code_priv, out_priv = world.dispatch("--task-id", "pin-priv", "--dry-run")
     assert code_priv == 0, out_priv.err
     assert json.loads(out_priv.out)["server"] == placement.MAIN
+
+
+def test_peer_memory_floor_admits_until_floor_and_falls_back_to_main(
+    world, local_origin, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: peer placement ignores min_mem_available_gib floor and over-admits peer RAM (#2960)."""
+    gib = 1024**3
+    world.enable(("codex:workspace-write",), weight="normal")
+    base_hello = world.hands.hello()
+
+    # Peer has runner_reserve_bytes=1 GiB, min_mem_available_gib=4.0 GiB, and class memory=2 GiB.
+    # Admits onto PEER as available memory steps down to exact reserve + floor + class (1 + 4 + 2 = 7.0 GiB).
+    for avail_gib in (12.0, 10.0, 8.0, 7.0):
+        monkeypatch.setattr(world.hands, "hello", lambda g=avail_gib: {**base_hello, "available_memory_bytes": int(g * gib)})
+        code, output = world.dispatch("--task-id", f"load-{int(avail_gib)}", "--mode", "workspace-write", "--base", "origin/main", "--dry-run")
+        assert code == 0, output.err
+        plan = json.loads(output.out)
+        assert plan["server"] == PEER, (avail_gib, plan)
+
+    # Above 4.0 GiB floor (free_memory = 6.5 - 1.0 = 5.5 GiB) but headroom below 2.0 GiB class reserve -> does_not_fit.
+    monkeypatch.setattr(world.hands, "hello", lambda: {**base_hello, "available_memory_bytes": int(6.5 * gib)})
+    code_tight, out_tight = world.dispatch("--task-id", "load-tight", "--mode", "workspace-write", "--base", "origin/main", "--dry-run")
+    assert code_tight == 0, out_tight.err
+    plan_tight = json.loads(out_tight.out)
+    assert plan_tight["server"] == placement.MAIN
+    assert plan_tight["placement"]["refused"] == {PEER: "does_not_fit"}
+
+    # Below the 4.0 GiB real-free-memory floor (free_memory = 4.9 - 1.0 = 3.9 GiB) -> below_memory_floor.
+    monkeypatch.setattr(world.hands, "hello", lambda: {**base_hello, "available_memory_bytes": int(4.9 * gib)})
+    code_floor, out_floor = world.dispatch("--task-id", "load-floor", "--mode", "workspace-write", "--base", "origin/main", "--dry-run")
+    assert code_floor == 0, out_floor.err
+    plan_floor = json.loads(out_floor.out)
+    assert plan_floor["server"] == placement.MAIN
+    assert plan_floor["placement"]["refused"] == {PEER: "below_memory_floor"}
+
+    code_exp, out_exp = world.dispatch("--task-id", "load-floor-exp", "--server", PEER, "--mode", "workspace-write", "--base", "origin/main", "--dry-run")
+    assert code_exp == 2 and "below_memory_floor" in out_exp.err
+
 

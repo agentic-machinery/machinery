@@ -1343,7 +1343,7 @@ def test_read_only_admission_ignores_load_or_strands_review(admission_dispatch, 
     from lu_machinery.orchestration import dispatch_admission
 
     monkeypatch.setenv("DISPATCH_MAX_LOAD_PER_CPU", "1")
-    healthy = dispatch_admission.HostProbe(mem_available_bytes=1, load1=8.0, cpu_count=8, proc_available=True)
+    healthy = dispatch_admission.HostProbe(mem_available_bytes=64 * 1024**3, load1=8.0, cpu_count=8, proc_available=True)
     blocked = dataclasses.replace(healthy, load1=load1)
     samples = iter([healthy, blocked] if load1 is not None else [blocked])
     monkeypatch.setattr(dispatch_admission, "probe_host", lambda: next(samples, healthy))
@@ -1354,8 +1354,9 @@ def test_read_only_admission_ignores_load_or_strands_review(admission_dispatch, 
 
     assert review() == 3
     message = capsys.readouterr().err
-    assert "dispatch admission deferred for a read-only worker" in message and "Retry" in message
-    assert "MemAvailable" not in message
+    deferral = message.splitlines()[-1]
+    assert "dispatch admission deferred for a read-only worker" in deferral and "Retry" in deferral
+    assert "MemAvailable" not in deferral
     assert not admission_dispatch.spawned and store.read("adm-worker", missing_ok=True) is None
     refusal = _admission_refusal("adm-worker")
     _assert_capacity_diagnostic(refusal, "host_capacity", True)
@@ -2056,7 +2057,7 @@ def test_stock_canary_cannot_enable_slot_growth_while_old_callers_can_start(admi
         assert record["mode"] == "read-only" and record["admission"]["admitted"]
         limits = adm.load_thresholds()
         measured_pending_gib = 3 * (limits.worker_mem_decay_floor_gib - 2**27 / 2**30)
-        expected_bounded_burst_gib = round(limits.pool_burst_margin_gib - measured_pending_gib, 2)
+        expected_bounded_burst_gib = round(max(0.0, limits.pool_burst_margin_gib - measured_pending_gib), 2)
         assert record["admission"]["pool_pending_gib"] == limits.pool_burst_margin_gib
         assert record["admission"]["pool_burst_gib"] == expected_bounded_burst_gib
         # Under a wide burst margin, the legacy no-census path still prices all eight slots (4 GiB)

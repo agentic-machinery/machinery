@@ -48,6 +48,7 @@ def _running_record(tasks: Path, task_id: str, *, pid: int, mode: str = "workspa
 
 
 def test_capacity_pick_prints_the_admission_line(tmp_path, monkeypatch, capsys):
+    """Defect class: capacity_pick admission line disagrees with configured default MemAvailable floor or hides dead-pid records (#2960)."""
     from lu_machinery.fleet import usage
 
     tasks = tmp_path / "tasks"
@@ -70,7 +71,7 @@ def test_capacity_pick_prints_the_admission_line(tmp_path, monkeypatch, capsys):
     assert capacity_pick.main([]) == 0
     assert capsys.readouterr().out.splitlines()[-1] == (
         "admission (write dispatch): would admit now | live write workers 1/2, "
-        "MemAvailable 64.0 GiB (floor 8.5 GiB), load 0.00 per CPU (limit 1.00), "
+        "MemAvailable 64.0 GiB (floor 4 GiB), load 0.00 per CPU (limit 1.00), "
         "lu.slice pool check skipped (test host), test-slot queue check skipped (test host), "
         "disk check skipped (test host), PSI shadow unknown (calibration only; "
         "unknown: test journal not configured; CPU ownership unknown, unattributed load unknown); "

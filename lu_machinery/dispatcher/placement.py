@@ -723,6 +723,7 @@ def place(
     memory_psi_max_avg10: float | None = None,
     memory_psi_max_avg60: float | None = None,
     memory_psi_max_age_s: float | None = None,
+    min_mem_available_bytes: int = 0,
 ) -> Decision:
     """Choose where one task runs. Off by default: no snapshot (no SSH) is read and main is returned.
 
@@ -753,12 +754,14 @@ def place(
     psi_max_age_s = (
         _config.DISPATCH_MEMORY_PSI_MAX_AGE_S if memory_psi_max_age_s is None else float(memory_psi_max_age_s)
     )
+    floor_bytes = max(0, int(min_mem_available_bytes))
     taken = snapshots()
     scores: dict[str, float] = {}
     refused: dict[str, str] = {}
 
     def fit(snap: Snapshot) -> float:
-        return min(snap.free_memory / task_class.memory, snap.free_cpu / task_class.cpu)
+        headroom_memory = max(0, snap.free_memory - floor_bytes)
+        return min(headroom_memory / task_class.memory, snap.free_cpu / task_class.cpu)
 
     def weight(snap: Snapshot) -> float:
         value = WEIGHTS.get(snap.weight)
@@ -793,6 +796,8 @@ def place(
             )
         ) is not None:
             refused[name] = pressure_refusal
+        elif floor_bytes > 0 and snap.free_memory < floor_bytes:
+            refused[name] = "below_memory_floor"
         elif fit(snap) < 1.0:
             refused[name] = "does_not_fit"
         elif snap.weight == "manual_only":
