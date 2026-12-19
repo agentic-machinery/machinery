@@ -860,7 +860,8 @@ def local_review_main(argv: Sequence[str]) -> int:
 
     task, nonce, verb = argv
     try:
-        if verb not in {"review-dispatch", "review-wait", "turn-dispatch"} or os.environ.get(ownership.TASK_ID_ENV) != task:
+        if (verb not in {"review-dispatch", "review-wait", "turn-dispatch", "turn-cancel"}
+                or os.environ.get(ownership.TASK_ID_ENV) != task):
             raise Refused("relay_review_parent_mismatch")
         if verb == "turn-dispatch":
             # Only the prompt crosses as text. Never resolve a sandbox caller's prompt path on the host.
@@ -889,6 +890,8 @@ def local_review_main(argv: Sequence[str]) -> int:
                 raise Refused("relay_review_brief_invalid")
             local_brief = (_token(name), digest)
         request = parse_request(json.dumps({**payload, "task": task, "nonce": nonce, "verb": verb}))
+        if verb == "turn-cancel":
+            return _coordinator_turn_cancel(None, _local_agy_turn(task, nonce), request)
         with store.task_state_lock(store.record_path(task)):
             record = store.read(task, nonce)
             if (record is None or record.get("status") not in store.ACTIVE or record.get("settling_at")
@@ -1324,7 +1327,7 @@ def _coordinator_turn_status(record: Mapping[str, Any], request: Mapping[str, An
     return _emit_json_bounded(_child_summary(observed))
 
 
-def _coordinator_turn_cancel(server: str, record: Mapping[str, Any], request: Mapping[str, Any]) -> int:
+def _coordinator_turn_cancel(server: str | None, record: Mapping[str, Any], request: Mapping[str, Any]) -> int:
     from lu_machinery.dispatcher import store, worker
 
     child = _coordinator_child(request["child_task"], request.get("child_nonce"), record, allow_history=False)
@@ -1333,7 +1336,10 @@ def _coordinator_turn_cancel(server: str, record: Mapping[str, Any], request: Ma
         raise Refused("relay_child_not_owned")
     # Fence against parent settlement before signalling, then release parent lock before cancel waits.
     with store.task_state_lock(store.record_path(record["task_id"])):
-        _placed_coordinator_record(record["task_id"], record["run_nonce"], server)
+        if server is None:
+            _local_agy_turn(record["task_id"], record["run_nonce"])
+        else:
+            _placed_coordinator_record(record["task_id"], record["run_nonce"], server)
     cancelled = worker.cancel(child["task_id"], child_nonce)
     return _emit_json_bounded(_child_summary(cancelled))
 

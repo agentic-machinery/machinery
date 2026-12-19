@@ -82,21 +82,26 @@ def _seal_child(author, **changes):
     (author.tasks / f"{CHILD}.result").write_bytes(RESULT)
 
 
-@pytest.mark.parametrize("review", [False, True])
-def test_projected_turn_dispatches_on_host_without_writer_repo_restriction(author, monkeypatch, capsys, review):
-    """A b coordinator must not spawn in its PID namespace or use an author's own-branch review gate."""
+@pytest.fixture
+def projected_turn(author, monkeypatch, capsys):
     record = author.record | dict(schema_version=2, agy_account="b", orchestrator={"stream": "epic:1122"})
     store.record_path(TASK).write_text(json.dumps(record))
     monkeypatch.setenv("LU_INBOX_WORKER", f"{TASK}-{NONCE}")
     monkeypatch.setenv(write_boundary.AGY_REVIEW_BROKER_ENV, "/broker.sock")
-    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
-    calls = []
 
     def broker(verb, fields, *, path):
-        assert path == "/broker.sock" and verb == "turn-dispatch"
+        assert path == "/broker.sock" and verb in write_boundary._AGY_TURN_VERBS
         code = _host_request(monkeypatch, verb, fields)
         captured = capsys.readouterr()
         return {"returncode": code, "stdout": captured.out, "stderr": captured.err}
+
+    monkeypatch.setattr(write_boundary, "broker_call", broker)
+
+
+@pytest.mark.parametrize("review", [False, True])
+def test_projected_turn_dispatches_on_host_without_writer_repo_restriction(projected_turn, author, monkeypatch, capsys, review):
+    """A b coordinator must not spawn in its PID namespace or use an author's own-branch review gate."""
+    calls = []
 
     def admit(args):
         assert write_boundary.AGY_REVIEW_BROKER_ENV not in os.environ
@@ -111,7 +116,6 @@ def test_projected_turn_dispatches_on_host_without_writer_repo_restriction(autho
         print(CHILD, CHILD_NONCE, sep="\n")
         return 0
 
-    monkeypatch.setattr(write_boundary, "broker_call", broker)
     monkeypatch.setattr(cli, "_dispatch", admit)
     command = ["dispatch", "--agent", "codex", "--model", MODEL, "--effort", "high", "--worktree",
                "--repo", "public", "--task-id", CHILD, "--prompt-file", str(author.brief)]
@@ -123,6 +127,22 @@ def test_projected_turn_dispatches_on_host_without_writer_repo_restriction(autho
     assert cli.main(command) == 0
     assert calls == [CHILD]
     assert capsys.readouterr().out.splitlines() == [CHILD, CHILD_NONCE]
+
+
+def test_projected_turn_cancels_only_its_own_child_on_host(projected_turn, author, monkeypatch, capsys):
+    """A sandbox PID lookup can silently miss a live host supervisor or signal an unrelated process."""
+    def cancel(task, nonce):
+        assert write_boundary.AGY_REVIEW_BROKER_ENV not in os.environ
+        assert (task, nonce) == (CHILD, CHILD_NONCE)
+        return dict(task_id=task, run_nonce=nonce, status="cancelled")
+
+    monkeypatch.setattr(worker, "cancel", cancel)
+    _seal_child(author, status="running")
+    assert cli.main(["cancel", CHILD, "--run-nonce", CHILD_NONCE]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "cancelled"
+    _seal_child(author, status="running", parent_run_nonce="f" * 32)
+    assert cli.main(["cancel", CHILD]) == 3
+    assert json.loads(capsys.readouterr().out)["error"] == "relay_child_not_owned"
 
 
 def test_projected_turn_cannot_silently_drop_options_or_accept_a_foreign_handle(author, monkeypatch, capsys):

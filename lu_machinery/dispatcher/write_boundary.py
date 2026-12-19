@@ -137,7 +137,7 @@ _BOUND_ROOTS = frozenset({"LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", "LU_PRODUCT_ROOT"
 BROKER_ENV = "LU_WRITE_BOUNDARY_BROKER"
 _BROKER_VERBS = ("github-read", "fleet-publish", "fleet-deliveries", "test-slots-release-verify")
 AGY_REVIEW_BROKER_ENV = "LU_AGY_REVIEW_BROKER"
-_AGY_TURN_VERBS = ("turn-dispatch", "test-slots-release-verify")
+_AGY_TURN_VERBS = ("turn-dispatch", "turn-cancel", "test-slots-release-verify")
 _AGY_REVIEW_VERBS = ("review-dispatch", "review-wait", "test-slots-release-verify")
 _SLOTS_VERIFY_VERBS = ("test-slots-release-verify",)
 _MAX_RELEASE_VERIFY_RECORDS = 16
@@ -234,7 +234,8 @@ _CURSOR_SOURCES_SERVER = "sources-relay"
 # rules only from this file and rewrites it at every start through a temporary file beside it, so it is a private
 # copy in HOME's lower layer, as the Claude login's copies are: Cursor's rewrite lands in the discarded upper layer.
 _CURSOR_CLI_CONFIG_HOME = ".cursor/cli-config.json"
-_BROKER_TIMEOUTS = {"gh": 120, "fleet-publish": 30, "fleet-deliveries": 30, "turn-dispatch": 300, "review-dispatch": 300, "review-wait": 120}
+_BROKER_TIMEOUTS = {"gh": 120, "fleet-publish": 30, "fleet-deliveries": 30, "turn-dispatch": 300,
+                    "turn-cancel": 30, "review-dispatch": 300, "review-wait": 120}
 # Connections the broker serves at once; further requests wait in the listen backlog.
 _BROKER_CONNECTIONS = 8
 

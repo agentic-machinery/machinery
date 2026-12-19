@@ -1378,17 +1378,15 @@ def _release_stream(record: dict, *, evidence_lost: bool) -> bool:
 
 
 def _children_hold_may_rerelease(record: dict) -> bool:
-    """True only when this turn's own settlement withheld the claim because children were unsettled.
+    """Retry the full proof only for a recorded child or peer settlement hold.
 
-    That settlement already passed the evidence-lost gate and the rest of the proof, and it recorded
-    the reason. A missing disposition (lost evidence, or a supervisor that died before release) and
-    any other hold reason stay with their existing paths. Never raises.
+    Both holds passed the evidence-lost gate. Missing evidence and other holds stay fenced.
     """
     try:
         if record.get("turn_lease_disposition") != "held":
             return False
         reason = record.get("turn_lease_disposition_reason")
-        return isinstance(reason, str) and reason.startswith("children_unsettled:")
+        return isinstance(reason, str) and (reason.startswith("children_unsettled:") or reason == "placement_release_unproven")
     except Exception:
         return False
 
@@ -1397,7 +1395,7 @@ def _release_parent_stream_if_settled(child: dict) -> None:
     """Release a settled parent turn's stream claim once this child is terminal and nothing else blocks.
 
     The parent's own settlement keeps the claim while any child is live, unknown or unreadable
-    (PR #1310) and does not run again. Only a recorded ``children_unsettled`` hold is re-proved.
+    (PR #1310) and does not run again. Only recorded child or peer settlement holds are re-proved.
     Fail closed: a running parent, a sibling that still blocks, a missing lease, lost evidence,
     or any unreadable state leaves the claim held. Never raises.
     """

@@ -1105,6 +1105,27 @@ def test_a_release_is_exact_one_shot_and_fenced_from_a_successor(task_store, mon
                                        task_id="turn-3", run_nonce=store.read("turn-3")["run_nonce"]) is None
 
 
+def test_successor_rechecks_delayed_peer_release(task_store, monitor, monkeypatch):
+    """A lost peer reply must neither free a charged turn nor strand it after reconciliation."""
+    from lu_machinery.dispatcher import placement
+
+    _reserve("turn-peer", launch={"started": True})
+    parent = store.read("turn-peer")
+    parent.update(status="failed", launch_mode="scope", launch_unit="lu-worker-turn-peer",
+                  finished_at=store.now(), server="peer", placement={"server": "peer"})
+    store.replace(parent)
+    monkeypatch.setattr(worker, "_provider_alive", lambda rec: False)
+    placement.reserve_slot(task_store, "peer", 1, "turn-peer", parent["run_nonce"], lambda: None)
+    worker._release_stream(parent, evidence_lost=False)
+    assert store.read("turn-peer")["turn_lease_disposition_reason"] == "placement_release_unproven"
+    with pytest.raises(host_admission.Refused, match="orchestrator_stream_leased"):
+        _reserve("turn-while-charged")
+    index = placement.ChargeIndex(placement.state_directory(task_store))
+    index.remove("peer", "turn-peer", parent["run_nonce"])
+    assert _reserve("turn-successor", launch={"started": False})["task_id"] == "turn-successor"
+    assert store.read("turn-peer")["turn_lease_disposition"] == "released"
+
+
 def test_refused_child_with_stale_liveness_does_not_strand_stream(task_store, monitor, monkeypatch):
     """A managed launch refused before spawn cannot leave a permanent unknown child on re-admission."""
     _reserve("turn-refused", launch={"started": True})

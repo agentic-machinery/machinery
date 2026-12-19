@@ -2338,6 +2338,17 @@ def main(
 
             task = os.environ.get(TASK_ID_ENV, "")
             turn_nonce = peer_relay.extract_coordinator_worker_nonce(task, os.environ.get("LU_INBOX_WORKER", ""))
+        if agy_broker and turn_nonce and args.command == "cancel":
+            # A projected turn cannot signal a host supervisor from its private PID namespace.
+            from lu_machinery.dispatcher.write_boundary import broker_call
+
+            child = {"child_task": args.task_id}
+            if args.run_nonce is not None:
+                child["child_nonce"] = args.run_nonce
+            response = broker_call("turn-cancel", child, path=agy_broker)
+            sys.stdout.write(response["stdout"])
+            sys.stderr.write(response["stderr"])
+            return int(response["returncode"])
         if placed and turn_nonce:
             if args.command in {"status", "cancel", "stage-result"}:
                 child = {"child_task": args.task_id, "child_nonce": args.run_nonce}
