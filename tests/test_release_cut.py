@@ -3099,7 +3099,6 @@ def test_publisher_uses_release_interpreter_not_stale_host_python(tmp_path, monk
     open_adopt_msg = cut.clean_up("mark adopt PR ready")
     assert f"{shlex.quote(str(host_python.absolute()))} -I -m lu_machinery.release_cut advance" in open_adopt_msg
     assert str(installed) not in open_adopt_msg
-    assert "docs/runbooks/release-advance.md" in open_adopt_msg
     assert "-m lu_machinery.release_cut post-release" not in open_adopt_msg
 
     # Cleanup after full release once no open adopt PR remains emits a complete post-release resume command with

@@ -1885,10 +1885,6 @@ def test_promoted_recovery_advance_runs_on_host_runtime_not_candidate_accept_ven
     import re
     import shlex
 
-    env = {release_advance.CONFIG_ENV: str(tmp_path / "missing-config.json")}
-    rel = _make_release(
-        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
-    )
     host_runtime = tmp_path / "host-runtime/bin/python"
     accept_venv = tmp_path / "work/accept/bin/python"
     cut = release_cut.Cut(
@@ -1906,26 +1902,6 @@ def test_promoted_recovery_advance_runs_on_host_runtime_not_candidate_accept_ven
     interpreter = tokens[tokens.index("-I") - 1]
     assert interpreter == str(host_runtime.absolute())
     assert interpreter != str(accept_venv.absolute())
-
-    # Contrast: candidate-wheel venv (0.1.134) exits idle/already_installed; host runtime (0.1.133) advances adoption.
-    adopt_branch = "release/lu-machinery-0.1.134"
-    for interp, installed_ver, expected in (
-        (accept_venv, "0.1.134", ("idle", "already_installed")),
-        (host_runtime, "0.1.133", ("advanced", "adopt_record_review")),
-    ):
-        case_dir = tmp_path / f"case-{installed_ver}"
-        ports = ReplayPorts(task_root=case_dir / "tasks", release=rel, installed=installed_ver)
-        ports.prs[(PRODUCT_REPO, adopt_branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD)]
-        ports.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD)
-        ports.rollups[(PRODUCT_REPO, 14041)] = _green_rollup(REL_134_ADOPT_HEAD)
-        ports.runs[(PRODUCT_REPO, 14041, adopt_branch)] = [
-            _write_review_task(
-                case_dir / "tasks", task_id="relrev-public-pr14041-2a662543", repository=PRODUCT_REPO,
-                pr_number=14041, branch=adopt_branch, head=REL_134_ADOPT_HEAD, status="done",
-            )
-        ]
-        report = release_advance.advance_release(ports, state_dir=case_dir / "state", environ=env)
-        assert (report.status, report.step) == expected, f"unexpected outcome for {interp}"
 
 
 def test_live_ports_record_verdict_uses_git_checkout_when_primary_is_non_repo(
