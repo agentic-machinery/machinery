@@ -143,6 +143,7 @@ class PullRequestInfo:
     labels: tuple[str, ...] = ()
     url: str = ""
     commit_bodies: tuple[str, ...] = ()
+    merge_commit_sha: str | None = None
 
 
 @dataclass(frozen=True)
@@ -182,7 +183,7 @@ class AdvancePorts(Protocol):
     def installed_version(self) -> str | None: ...
     def latest_release(self, machinery_repo: str) -> ReleaseInfo | None: ...
     def release_tag_commit(self, tag: str) -> str: ...
-    def product_uv_lock(self) -> str: ...
+    def product_uv_lock(self, ref: str = "main") -> str: ...
     def list_prs(self, repository: str, branch: str) -> list[PullRequestInfo]: ...
     def queue_status(self, repository: str, pr_number: int, branch: str) -> QueueStatus: ...
     def review_tier(self, repository: str, pr_number: int) -> str: ...
@@ -203,7 +204,7 @@ class AdvancePorts(Protocol):
         self, repository: str, pr_number: int
     ) -> tuple[dict[str, Any], Callable[[str], object]]: ...
     def queue_pr(self, repository: str, pr_number: int, head_sha: str, *, expect_queue: bool) -> None: ...
-    def start_post_release(self, x_agent: str) -> None: ...
+    def start_post_release(self, x_agent: str, *, product_commit: str, adopt_pr: int) -> None: ...
     def notify(self, body: str, idempotency_key: str) -> None: ...
 
 
@@ -1199,19 +1200,37 @@ def advance_release(
                         "post_release_start",
                         f"prior post-release start for {version} left no PR on {post_branch}; inspect before retrying",
                     )
+                if adopt_pr.state != "MERGED":
+                    return AdvanceReport(
+                        status="waiting",
+                        step="adopt_merged",
+                        detail=f"PR {ports.product_repo}#{adopt_pr.number} just merged; waiting for settled merge commit",
+                        version=version,
+                    )
                 resolved_x_agent = x_agent or settings.x_agent or _extract_x_agent_from_pr(adopt_pr)
                 if not resolved_x_agent or not release_cut._X_AGENT.fullmatch(resolved_x_agent):
                     raise AdvanceStopError(
                         "post_release_start",
                         "missing valid X-Agent trailer to start post-release PR",
                     )
+                product_commit = (adopt_pr.merge_commit_sha or "").strip().lower()
+                if not _SHA40_RE.fullmatch(product_commit):
+                    raise AdvanceStopError(
+                        "post_release_start",
+                        f"merged adoption PR {ports.product_repo}#{adopt_pr.number} lacks a verified merge commit SHA",
+                    )
+                verify_product_pin(
+                    ports.product_uv_lock(product_commit), digests, machinery_repo=ports.machinery_repo,
+                )
                 post_state["started"] = True
                 _save_state(resolved_state_dir, state)
-                ports.start_post_release(resolved_x_agent)
+                ports.start_post_release(
+                    resolved_x_agent, product_commit=product_commit, adopt_pr=adopt_pr.number,
+                )
                 return AdvanceReport(
                     status="advanced",
                     step="post_release_start",
-                    detail=f"started post-release PR for {version} ({post_branch})",
+                    detail=f"started post-release PR for {version} ({post_branch}, product pin {product_commit[:12]})",
                     version=version,
                 )
 
@@ -1277,15 +1296,31 @@ class LiveAdvancePorts:
         task_root: Path,
         alert: bool = True,
         machinery_remote: str | None = None,
+        product_checkout: Path | None = None,
     ) -> None:
         self.machinery_repo = machinery_repo
         self.machinery_remote = machinery_remote or f"https://github.com/{machinery_repo}.git"
         self.product_repo = product_repo
         self.machinery_checkout = machinery_checkout
+        self.product_checkout = product_checkout
         self.primary = primary
         self.runtime_python = runtime_python
         self.task_root = task_root
         self.alert = alert
+
+    def _record_cwd(self, repository: str) -> Path:
+        """Return a real Git checkout for record_cf_verdict even when primary is a non-repo directory."""
+        if (self.primary / ".git").exists():
+            return self.primary
+        candidates = (
+            (self.machinery_checkout, self.product_checkout)
+            if repository == self.machinery_repo
+            else (self.product_checkout, self.machinery_checkout)
+        )
+        for candidate in candidates:
+            if candidate is not None and (candidate / ".git").exists():
+                return candidate
+        return self.primary
 
     def _run(
         self,
@@ -1418,26 +1453,28 @@ class LiveAdvancePorts:
             raise AdvanceStopError(step, f"release tag {tag} commit {commit} is not on main's first-parent history")
         return commit
 
-    def product_uv_lock(self) -> str:
+    def product_uv_lock(self, ref: str = "main") -> str:
+        if ref != "main" and not _SHA40_RE.fullmatch(ref):
+            raise AdvanceStopError("product_pin", f"invalid product ref {ref!r}")
         proc = self._run(
             [
-                "gh", "api", "--method", "GET", f"repos/{self.product_repo}/contents/uv.lock?ref=main",
+                "gh", "api", "--method", "GET", f"repos/{self.product_repo}/contents/uv.lock?ref={ref}",
                 "-H", "Accept: application/vnd.github.raw",
             ],
             timeout=60,
         )
         if proc.returncode != 0:
             detail = _single_line(proc.stderr)
-            if "(HTTP 404)" in proc.stderr:
-                raise AdvanceStopError("product_pin", f"{self.product_repo} main has no readable uv.lock: {detail}")
-            raise AdvanceProbeError(f"cannot read uv.lock from {self.product_repo} main: {detail}")
+            if "(HTTP 404)" in proc.stderr or "(HTTP 422)" in proc.stderr:
+                raise AdvanceStopError("product_pin", f"{self.product_repo} {ref} has no readable uv.lock: {detail}")
+            raise AdvanceProbeError(f"cannot read uv.lock from {self.product_repo} {ref}: {detail}")
         return proc.stdout
 
     def list_prs(self, repository: str, branch: str) -> list[PullRequestInfo]:
         proc = self._run(
             [
                 "gh", "pr", "list", "--repo", repository, "--head", branch, "--state", "all",
-                "--json", "number,title,state,isDraft,headRefName,headRefOid,baseRefName,isCrossRepository,labels,url,commits",
+                "--json", "number,title,state,isDraft,headRefName,headRefOid,baseRefName,isCrossRepository,labels,url,commits,mergeCommit",
             ],
             timeout=60,
         )
@@ -1463,6 +1500,12 @@ class LiveAdvancePorts:
                 for item in (row.get("commits") or [])
                 if isinstance(item, dict)
             )
+            raw_merge = row.get("mergeCommit")
+            merge_commit_sha = (
+                raw_merge["oid"].strip().lower()
+                if isinstance(raw_merge, dict) and isinstance(raw_merge.get("oid"), str) and raw_merge["oid"].strip()
+                else None
+            )
             result.append(
                 PullRequestInfo(
                     number=row["number"],
@@ -1476,6 +1519,7 @@ class LiveAdvancePorts:
                     labels=labels,
                     url=str(row.get("url") or ""),
                     commit_bodies=commits,
+                    merge_commit_sha=merge_commit_sha,
                 )
             )
         return result
@@ -1622,7 +1666,7 @@ class LiveAdvancePorts:
                     self.runtime_python, "-I", "-m", "lu_machinery.review.record_cf_verdict",
                     "--task-id", task_id, "--pr", str(pr_number), "--review-mode", "cross_family",
                 ],
-                cwd=self.primary,
+                cwd=self._record_cwd(repository),
                 timeout=600,
             )
         if proc.returncode != 0:
@@ -1687,13 +1731,33 @@ class LiveAdvancePorts:
                 f"{_single_line(proc.stderr or proc.stdout)}",
             )
 
-    def start_post_release(self, x_agent: str) -> None:
+    def _post_release_invocation(self, *args: str) -> tuple[list[str | Path], dict[str, str] | None]:
+        """Run ``lu_machinery.release_cut`` from the same trusted package that is running ``release_advance``."""
+        try:
+            base, package_root = release_cut._running_module_base("lu_machinery.release_cut")
+        except release_cut.CutError:
+            base, package_root = [self.runtime_python, "-I", "-m", "lu_machinery.release_cut"], None
+        if package_root is None:
+            return [*base, *args], None
+        env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
+        env["PYTHONPATH"] = str(package_root)
+        return [*base, *args], env
+
+    def start_post_release(self, x_agent: str, *, product_commit: str, adopt_pr: int) -> None:
+        if not _SHA40_RE.fullmatch(product_commit):
+            raise AdvanceStopError("post_release_start", f"invalid product commit SHA {product_commit!r}")
+        if type(adopt_pr) is not int or adopt_pr <= 0:
+            raise AdvanceStopError("post_release_start", f"invalid adoption PR number {adopt_pr!r}")
+        argv, env = self._post_release_invocation(
+            "post-release", "--x-agent", x_agent,
+            "--product-commit", product_commit,
+            "--adopt-pr", str(adopt_pr),
+            "--no-alert",
+        )
         proc = self._run(
-            [
-                self.runtime_python, "-I", "-m", "lu_machinery.release_cut",
-                "post-release", "--x-agent", x_agent, "--no-alert",
-            ],
+            argv,
             cwd=self.primary,
+            env=env,
             timeout=900,
         )
         if proc.returncode != 0:
@@ -1729,7 +1793,7 @@ def _build_live_ports(*, alert: bool) -> LiveAdvancePorts:
     from lu_machinery.dispatcher.git import resolve_repo
 
     machinery_checkout, machinery = resolve_repo("machinery")
-    _, product = resolve_repo()
+    product_checkout, product = resolve_repo()
     try:
         machinery_repo, _ = active_slug(machinery, key=machinery.get("key"))
         product_repo, _ = active_slug(product, key=product.get("key"))
@@ -1741,6 +1805,7 @@ def _build_live_ports(*, alert: bool) -> LiveAdvancePorts:
         machinery_repo=machinery_repo,
         product_repo=product_repo,
         machinery_checkout=machinery_checkout,
+        product_checkout=product_checkout,
         primary=primary_root(),
         runtime_python=runtime_python.absolute(),
         task_root=tasks_dir(),

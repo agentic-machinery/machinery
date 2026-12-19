@@ -28,8 +28,9 @@ cut command. `claude-cto` runs every cut, on the host, as one command (Cut a rel
 worker or driver does not run it: when its change has merged, it tells
 `claude-cto` in its report. One runner means two cuts never overlap. The cut
 tags `main`'s HEAD; there is no release PR. `main` already carries the next
-version, because each release ends by opening the post-release PR that
-records its changelog and moves the version files on.
+version, because once the product adoption PR merges, `release_cut advance`
+opens and lands the post-release PR that records the changelog, advances
+`.github/workflows/product-consumer.pin`, and moves the version files on.
 
 An urgent bug gets a hotfix release the same way: the same command, as soon
 as the fix is on a green `main`. Any other bug is fixed in a follow-up PR,
@@ -301,7 +302,8 @@ parsing.
 
 ```bash
 "$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut cut --dry-run --x-agent claude/claude-opus-5-5
-"$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut post-release --x-agent claude/claude-opus-5-5
+"$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut post-release --x-agent claude/claude-opus-5-5 \
+  [--product-commit <40-hex> --adopt-pr <number>]
 "$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut dispatch-review --repo infra-private --pr 42
 ```
 
@@ -650,24 +652,43 @@ does these steps in order:
     in parallel with CI using the host's persistent machinery runtime. For
     each release PR, an explicit account pin carries a fixed reason identifying
     the review resolver as the source of the selection.
-12. **Post-release PR.** One machinery PR, titled
-    `chore(release): record $V and start <next>`, records the changelog
-    section, moves the version files to the next patch version, and updates
-    `.github/workflows/product-consumer.pin` to the tested product base (unless
-    main moved the pin during the cut). It refreshes `uv.lock` offline so the
-    updated project version passes locked CI, then records `claude-cto`
-    decision custody in `pr_ownership` and immediately starts its
-    resolver-picked review of record in parallel with CI.
-13. **Record adoption and notify.** With both PRs open, the cut waits up to
-    the dispatcher's default hard timeout for the adoption review. Only a
-    successful `done` run with a sealed result for that task, nonce, repository,
-    PR and head goes to `record_cf_verdict`. The recorder publishes approvals
-    and non-approvals alike. The post-release review continues independently.
-    One Fleet message reports both PRs' custody, the adoption verdict and the
-    post-release dispatch, including any refusal. A non-approval or missing
-    recording proof exits 1 and leaves the published release and both PRs in
-    place. Trivial PRs and existing exact-head approvals retain their skips.
-    Landing still requires the applicable review gate and a green CI Gate.
+12. **Hand off to `release_cut advance`.** Once the release is promoted, the
+    adopt PR is marked ready, and its adoption review is dispatched (or reused
+    / skipped when already approved or trivial), `release_cut cut` removes
+    rebuildable scratch, exits 0, and releases `release-cut.lock` immediately.
+    It does not block on `complete_adoption_review()`, does not open a
+    post-release PR before adoption merges, and sends no duplicate happy-path
+    inbox notice to `claude-cto`. If adoption review dispatch itself fails
+    after promotion, `cut` alerts `claude-cto` and exits 1 without withdrawing
+    the promoted release.
+13. **Advance adoption and open the post-release PR.** `release_cut advance`
+    ([runbook](runbooks/release-advance.md)) owns Stage 1 -> Stage 2
+    progression: it records the settled adoption review, queues the adoption PR
+    once exact-head approval is recorded and CI Gate is green, and waits for it
+    to merge. Only after the adoption PR is `MERGED` does `release_cut advance`
+    verify the merged adoption commit's `uv.lock` against the release digests
+    and invoke `release_cut post-release --x-agent <trailer> --product-commit <sha> --adopt-pr <number> --no-alert`.
+    That machinery PR (`chore(release): record $V and start <next>`) records
+    the changelog section, moves the version files to the next patch version,
+    updates `.github/workflows/product-consumer.pin` to the verified merged
+    adoption commit whose `uv.lock` pins the release wheel (unless machinery
+    `main` moved the pin since the release tag), refreshes `uv.lock`, records
+    `claude-cto` decision custody in `pr_ownership`, and starts its
+    resolver-picked review of record in parallel with CI. Once both PRs are
+    `MERGED`, `release_cut advance` sends one `ready to install` Fleet message
+    to `claude-cto`. Standalone `release_cut post-release` enforces the same
+    merged-adoption and `uv.lock` proof before opening a promoted release's
+    post-release PR (withdrawn pre-releases still use `clean_up`'s internal
+    yanked path). Landing still requires the applicable review gate and a
+    green CI Gate.
+
+    For the first transition cut before this wheel is installed on the host,
+    disable the older installed timer via `~/.config/machinery/release_advance.json`
+    (`{"enabled": false}`) so it cannot race Stage 2 without `--product-commit`,
+    cut and advance from the candidate source checkout (`PYTHONPATH="$MACHINERY" ... -P`
+    with `LU_RELEASE_ADVANCE_CONFIG` pointing to an enabled config), and
+    re-enable the timer config once the new wheel is installed. `release_cut advance`
+    invokes `post-release` from the same trusted package that runs `advance`.
 
 `dispatch-review` exposes the same owner-custody and review-dispatch path for
 rehearsal-pin PRs (`infra-private`), retries, and moved heads across all three
