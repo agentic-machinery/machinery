@@ -148,7 +148,10 @@ def test_issue_create_wrong_stream_parent(tmp_path, monkeypatch, capsys):
             return subprocess.CompletedProcess(argv, 0, '{"data":{"addSubIssue":{"issue":{"number":18}}}}', "")
         return reads(argv, **kwargs)
 
-    args = ["issue-create", "--title", "Track work", "--body", "## Outcome\n\n- [ ] **AC-01** — Verify it."]
+    args = [
+        "issue-create", "--title", "Track work", "--milestone", "v1",
+        "--body", "## Outcome\n\n- [ ] **AC-01** — Verify it.",
+    ]
     for repo, parent in [("unit/tracker", "unit/tracker#18"), ("unit/sibling", "unit/public#90"), ("other/repo", None)]:
         sent.clear()
         assert pub.main([*args, "--repo", repo, "--dry-run"], runner=runner) == 0
@@ -167,6 +170,117 @@ def test_issue_create_wrong_stream_parent(tmp_path, monkeypatch, capsys):
     assert [urlsplit(argv[4]).path for argv in sent] == ["repos/unit/tracker/issues/20", "repos/unit/tracker/issues/19"]
 
 
+@pytest.mark.usefixtures("configured_roots", "synthetic_opsec")
+def test_issue_create_full_parent_rolls_over_to_newest_open_overflow_epic_and_fails_closed_when_full(
+    tmp_path, monkeypatch, capsys,
+):
+    """Defect class: issue-create under a parent at the 100 sub-issue cap fails to link instead of rolling over to the newest open overflow epic of the same stream (#2984 AC-03)."""
+    registry = tmp_path / "issue_streams.yaml"
+    registry.write_text(
+        "streams:\n  epics: {epics: [99]}\n"
+        "repos:\n  tracker:\n    streams:\n      epics: {epics: [1532, 2631, 2862, 2870, 2900]}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(issue_stream_audit, "REGISTRY_PATH", registry)
+    monkeypatch.setattr(gate, "catalog", lambda: {
+        **_TEST_CATALOG,
+        "tracker": {"github": "unit/tracker", "role": "public-labs"},
+    })
+    issues = {
+        ("unit/tracker", number): {
+            "number": number,
+            "state": state,
+            "title": title,
+            "node_id": f"NODE_{number}",
+            "html_url": f"https://github.com/unit/tracker/issues/{number}",
+            "sub_issues_summary": {"total": total},
+        }
+        for number, state, total, title in [
+            (1532, "open", 100, "[EPIC][epics] Stabilize first: machinery side"),
+            (2631, "open", 100, "[EPIC][epics] Stabilize first: machinery side (overflow 5)"),
+            (2862, "open", 42, "[EPIC][epics] Stabilize first: machinery side (overflow 6)"),
+            (2870, "open", 100, "[EPIC][epics] Stabilize first: machinery side (overflow 7)"),
+            (2900, "closed", 5, "[EPIC][epics] Stabilize first: machinery side (overflow 8)"),
+            (2981, "open", 0, "New child task"),
+        ]
+    }
+    reads, sent = _make_runner(issues=issues)
+    links = []
+
+    def runner(argv, **kwargs):
+        if argv[:3] == ["gh", "issue", "create"]:
+            sent.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "https://github.com/unit/tracker/issues/2981\n", "")
+        if argv[:5] == ["gh", "api", "--method", "POST", "graphql"]:
+            links.append(json.loads(Path(argv[argv.index("--input") + 1]).read_text())["variables"])
+            return subprocess.CompletedProcess(argv, 0, '{"data":{"addSubIssue":{"issue":{"number":2862}}}}', "")
+        return reads(argv, **kwargs)
+
+    base_args = [
+        "issue-create", "--repo", "unit/tracker", "--parent", "2631", "--milestone", "Stabilize",
+        "--title", "Track work", "--body", "## Outcome\n\n- [ ] **AC-01** — Verify it.",
+    ]
+    assert pub.main([*base_args, "--dry-run"], runner=runner) == 0
+    dry = capsys.readouterr()
+    assert json.loads(dry.out) == {
+        "repository": "unit/tracker",
+        "parent": "unit/tracker#2862",
+        "rolled_over_from": "unit/tracker#2631",
+    }
+    assert "PARENT_OVERFLOW" in dry.err and "unit/tracker#2862" in dry.err
+
+    sent.clear()
+    assert pub.main(base_args, runner=runner) == 0
+    live = capsys.readouterr()
+    assert live.out.strip() == "https://github.com/unit/tracker/issues/2981"
+    assert "PARENT_OVERFLOW" in live.err and "unit/tracker#2862" in live.err
+    assert links == [{"p": "NODE_2862", "c": "NODE_2981"}]
+
+    # Fail closed when no open overflow epic in the same stream has capacity.
+    issues[("unit/tracker", 2862)]["sub_issues_summary"]["total"] = 100
+    sent.clear()
+    links.clear()
+    assert pub.main(base_args, runner=runner) == 2
+    assert "PARENT_UNAVAILABLE" in capsys.readouterr().err
+    assert not any(argv[:3] == ["gh", "issue", "create"] for argv in sent)
+    assert links == []
+
+
+@pytest.mark.usefixtures("configured_roots", "synthetic_opsec")
+@pytest.mark.parametrize("milestone_flags", [
+    [],
+    ["--milestone", ""],
+    ["--milestone", "   "],
+    ["--milestone", "line1\nline2"],
+    ["--epic"],
+    ["--dry-run"],
+])
+def test_issue_create_refuses_missing_or_blank_milestone_before_transport(
+    tmp_path, monkeypatch, capsys, milestone_flags,
+):
+    """Defect class: issue-create opens an issue without a valid milestone (violating owner rule #2997 / #2984 AC-03b)."""
+    monkeypatch.setenv("SESSION_SEAT", "cto")
+    monkeypatch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", raising=False)
+    monkeypatch.setattr(gate, "catalog", lambda: _TEST_CATALOG)
+    registry = tmp_path / "issue_streams.yaml"
+    registry.write_text("streams:\n  epics: {epics: [42]}\n", encoding="utf-8")
+    monkeypatch.setattr(issue_stream_audit, "REGISTRY_PATH", registry)
+    calls = []
+
+    def forbid(argv, **_kwargs):
+        calls.append(argv)
+        raise AssertionError(f"unexpected transport call: {argv}")
+
+    title = "[EPIC][epics] Coordination" if "--epic" in milestone_flags else "Track work"
+    parent_flags = [] if "--epic" in milestone_flags else ["--parent", "42"]
+    assert pub.main(
+        ["issue-create", "--repo", "unit/public", "--title", title, "--body", "Body", *parent_flags, *milestone_flags],
+        runner=forbid,
+    ) == 2
+    assert "MILESTONE_REQUIRED" in capsys.readouterr().err
+    assert calls == []
+
+
 @pytest.mark.parametrize("criteria", [
     "", "\n## Acceptance criteria\n\nProse only.", "\n```markdown\n- [ ] **AC-01** — Example.\n```",
     "\n- A bullet.\u2028- [ ] **AC-01** — Same Markdown line.",
@@ -174,7 +288,7 @@ def test_issue_create_wrong_stream_parent(tmp_path, monkeypatch, capsys):
 def test_issue_create_refuses_cards_without_visible_stable_criteria(criteria, tmp_path):
     runner, sent = _make_runner()
     with pytest.raises(gate.PublishBlocked, match="ACCEPTANCE_CRITERIA_REFUSED"):
-        pub.publish("issue-create", repo="unit/public", title="Track work", parent=42,
+        pub.publish("issue-create", repo="unit/public", title="Track work", parent=42, milestone="v1",
                     body="## Outcome\n\nDeliver the outcome.\n" + criteria, cwd=tmp_path, runner=runner)
     assert not sent
 

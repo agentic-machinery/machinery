@@ -166,8 +166,9 @@ def test_excluded_review_profile_cannot_borrow_eligibility_from_another_account(
 
 @pytest.fixture
 def admission_dispatch(tree, tmp_path, monkeypatch, hermetic_monitor):
-    # This fixture is the main dispatcher even when pytest itself runs inside a placed worker.
+    # This fixture is the main dispatcher even when pytest itself runs inside a placed or AGY worker.
     monkeypatch.delenv(worker.ownership.PLACED_WORKTREE_ENV, raising=False)
+    monkeypatch.delenv("LU_AGY_REVIEW_BROKER", raising=False)
     repo, _ = tree
     tasks = tmp_path / "tasks"
     remote = tmp_path / "origin.git"
@@ -371,3 +372,124 @@ def test_invalid_risk_in_an_actual_directive_is_not_mistaken_for_prose(tmp_path,
 def test_format_character_cannot_hide_a_field_name_or_a_path_component(tmp_path):
     _, result = inspect(tmp_path, "X-Age\u200dnt: codex/other", "--owned-path", "notes\u200d.md")
     assert set(dict(result.refusals)) == {"brief_text_invalid", "brief_path_invalid"}
+
+
+@pytest.mark.parametrize(("goal", "expected"), [
+    ("merge", "full-send"),
+    ("Merge.", "full-send"),
+    ("- `merge`", "full-send"),
+    ("pr", "full-stop"),
+    ("ready", "full-stop"),
+    ("full-stop", "full-stop"),
+])
+def test_delivery_derived_from_task_card_terminal_goal_and_recorded(
+    admission_dispatch, tmp_path, capsys, goal, expected,
+):
+    """Defect class: structured write without Delivery: fails even when --task-card specifies ## Terminal goal (#2984 AC-01)."""
+    card = tmp_path / "card.md"
+    card.write_text(f"## Outcome\nShip it.\n\n## Dependencies\nNone.\n\n## Terminal goal\n{goal}\n", encoding="utf-8")
+    brief = "Card: #2984\nX-Agent: codex/adm-worker\nFix the reader.\n"
+    flags = ("--prompt", brief, "--owned-path", SOURCE, "--task-card", str(card))
+
+    assert admission_dispatch.dispatch(*flags, "--dry-run") == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["brief_gate"]["derived"]["delivery"] == {
+        "value": expected,
+        "source": "task_card",
+        "terminal_goal": goal.lstrip("- ").strip("`.").strip(),
+    }
+
+    assert admission_dispatch.dispatch(*flags) == 0
+    err = capsys.readouterr().err
+    assert f"derived from card/brief: delivery={expected}" in err
+    record, = admission_dispatch.spawned
+    assert record["brief_gate"]["derived"]["delivery"]["value"] == expected
+    prompt = Path(record["prompt_file"]).read_text(encoding="utf-8")
+    assert f"\nDelivery: {expected}\n" in prompt
+
+
+@pytest.mark.parametrize("card_body", [
+    None,
+    "## Outcome\nShip it.\n\n## Dependencies\nNone.\n",
+    "## Outcome\nShip it.\n\n## Dependencies\nNone.\n\n## Terminal goal\ndeploy\n",
+    "## Outcome\nShip it.\n\n## Dependencies\nNone.\n\n## Terminal goal\ncertify\n",
+    "## Outcome\nShip it.\n\n## Dependencies\nNone.\n\n## Terminal goal\ndecision-only\n",
+    "## Outcome\nShip it.\n\n## Dependencies\nNone.\n\n## Terminal goal\nmerge\npr\n",
+    "## Outcome\nShip it.\n\n## Dependencies\nNone.\n\n```markdown\n## Terminal goal\nmerge\n```\n",
+])
+def test_missing_delivery_without_valid_card_terminal_goal_stays_refused(
+    admission_dispatch, tmp_path, capsys, card_body,
+):
+    """Defect class: missing Delivery: is admitted without a card or with an unrecognized/missing Terminal goal (#2984 AC-02)."""
+    brief = "Card: #2984\nX-Agent: codex/adm-worker\nFix the reader.\n"
+    flags = ["--prompt", brief, "--owned-path", SOURCE, "--dry-run"]
+    if card_body is not None:
+        card = tmp_path / "card.md"
+        card.write_text(card_body, encoding="utf-8")
+        flags.extend(["--task-card", str(card)])
+    assert admission_dispatch.dispatch(*flags) == 2
+    assert "brief_delivery_missing" in capsys.readouterr().err
+    assert not admission_dispatch.spawned
+
+
+@pytest.mark.parametrize(("source", "declaration"), [
+    ("brief", "Create `docs/new-guide.md`."),
+    ("brief", "New file: docs/new-guide.md"),
+    ("brief", "- `docs/new-guide.md` (new file)"),
+    ("brief", "## New files\n- `docs/new-guide.md`"),
+    ("task_card", "## In scope\nAdd a new file `docs/new-guide.md`.\n"),
+    ("task_card", "## Scope\n- `docs/new-guide.md` (new)\n"),
+])
+def test_absent_owned_path_named_as_new_in_card_or_brief_is_derived_and_recorded(
+    admission_dispatch, tmp_path, capsys, source, declaration,
+):
+    """Defect class: absent owned path named as new in the card or brief still requires a redundant New path: header (#2984 AC-01)."""
+    card = tmp_path / "card.md"
+    card_extra = declaration if source == "task_card" else "## In scope\nUpdate docs.\n"
+    card.write_text(
+        f"## Outcome\nShip it.\n\n{card_extra}\n## Dependencies\nNone.\n\n## Terminal goal\nmerge\n",
+        encoding="utf-8",
+    )
+    brief_extra = declaration if source == "brief" else "Implement the card."
+    brief = f"Card: #2984\nX-Agent: codex/adm-worker\nDelivery: Full-send\n{brief_extra}\n"
+    flags = ("--prompt", brief, "--owned-path", "docs/new-guide.md", "--task-card", str(card))
+
+    assert admission_dispatch.dispatch(*flags, "--dry-run") == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["brief_gate"]["derived"]["new_paths"] == [{"path": "docs/new-guide.md", "source": source}]
+
+    assert admission_dispatch.dispatch(*flags) == 0
+    err = capsys.readouterr().err
+    assert f"new_paths=[docs/new-guide.md ({source})]" in err
+    record, = admission_dispatch.spawned
+    assert record["brief_gate"]["derived"]["new_paths"] == [{"path": "docs/new-guide.md", "source": source}]
+
+
+@pytest.mark.parametrize("prose", [
+    "Edit `docs/new-guide.md` to fix a typo.",
+    "Add error handling to `docs/new-guide.md`.",
+    "Do not create `docs/new-guide.md`.",
+    "Create `other/docs/new-guide.md`.",
+    "## Non-goals\n- Create `docs/new-guide.md`.",
+    "> Create `docs/new-guide.md`.",
+    "```markdown\nCreate `docs/new-guide.md`.\n```",
+])
+def test_absent_owned_path_not_named_as_new_stays_refused(tree, prose):
+    """Defect class: owned-path check weakens and admits an absent path merely mentioned, negated, or quoted (#2984)."""
+    repo, sha = tree
+    text = BRIEF + prose + "\n"
+    args, report = inspect(repo, text, "--owned-path", "docs/new-guide.md")
+    brief_gate.check_scope(report, args, repo, sha, card_text=prose)
+    assert [code for code, _ in report.refusals] == ["brief_path_missing"]
+    assert "new_paths" not in report.derived
+
+
+def test_derived_new_test_path_still_enforces_test_manifest_ownership(tree):
+    """Defect class: deriving a new test file bypasses the tests/machinery_tests.txt ownership check (#2984)."""
+    repo, sha = tree
+    path = "tests/src/test_derived.py"
+    text = BRIEF + f"Create `{path}`.\n"
+    args, report = inspect(repo, text, "--owned-path", path)
+    brief_gate.check_scope(report, args, repo, sha)
+    assert report.derived["new_paths"] == [{"path": path, "source": "brief"}]
+    assert report.refusals == [("brief_scope_incomplete", "missing --owned-path tests/machinery_tests.txt")]

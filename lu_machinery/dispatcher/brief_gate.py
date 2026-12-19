@@ -40,6 +40,31 @@ _FILE_REQUEST = re.compile(
 _INPUT = re.compile(r"""(?<![^\s`'"(,;:])(?P<root>[^\s`'"[\](){},;:]*\.inputs)(?P<path>/[^\s`'"\])},;:]*)?(?=$|[\s`'"\])},;:.])""")
 _TEST_MANIFEST = "tests/machinery_tests.txt"
 _REGISTRIES = ("MANIFEST.in", "lu_machinery/agent_deploy/release.v1.json")
+_TERMINAL_GOAL = re.compile(
+    r"^#{2,3}[ \t]+Terminal goal[ \t]*$(.*?)(?=^#{1,6}[ \t]|\Z)",
+    re.MULTILINE | re.DOTALL | re.IGNORECASE,
+)
+_TERMINAL_GOAL_DELIVERY = {
+    "merge": "full-send",
+    "full-send": "full-send",
+    "full send": "full-send",
+    "pr": "full-stop",
+    "ready": "full-stop",
+    "full-stop": "full-stop",
+    "full stop": "full-stop",
+}
+_NEW_PATH_NEGATION = re.compile(
+    r"\b(?:do\s+not|don't|never|without)\s+(?:create|creating|add|adding|write|writing|introduce|introducing)\b"
+    r"|\bnot\s+(?:a\s+)?new\b",
+    re.I,
+)
+_NEW_PATH_MARKER = re.compile(
+    r"\bnew[ \t]+(?:file|files|path|paths|module|test[ \t]+file|script|doc|page|config|fixture)\b"
+    r"|\(\s*new(?:\s+(?:file|path))?\s*\)"
+    r"|(?:^|\s)[—–:-][ \t]*new(?:\s+(?:file|path))?(?:\s*[.,;)]|$)"
+    r"|^\s*(?:[-*]\s+)?new\s*:",
+    re.I,
+)
 
 
 @dataclass
@@ -48,6 +73,7 @@ class Result:
     instructions: str
     refusals: list[tuple[str, str]] = field(default_factory=list)
     appended: list[str] = field(default_factory=list)
+    derived: dict[str, object] = field(default_factory=dict)
     structured_write: bool = False
     staged_inputs: bool = False
 
@@ -195,8 +221,66 @@ def _review_words(result: Result, args: Namespace) -> None:
                 result.refuse("brief_review_profile_invalid", "use infra for protected tooling")
 
 
+def derive_delivery_from_card(card_text: str) -> tuple[str, str] | None:
+    """Derive ``(delivery_mode, terminal_goal)`` from a card's ``## Terminal goal`` section, or None."""
+    cleaned = _without_code_fences(card_text, keep_unclosed=False)
+    section = _TERMINAL_GOAL.search(cleaned)
+    if section is None:
+        return None
+    lines = []
+    for raw in section.group(1).splitlines():
+        if raw.lstrip().startswith(">"):
+            continue
+        item = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?", "", raw).strip()
+        item = item.strip("`\"'*_").rstrip(".").strip()
+        if item:
+            lines.append(item)
+    if len(lines) != 1:
+        return None
+    goal = lines[0]
+    delivery = _TERMINAL_GOAL_DELIVERY.get(goal.casefold())
+    return (delivery, goal) if delivery is not None else None
+
+
+def _names_new_path(text: str, path: str) -> bool:
+    """True when ``text`` explicitly names ``path`` as a new file to create (outside fences, quotes and Non-goals)."""
+    cleaned = _without_code_fences(text, keep_unclosed=False)
+    escaped = re.escape(path)
+    path_re = re.compile(rf"(?<![A-Za-z0-9_./-]){escaped}(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_-])")
+    direct_verb = re.compile(
+        rf"\b(?:create[ds]?|creating|add(?:ed|ing|s)?)\s+"
+        rf"(?:(?:a|the|an|one)\s+)?(?:new\s+)?"
+        rf"(?:(?:file|path|module|test|script|doc|page|config|fixture)\s+)?"
+        rf"(?:at\s+|for\s+)?[`'\"(]?{escaped}(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_-])"
+        rf"|(?<![A-Za-z0-9_./-]){escaped}[`'\")]?\s+(?:is\s+(?:a\s+)?new\b|(?:will|to)\s+be\s+created\b)",
+        re.I,
+    )
+    in_non_goals = False
+    in_new_section = False
+    in_new_list = False
+    for line in cleaned.splitlines():
+        if heading := re.match(r"^#{1,6}[ \t]+(.*)$", line):
+            title = heading.group(1).strip()
+            in_non_goals = bool(re.match(r"^non[- ]?goals?\b", title, re.I))
+            in_new_section = bool(re.match(r"^(?:new|added|created)[ \t]+(?:files?|paths?)\b", title, re.I))
+            in_new_list = False
+            continue
+        if in_non_goals or line.lstrip().startswith(">"):
+            continue
+        if re.match(r"^\s*(?:[-*]\s+)?(?:new|created)[ \t]+(?:files?|paths?)\s*:\s*$", line, re.I):
+            in_new_list = True
+            continue
+        if not line.strip() or not re.match(r"^\s*(?:[-*+]|\d+[.)])\s+|\s{2,}", line):
+            in_new_list = False
+        if not path_re.search(line) or _NEW_PATH_NEGATION.search(line):
+            continue
+        if in_new_section or in_new_list or _NEW_PATH_MARKER.search(line) or direct_verb.search(line):
+            return True
+    return False
+
+
 def inspect(args: Namespace, brief: str, agent: str, record_path: Path, *,
-            mounts: frozenset[str] = frozenset()) -> Result:
+            mounts: frozenset[str] = frozenset(), card_text: str | None = None) -> Result:
     # Examples quoted for review are data, including any trailers and clauses they contain.
     result = Result(brief, _without_code_fences(brief, keep_unclosed=False))
     fields: dict[str, list[str]] = {}
@@ -237,7 +321,17 @@ def inspect(args: Namespace, brief: str, agent: str, record_path: Path, *,
         if args.pr is not None and not args.branch:
             result.refuse("brief_delivery_missing", "a write to an existing PR needs its publish branch")
         if not (args.branch or full or any(fields.get("delivery", []))):
-            result.refuse("brief_delivery_missing", "specify Delivery, Full-send, Full-stop or a publish branch")
+            derived = derive_delivery_from_card(card_text) if args.task_card and card_text is not None else None
+            if derived is not None:
+                delivery_mode, terminal_goal = derived
+                result.derived["delivery"] = {
+                    "value": delivery_mode,
+                    "source": "task_card",
+                    "terminal_goal": terminal_goal,
+                }
+                result.prompt = result.prompt.rstrip("\r\n") + f"\n\nDelivery: {delivery_mode}\n"
+            else:
+                result.refuse("brief_delivery_missing", "specify Delivery, Full-send, Full-stop or a publish branch")
     if result.structured_write or getattr(args, "rules", None) == "short":
         _clauses(result)
     # Legacy single account failures retain their operational refusal audit record.
@@ -261,7 +355,7 @@ def inspect(args: Namespace, brief: str, agent: str, record_path: Path, *,
     return result
 
 
-def check_scope(result: Result, args: Namespace, repo: Path, sha: str) -> None:
+def check_scope(result: Result, args: Namespace, repo: Path, sha: str, *, card_text: str | None = None) -> None:
     """Inspect the planned start commit, including ancestors of files that do not exist yet."""
     owned = {path.removesuffix("/") for path in args.owned_path if _literal(path.removesuffix("/"))}
     new: set[str] = set()
@@ -303,6 +397,7 @@ def check_scope(result: Result, args: Namespace, repo: Path, sha: str) -> None:
 
         if paths != owned or any(modes.get(path) not in {None, "100644", "100755"} for path in owned):
             raise RefusalError(RefusalReason.SHORT_SCOPE, "short_rules_scope: own each source file explicitly")
+    derived_new_paths: list[dict[str, str]] = []
     for path in sorted(paths):
         if (modes.get(path) in {"120000", "160000"}
                 or any(modes.get(str(p), "040000") != "040000" for p in PurePosixPath(path).parents)):
@@ -312,9 +407,20 @@ def check_scope(result: Result, args: Namespace, repo: Path, sha: str) -> None:
         ):
             result.refuse("brief_path_invalid", f"unresolved bracket pattern: {path}")
         elif path not in modes and path not in new:
-            result.refuse("brief_path_missing", f"{path} absent at start, declare New path if intentional")
+            source = None
+            if path in owned and path not in deleted:
+                if _names_new_path(result.instructions, path):
+                    source = "brief"
+                elif card_text is not None and _names_new_path(card_text, path):
+                    source = "task_card"
+            if source is not None:
+                derived_new_paths.append({"path": path, "source": source})
+            else:
+                result.refuse("brief_path_missing", f"{path} absent at start, declare New path if intentional")
         elif path in modes and path in new:
             result.refuse("brief_path_invalid", f"New path already exists at start: {path}")
+    if derived_new_paths:
+        result.derived["new_paths"] = derived_new_paths
     required = companions.intersection(modes)
     changed_names = new | deleted | (owned - modes.keys())
     if _TEST_MANIFEST in modes and any(
