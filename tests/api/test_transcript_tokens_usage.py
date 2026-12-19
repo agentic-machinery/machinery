@@ -243,6 +243,57 @@ def test_a_missing_stream_a_silent_agy_stream_and_a_half_written_record(tmp_path
     assert _read(_stream(tmp_path / "claude", _claude(204_000), tail='{"type": "assis'), "claude") == (204_000, None)
 
 
+def _agy_tx(
+    fresh: Any,
+    cached: Any,
+    *,
+    age_s: float | None = 0,
+    status: str = "DONE",
+    source: str = "MODEL",
+    kind: str = "PLANNER_RESPONSE",
+) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "step_index": 12,
+        "source": source,
+        "type": kind,
+        "status": status,
+        "input_tokens": fresh,
+        "cache_read_tokens": cached,
+        "output_tokens": 500,
+    }
+    if age_s is not None:
+        row["created_at"] = _at(age_s)
+    return row
+
+
+def test_agy_native_transcript_reads_fresh_planner_usage_and_fails_closed_on_bad_samples(tmp_path: Path) -> None:
+    """Defect class: native AGY transcript ignores created_at staleness, reads non-DONE/corrupt entries, or drops fresh occupancy (#2952)."""
+    cid = "de400f7f-1b7d-480c-87f0-9e24ca1ba3fd"
+    fresh = _stream(
+        tmp_path / "fresh.jsonl",
+        {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": _at(60)},
+        _agy_tx(10_000, 120_000, age_s=45),
+        {"step_index": 13, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": _at(20)},
+        _agy_tx(5_000, 200_000, age_s=5),
+        _agy_tx(999_999, 0, age_s=1, status="ACTIVE"),
+        tail='{"step_index": 15, "type": "PLANNER_',
+    )
+    # Even if file mtime is 15 minutes old, created_at inside the record dates the measurement accurately.
+    os.utime(fresh, (NOW - 900, NOW - 900))
+    reading = read_context_occupancy(fresh, "agy_transcript", session_id=cid, now=NOW)
+    assert (reading.tokens, reading.reason, reading.prev_tokens, reading.samples) == (205_000, None, 130_000, 2)
+
+    assert _read(fresh, "agy_transcript", session_id=None) == (None, "ambiguous_session")
+    assert _read(fresh, "agy_transcript", session_id="../escape") == (None, "ambiguous_session")
+    assert _read(_stream(tmp_path / "stale.jsonl", _agy_tx(5_000, 200_000, age_s=301)), "agy_transcript", session_id=cid) == (None, "stale_sample")
+    assert _read(_stream(tmp_path / "future.jsonl", _agy_tx(5_000, 200_000, age_s=-120)), "agy_transcript", session_id=cid) == (None, "undated_sample")
+    assert _read(_stream(tmp_path / "undated.jsonl", _agy_tx(5_000, 200_000, age_s=None)), "agy_transcript", session_id=cid) == (None, "undated_sample")
+    assert _read(_stream(tmp_path / "badtok.jsonl", _agy_tx(5_000, None, age_s=5)), "agy_transcript", session_id=cid) == (None, "ambiguous_sample")
+    assert _read(_stream(tmp_path / "zero.jsonl", _agy_tx(0, 0, age_s=5)), "agy_transcript", session_id=cid) == (None, "ambiguous_sample")
+    assert _read(_stream(tmp_path / "corrupt.jsonl", _agy_tx(5_000, 200_000, age_s=5), "{broken"), "agy_transcript", session_id=cid) == (None, "unreadable_record")
+    assert _read(_stream(tmp_path / "empty.jsonl", {"step_index": 0, "type": "USER_INPUT", "status": "DONE"}), "agy_transcript", session_id=cid) == (None, "no_sample")
+
+
 def test_a_codex_session_reports_context_through_monitor_telemetry(tmp_path: Path, monkeypatch) -> None:
     """Defect class: a live Sol session's context is unknown because only Claude transcripts are read (#2952)."""
     home = tmp_path / "codex-home"

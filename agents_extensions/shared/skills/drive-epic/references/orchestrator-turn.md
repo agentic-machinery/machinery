@@ -59,7 +59,33 @@ are in `lu_machinery/config/coordinator_reporting.yaml`.
 
 ## Hand off near 200,000 context tokens
 
-Run this after each settled child and before each new dispatch (the nonce is `run_nonce` in your record):
+The 200,000-token coordinator handoff boundary (`lu_machinery/config/context_profiles.yaml`) is
+**actively enforced** across all three coordinator harnesses (`codex`, `claude`, `agy`):
+
+- **Proactive watchdog check & single alert:** While the turn runs, the supervisor watchdog
+  periodically evaluates `coordinator_handoff.enforce_running_turn(task_id, run_nonce)` (and
+  `coordinator_watch` checks live turns on its cycle). On the first verified crossing (`>= 200,000`
+  tokens), it publishes one durable `context-handoff-<nonce>.json` request (holding `active_children`
+  wait handles and `settled_children` evidence) and delivers one urgent Fleet Comms notification to
+  the turn with deterministic idempotency key `coordinator-handoff:<task_id>:<run_nonce>`.
+- **Enforced child-dispatch gate (`coordinator_handoff_required`):** Once the turn is at or above
+  200,000 tokens or has a published `context-handoff-<nonce>.json` request, any new `dispatch dispatch`
+  attempt from that turn is refused with `coordinator_handoff_required` naming the request path and
+  boundary. `dispatch wait`, `status`, `stage-result`, `grant-paths`, and `handoff-receipt` remain
+  fully usable so active child handles and settled evidence are preserved cleanly.
+- **Bounded grace & hard ceiling backstop:** After `context-handoff-<nonce>.json` is published, the
+  turn has a bounded grace window (`coordinator_handoff_grace_seconds`, default `600` s) and hard
+  ceiling (`coordinator_handoff_hard_tokens`, default `260,000` tokens) to finish its active decision,
+  write its handoff note, and record `dispatch handoff-receipt --outcome handoff`. If the turn ignores
+  the request and exceeds either limit without recording a handoff receipt, the watchdog terminates
+  only the coordinator process cleanly (`coordinator_handoff_grace_timeout` or
+  `coordinator_handoff_hard_ceiling`), leaving all running children untouched with their wait handles
+  recorded in `context-handoff-<nonce>.json`.
+- **Fail-closed telemetry:** Below-threshold and unverified (`unknown`, `stale_sample`,
+  `ambiguous_sample`, `transcript_unavailable`) readings never refuse child dispatches, publish a
+  handoff request, or trigger termination. Ordinary workers and CTO seats are unaffected.
+
+You may also check occupancy directly at any point (the nonce is `run_nonce` in your record):
 
 ```bash
 .venv/bin/python -m lu_machinery.orchestration.orchestrator_control coordinator-context \
@@ -70,8 +96,8 @@ Run this after each settled child and before each new dispatch (the nonce is `ru
 - `action: handoff`: finish the decision in hand and dispatch nothing new. Write your one handoff note with
   the `active_children` wait handles and `settled_children` evidence from `request`, then record the receipt
   with `--outcome handoff` and end. Repeating the check returns the same request.
-- The check starts no turn and changes no lease. The CTO dispatches the successor, which must win the
-  stream claim first; the claim stays held while a child you handed on still runs.
+- Enforcement starts no successor turn and changes no lease. The CTO dispatches the successor, which must
+  win the stream claim first; the claim stays held while a child you handed on still runs.
 
 ## What a turn may and may not do
 

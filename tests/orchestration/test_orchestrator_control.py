@@ -554,3 +554,164 @@ def test_an_ordinary_worker_and_a_damaged_request_are_refused(turn, capsys):
     oc.write_json_atomic(store.record_path(TURN), record)
     assert oc.main(args) == 2
     assert json.loads(capsys.readouterr().out) == {"error": "not_a_coordinator_turn"}
+
+
+def test_agy_stale_stdout_falls_back_to_fresh_native_transcript_and_preserves_stale_fail_closed(
+    turn, tmp_path: Path, monkeypatch
+):
+    """Defect class: AGY stdout stops flushing mid-turn and hides a 200K+ crossing as stale_sample (#2952)."""
+    import os
+
+    now = 1_797_600_000.0
+    cid = "de400f7f-1b7d-480c-87f0-9e24ca1ba3fd"
+    record = turn("agy", "gemini-4-neon-high", 150_000)
+    stdout = Path(record["log_paths"]["stdout"])
+    stdout.write_text(
+        json.dumps({"event": "init", "conversation_id": cid, "init": {"model": "gemini-4-neon-high"}})
+        + "\n"
+        + json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": cid, "step_index": 1, "state": "DONE", "step_type": "agent_response",
+                "usage": {"input_tokens": 1_000, "output_tokens": 5, "thinking_tokens": 1,
+                          "cache_read_tokens": 149_000, "total_tokens": 1_005},
+            },
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    # Simulate stdout.log stopping flush 11 minutes ago while the turn stayed active.
+    os.utime(stdout, (now - 660.0, now - 660.0))
+
+    # Without transcript.jsonl, stale stdout.log still fails closed as stale_sample.
+    stale_only = coordinator_handoff.check(TURN, NONCE, now=now)
+    assert (stale_only["action"], stale_only["context"], stale_only["reason"]) == ("continue", "unknown", "stale_sample")
+
+    # With live transcript.jsonl updated 5s ago at 205K tokens, check() reads exact occupancy and triggers handoff.
+    tx = tmp_path / "home" / ".gemini" / "antigravity-cli" / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    tx.parent.mkdir(parents=True)
+    fresh_iso = datetime.fromtimestamp(now - 5.0, UTC).isoformat().replace("+00:00", "Z")
+    tx.write_text(
+        json.dumps({
+            "step_index": 40, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": fresh_iso, "input_tokens": 5_000, "cache_read_tokens": 200_000,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    # Also verify projected account-b namespace resolution works when default_state_projected() is True.
+    record_b = {**record, "agy_account": "b"}
+    oc.write_json_atomic(store.record_path(TURN), record_b)
+    monkeypatch.setattr(coordinator_handoff, "default_state_projected", lambda: True)
+    crossed = coordinator_handoff.check(TURN, NONCE, now=now)
+    assert (crossed["action"], crossed["duplicate"], crossed["request"]["context_tokens"]) == ("handoff", False, 205_000)
+
+    # A genuinely stale transcript.jsonl (>300s old created_at) still fails closed as stale_sample.
+    coordinator_handoff.request_path(TURN, NONCE).unlink()
+    stale_iso = datetime.fromtimestamp(now - 360.0, UTC).isoformat().replace("+00:00", "Z")
+    tx.write_text(
+        json.dumps({
+            "step_index": 40, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": stale_iso, "input_tokens": 5_000, "cache_read_tokens": 200_000,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    stale_tx = coordinator_handoff.check(TURN, NONCE, now=now)
+    assert (stale_tx["action"], stale_tx["context"], stale_tx["reason"]) == ("continue", "unknown", "stale_sample")
+
+    # Conflicting conversation_id between stdout init and provider log fails closed as ambiguous_session.
+    provider_log = tmp_path / "tasks" / f"{TURN}.log"
+    provider_log.write_text("Created conversation 11111111-2222-3333-4444-555555555555\n", encoding="utf-8")
+    oc.write_json_atomic(store.record_path(TURN), {**record_b, "log_paths": {"stdout": str(stdout), "provider": str(provider_log)}})
+    conflict = coordinator_handoff.check(TURN, NONCE, now=now)
+    assert (conflict["action"], conflict["context"], conflict["reason"]) == ("continue", "unknown", "ambiguous_session")
+
+
+def test_notify_handoff_delivers_single_idempotent_message_and_fails_open(turn, tmp_path: Path):
+    """Defect class: handoff notification duplicates on repeat checks or delivery outage drops the durable request (#2952)."""
+    from lu_machinery.fleet_comms.authority import AuthorityService, pending_delivery_snapshot
+
+    turn("claude", "claude-opus-5-5", 205_000)
+    plane_root = tmp_path / "fleet_plane"
+    plane_root.mkdir()
+    decision = coordinator_handoff.check(TURN, NONCE)
+    assert decision["action"] == "handoff" and not decision["duplicate"]
+
+    first = coordinator_handoff.notify_handoff(decision["request"], plane_root=plane_root)
+    second = coordinator_handoff.notify_handoff(decision["request"], plane_root=plane_root)
+    assert first["delivered"] is True
+    assert second["delivered"] is True
+    assert first["idempotency_key"] == f"coordinator-handoff:{TURN}:{NONCE}"
+    assert first["message_id"] == second["message_id"]
+    snap = pending_delivery_snapshot(TURN, root=plane_root, limit=10)
+    assert snap["count"] == 1 and snap["ids"] == [first["message_id"]]
+    with AuthorityService(root=plane_root) as service:
+        body = json.loads(service.read_message_body(first["message_id"]))
+    assert body["action"] == "handoff" and body["urgent"] is True and body["boundary_tokens"] == 200_000
+
+    # Delivery failure (invalid plane root) fails open and leaves the durable request file untouched.
+    bad_root = tmp_path / "git_checkout"
+    (bad_root / ".git").mkdir(parents=True)
+    failed = coordinator_handoff.notify_handoff(decision["request"], plane_root=bad_root)
+    assert failed["delivered"] is False
+    assert coordinator_handoff.request_path(TURN, NONCE).is_file()
+
+
+@pytest.mark.parametrize(("agent", "model"), COORDINATORS)
+def test_enforce_running_turn_grace_window_hard_ceiling_and_receipt_exemption(turn, tmp_path: Path, agent, model):
+    """Defect class: runaway coordinator past 200K is never terminated, or a receipted/unknown turn is killed (#2952)."""
+    plane_root = tmp_path / f"plane-{agent}"
+    plane_root.mkdir()
+    now = datetime.now(UTC).timestamp()
+
+    # Below threshold: no request, no notification, no termination.
+    turn(agent, model, 199_999)
+    below = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now, plane_root=plane_root)
+    assert below["action"] == "continue" and _requests() == []
+
+    # First crossing at 205K: publishes request + delivers 1 notification, does not terminate.
+    turn(agent, model, 205_000)
+    first = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now, plane_root=plane_root)
+    assert first["action"] == "handoff" and first["duplicate"] is False
+    assert first["notification"]["delivered"] is True
+
+    # Repeat check inside grace window and below hard ceiling: continues waiting, no second notification.
+    turn(agent, model, 230_000)
+    mid = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + 120.0, plane_root=plane_root)
+    assert mid["action"] == "handoff" and mid["duplicate"] is True and "notification" not in mid
+
+    # Hard ceiling (260K) reached after prior handoff request -> terminates cleanly.
+    turn(agent, model, 260_000)
+    ceiling = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + 130.0, plane_root=plane_root)
+    assert ceiling["action"] == "terminate"
+    assert ceiling["terminate_reason"] == "coordinator_handoff_hard_ceiling"
+    assert "260000" in ceiling["diagnostic"]
+
+    # Grace window elapsed (600s) even if occupancy dropped below ceiling -> terminates cleanly.
+    turn(agent, model, 210_000)
+    grace = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + 601.0, plane_root=plane_root)
+    assert grace["action"] == "terminate"
+    assert grace["terminate_reason"] == "coordinator_handoff_grace_timeout"
+
+    # Once handoff_receipt is recorded, enforcement NEVER terminates the closing turn.
+    turn(agent, model, 265_000, **{store.HANDOFF_RECEIPT_KEY: {"outcome": "handoff"}})
+    receipted = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + 900.0, plane_root=plane_root)
+    assert (receipted["action"], receipted["reason"]) == ("none", "handoff_receipt_recorded")
+
+    # Single-step jump directly past hard ceiling (265K) publishes request without instant-killing
+    # until either context grows further or grace expires.
+    coordinator_handoff.request_path(TURN, NONCE).unlink()
+    turn(agent, model, 265_000)
+    jump = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now, notify=False)
+    assert jump["action"] == "handoff" and jump["duplicate"] is False
+    same_step = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + 15.0, notify=False)
+    assert same_step["action"] == "handoff" and same_step["duplicate"] is True
+    grew_more = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + 30.0, occupancy=coordinator_handoff.ContextOccupancy(268_000, None, now + 29.0), notify=False)
+    assert grew_more["action"] == "terminate" and grew_more["terminate_reason"] == "coordinator_handoff_hard_ceiling"
+
+    # Unverified telemetry (unknown/stale) never triggers hard ceiling while inside grace window.
+    stale_inside_grace = coordinator_handoff.enforce_running_turn(
+        TURN, NONCE, now=now + 30.0,
+        occupancy=coordinator_handoff.ContextOccupancy(None, "stale_sample", now - 400.0),
+        notify=False,
+    )
+    assert stale_inside_grace["action"] == "handoff"

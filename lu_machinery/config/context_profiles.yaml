@@ -17,6 +17,8 @@ profiles:
     # Dispatched coordinator turns only (#2952): hand off once current context
     # reaches this many tokens. Launcher drivers and workers never read it.
     coordinator_handoff_tokens: 200000
+    coordinator_handoff_grace_seconds: 600
+    coordinator_handoff_hard_tokens: 260000
 
   native_codex_cto:
     profile_id: native_codex_cto
@@ -65,6 +67,8 @@ profiles:
     compact_count_backstop: 0
     rollover_mode: operator_restart
     coordinator_handoff_tokens: 200000
+    coordinator_handoff_grace_seconds: 600
+    coordinator_handoff_hard_tokens: 260000
 
   # AGY coordinator turns (#2952). No launcher selects this profile.
   native_agy:
@@ -79,6 +83,8 @@ profiles:
     cold_start_budget_tokens: 100000
     rollover_warning_percentages: [15.0, 18.0, 20.0]
     coordinator_handoff_tokens: 200000
+    coordinator_handoff_grace_seconds: 600
+    coordinator_handoff_hard_tokens: 260000
 
   # Historical GLM-5.3 observation profile; retirement blocks new launches.
   glmcc_glm53:

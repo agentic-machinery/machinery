@@ -116,9 +116,9 @@ def parse_transcript_tokens(path: Path, *, session_id: str | None = None) -> Tra
     )
 
 
-def _event_time(event: dict[str, Any]) -> float | None:
+def _event_time(event: dict[str, Any], key: str = "timestamp") -> float | None:
     try:
-        moment = datetime.fromisoformat(event["timestamp"])
+        moment = datetime.fromisoformat(event[key])
     except (KeyError, TypeError, ValueError):
         return None
     return moment.timestamp() if moment.tzinfo is not None else None
@@ -182,6 +182,20 @@ def _agy_sample(event: dict[str, Any], session: str | None) -> _Sample | None:
     return _Sample(tokens, session=session) if tokens else _Sample(None, "ambiguous_sample")
 
 
+def _agy_transcript_sample(event: dict[str, Any], session: str | None) -> _Sample | None:
+    """AGY native ``transcript.jsonl`` record. Each done ``PLANNER_RESPONSE`` carries exact usage and ``created_at``."""
+    if (
+        event.get("source") != "MODEL"
+        or event.get("type") != "PLANNER_RESPONSE"
+        or event.get("status") != "DONE"
+    ):
+        return None
+    tokens = _size(event.get("input_tokens"), event.get("cache_read_tokens"))
+    if not tokens:
+        return _Sample(None, "ambiguous_sample")
+    return _Sample(tokens, at=_event_time(event, "created_at"), session=session)
+
+
 def _codex_session(event: dict[str, Any]) -> object:
     payload = event.get("payload")
     return payload.get("id") if event.get("type") == "session_meta" and isinstance(payload, dict) else None
@@ -201,7 +215,15 @@ _HARNESSES = {
     "claude": _Harness(_claude_sample, None, (b'"usage"', b'"compact_boundary"')),
     "codex": _Harness(_codex_sample, _codex_session, (b'"token_count"', b'"compacted"', b'"session_meta"')),
     "agy": _Harness(_agy_sample, _agy_session, (b'"usage"', b'"init"')),
+    "agy_transcript": _Harness(_agy_transcript_sample, None, (b'"PLANNER_RESPONSE"',)),
 }
+
+
+def agy_transcript_path(conversation_id: str, state_dir: Path) -> Path | None:
+    """Native AGY ``transcript.jsonl`` path for one validated conversation below ``state_dir``."""
+    if not validate_session_id(conversation_id):
+        return None
+    return state_dir / "brain" / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
 
 
 def read_context_occupancy(
@@ -216,9 +238,11 @@ def read_context_occupancy(
     """
     if (reader := _HARNESSES.get(harness)) is None:
         return ContextOccupancy(None, "unsupported_harness")
+    if harness == "agy_transcript" and (session_id is None or not validate_session_id(session_id)):
+        return ContextOccupancy(None, "ambiguous_session")
     latest, previous, samples = _Sample(None, "no_sample"), None, 0
     sessions: set[str] = set()
-    session: str | None = None
+    session: str | None = session_id if harness == "agy_transcript" else None
     try:
         with path.open("rb") as handle:
             for line in handle:

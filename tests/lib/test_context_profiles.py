@@ -445,6 +445,46 @@ def test_registry_rejects_an_unusable_coordinator_boundary(tmp_path: Path, profi
         load_registry(_write_registry(tmp_path, profiles))
 
 
+@pytest.mark.parametrize(("agent", "model", "profile_id"), [
+    ("codex", CURRENT_SOL, "native_codex"),
+    ("claude", "claude-opus-5-5", "native_claude"),
+    ("agy", "gemini-4-neon-high", "native_agy"),
+])
+def test_coordinator_profiles_declare_validated_grace_and_hard_ceiling(agent, model, profile_id) -> None:
+    """Defect class: coordinator profiles miss bounded grace or hard backstop settings (#2952)."""
+    profile = resolve_coordinator_profile(agent, model)
+    assert profile is not None
+    assert profile["profile_id"] == profile_id
+    assert profile["coordinator_handoff_grace_seconds"] == 600
+    assert profile["coordinator_handoff_hard_tokens"] == 260_000
+    assert profile["coordinator_handoff_tokens"] < profile["coordinator_handoff_hard_tokens"] < profile["main_context_window_tokens"]
+
+
+@pytest.mark.parametrize(("profile_id", "field", "value"), [
+    ("native_codex", "coordinator_handoff_grace_seconds", 0),
+    ("native_codex", "coordinator_handoff_grace_seconds", -10),
+    ("native_codex", "coordinator_handoff_grace_seconds", True),
+    ("native_codex", "coordinator_handoff_grace_seconds", "600"),
+    ("native_codex_cto", "coordinator_handoff_grace_seconds", 600),
+    ("fallback", "coordinator_handoff_grace_seconds", 600),
+    ("native_codex", "coordinator_handoff_hard_tokens", 200_000),
+    ("native_codex", "coordinator_handoff_hard_tokens", 199_999),
+    ("native_codex", "coordinator_handoff_hard_tokens", 272_000),
+    ("native_codex", "coordinator_handoff_hard_tokens", True),
+    ("native_codex", "coordinator_handoff_hard_tokens", "260000"),
+    ("native_codex_cto", "coordinator_handoff_hard_tokens", 260_000),
+    ("fallback", "coordinator_handoff_hard_tokens", 260_000),
+])
+def test_registry_rejects_invalid_coordinator_grace_or_hard_ceiling(
+    tmp_path: Path, profile_id: str, field: str, value: object
+) -> None:
+    """Defect class: malformed or out-of-bounds coordinator grace or hard ceiling loads silently (#2952)."""
+    profiles = load_registry(CONFIG_PATH)["profiles"]
+    profiles[profile_id][field] = value
+    with pytest.raises(ContextProfileError, match=field):
+        load_registry(_write_registry(tmp_path, profiles))
+
+
 def test_registry_accepts_optional_null_or_positive_post_compact_thresholds(
     tmp_path: Path,
 ) -> None:

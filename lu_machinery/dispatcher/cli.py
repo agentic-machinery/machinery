@@ -1131,6 +1131,20 @@ def _dispatch(args) -> int:
         if args.cwd and (linkage.get("parent_stream") is not None or parent.startswith(host_admission.TURN_TASK_PREFIX)):
             raise ValueError("orchestrator_turn_writer_refused: a task an orchestrator turn dispatches cannot borrow "
                              "a tree (--cwd)")
+        if (
+            linkage.get("parent_stream") is not None
+            and isinstance(parent_task_id := linkage.get("parent_task_id"), str)
+            and isinstance(parent_run_nonce := linkage.get("parent_run_nonce"), str)
+        ):
+            from lu_machinery.orchestration import coordinator_handoff
+
+            if refusal := coordinator_handoff.child_dispatch_refusal(
+                parent_task_id,
+                parent_run_nonce,
+                publish=not args.dry_run,
+                notify=not args.dry_run,
+            ):
+                raise ValueError(refusal)
     from lu_machinery.orchestration import release_pause as _release_pause
 
     review_flags = any((
