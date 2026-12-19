@@ -138,6 +138,7 @@ BROKER_ENV = "LU_WRITE_BOUNDARY_BROKER"
 _BROKER_VERBS = ("github-read", "fleet-publish", "fleet-deliveries", "test-slots-release-verify")
 AGY_REVIEW_BROKER_ENV = "LU_AGY_REVIEW_BROKER"
 _AGY_REVIEW_VERBS = ("review-dispatch", "review-wait", "test-slots-release-verify")
+_MAX_RELEASE_VERIFY_RECORDS = 16
 _FLEET_CHANNEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _MAX_FINAL_BODY = 64 << 10
 # Named reads of the worker's own repository (the publisher's fixed GET templates); no security-alert reads.
@@ -1417,6 +1418,7 @@ class _Broker:
         self.final_publish_attempted = False
         self.reply_lease: tuple[str, int] | None = None
         self.records: list[dict] = []
+        self._release_verify_records = 0
         self.seen: set[str] = set()
         self.children: set[subprocess.Popen[bytes]] = set()
         self.connections: set[threading.Thread] = set()
@@ -1522,16 +1524,18 @@ class _Broker:
                 raise _BrokerRefusal("the request is malformed")
             # Keep replay detection and receipt correlation without storing caller text.
             request_id = hashlib.sha256(raw_request_id.encode("ascii")).hexdigest()
-            with self.state:
-                if request_id in self.seen:
-                    raise _BrokerRefusal("the request id was already used: a request runs once")
-                self.seen.add(request_id)
             if verb == "test-slots-release-verify":
+                # Stateless read-only polling verb: skip unbounded replay tracking so long slot waits
+                # or repeated probes cannot exhaust host broker memory.
                 with self.state:
                     if self.closed:
                         raise _BrokerRefusal("the read-only boundary is closing")
                 reply = self._test_slots_release_verify(payload)
             else:
+                with self.state:
+                    if request_id in self.seen:
+                        raise _BrokerRefusal("the request id was already used: a request runs once")
+                    self.seen.add(request_id)
                 with self.serial:
                     if self.closed:
                         raise _BrokerRefusal("the read-only boundary is closing")
@@ -1546,8 +1550,15 @@ class _Broker:
         except Exception as exc:  # a host step that fails is reported, never retried
             reply.update(returncode=1, stderr=f"write boundary broker failed: {type(exc).__name__}\n")
         with self.state:
-            self.records.append({"verb": verb, "request_id": request_id, "returncode": reply["returncode"],
-                                 "refused": reply["stderr"][:200] if reply["returncode"] == 2 else None})
+            if verb == "test-slots-release-verify":
+                recorded = getattr(self, "_release_verify_records", 0)
+                if recorded < _MAX_RELEASE_VERIFY_RECORDS:
+                    self._release_verify_records = recorded + 1
+                    self.records.append({"verb": verb, "request_id": request_id, "returncode": reply["returncode"],
+                                         "refused": reply["stderr"][:200] if reply["returncode"] == 2 else None})
+            else:
+                self.records.append({"verb": verb, "request_id": request_id, "returncode": reply["returncode"],
+                                     "refused": reply["stderr"][:200] if reply["returncode"] == 2 else None})
         connection.sendall(json.dumps(reply).encode())
 
     def _test_slots_release_verify(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -2291,6 +2302,8 @@ class _Boundary:
             if any(target.name == test_slots.RELEASE_QUEUE_DIR for _, _, target in slot_mounts):
                 probes.append({"op": "create", "path": str(pool_target / test_slots.RELEASE_QUEUE_DIR / f".canary-{nonce}"),
                                "expect_any": ["EROFS"]})
+                probes.append({"op": "rename", "path": str(pool_target / test_slots.RELEASE_QUEUE_DIR),
+                               "expect_any": ["EBUSY", "EROFS"]})
             probes.extend({"op": "rename", "path": str(pool_target / name), "expect_any": ["EBUSY", "EROFS"]}
                           for name in ("queue", "holders", "pool.lock"))
             probes.append({"op": "write_open", "path": str(pool_target / "pool.lock"), "expect_any": ["OK"]})
@@ -2494,6 +2507,7 @@ class _Boundary:
                 env.pop(name, None)
         if codex_home is not None:
             env["CODEX_HOME"] = str(codex_home)
+        env.pop(test_slots.PRIORITY_ENV, None)
         if not snapshot_only:
             for name in (test_slots.ENABLE_ENV, test_slots.COUNT_ENV, test_slots.WAIT_ENV, test_slots.DIR_ENV,
                          test_slots.HOLDER_ENV, test_slots.SESSION_ENV, test_slots.PRIORITY_ENV):

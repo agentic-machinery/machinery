@@ -951,7 +951,12 @@ def _account_slot_args(env: Mapping[str, str], protected: tuple[Path, ...]) -> l
     if entries[0].parent != target and any(path.name in test_slots.READONLY_POOL_ENTRIES for path in entries):
         # The account view inherits a writable root. Hide the original pool after pinning its entries.
         args += ["--tmpfs", str(entries[0].parent), "--remount-ro", str(entries[0].parent)]
-    args += ["--remount-ro", str(target), "--unsetenv", test_slots.DIR_ENV, "--unsetenv", test_slots.SCRATCH_ROOT_ENV]
+    args += [
+        "--remount-ro", str(target),
+        "--unsetenv", test_slots.DIR_ENV,
+        "--unsetenv", test_slots.SCRATCH_ROOT_ENV,
+        "--unsetenv", test_slots.PRIORITY_ENV,
+    ]
     for name, value in settings.items():
         args += ["--setenv", name, value]
     return args
@@ -1072,6 +1077,7 @@ def account_main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     from lu_machinery.agent_runtime.agy_accounts import ACCOUNTS_FILE_ENV, AgyAccountRefused
+    from lu_machinery.common import test_slots
     from lu_machinery.dispatcher import ownership, write_boundary
 
     try:
@@ -1087,7 +1093,8 @@ def account_main(argv: list[str]) -> int:
     # AGY gets the worker's environment without the binding location or an app-data override.
     env = {name: value for name, value in os.environ.items()
            if name not in (ACCOUNTS_FILE_ENV, "AGY_APP_DATA_DIR", "ANTIGRAVITY_APP_DATA_DIR",
-                           write_boundary.AGY_REVIEW_BROKER_ENV)}
+                           write_boundary.BROKER_ENV, write_boundary.AGY_REVIEW_BROKER_ENV,
+                           test_slots.PRIORITY_ENV)}
     try:
         if (task := env.get(ownership.TASK_ID_ENV)) and not env.get(ownership.PLACED_WORKTREE_ENV):
             return _account_with_review_broker(task, args.agy_account, worktree, bwrap_argv, descriptors, env)

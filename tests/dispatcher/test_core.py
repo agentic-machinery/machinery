@@ -1511,6 +1511,28 @@ def test_a_review_mounts_only_the_pool_entries_without_holding_slots(tmp_path, m
     assert test_slots.status()["slots_in_use"] == 0
 
 
+def test_agy_account_slot_args_bind_release_queue_readonly_and_strip_priority_env(tmp_path, monkeypatch) -> None:
+    """Defect class: agy_sandbox mounts queue-release writable or forwards ambient LU_TEST_SLOTS_PRIORITY into the sandbox."""
+    from lu_machinery.common import test_slots
+    from lu_machinery.dispatcher import agy_sandbox
+
+    pool = _slot_pool(tmp_path, monkeypatch)
+    monkeypatch.setenv(test_slots.TASK_ENV, "agy-worker-1")
+    monkeypatch.setenv(test_slots.PRIORITY_ENV, "release")
+    target = test_slots._default_pool()
+    monkeypatch.setattr(test_slots, "_ensure_default_pool_mountpoint", lambda: target)
+
+    import itertools
+
+    args = agy_sandbox._account_slot_args(os.environ, ())
+    pairs = list(itertools.pairwise(args))
+    triples = list(zip(args, args[1:], args[2:], strict=False))
+    assert ("--ro-bind", str(pool / test_slots.RELEASE_QUEUE_DIR), str(target / test_slots.RELEASE_QUEUE_DIR)) in triples
+    assert ("--bind", str(pool / test_slots.RELEASE_QUEUE_DIR), str(target / test_slots.RELEASE_QUEUE_DIR)) not in triples
+    assert ("--unsetenv", test_slots.PRIORITY_ENV) in pairs
+    assert ("--setenv", test_slots.PRIORITY_ENV, test_slots.PRIORITY_NORMAL) in triples
+
+
 def test_a_disabled_pool_is_not_mounted(tmp_path, monkeypatch) -> None:
     from lu_machinery.common import test_slots
 

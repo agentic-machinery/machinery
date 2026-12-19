@@ -24,15 +24,20 @@ Code: `lu_machinery/common/test_slots.py`. Status: `.venv/bin/python -m lu_machi
   workers are allowed), dispatched workers (`LEARN_UKRAINIAN_DISPATCH_TASK_ID`), sandboxed
   user-namespace runs, dispatched worker cgroups (`lu-dispatch.slice`, `lu-worker-*`, `lu-hand-*`),
   and `review` holds are refused with `test_slots_priority_refused` (exit 75). Release queue tickets
-  and release-holder attestations live in `queue-release` (projected read-only into sandboxes and
-  isolated test runs), paired with a drain-only liveness marker in `queue` published first so host
-  transition drain checks see waiting release runs without double-counting them in queue depth.
+  and release-holder attestations live exclusively in `queue-release` (projected read-only into
+  sandboxes and isolated test runs, with `LU_TEST_SLOTS_PRIORITY` stripped by both `write_boundary`
+  and `agy_sandbox`). `test_slots._scan(pool / "queue", ...)` scans both `queue` and `queue-release`
+  directly so `host_admission.test_slot_transition()` observes every live release waiter without
+  relying on mutable companion files in `queue`. Dead release tickets, abandoned pending files, and
+  orphaned `.held` attestations in `queue-release` are reaped by host runs, launcher pool
+  preparation, and isolated release runs via their pre-namespace host directory descriptor.
   Tickets in `queue` always stay `normal` regardless of JSON contents, and malformed or unverified
-  tickets in `queue-release` are downgraded fail-closed to `normal`: host callers verify the holder
-  PID's `/proc/<pid>` cgroup/environment directly, while private-PID-namespace sandboxes verify
-  release tickets and holders through the host `write_boundary` broker (`test-slots-release-verify`)
-  and fail closed to `normal` when unverified. `status()` and `GET /api/ops/v1/test-slots` report
-  `priority` on each holder and queue entry plus `release_queue_depth` under `test-slots.status.v1`.
+  tickets in `queue-release` are downgraded fail-closed to `normal`: host callers verify the managed
+  host binding and holder PID's `/proc/<pid>` cgroup/environment directly, while private-PID-namespace
+  sandboxes verify release tickets and holders through the host `write_boundary` broker
+  (`test-slots-release-verify`) and fail closed to `normal` when unverified. `status()` and
+  `GET /api/ops/v1/test-slots` report `priority` on each holder and queue entry plus
+  `release_queue_depth` under `test-slots.status.v1`.
 - A run holds its slots for its whole session and starts no more processes than it holds.
 - Each slot is a lock file, and each waiting or holding run keeps its ticket locked (`flock`). The
   kernel drops a lock when its process exits, including on SIGKILL. A crashed run therefore frees its

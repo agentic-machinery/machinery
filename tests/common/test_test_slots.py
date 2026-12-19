@@ -2074,7 +2074,7 @@ def test_cross_userns_and_private_pid_ns_verify_or_yield_release_priority_safely
             == test_slots.PRIORITY_NORMAL
         )
         # Forged PID that does NOT hold FLOCK WRITE in /proc/locks -> downgraded fail-closed to normal.
-        monkeypatch.setattr(test_slots, "_proc_locks_holds_write", lambda _pid, _path: False)
+        monkeypatch.setattr(test_slots, "_proc_locks_holds_write", lambda _pid, _path, **_kw: False)
         assert test_slots._verify_release_queue_ticket(release_ticket, rel_record) == test_slots.PRIORITY_NORMAL
         # Host observer (not user_namespaced) never tolerates PermissionError -> downgraded fail-closed to normal.
         monkeypatch.setattr(test_slots, "user_namespaced", lambda: False)
@@ -2088,7 +2088,7 @@ def test_cross_userns_and_private_pid_ns_verify_or_yield_release_priority_safely
 def test_release_waiter_remains_visible_to_host_transition_drain_check_without_double_counting(
     tmp_path: Path, pool: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Defect class: a live release waiter registered in queue-release is missed by host_admission.test_slot_transition()'s queue drain check (F4)."""
+    """Defect class: a live release waiter registered in queue-release is missed by host_admission.test_slot_transition()'s queue drain check or hidden by unlinking files in pool/queue."""
     synthetic_cg = _use_host_cgroup_if_worker(monkeypatch)
     binding = _managed_host_binding(tmp_path, monkeypatch)
     busy = test_slots.acquire(2, kind="pytest")
@@ -2098,11 +2098,14 @@ def test_release_waiter_remains_visible_to_host_transition_drain_check_without_d
             tmp_path, "rel-drain", 2, priority="release", host_cgroup=synthetic_cg, host_binding=binding
         )
         assert "priority release; queue position 1/1" in wait_for_line(release_waiter.queued)
-        # Drain check scans pool/queue directly: it MUST observe a live ticket while the release waiter is registered.
+        # Release waiters live exclusively in queue-release (no mutable companion marker in pool/queue),
+        # yet test_slots._scan(pool / "queue", reap=False) MUST observe the live release waiter directly.
+        assert list((pool / "queue").iterdir()) == []
         drain_tickets = test_slots._scan(pool / "queue", reap=False)
         assert len(drain_tickets) == 1
-        assert drain_tickets[0][1].get("drain_only") is True
-        # Status and ordered queue deduplicate the drain marker so queue_depth stays 1 (not 2).
+        assert drain_tickets[0][0].parent == pool / test_slots.RELEASE_QUEUE_DIR
+        assert drain_tickets[0][1].get("priority") == test_slots.PRIORITY_RELEASE
+        # Status and ordered queue report queue_depth=1 and release_queue_depth=1 (no double-counting).
         report = test_slots.status()
         assert report["queue_depth"] == 1
         assert report["release_queue_depth"] == 1
@@ -2123,6 +2126,159 @@ def test_release_waiter_remains_visible_to_host_transition_drain_check_without_d
         busy.release()
         if release_waiter is not None:
             release_waiter.finish()
+
+
+def test_forged_non_ascii_held_attestation_and_unmanaged_host_fail_closed(
+    tmp_path: Path, pool: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: non-ASCII nonce in forged .held attestation raises TypeError in hmac.compare_digest or unmanaged/masked host binding allows host release verification."""
+    _use_host_cgroup_if_worker(monkeypatch)
+    monkeypatch.setattr(test_slots, "user_namespaced", lambda: False)
+    monkeypatch.setattr(test_slots, "_in_private_pid_namespace", lambda: False)
+    binding = _managed_host_binding(tmp_path, monkeypatch)
+
+    with test_slots.acquire(1, kind="launcher", priority="release") as hold:
+        assert hold.priority == test_slots.PRIORITY_RELEASE
+        assert test_slots.status()["holders"][0]["priority"] == test_slots.PRIORITY_RELEASE
+        assert len(test_slots.verified_release_state()["holders"]) == 1
+
+        # Corrupt the .held attestation with non-ASCII nonce: must downgrade to normal without raising TypeError.
+        [held_file] = list((pool / test_slots.RELEASE_QUEUE_DIR).glob(f"*{test_slots.RELEASE_HELD_SUFFIX}"))
+        holder_name = held_file.name.removesuffix(test_slots.RELEASE_HELD_SUFFIX)
+        held_file.write_text(json.dumps({"ticket": holder_name, "nonce": "привіт-non-ascii"}), encoding="utf-8")
+        report = test_slots.status()
+        assert report["error"] is None
+        assert report["holders"][0]["priority"] == test_slots.PRIORITY_NORMAL
+        assert test_slots.verified_release_state()["holders"] == []
+
+    # Unmanaged host (empty 0-byte masked host.v1.json or missing file) fails closed even on direct queue-release tickets.
+    binding.chmod(0o644)
+    binding.write_bytes(b"")
+    binding.chmod(0o444)
+    assert not test_slots._managed_host_binding_verified(binding)
+
+    direct_ticket = pool / test_slots.RELEASE_QUEUE_DIR / "00000000000000000001-unmanaged.ticket"
+    fd = os.open(direct_ticket, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rec = {
+            "kind": "launcher",
+            "priority": "release",
+            "task_id": "unknown",
+            "pid": os.getpid(),
+            "ticket_fd": fd,
+            "requested": 1,
+            "queued_at": time.time(),
+        }
+        os.write(fd, json.dumps(rec).encode("utf-8"))
+        assert test_slots._verify_release_queue_ticket(direct_ticket, rec) == test_slots.PRIORITY_NORMAL
+        assert test_slots.verified_release_state() == {"queue": [], "holders": []}
+    finally:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            direct_ticket.unlink()
+
+
+def test_private_pid_namespace_detected_even_without_user_namespace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a setuid private PID namespace without restricted user_namespaced() bypasses broker verification."""
+    euid = os.geteuid()
+    if euid == 0:
+        pytest.skip("root euid matches host PID 1")
+    fake_stat = os.stat_result((stat.S_IFDIR | 0o555, 1, 1, 2, euid, euid, 0, 0, 0, 0))
+    monkeypatch.setattr(test_slots, "user_namespaced", lambda: False)
+    monkeypatch.setattr(os, "lstat", lambda path: fake_stat if str(path) == "/proc/1" else os.stat(path))
+    assert test_slots._in_private_pid_namespace() is True
+
+
+def test_release_queue_reaping_clears_inert_tickets_pending_and_held_via_dir_fd_and_launcher_prepare(
+    tmp_path: Path, pool: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: inert dead tickets, stale pending files, and orphaned .held markers in queue-release leak on managed hosts and exhaust MAX_TICKETS."""
+    _use_host_cgroup_if_worker(monkeypatch)
+    _managed_host_binding(tmp_path, monkeypatch)
+    monkeypatch.setattr(test_slots, "user_namespaced", lambda: False)
+    test_slots._open_pool(os.environ)
+    rel_dir = pool / test_slots.RELEASE_QUEUE_DIR
+
+    # Plant dead ticket, stale pending file, and orphaned .held marker in queue-release.
+    dead_ticket = rel_dir / "00000000000000000001-dead.ticket"
+    dead_ticket.write_text("{}", encoding="utf-8")
+    dead_ticket.chmod(0o600)
+    stale_pending = rel_dir / ".abandoned.pending"
+    stale_pending.write_text("{}", encoding="utf-8")
+    stale_pending.chmod(0o600)
+    old_time = time.time() - (test_slots.PENDING_GRACE_S + 10)
+    os.utime(stale_pending, (old_time, old_time))
+    orphan_held = rel_dir / f"00000000000000000002-gone.ticket{test_slots.RELEASE_HELD_SUFFIX}"
+    orphan_held.write_text("{}", encoding="utf-8")
+    orphan_held.chmod(0o600)
+
+    # Host prepare_launcher_pool reaps inert entries when pool.lock is free.
+    test_slots.prepare_launcher_pool(os.environ)
+    assert not dead_ticket.exists()
+    assert not stale_pending.exists()
+    assert not orphan_held.exists()
+
+    # Re-plant and verify reaping via release_dir_fd also works while user_namespaced() is True (managed host test_slots run).
+    dead_ticket.write_text("{}", encoding="utf-8")
+    dead_ticket.chmod(0o600)
+    stale_pending.write_text("{}", encoding="utf-8")
+    stale_pending.chmod(0o600)
+    os.utime(stale_pending, (old_time, old_time))
+    orphan_held.write_text("{}", encoding="utf-8")
+    orphan_held.chmod(0o600)
+
+    rel_fd = test_slots._open_private_dir_fd(rel_dir)
+    assert rel_fd is not None
+    try:
+        monkeypatch.setattr(test_slots, "user_namespaced", lambda: True)
+        test_slots._ordered_queue(pool, reap=True, release_dir_fd=rel_fd)
+        test_slots._reap_pending(rel_dir, dir_fd=rel_fd)
+        test_slots._reap_release_held(pool, dir_fd=rel_fd)
+        assert not dead_ticket.exists()
+        assert not stale_pending.exists()
+        assert not orphan_held.exists()
+    finally:
+        os.close(rel_fd)
+
+
+def test_symlinked_release_queue_fails_closed_in_scan_and_combined_max_tickets_enforced(
+    tmp_path: Path, pool: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: symlinked queue-release bypasses O_NOFOLLOW verification or combined queue + queue-release tickets exceed MAX_TICKETS."""
+    monkeypatch.setattr(test_slots, "user_namespaced", lambda: False)
+    test_slots._open_pool(os.environ)
+    rel_dir = pool / test_slots.RELEASE_QUEUE_DIR
+    rel_dir.rmdir()
+    decoy = tmp_path / "decoy"
+    decoy.mkdir(mode=0o700)
+    rel_dir.symlink_to(decoy)
+
+    with pytest.raises(test_slots.SlotError) as err:
+        test_slots._scan(pool / "queue", reap=False)
+    assert err.value.reason == "pool_unavailable"
+
+    # Restore real queue-release and check combined MAX_TICKETS enforcement across both queues.
+    rel_dir.unlink()
+    rel_dir.mkdir(mode=0o700)
+    monkeypatch.setattr(test_slots, "MAX_TICKETS", 2)
+    fds: list[int] = []
+    try:
+        for idx, directory in enumerate((pool / "queue", pool / "queue", rel_dir)):
+            ticket = directory / f"0000000000000000000{idx}-live.ticket"
+            fd = os.open(ticket, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.write(fd, b"{}")
+            fds.append(fd)
+        with pytest.raises(test_slots.SlotError) as cap_err:
+            test_slots._scan(pool / "queue", reap=False)
+        assert cap_err.value.reason == "pool_unavailable"
+        with pytest.raises(test_slots.SlotError) as ordered_err:
+            test_slots._ordered_queue(pool, reap=False)
+        assert ordered_err.value.reason == "pool_unavailable"
+    finally:
+        for fd in fds:
+            os.close(fd)
 
 
 def test_write_boundary_broker_serves_release_verification_and_rejects_payloads(

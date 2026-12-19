@@ -261,14 +261,16 @@ def _managed_host_binding_verified(path: Path | None = None) -> bool:
     sandboxes where the binding is masked or hidden.
     """
     target = DEFAULT_HOST_CONTEXT_PATH if path is None else path
+    if not target.is_absolute():
+        return False
     try:
         parent = os.lstat(target.parent)
-        if not stat.S_ISDIR(parent.st_mode) or parent.st_mode & 0o022:
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid not in (0, os.geteuid()) or parent.st_mode & 0o022:
             return False
         for ancestor in target.parents:
             if _unsafe_component(os.lstat(ancestor)) is not None:
                 return False
-        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
         return False
     try:
@@ -277,6 +279,7 @@ def _managed_host_binding_verified(path: Path | None = None) -> bool:
         os.close(fd)
     return (
         stat.S_ISREG(info.st_mode)
+        and info.st_size > 0
         and info.st_nlink == 1
         and info.st_uid == parent.st_uid
         and not (info.st_mode & 0o022)
@@ -753,6 +756,8 @@ def prepare_launcher_pool(env: Mapping[str, str], *, mask_unverified: bool = Fal
                 locks.append(pool / MEMORY_FILE)
     except (OSError, ValueError) as error:
         raise SlotError("pool_unavailable", f"a pool lock cannot be prepared ({type(error).__name__})") from None
+    if not user_namespaced():
+        _reap_release_dir_if_unlocked(pool)
     return [pool / "queue", pool / "holders", pool / RELEASE_QUEUE_DIR, *locks], settings
 
 
@@ -823,59 +828,125 @@ def _read_record(fd: int) -> dict[str, object]:
     return record if isinstance(record, dict) else {}
 
 
+def _open_private_dir_fd(directory: Path) -> int | None:
+    """Open ``directory`` without following symlinks and verify user ownership and 0700 privacy.
+
+    Returns ``None`` when ``directory`` does not exist; raises :class:`SlotError` on symlink or privacy failure.
+    """
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise SlotError("pool_unavailable", "a pool directory is a symbolic link or not a directory") from None
+        raise
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise SlotError("pool_unavailable", "a pool directory is not private to this user")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _scan_entries(
+    directory: Path,
+    *,
+    reap: bool,
+    own: Path | None = None,
+    dir_fd: int | None = None,
+) -> list[tuple[Path, dict[str, object], os.stat_result | None]]:
+    """Live tickets in one verified directory with their records and ``fstat`` metadata."""
+    owned_fd: int | None = None
+    if dir_fd is None:
+        owned_fd = _open_private_dir_fd(directory)
+        if owned_fd is None:
+            return []
+        scan_fd = owned_fd
+    else:
+        info = os.fstat(dir_fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise SlotError("pool_unavailable", "a pool directory is not private to this user")
+        scan_fd = dir_fd
+    try:
+        names = sorted(name for name in os.listdir(scan_fd) if name.endswith(".ticket") and not name.startswith("."))
+        if len(names) > MAX_TICKETS and not reap:
+            raise SlotError("pool_unavailable", f"more than {MAX_TICKETS} tickets; the queue scan stopped")
+        live: list[tuple[Path, dict[str, object], os.stat_result | None]] = []
+        for name in names:
+            path = directory / name
+            if path == own:
+                live.append((path, {}, None))
+                continue
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=scan_fd)
+            except FileNotFoundError:  # its holder finished between listing and opening
+                continue
+            except OSError:  # a symlink or another unsafe entry is never a live ticket
+                if reap:
+                    with contextlib.suppress(OSError):
+                        os.unlink(name, dir_fd=scan_fd)
+                continue
+            try:
+                stat_info = os.fstat(fd)
+                if not stat.S_ISREG(stat_info.st_mode):
+                    continue
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    live.append((path, _read_record(fd), stat_info))
+                    continue
+                if reap:  # names are never reused, so this name still denotes the dead inode
+                    with contextlib.suppress(OSError):
+                        os.unlink(name, dir_fd=scan_fd)
+            finally:
+                os.close(fd)
+        if len(live) > MAX_TICKETS:
+            raise SlotError("pool_unavailable", f"more than {MAX_TICKETS} live tickets; no further run may queue")
+        return live
+    finally:
+        if owned_fd is not None:
+            os.close(owned_fd)
+
+
 def _scan(directory: Path, *, reap: bool, own: Path | None = None) -> list[tuple[Path, dict[str, object]]]:
     """Live tickets in queue order with their records; ``reap`` unlinks the ones no process holds.
+
+    When scanning ``pool / "queue"``, also includes live tickets from ``pool / "queue-release"`` so callers
+    such as ``host_admission.test_slot_transition()`` observe every queued normal and release waiter without
+    relying on mutable companion files in ``pool / "queue"``.
 
     At most :data:`MAX_TICKETS` may be live. A reaping scan unlinks dead tickets before it counts, so tickets
     left by killed runs or a reboot never refuse the pool for good; the read-only scan stays bounded instead.
     """
-    try:
-        names = sorted(name for name in os.listdir(directory) if name.endswith(".ticket") and not name.startswith("."))
-    except FileNotFoundError:
-        return []
-    if len(names) > MAX_TICKETS and not reap:
-        raise SlotError("pool_unavailable", f"more than {MAX_TICKETS} tickets; the queue scan stopped")
-    live = []
-    for name in names:
-        path = directory / name
-        if path == own:
-            live.append((path, {}))
-            continue
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:  # its holder finished between listing and opening
-            continue
-        except OSError:  # a symlink or another unsafe entry is never a live ticket
-            if reap:
-                with contextlib.suppress(OSError):
-                    path.unlink()
-            continue
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                continue
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                live.append((path, _read_record(fd)))
-                continue
-            if reap:  # names are never reused, so this name still denotes the dead inode
-                with contextlib.suppress(OSError):
-                    path.unlink()
-        finally:
-            os.close(fd)
-    if len(live) > MAX_TICKETS:
+    primary = [(path, record) for path, record, _ in _scan_entries(directory, reap=reap, own=own)]
+    if directory.name != "queue":
+        return primary
+    release = [
+        (path, record)
+        for path, record, _ in _scan_entries(
+            directory.parent / RELEASE_QUEUE_DIR, reap=reap and not user_namespaced(), own=own
+        )
+    ]
+    if len(primary) + len(release) > MAX_TICKETS:
         raise SlotError("pool_unavailable", f"more than {MAX_TICKETS} live tickets; no further run may queue")
-    return live
+    return [*primary, *release]
 
 
 def _in_private_pid_namespace() -> bool:
-    """Whether this process runs in an unprivileged private PID namespace where host PIDs are hidden."""
-    if not user_namespaced():
-        return False
+    """Whether this process runs in a private PID namespace where host PIDs are hidden."""
+    euid = os.geteuid()
     try:
-        return os.lstat("/proc/1").st_uid == os.geteuid()
+        proc1_uid = os.lstat("/proc/1").st_uid
     except OSError:
         return True
+    if euid != 0 and proc1_uid == euid:
+        return True
+    if user_namespaced():
+        return proc1_uid == euid
+    return False
 
 
 def _proc_owned_by_self(pid: int) -> bool:
@@ -885,14 +956,17 @@ def _proc_owned_by_self(pid: int) -> bool:
         return False
 
 
-def _proc_locks_holds_write(pid: int, path: Path) -> bool:
+def _proc_locks_holds_write(
+    pid: int, path: Path, *, wanted: tuple[int, int, int] | None = None
+) -> bool:
     """Whether ``/proc/locks`` records an exclusive ``FLOCK`` held by ``pid`` on ``path``."""
     try:
-        info = os.lstat(path)
+        if wanted is None:
+            info = os.lstat(path)
+            wanted = (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
         lines = Path("/proc/locks").read_text(encoding="ascii", errors="replace").splitlines()
     except OSError:
         return False
-    wanted = (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
     for line in lines:
         fields = line.split()
         if "->" in fields or "FLOCK" not in fields or "WRITE" not in fields:
@@ -908,19 +982,22 @@ def _proc_locks_holds_write(pid: int, path: Path) -> bool:
     return False
 
 
-def _holds_lock_alone_status(pid: int, fd: int, path: Path) -> str:
+def _holds_lock_alone_status(
+    pid: int, fd: int, path: Path, *, wanted: tuple[int, int, int] | None = None
+) -> str:
     """Verify ``fd`` of ``pid`` holds the exclusive ``flock`` on ``path``: ``ok``, ``cross_userns`` or ``no``."""
     try:
-        info = os.lstat(path)
+        if wanted is None:
+            info = os.lstat(path)
+            wanted = (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
         with open(f"/proc/{pid}/fdinfo/{fd}", encoding="ascii", errors="replace") as handle:
             lines = handle.read().splitlines()
     except PermissionError:
-        if user_namespaced() and _proc_owned_by_self(pid) and _proc_locks_holds_write(pid, path):
+        if user_namespaced() and _proc_owned_by_self(pid) and _proc_locks_holds_write(pid, path, wanted=wanted):
             return "cross_userns"
         return "no"
     except OSError:
         return "no"
-    wanted = (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
     for line in lines:
         # lock:  1: FLOCK  ADVISORY  WRITE <pid> <major>:<minor>:<inode> 0 EOF; a waiting request carries "->"
         fields = line.split()
@@ -961,7 +1038,7 @@ def _broker_verified_release_state(
     """Query the host write-boundary or AGY review broker for verified release tickets, or ``None`` fail-closed."""
     source = os.environ if env is None else env
     endpoint = source.get(BROKER_ENV, "").strip() or source.get(AGY_REVIEW_BROKER_ENV, "").strip()
-    if not endpoint:
+    if not endpoint or "\x00" in endpoint or not os.path.isabs(endpoint):
         return None
     request = json.dumps(
         {"verb": _BROKER_RELEASE_VERIFY_VERB, "request_id": uuid.uuid4().hex, "payload": {}}
@@ -1013,6 +1090,7 @@ def _verify_release_queue_ticket(
     path: Path,
     record: Mapping[str, object],
     *,
+    stat_info: os.stat_result | None = None,
     broker_verified: frozenset[str] | None = None,
 ) -> str:
     """Verify a live ticket in ``queue-release``; downgrade malformed or worker-forged entries to ``normal``.
@@ -1027,15 +1105,30 @@ def _verify_release_queue_ticket(
     pid, ticket_fd = record.get("pid"), record.get("ticket_fd")
     if type(pid) is not int or pid <= 0 or type(ticket_fd) is not int or ticket_fd < 0:
         return PRIORITY_NORMAL
+    try:
+        info = os.lstat(path) if stat_info is None else stat_info
+    except OSError:
+        return PRIORITY_NORMAL
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+        or info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) & 0o077
+    ):
+        return PRIORITY_NORMAL
     if _in_private_pid_namespace():
         # Inside a private PID namespace (e.g. write_boundary --unshare-pid), host PIDs are hidden from /proc
         # and native workspace-write workers share the host UID. Require host-broker arbitration and fail closed.
         return PRIORITY_RELEASE if broker_verified is not None and path.name in broker_verified else PRIORITY_NORMAL
+    if not user_namespaced() and not _managed_host_binding_verified():
+        # Unmanaged hosts allow unscoped Popen workspace-write fallback outside worker cgroups; fail closed.
+        return PRIORITY_NORMAL
     if not _proc_owned_by_self(pid):
         return PRIORITY_NORMAL
     if _in_worker_cgroup(pid=pid):
         return PRIORITY_NORMAL
-    if _holds_lock_alone_status(pid, ticket_fd, path) == "no":
+    wanted = (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
+    if _holds_lock_alone_status(pid, ticket_fd, path, wanted=wanted) == "no":
         return PRIORITY_NORMAL
     if _pid_task_env_status(pid) == "worker":
         return PRIORITY_NORMAL
@@ -1047,6 +1140,7 @@ def _effective_holder_priority(
     path: Path,
     record: Mapping[str, object],
     *,
+    stat_info: os.stat_result | None = None,
     broker_verified_holders: frozenset[str] | None = None,
 ) -> str:
     """Report ``release`` for a holder only when both its host-immutable attestation and ticket verify."""
@@ -1055,45 +1149,76 @@ def _effective_holder_priority(
     nonce = record.get("nonce")
     if not isinstance(nonce, str) or not _NONCE_RE.fullmatch(nonce):
         return PRIORITY_NORMAL
-    marker = pool / RELEASE_QUEUE_DIR / f"{path.name}{RELEASE_HELD_SUFFIX}"
     try:
-        fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
+        rel_dir_fd = _open_private_dir_fd(pool / RELEASE_QUEUE_DIR)
+    except (SlotError, OSError):
+        return PRIORITY_NORMAL
+    if rel_dir_fd is None:
         return PRIORITY_NORMAL
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+        try:
+            fd = os.open(
+                f"{path.name}{RELEASE_HELD_SUFFIX}",
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                dir_fd=rel_dir_fd,
+            )
+        except OSError:
             return PRIORITY_NORMAL
-        attestation = _read_record(fd)
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) & 0o077
+            ):
+                return PRIORITY_NORMAL
+            attestation = _read_record(fd)
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
-    if attestation.get("ticket") != path.name or not hmac.compare_digest(str(attestation.get("nonce", "")), nonce):
+        os.close(rel_dir_fd)
+    att_nonce = attestation.get("nonce")
+    if (
+        attestation.get("ticket") != path.name
+        or not isinstance(att_nonce, str)
+        or not _NONCE_RE.fullmatch(att_nonce)
+        or not hmac.compare_digest(att_nonce, nonce)
+    ):
         return PRIORITY_NORMAL
-    return _verify_release_queue_ticket(path, record, broker_verified=broker_verified_holders)
+    return _verify_release_queue_ticket(
+        path, record, stat_info=stat_info, broker_verified=broker_verified_holders
+    )
 
 
 def verified_release_state(environ: Mapping[str, str] | None = None) -> dict[str, list[str]]:
     """Host-side arbitration view for private-PID sandboxes: verified release queue and holder ticket names.
 
-    Read-only and never takes ``pool.lock``. Returns empty lists when the pool is absent or unreadable.
+    Read-only and never takes ``pool.lock``. Returns empty lists when the pool is absent, unmanaged, or unreadable.
     """
     env = os.environ if environ is None else environ
     if _in_private_pid_namespace():
+        return {"queue": [], "holders": []}
+    if not user_namespaced() and not _managed_host_binding_verified():
         return {"queue": [], "holders": []}
     try:
         selected = pool_dir(env)
         path = _bound_pool(selected) or _verified_directory(selected, create=False)
         if path is None:
             return {"queue": [], "holders": []}
+        pool_fd = _open_private_dir_fd(path)
+        if pool_fd is None:
+            return {"queue": [], "holders": []}
+        os.close(pool_fd)
         queue_verified = sorted(
             ticket.name
-            for ticket, record in _scan(path / RELEASE_QUEUE_DIR, reap=False)
-            if _verify_release_queue_ticket(ticket, record) == PRIORITY_RELEASE
+            for ticket, record, stat_info in _scan_entries(path / RELEASE_QUEUE_DIR, reap=False)
+            if _verify_release_queue_ticket(ticket, record, stat_info=stat_info) == PRIORITY_RELEASE
         )
         holders_verified = sorted(
             ticket.name
-            for ticket, record in _scan(path / "holders", reap=False)
-            if _effective_holder_priority(path, ticket, record) == PRIORITY_RELEASE
+            for ticket, record, stat_info in _scan_entries(path / "holders", reap=False)
+            if _effective_holder_priority(path, ticket, record, stat_info=stat_info) == PRIORITY_RELEASE
         )
         return {"queue": queue_verified, "holders": holders_verified}
     except (SlotError, OSError):
@@ -1108,84 +1233,128 @@ def _ordered_queue(
     own_priority: str = PRIORITY_NORMAL,
     environ: Mapping[str, str] | None = None,
     broker_verified_queue: frozenset[str] | None = None,
+    release_dir_fd: int | None = None,
 ) -> list[tuple[Path, dict[str, object], str]]:
     """Live queue tickets in acquisition order: verified ``queue-release`` FCFS, then ``queue`` FCFS.
 
     Tickets in ``queue`` always stay ``normal`` regardless of their JSON contents so a worker with
     write access to ``queue`` can never promote its own or another waiter's ticket to ``release``.
-    Drain-only companion markers in ``queue`` paired with a live ``queue-release`` ticket keep release
-    waiters visible to ``host_admission.test_slot_transition()`` without double-counting them here.
     """
-    normal_live = _scan(pool / "queue", reap=reap, own=own if own_priority == PRIORITY_NORMAL else None)
-    release_live = _scan(
+    normal_live = _scan_entries(pool / "queue", reap=reap, own=own if own_priority == PRIORITY_NORMAL else None)
+    release_live = _scan_entries(
         pool / RELEASE_QUEUE_DIR,
-        reap=reap and not user_namespaced(),
+        reap=reap and (release_dir_fd is not None or not user_namespaced()),
         own=own if own_priority == PRIORITY_RELEASE else None,
+        dir_fd=release_dir_fd,
     )
-    release_names = {path.name for path, _ in release_live}
-    filtered_normal = [
-        (path, record)
-        for path, record in normal_live
-        if not (
-            record.get("drain_only") is True
-            and record.get("release_ticket") == path.name
-            and path.name in release_names
-        )
-    ]
-    if len(filtered_normal) + len(release_live) > MAX_TICKETS:
+    if len(normal_live) + len(release_live) > MAX_TICKETS:
         raise SlotError("pool_unavailable", f"more than {MAX_TICKETS} live tickets; no further run may queue")
     verified_queue = broker_verified_queue
     if release_live and _in_private_pid_namespace() and verified_queue is None:
         broker_state = _broker_verified_release_state(environ)
         verified_queue = broker_state[0] if broker_state is not None else frozenset()
-    annotated = [(path, record, PRIORITY_NORMAL) for path, record in filtered_normal]
+    annotated = [(path, record, PRIORITY_NORMAL) for path, record, _ in normal_live]
     annotated.extend(
         (
             path,
             record,
-            own_priority if path == own else _verify_release_queue_ticket(path, record, broker_verified=verified_queue),
+            own_priority
+            if path == own
+            else _verify_release_queue_ticket(path, record, stat_info=stat_info, broker_verified=verified_queue),
         )
-        for path, record in release_live
+        for path, record, stat_info in release_live
     )
     annotated.sort(key=lambda item: (_PRIORITY_RANK[item[2]], item[0].name))
     return annotated
 
 
-def _reap_release_held(pool: Path) -> None:
+def _reap_release_held(pool: Path, *, dir_fd: int | None = None) -> None:
     """Remove release-holder attestations in ``queue-release`` whose holder ticket is gone."""
     release_dir = pool / RELEASE_QUEUE_DIR
     holders_dir = pool / "holders"
+    owned_fd: int | None = None
+    if dir_fd is None:
+        try:
+            owned_fd = _open_private_dir_fd(release_dir)
+        except (SlotError, OSError):
+            return
+        if owned_fd is None:
+            return
+        scan_fd = owned_fd
+    else:
+        scan_fd = dir_fd
     try:
-        entries = list(release_dir.glob(f"*{RELEASE_HELD_SUFFIX}"))
-    except OSError:
-        return
-    for path in entries:
-        holder_name = path.name.removesuffix(RELEASE_HELD_SUFFIX)
-        if not os.path.lexists(holders_dir / holder_name):
-            with contextlib.suppress(OSError):
-                path.unlink()
+        try:
+            names = [
+                name
+                for name in os.listdir(scan_fd)
+                if name.endswith(RELEASE_HELD_SUFFIX) and not name.startswith(".")
+            ]
+        except OSError:
+            return
+        for name in names:
+            holder_name = name.removesuffix(RELEASE_HELD_SUFFIX)
+            if not holder_name or "/" in holder_name or holder_name in {".", ".."}:
+                continue
+            if not os.path.lexists(holders_dir / holder_name):
+                with contextlib.suppress(OSError):
+                    os.unlink(name, dir_fd=scan_fd)
+    finally:
+        if owned_fd is not None:
+            os.close(owned_fd)
 
 
-def _reap_pending(directory: Path) -> None:
+def _reap_pending(directory: Path, *, dir_fd: int | None = None) -> None:
     """Remove registrations a process abandoned between creating and publishing them."""
     cutoff = time.time() - PENDING_GRACE_S
-    for path in directory.glob(".*.pending"):
+    owned_fd: int | None = None
+    if dir_fd is None:
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            owned_fd = _open_private_dir_fd(directory)
+        except (SlotError, OSError):
+            return
+        if owned_fd is None:
+            return
+        scan_fd = owned_fd
+    else:
+        scan_fd = dir_fd
+    try:
+        try:
+            names = [name for name in os.listdir(scan_fd) if name.startswith(".") and name.endswith(".pending")]
         except OSError:
-            continue
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_mtime > cutoff:
+            return
+        for name in names:
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=scan_fd)
+            except OSError:
                 continue
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                continue
-            with contextlib.suppress(FileNotFoundError):
-                path.unlink()
-        finally:
-            os.close(fd)
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_mtime > cutoff:
+                    continue
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                with contextlib.suppress(OSError):
+                    os.unlink(name, dir_fd=scan_fd)
+            finally:
+                os.close(fd)
+    finally:
+        if owned_fd is not None:
+            os.close(owned_fd)
+
+
+def _reap_release_dir_if_unlocked(pool: Path) -> None:
+    """Best-effort non-blocking host reap of dead tickets, stale pending files, and orphaned .held markers."""
+    try:
+        with _pool_mutex(pool) as acquired:
+            if acquired:
+                _scan_entries(pool / RELEASE_QUEUE_DIR, reap=True)
+                _reap_pending(pool / RELEASE_QUEUE_DIR)
+                _reap_release_held(pool)
+    except (OSError, SlotError):
+        pass
 
 
 def _reap_sessions(directory: Path) -> None:
@@ -1449,31 +1618,8 @@ def _acquire(
     queue_dir = pool / RELEASE_QUEUE_DIR if effective_priority == PRIORITY_RELEASE else pool / "queue"
     queue_dir_fd = release_dir_fd if effective_priority == PRIORITY_RELEASE else None
     started = time.monotonic()
-    drain_ticket: Path | None = None
-    drain_fd: int | None = None
     try:
-        if effective_priority == PRIORITY_RELEASE:
-            # Register a drain-visible liveness ticket in pool/queue BEFORE publishing to queue-release so
-            # host_admission.test_slot_transition() always observes registered release waiters without a race window.
-            ticket_name = f"{time.monotonic_ns():020d}-{uuid.uuid4().hex}.ticket"
-            drain_identity = {
-                "kind": kind,
-                "priority": PRIORITY_NORMAL,
-                "drain_only": True,
-                "release_ticket": ticket_name,
-                "task_id": identity["task_id"],
-                "pid": identity["pid"],
-                "requested": identity["requested"],
-                "queued_at": identity["queued_at"],
-            }
-            drain_ticket, drain_fd = _publish(pool / "queue", drain_identity, name=ticket_name)
-            try:
-                ticket, ticket_fd = _publish(queue_dir, identity, dir_fd=queue_dir_fd, name=ticket_name)
-            except BaseException:
-                _discard(drain_ticket, drain_fd)
-                raise
-        else:
-            ticket, ticket_fd = _publish(queue_dir, identity, dir_fd=queue_dir_fd)
+        ticket, ticket_fd = _publish(queue_dir, identity, dir_fd=queue_dir_fd)
     except OSError as error:
         raise SlotError("pool_unavailable", f"cannot join the queue ({type(error).__name__})") from None
     last_report: tuple[int, int] | None = None
@@ -1487,7 +1633,12 @@ def _acquire(
                     live = [
                         path
                         for path, _, _ in _ordered_queue(
-                            pool, reap=True, own=ticket, own_priority=effective_priority, environ=env
+                            pool,
+                            reap=True,
+                            own=ticket,
+                            own_priority=effective_priority,
+                            environ=env,
+                            release_dir_fd=queue_dir_fd,
                         )
                     ]
                     if ticket not in live:
@@ -1495,13 +1646,13 @@ def _acquire(
                     position, depth = live.index(ticket) + 1, len(live)
                     first_position = first_position or position
                     if position == 1:
-                        _scan(pool / "holders", reap=True)
+                        _scan_entries(pool / "holders", reap=True)
                         _reap_sessions(pool / "holders")
                         _reap_pending(pool / "queue")
                         _reap_pending(pool / "holders")
-                        if not user_namespaced():
-                            _reap_pending(pool / RELEASE_QUEUE_DIR)
-                            _reap_release_held(pool)
+                        if queue_dir_fd is not None or not user_namespaced():
+                            _reap_pending(pool / RELEASE_QUEUE_DIR, dir_fd=queue_dir_fd)
+                            _reap_release_held(pool, dir_fd=queue_dir_fd)
                         slots = _take_slots(pool, count, size) if memory_available(pool, env, size, count) else None
                         if slots is not None:
                             return _hold(
@@ -1515,8 +1666,6 @@ def _acquire(
                                 ticket,
                                 ticket_fd,
                                 release_dir_fd=queue_dir_fd,
-                                drain_ticket=drain_ticket,
-                                drain_fd=drain_fd,
                             )
             waited = time.monotonic() - started
             if deciding and ((position, depth) != last_report or time.monotonic() - reported_at >= REPORT_EVERY_S):
@@ -1534,13 +1683,9 @@ def _acquire(
             time.sleep(min(POLL_S, max(0.0, limit - waited)))
     except OSError as error:
         _discard(ticket, ticket_fd, dir_fd=queue_dir_fd)
-        if drain_ticket is not None and drain_fd is not None:
-            _discard(drain_ticket, drain_fd)
         raise SlotError("pool_unavailable", f"the pool could not be read ({type(error).__name__})") from None
     except BaseException:
         _discard(ticket, ticket_fd, dir_fd=queue_dir_fd)
-        if drain_ticket is not None and drain_fd is not None:
-            _discard(drain_ticket, drain_fd)
         raise
 
 
@@ -1556,8 +1701,6 @@ def _hold(
     ticket_fd: int,
     *,
     release_dir_fd: int | None = None,
-    drain_ticket: Path | None = None,
-    drain_fd: int | None = None,
 ) -> Hold:
     """Publish the holder record and leave the queue while the queue decision is still serialized.
 
@@ -1624,8 +1767,6 @@ def _hold(
             os.close(fd)
         raise
     _discard(ticket, ticket_fd, dir_fd=release_dir_fd)
-    if drain_ticket is not None and drain_fd is not None:
-        _discard(drain_ticket, drain_fd)
     return Hold(
         count=count,
         requested=int(identity["requested"]),  # type: ignore[call-overload]
@@ -2122,16 +2263,19 @@ def status(environ: Mapping[str, str] | None = None) -> dict[str, object]:
             raise SlotError("pool_unavailable", "the pool directory is not private to this user")
         report["pool_exists"] = True
         now = time.time()
-        holder_entries = _scan(path / "holders", reap=False)
-        records = [record for _, record in holder_entries]
+        holder_entries = _scan_entries(path / "holders", reap=False)
+        records = [record for _, record, _ in holder_entries]
         claimed = {index for record in records if isinstance(record.get("slots"), list)
                    for value in record["slots"] if (index := _whole(value)) is not None}
         draining = sum(1 for index in range(size) if index not in claimed and _slot_locked(path, index))
+        normal_entries = _scan_entries(path / "queue", reap=False)
+        release_entries = _scan_entries(path / RELEASE_QUEUE_DIR, reap=False)
+        if len(normal_entries) + len(release_entries) > MAX_TICKETS:
+            raise SlotError("pool_unavailable", f"more than {MAX_TICKETS} live tickets; no further run may queue")
         broker_queue: frozenset[str] | None = None
         broker_holders: frozenset[str] | None = None
         if _in_private_pid_namespace() and (
-            any(record.get("priority") == PRIORITY_RELEASE for record in records)
-            or any(True for _ in _scan(path / RELEASE_QUEUE_DIR, reap=False))
+            any(record.get("priority") == PRIORITY_RELEASE for record in records) or bool(release_entries)
         ):
             broker_state = _broker_verified_release_state(env)
             broker_queue, broker_holders = (
@@ -2142,7 +2286,7 @@ def status(environ: Mapping[str, str] | None = None) -> dict[str, object]:
                 "task_id": _task_label(record.get("task_id")),
                 "kind": _kind(record.get("kind")),
                 "priority": _effective_holder_priority(
-                    path, ticket_path, record, broker_verified_holders=broker_holders
+                    path, ticket_path, record, stat_info=stat_info, broker_verified_holders=broker_holders
                 ),
                 "pid": _whole(record.get("pid")),
                 "requested": _whole(record.get("requested")),
@@ -2150,8 +2294,20 @@ def status(environ: Mapping[str, str] | None = None) -> dict[str, object]:
                 "held_s": _age(record.get("acquired_at"), now),
                 "waited_s": round(max(0.0, _number(record.get("waited_s")) or 0.0), 1),
             }
-            for ticket_path, record in holder_entries
+            for ticket_path, record, stat_info in holder_entries
         ]
+        ordered = [(ticket_path, record, PRIORITY_NORMAL) for ticket_path, record, _ in normal_entries]
+        ordered.extend(
+            (
+                ticket_path,
+                record,
+                _verify_release_queue_ticket(
+                    ticket_path, record, stat_info=stat_info, broker_verified=broker_queue
+                ),
+            )
+            for ticket_path, record, stat_info in release_entries
+        )
+        ordered.sort(key=lambda item: (_PRIORITY_RANK[item[2]], item[0].name))
         queue = [
             {
                 "position": position,
@@ -2162,9 +2318,7 @@ def status(environ: Mapping[str, str] | None = None) -> dict[str, object]:
                 "requested": _whole(record.get("requested")),
                 "waiting_s": _age(record.get("queued_at"), now),
             }
-            for position, (_, record, prio) in enumerate(
-                _ordered_queue(path, reap=False, environ=env, broker_verified_queue=broker_queue), start=1
-            )
+            for position, (_, record, prio) in enumerate(ordered, start=1)
         ]
         in_use = sum(holder["slots"] or 0 for holder in holders)
         report.update(
@@ -2556,7 +2710,7 @@ def _enter_isolated_namespace(env: dict[str, str], *, is_enabled: bool) -> dict[
                         item for path in entries if path.name not in READONLY_POOL_ENTRIES
                         for item in ("--bind", str(path), str(target / path.name))
                     ),
-                    "--ro-bind", str(pool / RELEASE_QUEUE_DIR), str(target / RELEASE_QUEUE_DIR),
+                    "--ro-bind", os.path.realpath(pool / RELEASE_QUEUE_DIR), str(target / RELEASE_QUEUE_DIR),
                 )
                 if pool != target:
                     # The inherited root would otherwise leave a writable alias.
@@ -2587,16 +2741,19 @@ def _run(arguments: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         is_enabled = enabled(env)
         requested_priority = _resolve_priority(arguments.priority, env=env, kind="launcher")
         if _host_binding_present():
-            if is_enabled and requested_priority == PRIORITY_RELEASE and _live_holder(env) is None:
-                release_pool = _open_pool(env)
-                try:
-                    release_dir_fd = os.open(
-                        release_pool / RELEASE_QUEUE_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-                    )
-                except OSError as error:
-                    raise SlotError(
-                        "pool_unavailable", f"the release queue directory cannot be opened ({type(error).__name__})"
-                    ) from None
+            if is_enabled and not user_namespaced() and _live_holder(env) is None:
+                host_pool = _open_pool(env)
+                _reap_release_dir_if_unlocked(host_pool)
+                if requested_priority == PRIORITY_RELEASE:
+                    try:
+                        release_dir_fd = _open_private_dir_fd(host_pool / RELEASE_QUEUE_DIR)
+                    except OSError as error:
+                        raise SlotError(
+                            "pool_unavailable",
+                            f"the release queue directory cannot be opened ({type(error).__name__})",
+                        ) from None
+                    if release_dir_fd is None:
+                        raise SlotError("pool_unavailable", "the release queue directory is missing")
             env = _enter_isolated_namespace(env, is_enabled=is_enabled)
         if not is_enabled:
             env.pop(PRIORITY_ENV, None)
