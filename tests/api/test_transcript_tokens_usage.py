@@ -243,6 +243,145 @@ def test_a_missing_stream_a_silent_agy_stream_and_a_half_written_record(tmp_path
     assert _read(_stream(tmp_path / "claude", _claude(204_000), tail='{"type": "assis'), "claude") == (204_000, None)
 
 
+def _agy_tx(
+    fresh: Any,
+    cached: Any,
+    *,
+    age_s: float | None = 0,
+    status: str = "DONE",
+    source: str = "MODEL",
+    kind: str = "PLANNER_RESPONSE",
+) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "step_index": 12,
+        "source": source,
+        "type": kind,
+        "status": status,
+        "input_tokens": fresh,
+        "cache_read_tokens": cached,
+        "output_tokens": 500,
+    }
+    if age_s is not None:
+        row["created_at"] = _at(age_s)
+    return row
+
+
+def test_agy_native_transcript_reads_fresh_planner_usage_and_fails_closed_on_bad_samples(tmp_path: Path) -> None:
+    """Defect class: native AGY transcript ignores created_at staleness, reads non-DONE/corrupt entries, or drops fresh occupancy (#2952)."""
+    cid = "de400f7f-1b7d-480c-87f0-9e24ca1ba3fd"
+    fresh = _stream(
+        tmp_path / "fresh.jsonl",
+        {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": _at(60)},
+        _agy_tx(10_000, 120_000, age_s=45),
+        {"step_index": 13, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": _at(20)},
+        _agy_tx(5_000, 200_000, age_s=5),
+        _agy_tx(999_999, 0, age_s=1, status="ACTIVE"),
+        tail='{"step_index": 15, "type": "PLANNER_',
+    )
+    # Even if file mtime is 15 minutes old, created_at inside the record dates the measurement accurately.
+    os.utime(fresh, (NOW - 900, NOW - 900))
+    reading = read_context_occupancy(fresh, "agy_transcript", session_id=cid, now=NOW)
+    assert (reading.tokens, reading.reason, reading.prev_tokens, reading.samples) == (205_000, None, 130_000, 2)
+
+    assert _read(fresh, "agy_transcript", session_id=None) == (None, "ambiguous_session")
+    assert _read(fresh, "agy_transcript", session_id="../escape") == (None, "ambiguous_session")
+    assert _read(_stream(tmp_path / "stale.jsonl", _agy_tx(5_000, 200_000, age_s=301)), "agy_transcript", session_id=cid) == (None, "stale_sample")
+    assert _read(_stream(tmp_path / "future.jsonl", _agy_tx(5_000, 200_000, age_s=-120)), "agy_transcript", session_id=cid) == (None, "undated_sample")
+    assert _read(_stream(tmp_path / "undated.jsonl", _agy_tx(5_000, 200_000, age_s=None)), "agy_transcript", session_id=cid) == (None, "undated_sample")
+    assert _read(_stream(tmp_path / "badtok.jsonl", _agy_tx(5_000, None, age_s=5)), "agy_transcript", session_id=cid) == (None, "ambiguous_sample")
+    assert _read(_stream(tmp_path / "zero.jsonl", _agy_tx(0, 0, age_s=5)), "agy_transcript", session_id=cid) == (None, "ambiguous_sample")
+    assert _read(_stream(tmp_path / "corrupt.jsonl", _agy_tx(5_000, 200_000, age_s=5), "{broken"), "agy_transcript", session_id=cid) == (None, "unreadable_record")
+    assert _read(_stream(tmp_path / "empty.jsonl", {"step_index": 0, "type": "USER_INPUT", "status": "DONE"}), "agy_transcript", session_id=cid) == (None, "no_sample")
+
+
+def test_agy_real_recorded_transcript_fixtures_without_usage_return_no_sample_not_ambiguous(tmp_path: Path) -> None:
+    """Defect class (F1): real AGY transcripts without token fields report ambiguous_sample and block stdout fallback (#2952)."""
+    cid = "de400f7f-1b7d-480c-87f0-9e24ca1ba3fd"
+    fixtures_dir = Path(__file__).resolve().parents[1] / "fixtures" / "agy"
+    for name in (
+        "verify_words_transcript.jsonl",
+        "background_task_finished_transcript.jsonl",
+        "background_task_write_canary_01a753b2-d67a-4b03-99cc-358e6493e70b.jsonl",
+    ):
+        assert _read(fixtures_dir / name, "agy_transcript", session_id=cid) == (None, "no_sample")
+
+    # Nested usage dicts on PLANNER_RESPONSE parse cleanly; malformed usage fails closed as ambiguous_sample.
+    nested = _stream(
+        tmp_path / "nested.jsonl",
+        {
+            "step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": _at(5), "usage": {"input_tokens": 5_000, "cache_read_tokens": 200_000},
+        },
+    )
+    assert _read(nested, "agy_transcript", session_id=cid) == (205_000, None)
+    bad_nested = _stream(
+        tmp_path / "bad-nested.jsonl",
+        {
+            "step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": _at(5), "usage": "corrupt",
+        },
+    )
+    assert _read(bad_nested, "agy_transcript", session_id=cid) == (None, "ambiguous_sample")
+
+
+def test_agy_transcript_rejects_symlinks_at_leaf_and_intermediate_components(tmp_path: Path) -> None:
+    """Defect class (F4): symlinked AGY transcript or ancestor dir is followed instead of failing closed (#2952)."""
+    cid = "de400f7f-1b7d-480c-87f0-9e24ca1ba3fd"
+    real_tx = _stream(tmp_path / "outside.jsonl", _agy_tx(5_000, 200_000, age_s=5))
+
+    # Direct read_context_occupancy refuses leaf symlink and symlinked parent directory.
+    leaf_link = tmp_path / "leaf-link.jsonl"
+    leaf_link.symlink_to(real_tx)
+    assert _read(leaf_link, "agy_transcript", session_id=cid) == (None, "transcript_unavailable")
+
+    real_dir = tmp_path / "real-dir"
+    real_dir.mkdir()
+    _stream(real_dir / "transcript.jsonl", _agy_tx(5_000, 200_000, age_s=5))
+    dir_link = tmp_path / "dir-link"
+    dir_link.symlink_to(real_dir)
+    assert _read(dir_link / "transcript.jsonl", "agy_transcript", session_id=cid) == (None, "transcript_unavailable")
+
+    # Absent transcript below home returns None (safe to fall back to stdout.log).
+    home_absent = tmp_path / "home-absent"
+    home_absent.mkdir()
+    assert transcript_tokens.read_agy_transcript_occupancy(
+        cid, home_absent / ".gemini" / "antigravity-cli", trusted_root=home_absent, now=NOW,
+    ) is None
+
+    # Leaf symlink below state_dir fails closed as transcript_unavailable (NOT None).
+    home_leaf = tmp_path / "home-leaf"
+    logs_dir = home_leaf / ".gemini" / "antigravity-cli" / "brain" / cid / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    (logs_dir / "transcript.jsonl").symlink_to(real_tx)
+    leaf_reading = transcript_tokens.read_agy_transcript_occupancy(
+        cid, home_leaf / ".gemini" / "antigravity-cli", trusted_root=home_leaf, now=NOW,
+    )
+    assert leaf_reading == transcript_tokens.ContextOccupancy(None, "transcript_unavailable")
+
+    # Intermediate component symlink (logs -> external dir) also fails closed as transcript_unavailable.
+    home_mid = tmp_path / "home-mid"
+    sysgen = home_mid / ".gemini" / "antigravity-cli" / "brain" / cid / ".system_generated"
+    sysgen.mkdir(parents=True)
+    (sysgen / "logs").symlink_to(real_dir)
+    mid_reading = transcript_tokens.read_agy_transcript_occupancy(
+        cid, home_mid / ".gemini" / "antigravity-cli", trusted_root=home_mid, now=NOW,
+    )
+    assert mid_reading == transcript_tokens.ContextOccupancy(None, "transcript_unavailable")
+
+    # Symlinked state_dir (antigravity-cli -> external dir) also fails closed.
+    home_state = tmp_path / "home-state"
+    (home_state / ".gemini").mkdir(parents=True)
+    ext_state = tmp_path / "ext-state"
+    ext_logs = ext_state / "brain" / cid / ".system_generated" / "logs"
+    ext_logs.mkdir(parents=True)
+    _stream(ext_logs / "transcript.jsonl", _agy_tx(5_000, 200_000, age_s=5))
+    (home_state / ".gemini" / "antigravity-cli").symlink_to(ext_state)
+    state_reading = transcript_tokens.read_agy_transcript_occupancy(
+        cid, home_state / ".gemini" / "antigravity-cli", trusted_root=home_state, now=NOW,
+    )
+    assert state_reading == transcript_tokens.ContextOccupancy(None, "transcript_unavailable")
+
+
 def test_a_codex_session_reports_context_through_monitor_telemetry(tmp_path: Path, monkeypatch) -> None:
     """Defect class: a live Sol session's context is unknown because only Claude transcripts are read (#2952)."""
     home = tmp_path / "codex-home"

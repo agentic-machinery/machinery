@@ -1245,6 +1245,28 @@ def run_coordinator_watch_cycle(
         if current_owner is not None:
             next_owners[anchor] = current_owner
 
+        if (
+            apply
+            and turn_record is not None
+            and turn_record.get("status") == "running"
+            and not turn_record.get("settling_at")
+            and isinstance(turn_record.get("task_id"), str)
+            and isinstance(turn_record.get("run_nonce"), str)
+        ):
+            try:
+                if resolved_tasks_dir.resolve() == task_store.tasks_dir().resolve():
+                    from lu_machinery.orchestration import coordinator_handoff
+
+                    decision = coordinator_handoff.check(
+                        turn_record["task_id"],
+                        turn_record["run_nonce"],
+                        now=now.timestamp(),
+                    )
+                    if decision.get("action") == "handoff" and not decision.get("duplicate") and emit_wakes:
+                        coordinator_handoff.notify_handoff(decision["request"], plane_root=plane_root)
+            except (OSError, ValueError):
+                pass
+
         stale_sources: list[str] = []
         unknown_sources: list[str] = []
         if not tasks_available:

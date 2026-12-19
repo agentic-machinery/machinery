@@ -4056,6 +4056,36 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                     nonlocal last_output_at
                     last_output_at = at
 
+                context_check = None
+                context_check_interval = 15.0
+                if "orchestrator" in record:
+                    from lu_machinery.orchestration import coordinator_handoff
+
+                    context_check_interval = coordinator_handoff.WATCHDOG_CONTEXT_CHECK_INTERVAL_S
+
+                    def context_check(
+                        task_id: str = spec.task_id,
+                        run_nonce: str = record["run_nonce"],
+                        argv: list[str] = invocation.argv,
+                    ) -> None:
+                        try:
+                            decision = coordinator_handoff.enforce_running_turn(task_id, run_nonce)
+                        except (OSError, ValueError) as exc:
+                            logging.getLogger(__name__).warning(
+                                "coordinator context check skipped for %s: %s", task_id, type(exc).__name__
+                            )
+                            return
+                        if decision.get("action") == "terminate":
+                            reason = str(decision.get("terminate_reason") or "coordinator_handoff_grace_timeout")
+                            seconds = float(decision.get("elapsed_seconds") or decision.get("grace_seconds") or 0.0)
+                            raise DeadlineExpired(
+                                argv,
+                                reason,
+                                seconds,
+                                last_output_at=last_output_at,
+                                diagnostic=str(decision.get("diagnostic") or reason),
+                            )
+
                 try:
                     lingered = communicate(
                         child, invocation, stdout_path, launch_hard, silence_timeout, initial_response_timeout,
@@ -4064,6 +4094,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                         on_output=record_output,
                         on_first_output=persist_first_output if record.get("first_output_at") is None else None,
                         on_stopped_command=partial(_record_stopped_command, record, path),
+                        on_context_check=context_check,
+                        context_check_interval_s=context_check_interval,
                         initial_last_output_at=record.get("last_output_at"),
                     )
                 finally:
