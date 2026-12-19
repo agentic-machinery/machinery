@@ -11,6 +11,15 @@ from lu_machinery.hygiene import issue_upkeep as upkeep
 from lu_machinery.orchestration import fleet_repos
 
 NOW = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+FUTURE_WALL_CLOCK = datetime(2027, 6, 1, 0, 0, tzinfo=UTC)
+
+
+class _FutureDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return FUTURE_WALL_CLOCK.astimezone(tz) if tz is not None else FUTURE_WALL_CLOCK.replace(tzinfo=None)
+
+
 TEMPLATE = [
     "Both auditor reports retained privately and hash-bound; coverage reported against the frozen list.",
     "Frozen file list (git ls-files globs, private IaC paths) with its SHA-256 recorded on the parent.",
@@ -90,6 +99,8 @@ def _fleet(monkeypatch, tmp_path, pages, audits):
     monkeypatch.setattr(checker, "live_audit", lambda slug, registry, root=None: audits(slug))
     monkeypatch.setattr(upkeep, "state_root", lambda root=None: tmp_path)
     monkeypatch.setattr(upkeep, "product_root", lambda root=None: tmp_path)
+    # Pin ambient wall clock far past 2026-12-19 so any test leaking datetime.now(UTC) fails immediately.
+    monkeypatch.setattr(upkeep, "datetime", _FutureDatetime)
     calls = []
 
     def run(args, **_kwargs):
@@ -153,7 +164,8 @@ def test_already_fixed_classifies_closing_merged_and_unmerged_references_across_
 
 def test_failed_reads_mark_coverage_incomplete_and_never_list_unread_issues_as_ownerless_or_stale(monkeypatch, tmp_path, capsys):
     """Defect class: fail-open coverage, where a failed issue read or membership audit reports a repository
-    clean, or lists every issue as having no stream epic, and the run still exits 0."""
+    clean, or lists every issue as having no stream epic, and the run still exits 0; and wall-clock
+    determinism, where ``main()`` leaks ambient ``datetime.now(UTC)`` instead of honoring an explicit ``now``."""
     old = "2026-10-01T00:00:00Z"
     complete = {"repository": "o/a", "membership_complete": True, "incomplete_nodes": [], "orphans": [],
                 "multi_homed": [], "effective_membership": {"2": {"unique_stream": True}}}
@@ -169,12 +181,15 @@ def test_failed_reads_mark_coverage_incomplete_and_never_list_unread_issues_as_o
         return refused  # o/c: the shared budget refuses the read (a result, not an exception)
 
     _fleet(monkeypatch, tmp_path, pages, lambda slug: complete)
-    assert upkeep.main([]) == 1
+    assert upkeep.main([], now=NOW) == 1
     summary = json.loads(capsys.readouterr().out)
+    assert summary["report"] == "issue-upkeep-2026-12-06.json"
     assert summary["coverage"] == "incomplete"
     assert summary["incomplete"] == {"b": ["membership_audit_incomplete"], "c": ["rate_limited"]}
     report = upkeep.read_latest(tmp_path / "batch_state" / "reports", now=NOW)
     assert report["status"] == "ok" and report["repositories"]["c"]["open_total"] is None
+    assert report["generated_at"] == "2026-12-06T12:00:00Z"
+    assert report["age_s"] == 0 and report["report_outdated"] is False
     assert report["no_stream_epic"] == []  # o/b chains run through o/c, which was never read
     assert [row["number"] for row in report["stale"]] == [7, 8]  # o/b was read; its staleness is evidence
 

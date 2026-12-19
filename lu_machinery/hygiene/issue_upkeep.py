@@ -505,7 +505,7 @@ def read_latest(reports: Path, *, now: datetime | None = None) -> dict[str, Any]
     return {**report, "status": "ok", "age_s": int(age), "report_outdated": age > timedelta(hours=26).total_seconds()}
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, now: datetime | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m lu_machinery.hygiene.issue_upkeep",
         description=(
@@ -534,7 +534,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.stale_days < 1 or not 0 < args.title_ratio <= 1 or not 0 < args.body_overlap <= 1:
         parser.error("--stale-days must be >= 1; --title-ratio and --body-overlap must be in (0, 1]")
     try:
-        report = build_report(stale_days=args.stale_days, title_ratio=args.title_ratio, body_overlap=args.body_overlap)
+        report = build_report(
+            stale_days=args.stale_days,
+            title_ratio=args.title_ratio,
+            body_overlap=args.body_overlap,
+            now=now,
+        )
         path = write_report(report, date.fromisoformat(report["generated_at"][:10]).isoformat())
     except Exception as exc:  # name the class only: issue text and paths stay out of the journal
         print(f"issue upkeep: report not written ({type(exc).__name__})", file=sys.stderr)
