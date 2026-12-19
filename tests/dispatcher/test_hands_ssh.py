@@ -188,6 +188,77 @@ def peer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PeerHost:
     return PeerHost(tmp_path / "peer", monkeypatch)
 
 
+@pytest.mark.parametrize("case", ["write", "read-only", "missing", "stale", "symlink", "wrong_version", "bad_link"])
+def test_placed_site_packages_at_provider_start(peer, monkeypatch, case, capsys):
+    """Placement-dependent environment drift: a write provider starts without its locked browser packages."""
+    for key in (*HOST_BINDING_ENV_VARS, "LEARN_UKRAINIAN_DEP_STORE"):
+        monkeypatch.delenv(key, raising=False)
+    for key in (write_boundary.PLACEMENT_HOST_CONTEXT_ENV, hs.MONITOR_HOST_ID_ENV, PRODUCT_ROOT_ENV):
+        monkeypatch.setenv(key, "")
+    git = ["git", "-C", str(peer.primary), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    for subdir, package in ((".", "puppeteer"), ("site", "playwright")):
+        project = peer.primary / subdir
+        modules = project / "node_modules"
+        (modules / package).mkdir(parents=True)
+        (modules / package / "package.json").write_text('{"version":"1.0.0"}')
+        (modules / ".bin").mkdir()
+        (modules / ".bin" / package).symlink_to(f"../{package}/package.json")
+        packages = {f"node_modules/{package}": {"version": "1.0.0"}}
+        if subdir == ".":
+            (project / "packages/ui").mkdir(parents=True)
+            (project / "packages/ui/package.json").write_text('{"name":"ui"}')
+            (modules / "ui").symlink_to("../packages/ui")
+            packages["node_modules/ui"] = {"link": True, "resolved": "packages/ui"}
+        (project / "package.json").write_text("{}")
+        lock = json.dumps({"lockfileVersion": 3, "packages": packages})
+        (project / "package-lock.json").write_text(lock)
+        (modules / ".package-lock.json").write_text(lock)
+    subprocess.run([*git, "add", "package*.json", "site/package*.json", "packages"], check=True, timeout=60)
+    subprocess.run([*git, "commit", "-qm", "locked site"], check=True, timeout=60)
+    peer.head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True, timeout=60).strip()
+    mode = "read-only" if case == "read-only" else "workspace-write"
+    request = {"version": 1, "task_id": TASK, "run_nonce": NONCE, "mode": mode, "agent": "codex",
+               "model": CURRENT_SOL, "effort": "high", "provider": None, "claude_account": None,
+               "codex_account": None, "recipient": None, "options": {"placement_github_networks": "192.0.2.0/24"},
+               "hard_timeout": 600, "silence_timeout": 300, "initial_response_timeout": 300}
+    started = peer.launch(1, inputs={"spec": json.dumps(request).encode(), "prompt": b"Hello"})
+    monkeypatch.setenv("INVOCATION_ID", started["invocation_id"])
+    checkout = peer.host.run_dir(H) / "checkout"
+    if case == "missing":
+        shutil.rmtree(peer.primary / "site/node_modules/playwright")
+    elif case == "wrong_version":
+        (peer.primary / "site/node_modules/playwright/package.json").write_text('{"version":"2.0.0"}')
+    elif case == "stale":
+        (peer.primary / "package-lock.json").write_text("{}")
+    elif case == "symlink":
+        (checkout / "site/node_modules").symlink_to(peer.primary / "site/node_modules")
+    elif case == "bad_link":
+        (peer.primary / "node_modules/ui").unlink()
+        (peer.primary / "node_modules/ui").symlink_to(peer.primary / "packages/ui")
+
+    def provider(*, worktree, **kwargs):
+        assert worktree == checkout
+        if case == "read-only":
+            assert not (checkout / "node_modules").exists()
+            return 0
+        assert case == "write"
+        for binary in ("node_modules/.bin/puppeteer", "site/node_modules/.bin/playwright"):
+            installed = worktree / binary
+            assert json.loads(installed.read_text()) == {"version": "1.0.0"}
+            assert installed.resolve().is_relative_to(worktree)
+            assert not installed.samefile(peer.primary / binary)
+        assert (worktree / "node_modules/ui").resolve(strict=True) == worktree / "packages/ui"
+        return 0
+
+    monkeypatch.setattr(worker, "run_placed_provider", provider)
+    status = peer.host.exec(H, 1)
+    if case not in {"write", "read-only"}:
+        assert status == 2
+        assert "placed_site_deps_invalid" in capsys.readouterr().err
+    else:
+        assert status == 0
+
+
 def test_placed_exec_names_registered_clone_as_product_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

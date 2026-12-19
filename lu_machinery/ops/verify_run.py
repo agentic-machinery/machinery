@@ -426,29 +426,61 @@ def run_api(
     )
 
 
-def _health_ok(status: int | None, payload: bytes) -> bool:
-    if status != 200:
-        return False
+def _json_object(payload: bytes | str) -> dict[str, Any]:
     try:
-        document = json_depth.loads(payload.decode("utf-8"), max_depth=512)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return False
-    return isinstance(document, dict) and document.get("status") == "ok"
+        document = json_depth.loads(payload, max_depth=512)
+    except (ValueError, RecursionError):
+        return {}
+    return document if isinstance(document, dict) else {}
 
 
-def _verify_word_ok(payload: bytes) -> bool:
-    try:
-        document = json_depth.loads(payload.decode("utf-8"), max_depth=512)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return False
-    result = document.get("result") if isinstance(document, dict) else None
-    if not isinstance(result, dict) or result.get("isError") is True:
-        return False
+def _sources_tool(
+    base_url: str, name: str, arguments: dict[str, str], *, timeout: float, peer: bool
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": name, "arguments": arguments}}
+    status, payload, elapsed, detail = _exchange(
+        base_url.rstrip("/") + "/mcp", method="POST", timeout=timeout,
+        body=json.dumps(request).encode(), read_limit=TOOL_LIMIT, guarded=peer,
+        headers={"Connection": "close", "Content-Type": "application/json",
+                 "Accept": "application/json, text/event-stream"},
+    )
+    document = _json_object(payload)
+    result = document.get("result")
+    if not detail and elapsed >= timeout:
+        detail = f"slower than {timeout:g}s"
+    if not detail and status != 200:
+        detail = f"HTTP {status}" if status is not None else "connection failed"
+    if not detail and (
+        "error" in document or not isinstance(result, dict) or result.get("isError", False) is not False
+        or (peer and (document.get("jsonrpc") != "2.0" or document.get("id") != request["id"]))
+    ):
+        detail = f"{name} failed"
+    check = _check(name, ok=not detail, status=status, elapsed=elapsed, detail=detail)
+    return check, result if not detail and isinstance(result, dict) else {}
+
+
+def _tool_text(result: dict[str, Any]) -> str:
     content = result.get("content")
     if not isinstance(content, list) or not content or not isinstance(content[0], dict):
-        return False
+        return ""
     text = content[0].get("text")
-    return isinstance(text, str) and "matches in VESUM" in text
+    return text if isinstance(text, str) else ""
+
+
+def _peer_identity(base_url: str, budget: float) -> tuple[dict[str, Any], str | None]:
+    """Ask the primary for the metadata identity of the store it resolves, without hashing the whole DB."""
+    check, result = _sources_tool(base_url, "mcp_server_identity", {}, timeout=budget, peer=True)
+    check["target"] = "store_selection"
+    data = _json_object(_tool_text(result))
+    identity = data.get("sources_db_meta_identity")
+    size = data.get("sources_db_bytes")
+    if (isinstance(identity, dict) and identity.get("scheme") == "file-meta-v1"
+            and isinstance(digest := identity.get("sha256"), str) and re.fullmatch("[0-9a-f]{64}", digest)
+            and type(size) is int and size > 0):
+        return check, digest
+    check.update(ok=False, detail=check["detail"] or "invalid primary store identity")
+    return check, None
 
 
 def _check_sources_selection(budget: float) -> dict[str, Any]:
@@ -469,68 +501,55 @@ def run_sources(
 ) -> dict[str, Any]:
     """Probe the running Sources server and verify its store selection."""
     budget = _validate_budget(budget)
+    peer = bool(os.environ.get("LU_PLACED_LAUNCH"))
     health_url = base_url.rstrip("/") + "/health"
     status, payload, elapsed, detail = _exchange(
         health_url,
         method="GET",
         timeout=budget,
         headers={"Connection": "close", "Accept": "application/json"},
-        read_limit=4096,
+        read_limit=4096, guarded=peer,
     )
-    ok, detail = _judge(status, elapsed, detail, budget=budget)
-    if ok and not _health_ok(status, payload):
-        ok, detail = False, "health not ok"
-    checks = [
-        _check("/health", ok=ok, status=status, elapsed=elapsed, detail=detail),
-        _check_sources_selection(budget),
-    ]
+    health = _json_object(payload)
+    ok = status == 200 and not detail and elapsed < budget and health.get("status") == "ok"
+    checks = [_check("/health", ok=ok, status=status, elapsed=elapsed,
+                     detail="" if ok else detail or "health not ok")]
+    before = None
+    if not peer:
+        selection = _check_sources_selection(budget)
+    elif (not ok or "LU_SOURCES_DB" in os.environ or not isinstance(path := health.get("db_path"), str)
+          or not Path(path).is_absolute() or ".." in Path(path).parts or not path.endswith("/data/sources.db")):
+        selection = _check("store_selection", ok=False, status=None, elapsed=0.0, detail="primary selector unavailable")
+    else:
+        selection, before = _peer_identity(base_url, budget)
+    checks.append(selection)
     if status is None:
-        checks.append(
-            _check(
-                "verify_word",
-                ok=False,
-                status=None,
-                elapsed=0.0,
-                detail="skipped because /health did not answer",
-            )
-        )
+        checks.append(_check("verify_word", ok=False, status=None, elapsed=0.0,
+                             detail="skipped because /health did not answer"))
         return _area("sources", checks, base_url=base_url, budget_s=budget, word=word)
-    request = json.dumps(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": "verify_word", "arguments": {"word": word}},
-        }
-    ).encode()
-    headers = {
-        "Connection": "close",
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-    }
-    tool_status, tool_body, tool_elapsed, tool_detail = _exchange(
-        base_url.rstrip("/") + "/mcp",
-        method="POST",
-        timeout=TOOL_TIMEOUT_S,
-        body=request,
-        headers=headers,
-        read_limit=TOOL_LIMIT,
-    )
-    tool_ok, tool_detail = _judge(
-        tool_status, tool_elapsed, tool_detail, budget=TOOL_TIMEOUT_S
-    )
-    if tool_ok and not _verify_word_ok(tool_body):
-        tool_ok, tool_detail = False, "verify_word failed"
-    checks.append(
-        _check(
-            "verify_word",
-            ok=tool_ok,
-            status=tool_status,
-            elapsed=tool_elapsed,
-            detail=tool_detail,
-        )
-    )
-    return _area("sources", checks, base_url=base_url, budget_s=budget, word=word)
+
+    lookup, result = _sources_tool(base_url, "verify_word", {"word": word}, timeout=TOOL_TIMEOUT_S, peer=peer)
+    match = "matches in VESUM" in _tool_text(result)
+    if peer:
+        evidence = result.get("structuredContent")
+        match = (match and isinstance(evidence, dict) and evidence.get("tool") == "verify_word"
+                 and evidence.get("status") == "ok" and evidence.get("success") is True
+                 and isinstance(query := evidence.get("query"), dict) and query.get("word") == word
+                 and type(count := evidence.get("match_count")) is int and count > 0)
+    if lookup["ok"] and not match:
+        lookup.update(ok=False, detail="verify_word failed")
+    checks.append(lookup)
+    extra = {}
+    if before is not None:
+        # The lookup and the two attestations are separate requests. Refuse a switch across the probe.
+        after_check, after = _peer_identity(base_url, budget)
+        selection["elapsed_s"] = round(selection["elapsed_s"] + after_check["elapsed_s"], 3)
+        if after != before:
+            selection.update(ok=False, status=after_check["status"],
+                             detail=after_check["detail"] or "primary store changed")
+        else:
+            extra["sources_db_meta_identity"] = {"scheme": "file-meta-v1", "sha256": before}
+    return _area("sources", checks, base_url=base_url, budget_s=budget, word=word, **extra)
 
 
 def pinned_units(text: str) -> list[str]:
@@ -770,7 +789,8 @@ def _parser() -> argparse.ArgumentParser:
             "  Page fact verifier and coverage activation interface: lu_machinery/ops/verify_pages.py.\n"
             "  Pinned units: Requires= in lu_machinery/packaging/systemd/learn-ukrainian-loopback.target.\n"
             "  Sources: loopback /health, /mcp verify_word, and read-only store selection.\n"
-            "  LU_SOURCES_DB selects an explicit path. LU_PRODUCT_ROOT binds the default product checkout. "
+            "  Placed launches check mcp_server_identity around the lookup through loopback.\n"
+            "  LU_SOURCES_DB selects an explicit local path. LU_PRODUCT_ROOT binds the default product checkout. "
             "LU_VERIFY_BROWSER_BIN selects the headless browser binary."
         ),
     )

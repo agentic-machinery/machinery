@@ -367,6 +367,57 @@ def test_sources_smoke_passes_only_with_a_valid_selection(
     assert checks["store_selection"]["elapsed_s"] < area["budget_s"]
 
 
+@pytest.mark.parametrize("case", [
+    "valid", "offline", "wrong_selector", "missing_identity", "switched", "tool_error", "wrong_word", "http_error",
+])
+def test_peer_sources_requires_stable_identity_and_live_lookup(monkeypatch, case):
+    """Placement-dependent environment drift: a healthy tunnel masks the wrong store or a failed lookup."""
+    monkeypatch.setenv("LU_PLACED_LAUNCH", "task:" + "a" * 24 + ":1")
+    monkeypatch.delenv("LU_SOURCES_DB", raising=False)
+    monkeypatch.setattr(verify_run.generations, "verify_selection", lambda: pytest.fail("peer opened local store"))
+    calls = []
+
+    def exchange(url, *, method, body=None, **kwargs):
+        if url == verify_run.DEFAULT_SOURCES + "/health":
+            assert method == "GET"
+            if case == "offline":
+                return None, b"", 0.1, "connection failed"
+            path = "/product/data/other.db" if case == "wrong_selector" else "/product/data/sources.db"
+            return 200, json.dumps({"status": "ok", "db_path": path}).encode(), 0.01, ""
+        assert url == verify_run.DEFAULT_SOURCES + "/mcp" and method == "POST"
+        request = json.loads(body)
+        assert request["method"] == "tools/call"
+        params = request["params"]
+        calls.append(params["name"])
+        status = 200
+        if params["name"] == "mcp_server_identity":
+            assert params["arguments"] == {}
+            digest = "b" * 64 if case == "switched" and len(calls) > 1 else "a" * 64
+            identity = {"scheme": "file-meta-v1", "sha256": digest}
+            text = json.dumps({"sources_db_meta_identity": identity, "sources_db_bytes": 1000})
+            result = {"content": [{"text": "{}" if case == "missing_identity" else text}]}
+        else:
+            assert params == {"name": "verify_word", "arguments": {"word": verify_run.DEFAULT_WORD}}
+            status = 403 if case == "http_error" else 200
+            word = "other" if case == "wrong_word" else verify_run.DEFAULT_WORD
+            result = {"isError": case == "tool_error", "content": [{"text": f"'{word}' — matches in VESUM:"}],
+                      "structuredContent": {"tool": "verify_word", "query": {"word": word}, "match_count": 1,
+                                            "status": "ok", "success": True}}
+        return status, json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode(), 0.01, ""
+
+    monkeypatch.setattr(verify_run, "_exchange", exchange)
+    area = verify_run.run_sources(verify_run.DEFAULT_SOURCES, verify_run.DEFAULT_WORD)
+    assert area["ok"] is (case == "valid")
+    if case == "valid":
+        assert calls == ["mcp_server_identity", "verify_word", "mcp_server_identity"]
+        assert area["sources_db_meta_identity"] == {"scheme": "file-meta-v1", "sha256": "a" * 64}
+    elif case in {"tool_error", "wrong_word", "http_error"}:
+        assert "verify_word" in area["failed"]
+    else:
+        assert "store_selection" in area["failed"]
+    assert "/product/" not in json.dumps(area)
+
+
 def test_installed_wheel_ships_loopback_target_inside_the_package(tmp_path: Path) -> None:
     """Defect class: an installed wheel omits the loopback target, so host verify reports it unreadable."""
     wheel = release_wheel(_REPO, tmp_path)
