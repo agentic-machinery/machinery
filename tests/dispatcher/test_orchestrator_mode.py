@@ -1611,6 +1611,14 @@ def turn_box(sandbox, monitor, tmp_path):
     sandbox.env["DISPATCH_MAX_LIVE_WRITE_WORKERS"] = "0"
     # A turn's launch paces its meter, which would defer the duplicate turn before its stream is checked.
     sandbox.env["DISPATCH_MIN_METER_LAUNCH_INTERVAL_S"] = "0"
+    # The epics monitor stub serves stream leases, not routing-budget; disable codex:a spend_down fail-closed (#3009).
+    pace_dir = tmp_path / "pace-config"
+    pace_dir.mkdir(mode=0o700, exist_ok=True)
+    pace_dir.chmod(0o700)
+    pace_file = pace_dir / "pool_pace.yaml"
+    pace_file.write_text('subscription_pools:\n  "codex:a":\n    spend_down: false\n', encoding="utf-8")
+    pace_file.chmod(0o600)
+    sandbox.env["LU_CONFIG_DIR"] = str(pace_dir.resolve())
     site = next(Path(sandbox.python).parent.parent.glob("lib/python*/site-packages"))
     (site / "_turn_scope_double.py").write_text(_SCOPE_DOUBLE)
     (site / "turn-scope-double.pth").write_text("import _turn_scope_double\n")
