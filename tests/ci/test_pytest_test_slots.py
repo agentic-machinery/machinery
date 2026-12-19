@@ -210,6 +210,21 @@ def test_a_slot_wait_timeout_is_a_typed_usage_error(project: Path) -> None:
     assert not (project / "probe.jsonl").exists()
 
 
+def test_dispatch_pytest_worker_setting_release_priority_env_is_refused_fail_closed(project: Path) -> None:
+    """Defect class: a dispatched pytest worker setting LU_TEST_SLOTS_PRIORITY=release self-promotes in the slot queue."""
+    result = subprocess.run(
+        _pytest(project),
+        cwd=project,
+        env=_env(project, **{test_slots.PRIORITY_ENV: "release"}),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR, result.stdout + result.stderr
+    assert "test_slots_priority_refused" in result.stderr
+    assert not (project / "probe.jsonl").exists()
+
+
 def test_xdist_workers_never_exceed_the_slots_held(project: Path) -> None:
     result = subprocess.run(
         _pytest(project, "-p", "xdist", "-n", "2"),

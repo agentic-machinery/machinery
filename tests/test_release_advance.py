@@ -29,6 +29,7 @@ REL_133_WHEEL = "e3d77608005754b3959e98e38d07d8213d9f7030aa56c266da283245c15afe6
 REL_133_SDIST = "d99c57d968bba54591fc9eefb78d095143fcaf18aefb9df3b23e5ea68e454f9a"
 REL_133_SUMS = "2b1a7445ded0f6f608adb27115e89277f1e4925e9197cd0c22f0687a7f76ffdb"
 REL_133_ADOPT_HEAD = "fc7ed23cfee3dfd5c2fcab52bb5ae4fd0d3ac8ae"
+REL_133_ADOPT_MERGE = "4f2d1b9c8e7a6d5c4b3a2f1e0d9c8b7a6f5e4d3c"
 REL_133_POST_HEAD = "2f85af05d8e35c48988ea1f8ae88199a03ca2bf4"
 
 REL_134_COMMIT = "fbe95454778ecb461434514c74c1ea9eee45852e"
@@ -36,11 +37,13 @@ REL_134_WHEEL = "016354aa1c34bcbde69da90279f9252e10b81900d2799d1946c4032f121d2ea
 REL_134_SDIST = "1d82b2b9353153b50112b3cd551455cafc587580ae4c2453e96c2e8d68f7f1d8"
 REL_134_SUMS = "6e4d9a28f716ef2430fc471534e3aaca1fab706ff4895fc556d71247a31a0bfb"
 REL_134_ADOPT_HEAD = "2a66254324c426802467591bb288c7da17a661ed"
+REL_134_ADOPT_MERGE = "9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d"
 REL_134_POST_HEAD = "759fb78fa66d649117c89b28adbb298e1a292c02"
 
 # What each recorded tag peels to on GitHub.
 RECORDED_TAG_COMMITS = {"v0.1.133": REL_133_COMMIT, "v0.1.134": REL_134_COMMIT}
 RECORDED_WHEELS = {"0.1.133": REL_133_WHEEL, "0.1.134": REL_134_WHEEL}
+RECORDED_ADOPT_MERGES = {"0.1.133": REL_133_ADOPT_MERGE, "0.1.134": REL_134_ADOPT_MERGE}
 
 
 def _wheel_url(version: str) -> str:
@@ -298,24 +301,27 @@ class ReplayPorts:
         self.comments: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.runs: dict[tuple[str, int, str], list[ReviewRun]] = {}
         self.rollups: dict[tuple[str, int], dict[str, Any]] = {}
-        self.on_start_post_release: Callable[[str], None] | None = None
+        self.on_start_post_release: Callable[[str, str, int], None] | None = None
         self.on_dispatch_review: Callable[[str, int, str], None] | None = None
         self.fail_notify = False
         self.events: list[tuple[str, Any]] = []
         self.messages: list[tuple[str, str]] = []
         self.machinery_remote: Path | None = None  # a real repository replaces the recorded tag commit
         self.product_checkout: Path | None = None  # a real repository replaces the recorded lock
+        self.product_locks_by_ref: dict[str, str] = {}
 
     def release_tag_commit(self, tag: str) -> str:
         if self.machinery_remote is None:
             return RECORDED_TAG_COMMITS[tag]
         return _live_ports(self.task_root, machinery_remote=str(self.machinery_remote)).release_tag_commit(tag)
 
-    def product_uv_lock(self) -> str:
+    def product_uv_lock(self, ref: str = "main") -> str:
+        if ref in self.product_locks_by_ref:
+            return self.product_locks_by_ref[ref]
         if self.product_checkout is None:
             assert self.release is not None
             return _lock_text(self.release.version)
-        return _git(self.product_checkout, "show", "main:uv.lock")
+        return _git(self.product_checkout, "show", f"{ref}:uv.lock")
 
     def release_cut_busy(self) -> bool:
         return self.cut_busy
@@ -392,16 +398,19 @@ class ReplayPorts:
             merge_state_status=old.merge_state_status,
         )
 
-    def start_post_release(self, x_agent: str) -> None:
-        self.events.append(("start_post_release", x_agent))
+    def start_post_release(self, x_agent: str, *, product_commit: str, adopt_pr: int) -> None:
+        self.events.append(("start_post_release", (x_agent, product_commit, adopt_pr)))
         if self.on_start_post_release is not None:
-            self.on_start_post_release(x_agent)
+            self.on_start_post_release(x_agent, product_commit, adopt_pr)
 
     def notify(self, body: str, idempotency_key: str) -> None:
         if self.fail_notify:
             raise release_advance.AdvanceProbeError("transient Fleet Comms error")
         self.events.append(("notify", idempotency_key))
         self.messages.append((idempotency_key, body))
+
+
+_DEFAULT_MERGE_SHA = object()
 
 
 def _adopt_pr(
@@ -413,7 +422,13 @@ def _adopt_pr(
     is_draft: bool = False,
     labels: tuple[str, ...] = (),
     commit_bodies: tuple[str, ...] = ("X-Agent: claude/claude-opus-5-5\nX-Verified: cut",),
+    merge_commit_sha: str | None | object = _DEFAULT_MERGE_SHA,
 ) -> release_advance.PullRequestInfo:
+    resolved_merge: str | None
+    if merge_commit_sha is _DEFAULT_MERGE_SHA:
+        resolved_merge = RECORDED_ADOPT_MERGES.get(version) if state == "MERGED" else None
+    else:
+        resolved_merge = merge_commit_sha if isinstance(merge_commit_sha, str) else None
     return release_advance.PullRequestInfo(
         number=number,
         title=f"chore(deps): adopt lu-machinery {version}",
@@ -425,6 +440,7 @@ def _adopt_pr(
         cross_repository=False,
         labels=labels,
         commit_bodies=commit_bodies,
+        merge_commit_sha=resolved_merge,
     )
 
 
@@ -519,7 +535,7 @@ def test_replay_release_0_1_133_matches_manual_order_with_one_ready_message(tmp_
     # 6. Adopt PR merges -> starts post-release PR using adopt commit's X-Agent.
     ports.prs[(PRODUCT_REPO, adopt_branch)] = [_adopt_pr("0.1.133", 14037, REL_133_ADOPT_HEAD, state="MERGED")]
 
-    def _create_post(_x_agent: str) -> None:
+    def _create_post(_x_agent: str, _product_commit: str, _adopt_pr_num: int) -> None:
         ports.prs[(MACHINERY_REPO, post_branch)] = [_post_pr("0.1.133", 2899, REL_133_POST_HEAD)]
         ports.qstatus[(MACHINERY_REPO, 2899)] = _qstatus(REL_133_POST_HEAD)
         ports.rollups[(MACHINERY_REPO, 2899)] = _green_rollup(REL_133_POST_HEAD)
@@ -566,7 +582,7 @@ def test_replay_release_0_1_133_matches_manual_order_with_one_ready_message(tmp_
     assert ports.events == [
         ("record_verdict", ("relrev-public-pr14037-fc7ed23c", 14037, PRODUCT_REPO, REL_133_ADOPT_HEAD)),
         ("queue_pr", (PRODUCT_REPO, 14037, REL_133_ADOPT_HEAD, True)),
-        ("start_post_release", "claude/claude-opus-5-5"),
+        ("start_post_release", ("claude/claude-opus-5-5", REL_133_ADOPT_MERGE, 14037)),
         ("record_verdict", ("review-cc28-2899-rebind", 2899, MACHINERY_REPO, REL_133_POST_HEAD)),
         ("queue_pr", (MACHINERY_REPO, 2899, REL_133_POST_HEAD, True)),
         ("notify", ports.messages[0][0]),
@@ -972,6 +988,10 @@ def test_live_ports_invoke_existing_recorder_publisher_post_release_and_comms_fr
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        release_cut, "_running_module_base",
+        lambda module: ([runtime_py, "-I", "-m", module], None),
+    )
 
     receipt = ports.record_verdict(
         run.task_id, run.record["run_nonce"], 14041, PRODUCT_REPO,
@@ -979,7 +999,7 @@ def test_live_ports_invoke_existing_recorder_publisher_post_release_and_comms_fr
     )
     assert receipt["verdict"] == "APPROVED"
     ports.queue_pr(PRODUCT_REPO, 14041, REL_134_ADOPT_HEAD, expect_queue=True)
-    ports.start_post_release("claude/claude-opus-5-5")
+    ports.start_post_release("claude/claude-opus-5-5", product_commit=REL_134_ADOPT_MERGE, adopt_pr=14041)
     ports.notify("release-advance: ready to install lu-machinery 0.1.134", "key-1")
 
     assert calls[0][0] == [
@@ -995,7 +1015,8 @@ def test_live_ports_invoke_existing_recorder_publisher_post_release_and_comms_fr
     assert calls[1][1] == primary
     assert calls[2][0] == [
         str(runtime_py), "-I", "-m", "lu_machinery.release_cut",
-        "post-release", "--x-agent", "claude/claude-opus-5-5", "--no-alert",
+        "post-release", "--x-agent", "claude/claude-opus-5-5",
+        "--product-commit", REL_134_ADOPT_MERGE, "--adopt-pr", "14041", "--no-alert",
     ]
     assert calls[2][1] == primary
     assert calls[3][0] == [
@@ -1192,7 +1213,7 @@ def test_fork_pr_using_release_branch_name_does_not_block_post_release(tmp_path:
     ]
     report = release_advance.advance_release(ports, state_dir=tmp_path / "state-fork", environ=env)
     assert (report.status, report.step) == ("advanced", "post_release_start")
-    assert ports.events == [("start_post_release", "claude/claude-opus-5-5")]
+    assert ports.events == [("start_post_release", ("claude/claude-opus-5-5", REL_134_ADOPT_MERGE, 14041))]
 
 
 def _machinery_history(repo: Path) -> dict[str, str]:
@@ -1390,3 +1411,543 @@ def test_live_product_lock_read_stops_when_absent_and_retries_when_unavailable(
     )
     with pytest.raises(error):
         ports.product_uv_lock()
+
+
+def test_resume_adopts_replacement_release_pr_and_stops_when_no_open_pr_exists(tmp_path: Path) -> None:
+    """Defect class (#2921): --resume looping on 'release PR changed from #X to #Y' after close + replace on same branch."""
+    env = {release_advance.CONFIG_ENV: str(tmp_path / "missing-config.json")}
+    rel = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+    )
+    adopt_branch = "release/lu-machinery-0.1.134"
+    post_branch = "release/start-0.1.135"
+    head_a = REL_134_ADOPT_HEAD
+    head_b = "d" * 40
+
+    # 1. Close adopt PR #14041 unmerged -> replace with open #14050 on same branch -> stop -> one --resume continues.
+    s1 = tmp_path / "state-replace-adopt"
+    p1 = ReplayPorts(task_root=tmp_path / "tasks-replace-adopt", release=rel)
+    p1.prs[(PRODUCT_REPO, adopt_branch)] = [_adopt_pr("0.1.134", 14041, head_a)]
+    p1.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(head_a)
+    p1.comments[(PRODUCT_REPO, 14041)] = [_approved_comment(sha=head_a, task="rev-14041")]
+    p1.rollups[(PRODUCT_REPO, 14041)] = _pending_rollup(head_a)
+    assert release_advance.advance_release(p1, state_dir=s1, environ=env).status == "waiting"
+
+    p1.prs[(PRODUCT_REPO, adopt_branch)] = [
+        _adopt_pr("0.1.134", 14041, head_a, state="CLOSED"),
+        _adopt_pr("0.1.134", 14050, head_b, state="OPEN"),
+    ]
+    p1.qstatus[(PRODUCT_REPO, 14050)] = _qstatus(head_b)
+    p1.comments[(PRODUCT_REPO, 14050)] = [_approved_comment(sha=head_b, task="rev-14050")]
+    p1.rollups[(PRODUCT_REPO, 14050)] = _green_rollup(head_b)
+
+    r_stopped = release_advance.advance_release(p1, state_dir=s1, environ=env)
+    assert (r_stopped.status, r_stopped.step) == ("stopped", "adopt_pr")
+    assert "release PR changed from #14041 to #14050" in r_stopped.detail
+
+    r_resumed = release_advance.advance_release(p1, state_dir=s1, environ=env, resume=True)
+    assert (r_resumed.status, r_resumed.step) == ("advanced", "adopt_queue")
+    assert "#14050" in r_resumed.detail
+    saved_state = json.loads((s1 / "state.json").read_text(encoding="utf-8"))
+    assert saved_state["releases"]["0.1.134"]["adopt"]["pr"] == 14050
+    assert saved_state["releases"]["0.1.134"]["adopt"]["head"] == head_b
+
+    # 2. Proactive --resume right after close + replace (before a halt tick) also updates tracking in one shot.
+    s2 = tmp_path / "state-proactive-replace"
+    p2 = ReplayPorts(task_root=tmp_path / "tasks-proactive-replace", release=rel)
+    p2.prs[(PRODUCT_REPO, adopt_branch)] = [_adopt_pr("0.1.134", 14041, head_a)]
+    p2.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(head_a)
+    p2.comments[(PRODUCT_REPO, 14041)] = [_approved_comment(sha=head_a, task="rev-14041")]
+    p2.rollups[(PRODUCT_REPO, 14041)] = _pending_rollup(head_a)
+    assert release_advance.advance_release(p2, state_dir=s2, environ=env).status == "waiting"
+
+    p2.prs[(PRODUCT_REPO, adopt_branch)] = [
+        _adopt_pr("0.1.134", 14041, head_a, state="CLOSED"),
+        _adopt_pr("0.1.134", 14051, head_b, state="OPEN"),
+    ]
+    p2.qstatus[(PRODUCT_REPO, 14051)] = _qstatus(head_b)
+    p2.comments[(PRODUCT_REPO, 14051)] = [_approved_comment(sha=head_b, task="rev-14051")]
+    p2.rollups[(PRODUCT_REPO, 14051)] = _green_rollup(head_b)
+    r_proactive = release_advance.advance_release(p2, state_dir=s2, environ=env, resume=True)
+    assert (r_proactive.status, r_proactive.step) == ("advanced", "adopt_queue")
+    assert "#14051" in r_proactive.detail
+
+    # 3. Post-release replacement PR after adopt is already merged preserves adopt tracking and advances replacement.
+    s3 = tmp_path / "state-replace-post"
+    p3 = ReplayPorts(task_root=tmp_path / "tasks-replace-post", release=rel)
+    p3.prs[(PRODUCT_REPO, adopt_branch)] = [_adopt_pr("0.1.134", 14041, head_a, state="MERGED")]
+    p3.prs[(MACHINERY_REPO, post_branch)] = [_post_pr("0.1.134", 200, REL_134_POST_HEAD)]
+    p3.qstatus[(MACHINERY_REPO, 200)] = _qstatus(REL_134_POST_HEAD)
+    p3.comments[(MACHINERY_REPO, 200)] = [_approved_comment(sha=REL_134_POST_HEAD, task="rev-200")]
+    p3.rollups[(MACHINERY_REPO, 200)] = _pending_rollup(REL_134_POST_HEAD)
+    assert release_advance.advance_release(p3, state_dir=s3, environ=env).status == "waiting"
+
+    p3.prs[(MACHINERY_REPO, post_branch)] = [
+        _post_pr("0.1.134", 200, REL_134_POST_HEAD, state="CLOSED"),
+        _post_pr("0.1.134", 205, head_b, state="OPEN"),
+    ]
+    p3.qstatus[(MACHINERY_REPO, 205)] = _qstatus(head_b)
+    p3.comments[(MACHINERY_REPO, 205)] = [_approved_comment(sha=head_b, task="rev-205")]
+    p3.rollups[(MACHINERY_REPO, 205)] = _green_rollup(head_b)
+    assert release_advance.advance_release(p3, state_dir=s3, environ=env).status == "stopped"
+    r_post = release_advance.advance_release(p3, state_dir=s3, environ=env, resume=True)
+    assert (r_post.status, r_post.step) == ("advanced", "post_release_queue")
+    assert "#205" in r_post.detail
+
+    # 4. AC-02: --resume when NO open release PR exists still stops with a clear reason (both closed-only and absent).
+    s4 = tmp_path / "state-no-open-closed"
+    p4 = ReplayPorts(task_root=tmp_path / "tasks-no-open-closed", release=rel)
+    p4.prs[(PRODUCT_REPO, adopt_branch)] = [_adopt_pr("0.1.134", 14041, head_a, state="CLOSED")]
+    r_closed = release_advance.advance_release(p4, state_dir=s4, environ=env)
+    assert (r_closed.status, r_closed.step) == ("stopped", "adopt_pr")
+    r_closed_resume = release_advance.advance_release(p4, state_dir=s4, environ=env, resume=True)
+    assert (r_closed_resume.status, r_closed_resume.step) == ("stopped", "adopt_pr")
+    assert "CLOSED without merging" in r_closed_resume.detail
+
+    s5 = tmp_path / "state-no-open-absent"
+    p5 = ReplayPorts(task_root=tmp_path / "tasks-no-open-absent", release=rel)
+    p5.prs[(PRODUCT_REPO, adopt_branch)] = []
+    r_absent = release_advance.advance_release(p5, state_dir=s5, environ=env)
+    assert (r_absent.status, r_absent.step) == ("stopped", "adopt_pr")
+    r_absent_resume = release_advance.advance_release(p5, state_dir=s5, environ=env, resume=True)
+    assert (r_absent_resume.status, r_absent_resume.step) == ("stopped", "adopt_pr")
+    assert "no adoption PR found" in r_absent_resume.detail
+
+
+def test_repeated_identical_stop_after_resume_uses_new_idempotency_key_while_retry_deduplicates(tmp_path: Path) -> None:
+    """Defect class (#2922): repeated identical stop after --resume reusing the old Fleet Comms idempotency key."""
+
+    class IdempotentFleetPorts(ReplayPorts):
+        """Enforces real Fleet Comms idempotency-key deduplication (not a naive append counter)."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.fail_after_accept = False
+            self.by_key: dict[str, str] = {}
+            self.delivered: list[tuple[str, str]] = []
+
+        def notify(self, body: str, idempotency_key: str) -> None:
+            if idempotency_key in self.by_key:
+                assert self.by_key[idempotency_key] == body, "idempotency_key_reused_with_different_payload"
+            else:
+                self.by_key[idempotency_key] = body
+                self.delivered.append((idempotency_key, body))
+            self.events.append(("notify", idempotency_key))
+            if self.fail_after_accept:
+                raise release_advance.AdvanceProbeError("transient timeout after Fleet Comms persisted message")
+
+    env = {release_advance.CONFIG_ENV: str(tmp_path / "missing-config.json")}
+    rel = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+    )
+    branch = "release/lu-machinery-0.1.134"
+    head = REL_134_ADOPT_HEAD
+    state_dir = tmp_path / "state-idempotency"
+    ports = IdempotentFleetPorts(task_root=tmp_path / "tasks-idempotency", release=rel)
+    ports.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, head)]
+    ports.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(head)
+    ports.comments[(PRODUCT_REPO, 14041)] = [_approved_comment(sha=head, task="rev-ok")]
+    ports.rollups[(PRODUCT_REPO, 14041)] = _green_rollup(head)
+
+    # Queue head, then simulate merge-queue ejection -> stop #1 (with simulated transport drop after accept).
+    assert (release_advance.advance_release(ports, state_dir=state_dir, environ=env).step) == "adopt_queue"
+    ports.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(head, in_queue=False)
+    ports.fail_after_accept = True
+    r_stop1 = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r_stop1.status, r_stop1.step, r_stop1.notified) == ("stopped", "adopt_merge_queue", False)
+    assert len(ports.delivered) == 1
+
+    # Retry the SAME stop without --resume: must reuse the exact same key (generation 0) and deduplicate to 1 delivery.
+    ports.fail_after_accept = False
+    r_retry = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r_retry.status, r_retry.step, r_retry.notified) == ("stopped", "adopt_merge_queue", True)
+    assert len(ports.delivered) == 1
+    key_0, body_0 = ports.delivered[0]
+    assert key_0 == release_advance._message_idempotency_key("0.1.134", "stopped", body_0, generation=0)
+
+    # Subsequent tick without --resume sends nothing new.
+    r_still_stopped = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r_still_stopped.status, r_still_stopped.notified) == ("stopped", False)
+    assert len(ports.delivered) == 1
+
+    # Now --resume re-queues the exact same PR and head, and a second ejection triggers the exact same stop message.
+    r_requeue = release_advance.advance_release(ports, state_dir=state_dir, environ=env, resume=True)
+    assert (r_requeue.status, r_requeue.step) == ("advanced", "adopt_queue")
+    ports.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(head, in_queue=False)
+    r_stop2 = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r_stop2.status, r_stop2.step, r_stop2.notified) == ("stopped", "adopt_merge_queue", True)
+
+    assert len(ports.delivered) == 2
+    key_1, body_1 = ports.delivered[1]
+    assert body_1 == body_0
+    assert key_1 == release_advance._message_idempotency_key("0.1.134", "stopped", body_1, generation=1)
+    assert key_1 != key_0
+
+
+def test_lock_starvation_and_premature_version_bump_before_adoption_merges(tmp_path: Path) -> None:
+    """Defect class: lock starvation and premature version bump before adoption merges."""
+    env = {release_advance.CONFIG_ENV: str(tmp_path / "missing-config.json")}
+    state_dir = tmp_path / "state"
+    task_root = tmp_path / "tasks"
+    rel = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+    )
+    adopt_branch = "release/lu-machinery-0.1.134"
+    ports = ReplayPorts(task_root=task_root, release=rel, installed="0.1.133")
+    ports.prs[(PRODUCT_REPO, adopt_branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD)]
+    ports.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD)
+    ports.rollups[(PRODUCT_REPO, 14041)] = _green_rollup(REL_134_ADOPT_HEAD)
+    ports.runs[(PRODUCT_REPO, 14041, adopt_branch)] = [
+        _write_review_task(
+            task_root, task_id="relrev-public-pr14041-2a662543", repository=PRODUCT_REPO,
+            pr_number=14041, branch=adopt_branch, head=REL_134_ADOPT_HEAD, status="done",
+        )
+    ]
+
+    # While release-cut.lock is held, release_advance skips without mutating anything.
+    ports.cut_busy = True
+    r_busy = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r_busy.status, r_busy.step) == ("busy", "release_cut_lock")
+    assert ports.events == []
+
+    # Once release_cut releases release-cut.lock, Stage 1 advances without opening post-release before MERGED.
+    ports.cut_busy = False
+    assert release_advance.advance_release(ports, state_dir=state_dir, environ=env).step == "adopt_record_review"
+    assert release_advance.advance_release(ports, state_dir=state_dir, environ=env).step == "adopt_queue"
+    assert release_advance.advance_release(ports, state_dir=state_dir, environ=env).step == "adopt_merge_queue"
+    assert all(kind != "start_post_release" for kind, _ in ports.events)
+
+    # Mid-tick merge race (list_prs still shows OPEN while queue_status already reports MERGED): waits cleanly.
+    ports.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD, state="MERGED", merged=True)
+    r_race = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r_race.status, r_race.step) == ("waiting", "adopt_merged")
+    assert all(kind != "start_post_release" for kind, _ in ports.events)
+
+    # Once adoption PR is settled MERGED with verified merge_commit_sha, Stage 2 opens post-release.
+    ports.prs[(PRODUCT_REPO, adopt_branch)] = [
+        _adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD, state="MERGED", merge_commit_sha=REL_134_ADOPT_MERGE)
+    ]
+    r_post = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
+    assert (r_post.status, r_post.step) == ("advanced", "post_release_start")
+    assert ("start_post_release", ("claude/claude-opus-5-5", REL_134_ADOPT_MERGE, 14041)) in ports.events
+
+
+def test_silent_loss_of_product_consumer_pin_update_in_standalone_advance_post_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: silent loss of product-consumer.pin update in standalone advance post-release."""
+    import sys
+
+    env = {release_advance.CONFIG_ENV: str(tmp_path / "missing-config.json")}
+    rel = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+    )
+    adopt_branch = "release/lu-machinery-0.1.134"
+    pin_name = ".github/workflows/product-consumer.pin"
+    initial_pin = (
+        "# General header.\n"
+        "#\n"
+        "# Pinned 2026-12-16 by release cut v0.1.133 (verified product base for learn-ukrainian/learn-ukrainian.github.io#14037).\n"
+        f"commit {'a' * 40}\n"
+        "test tests/api/test_installed_monitor_drill_routes.py\n"
+    )
+
+    # 1. Fail closed when merged adoption PR omits or drops mergeCommit SHA -> never calls start_post_release.
+    p_missing = ReplayPorts(task_root=tmp_path / "tasks-missing", release=rel)
+    p_missing.prs[(PRODUCT_REPO, adopt_branch)] = [
+        _adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD, state="MERGED", merge_commit_sha=None)
+    ]
+    r_missing = release_advance.advance_release(p_missing, state_dir=tmp_path / "state-missing", environ=env)
+    assert (r_missing.status, r_missing.step, r_missing.notified) == ("stopped", "post_release_start", True)
+    assert "merge commit SHA" in r_missing.detail
+    assert all(kind != "start_post_release" for kind, _ in p_missing.events)
+
+    # 2. Fail closed when uv.lock at merge_commit_sha does NOT pin the verified release wheel -> never calls start_post_release.
+    p_bad_pin = ReplayPorts(task_root=tmp_path / "tasks-bad-pin", release=rel)
+    p_bad_pin.prs[(PRODUCT_REPO, adopt_branch)] = [
+        _adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD, state="MERGED", merge_commit_sha=REL_134_ADOPT_MERGE)
+    ]
+    p_bad_pin.product_locks_by_ref[REL_134_ADOPT_MERGE] = _lock_text("0.1.134", wheel="0" * 64)
+    r_bad_pin = release_advance.advance_release(p_bad_pin, state_dir=tmp_path / "state-bad-pin", environ=env)
+    assert (r_bad_pin.status, r_bad_pin.step, r_bad_pin.notified) == ("stopped", "product_pin", True)
+    assert "wheel hash" in r_bad_pin.detail
+    assert all(kind != "start_post_release" for kind, _ in p_bad_pin.events)
+
+    # 3. End-to-end: LiveAdvancePorts.list_prs parses mergeCommit.oid, advance verifies uv.lock at that commit,
+    #    and hands off to real release_cut.open_post_release updating product-consumer.pin identically to Cut.execute.
+    live = _live_ports(tmp_path / "live")
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            subprocess, "run",
+            lambda cmd, **_kw: subprocess.CompletedProcess(
+                cmd, 0,
+                json.dumps([{
+                    "number": 14041, "title": "chore(deps): adopt lu-machinery 0.1.134", "state": "MERGED",
+                    "isDraft": False, "headRefName": adopt_branch, "headRefOid": REL_134_ADOPT_HEAD,
+                    "baseRefName": "main", "isCrossRepository": False, "labels": [], "url": "",
+                    "commits": [{"messageBody": "X-Agent: claude/claude-opus-5-5\nX-Verified: cut"}],
+                    "mergeCommit": {"oid": REL_134_ADOPT_MERGE},
+                }]),
+                "",
+            ),
+        )
+        parsed_prs = live.list_prs(PRODUCT_REPO, adopt_branch)
+    assert len(parsed_prs) == 1 and parsed_prs[0].merge_commit_sha == REL_134_ADOPT_MERGE
+
+    seed = tmp_path / "machinery-seed"
+    seed.mkdir()
+    _git(seed, "init", "--quiet", "--initial-branch=main")
+    (seed / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## [Unreleased]\n\n"
+        f"[Unreleased]: https://github.com/{MACHINERY_REPO}/compare/v0.1.133...HEAD\n",
+        encoding="utf-8",
+    )
+    (seed / "pyproject.toml").write_text('[project]\nname = "lu-machinery"\nversion = "0.1.134"\n', encoding="utf-8")
+    (seed / "package.json").write_text(
+        json.dumps({"name": "lu-machinery-acp", "version": "0.1.134"}, indent=2) + "\n", encoding="utf-8",
+    )
+    (seed / "package-lock.json").write_text(
+        json.dumps({"name": "lu-machinery-acp", "version": "0.1.134", "packages": {"": {"version": "0.1.134"}}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (seed / pin_name).parent.mkdir(parents=True)
+    (seed / pin_name).write_text(initial_pin, encoding="utf-8")
+    _git(seed, "add", ".")
+    _git(seed, "commit", "--quiet", "-m", "v0.1.133 base")
+    _git(seed, "tag", "v0.1.133")
+    (seed / "README.md").write_text("shipped\n", encoding="utf-8")
+    _git(seed, "add", "README.md")
+    _git(seed, "commit", "--quiet", "-m", "fix(release): advance post-release pin (#2915)")
+    _git(seed, "tag", "-a", "-m", "v0.1.134", "v0.1.134")
+    bare = tmp_path / "machinery.git"
+    subprocess.run(["git", "clone", "--quiet", "--bare", str(seed), str(bare)], check=True)
+
+    work = tmp_path / "post-work"
+    (work / "home").mkdir(parents=True)
+    (work / "tmp").mkdir(parents=True)
+
+    def _run_real_open_post_release(x_agent: str, product_commit: str, adopt_pr_num: int) -> None:
+        cut = release_cut.Cut(
+            work=work, dry_run=False, machinery_remote=str(bare), product_remote="",
+            machinery_repo=MACHINERY_REPO, product_repo=PRODUCT_REPO,
+            host_python=Path(sys.executable), primary=tmp_path, alert=False,
+            x_agent=x_agent, adopt_pr=adopt_pr_num, product_commit=product_commit,
+            git_identity=("-c", "user.name=Test", "-c", "user.email=test@example.invalid"),
+        )
+        tag_sha = _git(seed, "rev-parse", "v0.1.134^{commit}")
+        rel_json = json.dumps({
+            "tagName": "v0.1.134",
+            "isPrerelease": False,
+            "isDraft": False,
+            "body": (
+                f"## Build\n\n- Commit: `{tag_sha}`\n\n## Identity\n\n```text\n"
+                f"{REL_134_WHEEL}  lu_machinery-0.1.134-py3-none-any.whl\n"
+                f"{REL_134_SDIST}  lu_machinery-0.1.134.tar.gz\n```\n"
+            ),
+            "assets": [
+                {"name": "lu_machinery-0.1.134-py3-none-any.whl", "digest": f"sha256:{REL_134_WHEEL}", "state": "uploaded"},
+                {"name": "lu_machinery-0.1.134.tar.gz", "digest": f"sha256:{REL_134_SDIST}", "state": "uploaded"},
+                {"name": "SHA256SUMS", "digest": f"sha256:{REL_134_SUMS}", "state": "uploaded"},
+            ],
+        })
+        pr_json = json.dumps([{
+            "number": 14041, "title": "chore(deps): adopt lu-machinery 0.1.134", "state": "MERGED",
+            "isDraft": False, "headRefName": adopt_branch, "headRefOid": REL_134_ADOPT_HEAD,
+            "baseRefName": "main", "isCrossRepository": False,
+            "mergeCommit": {"oid": REL_134_ADOPT_MERGE},
+        }])
+        real_run = cut.run
+
+        def _fake_cut_run(argv: Any, **kw: Any) -> subprocess.CompletedProcess[str]:
+            cmd = [str(part) for part in argv]
+            if cmd[:3] == ["gh", "release", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, rel_json, "")
+            if cmd[:3] == ["gh", "pr", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, pr_json, "")
+            if cmd[:2] == ["gh", "api"] and "contents/uv.lock" in " ".join(cmd):
+                return subprocess.CompletedProcess(cmd, 0, _lock_text("0.1.134"), "")
+            if "push" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return real_run(argv, **kw)
+
+        cut.run = _fake_cut_run  # type: ignore[method-assign]
+        cut.release_duplicate_conflicts = lambda *_a: []  # type: ignore[method-assign]
+        cut.publisher = lambda *_a: f"https://github.com/{MACHINERY_REPO}/pull/2999\n"  # type: ignore[method-assign]
+        cut.last_full_release = lambda _clone, tag: tag  # type: ignore[method-assign]
+        monkeypatch.setattr(cut, "_dispatch_cut_pr_review", lambda **_k: None)
+        assert release_cut.open_post_release(cut) == 0
+
+    monkeypatch.setattr(release_cut, "utc_date", lambda: "2026-12-18")
+    p_ok = ReplayPorts(task_root=tmp_path / "tasks-ok", release=rel)
+    p_ok.prs[(PRODUCT_REPO, adopt_branch)] = parsed_prs
+    p_ok.product_locks_by_ref[REL_134_ADOPT_MERGE] = _lock_text("0.1.134")
+    p_ok.on_start_post_release = _run_real_open_post_release
+
+    r_ok = release_advance.advance_release(p_ok, state_dir=tmp_path / "state-ok", environ=env)
+    assert (r_ok.status, r_ok.step) == ("advanced", "post_release_start")
+    expected_pin = release_cut.update_product_consumer_pin(
+        initial_pin,
+        product_commit=REL_134_ADOPT_MERGE,
+        date="2026-12-18",
+        version="0.1.134",
+        product_repo=PRODUCT_REPO,
+        adopt_pr=14041,
+        commit_kind="merged_adoption",
+    )
+    assert (work / "machinery" / pin_name).read_text(encoding="utf-8") == expected_pin
+    changed_files = _git(work / "machinery", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()
+    assert pin_name in changed_files
+
+
+def test_source_transition_advance_invokes_same_source_post_release_not_stale_installed_wheel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: source or newer-venv advance launching stale installed runtime that rejects --product-commit/--adopt-pr."""
+    import sys
+
+    import lu_machinery
+
+    stale_runtime = tmp_path / "stale-installed-venv/bin/python"
+    stale_runtime.parent.mkdir(parents=True)
+    stale_runtime.write_text(
+        "#!/bin/sh\n"
+        'printf "unrecognized arguments: --product-commit --adopt-pr\\n" >&2\n'
+        "exit 2\n",
+        encoding="utf-8",
+    )
+    stale_runtime.chmod(0o755)
+    ports = release_advance.LiveAdvancePorts(
+        machinery_repo=MACHINERY_REPO,
+        product_repo=PRODUCT_REPO,
+        machinery_checkout=tmp_path,
+        primary=tmp_path,
+        runtime_python=stale_runtime,
+        task_root=tmp_path / "tasks",
+        alert=False,
+    )
+
+    # 1. Source checkout (outside site-packages): launches matching source package via -P -s + PYTHONPATH,
+    #    working identically whether pytest itself runs from source or an installed wheel.
+    source_root = tmp_path / "source-checkout"
+    fake_pkg_init = source_root / "lu_machinery" / "__init__.py"
+    fake_pkg_init.parent.mkdir(parents=True)
+    fake_pkg_init.write_text("", encoding="utf-8")
+    seen_source: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def fake_run_source(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_source.append((cmd, kwargs.get("env")))
+        assert cmd[0] != str(stale_runtime), "source advance must not invoke stale installed runtime_python"
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(lu_machinery, "__file__", str(fake_pkg_init))
+        mp.setattr(subprocess, "run", fake_run_source)
+        ports.start_post_release("claude/claude-opus-5-5", product_commit=REL_134_ADOPT_MERGE, adopt_pr=14041)
+    assert len(seen_source) == 1
+    cmd_src, env_src = seen_source[0]
+    assert cmd_src == [
+        str(Path(sys.executable).absolute()), "-P", "-s", "-m", "lu_machinery.release_cut",
+        "post-release", "--x-agent", "claude/claude-opus-5-5",
+        "--product-commit", REL_134_ADOPT_MERGE, "--adopt-pr", "14041", "--no-alert",
+    ]
+    assert env_src is not None and env_src["PYTHONPATH"] == str(source_root.resolve())
+
+    # 2. Newer installed wheel venv (package_root is None): invokes that running interpreter, never stale_runtime.
+    newer_venv_py = tmp_path / "newer-venv/bin/python"
+    seen_venv: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def fake_run_venv(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_venv.append((cmd, kwargs.get("env")))
+        assert cmd[0] != str(stale_runtime), "installed advance must use its own interpreter, not stale runtime_python"
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            release_cut, "_running_module_base",
+            lambda module: ([newer_venv_py, "-I", "-m", module], None),
+        )
+        mp.setattr(subprocess, "run", fake_run_venv)
+        ports.start_post_release("claude/claude-opus-5-5", product_commit=REL_134_ADOPT_MERGE, adopt_pr=14041)
+    assert len(seen_venv) == 1
+    cmd_venv, env_venv = seen_venv[0]
+    assert cmd_venv == [
+        str(newer_venv_py), "-I", "-m", "lu_machinery.release_cut",
+        "post-release", "--x-agent", "claude/claude-opus-5-5",
+        "--product-commit", REL_134_ADOPT_MERGE, "--adopt-pr", "14041", "--no-alert",
+    ]
+    assert env_venv is None
+
+
+def test_promoted_recovery_advance_runs_on_host_runtime_not_candidate_accept_venv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: recovery advance emitted by Cut.clean_up running in work/accept candidate venv and exiting idle/already_installed."""
+    import re
+    import shlex
+
+    host_runtime = tmp_path / "host-runtime/bin/python"
+    accept_venv = tmp_path / "work/accept/bin/python"
+    cut = release_cut.Cut(
+        work=tmp_path / "work", dry_run=False, machinery_remote="", product_remote="",
+        machinery_repo=MACHINERY_REPO, product_repo=PRODUCT_REPO,
+        host_python=host_runtime, runtime_python=host_runtime, primary=tmp_path,
+        alert=False, x_agent="claude/claude-opus-5-5", version="0.1.134",
+        publisher_python=accept_venv,
+    )
+    monkeypatch.setattr(cut, "remote_state", lambda: (True, "released", [14041]))
+    notice = cut.clean_up("mark adopt PR ready")
+    cmd_match = re.search(r"\benv\s+.*?-m\s+lu_machinery\.release_cut\s+advance(?:\s+--[a-z-]+(?:\s+\S+)?)*", notice)
+    assert cmd_match is not None, f"no advance recovery command in {notice!r}"
+    tokens = shlex.split(cmd_match.group(0))
+    interpreter = tokens[tokens.index("-I") - 1]
+    assert interpreter == str(host_runtime.absolute())
+    assert interpreter != str(accept_venv.absolute())
+
+
+def test_live_ports_record_verdict_uses_git_checkout_when_primary_is_non_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: non-repo primary directory breaking record_cf_verdict in LiveAdvancePorts."""
+    non_repo_primary = tmp_path / "state-dir"
+    non_repo_primary.mkdir()
+    product_checkout = tmp_path / "product-checkout"
+    product_checkout.mkdir()
+    _git(product_checkout, "init", "--quiet", "--initial-branch=main")
+    machinery_checkout = tmp_path / "machinery-checkout"
+    machinery_checkout.mkdir()
+    _git(machinery_checkout, "init", "--quiet", "--initial-branch=main")
+    task_root = tmp_path / "tasks"
+    adopt_run = _write_review_task(
+        task_root, task_id="rev-adopt", repository=PRODUCT_REPO,
+        pr_number=14041, branch="release/lu-machinery-0.1.134", head=REL_134_ADOPT_HEAD, status="done",
+    )
+    post_run = _write_review_task(
+        task_root, task_id="rev-post", repository=MACHINERY_REPO,
+        pr_number=2904, branch="release/start-0.1.135", head=REL_134_POST_HEAD, status="done",
+    )
+    ports = release_advance.LiveAdvancePorts(
+        machinery_repo=MACHINERY_REPO,
+        product_repo=PRODUCT_REPO,
+        machinery_checkout=machinery_checkout,
+        product_checkout=product_checkout,
+        primary=non_repo_primary,
+        runtime_python=tmp_path / "venv/bin/python",
+        task_root=task_root,
+        alert=False,
+    )
+    cwds: list[Path | None] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cwds.append(kwargs.get("cwd"))
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"verdict": "APPROVED"}), "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    ports.record_verdict(
+        adopt_run.task_id, adopt_run.record["run_nonce"], 14041, PRODUCT_REPO,
+        REL_134_ADOPT_HEAD, "release/lu-machinery-0.1.134", adopt_run.record["result_sha256"],
+    )
+    ports.record_verdict(
+        post_run.task_id, post_run.record["run_nonce"], 2904, MACHINERY_REPO,
+        REL_134_POST_HEAD, "release/start-0.1.135", post_run.record["result_sha256"],
+    )
+    assert cwds == [product_checkout, machinery_checkout]

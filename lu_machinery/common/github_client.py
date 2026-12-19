@@ -32,6 +32,7 @@ import contextvars
 import email.utils
 import hashlib
 import io
+import itertools
 import json
 import logging
 import math
@@ -41,8 +42,10 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
+from collections import deque
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC
@@ -59,7 +62,7 @@ _JSON_MAX_DEPTH = 512
 
 CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
 CACHE_MAX_BYTES = 64 * 1024 * 1024
-CACHE_MAX_BODY_BYTES = 256 * 1024
+CACHE_MAX_BODY_BYTES = 2 * 1024 * 1024
 # Only identifiable response rows participate in maintenance and reuse. CASE
 # prevents malformed headers from making JSON functions abort the transaction.
 _CACHE_RESPONSE = """typeof(scope)='text' AND typeof(key)='text'
@@ -78,6 +81,10 @@ RESERVE = 10
 """GraphQL and search pools: a non-landing call is refused at or below this many remaining."""
 LANDING_RESERVE = 500
 """Core pool: below this many remaining, what is left is kept for calls that land a PR."""
+DEFAULT_BACKGROUND_CORE_FLOOR = 1500
+"""Recommended shared core headroom floor for background pollers, preserving quota for interactive and release callers."""
+DEFAULT_CALLER_WINDOW_SECONDS = 3600.0
+"""Default rolling window length for a :class:`CallerBudget`."""
 BUDGET_RESET_HORIZON_SECONDS = 2 * 60 * 60
 """GitHub resets a primary window within an hour. A stored primary reset further ahead than this is not a budget.
 
@@ -295,7 +302,227 @@ class _OptionalRun:
 _OPTIONAL_RUN = contextvars.ContextVar("github_optional_run", default=None)
 
 
-def _refusal(budgets, pools, *, call_class, now, jitter=0):
+class CallerBudget:
+    """Thread-safe per-caller rolling-window REST ``core`` budget and shared-pool headroom floor.
+
+    ``304 Not Modified`` conditional revalidations do not consume GitHub's core quota and therefore
+    release their reservation without charging the window. Ordinary ``core`` requests are refused
+    locally before hitting the network once either ``max_core_calls`` charged calls are spent in
+    the rolling window or the shared ``core`` pool's remaining quota drops below
+    ``core_headroom_floor``. Landing and exempt calls are never refused by a caller budget.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_core_calls: int | None = None,
+        window_seconds: float = DEFAULT_CALLER_WINDOW_SECONDS,
+        core_headroom_floor: int = LANDING_RESERVE,
+        strict_headroom_floor: bool = True,
+        name: str = "caller",
+    ) -> None:
+        if max_core_calls is not None and (type(max_core_calls) is not int or max_core_calls < 0):
+            raise ValueError("invalid caller max_core_calls")
+        if (
+            type(window_seconds) not in (int, float)
+            or not math.isfinite(window_seconds)
+            or window_seconds <= 0
+        ):
+            raise ValueError("invalid caller budget window_seconds")
+        if type(core_headroom_floor) is not int or core_headroom_floor < 0:
+            raise ValueError("invalid caller core_headroom_floor")
+        self.max_core_calls = max_core_calls
+        self.window_seconds = float(window_seconds)
+        self.core_headroom_floor = core_headroom_floor
+        self.strict_headroom_floor = bool(strict_headroom_floor)
+        self.name = name
+        self._lock = threading.Lock()
+        self._charged: deque[float] = deque()
+        self._in_flight = 0
+        self._refusals = 0
+        # Most conservative observed shared core (remaining, reset) for active window, updated under lock.
+        self._observed_core: tuple[int, int] | None = None
+
+    def effective_core_floor(self) -> int:
+        return max(LANDING_RESERVE, self.core_headroom_floor)
+
+    def refusal_count(self) -> int:
+        with self._lock:
+            return self._refusals
+
+    def note_refusal(self) -> None:
+        with self._lock:
+            self._refusals += 1
+
+    def _prune_locked(self, now: float) -> None:
+        cutoff = now - self.window_seconds
+        while self._charged and self._charged[0] <= cutoff:
+            self._charged.popleft()
+        if self._observed_core is not None and self._observed_core[1] <= now:
+            self._observed_core = None
+
+    def _merged_core_locked(self, observed_core: tuple[int, int] | None, now: float) -> tuple[int, int] | None:
+        """Merge SQLite's core observation with this process's most conservative active observation."""
+        active_obs = observed_core if observed_core is not None and observed_core[1] > now else None
+        local = self._observed_core if self._observed_core is not None and self._observed_core[1] > now else None
+        if active_obs is None:
+            return local
+        if local is None:
+            return active_obs
+        if active_obs[1] > local[1]:
+            return active_obs
+        if active_obs[1] < local[1]:
+            return local
+        return (min(active_obs[0], local[0]), active_obs[1])
+
+    def _headroom_refusal_locked(self, observed_core: tuple[int, int] | None, now: float) -> tuple[str, int] | None:
+        merged = self._merged_core_locked(observed_core, now)
+        if merged is None:
+            return None
+        remaining, reset = merged
+        floor = self.effective_core_floor()
+        if self.strict_headroom_floor:
+            # Preserve at least `floor` remaining AFTER accounting for in-flight requests and this call.
+            if remaining - self._in_flight <= floor:
+                return ("core_below_landing_reserve", reset)
+        elif remaining - self._in_flight < floor:
+            return ("core_below_landing_reserve", reset)
+        return None
+
+    def _reset_at_locked(self, now: float) -> int:
+        if self._charged:
+            return max(int(now) + 1, math.ceil(self._charged[0] + self.window_seconds))
+        if self.max_core_calls == 0:
+            return math.ceil(now + self.window_seconds)
+        return int(now) + 1
+
+    def charged_count(self, now: float | None = None) -> int:
+        now = time.time() if now is None else now
+        with self._lock:
+            self._prune_locked(now)
+            return len(self._charged)
+
+    def remaining_calls(self, now: float | None = None) -> int | None:
+        if self.max_core_calls is None:
+            return None
+        now = time.time() if now is None else now
+        with self._lock:
+            self._prune_locked(now)
+            return max(0, self.max_core_calls - len(self._charged) - self._in_flight)
+
+    def peek_refusal(self, now: float, *, observed_core: tuple[int, int] | None = None) -> tuple[str, int] | None:
+        with self._lock:
+            self._prune_locked(now)
+            headroom = self._headroom_refusal_locked(observed_core, now)
+            cap: tuple[str, int] | None = None
+            if self.max_core_calls is not None and len(self._charged) + self._in_flight >= self.max_core_calls:
+                cap = ("pool_exhausted", self._reset_at_locked(now))
+            if headroom is not None and cap is not None:
+                return (headroom[0], max(headroom[1], cap[1]))
+            return headroom if headroom is not None else cap
+
+    def reserve(self, now: float, *, observed_core: tuple[int, int] | None = None) -> tuple[bool, tuple[str, int] | None]:
+        with self._lock:
+            self._prune_locked(now)
+            headroom = self._headroom_refusal_locked(observed_core, now)
+            cap: tuple[str, int] | None = None
+            if self.max_core_calls is not None and len(self._charged) + self._in_flight >= self.max_core_calls:
+                cap = ("pool_exhausted", self._reset_at_locked(now))
+            if headroom is not None or cap is not None:
+                self._refusals += 1
+                if headroom is not None and cap is not None:
+                    return False, (headroom[0], max(headroom[1], cap[1]))
+                return False, headroom if headroom is not None else cap
+            self._in_flight += 1
+            return True, None
+
+    def release(
+        self,
+        now: float,
+        *,
+        charged: bool,
+        observed_core: tuple[int, int] | None = None,
+        prior_core: tuple[int, int] | None = None,
+    ) -> None:
+        with self._lock:
+            self._prune_locked(now)
+            if observed_core is not None and observed_core[1] > now:
+                self._observed_core = self._merged_core_locked(observed_core, now)
+            elif charged:
+                base = self._merged_core_locked(prior_core, now)
+                if base is not None:
+                    self._observed_core = (max(0, base[0] - 1), base[1])
+            self._in_flight = max(0, self._in_flight - 1)
+            if charged and self.max_core_calls is not None:
+                self._charged.append(now)
+
+    def snapshot(self, now: float | None = None) -> dict[str, Any]:
+        now = time.time() if now is None else now
+        with self._lock:
+            self._prune_locked(now)
+            return {
+                "name": self.name,
+                "charged": len(self._charged),
+                "in_flight": self._in_flight,
+                "max_core_calls": self.max_core_calls,
+                "window_seconds": self.window_seconds,
+                "core_headroom_floor": self.effective_core_floor(),
+            }
+
+
+_CALLER_BUDGET: contextvars.ContextVar[CallerBudget | None] = contextvars.ContextVar(
+    "github_caller_budget", default=None
+)
+_PROCESS_CALLER_BUDGET_LOCK = threading.Lock()
+_PROCESS_CALLER_BUDGET: CallerBudget | None = None
+_PROCESS_CALLER_BUDGET_SCOPES: list[tuple[int, CallerBudget | None]] = []
+_PROCESS_CALLER_BUDGET_SEQ = itertools.count(1)
+
+
+def active_caller_budget(explicit: CallerBudget | None = None) -> CallerBudget | None:
+    """Return the effective :class:`CallerBudget` for this call (explicit > context > process)."""
+    if explicit is not None:
+        return explicit
+    scoped = _CALLER_BUDGET.get()
+    if scoped is not None:
+        return scoped
+    with _PROCESS_CALLER_BUDGET_LOCK:
+        if _PROCESS_CALLER_BUDGET_SCOPES:
+            return _PROCESS_CALLER_BUDGET_SCOPES[-1][1]
+        return _PROCESS_CALLER_BUDGET
+
+
+def set_process_caller_budget(budget: CallerBudget | None) -> CallerBudget | None:
+    """Install a process-wide :class:`CallerBudget` inherited by worker threads; returns the previous one."""
+    global _PROCESS_CALLER_BUDGET
+    with _PROCESS_CALLER_BUDGET_LOCK:
+        previous = _PROCESS_CALLER_BUDGET
+        _PROCESS_CALLER_BUDGET = budget
+        return previous
+
+
+@contextmanager
+def caller_budget_scope(budget: CallerBudget | None, *, process_wide: bool = False):
+    """Bind ``budget`` for the current context, and optionally process-wide across spawned threads."""
+    token = _CALLER_BUDGET.set(budget)
+    scope_id: int | None = None
+    if process_wide:
+        with _PROCESS_CALLER_BUDGET_LOCK:
+            scope_id = next(_PROCESS_CALLER_BUDGET_SEQ)
+            _PROCESS_CALLER_BUDGET_SCOPES.append((scope_id, budget))
+    try:
+        yield budget
+    finally:
+        if scope_id is not None:
+            with _PROCESS_CALLER_BUDGET_LOCK:
+                for index in range(len(_PROCESS_CALLER_BUDGET_SCOPES) - 1, -1, -1):
+                    if _PROCESS_CALLER_BUDGET_SCOPES[index][0] == scope_id:
+                        _PROCESS_CALLER_BUDGET_SCOPES.pop(index)
+                        break
+        _CALLER_BUDGET.reset(token)
+
+
+def _refusal(budgets, pools, *, call_class, now, jitter=0, core_floor=LANDING_RESERVE):
     """The single local admission decision of every request path; ``None`` admits.
 
     ``budgets`` maps one credential scope's stored resources to ``(remaining, reset)``,
@@ -305,7 +532,7 @@ def _refusal(budgets, pools, *, call_class, now, jitter=0):
     1. GitHub's own Retry-After hold refuses every class: ``retry_after``;
     2. a landing or exempt call is admitted;
     3. a live synthetic or secondary hold: ``secondary_hold``;
-    4. core with its window open and ``0 <= remaining < LANDING_RESERVE``: ``core_below_landing_reserve``;
+    4. core with its window open and ``0 <= remaining < max(LANDING_RESERVE, core_floor)``: ``core_below_landing_reserve``;
     5. graphql or search with its window open and ``remaining <= RESERVE``: ``pool_exhausted``.
 
     An unknown or expired budget never refuses. A refusal is ``(reason, reset_at)``, and
@@ -324,6 +551,7 @@ def _refusal(budgets, pools, *, call_class, now, jitter=0):
         return max(resets, default=None)
 
     ordinary = call_class is None
+    effective_core_floor = max(LANDING_RESERVE, core_floor)
     checks = [("retry_after", [_AUTHENTIC_HOLD], lambda _: True)]
     if ordinary:
         checks += [
@@ -331,7 +559,7 @@ def _refusal(budgets, pools, *, call_class, now, jitter=0):
             (
                 "core_below_landing_reserve",
                 ["core"] if "core" in pools else [],
-                lambda remaining: 0 <= remaining < LANDING_RESERVE,
+                lambda remaining: 0 <= remaining < effective_core_floor,
             ),
             ("pool_exhausted", sorted(_FLOORED_POOLS & set(pools)), lambda remaining: remaining <= RESERVE),
         ]
@@ -414,7 +642,7 @@ def implausible_budget_rows(connection, *, now, remaining_limit=MAX_BUDGET_REMAI
     return found
 
 
-def _admission(db, scope, pools, call_class, now):
+def _admission(db, scope, pools, call_class, now, *, caller_budget: CallerBudget | None = None):
     """Apply :func:`_refusal` to the scope's stored budgets and holds.
 
     An optional run (:func:`timer`) defers once: after its first refusal, every ordinary call it
@@ -436,14 +664,26 @@ def _admission(db, scope, pools, call_class, now):
             _log_implausible_reset_once(reset)
             continue
         budgets[resource] = (remaining, reset)
-    refusal = _refusal(budgets, pools, call_class=call_class, now=now, jitter=run.jitter if run is not None else 0)
+    core_floor = caller_budget.effective_core_floor() if caller_budget is not None else LANDING_RESERVE
+    refusal = _refusal(
+        budgets,
+        pools,
+        call_class=call_class,
+        now=now,
+        jitter=run.jitter if run is not None else 0,
+        core_floor=core_floor,
+    )
+    if call_class is None and "core" in pools and caller_budget is not None:
+        caller_refusal = caller_budget.peek_refusal(now, observed_core=budgets.get("core"))
+        if caller_refusal is not None:
+            refusal = caller_refusal if refusal is None else (refusal[0], max(refusal[1], caller_refusal[1]))
     if run is not None and run.refusal is not None and call_class is None:
         reason, reset = run.refusal
         return reason, max(reset, refusal[1]) if refusal is not None else reset
     return refusal
 
 
-def _admit(db, scope, request, now):
+def _admit(db, scope, request, now, *, caller_budget: CallerBudget | None = None):
     """Admit one normalized request (:func:`_normalize`): ``None`` or a ``(reason, reset)`` refusal.
 
     The decision is :func:`_refusal`'s. A body is read only when that decision depends on it:
@@ -452,11 +692,11 @@ def _admit(db, scope, request, now):
     then be read exactly raises :class:`GitHubUnpreparedRequest`; it is never guessed ordinary.
     """
     if request.inspect is None:
-        return _admission(db, scope, request.pools, request.call_class, now)
-    refusal = _admission(db, scope, request.pools, None, now)
+        return _admission(db, scope, request.pools, request.call_class, now, caller_budget=caller_budget)
+    refusal = _admission(db, scope, request.pools, None, now, caller_budget=caller_budget)
     if refusal is None:
         return None
-    landing = _admission(db, scope, request.pools, "landing", now)
+    landing = _admission(db, scope, request.pools, "landing", now, caller_budget=caller_budget)
     if landing is None:
         return None if request.inspect() else refusal
     if landing == refusal:
@@ -1458,6 +1698,7 @@ class GitHubClient:
         allow_stale=False,
         cache_ttl_seconds=CACHE_TTL_SECONDS,
         cache_max_bytes=CACHE_MAX_BYTES,
+        caller_budget: CallerBudget | None = None,
     ):
         self.env = colour_safe_environment(env)
         self.cwd = cwd
@@ -1465,6 +1706,7 @@ class GitHubClient:
         self.runner = runner
         self.clock = clock
         self.allow_stale = allow_stale
+        self.caller_budget = caller_budget
         if max_response_bytes is not None and (type(max_response_bytes) is not int or max_response_bytes < 0):
             raise ValueError("invalid GitHub response byte limit")
         if (
@@ -1663,6 +1905,18 @@ class GitHubClient:
             return Response(599, {}, b'{"message":"github_transport_unavailable"}')
         return self._bounded_response(framed[0])
 
+    def _effective_budget(self) -> CallerBudget | None:
+        return active_caller_budget(self.caller_budget)
+
+    def core_budget_status(self, *, caller_budget: CallerBudget | None = None) -> tuple[str, int] | None:
+        """Read-only admission check for an ordinary ``core`` call against shared pool + caller budget."""
+        policy = caller_budget if caller_budget is not None else self._effective_budget()
+        now = self.clock()
+        refusal: tuple[str, int] | None = self._read(
+            lambda db: _admission(db, self.scope, ("core",), None, now, caller_budget=policy)
+        )
+        return refusal
+
     def _bounded_response(self, response):
         if self.max_response_bytes is not None and len(response.body) > self.max_response_bytes:
             return Response(413, response.headers, b'{"message":"github_response_too_large"}')
@@ -1712,6 +1966,8 @@ class GitHubClient:
             and not re.search(r"/(?:releases/assets/\d+|artifacts/\d+/zip)$", resource_path)
         )
         now = self.clock()
+        budget_policy = self._effective_budget()
+
         def admit(db):
             cached = (
                 db.execute(
@@ -1735,10 +1991,18 @@ class GitHubClient:
                     parse_graphql_envelope(cached[0])
                 except GitHubGraphQLEnvelopeError:
                     cached = None
-            return cached, _admit(db, self.scope, normalized, now)
+            core_row = None
+            if resource == "core" and budget_policy is not None:
+                row = db.execute(
+                    "SELECT remaining,reset FROM budget WHERE scope=? AND resource='core'",
+                    (self.scope,),
+                ).fetchone()
+                if row is not None and not _observation_reset_ignored("core", row[1], now):
+                    core_row = (row[0], row[1])
+            return cached, _admit(db, self.scope, normalized, now, caller_budget=budget_policy), core_row
 
         try:
-            cached, refusal = self._read(admit)
+            cached, refusal, observed_core = self._read(admit)
         except GitHubUnpreparedRequest as refused:
             return _unprepared(refused.reason)
 
@@ -1756,18 +2020,48 @@ class GitHubClient:
 
         template = github_usage.endpoint_template(method, resource_path)
         if refusal is not None:
+            if budget_policy is not None and resource == "core" and normalized.settled_class() is None:
+                budget_policy.note_refusal()
             answer = deferred(*refusal)
             if normalized.settled_class() != "landing":
                 self._count(
                     template, None, pool=resource, outcome="cache_hit" if answer.stale else "refused", limit=refusal
                 )
             return answer
+        reserved_core_budget = False
+        if budget_policy is not None and resource == "core" and normalized.settled_class() is None:
+            admitted, cap_refusal = budget_policy.reserve(now, observed_core=observed_core)
+            if not admitted and cap_refusal is not None:
+                answer = deferred(*cap_refusal)
+                self._count(
+                    template, None, pool=resource, outcome="cache_hit" if answer.stale else "refused", limit=cap_refusal
+                )
+                return answer
+            reserved_core_budget = True
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", **(headers or {})}
         if cached and method == "GET":
             old_headers = json_depth.loads(cached[1], max_depth=_JSON_MAX_DEPTH)
             if old_headers.get("etag"):
                 headers["If-None-Match"] = old_headers["etag"]
-        response = self._send(method, endpoint, headers, raw, timeout)
+        sent_status: int | None = None
+        response_core: tuple[int, int] | None = None
+        try:
+            response = self._send(method, endpoint, headers, raw, timeout)
+            sent_status = response.status
+            resp_headers = {k.lower(): v for k, v in response.headers.items()}
+            resp_pool = resp_headers.get("x-ratelimit-resource", resource)
+            resp_budget = _budget_headers(resp_headers)
+            if resp_pool == "core" and resp_budget is not None and not _observation_reset_ignored("core", resp_budget[1], now):
+                response_core = resp_budget
+        finally:
+            if reserved_core_budget and budget_policy is not None:
+                # 304 Not Modified does not consume GitHub core quota; 599 never reached GitHub.
+                budget_policy.release(
+                    now,
+                    charged=(sent_status not in (304, 599)),
+                    observed_core=response_core,
+                    prior_core=observed_core,
+                )
         h = {k.lower(): v for k, v in response.headers.items()}
         budget = _budget_headers(h)
         reset = None
@@ -1794,6 +2088,10 @@ class GitHubClient:
             if result.error == "github_rate_limited"
             else None
         )
+        # Count upstream rate-limit responses on the active caller budget so mid-refresh guards
+        # (for example, snapshot collector cache preservation) observe upstream 429/403 limits too.
+        if limited is not None and budget_policy is not None and resource == "core" and normalized.settled_class() is None:
+            budget_policy.note_refusal()
         if cacheable and method == "GET" and response.status == 200 and not response.body:
             # Keep a missing JSON document distinct from a valid JSON null.
             result.value = response.body
@@ -4141,8 +4439,21 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
     """
     pools = sorted(_native_buckets(args, client.host) - {_SYNTHETIC_HOLD})
     request = _normalize_native(args, client.host, pools, stdin=kwargs.get("input"), cwd=_cwd(client))
+    now = client.clock()
+    budget_policy = client._effective_budget()
+    def admit_native(db):
+        core_row = None
+        if "core" in pools and budget_policy is not None:
+            row = db.execute(
+                "SELECT remaining,reset FROM budget WHERE scope=? AND resource='core'",
+                (client.scope,),
+            ).fetchone()
+            if row is not None and not _observation_reset_ignored("core", row[1], now):
+                core_row = (row[0], row[1])
+        return _admit(db, client.scope, request, now, caller_budget=budget_policy), core_row
+
     try:
-        refusal = client._read(lambda db: _admit(db, client.scope, request, client.clock()))
+        refusal, observed_core = client._read(admit_native)
     except GitHubUnpreparedRequest as refused:
         return _result_process(args, _unprepared(refused.reason), {}, kwargs)
     # The pool a count names: the one this command spends, else ``native`` when it may spend more than one.
@@ -4151,9 +4462,18 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
         github_usage.endpoint_template(request.method, request.path) if request.path else github_usage.command_label(args)
     )
     if refusal is not None:
+        if budget_policy is not None and "core" in pools and request.settled_class() is None:
+            budget_policy.note_refusal()
         if request.settled_class() != "landing":
             client._count(template, None, pool=pool, outcome="refused", limit=refusal)
         return _result_process(args, _limited(*refusal), {}, kwargs)
+    reserved_core_budget = False
+    if budget_policy is not None and "core" in pools and request.settled_class() is None:
+        admitted, cap_refusal = budget_policy.reserve(now, observed_core=observed_core)
+        if not admitted and cap_refusal is not None:
+            client._count(template, None, pool=pool, outcome="refused", limit=cap_refusal)
+            return _result_process(args, _limited(*cap_refusal), {}, kwargs)
+        reserved_core_budget = True
     executable = client.env.get("AGENT_REAL_GH", "gh")
     executor = runner or client.runner
     if executor is None:
@@ -4162,6 +4482,8 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
         try:
             executable = real_gh({**client.env, "AGENT_ORIGINAL_PATH": client.env.get("PATH", os.defpath)})
         except PublishBlocked:
+            if reserved_core_budget and budget_policy is not None:
+                budget_policy.release(now, charged=False)
             return _result_process(args, Result(error="github_transport_unavailable"), {}, kwargs)
     presentation = _gh_api_presentation(args)
     # gh merges paginated JSON pages only without --include, and --verbose prints no frame.
@@ -4178,25 +4500,42 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
         capture_output=True,
         check=False,
     )
-    if executor is None:
-        # An added frame is removed again: the ceiling bounds what the caller gets.
-        native = _transport_process(command, limit=client.max_response_bytes, framed=injected, **call)
-    else:
-        native = executor(command, **call)
-    output, error = (
-        value.encode() if isinstance(value, str) else value or b"" for value in (native.stdout, native.stderr)
-    )
-    framed = (
-        _native_response(
-            output,
-            error,
-            paginate=presentation.paginate,
-            complete=client.max_response_bytes is None or len(output) <= client.max_response_bytes,
+    response = None
+    response_core: tuple[int, int] | None = None
+    try:
+        if executor is None:
+            # An added frame is removed again: the ceiling bounds what the caller gets.
+            native = _transport_process(command, limit=client.max_response_bytes, framed=injected, **call)
+        else:
+            native = executor(command, **call)
+        output, error = (
+            value.encode() if isinstance(value, str) else value or b"" for value in (native.stdout, native.stderr)
         )
-        if presentation is not None and (presentation.include or injected)
-        else None
-    )
-    response = framed[0] if framed is not None else None
+        framed = (
+            _native_response(
+                output,
+                error,
+                paginate=presentation.paginate,
+                complete=client.max_response_bytes is None or len(output) <= client.max_response_bytes,
+            )
+            if presentation is not None and (presentation.include or injected)
+            else None
+        )
+        response = framed[0] if framed is not None else None
+        if response is not None:
+            resp_headers = {k.lower(): v for k, v in response.headers.items()}
+            resp_pool = resp_headers.get("x-ratelimit-resource", "core" if "core" in pools else None)
+            resp_budget = _budget_headers(resp_headers)
+            if resp_pool == "core" and resp_budget is not None and not _observation_reset_ignored("core", resp_budget[1], now):
+                response_core = resp_budget
+    finally:
+        if reserved_core_budget and budget_policy is not None:
+            budget_policy.release(
+                now,
+                charged=(response is None or response.status != 304),
+                observed_core=response_core,
+                prior_core=observed_core,
+            )
     if injected and framed is not None:
         output = output[framed[1] :]
     counted = request.settled_class() != "landing"
@@ -4210,6 +4549,8 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
             # is named by its known command words.
             client._count(template, response.status if response is not None else None, pool=pool, limit=limited)
     if limited is not None:
+        if budget_policy is not None and "core" in pools and request.settled_class() is None:
+            budget_policy.note_refusal()
         return _result_process(args, _limited(*limited), {}, kwargs)
     if client.max_response_bytes is not None and len(output) > client.max_response_bytes:
         return _result_process(args, Result(error="github_response_too_large"), {}, kwargs)

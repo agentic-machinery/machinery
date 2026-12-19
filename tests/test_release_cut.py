@@ -24,12 +24,15 @@ import pytest
 from lu_machinery import host_context, release_cut
 from lu_machinery.agent_runtime.adapters.acpx import _check_node_artifact
 from lu_machinery.ci import check_agent_attribution as attribution
-from lu_machinery.common import repo_root, task_scratch
+from lu_machinery.common import repo_root, task_scratch, test_slots
 from lu_machinery.dispatcher import git as git_module
 from lu_machinery.publish import github as publisher
 from lu_machinery.release_cut import (
     Cut,
+    CutDeferredError,
     CutError,
+    SlotDeferredResult,
+    SlotHolderInfo,
     fold_unreleased_notes,
     main,
     preflight,
@@ -454,6 +457,8 @@ def test_execute_with_stray_unreleased_lines_publishes_folded_notes_once(monkeyp
         assert body.count("- Hand-written stray note") == 1
         assert body.count("Count a shared branch's review rounds per pull request") == 1
 
+    # Post-release runs separately after adoption merges; verify it clears Unreleased without duplicating folded notes.
+    assert cut.post_release(cut.section) == 702
     updated_changelog = (work / "machinery/CHANGELOG.md").read_text(encoding="utf-8")
     unreleased_must_be_empty(updated_changelog)
     assert updated_changelog.count("- Hand-written stray note") == 1
@@ -513,6 +518,7 @@ def test_withdrawn_cut_carries_stray_unreleased_lines_into_next_shipped_release(
         assert body.count("Follow-up fix") == 1
         assert "Withdrawn:" not in body
 
+    assert cut2.post_release(cut2.section) == 702
     shipped_changelog = (work2 / "machinery/CHANGELOG.md").read_text(encoding="utf-8")
     unreleased_must_be_empty(shipped_changelog)
     section_23 = shipped_changelog.split("## [0.1.23] - ")[1].split("## [0.1.22]")[0]
@@ -1551,7 +1557,15 @@ def test_product_test_step_takes_host_slots_with_the_candidate_launcher(monkeypa
         command = [str(part) for part in argv]
         if str(sandbox) not in command:
             return real_run(cut, argv, **kwargs)
-        leases.append(command[:command.index(str(sandbox))])
+        leases.append(command[:command.index("--") + 1])
+        # The execution supervisor runs outside bubblewrap over an anonymous status pipe FD, and bwrap isolates /proc.
+        c_idx = command.index("-c")
+        bwrap_idx = command.index(str(sandbox))
+        assert c_idx < bwrap_idx
+        status_fd = int(command[c_idx + 3])
+        assert kwargs.get("pass_fds") == (status_fd,)
+        assert "--unshare-pid" in command[bwrap_idx:]
+        assert "--proc" in command[bwrap_idx:]
         (work / "product-affected.xml").write_text(
             '<testsuites><testsuite><testcase classname="tests.test_slots_user" name="test_ok" '
             'file="tests/test_slots_user.py"/></testsuite></testsuites>')
@@ -1800,12 +1814,13 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
         delimiter = command.index("--")
         root = []
         for entry in sorted(os.scandir("/"), key=lambda entry: entry.name):
-            if entry.name not in {"dev", "tmp"}:
+            if entry.name not in {"dev", "proc", "tmp"}:
                 root += (["--symlink", os.readlink(entry.path), entry.path] if entry.is_symlink()
                          else ["--ro-bind", entry.path, entry.path])
         runtime = Path("/run/user", str(os.getuid()))
         assert command[:delimiter] == [
-            str(sandbox), "--die-with-parent", "--unshare-net", *root, "--dev", "/dev", "--remount-ro", "/dev",
+            str(sandbox), "--die-with-parent", "--unshare-net", "--unshare-pid", *root, "--proc", "/proc",
+            "--dev", "/dev", "--remount-ro", "/dev",
             "--perms", "0700", "--tmpfs", "/dev/shm",
             "--perms", "0700", "--tmpfs", "/tmp", "--bind", str(work), str(work),
             *(["--perms", "0700", "--tmpfs", str(runtime)] if runtime.is_dir() else []),
@@ -1851,11 +1866,16 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
         assert kwargs["kill_group"] is True
         return real_run(cut, [sys.executable, "-I", "-c", f"raise SystemExit({int(check == failing_check)})"], **kwargs)
 
-    def post_release(_cut, _section, *, yanked=False, product_commit=None):
-        state["post_release_commits"].append(product_commit)
-        if not yanked and product.is_dir():
+    real_promote = Cut.promote
+
+    def promote_and_record(cut, notes):
+        if product.is_dir():
             state["product_origin_main_after_adopt"] = _git(product, "rev-parse", "origin/main")
             state["deploy_marker_present_after_adopt"] = (product / ".claude-deploy-marker").exists()
+        return real_promote(cut, notes)
+
+    def post_release(_cut, _section, *, yanked=False, product_commit=None):
+        state["post_release_commits"].append(product_commit)
         return 43
 
     monkeypatch.setattr(release_cut, "_resolve_release_review_repo", lambda slug: ("public", slug, product))
@@ -1865,6 +1885,7 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
     monkeypatch.setattr(Cut, "wheelhouse", wheelhouse)
     monkeypatch.setattr(Cut, "install", lambda *_: candidate)
     monkeypatch.setattr(Cut, "publish", publish)
+    monkeypatch.setattr(Cut, "promote", promote_and_record)
     monkeypatch.setattr(Cut, "release_duplicate_conflicts", lambda *_a, **_k: [])
     monkeypatch.setattr(Cut, "publisher", publisher_call)
     monkeypatch.setattr(Cut, "run", run)
@@ -1898,7 +1919,7 @@ def test_failing_pretag_consumer_check_publishes_nothing(monkeypatch, tmp_path):
 
 
 def test_passing_consumer_check_marks_adopt_pr_ready(monkeypatch, tmp_path):
-    """Defect class: passing pre-tag consumer checks fail to promote/ready adoption or drop the execute() product pin."""
+    """Defect class: passing pre-tag consumer checks fail to promote/ready adoption or prematurely open post-release."""
     result, calls, state = _simulate_consumer_adoption(monkeypatch, tmp_path)
     assert result == 0
     assert state["publish_calls"] == 1
@@ -1906,10 +1927,10 @@ def test_passing_consumer_check_marks_adopt_pr_ready(monkeypatch, tmp_path):
     assert "--draft" in calls[0][1]
     assert "--no-prerelease" in calls[1][1]
     assert calls[2][1][-2:] == ("--number", "42")
-    # F2 (#2142): execute() passes the tested adoption parent (not moved origin/main) directly to post_release.
+    # Phase 1c (#2915): execute() exits after promoting + readying adopt PR; release_advance opens post-release after merge.
     assert state["initial_product_head"] != state["advanced_product_main"]
     assert state["product_origin_main_after_adopt"] == state["advanced_product_main"]
-    assert state["post_release_commits"] == [state["initial_product_head"]]
+    assert state["post_release_commits"] == []
     assert state["deploy_marker_present_after_adopt"] is False
     assert set(state["observed_manifests"]) == {"collection", "product key tests", "Verify Agent Deployment"}
     assert len(set(state["observed_manifests"].values())) == 1
@@ -2185,7 +2206,7 @@ def test_success_reaps_only_rebuildable_scratch_and_failure_preserves_it(monkeyp
     sentinel = outside / "keep"
     sentinel.write_text("untouched")
     outside.chmod(0o555)
-    for scenario in ("success", "acceptance failure", "post-release failure", "interrupted", "dry run"):
+    for scenario in ("success", "acceptance failure", "promote failure", "interrupted", "dry run"):
         work = tmp_path / scenario
         work.mkdir()
         for name in kept | removed:
@@ -2234,8 +2255,8 @@ def test_success_reaps_only_rebuildable_scratch_and_failure_preserves_it(monkeyp
 
         if scenario == "acceptance failure":
             monkeypatch.setattr(cut, "resources", fail)
-        elif scenario == "post-release failure":
-            monkeypatch.setattr(cut, "post_release", lambda *_a, **_k: fail())
+        elif scenario == "promote failure":
+            monkeypatch.setattr(cut, "promote", lambda *_a, **_k: fail())
         elif scenario == "interrupted":
             monkeypatch.setattr(cut, "resources", interrupt)
         if "failure" in scenario:
@@ -2379,7 +2400,7 @@ def test_live_and_dry_run_share_pretag_steps_and_post_tag_recovery_stays_intact(
     assert recorded["live"][:len(expected_pretag)] == expected_pretag
     assert recorded["live"][len(expected_pretag):] == [
         "_reset_product_checkout", "publish", "open_adopt_pr", "promote",
-        "post_release", "alert_cto", "remove_rebuildable_scratch",
+        "remove_rebuildable_scratch",
     ]
 
     # Post-tag failure (for example, adopt-lock mismatch after publish) still runs clean_up recovery.
@@ -3071,9 +3092,19 @@ def test_publisher_uses_release_interpreter_not_stale_host_python(tmp_path, monk
     assert "--milestone" in lines[1] and "--milestone" in lines[4]
     assert lines[2].endswith("--no-prerelease --latest")
 
-    # Cleanup after full release emits a complete resume command with required roots, LU_PYTHON, --x-agent,
-    # --no-alert when alert=False, and a non-leaking --machinery-remote placeholder when a custom remote was used.
+    # Cleanup after full release with an open adopt PR routes recovery through the persistent host runtime's
+    # advance command (never work/accept's candidate-wheel interpreter, which would exit idle/already_installed,
+    # and never premature post-release).
     monkeypatch.setattr(cut, "remote_state", lambda: (True, "released", [1275]))
+    open_adopt_msg = cut.clean_up("mark adopt PR ready")
+    assert f"{shlex.quote(str(host_python.absolute()))} -I -m lu_machinery.release_cut advance" in open_adopt_msg
+    assert str(installed) not in open_adopt_msg
+    assert "-m lu_machinery.release_cut post-release" not in open_adopt_msg
+
+    # Cleanup after full release once no open adopt PR remains emits a complete post-release resume command with
+    # required roots, LU_PYTHON, --x-agent, --no-alert when alert=False, and a non-leaking --machinery-remote
+    # placeholder when a custom remote was used.
+    monkeypatch.setattr(cut, "remote_state", lambda: (True, "released", []))
     custom_resume_msg = cut.clean_up("post-release PR")
     quoted_root = shlex.quote(str(primary.absolute()))
     quoted_product = shlex.quote(str(product_seed))
@@ -3088,7 +3119,9 @@ def test_publisher_uses_release_interpreter_not_stale_host_python(tmp_path, monk
         resume_msg = cut.clean_up("post-release PR")
         default_remote_ctx.setattr(cut, "alert", True)
         alert_on_msg = cut.clean_up("post-release PR")
-    resume_command = resume_msg.partition("then run ")[2]
+    command_match = re.search(r"\benv\s+.*-m\s+lu_machinery\.release_cut\s+post-release[^\n]*", resume_msg)
+    assert command_match is not None, f"no post-release shell command found in {resume_msg!r}"
+    resume_command = command_match.group(0)
     assert resume_command.endswith(
         f"{shlex.quote(str(installed))} -I -m lu_machinery.release_cut post-release "
         "--x-agent claude/claude-opus-5-5 --no-alert"
@@ -4303,7 +4336,7 @@ def local_review_runtime(monkeypatch):
 def test_cut_records_adoption_after_opening_post_and_recovers_without_reposting(
     tmp_path, monkeypatch, capsys, synthetic_opsec, reply, verdict,
 ):
-    """A completed adoption is lost, a rejection turns green, or recovery spends a second review."""
+    """Defect class: execute() blocks on adoption review or opens post-release prematurely, or dispatch-review --resume loses verdicts or reposts."""
     from lu_machinery.dispatcher import cli, worker
     from lu_machinery.orchestration import fleet_repos, integration_sweep
     from lu_machinery.review import record_cf_verdict as recorder
@@ -4380,27 +4413,35 @@ def test_cut_records_adoption_after_opening_post_and_recovers_without_reposting(
 
     cut.run = run
     expected_exit = int(verdict != "APPROVED")
-    if reply == "interrupted":
-        with monkeypatch.context() as mp:
-            mp.setattr(worker, "wait", lambda *_a, **_kw: ({"status": "running"}, 124))
-            assert release_cut.execute(cut) == 1
-        assert events == ["dispatch", "post"] and "RELEASE_REVIEW_NOT_DONE" in alerts[0]
-    else:
-        assert release_cut.execute(cut) == expected_exit
-        assert events == ["dispatch", "post", "record"]
-        assert cut.review_outcomes["adopt"].verdict == verdict and verdict in alerts[0]
+    # Phase 1c: execute() exits 0 after dispatching adoption review without blocking on wait(),
+    # opening post-release, or sending a duplicate happy-path CTO notice.
+    with monkeypatch.context() as mp:
+        mp.setattr(worker, "wait", lambda *_a, **_kw: pytest.fail("execute() must not block on worker.wait"))
+        assert release_cut.execute(cut) == 0
+    assert events == ["dispatch"]
+    assert alerts == []
     outcome = cut.review_outcomes["adopt"]
+    assert outcome.review_status == "dispatched" and outcome.verdict is None
     capsys.readouterr()
     monkeypatch.setattr(Cut, "run", lambda self, *a, **kw: run(*a, **kw))
     resume = ["dispatch-review", "--repo", "public", "--pr", "42", "--resume", outcome.task_id, "nonce"]
+    if reply == "interrupted":
+        with monkeypatch.context() as mp:
+            mp.setattr(worker, "wait", lambda *_a, **_kw: ({"status": "running"}, 124))
+            assert main(resume) == 1
+        assert events == ["dispatch"]
+        capsys.readouterr()
     assert main(resume) == expected_exit
     assert json.loads(capsys.readouterr().out)["verdict"] == verdict
     assert integration_sweep.parse_marker(comments[0]["body"])["verdict"] == verdict
-    assert calls == {"posts": 1, "statuses": 1 if reply == "interrupted" else 2}
+    assert calls == {"posts": 1, "statuses": 1}
+    # Second --resume on the same head reuses the existing comment without reposting.
+    assert main(resume) == expected_exit
+    assert calls == {"posts": 1, "statuses": 2}
     assert main([*resume[:-1], "stale"]) == 1
     pr["headRefOid"] = TAG_COMMIT
     assert main(resume) == 1
-    assert events == ["dispatch", "post", *(["record"] * calls["statuses"])]
+    assert events == ["dispatch", "record", "record"]
 
 
 def test_adoption_cannot_publish_from_unsettled_or_mismatched_review_evidence(tmp_path, monkeypatch):
@@ -6098,3 +6139,857 @@ def test_consumer_checks_refuses_missing_empty_or_corrupt_junit_and_invalid_pin(
     cut._sandboxed = write_corrupt
     with pytest.raises(CutError, match="unreadable JUnit report"):
         cut.consumer_checks(Path(sys.executable), product, ("node", "npm"))
+
+
+def _make_affected_test_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Cut, Path, Path]:
+    """Minimal product checkout + Cut fixture for affected_product_tests slot/timeout tests."""
+    work = tmp_path / "work"
+    work.mkdir()
+    product = work / "product"
+    _init_repo(product)
+    (product / "tests").mkdir()
+    (product / "tests/test_slots_user.py").write_text("from lu_machinery.common import test_slots\n", encoding="utf-8")
+    _git(product, "add", ".")
+    _git(product, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "test")
+    changed = "lu_machinery/common/test_slots.py"
+    monkeypatch.setattr(Cut, "release_targets", lambda *_: ({changed}, {changed: b""}))
+    monkeypatch.setattr(Cut, "refresh_adopt_snapshot", lambda *_: None)
+    cut = Cut(
+        work=work, dry_run=True, machinery_remote="", product_remote="", machinery_repo=REPO,
+        product_repo="example/product", host_python=Path(sys.executable), runtime_python=Path(sys.executable),
+        primary=tmp_path, alert=False, x_agent="agy/test",
+    )
+    cut.baseline = "0.1.21"
+    cut.version = "0.1.22"
+    return cut, work, product
+
+
+def _write_passthrough_bwrap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Create a fake bwrap binary that strips sandbox flags up to '--' and execs the inner command."""
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir(exist_ok=True)
+    bwrap = bin_dir / "bwrap"
+    bwrap.write_text(
+        "#!/bin/sh\n"
+        "while [ \"$#\" -gt 0 ]; do\n"
+        "  if [ \"$1\" = \"--\" ]; then shift; break; fi\n"
+        "  shift\n"
+        "done\n"
+        "exec \"$@\"\n",
+        encoding="utf-8",
+    )
+    bwrap.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+    return bwrap
+
+
+def test_cut_run_timeout_preserves_stdout_and_queue_stderr_in_cut_log(tmp_path: Path) -> None:
+    """Defect class: Cut.run timeout discarding stdout/stderr, queue diagnostics, or truncated UTF-8 output."""
+    work = tmp_path / "work"
+    work.mkdir()
+    cut = Cut(
+        work=work, dry_run=True, machinery_remote="", product_remote="", machinery_repo=REPO,
+        product_repo="example/product", host_python=Path(sys.executable), primary=tmp_path,
+        alert=False, x_agent="agy/test",
+    )
+    # Use /bin/sh (sub-millisecond startup) and emit an incomplete UTF-8 byte (\303) at the end of stderr (F5).
+    shell_cmd = [
+        "/bin/sh",
+        "-c",
+        "printf 'STDOUT_BEFORE_TIMEOUT\\n'; "
+        "printf 'TEST SLOTS: waiting for 2 of 2 slot(s); queue position 1/1; waited 0.0s (limit 3600s)\\n\\303' >&2; "
+        "sleep 10",
+    ]
+    for kill_group in (True, False):
+        (work / "cut.log").unlink(missing_ok=True)
+        with pytest.raises(subprocess.TimeoutExpired) as exc_info:
+            cut.run(shell_cmd, timeout=0.5, check=False, kill_group=kill_group)
+        assert "STDOUT_BEFORE_TIMEOUT" in (exc_info.value.stdout or "")
+        assert "TEST SLOTS: waiting for 2 of 2 slot(s)" in (exc_info.value.stderr or "")
+        log = (work / "cut.log").read_text(encoding="utf-8")
+        assert "STDOUT_BEFORE_TIMEOUT" in log
+        assert "TEST SLOTS: waiting for 2 of 2 slot(s)" in log
+        assert "(timed out after 0.5s)" in log
+
+
+def test_slot_wait_does_not_eat_into_pytest_execution_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: test-slot queue wait eating into the pytest execution timeout or ignoring LU_TEST_SLOTS_WAIT_S."""
+    cut, work, product = _make_affected_test_fixture(tmp_path, monkeypatch)
+    sandbox = _write_passthrough_bwrap(tmp_path, monkeypatch)
+    monkeypatch.setattr(Cut, "_consumer_interpreter", lambda _cut, _python, _product, **_kwargs: Path(sys.executable))
+
+    # 1. Deterministic budget wiring: host LU_TEST_SLOTS_WAIT_S is honored, while pytest keeps its full 1800 s budget
+    #    and Cut.run receives outer_timeout = wait_s + exec_timeout + grace (no startup timing dependency).
+    monkeypatch.setenv(test_slots.WAIT_ENV, "17")
+    observed: list[tuple[list[str], dict[str, str], float, tuple[int, ...]]] = []
+    real_run = Cut.run
+
+    def capture_budgets(self_cut: Cut, argv, **kwargs):
+        command = [str(part) for part in argv]
+        if str(sandbox) not in command:
+            return real_run(self_cut, argv, **kwargs)
+        observed.append((command, dict(kwargs.get("env") or {}), float(kwargs["timeout"]), tuple(kwargs.get("pass_fds") or ())))
+        (work / "product-affected.xml").write_text(
+            '<testsuite><testcase classname="t" name="test_ok" file="tests/test_slots_user.py"/></testsuite>',
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(Cut, "run", capture_budgets)
+    assert cut.affected_product_tests(Path(sys.executable), product, work / "candidate.whl").endswith("passed with the candidate")
+    assert len(observed) == 1
+    cmd_17, env_17, outer_17, pass_fds_17 = observed[0]
+    assert env_17[test_slots.WAIT_ENV] == "17"
+    assert outer_17 == 17.0 + 1800.0 + release_cut._EXEC_TIMEOUT_GRACE_S
+    c_idx = cmd_17.index("-c")
+    assert c_idx < cmd_17.index(str(sandbox))
+    assert cmd_17[c_idx + 2] == "1800"
+    assert pass_fds_17 == (int(cmd_17[c_idx + 3]),)
+
+    # When host LU_TEST_SLOTS_WAIT_S is unset, default 300 s is used while exec_timeout stays 1800 s.
+    monkeypatch.delenv(test_slots.WAIT_ENV, raising=False)
+    observed.clear()
+    assert cut.affected_product_tests(Path(sys.executable), product, work / "candidate.whl").endswith("passed with the candidate")
+    _, env_default, outer_default, _ = observed[0]
+    assert env_default[test_slots.WAIT_ENV] == "300"
+    assert outer_default == 300.0 + 1800.0 + release_cut._EXEC_TIMEOUT_GRACE_S
+
+    # Restore real Cut.run for live end-to-end separation proof with /bin/sh shim (sub-ms startup, wide margins).
+    monkeypatch.setattr(Cut, "run", real_run)
+    fake_python = tmp_path / "fake-candidate-python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"-I\" ] && [ \"$2\" = \"-m\" ] && [ \"$3\" = \"lu_machinery.common.test_slots\" ]; then\n"
+        "  printf 'TEST SLOTS: waiting for 2 of 2 slot(s); queue position 1/1; waited 0.8s (limit 5s)\\n' >&2\n"
+        "  sleep 0.8\n"
+        "  while [ \"$#\" -gt 0 ]; do\n"
+        "    if [ \"$1\" = \"--\" ]; then shift; break; fi\n"
+        "    shift\n"
+        "  done\n"
+        "  exec \"$@\"\n"
+        "fi\n"
+        "if [ \"$1\" = \"-m\" ] && [ \"$2\" = \"pytest\" ]; then\n"
+        "  printf 'PYTEST_RUN_START mode=%s\\n' \"${FAKE_PYTEST_MODE:-pass}\"\n"
+        "  if [ \"${FAKE_PYTEST_MODE:-pass}\" = \"hang\" ]; then\n"
+        "    sleep 10\n"
+        "  fi\n"
+        "  for arg in \"$@\"; do\n"
+        "    case \"$arg\" in\n"
+        "      --junitxml=*) junit=\"${arg#--junitxml=}\" ;;\n"
+        "    esac\n"
+        "  done\n"
+        "  printf '<testsuite><testcase classname=\"t\" name=\"test_ok\" file=\"tests/test_slots_user.py\"/></testsuite>' > \"$junit\"\n"
+        "  exit 0\n"
+        "fi\n"
+        f"exec {shlex.quote(sys.executable)} \"$@\"\n",
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o755)
+    monkeypatch.setattr(Cut, "_consumer_interpreter", lambda _cut, _python, _product, **_kwargs: fake_python)
+
+    # 2. Queue wait (0.8s) exceeds exec_timeout (0.6s), yet instant pytest completes well inside its own 0.6s budget.
+    cut.slot_wait_timeout_s = 5.0
+    cut.product_test_exec_timeout_s = 0.6
+    cut.slot_wait_max_attempts = 1
+    summary = cut.affected_product_tests(fake_python, product, work / "candidate.whl")
+    assert summary == "1 file(s), 1 case(s) passed with the candidate"
+    log = (work / "cut.log").read_text(encoding="utf-8")
+    assert "TEST SLOTS: waiting for 2 of 2 slot(s)" in log
+    assert "PYTEST_RUN_START mode=pass" in log
+
+    # 3. Once slots are acquired, a hung pytest times out at exec_timeout (0.4s), well below outer_timeout (65.4s).
+    (work / "cut.log").unlink(missing_ok=True)
+    real_scratch = cut.scratch_env
+    monkeypatch.setattr(cut, "scratch_env", lambda **extra: real_scratch(FAKE_PYTEST_MODE="hang", **extra))
+    cut.product_test_exec_timeout_s = 0.4
+    started = time.monotonic()
+    with pytest.raises(CutError, match=r"did not finish within the 0\.4 s execution timeout") as exc_info:
+        cut.affected_product_tests(fake_python, product, work / "candidate.whl")
+    elapsed = time.monotonic() - started
+    assert not isinstance(exc_info.value, CutDeferredError)
+    assert elapsed < 10.0
+    hang_log = (work / "cut.log").read_text(encoding="utf-8")
+    assert "TEST SLOTS: waiting for 2 of 2 slot(s)" in hang_log
+    assert "PYTEST_RUN_START mode=hang" in hang_log
+    assert "command execution timed out after 0.4s" in hang_log
+
+
+def test_supervisor_pipe_isolated_from_sandbox_and_works_with_readonly_work_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (F1 security, F6 regression): sandbox writing supervisor state or --work failing under a read-only parent."""
+    # 1. Pipe parser accepts only exact supervisor tokens and rejects forged/empty/partial payloads.
+    for payload, expected in (
+        (b"", None),
+        (b"S\n", {"started": True, "timed_out": False}),
+        (b"S\nT\n", {"started": True, "timed_out": True}),
+        (b"T\n", None),
+        (b"S\nX\n", None),
+    ):
+        r_fd, w_fd = os.pipe()
+        try:
+            if payload:
+                os.write(w_fd, payload)
+            os.close(w_fd)
+            assert release_cut._read_supervisor_pipe(r_fd) == expected
+        finally:
+            os.close(r_fd)
+
+    # 2. F6 regression: writable --work under a read-only (0555) parent succeeds with zero sibling writes, AND
+    #    F1 regression: the sandboxed child does NOT inherit status_fd (close_fds=True) and cannot mask a failing JUnit test.
+    ro_parent = tmp_path / "ro-parent"
+    ro_parent.mkdir()
+    work = ro_parent / "work"
+    work.mkdir()
+    product = work / "product"
+    _init_repo(product)
+    (product / "tests").mkdir()
+    (product / "tests/test_slots_user.py").write_text("from lu_machinery.common import test_slots\n", encoding="utf-8")
+    _git(product, "add", ".")
+    _git(product, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "test")
+    changed = "lu_machinery/common/test_slots.py"
+    monkeypatch.setattr(Cut, "release_targets", lambda *_: ({changed}, {changed: b""}))
+    monkeypatch.setattr(Cut, "refresh_adopt_snapshot", lambda *_: None)
+    _write_passthrough_bwrap(tmp_path, monkeypatch)
+
+    probe_fd_file = work / "seen-fd.txt"
+    fake_python = tmp_path / "fake-python-f1-f6"
+    fake_python.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:3] == ['-I', '-m', 'lu_machinery.common.test_slots']:\n"
+        "    sep = args.index('--')\n"
+        "    os.environ['PROBED_STATUS_FD'] = args[sep + 5]\n"
+        "    os.execvp(args[sep + 1], args[sep + 1:])\n"
+        "if args[:2] == ['-m', 'pytest']:\n"
+        "    status_fd = int(os.environ['PROBED_STATUS_FD'])\n"
+        "    try:\n"
+        "        os.fstat(status_fd)\n"
+        "        leaked = True\n"
+        "    except OSError:\n"
+        "        leaked = False\n"
+        f"    open({str(probe_fd_file)!r}, 'w', encoding='utf-8').write('LEAKED' if leaked else 'CLOSED')\n"
+        "    junit = next(a.split('=', 1)[1] for a in args if a.startswith('--junitxml='))\n"
+        "    with open(junit, 'w', encoding='utf-8') as fh:\n"
+        "        fh.write('<testsuite><testcase classname=\"tests.test_slots_user\" name=\"test_fail\" "
+        "file=\"tests/test_slots_user.py\"><failure message=\"boom\">boom</failure></testcase></testsuite>')\n"
+        "    raise SystemExit(1)\n"
+        "os.execv(sys.executable, [sys.executable, *args])\n",
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o755)
+    cut = Cut(
+        work=work, dry_run=True, machinery_remote="", product_remote="", machinery_repo=REPO,
+        product_repo="example/product", host_python=Path(sys.executable), runtime_python=Path(sys.executable),
+        primary=tmp_path, alert=False, x_agent="agy/test",
+    )
+    cut.baseline = "0.1.21"
+    cut.version = "0.1.22"
+    cut.slot_wait_timeout_s = 5.0
+    cut.product_test_exec_timeout_s = 10.0
+    cut.slot_wait_max_attempts = 1
+    monkeypatch.setattr(Cut, "_consumer_interpreter", lambda _cut, _python, _product, **_kwargs: fake_python)
+
+    ro_parent.chmod(0o555)
+    try:
+        with pytest.raises(CutError, match=r"1 product test node\(s\).*test_fail") as fail_exc:
+            cut.affected_product_tests(fake_python, product, work / "candidate.whl")
+        assert not isinstance(fail_exc.value, CutDeferredError)
+        assert probe_fd_file.read_text(encoding="utf-8") == "CLOSED"
+    finally:
+        ro_parent.chmod(0o755)
+
+    # 3. Outer TimeoutExpired with missing supervisor state and NO launcher wait evidence fails as CutError, not deferred.
+    sandbox = tmp_path / "fake-bin/bwrap"
+    real_run = Cut.run
+
+    def silent_outer_timeout(self_cut: Cut, argv, **kwargs):
+        command = [str(part) for part in argv]
+        if str(sandbox) not in command:
+            return real_run(self_cut, argv, **kwargs)
+        raise subprocess.TimeoutExpired(cmd=command, timeout=float(kwargs["timeout"]), output="", stderr="bwrap hung")
+
+    monkeypatch.setattr(Cut, "run", silent_outer_timeout)
+    with pytest.raises(CutError, match="execution timeout") as timeout_exc:
+        cut.affected_product_tests(Path(sys.executable), product, work / "candidate.whl")
+    assert not isinstance(timeout_exc.value, CutDeferredError)
+
+
+def test_real_bwrap_hides_outer_supervisor_pid_and_reports_failing_junit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (F1 security): real bubblewrap exposing outer supervisor PIDs via procfs."""
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        pytest.skip("bubblewrap is not installed")
+    probe = subprocess.run(
+        [bwrap, "--unshare-pid", "--proc", "/proc", "--ro-bind", "/", "/", "--", "/bin/true"],
+        capture_output=True, text=True, check=False, timeout=15,
+    )
+    if probe.returncode != 0:
+        pytest.skip(f"bubblewrap namespace unavailable in this environment: {probe.stderr.strip()}")
+
+    cut, work, product = _make_affected_test_fixture(tmp_path, monkeypatch)
+    outer_pid = os.getpid()
+    junit = work / "product-affected.xml"
+    child_script = (
+        "import os, pathlib, sys; "
+        f"assert not pathlib.Path('/proc/{outer_pid}').exists(), 'outer host PID visible in sandbox /proc'; "
+        "pids = [int(p.name) for p in pathlib.Path('/proc').iterdir() if p.name.isdigit()]; "
+        "assert os.getpid() in pids and len(pids) <= 4, f'unexpected host PIDs in /proc: {pids}'; "
+        f"pathlib.Path({str(junit)!r}).write_text("
+        "'<testsuite><testcase classname=\"tests.test_slots_user\" name=\"test_fail\" "
+        "file=\"tests/test_slots_user.py\"><failure message=\"boom\">boom</failure></testcase></testsuite>'); "
+        "raise SystemExit(1)"
+    )
+    result = cut._sandboxed(
+        [sys.executable, "-c", child_script],
+        cwd=product,
+        env=cut.scratch_env(LU_TEST_SLOTS="off"),
+        timeout=30,
+        slots=(1, Path(sys.executable)),
+    )
+    assert result.returncode == 1
+    assert "test_fail" in junit.read_text(encoding="utf-8")
+
+
+def test_slot_wait_exhaustion_reports_deferred_holders_preserves_queue_output_and_applies_bounded_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: slot exhaustion omitting deferred status, blocking holder report, queue output, or bounded backoff."""
+    cut, work, product = _make_affected_test_fixture(tmp_path, monkeypatch)
+    sandbox = _write_passthrough_bwrap(tmp_path, monkeypatch)
+    monkeypatch.setattr(Cut, "_consumer_interpreter", lambda _cut, _python, _product, **_kwargs: Path(sys.executable))
+
+    busy_status = {
+        "schema": test_slots.STATUS_SCHEMA,
+        "enabled": True,
+        "pool_size": 2,
+        "wait_timeout_s": 300.0,
+        "pool_exists": True,
+        "slots_in_use": 2,
+        "slots_draining": 0,
+        "slots_free": 0,
+        "queue_depth": 1,
+        "longest_wait_s": 300.0,
+        "holders": [
+            {
+                "task_id": "worker-long-suite",
+                "kind": "pytest",
+                "pid": 42424,
+                "requested": 2,
+                "slots": 2,
+                "held_s": 1980.0,
+                "waited_s": 0.0,
+            }
+        ],
+        "queue": [],
+        "error": None,
+    }
+    monkeypatch.setattr(test_slots, "status", lambda **_kwargs: busy_status)
+    sleeps: list[float] = []
+    monkeypatch.setattr(cut, "_sleep", lambda seconds: sleeps.append(seconds))
+
+    attempts_seen: list[dict[str, str]] = []
+    real_run = Cut.run
+
+    def refused_run(self_cut: Cut, argv, **kwargs):
+        command = [str(part) for part in argv]
+        if str(sandbox) not in command:
+            return real_run(self_cut, argv, **kwargs)
+        attempts_seen.append(dict(kwargs.get("env") or {}))
+        stderr = (
+            f"TEST SLOTS: waiting for 2 of 2 slot(s); queue position 1/1; waited 300.0s (limit 300s) [try {len(attempts_seen)}]\n"
+            "TEST SLOTS: the command did not run (test_slots_wait_timeout: waited 300.0s)\n"
+            '{"test_slots": {"outcome": "refused", "reason": "wait_timeout"}}\n'
+        )
+        self_cut._append_cut_log(stderr)
+        return subprocess.CompletedProcess(command, test_slots.EXIT_REFUSED, "", stderr)
+
+    monkeypatch.setattr(Cut, "run", refused_run)
+    cut.slot_wait_timeout_s = 300.0
+    cut.slot_wait_max_attempts = 3
+    cut.slot_wait_backoff_base_s = 15.0
+    cut.slot_wait_backoff_cap_s = 25.0
+
+    with pytest.raises(CutDeferredError) as exc_info:
+        cut.affected_product_tests(Path(sys.executable), product, work / "candidate.whl")
+
+    deferred = exc_info.value.deferred
+    assert deferred.outcome == "deferred"
+    assert deferred.reason == "wait_timeout"
+    assert deferred.attempts == 3
+    assert deferred.slot_wait_timeout_s == 300.0
+    assert deferred.slots_in_use == 2
+    assert deferred.pool_size == 2
+    assert deferred.holders == (
+        SlotHolderInfo(task_id="worker-long-suite", kind="pytest", slots=2, held_s=1980.0, pid=42424),
+    )
+    assert "worker-long-suite" in str(exc_info.value)
+    assert "TEST SLOTS: waiting for 2 of 2 slot(s)" in deferred.queue_output
+    assert "[try 3]" in deferred.queue_output
+    assert cut.deferred_result == deferred
+    # Exponential backoff bounded by cap: attempt 1 -> 15s, attempt 2 -> min(25, 30) = 25s, attempt 3 -> stop.
+    assert sleeps == [15.0, 25.0]
+    assert len(attempts_seen) == 3
+    assert all(env[test_slots.WAIT_ENV] == "300" for env in attempts_seen)
+    log = (work / "cut.log").read_text(encoding="utf-8")
+    assert "release-cut slot-wait retry:" in log
+    assert "release-cut slot-deferred:" in log
+    assert "worker-long-suite" in log
+
+    # Recovery on attempt 2 succeeds after one backoff sleep.
+    sleeps.clear()
+    call_count = 0
+
+    def succeed_on_second(self_cut: Cut, argv, **kwargs):
+        nonlocal call_count
+        command = [str(part) for part in argv]
+        if str(sandbox) not in command:
+            return real_run(self_cut, argv, **kwargs)
+        call_count += 1
+        if call_count == 1:
+            return subprocess.CompletedProcess(
+                command, test_slots.EXIT_REFUSED, "",
+                'TEST SLOTS: waiting\n{"test_slots": {"outcome": "refused", "reason": "wait_timeout"}}\n',
+            )
+        (work / "product-affected.xml").write_text(
+            '<testsuite><testcase classname="t" name="test_ok" file="tests/test_slots_user.py"/></testsuite>',
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(Cut, "run", succeed_on_second)
+    assert cut.affected_product_tests(Path(sys.executable), product, work / "candidate.whl").endswith("passed with the candidate")
+    assert sleeps == [15.0]
+
+    # Permanent pool/config or unreadable exit-75 refusals fail immediately with CutError (not CutDeferredError) and zero retries (F4).
+    for stderr_payload, expected_label in (
+        ('{"test_slots": {"outcome": "refused", "reason": "pool_unavailable"}}\n', "pool_unavailable"),
+        ('{"test_slots": {"outcome": "refused", "reason": "invalid_configuration"}}\n', "invalid_configuration"),
+        ("TEST SLOTS: unexpected stderr without json\n", "unreadable_refusal"),
+    ):
+        sleeps.clear()
+        calls = 0
+
+        def non_retryable(self_cut: Cut, argv, _payload=stderr_payload, **kwargs):
+            nonlocal calls
+            command = [str(part) for part in argv]
+            if str(sandbox) not in command:
+                return real_run(self_cut, argv, **kwargs)
+            calls += 1
+            return subprocess.CompletedProcess(command, test_slots.EXIT_REFUSED, "", _payload)
+
+        monkeypatch.setattr(Cut, "run", non_retryable)
+        with pytest.raises(CutError, match=expected_label) as cfg_exc:
+            cut.affected_product_tests(Path(sys.executable), product, work / "candidate.whl")
+        assert not isinstance(cfg_exc.value, CutDeferredError)
+        assert calls == 1
+        assert sleeps == []
+
+
+def test_finish_cut_exits_tempfail_and_reports_deferred_holders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: _finish_cut flattening slot deferral into generic exit 1 failure without holder details."""
+    work = tmp_path / "work"
+    work.mkdir()
+    cut = Cut(
+        work=work, dry_run=False, machinery_remote="", product_remote="", machinery_repo=REPO,
+        product_repo="example/product", host_python=Path(sys.executable), primary=tmp_path,
+        alert=True, x_agent="agy/test",
+    )
+    cut.head = HEAD
+    cut.step = "product tests the release changes"
+    deferred = SlotDeferredResult(
+        reason="wait_timeout",
+        step=cut.step,
+        attempts=3,
+        slot_wait_timeout_s=300.0,
+        total_waited_s=945.0,
+        holders=(SlotHolderInfo(task_id="worker-0138", kind="pytest", slots=2, held_s=1980.0, pid=9001),),
+        queue_depth=1,
+        slots_in_use=2,
+        pool_size=2,
+        queue_output="TEST SLOTS: waiting for 2 of 2 slot(s)",
+    )
+    alerts: list[tuple[str, str]] = []
+    monkeypatch.setattr(cut, "alert_cto", lambda body, key: alerts.append((body, key)))
+    monkeypatch.setattr(
+        release_cut, "execute",
+        lambda _cut: (_ for _ in ()).throw(CutDeferredError("slot wait exhausted", deferred=deferred)),
+    )
+
+    rc = release_cut._finish_cut(cut, "cut", None)
+    assert rc == test_slots.EXIT_REFUSED
+    assert len(alerts) == 1
+    body, key = alerts[0]
+    assert "release-cut DEFERRED" in body
+    assert "worker-0138" in body
+    assert "deferred" in key
+
+
+def test_execute_releases_lock_after_adopt_dispatch_without_blocking_or_premature_post_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: lock starvation and premature version bump before adoption merges."""
+    import fcntl
+
+    bare, head = _seed_stray_machinery_repo(tmp_path)
+    host_dir = tmp_path / "host"
+    host_dir.mkdir()
+    primary = _host(monkeypatch, host_dir, Path(sys.executable))
+    monkeypatch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", raising=False)
+    work = tmp_path / "work"
+    cut, _ = _wire_execute_cut(monkeypatch, tmp_path, work, bare, [head])
+    cut.adopt_pr = 14088
+    cut.adopt_head = HEAD
+    cut.review_outcomes["adopt"] = release_cut.ReleasePrReviewOutcome(
+        repository=cut.product_repo, fleet_repo="public", pr=14088, kind="adopt",
+        branch="release/lu-machinery-0.1.22", head=HEAD, base="main", tier="high", risk="high",
+        review_profile="infra", decision_owner="claude-cto", custody_status="recorded",
+        review_status="dispatched", task_id="relrev-public-pr14088-deadbeef", run_nonce="nonce-1",
+        reviewer_agent="codex", reviewer_model="gpt-6.2-sol", reviewer_family="openai",
+    )
+    alerts: list[tuple[str, str]] = []
+    monkeypatch.setattr(cut, "alert_cto", lambda body, key: alerts.append((body, key)))
+    monkeypatch.setattr(
+        cut, "complete_adoption_review",
+        lambda *_a, **_k: pytest.fail("Cut.execute must not block on complete_adoption_review()"),
+    )
+    monkeypatch.setattr(
+        cut, "post_release",
+        lambda *_a, **_k: pytest.fail("Cut.execute must not open post-release PR before adoption merges"),
+    )
+    monkeypatch.setattr(release_cut, "_run", lambda _args: release_cut.execute(cut))
+
+    assert release_cut.main(["cut", "--no-alert", "--work", str(work), "--x-agent", "claude/claude-opus-5-5"]) == 0
+    assert alerts == []
+
+    # release-cut.lock must be released immediately on exit so release_advance is never starved.
+    common_dir = Path(_git(primary, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    lock_path = common_dir / "release-cut.lock"
+    assert lock_path.exists()
+    with lock_path.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(handle, fcntl.LOCK_UN)
+
+    # If adoption review dispatch itself fails after promotion, execute alerts once, exits 1, and still never calls post_release.
+    work2 = tmp_path / "work-dispatch-fail"
+    cut2, _ = _wire_execute_cut(monkeypatch, tmp_path, work2, bare, [head])
+    cut2.adopt_pr = 14089
+    cut2.review_outcomes["adopt"] = "FAILED: RELEASE_REVIEW_RESOLVER_REFUSED: no eligible seat"
+    fail_alerts: list[tuple[str, str]] = []
+    monkeypatch.setattr(cut2, "alert_cto", lambda body, key: fail_alerts.append((body, key)))
+    monkeypatch.setattr(
+        cut2, "post_release",
+        lambda *_a, **_k: pytest.fail("Cut.execute must not open post-release PR on adopt dispatch failure"),
+    )
+    assert release_cut.execute(cut2) == 1
+    assert len(fail_alerts) == 1
+    assert "adoption review dispatch" in fail_alerts[0][0]
+
+
+def test_open_post_release_preserves_product_consumer_pin_update_and_rejects_invalid_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: silent loss of product-consumer.pin update or premature post-release before adoption merges."""
+    pin_name = ".github/workflows/product-consumer.pin"
+    initial_pin = (
+        "# General header describing CI Gate consumer checks.\n"
+        "#\n"
+        "# Pinned 2026-12-15 by release cut v0.1.137 (verified product base for learn-ukrainian/learn-ukrainian.github.io#14077).\n"
+        f"commit {'a' * 40}\n"
+        "test tests/api/test_installed_monitor_drill_routes.py\n"
+    )
+    verified_commit = "b" * 40
+    wheel_sha = "1" * 64
+    sdist_sha = "2" * 64
+    sums_sha = "3" * 64
+    machinery_repo = "agentic-machinery/machinery"
+    product_repo = "learn-ukrainian/learn-ukrainian.github.io"
+    wheel_url = f"https://github.com/{machinery_repo}/releases/download/v0.1.138/lu_machinery-0.1.138-py3-none-any.whl"
+    valid_lock = (
+        'version = 1\n\n[[package]]\nname = "lu-machinery"\nversion = "0.1.138"\n'
+        f'source = {{ url = "{wheel_url}" }}\n'
+        f'wheels = [\n    {{ url = "{wheel_url}", hash = "sha256:{wheel_sha}" }},\n]\n'
+    )
+
+    seed = tmp_path / "machinery-seed"
+    _init_repo(seed)
+    (seed / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## [Unreleased]\n\n"
+        "[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.137...HEAD\n",
+        encoding="utf-8",
+    )
+    (seed / "pyproject.toml").write_text('[project]\nname = "lu-machinery"\nversion = "0.1.138"\n', encoding="utf-8")
+    (seed / "package.json").write_text(
+        json.dumps({"name": "lu-machinery-acp", "version": "0.1.138"}, indent=2) + "\n", encoding="utf-8",
+    )
+    (seed / "package-lock.json").write_text(
+        json.dumps({"name": "lu-machinery-acp", "version": "0.1.138", "packages": {"": {"version": "0.1.138"}}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (seed / pin_name).parent.mkdir(parents=True)
+    (seed / pin_name).write_text(initial_pin, encoding="utf-8")
+    _git(seed, "add", ".")
+    _git(seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "v0.1.137 base")
+    _git(seed, "tag", "v0.1.137")
+    (seed / "README.md").write_text("release change\n", encoding="utf-8")
+    _git(seed, "add", "README.md")
+    _git(seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "fix(release): decouple post-release (#2915)")
+    tag_commit = _git(seed, "rev-parse", "HEAD")
+    _git(seed, "tag", "-a", "-m", "v0.1.138", "v0.1.138", tag_commit)
+
+    bare = tmp_path / "machinery.git"
+    subprocess.run(["git", "clone", "--quiet", "--bare", str(seed), str(bare)], check=True)
+
+    release_payload = {
+        "tagName": "v0.1.138",
+        "isPrerelease": False,
+        "isDraft": False,
+        "body": (
+            f"## Build\n\n- Commit: `{tag_commit}`\n\n## Identity\n\n```text\n"
+            f"{wheel_sha}  lu_machinery-0.1.138-py3-none-any.whl\n"
+            f"{sdist_sha}  lu_machinery-0.1.138.tar.gz\n```\n"
+        ),
+        "assets": [
+            {"name": "lu_machinery-0.1.138-py3-none-any.whl", "digest": f"sha256:{wheel_sha}", "state": "uploaded"},
+            {"name": "lu_machinery-0.1.138.tar.gz", "digest": f"sha256:{sdist_sha}", "state": "uploaded"},
+            {"name": "SHA256SUMS", "digest": f"sha256:{sums_sha}", "state": "uploaded"},
+        ],
+    }
+
+    def _wire_standalone(
+        work_dir: Path,
+        remote: Path,
+        *,
+        adopt_state: str = "MERGED",
+        merge_sha: str | None = verified_commit,
+        lock_text: str = valid_lock,
+        adopt_pr: int | None = 14088,
+        product_commit: str | None = verified_commit,
+    ) -> Cut:
+        (work_dir / "home").mkdir(parents=True)
+        (work_dir / "tmp").mkdir(parents=True)
+        cut = Cut(
+            work=work_dir, dry_run=False, machinery_remote=str(remote), product_remote="",
+            machinery_repo=machinery_repo, product_repo=product_repo,
+            host_python=Path(sys.executable), primary=tmp_path, alert=False,
+            x_agent="claude/claude-opus-5-5", adopt_pr=adopt_pr, product_commit=product_commit,
+            git_identity=("-c", "user.name=Release Cut", "-c", "user.email=release-cut@example.invalid"),
+        )
+        real_run = cut.run
+
+        def _fake_run(argv, **kw):
+            cmd = [str(part) for part in argv]
+            if cmd[:3] == ["gh", "release", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(release_payload), "")
+            if cmd[:3] == ["gh", "pr", "list"]:
+                rows = [{
+                    "number": 14088,
+                    "title": "chore(deps): adopt lu-machinery 0.1.138",
+                    "state": adopt_state,
+                    "isDraft": False,
+                    "headRefName": "release/lu-machinery-0.1.138",
+                    "headRefOid": "d" * 40,
+                    "baseRefName": "main",
+                    "isCrossRepository": False,
+                    "mergeCommit": {"oid": merge_sha} if merge_sha is not None else None,
+                }]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
+            if cmd[:2] == ["gh", "api"] and "contents/uv.lock" in " ".join(cmd):
+                return subprocess.CompletedProcess(cmd, 0, lock_text, "")
+            if "push" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return real_run(argv, **kw)
+
+        cut.run = _fake_run
+        cut.release_duplicate_conflicts = lambda *_a: []
+        cut.publisher = lambda *_a: f"https://github.com/{machinery_repo}/pull/2999\n"
+        cut.last_full_release = lambda _clone, tag: tag
+        monkeypatch.setattr(cut, "_dispatch_cut_pr_review", lambda **_k: None)
+        return cut
+
+    # 1. Manual post-release BEFORE adoption merges is refused fail-closed (even without --product-commit).
+    cut_open = _wire_standalone(
+        tmp_path / "work-open-adopt", bare, adopt_state="OPEN", merge_sha=None, adopt_pr=None, product_commit=None,
+    )
+    with pytest.raises(CutError, match="must be MERGED before opening the post-release PR"):
+        release_cut.open_post_release(cut_open)
+
+    # 2. Mismatched --product-commit or mismatched uv.lock wheel hash is refused fail-closed.
+    cut_wrong_sha = _wire_standalone(tmp_path / "work-wrong-sha", bare, product_commit="e" * 40)
+    with pytest.raises(CutError, match="does not match merged adoption PR"):
+        release_cut.open_post_release(cut_wrong_sha)
+
+    cut_bad_lock = _wire_standalone(
+        tmp_path / "work-bad-lock", bare, lock_text=valid_lock.replace(wheel_sha, "0" * 64),
+    )
+    with pytest.raises(CutError, match="wheel hash"):
+        release_cut.open_post_release(cut_bad_lock)
+
+    # 3. Standalone open_post_release (both with flags and manual recovery without flags) verifies merged adoption
+    #    and updates product-consumer.pin with merged-adoption provenance.
+    monkeypatch.setattr(release_cut, "utc_date", lambda: "2026-12-18")
+    expected_pin = release_cut.update_product_consumer_pin(
+        initial_pin,
+        product_commit=verified_commit,
+        date="2026-12-18",
+        version="0.1.138",
+        product_repo=product_repo,
+        adopt_pr=14088,
+        commit_kind="merged_adoption",
+    )
+    assert "verified merged adoption commit" in expected_pin and "uv.lock verified" in expected_pin
+    for case_name, passed_commit, passed_pr in (
+        ("work-pin", verified_commit, 14088),
+        ("work-manual-recover", None, None),
+    ):
+        work_dir = tmp_path / case_name
+        cut = _wire_standalone(work_dir, bare, product_commit=passed_commit, adopt_pr=passed_pr)
+        assert release_cut.open_post_release(cut) == 0
+        assert cut.head == tag_commit
+        assert cut.adopt_pr == 14088
+        assert (work_dir / "machinery" / pin_name).read_text(encoding="utf-8") == expected_pin
+        changed_files = _git(work_dir / "machinery", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()
+        assert pin_name in changed_files
+        body_text = (work_dir / "post-release-body.md").read_text(encoding="utf-8")
+        assert verified_commit in body_text and f"{product_repo}#14088" in body_text
+        assert "merged adoption commit whose `uv.lock` was verified" in body_text
+
+    # 4. If machinery main updated the pin AFTER the release tag was cut, open_post_release retains the concurrent pin.
+    concurrent_pin = initial_pin.replace("a" * 40, "c" * 40).replace("2026-12-15", "2026-12-18")
+    (seed / pin_name).write_text(concurrent_pin, encoding="utf-8")
+    _git(seed, "add", pin_name)
+    _git(seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "chore: concurrent reviewed pin")
+    bare2 = tmp_path / "machinery2.git"
+    subprocess.run(["git", "clone", "--quiet", "--bare", str(seed), str(bare2)], check=True)
+    work2 = tmp_path / "work-concurrent"
+    cut2 = _wire_standalone(work2, bare2)
+    capsys.readouterr()
+    assert release_cut.open_post_release(cut2) == 0
+    assert (work2 / "machinery" / pin_name).read_text(encoding="utf-8") == concurrent_pin
+    assert "retaining the reviewed pin" in capsys.readouterr().out
+
+    # 5. CLI rejects malformed --product-commit or non-positive --adopt-pr with exit 2.
+    with pytest.raises(SystemExit) as bad_sha:
+        release_cut.main(["post-release", "--x-agent", "claude/claude-opus-5-5", "--product-commit", "not-a-sha"])
+    assert bad_sha.value.code == 2
+    with pytest.raises(SystemExit) as bad_pr:
+        release_cut.main(["post-release", "--x-agent", "claude/claude-opus-5-5", "--adopt-pr", "0"])
+    assert bad_pr.value.code == 2
+
+
+def test_yanked_withdrawal_rollback_works_on_pre_promotion_and_post_publish_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: decoupled post-release breaking yanked/withdrawal rollback after pre-promotion or post-publish failure."""
+    bare, head = _seed_stray_machinery_repo(tmp_path)
+    for label, remote_adopt_prs, fail_at in (
+        ("post-publish-before-adopt", [], "open_adopt_pr"),
+        ("pre-promotion-with-draft-adopt", [14088], "promote"),
+    ):
+        work = tmp_path / label
+        cut, _ = _wire_execute_cut(monkeypatch, tmp_path, work, bare, [head])
+
+        def _publish(_files, body, _cut=cut):
+            _cut.tag_pushed = True
+            _cut.notes = body
+
+        monkeypatch.setattr(cut, "publish", _publish)
+        if fail_at == "open_adopt_pr":
+            monkeypatch.setattr(
+                cut, "open_adopt_pr",
+                lambda *_a, **_k: (_ for _ in ()).throw(CutError("adopt lock mismatch")),
+            )
+        else:
+            monkeypatch.setattr(
+                cut, "promote",
+                lambda *_a, **_k: (_ for _ in ()).throw(CutError("release promote failed")),
+            )
+        monkeypatch.setattr(cut, "remote_state", lambda _prs=remote_adopt_prs: (True, "prerelease", _prs))
+        pub_calls: list[tuple[str, tuple[str, ...], str]] = []
+
+        def _publisher(verb, *args, _calls=pub_calls):
+            content = next(
+                (Path(args[args.index(flag) + 1]).read_text(encoding="utf-8")
+                 for flag in ("--body-file", "--notes-file") if flag in args),
+                "",
+            )
+            _calls.append((verb, args, content))
+            return "https://github.com/learn-ukrainian/machinery/pull/901\n"
+
+        cut.publisher = _publisher
+        with pytest.raises(CutError):
+            release_cut.execute(cut)
+        summary = cut.clean_up(fail_at)
+        assert "mark the pre-release withdrawn: done" in summary
+        assert "post-release PR (yanked): done" in summary
+        if remote_adopt_prs:
+            assert "close adopt PR #14088: done" in summary
+        verbs = [verb for verb, _, _ in pub_calls]
+        assert "release-edit" in verbs and "pr-create" in verbs
+        assert any("**Withdrawn:**" in body for verb, _, body in pub_calls if verb == "release-edit")
+        changelog = (work / "machinery/CHANGELOG.md").read_text(encoding="utf-8")
+        unreleased_must_be_empty(changelog)
+        assert "[YANKED]" in changelog
+
+    # Already-promoted release ("released") is never withdrawn by clean_up.
+    work_promoted = tmp_path / "promoted"
+    cut_promoted, _ = _wire_execute_cut(monkeypatch, tmp_path, work_promoted, bare, [head])
+    cut_promoted.version = "0.1.22"
+    cut_promoted.tag_pushed = True
+    monkeypatch.setattr(cut_promoted, "remote_state", lambda: (True, "released", [14088]))
+    msg = cut_promoted.clean_up("mark adopt PR ready")
+    assert "nothing withdrawn" in msg
+
+
+def test_complete_adoption_review_anchors_record_cf_verdict_to_git_checkout_when_primary_is_non_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: non-repo primary directory breaking record_cf_verdict invocation in complete_adoption_review."""
+    from tests.review import record_support as support
+
+    non_repo_primary = tmp_path / "state-dir"
+    non_repo_primary.mkdir()
+    git_checkout = tmp_path / "product-checkout"
+    _init_repo(git_checkout)
+    tasks = tmp_path / "tasks"
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+
+    cut = Cut(
+        tmp_path, False, "", "", REPO, support.REPOSITORY, Path(sys.executable),
+        non_repo_primary, False, "",
+    )
+    _approved_adoption(cut)
+    review = replace(
+        cut.review_outcomes["adopt"],
+        review_status="already_completed",
+        task_id="review-cwd-test",
+        run_nonce="nonce-cwd",
+    )
+    support.write_task(
+        tasks, task_id="review-cwd-test", schema_version=2, pr=42, pinned_head=HEAD,
+        review_branch=review.branch, mode="read-only", review_mode="cross_family",
+        review_profile="infra", require_review_verdict=True, run_nonce="nonce-cwd",
+        result_sha256=hashlib.sha256(support.APPROVAL_REPLY.encode()).hexdigest(),
+    )
+    monkeypatch.setattr(
+        release_cut, "_resolve_release_review_repo",
+        lambda _repo: ("public", support.REPOSITORY, git_checkout),
+    )
+    observed_cwds: list[Path | None] = []
+
+    def fake_run(argv, **kwargs):
+        observed_cwds.append(kwargs.get("cwd"))
+        receipt = {
+            "task": review.task_id, "pr": 42, "head": HEAD, "verdict": "APPROVED",
+            "review_mode": "cross_family", "comment": "posted", "status": "posted",
+            "publication_marker": "stored",
+        }
+        return subprocess.CompletedProcess(list(map(str, argv)), 0, json.dumps(receipt), "")
+
+    cut.run = fake_run
+    recorded = cut.complete_adoption_review(review)
+    assert recorded.verdict == "APPROVED"
+    assert observed_cwds == [git_checkout]

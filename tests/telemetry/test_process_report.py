@@ -830,7 +830,7 @@ def test_coordinator_shifts_utc_boundaries_duplicate_receipts_and_receipt_states
         expected_streams=expected,
     )
     assert first == replay  # replay-safe determinism
-    assert first["delivery_idempotency_key"] == "coordinator-shift-report:2026-12-17"
+    assert first["delivery_idempotency_key"] == "coordinator-shift-report-2026-12-17"
 
     denom = first["denominator"]
     assert denom["recorded_shifts"] == 4
@@ -1040,3 +1040,81 @@ def test_coordinator_shifts_compare_output_vs_cost_across_families_and_label_una
     ]) == 2
     capsys.readouterr()
 
+
+def test_coordinator_shift_delivery_idempotency_key_avoids_opsec_host_port_match(
+    batch_state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: coordinator_shifts.delivery_idempotency_key uses a `<label>:<digits>` shape that triggers
+    the OPSEC scanner's `host-port` finding in public process-report responses."""
+    from contextlib import asynccontextmanager
+    from datetime import date
+
+    from lu_machinery.api.main import create_app
+    from lu_machinery.api.monitor_context import fixture_context
+    from lu_machinery.api.opsec_scan import scan_body, scan_text
+    from lu_machinery.api.product_contribution import ProductContribution
+    from lu_machinery.telemetry import coordinator_shift_report as csr
+    from tests.api.test_telemetry_query_api import _confirm_fixture_repos
+
+    day = date(2026, 12, 18)
+    key = csr.delivery_idempotency_key(day)
+    assert key == "coordinator-shift-report-2026-12-18"
+    assert scan_text(
+        key,
+        operation="GET /api/telemetry/v1/process-report",
+        field_path="body.result.coordinator_shifts.delivery_idempotency_key",
+    ) == []
+
+    withheld_stub = csr.withheld("trusted_scope_only", report_day=day)
+    assert withheld_stub["delivery_idempotency_key"] == key
+    assert scan_body(withheld_stub, operation="GET /api/telemetry/v1/process-report") == []
+
+    unavailable = csr.build_coordinator_shifts(
+        tmp_path / "missing-batch-state",
+        until=datetime(2026, 12, 19, 6, 0, tzinfo=UTC),
+        report_day=day,
+        expected_streams=[csr.ExpectedStream("epic:9999", "Synthetic stream")],
+    )
+    assert unavailable["delivery_idempotency_key"] == key
+    assert scan_body(unavailable, operation="GET /api/telemetry/v1/process-report") == []
+
+    tasks = batch_state / "tasks"
+    _write_task_json(
+        tasks / "turn-opsec-check.json",
+        _shift_record(
+            "turn-opsec-check", "a" * 32, stream="epic:9999", agent="codex", model="gpt-6.2-sol",
+            started_at="2026-12-18T08:00:00+00:00", finished_at="2026-12-18T09:00:00+00:00",
+            usage={"input_tokens": 1000, "cached_input_tokens": 200, "output_tokens": 50},
+        ),
+    )
+    populated = csr.build_coordinator_shifts(
+        batch_state,
+        until=datetime(2026, 12, 19, 6, 0, tzinfo=UTC),
+        report_day=day,
+        expected_streams=[csr.ExpectedStream("epic:9999", "Synthetic stream")],
+    )
+    assert populated["delivery_idempotency_key"] == key
+    assert scan_body(populated, operation="GET /api/telemetry/v1/process-report") == []
+    assert scan_text(
+        "\n".join(csr.render_coordinator_shifts(populated)),
+        operation="GET /api/telemetry/v1/process-report",
+    ) == []
+
+    public_doc = _report(batch_state, query.PUBLIC_CALLER, coordinator_day="2026-12-18")
+    assert public_doc["result"]["coordinator_shifts"]["delivery_idempotency_key"] == key
+    assert scan_body(public_doc, operation="GET /api/telemetry/v1/process-report") == []
+
+    @asynccontextmanager
+    async def no_lifespan(_app: Any) -> Any:
+        yield
+
+    context = fixture_context(tmp_path / "route-opsec")
+    fixtures.build(context.roots.batch_state_dir.parent, NOW)
+    _confirm_fixture_repos(context, monkeypatch)
+    app = create_app(context, lifespan=no_lifespan, product=ProductContribution())
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("203.0.113.9", 50000)) as client:
+        response = client.get("/api/telemetry/v1/process-report")
+    assert response.status_code == 200
+    route_body = response.json()
+    assert route_body["result"]["coordinator_shifts"]["delivery_idempotency_key"] == "coordinator-shift-report-2026-11-28"
+    assert scan_body(route_body, operation="GET /api/telemetry/v1/process-report") == []

@@ -13,7 +13,40 @@ Code: `lu_machinery/common/test_slots.py`. Status: `.venv/bin/python -m lu_machi
 - A run asks for its process count: its xdist worker count, or 1 for a serial run. The pool size caps
   the request, so every request can be met and none deadlocks.
 - Only the head of the queue takes slots. A large request is never starved by smaller ones behind it.
-  This is strict FIFO, so a free slot can stay idle while the head waits for enough.
+  Queue order is priority-tiered FIFO: trusted `release` runs wait ahead of `normal` runs without
+  preempting active holders, equal-priority waiters remain strictly FCFS, and a small `normal` request
+  cannot jump ahead of a larger waiting `release` request, so a free slot can stay idle while the head
+  waits for enough.
+- **Release-cut priority (#2915):** Trusted host release runs on a managed host (with a verified
+  host context) may request `priority="release"` via
+  `test_slots run --priority release` or `LU_TEST_SLOTS_PRIORITY=release` (stripped before execing the
+  wrapped command). Priority authorization fails closed: unmanaged hosts (where unscoped fallback
+  workers are allowed), dispatched workers (`LEARN_UKRAINIAN_DISPATCH_TASK_ID`), sandboxed
+  user-namespace runs, dispatched worker cgroups (`lu-dispatch.slice`, `lu-worker-*`, `lu-hand-*`),
+  and `review` holds are refused with `test_slots_priority_refused` (exit 75). Release queue tickets
+  and release-holder attestations live exclusively in `queue-release` (projected read-only into
+  sandboxes and isolated test runs, with `LU_TEST_SLOTS_PRIORITY` stripped by both `write_boundary`
+  and `agy_sandbox`). `test_slots._scan(pool / "queue", ...)` scans both `queue` and `queue-release`
+  directly so `host_admission.test_slot_transition()` observes every live release waiter without
+  relying on mutable companion files in `queue`. Dead release tickets, abandoned pending files, and
+  orphaned `.held` attestations in `queue-release` are reaped by host runs, launcher pool
+  preparation, and isolated release runs via their pre-namespace host directory descriptor.
+  Tickets in `queue` always stay `normal` regardless of JSON contents, and malformed or unverified
+  tickets in `queue-release` are downgraded fail-closed to `normal`: host callers verify the managed
+  host binding and holder PID's `/proc/<pid>` cgroup/environment directly, while private-PID-namespace
+  sandboxes (including `write_boundary`, local `agy_sandbox`, and placed AGY account launches via a
+  minimal slots-verify-only host broker) verify release tickets and holders through the host broker
+  (`test-slots-release-verify`). While a live ticket in `queue-release` awaits classification because
+  the host broker is unreachable or timed out, normal private-PID waiters defer slot acquisition rather
+  than treating an unavailable verdict as negative; an authoritative negative broker verdict downgrades
+  forged tickets to `normal` immediately. Under `NO-WORKER-SANDBOX-1115`, native workspace-write
+  workers run unsandboxed under the host UID:
+  kernel-enforced worker cgroups prevent them from forging release priority, while destructive
+  same-UID filesystem tampering shares the host pool's pre-existing cooperative same-UID trust
+  boundary with `queue`, `holders`, `pool.lock`, `slot-*.lock`, and `memory.v1` (whereas sandboxed
+  read-only and AGY workers are kernel-isolated via `--ro-bind`). `status()` and
+  `GET /api/ops/v1/test-slots` report `priority` on each holder and queue entry plus
+  `release_queue_depth` under `test-slots.status.v1`.
 - A run holds its slots for its whole session and starts no more processes than it holds.
 - Each slot is a lock file, and each waiting or holding run keeps its ticket locked (`flock`). The
   kernel drops a lock when its process exits, including on SIGKILL. A crashed run therefore frees its
@@ -210,6 +243,7 @@ through the ordinary host-wide pool. There is no write-worker boundary, pool bin
 | `LU_TEST_SLOTS_COUNT` | Half the CPU count, rounded down, at least 2 | Pool size. Every participant on the host must use the same value. |
 | `LU_TEST_SLOTS_WAIT_S` | 3600 | Longest wait before a typed refusal. |
 | `LU_TEST_SLOTS_DIR` | `<fleet scratch root>/test-slots-<uid>` | Absolute pool directory, for tests and experiments. The default root is `LU_SCRATCH_ROOT` or `/var/tmp/lu`; the pool sits in that root as `test-slots-<uid>`. |
+| `LU_TEST_SLOTS_PRIORITY` | `normal` | Queue priority tier (`normal` or `release`). `release` is reserved for un-sandboxed host release cuts outside dispatched worker cgroups and is refused (`test_slots_priority_refused`) for dispatched workers and sandboxes. |
 | `LU_TEST_THREAD_CAP` | on | `off` preserves the caller's thread environment for a run that needs threads. Slot accounting stays enabled. |
 
 ## Threads inside each worker
@@ -263,6 +297,7 @@ Every refusal is typed and the command does not run:
 - `test_slots_wait_timeout`: no slots within the wait limit.
 - `test_slots_pool_unavailable`: the pool directory is unusable.
 - `test_slots_invalid_configuration`: a setting above is malformed.
+- `test_slots_priority_refused`: an untrusted, dispatched, or sandboxed caller claimed `release` priority.
 
 The launcher exits 75 and prints a `{"test_slots": {"outcome": "refused", ...}}` line.
 

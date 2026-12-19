@@ -986,3 +986,78 @@ def test_concurrent_forbidden_reads_keep_the_http_status(make_cache):
         thread.join(timeout=3)
     assert all(not thread.is_alive() for thread in threads)
     assert errors == [403, 403]
+
+
+def test_list_open_prs_and_issue_states_short_circuit_on_rate_limit(monkeypatch):
+    """Defect class (F1): batch REST detail helpers keep calling get_json on remaining PRs or issues after GitHubRestRateLimited."""
+    get_json_calls: list[str] = []
+
+    class RecordingCache(github_rest.GitHubRestCache):
+        def get_json(self, path: str, *, timeout: float) -> github_rest.RestResult:
+            get_json_calls.append(path)
+            if path.startswith(f"repos/{REPO}/pulls?state=open"):
+                prs = [
+                    {
+                        "number": idx,
+                        "title": f"PR {idx}",
+                        "state": "open",
+                        "draft": False,
+                        "head": {"ref": f"b{idx}", "sha": SHA},
+                    }
+                    for idx in range(1, 6)
+                ]
+                return github_rest.RestResult(
+                    status=200,
+                    body=prs,
+                    etag='"list-v1"',
+                    link_next=None,
+                    not_modified=False,
+                )
+            raise github_rest.GitHubRestRateLimited(1120, "pool_exhausted")
+
+    # Force sequential execution so short-circuit behavior is deterministic at the get_json boundary.
+    monkeypatch.setattr(github_rest, "_DETAIL_WORKERS", 1)
+    cache = RecordingCache()
+    rows = github_rest.list_open_prs(REPO, limit=10, timeout=10.0, cache=cache)
+    assert len(rows) == 5
+    assert all(row["detailReadComplete"] is False for row in rows)
+    # Only the list call + PR #1's detail call should reach get_json; PRs #2..#5 must short-circuit before get_json.
+    assert get_json_calls == [
+        f"repos/{REPO}/pulls?state=open&per_page=100&sort=created&direction=desc",
+        f"repos/{REPO}/pulls/1",
+    ]
+
+    get_json_calls.clear()
+    states = github_rest.issue_states(REPO, [10, 11, 12, 13], timeout=10.0, cache=cache)
+    assert states == {}
+    # Only issue #10 should reach get_json; issues #11..#13 must short-circuit before get_json.
+    assert get_json_calls == [f"repos/{REPO}/issues/10"]
+
+
+def test_rest_cache_with_caller_budget_reuses_304_without_charging(make_cache):
+    """Defect class: GitHubRestCache charges caller budget on 304 Not Modified or drops conditional If-None-Match."""
+    path = f"repos/{REPO}/pulls/7"
+    seen: list[str | None] = []
+
+    def transport(endpoint, headers, timeout):
+        assert endpoint == path
+        inm = headers.get("If-None-Match")
+        seen.append(inm)
+        if inm == '"pr7-v1"':
+            return 304, {"etag": '"pr7-v1"'}, b""
+        return 200, {"etag": '"pr7-v1"'}, json.dumps({"number": 7, "mergeable_state": "clean"}).encode()
+
+    budget = github_client.CallerBudget(max_core_calls=1, window_seconds=3600.0, core_headroom_floor=1500, name="rest")
+    cache = make_cache(transport, clock=lambda: 1000.0, caller_budget=budget)
+    first = cache.get_json(path, timeout=5.0)
+    assert first.status == 200 and first.not_modified is False
+    assert budget.charged_count(1000.0) == 1
+
+    # Once charged == max_core_calls (1/1), another call is refused locally; with cap=2, 304 never consumes slot 2.
+    budget2 = github_client.CallerBudget(max_core_calls=2, window_seconds=3600.0, core_headroom_floor=1500, name="rest2")
+    cache2 = make_cache(transport, clock=lambda: 1000.0, caller_budget=budget2)
+    for _ in range(3):
+        res = cache2.get_json(path, timeout=5.0)
+        assert res.status == 304 and res.not_modified is True and res.body == {"number": 7, "mergeable_state": "clean"}
+    assert budget2.charged_count(1000.0) == 0
+    assert seen == [None, '"pr7-v1"', '"pr7-v1"', '"pr7-v1"']

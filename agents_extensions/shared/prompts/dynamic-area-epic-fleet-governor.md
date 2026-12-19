@@ -175,12 +175,6 @@ Use the live model catalog and rules as authority. Standing task-fit defaults:
   Hydrogen worker a complete brief with acceptance criteria.
 - Grok may own sustained daily driving where the roster permits. Advisors
   (Opus 5.5 / Sol 6.2) are summoned for short judgment, not polling.
-- GLM-5.3/z.ai is eligible for public, non-sensitive code/infra, bug/security,
-  and cross-file analysis only. It is local-invocation-only, sends prompt data
-  to China, never runs in CI or automated pipelines, never receives secrets,
-  credentials, learner data, private sources, or sensitive infrastructure, and
-  is never a Ukrainian-language authority. Count it as formal review only when
-  the live machine policy says it is eligible.
 
 ## Compose native V2 and the external fleet
 
