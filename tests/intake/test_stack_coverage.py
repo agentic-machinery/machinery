@@ -1,0 +1,101 @@
+"""Automated stack-inventory coverage guard for lu_machinery.intake (#3019 Addenda 2 & 3)."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+
+from lu_machinery.intake import stack_inventory
+
+
+def test_machinery_repo_every_derived_component_has_mapped_feed() -> None:
+    """Defect class: a new dependency, stack pin, or CI workflow scanner added to machinery lacks a mapped intake feed."""
+    checkout_root = Path(__file__).resolve().parents[2]
+    report = stack_inventory.build_coverage_report(repo_root=checkout_root)
+    assert report["schema"] == "intake-coverage.v1"
+    assert report["total"] > 0
+
+    # Verify programmatic derivation covered all key machinery manifest/workflow surfaces.
+    sources = {entry["source_file"] for entry in report["entries"]}
+    assert "lu_machinery/config/stack_pins.yaml" in sources
+    assert "pyproject.toml" in sources
+    assert "uv.lock" in sources
+    assert ".github/workflows/pins.txt" in sources
+    assert any(src.startswith(".github/workflows/") and src.endswith(".yml") for src in sources)
+
+    # Guard: every tracked component in machinery MUST have a mapped feed.
+    assert report["unmapped"] == 0, f"Unmapped machinery stack components: {report['unmapped_components']}"
+
+
+def test_coverage_guard_fails_on_newly_added_unmapped_pin_tool_or_role(tmp_path: Path) -> None:
+    """Defect class: coverage guard silently passes when an unmapped stack pin, workflow pin, pre-commit hook, or IaC role is added."""
+    repo = tmp_path / "machinery"
+    (repo / "lu_machinery" / "config").mkdir(parents=True)
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / "lu_machinery" / "config" / "stack_pins.yaml").write_text(
+        "pins:\n"
+        "  - name: agy\n    pinned: unknown\n"
+        "  - name: brand-new-unwatched-daemon\n    pinned: '1.0.0'\n",
+        encoding="utf-8",
+    )
+    (repo / ".github" / "workflows" / "pins.txt").write_text(
+        "RUFF_VERSION=0.15.21\nMYSTERYSCANNER_VERSION=9.9.9\n",
+        encoding="utf-8",
+    )
+    (repo / ".pre-commit-config.yaml").write_text(
+        "repos:\n"
+        "  - repo: https://github.com/astral-sh/ruff-pre-commit\n"
+        "    rev: v0.15.21\n"
+        "    hooks:\n"
+        "      - id: ruff\n"
+        "  - repo: local\n"
+        "    hooks:\n"
+        "      - id: custom-unmapped-hook\n",
+        encoding="utf-8",
+    )
+    infra = tmp_path / "machinery-infra"
+    (infra / "roles" / "fail2ban").mkdir(parents=True)
+    (infra / "roles" / "mystery_unmapped_role").mkdir(parents=True)
+
+    report = stack_inventory.build_coverage_report(
+        repo_root=repo,
+        sibling_repos={"machinery-infra": infra},
+    )
+    unmapped_names = {row["component"] for row in report["unmapped_components"]}
+    assert "brand-new-unwatched-daemon" in unmapped_names
+    assert "mysteryscanner" in unmapped_names
+    assert "custom-unmapped-hook" in unmapped_names
+    assert "mystery_unmapped_role" in unmapped_names
+
+    mapped_names = {row["component"] for row in report["entries"] if row["mapped"]}
+    assert {"agy", "ruff", "fail2ban"} <= mapped_names
+
+
+def test_coverage_extracts_dpkg_and_package_lock_when_enabled(tmp_path: Path) -> None:
+    """Defect class: OS dpkg packages or npm lockfile entries omitted from programmatic full-stack coverage report."""
+    repo = tmp_path / "site"
+    repo.mkdir()
+    (repo / "package-lock.json").write_text(
+        json.dumps({"packages": {"": {"version": "1.0.0"}, "node_modules/astro": {"version": "5.1.0"}}}),
+        encoding="utf-8",
+    )
+    fake_dpkg = tmp_path / "fake-dpkg-query"
+    fake_dpkg.write_text(
+        f"#!{sys.executable}\n"
+        "print('openssh\\topenssh-server\\t1:9.9p1-1ubuntu1\\t1:9.9p1-1ubuntu1')\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_dpkg, stat.S_IRWXU)
+
+    report = stack_inventory.build_coverage_report(
+        repo_root=repo,
+        include_dpkg=True,
+        dpkg_query_bin=str(fake_dpkg),
+    )
+    assert report["unmapped"] == 0
+    by_comp = {row["component"]: row for row in report["entries"]}
+    assert by_comp["astro"]["feed"] == "osv:npm"
+    assert by_comp["openssh"]["feed"] == "ubuntu-usn"

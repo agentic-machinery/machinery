@@ -1,0 +1,238 @@
+"""CLI orchestrator for unified daily intake (`run` and `coverage`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from lu_machinery.intake.advisories import collect_advisories
+from lu_machinery.intake.cli_watch import collect_cli_releases
+from lu_machinery.intake.drift import collect_drift
+from lu_machinery.intake.kubedojo import collect_kubedojo
+from lu_machinery.intake.models import COLLECTOR_NAMES, INTAKE_SCHEMA_VERSION, CollectorResult, IntakeItem
+from lu_machinery.intake.persist import (
+    CtoPublisher,
+    DirectAddFn,
+    alert_cto_if_high,
+    fetch_existing_event_keys,
+    persist_items,
+)
+from lu_machinery.intake.secnews import collect_secnews
+from lu_machinery.intake.stack_inventory import build_coverage_report
+from lu_machinery.intake.triage import LlmRunner, triage_items
+
+CollectorFn = Callable[[], CollectorResult]
+
+
+def parse_collectors_arg(raw: str | None) -> tuple[str, ...]:
+    """Parse comma-separated collector names and reject unknown names."""
+    if raw is None or not raw.strip():
+        return COLLECTOR_NAMES
+    chosen: list[str] = []
+    for part in raw.split(","):
+        name = part.strip().lower()
+        if not name:
+            continue
+        if name not in COLLECTOR_NAMES:
+            raise ValueError(f"unknown collector {name!r}; expected one of: {', '.join(COLLECTOR_NAMES)}")
+        if name not in chosen:
+            chosen.append(name)
+    if not chosen:
+        raise ValueError("at least one collector must be specified")
+    return tuple(chosen)
+
+
+def run_intake(
+    *,
+    collectors: Sequence[str] = COLLECTOR_NAMES,
+    dry_run: bool = False,
+    no_llm: bool = False,
+    baseline: bool = False,
+    qualify_helium: bool = False,
+    qualify_log_path: Path | None = None,
+    collector_overrides: Mapping[str, CollectorFn] | None = None,
+    existing_keys: set[str] | None = None,
+    llm_runner: LlmRunner | None = None,
+    news_conn: Any | None = None,
+    news_cli: str | None = None,
+    direct_add_fn: DirectAddFn | None = None,
+    cto_publisher: CtoPublisher | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Run selected collectors, triage only unseen items, persist idempotently, and alert CTO on HIGH."""
+    current_now = (now or datetime.now(UTC)).astimezone(UTC)
+    overrides = collector_overrides or {}
+
+    default_factories: dict[str, CollectorFn] = {
+        "secnews": lambda: collect_secnews(now=current_now),
+        "advisories": lambda: collect_advisories(),
+        "cli": lambda: collect_cli_releases(baseline=baseline, now=current_now),
+        "kubedojo": lambda: collect_kubedojo(now=current_now),
+        "drift": lambda: collect_drift(now=current_now),
+    }
+
+    collector_results: list[CollectorResult] = []
+    collected_by_key: dict[str, IntakeItem] = {}
+    collector_errors: list[str] = []
+
+    for name in collectors:
+        fn = overrides.get(name) or default_factories[name]
+        result = fn()
+        collector_results.append(result)
+        for err in result.errors:
+            collector_errors.append(f"{name}:{err}")
+        for item in result.items:
+            if item.event_key not in collected_by_key:
+                collected_by_key[item.event_key] = item
+
+    all_items = list(collected_by_key.values())
+    known_keys = (
+        existing_keys
+        if existing_keys is not None
+        else fetch_existing_event_keys(conn=news_conn, news_cli=news_cli)
+    )
+    unseen_items = [item for item in all_items if item.event_key not in known_keys]
+
+    verdicts, triage_stats = triage_items(
+        unseen_items,
+        no_llm=no_llm,
+        qualify_helium=qualify_helium,
+        qualify_log_path=qualify_log_path,
+        llm_runner=llm_runner,
+    )
+
+    persistence = persist_items(
+        all_items,
+        verdicts,
+        dry_run=dry_run,
+        conn=news_conn,
+        news_cli=news_cli,
+        direct_add_fn=direct_add_fn,
+    )
+
+    # Alert CTO only on newly unseen HIGH-impact items so re-runs stay quiet.
+    alert = alert_cto_if_high(
+        unseen_items,
+        verdicts,
+        dry_run=dry_run,
+        publisher=cto_publisher,
+        now=current_now,
+    )
+
+    has_error = (
+        any(r.status == "error" for r in collector_results)
+        or bool(persistence.get("errors"))
+        or (alert.get("high_count", 0) > 0 and not dry_run and not alert.get("sent", False))
+    )
+    status = "error" if has_error else ("degraded" if collector_errors else "ok")
+
+    return {
+        "schema": INTAKE_SCHEMA_VERSION,
+        "observed_at": current_now.isoformat().replace("+00:00", "Z"),
+        "status": status,
+        "dry_run": dry_run,
+        "no_llm": no_llm,
+        "baseline": baseline,
+        "qualify_helium": qualify_helium,
+        "collectors": [r.to_dict() for r in collector_results],
+        "collected_total": len(all_items),
+        "unseen_total": len(unseen_items),
+        "triage": triage_stats,
+        "verdicts": {k: v.to_dict() for k, v in verdicts.items()},
+        "persistence": persistence,
+        "cto_alert": alert,
+        "errors": collector_errors + list(persistence.get("errors") or ()),
+    }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="lu_machinery.intake",
+        description="Unified daily on-server intake job (secnews, advisories, cli, kubedojo, drift) and stack coverage guard.",
+        epilog=(
+            "Examples:\n"
+            "  .venv/bin/python -I -m lu_machinery.intake run --collectors secnews --no-llm --json\n"
+            "  .venv/bin/python -I -m lu_machinery.intake coverage --json\n\n"
+            "Outputs: JSON (with --json) or concise text summary on stdout; errors on stderr.\n"
+            "Exit codes: 0 ok/degraded, 1 hard error or unmapped coverage, 2 invalid arguments."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    subs = parser.add_subparsers(dest="command", required=True)
+
+    run_p = subs.add_parser("run", help="Run deterministic intake collectors, triage, persistence, and CTO alerting.")
+    run_p.add_argument(
+        "--collectors",
+        default=",".join(COLLECTOR_NAMES),
+        help=f"Comma-separated collectors to run (default: {','.join(COLLECTOR_NAMES)})",
+    )
+    run_p.add_argument("--dry-run", action="store_true", help="Validate and preview items without persisting or alerting")
+    run_p.add_argument("--no-llm", action="store_true", help="Use deterministic rule-based impact triage (zero LLM spend)")
+    run_p.add_argument("--baseline", action="store_true", help="Run CLI watch in baseline mode (installed->latest + 90d features)")
+    run_p.add_argument(
+        "--qualify-helium",
+        action="store_true",
+        help="Week-1 qualification: run both Gemini Helium and Haiku on unseen items and log comparison",
+    )
+    run_p.add_argument("--qualify-log", type=Path, help="JSONL file path for --qualify-helium dual-run records")
+    run_p.add_argument("--json", action="store_true", help="Emit daily-intake.v1 JSON on stdout")
+
+    cov_p = subs.add_parser("coverage", help="Emit programmatically derived stack inventory and feed coverage report.")
+    cov_p.add_argument("--repo-root", type=Path, help="Repository root to inspect (defaults to machinery checkout)")
+    cov_p.add_argument("--include-siblings", action="store_true", help="Also scan sibling fleet repos if present")
+    cov_p.add_argument("--include-dpkg", action="store_true", help="Also include installed dpkg OS packages on Linux")
+    cov_p.add_argument("--json", action="store_true", help="Emit intake-coverage.v1 JSON on stdout")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.command == "coverage":
+        report = build_coverage_report(
+            repo_root=args.repo_root,
+            include_siblings=args.include_siblings,
+            include_dpkg=args.include_dpkg,
+        )
+        if args.json:
+            print(json.dumps(report, sort_keys=True))
+        else:
+            print(
+                f"Stack coverage: {report['mapped']}/{report['total']} mapped, "
+                f"{report['unmapped']} unmapped."
+            )
+            for row in report["unmapped_components"]:
+                print(f"  UNMAPPED: {row['component']} ({row['ecosystem']}) in {row['source_file']}")
+        return 1 if report["unmapped"] > 0 else 0
+
+    try:
+        selected = parse_collectors_arg(args.collectors)
+    except ValueError as exc:
+        print(f"intake: {exc}", file=sys.stderr)
+        return 2
+
+    report = run_intake(
+        collectors=selected,
+        dry_run=args.dry_run,
+        no_llm=args.no_llm,
+        baseline=args.baseline,
+        qualify_helium=args.qualify_helium,
+        qualify_log_path=args.qualify_log,
+    )
+    if args.json:
+        print(json.dumps(report, sort_keys=True))
+    else:
+        pers = report["persistence"]
+        print(
+            f"Daily intake [{report['status']}]: collected={report['collected_total']} "
+            f"unseen={report['unseen_total']} created={pers['created']} updated={pers['updated']} "
+            f"high_alert_sent={report['cto_alert'].get('sent', False)}"
+        )
+    return 1 if report["status"] == "error" else 0
