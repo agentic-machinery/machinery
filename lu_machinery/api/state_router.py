@@ -3944,6 +3944,7 @@ async def manifest(request: Request, ctx: MonitorContext = Depends(get_ctx)):
 PACE_SCHEMA_VERSION = "state-pace.v1"
 PACE_STATUSES = ("on_pace", "runs_dry", "leaves_unused", "unknown")
 _DEFAULT_MATERIAL_LEFTOVER_PCT = 5.0
+_PACE_WORKERS_MAX_AGE_S = 60.0
 _SIGN_IN_ACCOUNT_BY_ROW: Mapping[str, str] = {
     "AGY Gemini": "AGY",
     "AGY Claude/GPT": "AGY",
@@ -3951,6 +3952,90 @@ _SIGN_IN_ACCOUNT_BY_ROW: Mapping[str, str] = {
     "AGY b Claude/GPT": "AGY b",
     "Grok+Cursor": "Grok",
 }
+
+
+def _cached_in_flight_by_pool(ctx: MonitorContext | None) -> dict[str, int] | None:
+    """Read live per-pool worker counts strictly from the cached delegate active snapshot."""
+    if ctx is None:
+        return None
+    reading = delegate_api.active_snapshot(ctx).read_stored(wake=False)
+    if reading is None:
+        return None
+    active, age = reading
+    if (
+        not isinstance(active, Mapping)
+        or age > _PACE_WORKERS_MAX_AGE_S
+        or not isinstance(active.get("live_by_server"), dict)
+    ):
+        return None
+    tasks = active.get("tasks")
+    if not isinstance(tasks, list):
+        return None
+    counts: dict[str, int] = {}
+    for task in tasks:
+        if not isinstance(task, Mapping):
+            continue
+        agent = normalize_seat(str(task.get("agent") or ""))
+        if agent and (pool := _in_flight_pool_key(agent, dict(task), None)):
+            counts[pool] = counts.get(pool, 0) + 1
+    return counts
+
+
+def _compute_pace_headroom(
+    *,
+    affordable_pp_per_h: float | None,
+    burn_pp_per_h: float | None,
+    in_flight: int | None,
+    exhausted: bool,
+    fresh: bool,
+) -> tuple[float | None, int | None]:
+    """Compute signed headroom rate (pp/h) and equivalent worker delta without fabricating numbers."""
+    if not fresh:
+        return None, None
+    headroom_pp_per_h: float | None
+    if exhausted:
+        if (
+            affordable_pp_per_h is not None
+            and math.isfinite(affordable_pp_per_h)
+            and affordable_pp_per_h == 0.0
+            and burn_pp_per_h is not None
+            and math.isfinite(burn_pp_per_h)
+            and burn_pp_per_h >= 0.0
+        ):
+            raw = -burn_pp_per_h
+            headroom_pp_per_h = 0.0 if raw == 0.0 else raw
+        else:
+            headroom_pp_per_h = None
+    elif (
+        affordable_pp_per_h is not None
+        and math.isfinite(affordable_pp_per_h)
+        and burn_pp_per_h is not None
+        and math.isfinite(burn_pp_per_h)
+        and burn_pp_per_h >= 0.0
+    ):
+        raw = affordable_pp_per_h - burn_pp_per_h
+        headroom_pp_per_h = 0.0 if raw == 0.0 else raw
+    else:
+        headroom_pp_per_h = None
+
+    if (
+        headroom_pp_per_h is None
+        or not math.isfinite(headroom_pp_per_h)
+        or burn_pp_per_h is None
+        or not math.isfinite(burn_pp_per_h)
+        or burn_pp_per_h <= 0.0
+        or not isinstance(in_flight, int)
+        or isinstance(in_flight, bool)
+        or in_flight <= 0
+    ):
+        return headroom_pp_per_h, None
+
+    if headroom_pp_per_h > 0.0:
+        return headroom_pp_per_h, math.floor(headroom_pp_per_h * in_flight / burn_pp_per_h)
+    if headroom_pp_per_h < 0.0:
+        drop = math.ceil((-headroom_pp_per_h) * in_flight / burn_pp_per_h)
+        return headroom_pp_per_h, -min(in_flight, drop)
+    return headroom_pp_per_h, 0
 
 
 def _cached_public_logins() -> dict[str, Any]:
@@ -4098,6 +4183,7 @@ def compute_account_pace(
     logins_state: str,
     thresholds: Mapping[str, float] | None,
     now: datetime,
+    in_flight: int | None = None,
 ) -> dict[str, Any]:
     """Project one active subscription account's weekly pace using routing-budget arithmetic."""
     reading_raw = panel_values.mapping(row.get("reading"))
@@ -4145,6 +4231,17 @@ def compute_account_pace(
     target_used_pct: float | None = None
     burn_pp_per_h: float | None = None
     affordable_pp_per_h: float | None = None
+    headroom_pp_per_h: float | None = None
+    headroom_workers: int | None = None
+    reported_in_flight: int | None = (
+        None
+        if is_stale
+        else (
+            in_flight
+            if isinstance(in_flight, int) and not isinstance(in_flight, bool) and in_flight >= 0
+            else None
+        )
+    )
     projected_at_reset_pct: float | None = None
     projected_unused_pct: float | None = None
     runs_out_at: str | None = None
@@ -4192,10 +4289,24 @@ def compute_account_pace(
                 runs_out_before_reset_s = max(0, resets_in_s or 0)
                 status = "runs_dry"
                 status_reason = "weekly_used_up"
+                headroom_pp_per_h, headroom_workers = _compute_pace_headroom(
+                    affordable_pp_per_h=affordable_pp_per_h,
+                    burn_pp_per_h=burn_pp_per_h,
+                    in_flight=reported_in_flight,
+                    exhausted=True,
+                    fresh=True,
+                )
             elif burn_pp_per_h is None or burn_pp_per_h < 0 or read_dt is None or reset_dt <= read_dt:
                 status = "unknown"
                 status_reason = str(verdict.get("pace_reason") or pace.get("reason") or "burn_unknown")
             else:
+                headroom_pp_per_h, headroom_workers = _compute_pace_headroom(
+                    affordable_pp_per_h=affordable_pp_per_h,
+                    burn_pp_per_h=burn_pp_per_h,
+                    in_flight=reported_in_flight,
+                    exhausted=False,
+                    fresh=True,
+                )
                 left = max(0.0, 100.0 - used_exact)
                 hours_to_reset = (reset_dt - read_dt).total_seconds() / 3600.0
                 raw_projected = used_exact + burn_pp_per_h * hours_to_reset
@@ -4260,6 +4371,9 @@ def compute_account_pace(
         "target_used_pct": target_used_pct,
         "burn_pp_per_h": burn_pp_per_h,
         "affordable_pp_per_h": affordable_pp_per_h,
+        "headroom_pp_per_h": headroom_pp_per_h,
+        "headroom_workers": headroom_workers,
+        "in_flight": reported_in_flight,
         "projected_at_reset_pct": projected_at_reset_pct,
         "projected_unused_pct": projected_unused_pct,
         "runs_out_at": runs_out_at,
@@ -4275,6 +4389,8 @@ def compute_account_pace(
 def build_pace_snapshot(
     *,
     now: datetime | None = None,
+    ctx: MonitorContext | None = None,
+    in_flight_by_pool: Mapping[str, int | None] | None = None,
     snapshot: Mapping[str, Any] | None = None,
     config: Mapping[str, Any] | None = None,
     pool_states: Mapping[str, Mapping[str, Any]] | None = None,
@@ -4304,6 +4420,11 @@ def build_pace_snapshot(
         for item in panel_values.rows(public_logins.get("accounts"), 16)
         if isinstance(item.get("account"), str)
     }
+    pool_flight = (
+        in_flight_by_pool
+        if in_flight_by_pool is not None
+        else _cached_in_flight_by_pool(ctx)
+    )
 
     active_pools = subscriptions.active_pool_ids()
     accounts: list[dict[str, Any]] = []
@@ -4332,6 +4453,7 @@ def build_pace_snapshot(
                     logins_state=logins_state,
                     thresholds=thresholds,
                     now=current_time,
+                    in_flight=None if pool_flight is None else pool_flight.get(pool_id, 0),
                 )
             )
 
@@ -4387,7 +4509,7 @@ def build_pace_snapshot(
 
 
 @router.get("/pace/v1")
-async def state_pace(request: Request) -> JSONResponse:
+async def state_pace(request: Request, ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """Compact per-account weekly subscription pace from existing reader caches only.
 
     Local-only (shared body-read guard), ``Cache-Control: no-store``, zero live
@@ -4395,7 +4517,7 @@ async def state_pace(request: Request) -> JSONResponse:
     """
     if (refusal := local_body_read_refusal_response(request)) is not None:
         return refusal
-    payload = await asyncio.to_thread(build_pace_snapshot)
+    payload = await asyncio.to_thread(build_pace_snapshot, ctx=ctx)
     headers = panel_values.snapshot_headers(
         payload.get("age_s"),
         payload.get("bound_s", subscriptions.STALE_AFTER_S),

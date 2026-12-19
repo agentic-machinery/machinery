@@ -350,6 +350,41 @@ function formatPaceRates(acct) {
   return `burn ${fmt(acct?.burn_pp_per_h)} · affordable ${fmt(acct?.affordable_pp_per_h)}`;
 }
 
+function formatPaceHeadroom(acct) {
+  const rate = acct?.headroom_pp_per_h;
+  if (typeof rate !== "number" || !Number.isFinite(rate)) {
+    return {text: "headroom unknown", cls: "is-unknown"};
+  }
+  const absFixed = Math.abs(rate).toFixed(2);
+  const signed = rate > 0 ? `+${absFixed}` : rate < 0 ? `-${absFixed}` : "0.00";
+  const workers = acct?.headroom_workers;
+  const inFlight = acct?.in_flight;
+  const hasWorkers = typeof workers === "number" && Number.isInteger(workers);
+  const hasInFlight = typeof inFlight === "number" && Number.isInteger(inFlight) && inFlight >= 0;
+  let workerPart = "";
+  if (hasWorkers) {
+    if (workers > 0) {
+      workerPart = ` (+${workers} worker${workers === 1 ? "" : "s"})`;
+    } else if (workers < 0) {
+      const drop = Math.abs(workers);
+      workerPart = ` (drop ${drop} worker${drop === 1 ? "" : "s"})`;
+    } else if (hasInFlight && inFlight > 0) {
+      workerPart = ` (+0 extra, ${inFlight} running)`;
+    } else {
+      workerPart = " (0 workers)";
+    }
+  } else if (hasInFlight) {
+    workerPart = ` (${inFlight} running)`;
+  }
+  const cls = rate > 0 ? "is-pos" : rate < 0 ? "is-neg" : "is-flat";
+  return {text: `headroom ${signed} pp/h${workerPart}`, cls};
+}
+
+function renderPaceHeadroom(acct) {
+  const hr = formatPaceHeadroom(acct);
+  return `<span class="pace-headroom ${hr.cls}">${escapeHtml(hr.text)}</span>`;
+}
+
 function renderPaceSignInFlag(signIn) {
   if (!signIn || typeof signIn !== "object") return "";
   if (signIn.status === "signed_out") {
@@ -408,6 +443,9 @@ function renderPaceRow(acct, now, elapsedS, sectionBoundS, sectionStale) {
         target_used_pct: null,
         burn_pp_per_h: null,
         affordable_pp_per_h: null,
+        headroom_pp_per_h: null,
+        headroom_workers: null,
+        in_flight: null,
         projected_at_reset_pct: null,
         projected_unused_pct: null,
         runs_out_at: null,
@@ -425,6 +463,7 @@ function renderPaceRow(acct, now, elapsedS, sectionBoundS, sectionStale) {
   const projW = hasProj ? clampPct(effective.projected_at_reset_pct) : 0;
   const projSpan = hasUsed && hasProj && projW > usedW ? projW - usedW : 0;
   const projText = formatPaceProjection(effective, now);
+  const headroom = formatPaceHeadroom(effective);
   const ratesText = formatPaceRates(effective);
   const usedSummary = hasUsed
     ? `${Math.round(usedW)}% used${hasTarget ? ` · even ${Math.round(effective.target_used_pct)}%` : ""}`
@@ -434,6 +473,7 @@ function renderPaceRow(acct, now, elapsedS, sectionBoundS, sectionStale) {
     hasUsed ? `${Math.round(usedW)}% used` : "usage unknown",
     hasTarget ? `even pace ${Math.round(effective.target_used_pct)}%` : "",
     projText,
+    headroom.cls !== "is-unknown" ? headroom.text : "",
   ].filter(Boolean);
   const usedFullCls = usedW >= 99.5 || projSpan === 0 ? " is-full" : "";
   const barHtml = `<div class="pace-bar-row"><span class="pace-scale" aria-hidden="true">0%</span>`
@@ -452,9 +492,14 @@ function renderPaceRow(acct, now, elapsedS, sectionBoundS, sectionStale) {
     + "</div>"
     + barHtml
     + `<div class="pace-row-meta">`
+    + `<span class="pace-proj-group">`
     + `<span class="pace-proj-text is-${meta.cls}">${escapeHtml(projText)}</span>`
+    + renderPaceHeadroom(effective)
+    + "</span>"
+    + `<span class="pace-meta-right">`
     + `<span class="pace-rates">${escapeHtml(ratesText)}</span>`
     + renderPaceFiveHour(effective?.five_hour, rowStale)
+    + "</span>"
     + "</div></li>";
 }
 

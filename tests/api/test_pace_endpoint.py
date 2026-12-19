@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -15,6 +17,7 @@ from fastapi.testclient import TestClient
 import lu_machinery.api.main as api_main
 from lu_machinery.api import (
     account_logins,
+    delegate_router,
     snapshot_store,
     state_router,
     subscription_usage,
@@ -321,7 +324,8 @@ def test_pace_endpoint_local_guard_no_probes_and_fast_warm_latency(tmp_path, mon
     for acct in body["accounts"]:
         assert {
             "pool", "account", "provider", "status", "used_pct", "target_used_pct",
-            "burn_pp_per_h", "affordable_pp_per_h", "projected_at_reset_pct",
+            "burn_pp_per_h", "affordable_pp_per_h", "headroom_pp_per_h",
+            "headroom_workers", "in_flight", "projected_at_reset_pct",
             "runs_out_at", "resets_at", "five_hour", "sign_in", "reading",
         } <= set(acct)
         assert {"used_pct", "resets_at"} <= set(acct["five_hour"])
@@ -335,6 +339,191 @@ def test_pace_endpoint_local_guard_no_probes_and_fast_warm_latency(tmp_path, mon
     assert [a["pool"] for a in brief_pace["accounts"]] == [a["pool"] for a in body["accounts"]]
 
 
+def test_pace_headroom_positive_negative_zero_exhausted_and_stale_worker_math(tmp_path, monkeypatch):
+    """Defect class: headroom_pp_per_h diverges from affordable minus burn, headroom_workers diverges
+    from _extra_workers or mis-rounds negative drop counts, fabricates worker counts when in_flight
+    or burn is zero/missing, reports positive headroom on exhausted pools, or leaks headroom/in_flight
+    on stale readings."""
+    _write_multi_account_fixture(tmp_path, monkeypatch, end_claude_b=True)
+    monkeypatch.setattr(
+        subscriptions,
+        "pace_config_or_none",
+        lambda: {
+            "subscription_pools": {},
+            "credit_pools": {},
+            "unspent_headroom": {
+                "material_leftover_pct": 5.0,
+                "urgent_reset_hours": 72.0,
+                "final_day_hours": 24.0,
+                "final_day_leftover_pct": 2.0,
+            },
+            "account_watch": {"enabled": True},
+        },
+    )
+
+    pool_flight = {
+        "agy:gemini": 3,   # positive headroom
+        "codex:a": 3,      # negative headroom (runs_dry)
+        "codex:b": 0,      # zero running -> headroom_workers must be None
+        "claude:a": 2,     # exhausted -> never positive headroom
+        "agy:claude_gpt": 2,  # unknown burn -> headroom None
+        "grok": 4,         # stale reading -> headroom & in_flight withdrawn to None
+    }
+    pace = state_router.build_pace_snapshot(now=_NOW, in_flight_by_pool=pool_flight)
+    budget_pools = state_router._pool_view(state_router._pool_pace(_NOW), pool_flight, now=_NOW)
+    by_pool = {row["pool"]: row for row in pace["accounts"]}
+
+    # 1. Positive headroom + positive in_flight: exact parity with state_router._extra_workers
+    agy_g = by_pool["agy:gemini"]
+    rb_g = budget_pools["agy:gemini"]
+    assert agy_g["in_flight"] == 3
+    assert agy_g["headroom_pp_per_h"] == pytest.approx(agy_g["affordable_pp_per_h"] - agy_g["burn_pp_per_h"])
+    assert agy_g["headroom_pp_per_h"] > 0
+    assert agy_g["headroom_pp_per_h"] == pytest.approx(rb_g["pace_deficit_pct_per_hour"])
+    expected_extra = state_router._extra_workers(rb_g)
+    assert expected_extra == math.floor(agy_g["headroom_pp_per_h"] * 3 / agy_g["burn_pp_per_h"])
+    assert agy_g["headroom_workers"] == expected_extra
+    assert agy_g["headroom_workers"] == 2
+
+    # 2. Negative headroom + positive in_flight: exact -ceil((-headroom) * in_flight / burn)
+    codex_a = by_pool["codex:a"]
+    assert codex_a["in_flight"] == 3
+    assert codex_a["headroom_pp_per_h"] == pytest.approx(codex_a["affordable_pp_per_h"] - codex_a["burn_pp_per_h"])
+    assert codex_a["headroom_pp_per_h"] < 0
+    expected_drop = -math.ceil((-codex_a["headroom_pp_per_h"]) * 3 / codex_a["burn_pp_per_h"])
+    assert codex_a["headroom_workers"] == expected_drop
+    assert codex_a["headroom_workers"] == -2
+    # Dropping abs(headroom_workers) leaves burn <= affordable
+    remaining_burn = codex_a["burn_pp_per_h"] * (3 - abs(codex_a["headroom_workers"])) / 3
+    assert remaining_burn <= codex_a["affordable_pp_per_h"] + 1e-9
+
+    # 3. Zero in_flight -> never fabricates worker delta
+    codex_b = by_pool["codex:b"]
+    assert codex_b["in_flight"] == 0
+    assert codex_b["headroom_pp_per_h"] is not None
+    assert codex_b["headroom_workers"] is None
+
+    # 4. Missing in_flight (None) -> headroom_pp_per_h still computed, headroom_workers None
+    no_flight = {row["pool"]: row for row in state_router.build_pace_snapshot(now=_NOW)["accounts"]}
+    assert no_flight["agy:gemini"]["in_flight"] is None
+    assert no_flight["agy:gemini"]["headroom_pp_per_h"] == pytest.approx(agy_g["headroom_pp_per_h"])
+    assert no_flight["agy:gemini"]["headroom_workers"] is None
+
+    # 5. Exhausted pool (100% used) never reports positive headroom
+    claude_a = by_pool["claude:a"]
+    assert claude_a["exhausted"] is True
+    assert claude_a["headroom_pp_per_h"] is None
+    assert claude_a["headroom_workers"] is None
+
+    # Exhausted pool with explicit affordable==0 and known burn reports -burn and clamps drop at in_flight
+    fresh_row = {
+        "reading": {"status": "fresh", "read_at": _iso(_NOW - timedelta(seconds=30)), "age_s": 30.0},
+        "weekly": {"status": "ok", "used_pct": 100.0, "resets_at": _iso(_NOW + timedelta(hours=40)), "window_minutes": 10080},
+        "session": {"status": "none"},
+        "pace": {"status": "ok", "lasts_to_reset": False},
+    }
+    ex_zero = state_router.compute_account_pace(
+        "Claude a", "claude:a", "claude", fresh_row,
+        {"pace_reason": "weekly_used_up", "required_burn_pct_per_hour": 0.0, "burn_pct_per_hour": 0.8},
+        login_row=None, logins_state="ok", thresholds=None, now=_NOW, in_flight=2,
+    )
+    assert ex_zero["exhausted"] is True
+    assert ex_zero["headroom_pp_per_h"] == pytest.approx(-0.8)
+    assert ex_zero["headroom_workers"] == -2
+
+    # Exhausted pool with bogus positive affordable must NEVER report positive headroom
+    ex_bogus = state_router.compute_account_pace(
+        "Claude a", "claude:a", "claude", fresh_row,
+        {"pace_reason": "weekly_used_up", "required_burn_pct_per_hour": 0.5, "burn_pct_per_hour": 0.1},
+        login_row=None, logins_state="ok", thresholds=None, now=_NOW, in_flight=2,
+    )
+    assert ex_bogus["exhausted"] is True
+    assert ex_bogus["headroom_pp_per_h"] is None
+    assert ex_bogus["headroom_workers"] is None
+
+    # 6. Zero burn -> headroom_pp_per_h valid, headroom_workers None; exact zero headroom -> headroom_workers == 0
+    active_row = {
+        "reading": {"status": "fresh", "read_at": _iso(_NOW - timedelta(seconds=30)), "age_s": 30.0},
+        "weekly": {"status": "ok", "used_pct": 40.0, "resets_at": _iso(_NOW + timedelta(hours=84)), "window_minutes": 10080},
+        "session": {"status": "none"},
+        "pace": {"status": "ok", "lasts_to_reset": True},
+    }
+    zero_burn = state_router.compute_account_pace(
+        "AGY Gemini", "agy:gemini", "agy", active_row,
+        {"required_burn_pct_per_hour": 0.5, "burn_pct_per_hour": 0.0},
+        login_row=None, logins_state="ok", thresholds=None, now=_NOW, in_flight=2,
+    )
+    assert zero_burn["headroom_pp_per_h"] == pytest.approx(0.5)
+    assert zero_burn["headroom_workers"] is None
+
+    exact_flat = state_router.compute_account_pace(
+        "AGY Gemini", "agy:gemini", "agy", active_row,
+        {"required_burn_pct_per_hour": 0.5, "burn_pct_per_hour": 0.5},
+        login_row=None, logins_state="ok", thresholds=None, now=_NOW, in_flight=2,
+    )
+    assert exact_flat["headroom_pp_per_h"] == 0.0
+    assert exact_flat["headroom_workers"] == 0
+
+    # 7. Stale reading withdraws headroom_pp_per_h, headroom_workers, AND in_flight to None
+    grok = by_pool["grok"]
+    assert grok["reading"]["status"] == "stale"
+    assert grok["headroom_pp_per_h"] is None
+    assert grok["headroom_workers"] is None
+    assert grok["in_flight"] is None
+
+
+def test_pace_and_brief_wire_cached_in_flight_without_waking_active_snapshot(tmp_path, monkeypatch):
+    """Defect class: /api/state/pace/v1 or /api/monitor/brief/v1 omits cached in_flight counts,
+    wakes a dormant delegate snapshot on request, or fabricates 0 when active snapshot is stale/incomplete."""
+    _write_multi_account_fixture(tmp_path, monkeypatch, now=datetime.now(UTC))
+    ctx = fixture_context(tmp_path)
+    app = api_main.create_app(ctx)
+    local = _local_client(app)
+
+    wake_calls: list[bool] = []
+    cached_active = {
+        "live_by_server": {"main": 4},
+        "tasks": [
+            {"agent": "codex", "codex_account": "sub"},
+            {"agent": "codex", "codex_account": "sub"},
+            {"agent": "agy", "agy_account": "a", "model": "gemini-4-neon-high"},
+            {"agent": "agy", "agy_account": "a", "model": "gemini-4-neon-high"},
+        ],
+    }
+
+    def _read_stored(*, wake: bool = True) -> tuple[dict[str, Any], float]:
+        wake_calls.append(wake)
+        return cached_active, 3.0
+
+    monkeypatch.setattr(delegate_router, "active_snapshot", lambda _ctx: SimpleNamespace(read_stored=_read_stored))
+
+    pace_resp = local.get("/api/state/pace/v1")
+    brief_resp = local.get("/api/monitor/brief/v1")
+    assert pace_resp.status_code == 200
+    assert brief_resp.status_code == 200
+    assert wake_calls and all(w is False for w in wake_calls)
+
+    for payload in (pace_resp.json(), brief_resp.json()["pace"]):
+        by_pool = {a["pool"]: a for a in payload["accounts"]}
+        assert by_pool["codex:a"]["in_flight"] == 2
+        assert by_pool["codex:a"]["headroom_workers"] == -2
+        assert by_pool["agy:gemini"]["in_flight"] == 2
+        assert by_pool["agy:gemini"]["headroom_workers"] == 1
+        assert by_pool["codex:b"]["in_flight"] == 0
+        assert by_pool["codex:b"]["headroom_workers"] is None
+        assert by_pool["grok"]["in_flight"] is None
+
+    # Stale (>60s) active snapshot must yield in_flight=None, never fabricated 0
+    monkeypatch.setattr(
+        delegate_router,
+        "active_snapshot",
+        lambda _ctx: SimpleNamespace(read_stored=lambda *, wake=True: (cached_active, 90.0)),
+    )
+    stale_workers_resp = local.get("/api/state/pace/v1")
+    assert stale_workers_resp.status_code == 200
+    assert all(a["in_flight"] is None and a["headroom_workers"] is None for a in stale_workers_resp.json()["accounts"])
+
+
 def test_pace_route_contract_and_snapshot_store_aging(tmp_path, monkeypatch):
     """Defect class: /api/state/pace/v1 lacks an exact route contract, serves stale cached pace figures
     as fresh in snapshot mode, or leaks to public callers in snapshot mode."""
@@ -344,6 +533,9 @@ def test_pace_route_contract_and_snapshot_store_aging(tmp_path, monkeypatch):
     assert contract.match == "exact"
     assert contract.mutates is False
     assert contract.response_schema_version == "state-pace.v1"
+    assert "headroom_pp_per_h" in contract.purpose
+    assert "headroom_workers" in contract.purpose
+    assert "in_flight" in contract.purpose
 
     spec = snapshot_store.SNAPSHOT_SPECS_BY_KEY["state:pace:v1"]
     assert spec.path == "/api/state/pace/v1"
@@ -351,7 +543,10 @@ def test_pace_route_contract_and_snapshot_store_aging(tmp_path, monkeypatch):
     assert spec.aging_kind == "pace"
 
     _write_multi_account_fixture(tmp_path, monkeypatch, now=_NOW)
-    sample = state_router.build_pace_snapshot(now=_NOW)
+    sample = state_router.build_pace_snapshot(
+        now=_NOW,
+        in_flight_by_pool={"codex:a": 3, "agy:gemini": 2, "codex:b": 1},
+    )
     payload_bytes = json.dumps(sample, separators=(",", ":")).encode("utf-8")
 
     ctx = fixture_context(tmp_path)
@@ -387,6 +582,10 @@ def test_pace_route_contract_and_snapshot_store_aging(tmp_path, monkeypatch):
     assert aged["reason"] == "stale_reading"
     assert all(a["status"] == "unknown" for a in aged["accounts"])
     assert all(a["used_pct"] is None and a["burn_pp_per_h"] is None for a in aged["accounts"])
+    assert all(
+        a["headroom_pp_per_h"] is None and a["headroom_workers"] is None and a["in_flight"] is None
+        for a in aged["accounts"]
+    )
     assert all(a["five_hour"]["used_pct"] is None for a in aged["accounts"])
 
 
@@ -409,7 +608,7 @@ const inline = after.slice(after.indexOf("<script>") + "<script>".length, after.
 const body = inline.slice(0, inline.indexOf("\nconst FOLD_PANELS = {"));
 const api = new Function(
   "Machinery",
-  body + "\nreturn {renderBriefPace, formatPaceProjection, formatPaceRates};"
+  body + "\nreturn {renderBriefPace, formatPaceProjection, formatPaceRates, formatPaceHeadroom};"
 )(Machinery);
 
 const nowMs = Date.parse("2026-12-18T20:00:00Z");
@@ -421,11 +620,12 @@ const section = {
   bound_s: 900,
   state: "partial",
   reason: "some_accounts_unknown",
-  active_count: 5,
+  active_count: 6,
   accounts: [
     {
       pool: "codex:a", account: "Codex a", provider: "codex", status: "runs_dry", exhausted: false,
       used_pct: 68.0, target_used_pct: 42.5, burn_pp_per_h: 0.95, affordable_pp_per_h: 0.43,
+      headroom_pp_per_h: -0.52, headroom_workers: -2, in_flight: 3,
       projected_at_reset_pct: 100.0, projected_unused_pct: 0.0,
       runs_out_at: "2026-12-19T13:33:00Z", runs_out_before_reset_s: 41 * 3600,
       resets_at: "2026-12-21T06:33:00Z", resets_in_s: 210000,
@@ -436,6 +636,7 @@ const section = {
     {
       pool: "agy:gemini", account: "AGY Gemini", provider: "agy", status: "leaves_unused", exhausted: false,
       used_pct: 36.0, target_used_pct: 50.0, burn_pp_per_h: 0.43, affordable_pp_per_h: 0.76,
+      headroom_pp_per_h: 0.33, headroom_workers: 2, in_flight: 3,
       projected_at_reset_pct: 72.0, projected_unused_pct: 28.0,
       runs_out_at: null, runs_out_before_reset_s: null,
       resets_at: "2026-12-22T08:00:00Z", resets_in_s: 302400,
@@ -445,7 +646,8 @@ const section = {
     },
     {
       pool: "codex:b", account: "Codex b", provider: "codex", status: "on_pace", exhausted: false,
-      used_pct: 50.0, target_used_pct: 50.0, burn_pp_per_h: 0.60, affordable_pp_per_h: 0.60,
+      used_pct: 50.0, target_used_pct: 50.0, burn_pp_per_h: 0.60, affordable_pp_per_h: 0.70,
+      headroom_pp_per_h: 0.10, headroom_workers: 0, in_flight: 1,
       projected_at_reset_pct: 100.0, projected_unused_pct: 0.0,
       runs_out_at: null, runs_out_before_reset_s: null,
       resets_at: "2026-12-22T08:00:00Z", resets_in_s: 302400,
@@ -454,9 +656,21 @@ const section = {
       reading: {status: "fresh", read_at: "2026-12-18T19:59:00Z", age_s: 60, reason: null},
     },
     {
+      pool: "claude:b", account: "Claude b", provider: "claude", status: "leaves_unused", exhausted: false,
+      used_pct: 30.0, target_used_pct: 50.0, burn_pp_per_h: 0.35, affordable_pp_per_h: 0.65,
+      headroom_pp_per_h: 0.30, headroom_workers: null, in_flight: 0,
+      projected_at_reset_pct: 60.0, projected_unused_pct: 40.0,
+      runs_out_at: null, runs_out_before_reset_s: null,
+      resets_at: "2026-12-22T08:00:00Z", resets_in_s: 302400,
+      five_hour: {status: "ok", used_pct: 12.0, resets_at: "2026-12-18T23:00:00Z", reset_passed: false},
+      sign_in: {status: "signed_in", logged_in: true, expires_at: null, problem: false, reason: null},
+      reading: {status: "fresh", read_at: "2026-12-18T19:59:00Z", age_s: 60, reason: null},
+    },
+    {
       pool: "agy:claude_gpt", account: "AGY Claude/GPT", provider: "agy", status: "unknown",
       status_reason: "too_early_in_window", exhausted: false,
       used_pct: 2.0, target_used_pct: null, burn_pp_per_h: null, affordable_pp_per_h: 0.59,
+      headroom_pp_per_h: null, headroom_workers: null, in_flight: 1,
       projected_at_reset_pct: null, projected_unused_pct: null,
       runs_out_at: null, runs_out_before_reset_s: null,
       resets_at: "2026-12-25T19:00:00Z", resets_in_s: 601200,
@@ -468,6 +682,7 @@ const section = {
       pool: "claude:a", account: "Claude a", provider: "claude", status: "unknown",
       status_reason: "no_reading", exhausted: false,
       used_pct: null, target_used_pct: null, burn_pp_per_h: null, affordable_pp_per_h: null,
+      headroom_pp_per_h: null, headroom_workers: null, in_flight: null,
       projected_at_reset_pct: null, projected_unused_pct: null,
       runs_out_at: null, runs_out_before_reset_s: null,
       resets_at: null, resets_in_s: null,
@@ -487,6 +702,12 @@ assert.match(out, /unknown \(too early in window\)/);
 assert.match(out, /burn 0\.95 pp\/h · affordable 0\.43 pp\/h/);
 assert.match(out, /burn unknown · affordable 0\.59 pp\/h/);
 assert.match(out, /burn unknown · affordable unknown/);
+// Per-pool headroom next to projection
+assert.match(out, /pace-headroom is-neg">headroom -0\.52 pp\/h \(drop 2 workers\)<\/span>/);
+assert.match(out, /pace-headroom is-pos">headroom \+0\.33 pp\/h \(\+2 workers\)<\/span>/);
+assert.match(out, /pace-headroom is-pos">headroom \+0\.10 pp\/h \(\+0 extra, 1 running\)<\/span>/);
+assert.match(out, /pace-headroom is-pos">headroom \+0\.30 pp\/h \(0 running\)<\/span>/);
+assert.match(out, /pace-headroom is-unknown">headroom unknown<\/span>/);
 // Non-colour badges + display labels
 assert.match(out, /Runs dry/);
 assert.match(out, /Leaves unused/);
@@ -508,10 +729,11 @@ assert.match(out, /Sign-in ends/);
 assert.match(out, /used unknown/);
 assert.doesNotMatch(out, /\b0% used/);
 
-// Stale aging hides all live usage/burn numbers
+// Stale aging hides all live usage/burn/headroom/worker numbers
 const staleOut = api.renderBriefPace(section, {receivedAt: nowMs}, nowMs + 1000 * 1000);
 assert.match(staleOut, /Stale reading/);
-assert.doesNotMatch(staleOut, /0\.95 pp\/h|68% used|ends near 72%|runs dry Sat 13:33/);
+assert.doesNotMatch(staleOut, /0\.95 pp\/h|68% used|ends near 72%|runs dry Sat 13:33|-0\.52 pp\/h|\+0\.33 pp\/h|drop 2 workers|\+2 workers|0 running/);
+assert.match(staleOut, /pace-headroom is-unknown">headroom unknown<\/span>/);
 assert.doesNotMatch(staleOut, /pace-5h-fill/);
 """
     res = subprocess.run(

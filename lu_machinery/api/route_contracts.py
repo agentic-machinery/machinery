@@ -576,10 +576,11 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "exact",
         "http",
         "Compact per-account weekly subscription pace, 5-hour session window, burn vs affordable rate in pp/h, "
-        "projected end-of-week usage or early run-out time, status class, and sign-in state for every active "
-        "subscription account.",
-        "Stored Monitor subscription snapshots, host usage cache, plan facts, pool pace configuration, and "
-        "cached account sign-in readings.",
+        "signed per-pool headroom in pp/h (headroom_pp_per_h), live in_flight workers and equivalent worker delta "
+        "(headroom_workers), projected end-of-week usage or early run-out time, status class, and sign-in state for "
+        "every active subscription account.",
+        "Stored Monitor subscription snapshots, host usage cache, plan facts, pool pace configuration, cached "
+        "delegate active-task counts, and cached account sign-in readings.",
         "Local-only (shared body-read guard), Cache-Control: no-store. Read from existing reader caches only "
         "without starting probes or collections; missing or stale values stay explicit null/unknown, never zero. "
         "Observation age, bound and state are exposed in snapshot headers.",
