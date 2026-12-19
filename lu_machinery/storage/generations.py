@@ -37,7 +37,8 @@ Store operations work against a selector path (``data/sources.db``) or a
 ``lu_machinery.storage.topology``; the lock and stage bookkeeping the write
 guard reads lives in ``lu_machinery.lib.readonly_sqlite``.
 
-Retention: publication keeps every generation; no automation deletes one.
+Retention: publication itself never deletes a generation. After backup, prune
+requires a completed snapshot with byte-identical readback for each removal.
 Every selector switch first records, in
 ``data/sources-generations/.last-switch.json``, the generation it displaces,
 bound to the new selector link's identity, with the previously committed
@@ -45,7 +46,7 @@ answer as ``prior``. ``plan_prune`` (read-only apart from momentary write-lease
 probes) gives every present generation and ``.<name>.pruning`` quarantine one
 keep or remove row with reason codes, classifying each name together with its
 quarantine, and hashes the whole plan; it refuses when no record proves what
-the last switch displaced. ``apply_prune``, run only by an operator-authorized
+the last switch displaced. ``apply_prune``, invoked through
 ``storage prune --apply --expect-plan <hash>``, re-derives the plan under the
 writer lock, refuses ``prune_plan_changed`` if the hash differs, and removes
 only the planned rows: a verified duplicate quarantine under a write lease,
@@ -101,6 +102,7 @@ from lu_machinery.lib.readonly_sqlite import (
     unregister_store_writer,
     writable_store_refusal,
 )
+from lu_machinery.storage.generation_backups import GenerationBackups
 from lu_machinery.storage.topology import (
     ENV_SOURCES_DB,
     GENERATIONS_DIRNAME,
@@ -177,8 +179,8 @@ LAST_SWITCH_SCHEMA = "sources-generation.last-switch.v1"
 PRUNE_PLAN_SCHEMA = "sources-generation.prune-plan.v1"
 PRUNE_RESULT_SCHEMA = "sources-generation.prune-result.v1"
 SELECTION_VERIFY_SCHEMA = "sources-generation.selection-verify.v1"
-# The selected generation plus the one before it: one on-disk rollback step.
-DEFAULT_KEEP_NEWEST = 2
+# Rollback comes from a verified backup. The selection always stays local.
+DEFAULT_KEEP_NEWEST = 1
 # A process started by ``python -m lu_machinery.storage write`` inherits the
 # parent's locked descriptor, selector and bound stage path/inode.
 ENV_WRITER_FD = ENV_STORE_WRITER_FD
@@ -1454,8 +1456,7 @@ def _selector_identity(info: os.stat_result) -> list[int]:
 def _switch_selector(selector: Path, name: str, *, displaced: Path | None) -> None:
     """Record the generation this switch displaces, bound to the new link's identity, then replace the selector.
 
-    ``prune`` keeps the recorded generation (the approved displaced-generation
-    condition). The record names the new link by device, inode and mtime,
+    The record names the new link by device, inode and mtime,
     which ``os.replace`` keeps, so a switch made any other way (an older
     tool, a hand edit) leaves no record matching the live link and prune
     refuses instead of guessing. ``prior`` carries the committed answer that
@@ -2441,7 +2442,9 @@ def _plan_prune(selector: Path, *, keep_newest: int) -> dict[str, Any]:
     entries = sorted(path.name for path in directory.iterdir())
     named = [name for name in entries if is_generation_name(name)]
     quarantined = {original for name in entries if (original := _quarantine_generation(name)) is not None}
-    newest = set(named[-keep_newest:])
+    # One means the selection alone, including after a restore to an older name.
+    newest = set(named[-keep_newest:]) if keep_newest > 1 else set()
+    backups = GenerationBackups(directory)
     keep: list[dict[str, Any]] = []
     remove: list[dict[str, Any]] = []
     with _lease_probes_allowed() as can_probe:
@@ -2451,13 +2454,13 @@ def _plan_prune(selector: Path, *, keep_newest: int) -> dict[str, Any]:
                 for mark, applies in (
                     ("selected", name == selected.name),
                     ("newest", name in newest),
-                    ("displaced", name == last_switch["displaced"]),
                     ("pinned", _present(_pin_path(directory, name))),
                 )
                 if applies
             ]
             name_keep, name_remove = _plan_name(
-                directory, name, occupied=name in named, quarantined=name in quarantined, marks=marks, can_probe=can_probe
+                directory, name, occupied=name in named, quarantined=name in quarantined, marks=marks,
+                can_probe=can_probe, backups=backups,
             )
             keep.extend(name_keep)
             remove.extend(name_remove)
@@ -2480,7 +2483,8 @@ def _keep_row(kind: str, entry: str, name: str, info: os.stat_result | OSError |
 
 
 def _plan_name(
-    directory: Path, name: str, *, occupied: bool, quarantined: bool, marks: list[str], can_probe: bool
+    directory: Path, name: str, *, occupied: bool, quarantined: bool, marks: list[str], can_probe: bool,
+    backups: GenerationBackups,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Keep and remove rows for one generation name: its quarantine first, then the entry at the name."""
     generation = directory / name
@@ -2529,7 +2533,7 @@ def _plan_name(
         # A retained quarantine keeps the generation at its name: apply never removes one beside it.
         reasons.append("quarantine_present")
     row = _plan_generation(
-        generation, info, reasons, can_probe=can_probe, requires=remove[0]["name"] if remove else None
+        generation, info, reasons, can_probe=can_probe, requires=remove[0]["name"] if remove else None, backups=backups
     )
     (remove if row["reasons"] == ["eligible_for_prune"] else keep).append(row)
     return keep, remove
@@ -2550,7 +2554,8 @@ def _duplicate_proof(quarantine: Path, info: os.stat_result | OSError, generatio
 
 
 def _plan_generation(
-    generation: Path, info: os.stat_result | OSError, reasons: list[str], *, can_probe: bool, requires: str | None
+    generation: Path, info: os.stat_result | OSError, reasons: list[str], *, can_probe: bool, requires: str | None,
+    backups: GenerationBackups,
 ) -> dict[str, Any]:
     """One row for the entry at a generation name: keep with every applicable reason, or remove."""
     receipt: dict[str, Any] | None = None
@@ -2589,8 +2594,16 @@ def _plan_generation(
             reasons.append("receipt_unverified")
     if reasons or receipt is None or not isinstance(info, os.stat_result):
         return _keep_row("generation", generation.name, generation.name, info, reasons or ["receipt_unverified"])
+    # Snapshot inventories cover the main file only. A nonempty WAL or
+    # rollback journal may contain bytes needed for recovery.
+    if any(item.st_size for suffix, item in companions.items() if suffix in ("-wal", "-journal")):
+        return _keep_row("generation", generation.name, generation.name, info, ["sidecar_data_present"])
+    proof = backups.verify(generation, info.st_size, receipt["sha256"].lower())
+    if proof is None:
+        return _keep_row("generation", generation.name, generation.name, info, ["backup_unverified"])
     return {
         "kind": "generation",
+        "backup": proof,
         "name": generation.name,
         "generation": generation.name,
         "reasons": ["eligible_for_prune"],
@@ -2734,6 +2747,7 @@ def _prune_generation(
                     "state": "pruned",
                     "pruned_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "prune_plan_sha256": plan_sha256,
+                    "backup": entry["backup"],
                 },
             )
         aborted: str | None = None
