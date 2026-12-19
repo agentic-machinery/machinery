@@ -3035,6 +3035,42 @@ def _pool_verdict(meter: str, budget: Mapping[str, Any]) -> Mapping[str, Any]:
     return _mapping(_mapping(budget.get("pools")).get(meter_pool(meter)))
 
 
+def _packaged_pace_config() -> Mapping[str, Any] | None:
+    import yaml
+
+    from lu_machinery.api import subscriptions
+
+    try:
+        raw = yaml.safe_load(subscriptions.PACE_CONFIG_PATH.read_text(encoding="utf-8"))
+        return subscriptions.parse_pace_config(raw)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, subscriptions.PaceConfigError):
+        return None
+
+
+def _configured_spend_down(meter: str) -> bool:
+    """Whether ``meter``'s pool has ``spend_down: true`` in the validated local pace config (#3009).
+
+    Reads :func:`subscriptions.read_pace_config` so an unavailable, malformed, or partial
+    routing-budget snapshot still fails closed for ``spend_down`` pools. If a runtime override
+    is unreadable or invalid, falls back to the packaged pace file so configured ``spend_down``
+    pools stay fail-closed without affecting non-``spend_down`` pools.
+    """
+    from lu_machinery.api import subscriptions
+
+    pool_id = meter_pool(meter)
+    try:
+        config: Mapping[str, Any] | None = subscriptions.read_pace_config()
+    except subscriptions.PaceConfigError:
+        config = _packaged_pace_config()
+    if not isinstance(config, Mapping):
+        return False
+    models = config.get("subscription_pools")
+    if not isinstance(models, Mapping):
+        return False
+    model = models.get(pool_id)
+    return isinstance(model, Mapping) and model.get("spend_down") is True
+
+
 def _meter_record(state: Mapping[str, Any]) -> str | None:
     return subscription_meter(
         state.get("agent"), model=state.get("model"),
@@ -3364,9 +3400,11 @@ def _meter_reading(
     from lu_machinery.fleet import credit_lane
 
     if budget is None:
-        return f"unavailable:{_safe_reason_token(budget_error, 'no_budget')}", None
+        defer = MeterDefer.CREDITS_UNREADABLE if _configured_spend_down(meter) else None
+        return f"unavailable:{_safe_reason_token(budget_error, 'no_budget')}", defer
     if not isinstance(budget, Mapping):
-        return "unavailable:invalid_budget", None
+        defer = MeterDefer.CREDITS_UNREADABLE if _configured_spend_down(meter) else None
+        return "unavailable:invalid_budget", defer
     max_age = credit_lane.probe_max_age_s()
     raw_generated_at = budget.get("generated_at")
     snapshot_age = _age_s(raw_generated_at, now)
@@ -3380,7 +3418,9 @@ def _meter_reading(
         cursor = _mapping(_mapping(budget.get("agents")).get("cursor"))
         runtime_routes = (*routes, cursor)
     pool = _pool_verdict(meter, budget)
-    spend_down = pool.get("spend_down") is True
+    pool_missing = not pool
+    raw_spend_down = pool.get("spend_down")
+    spend_down = raw_spend_down if isinstance(raw_spend_down, bool) else _configured_spend_down(meter)
     runtime_defer = (
         MeterDefer.RATE_LIMITED if any(_meter_rate_limited(route, meter, now) for route in runtime_routes) else None
     )
@@ -3450,6 +3490,8 @@ def _meter_reading(
     if runtime_defer is not None:
         return "fresh", runtime_defer
     if spend_down:
+        if pool_missing:
+            return "fresh", MeterDefer.CREDITS_UNREADABLE
         sd_defer = credit_lane.spend_down_admission_defer(
             meter, record, pool, _mapping(budget.get("diagnostics")), model=model, now=now,
         )

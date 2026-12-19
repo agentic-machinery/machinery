@@ -89,7 +89,8 @@ def test_placed_writers_use_their_meter_but_not_local_write_slots(tmp_path, prob
     limits = replace(_LIMITS, max_live_write_workers=6, min_meter_launch_interval_s=0,
                      max_live_write_workers_per_meter=5, max_live_write_workers_per_meter_unknown=5)
 
-    decision = adm.evaluate("workspace-write", tasks, thresholds=limits, pid_alive=lambda _: True, meter="codex:a")
+    # Use a non-spend_down meter (claude:a): codex:a is spend_down: true in pool_pace.yaml and fails closed on budget=None.
+    decision = adm.evaluate("workspace-write", tasks, thresholds=limits, pid_alive=lambda _: True, meter="claude:a")
     assert decision.admitted is (local_count < 6)
     assert decision.live_task_ids == decision.live_worker_ids == local_ids
     record = decision.to_record()
@@ -128,8 +129,9 @@ def test_fixed_meter_ceiling_defers_only_the_meter_at_its_limit(tmp_path, probe)
     })
     blocked = adm.evaluate("workspace-write", tasks, thresholds=limits,
                            pid_alive=lambda _pid: True, meter="codex:b", now=now)
+    # Use a non-spend_down meter (claude:a) to exercise the unknown-budget fixed cap alongside codex:b.
     admitted = adm.evaluate("workspace-write", tasks, thresholds=limits,
-                            pid_alive=lambda _pid: True, meter="codex:a", now=now)
+                            pid_alive=lambda _pid: True, meter="claude:a", now=now)
 
     assert not blocked.admitted
     assert blocked.meter is not None and blocked.meter.defer == adm.MeterDefer.CAP
@@ -138,7 +140,7 @@ def test_fixed_meter_ceiling_defers_only_the_meter_at_its_limit(tmp_path, probe)
     assert "meter codex:b: live write workers 1/1 (effective cap 1, telemetry=unavailable:no_budget)" in blocked.refusal_line()
     assert "subscription_meter_defer=cap" in blocked.refusal_line()
     assert admitted.admitted
-    assert "meter codex:a: live write workers 0/1 (effective cap 1, telemetry=unavailable:no_budget)" in admitted.summary()
+    assert "meter claude:a: live write workers 0/1 (effective cap 1, telemetry=unavailable:no_budget)" in admitted.summary()
 
 
 def test_meter_cadence_measures_from_the_last_launch_even_if_it_finished(tmp_path, probe):
@@ -169,13 +171,13 @@ def test_meter_exhaustion_defers_and_unknown_usage_keeps_fixed_cap(tmp_path, pro
     assert limits.max_live_write_workers_per_meter == 8
     assert limits.max_live_write_workers_per_meter_unknown == 2
     for index in range(8):
-        _record(tasks, f"worker-{index}", agent="codex")
+        _record(tasks, f"worker-{index}", agent="codex", codex_account="b-sub")
 
-    def decide(row, *, stale=False, generated_at=None, meter="codex:a", extra=None):
+    def decide(row, *, stale=False, generated_at=None, meter="codex:b", extra=None):
         budget = {
             "diagnostics": {"stale": stale, "data_age_s": 1200 if stale else 0},
             "generated_at": now.isoformat() if generated_at is None else generated_at,
-            "codex_accounts": {"codex:a": row},
+            "codex_accounts": {"codex:b": row},
             **(extra or {}),
         }
         return adm.evaluate("workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
@@ -206,8 +208,8 @@ def test_meter_exhaustion_defers_and_unknown_usage_keeps_fixed_cap(tmp_path, pro
     ):
         result = adm.evaluate(
             "workspace-write", empty_tasks, thresholds=limits, pid_alive=lambda _pid: True,
-            meter="codex:a",
-            meter_budget={"generated_at": now.isoformat(), "codex_accounts": {"codex:a": rt_row}},
+            meter="codex:b",
+            meter_budget={"generated_at": now.isoformat(), "codex_accounts": {"codex:b": rt_row}},
             now=now,
         )
         assert result.admitted
@@ -221,8 +223,8 @@ def test_meter_exhaustion_defers_and_unknown_usage_keeps_fixed_cap(tmp_path, pro
     ):
         result = adm.evaluate(
             "workspace-write", empty_tasks, thresholds=limits, pid_alive=lambda _pid: True,
-            meter="codex:a",
-            meter_budget={"generated_at": now.isoformat(), "codex_accounts": {"codex:a": unverified}},
+            meter="codex:b",
+            meter_budget={"generated_at": now.isoformat(), "codex_accounts": {"codex:b": unverified}},
             now=now,
         )
         assert result.admitted
@@ -231,20 +233,20 @@ def test_meter_exhaustion_defers_and_unknown_usage_keeps_fixed_cap(tmp_path, pro
     # Cached row age includes elapsed snapshot time; invalid/expired snapshot timestamps degrade to unknown cap.
     aged_ok = adm.evaluate(
         "workspace-write", empty_tasks, thresholds=limits, pid_alive=lambda _pid: True,
-        meter="codex:a",
+        meter="codex:b",
         meter_budget={
             "generated_at": (now - timedelta(seconds=500)).isoformat(),
-            "codex_accounts": {"codex:a": {"status": "cool", "freshness": "fresh", "age_s": 399, "remaining_pct": 50}},
+            "codex_accounts": {"codex:b": {"status": "cool", "freshness": "fresh", "age_s": 399, "remaining_pct": 50}},
         },
         now=now,
     )
     assert aged_ok.admitted and aged_ok.meter is not None and aged_ok.meter.telemetry == "fresh" and aged_ok.meter.cap == 8
     aged_stale = adm.evaluate(
         "workspace-write", empty_tasks, thresholds=limits, pid_alive=lambda _pid: True,
-        meter="codex:a",
+        meter="codex:b",
         meter_budget={
             "generated_at": (now - timedelta(seconds=500)).isoformat(),
-            "codex_accounts": {"codex:a": {"status": "cool", "freshness": "fresh", "age_s": 400, "remaining_pct": 0}},
+            "codex_accounts": {"codex:b": {"status": "cool", "freshness": "fresh", "age_s": 400, "remaining_pct": 0}},
         },
         now=now,
     )
@@ -258,10 +260,10 @@ def test_meter_exhaustion_defers_and_unknown_usage_keeps_fixed_cap(tmp_path, pro
     ):
         bad_result = adm.evaluate(
             "workspace-write", empty_tasks, thresholds=limits, pid_alive=lambda _pid: True,
-            meter="codex:a",
+            meter="codex:b",
             meter_budget={
                 "generated_at": bad_ts,
-                "codex_accounts": {"codex:a": {"status": "cool", "freshness": "fresh", "age_s": 0, "remaining_pct": 50}},
+                "codex_accounts": {"codex:b": {"status": "cool", "freshness": "fresh", "age_s": 0, "remaining_pct": 50}},
             },
             now=now,
         )
@@ -545,30 +547,30 @@ def test_stale_lane_does_not_disable_another_meters_quota_deferral(tmp_path, pro
     assert claude_a.meter.cap == 8
     assert claude_a.meter.defer == adm.MeterDefer.EXHAUSTED
 
-    # With a fresh snapshot timestamp, fresh codex:a still defers despite grok being stale and diagnostics.stale=True.
+    # With a fresh snapshot timestamp, fresh non-spend_down codex:b still defers despite grok being stale and diagnostics.stale=True.
     budget_fresh_snap = {
         **budget,
         "generated_at": (now - timedelta(seconds=30)).isoformat(),
         "codex_accounts": {
-            "codex:a": {"status": "near_cap", "freshness": "fresh", "stale": False, "age_s": 30, "remaining_pct": 0.99},
+            "codex:b": {"status": "near_cap", "freshness": "fresh", "stale": False, "age_s": 30, "remaining_pct": 0.99},
         },
     }
-    codex_a = adm.evaluate(
+    codex_b = adm.evaluate(
         "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
-        meter="codex:a", meter_budget=budget_fresh_snap, now=now,
+        meter="codex:b", meter_budget=budget_fresh_snap, now=now,
     )
-    assert not codex_a.admitted
-    assert codex_a.meter is not None
-    assert codex_a.meter.telemetry == "fresh"
-    assert codex_a.meter.defer == adm.MeterDefer.NEAR_CAP
+    assert not codex_b.admitted
+    assert codex_b.meter is not None
+    assert codex_b.meter.telemetry == "fresh"
+    assert codex_b.meter.defer == adm.MeterDefer.NEAR_CAP
 
     # Exactly 1% remains eligible even when the producer labels it near_cap.
-    budget_fresh_snap["codex_accounts"]["codex:a"]["remaining_pct"] = 1.0
-    codex_a = adm.evaluate(
-        "workspace-write", tasks, thresholds=limits, meter="codex:a", meter_budget=budget_fresh_snap, now=now,
+    budget_fresh_snap["codex_accounts"]["codex:b"]["remaining_pct"] = 1.0
+    codex_b = adm.evaluate(
+        "workspace-write", tasks, thresholds=limits, meter="codex:b", meter_budget=budget_fresh_snap, now=now,
     )
-    assert codex_a.admitted and codex_a.meter is not None
-    assert codex_a.meter.telemetry == "fresh" and codex_a.meter.defer is None
+    assert codex_b.admitted and codex_b.meter is not None
+    assert codex_b.meter.telemetry == "fresh" and codex_b.meter.defer is None
 
     # The stale grok+cursor meter itself does not apply quota denials and falls back to the unknown cap.
     gc = adm.evaluate(
@@ -801,22 +803,22 @@ def test_admit_line_names_the_telemetry_state(tmp_path, probe, capsys):
     now = datetime.now(UTC)
     limits = replace(adm.load_thresholds({}), max_live_write_workers=10, min_meter_launch_interval_s=0)
 
-    # Fresh
+    # Fresh (use non-spend_down codex:b to exercise standard telemetry/cap reporting)
     fresh = adm.evaluate(
-        "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True, meter="codex:a",
+        "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True, meter="codex:b",
         meter_budget={"generated_at": now.isoformat(),
-                      "codex_accounts": {"codex:a": {"status": "cool", "freshness": "fresh", "age_s": 5, "remaining_pct": 80}}},
+                      "codex_accounts": {"codex:b": {"status": "cool", "freshness": "fresh", "age_s": 5, "remaining_pct": 80}}},
         now=now,
     )
     assert "effective cap 8, telemetry=fresh" in fresh.summary()
     rec = fresh.to_record()
-    assert rec["meter_telemetry"] == "fresh" and rec["meter_effective_cap"] == 8 and rec["meter"] == "codex:a"
+    assert rec["meter_telemetry"] == "fresh" and rec["meter_effective_cap"] == 8 and rec["meter"] == "codex:b"
 
     # Stale
     stale = adm.evaluate(
-        "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True, meter="codex:a",
+        "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True, meter="codex:b",
         meter_budget={"generated_at": (now - timedelta(seconds=950)).isoformat(),
-                      "codex_accounts": {"codex:a": {"status": "cool", "freshness": "fresh", "age_s": 5, "remaining_pct": 80}}},
+                      "codex_accounts": {"codex:b": {"status": "cool", "freshness": "fresh", "age_s": 5, "remaining_pct": 80}}},
         now=now,
     )
     assert "effective cap 2, telemetry=stale:snapshot_expired" in stale.summary()
@@ -825,7 +827,7 @@ def test_admit_line_names_the_telemetry_state(tmp_path, probe, capsys):
 
     # Unavailable
     unavailable = adm.evaluate(
-        "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True, meter="codex:a",
+        "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True, meter="codex:b",
         meter_budget=None, meter_budget_error="http_403", now=now,
     )
     assert "effective cap 2, telemetry=unavailable:http_403" in unavailable.summary()
@@ -848,9 +850,9 @@ def test_admit_line_names_the_telemetry_state(tmp_path, probe, capsys):
 
     # A meter refusal with --force-admission is not marked forced in the task record.
     exhausted = adm.evaluate(
-        "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True, meter="codex:a",
+        "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True, meter="codex:b",
         meter_budget={"generated_at": now.isoformat(),
-                      "codex_accounts": {"codex:a": {"status": "cool", "freshness": "fresh", "age_s": 5, "remaining_pct": 0}}},
+                      "codex_accounts": {"codex:b": {"status": "cool", "freshness": "fresh", "age_s": 5, "remaining_pct": 0}}},
         now=now,
     )
     assert not exhausted.admitted and exhausted.meter_refused
@@ -900,12 +902,15 @@ def _codex_credit_budget(
             "evidence": {"credit_fetched_at": stamp, "rate_limited_count": 0},
         },
     }
+    # Default to an explicit non-spend_down pool row so these tests exercise the weekly-plan
+    # credit_lane.codex_credit_relief path rather than the spend_down: true admission gate (#3009).
+    resolved_pools = {meter: {"pool": meter, "spend_down": False}} if pools is None else pools
     return {
         "generated_at": now.isoformat(),
         "diagnostics": {"stale": stale, "data_age_s": 10.0, "stale_threshold_s": 900},
         "agents": {"codex": row} if meter == "codex:a" else {},
         "codex_accounts": {meter: row},
-        **({"pools": pools} if pools is not None else {}),
+        "pools": resolved_pools,
     }
 
 
@@ -1316,6 +1321,124 @@ def test_spend_down_admission_admits_fresh_positive_credits_and_fails_closed_on_
     )
     assert not conserved_b.admitted and conserved_b.meter is not None
     assert conserved_b.meter.defer == adm.MeterDefer.CONSERVE
+
+
+def test_spend_down_pool_fails_closed_when_budget_is_none_malformed_or_missing_pool_row(
+    tmp_path, probe, monkeypatch,
+):
+    """Defect class (#3009): a spend_down pool falls back to the unknown-meter cap or admits without a
+    credit check when meter_budget is None, non-mapping, missing the pool row, or when a runtime
+    pace-config override cannot be read.
+    """
+    from lu_machinery.api import subscriptions
+    from lu_machinery.fleet import credit_lane
+
+    tasks = tmp_path / "tasks"
+    now = datetime(2026, 12, 19, 8, 15, 0, tzinfo=UTC)
+    limits = replace(_LIMITS, max_live_write_workers=10, min_meter_launch_interval_s=0)
+    monkeypatch.setattr(
+        credit_lane,
+        "read_recent_rate_limits",
+        lambda *_a, **_k: {"count": 0, "last_rate_limited_at": None, "unreadable": {"total": 0}},
+    )
+
+    # 1. meter_budget=None (Monitor 503 warming, timeout, unreachable, or no_budget): codex:a fails closed,
+    #    while non-spend_down codex:b keeps the unknown-meter cap of 2.
+    for error, expected_tel in (
+        ("http_503", "unavailable:http_503"),
+        ("timeout", "unavailable:timeout"),
+        ("unreachable", "unavailable:unreachable"),
+        (None, "unavailable:no_budget"),
+    ):
+        refused_a = adm.evaluate(
+            "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+            meter="codex:a", meter_budget=None, meter_budget_error=error,
+            agent="codex", model="gpt-6.2-sol", now=now,
+        )
+        assert not refused_a.admitted and refused_a.meter is not None, error
+        assert refused_a.meter.telemetry == expected_tel
+        assert refused_a.meter.defer == adm.MeterDefer.CREDITS_UNREADABLE
+
+        admitted_b = adm.evaluate(
+            "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+            meter="codex:b", meter_budget=None, meter_budget_error=error,
+            agent="codex", model="gpt-6.2-sol", now=now,
+        )
+        assert admitted_b.admitted and admitted_b.meter is not None, error
+        assert admitted_b.meter.telemetry == expected_tel
+        assert admitted_b.meter.cap == 2 and admitted_b.meter.defer is None
+
+    # 2. Non-mapping meter_budget (invalid JSON body): codex:a fails closed, codex:b keeps unknown cap.
+    for bad_budget in ("not-a-mapping", ["unexpected"], 42):
+        refused_a = adm.evaluate(
+            "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+            meter="codex:a", meter_budget=bad_budget, agent="codex", model="gpt-6.2-sol", now=now,  # type: ignore[arg-type]
+        )
+        assert not refused_a.admitted and refused_a.meter is not None, bad_budget
+        assert refused_a.meter.telemetry == "unavailable:invalid_budget"
+        assert refused_a.meter.defer == adm.MeterDefer.CREDITS_UNREADABLE
+
+        admitted_b = adm.evaluate(
+            "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+            meter="codex:b", meter_budget=bad_budget, agent="codex", model="gpt-6.2-sol", now=now,  # type: ignore[arg-type]
+        )
+        assert admitted_b.admitted and admitted_b.meter is not None, bad_budget
+        assert admitted_b.meter.telemetry == "unavailable:invalid_budget"
+        assert admitted_b.meter.cap == 2 and admitted_b.meter.defer is None
+
+    # 3. Readable meter_budget missing the codex:a pool row (omitted pools, empty pools, or malformed pool row)
+    #    refuses codex:a fail-closed even with fresh credit_balance=0 or positive credits, while codex:b keeps
+    #    standard non-spend_down handling.
+    ts = (now - timedelta(seconds=15)).isoformat().replace("+00:00", "Z")
+    fresh_row_zero = {
+        "status": "cool", "freshness": "fresh", "stale": False, "age_s": 15.0,
+        "remaining_pct": 50.0, "credit_balance": 0.0, "fetched_at": ts,
+        "codexbar": {"weekly_remaining_pct": 50.0, "freshness": "fresh", "age_s": 15.0},
+    }
+    fresh_row_positive = {**fresh_row_zero, "credit_balance": 1200.0}
+    for partial_budget in (
+        {"generated_at": now.isoformat(), "codex_accounts": {"codex:a": fresh_row_zero}},
+        {"generated_at": now.isoformat(), "codex_accounts": {"codex:a": fresh_row_positive}, "pools": {}},
+        {"generated_at": now.isoformat(), "codex_accounts": {}, "pools": {}},
+        {"generated_at": now.isoformat(), "codex_accounts": {"codex:a": fresh_row_positive}, "pools": {"codex:a": "bad"}},
+    ):
+        refused_a = adm.evaluate(
+            "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+            meter="codex:a", meter_budget=partial_budget, agent="codex", model="gpt-6.2-sol", now=now,
+        )
+        assert not refused_a.admitted and refused_a.meter is not None, partial_budget
+        assert refused_a.meter.defer == adm.MeterDefer.CREDITS_UNREADABLE, partial_budget
+
+    admitted_b_missing_pool = adm.evaluate(
+        "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+        meter="codex:b", meter_budget={"generated_at": now.isoformat(), "codex_accounts": {}, "pools": {}},
+        agent="codex", model="gpt-6.2-sol", now=now,
+    )
+    assert admitted_b_missing_pool.admitted and admitted_b_missing_pool.meter is not None
+    assert admitted_b_missing_pool.meter.cap == 2 and admitted_b_missing_pool.meter.defer is None
+
+    # 4. Unreadable/invalid runtime pace-config override still fails closed for packaged spend_down codex:a
+    #    without breaking non-spend_down codex:b.
+    monkeypatch.setattr(
+        subscriptions,
+        "read_pace_config",
+        lambda *_a, **_k: (_ for _ in ()).throw(subscriptions.PaceConfigError("pace_config_unreadable")),
+    )
+    refused_a_bad_override = adm.evaluate(
+        "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+        meter="codex:a", meter_budget=None, meter_budget_error="http_503",
+        agent="codex", model="gpt-6.2-sol", now=now,
+    )
+    assert not refused_a_bad_override.admitted and refused_a_bad_override.meter is not None
+    assert refused_a_bad_override.meter.defer == adm.MeterDefer.CREDITS_UNREADABLE
+
+    admitted_b_bad_override = adm.evaluate(
+        "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+        meter="codex:b", meter_budget=None, meter_budget_error="http_503",
+        agent="codex", model="gpt-6.2-sol", now=now,
+    )
+    assert admitted_b_bad_override.admitted and admitted_b_bad_override.meter is not None
+    assert admitted_b_bad_override.meter.cap == 2 and admitted_b_bad_override.meter.defer is None
 
 
 def test_grok_and_cursor_share_one_meter(tmp_path, probe):
