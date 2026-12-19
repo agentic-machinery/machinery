@@ -1140,7 +1140,10 @@ def _account_with_slots_broker(argv: list[str], descriptors: list[int], env: dic
         path = Path(directory) / "broker.sock"
         broker = write_boundary._Broker(None, path, slots_verify_only=True)
         cleanup.callback(broker.cleanup)
-        env[write_boundary.BROKER_ENV] = str(path)
+        # Export on AGY_REVIEW_BROKER_ENV rather than BROKER_ENV: BROKER_ENV signals a read-only
+        # write_boundary with full GitHub/Fleet relays and would hijack placed AGY Fleet Comms and
+        # publisher reads, whereas dispatcher/cli.py already ignores AGY_REVIEW_BROKER_ENV on placed runs.
+        env[write_boundary.AGY_REVIEW_BROKER_ENV] = str(path)
         entry = argv.index("--")
         argv[entry:entry] = ["--ro-bind", directory, directory]
         with broker.state:
