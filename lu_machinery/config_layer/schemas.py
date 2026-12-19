@@ -1160,6 +1160,7 @@ _ADMISSION_KEYS = frozenset({
     "write_scaler",
     "max_live_orchestrators",
     "max_children_per_turn",
+    "max_review_children_per_turn",
     "max_live_write_workers_per_meter",
     "max_live_write_workers_per_meter_unknown",
     "min_meter_launch_interval_s",
@@ -1216,6 +1217,13 @@ def _validate_admission_limits(data: Any, file_path: Path) -> None:
         _require_int(scaler_map["cadence_s"], file_path, "admission.write_scaler.cadence_s", min_val=1, max_val=3600)
     _require_int(adm["max_live_orchestrators"], file_path, "admission.max_live_orchestrators", min_val=0)
     _require_int(adm["max_children_per_turn"], file_path, "admission.max_children_per_turn", min_val=0)
+    _require_int(
+        adm["max_review_children_per_turn"],
+        file_path,
+        "admission.max_review_children_per_turn",
+        min_val=1,
+        max_val=6,
+    )
     _require_int(
         adm["max_live_write_workers_per_meter"],
         file_path,

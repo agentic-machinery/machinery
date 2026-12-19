@@ -1531,3 +1531,119 @@ def test_coordinator_child_summary_strips_host_paths_from_error_and_reason_field
         assert payload["closeout_missing_reason"] is None
         assert payload["result_unavailable"] == "result_unreadable"
         assert "worktree_path" not in payload
+
+
+def test_coordinator_turn_dispatch_splits_review_cap_from_write_cap(tasks, tmp_path, monkeypatch):
+    """Defect class (#2983): placed coordinator turn-dispatch blocks read-only reviews at the write-worker cap,
+    allows write-worker or recon smuggling into review slots, or misses turn_review_child_cap enforcement."""
+    import hashlib
+
+    from lu_machinery.dispatcher import cli as dispatcher_cli
+    from lu_machinery.dispatcher import store
+    from lu_machinery.orchestration import dispatch_admission
+
+    _write_coordinator(tasks)
+    monkeypatch.setattr(
+        dispatch_admission,
+        "load_thresholds",
+        lambda: SimpleNamespace(max_children_per_turn=4, max_review_children_per_turn=3),
+    )
+
+    launched: list[tuple[str, str]] = []
+
+    def fake_dispatch_main(argv, *, initialize_process=False, refusal_out=None):
+        assert initialize_process is True
+        if "--dry-run" in argv:
+            print(json.dumps({"start_sha": "a" * 40}))
+            return 0
+        child_id = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--task-id="))
+        child_nonce = f"{len(launched) + 1:032x}"
+        launched.append((child_id, child_nonce))
+        mode = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--mode="))
+        extra: dict[str, object] = {"mode": mode}
+        if "--require-review-verdict" in argv:
+            extra["require_review_verdict"] = True
+        for arg in argv:
+            if arg.startswith("--review-profile="):
+                extra["review_profile"] = arg.split("=", 1)[1]
+            elif arg.startswith("--pr="):
+                extra["pr"] = int(arg.split("=", 1)[1])
+        tasks(
+            child_id, status="running", server=None, run_nonce=child_nonce,
+            parent_task_id=COORD_TASK, parent_run_nonce=COORD_NONCE, **extra,
+        )
+        print(child_id)
+        print(child_nonce)
+        return 0
+
+    monkeypatch.setattr(dispatcher_cli, "main", fake_dispatch_main)
+
+    # Seed max_children_per_turn (4) live workspace-write workers.
+    for idx in range(4):
+        tasks(
+            f"write-child-{idx}", status="running", server=None, mode="workspace-write",
+            run_nonce=f"{idx + 200:032x}", parent_task_id=COORD_TASK, parent_run_nonce=COORD_NONCE,
+        )
+
+    # Plain read-only recon, advisory, and write-worker smuggling all refuse with turn_child_cap (dry-run & live).
+    for key_suffix, fields in (
+        ("recon", {"mode": "read-only"}),
+        ("advisory", {"mode": "read-only", "pr": 42, "advisory_role": "design"}),
+        ("smuggle", {"mode": "workspace-write", "pr": 42, "review_profile": "code", "require_review_verdict": True}),
+    ):
+        for dry_run in (True, False):
+            req = {
+                "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
+                "idempotency_key": f"k-{key_suffix}-{dry_run}", "agent": "claude",
+                "model": "claude-sonnet-5-5", "dry_run": dry_run, **fields,
+            }
+            code, out, _ = serve(json.dumps(req), b"brief")
+            assert (code, json.loads(out)) == (EXIT_ERROR, {"error": "turn_child_cap", "content_included": False})
+    assert launched == []
+
+    # Verified read-only review dry-run succeeds while all 4 write-worker slots are busy.
+    review_base = {
+        "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
+        "agent": "claude", "model": "claude-sonnet-5-5", "mode": "read-only",
+        "pr": 42, "review_profile": "code", "require_review_verdict": True,
+    }
+    code_dry, out_dry, _ = serve(
+        json.dumps({**review_base, "idempotency_key": "k-rev-dry", "dry_run": True}), b"Review PR #42",
+    )
+    assert code_dry == EXIT_OK
+    assert json.loads(out_dry) == {"admitted": True, "dry_run": True, "idempotency_key": "k-rev-dry"}
+
+    # Live read-only reviews 1..3 succeed; 4th review (dry-run and live) refuses with turn_review_child_cap.
+    for idx in range(1, 4):
+        code, out, _ = serve(
+            json.dumps({**review_base, "idempotency_key": f"k-rev-{idx}"}), f"Review #{idx}".encode(),
+        )
+        assert code == EXIT_OK, out
+    assert len(launched) == 3
+
+    for dry_run in (True, False):
+        code_over, out_over, _ = serve(
+            json.dumps({**review_base, "idempotency_key": f"k-rev-4-{dry_run}", "dry_run": dry_run}),
+            b"Review #4",
+        )
+        assert (code_over, json.loads(out_over)) == (
+            EXIT_ERROR, {"error": "turn_review_child_cap", "content_included": False},
+        )
+    assert len(launched) == 3
+
+    # Replay of an already-dispatched review key still succeeds at the review cap.
+    code_rep, out_rep, _ = serve(json.dumps({**review_base, "idempotency_key": "k-rev-1"}), b"Review #1")
+    rep = json.loads(out_rep)
+    assert code_rep == EXIT_OK and rep["replayed"] is True and rep["task_id"] == launched[0][0]
+
+    # Pending relayed review reservations count only in the review bucket, not the general bucket.
+    fp_pending = hashlib.sha256(b"pending-review").hexdigest()
+    res_pending = store.reserve_relayed_dispatch(
+        COORD_TASK, COORD_NONCE, "k-pending-rev", fp_pending, cap=4, live_child_count=3, review_slot=True,
+    )
+    assert res_pending["outcome"] == "reserved"
+    with store.track_relayed_dispatch(COORD_TASK, COORD_NONCE, "k-pending-rev"):
+        assert store.count_pending_relayed_dispatches(COORD_TASK, COORD_NONCE, review_slot=True) == 1
+        assert store.count_pending_relayed_dispatches(COORD_TASK, COORD_NONCE, review_slot=False) == 0
+        assert store.count_pending_relayed_dispatches(COORD_TASK, COORD_NONCE) == 1
+    assert store.abort_relayed_dispatch(COORD_TASK, COORD_NONCE, "k-pending-rev", res_pending["task_id"]) is None

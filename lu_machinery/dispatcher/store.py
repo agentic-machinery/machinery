@@ -707,6 +707,12 @@ class RefusalReason(StrEnum):
     CREDIT_EXHAUSTED = ("credit_exhausted", RefusalStage.DISPATCH_ACCOUNT, False, "Restore credit on the selected account.")
     RELEASE_PAUSED = ("release_paused", RefusalStage.DISPATCH_CAPACITY, True, "Wait for the release pause to lift.")
     TURN_CHILD_CAP = ("turn_child_cap", RefusalStage.DISPATCH_CAPACITY, True, "Wait for a live child slot to free up.")
+    TURN_REVIEW_CHILD_CAP = (
+        "turn_review_child_cap",
+        RefusalStage.DISPATCH_CAPACITY,
+        True,
+        "Wait for a live review child slot to free up.",
+    )
     TURN_CHILD_CAP_UNKNOWN = ("turn_child_cap_unknown", RefusalStage.DISPATCH_CAPACITY, False, "Restore the turn's live child count or capacity settings.")
     TURN_CAP = ("turn_cap", RefusalStage.DISPATCH_CAPACITY, True, "Wait for a fleet orchestrator slot to free up.")
     TURN_STREAM_LEASED = ("turn_stream_leased", RefusalStage.DISPATCH_CAPACITY, True, "Wait for the verified stream lease to settle.")
@@ -1635,20 +1641,32 @@ def _matching_child_run_nonce(child_task_id: str, parent_task_id: str, parent_ru
     return None
 
 
-def _child_already_counted_active(child_task_id: str, parent_task_id: str, parent_run_nonce: str) -> bool:
+def _child_already_counted_active(
+    child_task_id: str,
+    parent_task_id: str,
+    parent_run_nonce: str,
+    *,
+    review_slot: bool | None = None,
+) -> bool:
     """True when ``count_turn_children`` already counts ``child_task_id`` as an active child (hold or launched)."""
+    from lu_machinery.orchestration import dispatch_admission
+
     try:
         child = read(child_task_id, missing_ok=True)
     except (OSError, ValueError):
         return False
-    return (
+    if not (
         isinstance(child, dict)
         and child.get("schema_version") == 2
         and child.get("task_id") == child_task_id
         and child.get("parent_task_id") == parent_task_id
         and child.get("parent_run_nonce") == parent_run_nonce
         and child.get("status") in ACTIVE
-    )
+    ):
+        return False
+    if review_slot is None:
+        return True
+    return dispatch_admission.is_read_only_review(child) is review_slot
 
 
 @contextmanager
@@ -1663,7 +1681,11 @@ def track_relayed_dispatch(task_id: str, run_nonce: str, idempotency_key: str) -
 
 
 def count_pending_relayed_dispatches(
-    task_id: str, run_nonce: str, *, exclude_key: str | None = None,
+    task_id: str,
+    run_nonce: str,
+    *,
+    exclude_key: str | None = None,
+    review_slot: bool | None = None,
 ) -> int:
     """Count live in-flight relayed dispatches whose child record has not yet appeared in the task store."""
     path = record_path(task_id)
@@ -1673,10 +1695,15 @@ def count_pending_relayed_dispatches(
     for key, entry in entries.items():
         if key == exclude_key or entry.get("status") != "pending":
             continue
+        entry_is_review = entry.get("review_slot") is True
+        if review_slot is True and not entry_is_review:
+            continue
+        if review_slot is False and entry_is_review:
+            continue
         child_id = entry.get("child_task_id")
         if not isinstance(child_id, str) or not child_id:
             continue
-        if _child_already_counted_active(child_id, task_id, run_nonce):
+        if _child_already_counted_active(child_id, task_id, run_nonce, review_slot=review_slot):
             continue
         if _relayed_dispatch_owner_alive(task_id, run_nonce, key, entry):
             pending += 1
@@ -1692,6 +1719,7 @@ def reserve_relayed_dispatch(
     requested_child_task_id: str | None = None,
     cap: int | None = None,
     live_child_count: int = 0,
+    review_slot: bool = False,
 ) -> dict[str, Any]:
     """Atomically look up or reserve a coordinator relayed dispatch key before child launch.
 
@@ -1741,12 +1769,20 @@ def reserve_relayed_dispatch(
                     "idempotency_key": idempotency_key,
                 }
             # Dead owner before child creation: reclaim the same child task id under the cap check.
-            other_pending = count_pending_relayed_dispatches(task_id, run_nonce, exclude_key=idempotency_key)
+            other_pending = count_pending_relayed_dispatches(
+                task_id, run_nonce, exclude_key=idempotency_key, review_slot=review_slot,
+            )
             if cap is not None and live_child_count + other_pending >= cap:
+                if review_slot:
+                    raise RefusalError(
+                        RefusalReason.TURN_REVIEW_CHILD_CAP,
+                        f"orchestrator_review_child_cap_reached: turn {task_id} has {live_child_count + other_pending}/{cap} live review children",
+                    )
                 raise RefusalError(
                     RefusalReason.TURN_CHILD_CAP,
                     f"orchestrator_child_cap_reached: turn {task_id} has {live_child_count + other_pending}/{cap} live children",
                 )
+            existing["review_slot"] = bool(review_slot)
             existing["owner_pid"] = os.getpid()
             existing["owner_process_start"] = _current_process_start()
             existing["updated_at"] = now()
@@ -1759,8 +1795,13 @@ def reserve_relayed_dispatch(
 
         if len(entries) >= _RELAY_DISPATCH_MAX_KEYS:
             raise ValueError("relay_dispatch_key_limit_reached")
-        pending_count = count_pending_relayed_dispatches(task_id, run_nonce)
+        pending_count = count_pending_relayed_dispatches(task_id, run_nonce, review_slot=review_slot)
         if cap is not None and live_child_count + pending_count >= cap:
+            if review_slot:
+                raise RefusalError(
+                    RefusalReason.TURN_REVIEW_CHILD_CAP,
+                    f"orchestrator_review_child_cap_reached: turn {task_id} has {live_child_count + pending_count}/{cap} live review children",
+                )
             raise RefusalError(
                 RefusalReason.TURN_CHILD_CAP,
                 f"orchestrator_child_cap_reached: turn {task_id} has {live_child_count + pending_count}/{cap} live children",
@@ -1789,6 +1830,7 @@ def reserve_relayed_dispatch(
             "request_sha256": request_sha256,
             "child_task_id": child_task_id,
             "child_run_nonce": None,
+            "review_slot": bool(review_slot),
             "owner_pid": os.getpid(),
             "owner_process_start": _current_process_start(),
             "created_at": stamp,

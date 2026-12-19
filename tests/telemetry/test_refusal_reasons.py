@@ -153,6 +153,7 @@ def test_dispatch_boundary_refusal_identifies_the_check(dispatch, batch, monkeyp
 @pytest.mark.parametrize(("site", "reason", "retryable"), [
     ("early-pause", "release_paused", True),
     ("child-cap", "turn_child_cap", True),
+    ("review-child-cap", "turn_review_child_cap", True),
     ("host-preflight", "host_preflight", True),
     ("host-check", "host_capacity", True),
     ("reserve", "slot_reservation", False),
@@ -161,6 +162,7 @@ def test_dispatch_boundary_refusal_identifies_the_check(dispatch, batch, monkeyp
 def test_capacity_refusal_identifies_the_recording_path(dispatch, batch, monkeypatch, site, reason, retryable):
     """Defect class: a capacity refusal loses the decision and whether the same request may succeed later."""
     refusal = Mock(side_effect=host_admission.Refused(UNSAFE, 3))
+    extra_args: tuple[str, ...] = ()
     if site == "early-pause":
         monkeypatch.setattr(release_pause, "evaluate_dispatch_admission", lambda *a, **k: (None, UNSAFE))
     elif site == "late-pause":
@@ -179,10 +181,17 @@ def test_capacity_refusal_identifies_the_recording_path(dispatch, batch, monkeyp
 
         monkeypatch.setattr(host_admission, "reserve", reserve)
     else:
-        check = {"child-cap": "check_turn_child_cap", "host-preflight": "precheck",
-                 "host-check": "check", "reserve": "reserve"}[site]
+        check = {
+            "child-cap": "check_turn_child_cap",
+            "review-child-cap": "check_turn_child_cap",
+            "host-preflight": "precheck",
+            "host-check": "check",
+            "reserve": "reserve",
+        }[site]
+        if site == "review-child-cap":
+            extra_args = ("--review-profile", "code")
         monkeypatch.setattr(host_admission, check, refusal)
-    dispatch(expected=3)
+    dispatch(*extra_args, expected=3)
     assert_diagnostic(batch, "refused", "admission_capacity", reason, "dispatch_capacity", retryable)
 
 
