@@ -41,6 +41,10 @@ account_watch:
 #                    until then. Absent: the target is the reset.
 #   owner_reserve_pct (optional) weekly percent reserved for the owner; automatic watch starts
 #                    never spend below this floor.
+#   spend_down       (optional, default false) when true, the pool spends down bought credits with
+#                    no weekly plan pp/h pace cap: headroom comes from remaining credits,
+#                    extra_workers is not pace-capped, and slowdown/conserve logic skips the pool.
+#                    Admission stays fail-closed on exhausted/unreadable credits or rate limits.
 subscription_pools:
   "claude:a":
     route: {agent: claude, account: a}
@@ -57,6 +61,7 @@ subscription_pools:
     route: {agent: codex, account: sub}
     reset_model: rolling
     window_hours: 168
+    spend_down: true
   "codex:b":
     route: {agent: codex, account: b-sub}
     reset_model: rolling

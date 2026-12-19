@@ -1821,6 +1821,8 @@ def _withdraw_stale_routing_budget(payload: dict[str, Any]) -> dict[str, Any]:
                 "spend_allowed": False,
                 "used_pct": None,
                 "required_burn_pct_per_hour": None,
+                "credit_balance": None,
+                "extra_workers": None,
                 "unspent_headroom": {
                     "status": "unknown",
                     "reason": "stale",
@@ -1940,6 +1942,14 @@ def _apply_dynamic_aging(
                         "resets_at": None,
                         "resets_in_s": None,
                         "reset_passed": False,
+                        "reason": "stale_reading",
+                    }
+                cl = row.get("credits_left")
+                if isinstance(cl, dict) and cl.get("status") != "none":
+                    row["credits_left"] = {
+                        "status": "unknown",
+                        "balance": None,
+                        "unit": cl.get("unit") or "credits",
                         "reason": "stale_reading",
                     }
                 rd = dict(row["reading"]) if isinstance(row.get("reading"), dict) else {}

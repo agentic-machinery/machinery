@@ -546,6 +546,7 @@ def test_used_up_agy_claude_gpt_session_window_shows_the_sub_pool_exhausted(monk
                 "pace": pace,
                 "weekly": window(20.0, "2026-12-11T02:09:56Z"),
                 "session": window(100.0 if account == "AGY Claude/GPT" else 10.0, "2026-12-08T11:39:56Z"),
+                **({"credits": {"status": "ok", "balance": 100.0, "unit": "credits"}} if account == "Codex a" else {}),
             })
         providers.append({"provider": provider, "label": label, "accounts": rows})
     snapshot = {
@@ -1976,3 +1977,148 @@ class _Families:
 
     def collect(self):
         return self._families
+
+
+def test_spend_down_config_validation_and_default_false(tmp_path) -> None:
+    """Defect class (#3009): spend_down accepts non-boolean values or defaults to True on unconfigured pools."""
+    shipped = subscriptions.read_pace_config()
+    sub_pools = shipped["subscription_pools"]
+    assert sub_pools["codex:a"]["spend_down"] is True
+    for other in ("claude:a", "claude:b", "codex:b", "agy:gemini", "agy:gemini:b"):
+        assert sub_pools[other]["spend_down"] is False, other
+
+    raw_base = yaml.safe_load(subscriptions.PACE_CONFIG_PATH.read_text(encoding="utf-8"))
+    for bad in ("true", 1, 0, None, ["true"]):
+        bad_doc = copy.deepcopy(raw_base)
+        bad_doc["subscription_pools"]["codex:a"]["spend_down"] = bad
+        path = tmp_path / "pool_pace.yaml"
+        path.write_text(yaml.safe_dump(bad_doc), encoding="utf-8")
+        with pytest.raises(subscriptions.PaceConfigError):
+            subscriptions.read_pace_config(path)
+        with pytest.raises(ConfigOverrideError, match=r"subscription_pools\.codex:a\.spend_down"):
+            validate_config("pool_pace.yaml", bad_doc, path)
+
+
+def test_spend_down_pool_uses_credit_headroom_skips_pace_cap_and_conserve_while_non_spend_down_keeps_caps() -> None:
+    """Defect class (#3009): a spend_down pool stays weekly-pace-capped (extra_workers=0, runs_out_before_reset,
+    weekly_used_up) or closed by conserve, or enabling spend_down removes pace/conserve caps on non-spend_down pools.
+    """
+    from lu_machinery.dispatcher import pool_pace
+
+    now = datetime(2026, 12, 19, 7, 15, tzinfo=UTC)
+    read_at = (now - timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
+    reset_at = (now + timedelta(hours=84)).isoformat().replace("+00:00", "Z")
+    runout_at = (now + timedelta(hours=36)).isoformat().replace("+00:00", "Z")
+    shipped = subscriptions.read_pace_config()
+
+    def _row(account: str, *, used: float = 70.0, credits: dict[str, object] | None = None,
+             reading_status: str = "fresh") -> dict[str, object]:
+        return {
+            "account": account,
+            "reading": {"status": reading_status, "read_at": read_at, "age_s": 30 if reading_status == "fresh" else 1200},
+            "weekly": {
+                "status": "ok", "used_pct": used, "used_pct_exact": used, "left_pct": round(100.0 - used, 1),
+                "resets_at": reset_at, "resets_in_s": 84 * 3600, "reset_passed": False, "window_minutes": 10080,
+            },
+            "session": {"status": "unknown", "reason": "not_reported"},
+            "pace": {
+                "status": "ok", "state": "deficit", "headroom_pct": round(50.0 - used, 1),
+                "expected_used_pct": 50.0, "lasts_to_reset": False,
+                "runs_out_at": runout_at, "runs_out_in_s": 36 * 3600, "source": "provider",
+            },
+            "credits": credits if credits is not None else {"status": "none"},
+        }
+
+    # 1. Fast-burning codex:a (spend_down=True) with positive credits vs codex:b (spend_down=False)
+    snap = {
+        "generated_at": now.isoformat().replace("+00:00", "Z"),
+        "stale_after_s": 900,
+        "sources": {"usage_cache": {"status": "ok"}},
+        "providers": [{"provider": "codex", "label": "Codex", "accounts": [
+            _row("Codex a", used=70.0, credits={"status": "ok", "balance": 1250.5, "unit": "credits"}),
+            _row("Codex b", used=70.0, credits={"status": "none"}),
+        ]}],
+    }
+    verdicts = subscriptions.pool_statuses(snap, plans={}, now=now, config=shipped)
+    view = state_router._pool_view(
+        {"pools": verdicts, "subscriptions": {**snap, "_pace_config": shipped}},
+        {"codex:a": 3, "codex:b": 3},
+        now=now,
+    )
+    pub = state_router._public_routing_budget({"generated_at": now.isoformat().replace("+00:00", "Z"), "pools": view})
+
+    a = pub["pools"]["codex:a"]
+    b = pub["pools"]["codex:b"]
+    assert a["spend_down"] is True
+    assert a["status"] == "cool"
+    assert a["pace_reason"] == "spend_down"
+    assert a["headroom_source"] == "credits"
+    assert a["credit_balance"] == 1250.5
+    assert a["spend_allowed"] is True
+    assert a["conserve"] is False
+    assert a["extra_workers"] is None  # not capped to 0 by weekly plan pace
+    assert a["runs_out_at"] is None
+    assert credit_lane.active_pool_pace({"pool_pace": a})
+
+    # Non-spend_down codex:b retains weekly plan pace cap (runs_out_before_reset + extra_workers == 0).
+    assert b["spend_down"] is False
+    assert b["headroom_source"] == "plan"
+    assert b["pace_reason"] == "runs_out_before_reset"
+    assert b["pace_deficit_pct_per_hour"] is not None and b["pace_deficit_pct_per_hour"] < 0
+    assert b["extra_workers"] == 0
+
+    # Dispatcher pool_pace.choose uses codex:a credit headroom without penalizing it for negative weekly deficit.
+    choice = pool_pace.choose("codex", "sub", pub, lambda _label: None, now=now)
+    assert (choice["chosen"], choice["source"], choice["reason"]) == ("sub", "pace", "largest_deficit")
+
+    # 2. Weekly plan 100% used on codex:a with positive credits stays cool/spend_down (not near_cap).
+    weekly_full = subscriptions.pool_status(
+        _row("Codex a", used=100.0, credits={"status": "ok", "balance": 800.0, "unit": "credits"}),
+        pool="codex:a", plans={}, now=now, model=shipped["subscription_pools"]["codex:a"],
+    )
+    assert (weekly_full["status"], weekly_full["pace_reason"], weekly_full["spend_allowed"]) == (
+        "cool", "spend_down", True,
+    )
+    assert state_router._extra_workers(weekly_full) is None
+
+    # 3. Drain plan conserve=True is skipped for spend_down=True (codex:a), but closes non-spend_down (codex:b).
+    conserve_plans = {
+        "codex:a": subscriptions.DrainPlan(window_resets_at=reset_at, deadline=None, after=None, conserve=True, cto_reserve_pct=None),
+        "codex:b": subscriptions.DrainPlan(window_resets_at=reset_at, deadline=None, after=None, conserve=True, cto_reserve_pct=None),
+    }
+    conserved = subscriptions.pool_statuses(snap, plans=conserve_plans, now=now, config=shipped)
+    assert (conserved["codex:a"]["conserve"], conserved["codex:a"]["status"], conserved["codex:a"]["pace_reason"]) == (
+        False, "cool", "spend_down",
+    )
+    assert credit_lane.plan_closed({"pool_pace": {**conserved["codex:a"], "conserve": True}}) is False
+    assert (conserved["codex:b"]["conserve"], conserved["codex:b"]["status"], conserved["codex:b"]["pace_reason"]) == (
+        True, "near_cap", "conserve",
+    )
+    assert credit_lane.plan_closed({"pool_pace": conserved["codex:b"]}) is True
+
+    # 4. Fail-closed on exhausted (0), unreadable, missing, or stale credits for spend_down=True.
+    exhausted = subscriptions.pool_status(
+        _row("Codex a", used=70.0, credits={"status": "ok", "balance": 0.0, "unit": "credits"}),
+        pool="codex:a", plans={}, now=now, model=shipped["subscription_pools"]["codex:a"],
+    )
+    assert (exhausted["status"], exhausted["pace_reason"], exhausted["spend_allowed"]) == ("near_cap", "credit_used_up", False)
+    assert state_router._extra_workers(exhausted) == 0
+
+    for bad_credits, r_status in (
+        ({"status": "unknown", "reason": "balance_not_read"}, "fresh"),
+        ({"status": "none"}, "fresh"),
+        ({"status": "ok", "balance": 500.0, "unit": "credits"}, "stale"),
+    ):
+        bad_verdict = subscriptions.pool_status(
+            _row("Codex a", used=70.0, credits=bad_credits, reading_status=r_status),
+            pool="codex:a", plans={}, now=now, model=shipped["subscription_pools"]["codex:a"],
+        )
+        assert bad_verdict["status"] == "unknown"
+        assert bad_verdict["spend_allowed"] is False
+        assert bad_verdict["credit_balance"] is None
+
+    # Withdrawn stale pools clear credit_balance and extra_workers while retaining spend_down=True.
+    withdrawn = state_router._withdrawn_pools(pub["pools"])
+    assert withdrawn["codex:a"]["spend_down"] is True
+    assert withdrawn["codex:a"]["credit_balance"] is None
+    assert withdrawn["codex:a"]["extra_workers"] is None

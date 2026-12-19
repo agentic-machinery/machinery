@@ -1162,6 +1162,162 @@ def test_codex_credit_allowlist_refuses_off_allowlist_model_with_typed_reason(
     assert omitted_model.meter.defer == adm.MeterDefer.EXHAUSTED
 
 
+def test_spend_down_admission_admits_fresh_positive_credits_and_fails_closed_on_exhausted_unreadable_or_rate_limited(
+    tmp_path, probe, monkeypatch,
+):
+    """Defect class (#3009): admission admits a spend_down pool when credits are exhausted, unreadable/stale,
+    or rate-limited, or refuses a spend_down pool due to conserve or weekly exhaustion when fresh credits exist.
+    """
+    from lu_machinery.fleet import credit_lane
+
+    tasks = tmp_path / "tasks"
+    now = datetime(2026, 12, 19, 7, 20, 0, tzinfo=UTC)
+    limits = replace(_LIMITS, max_live_write_workers=10, min_meter_launch_interval_s=0)
+    rate_limits = {"count": 0, "last_rate_limited_at": None, "unreadable": {"total": 0}}
+    monkeypatch.setattr(credit_lane, "read_recent_rate_limits", lambda *_a, **_k: dict(rate_limits))
+
+    def _sd_budget(
+        *,
+        remaining_pct: float = 30.0,
+        credit_balance: object = 1200.0,
+        include_record_balance: bool = True,
+        fetched_at: str | None = None,
+        stale: bool = False,
+        age_s: float = 30.0,
+        diag_stale: bool = False,
+        generated_age_s: float = 0.0,
+        pool_conserve: bool = False,
+        pool_credit_balance: object = 1200.0,
+        runtime: dict[str, object] | None = None,
+        spend_down: bool = True,
+        meter: str = "codex:a",
+    ) -> dict[str, object]:
+        ts = fetched_at if fetched_at is not None else (now - timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
+        row: dict[str, object] = {
+            "status": "near_cap" if remaining_pct <= 1.0 else "cool",
+            "freshness": "stale" if stale else "fresh",
+            "stale": stale,
+            "age_s": age_s,
+            "remaining_pct": remaining_pct,
+            "fetched_at": ts,
+            "codexbar": {"weekly_remaining_pct": remaining_pct, "freshness": "stale" if stale else "fresh", "age_s": age_s},
+        }
+        if include_record_balance:
+            row["credit_balance"] = credit_balance
+        if runtime is not None:
+            row["runtime"] = runtime
+        return {
+            "generated_at": (now - timedelta(seconds=generated_age_s)).isoformat().replace("+00:00", "Z"),
+            "diagnostics": {"stale": diag_stale},
+            "codex_accounts": {meter: row},
+            "pools": {
+                meter: {
+                    "pool": meter,
+                    "spend_down": spend_down,
+                    "conserve": pool_conserve,
+                    "credit_balance": pool_credit_balance,
+                    "stale": stale,
+                    "status": "cool" if not stale else "unknown",
+                },
+            },
+        }
+
+    # 1. Fresh positive credits admit on healthy weekly, exhausted weekly (allowlisted model), AND conserve=True.
+    for kwargs, model in (
+        ({"remaining_pct": 30.0}, "gpt-6.2-sol"),
+        ({"remaining_pct": 0.0}, "gpt-6.2-sol"),
+        ({"remaining_pct": 30.0, "pool_conserve": True}, "gpt-6.2-sol"),
+    ):
+        decision = adm.evaluate(
+            "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+            meter="codex:a", meter_budget=_sd_budget(**kwargs), agent="codex", model=model, now=now,
+        )
+        assert decision.admitted, (kwargs, decision.failures)
+        assert decision.meter is not None and decision.meter.defer is None
+
+    # 2. Fail-closed on exhausted credits (<= 0), even when weekly remaining is 30%.
+    for exhausted_kw in (
+        {"credit_balance": 0.0, "pool_credit_balance": 0.0},
+        {"remaining_pct": 0.0, "credit_balance": 0.0, "pool_credit_balance": 0.0},
+    ):
+        decision = adm.evaluate(
+            "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+            meter="codex:a", meter_budget=_sd_budget(**exhausted_kw), agent="codex", model="gpt-6.2-sol", now=now,
+        )
+        assert not decision.admitted and decision.meter is not None
+        assert decision.meter.defer == adm.MeterDefer.EXHAUSTED
+
+    # 3. Fail-closed on unreadable, missing, negative, or stale credit telemetry.
+    for bad_kw in (
+        {"credit_balance": None, "pool_credit_balance": 1200.0},
+        {"include_record_balance": False, "pool_credit_balance": None},
+        {"credit_balance": -5.0, "pool_credit_balance": -5.0},
+        {"credit_balance": "unknown", "pool_credit_balance": None},
+        {"fetched_at": (now - timedelta(seconds=901)).isoformat().replace("+00:00", "Z")},
+        {"fetched_at": ""},
+        {"stale": True},
+        {"age_s": 901.0},
+        {"diag_stale": True},
+        {"generated_age_s": 901.0},
+    ):
+        decision = adm.evaluate(
+            "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+            meter="codex:a", meter_budget=_sd_budget(**bad_kw), agent="codex", model="gpt-6.2-sol", now=now,
+        )
+        assert not decision.admitted and decision.meter is not None, bad_kw
+        assert decision.meter.defer == adm.MeterDefer.CREDITS_UNREADABLE, (bad_kw, decision.meter.defer)
+
+    # 4. Fail-closed on recent rate limit (snapshot runtime OR live runtime usage records).
+    snap_rl = adm.evaluate(
+        "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+        meter="codex:a",
+        meter_budget=_sd_budget(runtime={
+            "rate_limited": 1, "window_s": 300,
+            "last_rate_limited_at": (now - timedelta(seconds=60)).isoformat().replace("+00:00", "Z"),
+        }),
+        agent="codex", model="gpt-6.2-sol", now=now,
+    )
+    assert not snap_rl.admitted and snap_rl.meter is not None
+    assert snap_rl.meter.defer == adm.MeterDefer.RATE_LIMITED
+
+    rate_limits["count"] = 1
+    rate_limits["last_rate_limited_at"] = (now - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+    live_rl = adm.evaluate(
+        "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+        meter="codex:a", meter_budget=_sd_budget(), agent="codex", model="gpt-6.2-sol", now=now,
+    )
+    assert not live_rl.admitted and live_rl.meter is not None
+    assert live_rl.meter.defer == adm.MeterDefer.RATE_LIMITED
+
+    # Unreadable runtime usage records fail closed.
+    rate_limits["count"] = 0
+    rate_limits["unreadable"] = {"total": 1, "corrupt": 1}
+    unreadable_rl = adm.evaluate(
+        "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+        meter="codex:a", meter_budget=_sd_budget(), agent="codex", model="gpt-6.2-sol", now=now,
+    )
+    assert not unreadable_rl.admitted and unreadable_rl.meter is not None
+    assert unreadable_rl.meter.defer == adm.MeterDefer.CREDITS_UNREADABLE
+
+    # 5. Off-allowlist model when weekly plan is exhausted still refuses; non-spend_down pool still enforces conserve.
+    rate_limits["unreadable"] = {"total": 0}
+    off_model = adm.evaluate(
+        "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+        meter="codex:a", meter_budget=_sd_budget(remaining_pct=0.0), agent="codex", model="gpt-6.2-astra", now=now,
+    )
+    assert not off_model.admitted and off_model.meter is not None
+    assert off_model.meter.defer == adm.MeterDefer.EXHAUSTED
+
+    conserved_b = adm.evaluate(
+        "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+        meter="codex:b",
+        meter_budget=_sd_budget(meter="codex:b", spend_down=False, pool_conserve=True),
+        agent="codex", model="gpt-6.2-sol", now=now,
+    )
+    assert not conserved_b.admitted and conserved_b.meter is not None
+    assert conserved_b.meter.defer == adm.MeterDefer.CONSERVE
+
+
 def test_grok_and_cursor_share_one_meter(tmp_path, probe):
     """Defect class: Grok and Cursor each spend a slot on a different meter."""
     tasks = tmp_path / "tasks"

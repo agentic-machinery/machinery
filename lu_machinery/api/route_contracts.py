@@ -578,7 +578,8 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Compact per-account weekly subscription pace, 5-hour session window, weekly burn vs weekly-reset affordable "
         "rate in pp/h, optional earlier operational target_at, signed weekly headroom in pp/h (headroom_pp_per_h), "
         "live in_flight workers and recent-burn worker equivalent (headroom_workers, recent_burn_pp_per_h, "
-        "recent_avg_workers), projected end-of-week usage or early run-out time, status class, and sign-in state for "
+        "recent_avg_workers), spend_down mode and remaining plan credits_left (or unknown when unreadable/stale), "
+        "projected end-of-week usage or early run-out time, status class, and sign-in state for "
         "every active subscription account.",
         "Stored Monitor subscription snapshots, host usage cache, plan facts, pool pace configuration, cached "
         "pool_burn_attribution 1h burn and worker overlap, cached delegate active-task counts, and cached account "
