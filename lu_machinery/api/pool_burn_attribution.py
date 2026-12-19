@@ -121,7 +121,13 @@ def _burn(points: list[_Point], reset_cut: bool, window_s: float) -> dict[str, A
     if not usable:
         return {"pp_per_hour": None, "reason": "reset_in_window" if reset_cut else "no_baseline"}
     base, span = min(usable, key=lambda item: abs(item[1] - window_s))
-    return {"pp_per_hour": round((end[1] - base[1]) * 3600.0 / span, 3), "reason": None}
+    return {
+        "pp_per_hour": round((end[1] - base[1]) * 3600.0 / span, 3),
+        "reason": None,
+        "window_start": base[0].astimezone(UTC).isoformat().replace("+00:00", "Z"),
+        "window_end": end[0].astimezone(UTC).isoformat().replace("+00:00", "Z"),
+        "span_s": round(span, 1),
+    }
 
 
 def pool_readings(
@@ -529,6 +535,28 @@ def _consumers(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _task_overlap_s(record: Mapping[str, Any], start: datetime, end: datetime, now: datetime) -> float:
+    """Seconds ``record`` was active inside ``[start, end]``, or 0.0 when disjoint, dead, or invalid."""
+    if end <= start:
+        return 0.0
+    started = quota_history._moment(record.get("started_at"))
+    if started is None or started > now:
+        return 0.0
+    finished: datetime | None
+    if record.get("status") in _ACTIVE:
+        deadline = quota_history._number(record.get("hard_timeout")) or _DEFAULT_DEADLINE_S
+        if (now - started).total_seconds() > deadline + _DEADLINE_SLACK_S:
+            return 0.0
+        finished = now
+    else:
+        finished = quota_history._moment(record.get("finished_at"))
+        if finished is None or finished <= started:
+            return 0.0
+    overlap_start = max(started, start)
+    overlap_end = min(finished, end)
+    return max(0.0, (overlap_end - overlap_start).total_seconds())
+
+
 # --- one result for the page, the exporter and the alerts ---------------------------------------------
 
 
@@ -541,19 +569,46 @@ def collect(
     pools = [pool for pool in panel_values.mapping(budget.get("pools")) if pool in POOL_HISTORY_SLOT]
     samples = recent_samples(history_path or quota_history.default_path())
     result = pool_readings(budget, samples, pools, now=now)
+    consumer_start = now - _CONSUMER_WINDOW
+    burn_windows: dict[str, tuple[datetime, datetime]] = {}
+    for pool, reading in result.items():
+        if reading.get("reading_state") != "known":
+            continue
+        burn_1h = panel_values.mapping(panel_values.mapping(reading.get("burn")).get("1h"))
+        w_start = quota_history._moment(burn_1h.get("window_start"))
+        w_end = quota_history._moment(burn_1h.get("window_end"))
+        if w_start is not None and w_end is not None and w_end > w_start:
+            burn_windows[pool] = (w_start, w_end)
+        else:
+            burn_windows[pool] = (consumer_start, now)
+    records_start = min((consumer_start, *(ws for ws, _ in burn_windows.values())))
     rows: list[dict[str, Any]] | None
+    records_by_pool: dict[str, list[dict[str, Any]]] | None
     try:
-        start = now - _CONSUMER_WINDOW
-        records = window_records(tasks_dir, start, now)
+        all_records = window_records(tasks_dir, records_start, now)
+        records = [record for record in all_records if _in_window(record, consumer_start, now)]
         # A run that settled and began inside the hour is measured by its record alone.
         live = [record for record in records if record.get("status") in _ACTIVE
-                or (quota_history._moment(record.get("started_at")) or now) < start]
+                or (quota_history._moment(record.get("started_at")) or now) < consumer_start]
         rows = task_rows(records, (sessions or SESSIONS).read_all(live, now), pool_of, now=now)
+        records_by_pool = {}
+        for record in all_records:
+            rec_pool = pool_of(normalize_seat(str(record.get("agent") or "")) or "unknown", record)
+            if rec_pool is not None and rec_pool in POOL_HISTORY_SLOT:
+                records_by_pool.setdefault(rec_pool, []).append(record)
     except Exception as exc:  # the page must still show burn; unknown consumers are None, never an empty list
         _LOG.warning("pool consumers unreadable: %s", type(exc).__name__)
         rows = None
+        records_by_pool = None
     for pool, reading in result.items():
         reading["consumers"] = None if rows is None else _consumers([row for row in rows if row["pool"] == pool])
+        if records_by_pool is None or pool not in burn_windows:
+            reading["avg_workers_1h"] = None
+        else:
+            w_start, w_end = burn_windows[pool]
+            span_s = (w_end - w_start).total_seconds()
+            overlap_s = sum(_task_overlap_s(record, w_start, w_end, now) for record in records_by_pool.get(pool, ()))
+            reading["avg_workers_1h"] = overlap_s / span_s if span_s > 0 else None
     return {"pools": result, "tasks": (rows or [])[:_MAX_TASK_ROWS]}
 
 
@@ -572,9 +627,10 @@ def _row_at_age(row: Mapping[str, Any], age: float | None, *, expired: bool) -> 
     served = {**row, "reading_age_s": None if age is None else round(age, 1)}
     if row.get("reading_state") == "known" and (
             expired or age is None or not 0 <= age <= quota_history.ROUTING_BUDGET_MAX_AGE_S):
-        served.update(reading_state="stale", remaining_pct=None, burn=_no_burn("reading_stale"))
+        served.update(reading_state="stale", remaining_pct=None, burn=_no_burn("reading_stale"), avg_workers_1h=None)
     if expired:
         served["consumers"] = None
+        served["avg_workers_1h"] = None
     return served
 
 
