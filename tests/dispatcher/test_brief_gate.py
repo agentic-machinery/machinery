@@ -468,8 +468,17 @@ def test_absent_owned_path_named_as_new_in_card_or_brief_is_derived_and_recorded
 @pytest.mark.parametrize("prose", [
     "Edit `docs/new-guide.md` to fix a typo.",
     "Add error handling to `docs/new-guide.md`.",
+    "Add `docs/new-guide.md` to the manifest.",
+    "Add a test for `docs/new-guide.md`.",
+    "Create a test for `docs/new-guide.md`.",
+    "- `docs/new-guide.md` — new behavior for existing module",
     "Do not create `docs/new-guide.md`.",
+    "Create `docs/new-guide.md`.\nDo not create `docs/new-guide.md`.",
+    "## New files\n- `docs/new-guide.md`\n\n## Non-goals\n- Do not create `docs/new-guide.md`.",
+    "## New files\n### Existing files\n- `docs/new-guide.md`",
+    "## New files\nProse mentioning `docs/new-guide.md` without listing it.",
     "Create `other/docs/new-guide.md`.",
+    "Create `docs/new-guide.md.bak`.",
     "## Non-goals\n- Create `docs/new-guide.md`.",
     "> Create `docs/new-guide.md`.",
     "```markdown\nCreate `docs/new-guide.md`.\n```",
@@ -480,6 +489,38 @@ def test_absent_owned_path_not_named_as_new_stays_refused(tree, prose):
     text = BRIEF + prose + "\n"
     args, report = inspect(repo, text, "--owned-path", "docs/new-guide.md")
     brief_gate.check_scope(report, args, repo, sha, card_text=prose)
+    assert [code for code, _ in report.refusals] == ["brief_path_missing"]
+    assert "new_paths" not in report.derived
+
+
+@pytest.mark.parametrize(("declaration", "new_path"), [
+    ("Edit absent/typo.py and create new file tests/real_new.py", "tests/real_new.py"),
+    ("Edit `absent/typo.py` and create new file `docs/real-new.md`.", "docs/real-new.md"),
+    ("Update `absent/typo.py` and add `docs/real-new.md` (new file).", "docs/real-new.md"),
+    ("New file: `docs/real-new.md` (imports `absent/typo.py`).", "docs/real-new.md"),
+    ("## New files\n- `docs/real-new.md` — replaces `absent/typo.py`", "docs/real-new.md"),
+    ("New files:\n- `docs/real-new.md`\n  which replaces `absent/typo.py`", "docs/real-new.md"),
+    ("## New files\nDo not confuse with `absent/typo.py`.\n- `docs/real-new.md`", "docs/real-new.md"),
+])
+def test_new_path_marker_on_another_path_cannot_approve_absent_typo_path(tree, declaration, new_path):
+    """Defect class: new-file marker or list continuation bound to path B fails open and approves absent typo path A (#2984 F1)."""
+    repo, sha = tree
+    text = BRIEF + declaration + "\n"
+    args, report = inspect(repo, text, "--owned-path", "absent/typo.py", "--owned-path", new_path)
+    brief_gate.check_scope(report, args, repo, sha)
+    assert report.derived["new_paths"] == [{"path": new_path, "source": "brief"}]
+    assert report.refusals == [
+        ("brief_path_missing", "absent/typo.py absent at start, declare New path if intentional")
+    ]
+
+
+def test_brief_negation_blocks_card_new_path_derivation(tree):
+    """Defect class: brief explicitly negating creation of a path still derives it as new from the task card (#2984 F1)."""
+    repo, sha = tree
+    text = BRIEF + "Do not create `docs/new-guide.md`.\n"
+    card = "## In scope\nCreate `docs/new-guide.md` (new file).\n"
+    args, report = inspect(repo, text, "--owned-path", "docs/new-guide.md")
+    brief_gate.check_scope(report, args, repo, sha, card_text=card)
     assert [code for code, _ in report.refusals] == ["brief_path_missing"]
     assert "new_paths" not in report.derived
 

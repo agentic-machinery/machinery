@@ -247,6 +247,76 @@ def test_issue_create_full_parent_rolls_over_to_newest_open_overflow_epic_and_fa
 
 
 @pytest.mark.usefixtures("configured_roots", "synthetic_opsec")
+def test_issue_create_full_parent_rolls_over_with_stream_alias_tag_and_rejects_foreign_stream_tag(
+    tmp_path, monkeypatch, capsys,
+):
+    """Defect class: overflow rollover rejects a registered overflow epic whose [EPIC][<tag>] uses a stream alias (e.g. atlas for atlas-practice), or accepts a foreign-stream [EPIC][other-stream] candidate (#2984 F2)."""
+    registry = tmp_path / "issue_streams.yaml"
+    registry.write_text(
+        "streams:\n"
+        "  atlas-practice: {epics: [4387, 12166, 12999]}\n"
+        "  devops: {epics: [5703]}\n"
+        "  custom-stream: {epics: [100, 200]}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(issue_stream_audit, "REGISTRY_PATH", registry)
+    issues = {
+        ("unit/public", number): {
+            "number": number,
+            "state": "open",
+            "title": title,
+            "node_id": f"NODE_{number}",
+            "html_url": f"https://github.com/unit/public/issues/{number}",
+            "sub_issues_summary": {"total": total},
+        }
+        for number, total, title in [
+            (4387, 100, "[EPIC][atlas] Word Atlas + Practice Hub — umbrella drive board"),
+            (12166, 12, "[EPIC][atlas] Atlas program 2: nested epic for the atlas-practice stream (#4387 is at the 100 sub-issue limit)"),
+            (12999, 3, "[EPIC][other-stream] Misregistered foreign stream epic"),
+            (100, 100, "[EPIC][custom] Custom work"),
+            (200, 5, "[EPIC][custom] Custom work (overflow 2)"),
+        ]
+    }
+    reads, sent = _make_runner(issues=issues)
+
+    base_args = [
+        "issue-create", "--repo", "unit/public", "--parent", "4387", "--milestone", "Stabilize",
+        "--title", "Track atlas work", "--body", "## Outcome\n\n- [ ] **AC-01** — Verify it.", "--dry-run",
+    ]
+    assert pub.main(base_args, runner=reads) == 0
+    dry = capsys.readouterr()
+    assert json.loads(dry.out) == {
+        "repository": "unit/public",
+        "parent": "unit/public#12166",
+        "rolled_over_from": "unit/public#4387",
+    }
+    assert "PARENT_OVERFLOW" in dry.err and "unit/public#12166" in dry.err
+
+    # When #12166 is also full, foreign-stream #12999 must still be rejected (both unregistered and registered foreign tags).
+    issues[("unit/public", 12166)]["sub_issues_summary"]["total"] = 100
+    assert pub.main(base_args, runner=reads) == 2
+    assert "PARENT_UNAVAILABLE" in capsys.readouterr().err
+
+    issues[("unit/public", 12999)]["title"] = "[EPIC][devops] DevOps epic accidentally listed under atlas-practice"
+    assert pub.main(base_args, runner=reads) == 2
+    assert "PARENT_UNAVAILABLE" in capsys.readouterr().err
+
+    # A non-foreign tag carried by the full parent itself also rolls over within that stream.
+    custom_args = [
+        "issue-create", "--repo", "unit/public", "--parent", "100", "--milestone", "Stabilize",
+        "--title", "Track custom work", "--body", "## Outcome\n\n- [ ] **AC-01** — Verify it.", "--dry-run",
+    ]
+    assert pub.main(custom_args, runner=reads) == 0
+    custom_dry = capsys.readouterr()
+    assert json.loads(custom_dry.out) == {
+        "repository": "unit/public",
+        "parent": "unit/public#200",
+        "rolled_over_from": "unit/public#100",
+    }
+    assert not any(argv[:3] == ["gh", "issue", "create"] for argv in sent)
+
+
+@pytest.mark.usefixtures("configured_roots", "synthetic_opsec")
 @pytest.mark.parametrize("milestone_flags", [
     [],
     ["--milestone", ""],

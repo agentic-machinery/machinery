@@ -54,17 +54,13 @@ _TERMINAL_GOAL_DELIVERY = {
     "full stop": "full-stop",
 }
 _NEW_PATH_NEGATION = re.compile(
-    r"\b(?:do\s+not|don't|never|without)\s+(?:create|creating|add|adding|write|writing|introduce|introducing)\b"
-    r"|\bnot\s+(?:a\s+)?new\b",
+    r"\b(?:do\s+not|don't|never|without|avoid|must\s+not|mustn't|should\s+not|shouldn't|not\s+to)\s+"
+    r"(?:create|creating|add|adding|write|writing|introduce|introducing)\b"
+    r"|\bnot\s+(?:a\s+)?new\b"
+    r"|\bno\s+new\s+(?:file|files|path|paths|module|test(?:\s+file)?|script|doc|page|config|fixture)\b",
     re.I,
 )
-_NEW_PATH_MARKER = re.compile(
-    r"\bnew[ \t]+(?:file|files|path|paths|module|test[ \t]+file|script|doc|page|config|fixture)\b"
-    r"|\(\s*new(?:\s+(?:file|path))?\s*\)"
-    r"|(?:^|\s)[—–:-][ \t]*new(?:\s+(?:file|path))?(?:\s*[.,;)]|$)"
-    r"|^\s*(?:[-*]\s+)?new\s*:",
-    re.I,
-)
+_NEW_FILE_NOUN = r"(?:file|path|module|test(?:[ \t]+file)?|script|doc|page|config|fixture)"
 
 
 @dataclass
@@ -242,41 +238,83 @@ def derive_delivery_from_card(card_text: str) -> tuple[str, str] | None:
     return (delivery, goal) if delivery is not None else None
 
 
-def _names_new_path(text: str, path: str) -> bool:
-    """True when ``text`` explicitly names ``path`` as a new file to create (outside fences, quotes and Non-goals)."""
+def _new_path_status(text: str, path: str) -> str:
+    """Return ``'declared'``, ``'negated'``, or ``'none'`` for *path* in *text* (outside fences and quotes)."""
     cleaned = _without_code_fences(text, keep_unclosed=False)
     escaped = re.escape(path)
-    path_re = re.compile(rf"(?<![A-Za-z0-9_./-]){escaped}(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_-])")
+    p_bound = rf"(?<![A-Za-z0-9_./-]){escaped}(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_-])"
+    p_token = rf"(?:[*_]{{1,2}})?[`'\"(]?{p_bound}[`'\")]?(?:[*_]{{1,2}})?"
+    path_re = re.compile(p_bound)
     direct_verb = re.compile(
-        rf"\b(?:create[ds]?|creating|add(?:ed|ing|s)?)\s+"
-        rf"(?:(?:a|the|an|one)\s+)?(?:new\s+)?"
-        rf"(?:(?:file|path|module|test|script|doc|page|config|fixture)\s+)?"
-        rf"(?:at\s+|for\s+)?[`'\"(]?{escaped}(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_-])"
-        rf"|(?<![A-Za-z0-9_./-]){escaped}[`'\")]?\s+(?:is\s+(?:a\s+)?new\b|(?:will|to)\s+be\s+created\b)",
+        rf"\b(?:create[ds]?|creating)[ \t]+"
+        rf"(?:(?:a|the|an|one)[ \t]+)?(?:new[ \t]+)?"
+        rf"(?:{_NEW_FILE_NOUN}(?:[ \t]*:[ \t]*|[ \t]+))?"
+        rf"(?:at[ \t]+)?{p_token}"
+        rf"|\badd(?:ed|ing|s)?[ \t]+"
+        rf"(?:(?:a|the|an|one)[ \t]+)?new[ \t]+"
+        rf"(?:{_NEW_FILE_NOUN}(?:[ \t]*:[ \t]*|[ \t]+))?"
+        rf"(?:at[ \t]+)?{p_token}"
+        rf"|{p_token}[ \t]+(?:"
+        rf"is[ \t]+(?:a[ \t]+)?new(?:[ \t]+{_NEW_FILE_NOUN}\b|[ \t]*(?:$|[.,;)]))"
+        rf"|(?:will|to)[ \t]+be[ \t]+created\b)",
         re.I,
+    )
+    prefix_marker = re.compile(
+        rf"^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)?"
+        rf"(?:new|created)(?:[ \t]+{_NEW_FILE_NOUN})?[ \t]*:[ \t]*{p_token}(?=$|[\s.,;:—–)-])",
+        re.I,
+    )
+    suffix_marker = re.compile(
+        rf"{p_token}(?:"
+        rf"[ \t]*\(\s*new(?:[ \t]+{_NEW_FILE_NOUN})?\s*\)"
+        rf"|(?:[ \t]*[—–:][ \t]*|[ \t]+-[ \t]+)new(?:[ \t]+{_NEW_FILE_NOUN}(?=$|[\s.,;)])|[ \t]*(?:$|[.,;)])))",
+        re.I,
+    )
+    list_item_path = re.compile(
+        rf"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?{p_token}(?=$|[\s.,;:—–)-])"
     )
     in_non_goals = False
     in_new_section = False
     in_new_list = False
+    declared = False
     for line in cleaned.splitlines():
+        if line.lstrip().startswith(">"):
+            continue
         if heading := re.match(r"^#{1,6}[ \t]+(.*)$", line):
             title = heading.group(1).strip()
             in_non_goals = bool(re.match(r"^non[- ]?goals?\b", title, re.I))
-            in_new_section = bool(re.match(r"^(?:new|added|created)[ \t]+(?:files?|paths?)\b", title, re.I))
+            in_new_section = bool(
+                re.match(r"^(?:new|added|created)[ \t]+(?:files?|paths?)(?:\s*\([^)]*\))?\s*:?\s*$", title, re.I)
+                and not _NEW_PATH_NEGATION.search(title)
+                and not re.search(r"\bnone\b", title, re.I)
+            )
             in_new_list = False
             continue
-        if in_non_goals or line.lstrip().startswith(">"):
+        has_path = bool(path_re.search(line))
+        if has_path and _NEW_PATH_NEGATION.search(line):
+            return "negated"
+        if in_non_goals:
             continue
-        if re.match(r"^\s*(?:[-*]\s+)?(?:new|created)[ \t]+(?:files?|paths?)\s*:\s*$", line, re.I):
+        if re.match(r"^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(?:new|created)[ \t]+(?:files?|paths?)[ \t]*:[ \t]*$", line, re.I):
             in_new_list = True
             continue
-        if not line.strip() or not re.match(r"^\s*(?:[-*+]|\d+[.)])\s+|\s{2,}", line):
+        if not re.match(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+", line):
             in_new_list = False
-        if not path_re.search(line) or _NEW_PATH_NEGATION.search(line):
+        if not has_path:
             continue
-        if in_new_section or in_new_list or _NEW_PATH_MARKER.search(line) or direct_verb.search(line):
-            return True
-    return False
+        if (
+            ((in_new_section or in_new_list) and list_item_path.search(line))
+            or prefix_marker.search(line)
+            or suffix_marker.search(line)
+            or direct_verb.search(line)
+        ):
+            declared = True
+    return "declared" if declared else "none"
+
+
+def _names_new_path(text: str, path: str) -> bool:
+    """True when ``text`` explicitly names ``path`` as a new file to create (outside fences, quotes and Non-goals)."""
+    return _new_path_status(text, path) == "declared"
 
 
 def inspect(args: Namespace, brief: str, agent: str, record_path: Path, *,
@@ -409,10 +447,13 @@ def check_scope(result: Result, args: Namespace, repo: Path, sha: str, *, card_t
         elif path not in modes and path not in new:
             derived_source: str | None = None
             if path in owned and path not in deleted:
-                if _names_new_path(result.instructions, path):
-                    derived_source = "brief"
-                elif card_text is not None and _names_new_path(card_text, path):
-                    derived_source = "task_card"
+                brief_status = _new_path_status(result.instructions, path)
+                card_status = _new_path_status(card_text, path) if card_text is not None else "none"
+                if "negated" not in {brief_status, card_status}:
+                    if brief_status == "declared":
+                        derived_source = "brief"
+                    elif card_status == "declared":
+                        derived_source = "task_card"
             if derived_source is not None:
                 derived_new_paths.append({"path": path, "source": derived_source})
             else:

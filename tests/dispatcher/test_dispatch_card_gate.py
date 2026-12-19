@@ -139,29 +139,16 @@ def test_card_dependencies_accepts_none_plain_prose_and_refuses_issue_refs_in_no
 def test_none_followed_by_plain_prose_in_dependencies_is_accepted_and_issue_refs_fail_closed(
     admission_dispatch, tmp_path, capsys,  # noqa: F811
 ):
-    """Defect class: 'None. <prose>' is refused as unparseable, or 'None' prose hiding #123 is silently ignored (#2984 AC-01)."""
-    for accepted in (
-        "None. Lands before or after other work (new file only).",
-        "None; standalone change.",
-        "None (new file only).",
-        "None — no blockers.",
-    ):
-        card = _card(tmp_path, accepted)
-        assert admission_dispatch.dispatch("--task-card", card, "--dry-run") == 0
-        plan = json.loads(capsys.readouterr().out)
-        assert plan["task_card"]["dependencies"] == []
+    """Defect class: CLI dispatch wiring rejects 'None. <prose>' or fails to refuse 'None' prose hiding #123 (#2984 AC-01)."""
+    accepted_card = _card(tmp_path, "None. Lands before or after other work (new file only).")
+    assert admission_dispatch.dispatch("--task-card", accepted_card, "--dry-run") == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["task_card"]["dependencies"] == []
 
-    for refused in (
-        "None. Lands before #575 (new file only).",
-        "None; wait for example/phase#575.",
-        "None (#575).",
-        "None. See https://github.com/example/phase/issues/575.",
-        "None of the upstream blockers are closed.",
-    ):
-        card = _card(tmp_path, refused)
-        assert admission_dispatch.dispatch("--task-card", card, "--dry-run") == 2
-        err = capsys.readouterr().err
-        assert "task_card_dependency_refused" in err and "unparseable" in err
+    refused_card = _card(tmp_path, "None. Lands before #575 (new file only).")
+    assert admission_dispatch.dispatch("--task-card", refused_card, "--dry-run") == 2
+    err = capsys.readouterr().err
+    assert "task_card_dependency_refused" in err and "unparseable" in err
 
 
 def test_complete_card_replays_all_three_recorded_refusals_and_succeeds_first_try(

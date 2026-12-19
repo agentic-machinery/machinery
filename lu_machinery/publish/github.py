@@ -1437,12 +1437,35 @@ def _require_checked_issue(read_runner, dest, number, cwd, environment, *, injec
         )
 
 
-_EPIC_TITLE_STREAM_RE = re.compile(r"^\[EPIC\]\[([a-z0-9]+(?:-[a-z0-9]+)*)\] ")
+_EPIC_TITLE_STREAM_RE = re.compile(r"^\[EPIC\]\[([a-z0-9]+(?:[.-][a-z0-9]+)*)\] ")
 _OVERFLOW_SUFFIX_RE = re.compile(r"\s*\(overflow(?:\s+\d+)?\)\s*$", re.I)
 
 
 def _overflow_base_title(title: str) -> str:
     return _OVERFLOW_SUFFIX_RE.sub("", title.strip()).casefold()
+
+
+def _allowed_stream_title_tags(
+    stream_key: str,
+    parent_title: str | None,
+    *,
+    known_streams: frozenset[str] = frozenset(),
+) -> frozenset[str]:
+    """Return ``[EPIC][<tag>]`` values allowed for overflow candidates of *stream_key*."""
+    from lu_machinery.orchestration import launcher_aliases
+
+    aliases = launcher_aliases.load_launcher_aliases()
+    allowed = {stream_key}
+    allowed.update(selector for selector, target in aliases.items() if target == stream_key)
+    if isinstance(parent_title, str) and (match := _EPIC_TITLE_STREAM_RE.match(parent_title)):
+        parent_tag = match.group(1)
+        alias_target = aliases.get(parent_tag)
+        is_foreign = (parent_tag in known_streams and parent_tag != stream_key) or (
+            alias_target is not None and alias_target != stream_key
+        )
+        if not is_foreign:
+            allowed.add(parent_tag)
+    return frozenset(allowed)
 
 
 def _open_issue_document(read_runner, gh_repo, number, cwd, environment, *, allowed_slugs=None):
@@ -1694,9 +1717,15 @@ def _select_parent_with_capacity(
     stream_key: str | None = None,
     parent_title: str | None = None,
     full_parent: int | None = None,
+    known_streams: frozenset[str] = frozenset(),
 ):
     """Pick the newest open registered root with sub-issue capacity in *target*, failing closed when none exists."""
     parent_base = _overflow_base_title(parent_title) if isinstance(parent_title, str) and parent_title.strip() else None
+    allowed_tags = (
+        _allowed_stream_title_tags(stream_key, parent_title, known_streams=known_streams)
+        if stream_key is not None
+        else frozenset()
+    )
     fallback = None
     for number in sorted(candidates, reverse=True):
         issue, _ = _fetch_issue_document(
@@ -1720,7 +1749,7 @@ def _select_parent_with_capacity(
             title = issue.get("title")
             if isinstance(title, str) and title.strip():
                 title_match = _EPIC_TITLE_STREAM_RE.match(title)
-                if title_match is not None and title_match.group(1) != stream_key:
+                if title_match is not None and title_match.group(1) not in allowed_tags:
                     continue
                 if parent_base is None or _overflow_base_title(title) == parent_base:
                     return target.active_github, number, node
@@ -1806,6 +1835,7 @@ def _parent_epic_node(read_runner, active, repos, parent, cwd, environment, *, i
             stream_key=stream_key,
             parent_title=document.get("title") if isinstance(document.get("title"), str) else None,
             full_parent=parent,
+            known_streams=frozenset(registry),
         )
 
     if target is not active:
