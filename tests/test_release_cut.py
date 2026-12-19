@@ -457,6 +457,8 @@ def test_execute_with_stray_unreleased_lines_publishes_folded_notes_once(monkeyp
         assert body.count("- Hand-written stray note") == 1
         assert body.count("Count a shared branch's review rounds per pull request") == 1
 
+    # Post-release runs separately after adoption merges; verify it clears Unreleased without duplicating folded notes.
+    assert cut.post_release(cut.section) == 702
     updated_changelog = (work / "machinery/CHANGELOG.md").read_text(encoding="utf-8")
     unreleased_must_be_empty(updated_changelog)
     assert updated_changelog.count("- Hand-written stray note") == 1
@@ -516,6 +518,7 @@ def test_withdrawn_cut_carries_stray_unreleased_lines_into_next_shipped_release(
         assert body.count("Follow-up fix") == 1
         assert "Withdrawn:" not in body
 
+    assert cut2.post_release(cut2.section) == 702
     shipped_changelog = (work2 / "machinery/CHANGELOG.md").read_text(encoding="utf-8")
     unreleased_must_be_empty(shipped_changelog)
     section_23 = shipped_changelog.split("## [0.1.23] - ")[1].split("## [0.1.22]")[0]
@@ -1863,11 +1866,16 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
         assert kwargs["kill_group"] is True
         return real_run(cut, [sys.executable, "-I", "-c", f"raise SystemExit({int(check == failing_check)})"], **kwargs)
 
-    def post_release(_cut, _section, *, yanked=False, product_commit=None):
-        state["post_release_commits"].append(product_commit)
-        if not yanked and product.is_dir():
+    real_promote = Cut.promote
+
+    def promote_and_record(cut, notes):
+        if product.is_dir():
             state["product_origin_main_after_adopt"] = _git(product, "rev-parse", "origin/main")
             state["deploy_marker_present_after_adopt"] = (product / ".claude-deploy-marker").exists()
+        return real_promote(cut, notes)
+
+    def post_release(_cut, _section, *, yanked=False, product_commit=None):
+        state["post_release_commits"].append(product_commit)
         return 43
 
     monkeypatch.setattr(release_cut, "_resolve_release_review_repo", lambda slug: ("public", slug, product))
@@ -1877,6 +1885,7 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
     monkeypatch.setattr(Cut, "wheelhouse", wheelhouse)
     monkeypatch.setattr(Cut, "install", lambda *_: candidate)
     monkeypatch.setattr(Cut, "publish", publish)
+    monkeypatch.setattr(Cut, "promote", promote_and_record)
     monkeypatch.setattr(Cut, "release_duplicate_conflicts", lambda *_a, **_k: [])
     monkeypatch.setattr(Cut, "publisher", publisher_call)
     monkeypatch.setattr(Cut, "run", run)
@@ -1910,7 +1919,7 @@ def test_failing_pretag_consumer_check_publishes_nothing(monkeypatch, tmp_path):
 
 
 def test_passing_consumer_check_marks_adopt_pr_ready(monkeypatch, tmp_path):
-    """Defect class: passing pre-tag consumer checks fail to promote/ready adoption or drop the execute() product pin."""
+    """Defect class: passing pre-tag consumer checks fail to promote/ready adoption or prematurely open post-release."""
     result, calls, state = _simulate_consumer_adoption(monkeypatch, tmp_path)
     assert result == 0
     assert state["publish_calls"] == 1
@@ -1918,10 +1927,10 @@ def test_passing_consumer_check_marks_adopt_pr_ready(monkeypatch, tmp_path):
     assert "--draft" in calls[0][1]
     assert "--no-prerelease" in calls[1][1]
     assert calls[2][1][-2:] == ("--number", "42")
-    # F2 (#2142): execute() passes the tested adoption parent (not moved origin/main) directly to post_release.
+    # Phase 1c (#2915): execute() exits after promoting + readying adopt PR; release_advance opens post-release after merge.
     assert state["initial_product_head"] != state["advanced_product_main"]
     assert state["product_origin_main_after_adopt"] == state["advanced_product_main"]
-    assert state["post_release_commits"] == [state["initial_product_head"]]
+    assert state["post_release_commits"] == []
     assert state["deploy_marker_present_after_adopt"] is False
     assert set(state["observed_manifests"]) == {"collection", "product key tests", "Verify Agent Deployment"}
     assert len(set(state["observed_manifests"].values())) == 1
@@ -2197,7 +2206,7 @@ def test_success_reaps_only_rebuildable_scratch_and_failure_preserves_it(monkeyp
     sentinel = outside / "keep"
     sentinel.write_text("untouched")
     outside.chmod(0o555)
-    for scenario in ("success", "acceptance failure", "post-release failure", "interrupted", "dry run"):
+    for scenario in ("success", "acceptance failure", "promote failure", "interrupted", "dry run"):
         work = tmp_path / scenario
         work.mkdir()
         for name in kept | removed:
@@ -2246,8 +2255,8 @@ def test_success_reaps_only_rebuildable_scratch_and_failure_preserves_it(monkeyp
 
         if scenario == "acceptance failure":
             monkeypatch.setattr(cut, "resources", fail)
-        elif scenario == "post-release failure":
-            monkeypatch.setattr(cut, "post_release", lambda *_a, **_k: fail())
+        elif scenario == "promote failure":
+            monkeypatch.setattr(cut, "promote", lambda *_a, **_k: fail())
         elif scenario == "interrupted":
             monkeypatch.setattr(cut, "resources", interrupt)
         if "failure" in scenario:
@@ -2391,7 +2400,7 @@ def test_live_and_dry_run_share_pretag_steps_and_post_tag_recovery_stays_intact(
     assert recorded["live"][:len(expected_pretag)] == expected_pretag
     assert recorded["live"][len(expected_pretag):] == [
         "_reset_product_checkout", "publish", "open_adopt_pr", "promote",
-        "post_release", "alert_cto", "remove_rebuildable_scratch",
+        "remove_rebuildable_scratch",
     ]
 
     # Post-tag failure (for example, adopt-lock mismatch after publish) still runs clean_up recovery.
@@ -4315,7 +4324,7 @@ def local_review_runtime(monkeypatch):
 def test_cut_records_adoption_after_opening_post_and_recovers_without_reposting(
     tmp_path, monkeypatch, capsys, synthetic_opsec, reply, verdict,
 ):
-    """A completed adoption is lost, a rejection turns green, or recovery spends a second review."""
+    """Defect class: execute() blocks on adoption review or opens post-release prematurely, or dispatch-review --resume loses verdicts or reposts."""
     from lu_machinery.dispatcher import cli, worker
     from lu_machinery.orchestration import fleet_repos, integration_sweep
     from lu_machinery.review import record_cf_verdict as recorder
@@ -4392,27 +4401,35 @@ def test_cut_records_adoption_after_opening_post_and_recovers_without_reposting(
 
     cut.run = run
     expected_exit = int(verdict != "APPROVED")
-    if reply == "interrupted":
-        with monkeypatch.context() as mp:
-            mp.setattr(worker, "wait", lambda *_a, **_kw: ({"status": "running"}, 124))
-            assert release_cut.execute(cut) == 1
-        assert events == ["dispatch", "post"] and "RELEASE_REVIEW_NOT_DONE" in alerts[0]
-    else:
-        assert release_cut.execute(cut) == expected_exit
-        assert events == ["dispatch", "post", "record"]
-        assert cut.review_outcomes["adopt"].verdict == verdict and verdict in alerts[0]
+    # Phase 1c: execute() exits 0 after dispatching adoption review without blocking on wait(),
+    # opening post-release, or sending a duplicate happy-path CTO notice.
+    with monkeypatch.context() as mp:
+        mp.setattr(worker, "wait", lambda *_a, **_kw: pytest.fail("execute() must not block on worker.wait"))
+        assert release_cut.execute(cut) == 0
+    assert events == ["dispatch"]
+    assert alerts == []
     outcome = cut.review_outcomes["adopt"]
+    assert outcome.review_status == "dispatched" and outcome.verdict is None
     capsys.readouterr()
     monkeypatch.setattr(Cut, "run", lambda self, *a, **kw: run(*a, **kw))
     resume = ["dispatch-review", "--repo", "public", "--pr", "42", "--resume", outcome.task_id, "nonce"]
+    if reply == "interrupted":
+        with monkeypatch.context() as mp:
+            mp.setattr(worker, "wait", lambda *_a, **_kw: ({"status": "running"}, 124))
+            assert main(resume) == 1
+        assert events == ["dispatch"]
+        capsys.readouterr()
     assert main(resume) == expected_exit
     assert json.loads(capsys.readouterr().out)["verdict"] == verdict
     assert integration_sweep.parse_marker(comments[0]["body"])["verdict"] == verdict
-    assert calls == {"posts": 1, "statuses": 1 if reply == "interrupted" else 2}
+    assert calls == {"posts": 1, "statuses": 1}
+    # Second --resume on the same head reuses the existing comment without reposting.
+    assert main(resume) == expected_exit
+    assert calls == {"posts": 1, "statuses": 2}
     assert main([*resume[:-1], "stale"]) == 1
     pr["headRefOid"] = TAG_COMMIT
     assert main(resume) == 1
-    assert events == ["dispatch", "post", *(["record"] * calls["statuses"])]
+    assert events == ["dispatch", "record", "record"]
 
 
 def test_adoption_cannot_publish_from_unsettled_or_mismatched_review_evidence(tmp_path, monkeypatch):
@@ -6597,3 +6614,303 @@ def test_finish_cut_exits_tempfail_and_reports_deferred_holders(tmp_path: Path, 
     assert "release-cut DEFERRED" in body
     assert "worker-0138" in body
     assert "deferred" in key
+
+
+def test_execute_releases_lock_after_adopt_dispatch_without_blocking_or_premature_post_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: lock starvation and premature version bump before adoption merges."""
+    import fcntl
+
+    bare, head = _seed_stray_machinery_repo(tmp_path)
+    host_dir = tmp_path / "host"
+    host_dir.mkdir()
+    primary = _host(monkeypatch, host_dir, Path(sys.executable))
+    monkeypatch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", raising=False)
+    work = tmp_path / "work"
+    cut, _ = _wire_execute_cut(monkeypatch, tmp_path, work, bare, [head])
+    cut.adopt_pr = 14088
+    cut.adopt_head = HEAD
+    cut.review_outcomes["adopt"] = release_cut.ReleasePrReviewOutcome(
+        repository=cut.product_repo, fleet_repo="public", pr=14088, kind="adopt",
+        branch="release/lu-machinery-0.1.22", head=HEAD, base="main", tier="high", risk="high",
+        review_profile="infra", decision_owner="claude-cto", custody_status="recorded",
+        review_status="dispatched", task_id="relrev-public-pr14088-deadbeef", run_nonce="nonce-1",
+        reviewer_agent="codex", reviewer_model="gpt-6.2-sol", reviewer_family="openai",
+    )
+    alerts: list[tuple[str, str]] = []
+    monkeypatch.setattr(cut, "alert_cto", lambda body, key: alerts.append((body, key)))
+    monkeypatch.setattr(
+        cut, "complete_adoption_review",
+        lambda *_a, **_k: pytest.fail("Cut.execute must not block on complete_adoption_review()"),
+    )
+    monkeypatch.setattr(
+        cut, "post_release",
+        lambda *_a, **_k: pytest.fail("Cut.execute must not open post-release PR before adoption merges"),
+    )
+    monkeypatch.setattr(release_cut, "_run", lambda _args: release_cut.execute(cut))
+
+    assert release_cut.main(["cut", "--no-alert", "--work", str(work), "--x-agent", "claude/claude-opus-5-5"]) == 0
+    assert alerts == []
+
+    # release-cut.lock must be released immediately on exit so release_advance is never starved.
+    common_dir = Path(_git(primary, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    lock_path = common_dir / "release-cut.lock"
+    assert lock_path.exists()
+    with lock_path.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(handle, fcntl.LOCK_UN)
+
+    # If adoption review dispatch itself fails after promotion, execute alerts once, exits 1, and still never calls post_release.
+    work2 = tmp_path / "work-dispatch-fail"
+    cut2, _ = _wire_execute_cut(monkeypatch, tmp_path, work2, bare, [head])
+    cut2.adopt_pr = 14089
+    cut2.review_outcomes["adopt"] = "FAILED: RELEASE_REVIEW_RESOLVER_REFUSED: no eligible seat"
+    fail_alerts: list[tuple[str, str]] = []
+    monkeypatch.setattr(cut2, "alert_cto", lambda body, key: fail_alerts.append((body, key)))
+    monkeypatch.setattr(
+        cut2, "post_release",
+        lambda *_a, **_k: pytest.fail("Cut.execute must not open post-release PR on adopt dispatch failure"),
+    )
+    assert release_cut.execute(cut2) == 1
+    assert len(fail_alerts) == 1
+    assert "adoption review dispatch" in fail_alerts[0][0]
+
+
+def test_open_post_release_preserves_product_consumer_pin_update_and_rejects_invalid_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: silent loss of product-consumer.pin update in standalone advance post-release."""
+    pin_name = ".github/workflows/product-consumer.pin"
+    initial_pin = (
+        "# General header describing CI Gate consumer checks.\n"
+        "#\n"
+        "# Pinned 2026-12-15 by release cut v0.1.137 (verified product base for learn-ukrainian/learn-ukrainian.github.io#14077).\n"
+        f"commit {'a' * 40}\n"
+        "test tests/api/test_installed_monitor_drill_routes.py\n"
+    )
+    verified_commit = "b" * 40
+    seed = tmp_path / "machinery-seed"
+    _init_repo(seed)
+    (seed / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## [Unreleased]\n\n"
+        "[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.137...HEAD\n",
+        encoding="utf-8",
+    )
+    (seed / "pyproject.toml").write_text('[project]\nname = "lu-machinery"\nversion = "0.1.138"\n', encoding="utf-8")
+    (seed / "package.json").write_text(
+        json.dumps({"name": "lu-machinery-acp", "version": "0.1.138"}, indent=2) + "\n", encoding="utf-8",
+    )
+    (seed / "package-lock.json").write_text(
+        json.dumps({"name": "lu-machinery-acp", "version": "0.1.138", "packages": {"": {"version": "0.1.138"}}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (seed / pin_name).parent.mkdir(parents=True)
+    (seed / pin_name).write_text(initial_pin, encoding="utf-8")
+    _git(seed, "add", ".")
+    _git(seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "v0.1.137 base")
+    _git(seed, "tag", "v0.1.137")
+    (seed / "README.md").write_text("release change\n", encoding="utf-8")
+    _git(seed, "add", "README.md")
+    _git(seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "fix(release): decouple post-release (#2915)")
+    tag_commit = _git(seed, "rev-parse", "HEAD")
+    _git(seed, "tag", "-a", "-m", "v0.1.138", "v0.1.138", tag_commit)
+
+    bare = tmp_path / "machinery.git"
+    subprocess.run(["git", "clone", "--quiet", "--bare", str(seed), str(bare)], check=True)
+
+    # 1. Standalone open_post_release with verified product_commit + adopt_pr updates pin identically to execute().
+    work = tmp_path / "work-pin"
+    (work / "home").mkdir(parents=True)
+    (work / "tmp").mkdir(parents=True)
+    cut = Cut(
+        work=work, dry_run=False, machinery_remote=str(bare), product_remote="",
+        machinery_repo="agentic-machinery/machinery",
+        product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        host_python=Path(sys.executable), primary=tmp_path, alert=False,
+        x_agent="claude/claude-opus-5-5", adopt_pr=14088, product_commit=verified_commit,
+        git_identity=("-c", "user.name=Release Cut", "-c", "user.email=release-cut@example.invalid"),
+    )
+    real_run = cut.run
+    cut.run = lambda argv, **kw: (
+        subprocess.CompletedProcess(argv, 0, "", "")
+        if "push" in [str(part) for part in argv]
+        else real_run(argv, **kw)
+    )
+    cut.release_duplicate_conflicts = lambda *_a: []
+    cut.publisher = lambda *_a: "https://github.com/agentic-machinery/machinery/pull/2999\n"
+    cut.last_full_release = lambda _clone, tag: tag
+    monkeypatch.setattr(cut, "_dispatch_cut_pr_review", lambda **_k: None)
+    monkeypatch.setattr(release_cut, "utc_date", lambda: "2026-12-18")
+
+    assert release_cut.open_post_release(cut) == 0
+    assert cut.head == tag_commit
+    expected_pin = release_cut.update_product_consumer_pin(
+        initial_pin,
+        product_commit=verified_commit,
+        date="2026-12-18",
+        version="0.1.138",
+        product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        adopt_pr=14088,
+    )
+    assert (work / "machinery" / pin_name).read_text(encoding="utf-8") == expected_pin
+    changed_files = _git(work / "machinery", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()
+    assert pin_name in changed_files
+    body_text = (work / "post-release-body.md").read_text(encoding="utf-8")
+    assert verified_commit in body_text and "learn-ukrainian/learn-ukrainian.github.io#14088" in body_text
+
+    # 2. If machinery main updated the pin AFTER the release tag was cut, open_post_release retains the concurrent pin.
+    concurrent_pin = initial_pin.replace("a" * 40, "c" * 40).replace("2026-12-15", "2026-12-18")
+    (seed / pin_name).write_text(concurrent_pin, encoding="utf-8")
+    _git(seed, "add", pin_name)
+    _git(seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "chore: concurrent reviewed pin")
+    bare2 = tmp_path / "machinery2.git"
+    subprocess.run(["git", "clone", "--quiet", "--bare", str(seed), str(bare2)], check=True)
+    work2 = tmp_path / "work-concurrent"
+    (work2 / "home").mkdir(parents=True)
+    (work2 / "tmp").mkdir(parents=True)
+    cut2 = Cut(
+        work=work2, dry_run=False, machinery_remote=str(bare2), product_remote="",
+        machinery_repo="agentic-machinery/machinery",
+        product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        host_python=Path(sys.executable), primary=tmp_path, alert=False,
+        x_agent="claude/claude-opus-5-5", adopt_pr=14088, product_commit=verified_commit,
+        git_identity=("-c", "user.name=Release Cut", "-c", "user.email=release-cut@example.invalid"),
+    )
+    real_run2 = cut2.run
+    cut2.run = lambda argv, **kw: (
+        subprocess.CompletedProcess(argv, 0, "", "")
+        if "push" in [str(part) for part in argv]
+        else real_run2(argv, **kw)
+    )
+    cut2.release_duplicate_conflicts = lambda *_a: []
+    cut2.publisher = lambda *_a: "https://github.com/agentic-machinery/machinery/pull/3000\n"
+    cut2.last_full_release = lambda _clone, tag: tag
+    monkeypatch.setattr(cut2, "_dispatch_cut_pr_review", lambda **_k: None)
+    capsys.readouterr()
+    assert release_cut.open_post_release(cut2) == 0
+    assert (work2 / "machinery" / pin_name).read_text(encoding="utf-8") == concurrent_pin
+    assert "retaining the reviewed pin" in capsys.readouterr().out
+
+    # 3. CLI rejects malformed --product-commit or non-positive --adopt-pr with exit 2.
+    with pytest.raises(SystemExit) as bad_sha:
+        release_cut.main(["post-release", "--x-agent", "claude/claude-opus-5-5", "--product-commit", "not-a-sha"])
+    assert bad_sha.value.code == 2
+    with pytest.raises(SystemExit) as bad_pr:
+        release_cut.main(["post-release", "--x-agent", "claude/claude-opus-5-5", "--adopt-pr", "0"])
+    assert bad_pr.value.code == 2
+
+
+def test_yanked_withdrawal_rollback_works_on_pre_promotion_and_post_publish_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: decoupled post-release breaking yanked/withdrawal rollback after pre-promotion or post-publish failure."""
+    bare, head = _seed_stray_machinery_repo(tmp_path)
+    for label, remote_adopt_prs, fail_at in (
+        ("post-publish-before-adopt", [], "open_adopt_pr"),
+        ("pre-promotion-with-draft-adopt", [14088], "promote"),
+    ):
+        work = tmp_path / label
+        cut, _ = _wire_execute_cut(monkeypatch, tmp_path, work, bare, [head])
+
+        def _publish(_files, body, _cut=cut):
+            _cut.tag_pushed = True
+            _cut.notes = body
+
+        monkeypatch.setattr(cut, "publish", _publish)
+        if fail_at == "open_adopt_pr":
+            monkeypatch.setattr(
+                cut, "open_adopt_pr",
+                lambda *_a, **_k: (_ for _ in ()).throw(CutError("adopt lock mismatch")),
+            )
+        else:
+            monkeypatch.setattr(
+                cut, "promote",
+                lambda *_a, **_k: (_ for _ in ()).throw(CutError("release promote failed")),
+            )
+        monkeypatch.setattr(cut, "remote_state", lambda _prs=remote_adopt_prs: (True, "prerelease", _prs))
+        pub_calls: list[tuple[str, tuple[str, ...], str]] = []
+
+        def _publisher(verb, *args, _calls=pub_calls):
+            content = next(
+                (Path(args[args.index(flag) + 1]).read_text(encoding="utf-8")
+                 for flag in ("--body-file", "--notes-file") if flag in args),
+                "",
+            )
+            _calls.append((verb, args, content))
+            return "https://github.com/learn-ukrainian/machinery/pull/901\n"
+
+        cut.publisher = _publisher
+        with pytest.raises(CutError):
+            release_cut.execute(cut)
+        summary = cut.clean_up(fail_at)
+        assert "mark the pre-release withdrawn: done" in summary
+        assert "post-release PR (yanked): done" in summary
+        if remote_adopt_prs:
+            assert "close adopt PR #14088: done" in summary
+        verbs = [verb for verb, _, _ in pub_calls]
+        assert "release-edit" in verbs and "pr-create" in verbs
+        assert any("**Withdrawn:**" in body for verb, _, body in pub_calls if verb == "release-edit")
+        changelog = (work / "machinery/CHANGELOG.md").read_text(encoding="utf-8")
+        unreleased_must_be_empty(changelog)
+        assert "[YANKED]" in changelog
+
+    # Already-promoted release ("released") is never withdrawn by clean_up.
+    work_promoted = tmp_path / "promoted"
+    cut_promoted, _ = _wire_execute_cut(monkeypatch, tmp_path, work_promoted, bare, [head])
+    cut_promoted.version = "0.1.22"
+    cut_promoted.tag_pushed = True
+    monkeypatch.setattr(cut_promoted, "remote_state", lambda: (True, "released", [14088]))
+    msg = cut_promoted.clean_up("mark adopt PR ready")
+    assert "nothing withdrawn" in msg
+
+
+def test_complete_adoption_review_anchors_record_cf_verdict_to_git_checkout_when_primary_is_non_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: non-repo primary directory breaking record_cf_verdict invocation in complete_adoption_review."""
+    from tests.review import record_support as support
+
+    non_repo_primary = tmp_path / "state-dir"
+    non_repo_primary.mkdir()
+    git_checkout = tmp_path / "product-checkout"
+    _init_repo(git_checkout)
+    tasks = tmp_path / "tasks"
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+
+    cut = Cut(
+        tmp_path, False, "", "", REPO, support.REPOSITORY, Path(sys.executable),
+        non_repo_primary, False, "",
+    )
+    _approved_adoption(cut)
+    review = replace(
+        cut.review_outcomes["adopt"],
+        review_status="already_completed",
+        task_id="review-cwd-test",
+        run_nonce="nonce-cwd",
+    )
+    support.write_task(
+        tasks, task_id="review-cwd-test", schema_version=2, pr=42, pinned_head=HEAD,
+        review_branch=review.branch, mode="read-only", review_mode="cross_family",
+        review_profile="infra", require_review_verdict=True, run_nonce="nonce-cwd",
+        result_sha256=hashlib.sha256(support.APPROVAL_REPLY.encode()).hexdigest(),
+    )
+    monkeypatch.setattr(
+        release_cut, "_resolve_release_review_repo",
+        lambda _repo: ("public", support.REPOSITORY, git_checkout),
+    )
+    observed_cwds: list[Path | None] = []
+
+    def fake_run(argv, **kwargs):
+        observed_cwds.append(kwargs.get("cwd"))
+        receipt = {
+            "task": review.task_id, "pr": 42, "head": HEAD, "verdict": "APPROVED",
+            "review_mode": "cross_family", "comment": "posted", "status": "posted",
+            "publication_marker": "stored",
+        }
+        return subprocess.CompletedProcess(list(map(str, argv)), 0, json.dumps(receipt), "")
+
+    cut.run = fake_run
+    recorded = cut.complete_adoption_review(review)
+    assert recorded.verdict == "APPROVED"
+    assert observed_cwds == [git_checkout]

@@ -11,10 +11,11 @@ adoption branch and consumes no version, so a paired dry run before every cut is
 (``--dry-run`` stays opt-in). Only then does it tag main's HEAD, publish a GitHub
 pre-release with downloaded-asset SHA-256 verification, open the product's draft adopt PR
 with lock verification against the downloaded wheel, promote the release to Latest, mark
-the adopt PR ready and open the post-release PR that records the changelog and moves main
-to the next version. Any failure stops the run and alerts ``claude-cto`` through Fleet
-Comms. Published files are never replaced and a tag is never moved: a failed pre-release is
-marked withdrawn and the next version replaces it.
+the adopt PR ready and dispatch its adoption review, then release ``release-cut.lock`` so
+``release_cut advance`` (``lu_machinery/release_advance.py``) finishes adoption and opens
+the post-release PR only after the adopt PR is merged. Any failure stops the run and
+alerts ``claude-cto`` through Fleet Comms. Published files are never replaced and a tag
+is never moved: a failed pre-release is marked withdrawn and the next version replaces it.
 """
 from __future__ import annotations
 
@@ -2239,6 +2240,7 @@ class Cut:
     tag_pushed: bool = False  # the tag push was attempted; only the remote says whether it landed
     adopt_pr: int | None = None
     adopt_head: str = ""
+    product_commit: str | None = None
     machinery_milestone: str | None = None
     product_milestone: str | None = None
     machinery_release_issue: str | None = None
@@ -4161,7 +4163,11 @@ class Cut:
                 "lu_machinery.review.record_cf_verdict", "--task-id", task, "--pr", str(outcome.pr),
                 "--review-mode", "cross_family",
             )
-            result = self.run(argv, cwd=self.primary, env=env, timeout=600, check=False)
+            record_cwd = self.primary
+            if not (record_cwd / ".git").exists():
+                with suppress(CutError):
+                    _, _, record_cwd = _resolve_release_review_repo(outcome.repository)
+            result = self.run(argv, cwd=record_cwd, env=env, timeout=600, check=False)
         if result.returncode:
             raise CutError(f"RELEASE_REVIEW_RECORD_REFUSED: {task} recorder exited {result.returncode}")
         receipt = json_depth.loads(result.stdout, max_depth=128)
@@ -4622,20 +4628,7 @@ def execute(cut: Cut) -> int:
         "- Product key tests and the Verify Agent Deployment entry point passed with the candidate wheel, before the tag.\n"
         f"- Review-contract canary at `{cut.head}`: {'; '.join(table)}; receipt check passed."
     )
-    # The accepted adopt commit retains its base even if the adoption push refreshed origin/main.
-    product_commit = cut.git(product, "rev-parse", "--verify", "HEAD^1^{commit}")
     cut.promote(release_body(cut, section, files, consumer_lock, ci, acceptance))
-    post = cut.post_release(section, product_commit=product_commit)
-
-    cut.step = "record adoption review"
-    adoption = cut.review_outcomes.get("adopt")
-    if isinstance(adoption, ReleasePrReviewOutcome) and adoption.review_status not in ("already_approved", "trivial_skipped"):
-        try:
-            adoption = cut.complete_adoption_review(adoption)
-        except (CutError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
-            detail = (str(exc) or type(exc).__name__).splitlines()[0][:512]
-            adoption = replace(adoption, review_status=f"FAILED: {detail}", verdict=None)
-        cut.review_outcomes["adopt"] = adoption
 
     def _review_summary(kind: str) -> str:
         entry = cut.review_outcomes.get(kind)
@@ -4651,23 +4644,29 @@ def execute(cut: Cut) -> int:
             return f"review {entry}"
         return "review not dispatched"
 
-    accepted = isinstance(adoption, ReleasePrReviewOutcome) and (
-        adoption.review_status in ("already_approved", "trivial_skipped")
-        or (adoption.review_status == "recorded" and adoption.verdict == "APPROVED")
+    adoption = cut.review_outcomes.get("adopt")
+    dispatched = isinstance(adoption, ReleasePrReviewOutcome) and adoption.review_status in (
+        "dispatched",
+        "already_in_flight",
+        "already_completed",
+        "already_approved",
+        "trivial_skipped",
     )
-    notice = "release-cut" if accepted else "release-cut FAILED at adoption review after publication"
-    cut.alert_cto(
-        f"{notice}: lu-machinery {cut.version} released from {cut.head}. "
-        f"Adopt PR {cut.product_repo}#{cut.adopt_pr} ({_review_summary('adopt')}); "
-        f"post-release PR {cut.machinery_repo}#{post} ({_review_summary('post-release')}). "
-        "Landing still requires recorded exact-head approval and a green CI Gate.",
-        f"release-cut-{cut.version}-released",
-    )
-    if not accepted:
+    if not dispatched:
+        cut.alert_cto(
+            f"release-cut FAILED at adoption review dispatch after publication: lu-machinery {cut.version} "
+            f"released from {cut.head}. Adopt PR {cut.product_repo}#{cut.adopt_pr} ({_review_summary('adopt')}). "
+            "Post-release PR stays deferred to release_advance until adoption merges.",
+            f"release-cut-{cut.version}-adopt-dispatch-failed",
+        )
         cut.say(f"FAILED after publication: adoption PR #{cut.adopt_pr} {_review_summary('adopt')}")
         return 1
     cut.remove_rebuildable_scratch()
-    cut.say(f"done: v{cut.version} released in {int(time.monotonic() - cut.started)} s")
+    cut.say(
+        f"done: v{cut.version} released in {int(time.monotonic() - cut.started)} s; "
+        f"adopt PR {cut.product_repo}#{cut.adopt_pr} ({_review_summary('adopt')}); "
+        "post-release PR deferred to release_advance after adoption merges"
+    )
     return 0
 
 
@@ -4692,6 +4691,23 @@ def _locked_run(args: argparse.Namespace) -> int:
             print(f"release cut refused: cannot acquire {lock_path}: {exc}", file=sys.stderr)
             return 1
         return _run(args)
+
+
+def _product_commit_value(value: str) -> str:
+    norm = value.strip().lower()
+    if not _SHA40.fullmatch(norm):
+        raise argparse.ArgumentTypeError(f"must be a full 40-char commit SHA, got {value!r}")
+    return norm
+
+
+def _adopt_pr_value(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {value!r}") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {value!r}")
+    return parsed
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -4734,6 +4750,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         if name == "cut":
             command.add_argument("--dry-run", action="store_true",
                                  help="Optional diagnostic: run pre-tag build, install, notes, Node, resources, canary plan and consumer checks; no tag, publish or PR")
+        elif name == "post-release":
+            command.add_argument(
+                "--product-commit",
+                type=_product_commit_value,
+                default=None,
+                help="Verified 40-char product commit SHA to pin in .github/workflows/product-consumer.pin",
+            )
+            command.add_argument(
+                "--adopt-pr",
+                type=_adopt_pr_value,
+                default=None,
+                help="Optional merged product adoption PR number recorded in the product-consumer.pin provenance comment",
+            )
     text = "Run the cut's consumer test collection step alone, against a given product checkout (CI Gate)"
     collect = sub.add_parser("consumer-collection", help=text, description=text)
     collect.add_argument("--python", type=Path, required=True,
@@ -5173,6 +5202,8 @@ def _run(args: argparse.Namespace) -> int:
                   product_remote=product_override or f"https://github.com/{product_repo}.git",
                   machinery_repo=machinery_repo, product_repo=product_repo, host_python=host_python,
                   runtime_python=runtime_python, primary=primary_root(), alert=not args.no_alert, x_agent=args.x_agent,
+                  adopt_pr=getattr(args, "adopt_pr", None),
+                  product_commit=getattr(args, "product_commit", None),
                   machinery_milestone=machinery_milestone, product_milestone=product_milestone,
                   machinery_release_issue=machinery_release_issue, product_release_issue=product_release_issue)
         cut.say(f"work directory {work}")
@@ -5251,8 +5282,11 @@ def _finish_cut(cut: Cut, command: str, scratch: task_scratch.TaskScratch | None
     return result
 
 
-def open_post_release(cut: Cut) -> int:
-    """Bootstrap or retry: the post-release PR for the newest tag on main."""
+def open_post_release(cut: Cut, *, product_commit: str | None = None) -> int:
+    """Open the post-release PR for the newest tag on main (used by release_advance and manual recovery)."""
+    resolved_commit = product_commit if product_commit is not None else cut.product_commit
+    if resolved_commit is not None and not _SHA40.fullmatch(resolved_commit):
+        raise CutError(f"post-release --product-commit requires a full 40-char commit SHA, got {resolved_commit!r}")
     cut.report_release_milestones(include_adopt=False)
     pub_argv, pub_env = cut.publisher_invocation()
     prefix = f"PYTHONPATH={shlex.quote(pub_env['PYTHONPATH'])} " if "PYTHONPATH" in pub_env else ""
@@ -5261,13 +5295,14 @@ def open_post_release(cut: Cut) -> int:
     cut.run(["git", "clone", "--quiet", "--no-checkout", cut.machinery_remote, clone], timeout=900)
     head = cut.git(clone, "rev-parse", "refs/remotes/origin/main^{commit}")
     tag = cut.git(clone, "describe", "--tags", "--abbrev=0", "--match", _TAG_GLOB, head)
+    cut.head = cut.git(clone, "rev-parse", f"{tag}^{{commit}}")
     cut.version = tag.removeprefix("v")
     previous = cut.git(clone, "describe", "--tags", "--abbrev=0", "--match", _TAG_GLOB, f"{tag}^")
     cut.previous = previous.removeprefix("v")
     baseline = cut.last_full_release(clone, previous)
     cut.baseline = baseline.removeprefix("v")
     titles = cut.git(clone, "log", "--first-parent", "--format=%s", f"{baseline}..{tag}").splitlines()
-    cut.post_release(release_notes(titles, cut.machinery_repo))
+    cut.post_release(release_notes(titles, cut.machinery_repo), product_commit=resolved_commit)
     return 0
 
 
