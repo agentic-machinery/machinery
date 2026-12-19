@@ -402,26 +402,12 @@ def _credit_balance_snapshot():
     }
 
 
-def _non_spend_down_codex_a_config(base_dir):
-    """Test-owned runtime pace override disabling codex:a spend_down when no Monitor runs (#3009)."""
-    pace_dir = base_dir / "pace-config"
-    pace_dir.mkdir(mode=0o700, exist_ok=True)
-    pace_dir.chmod(0o700)
-    pace_file = pace_dir / "pool_pace.yaml"
-    pace_file.write_text('subscription_pools:\n  "codex:a":\n    spend_down: false\n', encoding="utf-8")
-    pace_file.chmod(0o600)
-    return pace_dir.resolve()
-
-
 # D5 ports of legacy admission contracts; originals remain untouched.
 @pytest.fixture
 def admission_dispatch(sandbox, monkeypatch):
     """Ported setup from test_delegate_admission::_stub_worktree and credit_lane::dispatch_env."""
     from lu_machinery.dispatcher import cli
 
-    pace_dir = _non_spend_down_codex_a_config(sandbox.repo.parent)
-    monkeypatch.setenv("LU_CONFIG_DIR", str(pace_dir))
-    sandbox.env["LU_CONFIG_DIR"] = str(pace_dir)
     monkeypatch.setenv("LU_TASKS_DIR", str(sandbox.tasks))
     monkeypatch.setenv("LU_PRODUCT_ROOT", str(sandbox.repo))
     monkeypatch.setenv("LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", str(sandbox.repo))
@@ -981,9 +967,6 @@ def test_dispatcher_killed_while_provisioning_its_worktree_leaves_it_removable(s
     fault.touch()
     # The same-id dispatches below follow at once on one write meter; its launch cadence is not under test.
     sandbox.env["DISPATCH_MIN_METER_LAUNCH_INTERVAL_S"] = "0"
-    pace_dir = _non_spend_down_codex_a_config(sandbox.repo.parent)
-    sandbox.env["LU_CONFIG_DIR"] = str(pace_dir)
-    monkeypatch.setenv("LU_CONFIG_DIR", str(pace_dir))
     # The child actually dies. No exception handler or finally can preserve its attribution for it.
     with (sandbox.repo / "lu_machinery/dispatcher/git.py").open("a") as overlay:
         overlay.write(f'''
@@ -1560,7 +1543,6 @@ def test_dispatch_prompt_destination_collision_settles_failed_spawn(sandbox, mod
     (``test_spawn_setup_failure_never_strands_published_record``).
     """
     sandbox.tasks.mkdir(exist_ok=True)
-    sandbox.env["LU_CONFIG_DIR"] = str(_non_spend_down_codex_a_config(sandbox.repo.parent))
     prompt = sandbox.tasks / "prompt-collision.prompt"
     prompt.write_text("the operator's submitted prompt")
     sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--task-id", "prompt-collision",
