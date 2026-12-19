@@ -1500,12 +1500,102 @@ def test_a_review_mounts_only_the_pool_entries_without_holding_slots(tmp_path, m
     target = test_slots._default_pool()
     assert mounts == [
         ("--ro-bind", tmp_path / "test-slots", target),
+        ("--bind", pool / "queue", target / "queue"),
+        ("--bind", pool / "holders", target / "holders"),
+        ("--ro-bind", pool / test_slots.RELEASE_QUEUE_DIR, target / test_slots.RELEASE_QUEUE_DIR),
         *(("--bind", pool / name, target / name)
-          for name in ("queue", "holders", "pool.lock", *(f"slot-{i:03d}.lock" for i in range(4)))),
+          for name in ("pool.lock", *(f"slot-{i:03d}.lock" for i in range(4)))),
     ]
     assert settings == {test_slots.ENABLE_ENV: "on", test_slots.COUNT_ENV: "4", test_slots.WAIT_ENV: "5.0"}
     assert receipt["test_slots"] == {"bound": False, "reason": "canary_unproven"}
     assert test_slots.status()["slots_in_use"] == 0
+
+
+def test_agy_account_slot_args_bind_release_queue_readonly_and_strip_priority_env(tmp_path, monkeypatch) -> None:
+    """Defect class: agy_sandbox mounts queue-release writable or forwards ambient LU_TEST_SLOTS_PRIORITY into the sandbox."""
+    from lu_machinery.common import test_slots
+    from lu_machinery.dispatcher import agy_sandbox
+
+    pool = _slot_pool(tmp_path, monkeypatch)
+    monkeypatch.setenv(test_slots.TASK_ENV, "agy-worker-1")
+    monkeypatch.setenv(test_slots.PRIORITY_ENV, "release")
+    target = test_slots._default_pool()
+    monkeypatch.setattr(test_slots, "_ensure_default_pool_mountpoint", lambda: target)
+
+    import itertools
+
+    args = agy_sandbox._account_slot_args(os.environ, ())
+    pairs = list(itertools.pairwise(args))
+    triples = list(zip(args, args[1:], args[2:], strict=False))
+    assert ("--ro-bind", str(pool / test_slots.RELEASE_QUEUE_DIR), str(target / test_slots.RELEASE_QUEUE_DIR)) in triples
+    assert ("--bind", str(pool / test_slots.RELEASE_QUEUE_DIR), str(target / test_slots.RELEASE_QUEUE_DIR)) not in triples
+    assert ("--unsetenv", test_slots.PRIORITY_ENV) in pairs
+    assert ("--setenv", test_slots.PRIORITY_ENV, test_slots.PRIORITY_NORMAL) in triples
+
+
+def test_placed_agy_account_launch_routes_through_slots_verify_broker(tmp_path, monkeypatch) -> None:
+    """Defect class: placed AGY account B workers lack a host slot verifier (F2) or export LU_WRITE_BOUNDARY_BROKER and break Fleet Comms / publisher reads (F3)."""
+    from lu_machinery.common import test_slots
+    from lu_machinery.dispatcher import agy_sandbox, ownership, write_boundary
+
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "placed-agy-1")
+    monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, str(tmp_path))
+    monkeypatch.setenv(test_slots.ENABLE_ENV, "on")
+    monkeypatch.setenv(test_slots.PRIORITY_ENV, "release")
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr(agy_sandbox, "_account_argv", lambda *_a, **_kw: (["bwrap", "--", "true"], []))
+    routed: list[tuple[list[str], dict[str, str]]] = []
+    monkeypatch.setattr(
+        agy_sandbox,
+        "_account_with_slots_broker",
+        lambda argv, _fds, env: (routed.append((list(argv), dict(env))), 0)[1],
+    )
+    assert agy_sandbox.account_main(["--agy-account", "b", "--", "true"]) == 0
+    assert len(routed) == 1
+    _, child_env = routed[0]
+    assert test_slots.PRIORITY_ENV not in child_env
+    assert write_boundary.BROKER_ENV not in child_env
+    assert write_boundary.AGY_REVIEW_BROKER_ENV not in child_env
+
+    # Drive the real _account_with_slots_broker with a real host _Broker and child process:
+    # verify LU_WRITE_BOUNDARY_BROKER is absent, LU_AGY_REVIEW_BROKER is set, and the broker
+    # returns an authoritative test-slots-release-verify verdict to the child.
+    monkeypatch.undo()
+    out_file = tmp_path / "child-probe.json"
+    probe_script = (
+        "import json, os, sys; from pathlib import Path; from lu_machinery.common import test_slots; "
+        "state = test_slots._broker_verified_release_state(os.environ); "
+        f"Path({str(out_file)!r}).write_text(json.dumps({{"
+        f"'has_wb': {write_boundary.BROKER_ENV!r} in os.environ, "
+        f"'has_agy': {write_boundary.AGY_REVIEW_BROKER_ENV!r} in os.environ, "
+        "'state': [sorted(state[0]), sorted(state[1])] if state is not None else None"
+        "}), encoding='utf-8')"
+    )
+    monkeypatch.setattr(
+        test_slots,
+        "verified_release_state",
+        lambda _env=None: {"queue": ["0001-rel.ticket"], "holders": ["0002-hold.ticket"]},
+    )
+    real_popen = subprocess.Popen
+    seen_argv: list[str] = []
+
+    def run_probe(argv, **kwargs):
+        seen_argv[:] = list(argv)
+        return real_popen([sys.executable, "-c", probe_script], env=kwargs["env"])
+
+    monkeypatch.setattr(subprocess, "Popen", run_probe)
+    probe_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONPATH": str(machinery_root()),
+        "LU_TASK_SCRATCH": str(tmp_path),
+    }
+    rc = agy_sandbox._account_with_slots_broker(["bwrap", "--", "true"], [], probe_env)
+    assert rc == 0
+    assert "--ro-bind" in seen_argv and seen_argv.index("--ro-bind") < seen_argv.index("--")
+    result = json.loads(out_file.read_text(encoding="utf-8"))
+    assert result["has_wb"] is False
+    assert result["has_agy"] is True
+    assert result["state"] == [["0001-rel.ticket"], ["0002-hold.ticket"]]
 
 
 def test_a_disabled_pool_is_not_mounted(tmp_path, monkeypatch) -> None:

@@ -41,8 +41,11 @@ def test_route_reports_holders_by_task_without_paths(client: TestClient, tmp_pat
     assert payload["requested_at"].endswith("Z")
     assert (payload["pool_size"], payload["slots_in_use"], payload["slots_free"]) == (3, 2, 1)
     assert payload["queue_depth"] == 0
+    assert payload["release_queue_depth"] == 0
     [holder] = payload["holders"]
-    assert (holder["task_id"], holder["kind"], holder["slots"], holder["pid"]) == ("impl-7", "gate", 2, os.getpid())
+    assert (holder["task_id"], holder["kind"], holder["priority"], holder["slots"], holder["pid"]) == (
+        "impl-7", "gate", "normal", 2, os.getpid()
+    )
     assert str(tmp_path) not in json.dumps(payload) and "/" not in json.dumps(payload)
     assert client.get(ROUTE).json()["slots_in_use"] == 0
 

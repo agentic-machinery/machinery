@@ -574,6 +574,78 @@ def test_write_boundary_broker_refuses_malformed_requests_without_echo_and_serve
     assert broker.records[-1]["request_id"] == hashlib.sha256(b"b" * 32).hexdigest()
 
 
+def test_write_boundary_broker_bounds_release_verify_polls_and_refuses_when_closing(monkeypatch):
+    """Defect class: repeated test-slots-release-verify polls grow broker.seen or broker.records without bound or succeed after close."""
+    broker = write_boundary._Broker.__new__(write_boundary._Broker)
+    broker.state, broker.serial = threading.Lock(), threading.Lock()
+    broker.records, broker.seen, broker.closed = [], set(), False
+    broker._release_verify_records = 0
+    monkeypatch.setattr(broker, "_peer_inside", lambda _connection: True)
+    monkeypatch.setattr(
+        test_slots,
+        "verified_release_state",
+        lambda _env=None: {"queue": ["0001-rel.ticket"], "holders": []},
+    )
+
+    total_polls = write_boundary._MAX_RELEASE_VERIFY_RECORDS + 10
+    for idx in range(total_polls):
+        conn = _BrokerTestConnection({
+            "verb": "test-slots-release-verify",
+            "request_id": f"{idx:032x}",
+            "payload": {},
+        })
+        broker._handle(conn)
+        assert conn.reply["returncode"] == 0
+        assert json.loads(conn.reply["stdout"]) == {"queue": ["0001-rel.ticket"], "holders": []}
+
+    assert broker.seen == set()
+    assert len(broker.records) == write_boundary._MAX_RELEASE_VERIFY_RECORDS
+
+    # Non-empty payload is refused and closing broker fails closed.
+    bad = _BrokerTestConnection({
+        "verb": "test-slots-release-verify",
+        "request_id": "a" * 32,
+        "payload": {"pool": "/tmp/spoof"},
+    })
+    broker._handle(bad)
+    assert bad.reply["returncode"] == 2
+    assert "empty payload" in bad.reply["stderr"]
+
+    broker.closed = True
+    closing = _BrokerTestConnection({
+        "verb": "test-slots-release-verify",
+        "request_id": "c" * 32,
+        "payload": {},
+    })
+    broker._handle(closing)
+    assert closing.reply["returncode"] == 2
+    assert "closing" in closing.reply["stderr"]
+
+    # slots_verify_only broker serves test-slots-release-verify and refuses every other verb.
+    slots_broker = write_boundary._Broker.__new__(write_boundary._Broker)
+    slots_broker.state, slots_broker.serial = threading.Lock(), threading.Lock()
+    slots_broker.records, slots_broker.seen, slots_broker.closed = [], set(), False
+    slots_broker._release_verify_records = 0
+    slots_broker.slots_verify_only = True
+    monkeypatch.setattr(slots_broker, "_peer_inside", lambda _connection: True)
+    ok_conn = _BrokerTestConnection({
+        "verb": "test-slots-release-verify",
+        "request_id": "d" * 32,
+        "payload": {},
+    })
+    slots_broker._handle(ok_conn)
+    assert ok_conn.reply["returncode"] == 0
+    for forbidden_verb in ("github-read", "fleet-publish", "review-dispatch"):
+        refused_conn = _BrokerTestConnection({
+            "verb": forbidden_verb,
+            "request_id": "e" * 32,
+            "payload": {},
+        })
+        slots_broker._handle(refused_conn)
+        assert refused_conn.reply["returncode"] == 2
+        assert "not one of" in refused_conn.reply["stderr"]
+
+
 # -- publication through the broker (decision PUBLISH-CRED-1113, #434) ------------------------------------------------
 
 _SENTINEL = "ghp_PROBE_SENTINEL_0123456789abcdefABCDEF01"

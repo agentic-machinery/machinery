@@ -135,9 +135,11 @@ _BOUND_ROOTS = frozenset({"LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", "LU_PRODUCT_ROOT"
 
 # Native read-only workers use the host broker for named GitHub reads and their Fleet exchange.
 BROKER_ENV = "LU_WRITE_BOUNDARY_BROKER"
-_BROKER_VERBS = ("github-read", "fleet-publish", "fleet-deliveries")
+_BROKER_VERBS = ("github-read", "fleet-publish", "fleet-deliveries", "test-slots-release-verify")
 AGY_REVIEW_BROKER_ENV = "LU_AGY_REVIEW_BROKER"
-_AGY_REVIEW_VERBS = ("review-dispatch", "review-wait")
+_AGY_REVIEW_VERBS = ("review-dispatch", "review-wait", "test-slots-release-verify")
+_SLOTS_VERIFY_VERBS = ("test-slots-release-verify",)
+_MAX_RELEASE_VERIFY_RECORDS = 16
 _FLEET_CHANNEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _MAX_FINAL_BODY = 64 << 10
 # Named reads of the worker's own repository (the publisher's fixed GET templates); no security-alert reads.
@@ -1403,13 +1405,16 @@ class _Broker:
     """Launch-bound requests, served only to descendants of this run's bubblewrap process."""
 
     agy_review: tuple[str, str] | None = None
+    slots_verify_only: bool = False
 
     def __init__(self, boundary: _Boundary | None, path: Path, *, final_delivery: tuple[str, str] | None = None,
-                 deferred_delivery: Path | None = None, agy_review: tuple[str, str] | None = None):
+                 deferred_delivery: Path | None = None, agy_review: tuple[str, str] | None = None,
+                 slots_verify_only: bool = False):
         import socket
 
         self.boundary = boundary
         self.agy_review = agy_review
+        self.slots_verify_only = slots_verify_only
         self.agy_process: subprocess.Popen[bytes] | None = None
         self.final_delivery = final_delivery
         self.deferred_delivery = deferred_delivery
@@ -1417,6 +1422,7 @@ class _Broker:
         self.final_publish_attempted = False
         self.reply_lease: tuple[str, int] | None = None
         self.records: list[dict] = []
+        self._release_verify_records = 0
         self.seen: set[str] = set()
         self.children: set[subprocess.Popen[bytes]] = set()
         self.connections: set[threading.Thread] = set()
@@ -1427,7 +1433,8 @@ class _Broker:
         # The repository every GitHub verb acts on, and whether it is private, frozen now (#565): a later change
         # of the primary's origin or of the registry never moves this run's authority.
         self.launch_repository: tuple[str, bool] | _BrokerRefusal = (
-            self._resolve_repository() if boundary is not None and deferred_delivery is None
+            self._resolve_repository()
+            if boundary is not None and deferred_delivery is None and not slots_verify_only
             else _BrokerRefusal("GitHub relays are disabled for placed runs")
         )
         # A private read without --pr can bind only the open PR of this run's branch.
@@ -1477,7 +1484,11 @@ class _Broker:
         import struct
 
         with self.state:
-            process = self.agy_process if self.agy_review else self.read_boundary.process
+            process = (
+                self.agy_process
+                if (self.agy_review or (self.slots_verify_only and self.boundary is None))
+                else self.read_boundary.process
+            )
         if process is None:
             return False
         pid = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
@@ -1514,7 +1525,11 @@ class _Broker:
             if not isinstance(request, dict) or set(request) != {"verb", "request_id", "payload"}:
                 raise _BrokerRefusal("the request is malformed")
             raw_verb, raw_request_id, payload = request["verb"], request["request_id"], request["payload"]
-            verbs = _AGY_REVIEW_VERBS if self.agy_review else _BROKER_VERBS
+            verbs = (
+                _SLOTS_VERIFY_VERBS
+                if getattr(self, "slots_verify_only", False)
+                else (_AGY_REVIEW_VERBS if self.agy_review else _BROKER_VERBS)
+            )
             if not isinstance(raw_verb, str) or raw_verb not in verbs:
                 raise _BrokerRefusal("the verb is not one of " + ", ".join(verbs))
             verb = raw_verb
@@ -1522,17 +1537,25 @@ class _Broker:
                 raise _BrokerRefusal("the request is malformed")
             # Keep replay detection and receipt correlation without storing caller text.
             request_id = hashlib.sha256(raw_request_id.encode("ascii")).hexdigest()
-            with self.state:
-                if request_id in self.seen:
-                    raise _BrokerRefusal("the request id was already used: a request runs once")
-                self.seen.add(request_id)
-            with self.serial:
-                if self.closed:
-                    raise _BrokerRefusal("the read-only boundary is closing")
-                if self.agy_review:
-                    reply = self._review(verb, payload)
-                else:
-                    reply = getattr(self, "_" + verb.replace("-", "_"))(payload)
+            if verb == "test-slots-release-verify":
+                # Stateless read-only polling verb: skip unbounded replay tracking so long slot waits
+                # or repeated probes cannot exhaust host broker memory.
+                with self.state:
+                    if self.closed:
+                        raise _BrokerRefusal("the read-only boundary is closing")
+                reply = self._test_slots_release_verify(payload)
+            else:
+                with self.state:
+                    if request_id in self.seen:
+                        raise _BrokerRefusal("the request id was already used: a request runs once")
+                    self.seen.add(request_id)
+                with self.serial:
+                    if self.closed:
+                        raise _BrokerRefusal("the read-only boundary is closing")
+                    if self.agy_review:
+                        reply = self._review(verb, payload)
+                    else:
+                        reply = getattr(self, "_" + verb.replace("-", "_"))(payload)
         except _BrokerRefusal as exc:
             reply["stderr"] = f"write boundary broker refused: {exc}\n"
         except TimeoutError:
@@ -1540,9 +1563,23 @@ class _Broker:
         except Exception as exc:  # a host step that fails is reported, never retried
             reply.update(returncode=1, stderr=f"write boundary broker failed: {type(exc).__name__}\n")
         with self.state:
-            self.records.append({"verb": verb, "request_id": request_id, "returncode": reply["returncode"],
-                                 "refused": reply["stderr"][:200] if reply["returncode"] == 2 else None})
+            if verb == "test-slots-release-verify":
+                recorded = getattr(self, "_release_verify_records", 0)
+                if recorded < _MAX_RELEASE_VERIFY_RECORDS:
+                    self._release_verify_records = recorded + 1
+                    self.records.append({"verb": verb, "request_id": request_id, "returncode": reply["returncode"],
+                                         "refused": reply["stderr"][:200] if reply["returncode"] == 2 else None})
+            else:
+                self.records.append({"verb": verb, "request_id": request_id, "returncode": reply["returncode"],
+                                     "refused": reply["stderr"][:200] if reply["returncode"] == 2 else None})
         connection.sendall(json.dumps(reply).encode())
+
+    def _test_slots_release_verify(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Verify live release queue and holder tickets from the host PID namespace (no caller paths)."""
+        if payload:
+            raise _BrokerRefusal("test-slots-release-verify takes an empty payload")
+        state = test_slots.verified_release_state(os.environ)
+        return {"returncode": 0, "stdout": json.dumps(state, sort_keys=True), "stderr": ""}
 
     # -- launch-bound facts --------------------------------------------------------------------------------------
 
@@ -2275,6 +2312,11 @@ class _Boundary:
             if any(target.name == test_slots.MEMORY_FILE for _, _, target in slot_mounts):
                 probes.append({"op": "write_open", "path": str(pool_target / test_slots.MEMORY_FILE),
                                "expect_any": ["EROFS"]})
+            if any(target.name == test_slots.RELEASE_QUEUE_DIR for _, _, target in slot_mounts):
+                probes.append({"op": "create", "path": str(pool_target / test_slots.RELEASE_QUEUE_DIR / f".canary-{nonce}"),
+                               "expect_any": ["EROFS"]})
+                probes.append({"op": "rename", "path": str(pool_target / test_slots.RELEASE_QUEUE_DIR),
+                               "expect_any": ["EBUSY", "EROFS"]})
             probes.extend({"op": "rename", "path": str(pool_target / name), "expect_any": ["EBUSY", "EROFS"]}
                           for name in ("queue", "holders", "pool.lock"))
             probes.append({"op": "write_open", "path": str(pool_target / "pool.lock"), "expect_any": ["OK"]})
@@ -2374,6 +2416,8 @@ class _Boundary:
         if not self.args.no_github_relays or deferred_delivery is not None:
             self.broker = _Broker(self, boundary / "broker.sock", final_delivery=final_delivery,
                                   deferred_delivery=deferred_delivery)
+        elif slot_mounts:
+            self.broker = _Broker(self, boundary / "broker.sock", slots_verify_only=True)
         argv += ["--ro-bind", str(boundary), _INSIDE]
         if self.manifest is not None:
             # A write run edits its own copy of the view; only the draft taken after it exits leaves (``_draft``).
@@ -2478,9 +2522,10 @@ class _Boundary:
                 env.pop(name, None)
         if codex_home is not None:
             env["CODEX_HOME"] = str(codex_home)
+        env.pop(test_slots.PRIORITY_ENV, None)
         if not snapshot_only:
             for name in (test_slots.ENABLE_ENV, test_slots.COUNT_ENV, test_slots.WAIT_ENV, test_slots.DIR_ENV,
-                         test_slots.HOLDER_ENV, test_slots.SESSION_ENV):
+                         test_slots.HOLDER_ENV, test_slots.SESSION_ENV, test_slots.PRIORITY_ENV):
                 env.pop(name, None)
             env.update(slot_env)
         if (store := _pre_commit_store(home, self.args.provider_env)) is not None and (found := _resolved(store)) is not None and found.is_dir():
@@ -2772,7 +2817,7 @@ class _Boundary:
                 placeholder.mkdir(mode=0o700)
             else:
                 _write_private(placeholder, b"", 0o600)
-            mounts.append(("--ro-bind" if path.name == test_slots.MEMORY_FILE else "--bind", path, target / path.name))
+            mounts.append(("--ro-bind" if path.name in test_slots.READONLY_POOL_ENTRIES else "--bind", path, target / path.name))
         self.receipt["test_slots"] = {"bound": False, "reason": "canary_unproven"}
         return mounts, settings
 
