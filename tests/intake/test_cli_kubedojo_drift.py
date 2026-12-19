@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from lu_machinery.control_plane import news_store
 from lu_machinery.intake import cli_watch, drift, kubedojo
@@ -323,3 +326,63 @@ def test_drift_collector_honors_a1_held_prs_and_surfaces_real_monitor_alerts_and
         assert held not in stale_item.summary
     assert len(res.metadata["held_prs_ignored"]) == 4
     assert all(i.topic == "servers" for i in res.items)
+
+
+def test_default_journal_reader_paginates_all_entries_past_default_50_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: 7-day journal list truncates at default 50 entries and misses incidents past offset 50/100 (R2-3)."""
+    monkeypatch.setattr(drift, "resolve_safe_executable", lambda name: "/usr/bin/lu-driver-state" if name else None)
+
+    all_entries = [
+        {
+            "id": i + 1,
+            "type": "incident" if i == 115 else "landed",
+            "project": "machinery",
+            "headline": f"Entry #{i + 1}",
+        }
+        for i in range(119)
+    ]
+    calls: list[list[str]] = []
+
+    def fake_run(executable: str, args: Any, *, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
+        args_list = list(args)
+        calls.append(args_list)
+        limit = int(args_list[args_list.index("--limit") + 1])
+        offset = int(args_list[args_list.index("--offset") + 1])
+        page = all_entries[offset : offset + limit]
+        payload = {"schema": "journal.v1", "total": len(all_entries), "entries": page}
+        return subprocess.CompletedProcess([executable, *args_list], 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(drift, "run_checked_command", fake_run)
+
+    since = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
+    entries = drift._default_journal_reader(since)
+    assert entries is not None
+    assert len(entries) == 119
+    assert len(calls) == 2
+    assert calls[0] == [
+        "journal",
+        "list",
+        "--json",
+        "--since",
+        "2026-12-12T12:00:00Z",
+        "--limit",
+        "100",
+        "--offset",
+        "0",
+    ]
+    assert calls[1] == [
+        "journal",
+        "list",
+        "--json",
+        "--since",
+        "2026-12-12T12:00:00Z",
+        "--limit",
+        "100",
+        "--offset",
+        "100",
+    ]
+    # Incident past row 100 MUST be preserved.
+    incidents = [e for e in entries if e["type"] == "incident"]
+    assert [e["id"] for e in incidents] == [116]

@@ -74,9 +74,14 @@ enforces this guard automatically in CI on `machinery`.
   stripped, sanitized, wrapped inside `<<<BEGIN_UNTRUSTED_EXTERNAL_DATA>>>` /
   `<<<END_UNTRUSTED_EXTERNAL_DATA>>>` markers, and passed on stdin only. Both LLM runners
   execute in a fresh empty `0700` temporary working directory with a stripped environment
-  (`PATH`/`HOME`/`LANG` only; no repository cwd or ambient secrets). Primary Helium (`agy`)
-  runs non-interactively with `--print --output-format text --disable-slash-commands --sandbox`;
-  fallback Haiku (`claude`) disables all built-in tools (`--tools ""`), ambient MCP servers
+  (`PATH`/`HOME`/`LANG` only, plus `CLAUDE_CONFIG_DIR` for Claude login when set; no
+  repository cwd or ambient secrets). Primary Helium (`agy`) runs via stream-json stdin/stdout
+  (`--mode plan --input-format stream-json --output-format stream-json
+  --disable-slash-commands --no-server --sandbox --settings <deny-all-tools-and-mcp>`) inside
+  a minimal read-only `bwrap` boundary that masks `$HOME/.gemini/config/mcp_config.json` with
+  an empty `{"mcpServers":{}}` file and mounts the host/repo read-only (failing closed to
+  locked-down Haiku whenever `bwrap` is unavailable); fallback Haiku (`claude`) disables all
+  built-in tools (`--tools ""`), ambient MCP servers
   (`--strict-mcp-config --mcp-config <empty-json>`), settings (`--setting-sources ""`),
   slash commands (`--disable-slash-commands`), and session persistence (`--no-session-persistence`).
 - **Proposals only:** Intake never auto-upgrades pins or edits host state; every

@@ -50,6 +50,8 @@ _WARNING_HEALTH_FLAGS: tuple[str, ...] = (
     "worktree_cleanup_integrity_ok",
 )
 _DRIFT_JOURNAL_TYPES: frozenset[str] = frozenset({"incident", "escalation"})
+_JOURNAL_PAGE_LIMIT = 100
+_JOURNAL_MAX_PAGES = 20
 
 
 def _read_loopback_monitor_json(
@@ -90,30 +92,67 @@ def _default_monitor_alerts(monitor_url: str = DEFAULT_MONITOR_URL, timeout: flo
 
 
 def _default_journal_reader(since: datetime) -> list[dict[str, Any]] | None:
-    """Read recent journal items via lu-driver-state CLI."""
+    """Read all recent journal items in the window via paginated lu-driver-state CLI calls."""
     cli = resolve_safe_executable(os.environ.get("LU_DRIVER_STATE_CLI")) or resolve_safe_executable("lu-driver-state")
     if not cli:
         return None
     since_iso = since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    try:
-        proc = run_checked_command(
-            cli,
-            ["journal", "list", "--json", "--since", since_iso],
-            timeout=15.0,
-        )
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return None
-    try:
-        payload = json_depth.loads(proc.stdout, max_depth=24)
-    except (ValueError, RecursionError, TypeError):
-        return None
-    if isinstance(payload, list):
-        return [row for row in payload if isinstance(row, dict)]
-    if isinstance(payload, dict) and isinstance(payload.get("entries"), list):
-        return [row for row in payload["entries"] if isinstance(row, dict)]
-    return None
+    collected: list[dict[str, Any]] = []
+    seen_ids: set[Any] = set()
+    offset = 0
+
+    for _page in range(_JOURNAL_MAX_PAGES):
+        try:
+            proc = run_checked_command(
+                cli,
+                [
+                    "journal",
+                    "list",
+                    "--json",
+                    "--since",
+                    since_iso,
+                    "--limit",
+                    str(_JOURNAL_PAGE_LIMIT),
+                    "--offset",
+                    str(offset),
+                ],
+                timeout=15.0,
+            )
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        try:
+            payload = json_depth.loads(proc.stdout, max_depth=24)
+        except (ValueError, RecursionError, TypeError):
+            return None
+
+        total: int | None = None
+        if isinstance(payload, list):
+            page_rows = [row for row in payload if isinstance(row, dict)]
+        elif isinstance(payload, dict) and isinstance(payload.get("entries"), list):
+            page_rows = [row for row in payload["entries"] if isinstance(row, dict)]
+            raw_total = payload.get("total")
+            if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0:
+                total = raw_total
+        else:
+            return None
+
+        for row in page_rows:
+            row_id = row.get("id")
+            if row_id is not None:
+                if row_id in seen_ids:
+                    continue
+                seen_ids.add(row_id)
+            collected.append(row)
+
+        offset += len(page_rows)
+        if len(page_rows) < _JOURNAL_PAGE_LIMIT:
+            break
+        if total is not None and offset >= total:
+            break
+
+    return collected
 
 
 def _default_gh_runner(args: Sequence[str]) -> Any:

@@ -4,10 +4,15 @@ Trust boundary for untrusted external feed text:
 - Every LLM triage invocation receives untrusted external RSS/advisory/release text framed inside
   ``UNTRUSTED_DATA_START`` / ``UNTRUSTED_DATA_END`` markers via stdin.
 - Subprocesses execute inside a fresh empty ``0700`` temporary working directory with a stripped
-  environment preserving only minimal ``PATH``, ``HOME``, and ``LANG`` variables (never repository
-  cwd, never ``GH_TOKEN``, ``LU_DRIVER_STATE_DSN``, or provider API keys).
-- Primary Helium (``agy``) uses non-interactive print mode with ``--disable-slash-commands`` and
-  ``--sandbox`` (no ``--dangerously-skip-permissions``).
+  environment preserving only minimal ``PATH``, ``HOME``, and ``LANG`` variables (plus
+  ``CLAUDE_CONFIG_DIR`` for Claude login when set; never repository cwd, never ``GH_TOKEN``,
+  ``LU_DRIVER_STATE_DSN``, or provider API keys).
+- Primary Helium (``agy``) uses stream-json stdin/stdout (``--input-format stream-json
+  --output-format stream-json``) with ``--mode plan --disable-slash-commands --no-server --sandbox``
+  and explicit ``--settings`` deny rules blocking all built-in tools and MCP calls, wrapped inside a
+  read-only ``bwrap`` boundary that masks ``$HOME/.gemini/config/mcp_config.json`` with an empty
+  ``{"mcpServers":{}}`` file and isolates writes to a disposable ``0700`` temp cwd/home. When
+  ``bwrap`` is unavailable, Helium fails closed and falls back cleanly to locked-down Haiku.
 - Fallback Haiku (``claude``) disables all built-in tools (``--tools ""``), blocks all ambient MCP
   servers via ``--strict-mcp-config --mcp-config <empty-json>``, disables user/project/local
   settings (``--setting-sources ""``), disables slash commands (``--disable-slash-commands``), and
@@ -17,8 +22,11 @@ Trust boundary for untrusted external feed text:
 from __future__ import annotations
 
 import json
+import math
 import os
+import platform
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -51,7 +59,32 @@ _VALID_AFFECTS: frozenset[str] = frozenset({"yes", "maybe", "no"})
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
 _MINIMAL_ENV_KEYS: tuple[str, ...] = ("PATH", "HOME", "LANG")
+_HAIKU_ENV_KEYS: tuple[str, ...] = ("PATH", "HOME", "LANG", "CLAUDE_CONFIG_DIR")
 _EMPTY_MCP_CONFIG_JSON = '{"mcpServers":{}}\n'
+_AGY_DENY_TOOLS: tuple[str, ...] = (
+    "*",
+    "Bash(*)",
+    "Read(*)",
+    "Write(*)",
+    "Edit(*)",
+    "WebFetch(*)",
+    "WebSearch(*)",
+    "run_command",
+    "write_file",
+    "edit_file",
+    "read_file",
+    "search_web",
+    "call_mcp_tool",
+    "mcp(*)",
+    "invoke_subagent",
+    "run_workflow",
+    "swarm",
+    "list_resources",
+    "read_resource",
+)
+_AGY_DENY_SETTINGS_JSON = json.dumps({"permissions": {"deny": list(_AGY_DENY_TOOLS)}}, separators=(",", ":"))
+_MAX_MCP_CONFIG_BYTES = 256 * 1024
+_MAX_OAUTH_TOKEN_BYTES = 64 * 1024
 
 LlmRunner = Callable[[str, str, str, float], str]
 
@@ -197,10 +230,176 @@ def deterministic_triage(item: IntakeItem) -> TriageVerdict:
     )
 
 
-def _minimal_llm_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Build a stripped subprocess environment keeping only minimal PATH/HOME/LANG."""
+def _minimal_llm_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    provider: str | None = None,
+) -> dict[str, str]:
+    """Build a stripped subprocess environment keeping only minimal PATH/HOME/LANG (plus CLAUDE_CONFIG_DIR for Haiku)."""
     source = os.environ if base_env is None else base_env
-    return {key: source[key] for key in _MINIMAL_ENV_KEYS if source.get(key)}
+    keys = _HAIKU_ENV_KEYS if provider == HAIKU_PROVIDER else _MINIMAL_ENV_KEYS
+    return {key: source[key] for key in keys if source.get(key)}
+
+
+def _write_private_file(path: Path, data: bytes) -> None:
+    """Create a regular 0600 file atomically without following symlinks."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+    finally:
+        os.close(fd)
+
+
+def _read_regular_file_bounded(path: Path, *, max_bytes: int) -> bytes | None:
+    """Read a regular non-symlink file up to max_bytes, or return None if absent/unsafe."""
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _has_active_agy_mcp_config(home_dir: Path) -> bool:
+    """Return True if $HOME/.gemini/config/mcp_config.json defines any MCP servers or cannot be proven empty."""
+    mcp_path = home_dir / ".gemini" / "config" / "mcp_config.json"
+    if not os.path.lexists(mcp_path):
+        return False
+    raw = _read_regular_file_bounded(mcp_path, max_bytes=_MAX_MCP_CONFIG_BYTES)
+    if raw is None:
+        # Symlink, unreadable, or oversized: fail closed and treat as active.
+        return True
+    try:
+        parsed = json_depth.loads(raw.decode("utf-8"), max_depth=16)
+    except (UnicodeDecodeError, ValueError, RecursionError, TypeError):
+        return True
+    if not isinstance(parsed, Mapping):
+        return True
+    servers = parsed.get("mcpServers")
+    return not (isinstance(servers, Mapping) and len(servers) == 0)
+
+
+def _resolve_bwrap_executable() -> str | None:
+    """Resolve system bubblewrap (bwrap) on Linux, or return None when unavailable."""
+    if platform.system() != "Linux":
+        return None
+    return resolve_safe_executable("/usr/bin/bwrap") or resolve_safe_executable("bwrap")
+
+
+def _format_agy_stream_input(prompt: str) -> str:
+    """Encode a single user prompt as an AGY stream-json NDJSON turn."""
+    envelope = {
+        "event": "user",
+        "message": {"role": "user", "content": [{"type": "text", "text": prompt}]},
+    }
+    return json.dumps(envelope, ensure_ascii=True) + "\n"
+
+
+def _extract_content_text(content: Any) -> str:
+    """Extract concatenated text blocks from a stream-json message content value."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, Mapping) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+        return "".join(parts)
+    return ""
+
+
+def _parse_agy_stream_output(raw_stdout: str) -> str:
+    """Extract the final assistant/result text from AGY NDJSON stream-json output."""
+    if not isinstance(raw_stdout, str) or not raw_stdout.strip():
+        raise TriageError("agy_empty_stream_output")
+
+    final_response: str | None = None
+    delta_parts: list[str] = []
+    assistant_parts: list[str] = []
+    parsed_any = False
+
+    for line in raw_stdout.split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            event = json_depth.loads(stripped, max_depth=64)
+        except (ValueError, RecursionError, TypeError):
+            continue
+        if not isinstance(event, Mapping):
+            continue
+        parsed_any = True
+        event_kind = event.get("event")
+
+        if event_kind == "error":
+            raise TriageError("agy_stream_error")
+
+        if event_kind == "result":
+            result = event.get("result")
+            if not isinstance(result, Mapping):
+                raise TriageError("agy_invalid_stream_result")
+            if result.get("status") != "SUCCESS" or result.get("error"):
+                raise TriageError("agy_stream_result_error")
+            resp = result.get("response")
+            if isinstance(resp, str) and resp.strip():
+                final_response = resp
+            continue
+
+        if event_kind == "step_update":
+            step = event.get("step_update")
+            if isinstance(step, Mapping) and step.get("step_type") == "agent_response":
+                delta = step.get("text_delta")
+                if isinstance(delta, str):
+                    delta_parts.append(delta)
+            continue
+
+        if event_kind in {"assistant", "message"}:
+            msg = event.get("message")
+            if isinstance(msg, Mapping):
+                if event_kind == "assistant" or msg.get("role") == "assistant":
+                    text = _extract_content_text(msg.get("content"))
+                    if text:
+                        assistant_parts.append(text)
+            elif isinstance(event.get("text"), str):
+                assistant_parts.append(event["text"])
+
+    if not parsed_any:
+        raise TriageError("agy_invalid_stream_json")
+    if final_response is not None:
+        return final_response
+    combined_deltas = "".join(delta_parts)
+    if combined_deltas.strip():
+        return combined_deltas
+    combined_assistant = "".join(assistant_parts)
+    if combined_assistant.strip():
+        return combined_assistant
+    raise TriageError("agy_empty_stream_output")
 
 
 def _build_llm_command(
@@ -208,18 +407,28 @@ def _build_llm_command(
     model: str,
     *,
     mcp_config_path: Path | None = None,
+    timeout: float | None = None,
 ) -> list[str]:
-    """Build locked-down, non-interactive print-mode CLI arguments for untrusted triage text."""
+    """Build locked-down, non-interactive CLI arguments for untrusted triage text."""
     if provider == HELIUM_PROVIDER:
-        return [
-            "--print",
+        cmd = [
+            "--mode",
+            "plan",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
             "--model",
             model,
-            "--output-format",
-            "text",
             "--disable-slash-commands",
+            "--no-server",
             "--sandbox",
+            "--settings",
+            _AGY_DENY_SETTINGS_JSON,
         ]
+        if timeout is not None and timeout > 0:
+            cmd += ["--print-timeout", f"{max(5, math.ceil(timeout))}s"]
+        return cmd
     if provider == HAIKU_PROVIDER:
         if mcp_config_path is None:
             raise TriageError("claude_mcp_config_missing")
@@ -242,6 +451,68 @@ def _build_llm_command(
     raise TriageError(f"unsupported_provider:{provider}")
 
 
+def _build_agy_bwrap_args(
+    *,
+    agy_binary: str,
+    agy_args: Sequence[str],
+    empty_cwd: Path,
+    priv_home: Path,
+    empty_mcp_path: Path,
+    deny_settings_path: Path,
+    real_home: Path,
+) -> list[str]:
+    """Wrap agy in a minimal read-only bubblewrap boundary masking host MCP config and host writes."""
+    args: list[str] = [
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+        "--unshare-pid",
+        "--die-with-parent",
+        "--cap-drop",
+        "ALL",
+        "--bind",
+        str(empty_cwd),
+        str(empty_cwd),
+        "--bind",
+        str(priv_home),
+        str(priv_home),
+        "--chdir",
+        str(empty_cwd),
+    ]
+    real_mcp_path = real_home / ".gemini" / "config" / "mcp_config.json"
+    if real_mcp_path.exists():
+        args += ["--ro-bind", str(empty_mcp_path), str(real_mcp_path)]
+    real_settings_path = real_home / ".gemini" / "antigravity-cli" / "settings.json"
+    if real_settings_path.exists():
+        args += ["--ro-bind", str(deny_settings_path), str(real_settings_path)]
+    args += ["--", agy_binary, *agy_args]
+    return args
+
+
+def _stage_agy_private_home(priv_home: Path, *, real_home: Path) -> None:
+    """Populate a disposable 0700 AGY home with empty MCP config, deny-all settings, and copied OAuth token."""
+    gemini_dir = priv_home / ".gemini"
+    config_dir = gemini_dir / "config"
+    app_dir = gemini_dir / "antigravity-cli"
+    gemini_dir.mkdir(mode=0o700)
+    config_dir.mkdir(mode=0o700)
+    app_dir.mkdir(mode=0o700)
+
+    _write_private_file(config_dir / "mcp_config.json", _EMPTY_MCP_CONFIG_JSON.encode("utf-8"))
+    _write_private_file(app_dir / "settings.json", (_AGY_DENY_SETTINGS_JSON + "\n").encode("utf-8"))
+
+    token_src = real_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    token_bytes = _read_regular_file_bounded(token_src, max_bytes=_MAX_OAUTH_TOKEN_BYTES)
+    if token_bytes is not None:
+        _write_private_file(app_dir / "antigravity-oauth-token", token_bytes)
+
+
 def _default_llm_runner(provider: str, model: str, prompt: str, timeout: float) -> str:
     """Invoke agy (Gemini Helium) or claude (Haiku mechanical_classification) in an isolated temp dir."""
     if provider == HELIUM_PROVIDER:
@@ -255,8 +526,56 @@ def _default_llm_runner(provider: str, model: str, prompt: str, timeout: float) 
     else:
         raise TriageError(f"unsupported_provider:{provider}")
 
-    minimal_env = _minimal_llm_env()
+    minimal_env = _minimal_llm_env(provider=provider)
     try:
+        if provider == HELIUM_PROVIDER:
+            real_home = Path(minimal_env["HOME"]) if minimal_env.get("HOME") else Path.home()
+            bwrap_bin = _resolve_bwrap_executable()
+            if not bwrap_bin:
+                if _has_active_agy_mcp_config(real_home):
+                    raise TriageError("agy_bwrap_unavailable_active_mcp_config")
+                raise TriageError("agy_bwrap_unavailable")
+
+            with (
+                tempfile.TemporaryDirectory(prefix="intake-triage-") as scratch_root,
+                tempfile.TemporaryDirectory(prefix="cwd-", dir=scratch_root) as empty_cwd_raw,
+                tempfile.TemporaryDirectory(prefix="agy-home-", dir=scratch_root) as priv_home_raw,
+            ):
+                root_path = Path(scratch_root)
+                empty_cwd = Path(empty_cwd_raw)
+                priv_home = Path(priv_home_raw)
+
+                empty_mcp_path = root_path / "empty-mcp.json"
+                _write_private_file(empty_mcp_path, _EMPTY_MCP_CONFIG_JSON.encode("utf-8"))
+                deny_settings_path = root_path / "deny-settings.json"
+                _write_private_file(deny_settings_path, (_AGY_DENY_SETTINGS_JSON + "\n").encode("utf-8"))
+                _stage_agy_private_home(priv_home, real_home=real_home)
+
+                agy_args = _build_llm_command(provider, model, timeout=timeout)
+                bwrap_args = _build_agy_bwrap_args(
+                    agy_binary=binary,
+                    agy_args=agy_args,
+                    empty_cwd=empty_cwd,
+                    priv_home=priv_home,
+                    empty_mcp_path=empty_mcp_path,
+                    deny_settings_path=deny_settings_path,
+                    real_home=real_home,
+                )
+                agy_env = {**minimal_env, "HOME": str(priv_home), "TMPDIR": "/tmp"}
+                proc = run_checked_command(
+                    bwrap_bin,
+                    bwrap_args,
+                    input_text=_format_agy_stream_input(prompt),
+                    timeout=timeout,
+                    cwd=empty_cwd,
+                    env=agy_env,
+                )
+            if proc.returncode != 0:
+                if "bwrap:" in (proc.stderr or ""):
+                    raise TriageError("agy_bwrap_failed")
+                raise TriageError(f"{provider}_exit_{proc.returncode}")
+            return _parse_agy_stream_output(proc.stdout)
+
         with (
             tempfile.TemporaryDirectory(prefix="intake-triage-") as scratch_root,
             tempfile.TemporaryDirectory(prefix="cwd-", dir=scratch_root) as empty_cwd_raw,
@@ -264,11 +583,8 @@ def _default_llm_runner(provider: str, model: str, prompt: str, timeout: float) 
             root_path = Path(scratch_root)
             empty_cwd = Path(empty_cwd_raw)
 
-            mcp_config_path: Path | None = None
-            if provider == HAIKU_PROVIDER:
-                mcp_config_path = root_path / "empty-mcp.json"
-                mcp_config_path.write_text(_EMPTY_MCP_CONFIG_JSON, encoding="utf-8")
-                os.chmod(mcp_config_path, 0o600)
+            mcp_config_path = root_path / "empty-mcp.json"
+            _write_private_file(mcp_config_path, _EMPTY_MCP_CONFIG_JSON.encode("utf-8"))
 
             cmd_args = _build_llm_command(provider, model, mcp_config_path=mcp_config_path)
             proc = run_checked_command(
