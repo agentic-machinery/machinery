@@ -1075,23 +1075,28 @@ def _coordinator_turn_dispatch(server: str, request: Mapping[str, Any], body: st
     fingerprint = _coordinator_dispatch_fingerprint(request, body)
     parent_path = store.record_path(task)
 
+    is_review = dispatch_admission.is_read_only_review(request)
+
     def _cap_and_count() -> tuple[int, int]:
         try:
             limits = dispatch_admission.load_thresholds()
-            live = dispatch_admission.count_turn_children(store.tasks_dir(), task, nonce)
-        except (OSError, ValueError):
+            cap = limits.max_review_children_per_turn if is_review else limits.max_children_per_turn
+            if isinstance(cap, bool) or not isinstance(cap, int) or cap < 0:
+                raise ValueError("invalid turn child cap")
+            live = dispatch_admission.count_turn_children(store.tasks_dir(), task, nonce, review=is_review)
+        except (AttributeError, OSError, ValueError):
             raise Refused("turn_child_cap_unknown") from None
-        return limits.max_children_per_turn, live
+        return cap, live
 
     if request.get("dry_run"):
         record, _ = _placed_coordinator_record(task, nonce, server)
         cap, live = _cap_and_count()
         try:
-            pending = store.count_pending_relayed_dispatches(task, nonce)
+            pending = store.count_pending_relayed_dispatches(task, nonce, review_slot=is_review)
         except (OSError, ValueError):
             raise Refused("relay_dispatch_ledger_unavailable") from None
         if live + pending >= cap:
-            raise Refused("turn_child_cap")
+            raise Refused("turn_review_child_cap" if is_review else "turn_child_cap")
         argv = _coordinator_dispatch_argv(request, body, child_task_id=request.get("task_id"))
         out, err = io.StringIO(), io.StringIO()
         refusals: list[dispatcher_cli.DispatchRefusal] = []
@@ -1114,6 +1119,7 @@ def _coordinator_turn_dispatch(server: str, request: Mapping[str, Any], body: st
                     requested_child_task_id=request.get("task_id"),
                     cap=cap,
                     live_child_count=live,
+                    review_slot=is_review,
                 )
             except store.RefusalError as exc:
                 raise Refused(exc.refusal_reason.value) from None

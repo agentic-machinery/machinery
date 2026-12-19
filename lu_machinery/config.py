@@ -45,6 +45,7 @@ DISPATCH_MAX_LIVE_WRITE_WORKERS: int
 # never raise, that ceiling.
 DISPATCH_MAX_LIVE_ORCHESTRATORS: int
 DISPATCH_MAX_CHILDREN_PER_TURN: int
+DISPATCH_MAX_REVIEW_CHILDREN_PER_TURN: int
 # Subscription meter limits (#1129). The interval is measured between reservations on the
 # same subscription meter.
 DISPATCH_MAX_LIVE_WRITE_WORKERS_PER_METER: int
@@ -164,6 +165,7 @@ _DISPATCH_CONSTANT_NAMES = frozenset({
     "DISPATCH_MAX_LIVE_WRITE_WORKERS",
     "DISPATCH_MAX_LIVE_ORCHESTRATORS",
     "DISPATCH_MAX_CHILDREN_PER_TURN",
+    "DISPATCH_MAX_REVIEW_CHILDREN_PER_TURN",
     "DISPATCH_MAX_LIVE_WRITE_WORKERS_PER_METER",
     "DISPATCH_MAX_LIVE_WRITE_WORKERS_PER_METER_UNKNOWN",
     "DISPATCH_MIN_METER_LAUNCH_INTERVAL_S",
@@ -217,6 +219,7 @@ def _populate_admission_defaults() -> dict[str, Any]:
         "DISPATCH_MAX_LIVE_WRITE_WORKERS": int(admission["max_live_write_workers"]),
         "DISPATCH_MAX_LIVE_ORCHESTRATORS": int(admission["max_live_orchestrators"]),
         "DISPATCH_MAX_CHILDREN_PER_TURN": int(admission["max_children_per_turn"]),
+        "DISPATCH_MAX_REVIEW_CHILDREN_PER_TURN": int(admission["max_review_children_per_turn"]),
         "DISPATCH_MAX_LIVE_WRITE_WORKERS_PER_METER": int(admission["max_live_write_workers_per_meter"]),
         "DISPATCH_MAX_LIVE_WRITE_WORKERS_PER_METER_UNKNOWN": int(
             admission["max_live_write_workers_per_meter_unknown"]

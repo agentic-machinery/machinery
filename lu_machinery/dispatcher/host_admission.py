@@ -951,31 +951,58 @@ def check_credit(agent, model, codex_account=None):
         raise Refused(f"❌ dispatch refused: {refusal}", 2)
 
 
-def check_turn_child_cap(linkage: Mapping | None, *, thresholds=None) -> None:
-    """Refuse a child dispatch when its orchestrator turn has no free live-child slots."""
+def check_turn_child_cap(
+    linkage: Mapping | None,
+    *,
+    thresholds=None,
+    mode: str | None = None,
+    review: bool = False,
+) -> None:
+    """Refuse a child dispatch when its orchestrator turn has no free live-child slots.
+
+    Verified read-only review dispatches (``review=True`` with ``mode`` read-only or omitted)
+    use ``max_review_children_per_turn`` and refuse with :attr:`RefusalReason.TURN_REVIEW_CHILD_CAP`.
+    Write-capable dispatches and non-review children always fail closed to ``max_children_per_turn``.
+    """
     if not linkage or linkage.get("parent_stream") is None:
         return
     parent_id = linkage.get("parent_task_id")
     parent_nonce = linkage.get("parent_run_nonce")
     if not isinstance(parent_id, str) or not parent_id:
         return
+    is_review = bool(review) and (mode is None or mode == "read-only")
     try:
         limits = thresholds or legacy.load_thresholds()
-        count = legacy.count_turn_children(tasks_dir(), parent_id, parent_nonce if isinstance(parent_nonce, str) else None)
-    except (OSError, ValueError) as exc:
+        cap = limits.max_review_children_per_turn if is_review else limits.max_children_per_turn
+        if isinstance(cap, bool) or not isinstance(cap, int) or cap < 0:
+            raise ValueError(f"invalid turn child cap {cap!r}")
+        count = legacy.count_turn_children(
+            tasks_dir(),
+            parent_id,
+            parent_nonce if isinstance(parent_nonce, str) else None,
+            review=is_review,
+        )
+    except (AttributeError, OSError, ValueError) as exc:
         failure = f"orchestrator_child_cap_unknown: {exc}"
         clause, record = _refusal_admission_record(None, failure=failure)
         raise Refused(f"❌ {failure} ({clause})", 3, admission_record=record,
                       refusal_reason=RefusalReason.TURN_CHILD_CAP_UNKNOWN) from None
-    cap = limits.max_children_per_turn
     if count >= cap:
-        failure = (
-            f"orchestrator_child_cap_reached: turn {parent_id} has {count}/{cap} live children "
-            f"({legacy.ENV_MAX_CHILDREN_PER_TURN}={cap})"
-        )
+        if is_review:
+            failure = (
+                f"orchestrator_review_child_cap_reached: turn {parent_id} has {count}/{cap} live review children "
+                f"({legacy.ENV_MAX_REVIEW_CHILDREN_PER_TURN}={cap})"
+            )
+            refusal_reason = RefusalReason.TURN_REVIEW_CHILD_CAP
+        else:
+            failure = (
+                f"orchestrator_child_cap_reached: turn {parent_id} has {count}/{cap} live children "
+                f"({legacy.ENV_MAX_CHILDREN_PER_TURN}={cap})"
+            )
+            refusal_reason = RefusalReason.TURN_CHILD_CAP
         clause, record = _refusal_admission_record(None, failure=failure)
         raise Refused(f"❌ {failure} ({clause})", 3, admission_record=record,
-                      refusal_reason=RefusalReason.TURN_CHILD_CAP)
+                      refusal_reason=refusal_reason)
 
 
 @contextlib.contextmanager
@@ -1106,7 +1133,7 @@ def refresh_after_settlement(task_id: str, run_nonce: str, *, unused: bool = Fal
 @contextlib.contextmanager
 def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, spec=None, orchestrator=None,
             linkage=None, launch=None, run_nonce=None, turn_ttl_s=None,
-            placement_decision=None, peer_limit=0):
+            placement_decision=None, peer_limit=0, review: bool = False):
     """Publish a creation hold for either mode; release unused setup only when its tree is absent.
 
     An orchestrator turn (``orchestrator`` is its ``{"stream": ...}`` record field) first claims its stream's
@@ -1139,7 +1166,13 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
         try:
             with _capacity_lock(placed) as capacity_pool:
                 sampled_ns = time.monotonic_ns()
-                check_turn_child_cap(linkage, thresholds=decision.thresholds if decision is not None else None)
+                is_review = bool(review) and mode == "read-only" and orchestrator is None
+                check_turn_child_cap(
+                    linkage,
+                    thresholds=decision.thresholds if decision is not None else None,
+                    mode=mode,
+                    review=is_review,
+                )
                 resolved_agent = agent or (spec.agent if spec is not None else None)
                 resolved_model = (
                     _resolved_model(resolved_agent, getattr(spec, "model", None)) if spec is not None else None
@@ -1162,6 +1195,8 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                     hold = dict(schema_version=2, task_id=task_id, agent=agent, run_nonce=nonce, status="spawning", pid=None,
                                 mode=mode, started_at=owner["admitted_at"], finished_at=None, admission_hold=owner,
                                 **(linkage or {}))
+                    if is_review:
+                        hold[legacy.TURN_CHILD_SLOT_KEY] = legacy.TURN_CHILD_SLOT_REVIEW
                     if orchestrator is not None:
                         hold[legacy.ORCHESTRATOR_KEY] = orchestrator
                         hold[TURN_LEASE_KEY] = turn_lease

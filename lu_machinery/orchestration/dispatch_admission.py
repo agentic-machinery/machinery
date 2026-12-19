@@ -238,6 +238,11 @@ ENV_WRITE_SCALER_CADENCE_S = "DISPATCH_WRITE_SCALER_CADENCE_S"
 WRITE_SCALER_STATE_NAME = "dispatch-admission-write-scaler.state"
 ENV_MAX_LIVE_ORCHESTRATORS = "DISPATCH_MAX_LIVE_ORCHESTRATORS"
 ENV_MAX_CHILDREN_PER_TURN = "DISPATCH_MAX_CHILDREN_PER_TURN"
+ENV_MAX_REVIEW_CHILDREN_PER_TURN = "DISPATCH_MAX_REVIEW_CHILDREN_PER_TURN"
+MAX_REVIEW_CHILDREN_PER_TURN_MIN = 1
+MAX_REVIEW_CHILDREN_PER_TURN_MAX = 6
+TURN_CHILD_SLOT_KEY = "turn_child_slot"
+TURN_CHILD_SLOT_REVIEW = "review"
 ENV_MAX_LIVE_WRITE_WORKERS_PER_METER = "DISPATCH_MAX_LIVE_WRITE_WORKERS_PER_METER"
 ENV_MAX_LIVE_WRITE_WORKERS_PER_METER_UNKNOWN = "DISPATCH_MAX_LIVE_WRITE_WORKERS_PER_METER_UNKNOWN"
 ENV_MIN_METER_LAUNCH_INTERVAL_S = "DISPATCH_MIN_METER_LAUNCH_INTERVAL_S"
@@ -340,6 +345,7 @@ _THRESHOLD_ENV_NAMES = (
     ENV_WRITE_SCALER_CADENCE_S,
     ENV_MAX_LIVE_ORCHESTRATORS,
     ENV_MAX_CHILDREN_PER_TURN,
+    ENV_MAX_REVIEW_CHILDREN_PER_TURN,
     ENV_MAX_LIVE_WRITE_WORKERS_PER_METER,
     ENV_MAX_LIVE_WRITE_WORKERS_PER_METER_UNKNOWN,
     ENV_MIN_METER_LAUNCH_INTERVAL_S,
@@ -459,6 +465,7 @@ class Thresholds:
     min_meter_launch_interval_s: float = config.DISPATCH_MIN_METER_LAUNCH_INTERVAL_S
     max_live_orchestrators: int = config.DISPATCH_MAX_LIVE_ORCHESTRATORS
     max_children_per_turn: int = config.DISPATCH_MAX_CHILDREN_PER_TURN
+    max_review_children_per_turn: int = config.DISPATCH_MAX_REVIEW_CHILDREN_PER_TURN
     worker_mem_reserve_matrix_gib: tuple[tuple[str, float], ...] = _DEFAULT_WORKER_MEM_RESERVE_MATRIX_GIB
     worker_mem_cap_gib: tuple[tuple[str, float], ...] = _DEFAULT_WORKER_MEM_CAP_GIB
     worker_mem_warmup_s: float = config.DISPATCH_WORKER_MEM_WARMUP_S
@@ -491,6 +498,9 @@ class Thresholds:
     _max_children_per_turn_ceiling: int = field(
         default=config.DISPATCH_MAX_CHILDREN_PER_TURN, repr=False, compare=False
     )
+    _max_review_children_per_turn_ceiling: int = field(
+        default=config.DISPATCH_MAX_REVIEW_CHILDREN_PER_TURN, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         unknown_cap = self.max_live_write_workers_per_meter_unknown
@@ -504,6 +514,28 @@ class Thresholds:
         ):
             if isinstance(cap, bool) or not isinstance(cap, int) or cap < 0 or cap > ceiling:
                 raise ValueError(f"{env_name}={cap!r} must be a whole number between 0 and {ceiling}")
+        review_ceiling = self._max_review_children_per_turn_ceiling
+        if (
+            isinstance(review_ceiling, bool)
+            or not isinstance(review_ceiling, int)
+            or review_ceiling < MAX_REVIEW_CHILDREN_PER_TURN_MIN
+            or review_ceiling > MAX_REVIEW_CHILDREN_PER_TURN_MAX
+        ):
+            raise ValueError(
+                f"{ENV_MAX_REVIEW_CHILDREN_PER_TURN} ceiling={review_ceiling!r} must be a whole number between "
+                f"{MAX_REVIEW_CHILDREN_PER_TURN_MIN} and {MAX_REVIEW_CHILDREN_PER_TURN_MAX}"
+            )
+        review_cap = self.max_review_children_per_turn
+        if (
+            isinstance(review_cap, bool)
+            or not isinstance(review_cap, int)
+            or review_cap < MAX_REVIEW_CHILDREN_PER_TURN_MIN
+            or review_cap > review_ceiling
+        ):
+            raise ValueError(
+                f"{ENV_MAX_REVIEW_CHILDREN_PER_TURN}={review_cap!r} must be a whole number between "
+                f"{MAX_REVIEW_CHILDREN_PER_TURN_MIN} and {review_ceiling}"
+            )
         for env_name, val, minimum in (
             (ENV_WORKER_MEM_RESERVE_GIB, self.worker_mem_reserve_gib, 0.0),
             (ENV_WORKER_MEM_WARMUP_S, self.worker_mem_warmup_s, 0.0),
@@ -1118,6 +1150,7 @@ def config_defaults(environ: Mapping[str, str] | None = None) -> Thresholds:
     )
     max_orch = int(section["max_live_orchestrators"])
     max_children = int(section["max_children_per_turn"])
+    max_review_children = int(section["max_review_children_per_turn"])
     return Thresholds(
         max_live_write_workers=int(section["max_live_write_workers"]),
         min_mem_available_gib=float(section["min_mem_available_gib"]),
@@ -1132,6 +1165,7 @@ def config_defaults(environ: Mapping[str, str] | None = None) -> Thresholds:
         min_meter_launch_interval_s=float(section["min_meter_launch_interval_s"]),
         max_live_orchestrators=max_orch,
         max_children_per_turn=max_children,
+        max_review_children_per_turn=max_review_children,
         worker_mem_reserve_matrix_gib=tuple(
             sorted((str(key), float(value)) for key, value in section["worker_mem_reserve_matrix_gib"].items())
         ),
@@ -1158,6 +1192,7 @@ def config_defaults(environ: Mapping[str, str] | None = None) -> Thresholds:
         disk_alert_retry_s=float(disk_alert["retry_s"]),
         _max_live_orchestrators_ceiling=max_orch,
         _max_children_per_turn_ceiling=max_children,
+        _max_review_children_per_turn_ceiling=max_review_children,
     )
 
 
@@ -1420,6 +1455,14 @@ def load_thresholds(
         max_children_per_turn=int(
             _env_number(env, ENV_MAX_CHILDREN_PER_TURN, defaults.max_children_per_turn, integer=True)
         ),
+        max_review_children_per_turn=int(
+            _env_number(
+                env,
+                ENV_MAX_REVIEW_CHILDREN_PER_TURN,
+                defaults.max_review_children_per_turn,
+                integer=True,
+            )
+        ),
         worker_mem_reserve_matrix_gib=_parse_reserve_matrix_env(env, defaults.worker_mem_reserve_matrix_gib),
         worker_mem_cap_gib=_parse_worker_mem_caps_env(env, defaults.worker_mem_cap_gib),
         worker_mem_warmup_s=_env_number(
@@ -1458,6 +1501,7 @@ def load_thresholds(
         disk_alert_retry_s=defaults.disk_alert_retry_s,
         _max_live_orchestrators_ceiling=defaults._max_live_orchestrators_ceiling,
         _max_children_per_turn_ceiling=defaults._max_children_per_turn_ceiling,
+        _max_review_children_per_turn_ceiling=defaults._max_review_children_per_turn_ceiling,
     )
     validate_disk_watermarks(limits)
     return limits
@@ -3898,17 +3942,48 @@ def _verified_live_orchestrators(
     return tuple(live_ids)
 
 
-def count_turn_children(
+def is_read_only_review(record: Mapping[str, Any]) -> bool:
+    """True only for a verified read-only review task or dispatch request; fail-closed otherwise.
+
+    Ordinary read-only recon/scouting workers, advisory consultations, orchestrator turns,
+    write-capable tasks, and records with missing or unrecognized mode/metadata return ``False``
+    and therefore count against the general per-turn child cap (``max_children_per_turn``).
+    """
+    if record.get("mode") != "read-only":
+        return False
+    if ORCHESTRATOR_KEY in record:
+        return False
+    advisory_role = record.get("advisory_role")
+    if advisory_role not in (None, False, ""):
+        return False
+    pr = record.get("pr")
+    if isinstance(pr, int) and not isinstance(pr, bool) and pr > 0:
+        return True
+    if record.get("require_review_verdict") is True:
+        return True
+    review_attempt = record.get("review_attempt")
+    if (isinstance(review_attempt, Mapping) and bool(review_attempt)) or (
+        isinstance(review_attempt, str) and bool(review_attempt.strip())
+    ):
+        return True
+    for field_name in ("review_profile", "review_author_model", "review_risk", "risk", "review_mode"):
+        val = record.get(field_name)
+        if isinstance(val, str) and bool(val.strip()):
+            return True
+    return is_admission_hold_record(record) and record.get(TURN_CHILD_SLOT_KEY) == TURN_CHILD_SLOT_REVIEW
+
+
+def count_turn_children_by_slot(
     tasks_dir: Path,
     parent_task_id: str,
     parent_run_nonce: str | None = None,
-) -> int:
-    """Count non-terminal child runs for one orchestrator turn; fail closed on unreadable records."""
+) -> tuple[int, int]:
+    """Count non-terminal ``(general, review)`` child runs for one orchestrator turn; fail closed."""
     try:
         records = strict_task_inventory_in(tasks_dir, include_archive=True)
     except ValueError as exc:
         raise ValueError(f"{exc}: cannot verify turn child count") from None
-    seen_runs: set[tuple[str, str]] = set()
+    run_slots: dict[tuple[str, str], bool] = {}
     for record in records:
         if record.get("parent_task_id") != parent_task_id:
             continue
@@ -3928,8 +4003,31 @@ def count_turn_children(
             raise ValueError(f"{contradiction}: cannot verify turn child count")
         # Legacy runs awaiting finalization still have unfinished work.
         if status in ACTIVE_STATUSES or status == "needs_finalize":
-            seen_runs.add((record["task_id"], rec_run_nonce))
-    return len(seen_runs)
+            key = (record["task_id"], rec_run_nonce)
+            slot_is_review = is_read_only_review(record)
+            run_slots[key] = run_slots[key] and slot_is_review if key in run_slots else slot_is_review
+    review_count = sum(1 for is_review in run_slots.values() if is_review)
+    return len(run_slots) - review_count, review_count
+
+
+def count_turn_children(
+    tasks_dir: Path,
+    parent_task_id: str,
+    parent_run_nonce: str | None = None,
+    *,
+    review: bool | None = None,
+) -> int:
+    """Count non-terminal child runs for one orchestrator turn; fail closed on unreadable records.
+
+    When ``review`` is ``True`` returns only verified read-only review children; when ``False``
+    returns general/non-review children; when ``None`` returns the combined total.
+    """
+    general_count, review_count = count_turn_children_by_slot(tasks_dir, parent_task_id, parent_run_nonce)
+    if review is True:
+        return review_count
+    if review is False:
+        return general_count
+    return general_count + review_count
 
 
 def _terminal_cache_path(tasks_dir: Path) -> Path:

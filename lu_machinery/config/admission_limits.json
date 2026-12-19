@@ -5,6 +5,7 @@
     "write_scaler": null,
     "max_live_orchestrators": 4,
     "max_children_per_turn": 4,
+    "max_review_children_per_turn": 3,
     "max_live_write_workers_per_meter": 8,
     "max_live_write_workers_per_meter_unknown": 2,
     "min_meter_launch_interval_s": 30.0,

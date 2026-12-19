@@ -1159,8 +1159,16 @@ def _dispatch(args) -> int:
         )
         if pause_refusal is not None:
             raise host_admission.Refused(f"❌ {pause_refusal}", 3, refusal_reason=RefusalReason.RELEASE_PAUSED)
-    with record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.TURN_CHILD_CAP):
-        host_admission.check_turn_child_cap(linkage)
+    read_only_review = orchestrator is None and _dispatch_admission.is_read_only_review(
+        {**vars(args), **({"review_attempt": binding} if binding else {})}
+    )
+    with record_refusal(
+        args,
+        agent,
+        StartRefusal.CAPACITY,
+        refusal_reason=RefusalReason.TURN_REVIEW_CHILD_CAP if read_only_review else RefusalReason.TURN_CHILD_CAP,
+    ):
+        host_admission.check_turn_child_cap(linkage, mode=args.mode, review=read_only_review)
     prompt_path = _PromptPath(path.with_suffix(".prompt"))
     prompt_path.content = prompt
     fields = {name: getattr(args, name) for name in (
@@ -1736,6 +1744,7 @@ def _dispatch(args) -> int:
                 disk_guard=lambda: not (args.worktree is not None and (worktree / ".git").exists()),
                 orchestrator=orchestrator, linkage=linkage, launch=launch, **turn,
                 placement_decision=placement_decision, peer_limit=peer_limit,
+                review=read_only_review,
             ))
         with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id, hold=hold,
                             refusal_reason=RefusalReason.RELEASE_PAUSED):

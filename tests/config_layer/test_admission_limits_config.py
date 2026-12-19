@@ -88,6 +88,7 @@ def test_no_override_keeps_every_admission_threshold_of_main(tmp_path: Path) -> 
         "min_meter_launch_interval_s": 30.0,
         "max_live_orchestrators": 4,
         "max_children_per_turn": 4,
+        "max_review_children_per_turn": 3,
         "worker_mem_warmup_s": 60.0,
         "worker_mem_decay_margin": 1.25,
         "worker_mem_decay_floor_gib": 0.25,
@@ -116,6 +117,13 @@ def test_no_override_keeps_every_admission_threshold_of_main(tmp_path: Path) -> 
         adm.load_thresholds({**env, adm.ENV_MAX_LIVE_ORCHESTRATORS: "5"})
     with pytest.raises(ValueError, match=adm.ENV_MAX_CHILDREN_PER_TURN):
         adm.load_thresholds({**env, adm.ENV_MAX_CHILDREN_PER_TURN: "5"})
+    assert adm.load_thresholds({**env, adm.ENV_MAX_REVIEW_CHILDREN_PER_TURN: "2"}).max_review_children_per_turn == 2
+    assert adm.load_thresholds({**env, adm.ENV_MAX_REVIEW_CHILDREN_PER_TURN: "1"}).max_review_children_per_turn == 1
+    with pytest.raises(ValueError, match=adm.ENV_MAX_REVIEW_CHILDREN_PER_TURN):
+        adm.load_thresholds({**env, adm.ENV_MAX_REVIEW_CHILDREN_PER_TURN: "4"})
+    with pytest.raises(ValueError, match=adm.ENV_MAX_REVIEW_CHILDREN_PER_TURN):
+        adm.load_thresholds({**env, adm.ENV_MAX_REVIEW_CHILDREN_PER_TURN: "0"})
+    assert config.DISPATCH_MAX_REVIEW_CHILDREN_PER_TURN == 3
 
     # Module constants imported by other modules retain main's literals.
     assert config.DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB == _MAIN_RESERVE_MATRIX_GIB
@@ -152,6 +160,7 @@ def test_runtime_override_applies_on_next_read_without_restart(tmp_path: Path) -
                 "write_scaler": {"floor": 2, "ceiling": 6, "cadence_s": 180},
                 "max_live_orchestrators": 3,
                 "max_children_per_turn": 8,
+                "max_review_children_per_turn": 6,
                 "min_mem_available_gib": 12.0,
                 "worker_mem_reserve_matrix_gib": {"agy:read-only": 0.9},
                 "disk": {"alert_pct": 70.0, "reap_pct": 80.0, "refuse_pct": 92.0},
@@ -165,6 +174,7 @@ def test_runtime_override_applies_on_next_read_without_restart(tmp_path: Path) -
     assert limits.write_scaler == adm.WriteScalerConfig(floor=2, ceiling=6, cadence_s=180)
     assert limits.max_live_orchestrators == 3
     assert limits.max_children_per_turn == 8
+    assert limits.max_review_children_per_turn == 6
     assert limits.min_mem_available_gib == 12.0
     # Deep-merge preserves sibling reserve matrix entries while overriding the targeted one.
     matrix = limits.reserve_matrix_map()
@@ -194,6 +204,9 @@ def test_runtime_override_applies_on_next_read_without_restart(tmp_path: Path) -
         adm.load_thresholds({**env, adm.ENV_MAX_LIVE_ORCHESTRATORS: "4"})
     with pytest.raises(ValueError, match=adm.ENV_MAX_CHILDREN_PER_TURN):
         adm.load_thresholds({**env, adm.ENV_MAX_CHILDREN_PER_TURN: "9"})
+    assert adm.load_thresholds({**env, adm.ENV_MAX_REVIEW_CHILDREN_PER_TURN: "4"}).max_review_children_per_turn == 4
+    with pytest.raises(ValueError, match=adm.ENV_MAX_REVIEW_CHILDREN_PER_TURN):
+        adm.load_thresholds({**env, adm.ENV_MAX_REVIEW_CHILDREN_PER_TURN: "7"})
 
     # In-process edits and removal take effect on the next decision without restart.
     _write_override(cfg_dir, {"admission": {"max_live_write_workers": 6}})
@@ -329,6 +342,14 @@ def test_decision_consumers_use_decision_thresholds_without_rereading_env(
         ({"admission": {"memory_psi": {"max_sample_age_s": 0.0}}}, "admission.memory_psi.max_sample_age_s"),
         ({"admission": {"memory_psi": {"max_sample_age_s": 61.0}}}, "admission.memory_psi.max_sample_age_s"),
         ({"admission": {"memory_psi": {"extra": 1}}}, "admission.memory_psi.extra"),
+        ({"admission": {"max_review_children_per_turn": 0}}, "admission.max_review_children_per_turn"),
+        ({"admission": {"max_review_children_per_turn": -1}}, "admission.max_review_children_per_turn"),
+        ({"admission": {"max_review_children_per_turn": 7}}, "admission.max_review_children_per_turn"),
+        ({"admission": {"max_review_children_per_turn": True}}, "admission.max_review_children_per_turn"),
+        ({"admission": {"max_review_children_per_turn": False}}, "admission.max_review_children_per_turn"),
+        ({"admission": {"max_review_children_per_turn": 3.5}}, "admission.max_review_children_per_turn"),
+        ({"admission": {"max_review_children_per_turn": "3"}}, "admission.max_review_children_per_turn"),
+        ({"admission": {"max_review_children_per_turn": None}}, "admission.max_review_children_per_turn"),
     ],
 )
 def test_malformed_admission_limits_override_fails_closed_with_file_and_key(
@@ -618,6 +639,32 @@ def test_pool_burst_margin_override_env_and_validation(tmp_path: Path) -> None:
     ):
         with pytest.raises(ValueError):
             adm.load_thresholds(bad_env)
+
+
+def test_max_review_children_per_turn_env_and_dataclass_bounds_fail_closed(tmp_path: Path) -> None:
+    """Defect class: out-of-range, negative, non-integer, or boolean review-child caps bypass validation (#2983)."""
+    cfg_dir = _make_override_dir(tmp_path)
+    env = {CONFIG_DIR_ENV: str(cfg_dir)}
+    for raw in ("0", "-1", "4", "7", "2.5", "true", "bad"):
+        with pytest.raises(ValueError, match=adm.ENV_MAX_REVIEW_CHILDREN_PER_TURN):
+            adm.load_thresholds({**env, adm.ENV_MAX_REVIEW_CHILDREN_PER_TURN: raw})
+    for bad_cap in (0, -1, 4, True, False, 2.5):  # type: ignore[var-annotated]
+        with pytest.raises(ValueError, match=adm.ENV_MAX_REVIEW_CHILDREN_PER_TURN):
+            adm.Thresholds(
+                max_live_write_workers=2,
+                min_mem_available_gib=4.0,
+                max_load_per_cpu=1.0,
+                max_review_children_per_turn=bad_cap,  # type: ignore[arg-type]
+            )
+    for bad_ceiling in (0, -1, 7, True, False):
+        with pytest.raises(ValueError, match=adm.ENV_MAX_REVIEW_CHILDREN_PER_TURN):
+            adm.Thresholds(
+                max_live_write_workers=2,
+                min_mem_available_gib=4.0,
+                max_load_per_cpu=1.0,
+                max_review_children_per_turn=1,
+                _max_review_children_per_turn_ceiling=bad_ceiling,  # type: ignore[arg-type]
+            )
 
 
 

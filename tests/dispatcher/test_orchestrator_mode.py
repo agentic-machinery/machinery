@@ -3168,4 +3168,249 @@ def _release(box, task_id):
     (box.tasks / f"{task_id}.release").write_text("go")
 
 
+def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gates(task_store, tmp_path, monkeypatch):
+    """Defect classes (#2983): read-only reviews are blocked by busy write-worker slots, bypass their own
+    per-turn cap, allow write-worker smuggling, or skip memory, meter, and release-hold admission checks."""
+    from lu_machinery.config_layer import CONFIG_DIR_ENV
+    from lu_machinery.dispatcher import agy_sandbox, checks, cli, headroom, providers
+    from lu_machinery.dispatcher.types import TaskSpec
+    from lu_machinery.review import record_cf_verdict as recorder
+
+    empty_cfg = tmp_path / "empty_cfg"
+    empty_cfg.mkdir(mode=0o700)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(empty_cfg))
+    monkeypatch.delenv(dispatch_admission.ENV_MAX_CHILDREN_PER_TURN, raising=False)
+    monkeypatch.delenv(dispatch_admission.ENV_MAX_REVIEW_CHILDREN_PER_TURN, raising=False)
+
+    parent_id = "turn-rev-slots"
+    parent_nonce = "nonce-rev-slots"
+    linkage = {"parent_task_id": parent_id, "parent_run_nonce": parent_nonce, "parent_stream": STREAM}
+    _write(_orchestrator_record(parent_id, run_nonce=parent_nonce, status="running"))
+
+    # Seed max_children_per_turn (4) live workspace-write workers on this turn.
+    for idx in range(4):
+        _write(dict(
+            schema_version=2, task_id=f"write-{idx}", agent="claude", mode="workspace-write",
+            status="running", run_nonce=f"wn-{idx}", **linkage,
+        ))
+
+    # Non-review children and write-worker smuggling attempts still hit turn_child_cap (4/4).
+    for mode, review_flag in (
+        ("workspace-write", False),
+        ("workspace-write", True),
+        ("read-only", False),
+    ):
+        with pytest.raises(host_admission.Refused, match=r"orchestrator_child_cap_reached:.*4/4") as exc_info:
+            host_admission.check_turn_child_cap(linkage, mode=mode, review=review_flag)
+        assert exc_info.value.refusal_reason is store.RefusalReason.TURN_CHILD_CAP
+
+    ww_decision = host_admission.evaluate("workspace-write", sweep=False)
+    with (
+        pytest.raises(host_admission.Refused, match=r"orchestrator_child_cap_reached:.*4/4") as smuggle_exc,
+        host_admission.reserve(
+            "smuggled-writer", "workspace-write", ww_decision, agent="claude",
+            disk_guard=lambda: False, linkage=linkage, review=True,
+        ),
+    ):
+        pass
+    assert smuggle_exc.value.refusal_reason is store.RefusalReason.TURN_CHILD_CAP
+
+    # AC-01: verified read-only reviews succeed while all 4 write-worker slots are busy,
+    # and published holds stamp turn_child_slot='review' so concurrent reviews count under the lock.
+    ro_decision = host_admission.evaluate("read-only", sweep=False)
+    active_holds: list[contextlib.AbstractContextManager] = []
+    try:
+        for idx in range(3):
+            ctx = host_admission.reserve(
+                f"rev-hold-{idx}", "read-only", ro_decision, agent="claude",
+                disk_guard=lambda: False, linkage=linkage, review=True,
+            )
+            hold = ctx.__enter__()
+            active_holds.append(ctx)
+            assert hold[dispatch_admission.TURN_CHILD_SLOT_KEY] == dispatch_admission.TURN_CHILD_SLOT_REVIEW
+
+        # AC-02: 4th read-only review exceeds max_review_children_per_turn (3) with TURN_REVIEW_CHILD_CAP.
+        with pytest.raises(host_admission.Refused, match=r"orchestrator_review_child_cap_reached:.*3/3") as rev_exc:
+            host_admission.check_turn_child_cap(linkage, mode="read-only", review=True)
+        assert rev_exc.value.refusal_reason is store.RefusalReason.TURN_REVIEW_CHILD_CAP
+
+        with (
+            pytest.raises(host_admission.Refused, match=r"orchestrator_review_child_cap_reached:.*3/3") as rev_res_exc,
+            host_admission.reserve(
+                "rev-hold-overflow", "read-only", ro_decision, agent="claude",
+                disk_guard=lambda: False, force_reason="try override", linkage=linkage, review=True,
+            ),
+        ):
+            pass
+        assert rev_res_exc.value.refusal_reason is store.RefusalReason.TURN_REVIEW_CHILD_CAP
+
+        # Lowering DISPATCH_MAX_REVIEW_CHILDREN_PER_TURN enforces the lower cap; exceeding ceiling fails closed.
+        monkeypatch.setenv(dispatch_admission.ENV_MAX_REVIEW_CHILDREN_PER_TURN, "2")
+        with pytest.raises(host_admission.Refused, match=r"orchestrator_review_child_cap_reached:.*3/2") as low_exc:
+            host_admission.check_turn_child_cap(linkage, mode="read-only", review=True)
+        assert low_exc.value.refusal_reason is store.RefusalReason.TURN_REVIEW_CHILD_CAP
+        monkeypatch.setenv(dispatch_admission.ENV_MAX_REVIEW_CHILDREN_PER_TURN, "4")
+        with pytest.raises(host_admission.Refused, match="orchestrator_child_cap_unknown") as bad_exc:
+            host_admission.check_turn_child_cap(linkage, mode="read-only", review=True)
+        assert bad_exc.value.refusal_reason is store.RefusalReason.TURN_CHILD_CAP_UNKNOWN
+        monkeypatch.delenv(dispatch_admission.ENV_MAX_REVIEW_CHILDREN_PER_TURN)
+    finally:
+        for ctx in reversed(active_holds):
+            ctx.__exit__(None, None, None)
+
+    # AC-03: With 4 live write workers and 0/3 review slots used, memory, meter, and release-hold gates
+    # still refuse read-only reviews unchanged.
+    # 1) Memory PSI high refuses read-only review even with --force-admission.
+    high_psi = dispatch_admission.MemoryPressureSample(
+        avg10=30.0, avg60=20.0, avg300=10.0, total=100, sampled_at=time.monotonic(),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(dispatch_admission, "probe_memory_pressure", lambda: high_psi)
+        with (
+            pytest.raises(host_admission.Refused, match=dispatch_admission.MEMORY_PRESSURE_HIGH),
+            host_admission.reserve(
+                "rev-psi", "read-only", ro_decision, agent="claude",
+                disk_guard=lambda: False, force_reason="try override", linkage=linkage, review=True,
+            ),
+        ):
+            pass
+
+    # 2) Shared lu.slice memory headroom refuses read-only review when pool is full.
+    gib = 1024**3
+    pool_dir = tmp_path / "lu.slice"
+    pool_dir.mkdir()
+    (pool_dir / "memory.current").write_text(f"{int(23.5 * gib)}\n", encoding="ascii")
+    (pool_dir / "memory.high").write_text(f"{24 * gib}\n", encoding="ascii")
+    (pool_dir / "memory.max").write_text(f"{24 * gib}\n", encoding="ascii")
+    (pool_dir / "memory.stat").write_text("active_file 0\ninactive_file 0\n", encoding="ascii")
+    with monkeypatch.context() as mp:
+        mp.setenv("LU_SLICE_CGROUP", str(pool_dir))
+        with (
+            pytest.raises(host_admission.Refused, match="committed memory"),
+            host_admission.reserve(
+                "rev-pool", "read-only", ro_decision, agent="claude",
+                disk_guard=lambda: False, linkage=linkage, review=True,
+            ),
+        ):
+            pass
+
+    # 3) Subscription meter conserve hold (grok+cursor) still refuses read-only review.
+    grok_spec = TaskSpec(
+        "rev-meter", "grok", "grok-4.7", "high", "read-only", tmp_path,
+        tmp_path / "p.txt", tmp_path / "r.txt",
+    )
+    conserve_budget = {
+        "generated_at": datetime.now(UTC).isoformat(),
+        "pools": {"grok": {"pool": "grok", "conserve": True, "status": "near_cap", "target_reason": "plan"}},
+    }
+    with monkeypatch.context() as mp:
+        mp.setattr(host_admission, "_meter_budget", lambda _spec, placed=False: ("grok+cursor", conserve_budget, None))
+        with (
+            pytest.raises(host_admission.Refused, match="subscription_meter_defer=conserve") as meter_exc,
+            host_admission.reserve(
+                "rev-meter", "read-only", ro_decision, agent="grok", spec=grok_spec,
+                disk_guard=lambda: False, linkage=linkage, review=True,
+            ),
+        ):
+            pass
+    assert meter_exc.value.refusal_reason is store.RefusalReason.SUBSCRIPTION_CAPACITY
+
+    # 4) Active release hold still refuses read-only review.
+    hold_nonce = "c" * 32
+    now_ts = time.time()
+    dispatch_admission.write_release_hold(
+        task_store, nonce=hold_nonce, head="d" * 40, expires_at=now_ts + 300.0, window_s=900.0, now=now_ts,
+    )
+    try:
+        with (
+            pytest.raises(host_admission.Refused, match=dispatch_admission.RELEASE_HOLD_ACTIVE),
+            host_admission.reserve(
+                "rev-release-hold", "read-only", ro_decision, agent="claude",
+                disk_guard=lambda: False, linkage=linkage, review=True,
+            ),
+        ):
+            pass
+    finally:
+        dispatch_admission.remove_release_hold(task_store, hold_nonce)
+
+    # AC-04: Dry-run CLI dispatch of a read-only review from a turn holding 4 live write workers succeeds,
+    # while non-review read-only recon and write-worker smuggling dry-runs refuse with turn_child_cap,
+    # and a 4th review dry-run refuses with turn_review_child_cap.
+    head = "a" * 40
+    repo_dir = tmp_path / "repo"
+    (repo_dir / ".git").mkdir(parents=True)
+    monkeypatch.delenv("LU_AGY_REVIEW_BROKER", raising=False)
+    monkeypatch.setenv(TASK_ENV, parent_id)
+    monkeypatch.setattr(git, "resolve_repo", lambda _repo=None: (repo_dir, {"key": "public", "github": "example/public"}))
+    monkeypatch.setattr(git, "review_branch_start", lambda *_a, **_k: head)
+    monkeypatch.setattr(git, "worktree_plan", lambda *_a, **_k: (tmp_path / "wt-dry", "review/pr-42", head))
+    monkeypatch.setattr(git, "create_worktree", lambda *_a, **_k: pytest.fail("dry-run must not create worktree"))
+    monkeypatch.setattr(worker, "start", lambda *_a, **_k: pytest.fail("dry-run must not start worker"))
+    monkeypatch.setattr(agy_sandbox, "native_unavailable", lambda: None)
+    monkeypatch.setattr(providers, "read_only_refusal", lambda *_a, **_k: None)
+    monkeypatch.setattr(providers, "workspace_sources_refusal", lambda *_a, **_k: None)
+    monkeypatch.setattr(headroom, "check_plan", lambda *_a, **_k: None)
+    monkeypatch.setattr(host_admission, "check_credit", lambda *_a, **_k: None)
+    monkeypatch.setattr(checks, "check_branch_author_families", lambda *_a, **_k: None)
+    monkeypatch.setattr(recorder.GitHubAdapter, "pr_file_rows", lambda *_a: [])
+    monkeypatch.setattr(recorder, "_pr", lambda *_a, **_k: {"headRefName": "review/pr-42", "headRefOid": head, "state": "OPEN"})
+
+    dry_refusals: list[cli.DispatchRefusal] = []
+    out_buf = io.StringIO()
+    with contextlib.redirect_stdout(out_buf):
+        rc_review = cli.main(
+            [
+                "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--mode", "read-only",
+                "--repo", "public", "--pr", "42", "--review-profile", "code", "--require-review-verdict",
+                "--task-id", "dry-review-ok", "--prompt", "Review PR #42", "--dry-run",
+            ],
+            refusal_out=dry_refusals,
+        )
+    assert rc_review == 0, dry_refusals
+    plan = json.loads(out_buf.getvalue())
+    assert plan["start_sha"] == head
+
+    recon_refusals: list[cli.DispatchRefusal] = []
+    rc_recon = cli.main(
+        [
+            "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--mode", "read-only",
+            "--repo", "public", "--task-id", "dry-recon-refused", "--prompt", "Recon repo", "--dry-run",
+        ],
+        refusal_out=recon_refusals,
+    )
+    assert rc_recon == 3
+    assert recon_refusals and recon_refusals[0].code == "turn_child_cap"
+
+    smuggle_refusals: list[cli.DispatchRefusal] = []
+    rc_smuggle = cli.main(
+        [
+            "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--mode", "workspace-write",
+            "--repo", "public", "--pr", "42", "--review-profile", "code",
+            "--task-id", "dry-smuggle-refused", "--prompt", "Implement change", "--dry-run",
+        ],
+        refusal_out=smuggle_refusals,
+    )
+    assert rc_smuggle == 3
+    assert smuggle_refusals and smuggle_refusals[0].code == "turn_child_cap"
+
+    # With 3 live read-only reviews, a 4th review dry-run refuses with turn_review_child_cap.
+    for idx in range(3):
+        _write(dict(
+            schema_version=2, task_id=f"live-rev-{idx}", agent="claude", mode="read-only",
+            status="running", pr=100 + idx, review_profile="code", require_review_verdict=True,
+            run_nonce=f"lrn-{idx}", **linkage,
+        ))
+    rev_cap_refusals: list[cli.DispatchRefusal] = []
+    rc_rev_cap = cli.main(
+        [
+            "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--mode", "read-only",
+            "--repo", "public", "--pr", "42", "--review-profile", "code", "--require-review-verdict",
+            "--task-id", "dry-review-over-cap", "--prompt", "Review PR #42", "--dry-run",
+        ],
+        refusal_out=rev_cap_refusals,
+    )
+    assert rc_rev_cap == 3
+    assert rev_cap_refusals and rev_cap_refusals[0].code == "turn_review_child_cap"
+
+
 pytestmark = pytest.mark.usefixtures("sources_product_root")

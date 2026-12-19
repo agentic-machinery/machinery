@@ -5367,3 +5367,115 @@ def test_1918_utc_over_reservation_regression_admits_under_bounded_burst_and_fai
         assert psi_ref.memory_pressure_refused is True
         assert psi_ref.memory_pressure_reason == expected_reason
         assert not host_admission.allows(psi_ref, "override")
+
+
+def test_read_only_review_slot_classification_and_turn_child_counting_fail_closed(tmp_path):
+    """Defect class: write workers, recon workers, advisory runs, or malformed metadata claim review slots,
+    or live review children are miscounted against the general child cap (#2983)."""
+    valid_review_records = (
+        {"mode": "read-only", "pr": 42},
+        {"mode": "read-only", "review_profile": "code"},
+        {"mode": "read-only", "review_profile": "infra"},
+        {"mode": "read-only", "review_profile": "ukrainian"},
+        {"mode": "read-only", "require_review_verdict": True},
+        {"mode": "read-only", "review_attempt": {"review_id": "rev-1"}},
+        {"mode": "read-only", "review_risk": "critical"},
+        {"mode": "read-only", "risk": "high"},
+        {"mode": "read-only", "review_author_model": "gpt-6.3-astra"},
+        {"mode": "read-only", "review_mode": "cross_family"},
+        {
+            "mode": "read-only",
+            "status": "spawning",
+            "pid": None,
+            "run_nonce": "hold-nonce-1",
+            "admission_hold": adm.new_admission_hold("hold-nonce-1"),
+            adm.TURN_CHILD_SLOT_KEY: adm.TURN_CHILD_SLOT_REVIEW,
+        },
+    )
+    for rec in valid_review_records:
+        assert adm.is_read_only_review(rec) is True, rec
+
+    fail_closed_non_review_records = (
+        # Write-worker and danger smuggling attempts.
+        {
+            "mode": "workspace-write",
+            "pr": 42,
+            "review_profile": "code",
+            "require_review_verdict": True,
+            adm.TURN_CHILD_SLOT_KEY: adm.TURN_CHILD_SLOT_REVIEW,
+        },
+        {"mode": "danger", "pr": 42, "review_profile": "infra"},
+        # Missing, null, or unknown modes.
+        {"pr": 42, "review_profile": "code"},
+        {"mode": None, "pr": 42},
+        {"mode": "unknown", "pr": 42},
+        # Ordinary non-review read-only recon/scouting/eval tasks.
+        {"mode": "read-only"},
+        {"mode": "read-only", "research_role": "recon"},
+        {"mode": "read-only", "language_lane": "uk"},
+        # Advisory consultation and orchestrator metadata never claim review slots.
+        {"mode": "read-only", "pr": 42, "advisory_role": "design"},
+        {"mode": "read-only", "pr": 42, adm.ORCHESTRATOR_KEY: {"stream": "epic:1"}},
+        # Malformed review fields or non-hold/mismatched-hold slot spoofing.
+        {"mode": "read-only", "pr": True},
+        {"mode": "read-only", "pr": 0},
+        {"mode": "read-only", "pr": -5},
+        {"mode": "read-only", "require_review_verdict": "true"},
+        {"mode": "read-only", "review_profile": "   "},
+        {"mode": "read-only", adm.TURN_CHILD_SLOT_KEY: adm.TURN_CHILD_SLOT_REVIEW},
+        {
+            "mode": "read-only",
+            "status": "spawning",
+            "pid": None,
+            "run_nonce": "other-nonce",
+            "admission_hold": adm.new_admission_hold("hold-nonce-1"),
+            adm.TURN_CHILD_SLOT_KEY: adm.TURN_CHILD_SLOT_REVIEW,
+        },
+    )
+    for rec in fail_closed_non_review_records:
+        assert adm.is_read_only_review(rec) is False, rec
+
+    tasks = tmp_path / "tasks"
+    parent_id = "turn-split-count"
+    parent_nonce = "nonce-turn-split-count"
+    for idx in range(3):
+        _record(
+            tasks, f"w-{idx}", mode="workspace-write", status="running",
+            parent_task_id=parent_id, parent_run_nonce=parent_nonce, run_nonce=f"wn-{idx}",
+        )
+    # Ordinary read-only recon worker counts in general bucket, not review bucket.
+    _record(
+        tasks, "recon-0", mode="read-only", status="running",
+        parent_task_id=parent_id, parent_run_nonce=parent_nonce, run_nonce="rn-recon-0",
+    )
+    # Verified read-only reviews + an active review admission hold count in review bucket.
+    _record(
+        tasks, "rev-0", mode="read-only", status="running", pr=42, review_profile="code",
+        parent_task_id=parent_id, parent_run_nonce=parent_nonce, run_nonce="rn-rev-0",
+    )
+    _record(
+        tasks, "rev-1", mode="read-only", status="running", require_review_verdict=True,
+        parent_task_id=parent_id, parent_run_nonce=parent_nonce, run_nonce="rn-rev-1",
+    )
+    _record(
+        tasks, "rev-hold", mode="read-only", status="spawning", pid=None,
+        admission_hold=adm.new_admission_hold("rn-rev-hold"),
+        turn_child_slot=adm.TURN_CHILD_SLOT_REVIEW,
+        parent_task_id=parent_id, parent_run_nonce=parent_nonce, run_nonce="rn-rev-hold",
+    )
+    # Settled review is excluded.
+    _record(
+        tasks, "rev-done", mode="read-only", status="done", pr=99,
+        parent_task_id=parent_id, parent_run_nonce=parent_nonce, run_nonce="rn-rev-done",
+    )
+
+    assert adm.count_turn_children_by_slot(tasks, parent_id, parent_nonce) == (4, 3)
+    assert adm.count_turn_children(tasks, parent_id, parent_nonce, review=False) == 4
+    assert adm.count_turn_children(tasks, parent_id, parent_nonce, review=True) == 3
+    assert adm.count_turn_children(tasks, parent_id, parent_nonce) == 7
+
+    # Unreadable record still fails closed for both review and general slot counts.
+    (tasks / "corrupt.json").write_bytes(b'{"task_id": "corrupt", "status": "runn')
+    for review_flag in (False, True, None):
+        with pytest.raises(ValueError, match="cannot verify turn child count"):
+            adm.count_turn_children(tasks, parent_id, parent_nonce, review=review_flag)
