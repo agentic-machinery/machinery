@@ -212,10 +212,6 @@ CTO_SEAT=0
   && LANE_NAME=$(context_driver_lane_name "$PROJECT_DIR")
 if [ "$NATIVE_CLAUDE" = true ]; then
   MSG="Context is at ${CONTEXT_FACT}. Native compaction may occur soon. Save current decisions, reasons, holds, outstanding questions, work and next action in durable state now. Keep working in small steps."
-  if [ "${SESSION_STREAM_HARNESS:-}" = claude-code ] && [ -n "${SESSION_EPIC:-}" ] \
-    && [ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}${LEARN_UKRAINIAN_DISPATCH_AGENT:-}${LU_WRITE_BOUNDARY_BROKER:-}" ]; then
-    MSG+=" Refresh the private Claude recall facts with mint as described in thread-rollover references/health.md."
-  fi
 elif [ "$CTO_SEAT" = 1 ]; then
   MSG="Context is at ${CONTEXT_FACT}. The keeper requests a handover by ordinary mail. The service restarts the CTO. Bring the tracker up to date and keep working in small steps. Do not prepare a rollover or announce a handoff without that request. The cto skill's references/claude.md, section Protect your context, says what to do when none has arrived."
 elif [ -n "$LANE_NAME" ] && [ "$PCT" -ge "$TIER3_PCT" ]; then

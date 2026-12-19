@@ -370,19 +370,17 @@ export THREAD_ROLLOVER_COMMAND_TIMEOUT_SECONDS=3
 # launch identity. Never fall through to startup, even on a timeout.
 if [ -n "$_SS_CLAUDE_SEAT" ] && [ "${SESSION_STREAM_HARNESS:-}" = claude-code ]; then
   case "$SOURCE" in
-    compact|resume)
+    compact)
       BOUNDED_RUNNER="$BOUNDED_RUNNER_DEFAULT"
-      _SESSION_START_FAIL_REASON=compact_recall_unavailable
-      RECALL=$(printf '%s' "$STDIN_JSON" | run_bounded 8 "${PROJECT_PYTHON_COMMAND[@]}" \
-        -m lu_machinery.session_canary.claude_lane "$SOURCE") || exit 1
-      if [ -n "$RECALL" ]; then
-        printf '%s\n' "$RECALL"
-        _SESSION_START_EMITTED=1
-        exit 0
-      fi
-      [ "$SOURCE" = resume ] || exit 1
-      _SESSION_START_FAIL_REASON=""
+      _SESSION_START_FAIL_REASON=native_context_unavailable
+      NATIVE_CONTEXT=$(printf '%s' "$STDIN_JSON" | run_bounded 8 "${PROJECT_PYTHON_COMMAND[@]}" \
+        -m lu_machinery.session_canary.claude_lane compact) || exit 1
+      [ -n "$NATIVE_CONTEXT" ] || exit 1
+      printf '%s\n' "$NATIVE_CONTEXT"
+      _SESSION_START_EMITTED=1
+      exit 0
       ;;
+    resume) BOUNDED_RUNNER="$BOUNDED_RUNNER_DEFAULT" ;;
     startup|clear) ;;
     *) _SESSION_START_FAIL_REASON=invalid_native_source; exit 1 ;;
   esac

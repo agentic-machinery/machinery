@@ -670,22 +670,53 @@ sys.exit(run(command, timeout))
     assert "root-hygiene canary could not run (rc=124)" in result.stderr
 
 
-def test_compact_never_falls_through_to_snapshot_or_claim_on_missing_launch_proof(tmp_path, host_layout):
+@pytest.mark.parametrize(("seat", "epic"), [("cto", "epics"), ("driver", "infra")])
+def test_claude_compact_cannot_rearm_retired_gate_or_claim_a_session(tmp_path, host_layout, seat, epic):
+    """Missing launch proof must never turn compaction into a recall test or a new startup."""
     project = Path(host_layout.data["repos"]["public"])
     env = {
         **host_layout.env, "HOME": str(tmp_path), "PATH": os.defpath, "LU_PYTHON": str(host_layout.python),
-        "CLAUDE_PROJECT_DIR": str(project), "SESSION_EPIC": "epics", "SESSION_SEAT": "cto",
-        "SESSION_HANDOFF_AGENT": "claude-epics", "SESSION_STREAM_HARNESS": "claude-code",
+        "CLAUDE_PROJECT_DIR": str(project), "SESSION_EPIC": epic, "SESSION_SEAT": seat,
+        "SESSION_HANDOFF_AGENT": f"claude-{epic}", "SESSION_STREAM_HARNESS": "claude-code",
     }
     payload = json.dumps({"hook_event_name": "SessionStart", "session_id": "foreign", "source": "compact"})
     result = _invoke_session_setup(_HOOK, cwd=project, env=env, payload=payload)
     assert result.returncode == 0, result.stderr
     context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
-    assert context.startswith("CLAUDE_RECALL_UNVERIFIED")
-    assert not any(word in context for word in ("snapshot", "handoff_note", "render --lane", "MONITOR"))
+    assert not any(word in context.lower() for word in ("recall", "score", "mint", "stop", "snapshot", "monitor"))
+    assert "lu-driver-state render" in context and "lu-driver-state check" in context
+    if seat == "cto":
+        assert "render --lane cto" in context and "check --lane cto" in context and "200K" in context
+    assert "handoff_note" in context and "lease" in context and "live workers" in context
     assert not (Path(host_layout.data["state_root"]) / ".agent/sessions/foreign.json").exists()
     worker = _invoke_session_setup(
         _HOOK, cwd=project, env={**env, "CLAUDE_NON_INTERACTIVE": "1", "LEARN_UKRAINIAN_DISPATCH_TASK_ID": "review"},
         payload=payload,
     )
     assert worker.returncode == 0 and not worker.stdout
+
+
+@pytest.mark.parametrize(("seat", "epic"), [("cto", "epics"), ("driver", "infra")])
+def test_native_warning_keeps_save_state_hint_without_rearming_recall(tmp_path, host_layout, seat, epic):
+    """The warning can independently send the seat to the retired mint command."""
+    project = Path(host_layout.data["repos"]["public"])
+    env = {
+        **host_layout.env, "HOME": str(tmp_path), "PATH": os.defpath, "LU_PYTHON": str(host_layout.python),
+        "CLAUDE_PROJECT_DIR": str(project), "SESSION_EPIC": epic, "SESSION_SEAT": seat,
+        "SESSION_HANDOFF_AGENT": f"claude-{epic}", "SESSION_STREAM_HARNESS": "claude-code",
+    }
+    record = Path(host_layout.data["state_root"]) / ".agent/sessions/session.json"
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({
+        "session_id": "session", "effective_profile_id": "native_claude",
+        "actual_context_window_tokens": 1_000_000, "actual_context_window_provenance": "declared-profile",
+        "rollover_warning_percentages": [25, 30, 35],
+    }))
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text(json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 310_000}}}) + "\n")
+    payload = json.dumps({"hook_event_name": "PostToolUse", "session_id": "session", "transcript_path": str(transcript)})
+    result = _invoke_session_setup(_HOOK.with_name("context-monitor.sh"), cwd=project, env=env, payload=payload)
+    assert result.returncode == 0, result.stderr
+    context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert "Save current decisions" in context and "Keep working in small steps." in context
+    assert "mint" not in context and "recall" not in context

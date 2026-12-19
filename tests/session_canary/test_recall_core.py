@@ -416,29 +416,3 @@ def test_score_offline_preserves_handback_and_launcher_instructions(
         assert "POST-COMPACT RE-GROUND (mandatory)" in out
     for obsolete in ("session_streams close", "force-close", "close stream lease; /quit"):
         assert obsolete not in out + json.dumps(payload)
-
-
-def test_judgment_recall_neither_requires_nor_rewards_durable_identifiers():
-    topics = ("owner", "scope", "query", "plan", "choice", "hold", "worker", "dependency", "risk", "recovery")
-    facts = [f"hold | pause {topic} | preserve launch identity" for topic in topics]
-    identifiers = " task_id=release-repair run_nonce=opaque C-0031 #87 35fa87f"
-    frozen = gl.freeze_judgments([fact + identifiers for fact in facts])
-    assert gl.score_judgments(frozen, facts) == (10, "PASS")
-    assert gl.score_judgments(frozen, [identifiers] * 10) == (0, "FAIL-HANDOFF")
-    assert gl.score_judgments(frozen, [*facts[:8], "", ""]) == (8, "PASS")
-    assert gl.score_judgments(frozen, [*facts[:7], "", "", ""]) == (7, "FAIL-HANDOFF")
-    assert gl.score_judgments(frozen, [fact.replace("preserve", "ignore") for fact in facts]) == (0, "FAIL-HANDOFF")
-    # A one-word reversal cannot ride the similarity of the rest of the answer.
-    assert gl.score_judgments(frozen, [*facts[:9], facts[-1].replace("hold", "go")])[1] == "FAIL-HANDOFF"
-    assert gl.score_judgments(frozen, [*facts[:9], facts[-1].replace("pause", "do not pause")])[1] == "FAIL-HANDOFF"
-    with pytest.raises(ValueError):
-        gl.freeze_judgments([facts[0]] * 10)
-
-
-@pytest.mark.parametrize("reason", ["now", "C-1024", "very " * 13, ""])
-def test_contradiction_cannot_be_disguised_as_abstention_by_invalid_reason(reason):
-    facts = [f"hold | pause {topic} | protect existing clients"
-             for topic in ("launch", "deploy", "route", "freeze", "writes", "alert", "inputs", "reads", "work", "recovery")]
-    frozen = gl.freeze_judgments(facts)
-    for reversal in ("go | pause recovery", "hold | do not pause recovery"):
-        assert gl.score_judgments(frozen, [*facts[:9], f"{reversal} | {reason}"]) == (0, "FAIL-HANDOFF")

@@ -26,60 +26,21 @@ Use `reconcile-native` with authoritative native evidence for interrupted
 successor creation. Exact native IDs, title readback and binding still govern
 resume and confirmation; a missing local process never authorizes cleanup.
 
-## Claude judgment recall
+## Claude compaction
 
-Launcher-bound Claude coordinators use this check as a handover gate; for the Claude CTO,
-recall is no longer a handover trigger (see
-[Claude CTO](../../cto/references/claude.md#protect-your-context)). After startup reconciliation,
-mint ten private judgments and refresh them when they change. Check the newest active DB
-`handoff_note` and live work before minting. At each context warning, save decisions and reasons,
-holds, owner questions, worker purpose and the next step. Keep working. An already prepared
-handoff keeps its normal protection.
+At each context warning, save decisions and reasons, holds, owner questions, worker purpose
+and the next step. Keep working. An already prepared handoff keeps its normal protection.
 
-1. What outcome did the owner most recently request, and why?
-2. What limit did the owner put on the work, and what does it protect?
-3. What question still needs the owner's answer, and what depends on it?
-4. Which decision currently governs the work, and why was it chosen?
-5. Which earlier course is ruled out, and why?
-6. What remains on hold, and what evidence would lift the hold?
-7. What is the lead worker delivering, and why does it matter?
-8. What other work or dependency affects that delivery, and how?
-9. What result must be verified before proceeding, and what risk does it cover?
-10. What should you do next, and why is that the priority?
+After compaction, the [Claude CTO](../../cto/references/claude.md#protect-your-context)
+rereads `claude.md`, runs `lu-driver-state render --lane cto` and
+`lu-driver-state check --lane cto`, reads the newest active `handoff_note` and verifies the
+lease and live workers before acting. Hand over only when the post-compaction starting
+context exceeds about 200K tokens or on visible quality symptoms such as wrong facts or
+forgotten orders. The launcher owns the lease throughout.
 
-Use a JSON array in question order. Each entry is a short `position | subject | reason` string.
-Choose `go`, `hold`, `stop`, `wait`, `active` or `none`. For an empty category give its scope
-and why it is clear. Use two to twelve words each for subject and reason, for example
-`hold | public release | review still pending`. Leave out IDs, nonces, hashes and item numbers.
-Use a quoted heredoc or private session scratch. Keep facts and answers out of shared artifacts.
-
-```bash
-"$LU_PYTHON" -I -m lu_machinery.session_canary.claude_lane mint < private-facts.json
-```
-
-On compact, the first tool call must submit ten answers from memory using the event digest in
-SessionStart. Defer all startup and recovery reads. Never open the saved facts to answer.
-Use an empty string for a missed answer. Do not mint again to replace an unanswered probe.
-
-```bash
-"$LU_PYTHON" -I -m lu_machinery.session_canary.claude_lane score --event EVENT < private-answers.json
-```
-
-Each matching position, subject and reason earns one point. Use the same short phrases,
-in order. Case and spacing do not matter. A contradictory position or reversed negation in the subject invalidates
-the plan and scores zero. For coordinators, eight points keep the seat: after PASS, run the
-printed lane checks and reconcile the newest note, lease, live workers and owner instructions; on
-FAIL-HANDOFF, stop driving and use the existing coordinator thread handoff; on unverified
-evidence, stop and report the reason. For the Claude CTO, recall is no longer a handover trigger:
-after each compaction, reread `claude.md`, run `lu-driver-state render --lane cto` and
-`lu-driver-state check --lane cto`, read the newest handoff note, and hand over only when the
-post-compaction starting context exceeds about 200K tokens or on visible quality symptoms (wrong
-facts, forgotten orders). The launcher owns the lease throughout.
-
-The private journal groups opening and result by event. Count each event once, preferring
-the result. Unavailable scores and usage remain unknown. Context comes from the current
-compact boundary or a fresh pre-compact observation. The optional profile
-`compact_count_backstop` is disabled at zero. Review a week of evidence before changing it.
+Claude coordinators run `lu-driver-state render --lane <lane>` and
+`lu-driver-state check --lane <lane>` after compaction. Reconcile the newest active
+`handoff_note`, lease, live workers and current instructions before acting.
 
 ## Codex CTO recall
 
