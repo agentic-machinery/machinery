@@ -1921,6 +1921,8 @@ def _apply_dynamic_aging(
                     affordable_pp_per_h=None,
                     headroom_pp_per_h=None,
                     headroom_workers=None,
+                    recent_burn_pp_per_h=None,
+                    recent_avg_workers=None,
                     in_flight=None,
                     projected_at_reset_pct=None,
                     projected_unused_pct=None,
@@ -1928,6 +1930,7 @@ def _apply_dynamic_aging(
                     runs_out_before_reset_s=None,
                     resets_at=None,
                     resets_in_s=None,
+                    target_at=None,
                 )
                 fh = row.get("five_hour")
                 if isinstance(fh, dict) and fh.get("status") != "none":

@@ -355,11 +355,14 @@ function formatPaceHeadroom(acct) {
   if (typeof rate !== "number" || !Number.isFinite(rate)) {
     return {text: "headroom unknown", cls: "is-unknown"};
   }
+  const workers = acct?.headroom_workers;
+  const hasWorkers = typeof workers === "number" && Number.isInteger(workers);
+  if (acct?.status === "runs_dry" && (rate > 0 || (hasWorkers && workers > 0))) {
+    return {text: "headroom unknown", cls: "is-unknown"};
+  }
   const absFixed = Math.abs(rate).toFixed(2);
   const signed = rate > 0 ? `+${absFixed}` : rate < 0 ? `-${absFixed}` : "0.00";
-  const workers = acct?.headroom_workers;
   const inFlight = acct?.in_flight;
-  const hasWorkers = typeof workers === "number" && Number.isInteger(workers);
   const hasInFlight = typeof inFlight === "number" && Number.isInteger(inFlight) && inFlight >= 0;
   let workerPart = "";
   if (hasWorkers) {
@@ -445,11 +448,14 @@ function renderPaceRow(acct, now, elapsedS, sectionBoundS, sectionStale) {
         affordable_pp_per_h: null,
         headroom_pp_per_h: null,
         headroom_workers: null,
+        recent_burn_pp_per_h: null,
+        recent_avg_workers: null,
         in_flight: null,
         projected_at_reset_pct: null,
         projected_unused_pct: null,
         runs_out_at: null,
         runs_out_before_reset_s: null,
+        target_at: null,
       }
     : acct;
   const status = Object.hasOwn(PACE_STATUS_META, effective?.status) ? effective.status : "unknown";

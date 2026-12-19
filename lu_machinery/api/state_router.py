@@ -3981,15 +3981,42 @@ def _cached_in_flight_by_pool(ctx: MonitorContext | None) -> dict[str, int] | No
     return counts
 
 
+def _recent_pool_burn_inputs(burn_row: Mapping[str, Any] | None) -> tuple[float | None, float | None]:
+    """Extract fresh, finite recent 1 h burn (pp/h) and matching time-weighted avg workers."""
+    row = panel_values.mapping(burn_row)
+    if row.get("reading_state") != "known":
+        return None, None
+    age_s = panel_values.number(row.get("reading_age_s"))
+    if age_s is None or age_s < 0.0 or age_s > subscriptions.STALE_AFTER_S:
+        return None, None
+    burn_1h = panel_values.mapping(panel_values.mapping(row.get("burn")).get("1h"))
+    recent_burn = panel_values.number(burn_1h.get("pp_per_hour"))
+    recent_workers = panel_values.number(row.get("avg_workers_1h"))
+    if recent_burn is None or not math.isfinite(recent_burn) or recent_burn < 0.0:
+        recent_burn = None
+    if recent_workers is None or not math.isfinite(recent_workers) or recent_workers < 0.0:
+        recent_workers = None
+    return recent_burn, recent_workers
+
+
 def _compute_pace_headroom(
     *,
     affordable_pp_per_h: float | None,
     burn_pp_per_h: float | None,
+    recent_burn_pp_per_h: float | None = None,
+    recent_avg_workers: float | None = None,
     in_flight: int | None,
     exhausted: bool,
+    runs_dry: bool = False,
     fresh: bool,
 ) -> tuple[float | None, int | None]:
-    """Compute signed headroom rate (pp/h) and equivalent worker delta without fabricating numbers."""
+    """Compute signed weekly headroom rate (pp/h) and recent-burn worker equivalent.
+
+    ``headroom_workers`` divides ``headroom_pp_per_h`` by the recent per-worker burn
+    (``recent_burn_pp_per_h / recent_avg_workers``) from the matching recent burn window
+    and never falls back to whole-window burn divided by instantaneous ``in_flight``.
+    A ``runs_dry`` row never reports positive headroom rate or positive worker delta.
+    """
     if not fresh:
         return None, None
     headroom_pp_per_h: float | None
@@ -4018,22 +4045,31 @@ def _compute_pace_headroom(
     else:
         headroom_pp_per_h = None
 
+    if runs_dry and headroom_pp_per_h is not None and headroom_pp_per_h > 0.0:
+        return None, None
+
     if (
         headroom_pp_per_h is None
         or not math.isfinite(headroom_pp_per_h)
-        or burn_pp_per_h is None
-        or not math.isfinite(burn_pp_per_h)
-        or burn_pp_per_h <= 0.0
-        or not isinstance(in_flight, int)
-        or isinstance(in_flight, bool)
-        or in_flight <= 0
+        or recent_burn_pp_per_h is None
+        or not math.isfinite(recent_burn_pp_per_h)
+        or recent_burn_pp_per_h <= 0.0
+        or recent_avg_workers is None
+        or not math.isfinite(recent_avg_workers)
+        or recent_avg_workers <= 0.0
     ):
         return headroom_pp_per_h, None
 
+    per_worker_burn = recent_burn_pp_per_h / recent_avg_workers
+    if not math.isfinite(per_worker_burn) or per_worker_burn <= 0.0:
+        return headroom_pp_per_h, None
+
     if headroom_pp_per_h > 0.0:
-        return headroom_pp_per_h, math.floor(headroom_pp_per_h * in_flight / burn_pp_per_h)
+        return headroom_pp_per_h, math.floor(headroom_pp_per_h / per_worker_burn)
     if headroom_pp_per_h < 0.0:
-        drop = math.ceil((-headroom_pp_per_h) * in_flight / burn_pp_per_h)
+        if not isinstance(in_flight, int) or isinstance(in_flight, bool) or in_flight <= 0:
+            return headroom_pp_per_h, None
+        drop = math.ceil((-headroom_pp_per_h) / per_worker_burn)
         return headroom_pp_per_h, -min(in_flight, drop)
     return headroom_pp_per_h, 0
 
@@ -4184,6 +4220,8 @@ def compute_account_pace(
     thresholds: Mapping[str, float] | None,
     now: datetime,
     in_flight: int | None = None,
+    recent_burn_pp_per_h: float | None = None,
+    recent_avg_workers: float | None = None,
 ) -> dict[str, Any]:
     """Project one active subscription account's weekly pace using routing-budget arithmetic."""
     reading_raw = panel_values.mapping(row.get("reading"))
@@ -4233,6 +4271,8 @@ def compute_account_pace(
     affordable_pp_per_h: float | None = None
     headroom_pp_per_h: float | None = None
     headroom_workers: int | None = None
+    reported_recent_burn: float | None = None
+    reported_recent_avg_workers: float | None = None
     reported_in_flight: int | None = (
         None
         if is_stale
@@ -4248,6 +4288,7 @@ def compute_account_pace(
     runs_out_before_reset_s: int | None = None
     resets_at: str | None = None
     resets_in_s: int | None = None
+    target_at: str | None = None
     exhausted = False
     status = "unknown"
     status_reason: str | None = reading_reason
@@ -4270,9 +4311,40 @@ def compute_account_pace(
             resets_at = subscriptions._iso(reset_dt) if reset_dt is not None else None
             resets_in_s = int((reset_dt - now).total_seconds()) if reset_dt is not None else None
             reset_passed = bool(weekly.get("reset_passed")) or (resets_in_s is not None and resets_in_s <= 0)
-            target_used_pct = panel_values.number(verdict.get("target_used_pct"))
+            target_dt = subscriptions._moment(verdict.get("target_at"))
+            target_earlier = (
+                reset_dt is not None and not reset_passed and target_dt is not None and target_dt < reset_dt
+            )
+            target_at = subscriptions._iso(target_dt) if target_earlier and target_dt is not None else None
             burn_pp_per_h = panel_values.number(verdict.get("burn_pct_per_hour"))
-            affordable_pp_per_h = panel_values.number(verdict.get("required_burn_pct_per_hour"))
+            verdict_required = panel_values.number(verdict.get("required_burn_pct_per_hour"))
+            if target_earlier and verdict_required is not None and reset_dt is not None and reset_dt > now:
+                affordable_pp_per_h = max(0.0, 100.0 - used_exact) * 3600.0 / (reset_dt - now).total_seconds()
+            else:
+                affordable_pp_per_h = verdict_required
+            if target_earlier and verdict.get("window_start_source") != "early_reset":
+                weekly_expected = panel_values.number(pace.get("expected_used_pct"))
+                target_used_pct = (
+                    weekly_expected
+                    if weekly_expected is not None
+                    else panel_values.number(verdict.get("target_used_pct"))
+                )
+            else:
+                target_used_pct = panel_values.number(verdict.get("target_used_pct"))
+
+            if not reset_passed:
+                if (
+                    recent_burn_pp_per_h is not None
+                    and math.isfinite(recent_burn_pp_per_h)
+                    and recent_burn_pp_per_h >= 0.0
+                ):
+                    reported_recent_burn = recent_burn_pp_per_h
+                if (
+                    recent_avg_workers is not None
+                    and math.isfinite(recent_avg_workers)
+                    and recent_avg_workers >= 0.0
+                ):
+                    reported_recent_avg_workers = recent_avg_workers
 
             if reset_dt is None or reset_passed:
                 status = "unknown"
@@ -4292,21 +4364,17 @@ def compute_account_pace(
                 headroom_pp_per_h, headroom_workers = _compute_pace_headroom(
                     affordable_pp_per_h=affordable_pp_per_h,
                     burn_pp_per_h=burn_pp_per_h,
+                    recent_burn_pp_per_h=reported_recent_burn,
+                    recent_avg_workers=reported_recent_avg_workers,
                     in_flight=reported_in_flight,
                     exhausted=True,
+                    runs_dry=True,
                     fresh=True,
                 )
             elif burn_pp_per_h is None or burn_pp_per_h < 0 or read_dt is None or reset_dt <= read_dt:
                 status = "unknown"
                 status_reason = str(verdict.get("pace_reason") or pace.get("reason") or "burn_unknown")
             else:
-                headroom_pp_per_h, headroom_workers = _compute_pace_headroom(
-                    affordable_pp_per_h=affordable_pp_per_h,
-                    burn_pp_per_h=burn_pp_per_h,
-                    in_flight=reported_in_flight,
-                    exhausted=False,
-                    fresh=True,
-                )
                 left = max(0.0, 100.0 - used_exact)
                 hours_to_reset = (reset_dt - read_dt).total_seconds() / 3600.0
                 raw_projected = used_exact + burn_pp_per_h * hours_to_reset
@@ -4356,6 +4424,16 @@ def compute_account_pace(
                     else:
                         status = "on_pace"
                         status_reason = "on_pace"
+                headroom_pp_per_h, headroom_workers = _compute_pace_headroom(
+                    affordable_pp_per_h=affordable_pp_per_h,
+                    burn_pp_per_h=burn_pp_per_h,
+                    recent_burn_pp_per_h=reported_recent_burn,
+                    recent_avg_workers=reported_recent_avg_workers,
+                    in_flight=reported_in_flight,
+                    exhausted=False,
+                    runs_dry=status == "runs_dry",
+                    fresh=True,
+                )
         elif not weekly_ok:
             status = "unknown"
             status_reason = str(weekly.get("reason") or "no_weekly_window")
@@ -4373,6 +4451,8 @@ def compute_account_pace(
         "affordable_pp_per_h": affordable_pp_per_h,
         "headroom_pp_per_h": headroom_pp_per_h,
         "headroom_workers": headroom_workers,
+        "recent_burn_pp_per_h": reported_recent_burn,
+        "recent_avg_workers": reported_recent_avg_workers,
         "in_flight": reported_in_flight,
         "projected_at_reset_pct": projected_at_reset_pct,
         "projected_unused_pct": projected_unused_pct,
@@ -4380,6 +4460,7 @@ def compute_account_pace(
         "runs_out_before_reset_s": runs_out_before_reset_s,
         "resets_at": resets_at,
         "resets_in_s": resets_in_s,
+        "target_at": target_at,
         "five_hour": five_hour,
         "sign_in": sign_in,
         "reading": reading,
@@ -4391,6 +4472,7 @@ def build_pace_snapshot(
     now: datetime | None = None,
     ctx: MonitorContext | None = None,
     in_flight_by_pool: Mapping[str, int | None] | None = None,
+    pool_burn: Mapping[str, Any] | None = None,
     snapshot: Mapping[str, Any] | None = None,
     config: Mapping[str, Any] | None = None,
     pool_states: Mapping[str, Mapping[str, Any]] | None = None,
@@ -4425,6 +4507,12 @@ def build_pace_snapshot(
         if in_flight_by_pool is not None
         else _cached_in_flight_by_pool(ctx)
     )
+    burn_snapshot = (
+        pool_burn
+        if pool_burn is not None
+        else (stored_pool_burn(ctx) if ctx is not None else {})
+    )
+    burn_pools = panel_values.mapping(panel_values.mapping(burn_snapshot).get("pools"))
 
     active_pools = subscriptions.active_pool_ids()
     accounts: list[dict[str, Any]] = []
@@ -4442,6 +4530,9 @@ def build_pace_snapshot(
                 continue
             pool_id = active_pools[account_name]
             login_key = _SIGN_IN_ACCOUNT_BY_ROW.get(account_name, account_name)
+            recent_burn, recent_workers = _recent_pool_burn_inputs(
+                panel_values.mapping(burn_pools.get(pool_id))
+            )
             accounts.append(
                 compute_account_pace(
                     account_name,
@@ -4454,6 +4545,8 @@ def build_pace_snapshot(
                     thresholds=thresholds,
                     now=current_time,
                     in_flight=None if pool_flight is None else pool_flight.get(pool_id, 0),
+                    recent_burn_pp_per_h=recent_burn,
+                    recent_avg_workers=recent_workers,
                 )
             )
 

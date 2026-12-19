@@ -1776,6 +1776,34 @@ def test_stale_or_missing_readings_are_exported_as_unknown_never_zero(tmp_path) 
         assert not any(key[:2] == ("monitor_pool_burn_pp_per_hour", pool) for key in metrics)
     assert pool_burn_attribution.aged(fresh, 839)["pools"]["codex:a"]["reading_state"] == "known"
     assert pool_burn_attribution.aged(fresh, 901)["pools"]["codex:a"]["consumers"] is None
+    assert pool_burn_attribution.aged(fresh, 901)["pools"]["codex:a"]["avg_workers_1h"] is None
+
+
+def test_pool_burn_avg_workers_1h_matches_burn_window_and_excludes_unrelated_runs(tmp_path) -> None:
+    """Defect class (F3): avg_workers_1h miscounts task overlap against the measured 1h burn span,
+    includes tasks started after the meter reading or API-key/dead runs, or fails to withdraw on expiry."""
+    tasks = tmp_path / "tasks"
+    # Burn reading at _BURN_NOW - 1m (40%), baseline at _BURN_NOW - 61m (34%) -> span = 3600s = [now-61m, now-1m].
+    samples = [_meter(34, minutes=61)]
+    # 1) Active run spanning the entire burn window -> 1.0 worker
+    _burn_run(tasks, "full-span", started=120)
+    # 2) Settled run overlapping half of [now-61m, now-1m]: [now-41m, now-11m] = 30m -> 0.5 worker
+    _burn_run(tasks, "half-span", started=41, finished=11)
+    # 3) Active run started 30s ago (AFTER read_at at now-1m) -> 0.0 overlap with burn window!
+    _burn_run(tasks, "after-read", started=0.5)
+    # 4) API-key run -> excluded from subscription pool
+    _burn_run(tasks, "api-only", started=90, codex_account="api")
+    # 5) Dead run past deadline -> excluded
+    _burn_run(tasks, "dead-run", started=2000)
+
+    result = _collect_burn(tmp_path, _burn_budget(40, minutes=1), samples)
+    row = result["pools"]["codex:a"]
+    assert row["burn"]["1h"]["pp_per_hour"] == pytest.approx(6.0)
+    assert row["avg_workers_1h"] == pytest.approx(1.5)
+    # Other pool with known reading but no tasks has 0.0 avg workers (never None when tasks are readable).
+    assert result["pools"]["codex:b"]["avg_workers_1h"] is None  # codex:b reading_state is unknown
+    # Stale aging past 900s withdraws avg_workers_1h.
+    assert pool_burn_attribution.aged(result, 850)["pools"]["codex:a"]["avg_workers_1h"] is None
 
 
 def test_settled_usage_is_normalized_per_harness_across_midnight(tmp_path) -> None:
