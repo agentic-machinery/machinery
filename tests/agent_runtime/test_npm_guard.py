@@ -616,8 +616,11 @@ def test_real_npm_shim_cache_pin_blocks_cached_foreign_tsc_and_preserves_npm_run
         }
         (tmp_path / "agent-home").mkdir()
 
-        # Step 2: Workspace member where member has node_modules/.bin/tsc (passing guard)
-        # while npm workspace resolution misses the member's .bin and falls back to npx cache.
+        # Step 2: Workspace member where member has node_modules/.bin/tsc (passing guard).
+        # npm 10.x workspace resolution misses the member's .bin and falls back to the
+        # npx cache (so the shim cache pin must force a non-zero exit); npm 11.x resolves
+        # ws_member/node_modules/.bin/tsc directly (exit 0 with exact "LOCAL:tsc:" stdout).
+        # In both cases, cached foreign tsc must never execute.
         ws_root = tmp_path / "workspace-root"
         ws_member = ws_root / "packages" / "member"
         ws_member.mkdir(parents=True)
@@ -644,8 +647,11 @@ def test_real_npm_shim_cache_pin_blocks_cached_foreign_tsc_and_preserves_npm_run
             text=True,
             timeout=30,
         )
-        assert ws_run.returncode != 0, f"workspace member fallback must fail rather than run cached foreign tsc: {ws_run.stdout}"
         assert not foreign_marker.exists(), "cached foreign tsc ran from workspace member despite shim cache pin"
+        assert ws_run.returncode != 0 or ws_run.stdout.strip() == "LOCAL:tsc:", (
+            "workspace member must either fail or execute trusted local tsc, "
+            f"never cached foreign tsc: rc={ws_run.returncode} stdout={ws_run.stdout!r} stderr={ws_run.stderr!r}"
+        )
 
         # Step 3: Plain project with local bin, but npm_config_package=tsc + npm_config_yes=true
         # + uppercase/mixed-case NPM_CONFIG_CACHE tries to force cached foreign tsc.
