@@ -164,7 +164,9 @@ rebaselined to `DELETE`. Rules:
      the dry run and apply below while serialized against backup retention.
      The publisher itself never deletes files. The offsite backup caller
      runs prune after recording a complete run, in its backup environment
-     with `RESTIC_REPOSITORY`, restic and GNU timeout available.
+     with `RESTIC_REPOSITORY` and restic available. An oversized stream,
+     30 seconds without progress or a one-hour dump limit stops readback
+     and keeps the generation unless another verified snapshot matches.
    - Both passes require a `COMPLETE` receipt with a covered entry for the
      exact generation path in a database snapshot from that run. Its stored
      database manifest must agree on run, path, successful integrity check,

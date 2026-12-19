@@ -7,10 +7,14 @@ An online SQLite backup can pass integrity_check and still have different bytes.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
+import selectors
+import signal
 import subprocess
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +23,8 @@ from typing import Any
 from lu_machinery.common import json_depth
 from lu_machinery.storage.topology import is_generation_name
 
+_DUMP_IDLE_SECONDS = 30.0
+_DUMP_LIMIT_SECONDS = 3600.0
 _SNAPSHOT = re.compile(r"[0-9a-f]{64}")
 
 
@@ -39,24 +45,46 @@ def _metadata(env: dict[str, str], *args: str) -> Any:
 
 
 def _matches(env: dict[str, str], snapshot: str, path: str, size: int, digest: str) -> bool:
-    # Bound even a stalled pipe read. Never buffer a generation in memory or on disk.
+    # A buffered read can block even after the first byte arrives. Bound each
+    # wait for progress and the entire stream, including exit after EOF.
     try:
-        with subprocess.Popen(
-            ["timeout", "--kill-after=30s", "1h", "restic", "dump", snapshot, path],
+        process = subprocess.Popen(
+            ["restic", "dump", snapshot, path],
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-        ) as process:
+            start_new_session=True,
+        )
+        try:
             assert process.stdout is not None
+            deadline = time.monotonic() + _DUMP_LIMIT_SECONDS
             actual = hashlib.sha256()
             total = 0
-            while chunk := process.stdout.read(1 << 20):
-                total += len(chunk)
-                if total > size:
-                    return False
-                actual.update(chunk)
-            return process.wait(timeout=60) == 0 and total == size and actual.hexdigest() == digest
+            with process.stdout, selectors.PollSelector() as poll:
+                poll.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = min(_DUMP_IDLE_SECONDS, deadline - time.monotonic())
+                    if remaining <= 0 or not poll.select(remaining):
+                        return False
+                    chunk = os.read(process.stdout.fileno(), min(1 << 20, size + 1 - total))
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > size:
+                        return False
+                    actual.update(chunk)
+            if total != size or actual.hexdigest() != digest:
+                return False
+            remaining = min(_DUMP_IDLE_SECONDS, deadline - time.monotonic())
+            return remaining > 0 and process.wait(timeout=remaining) == 0
+        finally:
+            # No Popen context manager: its unconditional wait can retain the
+            # writer lock on early rejection. Stop the private dump group too.
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=5)
     except OSError, subprocess.SubprocessError:
         return False
 

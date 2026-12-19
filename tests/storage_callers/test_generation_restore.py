@@ -28,7 +28,7 @@ import pytest
 from lu_machinery.api.resilience import connect_sqlite
 from lu_machinery.lib import readonly_sqlite
 from lu_machinery.lib.readonly_sqlite import open_readonly
-from lu_machinery.storage import cli, generations, topology
+from lu_machinery.storage import cli, generation_backups, generations, topology
 from lu_machinery.storage.topology import GENERATIONS_DIRNAME, SELECTOR_NAME
 from lu_machinery.storage.wal_permissions import StorePermissionRefused, hold_database, lift_database
 from tests.wait_helpers import wait_until
@@ -1963,7 +1963,11 @@ def backup_run(tmp_path, monkeypatch):
         'cd "$RESTIC_REPOSITORY" || exit 1\n'
         'case "$1" in\n'
         'snapshots) cat snapshots.json ;;\n'
-        'dump) cat "./$2$3" || exit 1; test ! -f "./$2$3.fail" ;;\n'
+        'dump) file="./$2$3"\n'
+        '  echo $$ > "$file.pid"\n'
+        '  cat "$file" || exit 1\n'
+        '  if test -p "$file.block"; then exec cat "$file.block"; fi\n'
+        '  test ! -f "$file.fail" ;;\n'
         '*) exit 1 ;;\n'
         'esac\n'
     )
@@ -2005,6 +2009,30 @@ def backup_run(tmp_path, monkeypatch):
         return backup, receipt, database_manifest
 
     return snapshot
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("oversized", [False, True])
+def test_prune_stalled_or_oversized_dump_releases_writer_lock(publish_store, backup_run, monkeypatch, oversized):
+    """A restic child blocked after partial or excessive output must be reaped before prune returns."""
+    selector, directory, old = publish_store
+    current = _add_generation(directory, "20261130T020000Z", ["current"])
+    with generations.writer_lock(selector) as held:
+        generations.publish_generation(current, held, mode="restore")
+    copy, _, _ = backup_run(old)
+    os.mkfifo(f"{copy}.block")
+    if oversized:
+        # The default 30s idle deadline exceeds the test deadline. Size alone must stop it.
+        copy.write_bytes(copy.read_bytes() + b"x")
+    else:
+        copy.write_bytes(b"x")
+        monkeypatch.setattr(generation_backups, "_DUMP_IDLE_SECONDS", 0.5)
+    with generations.writer_lock(selector):
+        plan = generations.plan_prune(selector)
+    assert _rows(plan)[old.name] == ("keep", ["backup_unverified"])
+    assert not plan["remove"] and old.exists() and selector.resolve() == current
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(Path(f"{copy}.pid").read_text()), 0)
 
 
 def test_prune_lost_rollback_copy_or_disk_exhaustion(publish_store, backup_run, capsys, monkeypatch):
