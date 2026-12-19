@@ -9,6 +9,19 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.140"></a>
+## [0.1.140] - 2026-12-19
+
+### Added
+
+- Move post-release PR creation into release_advance while preserving product-consumer.pin (#2915) ([#3001](https://github.com/agentic-machinery/machinery/pull/3001))
+- Add fail-closed release-cut queue priority (#2915) ([#3000](https://github.com/agentic-machinery/machinery/pull/3000))
+- Real-use warm/burst charging and derived 4 GiB memory floor ([#2995](https://github.com/agentic-machinery/machinery/pull/2995))
+
+### Fixed
+
+- Pin explicit clock in issue_upkeep.main and test_issue_upkeep ([#3002](https://github.com/agentic-machinery/machinery/pull/3002))
+
 <a id="v0.1.139"></a>
 ## [0.1.139] - 2026-12-18
 
@@ -3231,7 +3244,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.139...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.140...HEAD
+[0.1.140]: https://github.com/agentic-machinery/machinery/compare/v0.1.139...v0.1.140
 [0.1.139]: https://github.com/agentic-machinery/machinery/compare/v0.1.138...v0.1.139
 [0.1.138]: https://github.com/agentic-machinery/machinery/compare/v0.1.137...v0.1.138
 [0.1.137]: https://github.com/agentic-machinery/machinery/compare/v0.1.136...v0.1.137
