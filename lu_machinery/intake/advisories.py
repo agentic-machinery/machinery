@@ -63,6 +63,37 @@ def collect_dpkg_packages(
     return list(seen.values())
 
 
+def derive_installed_package_names(
+    *,
+    include_dpkg: bool = False,
+    inventory_path: Path | None = None,
+    extra_names: Sequence[str] = (),
+    dpkg_query_bin: str | None = None,
+) -> tuple[str, ...]:
+    """Derive normalized OS/installed package names from dpkg, inventory file, and explicit extras."""
+    names: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str) -> None:
+        cleaned = raw.strip().lower()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            names.append(cleaned)
+
+    for extra in extra_names:
+        _add(extra)
+    if include_dpkg:
+        for rec in collect_dpkg_packages(dpkg_query_bin=dpkg_query_bin):
+            _add(rec.name)
+    if inventory_path is not None:
+        try:
+            for rec in am.load_inventory_file(inventory_path):
+                _add(rec.name)
+        except (ValueError, OSError):
+            pass
+    return tuple(names)
+
+
 def collect_advisories(
     *,
     repo_dirs: Mapping[str, Path] | None = None,

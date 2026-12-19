@@ -30,6 +30,14 @@ Optional flags:
 - `--qualify-helium --qualify-log <path.jsonl>`: week-1 qualification mode running both
   Gemini Helium (`gemini-helium-medium` via `agy`) and `claude-haiku-5-5`
   (`mechanical_classification`) on unseen items and appending structured comparison JSONL.
+- `--include-dpkg`: include installed OS packages from `dpkg-query` for `advisories` matching
+  and Ubuntu USN filtering in `secnews`.
+- `--inventory-path <path.json>`: optional OS/kernel inventory JSON forwarded to `advisories`
+  and `secnews` USN matching.
+- `--kubedojo-repo <path>`, `--infra-repo <path>`, `--product-repo <path>`: explicit repo
+  checkouts (auto-discovered from `LU_PRODUCT_ROOT` / sibling checkouts when present).
+- `--state-dir <dir>`: directory for atomic `alerted_keys.json` state tracking delivered and
+  pending HIGH CTO alerts (defaults to `/var/lib/machinery/batch_state/intake` or `$LU_STATE_ROOT/batch_state/intake`).
 
 ### 3. Inspect programmatic full-stack coverage
 
@@ -50,7 +58,7 @@ enforces this guard automatically in CI on `machinery`.
 | `advisories` | `lu_machinery.security.advisory_match` (OSV + CISA KEV + lockfiles/inventory) | `security` | `<CVE\|GHSA\|USN>` |
 | `cli` | `agy` manifest (`stack_pins.yaml`), GitHub releases for `claude`, `codex`, `t3code` | `ai` | `cli:<cli>:<ver>` or `cli-baseline:<cli>:<ver>` |
 | `kubedojo` | Kubernetes releases/deprecations, `cncf/curriculum` (CKA/CKAD/CKS), CNCF projects | `kubedojo` (project `kube-dojo`) | `kubedojo:<slug>:<ver>` |
-| `drift` | Loopback Monitor `/api/orient?lean=true`, `lu-driver-state journal list`, `gh` PR/milestone checks (honors A1 held PRs `#13700/#13688/#13693/#13696`) | `servers` | `drift:<YYYYMMDD>:<kind>` |
+| `drift` | Loopback Monitor `/api/orient?lean=true` (`git`, `health`, `runtime`), `/api/ops/v1/alerts`, `lu-driver-state journal list` (`incident`/`escalation`), `gh` PR/milestone checks (honors A1 held PRs `#13700/#13688/#13693/#13696`) | `servers` | `drift:<YYYYMMDD>:<kind>` |
 
 ## Security & OPSEC Boundaries
 
@@ -62,9 +70,15 @@ enforces this guard automatically in CI on `machinery`.
 - **XXE-safe XML (`parse_xml_safe`):** Pure-Python XML parser with no DTD or custom
   entity expansion engine, explicitly rejecting `<!DOCTYPE`, `<!ENTITY`,
   `<?xml-stylesheet`, null bytes, and excessive nesting depth or payload size.
-- **Untrusted data framing:** External RSS/release text is stripped, sanitized,
-  wrapped inside `<<<BEGIN_UNTRUSTED_EXTERNAL_DATA>>>` / `<<<END_UNTRUSTED_EXTERNAL_DATA>>>`
-  markers for LLM triage, and never executed or followed for embedded links.
+- **Untrusted data framing & LLM isolation (`triage.py`):** External RSS/release text is
+  stripped, sanitized, wrapped inside `<<<BEGIN_UNTRUSTED_EXTERNAL_DATA>>>` /
+  `<<<END_UNTRUSTED_EXTERNAL_DATA>>>` markers, and passed on stdin only. Both LLM runners
+  execute in a fresh empty `0700` temporary working directory with a stripped environment
+  (`PATH`/`HOME`/`LANG` only; no repository cwd or ambient secrets). Primary Helium (`agy`)
+  runs non-interactively with `--print --output-format text --disable-slash-commands --sandbox`;
+  fallback Haiku (`claude`) disables all built-in tools (`--tools ""`), ambient MCP servers
+  (`--strict-mcp-config --mcp-config <empty-json>`), settings (`--setting-sources ""`),
+  slash commands (`--disable-slash-commands`), and session persistence (`--no-session-persistence`).
 - **Proposals only:** Intake never auto-upgrades pins or edits host state; every
   `suggested_action` is explicitly tagged `[proposal - awaiting security review]`.
 - **OPSEC (P8):** All persisted titles, summaries, and CTO alerts are scrubbed via
@@ -74,12 +88,16 @@ enforces this guard automatically in CI on `machinery`.
 ## Persistence & Alerting
 
 - Writes idempotently via `LU_NEWS_STORE_CLI` (`add --event-key ...`) or direct
-  `news_store.add_news` (`0` duplicate rows on re-run; items become visible on
-  `GET /api/news`).
-- Existing `event_key`s are read before triage so LLM calls run only on unseen items.
+  `news_store.add_news` with per-item transaction/savepoint isolation (`0` duplicate rows
+  on re-run; items become visible on `GET /api/news`).
+- Existing `event_key`s are read completely before triage (exact Postgres `ANY(%s)` query
+  or full paginated scan on CLI/HTTP backends) and fail closed on lookup error, so old items
+  past row 100 never re-alert and lookup failures never treat all items as unseen.
 - Sends **one** concise Fleet Comms message to `claude-cto` per run **only** when
-  newly unseen `HIGH`-impact, KEV/active-exposure, or urgent-drift items exist;
-  silent otherwise.
+  unalerted `HIGH`-impact, KEV/active-exposure, or urgent-drift items exist; silent otherwise.
+- Pending HIGH alert payloads are durably written to `<state-dir>/alerted_keys.json` before
+  publishing and marked alerted only **after** publish succeeds, so publish failures are
+  retried cleanly on the next run without duplicating already-alerted items.
 
 ## Scheduling
 

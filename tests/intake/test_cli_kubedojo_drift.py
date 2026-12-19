@@ -9,6 +9,7 @@ from typing import Any
 
 from lu_machinery.control_plane import news_store
 from lu_machinery.intake import cli_watch, drift, kubedojo
+from lu_machinery.intake.http_safe import UnsafeFetchError
 
 
 def test_cli_watch_daily_and_baseline_event_keys_for_all_tracked_clis() -> None:
@@ -66,6 +67,11 @@ def test_cli_watch_daily_and_baseline_event_keys_for_all_tracked_clis() -> None:
         raise AssertionError(f"Unexpected URL: {url}")
 
     installed = {"agy": "1.4.2", "claude": "2.1.320", "codex": "0.49.0", "t3code": "0.9.0"}
+
+    # F6: GitHub releases URLs must cap per_page=10 so large release notes (e.g. openai/codex) stay under 2 MiB.
+    assert "per_page=10" in cli_watch.CLAUDE_RELEASES_URL
+    assert "per_page=10" in cli_watch.CODEX_RELEASES_URL
+    assert "per_page=10" in cli_watch.T3CODE_RELEASES_URL
 
     daily = cli_watch.collect_cli_releases(fetcher=fake_fetch, installed_versions=installed, baseline=False, now=now)
     assert daily.status == "ok"
@@ -144,18 +150,125 @@ def test_kubedojo_collector_discovers_repo_projects_and_emits_valid_news_project
         assert news_store.validate_projects(item.projects) == ["kube-dojo"]
 
 
-def test_drift_collector_honors_a1_held_prs_and_surfaces_monitor_journal_and_repo_drift() -> None:
-    """Defect class: A1 held PRs (#13700/#13688/#13693/#13696) falsely trigger stale-PR drift or real drift is missed."""
+def test_kubedojo_handles_repo_without_releases_via_commits_fallback() -> None:
+    """Defect class: repos with no GitHub Releases (e.g. cncf/curriculum returning [] or 404) crash or drop updates (F6)."""
     now = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
 
+    def fake_fetch(url: str, _headers: Any, _timeout: float, _max_bytes: int) -> bytes:
+        if "cncf/curriculum/releases" in url:
+            raise UnsafeFetchError("http_404")
+        if "cncf/curriculum/commits" in url:
+            return json.dumps(
+                [
+                    {
+                        "sha": "abcdef1234567890",
+                        "html_url": "https://github.com/cncf/curriculum/commit/abcdef1234567890",
+                        "commit": {
+                            "message": "Update CKA curriculum objectives for Kubernetes 1.38",
+                            "committer": {"date": "2026-12-18T12:00:00Z"},
+                        },
+                    }
+                ]
+            ).encode("utf-8")
+        if "helm/helm/releases" in url or "helm/helm/commits" in url:
+            return b"[]"
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    res = kubedojo.collect_kubedojo(
+        fetcher=fake_fetch,
+        slugs=("cncf-curriculum", "helm"),
+        now=now,
+    )
+    assert res.status == "ok"
+    assert res.errors == ()
+    assert [i.event_key for i in res.items] == ["kubedojo:cncf-curriculum:commit-abcdef1234"]
+    assert res.items[0].urgency == "urgent"
+    assert res.metadata["matched_by_slug"]["helm"] == 0
+
+
+def test_drift_collector_honors_a1_held_prs_and_surfaces_real_monitor_alerts_and_journal_drift() -> None:
+    """Defect class: drift collector reads nonexistent Monitor/journal fields (F5) or A1 held PRs trigger stale-PR alerts."""
+    now = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
+
+    # Real /api/orient?lean=true payload shape from lu_machinery/api/main.py.
     orient_payload = {
-        "alerts": [{"name": "runner-disk-high"}],
-        "release": {"behind_main": True, "installed": "0.1.139", "main_head": "765a9e59148f"},
-        "git_hygiene": {"residue_count": 2},
+        "generated_at": "2026-12-19T12:00:00Z",
+        "git": {
+            "branch": "main",
+            "head": "765a9e591",
+            "ahead_of_origin": 2,
+            "primary_checkout_dirty": True,
+            "primary_checkout": {
+                "role": "primary",
+                "head_sha": "765a9e59148f",
+                "dirty_count": 3,
+            },
+            "cwd_role": "primary",
+        },
+        "health": {
+            "api": True,
+            "mcp_sources": True,
+            "git_core_bare_ok": False,
+            "primary_integrity_ok": True,
+            "venv_integrity_ok": True,
+            "tmp_usability_ok": True,
+            "backup_last_run": {"status": "failed", "exit_status": 1},
+        },
+        "runtime": {
+            "agents": ["claude", "codex", "agy"],
+            "headroom": {"claude": True, "codex": False},
+            "unreadable": {"files": 1, "lines": 2, "records": 3},
+        },
     }
+    # Real /api/ops/v1/alerts payload shape from lu_machinery/api/ops_router.py.
+    alerts_payload = {
+        "status": "ok",
+        "reason_code": None,
+        "observed_at": "2026-12-19T12:00:00Z",
+        "heartbeat": True,
+        "stale_after_s": 120.0,
+        "alerts": [
+            {
+                "alertname": "StateRootDiskHigh",
+                "title": "State disk high",
+                "meaning": "State volume above threshold",
+                "next_step": "Check disk",
+                "subject": None,
+                "severity": "critical",
+                "starts_at": "2026-12-19T10:00:00Z",
+            }
+        ],
+    }
+    # Real lu-driver-state journal list payload shape from lu_machinery/control_plane/driver_tracker.py (no status column).
     journal_entries = [
-        {"id": "j-1", "alias": "stale-worker", "status": "blocked"},
-        {"id": "j-2", "alias": "ok-item", "status": "closed"},
+        {
+            "id": 42,
+            "occurred_at": "2026-12-18T10:00:00Z",
+            "recorded_at": "2026-12-18T10:01:00Z",
+            "project": "machinery",
+            "type": "incident",
+            "headline": "Runner disk full during CI sweep",
+            "body": "Cleaned up worktrees.",
+            "links": [],
+            "author_seat": "infra",
+            "source_key": None,
+            "source_item_id": None,
+            "corrects_id": None,
+        },
+        {
+            "id": 43,
+            "occurred_at": "2026-12-18T12:00:00Z",
+            "recorded_at": "2026-12-18T12:01:00Z",
+            "project": "machinery",
+            "type": "landed",
+            "headline": "Routine PR landed",
+            "body": "",
+            "links": [],
+            "author_seat": "claude-cto",
+            "source_key": None,
+            "source_item_id": None,
+            "corrects_id": None,
+        },
     ]
 
     def fake_gh(args: Any) -> Any:
@@ -177,22 +290,34 @@ def test_drift_collector_honors_a1_held_prs_and_surfaces_monitor_journal_and_rep
 
     res = drift.collect_drift(
         monitor_reader=lambda: orient_payload,
+        alerts_reader=lambda: alerts_payload,
         journal_reader=lambda _since: journal_entries,
         gh_runner=fake_gh,
         tracked_repos=(("public", "learn-ukrainian/learn-ukrainian.github.io"),),
         now=now,
     )
     assert res.status == "ok"
-    keys = {i.event_key for i in res.items}
+    by_key = {i.event_key: i for i in res.items}
     assert {
+        "drift:20261219:primary-git-dirty",
+        "drift:20261219:primary-git-branch-drift",
+        "drift:20261219:monitor-health-degraded",
+        "drift:20261219:runtime-usage-unreadable",
         "drift:20261219:monitor-open-alerts",
-        "drift:20261219:release-behind-main",
-        "drift:20261219:public-git-hygiene",
-        "drift:20261219:journal-blocked",
+        "drift:20261219:journal-incidents",
         "drift:20261219:stale-prs-public",
         "drift:20261219:overdue-milestone-public",
-    } <= keys
-    stale_item = next(i for i in res.items if i.event_key == "drift:20261219:stale-prs-public")
+    } <= set(by_key.keys())
+
+    assert "3 dirty path(s)" in by_key["drift:20261219:primary-git-dirty"].summary
+    assert "git_core_bare_ok" in by_key["drift:20261219:monitor-health-degraded"].summary
+    assert "backup_last_run=failed" in by_key["drift:20261219:monitor-health-degraded"].summary
+    assert by_key["drift:20261219:monitor-health-degraded"].urgency == "urgent"
+    assert "StateRootDiskHigh" in by_key["drift:20261219:monitor-open-alerts"].summary
+    assert by_key["drift:20261219:monitor-open-alerts"].urgency == "urgent"
+    assert "Runner disk full" in by_key["drift:20261219:journal-incidents"].summary
+
+    stale_item = by_key["drift:20261219:stale-prs-public"]
     assert "#9999" in stale_item.summary
     for held in ("13700", "13688", "13693", "13696"):
         assert held not in stale_item.summary

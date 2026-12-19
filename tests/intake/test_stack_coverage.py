@@ -111,3 +111,18 @@ def test_coverage_falls_back_to_packaged_stack_pins_in_wheel_checkout(tmp_path: 
     assert "lu_machinery/config/stack_pins.yaml" in sources
     assert "pyproject.toml" in sources
     assert report["unmapped"] == 0
+
+
+def test_resolve_feed_rejects_url_substring_spoofing_in_pre_commit_repo() -> None:
+    """Defect class: incomplete URL substring check in pre-commit-repo mapping accepts spoofed non-GitHub hosts (CodeQL #85)."""
+    assert (
+        stack_inventory.resolve_feed("https://github.com/astral-sh/ruff-pre-commit", ecosystem="pre-commit-repo")
+        == "github-releases:astral-sh/ruff-pre-commit"
+    )
+    assert (
+        stack_inventory.resolve_feed("https://www.github.com/pre-commit/pre-commit-hooks.git", ecosystem="pre-commit-repo")
+        == "github-releases:pre-commit/pre-commit-hooks"
+    )
+    assert stack_inventory.resolve_feed("https://evil.example/github.com/astral-sh/ruff-pre-commit", ecosystem="pre-commit-repo") == ""
+    assert stack_inventory.resolve_feed("https://evil-github.com/astral-sh/ruff-pre-commit", ecosystem="pre-commit-repo") == ""
+    assert stack_inventory.resolve_feed("javascript://github.com/astral-sh/ruff-pre-commit", ecosystem="pre-commit-repo") == ""

@@ -43,6 +43,14 @@ _URGENT_SIGNAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Core OS/kernel/security packages matched when Ubuntu USN RSS runs without an explicit dpkg/inventory package list.
+_CORE_USN_KEYWORD_RE = re.compile(
+    r"\b(?:linux\s+kernel|openssh|systemd|glibc|libc6|openssl|sudo|bubblewrap|"
+    r"fail2ban|apparmor|ufw|postgresql|sqlite3?|python3?|ca-certificates|curl|git|"
+    r"gnupg2?|nginx|docker(?:\.io)?|containerd|runc)\b",
+    re.IGNORECASE,
+)
+
 # Port of eggbot's security-news-watch stack filter.
 # Each entry maps category -> (compiled regex, associated fleet_repos project tags).
 STACK_FILTER_RULES: dict[str, tuple[re.Pattern[str], tuple[str, ...]]] = {
@@ -263,15 +271,20 @@ def _build_secnews_item(
     advisory_ids = _extract_advisory_ids(combined)
     categories, projects = match_stack_categories(combined)
 
-    # For Ubuntu USN, match against installed dpkg packages if supplied, or stack rules.
+    # For Ubuntu USN, NEVER blindly admit every USN-n-n / "Ubuntu" notice.
+    # Match affected packages against supplied installed_packages (dpkg/inventory) when given,
+    # or strictly against core kernel/OpenSSH/systemd/glibc/openssl/runtime keywords otherwise.
     matched_installed: list[str] = []
     if feed_slug == "usn":
         lower_text = combined.lower()
-        for pkg in installed_packages:
-            pkg_clean = pkg.strip().lower()
-            if pkg_clean and re.search(rf"\b{re.escape(pkg_clean)}\b", lower_text):
-                matched_installed.append(pkg_clean)
-        if not categories and not matched_installed:
+        normalized_installed = sorted({pkg.strip().lower() for pkg in installed_packages if pkg and pkg.strip()})
+        if normalized_installed:
+            for pkg_clean in normalized_installed:
+                if re.search(rf"(?<![a-z0-9._+-]){re.escape(pkg_clean)}(?![a-z0-9._+-])", lower_text):
+                    matched_installed.append(pkg_clean)
+            if not matched_installed:
+                return None
+        elif not _CORE_USN_KEYWORD_RE.search(combined):
             return None
         if "linux_os" not in categories:
             categories = (*categories, "linux_os")

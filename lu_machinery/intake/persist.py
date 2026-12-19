@@ -1,14 +1,20 @@
-"""Idempotent news_store persistence and single HIGH-impact Fleet Comms CTO alerting."""
+"""Idempotent news_store persistence and durable HIGH-impact Fleet Comms CTO alerting."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import http.client
+import json
 import os
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode, urlsplit
 
 from lu_machinery.common import json_depth
 from lu_machinery.control_plane import news_store
@@ -16,12 +22,49 @@ from lu_machinery.intake.http_safe import resolve_safe_executable, run_checked_c
 from lu_machinery.intake.models import IntakeItem, TriageVerdict, safe_summary, scrub_opsec_text
 
 NEWS_STORE_CLI_ENV = "LU_NEWS_STORE_CLI"
+NEWS_API_URL_ENV = "LU_NEWS_API_URL"
+INTAKE_STATE_DIR_ENV = "LU_INTAKE_STATE_DIR"
+DEFAULT_STATE_DIR = Path("/var/lib/machinery/batch_state/intake")
+ALERT_STATE_SCHEMA_VERSION = "intake-alert-state.v1"
+ALERT_STATE_FILENAME = "alerted_keys.json"
 DEFAULT_CTO_RECIPIENT = "claude-cto"
 DEFAULT_ALERT_CHANNEL = "cto"
 DEFAULT_ALERT_SENDER = "daily-intake"
+DEFAULT_LOOKUP_PAGE_SIZE = 100
+DEFAULT_MAX_LOOKUP_PAGES = 500
+_POSTGRES_KEY_BATCH_SIZE = 500
+_NEWS_API_MAX_BYTES = 4 * 1024 * 1024
+_ALERTED_RETENTION_DAYS = 365
 
 CtoPublisher = Callable[[str, str], dict[str, Any]]
 DirectAddFn = Callable[..., dict[str, Any]]
+
+
+class NewsLookupError(RuntimeError):
+    """Typed fail-closed error when reading existing event_keys from news_store fails."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class AlertStateError(RuntimeError):
+    """Typed fail-closed error when reading or writing atomic CTO alert state fails."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def default_state_dir() -> Path:
+    """Resolve the default directory for durable intake alert state."""
+    explicit = (os.environ.get(INTAKE_STATE_DIR_ENV) or "").strip()
+    if explicit:
+        return Path(explicit)
+    state_root = (os.environ.get("LU_STATE_ROOT") or "").strip()
+    if state_root:
+        return Path(state_root) / "batch_state" / "intake"
+    return DEFAULT_STATE_DIR
 
 
 def _resolve_news_cli(explicit_cli: str | None = None) -> str | None:
@@ -65,48 +108,228 @@ def _summary_with_verdict(item: IntakeItem, verdict: TriageVerdict | None) -> st
     return safe_summary(combined)
 
 
+def _extract_row_event_key(row: Any) -> str | None:
+    if isinstance(row, Mapping):
+        val = row.get("event_key")
+        return val if isinstance(val, str) and val else None
+    if isinstance(row, Sequence) and not isinstance(row, (str, bytes)) and len(row) >= 1:
+        val = row[0] if len(row) == 1 else row[1]
+        return val if isinstance(val, str) and val else None
+    return None
+
+
+def _extract_row_id_and_key(row: Any) -> tuple[int, str] | None:
+    if isinstance(row, Mapping):
+        row_id = row.get("id")
+        key = row.get("event_key")
+    elif isinstance(row, Sequence) and not isinstance(row, (str, bytes)) and len(row) >= 2:
+        row_id, key = row[0], row[1]
+    else:
+        return None
+    if isinstance(row_id, int) and not isinstance(row_id, bool) and isinstance(key, str) and key:
+        return row_id, key
+    return None
+
+
+def _fetch_keys_via_postgres(
+    conn: Any,
+    *,
+    candidate_keys: Sequence[str] | None,
+    max_pages: int,
+) -> set[str]:
+    found: set[str] = set()
+    try:
+        if candidate_keys is not None:
+            unique_keys = list(dict.fromkeys(k for k in candidate_keys if isinstance(k, str) and k))
+            if not unique_keys:
+                return set()
+            for start in range(0, len(unique_keys), _POSTGRES_KEY_BATCH_SIZE):
+                chunk = unique_keys[start : start + _POSTGRES_KEY_BATCH_SIZE]
+                rows = conn.execute(
+                    "SELECT event_key FROM driver_state.news_items WHERE event_key = ANY(%s)",
+                    (chunk,),
+                ).fetchall()
+                for row in rows:
+                    key = _extract_row_event_key(row)
+                    if key is not None:
+                        found.add(key)
+            return found
+
+        last_id = 0
+        page_size = _POSTGRES_KEY_BATCH_SIZE
+        for _ in range(max_pages):
+            rows = conn.execute(
+                "SELECT id, event_key FROM driver_state.news_items WHERE id > %s ORDER BY id ASC LIMIT %s",
+                (last_id, page_size),
+            ).fetchall()
+            if not rows:
+                return found
+            max_seen_id = last_id
+            for row in rows:
+                parsed = _extract_row_id_and_key(row)
+                if parsed is None:
+                    raise NewsLookupError("postgres_invalid_row")
+                row_id, key = parsed
+                found.add(key)
+                if row_id > max_seen_id:
+                    max_seen_id = row_id
+            if len(rows) < page_size:
+                return found
+            if max_seen_id <= last_id:
+                raise NewsLookupError("postgres_pagination_stalled")
+            last_id = max_seen_id
+        raise NewsLookupError("postgres_pagination_limit_exceeded")
+    except NewsLookupError:
+        raise
+    except Exception as exc:
+        raise NewsLookupError(f"postgres_lookup_failed:{type(exc).__name__}") from exc
+
+
+def _fetch_keys_via_cli(cli: str, *, timeout: float, max_pages: int) -> set[str]:
+    found: set[str] = set()
+    offset = 0
+    for _ in range(max_pages):
+        try:
+            proc = run_checked_command(
+                cli,
+                [
+                    "list",
+                    "--json",
+                    "--limit",
+                    str(DEFAULT_LOOKUP_PAGE_SIZE),
+                    "--offset",
+                    str(offset),
+                ],
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            raise NewsLookupError("news_cli_timeout") from None
+        except (OSError, ValueError) as exc:
+            raise NewsLookupError(f"news_cli_error:{type(exc).__name__}") from None
+        if proc.returncode != 0:
+            raise NewsLookupError(f"news_cli_exit_{proc.returncode}")
+        if not proc.stdout.strip():
+            raise NewsLookupError("news_cli_empty_output")
+        try:
+            payload = json_depth.loads(proc.stdout, max_depth=16)
+        except (ValueError, RecursionError, TypeError) as exc:
+            raise NewsLookupError("news_cli_invalid_json") from exc
+        if not isinstance(payload, Mapping) or not isinstance(payload.get("entries"), list):
+            raise NewsLookupError("news_cli_invalid_payload")
+
+        entries = payload["entries"]
+        for entry in entries:
+            if isinstance(entry, Mapping) and isinstance(entry.get("event_key"), str) and entry["event_key"]:
+                found.add(entry["event_key"])
+
+        if "next_offset" in payload:
+            next_off = payload["next_offset"]
+            if next_off is None:
+                return found
+            if not isinstance(next_off, int) or isinstance(next_off, bool) or next_off <= offset:
+                raise NewsLookupError("news_cli_pagination_stalled")
+            offset = next_off
+            continue
+
+        if not entries:
+            return found
+        total = payload.get("total")
+        if isinstance(total, int) and not isinstance(total, bool):
+            if offset + len(entries) >= total:
+                return found
+            offset += len(entries)
+            continue
+        if len(entries) < DEFAULT_LOOKUP_PAGE_SIZE:
+            return found
+        offset += len(entries)
+    raise NewsLookupError("news_cli_pagination_limit_exceeded")
+
+
+def _fetch_keys_via_http(news_api_url: str, *, timeout: float, max_pages: int) -> set[str]:
+    parsed = urlsplit(news_api_url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "http" or host not in {"127.0.0.1", "localhost", "::1"}:
+        raise NewsLookupError("news_api_non_loopback")
+    port = parsed.port or 8765
+    base_path = parsed.path or "/api/news"
+
+    found: set[str] = set()
+    offset = 0
+    for _ in range(max_pages):
+        query = urlencode({"since": "all", "limit": str(DEFAULT_LOOKUP_PAGE_SIZE), "offset": str(offset)})
+        target = f"{base_path}?{query}"
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        try:
+            conn.request("GET", target, headers={"Accept": "application/json"})
+            resp = conn.getresponse()
+            body = resp.read(_NEWS_API_MAX_BYTES + 1)
+            if resp.status != 200:
+                raise NewsLookupError(f"news_api_http_{resp.status}")
+            if len(body) > _NEWS_API_MAX_BYTES:
+                raise NewsLookupError("news_api_response_too_large")
+            payload = json_depth.loads(body.decode("utf-8"), max_depth=16)
+        except NewsLookupError:
+            raise
+        except (OSError, http.client.HTTPException, ValueError, RecursionError, TypeError) as exc:
+            raise NewsLookupError(f"news_api_error:{type(exc).__name__}") from exc
+        finally:
+            conn.close()
+
+        if not isinstance(payload, Mapping):
+            raise NewsLookupError("news_api_invalid_payload")
+        if payload.get("availability") != "available":
+            raise NewsLookupError(f"news_api_unavailable:{payload.get('availability') or 'unknown'}")
+        entries = payload.get("entries")
+        if not isinstance(entries, list):
+            raise NewsLookupError("news_api_invalid_entries")
+        for entry in entries:
+            if isinstance(entry, Mapping) and isinstance(entry.get("event_key"), str) and entry["event_key"]:
+                found.add(entry["event_key"])
+
+        next_off = payload.get("next_offset")
+        if next_off is None:
+            return found
+        if not isinstance(next_off, int) or isinstance(next_off, bool) or next_off <= offset:
+            raise NewsLookupError("news_api_pagination_stalled")
+        offset = next_off
+    raise NewsLookupError("news_api_pagination_limit_exceeded")
+
+
 def fetch_existing_event_keys(
     *,
+    candidate_keys: Sequence[str] | None = None,
     conn: Any | None = None,
     news_cli: str | None = None,
+    news_api_url: str | None = None,
     timeout: float = 10.0,
+    max_pages: int = DEFAULT_MAX_LOOKUP_PAGES,
 ) -> set[str]:
-    """Best-effort read of recent news_store event_keys so LLM triage runs only on unseen items."""
+    """Read existing news_store event_keys completely and fail closed on lookup failure."""
+    if max_pages < 1:
+        raise NewsLookupError("invalid_max_pages")
+
     if conn is not None:
-        try:
-            payload = news_store.list_news(conn, limit=100, offset=0)
-            return {
-                str(entry["event_key"])
-                for entry in payload.get("entries") or ()
-                if isinstance(entry, Mapping) and isinstance(entry.get("event_key"), str)
-            }
-        except Exception:
-            return set()
+        return _fetch_keys_via_postgres(conn, candidate_keys=candidate_keys, max_pages=max_pages)
 
-    cli = _resolve_news_cli(news_cli)
-    if cli is not None:
-        try:
-            proc = run_checked_command(cli, ["list", "--json", "--limit", "100"], timeout=timeout)
-            if proc.returncode == 0 and proc.stdout.strip():
-                payload = json_depth.loads(proc.stdout, max_depth=16)
-                if isinstance(payload, Mapping) and isinstance(payload.get("entries"), list):
-                    return {
-                        str(entry["event_key"])
-                        for entry in payload["entries"]
-                        if isinstance(entry, Mapping) and isinstance(entry.get("event_key"), str)
-                    }
-        except (OSError, subprocess.TimeoutExpired, ValueError, RecursionError, TypeError):
-            return set()
-        return set()
+    explicit_cli_env = os.environ.get(NEWS_STORE_CLI_ENV)
+    if news_cli is not None or explicit_cli_env is not None:
+        cli = _resolve_news_cli(news_cli)
+        if cli is None:
+            raise NewsLookupError("news_cli_unavailable")
+        return _fetch_keys_via_cli(cli, timeout=timeout, max_pages=max_pages)
 
-    status, env_payload = news_store.list_news_from_env(limit=100, offset=0)
-    if status == "available" and isinstance(env_payload, Mapping):
-        return {
-            str(entry["event_key"])
-            for entry in env_payload.get("entries") or ()
-            if isinstance(entry, Mapping) and isinstance(entry.get("event_key"), str)
-        }
-    return set()
+    api_url = news_api_url if news_api_url is not None else (os.environ.get(NEWS_API_URL_ENV) or "").strip() or None
+    if api_url is not None:
+        return _fetch_keys_via_http(api_url, timeout=timeout, max_pages=max_pages)
+
+    try:
+        opened = news_store.connect()
+    except Exception as exc:
+        raise NewsLookupError(f"news_store_unavailable:{type(exc).__name__}") from exc
+    try:
+        return _fetch_keys_via_postgres(opened, candidate_keys=candidate_keys, max_pages=max_pages)
+    finally:
+        opened.close()
 
 
 def _persist_via_cli(
@@ -264,20 +487,23 @@ def persist_items(
                         disposition="pending",
                     )
                 elif active_conn is not None:
-                    res = news_store.add_news(
-                        active_conn,
-                        event_key=validated["event_key"],
-                        title=validated["title"],
-                        link=validated["link"],
-                        extra_links=validated["extra_links"],
-                        source=validated["source"],
-                        topic=validated["topic"],
-                        projects=validated["projects"],
-                        urgency=validated["urgency"],
-                        summary=validated["summary"],
-                        published_at=item.published_at,
-                        disposition="pending",
-                    )
+                    tx_factory = getattr(active_conn, "transaction", None)
+                    tx_ctx = tx_factory() if callable(tx_factory) else contextlib.nullcontext()
+                    with tx_ctx:
+                        res = news_store.add_news(
+                            active_conn,
+                            event_key=validated["event_key"],
+                            title=validated["title"],
+                            link=validated["link"],
+                            extra_links=validated["extra_links"],
+                            source=validated["source"],
+                            topic=validated["topic"],
+                            projects=validated["projects"],
+                            urgency=validated["urgency"],
+                            summary=validated["summary"],
+                            published_at=item.published_at,
+                            disposition="pending",
+                        )
                 else:
                     assert resolved_cli is not None
                     res = _persist_via_cli(
@@ -312,7 +538,7 @@ def persist_items(
             except Exception as exc:
                 skipped += 1
                 errors.append(f"{item.event_key}:persist:{type(exc).__name__}")
-        if opened_conn is not None:
+        if opened_conn is not None and not callable(getattr(opened_conn, "transaction", None)):
             opened_conn.commit()
     finally:
         if opened_conn is not None:
@@ -377,47 +603,184 @@ def select_high_impact_items(
     return high
 
 
+def load_alert_state(state_dir: Path) -> dict[str, Any]:
+    """Load atomic CTO alert state from ``<state_dir>/alerted_keys.json`` (fail-closed on corruption)."""
+    state_path = state_dir / ALERT_STATE_FILENAME
+    if not state_path.exists():
+        return {
+            "schema": ALERT_STATE_SCHEMA_VERSION,
+            "alerted_keys": {},
+            "pending_high": {},
+        }
+    try:
+        raw = state_path.read_text(encoding="utf-8")
+        data = json_depth.loads(raw, max_depth=12)
+    except (OSError, ValueError, RecursionError, TypeError) as exc:
+        raise AlertStateError(f"alert_state_unreadable:{type(exc).__name__}") from exc
+    if not isinstance(data, Mapping):
+        raise AlertStateError("alert_state_invalid_root")
+    alerted_raw = data.get("alerted_keys")
+    pending_raw = data.get("pending_high")
+    if not isinstance(alerted_raw, Mapping) or not isinstance(pending_raw, Mapping):
+        raise AlertStateError("alert_state_invalid_schema")
+    alerted: dict[str, str] = {
+        str(k): str(v) for k, v in alerted_raw.items() if isinstance(k, str) and k and isinstance(v, str)
+    }
+    pending: dict[str, dict[str, str]] = {}
+    for k, entry in pending_raw.items():
+        if not isinstance(k, str) or not k or not isinstance(entry, Mapping):
+            continue
+        pending[k] = {
+            "event_key": k,
+            "collector": str(entry.get("collector") or "intake"),
+            "title": str(entry.get("title") or k),
+            "link": str(entry.get("link") or ""),
+            "summary": str(entry.get("summary") or k),
+            "suggested_action": str(
+                entry.get("suggested_action") or "Review in news store [proposal - awaiting security review]."
+            ),
+            "queued_at": str(entry.get("queued_at") or ""),
+        }
+    return {
+        "schema": ALERT_STATE_SCHEMA_VERSION,
+        "alerted_keys": alerted,
+        "pending_high": pending,
+    }
+
+
+def save_alert_state_atomic(state_dir: Path, state: Mapping[str, Any]) -> Path:
+    """Atomically persist CTO alert state with fsync and 0600 permissions."""
+    state_path = state_dir / ALERT_STATE_FILENAME
+    tmp_path: Path | None = None
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        serialized = json.dumps(state, sort_keys=True, indent=2) + "\n"
+        fd, raw_tmp = tempfile.mkstemp(prefix=".alerted_keys.", suffix=".tmp", dir=str(state_dir))
+        tmp_path = Path(raw_tmp)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(serialized)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, state_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+    except OSError as exc:
+        raise AlertStateError(f"alert_state_write_failed:{type(exc).__name__}") from exc
+    return state_path
+
+
+def _prune_old_alerted_keys(alerted_keys: Mapping[str, str], *, now: datetime) -> dict[str, str]:
+    cutoff = now - timedelta(days=_ALERTED_RETENTION_DAYS)
+    kept: dict[str, str] = {}
+    for key, ts in alerted_keys.items():
+        try:
+            iso = ts[:-1] + "+00:00" if ts.endswith("Z") else ts
+            parsed = datetime.fromisoformat(iso)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            if parsed.astimezone(UTC) >= cutoff:
+                kept[key] = ts
+        except ValueError:
+            kept[key] = ts
+    return kept
+
+
+def _build_pending_entry(item: IntakeItem, verdict: TriageVerdict | None, *, now_iso: str) -> dict[str, str]:
+    summary = verdict.one_line_summary if verdict else item.title
+    action = verdict.suggested_action if verdict else "Review in news store [proposal - awaiting security review]."
+    return {
+        "event_key": item.event_key,
+        "collector": item.collector,
+        "title": scrub_opsec_text(item.title, field_path="title"),
+        "link": item.link,
+        "summary": scrub_opsec_text(summary, field_path="summary"),
+        "suggested_action": scrub_opsec_text(action, field_path="suggested_action"),
+        "queued_at": now_iso,
+    }
+
+
 def alert_cto_if_high(
     items: Sequence[IntakeItem],
     verdicts: Mapping[str, TriageVerdict],
     *,
     dry_run: bool = False,
     publisher: CtoPublisher | None = None,
+    state_dir: Path | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Send ONE concise Fleet Comms alert to claude-cto ONLY when HIGH-impact items exist."""
+    """Send ONE concise Fleet Comms alert to claude-cto ONLY when unalerted HIGH-impact items exist.
+
+    When ``state_dir`` is provided, unalerted HIGH payloads are atomically recorded in
+    ``alerted_keys.json`` (``pending_high``) before publishing and moved to ``alerted_keys``
+    only AFTER ``publisher`` succeeds, so publish failures are cleanly retried without
+    duplicating already-alerted items.
+    """
+    current_now = (now or datetime.now(UTC)).astimezone(UTC)
+    now_iso = current_now.isoformat().replace("+00:00", "Z")
     high_items = select_high_impact_items(items, verdicts)
-    if not high_items:
+
+    state: dict[str, Any] | None = None
+    alerted_keys: dict[str, str] = {}
+    pending_entries: dict[str, dict[str, str]] = {}
+
+    if state_dir is not None:
+        state = load_alert_state(state_dir)
+        alerted_keys = dict(state["alerted_keys"])
+        for key, entry in state["pending_high"].items():
+            if key not in alerted_keys:
+                pending_entries[key] = dict(entry)
+
+    for item, verdict in high_items:
+        if item.event_key in alerted_keys:
+            continue
+        pending_entries[item.event_key] = _build_pending_entry(item, verdict, now_iso=now_iso)
+
+    if not pending_entries:
         return {"sent": False, "reason": "no_high_impact_items", "high_count": 0}
 
-    current_now = (now or datetime.now(UTC)).astimezone(UTC)
     day_stamp = current_now.strftime("%Y%m%d")
-    keys_sorted = sorted(item.event_key for item, _ in high_items)
+    keys_sorted = sorted(pending_entries.keys())
     digest = hashlib.sha256(",".join(keys_sorted).encode("utf-8")).hexdigest()[:12]
     idempotency_key = f"intake-high-{day_stamp}-{digest}"
 
+    ordered_entries = [pending_entries[k] for k in keys_sorted]
     lines = [
-        f"Daily intake HIGH-impact alert ({len(high_items)} item(s), {day_stamp}):",
+        f"Daily intake HIGH-impact alert ({len(ordered_entries)} item(s), {day_stamp}):",
     ]
-    for item, verdict in high_items[:10]:
-        summary = verdict.one_line_summary if verdict else item.title
-        action = verdict.suggested_action if verdict else "Review in news store [proposal - awaiting security review]."
+    for entry in ordered_entries[:10]:
         lines.append(
-            f"- [{item.collector}] {item.event_key}: {scrub_opsec_text(summary)} "
-            f"(action: {scrub_opsec_text(action)}) {item.link}"
+            f"- [{entry['collector']}] {entry['event_key']}: {scrub_opsec_text(entry['summary'])} "
+            f"(action: {scrub_opsec_text(entry['suggested_action'])}) {entry['link']}"
         )
-    if len(high_items) > 10:
-        lines.append(f"... plus {len(high_items) - 10} more HIGH-impact item(s) in /api/news.")
+    if len(ordered_entries) > 10:
+        lines.append(f"... plus {len(ordered_entries) - 10} more HIGH-impact item(s) in /api/news.")
     body = "\n".join(lines) + "\n"
 
     if dry_run:
         return {
             "sent": False,
             "reason": "dry_run",
-            "high_count": len(high_items),
+            "high_count": len(ordered_entries),
+            "event_keys": keys_sorted,
             "idempotency_key": idempotency_key,
             "preview": body,
         }
+
+    # Durably record pending HIGH alerts BEFORE publish so a publish error or crash never drops them.
+    if state_dir is not None:
+        save_alert_state_atomic(
+            state_dir,
+            {
+                "schema": ALERT_STATE_SCHEMA_VERSION,
+                "alerted_keys": alerted_keys,
+                "pending_high": pending_entries,
+            },
+        )
 
     pub = publisher or _default_cto_publisher
     try:
@@ -426,13 +789,30 @@ def alert_cto_if_high(
         return {
             "sent": False,
             "reason": f"publish_failed:{type(exc).__name__}",
-            "high_count": len(high_items),
+            "high_count": len(ordered_entries),
+            "event_keys": keys_sorted,
             "idempotency_key": idempotency_key,
         }
+
+    # Mark keys alerted ONLY AFTER publish succeeds.
+    if state_dir is not None:
+        for key in keys_sorted:
+            alerted_keys[key] = now_iso
+        pruned_alerted = _prune_old_alerted_keys(alerted_keys, now=current_now)
+        save_alert_state_atomic(
+            state_dir,
+            {
+                "schema": ALERT_STATE_SCHEMA_VERSION,
+                "alerted_keys": pruned_alerted,
+                "pending_high": {},
+            },
+        )
+
     return {
         "sent": True,
         "recipient": DEFAULT_CTO_RECIPIENT,
-        "high_count": len(high_items),
+        "high_count": len(ordered_entries),
+        "event_keys": keys_sorted,
         "idempotency_key": idempotency_key,
         "receipt": receipt,
     }

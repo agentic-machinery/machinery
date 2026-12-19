@@ -4,29 +4,90 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from lu_machinery.intake.advisories import collect_advisories
+from lu_machinery.intake.advisories import collect_advisories, derive_installed_package_names
 from lu_machinery.intake.cli_watch import collect_cli_releases
 from lu_machinery.intake.drift import collect_drift
 from lu_machinery.intake.kubedojo import collect_kubedojo
 from lu_machinery.intake.models import COLLECTOR_NAMES, INTAKE_SCHEMA_VERSION, CollectorResult, IntakeItem
 from lu_machinery.intake.persist import (
+    NEWS_API_URL_ENV,
+    NEWS_STORE_CLI_ENV,
+    AlertStateError,
     CtoPublisher,
     DirectAddFn,
+    NewsLookupError,
     alert_cto_if_high,
+    default_state_dir,
     fetch_existing_event_keys,
     persist_items,
 )
 from lu_machinery.intake.secnews import collect_secnews
-from lu_machinery.intake.stack_inventory import build_coverage_report
+from lu_machinery.intake.stack_inventory import _default_repo_root, build_coverage_report
 from lu_machinery.intake.triage import LlmRunner, triage_items
 
 CollectorFn = Callable[[], CollectorResult]
+
+
+def _resolve_optional_repos(
+    *,
+    kubedojo_repo: Path | None = None,
+    infra_repo: Path | None = None,
+    product_repo: Path | None = None,
+) -> tuple[Path | None, Path | None, Path | None, dict[str, Path] | None]:
+    """Resolve optional sibling/fleet repo paths with auto-discovery when directories exist."""
+    machinery_checkout = _default_repo_root()
+    parent = machinery_checkout.parent
+
+    resolved_product = product_repo
+    if resolved_product is None:
+        env_product = (os.environ.get("LU_PRODUCT_ROOT") or "").strip()
+        if env_product and Path(env_product).is_dir():
+            resolved_product = Path(env_product)
+        elif (parent / "learn-ukrainian").is_dir():
+            resolved_product = parent / "learn-ukrainian"
+
+    resolved_kubedojo = kubedojo_repo
+    if resolved_kubedojo is None and (parent / "kube-dojo").is_dir():
+        resolved_kubedojo = parent / "kube-dojo"
+
+    resolved_infra = infra_repo
+    if resolved_infra is None and (parent / "machinery-infra").is_dir():
+        resolved_infra = parent / "machinery-infra"
+
+    repo_dirs: dict[str, Path] = {}
+    if machinery_checkout.is_dir():
+        repo_dirs["machinery"] = machinery_checkout
+    if resolved_product is not None:
+        repo_dirs["public"] = resolved_product
+    if resolved_kubedojo is not None:
+        repo_dirs["kube-dojo"] = resolved_kubedojo
+    if resolved_infra is not None:
+        repo_dirs["infra-private"] = resolved_infra
+
+    return resolved_kubedojo, resolved_infra, resolved_product, (repo_dirs or None)
+
+
+def _has_configured_news_backend(
+    *,
+    conn: Any | None,
+    news_cli: str | None,
+    news_api_url: str | None,
+) -> bool:
+    return (
+        conn is not None
+        or news_cli is not None
+        or news_api_url is not None
+        or os.environ.get(NEWS_STORE_CLI_ENV) is not None
+        or bool((os.environ.get(NEWS_API_URL_ENV) or "").strip())
+        or bool((os.environ.get("LU_DRIVER_STATE_DSN") or "").strip())
+    )
 
 
 def parse_collectors_arg(raw: str | None) -> tuple[str, ...]:
@@ -55,11 +116,19 @@ def run_intake(
     baseline: bool = False,
     qualify_helium: bool = False,
     qualify_log_path: Path | None = None,
+    include_dpkg: bool = False,
+    inventory_path: Path | None = None,
+    kubedojo_repo: Path | None = None,
+    infra_repo: Path | None = None,
+    product_repo: Path | None = None,
+    state_dir: Path | None = None,
+    installed_packages: Sequence[str] = (),
     collector_overrides: Mapping[str, CollectorFn] | None = None,
     existing_keys: set[str] | None = None,
     llm_runner: LlmRunner | None = None,
     news_conn: Any | None = None,
     news_cli: str | None = None,
+    news_api_url: str | None = None,
     direct_add_fn: DirectAddFn | None = None,
     cto_publisher: CtoPublisher | None = None,
     now: datetime | None = None,
@@ -68,11 +137,32 @@ def run_intake(
     current_now = (now or datetime.now(UTC)).astimezone(UTC)
     overrides = collector_overrides or {}
 
+    resolved_kubedojo, _resolved_infra, _resolved_product, advisories_repo_dirs = _resolve_optional_repos(
+        kubedojo_repo=kubedojo_repo,
+        infra_repo=infra_repo,
+        product_repo=product_repo,
+    )
+
+    def _run_secnews() -> CollectorResult:
+        derived_pkgs = derive_installed_package_names(
+            include_dpkg=include_dpkg,
+            inventory_path=inventory_path,
+            extra_names=installed_packages,
+        )
+        return collect_secnews(installed_packages=derived_pkgs, now=current_now)
+
+    def _run_advisories() -> CollectorResult:
+        return collect_advisories(
+            repo_dirs=advisories_repo_dirs,
+            inventory_path=inventory_path,
+            include_dpkg=include_dpkg,
+        )
+
     default_factories: dict[str, CollectorFn] = {
-        "secnews": lambda: collect_secnews(now=current_now),
-        "advisories": lambda: collect_advisories(),
+        "secnews": _run_secnews,
+        "advisories": _run_advisories,
         "cli": lambda: collect_cli_releases(baseline=baseline, now=current_now),
-        "kubedojo": lambda: collect_kubedojo(now=current_now),
+        "kubedojo": lambda: collect_kubedojo(kubedojo_repo=resolved_kubedojo, now=current_now),
         "drift": lambda: collect_drift(now=current_now),
     }
 
@@ -91,11 +181,49 @@ def run_intake(
                 collected_by_key[item.event_key] = item
 
     all_items = list(collected_by_key.values())
-    known_keys = (
-        existing_keys
-        if existing_keys is not None
-        else fetch_existing_event_keys(conn=news_conn, news_cli=news_cli)
-    )
+    runtime_errors: list[str] = []
+
+    if existing_keys is not None:
+        known_keys = existing_keys
+    elif dry_run and not _has_configured_news_backend(conn=news_conn, news_cli=news_cli, news_api_url=news_api_url):
+        known_keys = set()
+    else:
+        try:
+            known_keys = fetch_existing_event_keys(
+                candidate_keys=[item.event_key for item in all_items],
+                conn=news_conn,
+                news_cli=news_cli,
+                news_api_url=news_api_url,
+            )
+        except NewsLookupError as exc:
+            # Fail closed: do NOT treat all items as unseen, do NOT call LLM, and do NOT alert CTO.
+            runtime_errors.append(f"news_lookup:{exc.reason}")
+            return {
+                "schema": INTAKE_SCHEMA_VERSION,
+                "observed_at": current_now.isoformat().replace("+00:00", "Z"),
+                "status": "error",
+                "dry_run": dry_run,
+                "no_llm": no_llm,
+                "baseline": baseline,
+                "qualify_helium": qualify_helium,
+                "collectors": [r.to_dict() for r in collector_results],
+                "collected_total": len(all_items),
+                "unseen_total": 0,
+                "triage": {"mode": "skipped_lookup_error", "triaged": 0, "errors": [exc.reason]},
+                "verdicts": {},
+                "persistence": {
+                    "dry_run": dry_run,
+                    "backend": "skipped",
+                    "created": 0,
+                    "updated": 0,
+                    "skipped": len(all_items),
+                    "errors": [f"news_lookup:{exc.reason}"],
+                    "items": [],
+                },
+                "cto_alert": {"sent": False, "reason": f"news_lookup_failed:{exc.reason}", "high_count": 0},
+                "errors": collector_errors + runtime_errors,
+            }
+
     unseen_items = [item for item in all_items if item.event_key not in known_keys]
 
     verdicts, triage_stats = triage_items(
@@ -115,18 +243,25 @@ def run_intake(
         direct_add_fn=direct_add_fn,
     )
 
-    # Alert CTO only on newly unseen HIGH-impact items so re-runs stay quiet.
-    alert = alert_cto_if_high(
-        unseen_items,
-        verdicts,
-        dry_run=dry_run,
-        publisher=cto_publisher,
-        now=current_now,
-    )
+    # Alert CTO on newly unseen HIGH-impact items plus any previously queued pending_high items
+    # whose prior publish failed, marking keys alerted only AFTER publish succeeds.
+    try:
+        alert = alert_cto_if_high(
+            unseen_items,
+            verdicts,
+            dry_run=dry_run,
+            publisher=cto_publisher,
+            state_dir=state_dir,
+            now=current_now,
+        )
+    except AlertStateError as exc:
+        runtime_errors.append(f"alert_state:{exc.reason}")
+        alert = {"sent": False, "reason": f"alert_state_failed:{exc.reason}", "high_count": 0}
 
     has_error = (
         any(r.status == "error" for r in collector_results)
         or bool(persistence.get("errors"))
+        or bool(runtime_errors)
         or (alert.get("high_count", 0) > 0 and not dry_run and not alert.get("sent", False))
     )
     status = "error" if has_error else ("degraded" if collector_errors else "ok")
@@ -146,7 +281,7 @@ def run_intake(
         "verdicts": {k: v.to_dict() for k, v in verdicts.items()},
         "persistence": persistence,
         "cto_alert": alert,
-        "errors": collector_errors + list(persistence.get("errors") or ()),
+        "errors": collector_errors + list(persistence.get("errors") or ()) + runtime_errors,
     }
 
 
@@ -181,6 +316,37 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Week-1 qualification: run both Gemini Helium and Haiku on unseen items and log comparison",
     )
     run_p.add_argument("--qualify-log", type=Path, help="JSONL file path for --qualify-helium dual-run records")
+    run_p.add_argument(
+        "--include-dpkg",
+        action="store_true",
+        help="Include installed dpkg OS packages for secnews USN filtering and advisories matching",
+    )
+    run_p.add_argument(
+        "--inventory-path",
+        type=Path,
+        help="Optional OS/kernel inventory JSON file passed to advisories and secnews USN filtering",
+    )
+    run_p.add_argument(
+        "--kubedojo-repo",
+        type=Path,
+        help="Path to kube-dojo checkout (auto-discovered from sibling directory when present)",
+    )
+    run_p.add_argument(
+        "--infra-repo",
+        type=Path,
+        help="Path to machinery-infra checkout (auto-discovered from sibling directory when present)",
+    )
+    run_p.add_argument(
+        "--product-repo",
+        type=Path,
+        help="Path to learn-ukrainian product checkout (auto-discovered from LU_PRODUCT_ROOT or sibling when present)",
+    )
+    run_p.add_argument(
+        "--state-dir",
+        type=Path,
+        default=None,
+        help="Directory for durable atomic alerted_keys.json state (defaults to /var/lib/machinery/batch_state/intake)",
+    )
     run_p.add_argument("--json", action="store_true", help="Emit daily-intake.v1 JSON on stdout")
 
     cov_p = subs.add_parser("coverage", help="Emit programmatically derived stack inventory and feed coverage report.")
@@ -225,6 +391,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         baseline=args.baseline,
         qualify_helium=args.qualify_helium,
         qualify_log_path=args.qualify_log,
+        include_dpkg=args.include_dpkg,
+        inventory_path=args.inventory_path,
+        kubedojo_repo=args.kubedojo_repo,
+        infra_repo=args.infra_repo,
+        product_repo=args.product_repo,
+        state_dir=args.state_dir if args.state_dir is not None else default_state_dir(),
     )
     if args.json:
         print(json.dumps(report, sort_keys=True))

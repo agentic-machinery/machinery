@@ -115,6 +115,75 @@ def _clean_version(raw: str) -> str:
     return cleaned or "unknown"
 
 
+def _collect_commits_fallback(
+    *,
+    slug: str,
+    repo_slug: str,
+    fetcher: HttpBytesFetcher,
+    cutoff: datetime | None,
+    timeout: float,
+    max_bytes: int,
+) -> list[IntakeItem]:
+    """Fallback to recent commits when a watched repository (e.g. cncf/curriculum) publishes no GitHub Releases."""
+    commits_url = f"https://api.github.com/repos/{repo_slug}/commits?per_page=5"
+    try:
+        raw = fetcher(commits_url, _github_headers(), timeout, max_bytes)
+        payload = json_depth.loads(raw.decode("utf-8"), max_depth=24)
+    except (UnsafeFetchError, UnicodeDecodeError, ValueError, RecursionError, TypeError):
+        return []
+    if not isinstance(payload, list):
+        return []
+
+    items: list[IntakeItem] = []
+    for entry in payload[:5]:
+        if not isinstance(entry, Mapping):
+            continue
+        sha = str(entry.get("sha") or "").strip()
+        commit_obj = entry.get("commit")
+        if not sha or not isinstance(commit_obj, Mapping):
+            continue
+        short_sha = sha[:10]
+        message = str(commit_obj.get("message") or "").strip()
+        first_line = next((ln.strip() for ln in message.splitlines() if ln.strip()), f"commit {short_sha}")
+        committer = commit_obj.get("committer")
+        author = commit_obj.get("author")
+        raw_date = (
+            committer.get("date")
+            if isinstance(committer, Mapping) and committer.get("date")
+            else (author.get("date") if isinstance(author, Mapping) else None)
+        )
+        pub = _parse_iso_dt(raw_date)
+        if cutoff is not None and pub is not None and pub < cutoff:
+            continue
+        link = str(entry.get("html_url") or f"https://github.com/{repo_slug}/commit/{sha}")
+        if not link.startswith("https://"):
+            link = f"https://github.com/{repo_slug}/commits"
+
+        is_exam_update = slug == "cncf-curriculum" or bool(re.search(r"\b(?:cka|ckad|cks)\b", message, re.IGNORECASE))
+        has_signal = bool(_DEPRECATION_OR_EXAM_RE.search(message))
+        urgency = "urgent" if is_exam_update else "daily"
+        severity = "high" if is_exam_update else ("medium" if has_signal else "low")
+
+        items.append(
+            IntakeItem(
+                event_key=sanitize_event_key(f"kubedojo:{slug}:commit-{short_sha}", fallback_prefix="kubedojo"),
+                title=safe_title(f"KubeDojo watch: {slug} {short_sha} ({first_line[:100]})"),
+                link=link,
+                source=f"kubedojo:{slug}",
+                topic="kubedojo",
+                projects=(KUBEDOJO_PROJECT_KEY,),
+                urgency=urgency,
+                summary=safe_summary(
+                    f"CNCF/Kubernetes curriculum watch ({repo_slug} commit {short_sha}): {message[:1200] or first_line}"
+                ),
+                collector="kubedojo",
+                published_at=pub,
+                severity=severity,
+            )
+        )
+    return items
+
+
 def collect_kubedojo(
     *,
     fetcher: HttpBytesFetcher | None = None,
@@ -141,12 +210,20 @@ def collect_kubedojo(
             errors.append(f"unknown_slug:{slug}")
             continue
         repo_slug, url = feed
+        releases_not_found = False
         try:
             raw = active_fetcher(url, _github_headers(), timeout, max_bytes)
             payload = json_depth.loads(raw.decode("utf-8"), max_depth=24)
-        except (UnsafeFetchError, UnicodeDecodeError, ValueError, RecursionError, TypeError) as exc:
-            reason = exc.reason if isinstance(exc, UnsafeFetchError) else type(exc).__name__
-            errors.append(f"{slug}:{reason}")
+        except UnsafeFetchError as exc:
+            if exc.reason == "http_404":
+                releases_not_found = True
+                payload = []
+            else:
+                errors.append(f"{slug}:{exc.reason}")
+                matched_by_slug[slug] = 0
+                continue
+        except (UnicodeDecodeError, ValueError, RecursionError, TypeError) as exc:
+            errors.append(f"{slug}:{type(exc).__name__}")
             matched_by_slug[slug] = 0
             continue
 
@@ -156,6 +233,21 @@ def collect_kubedojo(
             continue
 
         releases = [r for r in payload if isinstance(r, Mapping) and not r.get("draft") and not r.get("prerelease")]
+        if not releases:
+            fallback_items = _collect_commits_fallback(
+                slug=slug,
+                repo_slug=repo_slug,
+                fetcher=active_fetcher,
+                cutoff=cutoff,
+                timeout=timeout,
+                max_bytes=max_bytes,
+            )
+            items.extend(fallback_items)
+            matched_by_slug[slug] = len(fallback_items)
+            if releases_not_found and not fallback_items:
+                matched_by_slug[slug] = 0
+            continue
+
         slug_count = 0
         for rel in releases[:5]:
             ver = _clean_version(str(rel.get("tag_name") or rel.get("name") or ""))

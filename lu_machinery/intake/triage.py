@@ -1,10 +1,26 @@
-"""Bounded impact triage: Gemini Helium primary, Haiku fallback, week-1 qualification, and --no-llm."""
+"""Bounded impact triage: Gemini Helium primary, Haiku fallback, week-1 qualification, and --no-llm.
+
+Trust boundary for untrusted external feed text:
+- Every LLM triage invocation receives untrusted external RSS/advisory/release text framed inside
+  ``UNTRUSTED_DATA_START`` / ``UNTRUSTED_DATA_END`` markers via stdin.
+- Subprocesses execute inside a fresh empty ``0700`` temporary working directory with a stripped
+  environment preserving only minimal ``PATH``, ``HOME``, and ``LANG`` variables (never repository
+  cwd, never ``GH_TOKEN``, ``LU_DRIVER_STATE_DSN``, or provider API keys).
+- Primary Helium (``agy``) uses non-interactive print mode with ``--disable-slash-commands`` and
+  ``--sandbox`` (no ``--dangerously-skip-permissions``).
+- Fallback Haiku (``claude``) disables all built-in tools (``--tools ""``), blocks all ambient MCP
+  servers via ``--strict-mcp-config --mcp-config <empty-json>``, disables user/project/local
+  settings (``--setting-sources ""``), disables slash commands (``--disable-slash-commands``), and
+  disables disk session persistence (``--no-session-persistence``).
+"""
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -33,6 +49,9 @@ PROPOSAL_TAG = "[proposal - awaiting security review]"
 _VALID_IMPACTS: frozenset[str] = frozenset({"HIGH", "MEDIUM", "LOW"})
 _VALID_AFFECTS: frozenset[str] = frozenset({"yes", "maybe", "no"})
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+
+_MINIMAL_ENV_KEYS: tuple[str, ...] = ("PATH", "HOME", "LANG")
+_EMPTY_MCP_CONFIG_JSON = '{"mcpServers":{}}\n'
 
 LlmRunner = Callable[[str, str, str, float], str]
 
@@ -178,23 +197,90 @@ def deterministic_triage(item: IntakeItem) -> TriageVerdict:
     )
 
 
+def _minimal_llm_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build a stripped subprocess environment keeping only minimal PATH/HOME/LANG."""
+    source = os.environ if base_env is None else base_env
+    return {key: source[key] for key in _MINIMAL_ENV_KEYS if source.get(key)}
+
+
+def _build_llm_command(
+    provider: str,
+    model: str,
+    *,
+    mcp_config_path: Path | None = None,
+) -> list[str]:
+    """Build locked-down, non-interactive print-mode CLI arguments for untrusted triage text."""
+    if provider == HELIUM_PROVIDER:
+        return [
+            "--print",
+            "--model",
+            model,
+            "--output-format",
+            "text",
+            "--disable-slash-commands",
+            "--sandbox",
+        ]
+    if provider == HAIKU_PROVIDER:
+        if mcp_config_path is None:
+            raise TriageError("claude_mcp_config_missing")
+        return [
+            "-p",
+            "--model",
+            model,
+            "--output-format",
+            "text",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--mcp-config",
+            str(mcp_config_path),
+            "--setting-sources",
+            "",
+            "--disable-slash-commands",
+            "--no-session-persistence",
+        ]
+    raise TriageError(f"unsupported_provider:{provider}")
+
+
 def _default_llm_runner(provider: str, model: str, prompt: str, timeout: float) -> str:
-    """Invoke agy (Gemini Helium) or claude (Haiku mechanical_classification) without shell."""
+    """Invoke agy (Gemini Helium) or claude (Haiku mechanical_classification) in an isolated temp dir."""
     if provider == HELIUM_PROVIDER:
         binary = resolve_safe_executable("agy")
         if not binary:
             raise TriageError("agy_cli_missing")
-        cmd_args = ["run", "--model", model, "--no-tools"]
     elif provider == HAIKU_PROVIDER:
         binary = resolve_safe_executable("claude")
         if not binary:
             raise TriageError("claude_cli_missing")
-        cmd_args = ["-p", "--model", model, "--output-format", "text"]
     else:
         raise TriageError(f"unsupported_provider:{provider}")
 
+    minimal_env = _minimal_llm_env()
     try:
-        proc = run_checked_command(binary, cmd_args, input_text=prompt, timeout=timeout)
+        with tempfile.TemporaryDirectory(prefix="intake-triage-") as scratch_root:
+            root_path = Path(scratch_root)
+            os.chmod(root_path, 0o700)
+            empty_cwd = root_path / "cwd"
+            empty_cwd.mkdir(mode=0o700)
+            os.chmod(empty_cwd, 0o700)
+
+            mcp_config_path: Path | None = None
+            if provider == HAIKU_PROVIDER:
+                mcp_config_path = root_path / "empty-mcp.json"
+                mcp_config_path.write_text(_EMPTY_MCP_CONFIG_JSON, encoding="utf-8")
+                os.chmod(mcp_config_path, 0o600)
+
+            cmd_args = _build_llm_command(provider, model, mcp_config_path=mcp_config_path)
+            proc = run_checked_command(
+                binary,
+                cmd_args,
+                input_text=prompt,
+                timeout=timeout,
+                cwd=empty_cwd,
+                env=minimal_env,
+            )
+    except TriageError:
+        raise
     except subprocess.TimeoutExpired:
         raise TriageError(f"{provider}_timeout") from None
     except (OSError, ValueError) as exc:

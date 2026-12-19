@@ -27,9 +27,9 @@ from lu_machinery.intake.models import (
     sanitize_event_key,
 )
 
-CLAUDE_RELEASES_URL = "https://api.github.com/repos/anthropics/claude-code/releases?per_page=30"
-CODEX_RELEASES_URL = "https://api.github.com/repos/openai/codex/releases?per_page=30"
-T3CODE_RELEASES_URL = "https://api.github.com/repos/pingdotgg/t3code/releases?per_page=30"
+CLAUDE_RELEASES_URL = "https://api.github.com/repos/anthropics/claude-code/releases?per_page=10"
+CODEX_RELEASES_URL = "https://api.github.com/repos/openai/codex/releases?per_page=10"
+T3CODE_RELEASES_URL = "https://api.github.com/repos/pingdotgg/t3code/releases?per_page=10"
 DEFAULT_AGY_MANIFEST_URL = (
     "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json"
 )

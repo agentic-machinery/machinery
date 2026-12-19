@@ -8,6 +8,7 @@ import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -155,11 +156,15 @@ def resolve_feed(component: str, *, ecosystem: str) -> str:
             return STACK_PIN_FEEDS[comp]
         return ""
     if eco == "pre-commit-repo":
-        if "pre-commit/pre-commit-hooks" in comp or "github.com/" in comp:
-            slug = comp.split("github.com/", 1)[-1].rstrip("/")
+        parsed = urlsplit(comp)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme in {"http", "https"} and host in {"github.com", "www.github.com"}:
+            slug = parsed.path.strip("/")
             if slug.endswith(".git"):
                 slug = slug[:-4]
-            return f"github-releases:{slug}" if "/" in slug else ""
+            parts = [part for part in slug.split("/") if part]
+            if len(parts) == 2:
+                return f"github-releases:{parts[0]}/{parts[1]}"
         return ""
     if eco == "ansible-role":
         if comp in IAC_ROLE_FEEDS:

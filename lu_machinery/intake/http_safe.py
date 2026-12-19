@@ -279,6 +279,8 @@ def run_checked_command(
     *,
     input_text: str | None = None,
     timeout: float = 15.0,
+    cwd: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run one validated executable with shell=False and explicit argument list."""
     resolved = resolve_safe_executable(executable)
@@ -289,6 +291,13 @@ def run_checked_command(
         if not isinstance(item, str) or "\x00" in item:
             raise ValueError("subprocess argument contains null byte or non-string")
         argv.append(item)
+    env_dict: dict[str, str] | None = None
+    if env is not None:
+        env_dict = {}
+        for key, value in env.items():
+            if not isinstance(key, str) or not isinstance(value, str) or "\x00" in key or "\x00" in value:
+                raise ValueError("subprocess env contains null byte or non-string")
+            env_dict[key] = value
     # Validated executable resolved via resolve_safe_executable; shell=False; bounded timeout.
     return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
         argv,
@@ -297,6 +306,8 @@ def run_checked_command(
         capture_output=True,
         text=True,
         timeout=timeout,
+        cwd=str(cwd) if cwd is not None else None,
+        env=env_dict,
         check=False,
     )
 
