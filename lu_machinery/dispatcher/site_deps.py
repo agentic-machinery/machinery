@@ -944,16 +944,21 @@ def _intact(blob: Path, name: str) -> bool:
         return False
 
 
-def _ingest(store: Path, modules: Path) -> dict:
+def _checked_link(root: Path, rel: str, workspace_links: Mapping[str, str] | None) -> str:
+    here = root / rel
+    target = os.readlink(here)
+    if workspace_links and workspace_links.get(rel) == target:
+        # A locked npm workspace link is relative to the checkout, never to the primary.
+        return target
+    if os.path.isabs(target) or not (here.parent / target).resolve().is_relative_to(root):
+        raise NotCacheable(f"{rel} links outside the installed tree")
+    return target
+
+
+def _ingest(store: Path, modules: Path, *, workspace_links: Mapping[str, str] | None = None) -> dict:
     """Move the files of a freshly installed tree into the store and describe the tree."""
     root = modules.resolve()
     entries: list[list] = []
-
-    def link(here: Path, rel: str) -> None:
-        target = os.readlink(here)
-        if os.path.isabs(target) or not (here.parent / target).resolve().is_relative_to(root):
-            raise NotCacheable(f"{rel} links outside the installed tree")
-        entries.append(["l", rel, target])
 
     for directory, subdirs, files in os.walk(modules):
         here = Path(directory)
@@ -963,12 +968,15 @@ def _ingest(store: Path, modules: Path) -> dict:
             subdirs[:] = [d for d in subdirs if d not in RUNTIME_CACHES]
         for name in sorted(subdirs):
             rel = (relative / name).as_posix()
-            link(here / name, rel) if (here / name).is_symlink() else entries.append(["d", rel])
+            if (here / name).is_symlink():
+                entries.append(["l", rel, _checked_link(root, rel, workspace_links)])
+            else:
+                entries.append(["d", rel])
         for name in sorted(files):
             path, rel = here / name, (relative / name).as_posix()
             info = path.lstat()
             if stat.S_ISLNK(info.st_mode):
-                link(path, rel)
+                entries.append(["l", rel, _checked_link(root, rel, workspace_links)])
             elif stat.S_ISREG(info.st_mode):
                 executable = bool(info.st_mode & stat.S_IXUSR)
                 digest = _sha256(path) + ("x" if executable else "")
@@ -1256,6 +1264,104 @@ def status(repo: Path) -> dict:
     blobs = [p for p in (store / "blobs").glob("*/*")] if store.is_dir() else []
     return {"store": str(store), "trees": len(list((store / "trees").glob("*.json"))) if store.is_dir() else 0,
             "blobs": len(blobs), "bytes": sum(p.stat().st_size for p in blobs)}
+
+
+def _placed_packages(project: Path, modules: Path) -> dict[str, str]:
+    """Verify npm's installed inventory against the checkout lock and bind local workspace links."""
+    inventory = modules / ".package-lock.json"
+    if modules.is_symlink() or inventory.is_symlink():
+        raise NotCacheable("linked install")
+    modules = modules.resolve(strict=True)
+    locked = _json_loads((project / "package-lock.json").read_bytes(), max_depth=512)
+    installed = _json_loads(inventory.read_bytes(), max_depth=512)
+    if not all(isinstance(doc, dict) and isinstance(doc.get("packages"), dict) for doc in (locked, installed)):
+        raise NotCacheable("missing npm inventory")
+    if installed["packages"].keys() - locked["packages"].keys():
+        raise NotCacheable("unlocked package in inventory")
+    links = {}
+    for name, entry in locked["packages"].items():
+        if not name.startswith("node_modules/"):
+            continue
+        rel = name.removeprefix("node_modules/")
+        if not isinstance(entry, dict) or not rel or Path(rel).is_absolute() or ".." in Path(rel).parts:
+            raise NotCacheable("invalid locked package")
+        actual = installed["packages"].get(name)
+        if actual is None and entry.get("optional"):
+            continue
+        if not isinstance(actual, dict) or any(entry.get(k) != actual.get(k) for k in ("version", "integrity", "link")):
+            raise NotCacheable("installed package differs from lock")
+        package = modules / rel
+        if entry.get("link"):
+            if package.parent.resolve(strict=True) != package.parent:
+                raise NotCacheable("linked workspace parent")
+            target = entry.get("resolved")
+            if not isinstance(target, str) or not target or target != actual.get("resolved"):
+                raise NotCacheable("unbound workspace")
+            workspace = project / target
+            if Path(target).is_absolute() or not workspace.resolve(strict=True).is_relative_to(project.resolve()):
+                raise NotCacheable("external workspace")
+            links[rel] = os.path.relpath(workspace, (project / name).parent)
+            if os.readlink(package) != links[rel]:
+                raise NotCacheable("workspace target mismatch")
+        else:
+            manifest = package / "package.json"
+            if package.is_symlink() or manifest.is_symlink() or not manifest.resolve(strict=True).is_relative_to(modules):
+                raise NotCacheable("linked package")
+            metadata = _json_loads(manifest.read_bytes(), max_depth=512)
+            if not isinstance(metadata, dict) or metadata.get("version") != entry.get("version"):
+                raise NotCacheable("wrong installed version")
+    return links
+
+
+def _check_existing_links(modules: Path, links: Mapping[str, str]) -> None:
+    """A retry can inherit links outside the npm inventory, including .bin commands."""
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    root = modules.resolve(strict=True)
+    # Path.walk lists directory symlinks in files when follow_symlinks is false.
+    for folder, _, files in root.walk(on_error=unreadable):
+        for name in files:
+            path = folder / name
+            if stat.S_ISLNK(path.lstat().st_mode):
+                _checked_link(root, path.relative_to(root).as_posix(), links)
+
+
+def provision_placed(repo: Path, worktree: Path) -> None:
+    """Seed both isolated installs from the registered clone. Never run checkout npm scripts on the host."""
+    store = store_root(repo)
+    for project, primary in ((worktree, repo), (worktree / SITE, repo / SITE)):
+        if project.is_symlink() or primary.is_symlink():
+            raise NotCacheable("linked project")
+        for name in INSTALL_INPUTS[:2]:
+            if ((project / name).is_symlink() or (primary / name).is_symlink()
+                    or _sha256(project / name) != _sha256(primary / name)):
+                raise NotCacheable("primary install inputs differ")
+        destination = project / "node_modules"
+        if destination.exists() or destination.is_symlink():
+            _check_existing_links(destination, _placed_packages(project, destination))
+            continue
+        modules = primary / "node_modules"
+        links = _placed_packages(project, modules)
+        facts = {"placed": LAYOUT, "lock": _sha256(project / "package-lock.json"),
+                 "inventory": _sha256(modules / ".package-lock.json")}
+        key = _digest(facts)
+        manifest = store / "trees" / f"{key}.json"
+        with _locked(store / "prune.lock", fcntl.LOCK_SH), _locked(store / "locks" / f"{key}.lock", fcntl.LOCK_EX):
+            if _altered(store, manifest) is not None:
+                # _ingest changes file modes and links inodes. Only give it a private snapshot on a cache miss.
+                with tempfile.TemporaryDirectory(dir=store) as tmp:
+                    snapshot = Path(tmp) / "node_modules"
+                    shutil.copytree(
+                        modules, snapshot, symlinks=True,
+                        ignore=lambda path, names, root=modules: set(names) & RUNTIME_CACHES if Path(path) == root else set(),
+                    )
+                    _placed_packages(project, snapshot)
+                    tree = _ingest(store, snapshot, workspace_links=links)
+                    _write_manifest(store, key, facts, tree)
+            materialize(repo, project, key)
+    if _prune_cadence_due(store):
+        prune(repo, blocking=False)
 
 
 def provision(repo: Path, worktree: Path) -> None:
