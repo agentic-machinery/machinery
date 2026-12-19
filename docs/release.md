@@ -670,13 +670,25 @@ does these steps in order:
     and invoke `release_cut post-release --x-agent <trailer> --product-commit <sha> --adopt-pr <number> --no-alert`.
     That machinery PR (`chore(release): record $V and start <next>`) records
     the changelog section, moves the version files to the next patch version,
-    updates `.github/workflows/product-consumer.pin` to the verified product
-    commit (unless machinery `main` moved the pin since the release tag),
-    refreshes `uv.lock`, records `claude-cto` decision custody in
-    `pr_ownership`, and starts its resolver-picked review of record in parallel
-    with CI. Once both PRs are `MERGED`, `release_cut advance` sends one
-    `ready to install` Fleet message to `claude-cto`. Landing still requires
-    the applicable review gate and a green CI Gate.
+    updates `.github/workflows/product-consumer.pin` to the verified merged
+    adoption commit whose `uv.lock` pins the release wheel (unless machinery
+    `main` moved the pin since the release tag), refreshes `uv.lock`, records
+    `claude-cto` decision custody in `pr_ownership`, and starts its
+    resolver-picked review of record in parallel with CI. Once both PRs are
+    `MERGED`, `release_cut advance` sends one `ready to install` Fleet message
+    to `claude-cto`. Standalone `release_cut post-release` enforces the same
+    merged-adoption and `uv.lock` proof before opening a promoted release's
+    post-release PR (withdrawn pre-releases still use `clean_up`'s internal
+    yanked path). Landing still requires the applicable review gate and a
+    green CI Gate.
+
+    For the first transition cut before this wheel is installed on the host,
+    disable the older installed timer via `~/.config/machinery/release_advance.json`
+    (`{"enabled": false}`) so it cannot race Stage 2 without `--product-commit`,
+    cut and advance from the candidate source checkout (`PYTHONPATH="$MACHINERY" ... -P`
+    with `LU_RELEASE_ADVANCE_CONFIG` pointing to an enabled config), and
+    re-enable the timer config once the new wheel is installed. `release_cut advance`
+    invokes `post-release` from the same trusted package that runs `advance`.
 
 `dispatch-review` exposes the same owner-custody and review-dispatch path for
 rehearsal-pin PRs (`infra-private`), retries, and moved heads across all three

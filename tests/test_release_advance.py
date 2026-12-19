@@ -988,6 +988,10 @@ def test_live_ports_invoke_existing_recorder_publisher_post_release_and_comms_fr
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        release_cut, "_running_module_base",
+        lambda module: ([runtime_py, "-I", "-m", module], None),
+    )
 
     receipt = ports.record_verdict(
         run.task_id, run.record["run_nonce"], 14041, PRODUCT_REPO,
@@ -1730,15 +1734,46 @@ def test_silent_loss_of_product_consumer_pin_update_in_standalone_advance_post_r
             x_agent=x_agent, adopt_pr=adopt_pr_num, product_commit=product_commit,
             git_identity=("-c", "user.name=Test", "-c", "user.email=test@example.invalid"),
         )
+        tag_sha = _git(seed, "rev-parse", "v0.1.134^{commit}")
+        rel_json = json.dumps({
+            "tagName": "v0.1.134",
+            "isPrerelease": False,
+            "isDraft": False,
+            "body": (
+                f"## Build\n\n- Commit: `{tag_sha}`\n\n## Identity\n\n```text\n"
+                f"{REL_134_WHEEL}  lu_machinery-0.1.134-py3-none-any.whl\n"
+                f"{REL_134_SDIST}  lu_machinery-0.1.134.tar.gz\n```\n"
+            ),
+            "assets": [
+                {"name": "lu_machinery-0.1.134-py3-none-any.whl", "digest": f"sha256:{REL_134_WHEEL}", "state": "uploaded"},
+                {"name": "lu_machinery-0.1.134.tar.gz", "digest": f"sha256:{REL_134_SDIST}", "state": "uploaded"},
+                {"name": "SHA256SUMS", "digest": f"sha256:{REL_134_SUMS}", "state": "uploaded"},
+            ],
+        })
+        pr_json = json.dumps([{
+            "number": 14041, "title": "chore(deps): adopt lu-machinery 0.1.134", "state": "MERGED",
+            "isDraft": False, "headRefName": adopt_branch, "headRefOid": REL_134_ADOPT_HEAD,
+            "baseRefName": "main", "isCrossRepository": False,
+            "mergeCommit": {"oid": REL_134_ADOPT_MERGE},
+        }])
         real_run = cut.run
-        cut.run = lambda argv, **kw: (
-            subprocess.CompletedProcess(argv, 0, "", "")
-            if "push" in [str(part) for part in argv]
-            else real_run(argv, **kw)
-        )
-        cut.release_duplicate_conflicts = lambda *_a: []
-        cut.publisher = lambda *_a: f"https://github.com/{MACHINERY_REPO}/pull/2999\n"
-        cut.last_full_release = lambda _clone, tag: tag
+
+        def _fake_cut_run(argv: Any, **kw: Any) -> subprocess.CompletedProcess[str]:
+            cmd = [str(part) for part in argv]
+            if cmd[:3] == ["gh", "release", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, rel_json, "")
+            if cmd[:3] == ["gh", "pr", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, pr_json, "")
+            if cmd[:2] == ["gh", "api"] and "contents/uv.lock" in " ".join(cmd):
+                return subprocess.CompletedProcess(cmd, 0, _lock_text("0.1.134"), "")
+            if "push" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return real_run(argv, **kw)
+
+        cut.run = _fake_cut_run  # type: ignore[method-assign]
+        cut.release_duplicate_conflicts = lambda *_a: []  # type: ignore[method-assign]
+        cut.publisher = lambda *_a: f"https://github.com/{MACHINERY_REPO}/pull/2999\n"  # type: ignore[method-assign]
+        cut.last_full_release = lambda _clone, tag: tag  # type: ignore[method-assign]
         monkeypatch.setattr(cut, "_dispatch_cut_pr_review", lambda **_k: None)
         assert release_cut.open_post_release(cut) == 0
 
@@ -1757,10 +1792,55 @@ def test_silent_loss_of_product_consumer_pin_update_in_standalone_advance_post_r
         version="0.1.134",
         product_repo=PRODUCT_REPO,
         adopt_pr=14041,
+        commit_kind="merged_adoption",
     )
     assert (work / "machinery" / pin_name).read_text(encoding="utf-8") == expected_pin
     changed_files = _git(work / "machinery", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()
     assert pin_name in changed_files
+
+
+def test_source_transition_advance_invokes_same_source_post_release_not_stale_installed_wheel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: source transition advance launching stale installed -I runtime that rejects --product-commit/--adopt-pr."""
+    import sys
+
+    stale_runtime = tmp_path / "stale-installed-venv/bin/python"
+    stale_runtime.parent.mkdir(parents=True)
+    stale_runtime.write_text(
+        "#!/bin/sh\n"
+        'printf "unrecognized arguments: --product-commit --adopt-pr\\n" >&2\n'
+        "exit 2\n",
+        encoding="utf-8",
+    )
+    stale_runtime.chmod(0o755)
+    ports = release_advance.LiveAdvancePorts(
+        machinery_repo=MACHINERY_REPO,
+        product_repo=PRODUCT_REPO,
+        machinery_checkout=tmp_path,
+        primary=tmp_path,
+        runtime_python=stale_runtime,
+        task_root=tmp_path / "tasks",
+        alert=False,
+    )
+    seen: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append((cmd, kwargs.get("env")))
+        assert cmd[0] != str(stale_runtime), "source advance must not invoke stale installed runtime_python"
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    ports.start_post_release("claude/claude-opus-5-5", product_commit=REL_134_ADOPT_MERGE, adopt_pr=14041)
+    assert len(seen) == 1
+    cmd, child_env = seen[0]
+    expected_root = str(Path(release_cut.__file__).resolve().parents[1])
+    assert cmd == [
+        str(Path(sys.executable).absolute()), "-P", "-s", "-m", "lu_machinery.release_cut",
+        "post-release", "--x-agent", "claude/claude-opus-5-5",
+        "--product-commit", REL_134_ADOPT_MERGE, "--adopt-pr", "14041", "--no-alert",
+    ]
+    assert child_env is not None and child_env["PYTHONPATH"] == expected_root
 
 
 def test_live_ports_record_verdict_uses_git_checkout_when_primary_is_non_repo(

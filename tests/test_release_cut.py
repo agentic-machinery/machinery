@@ -3092,9 +3092,17 @@ def test_publisher_uses_release_interpreter_not_stale_host_python(tmp_path, monk
     assert "--milestone" in lines[1] and "--milestone" in lines[4]
     assert lines[2].endswith("--no-prerelease --latest")
 
-    # Cleanup after full release emits a complete resume command with required roots, LU_PYTHON, --x-agent,
-    # --no-alert when alert=False, and a non-leaking --machinery-remote placeholder when a custom remote was used.
+    # Cleanup after full release with an open adopt PR routes recovery through advance (never premature post-release).
     monkeypatch.setattr(cut, "remote_state", lambda: (True, "released", [1275]))
+    open_adopt_msg = cut.clean_up("mark adopt PR ready")
+    assert "release_cut advance" in open_adopt_msg
+    assert "post-release runs only after adoption merges" in open_adopt_msg
+    assert "-m lu_machinery.release_cut post-release" not in open_adopt_msg
+
+    # Cleanup after full release once no open adopt PR remains emits a complete post-release resume command with
+    # required roots, LU_PYTHON, --x-agent, --no-alert when alert=False, and a non-leaking --machinery-remote
+    # placeholder when a custom remote was used.
+    monkeypatch.setattr(cut, "remote_state", lambda: (True, "released", []))
     custom_resume_msg = cut.clean_up("post-release PR")
     quoted_root = shlex.quote(str(primary.absolute()))
     quoted_product = shlex.quote(str(product_seed))
@@ -3109,7 +3117,7 @@ def test_publisher_uses_release_interpreter_not_stale_host_python(tmp_path, monk
         resume_msg = cut.clean_up("post-release PR")
         default_remote_ctx.setattr(cut, "alert", True)
         alert_on_msg = cut.clean_up("post-release PR")
-    resume_command = resume_msg.partition("then run ")[2]
+    resume_command = resume_msg.partition("after confirming adoption merged, run ")[2]
     assert resume_command.endswith(
         f"{shlex.quote(str(installed))} -I -m lu_machinery.release_cut post-release "
         "--x-agent claude/claude-opus-5-5 --no-alert"
@@ -6680,7 +6688,7 @@ def test_execute_releases_lock_after_adopt_dispatch_without_blocking_or_prematur
 def test_open_post_release_preserves_product_consumer_pin_update_and_rejects_invalid_commit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Defect class: silent loss of product-consumer.pin update in standalone advance post-release."""
+    """Defect class: silent loss of product-consumer.pin update or premature post-release before adoption merges."""
     pin_name = ".github/workflows/product-consumer.pin"
     initial_pin = (
         "# General header describing CI Gate consumer checks.\n"
@@ -6690,6 +6698,18 @@ def test_open_post_release_preserves_product_consumer_pin_update_and_rejects_inv
         "test tests/api/test_installed_monitor_drill_routes.py\n"
     )
     verified_commit = "b" * 40
+    wheel_sha = "1" * 64
+    sdist_sha = "2" * 64
+    sums_sha = "3" * 64
+    machinery_repo = "agentic-machinery/machinery"
+    product_repo = "learn-ukrainian/learn-ukrainian.github.io"
+    wheel_url = f"https://github.com/{machinery_repo}/releases/download/v0.1.138/lu_machinery-0.1.138-py3-none-any.whl"
+    valid_lock = (
+        'version = 1\n\n[[package]]\nname = "lu-machinery"\nversion = "0.1.138"\n'
+        f'source = {{ url = "{wheel_url}" }}\n'
+        f'wheels = [\n    {{ url = "{wheel_url}", hash = "sha256:{wheel_sha}" }},\n]\n'
+    )
+
     seed = tmp_path / "machinery-seed"
     _init_repo(seed)
     (seed / "CHANGELOG.md").write_text(
@@ -6719,47 +6739,121 @@ def test_open_post_release_preserves_product_consumer_pin_update_and_rejects_inv
     bare = tmp_path / "machinery.git"
     subprocess.run(["git", "clone", "--quiet", "--bare", str(seed), str(bare)], check=True)
 
-    # 1. Standalone open_post_release with verified product_commit + adopt_pr updates pin identically to execute().
-    work = tmp_path / "work-pin"
-    (work / "home").mkdir(parents=True)
-    (work / "tmp").mkdir(parents=True)
-    cut = Cut(
-        work=work, dry_run=False, machinery_remote=str(bare), product_remote="",
-        machinery_repo="agentic-machinery/machinery",
-        product_repo="learn-ukrainian/learn-ukrainian.github.io",
-        host_python=Path(sys.executable), primary=tmp_path, alert=False,
-        x_agent="claude/claude-opus-5-5", adopt_pr=14088, product_commit=verified_commit,
-        git_identity=("-c", "user.name=Release Cut", "-c", "user.email=release-cut@example.invalid"),
-    )
-    real_run = cut.run
-    cut.run = lambda argv, **kw: (
-        subprocess.CompletedProcess(argv, 0, "", "")
-        if "push" in [str(part) for part in argv]
-        else real_run(argv, **kw)
-    )
-    cut.release_duplicate_conflicts = lambda *_a: []
-    cut.publisher = lambda *_a: "https://github.com/agentic-machinery/machinery/pull/2999\n"
-    cut.last_full_release = lambda _clone, tag: tag
-    monkeypatch.setattr(cut, "_dispatch_cut_pr_review", lambda **_k: None)
-    monkeypatch.setattr(release_cut, "utc_date", lambda: "2026-12-18")
+    release_payload = {
+        "tagName": "v0.1.138",
+        "isPrerelease": False,
+        "isDraft": False,
+        "body": (
+            f"## Build\n\n- Commit: `{tag_commit}`\n\n## Identity\n\n```text\n"
+            f"{wheel_sha}  lu_machinery-0.1.138-py3-none-any.whl\n"
+            f"{sdist_sha}  lu_machinery-0.1.138.tar.gz\n```\n"
+        ),
+        "assets": [
+            {"name": "lu_machinery-0.1.138-py3-none-any.whl", "digest": f"sha256:{wheel_sha}", "state": "uploaded"},
+            {"name": "lu_machinery-0.1.138.tar.gz", "digest": f"sha256:{sdist_sha}", "state": "uploaded"},
+            {"name": "SHA256SUMS", "digest": f"sha256:{sums_sha}", "state": "uploaded"},
+        ],
+    }
 
-    assert release_cut.open_post_release(cut) == 0
-    assert cut.head == tag_commit
+    def _wire_standalone(
+        work_dir: Path,
+        remote: Path,
+        *,
+        adopt_state: str = "MERGED",
+        merge_sha: str | None = verified_commit,
+        lock_text: str = valid_lock,
+        adopt_pr: int | None = 14088,
+        product_commit: str | None = verified_commit,
+    ) -> Cut:
+        (work_dir / "home").mkdir(parents=True)
+        (work_dir / "tmp").mkdir(parents=True)
+        cut = Cut(
+            work=work_dir, dry_run=False, machinery_remote=str(remote), product_remote="",
+            machinery_repo=machinery_repo, product_repo=product_repo,
+            host_python=Path(sys.executable), primary=tmp_path, alert=False,
+            x_agent="claude/claude-opus-5-5", adopt_pr=adopt_pr, product_commit=product_commit,
+            git_identity=("-c", "user.name=Release Cut", "-c", "user.email=release-cut@example.invalid"),
+        )
+        real_run = cut.run
+
+        def _fake_run(argv, **kw):
+            cmd = [str(part) for part in argv]
+            if cmd[:3] == ["gh", "release", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(release_payload), "")
+            if cmd[:3] == ["gh", "pr", "list"]:
+                rows = [{
+                    "number": 14088,
+                    "title": "chore(deps): adopt lu-machinery 0.1.138",
+                    "state": adopt_state,
+                    "isDraft": False,
+                    "headRefName": "release/lu-machinery-0.1.138",
+                    "headRefOid": "d" * 40,
+                    "baseRefName": "main",
+                    "isCrossRepository": False,
+                    "mergeCommit": {"oid": merge_sha} if merge_sha is not None else None,
+                }]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
+            if cmd[:2] == ["gh", "api"] and "contents/uv.lock" in " ".join(cmd):
+                return subprocess.CompletedProcess(cmd, 0, lock_text, "")
+            if "push" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return real_run(argv, **kw)
+
+        cut.run = _fake_run
+        cut.release_duplicate_conflicts = lambda *_a: []
+        cut.publisher = lambda *_a: f"https://github.com/{machinery_repo}/pull/2999\n"
+        cut.last_full_release = lambda _clone, tag: tag
+        monkeypatch.setattr(cut, "_dispatch_cut_pr_review", lambda **_k: None)
+        return cut
+
+    # 1. Manual post-release BEFORE adoption merges is refused fail-closed (even without --product-commit).
+    cut_open = _wire_standalone(
+        tmp_path / "work-open-adopt", bare, adopt_state="OPEN", merge_sha=None, adopt_pr=None, product_commit=None,
+    )
+    with pytest.raises(CutError, match="must be MERGED before opening the post-release PR"):
+        release_cut.open_post_release(cut_open)
+
+    # 2. Mismatched --product-commit or mismatched uv.lock wheel hash is refused fail-closed.
+    cut_wrong_sha = _wire_standalone(tmp_path / "work-wrong-sha", bare, product_commit="e" * 40)
+    with pytest.raises(CutError, match="does not match merged adoption PR"):
+        release_cut.open_post_release(cut_wrong_sha)
+
+    cut_bad_lock = _wire_standalone(
+        tmp_path / "work-bad-lock", bare, lock_text=valid_lock.replace(wheel_sha, "0" * 64),
+    )
+    with pytest.raises(CutError, match="wheel hash"):
+        release_cut.open_post_release(cut_bad_lock)
+
+    # 3. Standalone open_post_release (both with flags and manual recovery without flags) verifies merged adoption
+    #    and updates product-consumer.pin with merged-adoption provenance.
+    monkeypatch.setattr(release_cut, "utc_date", lambda: "2026-12-18")
     expected_pin = release_cut.update_product_consumer_pin(
         initial_pin,
         product_commit=verified_commit,
         date="2026-12-18",
         version="0.1.138",
-        product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        product_repo=product_repo,
         adopt_pr=14088,
+        commit_kind="merged_adoption",
     )
-    assert (work / "machinery" / pin_name).read_text(encoding="utf-8") == expected_pin
-    changed_files = _git(work / "machinery", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()
-    assert pin_name in changed_files
-    body_text = (work / "post-release-body.md").read_text(encoding="utf-8")
-    assert verified_commit in body_text and "learn-ukrainian/learn-ukrainian.github.io#14088" in body_text
+    assert "verified merged adoption commit" in expected_pin and "uv.lock verified" in expected_pin
+    for case_name, passed_commit, passed_pr in (
+        ("work-pin", verified_commit, 14088),
+        ("work-manual-recover", None, None),
+    ):
+        work_dir = tmp_path / case_name
+        cut = _wire_standalone(work_dir, bare, product_commit=passed_commit, adopt_pr=passed_pr)
+        assert release_cut.open_post_release(cut) == 0
+        assert cut.head == tag_commit
+        assert cut.adopt_pr == 14088
+        assert (work_dir / "machinery" / pin_name).read_text(encoding="utf-8") == expected_pin
+        changed_files = _git(work_dir / "machinery", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()
+        assert pin_name in changed_files
+        body_text = (work_dir / "post-release-body.md").read_text(encoding="utf-8")
+        assert verified_commit in body_text and f"{product_repo}#14088" in body_text
+        assert "merged adoption commit whose `uv.lock` was verified" in body_text
 
-    # 2. If machinery main updated the pin AFTER the release tag was cut, open_post_release retains the concurrent pin.
+    # 4. If machinery main updated the pin AFTER the release tag was cut, open_post_release retains the concurrent pin.
     concurrent_pin = initial_pin.replace("a" * 40, "c" * 40).replace("2026-12-15", "2026-12-18")
     (seed / pin_name).write_text(concurrent_pin, encoding="utf-8")
     _git(seed, "add", pin_name)
@@ -6767,32 +6861,13 @@ def test_open_post_release_preserves_product_consumer_pin_update_and_rejects_inv
     bare2 = tmp_path / "machinery2.git"
     subprocess.run(["git", "clone", "--quiet", "--bare", str(seed), str(bare2)], check=True)
     work2 = tmp_path / "work-concurrent"
-    (work2 / "home").mkdir(parents=True)
-    (work2 / "tmp").mkdir(parents=True)
-    cut2 = Cut(
-        work=work2, dry_run=False, machinery_remote=str(bare2), product_remote="",
-        machinery_repo="agentic-machinery/machinery",
-        product_repo="learn-ukrainian/learn-ukrainian.github.io",
-        host_python=Path(sys.executable), primary=tmp_path, alert=False,
-        x_agent="claude/claude-opus-5-5", adopt_pr=14088, product_commit=verified_commit,
-        git_identity=("-c", "user.name=Release Cut", "-c", "user.email=release-cut@example.invalid"),
-    )
-    real_run2 = cut2.run
-    cut2.run = lambda argv, **kw: (
-        subprocess.CompletedProcess(argv, 0, "", "")
-        if "push" in [str(part) for part in argv]
-        else real_run2(argv, **kw)
-    )
-    cut2.release_duplicate_conflicts = lambda *_a: []
-    cut2.publisher = lambda *_a: "https://github.com/agentic-machinery/machinery/pull/3000\n"
-    cut2.last_full_release = lambda _clone, tag: tag
-    monkeypatch.setattr(cut2, "_dispatch_cut_pr_review", lambda **_k: None)
+    cut2 = _wire_standalone(work2, bare2)
     capsys.readouterr()
     assert release_cut.open_post_release(cut2) == 0
     assert (work2 / "machinery" / pin_name).read_text(encoding="utf-8") == concurrent_pin
     assert "retaining the reviewed pin" in capsys.readouterr().out
 
-    # 3. CLI rejects malformed --product-commit or non-positive --adopt-pr with exit 2.
+    # 5. CLI rejects malformed --product-commit or non-positive --adopt-pr with exit 2.
     with pytest.raises(SystemExit) as bad_sha:
         release_cut.main(["post-release", "--x-agent", "claude/claude-opus-5-5", "--product-commit", "not-a-sha"])
     assert bad_sha.value.code == 2

@@ -33,11 +33,13 @@ Each `release_cut advance` invocation acquires a non-blocking exclusive lock, sk
      SHA-256) and fails closed if missing or mismatched.
    - Starts
      `lu_machinery.release_cut post-release --x-agent <trailer> --product-commit <sha> --adopt-pr <number> --no-alert`
-     once when no post-release PR exists yet, taking the `X-Agent` trailer from `--x-agent`,
-     configuration, or the merged adoption PR commit. Passing `--product-commit` and `--adopt-pr`
-     preserves the `.github/workflows/product-consumer.pin` update identically to the prior
-     in-cut path (while still retaining any concurrent pin update merged to machinery `main` after
-     the release tag).
+     from the same trusted package that runs `advance` once when no post-release PR exists yet,
+     taking the `X-Agent` trailer from `--x-agent`, configuration, or the merged adoption PR
+     commit. Passing `--product-commit` and `--adopt-pr` updates
+     `.github/workflows/product-consumer.pin` to the merged adoption commit whose `uv.lock` was
+     verified against the release (while still retaining any concurrent pin update merged to
+     machinery `main` after the release tag). Standalone `post-release` enforces the same
+     merged-adoption and `uv.lock` proof before writing a promoted release's post-release PR.
    - Advances an existing open post-release PR through the same review recording, CI check, and
      `publish pr-merge` sequence without opening a duplicate PR or dispatching a second review.
 3. **Messages (two only, sent once to `claude-cto`):**
@@ -47,7 +49,7 @@ Each `release_cut advance` invocation acquires a non-blocking exclusive lock, sk
      review; red CI check; moved head; queue ejection; draft/held/closed PR; missing or mismatched
      digests).
 
-## Kill switch
+## Kill switch and transition cut
 
 Set `enabled` to `false` in `~/.config/machinery/release_advance.json` (or the file named by
 `LU_RELEASE_ADVANCE_CONFIG`) to stop advancement on the next run with no service restart:
@@ -55,6 +57,14 @@ Set `enabled` to `false` in `~/.config/machinery/release_advance.json` (or the f
 ```json
 {"enabled": false}
 ```
+
+For the first transition cut before a release containing new `post-release` flags is installed on
+the host, set `{"enabled": false}` in `~/.config/machinery/release_advance.json` so the older
+installed timer cannot race Stage 2 without `--product-commit`. Run both `cut` and `advance` from
+the candidate source checkout (`PYTHONPATH="$MACHINERY" ... -P`, overriding
+`LU_RELEASE_ADVANCE_CONFIG` to an enabled config path); `advance` launches `post-release` from
+that same source package rather than the stale installed `-I` wheel. Re-enable
+`~/.config/machinery/release_advance.json` after installing the new wheel.
 
 Existing `release_cut` subcommands (`cut`, `post-release`, `dispatch-review`, `check-changelog`)
 keep working unchanged.

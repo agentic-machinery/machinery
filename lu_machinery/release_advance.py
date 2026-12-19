@@ -1731,20 +1731,33 @@ class LiveAdvancePorts:
                 f"{_single_line(proc.stderr or proc.stdout)}",
             )
 
+    def _post_release_invocation(self, *args: str) -> tuple[list[str | Path], dict[str, str] | None]:
+        """Run ``lu_machinery.release_cut`` from the same trusted package that is running ``release_advance``."""
+        try:
+            base, package_root = release_cut._running_module_base("lu_machinery.release_cut")
+        except release_cut.CutError:
+            base, package_root = [self.runtime_python, "-I", "-m", "lu_machinery.release_cut"], None
+        if package_root is None:
+            return [self.runtime_python, "-I", "-m", "lu_machinery.release_cut", *args], None
+        env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
+        env["PYTHONPATH"] = str(package_root)
+        return [*base, *args], env
+
     def start_post_release(self, x_agent: str, *, product_commit: str, adopt_pr: int) -> None:
         if not _SHA40_RE.fullmatch(product_commit):
             raise AdvanceStopError("post_release_start", f"invalid product commit SHA {product_commit!r}")
         if type(adopt_pr) is not int or adopt_pr <= 0:
             raise AdvanceStopError("post_release_start", f"invalid adoption PR number {adopt_pr!r}")
+        argv, env = self._post_release_invocation(
+            "post-release", "--x-agent", x_agent,
+            "--product-commit", product_commit,
+            "--adopt-pr", str(adopt_pr),
+            "--no-alert",
+        )
         proc = self._run(
-            [
-                self.runtime_python, "-I", "-m", "lu_machinery.release_cut",
-                "post-release", "--x-agent", x_agent,
-                "--product-commit", product_commit,
-                "--adopt-pr", str(adopt_pr),
-                "--no-alert",
-            ],
+            argv,
             cwd=self.primary,
+            env=env,
             timeout=900,
         )
         if proc.returncode != 0:

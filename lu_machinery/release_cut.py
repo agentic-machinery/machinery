@@ -1025,7 +1025,7 @@ def _render_release_review_brief(
         "post-release": (
             "AC-01: `CHANGELOG.md` records the released version section with anchor and compare links while leaving `Unreleased` empty.",
             "AC-02: `pyproject.toml`, `package.json`, `package-lock.json` and `uv.lock` advance consistently to the next patch version.",
-            "AC-03: Any `.github/workflows/product-consumer.pin` update advances the commit pin and refreshes its `# Pinned` provenance comment to the cut's verified product base while preserving the consumer test list.",
+            "AC-03: Any `.github/workflows/product-consumer.pin` update advances the commit pin and refreshes its `# Pinned` provenance comment to the verified merged adoption commit while preserving the consumer test list.",
         ),
         "rehearsal-pin": (
             "AC-01: Rehearsal inventory pins match the published release wheel, requirements and manifest SHA-256 values.",
@@ -4289,6 +4289,18 @@ class Cut:
             env_prefix = self._recovery_env_prefix()
             x_agent_flag = f" --x-agent {shlex.quote(self.x_agent)}" if self.x_agent else ""
             no_alert_flag = "" if self.alert else " --no-alert"
+            if adopt or adopt is None:
+                advance_cmd = (
+                    f"{env_prefix} {shlex.quote(str(self.publisher_python.absolute()))} -I -m lu_machinery.release_cut "
+                    f"advance{x_agent_flag}{no_alert_flag}"
+                    if self.publisher_python is not None
+                    else f"{env_prefix} release_cut advance{x_agent_flag}{no_alert_flag}"
+                )
+                return (
+                    f"{tag} is a full release; nothing withdrawn. Remaining: mark the adopt PR "
+                    f"{adopt if adopt is not None else 'unknown'} ready, then advance adoption and post-release via "
+                    f"{advance_cmd} (post-release runs only after adoption merges)"
+                )
             default_remote = f"https://github.com/{self.machinery_repo}.git"
             custom_remote = bool(self.machinery_remote) and self.machinery_remote != default_remote
             remote_flag = " --machinery-remote <original-machinery-remote>" if custom_remote else ""
@@ -4298,8 +4310,7 @@ class Cut:
                 if self.publisher_python is not None
                 else f"{env_prefix} release_cut post-release{x_agent_flag}{no_alert_flag}{remote_flag}"
             )
-            return (f"{tag} is a full release; nothing withdrawn. Remaining: mark the adopt PR "
-                    f"{adopt if adopt is not None else 'unknown'} ready, then run {resume}")
+            return f"{tag} is a full release; nothing withdrawn. Remaining: after confirming adoption merged, run {resume}"
         done: list[str] = []
 
         def attempt(label: str, action) -> None:
@@ -4327,7 +4338,170 @@ class Cut:
             f"Withdrawn: release acceptance failed at {cause}.\n\n" + self.section, yanked=True))
         return f"{tag} {release}: " + "; ".join(done)
 
-    def post_release(self, section: str, *, yanked: bool = False, product_commit: str | None = None) -> int:
+    def verify_merged_adoption_for_post_release(
+        self,
+        *,
+        expected_commit: str | None = None,
+        expected_adopt_pr: int | None = None,
+    ) -> tuple[str, int]:
+        """Require a merged product adoption PR whose ``uv.lock`` pins this release's verified wheel."""
+        from lu_machinery import release_advance
+
+        tag = f"v{self.version}"
+        rel_proc = self.run(
+            [
+                "gh", "release", "view", tag, "--repo", self.machinery_repo,
+                "--json", "tagName,isPrerelease,isDraft,assets,body",
+            ],
+            cwd=self.primary,
+            timeout=60,
+            check=False,
+        )
+        if rel_proc.returncode != 0:
+            raise CutError(
+                f"post-release refused: cannot read GitHub release {tag}: "
+                f"{(rel_proc.stderr or rel_proc.stdout).strip()[:200]}"
+            )
+        try:
+            rel_data = json_depth.loads(rel_proc.stdout, max_depth=128)
+        except ValueError as exc:
+            raise CutError(f"post-release refused: invalid release JSON for {tag}: {exc}") from None
+        if not isinstance(rel_data, dict):
+            raise CutError(f"post-release refused: release payload for {tag} is not an object")
+        if rel_data.get("isPrerelease") is not False or rel_data.get("isDraft") is not False:
+            raise CutError(f"post-release refused: {tag} is not a promoted full release")
+        raw_assets = rel_data.get("assets")
+        if not isinstance(raw_assets, list):
+            raise CutError(f"post-release refused: release {tag} assets payload is not a list")
+        assets = tuple(
+            release_advance.ReleaseAsset(
+                name=item["name"],
+                digest=str(item.get("digest") or ""),
+                state=str(item.get("state") or ""),
+            )
+            for item in raw_assets
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+        )
+        release_info = release_advance.ReleaseInfo(
+            version=self.version,
+            tag=tag,
+            prerelease=bool(rel_data.get("isPrerelease")),
+            draft=bool(rel_data.get("isDraft")),
+            body=str(rel_data.get("body") or ""),
+            assets=assets,
+        )
+        try:
+            digests = release_advance.extract_release_digests(release_info, self.head)
+        except release_advance.AdvanceStopError as exc:
+            raise CutError(f"post-release refused ({exc.step}): {exc.reason}") from None
+
+        adopt_branch = f"release/lu-machinery-{self.version}"
+        adopt_title = f"chore(deps): adopt lu-machinery {self.version}"
+        prs_proc = self.run(
+            [
+                "gh", "pr", "list", "--repo", self.product_repo, "--head", adopt_branch, "--state", "all",
+                "--json", "number,title,state,isDraft,headRefName,headRefOid,baseRefName,isCrossRepository,mergeCommit",
+            ],
+            cwd=self.primary,
+            timeout=60,
+            check=False,
+        )
+        if prs_proc.returncode != 0:
+            raise CutError(
+                f"post-release refused: cannot list adoption PRs on {self.product_repo}: "
+                f"{(prs_proc.stderr or prs_proc.stdout).strip()[:200]}"
+            )
+        try:
+            rows = json_depth.loads(prs_proc.stdout, max_depth=256)
+        except ValueError as exc:
+            raise CutError(f"post-release refused: invalid adoption PR list JSON: {exc}") from None
+        if not isinstance(rows, list):
+            raise CutError("post-release refused: adoption PR list payload is not a list")
+        prs: list[release_advance.PullRequestInfo] = []
+        for row in rows:
+            if not isinstance(row, dict) or type(row.get("number")) is not int:
+                continue
+            raw_merge = row.get("mergeCommit")
+            merge_sha = (
+                raw_merge["oid"].strip().lower()
+                if isinstance(raw_merge, dict) and isinstance(raw_merge.get("oid"), str) and raw_merge["oid"].strip()
+                else None
+            )
+            prs.append(
+                release_advance.PullRequestInfo(
+                    number=row["number"],
+                    title=str(row.get("title") or ""),
+                    state=str(row.get("state") or ""),
+                    draft=bool(row.get("isDraft")),
+                    head_ref_name=str(row.get("headRefName") or ""),
+                    head_sha=str(row.get("headRefOid") or ""),
+                    base_ref_name=str(row.get("baseRefName") or ""),
+                    cross_repository=bool(row.get("isCrossRepository")),
+                    merge_commit_sha=merge_sha,
+                )
+            )
+        try:
+            adopt_pr = release_advance._select_release_pr(
+                prs, kind="adopt", branch=adopt_branch, expected_title=adopt_title,
+            )
+        except release_advance.AdvanceStopError as exc:
+            raise CutError(f"post-release refused ({exc.step}): {exc.reason}") from None
+        if adopt_pr is None:
+            raise CutError(
+                f"post-release refused: no adoption PR found on {self.product_repo} ({adopt_branch})"
+            )
+        if adopt_pr.state != "MERGED":
+            raise CutError(
+                f"post-release refused: adoption PR {self.product_repo}#{adopt_pr.number} is "
+                f"{adopt_pr.state} (must be MERGED before opening the post-release PR)"
+            )
+        if expected_adopt_pr is not None and expected_adopt_pr != adopt_pr.number:
+            raise CutError(
+                f"post-release refused: --adopt-pr {expected_adopt_pr} does not match merged "
+                f"adoption PR {self.product_repo}#{adopt_pr.number}"
+            )
+        merge_commit = (adopt_pr.merge_commit_sha or "").strip().lower()
+        if not _SHA40.fullmatch(merge_commit):
+            raise CutError(
+                f"post-release refused: merged adoption PR {self.product_repo}#{adopt_pr.number} "
+                "lacks a verified merge commit SHA"
+            )
+        if expected_commit is not None and expected_commit != merge_commit:
+            raise CutError(
+                f"post-release refused: --product-commit {expected_commit} does not match merged "
+                f"adoption PR {self.product_repo}#{adopt_pr.number} merge commit {merge_commit}"
+            )
+        lock_proc = self.run(
+            [
+                "gh", "api", "--method", "GET",
+                f"repos/{self.product_repo}/contents/uv.lock?ref={merge_commit}",
+                "-H", "Accept: application/vnd.github.raw",
+            ],
+            cwd=self.primary,
+            timeout=60,
+            check=False,
+        )
+        if lock_proc.returncode != 0:
+            raise CutError(
+                f"post-release refused: cannot read {self.product_repo} uv.lock at {merge_commit}: "
+                f"{(lock_proc.stderr or lock_proc.stdout).strip()[:200]}"
+            )
+        try:
+            release_advance.verify_product_pin(
+                lock_proc.stdout, digests, machinery_repo=self.machinery_repo,
+            )
+        except release_advance.AdvanceStopError as exc:
+            raise CutError(f"post-release refused ({exc.step}): {exc.reason}") from None
+        return merge_commit, adopt_pr.number
+
+    def post_release(
+        self,
+        section: str,
+        *,
+        yanked: bool = False,
+        product_commit: str | None = None,
+        commit_kind: Literal["base", "merged_adoption"] = "base",
+    ) -> int:
         """One PR: record the released section in CHANGELOG.md and move main to the next version."""
         self.step = "post-release PR"
         clone = self.work / "machinery"
@@ -4377,14 +4551,21 @@ class Cut:
                     version=self.version,
                     product_repo=self.product_repo,
                     adopt_pr=self.adopt_pr,
+                    commit_kind=commit_kind,
                 )
                 if updated != current:
                     pin.write_text(updated, encoding="utf-8")
                     version_files.append(pin_name)
                     adopt_note = f" (adoption PR {self.product_repo}#{self.adopt_pr})" if self.adopt_pr is not None else ""
-                    post_text += (
-                        f"\nPins product main at `{product_commit}`, the base of the adoption commit tested by the cut{adopt_note}.\n"
-                    )
+                    if commit_kind == "merged_adoption":
+                        post_text += (
+                            f"\nPins product main at `{product_commit}`, the merged adoption commit whose `uv.lock` "
+                            f"was verified against release v{self.version}{adopt_note}.\n"
+                        )
+                    else:
+                        post_text += (
+                            f"\nPins product main at `{product_commit}`, the base of the adoption commit tested by the cut{adopt_note}.\n"
+                        )
             else:
                 self.say("product consumer pin changed on machinery main during the cut; retaining the reviewed pin")
         if (clone / "uv.lock").is_file():
@@ -4476,6 +4657,7 @@ def update_product_consumer_pin(
     version: str,
     product_repo: str,
     adopt_pr: int | None = None,
+    commit_kind: Literal["base", "merged_adoption"] = "base",
 ) -> str:
     """Advance the operative ``commit`` pin and refresh its dated ``# Pinned`` provenance block.
 
@@ -4495,7 +4677,13 @@ def update_product_consumer_pin(
     if adopt_pr is not None and (type(adopt_pr) is not int or adopt_pr <= 0):
         raise CutError(f"{pin_name} adoption PR number must be a positive integer, got {adopt_pr!r}")
     source_ref = f"{product_repo}#{adopt_pr}" if adopt_pr is not None else product_repo
-    provenance = f"# Pinned {date} by release cut v{version} (verified product base for {source_ref})."
+    if commit_kind == "merged_adoption":
+        provenance = (
+            f"# Pinned {date} by release cut v{version} "
+            f"(verified merged adoption commit for {source_ref}; uv.lock verified)."
+        )
+    else:
+        provenance = f"# Pinned {date} by release cut v{version} (verified product base for {source_ref})."
     has_trailing_newline = text.endswith("\n")
     lines = text.splitlines()
     commit_indices = [idx for idx, line in enumerate(lines) if re.fullmatch(r"commit [a-f0-9]{40}", line)]
@@ -5283,7 +5471,13 @@ def _finish_cut(cut: Cut, command: str, scratch: task_scratch.TaskScratch | None
 
 
 def open_post_release(cut: Cut, *, product_commit: str | None = None) -> int:
-    """Open the post-release PR for the newest tag on main (used by release_advance and manual recovery)."""
+    """Open the post-release PR for the newest promoted tag on main after adoption merges.
+
+    Requires the newest tag to be a promoted full release and verifies the merged product
+    adoption PR and its ``uv.lock`` against release provenance before writing the PR, so
+    manual recovery cannot open a premature version bump or drop the consumer pin update.
+    Yanked pre-release rollbacks stay on ``Cut.clean_up()`` -> ``Cut.post_release(yanked=True)``.
+    """
     resolved_commit = product_commit if product_commit is not None else cut.product_commit
     if resolved_commit is not None and not _SHA40.fullmatch(resolved_commit):
         raise CutError(f"post-release --product-commit requires a full 40-char commit SHA, got {resolved_commit!r}")
@@ -5297,12 +5491,21 @@ def open_post_release(cut: Cut, *, product_commit: str | None = None) -> int:
     tag = cut.git(clone, "describe", "--tags", "--abbrev=0", "--match", _TAG_GLOB, head)
     cut.head = cut.git(clone, "rev-parse", f"{tag}^{{commit}}")
     cut.version = tag.removeprefix("v")
+    verified_commit, verified_adopt_pr = cut.verify_merged_adoption_for_post_release(
+        expected_commit=resolved_commit,
+        expected_adopt_pr=cut.adopt_pr,
+    )
+    cut.adopt_pr = verified_adopt_pr
     previous = cut.git(clone, "describe", "--tags", "--abbrev=0", "--match", _TAG_GLOB, f"{tag}^")
     cut.previous = previous.removeprefix("v")
     baseline = cut.last_full_release(clone, previous)
     cut.baseline = baseline.removeprefix("v")
     titles = cut.git(clone, "log", "--first-parent", "--format=%s", f"{baseline}..{tag}").splitlines()
-    cut.post_release(release_notes(titles, cut.machinery_repo), product_commit=resolved_commit)
+    cut.post_release(
+        release_notes(titles, cut.machinery_repo),
+        product_commit=verified_commit,
+        commit_kind="merged_adoption",
+    )
     return 0
 
 
