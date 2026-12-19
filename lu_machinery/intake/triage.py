@@ -257,12 +257,12 @@ def _default_llm_runner(provider: str, model: str, prompt: str, timeout: float) 
 
     minimal_env = _minimal_llm_env()
     try:
-        with tempfile.TemporaryDirectory(prefix="intake-triage-") as scratch_root:
+        with (
+            tempfile.TemporaryDirectory(prefix="intake-triage-") as scratch_root,
+            tempfile.TemporaryDirectory(prefix="cwd-", dir=scratch_root) as empty_cwd_raw,
+        ):
             root_path = Path(scratch_root)
-            os.chmod(root_path, 0o700)
-            empty_cwd = root_path / "cwd"
-            empty_cwd.mkdir(mode=0o700)
-            os.chmod(empty_cwd, 0o700)
+            empty_cwd = Path(empty_cwd_raw)
 
             mcp_config_path: Path | None = None
             if provider == HAIKU_PROVIDER:

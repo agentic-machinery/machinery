@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
+from lu_machinery import state_paths
 from lu_machinery.common import json_depth
 from lu_machinery.control_plane import news_store
 from lu_machinery.intake.http_safe import resolve_safe_executable, run_checked_command
@@ -24,7 +25,6 @@ from lu_machinery.intake.models import IntakeItem, TriageVerdict, safe_summary, 
 NEWS_STORE_CLI_ENV = "LU_NEWS_STORE_CLI"
 NEWS_API_URL_ENV = "LU_NEWS_API_URL"
 INTAKE_STATE_DIR_ENV = "LU_INTAKE_STATE_DIR"
-DEFAULT_STATE_DIR = Path("/var/lib/machinery/batch_state/intake")
 ALERT_STATE_SCHEMA_VERSION = "intake-alert-state.v1"
 ALERT_STATE_FILENAME = "alerted_keys.json"
 DEFAULT_CTO_RECIPIENT = "claude-cto"
@@ -57,14 +57,14 @@ class AlertStateError(RuntimeError):
 
 
 def default_state_dir() -> Path:
-    """Resolve the default directory for durable intake alert state."""
+    """Resolve the default directory for durable intake alert state via state_paths."""
     explicit = (os.environ.get(INTAKE_STATE_DIR_ENV) or "").strip()
     if explicit:
         return Path(explicit)
-    state_root = (os.environ.get("LU_STATE_ROOT") or "").strip()
-    if state_root:
-        return Path(state_root) / "batch_state" / "intake"
-    return DEFAULT_STATE_DIR
+    raw_root = (os.environ.get("LU_STATE_ROOT") or "").strip()
+    if raw_root:
+        return state_paths.batch_state_path("intake", root=Path(raw_root))
+    return state_paths.batch_state_path("intake")
 
 
 def _resolve_news_cli(explicit_cli: str | None = None) -> str | None:
