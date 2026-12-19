@@ -797,16 +797,23 @@ def check_branch_author_families(
 _ISSUE_REF = re.compile(r"(?:([A-Za-z0-9][\w.-]*/[\w.-]+))?#([1-9][0-9]*)", re.ASCII)
 _SLUG = re.compile(r"[A-Za-z0-9][\w.-]*/[\w.-]+", re.ASCII)
 _DEPENDENCIES = re.compile(r"^##[ \t]+Dependencies[ \t]*$(.*?)(?=^#{1,6}[ \t]|\Z)", re.MULTILINE | re.DOTALL)
+_NONE_DEPENDENCY = re.compile(r"^none(?:\s*$|[.,;:\u2014\u2013]|\s*(?:\(|[\u2014\u2013])|\s+-)", re.I)
+_DEPENDENCY_ISSUE_HINT = re.compile(r"#\d|\bissues/\d+", re.I)
+
+
+def _is_none_dependency(line: str) -> bool:
+    """True for ``None`` alone or followed by plain prose that contains no issue reference."""
+    return bool(_NONE_DEPENDENCY.match(line)) and not _DEPENDENCY_ISSUE_HINT.search(line)
 
 
 def card_dependencies(text: str) -> list[str] | None:
-    """The lines of a task card's ``## Dependencies`` section, without bullets, quotes or ``none``; None without one."""
+    """The lines of a task card's ``## Dependencies`` section, without bullets, quotes or ``none`` prose; None without one."""
     section = _DEPENDENCIES.search(text)
     if section is None:
         return None
     lines = (re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?", "", line).strip().strip("`\"'").strip()
              for line in section.group(1).splitlines())
-    return [line for line in lines if line and line.rstrip(".").casefold() != "none"]
+    return [line for line in lines if line and not _is_none_dependency(line)]
 
 
 def _dependency_key(entry: str, repo: str | None) -> str:
@@ -824,14 +831,8 @@ def _active_issue_slug(slug: str) -> str:
     return resolve_payload_fleet_repo(slug).active_github if len(repository_slugs(slug)) > 1 else slug
 
 
-def check_task_card(card: str, allowed: list[str], repo: str | None) -> dict:
-    """Refuse a dispatch whose task card names a dependency that is not closed, unless allowed (#583).
-
-    ``card`` is ``#N`` or ``owner/repo#N`` (the issue body is the card) or a card file. Each entry of its
-    ``## Dependencies`` section must be ``#N`` (in the card's repository) or ``owner/repo#N`` alone on its line,
-    or ``none``. An entry that is open, unreadable or not such a reference refuses unless ``allowed``
-    (``--allow-open-dependency``) names it. Returns the ``task_card`` record field.
-    """
+def read_task_card_text(card: str, repo: str | None) -> tuple[str, str | None]:
+    """Read a task card's Markdown body once (from GitHub for ``#N``/``owner/repo#N`` or from a file)."""
     match = _ISSUE_REF.fullmatch(card.strip())
     try:
         if match:
@@ -844,6 +845,24 @@ def check_task_card(card: str, allowed: list[str], repo: str | None) -> dict:
             text = Path(card).read_text(encoding="utf-8")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ValueError(f"task_card_unreadable: {card}: {exc}") from None
+    return text, repo
+
+
+def check_task_card(card: str, allowed: list[str], repo: str | None, *, text: str | None = None) -> dict:
+    """Refuse a dispatch whose task card names a dependency that is not closed, unless allowed (#583).
+
+    ``card`` is ``#N`` or ``owner/repo#N`` (the issue body is the card) or a card file. Each entry of its
+    ``## Dependencies`` section must be ``#N`` (in the card's repository) or ``owner/repo#N`` alone on its line,
+    or ``none`` (alone or followed by plain prose with no issue reference). An entry that is open, unreadable or
+    not such a reference refuses unless ``allowed`` (``--allow-open-dependency``) names it. Returns the
+    ``task_card`` record field.
+    """
+    if text is None:
+        text, repo = read_task_card_text(card, repo)
+    else:
+        card_ref = _ISSUE_REF.fullmatch(card.strip())
+        if card_ref is not None:
+            repo = card_ref.group(1) or repo
     lines = card_dependencies(text)
     if lines is None:
         raise ValueError(f"task_card_unreadable: {card} has no ## Dependencies section")

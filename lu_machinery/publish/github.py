@@ -1437,24 +1437,64 @@ def _require_checked_issue(read_runner, dest, number, cwd, environment, *, injec
         )
 
 
-def _issue_node(read_runner, gh_repo, number, cwd, environment, *, allowed_slugs=None):
-    """Return the node id of an open issue matching *gh_repo* and *number*, or None."""
+_EPIC_TITLE_STREAM_RE = re.compile(r"^\[EPIC\]\[([a-z0-9]+(?:[.-][a-z0-9]+)*)\] ")
+_OVERFLOW_SUFFIX_RE = re.compile(r"\s*\(overflow(?:\s+\d+)?\)\s*$", re.I)
+
+
+def _overflow_base_title(title: str) -> str:
+    return _OVERFLOW_SUFFIX_RE.sub("", title.strip()).casefold()
+
+
+def _allowed_stream_title_tags(
+    stream_key: str,
+    parent_title: str | None,
+    *,
+    known_streams: frozenset[str] = frozenset(),
+) -> frozenset[str]:
+    """Return ``[EPIC][<tag>]`` values allowed for overflow candidates of *stream_key*."""
+    from lu_machinery.orchestration import launcher_aliases
+
+    aliases = launcher_aliases.load_launcher_aliases()
+    allowed = {stream_key}
+    allowed.update(selector for selector, target in aliases.items() if target == stream_key)
+    if isinstance(parent_title, str) and (match := _EPIC_TITLE_STREAM_RE.match(parent_title)):
+        parent_tag = match.group(1)
+        alias_target = aliases.get(parent_tag)
+        is_foreign = (parent_tag in known_streams and parent_tag != stream_key) or (
+            alias_target is not None and alias_target != stream_key
+        )
+        if not is_foreign:
+            allowed.add(parent_tag)
+    return frozenset(allowed)
+
+
+def _open_issue_document(read_runner, gh_repo, number, cwd, environment, *, allowed_slugs=None):
+    """Return ``(document, node_id)`` for an open issue matching *gh_repo* and *number*, or ``(None, None)``."""
     expected_slug = _github_slug_or_none(gh_repo)
     if expected_slug is None or type(number) is not int or number < 1:
-        return None
+        return None, None
     result = read(
         "issue", repo=expected_slug, number=number, runner=read_runner, cwd=cwd, env=environment,
         capture_output=True, text=True, check=False, timeout=15,
     )
     if result.returncode:
-        return None
+        return None, None
     try:
         document = json_depth.loads(result.stdout, max_depth=512)
     except ValueError:
-        return None
+        return None, None
     if not isinstance(document, dict) or document.get("state") != "open":
-        return None
-    return _issue_node_from_document(document, expected_slug, number, allowed_slugs=allowed_slugs)
+        return None, None
+    node = _issue_node_from_document(document, expected_slug, number, allowed_slugs=allowed_slugs)
+    return (document, node) if node is not None else (None, None)
+
+
+def _issue_node(read_runner, gh_repo, number, cwd, environment, *, allowed_slugs=None):
+    """Return the node id of an open issue matching *gh_repo* and *number*, or None."""
+    _, node = _open_issue_document(
+        read_runner, gh_repo, number, cwd, environment, allowed_slugs=allowed_slugs,
+    )
+    return node
 
 
 def _issue_node_from_document(document, expected_slug, number, *, allowed_slugs=None):
@@ -1666,6 +1706,68 @@ def _owns_stream_registry(active, *, default_key=None):
     return has_registry
 
 
+def _select_parent_with_capacity(
+    read_runner,
+    target,
+    candidates,
+    cwd,
+    environment,
+    *,
+    injected: bool,
+    stream_key: str | None = None,
+    parent_title: str | None = None,
+    full_parent: int | None = None,
+    known_streams: frozenset[str] = frozenset(),
+):
+    """Pick the newest open registered root with sub-issue capacity in *target*, failing closed when none exists."""
+    parent_base = _overflow_base_title(parent_title) if isinstance(parent_title, str) and parent_title.strip() else None
+    allowed_tags = (
+        _allowed_stream_title_tags(stream_key, parent_title, known_streams=known_streams)
+        if stream_key is not None
+        else frozenset()
+    )
+    fallback = None
+    for number in sorted(candidates, reverse=True):
+        issue, _ = _fetch_issue_document(
+            read_runner, "github.com", target.active_github, number, cwd, environment, injected=injected,
+            error_prefix="PARENT_UNVERIFIABLE", action_tail="nothing was created",
+        )
+        label = f"{target.active_github}#{number}"
+        if issue is None or issue.get("state") not in ("open", "closed") or not (
+            node := _issue_node_from_document(issue, target.active_github, number, allowed_slugs=target.repo.slugs)
+        ):
+            raise gate.PublishBlocked(f"PARENT_UNVERIFIABLE: {label} is unreadable. Nothing was created.")
+        if issue["state"] == "closed":
+            continue
+        summary = issue.get("sub_issues_summary")
+        count = summary.get("total") if isinstance(summary, dict) else None
+        if type(count) is not int or count < 0:
+            raise gate.PublishBlocked(f"PARENT_UNVERIFIABLE: {label} has an unreadable sub-issue count. Nothing was created.")
+        if count >= _GITHUB_SUB_ISSUE_LIMIT:
+            continue
+        if stream_key is not None:
+            title = issue.get("title")
+            if isinstance(title, str) and title.strip():
+                title_match = _EPIC_TITLE_STREAM_RE.match(title)
+                if title_match is not None and title_match.group(1) not in allowed_tags:
+                    continue
+                if parent_base is None or _overflow_base_title(title) == parent_base:
+                    return target.active_github, number, node
+                if fallback is None:
+                    fallback = (target.active_github, number, node)
+                continue
+        return target.active_github, number, node
+    if fallback is not None:
+        return fallback
+    if full_parent is not None:
+        raise gate.PublishBlocked(
+            f"PARENT_UNAVAILABLE: {target.active_github}#{full_parent} is at the {_GITHUB_SUB_ISSUE_LIMIT} "
+            f"sub-issue cap and no open overflow epic in stream {stream_key!r} has space in {target.active_github}. "
+            "Nothing was created."
+        )
+    raise gate.PublishBlocked(f"PARENT_UNAVAILABLE: no registered open root has space in {target.active_github}.")
+
+
 def _parent_epic_node(read_runner, active, repos, parent, cwd, environment, *, injected):
     """Return the parent repository, number and node ID, or None when no root is registered."""
     from lu_machinery.orchestration import fleet_repos, issue_stream_audit
@@ -1701,14 +1803,40 @@ def _parent_epic_node(read_runner, active, repos, parent, cwd, environment, *, i
         raise gate.PublishBlocked(f"REGISTRY_REFUSED: issue_streams.yaml is unreadable ({exc}); nothing was created.") from None
     requirement = f"--parent <number> of a registered, open stream epic in {target.active_github}"
     if parent is not None:
-        node = None
-        if any(parent in numbers for numbers in registry.values()):
-            node = _issue_node(
+        stream_entry = next(((key, numbers) for key, numbers in registry.items() if parent in numbers), None)
+        document, node = (
+            _open_issue_document(
                 read_runner, target.active_github, parent, cwd, environment, allowed_slugs=target.repo.slugs,
             )
-        if node is None:
+            if stream_entry is not None
+            else (None, None)
+        )
+        if document is None or node is None:
             raise gate.PublishBlocked(f"PARENT_REFUSED: use {requirement}. Nothing was created.")
-        return target.active_github, parent, node
+        summary = document.get("sub_issues_summary")
+        if summary is None:
+            return target.active_github, parent, node
+        count = summary.get("total") if isinstance(summary, dict) else None
+        if type(count) is not int or count < 0:
+            raise gate.PublishBlocked(
+                f"PARENT_UNVERIFIABLE: {target.active_github}#{parent} has an unreadable sub-issue count. "
+                "Nothing was created."
+            )
+        if count < _GITHUB_SUB_ISSUE_LIMIT:
+            return target.active_github, parent, node
+        stream_key, stream_numbers = stream_entry
+        return _select_parent_with_capacity(
+            read_runner,
+            target,
+            [number for number in stream_numbers if number != parent],
+            cwd,
+            environment,
+            injected=injected,
+            stream_key=stream_key,
+            parent_title=document.get("title") if isinstance(document.get("title"), str) else None,
+            full_parent=parent,
+            known_streams=frozenset(registry),
+        )
 
     if target is not active:
         candidates = registry.get(active.repo.key)
@@ -1718,25 +1846,9 @@ def _parent_epic_node(read_runner, active, repos, parent, cwd, environment, *, i
         raise gate.PublishBlocked(f"PARENT_AMBIGUOUS: choose {requirement}. Nothing was created.")
     else:
         candidates = next(iter(registry.values()), [])
-    for number in sorted(candidates, reverse=True):
-        issue, _ = _fetch_issue_document(
-            read_runner, "github.com", target.active_github, number, cwd, environment, injected=injected,
-            error_prefix="PARENT_UNVERIFIABLE", action_tail="nothing was created",
-        )
-        label = f"{target.active_github}#{number}"
-        if issue is None or issue.get("state") not in ("open", "closed") or not (
-            node := _issue_node_from_document(issue, target.active_github, number, allowed_slugs=target.repo.slugs)
-        ):
-            raise gate.PublishBlocked(f"PARENT_UNVERIFIABLE: {label} is unreadable. Nothing was created.")
-        if issue["state"] == "closed":
-            continue
-        summary = issue.get("sub_issues_summary")
-        count = summary.get("total") if isinstance(summary, dict) else None
-        if type(count) is not int or count < 0:
-            raise gate.PublishBlocked(f"PARENT_UNVERIFIABLE: {label} has an unreadable sub-issue count. Nothing was created.")
-        if count < _GITHUB_SUB_ISSUE_LIMIT:
-            return target.active_github, number, node
-    raise gate.PublishBlocked(f"PARENT_UNAVAILABLE: no registered open root has space in {target.active_github}.")
+    return _select_parent_with_capacity(
+        read_runner, target, candidates, cwd, environment, injected=injected,
+    )
 
 
 def _created_resource_number(created, *, kind):
@@ -6388,6 +6500,7 @@ def publish(
 
         readiness_runner = merge_readiness_runner(runner)
         parent_epic = None
+        requested_parent = None
         if verb == "issue-create":
             from lu_machinery.orchestration import fleet_repos
 
@@ -6399,6 +6512,11 @@ def publish(
                     f"{_FLEET_REPOS}; nothing was created."
                 )
             owns_registry = _owns_stream_registry(active, default_key=fleet_repos.default_repo_key(repos))
+            if "milestone" not in fields or not valid_milestone_text(fields["milestone"]):
+                raise gate.PublishBlocked(
+                    "MILESTONE_REQUIRED: issue-create requires a non-blank single-line --milestone. "
+                    "Nothing was created."
+                )
             if fields.get("epic"):
                 if not cto_safe_mode.is_cto_caller(os.environ):
                     raise gate.PublishBlocked("EPIC_REFUSED: --epic requires the CTO seat; nothing was created.")
@@ -6418,8 +6536,9 @@ def publish(
                         "PARENT_REQUIRED: issue-create requires --parent for an ordinary issue "
                         "or --epic for a stream root. Nothing was created."
                     )
+                requested_parent = fields.get("parent")
                 parent_epic = _parent_epic_node(
-                    readiness_runner, active, repos, fields.get("parent"), cwd, environment,
+                    readiness_runner, active, repos, requested_parent, cwd, environment,
                     injected=runner is not None,
                 )
 
@@ -6596,8 +6715,16 @@ def publish(
                 print(f"PARENT_UNREGISTERED: {gh_repo} has no registered root. Add a stream entry to issue_streams.yaml.", file=sys.stderr)
             if fields.get("dry_run"):
                 parent = f"{parent_epic[0]}#{parent_epic[1]}" if parent_epic else None
+                dry_payload = {"repository": gh_repo, "parent": parent}
+                if requested_parent is not None and parent_epic is not None and parent_epic[1] != requested_parent:
+                    dry_payload["rolled_over_from"] = f"{parent_epic[0]}#{requested_parent}"
+                    print(
+                        f"PARENT_OVERFLOW: {parent_epic[0]}#{requested_parent} is at the {_GITHUB_SUB_ISSUE_LIMIT} "
+                        f"sub-issue cap; linking to overflow epic {parent_epic[0]}#{parent_epic[1]}.",
+                        file=sys.stderr,
+                    )
                 return github_client._result_process(
-                    ["github", verb], github_client.Result(value={"repository": gh_repo, "parent": parent}),
+                    ["github", verb], github_client.Result(value=dry_payload),
                     {}, {"capture_output": capture_output, "text": text, "stdout": stdout, "stderr": stderr, "check": check},
                 )
         if verb == "issue-close" and fields.get("reason", "completed") == "completed":
@@ -7020,6 +7147,12 @@ def publish(
                 readiness_runner, runner,
                 cwd, environment,
             )
+            if requested_parent is not None and parent_number != requested_parent:
+                print(
+                    f"PARENT_OVERFLOW: {parent_repo}#{requested_parent} is at the {_GITHUB_SUB_ISSUE_LIMIT} "
+                    f"sub-issue cap; linked to overflow epic {parent_repo}#{parent_number}.",
+                    file=sys.stderr,
+                )
             if not capture_output:
                 print(str(result.stdout or "").strip())
         if pr_milestone is not None and result.returncode == 0:
@@ -7086,8 +7219,9 @@ def _parse_args(argv):
         sub = verbs.add_parser(verb, help=f"Publish {verb} with scanned fields", allow_abbrev=False)
         if verb == "issue-create":
             sub.description = (
-                "Create an issue in a registered repository.\n"
-                "Link ordinary issues with --parent or infer an unambiguous registered stream. "
+                "Create an issue in a registered repository (requires a non-blank --milestone).\n"
+                "Link ordinary issues with --parent (rolling over to the newest open overflow epic of the same "
+                "stream if the parent is at GitHub's sub-issue cap) or infer an unambiguous registered stream. "
                 "A body with an Outcome section requires stable acceptance criteria. "
                 "Use --epic to create an approved stream root."
             )
@@ -7095,7 +7229,7 @@ def _parse_args(argv):
             sub.epilog = (
                 "Example for the CTO seat:\n"
                 f"  .venv/bin/python -m {_PUBLISHER} issue-create --epic --repo unit/public "
-                "--title '[EPIC][my-stream] Coordination' --body-file epic.md\n"
+                "--milestone 'Stabilize' --title '[EPIC][my-stream] Coordination' --body-file epic.md\n"
                 "Outputs: the issue URL, or the repository and parent as JSON on --dry-run. "
                 "A missing stream registration prints a notice and allows ordinary issue creation.\n"
                 "Exit codes: 0 success; 1 GitHub failure; 2 invalid input, publishing refusal or transport error.\n"

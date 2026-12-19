@@ -3,7 +3,7 @@
 import json
 
 from lu_machinery.common import git_credentials
-from lu_machinery.dispatcher import git, store
+from lu_machinery.dispatcher import checks, git, store
 from tests.dispatcher.test_core_admission import admission_dispatch  # noqa: F401
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 from tests.test_fleet_repos import transferred_catalog
@@ -103,3 +103,71 @@ def test_overlap_by_directory_prefix_is_listed_and_refusable_and_a_pattern_path_
     assert json.loads(out.out)["owned_path_overlap"] == []
     assert json.loads(out.out)["owned_path_overlap_not_checked"] == not_checked
     assert f"overlap not checked (pattern): {'; '.join(not_checked)}" in out.err
+
+
+def test_card_dependencies_accepts_none_plain_prose_and_refuses_issue_refs_in_none_prose(tmp_path):
+    """Defect class: card_dependencies rejects 'None. <prose>' or silently ignores '#123' hidden in None prose (#2984 AC-01)."""
+    for accepted in (
+        "None",
+        "None.",
+        "None. Lands before or after other work (new file only).",
+        "None; standalone change.",
+        "None (new file only).",
+        "None — no blockers.",
+    ):
+        card = _card(tmp_path, accepted)
+        assert checks.card_dependencies(f"## Dependencies\n- {accepted}\n") == []
+        assert checks.check_task_card(card, [], None)["dependencies"] == []
+
+    for refused in (
+        "None. Lands before #575 (new file only).",
+        "None; wait for example/phase#575.",
+        "None (#575).",
+        "None. See https://github.com/example/phase/issues/575.",
+        "None of the upstream blockers are closed.",
+    ):
+        card = _card(tmp_path, refused)
+        assert checks.card_dependencies(f"## Dependencies\n- {refused}\n") == [refused]
+        try:
+            checks.check_task_card(card, [], None)
+        except ValueError as exc:
+            assert "task_card_dependency_refused" in str(exc) and "unparseable" in str(exc)
+        else:
+            raise AssertionError(f"expected refusal for {refused!r}")
+
+
+def test_none_followed_by_plain_prose_in_dependencies_is_accepted_and_issue_refs_fail_closed(
+    admission_dispatch, tmp_path, capsys,  # noqa: F811
+):
+    """Defect class: CLI dispatch wiring rejects 'None. <prose>' or fails to refuse 'None' prose hiding #123 (#2984 AC-01)."""
+    accepted_card = _card(tmp_path, "None. Lands before or after other work (new file only).")
+    assert admission_dispatch.dispatch("--task-card", accepted_card, "--dry-run") == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["task_card"]["dependencies"] == []
+
+    refused_card = _card(tmp_path, "None. Lands before #575 (new file only).")
+    assert admission_dispatch.dispatch("--task-card", refused_card, "--dry-run") == 2
+    err = capsys.readouterr().err
+    assert "task_card_dependency_refused" in err and "unparseable" in err
+
+
+def test_complete_card_replays_all_three_recorded_refusals_and_succeeds_first_try(
+    admission_dispatch, tmp_path, capsys,  # noqa: F811
+):
+    """Defect class: starting a worker from a complete card still trips delivery, new-path, or None-prose refusals (#2984 AC-01)."""
+    card = tmp_path / "card-2984.md"
+    card.write_text(
+        "## Outcome\nAdd first-try dispatch support.\n\n"
+        "## In scope\nCreate `docs/first-try.md` (new file).\n\n"
+        "## Dependencies\nNone. Lands before or after other work (new file only).\n\n"
+        "## Terminal goal\nmerge\n",
+        encoding="utf-8",
+    )
+    flags = ("--task-card", str(card), "--owned-path", "docs/first-try.md")
+    assert admission_dispatch.dispatch(*flags, "--dry-run") == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["task_card"]["dependencies"] == []
+    assert plan["brief_gate"]["derived"] == {
+        "delivery": {"value": "full-send", "source": "task_card", "terminal_goal": "merge"},
+        "new_paths": [{"path": "docs/first-try.md", "source": "task_card"}],
+    }
