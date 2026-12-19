@@ -1041,6 +1041,11 @@ def pack_launch(spec, record: Mapping[str, Any], staged: dict[str, bytes], budge
                 raise PlacementError("placement_agy_inputs_invalid") from exc
         request["agy_inputs"] = agy_sandbox._input_proof(items)
         blobs.update({f"agy-input-{item['index']}": item["data"] for item in items})
+    if "orchestrator" in record:
+        # hands_serve prices the scope from this top-level marker before starting the provider.
+        from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
+
+        request["orchestrator"] = {"stream": orchestrator_stream(record)}
     if paths := _owned_paths(record):
         request["owned_paths"] = paths
     if staged:
@@ -1097,7 +1102,7 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
     required = {"version", "task_id", "run_nonce", "mode", "agent", "model", "effort", "provider", "claude_account",
                 "codex_account", "recipient", "options", "hard_timeout", "silence_timeout", "initial_response_timeout"}
     extra = set(blobs) - {"spec", "prompt", "output-schema"}
-    required.update(request.keys() & {"owned_paths", "staged_inputs"})
+    required.update(request.keys() & {"owned_paths", "staged_inputs", "orchestrator"})
     _owned_paths(request)
     _validate_staged(request, blobs, extra)
     if request.get("agent") == "agy":
@@ -1135,6 +1140,23 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
     if (request["options"].get("data_class", "").startswith("private-")
             or request["provider"] == write_boundary.SAVANT_PROVIDER):
         raise PlacementError("placement_request_invalid", "provider input needs local handling")
+    if "orchestrator" in request:
+        from lu_machinery.dispatcher.host_admission import TURN_TASK_PREFIX
+        from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
+
+        if (request["agent"] != "agy" or request.get("agy_account") != "b"
+                or request["model"] != "gemini-4-neon-high" or request["provider"] is not None
+                or request["mode"] != "workspace-write" or not task_id.startswith(TURN_TASK_PREFIX)
+                or not re.fullmatch(r"[a-f0-9]{32}", nonce) or request["hard_timeout"] <= 0
+                or request.get("owned_paths") or "output-schema" in blobs
+                or {"pr", "require_review_verdict", "review_profile", "review_mode", "review_author_model", "risk"}
+                & request["options"].keys()):
+            raise PlacementError("placement_request_invalid", "invalid orchestrator binding")
+        try:
+            if request["orchestrator"] != {"stream": orchestrator_stream(request)}:
+                raise ValueError("unexpected orchestrator fields")
+        except ValueError as exc:
+            raise PlacementError("placement_request_invalid", "invalid orchestrator stream") from exc
     if _SHORT_OPTIONS.intersection(request["options"]):
         from lu_machinery.dispatcher import runtime_context
         from lu_machinery.dispatcher.store import RefusalError

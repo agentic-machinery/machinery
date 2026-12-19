@@ -961,6 +961,7 @@ def test_pre_launch_spawn_setup_failure_releases_only_its_own_turn_lease(task_st
         ({"status": ["done"]}, False, None, None),
         ({"task_services": ["lu-task-x"]}, False, "held", "task_services_present: lu-task-x"),
         ({"task_services": "lu-task-x"}, False, "held", "task_services_unreadable"),
+        ({"placement": {"server": "peer"}, "server": "main"}, False, "held", "placement_release_unproven"),
         ({"orchestrator": {"stream": "epic:8"}}, False, None, None),  # the published record names another stream
         ({"orchestrator": None}, False, None, None),
         ({"run_nonce": "f" * 32}, False, None, None),  # the published record is another run's
@@ -1102,6 +1103,45 @@ def test_a_release_is_exact_one_shot_and_fenced_from_a_successor(task_store, mon
     assert _reserve("turn-2", launch={"started": False}) is not None  # pre-launch abort released it again
     assert host_admission.release_turn(_reserve("turn-3", launch={"started": True})["turn_lease"], stream=STREAM,
                                        task_id="turn-3", run_nonce=store.read("turn-3")["run_nonce"]) is None
+
+
+def test_refused_child_with_stale_liveness_does_not_strand_stream(task_store, monitor, monkeypatch):
+    """A managed launch refused before spawn cannot leave a permanent unknown child on re-admission."""
+    _reserve("turn-refused", launch={"started": True})
+    parent = store.read("turn-refused")
+    parent.update(status="failed", launch_mode="scope", launch_unit="lu-worker-turn-refused",
+                  finished_at=store.now(), unknown_child_tasks=["child-refused"])
+    store.replace(parent)
+    child = dict(schema_version=2, task_id="child-refused", agent="claude", mode="workspace-write",
+                 run_nonce=uuid.uuid4().hex, parent_task_id=parent["task_id"], parent_run_nonce=parent["run_nonce"],
+                 parent_stream=STREAM, status="failed", pid=None, process_start=None,
+                 never_started_reason="placement", returncode_reason="dispatch_isolation_failed",
+                 error="worker_memory_cap_unverified: dispatch isolation: user-manager unavailable",
+                 worktree_disposition="retained", worktree_disposition_reason="provider_liveness_unknown")
+    _write({**child, "task_services": ["pending"]})
+    probe = worker._provider_alive
+    monkeypatch.setattr(worker, "_provider_alive", lambda rec: False if rec["task_id"] == "turn-refused" else probe(rec))
+    worker._release_stream(parent, evidence_lost=False)
+    assert store.read("turn-refused")["turn_lease_disposition"] == "held"
+    _write(child)
+    assert _reserve("turn-successor", launch={"started": False})["task_id"] == "turn-successor"
+    assert store.read("turn-refused")["turn_lease_disposition"] == "released"
+    for changed in ({"launch_mode": "scope"}, {"task_services": ["pending"]},
+                    {"worktree_disposition_reason": "task_record_damaged"}, {"provider_started_at": store.now()}):
+        assert worker._terminal_child_unsettled_state({**child, **changed}) == "unknown"
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+def test_terminal_scope_rechecks_unknown_child_without_ignoring_survivors(task_store, monkeypatch, status):
+    """Stale retention evidence must yield only to current proof of whole-scope exit."""
+    child = dict(task_id="scope-child", status=status, launch_mode="scope", launch_unit="lu-worker-scope-child",
+                 worktree_disposition="retained",
+                 worktree_disposition_reason="provider_liveness_unknown")
+    for current, expected in ((None, "unknown"), (True, "live"), (False, None)):
+        monkeypatch.setattr(worker, "_provider_alive", lambda _, alive=current: alive)
+        assert worker._terminal_child_unsettled_state(child) == expected
+    assert worker._terminal_child_unsettled_state({**child, "launch_mode": "popen-fallback"}) == "unknown"
+    assert worker._terminal_child_unsettled_state({**child, "fallback_survivors": {"12": "boot:1"}}) == "live"
 
 
 def test_settled_turn_releases_stream_claim_when_its_last_blocking_child_is_terminal(
@@ -2528,6 +2568,7 @@ def test_turn_children_count_contradictory_never_started_reason(
         )
         unstarted = store.read("c-contra")
         assert unstarted.get("launch_mode") is None
+        assert worker._provider_alive(unstarted) is False
         assert dispatch_admission.classify_never_started_refusal(unstarted) == (True, None)
         assert dispatch_admission.count_turn_children(task_store, "turn-f5", parent_nonce) == 3
         host_admission.check_turn_child_cap(linkage)

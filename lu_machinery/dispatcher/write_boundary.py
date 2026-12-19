@@ -137,6 +137,7 @@ _BOUND_ROOTS = frozenset({"LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", "LU_PRODUCT_ROOT"
 BROKER_ENV = "LU_WRITE_BOUNDARY_BROKER"
 _BROKER_VERBS = ("github-read", "fleet-publish", "fleet-deliveries", "test-slots-release-verify")
 AGY_REVIEW_BROKER_ENV = "LU_AGY_REVIEW_BROKER"
+_AGY_TURN_VERBS = ("turn-dispatch", "test-slots-release-verify")
 _AGY_REVIEW_VERBS = ("review-dispatch", "review-wait", "test-slots-release-verify")
 _SLOTS_VERIFY_VERBS = ("test-slots-release-verify",)
 _MAX_RELEASE_VERIFY_RECORDS = 16
@@ -233,7 +234,7 @@ _CURSOR_SOURCES_SERVER = "sources-relay"
 # rules only from this file and rewrites it at every start through a temporary file beside it, so it is a private
 # copy in HOME's lower layer, as the Claude login's copies are: Cursor's rewrite lands in the discarded upper layer.
 _CURSOR_CLI_CONFIG_HOME = ".cursor/cli-config.json"
-_BROKER_TIMEOUTS = {"gh": 120, "fleet-publish": 30, "fleet-deliveries": 30, "review-dispatch": 300, "review-wait": 120}
+_BROKER_TIMEOUTS = {"gh": 120, "fleet-publish": 30, "fleet-deliveries": 30, "turn-dispatch": 300, "review-dispatch": 300, "review-wait": 120}
 # Connections the broker serves at once; further requests wait in the listen backlog.
 _BROKER_CONNECTIONS = 8
 
@@ -1405,15 +1406,17 @@ class _Broker:
     """Launch-bound requests, served only to descendants of this run's bubblewrap process."""
 
     agy_review: tuple[str, str] | None = None
+    agy_turn: bool = False
     slots_verify_only: bool = False
 
     def __init__(self, boundary: _Boundary | None, path: Path, *, final_delivery: tuple[str, str] | None = None,
                  deferred_delivery: Path | None = None, agy_review: tuple[str, str] | None = None,
-                 slots_verify_only: bool = False):
+                 agy_turn: bool = False, slots_verify_only: bool = False):
         import socket
 
         self.boundary = boundary
         self.agy_review = agy_review
+        self.agy_turn = agy_turn
         self.slots_verify_only = slots_verify_only
         self.agy_process: subprocess.Popen[bytes] | None = None
         self.final_delivery = final_delivery
@@ -1528,7 +1531,8 @@ class _Broker:
             verbs = (
                 _SLOTS_VERIFY_VERBS
                 if getattr(self, "slots_verify_only", False)
-                else (_AGY_REVIEW_VERBS if self.agy_review else _BROKER_VERBS)
+                else _AGY_TURN_VERBS if self.agy_review and self.agy_turn
+                else _AGY_REVIEW_VERBS if self.agy_review else _BROKER_VERBS
             )
             if not isinstance(raw_verb, str) or raw_verb not in verbs:
                 raise _BrokerRefusal("the verb is not one of " + ", ".join(verbs))

@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -79,6 +80,128 @@ def _seal_child(author, **changes):
     } | changes
     store.record_path(CHILD).write_text(json.dumps(child), encoding="utf-8")
     (author.tasks / f"{CHILD}.result").write_bytes(RESULT)
+
+
+@pytest.mark.parametrize("review", [False, True])
+def test_projected_turn_dispatches_on_host_without_writer_repo_restriction(author, monkeypatch, capsys, review):
+    """A b coordinator must not spawn in its PID namespace or use an author's own-branch review gate."""
+    record = author.record | dict(schema_version=2, agy_account="b", orchestrator={"stream": "epic:1122"})
+    store.record_path(TASK).write_text(json.dumps(record))
+    monkeypatch.setenv("LU_INBOX_WORKER", f"{TASK}-{NONCE}")
+    monkeypatch.setenv(write_boundary.AGY_REVIEW_BROKER_ENV, "/broker.sock")
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    calls = []
+
+    def broker(verb, fields, *, path):
+        assert path == "/broker.sock" and verb == "turn-dispatch"
+        code = _host_request(monkeypatch, verb, fields)
+        captured = capsys.readouterr()
+        return {"returncode": code, "stdout": captured.out, "stderr": captured.err}
+
+    def admit(args):
+        assert write_boundary.AGY_REVIEW_BROKER_ENV not in os.environ
+        assert cli._parent_linkage(CHILD) == dict(parent_task_id=TASK, parent_run_nonce=NONCE, parent_stream="epic:1122")
+        assert args.repo == "public" and args.prompt.encode() == BRIEF and args.worktree == ""
+        if review:
+            assert args.require_review_verdict and args.mode == "read-only"
+            assert (args.pr, args.branch, args.pinned_head, args.risk) == (17, "other/branch", HEAD, "critical")
+        else:
+            assert args.mode == "workspace-write" and args.owned_path == ["src/file.py"]
+        calls.append(args.task_id)
+        print(CHILD, CHILD_NONCE, sep="\n")
+        return 0
+
+    monkeypatch.setattr(write_boundary, "broker_call", broker)
+    monkeypatch.setattr(cli, "_dispatch", admit)
+    command = ["dispatch", "--agent", "codex", "--model", MODEL, "--effort", "high", "--worktree",
+               "--repo", "public", "--task-id", CHILD, "--prompt-file", str(author.brief)]
+    if review:
+        command += ["--mode", "read-only", "--require-review-verdict", "--pr", "17", "--branch", "other/branch",
+                    "--pinned-head", HEAD, "--review-profile", "infra", "--risk", "critical"]
+    else:
+        command += ["--mode", "workspace-write", "--owned-path", "src/file.py"]
+    assert cli.main(command) == 0
+    assert calls == [CHILD]
+    assert capsys.readouterr().out.splitlines() == [CHILD, CHILD_NONCE]
+
+
+def test_projected_turn_cannot_silently_drop_options_or_accept_a_foreign_handle(author, monkeypatch, capsys):
+    """A relay must preserve the admitted request and never make an unrelated child look launched."""
+    send = Mock(return_value={"returncode": 0, "stdout": json.dumps({"task_id": "other", "run_nonce": CHILD_NONCE}),
+                              "stderr": ""})
+    monkeypatch.setattr(write_boundary, "broker_call", send)
+    parse = cli.build_parser().parse_args
+    args = ["dispatch", "--agent", "codex", "--model", MODEL, "--task-id", CHILD, "--prompt", "test"]
+    for extra in (["--force-admission", "override"], ["--worktree", "foreign"], ["--cwd", "foreign"]):
+        with pytest.raises(ValueError, match="relay_turn_option"):
+            peer_relay.turn_dispatch(parse([*args, *extra]), "/broker.sock")
+    send.assert_not_called()
+    with pytest.raises(ValueError, match="relay_turn_dispatch_invalid_reply"):
+        peer_relay.turn_dispatch(parse(args), "/broker.sock")
+    assert capsys.readouterr().out == ""
+    send.return_value = {"returncode": 3, "stdout": '{"error":"turn_child_cap"}', "stderr": ""}
+    assert peer_relay.turn_dispatch(parse(args), "/broker.sock") == 3
+    assert json.loads(capsys.readouterr().out) == {"error": "turn_child_cap"}
+
+
+def test_turn_retry_after_lost_reply_does_not_dispatch_twice(author, monkeypatch, capsys):
+    """Replaying the same child must return its original run, and a changed brief must fail closed."""
+    record = author.record | dict(schema_version=2, agy_account="b", orchestrator={"stream": "epic:1122"})
+    store.record_path(TASK).write_text(json.dumps(record))
+    monkeypatch.setenv("LU_INBOX_WORKER", f"{TASK}-{NONCE}")
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    launches = []
+
+    def admit(args):
+        launches.append(args.task_id)
+        print(args.task_id, CHILD_NONCE, sep="\n")
+        return 0
+
+    monkeypatch.setattr(cli, "_dispatch", admit)
+    fields = dict(idempotency_key=CHILD, mode="workspace-write", agent="codex", model=MODEL, task_id=CHILD)
+    for replay in (False, True):
+        assert _host_request(monkeypatch, "turn-dispatch", {"fields": fields, "body": "write"}) == 0
+        reply = json.loads(capsys.readouterr().out)
+        assert (reply["task_id"], reply["run_nonce"], reply["replayed"]) == (CHILD, CHILD_NONCE, replay)
+    assert _host_request(monkeypatch, "turn-dispatch", {"fields": fields, "body": "changed"}) == 3
+    assert json.loads(capsys.readouterr().out)["error"] == "relay_idempotency_conflict"
+    assert launches == [CHILD]
+
+
+@pytest.mark.parametrize("mutation", [
+    {"orchestrator": None}, {"agy_account": "a"}, {"agent": "claude"}, {"mode": "read-only"},
+    {"server": "peer", "placement": {"server": "peer"}}, {"settling_at": "now"}, {"status": "done"},
+    {"run_nonce": "c" * 32}, {"span_id": "f" * 16}, {},
+])
+def test_host_refuses_forged_turn_dispatch_before_child_reservation(author, monkeypatch, capsys, mutation):
+    """A writer or stale broker must not acquire coordinator privileges by sending a turn verb."""
+    record = author.record | dict(schema_version=2, agy_account="b", orchestrator={"stream": "epic:1122"})
+    if mutation:
+        record.update(mutation)
+    else:
+        del record["orchestrator"]
+    store.record_path(TASK).write_text(json.dumps(record))
+    monkeypatch.setenv("LU_INBOX_WORKER", f"{TASK}-{NONCE}")
+    monkeypatch.setattr(store, "reserve_relayed_dispatch", Mock(side_effect=AssertionError("unauthorized reserve")))
+    fields = dict(idempotency_key=CHILD, mode="workspace-write", agent="codex", model=MODEL, task_id=CHILD)
+    assert _host_request(monkeypatch, "turn-dispatch", {"fields": fields, "body": "write"}) == 3
+    assert json.loads(capsys.readouterr().out)["content_included"] is False
+
+
+@pytest.mark.parametrize("extra", [
+    {"mode": "orchestrator"}, {"cwd": "/tmp"}, {"force_admission": "override"},
+    {"task": "different"}, {"nonce": "c" * 32}, {"owned_path": ["../outside"]},
+])
+def test_host_rejects_turn_authority_and_path_overrides(author, monkeypatch, capsys, extra):
+    """Dispatch mediation cannot allow arbitrary host paths, inherited authority or nested turns."""
+    record = author.record | dict(schema_version=2, agy_account="b", orchestrator={"stream": "epic:1122"})
+    store.record_path(TASK).write_text(json.dumps(record))
+    monkeypatch.setenv("LU_INBOX_WORKER", f"{TASK}-{NONCE}")
+    fields = dict(idempotency_key=CHILD, mode="workspace-write", agent="codex", model=MODEL, task_id=CHILD)
+    assert _host_request(monkeypatch, "turn-dispatch", {"fields": fields | extra, "body": "write"}) == 3
+    assert json.loads(capsys.readouterr().out)["error"] in {
+        "relay_request_invalid", "relay_dispatch_mode_forbidden", "relay_dispatch_path_forbidden",
+    }
 
 
 @pytest.mark.parametrize("decision", [None, placement.Decision(placement.MAIN, "--server")])
@@ -206,7 +329,8 @@ def test_broker_refuses_resolver_state_error_without_exposing_traceback(author, 
 
 
 @pytest.mark.usefixtures("configured_roots")
-def test_broker_dispatch_reaches_direct_budget_gate_before_launch(author, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("turn", [False, True])
+def test_broker_dispatch_reaches_direct_budget_gate_before_launch(author, tmp_path, monkeypatch, capsys, turn):
     """Defect class: the host path launches a review without the direct dispatcher's budget admission."""
     (tmp_path / ".git").mkdir()
     monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
@@ -235,10 +359,21 @@ def test_broker_dispatch_reaches_direct_budget_gate_before_launch(author, tmp_pa
         return code
 
     monkeypatch.setattr(cli, "main", observe_admission)
-    assert _host_request(monkeypatch, "review-dispatch", author.request) == 3
+    if turn:
+        record = author.record | dict(schema_version=2, agy_account="b", orchestrator={"stream": "epic:1122"},
+                                     repo="different", repository="org/different")
+        store.record_path(TASK).write_text(json.dumps(record))
+        monkeypatch.setenv("LU_INBOX_WORKER", f"{TASK}-{NONCE}")
+        fields = dict(agent="codex", model=MODEL, effort="high", repo="machinery", mode="read-only",
+                      task_id=CHILD, idempotency_key=CHILD, branch=BRANCH, pr=17, pinned_head=HEAD,
+                      require_review_verdict=True, review_profile="infra", risk="critical")
+        assert _host_request(monkeypatch, "turn-dispatch", {"fields": fields, "body": BRIEF.decode()}) == 3
+        author.resolve.assert_not_called()
+    else:
+        assert _host_request(monkeypatch, "review-dispatch", author.request) == 3
+        author.resolve.assert_called_once()
     assert json.loads(capsys.readouterr().out)["error"] == "REVIEW_BUDGET_EXHAUSTED"
     assert budget.called, diagnostics
     assert budget.call_args.args[2] == HEAD
-    author.resolve.assert_called_once()
     launch.assert_not_called()
     assert store.read(CHILD, missing_ok=True) is None
