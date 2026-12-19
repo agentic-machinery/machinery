@@ -792,6 +792,8 @@ tests/security/test_alerts.py
 tests/test_retro_ledger.py
 # Track-agnostic curriculum-lifecycle pilot validator (machinery#2781).
 tests/orchestration/test_curriculum_lifecycle_pilot.py
+# Ukrainian review claim normalization, code-prose exclusion and pending approval count (machinery#3003).
+tests/review/test_ukrainian_claim_matching.py
 # [support]
 tests/host_context/__init__.py
 tests/host_context/conftest.py

@@ -171,6 +171,7 @@ from lu_machinery.review.ukrainian_seats import (
     attested_author_families,
     eligible_ukrainian_seat,
     ukrainian_quorum,
+    ukrainian_quorum_refusal,
 )
 from lu_machinery.review.verdict_parser import (
     _REVIEW_VERDICT_LINE_RE,
@@ -5659,13 +5660,21 @@ def record(
                     marker
                     for item in comments
                     if isinstance(item.get("body"), str)
+                    and _author_login(item, rest_only=True) == login
+                    and item.get("author_association") in TRUSTED_ASSOCIATIONS
                     and (marker := parse_marker(item["body"])) is not None
                     and marker.get("sha") == sha
                     and marker.get("verdict") not in REJECTED
+                    and not marker.get("void")
                     and is_ukrainian_review(marker)
                 ]
-                _, missing = ukrainian_quorum(attested_author_families(profiled), current.ukrainian_seats)
-                pending_reason = f"; awaiting {missing} independent Ukrainian approval(s)"
+                author_families = attested_author_families(profiled) if profiled else facts.existing_families
+                refusal = ukrainian_quorum_refusal(author_families)
+                if refusal is not None:
+                    pending_reason = f"; {refusal}"
+                else:
+                    _, missing = ukrainian_quorum(author_families, current.ukrainian_seats)
+                    pending_reason = f"; awaiting {missing} independent Ukrainian approval(s)"
             elif state == "pending":
                 pending_reason = f"; head reads {current.state}"
         description = (

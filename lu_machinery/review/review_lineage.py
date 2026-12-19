@@ -1151,7 +1151,12 @@ def check_lineage(
         head_markers = [
             marker for _, marker in markers if marker["sha"] == approved and is_ukrainian_review(marker)
         ]
-        contributing, missing = ukrainian_quorum(attested_author_families(head_markers), approving)
+        author_markers = head_markers or [
+            marker
+            for _, marker in markers
+            if marker["sha"] == approved and marker["verdict"] not in REJECTED
+        ]
+        contributing, missing = ukrainian_quorum(attested_author_families(author_markers), approving)
         if missing:
             raise LineageRefused(
                 f"{len(contributing)} Ukrainian seat(s) approved {approved}; missing {missing} independent approval(s)"

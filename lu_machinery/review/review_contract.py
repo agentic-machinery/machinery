@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
@@ -1493,6 +1494,234 @@ def _scrub_cli_flag_authorities(text: str) -> str:
     return "".join(parts)
 
 
+_CODE_PATH_RE = re.compile(
+    r"(?<![\w/])(?:[A-Za-z0-9_.-]*[A-Za-z][A-Za-z0-9_.-]*/)+[A-Za-z0-9_.-]*[A-Za-z][A-Za-z0-9_.-]*(?::\d+(?:-\d+)?)?|"
+    r"\b[A-Za-z0-9_-]+\.(?:py|ts|tsx|mjs|js|jsx|json|ya?ml|mdx?|toml|sh|txt|lock|css|html|astro)(?::\d+(?:-\d+)?)?\b"
+)
+_CODE_METADATA_SOURCE_RE = re.compile(
+    r"\b(?:sources?|references?)\s*[:=]\s*(?:none|n/a|0|__CODE_PATH__|"
+    r"commit\s+[0-9a-f]{6,40}|(?:PR\s*)?#\d+|(?:CI\s+)?(?:run|job)\s+\d+|[0-9a-f]{7,40})\b",
+    re.IGNORECASE,
+)
+_CODE_FACET_SIGNAL_RE = re.compile(
+    r"(?:[+-]\d+/[+-]\d+\b|"
+    r"\b(?:assert(?:ion)?s?|commits?|CI(?:\s+Gate|\s+run|\s+job)?|merge-group|"
+    r"pytest|vitest|ruff|mypy|playwright|exitCode|SyntaxError|ReferenceError|"
+    r"PR\s*#\d+|(?:run|job)\s+\d{6,}|head\s+[0-9a-f]{7,40}|test_[A-Za-z0-9_]+)\b|"
+    r"(?<![\w/])(?:[A-Za-z0-9_.-]*[A-Za-z][A-Za-z0-9_.-]*/)+[A-Za-z0-9_.-]*[A-Za-z][A-Za-z0-9_.-]*|"
+    r"\b[A-Za-z0-9_-]+\.(?:py|ts|tsx|mjs|js|jsx|json|ya?ml|mdx?|toml|sh|txt|lock|css|html|astro)\b)",
+    re.IGNORECASE,
+)
+_SENTENCE_ABBREVS = frozenset({
+    "p", "pp", "с", "стор", "e.g", "i.e", "vs", "etc", "no", "fig", "vol", "ch", "sec", "art",
+    "mr", "mrs", "ms", "dr", "st", "р", "рр",
+})
+_JSON_UNICODE_ESCAPE_RE = re.compile(
+    r"(\\*)(?:\\u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4}))"
+)
+_FOLD_WS = re.compile(r"[ \t\u00a0\r\n]+")
+_WORD_NUMBERS: dict[str, int] = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12,
+}
+_VERIFIABLE_PROSE_TOOLS = frozenset({
+    "verify_words", "verify_word", "verify_lemma",
+    "inspect_word", "inspect_words", "inspect_lemma",
+    "check_russian_shadow",
+    "verify_stress", "verify_stresses",
+    "query_cefr_level",
+})
+_VERIFY_WORDS_TOOLS = frozenset({
+    "verify_words", "verify_word", "verify_lemma",
+    "inspect_word", "inspect_words", "inspect_lemma",
+})
+_VERIFY_STRESS_TOOLS = frozenset({"verify_stress", "verify_stresses"})
+_VERIFY_WORDS_LINE_RE = re.compile(
+    r"^\s*-\s*\*\*([^*]+?)\*\*\s*[—–-]\s*(NOT\s+FOUND|FOUND)\b",
+    re.MULTILINE | re.IGNORECASE,
+)
+_VERIFY_WORDS_FOUND_RATIO_RE = re.compile(r"\bFound:\s*(\d+)\s*/\s*(\d+)\b", re.IGNORECASE)
+_CLAIM_RATIO_RE = re.compile(r"(?<!\d)(\d+)\s*/\s*(\d+)(?!\d)")
+_CLAIM_WORD_COUNT_RE = re.compile(
+    r"\b(?:all\s+)?(\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+"
+    r"(?:(?:common|ukrainian|cyrillic|target|checked|tested|distinct|verified|attested|lemma)\s+)*"
+    r"(?:words?|forms?|lemmas?|items?|entries?)\b|"
+    r"\ball\s+(\d+|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b",
+    re.IGNORECASE,
+)
+_VERIFY_WORDS_NEG_RE = re.compile(
+    r"\b(?:not\s+found|unattested|missing|absent|none\s+found|0\s*/\s*\d+)\b",
+    re.IGNORECASE,
+)
+_VERIFY_WORDS_POS_RE = re.compile(
+    r"\b(?:found|verified|attested|confirmed|valid|matched|passed|ok)\b",
+    re.IGNORECASE,
+)
+_VERIFY_WORDS_OUT_OF_FACET_RE = re.compile(
+    r"\b(?:stress\w*|наголос\w*|syllable\w*|склад\w*|CEFR|A[12]|B[12]|C[12]|"
+    r"etymolog\w*|етимолог\w*|russianism\w*|русизм\w*|calque\w*|кальк\w*)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_POS_RE = re.compile(
+    r"\b(?:noun|verb|adj|adjective|adv|adverb|pron|pronoun|prep|preposition|"
+    r"conj|conjunction|numr|numeral|part|particle|intj|interjection|"
+    r"іменник\w*|дієслов\w*|прикметник\w*|прислівник\w*)\b",
+    re.IGNORECASE,
+)
+_RUSSIAN_SHADOW_NEG_RE = re.compile(
+    r"\b(?:no\s+(?:russian\s+)?(?:shadow\s+)?match(?:es)?|returned\s+no\s+match|"
+    r"no\s+russian\s+shadow|no\s+shadow|matches_russian\s*[:=]\s*false|\bfalse\b|"
+    r"clean|0\s+match(?:es)?|none\s+matched|negative)\b",
+    re.IGNORECASE,
+)
+_RUSSIAN_SHADOW_POS_RE = re.compile(
+    r"\b(?:matches_russian\s*[:=]\s*true|not\s+false|matched\s+russian|flagged|positive\s+match)\b",
+    re.IGNORECASE,
+)
+_RUSSIAN_SHADOW_OUT_OF_FACET_RE = re.compile(
+    r"\b(?:stress\w*|наголос\w*|syllable\w*|склад\w*|CEFR|A[12]|B[12]|C[12]|etymolog\w*|етимолог\w*)\b",
+    re.IGNORECASE,
+)
+_CONFIDENCE_VALUE_RE = re.compile(r"\bconfidence\s*(?:[:=]|of|was|is)?\s*(\d+(?:\.\d+)?)\b", re.IGNORECASE)
+_CEFR_LEVEL_RE = re.compile(r"\b(?:A1|A2|B1|B2|C1|C2)\b")
+_CEFR_NEG_RE = re.compile(
+    r"\b(?:no\s+listed\s+level|not\s+found|no\s+match|match_count\s*[:=]\s*0|0\s+match(?:es)?)\b",
+    re.IGNORECASE,
+)
+_STRESS_BAD_STATUS_RE = re.compile(r"\b(?:ambiguous|pending|invalid_input|error)\b", re.IGNORECASE)
+_NON_TOOL_AUTHORITY_RE = re.compile(
+    r"\b(?:VESUM|ULIF|PULS|SUM-\d+|ESUM|GRAC|CEFR|Pravopys|Zabolotnyi|Bolshakova|Prystinska|"
+    r"Antonenko|Grinchenko|Wikipedia|slovnyk|rule\s+\d+|"
+    r"(?:noun|adj|verb|adv|numr|pron|prep|conj|part|intj|predic|insert|onomat|noninfl)(?::\w+)+|"
+    r"pages?\s+\d+|soft[ -]group|hard[ -]group)\b|(?<![\w/-])pp?\.\s*\d+\b|§\s*\d+\b|"
+    r"\b(?:правопис\w*|ВЕСУМ|УЛІФ|(?-i:СУМ)(?:-\d+)?|сум-\d+|ЕСУМ|ВТС|Вікіпеді\w*|"
+    r"Грінченк\w*|Антоненк\w*|Заболотн\w*|Большаков\w*|Пристінськ\w*|"
+    r"Горох\w*|Караванськ\w*|словник\w*|правил(?:о|а|у|і|ом|ам|ах|ами)?|тег\w*|(?:с|стор)\.\s*\d+)\b",
+    re.IGNORECASE,
+)
+
+
+def _decode_non_ascii_json_escapes(text: str) -> str:
+    """Decode JSON ``\\uXXXX`` escapes for non-ASCII codepoints outside odd-backslash escapes."""
+    if "\\u" not in text:
+        return text
+
+    def _replace(match: re.Match[str]) -> str:
+        prefix, high_hex, low_hex, single_hex = match.groups()
+        if len(prefix) % 2 == 1:
+            return match.group(0)
+        if high_hex is not None and low_hex is not None:
+            cp = 0x10000 + ((int(high_hex, 16) - 0xD800) << 10) + (int(low_hex, 16) - 0xDC00)
+            return prefix + chr(cp)
+        cp = int(single_hex, 16)
+        if cp < 0x80 or 0xD800 <= cp <= 0xDFFF:
+            return match.group(0)
+        return prefix + chr(cp)
+
+    return _JSON_UNICODE_ESCAPE_RE.sub(_replace, text)
+
+
+def _normalize_claim_text(text: str) -> str:
+    """Normalize JSON ``\\uXXXX`` escapes (non-ASCII), stress tone marks and Unicode NFC."""
+    if "\\u" in text:
+        text = _decode_non_ascii_json_escapes(text)
+    if "\u0341" in text or "\u0340" in text:
+        text = text.replace("\u0341", "\u0301").replace("\u0340", "\u0300")
+    return unicodedata.normalize("NFC", text)
+
+
+def _strip_attached_stress(text: str) -> str:
+    """Remove combining stress marks attached immediately to Cyrillic letters (never after spaces)."""
+    return re.sub(r"(?<=[\u0400-\u04ff])[\u0300\u0301]+", "", text)
+
+
+def _scrub_non_language_code_tokens(text: str) -> str:
+    """Remove CLI authority flags, repo file paths and code/CI metadata ``source:/reference:`` markers."""
+    scrubbed = _scrub_cli_flag_authorities(text)
+    scrubbed = _CODE_PATH_RE.sub(" __CODE_PATH__ ", scrubbed)
+    scrubbed = _CODE_METADATA_SOURCE_RE.sub(" ", scrubbed)
+    return scrubbed.replace("__CODE_PATH__", " ")
+
+
+@lru_cache(maxsize=1)
+def _strict_language_fact_for(readers: tuple[str, ...], writers: tuple[str, ...]) -> re.Pattern[str]:
+    """Pattern for unambiguous language authorities, Sources tools, POS tags and section marks."""
+    tools = sorted(
+        (name for name in (*readers, *writers) if _TOOL_NAME_PREFIX.fullmatch(name)),
+        key=lambda n: (-len(n), n),
+    )
+    if not tools:
+        raise ValueError("sources_tool_names_empty")
+    return re.compile(
+        r"\b(?:VESUM|ULIF|PULS|SUM-\d+|ESUM|GRAC|CEFR|Pravopys|Zabolotnyi|Bolshakova|Prystinska|"
+        r"Antonenko|Grinchenko|Wikipedia|slovnyk|"
+        r"(?:" + "|".join(map(re.escape, tools)) + r")(?:_\w*)?|"
+        r"(?:noun|adj|verb|adv|numr|pron|prep|conj|part|intj|predic|insert|onomat|noninfl)(?::\w+)+|"
+        r"mcp\w*sources\w*|soft[ -]group|hard[ -]group)\b|§\s*\d+\b",
+        re.IGNORECASE,
+    )
+
+
+def _strict_language_fact() -> re.Pattern[str]:
+    return _strict_language_fact_for(*sources_tool_sets())
+
+
+def _is_non_language_code_prose(clause: str) -> bool:
+    """Whether ``clause`` is purely code/CI/git/test prose with no Ukrainian language claim."""
+    if _UKR_TOKEN_RE.search(clause) is not None:
+        return False
+    scrubbed = _scrub_non_language_code_tokens(clause)
+    if _strict_language_fact().search(scrubbed) is not None:
+        return False
+    return _CODE_FACET_SIGNAL_RE.search(clause) is not None
+
+
+def _split_prose_units(text: str) -> list[str]:
+    """Split free prose into paragraphs, list lines and sentences in linear time without breaking parentheticals."""
+    units: list[str] = []
+    start = 0
+    paren_depth = 0
+    length = len(text)
+    index = 0
+
+    def _emit(end: int) -> None:
+        piece = text[start:end].strip()
+        if piece:
+            units.append(piece)
+
+    while index < length:
+        ch = text[index]
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+        elif paren_depth == 0:
+            if ch == "\n":
+                _emit(index)
+                start = index + 1
+            elif ch in ".!?" and index + 1 < length and text[index + 1] in " \t\r\n":
+                # Avoid splitting decimal numbers, file extensions or common abbreviations (p., pp., с., стор.).
+                prev_ch = text[index - 1] if index > 0 else ""
+                is_abbrev = False
+                if ch == ".":
+                    if prev_ch.isdigit() and index + 1 < length and text[index + 1].isdigit():
+                        is_abbrev = True
+                    else:
+                        tok_start = index
+                        while tok_start > start and (text[tok_start - 1].isalpha() or text[tok_start - 1] == "."):
+                            tok_start -= 1
+                        token = text[tok_start:index].casefold()
+                        if token in _SENTENCE_ABBREVS:
+                            is_abbrev = True
+                if not is_abbrev:
+                    _emit(index + 1)
+                    start = index + 1
+        index += 1
+    _emit(length)
+    return units
+
+
 def _has_ukrainian_gloss(text: str) -> bool:
     """Whether ``text`` pairs a Cyrillic word with a gloss within a bounded local window."""
     length = len(text)
@@ -1507,7 +1736,9 @@ def _has_ukrainian_gloss(text: str) -> bool:
 
 def _has_cited_fact(text: str) -> bool:
     """Whether ``text`` names a source authority/tool/citation or pairs a Ukrainian word with a gloss."""
-    scrubbed = _scrub_cli_flag_authorities(text)
+    if _is_non_language_code_prose(text):
+        return False
+    scrubbed = _scrub_non_language_code_tokens(text)
     return bool(_cited_fact().search(scrubbed)) or _has_ukrainian_gloss(text)
 
 
@@ -1533,39 +1764,85 @@ def _cited_fact_for(readers: tuple[str, ...], writers: tuple[str, ...]) -> re.Pa
 
 def _cited_fact_clauses(text: str, *, sources: bool) -> list[str]:
     """Uncited pedagogy is free prose; cited facts must be extractive, never inferred."""
-    return [
-        clause.strip() for clause in text.split(";")
-        if clause.strip().casefold() not in {"", "none", "n/a", "no sources"}
-        and (sources or _has_cited_fact(clause))
-    ]
+    clauses: list[str] = []
+    for raw in text.split(";"):
+        clause = raw.strip()
+        if clause.casefold() in {"", "none", "n/a", "no sources"}:
+            continue
+        if sources:
+            clauses.append(clause)
+            continue
+        units = _split_prose_units(clause)
+        if any(_has_cited_fact(unit) for unit in units) or (not units and _has_cited_fact(clause)):
+            clauses.append(clause)
+    return clauses
 
 
 # A raw line break with the spaces and tabs around it (a wrapped line, JSON indentation) counts as one space.
 _LINE_BREAK = re.compile(r"(?<![ \t])[ \t]*(?:\r\n|\r|\n)[ \t\r\n]*")
 
 
-class _ClaimMatcher:
-    """Whether captured output supports an excerpt (#1867). Folded output is kept for one validation only.
+def _claim_regex(needle: str) -> str:
+    """Build a linear-time regex for ``needle`` allowing optional haystack stress marks on unstressed Cyrillic words.
 
-    The excerpt must occur in the output as written, except that a raw line break and the indentation around it
-    count as one space on either side. A cited excerpt, as written or folded, needs no word character on either
-    side of the match. A number at either end of the excerpt must be a whole number in the output.
+    A Cyrillic token in ``needle`` that carries an explicit stress mark (U+0300/U+0301) is matched
+    stress-exactly so a wrong stress position (e.g. ``за́мок`` vs ``замо́к``) or a detached mark
+    (``за ́мок``) never matches.
+    """
+    parts: list[str] = []
+    last = 0
+    for match in _UKR_TOKEN_RE.finditer(needle):
+        start, end = match.span()
+        if start > last:
+            parts.append(re.escape(needle[last:start]))
+        token = match.group(0)
+        if "\u0300" in token or "\u0301" in token:
+            parts.append(re.escape(token))
+        else:
+            for ch in token:
+                if "\u0400" <= ch <= "\u04ff":
+                    parts.append(re.escape(ch) + r"[\u0300\u0301]*")
+                else:
+                    parts.append(re.escape(ch))
+        last = end
+    if last < len(needle):
+        parts.append(re.escape(needle[last:]))
+    return "".join(parts)
+
+
+class _ClaimMatcher:
+    """Whether captured output supports an excerpt (#1867, #3003). Normalized output is kept for one validation only.
+
+    Normalizes non-ASCII JSON ``\\uXXXX`` escapes, combining stress tone marks and Unicode NFC on both sides,
+    collapses runs of whitespace/line breaks to a single space without adding or removing space boundaries,
+    and allows an unstressed Cyrillic token in the claim to match an attached-stress form in captured output
+    while keeping stressed Cyrillic claims stress-exact.
     """
 
     def __init__(self) -> None:
+        self._normalized: dict[str, str] = {}
         self._folded: dict[str, str] = {}
+
+    def _normalize(self, text: str) -> str:
+        if text not in self._normalized:
+            self._normalized[text] = _normalize_claim_text(text)
+        return self._normalized[text]
 
     def _fold(self, text: str) -> str:
         if text not in self._folded:
-            self._folded[text] = _LINE_BREAK.sub(" ", text)
+            self._folded[text] = _FOLD_WS.sub(" ", self._normalize(text))
         return self._folded[text]
 
     def __call__(self, claim: str, output: str, *, always_bounded: bool = True) -> bool:
         cited = always_bounded or _has_cited_fact(claim)
-        for needle, haystack in ((claim, output), (_LINE_BREAK.sub(" ", claim), self._fold(output))):
+        norm_claim = self._normalize(claim)
+        norm_output = self._normalize(output)
+        folded_claim = _FOLD_WS.sub(" ", norm_claim)
+        folded_output = self._fold(output)
+        for needle, haystack in ((norm_claim, norm_output), (folded_claim, folded_output)):
             if not needle.strip():
                 continue
-            pattern = re.escape(needle)
+            pattern = _claim_regex(needle)
             if cited or _has_cited_fact(needle):
                 pattern = r"(?<!\w)" + pattern + r"(?!\w)"
             if needle[0].isdigit():
@@ -1575,6 +1852,385 @@ class _ClaimMatcher:
             if re.search(pattern, haystack) is not None:
                 return True
         return False
+
+
+def _parse_claimed_count(token: str) -> int | None:
+    low = token.casefold()
+    if low in _WORD_NUMBERS:
+        return _WORD_NUMBERS[low]
+    return int(low) if low.isdigit() else None
+
+
+def _extract_claimed_counts(text: str) -> list[int]:
+    counts: list[int] = []
+    for match in _CLAIM_WORD_COUNT_RE.finditer(text):
+        raw = match.group(1) or match.group(2)
+        if raw is not None:
+            parsed = _parse_claimed_count(raw)
+            if parsed is not None:
+                counts.append(parsed)
+    return counts
+
+
+def _event_result_texts(event: Mapping[str, Any]) -> tuple[str, ...]:
+    value = event.get("result")
+    if isinstance(value, str) and value.strip():
+        return (value,)
+    return value if isinstance(value, tuple) else ()
+
+
+def _parse_json_objects(texts: Sequence[str]) -> list[dict[str, Any]]:
+    objects: list[dict[str, Any]] = []
+    for raw in texts:
+        stripped = raw.lstrip(" \t\n\r")
+        if not stripped or stripped[0] != "{":
+            continue
+        try:
+            decoded = json_depth.loads(raw, max_depth=_JSON_MAX_DEPTH)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(decoded, dict):
+            objects.append(decoded)
+    return objects
+
+
+def _extract_verify_words_facts(
+    events: Sequence[Mapping[str, Any]],
+) -> tuple[set[str], set[str], set[tuple[int, int]], list[str]]:
+    """Extract positively FOUND words, NOT FOUND words, (found, total) ratios and normalized texts."""
+    found_words: set[str] = set()
+    not_found_words: set[str] = set()
+    ratios: set[tuple[int, int]] = set()
+    all_texts: list[str] = []
+
+    for event in events:
+        raw_texts = _event_result_texts(event)
+        norm_texts = [_normalize_claim_text(t) for t in raw_texts]
+        all_texts.extend(norm_texts)
+        for text in norm_texts:
+            for ratio in _VERIFY_WORDS_FOUND_RATIO_RE.finditer(text):
+                ratios.add((int(ratio.group(1)), int(ratio.group(2))))
+            for match in _VERIFY_WORDS_LINE_RE.finditer(text):
+                word = _strip_attached_stress(match.group(1).strip()).casefold()
+                status = match.group(2).upper()
+                if "NOT" in status:
+                    not_found_words.add(word)
+                else:
+                    found_words.add(word)
+        for obj in _parse_json_objects(raw_texts):
+            container = obj.get("result") if isinstance(obj.get("result"), dict) else obj
+            if isinstance(container.get("found"), int) and isinstance(container.get("total"), int):
+                ratios.add((container["found"], container["total"]))
+            matches = container.get("matches")
+            if isinstance(matches, dict):
+                for key, val in matches.items():
+                    if not isinstance(key, str):
+                        continue
+                    norm_key = _strip_attached_stress(_normalize_claim_text(key)).casefold()
+                    if val:
+                        found_words.add(norm_key)
+                    else:
+                        not_found_words.add(norm_key)
+            for missing in container.get("not_found") or ():
+                if isinstance(missing, str):
+                    not_found_words.add(_strip_attached_stress(_normalize_claim_text(missing)).casefold())
+            if isinstance(container.get("word"), str) and isinstance(container.get("found"), bool):
+                norm_word = _strip_attached_stress(_normalize_claim_text(container["word"])).casefold()
+                if container["found"]:
+                    found_words.add(norm_word)
+                else:
+                    not_found_words.add(norm_word)
+        # Single-word verify_word / verify_lemma text output fallback using arguments.
+        args = event.get("arguments")
+        if isinstance(args, Mapping):
+            arg_word = args.get("word") or args.get("lemma")
+            if isinstance(arg_word, str) and arg_word.strip():
+                norm_arg = _strip_attached_stress(_normalize_claim_text(arg_word.strip())).casefold()
+                joined = "\n".join(norm_texts)
+                if re.search(r"\bNOT\s+FOUND\b", joined, re.IGNORECASE):
+                    not_found_words.add(norm_arg)
+                elif re.search(r"\bFOUND\b", joined, re.IGNORECASE):
+                    found_words.add(norm_arg)
+    not_found_words -= found_words
+    return found_words, not_found_words, ratios, all_texts
+
+
+def _verify_words_prose_claim(
+    claim: str, events: Sequence[Mapping[str, Any]], matcher: _ClaimMatcher,
+) -> bool:
+    if not events or _VERIFY_WORDS_OUT_OF_FACET_RE.search(claim) is not None:
+        return False
+    found_words, not_found_words, ratios, all_texts = _extract_verify_words_facts(events)
+    if not all_texts:
+        return False
+    norm_claim = _normalize_claim_text(claim)
+    cited_tokens = [m.group(0) for m in _UKR_TOKEN_RE.finditer(norm_claim)]
+    is_neg = _VERIFY_WORDS_NEG_RE.search(norm_claim) is not None
+    is_pos = (not is_neg) and _VERIFY_WORDS_POS_RE.search(norm_claim) is not None
+    claimed_ratios = [(int(m.group(1)), int(m.group(2))) for m in _CLAIM_RATIO_RE.finditer(norm_claim)]
+    claimed_counts = _extract_claimed_counts(norm_claim)
+    if not (is_neg or is_pos or claimed_ratios):
+        return False
+    if not (cited_tokens or claimed_ratios or claimed_counts):
+        return False
+    # Every explicit POS label in the claim must appear in the captured tool output.
+    for pos_match in _EXPLICIT_POS_RE.finditer(norm_claim):
+        pos_tok = pos_match.group(0)
+        if not any(matcher(pos_tok, text) for text in all_texts):
+            return False
+    # Every cited Cyrillic word must be backed by the captured result (and stress-exact if stressed).
+    for token in cited_tokens:
+        if ("\u0300" in token or "\u0301" in token) and not any(matcher(token, text) for text in all_texts):
+            return False
+        key = _strip_attached_stress(token).casefold()
+        if is_neg:
+            if key not in not_found_words:
+                return False
+        else:
+            if key not in found_words:
+                return False
+    # Verify explicit N/M ratios.
+    total_captured = len(found_words) + len(not_found_words)
+    for num, den in claimed_ratios:
+        if (num, den) not in ratios and not (num == len(found_words) and den == total_captured and den > 0):
+            return False
+    # Verify explicit word counts.
+    for count in claimed_counts:
+        if is_neg:
+            if (
+                count != len(not_found_words)
+                and not any(t - f == count for f, t in ratios)
+                and not (cited_tokens and count == len(cited_tokens))
+            ):
+                return False
+        else:
+            if count <= 0:
+                return False
+            if (
+                count != len(found_words)
+                and not any(f == count for f, _ in ratios)
+                and not (cited_tokens and count == len(cited_tokens))
+            ):
+                return False
+    if is_pos and not (found_words or any(f > 0 for f, _ in ratios)):
+        return False
+    return not (is_neg and not (not_found_words or any(t > f for f, t in ratios)))
+
+
+def _extract_russian_shadow_records(
+    events: Sequence[Mapping[str, Any]],
+) -> list[tuple[str | None, bool, float | None, list[str]]]:
+    """Return ``(normalized_queried_word, matches_russian, confidence, norm_texts)`` per event."""
+    records: list[tuple[str | None, bool, float | None, list[str]]] = []
+    for event in events:
+        raw_texts = _event_result_texts(event)
+        norm_texts = [_normalize_claim_text(t) for t in raw_texts]
+        args = event.get("arguments")
+        raw_word = args.get("word") if isinstance(args, Mapping) else None
+        queried = _normalize_claim_text(raw_word.strip()) if isinstance(raw_word, str) and raw_word.strip() else None
+        matched_bool: bool | None = None
+        confidence: float | None = None
+        for obj in _parse_json_objects(raw_texts):
+            container = obj.get("result") if isinstance(obj.get("result"), dict) else obj
+            if isinstance(container.get("matches_russian"), bool):
+                matched_bool = container["matches_russian"]
+            if isinstance(container.get("confidence"), (int, float)) and not isinstance(container.get("confidence"), bool):
+                confidence = float(container["confidence"])
+            if queried is None and isinstance(container.get("word"), str) and container["word"].strip():
+                queried = _normalize_claim_text(container["word"].strip())
+        if matched_bool is None:
+            joined = "\n".join(norm_texts)
+            m_bool = re.search(r'"?matches_russian"?\s*[:=]\s*(true|false)\b', joined, re.IGNORECASE)
+            if m_bool:
+                matched_bool = m_bool.group(1).casefold() == "true"
+            m_conf = re.search(r'"?confidence"?\s*[:=]\s*(\d+(?:\.\d+)?)', joined, re.IGNORECASE)
+            if m_conf and confidence is None:
+                confidence = float(m_conf.group(1))
+        if matched_bool is not None:
+            records.append((queried, matched_bool, confidence, norm_texts))
+    return records
+
+
+def _check_russian_shadow_prose_claim(
+    claim: str, events: Sequence[Mapping[str, Any]], matcher: _ClaimMatcher,
+) -> bool:
+    if not events or _RUSSIAN_SHADOW_OUT_OF_FACET_RE.search(claim) is not None:
+        return False
+    records = _extract_russian_shadow_records(events)
+    if not records:
+        return False
+    norm_claim = _normalize_claim_text(claim)
+    is_pos = _RUSSIAN_SHADOW_POS_RE.search(norm_claim) is not None
+    is_neg = (not is_pos) and _RUSSIAN_SHADOW_NEG_RE.search(norm_claim) is not None
+    if not (is_neg or is_pos):
+        return False
+    cited_tokens = [m.group(0) for m in _UKR_TOKEN_RE.finditer(norm_claim)]
+    relevant: list[tuple[str | None, bool, float | None, list[str]]] = []
+    if cited_tokens:
+        for token in cited_tokens:
+            token_stressed = "\u0300" in token or "\u0301" in token
+            token_key = token.casefold() if token_stressed else _strip_attached_stress(token).casefold()
+            matched_recs = [
+                rec for rec in records
+                if rec[0] is not None and (
+                    (rec[0].casefold() == token_key) if token_stressed
+                    else (_strip_attached_stress(rec[0]).casefold() == token_key)
+                )
+            ]
+            if not matched_recs:
+                return False
+            relevant.extend(matched_recs)
+    else:
+        relevant = records
+    if is_neg:
+        if not all(rec[1] is False for rec in relevant):
+            return False
+    else:
+        if not all(rec[1] is True for rec in relevant):
+            return False
+    for conf_match in _CONFIDENCE_VALUE_RE.finditer(norm_claim):
+        claimed_conf = float(conf_match.group(1))
+        if not all(rec[2] is not None and abs(rec[2] - claimed_conf) < 1e-9 for rec in relevant):
+            return False
+    distinct_words = {
+        _strip_attached_stress(rec[0]).casefold() for rec in relevant if rec[0] is not None
+    }
+    for count in _extract_claimed_counts(norm_claim):
+        if count != len(relevant) and count != len(distinct_words):
+            return False
+    return True
+
+
+def _verify_stress_prose_claim(
+    claim: str, events: Sequence[Mapping[str, Any]], matcher: _ClaimMatcher,
+) -> bool:
+    if not events:
+        return False
+    all_texts = [_normalize_claim_text(t) for event in events for t in _event_result_texts(event)]
+    if not all_texts:
+        return False
+    norm_claim = _normalize_claim_text(claim)
+    cited_tokens = [m.group(0) for m in _UKR_TOKEN_RE.finditer(norm_claim)]
+    if not cited_tokens:
+        return False
+    if _VERIFY_WORDS_POS_RE.search(norm_claim) is not None and all(
+        _STRESS_BAD_STATUS_RE.search(text) is not None and "ok" not in text.casefold()
+        for text in all_texts
+    ):
+        return False
+    return all(any(matcher(token, text) for text in all_texts) for token in cited_tokens)
+
+
+def _query_cefr_prose_claim(
+    claim: str, events: Sequence[Mapping[str, Any]], matcher: _ClaimMatcher,
+) -> bool:
+    if not events:
+        return False
+    all_texts = [_normalize_claim_text(t) for event in events for t in _event_result_texts(event)]
+    if not all_texts:
+        return False
+    norm_claim = _normalize_claim_text(claim)
+    cited_tokens = [m.group(0) for m in _UKR_TOKEN_RE.finditer(norm_claim)]
+    cited_levels = _CEFR_LEVEL_RE.findall(norm_claim)
+    is_neg = _CEFR_NEG_RE.search(norm_claim) is not None
+    if not (cited_tokens or cited_levels or is_neg):
+        return False
+    queried_words = set()
+    for event in events:
+        args = event.get("arguments")
+        if isinstance(args, Mapping):
+            for key in ("word", "query", "lemma"):
+                val = args.get(key)
+                if isinstance(val, str) and val.strip():
+                    queried_words.add(_strip_attached_stress(_normalize_claim_text(val.strip())).casefold())
+    for token in cited_tokens:
+        in_text = any(matcher(token, text) for text in all_texts)
+        in_args = (
+            "\u0300" not in token
+            and "\u0301" not in token
+            and _strip_attached_stress(token).casefold() in queried_words
+        )
+        if not (in_text or in_args):
+            return False
+    for level in cited_levels:
+        if not any(matcher(level, text) for text in all_texts):
+            return False
+    return not (
+        is_neg
+        and not any(
+            re.search(r'"match_count"\s*:\s*0|\b0\s+match(?:es)?\b|\bnot\s+found\b', text, re.IGNORECASE)
+            for text in all_texts
+        )
+    )
+
+
+def _tool_result_supports_single_claim(
+    claim: str, events: Sequence[Mapping[str, Any]], matcher: _ClaimMatcher,
+) -> bool:
+    """Verify one prose claim naming a single supported Sources tool against its captured events."""
+    if _has_ukrainian_gloss(claim):
+        return False
+    scrubbed = _scrub_non_language_code_tokens(claim)
+    named_tools = [
+        name for name in sorted(_VERIFIABLE_PROSE_TOOLS, key=lambda n: (-len(n), n))
+        if re.search(rf"\b{re.escape(name)}\b", scrubbed) is not None
+    ]
+    if len(named_tools) != 1:
+        return False
+    tool_name = named_tools[0]
+    matching_events = [event for event in events if event.get("tool") == tool_name]
+    if not matching_events:
+        return False
+    # Any non-tool authority/POS-tag/rule/page citation inside the claim must itself be literally captured,
+    # except the tool's own backing authority label (e.g. VESUM for verify_words, ULIF for verify_stress).
+    tool_own_authorities: frozenset[str] = (
+        frozenset({"vesum", "весум"}) if tool_name in _VERIFY_WORDS_TOOLS
+        else frozenset({"ulif", "уліф"}) if tool_name in _VERIFY_STRESS_TOOLS
+        else frozenset({"puls", "cefr"}) if tool_name == "query_cefr_level"
+        else frozenset()
+    )
+    matching_texts = [t for event in matching_events for t in _event_result_texts(event)]
+    for auth_match in _NON_TOOL_AUTHORITY_RE.finditer(scrubbed):
+        token = auth_match.group(0)
+        if token.casefold() in tool_own_authorities:
+            continue
+        if not any(matcher(token, text) for text in matching_texts):
+            return False
+    if tool_name in _VERIFY_WORDS_TOOLS:
+        return _verify_words_prose_claim(claim, matching_events, matcher)
+    if tool_name == "check_russian_shadow":
+        return _check_russian_shadow_prose_claim(claim, matching_events, matcher)
+    if tool_name in _VERIFY_STRESS_TOOLS:
+        return _verify_stress_prose_claim(claim, matching_events, matcher)
+    if tool_name == "query_cefr_level":
+        return _query_cefr_prose_claim(claim, matching_events, matcher)
+    return False
+
+
+_MULTI_TOOL_SPLIT_RE = re.compile(
+    r"(?:\s*,\s*(?:and\s+)?|\s+(?:and|while|but)\s+)(?=(?:"
+    + "|".join(sorted(map(re.escape, _VERIFIABLE_PROSE_TOOLS), key=lambda n: (-len(n), n)))
+    + r")\b)",
+    re.IGNORECASE,
+)
+
+
+def _tool_result_supports_prose_claim(
+    claim: str, events: Sequence[Mapping[str, Any]], matcher: _ClaimMatcher,
+) -> bool:
+    """Verify a prose summary restating captured Sources tool results (fail-closed)."""
+    if _has_ukrainian_gloss(claim):
+        return False
+    if _tool_result_supports_single_claim(claim, events, matcher):
+        return True
+    subclaims = [part.strip() for part in _MULTI_TOOL_SPLIT_RE.split(claim) if part.strip()]
+    if len(subclaims) <= 1:
+        return False
+    return all(
+        any(matcher(sub, text) for event in events for text in _event_result_texts(event))
+        or _tool_result_supports_single_claim(sub, events, matcher)
+        for sub in subclaims
+    )
 
 
 def _captured_output(value: Any) -> str | None:
@@ -1913,17 +2569,37 @@ def validate_item_claims(
                 for part in value:
                     yield from leaves(part, path)
 
+        ok_candidates = [
+            event for event in candidates
+            if isinstance(event.get("tool"), str)
+            and isinstance(event.get("arguments"), Mapping)
+            and event.get("status", "ok") == "ok"
+            and result_texts(event)
+        ]
+
+        def _claim_supported(claim: str, *, is_sources: bool) -> bool:
+            if any(claim_matches(claim, text) for event in ok_candidates for text in result_texts(event)):
+                return True
+            if is_sources:
+                return False
+            if _tool_result_supports_prose_claim(claim, ok_candidates, claim_matches):
+                return True
+            units = _split_prose_units(claim)
+            cited_units = [unit for unit in units if _has_cited_fact(unit)]
+            if not cited_units or (len(units) == 1 and cited_units[0] == claim):
+                return False
+            return all(
+                any(claim_matches(unit, text) for event in ok_candidates for text in result_texts(event))
+                or _tool_result_supports_prose_claim(unit, ok_candidates, claim_matches)
+                for unit in cited_units
+            )
+
         for path, text in leaves(row):
             claim_field = ".".join(path)
-            for claim in _cited_fact_clauses(text, sources=path[-1] == "sources"):
+            is_sources = path[-1] == "sources"
+            for claim in _cited_fact_clauses(text, sources=is_sources):
                 claims_total += 1
-                if any(
-                    isinstance(event.get("tool"), str)
-                    and isinstance(event.get("arguments"), Mapping)
-                    and event.get("status", "ok") == "ok"
-                    and any(claim_matches(claim, text) for text in result_texts(event))
-                    for event in candidates
-                ):
+                if _claim_supported(claim, is_sources=is_sources):
                     continue
                 unsupported = True
                 claims_unsupported += 1
