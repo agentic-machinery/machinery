@@ -9,7 +9,7 @@ import subprocess
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
 from lu_machinery.common.safe_open import safe_open_below
@@ -73,7 +73,7 @@ class Result:
     instructions: str
     refusals: list[tuple[str, str]] = field(default_factory=list)
     appended: list[str] = field(default_factory=list)
-    derived: dict[str, object] = field(default_factory=dict)
+    derived: dict[str, Any] = field(default_factory=dict)
     structured_write: bool = False
     staged_inputs: bool = False
 
@@ -407,14 +407,14 @@ def check_scope(result: Result, args: Namespace, repo: Path, sha: str, *, card_t
         ):
             result.refuse("brief_path_invalid", f"unresolved bracket pattern: {path}")
         elif path not in modes and path not in new:
-            source = None
+            derived_source: str | None = None
             if path in owned and path not in deleted:
                 if _names_new_path(result.instructions, path):
-                    source = "brief"
+                    derived_source = "brief"
                 elif card_text is not None and _names_new_path(card_text, path):
-                    source = "task_card"
-            if source is not None:
-                derived_new_paths.append({"path": path, "source": source})
+                    derived_source = "task_card"
+            if derived_source is not None:
+                derived_new_paths.append({"path": path, "source": derived_source})
             else:
                 result.refuse("brief_path_missing", f"{path} absent at start, declare New path if intentional")
         elif path in modes and path in new:

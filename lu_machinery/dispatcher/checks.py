@@ -797,7 +797,7 @@ def check_branch_author_families(
 _ISSUE_REF = re.compile(r"(?:([A-Za-z0-9][\w.-]*/[\w.-]+))?#([1-9][0-9]*)", re.ASCII)
 _SLUG = re.compile(r"[A-Za-z0-9][\w.-]*/[\w.-]+", re.ASCII)
 _DEPENDENCIES = re.compile(r"^##[ \t]+Dependencies[ \t]*$(.*?)(?=^#{1,6}[ \t]|\Z)", re.MULTILINE | re.DOTALL)
-_NONE_DEPENDENCY = re.compile(r"^none(?:\s*$|[.,;:—–]|\s*(?:\(|[—–])|\s+-)", re.I)
+_NONE_DEPENDENCY = re.compile(r"^none(?:\s*$|[.,;:\u2014\u2013]|\s*(?:\(|[\u2014\u2013])|\s+-)", re.I)
 _DEPENDENCY_ISSUE_HINT = re.compile(r"#\d|\bissues/\d+", re.I)
 
 
@@ -859,8 +859,10 @@ def check_task_card(card: str, allowed: list[str], repo: str | None, *, text: st
     """
     if text is None:
         text, repo = read_task_card_text(card, repo)
-    elif (match := _ISSUE_REF.fullmatch(card.strip())) is not None:
-        repo = match.group(1) or repo
+    else:
+        card_ref = _ISSUE_REF.fullmatch(card.strip())
+        if card_ref is not None:
+            repo = card_ref.group(1) or repo
     lines = card_dependencies(text)
     if lines is None:
         raise ValueError(f"task_card_unreadable: {card} has no ## Dependencies section")

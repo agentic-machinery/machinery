@@ -1915,9 +1915,11 @@ def _dispatch(args) -> int:
         print(f"dispatcher: --{agent}-account honoured ({account_choice['chosen']})", file=sys.stderr)
     if report.derived:
         parts = []
-        if delivery := report.derived.get("delivery"):
+        delivery = report.derived.get("delivery")
+        if isinstance(delivery, dict):
             parts.append(f"delivery={delivery['value']} ({delivery['source']}: {delivery['terminal_goal']})")
-        if new_paths := report.derived.get("new_paths"):
+        new_paths = report.derived.get("new_paths")
+        if isinstance(new_paths, list) and new_paths:
             rendered = ", ".join(f"{item['path']} ({item['source']})" for item in new_paths)
             parts.append(f"new_paths=[{rendered}]")
         if parts:
