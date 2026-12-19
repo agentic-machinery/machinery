@@ -1361,11 +1361,14 @@ def cmd_channel_publish(args: argparse.Namespace) -> int:
     _refuse_kimi_recipients(args.recipient)
     body = _body_argument(args.body)
     if os.environ.get("LU_WRITE_BOUNDARY_BROKER"):
-        if (args.kind != "message" or len(args.recipient) != 1
+        if (args.kind not in {"message", "question"} or len(args.recipient) != 1
                 or any(value is not None for value in (
                     args.conversation_id, args.in_reply_to, args.correlation_id, args.deadline_at, args.root,
                 ))):
             raise FleetCommsCliError("a read-only worker may send its dispatcher one question and one final result")
+        # Both spellings use the same one-question allowance and a plain message on the authority.
+        if args.kind == "question" and not body.lstrip().startswith("question:"):
+            body = f"question: {body}"
         return _through_broker("fleet-publish", {
             "channel": args.name, "body": body, "sender": args.sender, "recipient": args.recipient[0],
         })
@@ -2070,7 +2073,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     channel_publish.add_argument("name")
     channel_publish.add_argument("body", help="Message text or '-' for stdin. Native read-only workers may prefix "
-                                 "one question with 'question:' before sending their single final result.")
+                                 "one question with 'question:' or use --kind question before their final result.")
     channel_publish.add_argument("--sender", required=True)
     channel_publish.add_argument("--source", default="operator")
     channel_publish.add_argument("--recipient", action="append", default=[])
