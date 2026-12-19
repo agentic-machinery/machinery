@@ -7,6 +7,7 @@ server, SSH or real provider runs: ``InProcessHands`` stands in for the remote s
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import itertools
 import json
 import os
@@ -936,6 +937,121 @@ def test_sol10_4_past_publish_by_is_abandoned_expired_and_never_published_later(
     clock.t += 3600
     assert world.run.commit(world.final) == "timeout"
     assert world.fleet.messages == [] and not world.final.exists()
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "fifo", "directory-link", "missing"])
+def test_worker_cannot_export_foreign_or_special_artifacts(tmp_path: Path, kind: str) -> None:
+    """A placed task cannot cause the peer to read a host file or block on a FIFO during export."""
+    root = tmp_path / "report.artifacts"
+    if kind != "missing":
+        root.mkdir()
+        target = tmp_path / "outside"
+        target.write_bytes(b"private")
+        name = root / "report"
+        if kind == "symlink":
+            name.symlink_to(target)
+        elif kind == "hardlink":
+            name.hardlink_to(target)
+        elif kind == "directory-link":
+            name.symlink_to(tmp_path, target_is_directory=True)
+        else:
+            os.mkfifo(name)
+    with pytest.raises(pl.PlacementError, match="placement_artifacts_invalid"):
+        pl.export_artifacts(root, tmp_path)
+    assert not list(tmp_path.glob("artifact-*"))
+
+
+def _manifest(*paths: str) -> bytes:
+    return json.dumps([{"path": path, "size": 5, "sha256": hashlib.sha256(b"proof").hexdigest()}
+                       for path in paths]).encode()
+
+
+@pytest.mark.parametrize("case", ["digest", "size", "budget", "count", "before-import", "before-promotion"])
+def test_artifact_integrity_and_disk_limits_fail_closed(world: World, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An oversized, altered or unsafe-to-promote response must never be reported as delivered."""
+    from types import SimpleNamespace
+
+    manifest = _manifest("result")
+    if case == "digest":
+        manifest = manifest.replace(hashlib.sha256(b"proof").hexdigest().encode(), b"a" * 64)
+    elif case == "size":
+        manifest = manifest.replace(b'"size": 5', b'"size": 4')
+    elif case == "budget":
+        world.run.settings = pl.PlacementSettings(enabled=True, import_budget_bytes=10)
+    elif case == "count":
+        monkeypatch.setattr(pl, "MAX_STAGED_FILES", 0)
+    world.provider.files.update({pl.ARTIFACT_MANIFEST: manifest, "artifact-0": b"proof"})
+
+    def disk(_path):
+        return SimpleNamespace(total=10000, used=9000, free=1000)
+
+    if case == "before-promotion":
+        assert finish(world) == 0
+        monkeypatch.setattr(pl.shutil, "disk_usage", disk)
+        assert world.run.commit(world.final) == "failed"
+        assert world.record()["error"] == "placement_import_refused:import_disk_floor"
+    else:
+        if case == "before-import":
+            monkeypatch.setattr(pl.shutil, "disk_usage", disk)
+        reason = {"budget": "import_budget", "before-import": "import_disk_floor"}.get(case, "artifacts_invalid")
+        with pytest.raises(pl.PlacementImportRefused, match=reason):
+            finish(world)
+    assert not (world.state / f"{TASK}.artifacts").exists() and not world.fleet.messages
+
+
+@pytest.mark.parametrize("paths", [["../escape"], ["/absolute"], ["x", "x"], ["x", "x/y"], ["missing"],
+                                   ["a\nb"], ["a\u202eb"], None])
+def test_remote_artifact_manifest_cannot_escape_or_drop_blobs(world: World, paths: list[str] | None) -> None:
+    """A forged seal cannot select a destination outside the task, collide, or hide missing bytes."""
+    if paths is not None:
+        world.provider.files[pl.ARTIFACT_MANIFEST] = _manifest(*paths)
+    if paths != ["missing"]:
+        for i in range(len(paths or ["orphan"])):
+            world.provider.files[f"artifact-{i}"] = b"proof"
+    with pytest.raises(pl.PlacementImportRefused, match="artifacts_invalid"):
+        finish(world)
+    assert not (world.state / f"{TASK}.artifacts").exists() and not world.fleet.messages
+
+
+@pytest.mark.parametrize("case", ["changed", "foreign", "cancel", "publish-failed", "before-rename", "after-rename"])
+def test_artifacts_belong_only_to_the_verified_commit(world: World, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Placement-dependent artifact loss or premature exposure across a cancellation or crash."""
+    world.provider.files.update({pl.ARTIFACT_MANIFEST: _manifest("nested/result"), "artifact-0": b"proof"})
+    assert finish(world) == 0
+    root = world.state / f"{TASK}.artifacts"
+    assert not root.exists()
+    if case == "changed":
+        (world.run.import_root / "1" / "artifact-0").write_bytes(b"other")
+        assert world.run.commit(world.final) == "failed"
+        assert world.record()["error"] == "placement_import_changed" and not root.exists()
+    elif case == "foreign":
+        root.symlink_to(world.state, target_is_directory=True)
+        assert world.run.commit(world.final) == "failed"
+        assert world.record()["error"] == "placement_artifacts_exist" and not (world.state / "nested").exists()
+    elif case == "cancel":
+        assert world.run.cancel("client-1") == "cancel_marked"
+        assert world.run.commit(world.final) == "cancelled" and not root.exists()
+    elif case == "publish-failed":
+        world.fleet.mode = "refuse"
+        assert world.run.commit(world.final) == "failed"
+        assert world.record()["artifacts"]["state"] == "promoted"
+        assert (root / "nested/result").read_bytes() == b"proof"
+    else:
+        promote = world.run._promote_artifacts
+
+        def crash(record: Mapping) -> None:
+            if case == "after-rename":
+                promote(record)
+            raise Killed
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(world.run, "_promote_artifacts", crash)
+            with pytest.raises(Killed):
+                world.run.commit(world.final)
+        assert root.exists() == (case == "after-rename")
+        assert world.run.recover_after_supervisor_death() == "crashed"
+        assert (root / "nested/result").read_bytes() == b"proof"
+    assert not world.fleet.messages
 
 
 def test_sol9_b4_delivery_for_another_run_key_is_refused(tmp_path: Path, clock: FakeClock,

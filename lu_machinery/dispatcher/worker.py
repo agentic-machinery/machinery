@@ -3087,9 +3087,11 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                                        on_stopped_command=partial(_record_stopped_command, record, path))
                 if lingered:
                     _end_lingering(child, spec)
-                    return 0
-                assert child.returncode is not None  # communicate returned after collecting the exit status
-                return child.returncode
+                assert child.returncode is not None  # communicate or _end_lingering collected the exit status
+                status = 0 if lingered else child.returncode
+                if start is None and status == 0:
+                    placement.export_artifacts(state_dir / f"{task_id}.artifacts", run_dir)
+                return status
             except DeadlineExpired:
                 child.terminate()
                 return 124
@@ -3313,6 +3315,8 @@ def _verified_sources_count(boundary: dict) -> int | None:
 def _project_placement(record: dict, outcome: dict) -> None:
     record.update(status=outcome["status"], error=outcome["error"])
     record["placement"]["final_delivery"] = outcome.get("final_delivery")
+    if artifacts := outcome.get("artifacts"):
+        record["placement"]["artifacts"] = artifacts
     if bundle := outcome.get("recovery_bundle"):
         record["placement"]["recovery_bundle"] = bundle
     if (result := outcome.get("result")) and result.get("state") == "promoted":

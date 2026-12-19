@@ -116,6 +116,57 @@ def test_placed_worker_publishes_receives_and_acks_on_mains_authority(plane, tas
     assert len(ssh) == 3
 
 
+def test_read_only_question_reaches_coordinator_before_final_delivery(plane, tasks, ssh, tmp_path, monkeypatch):
+    """Placement-dependent artifact loss. A blocked worker must be able to ask for help before settlement."""
+    from contextlib import redirect_stderr, redirect_stdout
+
+    from lu_machinery.dispatcher import write_boundary as wb
+
+    tasks(TASK, mode="read-only")
+    with AuthorityService(root=plane) as service:
+        service.create_channel("cto")
+    broker = wb._Broker.__new__(wb._Broker)
+    broker.boundary = SimpleNamespace(args=SimpleNamespace(task_id=TASK))
+    broker.final_delivery = ("claude-cto", f"dispatch-final:{TASK}:run")
+    broker.deferred_delivery = tmp_path / "final-delivery"
+    broker.final_publish_attempted = broker.question_publish_attempted = False
+    broker.reply_lease = None
+    monkeypatch.setattr(wb, "project_interpreter", lambda: Path(sys.executable))
+
+    def host(argv, key, *, stdin=None):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), monkeypatch.context() as child:
+            child.setattr(sys, "stdin", io.StringIO((stdin or b"").decode()))
+            code = main(argv[4:])
+        return {"returncode": code, "stdout": out.getvalue(), "stderr": err.getvalue()}
+
+    broker._run = host
+    question = {"sender": TASK, "recipient": "claude-cto", "channel": "cto", "body": "question: where?"}
+    with monkeypatch.context() as absent:
+        absent.delenv(peer_relay.RELAY_ENV)
+        with pytest.raises(wb._BrokerRefusal, match="relay"):
+            broker._fleet_publish(question)
+    assert broker._fleet_publish(question)["returncode"] == 0
+    assert not broker.deferred_delivery.exists()
+    with pytest.raises(wb._BrokerRefusal, match="already"):
+        broker._fleet_publish(question)
+    with AuthorityService(root=plane) as service:
+        lease = service.claim_next_delivery("claude-cto", "cto-session")
+        assert service.read_delivery_body(lease.delivery.delivery_id, worker_id="cto-session",
+                                          fence_token=lease.fence_token) == question["body"]
+        service.publish_message(sender="claude-cto", body="answer", channel="cto", recipients=(TASK,),
+                                idempotency_key="reply-1")
+    reply = broker._fleet_deliveries({"verb": "receive", "task": TASK})
+    delivery = json.loads(reply["stdout"])["delivery"]
+    assert delivery["body"] == "answer"
+    ack = broker._fleet_deliveries({"verb": "ack", "task": TASK, "delivery_id": delivery["delivery_id"],
+                                    "fence_token": delivery["fence_token"]})
+    assert json.loads(ack["stdout"])["state"] == "acknowledged"
+    assert len(ssh) == 3
+    broker._fleet_publish({**question, "body": "final"})
+    assert json.loads(broker.deferred_delivery.read_bytes())["body"] == "final" and len(ssh) == 3
+
+
 def published_count(plane):
     with AuthorityService(root=plane) as service:
         return service.store.connection.execute("SELECT COUNT(*) FROM comms_messages").fetchone()[0]

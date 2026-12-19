@@ -133,6 +133,7 @@ class Hands(placement.InProcessHands):
         self.exec_refusal = None
         self.source_evidence = {"completed": 3, "initialized": 1}
         self.client_error = b""
+        self.artifacts = {}
         self.final_text = "Placed review complete."
         self.origin = ORIGIN
         self.write = None  # a placed write run's provider: commits in the peer checkout (``write_outputs``)
@@ -193,7 +194,8 @@ class Hands(placement.InProcessHands):
             assert argv[argv.index("--placement-state") + 1] == str(peer_state)
             assert argv[argv.index("--placement-launch") + 1] == str(n)
             assert argv[argv.index("--placement-github-network") + 1] == "192.0.2.0/24"
-            assert "--task-artifacts" not in argv
+            assert "--task-artifacts" in argv
+            assert f"{peer_relay.RELAY_ENV}=main-fleet" in argv and peer_relay.RELAY_ENV not in env
             assert ("--sources-mcp" in argv) is self.expect_sources
             self.boundary_argv = argv
             assert stdin.read() == blobs["prompt"]
@@ -202,6 +204,12 @@ class Hands(placement.InProcessHands):
             assert self.worker_tasks == receipt.parent
             record = json.loads(receipt.with_name("task.json").read_bytes())
             assert (record["task_id"], record["run_nonce"], record["parent_task_id"]) == (task, nonce, "claude-cto")
+            directory = self.worker_tasks / f"{task}.artifacts"
+            directory.mkdir(mode=0o700)
+            for name, body in self.artifacts.items():
+                target = directory / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(body)
             self.write_outputs(receipt, record, n)
             stderr.write(self.client_error)
             stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":3}}\n')
@@ -272,8 +280,12 @@ class Hands(placement.InProcessHands):
         if self.exec_refusal:
             assert files.keys() == {"stderr"} and self.exec_refusal in files["stderr"].decode()
         else:
-            assert files.keys() == ({*placement.PARSER_INPUTS, placement.RECEIPT_BLOB, placement.DELIVERY_BLOB}
-                                    if self.write is None else {*placement.PARSER_INPUTS, placement.COMMITS_BLOB})
+            expected = ({*placement.PARSER_INPUTS, placement.RECEIPT_BLOB, placement.DELIVERY_BLOB}
+                        if self.write is None else {*placement.PARSER_INPUTS, placement.COMMITS_BLOB})
+            if self.artifacts:
+                expected.add(placement.ARTIFACT_MANIFEST)
+                expected.update(f"artifact-{i}" for i in range(len(self.artifacts)))
+            assert files.keys() == expected
         seal = json.loads((launch / "seal").read_bytes())
         assert (seal["launch_digest"], seal["invocation_id"], seal["exit_status"]) == (digest, "a" * 32, exit_status)
         assert seal["files"] == {name: {"size": len(body), "sha256": store.digest(body)} for name, body in files.items()}
@@ -961,6 +973,22 @@ def test_private_repo_placement_never_starts_or_falls_back_to_main(world, args):
     assert store.read(TASK, missing_ok=True) is None
 
 
+def test_placed_read_only_artifacts_survive_peer_release(world):
+    """Placement-dependent artifact loss. Nested binary output must reach main even with a protocol name."""
+    world.enable()
+    world.hands.artifacts = {"nested/plan.md": b"plan", "final": b"\x00\xff"}
+    code, output = world.dispatch("--server", PEER)
+    assert code == 0, output.err
+    record = world.supervise()
+    assert record["status"] == "done", record.get("error")
+    assert world.hands.count("release") == 1
+    root = store.record_path(TASK).with_suffix(".artifacts")
+    summary = record["placement"]["artifacts"]
+    assert (summary["state"], summary["count"], summary["bytes"]) == ("promoted", 2, 6)
+    assert {name: (root / name).read_bytes() for name in world.hands.artifacts} == world.hands.artifacts
+    assert Path(record["result_file"]).read_text() == "Placed review complete."
+
+
 @pytest.mark.parametrize("restart", [False, True])
 @pytest.mark.parametrize("use_default", [False, True])
 def test_success_and_recovery_cannot_publish_a_second_message(world, monkeypatch, restart, use_default):
@@ -1638,7 +1666,7 @@ def test_codex_turn_is_never_placed_on_a_peer(world, monkeypatch):
     ("read-only", "a"), ("read-only", "b"), ("workspace-write", "a"), ("workspace-write", "b"), ("orchestrator", "b"),
 ])
 def test_agy_peer_preserves_account_and_delivers(world, account_b, tmp_path, monkeypatch, mode, account, dispatch_slice_probe):
-    """Defect class: Neon is unplaceable, double sandboxed, or runs with the wrong login or missing inputs."""
+    """Defect class: placement-dependent artifact loss, double sandboxing, wrong login or missing inputs."""
     from lu_machinery.agent_runtime import agy_accounts
     from lu_machinery.orchestration import dispatch_isolation
     from lu_machinery.orchestration.issue_stream_audit import load_registry
@@ -1696,6 +1724,8 @@ test "$(cat "$LU_TASKS_DIR/{task}.inputs/nested/file")" = staged
 test ! -e "$LU_TASKS_DIR/other.inputs"
 if [ "{mode}" = read-only ]; then
     test ! -e "$LU_TASKS_DIR/task.json"
+    test -z "${{LU_FLEET_COMMS_RELAY:-}}"
+    echo "proof-{account}" > "$LU_TASKS_DIR/{task}.artifacts/report"
     if touch "$LU_TASKS_DIR/{task}.inputs/new"; then exit 1; fi
     if echo changed > "$LU_TASKS_DIR/{task}.inputs/nested/file"; then exit 1; fi
     test "$(cat /agy-inputs/0)" = first
@@ -1787,6 +1817,7 @@ echo '{{"event":"result","result":{{"status":"SUCCESS","response":"Placed respon
     assert (record["server"], record["status"], record["agy_account"]) == (PEER, "done", account), record["error"]
     assert Path(record["result_file"]).read_text() == "Placed response."
     if mode == "read-only":
+        assert (world.tasks / f"{task}.artifacts/report").read_text() == f"proof-{account}\n"
         assert record["write_boundary"]["agy_account"] == account
         assert record["write_boundary"]["canary_passed"] is True
         print("placed test_slots", record["write_boundary"]["test_slots"])

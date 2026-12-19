@@ -13,7 +13,7 @@ stand-in for the remote half, so the fault cases can be proven without a second 
   which is sent once; cancellation is a durable mark that needs no PID; ``RemoteChild`` opens the import barrier
   only when the unit is collected, its cgroup is gone and its seal is present; ``prepare`` refuses a checkout the
   boundary would refuse before any start; ``commit`` is the single locked decision, durably claimed before the
-  verified result becomes visible, that promotes it and opens the one Fleet publication.
+  verified result and artifacts become visible, that promotes them and opens the final Fleet publication.
 * ``reconcile``: index-first charge recovery, run with no lock held during remote calls.
 
 ``PlacementSettings.enabled`` is false by default.
@@ -62,6 +62,7 @@ PARSER_INPUTS = ("stdout", "stderr", "final")
 RECEIPT_BLOB = "receipt"
 SOURCES_BLOB = "sources-capture"
 DELIVERY_BLOB = "final-delivery"
+ARTIFACT_MANIFEST = "artifact-manifest"
 # A placed write run's deliverable: a Git bundle of the commits it made on its start head, which main lands.
 COMMITS_BLOB = "commits"
 _JSON_MAX_DEPTH = 64
@@ -147,7 +148,7 @@ class PlacementSettings:
     unreachable_grace_s: float = 120.0
     retry_interval_s: float = 1.0
     seal_max_bytes: int = 256 * 1024
-    control_doc_bytes: int = 1024 * 1024  # each of the receipt and the deferred delivery, before any decode
+    control_doc_bytes: int = 1024 * 1024  # each receipt, artifact manifest or deferred delivery before decode
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object] | None) -> PlacementSettings:
@@ -630,7 +631,7 @@ def _owned_paths(record: Mapping[str, Any]) -> list[str]:
     return paths
 
 
-def _staged_files(root: Path, budget: int) -> dict[str, bytes]:
+def _staged_files(root: Path, budget: int, *, required: bool = False) -> dict[str, bytes]:
     """Read only this task's tree, anchored to open directories. Refuse the entire tree on any error."""
     files: dict[str, bytes] = {}
     directories = 0
@@ -675,6 +676,8 @@ def _staged_files(root: Path, budget: int) -> dict[str, bytes]:
         try:
             fd = open_directory_component(None, str(root))
         except FileNotFoundError:
+            if required:
+                raise
             return {}
         try:
             visit(fd, "")
@@ -683,6 +686,51 @@ def _staged_files(root: Path, budget: int) -> dict[str, bytes]:
     except (OSError, ComponentOpenError) as exc:
         raise PlacementError("placement_request_invalid", "cannot verify the .inputs directory on main") from exc
     return files
+
+
+def export_artifacts(root: Path, out: Path) -> None:
+    """Copy the private output tree to flat, sealable blobs. Worker names never become protocol names."""
+    try:
+        files = _staged_files(root, PlacementSettings.import_budget_bytes, required=True)
+    except PlacementError as exc:
+        raise PlacementError("placement_artifacts_invalid") from exc
+    if files:
+        manifest = []
+        for index, (path, data) in enumerate(sorted(files.items())):
+            agy_sandbox._write_private(out / f"artifact-{index}", data)
+            manifest.append({"path": path, "size": len(data), "sha256": _sha256(data)})
+        agy_sandbox._write_private(out / ARTIFACT_MANIFEST, json.dumps(manifest, ensure_ascii=False).encode())
+
+
+def _artifact_paths(files: Mapping[str, Any], staged: Path, *, bounded: bool) -> list[str]:
+    """Accept exactly the sealed, numbered files of a read-only launch, with distinct relative names."""
+    names = {name for name in files if name.startswith("artifact-")}
+    if not names:
+        return []
+    if not bounded or ARTIFACT_MANIFEST not in names:
+        raise PlacementImportRefused("artifacts_invalid")
+    manifest = _load_json(_verify_file(staged / ARTIFACT_MANIFEST, files[ARTIFACT_MANIFEST]), "artifacts_invalid")
+    if not isinstance(manifest, list) or not 0 < len(manifest) <= MAX_STAGED_FILES or len(names) != len(manifest) + 1:
+        raise PlacementImportRefused("artifacts_invalid")
+    paths = []
+    for index, row in enumerate(manifest):
+        blob = files.get(f"artifact-{index}")
+        if (not blob or not isinstance(row, dict) or not _safe_relative(path := row.get("path"))
+                or type(row.get("size")) is not int
+                or row != {"path": path, "size": blob["size"], "sha256": blob["sha256"]}):
+            raise PlacementImportRefused("artifacts_invalid")
+        paths.append(path)
+    dirs = {str(parent) for path in paths for parent in Path(path).parents if parent != Path(".")}
+    if len(set(paths)) != len(paths) or set(paths) & dirs or len(dirs) > _MAX_STAGED_DIRS:
+        raise PlacementImportRefused("artifacts_invalid")
+    return paths
+
+
+def _check_artifact_space(root: Path, incoming: int, floor: int) -> None:
+    """Respect dispatch admission's 90% disk limit as well as the import reserve."""
+    usage = shutil.disk_usage(root)
+    if usage.free - incoming < floor or (usage.used + incoming) / usage.total >= 0.9:
+        raise PlacementImportRefused("import_disk_floor")
 
 
 def main_only_reason(record_path: Path, *, takeover: bool, budget: int = PlacementSettings.upload_budget_bytes,
@@ -1659,6 +1707,9 @@ class PlacementRun:
             result = None
             try:
                 delivery = self._verified_delivery(record, launch, staged)
+                paths = _artifact_paths(launch["files"], staged, bounded=record["mode"] == "read-only")
+                if paths:
+                    self._prepare_artifacts(record, staged, paths, launch["files"])
                 if delivery is not None and self.publisher is None:
                     raise PlacementError("placement_publisher_missing")
                 if final_dest is not None and (response is not None or "final" in launch["files"]):
@@ -1716,8 +1767,53 @@ class PlacementRun:
         assert delivery is not None  # ``_promote`` settles a run that publishes nothing
         return self._publish(delivery)
 
+    def _prepare_artifacts(self, record: dict, staged: Path, paths: list[str], files: Mapping[str, Any]) -> None:
+        """Build the whole tree in private staging before the claim. Only a fresh directory may receive it."""
+        dest = self.result_root / f"{record['task_id']}.artifacts"
+        if os.path.lexists(dest):
+            raise PlacementError("placement_artifacts_exist")
+        tree = staged / f".artifacts-{uuid.uuid4().hex}"
+        try:
+            tree.mkdir(mode=0o700)
+            for index, path in enumerate(paths):
+                name = f"artifact-{index}"
+                source = staged / name
+                if not stat.S_ISREG(source.lstat().st_mode):
+                    raise PlacementError("placement_import_changed")
+                _verify_file(source, files[name])
+                target = tree / path
+                _mkdir_durable(target.parent, tree)
+                os.link(source, target, follow_symlinks=False)
+                _fsync_dir(target.parent)
+            _fsync_dir(staged)
+            # The rename consumes no second copy. Recheck after the transfer and directory allocation.
+            _check_artifact_space(self.result_root, 0, self.settings.import_free_floor_bytes)
+            record["artifact_tree"] = {"name": tree.name, "inode": tree.stat().st_ino, "count": len(paths),
+                                       "bytes": sum(files[f"artifact-{i}"]["size"] for i in range(len(paths))),
+                                       "manifest_sha256": files[ARTIFACT_MANIFEST]["sha256"]}
+        except OSError as exc:
+            raise PlacementError("placement_artifact_store_unavailable") from exc
+
+    def _promote_artifacts(self, record: dict[str, Any]) -> None:
+        """One atomic rename after the durable claim. Recovery may find that same tree already installed."""
+        if not (tree := record.get("artifact_tree")):
+            return
+        staged = self.import_root / str(record["commit"]["launch"]) / tree["name"]
+        dest = self.result_root / f"{record['task_id']}.artifacts"
+        installed = os.path.lexists(dest)
+        info = (dest if installed else staged).lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_ino != tree["inode"]:
+            raise PlacementError("placement_artifact_tree_changed")
+        if not installed:
+            staged.rename(dest)
+        _fsync_dir(self.result_root)
+        _fsync_dir(staged.parent)
+        record["artifacts"] = {"state": "promoted", "count": tree["count"], "bytes": tree["bytes"],
+                               "manifest_sha256": tree["manifest_sha256"]}
+
     def _promote(self, record: dict[str, Any], staged: Path, delivery: Mapping[str, str] | None) -> str | None:
         """Install the claimed result; settle the run ``done`` when it publishes nothing, else return None."""
+        self._promote_artifacts(record)
         result = record["result"]
         if result is not None:
             _install(staged / result["source"], Path(result["path"]), self.result_root)
@@ -1774,6 +1870,7 @@ class PlacementRun:
                     record["final_delivery"] = {**delivery, "state": "abandoned", "reason": "crashed"}
                 return self._close(record, "crashed", "placement_landing_unknown", commit_owner=True)
             if record["committed"] and record["status"] not in TERMINAL:
+                self._promote_artifacts(record)
                 result = record["result"]
                 if isinstance(result, dict) and result.get("state") == "promoting":
                     entry = result if "source" in result else record["launches"][str(result["launch"])]["files"]["final"]
@@ -1870,13 +1967,15 @@ class PlacementRun:
                 raise PlacementImportRefused("seal_invalid", repr(name))
             if name in (*PARSER_INPUTS, SOURCES_BLOB) and entry["size"] > self.settings.parser_input_bytes:
                 raise PlacementImportRefused("parser_input_too_large", name)
-            if name in (RECEIPT_BLOB, DELIVERY_BLOB) and entry["size"] > self.settings.control_doc_bytes:
+            if name in (RECEIPT_BLOB, DELIVERY_BLOB, ARTIFACT_MANIFEST) and entry["size"] > self.settings.control_doc_bytes:
                 raise PlacementImportRefused("control_doc_too_large", name)
             total += entry["size"]
         # Main's own budget, checked before the first blob byte is written.
         if total > self.settings.import_budget_bytes:
             raise PlacementImportRefused("import_budget", f"{total} > {self.settings.import_budget_bytes}")
-        if shutil.disk_usage(staged).free - total < self.settings.import_free_floor_bytes:
+        if ARTIFACT_MANIFEST in files:
+            _check_artifact_space(staged, total, self.settings.import_free_floor_bytes)
+        elif shutil.disk_usage(staged).free - total < self.settings.import_free_floor_bytes:
             raise PlacementImportRefused("import_disk_floor")
         exit_status = seal.get("exit_status")
         if isinstance(exit_status, bool) or not isinstance(exit_status, int):
@@ -1885,6 +1984,7 @@ class PlacementRun:
         for name, entry in sorted(files.items()):
             self._get_all(h, n, name, entry, entry["size"], deadline, staged=staged)
         boundary = self._verify_receipt(record, launch, staged) if bounded else None
+        _artifact_paths(files, staged, bounded=bounded)
         if DELIVERY_BLOB in files:
             validate_final_delivery(_load_json((staged / DELIVERY_BLOB).read_bytes(), "delivery_invalid"),
                                     key=self.delivery_key(record), sender=record["sender"],
@@ -1898,7 +1998,8 @@ class PlacementRun:
                 state="imported", exit_status=exit_status, boundary=boundary, memory=memory,
                 files={name: {"size": entry["size"], "sha256": entry["sha256"]}
                        for name, entry in files.items()
-                       if name in (*PARSER_INPUTS, DELIVERY_BLOB, COMMITS_BLOB, SOURCES_BLOB)})
+                       if name in (*PARSER_INPUTS, DELIVERY_BLOB, COMMITS_BLOB, SOURCES_BLOB)
+                       or name.startswith("artifact-")})
         return exit_status
 
     def _verify_receipt(self, record: Mapping[str, Any], launch: Mapping[str, Any], staged: Path) -> object:
