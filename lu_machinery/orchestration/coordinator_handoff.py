@@ -33,8 +33,8 @@ from lu_machinery.api.telemetry.transcript_tokens import (
     _CLOCK_SLACK_S,
     CONTEXT_SAMPLE_MAX_AGE_S,
     ContextOccupancy,
-    agy_transcript_path,
     codex_rollout_paths,
+    read_agy_transcript_occupancy,
     read_context_occupancy,
 )
 from lu_machinery.common import json_depth
@@ -113,8 +113,8 @@ def _agy_conversation_id(record: Mapping[str, Any], stdout: Path) -> tuple[str |
     return None, None
 
 
-def _agy_state_dir(agy_account: object) -> Path | None:
-    """Resolve the AGY state directory (``<home>/.gemini/antigravity-cli``) for ``agy_account``."""
+def _agy_state_roots(agy_account: object) -> tuple[Path, Path] | None:
+    """Resolve ``(agy_home, state_dir)`` for ``agy_account`` so every path component below home is checked."""
     try:
         label = resolve_agy_account_label(agy_account)
         if default_state_projected():
@@ -122,10 +122,18 @@ def _agy_state_dir(agy_account: object) -> Path | None:
             # account's state and masks account a's state.
             if label == DEFAULT_AGY_ACCOUNT:
                 return None
-            return default_agy_home() / ".gemini" / "antigravity-cli"
-        return agy_account_home(label) / ".gemini" / "antigravity-cli"
+            home = default_agy_home()
+            return home, home / ".gemini" / "antigravity-cli"
+        home = agy_account_home(label)
+        return home, home / ".gemini" / "antigravity-cli"
     except (AgyAccountRefused, OSError):
         return None
+
+
+def _agy_state_dir(agy_account: object) -> Path | None:
+    """Resolve the AGY state directory (``<home>/.gemini/antigravity-cli``) for ``agy_account``."""
+    roots = _agy_state_roots(agy_account)
+    return roots[1] if roots is not None else None
 
 
 def turn_occupancy(record: Mapping[str, Any], *, now: float | None = None) -> ContextOccupancy:
@@ -140,12 +148,14 @@ def turn_occupancy(record: Mapping[str, Any], *, now: float | None = None) -> Co
         cid, cid_error = _agy_conversation_id(record, stdout_path)
         if cid_error is not None:
             return ContextOccupancy(None, cid_error)
-        if cid is not None and (state_dir := _agy_state_dir(record.get("agy_account"))) is not None:
-            transcript = agy_transcript_path(cid, state_dir)
-            if transcript is not None and transcript.is_file():
-                # Native transcript.jsonl carries exact per-step created_at timestamps and updates live
-                # even when stream-json stdout stops flushing mid-turn (#2952).
-                return read_context_occupancy(transcript, "agy_transcript", session_id=cid, now=now)
+        if cid is not None and (roots := _agy_state_roots(record.get("agy_account"))) is not None:
+            agy_home, state_dir = roots
+            # Open native transcript.jsonl with O_NOFOLLOW from agy_home. If it carries token usage
+            # (or fails closed on symlinks/corrupt/stale usage), honor that verdict; if it exists
+            # without token fields (standard AGY transcript shape) or is absent, fall back to stdout.log.
+            tx_reading = read_agy_transcript_occupancy(cid, state_dir, trusted_root=agy_home, now=now)
+            if tx_reading is not None and tx_reading.reason != "no_sample":
+                return tx_reading
         return read_context_occupancy(stdout_path, "agy", now=now)
     if agent != "codex":
         return read_context_occupancy(Path(stdout), agent, now=now)
@@ -221,31 +231,133 @@ def _publish_once(path: Path, request: dict[str, Any]) -> bool:
         temporary.unlink(missing_ok=True)
 
 
-def _children(record: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
-    """Wait handles of running children and evidence of settled ones; None when any child is unproven."""
+def _child_inventory(
+    record: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Classify turn children into active wait handles, settled evidence, and unproven entries.
+
+    Never returns None or suppresses a verified context-boundary handoff: spawning, unreadable,
+    or unknown-liveness children are recorded explicitly in ``unproven`` with their raw status
+    and reason so child-dispatch refusal, handoff publication, and grace/ceiling enforcement
+    always proceed without terminating or dropping any child.
+    """
     from lu_machinery.dispatcher import worker
 
     scan = worker._scan_turn_children(record)
-    if worker._child_state_refusal(scan) is not None:
-        return None
-    active, settled = [], []
+    active: list[dict[str, Any]] = []
+    settled: list[dict[str, Any]] = []
+    unproven: list[dict[str, Any]] = []
+    own_nonce = record.get("run_nonce")
     for child in scan["children"]:
+        child_id = child["task_id"]
+        child_nonce = child.get("run_nonce")
+        child_status = child.get("status")
+        if child_status == "spawning":
+            unproven.append({
+                "task_id": child_id,
+                "run_nonce": child_nonce,
+                "status": child_status,
+                "reason": "not_started",
+            })
+            continue
+        if not isinstance(child_nonce, str) or not child_nonce:
+            unproven.append({
+                "task_id": child_id,
+                "run_nonce": child_nonce,
+                "status": child_status,
+                "reason": "run_nonce_unproven",
+            })
+            continue
         # Judge each run by its own record: a relaunched task id also has a superseded run.
         try:
-            proof = store.read_for_wait(child["task_id"], child["run_nonce"])
-        except ValueError:  # replaced since the scan
-            return None
+            proof = store.read_for_wait(child_id, child_nonce)
+        except ValueError:  # replaced or damaged since the scan
+            proof = None
         if proof is None:
-            return None
+            unproven.append({
+                "task_id": child_id,
+                "run_nonce": child_nonce,
+                "status": child_status,
+                "reason": "record_unreadable_or_replaced",
+            })
+            continue
         row = {key: proof.get(key) for key in ("task_id", "run_nonce", "status")}
-        state = "live" if row["status"] in store.ACTIVE else worker._terminal_child_unsettled_state(proof)
+        status = row["status"]
+        if status == "spawning":
+            unproven.append({**row, "reason": "not_started"})
+            continue
+        parent_nonce = proof.get("parent_run_nonce")
+        if parent_nonce is not None and parent_nonce != own_nonce:
+            unproven.append({**row, "reason": "parent_run_nonce_unproven"})
+            continue
+        if isinstance(status, str) and status in store.ACTIVE:
+            active.append(row)
+            continue
+        if not isinstance(status, str) or status not in store.TERMINAL:
+            unproven.append({**row, "reason": "status_unproven"})
+            continue
+        state = worker._terminal_child_unsettled_state(proof)
         if state == "live":
             active.append(row)
         elif state is None:
             settled.append({**row, **{key: proof[key] for key in _EVIDENCE if proof.get(key) is not None}})
         else:
-            return None
-    return active, settled
+            unproven.append({**row, "reason": "liveness_unproven"})
+    for label in scan["unreadable"]:
+        unproven.append({"record": label, "status": None, "reason": "record_unreadable"})
+    return active, settled, unproven
+
+
+def _handoff_slot(record: Mapping[str, Any]) -> str | None:
+    """Resolve the bound Fleet Comms slot (``SESSION_HANDOFF_AGENT``) for a coordinator turn, or None."""
+    orch = record.get("orchestrator")
+    candidates: tuple[object, ...] = (
+        record.get("session_handoff_agent"),
+        record.get("handoff_agent"),
+        orch.get("slot") if isinstance(orch, Mapping) else None,
+        orch.get("handoff_agent") if isinstance(orch, Mapping) else None,
+    )
+    for raw in candidates:
+        if isinstance(raw, str) and (cleaned := raw.strip()):
+            return cleaned
+    try:
+        stream = orchestrator_stream(record)
+    except ValueError:
+        return None
+    agent = record.get("agent")
+    if not stream or not isinstance(agent, str) or not agent:
+        return None
+    model = record.get("resolved_model") or record.get("observed_model") or record.get("model")
+    model_str = model if isinstance(model, str) and model else None
+    try:
+        from lu_machinery.dispatcher.environment import orchestrator_identity
+
+        return orchestrator_identity(stream, agent=agent, model=model_str, already_admitted=True).slot
+    except (ValueError, OSError):
+        return None
+
+
+def _handoff_recipients(request: Mapping[str, Any]) -> tuple[str, ...]:
+    """Ordered, deduplicated Fleet Comms recipients for a handoff notice: ``<task_id>`` plus bound slot."""
+    task_id = str(request["task_id"])
+    slot: str | None = None
+    for key in ("handoff_recipient", "session_handoff_agent", "slot"):
+        raw = request.get(key)
+        if isinstance(raw, str) and (cleaned := raw.strip()):
+            slot = cleaned
+            break
+    if slot is None:
+        run_nonce = request.get("run_nonce")
+        try:
+            record = store.read(task_id, run_nonce if isinstance(run_nonce, str) else None)
+        except (OSError, ValueError):
+            record = None
+        if isinstance(record, Mapping):
+            slot = _handoff_slot(record)
+    ordered = [task_id]
+    if slot and slot != task_id:
+        ordered.append(slot)
+    return tuple(ordered)
 
 
 def reported_occupancy(
@@ -328,17 +440,17 @@ def check(
     if measured.tokens < boundary:
         return {**result, "context": "below_boundary"}
     result["context"] = "at_boundary"
-    if (children := _children(record)) is None:
-        # Asking now could lose a child. The next check asks again once every child is proven.
-        return {**result, "reason": "child_state_unproven"}
-    active, settled = children
-    request = {
+    active, settled, unproven = _child_inventory(record)
+    slot = _handoff_slot(record)
+    request: dict[str, Any] = {
         "schema": REQUEST_SCHEMA, "task_id": task_id, "run_nonce": run_nonce, "stream": stream,
         "profile_id": profile["profile_id"], "boundary_tokens": boundary, "context_tokens": measured.tokens,
         "grace_seconds": grace_s, "hard_tokens": hard_tokens,
         "observed_at": measured.observed_at, "requested_at": time.time() if now is None else now,
-        "active_children": active, "settled_children": settled,
+        "active_children": active, "settled_children": settled, "unproven_children": unproven,
     }
+    if slot is not None:
+        request["handoff_recipient"] = slot
     if not publish:
         return {**result, "action": "handoff", "duplicate": False, "published": False, "request": request}
     if not _publish_once(path, request):
@@ -352,11 +464,12 @@ def notify_handoff(
     *,
     plane_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Deliver one urgent Fleet Comms handoff notification to the running turn; fail-open on errors.
+    """Deliver urgent Fleet Comms handoff notifications to ``<task_id>`` and the bound slot; fail-open on errors.
 
-    Uses deterministic idempotency key ``coordinator-handoff:<task_id>:<run_nonce>`` so concurrent
-    watchdog, watch-cycle, and dispatch-gate checks never deliver duplicates. Never removes or
-    alters the durable ``context-handoff-<nonce>.json`` request on delivery failure.
+    Uses deterministic per-recipient idempotency keys (``coordinator-handoff:<task_id>:<run_nonce>``
+    for ``<task_id>`` and ``coordinator-handoff:<task_id>:<run_nonce>:<slot>`` for a distinct bound
+    slot) so concurrent watchdog, watch-cycle, and dispatch-gate checks never deliver duplicates.
+    Never removes or alters the durable ``context-handoff-<nonce>.json`` request on delivery failure.
     """
     task_id = str(request["task_id"])
     run_nonce = str(request["run_nonce"])
@@ -366,6 +479,7 @@ def notify_handoff(
     grace_s = request.get("grace_seconds", DEFAULT_HANDOFF_GRACE_SECONDS)
     hard_tokens = request.get("hard_tokens", DEFAULT_HANDOFF_HARD_TOKENS)
     req_path = request_path(task_id, run_nonce)
+    recipients = _handoff_recipients(request)
     idempotency_key = f"coordinator-handoff:{task_id}:{run_nonce}"
     body = json.dumps(
         {
@@ -380,18 +494,21 @@ def notify_handoff(
             "grace_seconds": grace_s,
             "hard_tokens": hard_tokens,
             "request_path": str(req_path),
+            "recipients": list(recipients),
             "active_children_count": len(request.get("active_children") or ()),
             "settled_children_count": len(request.get("settled_children") or ()),
+            "unproven_children_count": len(request.get("unproven_children") or ()),
             "instruction": (
                 "Context handoff boundary reached. New child dispatches are refused "
                 "(coordinator_handoff_required). Finish the active decision, write your handoff note "
-                "with active_children wait handles and settled_children evidence from request_path, "
-                "record `dispatch handoff-receipt --outcome handoff`, and exit cleanly before the "
-                "grace window or hard token ceiling expires."
+                "with active_children wait handles, settled_children evidence, and any unproven_children "
+                "entries from request_path, record `dispatch handoff-receipt --outcome handoff`, and "
+                "exit cleanly before the grace window or hard token ceiling expires."
             ),
         },
         sort_keys=True,
     )
+    deliveries: dict[str, dict[str, Any]] = {}
     try:
         from lu_machinery.fleet_comms.artifacts import ArtifactStoreError
         from lu_machinery.fleet_comms.authority import AuthorityService, AuthorityServiceError
@@ -399,21 +516,52 @@ def notify_handoff(
 
         root = validate_plane_root(plane_root) if plane_root is not None else validate_plane_root(default_plane_root())
         with AuthorityService(root=root) as service:
-            result = service.publish_message(
-                sender=NOTIFICATION_SENDER,
-                body=body,
-                recipients=(task_id,),
-                kind="request",
-                correlation_id=f"coordinator-handoff:{stream}",
-                idempotency_key=idempotency_key,
-                provenance={"Source": NOTIFICATION_SENDER, "Via": "context-boundary-enforcement"},
-            )
-            return {
-                "delivered": True,
-                "idempotency_key": idempotency_key,
-                "message_id": result.message_id,
-                "delivery_id": result.delivery_ids[0] if result.delivery_ids else None,
-            }
+            for recipient in recipients:
+                recipient_key = idempotency_key if recipient == task_id else f"{idempotency_key}:{recipient}"
+                try:
+                    result = service.publish_message(
+                        sender=NOTIFICATION_SENDER,
+                        body=body,
+                        recipients=(recipient,),
+                        kind="request",
+                        correlation_id=f"coordinator-handoff:{stream}",
+                        idempotency_key=recipient_key,
+                        provenance={"Source": NOTIFICATION_SENDER, "Via": "context-boundary-enforcement"},
+                    )
+                    deliveries[recipient] = {
+                        "delivered": True,
+                        "idempotency_key": recipient_key,
+                        "message_id": result.message_id,
+                        "delivery_id": result.delivery_ids[0] if result.delivery_ids else None,
+                    }
+                except (
+                    AuthorityServiceError,
+                    ArtifactStoreError,
+                    OSError,
+                    sqlite3.Error,
+                    ValueError,
+                ) as exc:
+                    _LOG.warning(
+                        "coordinator handoff notification failed open for %s -> %s (%s): %s",
+                        task_id,
+                        recipient,
+                        recipient_key,
+                        type(exc).__name__,
+                    )
+                    deliveries[recipient] = {
+                        "delivered": False,
+                        "idempotency_key": recipient_key,
+                        "error": type(exc).__name__,
+                    }
+        primary = deliveries.get(task_id, {})
+        return {
+            "delivered": any(entry.get("delivered") is True for entry in deliveries.values()),
+            "idempotency_key": idempotency_key,
+            "message_id": primary.get("message_id"),
+            "delivery_id": primary.get("delivery_id"),
+            "recipients": list(recipients),
+            "deliveries": deliveries,
+        }
     except (
         PlaneRootAnchorError,
         AuthorityServiceError,
@@ -428,7 +576,20 @@ def notify_handoff(
             idempotency_key,
             type(exc).__name__,
         )
-        return {"delivered": False, "idempotency_key": idempotency_key, "error": type(exc).__name__}
+        return {
+            "delivered": False,
+            "idempotency_key": idempotency_key,
+            "recipients": list(recipients),
+            "deliveries": {
+                recipient: {
+                    "delivered": False,
+                    "idempotency_key": idempotency_key if recipient == task_id else f"{idempotency_key}:{recipient}",
+                    "error": type(exc).__name__,
+                }
+                for recipient in recipients
+            },
+            "error": type(exc).__name__,
+        }
 
 
 def enforce_running_turn(

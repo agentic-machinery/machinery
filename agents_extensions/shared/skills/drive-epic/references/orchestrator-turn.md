@@ -62,25 +62,32 @@ are in `lu_machinery/config/coordinator_reporting.yaml`.
 The 200,000-token coordinator handoff boundary (`lu_machinery/config/context_profiles.yaml`) is
 **actively enforced** across all three coordinator harnesses (`codex`, `claude`, `agy`):
 
-- **Proactive watchdog check & single alert:** While the turn runs, the supervisor watchdog
-  periodically evaluates `coordinator_handoff.enforce_running_turn(task_id, run_nonce)` (and
-  `coordinator_watch` checks live turns on its cycle). On the first verified crossing (`>= 200,000`
-  tokens), it publishes one durable `context-handoff-<nonce>.json` request (holding `active_children`
-  wait handles and `settled_children` evidence) and delivers one urgent Fleet Comms notification to
-  the turn with deterministic idempotency key `coordinator-handoff:<task_id>:<run_nonce>`.
+- **Proactive watchdog check & dual-recipient urgent alert:** While the turn runs, the supervisor
+  watchdog periodically evaluates `coordinator_handoff.enforce_running_turn(task_id, run_nonce)`
+  (and `coordinator_watch` checks live turns on its cycle). On the first verified crossing
+  (`>= 200,000` tokens), it publishes one durable `context-handoff-<nonce>.json` request (holding
+  `active_children` wait handles, `settled_children` evidence, and any `unproven_children` metadata)
+  and delivers one urgent Fleet Comms notification to **both** `<task_id>`
+  (`$LEARN_UKRAINIAN_DISPATCH_TASK_ID`) and the turn's bound slot (`$SESSION_HANDOFF_AGENT`,
+  deduplicated when equal) with deterministic per-recipient idempotency keys
+  (`coordinator-handoff:<task_id>:<run_nonce>` and
+  `coordinator-handoff:<task_id>:<run_nonce>:<slot>`). Drain **both** `$SESSION_HANDOFF_AGENT` and
+  `$LEARN_UKRAINIAN_DISPATCH_TASK_ID` (`<task_id>`) during inbox drains so urgent handoff notices
+  are always seen immediately.
 - **Enforced child-dispatch gate (`coordinator_handoff_required`):** Once the turn is at or above
   200,000 tokens or has a published `context-handoff-<nonce>.json` request, any new `dispatch dispatch`
   attempt from that turn is refused with `coordinator_handoff_required` naming the request path and
-  boundary. `dispatch wait`, `status`, `stage-result`, `grant-paths`, and `handoff-receipt` remain
-  fully usable so active child handles and settled evidence are preserved cleanly.
+  boundary — even if an existing child is still `spawning`, unreadable, or has unproven liveness.
+  `dispatch wait`, `status`, `stage-result`, `grant-paths`, and `handoff-receipt` remain fully
+  usable so active child handles, settled evidence, and unproven child records are preserved cleanly.
 - **Bounded grace & hard ceiling backstop:** After `context-handoff-<nonce>.json` is published, the
   turn has a bounded grace window (`coordinator_handoff_grace_seconds`, default `600` s) and hard
   ceiling (`coordinator_handoff_hard_tokens`, default `260,000` tokens) to finish its active decision,
   write its handoff note, and record `dispatch handoff-receipt --outcome handoff`. If the turn ignores
   the request and exceeds either limit without recording a handoff receipt, the watchdog terminates
   only the coordinator process cleanly (`coordinator_handoff_grace_timeout` or
-  `coordinator_handoff_hard_ceiling`), leaving all running children untouched with their wait handles
-  recorded in `context-handoff-<nonce>.json`.
+  `coordinator_handoff_hard_ceiling`), leaving all running and unproven children untouched with
+  their wait handles and status metadata recorded in `context-handoff-<nonce>.json`.
 - **Fail-closed telemetry:** Below-threshold and unverified (`unknown`, `stale_sample`,
   `ambiguous_sample`, `transcript_unavailable`) readings never refuse child dispatches, publish a
   handoff request, or trigger termination. Ordinary workers and CTO seats are unaffected.

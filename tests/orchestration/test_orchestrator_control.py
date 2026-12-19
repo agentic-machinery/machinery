@@ -506,14 +506,81 @@ def test_a_relaunched_child_keeps_each_run_apart(turn, capsys, monkeypatch, retr
     assert sorted(request["settled_children"], key=lambda row: row["run_nonce"]) == ([old] if retry == "running" else [old, new])
 
 
-def test_an_unproven_child_defers_the_request_until_it_is_proven(turn, capsys):
-    """Defect class: the one request is spent while a child has not started, so the successor never learns of it."""
+def test_an_unproven_child_records_unproven_metadata_and_still_publishes_handoff(turn, capsys):
+    """Defect class (F2): an unproven child suppresses handoff at >=200K or gets dropped from the request (#2952)."""
     turn("claude", "claude-opus-5-5", 210_000)
     _child("child-1", "spawning")
-    deferred = _check(capsys)
-    assert (deferred["action"], deferred["reason"], _requests()) == ("continue", "child_state_unproven", [])
-    _child("child-1", "running")
-    assert _check(capsys)["request"]["active_children"][0]["task_id"] == "child-1"
+    first = _check(capsys)
+    assert (first["action"], first["duplicate"], len(_requests())) == ("handoff", False, 1)
+    assert first["request"]["active_children"] == []
+    assert first["request"]["unproven_children"] == [
+        {"task_id": "child-1", "run_nonce": "1" * 32, "status": "spawning", "reason": "not_started"}
+    ]
+    # Repeating the check returns the same durable request without mutating it.
+    assert _check(capsys)["request"] == first["request"]
+
+
+@pytest.mark.parametrize("case", ["spawning", "damaged_record", "unknown_liveness"])
+def test_unproven_child_never_disables_dispatch_refusal_handoff_or_hard_ceiling(turn, tmp_path: Path, case: str):
+    """Defect class (F2): spawning, damaged-record, or unknown-liveness child turns off dispatch gate and backstop (#2952)."""
+    plane_root = tmp_path / f"plane-{case}"
+    plane_root.mkdir()
+    now = datetime.now(UTC).timestamp()
+
+    # Cross at 205K with a live running child alongside the unproven child entry.
+    turn("claude", "claude-opus-5-5", 205_000)
+    _child("child-running", "running")
+    if case == "spawning":
+        _child("child-unproven", "spawning")
+    elif case == "damaged_record":
+        store.record_path("child-damaged").write_text("{corrupt", encoding="utf-8")
+    else:
+        # Crashed child with no launch/liveness evidence -> _terminal_child_unsettled_state returns "unknown".
+        _child("child-unproven", "crashed", pid=None)
+
+    # (a) child_dispatch_refusal MUST refuse new dispatches at 205K (even with publish=False dry-run first).
+    dry_refusal = coordinator_handoff.child_dispatch_refusal(TURN, NONCE, now=now, publish=False, notify=False)
+    assert dry_refusal is not None and "coordinator_handoff_required" in dry_refusal
+    assert _requests() == []
+
+    # (b) enforce_running_turn publishes context-handoff-<nonce>.json recording the unproven child + sends notice.
+    first = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now, plane_root=plane_root)
+    assert first["action"] == "handoff" and first["duplicate"] is False
+    assert first["notification"]["delivered"] is True
+    req_path = coordinator_handoff.request_path(TURN, NONCE)
+    assert req_path.is_file()
+    published = json.loads(req_path.read_text(encoding="utf-8"))
+    assert published["active_children"] == [{"task_id": "child-running", "run_nonce": "g" * 32, "status": "running"}]
+    assert len(published["unproven_children"]) == 1
+    entry = published["unproven_children"][0]
+    if case == "spawning":
+        assert (entry["task_id"], entry["status"], entry["reason"]) == ("child-unproven", "spawning", "not_started")
+    elif case == "damaged_record":
+        assert (entry["record"], entry["status"], entry["reason"]) == ("child-damaged.json", None, "record_unreadable")
+    else:
+        assert (entry["task_id"], entry["status"], entry["reason"]) == ("child-unproven", "crashed", "liveness_unproven")
+
+    # Real child_dispatch_refusal also stays refused against the published request.
+    refusal = coordinator_handoff.child_dispatch_refusal(TURN, NONCE, now=now + 10.0, plane_root=plane_root)
+    assert refusal is not None and "coordinator_handoff_required" in refusal
+
+    # (c) Hard ceiling at 265K AND grace timeout at +601s both fire cleanly without killing/modifying children.
+    turn("claude", "claude-opus-5-5", 265_000)
+    ceiling = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + 60.0, plane_root=plane_root)
+    assert ceiling["action"] == "terminate" and ceiling["terminate_reason"] == "coordinator_handoff_hard_ceiling"
+
+    turn("claude", "claude-opus-5-5", 210_000)
+    grace = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + 601.0, plane_root=plane_root)
+    assert grace["action"] == "terminate" and grace["terminate_reason"] == "coordinator_handoff_grace_timeout"
+
+    # Running and unproven child records remain completely untouched.
+    assert store.read("child-running")["status"] == "running"
+    if case == "spawning":
+        assert store.read("child-unproven")["status"] == "spawning"
+    elif case == "damaged_record":
+        assert store.record_path("child-damaged").read_text(encoding="utf-8") == "{corrupt"
+    else:
+        assert store.read("child-unproven")["status"] == "crashed"
 
 
 @pytest.mark.parametrize(("agent", "model"), COORDINATORS)
@@ -626,6 +693,63 @@ def test_agy_stale_stdout_falls_back_to_fresh_native_transcript_and_preserves_st
     assert (conflict["action"], conflict["context"], conflict["reason"]) == ("continue", "unknown", "ambiguous_session")
 
 
+def test_agy_real_recorded_transcript_fixture_falls_back_to_stdout_at_205k_and_refuses_symlinks(
+    turn, tmp_path: Path
+):
+    """Defect class (F1, F4): real AGY transcript without token fields masks fresh 205K stdout as ambiguous_sample, or symlinked transcript is followed (#2952)."""
+    import os
+
+    now = 1_797_600_000.0
+    cid = "de400f7f-1b7d-480c-87f0-9e24ca1ba3fd"
+    record = turn("agy", "gemini-4-neon-high", 205_000)
+    stdout = Path(record["log_paths"]["stdout"])
+    stdout.write_text(
+        json.dumps({"event": "init", "conversation_id": cid, "init": {"model": "gemini-4-neon-high"}})
+        + "\n"
+        + json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": cid, "step_index": 5, "state": "DONE", "step_type": "agent_response",
+                "usage": {"input_tokens": 5_000, "output_tokens": 120, "thinking_tokens": 40,
+                          "cache_read_tokens": 200_000, "total_tokens": 205_160},
+            },
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    os.utime(stdout, (now - 5.0, now - 5.0))
+
+    # Install a real recorded AGY transcript fixture (no input_tokens/cache_read_tokens keys).
+    fixture_src = Path(__file__).resolve().parents[1] / "fixtures" / "agy" / "verify_words_transcript.jsonl"
+    tx = tmp_path / "home" / ".gemini" / "antigravity-cli" / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    tx.parent.mkdir(parents=True)
+    tx.write_bytes(fixture_src.read_bytes())
+
+    reading = coordinator_handoff.turn_occupancy(record, now=now)
+    assert (reading.tokens, reading.reason) == (205_000, None)
+    crossed = coordinator_handoff.check(TURN, NONCE, now=now)
+    assert (crossed["action"], crossed["duplicate"], crossed["request"]["context_tokens"]) == ("handoff", False, 205_000)
+
+    # When stdout.log is genuinely stale (>300s) and transcript has no token fields, stay fail-closed stale_sample.
+    coordinator_handoff.request_path(TURN, NONCE).unlink()
+    os.utime(stdout, (now - 360.0, now - 360.0))
+    stale = coordinator_handoff.check(TURN, NONCE, now=now)
+    assert (stale["action"], stale["context"], stale["reason"]) == ("continue", "unknown", "stale_sample")
+
+    # Restore fresh stdout, then replace transcript.jsonl with a symlink -> MUST fail closed as transcript_unavailable.
+    os.utime(stdout, (now - 5.0, now - 5.0))
+    outside = tmp_path / "outside-tx.jsonl"
+    outside.write_bytes(fixture_src.read_bytes())
+    tx.unlink()
+    tx.symlink_to(outside)
+    symlinked = coordinator_handoff.turn_occupancy(record, now=now)
+    assert (symlinked.tokens, symlinked.reason) == (None, "transcript_unavailable")
+    symlink_check = coordinator_handoff.check(TURN, NONCE, now=now)
+    assert (symlink_check["action"], symlink_check["context"], symlink_check["reason"]) == (
+        "continue", "unknown", "transcript_unavailable",
+    )
+
+
 def test_notify_handoff_delivers_single_idempotent_message_and_fails_open(turn, tmp_path: Path):
     """Defect class: handoff notification duplicates on repeat checks or delivery outage drops the durable request (#2952)."""
     from lu_machinery.fleet_comms.authority import AuthorityService, pending_delivery_snapshot
@@ -654,6 +778,60 @@ def test_notify_handoff_delivers_single_idempotent_message_and_fails_open(turn, 
     failed = coordinator_handoff.notify_handoff(decision["request"], plane_root=bad_root)
     assert failed["delivered"] is False
     assert coordinator_handoff.request_path(TURN, NONCE).is_file()
+
+
+def test_notify_handoff_delivers_to_both_task_id_and_distinct_slot_with_dedup(turn, tmp_path: Path):
+    """Defect class (F3): urgent handoff notice only reaches <task_id>, never $SESSION_HANDOFF_AGENT slot (#2952)."""
+    from lu_machinery.fleet_comms.authority import AuthorityService, pending_delivery_snapshot
+
+    # Turn bound to distinct registered slot recipient (gemini-infra).
+    turn("agy", "gemini-4-neon-high", 205_000, session_handoff_agent="gemini-infra")
+    plane_root = tmp_path / "fleet_plane_dual"
+    plane_root.mkdir()
+    decision = coordinator_handoff.check(TURN, NONCE)
+    assert decision["action"] == "handoff" and not decision["duplicate"]
+    assert decision["request"]["handoff_recipient"] == "gemini-infra"
+
+    first = coordinator_handoff.notify_handoff(decision["request"], plane_root=plane_root)
+    second = coordinator_handoff.notify_handoff(decision["request"], plane_root=plane_root)
+    assert first["delivered"] is True and second["delivered"] is True
+    assert first["recipients"] == [TURN, "gemini-infra"]
+    assert first["deliveries"][TURN]["delivered"] is True
+    assert first["deliveries"]["gemini-infra"]["delivered"] is True
+    assert first["deliveries"][TURN]["idempotency_key"] == f"coordinator-handoff:{TURN}:{NONCE}"
+    assert first["deliveries"]["gemini-infra"]["idempotency_key"] == f"coordinator-handoff:{TURN}:{NONCE}:gemini-infra"
+    assert first["deliveries"][TURN]["message_id"] == second["deliveries"][TURN]["message_id"]
+    assert first["deliveries"]["gemini-infra"]["message_id"] == second["deliveries"]["gemini-infra"]["message_id"]
+
+    # Both <task_id> and <slot> have exactly 1 pending urgent message (no duplicate on replay).
+    task_snap = pending_delivery_snapshot(TURN, root=plane_root, limit=10)
+    slot_snap = pending_delivery_snapshot("gemini-infra", root=plane_root, limit=10)
+    assert task_snap["count"] == 1 and task_snap["ids"] == [first["deliveries"][TURN]["message_id"]]
+    assert slot_snap["count"] == 1 and slot_snap["ids"] == [first["deliveries"]["gemini-infra"]["message_id"]]
+    with AuthorityService(root=plane_root) as service:
+        slot_body = json.loads(service.read_message_body(slot_snap["ids"][0]))
+    assert slot_body["action"] == "handoff" and slot_body["urgent"] is True
+    assert slot_body["recipients"] == [TURN, "gemini-infra"]
+
+    # When slot equals task_id, deduplicate to a single recipient and single delivery.
+    plane_same = tmp_path / "fleet_plane_same"
+    plane_same.mkdir()
+    same_req = {**decision["request"], "handoff_recipient": TURN}
+    same_res = coordinator_handoff.notify_handoff(same_req, plane_root=plane_same)
+    assert same_res["delivered"] is True
+    assert same_res["recipients"] == [TURN]
+    assert list(same_res["deliveries"].keys()) == [TURN]
+    assert pending_delivery_snapshot(TURN, root=plane_same, limit=10)["count"] == 1
+
+    # An unregistered synthetic slot recipient fails open per-recipient without blocking <task_id> delivery.
+    plane_partial = tmp_path / "fleet_plane_partial"
+    plane_partial.mkdir()
+    bad_slot_req = {**decision["request"], "handoff_recipient": "no-such-slot-999"}
+    partial_res = coordinator_handoff.notify_handoff(bad_slot_req, plane_root=plane_partial)
+    assert partial_res["delivered"] is True
+    assert partial_res["deliveries"][TURN]["delivered"] is True
+    assert partial_res["deliveries"]["no-such-slot-999"]["delivered"] is False
+    assert pending_delivery_snapshot(TURN, root=plane_partial, limit=10)["count"] == 1
 
 
 @pytest.mark.parametrize(("agent", "model"), COORDINATORS)

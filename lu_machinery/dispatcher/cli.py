@@ -1831,8 +1831,13 @@ def _dispatch(args) -> int:
             # it still runs (worker._running_children, #12156).
             record.update(linkage)
             if orchestrator is not None:
+                from lu_machinery.dispatcher.environment import orchestrator_identity
+
                 record["orchestrator"] = orchestrator
                 record[host_admission.TURN_LEASE_KEY] = hold[host_admission.TURN_LEASE_KEY]
+                record["session_handoff_agent"] = orchestrator_identity(
+                    orchestrator["stream"], agent=agent, model=args.model, already_admitted=True,
+                ).slot
             if review_contract is not None:
                 record["review_contract"] = review_contract
             if publish_remote is not None:

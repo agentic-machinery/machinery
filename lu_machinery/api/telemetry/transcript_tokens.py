@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import time
@@ -9,9 +10,10 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, BinaryIO, NamedTuple
 
 from lu_machinery.common import json_depth
+from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
 from lu_machinery.lib.session_record import (
     CompactionEvent,
     CompactionSummary,
@@ -183,14 +185,31 @@ def _agy_sample(event: dict[str, Any], session: str | None) -> _Sample | None:
 
 
 def _agy_transcript_sample(event: dict[str, Any], session: str | None) -> _Sample | None:
-    """AGY native ``transcript.jsonl`` record. Each done ``PLANNER_RESPONSE`` carries exact usage and ``created_at``."""
+    """AGY native ``transcript.jsonl`` record.
+
+    Real AGY transcripts may omit token usage keys on ``PLANNER_RESPONSE`` rows (carrying only
+    step metadata and ``created_at``); those rows yield ``None`` so callers can fall back to
+    ``stdout.log``. When token usage keys are present on a done ``PLANNER_RESPONSE``, they must
+    parse cleanly or fail closed as ``ambiguous_sample``.
+    """
     if (
         event.get("source") != "MODEL"
         or event.get("type") != "PLANNER_RESPONSE"
         or event.get("status") != "DONE"
     ):
         return None
-    tokens = _size(event.get("input_tokens"), event.get("cache_read_tokens"))
+    usage = event.get("usage")
+    if isinstance(usage, dict):
+        source: dict[str, Any] = usage
+        has_usage = "input_tokens" in usage or "cache_read_tokens" in usage
+    elif "usage" in event and usage is not None:
+        return _Sample(None, "ambiguous_sample")
+    else:
+        source = event
+        has_usage = "input_tokens" in event or "cache_read_tokens" in event
+    if not has_usage:
+        return None
+    tokens = _size(source.get("input_tokens"), source.get("cache_read_tokens"))
     if not tokens:
         return _Sample(None, "ambiguous_sample")
     return _Sample(tokens, at=_event_time(event, "created_at"), session=session)
@@ -226,54 +245,92 @@ def agy_transcript_path(conversation_id: str, state_dir: Path) -> Path | None:
     return state_dir / "brain" / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
 
 
-def read_context_occupancy(
-    path: Path, harness: str, *, session_id: str | None = None, now: float | None = None,
+def _open_no_follow(path: Path, *, trusted_root: Path | None = None) -> int:
+    """Open ``path`` read-only without following symlinks at the leaf or below ``trusted_root``.
+
+    Propagates ``FileNotFoundError`` when a component does not exist and raises ``UnsafeEntryError``
+    when any checked directory or file component is a symlink, wrong type, outside ``trusted_root``,
+    or not owned by the current user.
+    """
+    if trusted_root is not None:
+        if trusted_root.is_symlink():
+            raise UnsafeEntryError
+        try:
+            rel = path.relative_to(trusted_root)
+        except ValueError:
+            raise UnsafeEntryError from None
+        if not rel.parts or ".." in rel.parts:
+            raise UnsafeEntryError
+        root = trusted_root.resolve()
+        dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            for part in rel.parts[:-1]:
+                try:
+                    next_fd = os.open(
+                        part,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        dir_fd=dir_fd,
+                    )
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise UnsafeEntryError from None
+                    raise
+                os.close(dir_fd)
+                dir_fd = next_fd
+            return safe_open_below(dir_fd, rel.parts[-1], os.O_RDONLY)
+        finally:
+            os.close(dir_fd)
+    try:
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise UnsafeEntryError from None
+        raise
+    try:
+        return safe_open_below(dir_fd, path.name, os.O_RDONLY)
+    finally:
+        os.close(dir_fd)
+
+
+def _read_occupancy_handle(
+    handle: BinaryIO,
+    reader: _Harness,
+    harness: str,
+    *,
+    session_id: str | None = None,
+    now: float | None = None,
     max_age_s: float = CONTEXT_SAMPLE_MAX_AGE_S,
 ) -> ContextOccupancy:
-    """Read one native session file's current context size, failing closed to a named unknown.
-
-    The latest measurement wins. A compaction, a malformed measurement or an unreadable record after it
-    makes the size unknown until the next measurement. AGY events carry no time, so the stream's last
-    write dates them.
-    """
-    if (reader := _HARNESSES.get(harness)) is None:
-        return ContextOccupancy(None, "unsupported_harness")
-    if harness == "agy_transcript" and (session_id is None or not validate_session_id(session_id)):
-        return ContextOccupancy(None, "ambiguous_session")
     latest, previous, samples = _Sample(None, "no_sample"), None, 0
     sessions: set[str] = set()
     session: str | None = session_id if harness == "agy_transcript" else None
-    try:
-        with path.open("rb") as handle:
-            for line in handle:
-                if not line.endswith(b"\n"):
-                    break  # still being written
-                record = line.strip()
-                if not record:
-                    continue
-                whole = record.startswith(b"{") and record.endswith(b"}")
-                if whole and not any(marker in record for marker in reader.markers):
-                    continue
-                try:
-                    event = json_depth.loads(record, max_depth=512) if whole else None
-                except (ValueError, RecursionError):
-                    event = None
-                if not isinstance(event, dict):
-                    latest = _Sample(None, "unreadable_record")
-                    continue
-                if session is None and reader.session is not None and isinstance(found := reader.session(event), str):
-                    session = found
-                sample = reader.sample(event, session)
-                if sample is None:
-                    continue
-                if sample.tokens is not None:
-                    previous, samples = latest.tokens, samples + 1
-                    if isinstance(sample.session, str):
-                        sessions.add(sample.session)
-                latest = sample
-            modified = os.fstat(handle.fileno()).st_mtime
-    except OSError:
-        return ContextOccupancy(None, "transcript_unavailable")
+    for line in handle:
+        if not line.endswith(b"\n"):
+            break  # still being written
+        record = line.strip()
+        if not record:
+            continue
+        whole = record.startswith(b"{") and record.endswith(b"}")
+        if whole and not any(marker in record for marker in reader.markers):
+            continue
+        try:
+            event = json_depth.loads(record, max_depth=512) if whole else None
+        except (ValueError, RecursionError):
+            event = None
+        if not isinstance(event, dict):
+            latest = _Sample(None, "unreadable_record")
+            continue
+        if session is None and reader.session is not None and isinstance(found := reader.session(event), str):
+            session = found
+        sample = reader.sample(event, session)
+        if sample is None:
+            continue
+        if sample.tokens is not None:
+            previous, samples = latest.tokens, samples + 1
+            if isinstance(sample.session, str):
+                sessions.add(sample.session)
+        latest = sample
+    modified = os.fstat(handle.fileno()).st_mtime
     if latest.tokens is None:
         return ContextOccupancy(None, latest.reason)
     if len(sessions) != 1 or (session_id is not None and sessions != {session_id}):
@@ -285,6 +342,73 @@ def read_context_occupancy(
     if current - at > max_age_s:
         return ContextOccupancy(None, "stale_sample", at)
     return ContextOccupancy(latest.tokens, None, at, previous, samples, latest.window)
+
+
+def read_agy_transcript_occupancy(
+    conversation_id: str,
+    state_dir: Path,
+    *,
+    trusted_root: Path | None = None,
+    now: float | None = None,
+    max_age_s: float = CONTEXT_SAMPLE_MAX_AGE_S,
+) -> ContextOccupancy | None:
+    """Safely read one AGY native ``transcript.jsonl`` without following symlinks.
+
+    Returns ``None`` only when the transcript (or an ancestor below ``trusted_root``) does not exist
+    so callers may fall back to ``stdout.log``. Any symlink, non-regular file, or I/O failure returns
+    a fail-closed ``ContextOccupancy(None, "transcript_unavailable")``.
+    """
+    transcript = agy_transcript_path(conversation_id, state_dir)
+    if transcript is None:
+        return ContextOccupancy(None, "ambiguous_session")
+    anchor = trusted_root if trusted_root is not None else state_dir
+    try:
+        fd = _open_no_follow(transcript, trusted_root=anchor)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return ContextOccupancy(None, "transcript_unavailable")
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            return _read_occupancy_handle(
+                handle,
+                _HARNESSES["agy_transcript"],
+                "agy_transcript",
+                session_id=conversation_id,
+                now=now,
+                max_age_s=max_age_s,
+            )
+    except OSError:
+        return ContextOccupancy(None, "transcript_unavailable")
+
+
+def read_context_occupancy(
+    path: Path, harness: str, *, session_id: str | None = None, now: float | None = None,
+    max_age_s: float = CONTEXT_SAMPLE_MAX_AGE_S, trusted_root: Path | None = None,
+) -> ContextOccupancy:
+    """Read one native session file's current context size, failing closed to a named unknown.
+
+    The latest measurement wins. A compaction, a malformed measurement or an unreadable record after it
+    makes the size unknown until the next measurement. AGY events carry no time, so the stream's last
+    write dates them.
+    """
+    if (reader := _HARNESSES.get(harness)) is None:
+        return ContextOccupancy(None, "unsupported_harness")
+    if harness == "agy_transcript" and (session_id is None or not validate_session_id(session_id)):
+        return ContextOccupancy(None, "ambiguous_session")
+    try:
+        if harness == "agy_transcript" or trusted_root is not None:
+            fd = _open_no_follow(path, trusted_root=trusted_root)
+            with os.fdopen(fd, "rb") as handle:
+                return _read_occupancy_handle(
+                    handle, reader, harness, session_id=session_id, now=now, max_age_s=max_age_s,
+                )
+        with path.open("rb") as handle:
+            return _read_occupancy_handle(
+                handle, reader, harness, session_id=session_id, now=now, max_age_s=max_age_s,
+            )
+    except OSError:
+        return ContextOccupancy(None, "transcript_unavailable")
 
 
 def codex_rollout_paths(thread_id: str, homes: Iterable[Path]) -> list[Path]:

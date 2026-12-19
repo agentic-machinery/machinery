@@ -384,6 +384,7 @@ def test_pinned_neon_turn_cannot_run_or_bill_as_the_other_account(
     assert cli.main(["status", task, "--run-nonce", nonce]) == 0
     record = json.loads(capsys.readouterr().out)
     assert record["orchestrator"] == {"stream": stream} and record["mode"] == "workspace-write"
+    assert record["session_handoff_agent"] == "gemini-core"
     assert record["research_role"] == "driver" and record["owned_paths"] == []
     assert record["turn_lease"]["lease"]["holder"]["instance_id"] == nonce
     assert record["account_choice"]["source"] == "explicit"
@@ -3658,6 +3659,7 @@ def test_coordinator_watch_proactively_publishes_and_notifies_200k_crossing_once
     stdout = _write_harness_session(task_store, home_dir, turn_id, "agy", "gemini-4-neon-high", 205_000)
     _write(_orchestrator_record(
         turn_id, run_nonce=turn_nonce, agent="agy", model="gemini-4-neon-high",
+        session_handoff_agent="gemini-infra",
         log_paths={"stdout": str(stdout)},
     ))
 
@@ -3696,10 +3698,69 @@ def test_coordinator_watch_proactively_publishes_and_notifies_200k_crossing_once
 
     assert coordinator_handoff.request_path(turn_id, turn_nonce).is_file()
     snap = pending_delivery_snapshot(turn_id, root=plane_root, limit=10)
+    slot_snap = pending_delivery_snapshot("gemini-infra", root=plane_root, limit=10)
     assert snap["count"] == 1
+    assert slot_snap["count"] == 1
     with AuthorityService(root=plane_root) as service:
         body = json.loads(service.read_message_body(snap["ids"][0]))
+        slot_body = json.loads(service.read_message_body(slot_snap["ids"][0]))
     assert body["action"] == "handoff"
+    assert slot_body["action"] == "handoff" and slot_body["urgent"] is True
+
+
+def test_cli_child_dispatch_still_refused_at_200k_when_existing_child_is_spawning(
+    task_store, tmp_path, monkeypatch, capsys
+):
+    """Defect class (F2): a spawning child lets a 205K coordinator bypass the CLI child-dispatch gate (#2952)."""
+    from lu_machinery.dispatcher import agy_sandbox, checks, cli, headroom, providers
+    from lu_machinery.orchestration import coordinator_handoff
+
+    home_dir = tmp_path / "home-spawning-gate"
+    home_dir.mkdir()
+    monkeypatch.setenv("HOME", str(home_dir))
+    parent_id, parent_nonce = "turn-spawning-gate", "e" * 32
+    stdout = _write_harness_session(task_store, home_dir, parent_id, "claude", "claude-opus-5-5", 205_000)
+    _write(_orchestrator_record(
+        parent_id, run_nonce=parent_nonce, agent="claude", model="claude-opus-5-5",
+        session_handoff_agent="claude-infra",
+        log_paths={"stdout": str(stdout)},
+    ))
+    _write({
+        "schema_version": 2, "task_id": "child-spawning-1", "run_nonce": "1" * 32,
+        "agent": "claude", "status": "spawning", "mode": "read-only",
+        "parent_task_id": parent_id, "parent_run_nonce": parent_nonce, "parent_stream": STREAM,
+    })
+
+    repo_dir = tmp_path / "repo"
+    (repo_dir / ".git").mkdir(parents=True, exist_ok=True)
+    monkeypatch.delenv("LU_AGY_REVIEW_BROKER", raising=False)
+    monkeypatch.setenv(TASK_ENV, parent_id)
+    monkeypatch.setattr(git, "resolve_repo", lambda _repo=None: (repo_dir, {"key": "public", "github": "example/public"}))
+    monkeypatch.setattr(git, "worktree_plan", lambda *_a, **_k: (tmp_path / "wt-child", "codex/child", "a" * 40))
+    monkeypatch.setattr(git, "create_worktree", lambda *_a, **_k: pytest.fail("refused dispatch must not create worktree"))
+    monkeypatch.setattr(worker, "start", lambda *_a, **_k: pytest.fail("refused dispatch must not start worker"))
+    monkeypatch.setattr(agy_sandbox, "native_unavailable", lambda: None)
+    monkeypatch.setattr(providers, "read_only_refusal", lambda *_a, **_k: None)
+    monkeypatch.setattr(headroom, "check_plan", lambda *_a, **_k: None)
+    monkeypatch.setattr(host_admission, "check_credit", lambda *_a, **_k: None)
+    monkeypatch.setattr(checks, "check_model_admission", lambda *_a, **_k: None)
+    monkeypatch.setattr(coordinator_handoff, "notify_handoff", lambda *_a, **_k: {"delivered": True})
+
+    rc = cli.main([
+        "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--mode", "read-only",
+        "--task-id", "child-new-blocked", "--prompt", "Inspect",
+    ])
+    err = capsys.readouterr().err
+    req_path = coordinator_handoff.request_path(parent_id, parent_nonce)
+    assert rc == 2
+    assert "coordinator_handoff_required" in err
+    assert str(req_path) in err
+    assert req_path.is_file()
+    published = json.loads(req_path.read_text(encoding="utf-8"))
+    assert published["unproven_children"] == [
+        {"task_id": "child-spawning-1", "run_nonce": "1" * 32, "status": "spawning", "reason": "not_started"}
+    ]
+    assert not store.read("child-new-blocked", missing_ok=True)
 
 
 pytestmark = pytest.mark.usefixtures("sources_product_root")
