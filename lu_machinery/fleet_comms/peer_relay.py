@@ -472,6 +472,10 @@ def _dispatcher(record: Mapping[str, Any]) -> str | None:
 def _authorize(request: Mapping[str, Any], record: Mapping[str, Any]) -> None:
     """Refuse a publish to anyone but the CTO or the task's dispatcher, and an ack of another recipient's delivery."""
     task = request["task"]
+    # A turn has no writer scope. An empty scope would enable unrestricted commits and
+    # disclose the turn nonce to callers that only know its task id.
+    if "orchestrator" in record and (request["verb"] == "scope" or request["verb"] in _REVIEW_FIELDS):
+        raise Refused("relay_turn_writer_refused")
     if request["verb"] == "publish":
         allowed = {CTO_RECIPIENT, *filter(None, (_dispatcher(record),))}
         if not set(request["recipients"]) <= allowed:
@@ -788,6 +792,67 @@ def _resolve_local_dispatch(request: Mapping[str, Any], record: Mapping[str, Any
     _review_receipt(record, "review-resolved", pr, head, brief_sha256=brief_sha256, resolver=receipt)
 
 
+def turn_wait(args: argparse.Namespace) -> int:
+    """Preserve dispatcher wait semantics over bounded relay calls. Only a child timeout resumes the wait."""
+    deadline = time.monotonic() + args.timeout if args.timeout else None
+    while True:
+        seconds = float(TURN_WAIT_MAX_TIMEOUT_S)
+        if deadline is not None:
+            seconds = min(seconds, max(0.0, deadline - time.monotonic()))
+        with redirect_stdout(io.StringIO()) as out:
+            code = coordinator_forward("turn-wait", {
+                "child_task": args.task_id, "child_nonce": args.run_nonce, "reply": bool(args.reply), "timeout": seconds,
+            })
+        if code != 124 or (deadline is not None and time.monotonic() >= deadline):
+            sys.stdout.write(out.getvalue())
+            return code
+
+
+def turn_dispatch(args: argparse.Namespace, broker: str | None) -> int:
+    """Translate a projected turn's CLI request to the same bounded fields as a peer turn."""
+    import uuid
+
+    from lu_machinery.dispatcher import write_boundary
+
+    fields = {}
+    for key, value in vars(args).items():
+        if key in {"command", "worktree", "prompt", "prompt_file"} or value is None or value is False or value == []:
+            continue
+        if key not in _COORDINATOR_DISPATCH_FIELDS:
+            raise ValueError(f"relay_turn_option_unsupported: --{key.replace('_', '-')}")
+        fields[key] = value
+    if args.worktree not in (None, "") or (args.prompt is None) == (args.prompt_file is None):
+        raise ValueError("relay_turn_options_unsupported: provide one prompt and no explicit worktree path")
+    fields["idempotency_key"] = args.task_id or uuid.uuid4().hex
+    if args.prompt == "-" or args.prompt_file == "-":
+        raw = sys.stdin.buffer.read(BODY_MAX_BYTES + 1)
+    elif args.prompt is not None:
+        raw = args.prompt.encode()
+    else:
+        with Path(args.prompt_file).open("rb") as stream:
+            raw = stream.read(BODY_MAX_BYTES + 1)
+    if len(raw) > BODY_MAX_BYTES:
+        raise ValueError("relay_body_too_large")
+    if broker:
+        result = write_boundary.broker_call("turn-dispatch", {"fields": fields, "body": raw.decode()}, path=broker)
+        sys.stderr.write(result["stderr"])
+        code, output = int(result["returncode"]), result["stdout"]
+    else:
+        with redirect_stdout(io.StringIO()) as out:
+            code = coordinator_forward("turn-dispatch", fields, raw.decode())
+        output = out.getvalue()
+    if code or args.dry_run:
+        sys.stdout.write(output)
+        return code
+    reply = json_depth.loads(output, max_depth=8)
+    if (not isinstance(reply, dict) or not isinstance(task_id := reply.get("task_id"), str)
+            or not _TASK.fullmatch(task_id) or (args.task_id and task_id != args.task_id)
+            or not isinstance(nonce := reply.get("run_nonce"), str) or not _NONCE.fullmatch(nonce)):
+        raise ValueError("relay_turn_dispatch_invalid_reply")
+    print(task_id, nonce, sep="\n")
+    return 0
+
+
 def local_review_main(argv: Sequence[str]) -> int:
     """Run one request from the launch-bound local AGY broker in its own host process."""
     from lu_machinery.dispatcher import ownership, placement, store
@@ -795,8 +860,26 @@ def local_review_main(argv: Sequence[str]) -> int:
 
     task, nonce, verb = argv
     try:
-        if verb not in {"review-dispatch", "review-wait"} or os.environ.get(ownership.TASK_ID_ENV) != task:
+        if (verb not in {"review-dispatch", "review-wait", "turn-dispatch", "turn-cancel"}
+                or os.environ.get(ownership.TASK_ID_ENV) != task):
             raise Refused("relay_review_parent_mismatch")
+        if verb == "turn-dispatch":
+            # Only the prompt crosses as text. Never resolve a sandbox caller's prompt path on the host.
+            from lu_machinery.dispatcher.write_boundary import _MAX_REQUEST
+
+            data = sys.stdin.buffer.read(_MAX_REQUEST + 1)
+            if len(data) > _MAX_REQUEST:
+                raise Refused("relay_request_invalid")
+            payload = json_depth.loads(data, max_depth=8)
+            if not isinstance(payload, dict) or set(payload) != {"fields", "body"}:
+                raise Refused("relay_request_invalid")
+            fields, body = payload["fields"], payload["body"]
+            if not isinstance(fields, dict) or not fields.keys() <= _COORDINATOR_DISPATCH_FIELDS:
+                raise Refused("relay_request_invalid")
+            if not isinstance(body, str) or len(body.encode()) > BODY_MAX_BYTES:
+                raise Refused("relay_body_invalid")
+            request = parse_request(json.dumps({**fields, "task": task, "nonce": nonce, "verb": verb}))
+            return _coordinator_turn_dispatch(None, request, body)
         payload = json_depth.loads(sys.stdin.buffer.read(REQUEST_MAX_BYTES + 1), max_depth=8)
         if not isinstance(payload, dict) or {"task", "nonce", "verb"} & payload.keys():
             raise Refused("relay_request_invalid")
@@ -807,6 +890,8 @@ def local_review_main(argv: Sequence[str]) -> int:
                 raise Refused("relay_review_brief_invalid")
             local_brief = (_token(name), digest)
         request = parse_request(json.dumps({**payload, "task": task, "nonce": nonce, "verb": verb}))
+        if verb == "turn-cancel":
+            return _coordinator_turn_cancel(None, _local_agy_turn(task, nonce), request)
         with store.task_state_lock(store.record_path(task)):
             record = store.read(task, nonce)
             if (record is None or record.get("status") not in store.ACTIVE or record.get("settling_at")
@@ -1062,7 +1147,24 @@ def _coordinator_dispatch_argv(request: Mapping[str, Any], body: str, *, child_t
     return argv
 
 
-def _coordinator_turn_dispatch(server: str, request: Mapping[str, Any], body: str) -> int:
+def _local_agy_turn(task: str, nonce: str) -> dict[str, Any]:
+    """Revalidate the launcher's own turn on the host. A client cannot supply the broker binding."""
+    from lu_machinery.dispatcher import placement, store
+    from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
+    from lu_machinery.telemetry import emit
+
+    record = store.read(task, nonce)
+    if (not record or record.get("schema_version") != 2 or record.get("task_id") != task
+            or record.get("run_nonce") != nonce or record.get("status") != "running" or record.get("settling_at")
+            or record.get("agent") != "agy" or record.get("agy_account") != "b"
+            or record.get("mode") != "workspace-write" or not placement.is_local_task(record)
+            or orchestrator_stream(record) is None or os.environ.get("LU_INBOX_WORKER") != f"{task}-{nonce}"):
+        raise Refused("relay_coordinator_not_authorized")
+    emit.check_traceparent(os.environ, record)
+    return record
+
+
+def _coordinator_turn_dispatch(server: str | None, request: Mapping[str, Any], body: str) -> int:
     from lu_machinery.dispatcher import cli as dispatcher_cli
     from lu_machinery.dispatcher import store
     from lu_machinery.orchestration import dispatch_admission
@@ -1077,6 +1179,11 @@ def _coordinator_turn_dispatch(server: str, request: Mapping[str, Any], body: st
 
     is_review = dispatch_admission.is_read_only_review(request)
 
+    def owner() -> dict[str, Any]:
+        if server is None:  # local AGY broker only, never the SSH entry point
+            return _local_agy_turn(task, nonce)
+        return _placed_coordinator_record(task, nonce, server)[0]
+
     def _cap_and_count() -> tuple[int, int]:
         try:
             limits = dispatch_admission.load_thresholds()
@@ -1089,7 +1196,7 @@ def _coordinator_turn_dispatch(server: str, request: Mapping[str, Any], body: st
         return cap, live
 
     if request.get("dry_run"):
-        record, _ = _placed_coordinator_record(task, nonce, server)
+        record = owner()
         cap, live = _cap_and_count()
         try:
             pending = store.count_pending_relayed_dispatches(task, nonce, review_slot=is_review)
@@ -1111,7 +1218,7 @@ def _coordinator_turn_dispatch(server: str, request: Mapping[str, Any], body: st
 
     def _reserve() -> tuple[dict[str, Any], dict[str, Any]]:
         with store.task_state_lock(parent_path):
-            current, _ = _placed_coordinator_record(task, nonce, server)
+            current = owner()
             cap, live = _cap_and_count()
             try:
                 reservation = store.reserve_relayed_dispatch(
@@ -1220,7 +1327,7 @@ def _coordinator_turn_status(record: Mapping[str, Any], request: Mapping[str, An
     return _emit_json_bounded(_child_summary(observed))
 
 
-def _coordinator_turn_cancel(server: str, record: Mapping[str, Any], request: Mapping[str, Any]) -> int:
+def _coordinator_turn_cancel(server: str | None, record: Mapping[str, Any], request: Mapping[str, Any]) -> int:
     from lu_machinery.dispatcher import store, worker
 
     child = _coordinator_child(request["child_task"], request.get("child_nonce"), record, allow_history=False)
@@ -1229,7 +1336,10 @@ def _coordinator_turn_cancel(server: str, record: Mapping[str, Any], request: Ma
         raise Refused("relay_child_not_owned")
     # Fence against parent settlement before signalling, then release parent lock before cancel waits.
     with store.task_state_lock(store.record_path(record["task_id"])):
-        _placed_coordinator_record(record["task_id"], record["run_nonce"], server)
+        if server is None:
+            _local_agy_turn(record["task_id"], record["run_nonce"])
+        else:
+            _placed_coordinator_record(record["task_id"], record["run_nonce"], server)
     cancelled = worker.cancel(child["task_id"], child_nonce)
     return _emit_json_bounded(_child_summary(cancelled))
 

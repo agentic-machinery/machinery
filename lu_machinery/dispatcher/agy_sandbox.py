@@ -1192,7 +1192,7 @@ def _account_with_review_broker(task: str, account: str, worktree: Path | None, 
             cleanup.callback(signal.signal, signum, signal.signal(signum, cancel))
         directory = cleanup.enter_context(TemporaryDirectory(prefix="agy-review-", dir=scratch))
         path = Path(directory) / "broker.sock"
-        broker = write_boundary._Broker(None, path, agy_review=(task, nonce))
+        broker = write_boundary._Broker(None, path, agy_review=(task, nonce), agy_turn="orchestrator" in record)
         cleanup.callback(broker.cleanup)
         env[write_boundary.AGY_REVIEW_BROKER_ENV] = str(path)
         entry = argv.index("--")

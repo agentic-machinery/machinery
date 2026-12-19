@@ -1236,7 +1236,7 @@ def _dispatch(args) -> int:
         staged_digest = placement.inputs_digest(merged)
         if report.staged_inputs and not merged:
             raise placement.PlacementError("placement_request_invalid", "missing staged .inputs")
-        if not merged and not args.owned_path:
+        if not merged and not args.owned_path and orchestrator is None:
             return
         preview = {k: str(v) for k, v in vars(args).items() if v is not None and k in placement.PLACED_OPTIONS}
         preview.update(launch_bindings())
@@ -1247,6 +1247,8 @@ def _dispatch(args) -> int:
                          options=preview, effort=args.effort, **fields)
         record = dict(linkage, initiator=args.initiator, owned_paths=args.owned_path, repo=info["key"], run_nonce="0" * 32)
         record.update(zip(("hard_timeout", "silence_timeout", "initial_response_timeout"), deadlines(vars(args)), strict=True))
+        if orchestrator is not None:
+            record["orchestrator"] = orchestrator
         placement.pack_launch(probe, record, merged, placement_config.settings.upload_budget_bytes)
 
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
@@ -1264,7 +1266,8 @@ def _dispatch(args) -> int:
         from lu_machinery.dispatcher.providers.opencode import main_only_endpoint
 
         placeable = (public and (args.mode == "read-only" or writable) and agent in placement.PLACED_AGENTS
-                     and orchestrator is None and not binding and not args.cwd
+                     and (orchestrator is None or (agent == "agy" and args.agy_account == "b"))
+                     and not binding and not args.cwd
                      and not str(args.data_class or "").startswith("private-")
                      and not (agent == "opencode" and (args.provider == SAVANT_PROVIDER
                                                        or main_only_endpoint(args.provider))))
@@ -2328,9 +2331,41 @@ def main(
         placed = peer_relay.placed_review()
         # A checkout CLI can load an older runtime that predates the launcher's broker constant.
         agy_broker = None if placed else (os.environ.get("LU_AGY_REVIEW_BROKER") or None)
+        # This marker selects the transport only. Both hosts re-read the exact parent before acting.
+        turn_nonce = None
+        if placed or agy_broker:
+            from lu_machinery.dispatcher.ownership import TASK_ID_ENV
+
+            task = os.environ.get(TASK_ID_ENV, "")
+            turn_nonce = peer_relay.extract_coordinator_worker_nonce(task, os.environ.get("LU_INBOX_WORKER", ""))
+        if agy_broker and turn_nonce and args.command == "cancel":
+            # A projected turn cannot signal a host supervisor from its private PID namespace.
+            from lu_machinery.dispatcher.write_boundary import broker_call
+
+            child = {"child_task": args.task_id}
+            if args.run_nonce is not None:
+                child["child_nonce"] = args.run_nonce
+            response = broker_call("turn-cancel", child, path=agy_broker)
+            sys.stdout.write(response["stdout"])
+            sys.stderr.write(response["stderr"])
+            return int(response["returncode"])
+        if placed and turn_nonce:
+            if args.command in {"status", "cancel", "stage-result"}:
+                child = {"child_task": args.task_id, "child_nonce": args.run_nonce}
+                if args.command == "stage-result":
+                    return peer_relay.coordinator_forward("stage-result", {**child, "target_task": args.target_task_id})
+                return peer_relay.coordinator_forward(f"turn-{args.command}", child)
+            if args.command == "handoff-receipt":
+                if args.task_id != task or args.run_nonce != turn_nonce:
+                    raise ValueError("relay_coordinator_identity_mismatch")
+                return peer_relay.coordinator_forward("handoff-receipt", {
+                    "stream": args.stream, "handoff_ref": args.handoff_ref, "outcome": args.outcome,
+                })
         if args.command == "status-or-fail":
             return _status_or_fail(args)
         if args.command == "dispatch":
+            if turn_nonce:
+                return peer_relay.turn_dispatch(args, agy_broker)
             if (placed or agy_broker) and (args.pr is not None or args.require_review_verdict):
                 return _relay_review_dispatch(args, broker=agy_broker)
             if initialize_process:
@@ -2381,7 +2416,9 @@ def main(
                     or not math.isfinite(args.keepalive_interval)
                     or args.timeout < 0 or args.poll_interval <= 0 or args.keepalive_interval < 0):
                 raise ValueError("timeout and keepalive interval must be finite nonnegative and poll interval finite positive")
-            if args.reply and (placed or agy_broker):
+            if placed and turn_nonce:
+                return peer_relay.turn_wait(args)
+            if args.reply and (placed or agy_broker) and not turn_nonce:
                 if not args.run_nonce:
                     raise ValueError("relay_review_run_nonce_required")
                 return peer_relay.print_review_call(
