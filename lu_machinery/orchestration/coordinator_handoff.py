@@ -45,7 +45,6 @@ from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
 
 REQUEST_SCHEMA = "lu.coordinator-context-handoff.v1"
 DEFAULT_HANDOFF_GRACE_SECONDS = 600
-DEFAULT_HANDOFF_HARD_TOKENS = 260_000
 WATCHDOG_CONTEXT_CHECK_INTERVAL_S = 15.0
 NOTIFICATION_SENDER = "coordinator-handoff"
 _LOG = logging.getLogger(__name__)
@@ -176,12 +175,21 @@ def _profile(record: Mapping[str, Any]) -> dict[str, Any] | None:
     return resolve_coordinator_profile(record.get("agent"), model)
 
 
-def handoff_limits(profile: Mapping[str, Any] | None) -> tuple[int, int]:
-    """Return ``(grace_seconds, hard_tokens)`` for a coordinator profile, with safe defaults."""
+def handoff_limits(profile: Mapping[str, Any] | None) -> tuple[int, int | None]:
+    """Return ``(grace_seconds, hard_tokens)`` from a bound coordinator profile.
+
+    ``hard_tokens`` always comes from the profile config (never a hard-coded token ceiling) and is
+    ``None`` when no valid ceiling exceeding the profile boundary is configured.
+    """
     grace = profile.get("coordinator_handoff_grace_seconds") if isinstance(profile, Mapping) else None
     hard = profile.get("coordinator_handoff_hard_tokens") if isinstance(profile, Mapping) else None
+    boundary = profile.get("coordinator_handoff_tokens") if isinstance(profile, Mapping) else None
     grace_s = grace if type(grace) is int and grace > 0 else DEFAULT_HANDOFF_GRACE_SECONDS
-    hard_tokens = hard if type(hard) is int and hard > 0 else DEFAULT_HANDOFF_HARD_TOKENS
+    hard_tokens = (
+        hard
+        if type(hard) is int and hard > 0 and (type(boundary) is not int or hard > boundary)
+        else None
+    )
     return grace_s, hard_tokens
 
 
@@ -425,8 +433,8 @@ def check(
     if store.HANDOFF_RECEIPT_KEY in record:
         return {**result, "action": "none", "reason": "handoff_receipt_recorded"}
     path = request_path(task_id, run_nonce)
-    if (request := _read_request(path, task_id, run_nonce)) is not None:
-        return {**result, "action": "handoff", "duplicate": True, "request": request}
+    if (existing := _read_request(path, task_id, run_nonce)) is not None:
+        return {**result, "action": "handoff", "duplicate": True, "request": existing}
 
     if (profile := _profile(record)) is None:
         return {**result, "context": "unknown", "reason": "no_coordinator_profile"}
@@ -445,10 +453,12 @@ def check(
     request: dict[str, Any] = {
         "schema": REQUEST_SCHEMA, "task_id": task_id, "run_nonce": run_nonce, "stream": stream,
         "profile_id": profile["profile_id"], "boundary_tokens": boundary, "context_tokens": measured.tokens,
-        "grace_seconds": grace_s, "hard_tokens": hard_tokens,
+        "grace_seconds": grace_s,
         "observed_at": measured.observed_at, "requested_at": time.time() if now is None else now,
         "active_children": active, "settled_children": settled, "unproven_children": unproven,
     }
+    if hard_tokens is not None:
+        request["hard_tokens"] = hard_tokens
     if slot is not None:
         request["handoff_recipient"] = slot
     if not publish:
@@ -477,7 +487,7 @@ def notify_handoff(
     boundary = request["boundary_tokens"]
     tokens = request["context_tokens"]
     grace_s = request.get("grace_seconds", DEFAULT_HANDOFF_GRACE_SECONDS)
-    hard_tokens = request.get("hard_tokens", DEFAULT_HANDOFF_HARD_TOKENS)
+    hard_tokens = request.get("hard_tokens")
     req_path = request_path(task_id, run_nonce)
     recipients = _handoff_recipients(request)
     idempotency_key = f"coordinator-handoff:{task_id}:{run_nonce}"
@@ -625,7 +635,8 @@ def enforce_running_turn(
     if type(req_grace) is int and req_grace > 0:
         grace_s = req_grace
     req_hard = request.get("hard_tokens")
-    if type(req_hard) is int and req_hard > 0:
+    req_boundary = request.get("boundary_tokens")
+    if type(req_hard) is int and req_hard > 0 and (type(req_boundary) is not int or req_hard > req_boundary):
         hard_tokens = req_hard
 
     current = time.time() if now is None else now
@@ -656,7 +667,7 @@ def enforce_running_turn(
 
     # Hard token ceiling applies only after a prior check already published the handoff request
     # (never instant-killing a single-step jump before the turn has a chance to write its handoff note).
-    if decision.get("duplicate"):
+    if decision.get("duplicate") and hard_tokens is not None:
         measured = turn_occupancy(record, now=current) if occupancy is None else occupancy
         req_tokens = request.get("context_tokens")
         initial_tokens = req_tokens if type(req_tokens) is int else 0

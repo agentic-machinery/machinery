@@ -1181,21 +1181,21 @@ def test_coordinator_turn_context_and_handoff_receipt_flow(tasks, ssh, tmp_path,
     )
     assert not coordinator_handoff.request_path(COORD_TASK, COORD_NONCE).exists()
 
-    # 2. Below boundary -> continue, no handoff request artifact.
-    assert main(["coordinator-relay", "turn-context", "--tokens", "150000"]) == EXIT_OK
+    # 2. Below boundary (native_claude boundary is 400K) -> continue, no handoff request artifact.
+    assert main(["coordinator-relay", "turn-context", "--tokens", "399999"]) == EXIT_OK
     below_out = json.loads(capsys.readouterr().out)
     assert (below_out["action"], below_out["context"], below_out["context_tokens"]) == (
-        "continue", "below_boundary", 150_000,
+        "continue", "below_boundary", 399_999,
     )
     assert not coordinator_handoff.request_path(COORD_TASK, COORD_NONCE).exists()
 
     # 3. Crossing -> publishes one handoff request on main; repeat returns duplicate=True.
-    assert main(["coordinator-relay", "turn-context", "--tokens", "200000"]) == EXIT_OK
+    assert main(["coordinator-relay", "turn-context", "--tokens", "400000"]) == EXIT_OK
     crossed_out = json.loads(capsys.readouterr().out)
     assert (crossed_out["action"], crossed_out["duplicate"], crossed_out["request"]["context_tokens"]) == (
-        "handoff", False, 200_000,
+        "handoff", False, 400_000,
     )
-    assert main(["coordinator-relay", "turn-context", "--tokens", "225000"]) == EXIT_OK
+    assert main(["coordinator-relay", "turn-context", "--tokens", "425000"]) == EXIT_OK
     repeat_out = json.loads(capsys.readouterr().out)
     assert (repeat_out["action"], repeat_out["duplicate"], repeat_out["request"]) == (
         "handoff", True, crossed_out["request"],

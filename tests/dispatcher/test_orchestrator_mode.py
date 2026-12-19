@@ -3414,9 +3414,13 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
     assert rev_cap_refusals and rev_cap_refusals[0].code == "turn_review_child_cap"
 
 
-# --- active 200k coordinator handoff enforcement (#2952) ------------------------------------------------------------
+# --- active per-profile coordinator handoff enforcement (#2952) -----------------------------------------------------
 
-_COORD_HARNESSES = [("codex", "gpt-6.2-sol"), ("claude", "claude-opus-5-5"), ("agy", "gemini-4-neon-high")]
+_COORD_HARNESSES = [
+    ("codex", "gpt-6.2-sol", 200_000, 260_000),
+    ("claude", "claude-opus-5-5", 400_000, 460_000),
+    ("agy", "gemini-4-neon-high", 400_000, 460_000),
+]
 _HANDOFF_THREAD = "019b2f00-1111-7222-8333-444455556666"
 
 
@@ -3453,11 +3457,11 @@ def _write_harness_session(tasks_dir: Path, home_dir: Path, task_id: str, agent:
     return stdout
 
 
-@pytest.mark.parametrize(("agent", "model"), _COORD_HARNESSES)
-def test_child_dispatch_refused_with_coordinator_handoff_required_at_200k(
-    task_store, tmp_path, monkeypatch, capsys, agent, model
+@pytest.mark.parametrize(("agent", "model", "boundary", "_hard_ceiling"), _COORD_HARNESSES)
+def test_child_dispatch_refused_with_coordinator_handoff_required_at_profile_boundary(
+    task_store, tmp_path, monkeypatch, capsys, agent, model, boundary, _hard_ceiling
 ):
-    """Defect class: a coordinator past 200K can still spawn child workers instead of handing off (#2952)."""
+    """Defect class: a coordinator past its profile boundary can still spawn child workers instead of handing off (#2952)."""
     from lu_machinery.dispatcher import agy_sandbox, checks, cli, headroom, providers
     from lu_machinery.orchestration import coordinator_handoff
 
@@ -3466,7 +3470,7 @@ def test_child_dispatch_refused_with_coordinator_handoff_required_at_200k(
     monkeypatch.setenv("HOME", str(home_dir))
     parent_id = f"turn-gate-{agent}"
     parent_nonce = "d" * 32
-    stdout = _write_harness_session(task_store, home_dir, parent_id, agent, model, 204_000)
+    stdout = _write_harness_session(task_store, home_dir, parent_id, agent, model, boundary + 5_000)
     _write(_orchestrator_record(
         parent_id, run_nonce=parent_nonce, agent=agent, model=model, log_paths={"stdout": str(stdout)},
     ))
@@ -3494,7 +3498,7 @@ def test_child_dispatch_refused_with_coordinator_handoff_required_at_200k(
     err_dry = capsys.readouterr().err
     assert rc_dry == 2
     assert "coordinator_handoff_required" in err_dry
-    assert "200000" in err_dry
+    assert str(boundary) in err_dry
     assert not coordinator_handoff.request_path(parent_id, parent_nonce).exists()
 
     # Live child dispatch refuses, names the durable request path, and publishes the request once.
@@ -3521,12 +3525,20 @@ def test_child_dispatch_refused_with_coordinator_handoff_required_at_200k(
     ]) == 0
     capsys.readouterr()
 
-    # Below threshold and unverified (missing transcript) never refuse child dispatch.
+    # Below threshold (including 399K for Claude/AGY and 199,999 for Codex) and unverified never refuse.
     req_path.unlink()
     _write(_orchestrator_record(
         parent_id, run_nonce=parent_nonce, agent=agent, model=model, log_paths={"stdout": str(stdout)},
     ))
-    _write_harness_session(task_store, home_dir, parent_id, agent, model, 199_999)
+    if boundary > 205_000:
+        _write_harness_session(task_store, home_dir, parent_id, agent, model, 205_000)
+        assert cli.main([
+            "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--mode", "read-only",
+            "--task-id", "child-below-205k", "--prompt", "Inspect", "--dry-run",
+        ]) == 0
+        capsys.readouterr()
+
+    _write_harness_session(task_store, home_dir, parent_id, agent, model, boundary - 1)
     assert cli.main([
         "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--mode", "read-only",
         "--task-id", "child-below", "--prompt", "Inspect", "--dry-run",
@@ -3540,9 +3552,9 @@ def test_child_dispatch_refused_with_coordinator_handoff_required_at_200k(
     ]) == 0
     capsys.readouterr()
 
-    # Ordinary worker parent and CTO caller are completely unaffected even above 200K.
+    # Ordinary worker parent and CTO caller are completely unaffected even above the profile boundary.
     worker_id = f"worker-plain-{agent}"
-    w_stdout = _write_harness_session(task_store, home_dir, worker_id, agent, model, 250_000)
+    w_stdout = _write_harness_session(task_store, home_dir, worker_id, agent, model, boundary + 50_000)
     _write(dict(
         schema_version=2, task_id=worker_id, run_nonce="e" * 32, agent=agent, model=model,
         mode="workspace-write", status="running", log_paths={"stdout": str(w_stdout)},
@@ -3562,7 +3574,7 @@ def test_child_dispatch_refused_with_coordinator_handoff_required_at_200k(
     capsys.readouterr()
 
 
-def test_watchdog_proactively_enforces_200k_handoff_and_backstop_without_touching_children(
+def test_watchdog_proactively_enforces_profile_handoff_and_backstop_without_touching_children(
     task_store, tmp_path, monkeypatch
 ):
     """Defect class: without manual coordinator-context calls, watchdog never alerts or terminates a runaway turn (#2952)."""
@@ -3576,7 +3588,7 @@ def test_watchdog_proactively_enforces_200k_handoff_and_backstop_without_touchin
     plane_root = tmp_path / "plane-wd"
     plane_root.mkdir()
     parent_id, parent_nonce = "turn-watchdog-2952", "f" * 32
-    stdout = _write_harness_session(task_store, home_dir, parent_id, "claude", "claude-opus-5-5", 205_000)
+    stdout = _write_harness_session(task_store, home_dir, parent_id, "claude", "claude-opus-5-5", 405_000)
     _write(_orchestrator_record(
         parent_id, run_nonce=parent_nonce, agent="claude", model="claude-opus-5-5",
         log_paths={"stdout": str(stdout)},
@@ -3600,7 +3612,7 @@ def test_watchdog_proactively_enforces_200k_handoff_and_backstop_without_touchin
 
     def on_context_check() -> None:
         ticks["count"] += 1
-        # Tick 1 crosses 200K (publishes + notifies); tick 2 advances past 600s grace without a receipt.
+        # Tick 1 crosses 400K (publishes + notifies); tick 2 advances past 600s grace without a receipt.
         now = base_now if ticks["count"] == 1 else base_now + 601.0
         decision = coordinator_handoff.enforce_running_turn(
             parent_id, parent_nonce, now=now, plane_root=plane_root,
@@ -3639,8 +3651,8 @@ def test_watchdog_proactively_enforces_200k_handoff_and_backstop_without_touchin
     assert pending_delivery_snapshot(parent_id, root=plane_root, limit=10)["count"] == 1
 
 
-def test_coordinator_watch_proactively_publishes_and_notifies_200k_crossing_once(task_store, tmp_path, monkeypatch):
-    """Defect class: coordinator_watch misses a live 200K crossing or sends duplicate notifications (#2952)."""
+def test_coordinator_watch_proactively_publishes_and_notifies_profile_crossing_once(task_store, tmp_path, monkeypatch):
+    """Defect class: coordinator_watch misses a live 400K crossing or sends duplicate notifications (#2952)."""
     from lu_machinery.fleet_comms.authority import AuthorityService
     from lu_machinery.fleet_comms.coordinator_watch import (
         PrTelemetrySnapshot,
@@ -3656,7 +3668,7 @@ def test_coordinator_watch_proactively_publishes_and_notifies_200k_crossing_once
     plane_root = tmp_path / "plane-cw"
     plane_root.mkdir()
     turn_id, turn_nonce = "turn-watch-2952", "8" * 32
-    stdout = _write_harness_session(task_store, home_dir, turn_id, "agy", "gemini-4-neon-high", 205_000)
+    stdout = _write_harness_session(task_store, home_dir, turn_id, "agy", "gemini-4-neon-high", 405_000)
     _write(_orchestrator_record(
         turn_id, run_nonce=turn_nonce, agent="agy", model="gemini-4-neon-high",
         session_handoff_agent="gemini-infra",
@@ -3708,10 +3720,10 @@ def test_coordinator_watch_proactively_publishes_and_notifies_200k_crossing_once
     assert slot_body["action"] == "handoff" and slot_body["urgent"] is True
 
 
-def test_cli_child_dispatch_still_refused_at_200k_when_existing_child_is_spawning(
+def test_cli_child_dispatch_still_refused_at_profile_boundary_when_existing_child_is_spawning(
     task_store, tmp_path, monkeypatch, capsys
 ):
-    """Defect class (F2): a spawning child lets a 205K coordinator bypass the CLI child-dispatch gate (#2952)."""
+    """Defect class (F2): a spawning child lets a 405K coordinator bypass the CLI child-dispatch gate (#2952)."""
     from lu_machinery.dispatcher import agy_sandbox, checks, cli, headroom, providers
     from lu_machinery.orchestration import coordinator_handoff
 
@@ -3719,7 +3731,7 @@ def test_cli_child_dispatch_still_refused_at_200k_when_existing_child_is_spawnin
     home_dir.mkdir()
     monkeypatch.setenv("HOME", str(home_dir))
     parent_id, parent_nonce = "turn-spawning-gate", "e" * 32
-    stdout = _write_harness_session(task_store, home_dir, parent_id, "claude", "claude-opus-5-5", 205_000)
+    stdout = _write_harness_session(task_store, home_dir, parent_id, "claude", "claude-opus-5-5", 405_000)
     _write(_orchestrator_record(
         parent_id, run_nonce=parent_nonce, agent="claude", model="claude-opus-5-5",
         session_handoff_agent="claude-infra",
