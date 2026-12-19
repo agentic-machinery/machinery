@@ -105,8 +105,8 @@ env:
   UV_LINUX_X86_64_SHA256: a7fbaff2b9a271d85c1bdb540941090fd1ce011797b4abeb48e4dcd39c2471d5
   # uv-managed CPython only, the build the host runs; never the runner's own.
   UV_PYTHON_PREFERENCE: only-managed
-  NODE_VERSION: "22.23.4"
-  NPM_VERSION: "10.9.9"
+  NODE_VERSION: "26.15.1"
+  NPM_VERSION: "11.21.3"
   RUFF_VERSION: "0.15.21"
   MYPY_VERSION: "2.4.0"
   ZIZMOR_VERSION: "1.31.1"
