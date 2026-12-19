@@ -12,8 +12,8 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-18 to green product main after learn-ukrainian/learn-ukrainian.github.io#14087 (C-12064 npm shim test alignment).
-commit 57889cf9f71bf38a4c3a735d8ef4a1f315c91908
+# Pinned 2026-12-18 by release cut v0.1.139 (verified product base for learn-ukrainian/learn-ukrainian.github.io#14089).
+commit 91c2237dcbeb44a8fb304edcd8924ae1a6ea69cb
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py

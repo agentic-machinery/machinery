@@ -9,6 +9,21 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.139"></a>
+## [0.1.139] - 2026-12-18
+
+### Added
+
+- Fill-peer-first default placement and bounded pool burst margin ([#2987](https://github.com/agentic-machinery/machinery/pull/2987))
+- Enforce REST budget and ETag reuse for snapshot_collector and backoff in stalled_work ([#2992](https://github.com/agentic-machinery/machinery/pull/2992))
+
+### Fixed
+
+- Unify top bar, fix news fallback/ingestion, and hide compact recall from human journal ([#2980](https://github.com/agentic-machinery/machinery/pull/2980))
+- Avoid OPSEC host-port match in shift delivery_idempotency_key (#2991) ([#2993](https://github.com/agentic-machinery/machinery/pull/2993))
+- Block unguarded npx fetches, isolate exec npm cache, and preserve --silent -- run (C-12064) ([#2994](https://github.com/agentic-machinery/machinery/pull/2994))
+- Separate slot wait from test timeout and fix advance resume (#2915, #2921, #2922) ([#2990](https://github.com/agentic-machinery/machinery/pull/2990))
+
 <a id="v0.1.138"></a>
 ## [0.1.138] - 2026-12-18
 
@@ -3216,7 +3231,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.138...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.139...HEAD
+[0.1.139]: https://github.com/agentic-machinery/machinery/compare/v0.1.138...v0.1.139
 [0.1.138]: https://github.com/agentic-machinery/machinery/compare/v0.1.137...v0.1.138
 [0.1.137]: https://github.com/agentic-machinery/machinery/compare/v0.1.136...v0.1.137
 [0.1.136]: https://github.com/agentic-machinery/machinery/compare/v0.1.135...v0.1.136
