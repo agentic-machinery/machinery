@@ -145,12 +145,33 @@ def validate_profile(profile: dict[str, Any], *, key: str | None = None) -> list
             errors.append(
                 "post_compact_base_warning_tokens must be positive and below the main context window"
             )
+    boundary: int | None = None
     if "coordinator_handoff_tokens" in profile:
         boundary = _integer(profile["coordinator_handoff_tokens"], "coordinator_handoff_tokens", errors)
         if boundary is not None and (boundary <= 0 or (window is not None and boundary >= window)):
             errors.append("coordinator_handoff_tokens must be positive and below the main context window")
         if "required_seat" in profile or profile["transport"] not in COORDINATOR_TRANSPORTS.values():
             errors.append("coordinator_handoff_tokens needs a coordinator transport and no required_seat")
+        if "coordinator_handoff_hard_tokens" not in profile:
+            errors.append("coordinator_handoff_hard_tokens is required with coordinator_handoff_tokens")
+    if "coordinator_handoff_grace_seconds" in profile:
+        grace = _integer(profile["coordinator_handoff_grace_seconds"], "coordinator_handoff_grace_seconds", errors)
+        if "coordinator_handoff_tokens" not in profile:
+            errors.append("coordinator_handoff_grace_seconds requires coordinator_handoff_tokens")
+        if grace is not None and grace <= 0:
+            errors.append("coordinator_handoff_grace_seconds must be positive")
+    if "coordinator_handoff_hard_tokens" in profile:
+        hard = _integer(profile["coordinator_handoff_hard_tokens"], "coordinator_handoff_hard_tokens", errors)
+        if "coordinator_handoff_tokens" not in profile:
+            errors.append("coordinator_handoff_hard_tokens requires coordinator_handoff_tokens")
+        if hard is not None and (
+            hard <= 0
+            or (boundary is not None and hard <= boundary)
+            or (window is not None and hard >= window)
+        ):
+            errors.append(
+                "coordinator_handoff_hard_tokens must exceed coordinator_handoff_tokens and stay below the main context window"
+            )
     if profile.get("rollover_mode", DEFAULT_ROLLOVER_MODE) not in ROLLOVER_MODES:
         errors.append(f"rollover_mode must be one of: {', '.join(ROLLOVER_MODES)}")
 

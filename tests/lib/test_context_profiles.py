@@ -407,16 +407,18 @@ def test_native_warning_captures_decisions_without_triggering_restart(hook_case)
     assert run_hook(hook_case, "context-rollover-guard.sh") == ""
 
 
-@pytest.mark.parametrize(("agent", "model", "profile_id"), [
-    ("codex", CURRENT_SOL, "native_codex"),
-    ("claude", "claude-opus-5-5", "native_claude"),
-    ("agy", "gemini-4-neon-high", "native_agy"),
+@pytest.mark.parametrize(("agent", "model", "profile_id", "expected_boundary"), [
+    ("codex", CURRENT_SOL, "native_codex", 200_000),
+    ("claude", "claude-opus-5-5", "native_claude", 400_000),
+    ("agy", "gemini-4-neon-high", "native_agy", 400_000),
 ])
-def test_each_coordinator_harness_binds_one_200k_boundary(agent, model, profile_id) -> None:
-    """Defect class: a coordinator harness runs without the agreed boundary, or with another one (#2952)."""
+def test_each_coordinator_harness_binds_its_configured_handoff_boundary(
+    agent, model, profile_id, expected_boundary
+) -> None:
+    """Defect class: a coordinator harness runs without its agreed per-profile boundary, or with another one (#2952)."""
     profile = resolve_coordinator_profile(agent, model)
     assert profile is not None
-    assert (profile["profile_id"], profile["coordinator_handoff_tokens"]) == (profile_id, 200_000)
+    assert (profile["profile_id"], profile["coordinator_handoff_tokens"]) == (profile_id, expected_boundary)
 
 
 def test_coordinator_boundary_leaves_cto_and_worker_profiles_alone() -> None:
@@ -442,6 +444,48 @@ def test_registry_rejects_an_unusable_coordinator_boundary(tmp_path: Path, profi
     profiles = load_registry(CONFIG_PATH)["profiles"]
     profiles[profile_id]["coordinator_handoff_tokens"] = value
     with pytest.raises(ContextProfileError, match="coordinator_handoff_tokens"):
+        load_registry(_write_registry(tmp_path, profiles))
+
+
+@pytest.mark.parametrize(("profile_id", "field", "value"), [
+    ("native_codex", "coordinator_handoff_grace_seconds", 0),
+    ("native_codex", "coordinator_handoff_grace_seconds", -10),
+    ("native_codex", "coordinator_handoff_grace_seconds", True),
+    ("native_codex", "coordinator_handoff_grace_seconds", "600"),
+    ("native_codex_cto", "coordinator_handoff_grace_seconds", 600),
+    ("fallback", "coordinator_handoff_grace_seconds", 600),
+    ("native_codex", "coordinator_handoff_hard_tokens", 200_000),
+    ("native_codex", "coordinator_handoff_hard_tokens", 199_999),
+    ("native_codex", "coordinator_handoff_hard_tokens", 272_000),
+    ("native_codex", "coordinator_handoff_hard_tokens", True),
+    ("native_codex", "coordinator_handoff_hard_tokens", "260000"),
+    ("native_claude", "coordinator_handoff_hard_tokens", 260_000),
+    ("native_claude", "coordinator_handoff_hard_tokens", 400_000),
+    ("native_claude", "coordinator_handoff_hard_tokens", 1_000_000),
+    ("native_agy", "coordinator_handoff_hard_tokens", 260_000),
+    ("native_agy", "coordinator_handoff_hard_tokens", 400_000),
+    ("native_agy", "coordinator_handoff_hard_tokens", 1_000_000),
+    ("native_codex_cto", "coordinator_handoff_hard_tokens", 260_000),
+    ("fallback", "coordinator_handoff_hard_tokens", 260_000),
+])
+def test_registry_rejects_invalid_coordinator_grace_or_hard_ceiling(
+    tmp_path: Path, profile_id: str, field: str, value: object
+) -> None:
+    """Defect class: malformed or out-of-bounds coordinator grace or hard ceiling loads silently (#2952)."""
+    profiles = load_registry(CONFIG_PATH)["profiles"]
+    profiles[profile_id][field] = value
+    with pytest.raises(ContextProfileError, match=field):
+        load_registry(_write_registry(tmp_path, profiles))
+
+
+@pytest.mark.parametrize("profile_id", ["native_codex", "native_claude", "native_agy"])
+def test_registry_requires_hard_ceiling_for_every_coordinator_profile(
+    tmp_path: Path, profile_id: str
+) -> None:
+    """Defect class: a coordinator profile omits coordinator_handoff_hard_tokens and falls back to a hard-coded ceiling (#2952)."""
+    profiles = load_registry(CONFIG_PATH)["profiles"]
+    del profiles[profile_id]["coordinator_handoff_hard_tokens"]
+    with pytest.raises(ContextProfileError, match="coordinator_handoff_hard_tokens"):
         load_registry(_write_registry(tmp_path, profiles))
 
 
