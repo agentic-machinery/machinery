@@ -21,6 +21,7 @@ from lu_machinery.common.repo_root import machinery_root
 from lu_machinery.dispatcher import environment, git, ownership, worker
 from tests.dispatcher.worker_reap import Reaper, reap_root
 from tests.helpers import current_sol
+from tests.helpers.monitor import UNREACHABLE_MONITOR_URL, UNREACHABLE_TOOL_TIMING_URL
 
 CURRENT_SOL = current_sol()
 
@@ -29,6 +30,34 @@ CURRENT_SOL = current_sol()
 
 
 DOCTOR_NOT_FETCHED = "Managed settings (remote): not fetched — requires an Enterprise or Team subscription"
+
+
+def write_non_spend_down_codex_a_config(base_dir: Path) -> Path:
+    """Write a private LU_CONFIG_DIR disabling codex:a spend_down when no Monitor runs (#3009)."""
+    pace_dir = base_dir / "pace-config"
+    pace_dir.mkdir(mode=0o700, exist_ok=True)
+    pace_dir.chmod(0o700)
+    pace_file = pace_dir / "pool_pace.yaml"
+    pace_file.write_text('subscription_pools:\n  "codex:a":\n    spend_down: false\n', encoding="utf-8")
+    pace_file.chmod(0o600)
+    return pace_dir.resolve()
+
+
+@pytest.fixture
+def hermetic_monitor(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Dispatcher tests running without a live Monitor also disable codex:a spend_down (#3009).
+
+    Extends ``tests/conftest.py::hermetic_monitor`` with a private, non-Git
+    ``LU_CONFIG_DIR`` setting ``codex:a`` ``spend_down: false``. Production
+    ``pool_pace.yaml`` sets ``codex:a`` ``spend_down: true`` so real dispatches
+    fail closed with ``CREDITS_UNREADABLE`` when Monitor is unreachable; tests
+    requesting ``hermetic_monitor`` intentionally run with no Monitor server.
+    """
+    monkeypatch.setenv("LU_MONITOR_LOOPBACK", UNREACHABLE_MONITOR_URL)
+    monkeypatch.setenv("TOOL_TIMING_API_URL", UNREACHABLE_TOOL_TIMING_URL)
+    monkeypatch.setenv("DELEGATE_MONITOR_API", UNREACHABLE_MONITOR_URL)
+    pace_dir = write_non_spend_down_codex_a_config(tmp_path_factory.mktemp("hermetic-pace-config"))
+    monkeypatch.setenv("LU_CONFIG_DIR", str(pace_dir))
 
 
 @pytest.fixture
@@ -196,6 +225,14 @@ def sandbox(tmp_path, hermetic_monitor, configured_roots, sources_product_root, 
     (repo / "lu_machinery/__init__.py").write_text(
         f"__path__.append({str(SOURCE / 'lu_machinery')!r})\n"
     )
+    # Overlay api.subscriptions so PACE_CONFIG_PATH resolves into the sandbox's config/
+    # (matching machinery_path("config") inside sandbox subprocesses for both packaged
+    # defaults and LU_CONFIG_DIR overrides, #3009).
+    (repo / "lu_machinery/api").mkdir()
+    (repo / "lu_machinery/api/__init__.py").write_text(
+        f"__path__.append({str(SOURCE / 'lu_machinery/api')!r})\n"
+    )
+    shutil.copy2(SOURCE / "lu_machinery/api/subscriptions.py", repo / "lu_machinery/api/subscriptions.py")
     shutil.copytree(SOURCE / "agents_extensions", repo / "agents_extensions", ignore=shutil.ignore_patterns("__pycache__"))
     config = repo / "lu_machinery/config"
     (config / "fleet_repos.yaml").write_text(
@@ -220,6 +257,16 @@ def sandbox(tmp_path, hermetic_monitor, configured_roots, sources_product_root, 
     sol["aliases"] = [*(sol.get("aliases") or []), *STUB_MODELS]
     (config / "model_catalog.yaml").write_text(yaml.safe_dump(catalog_copy, sort_keys=False))
     shutil.copy(SOURCE / "lu_machinery/config/credit_lanes.yaml", config / "credit_lanes.yaml")
+    # Sandbox runs against hermetic_monitor (unreachable Monitor, no routing-budget snapshot).
+    # Disable codex:a spend_down in the sandbox copy of pool_pace.yaml so non-spend-down
+    # dispatcher/delivery/worktree tests are not refused with CREDITS_UNREADABLE (#3009);
+    # production pool_pace.yaml and fail-closed dispatch_admission stay untouched.
+    pace_copy = yaml.safe_load((config / "pool_pace.yaml").read_text(encoding="utf-8"))
+    if isinstance(pace_copy, dict) and isinstance(pace_copy.get("subscription_pools"), dict):
+        codex_a = pace_copy["subscription_pools"].get("codex:a")
+        if isinstance(codex_a, dict):
+            codex_a["spend_down"] = False
+    (config / "pool_pace.yaml").write_text(yaml.safe_dump(pace_copy, sort_keys=False), encoding="utf-8")
     # This checkout is the product checkout of the copied machinery (product_root, C-4746): it
     # carries the product marker, and the product files the dispatcher reads come from it, with
     # the review hooks module the hooks file names.

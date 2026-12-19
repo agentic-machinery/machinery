@@ -769,9 +769,11 @@ def plan_closed(record: Mapping[str, Any]) -> bool:
     """This pool's bound drain plan closes it (``conserve``): no automatic work goes to it (#2216).
 
     Closure is a plan setting carried on the record's pool verdict (``pool_pace.conserve``,
-    :func:`lu_machinery.api.subscriptions.pool_status`); it holds whatever the allowance left.
+    :func:`lu_machinery.api.subscriptions.pool_status`); it holds whatever the allowance left,
+    unless the pool is configured with ``spend_down: true`` (#3009).
     """
-    return _sub_mapping(record, "pool_pace").get("conserve") is True
+    pace = _sub_mapping(record, "pool_pace")
+    return pace.get("conserve") is True and pace.get("spend_down") is not True
 
 
 def pool_pace_status(record: Mapping[str, Any], status: str | None, *, snapshot_stale: bool = False) -> str | None:
@@ -1726,6 +1728,68 @@ def codex_credit_relief(
     )
     if relief is not None and relief["state"] == CREDIT_BALANCE_PRESENT and relief["model_allowed"]:
         return relief
+    return None
+
+
+def spend_down_admission_defer(
+    meter: str,
+    record: Mapping[str, Any],
+    pool: Mapping[str, Any],
+    diagnostics: Mapping[str, Any] | None,
+    *,
+    model: str | None = None,
+    now: datetime | None = None,
+    usage_dir: Path | None = None,
+) -> str | None:
+    """Fail-closed admission gate for a ``spend_down: true`` pool (#3009).
+
+    Admits (returns ``None``) only when snapshot and probe are fresh, a positive finite
+    credit balance with a fresh explicit-UTC ``fetched_at`` is readable, runtime usage
+    records are readable with zero recent ``rate_limited`` outcomes, and (when the plan
+    window is exhausted) the requested model satisfies any configured credit allowlist.
+    Returns ``"rate_limited"``, ``"exhausted"``, or ``"credits_unreadable"`` otherwise.
+    """
+    current = (now or datetime.now(UTC)).astimezone(UTC)
+    try:
+        policy = load_policy()
+    except ValueError:
+        return "credits_unreadable"
+    max_age_s = policy.credit_max_age_s
+    if isinstance(diagnostics, Mapping) and diagnostics.get("stale") is True:
+        return "credits_unreadable"
+    if pool.get("stale") is True:
+        return "credits_unreadable"
+    if probe_freshness(record, max_age_s)[0] != FRESH:
+        return "credits_unreadable"
+
+    record_dict = dict(record)
+    native = _sub_mapping(record, "codexbar")
+    has_record_balance = "credit_balance" in record or "credit_balance" in native
+    raw_balance = _number(_field(record_dict, "credit_balance"))
+    pool_balance = _number(pool.get("credit_balance"))
+    if has_record_balance:
+        if raw_balance is None or raw_balance < 0:
+            return "credits_unreadable"
+        balance = min(raw_balance, pool_balance) if pool_balance is not None and pool_balance <= 0 else raw_balance
+    else:
+        if pool_balance is None or pool_balance < 0:
+            return "credits_unreadable"
+        balance = pool_balance
+
+    if _fresh_at(_field(record_dict, "fetched_at"), current, max_age_s) is None:
+        return "credits_unreadable"
+    if balance <= 0:
+        return "exhausted"
+
+    lane = {"codex:a": "codex", "codex:b": "codex:b"}.get(meter, meter)
+    count, _last, unreadable = _rate_limit_evidence(lane, record_dict, policy, current, usage_dir)
+    if unreadable is not None or count is None:
+        return "credits_unreadable"
+    if count > 0:
+        return "rate_limited"
+
+    if plan_window_exhausted(lane, record, policy) and not model_allowed(policy, lane, model):
+        return "exhausted"
     return None
 
 

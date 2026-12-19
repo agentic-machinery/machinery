@@ -211,8 +211,10 @@ def _validate_pool_pace(data: Any, file_path: Path) -> None:
             file_path,
             prefix,
             required=frozenset({"route", "reset_model", "window_hours"}),
-            allowed=frozenset({"route", "reset_model", "window_hours", "deplete_within_hours", "owner_reserve_pct"}),
+            allowed=frozenset({"route", "reset_model", "window_hours", "deplete_within_hours", "owner_reserve_pct", "spend_down"}),
         )
+        if "spend_down" in row:
+            _require_bool(row["spend_down"], file_path, f"{prefix}.spend_down")
         route = _require_dict(row["route"], file_path, f"{prefix}.route")
         _check_keys(
             route,

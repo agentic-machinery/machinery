@@ -1175,3 +1175,177 @@ assert.doesNotMatch(staleOut, /pace-5h-fill/);
         timeout=15,
     )
     assert res.returncode == 0, res.stderr
+
+
+def test_pace_endpoint_exposes_codex_a_credits_left_and_unknown_when_unreadable_or_stale(tmp_path, monkeypatch):
+    """Defect class (#3009): /api/state/pace/v1 and /api/monitor/brief/v1 omit Codex a credits_left,
+    guess or fabricate a balance when unreadable/missing, or leak stale balances across snapshot aging."""
+    now = datetime.now(UTC).replace(microsecond=0)
+    cache_file = _write_multi_account_fixture(tmp_path, monkeypatch, now=now)
+    ctx = fixture_context(tmp_path)
+    app = api_main.create_app(ctx)
+    local = _local_client(app)
+
+    def _set_codex_a_credits(credits_block: Any, *, read_at: str | None = None) -> None:
+        payload = json.loads(cache_file.read_text(encoding="utf-8"))
+        if read_at is not None:
+            payload["pools"]["Codex a"]["read_at"] = read_at
+        if credits_block is None:
+            payload["pools"]["Codex a"]["usage"].pop("credits", None)
+        else:
+            payload["pools"]["Codex a"]["usage"]["credits"] = credits_block
+        cache_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    # 1. Readable fresh balance -> exposed on both /api/state/pace/v1 and /api/monitor/brief/v1.
+    _set_codex_a_credits({"remaining": 1250.5, "balanceReadSucceeded": True})
+    pace_resp = local.get("/api/state/pace/v1")
+    brief_resp = local.get("/api/monitor/brief/v1")
+    assert pace_resp.status_code == 200 and brief_resp.status_code == 200
+    for payload in (pace_resp.json(), brief_resp.json()["pace"]):
+        by_pool = {a["pool"]: a for a in payload["accounts"]}
+        assert by_pool["codex:a"]["spend_down"] is True
+        assert by_pool["codex:a"]["credits_left"] == {
+            "status": "ok", "balance": 1250.5, "unit": "credits", "reason": None,
+        }
+        assert by_pool["codex:b"]["spend_down"] is False
+        assert by_pool["codex:b"]["credits_left"]["status"] == "none"
+        assert by_pool["agy:gemini"]["credits_left"]["status"] == "none"
+
+    # 2. Zero balance is readable (0.0), distinct from unknown.
+    _set_codex_a_credits({"remaining": 0.0, "balanceReadSucceeded": True})
+    zero_by_pool = {a["pool"]: a for a in local.get("/api/state/pace/v1").json()["accounts"]}
+    assert zero_by_pool["codex:a"]["credits_left"] == {
+        "status": "ok", "balance": 0.0, "unit": "credits", "reason": None,
+    }
+
+    # 3. Unreadable (balanceReadSucceeded=False), missing credits block, or stale reading -> unknown (never guessed).
+    for credits_block, read_override in (
+        ({"remaining": 1250.5, "balanceReadSucceeded": False}, None),
+        (None, None),
+        ({"remaining": 1250.5, "balanceReadSucceeded": True}, _iso(now - timedelta(minutes=25))),
+    ):
+        _set_codex_a_credits(credits_block, read_at=read_override)
+        by_pool = {a["pool"]: a for a in local.get("/api/state/pace/v1").json()["accounts"]}
+        cl = by_pool["codex:a"]["credits_left"]
+        assert cl["status"] == "unknown", (credits_block, read_override, cl)
+        assert cl["balance"] is None
+        assert cl["unit"] == "credits"
+
+    # 4. Snapshot-store dynamic aging withdraws credits_left.balance to None and status to unknown.
+    _set_codex_a_credits({"remaining": 1250.5, "balanceReadSucceeded": True}, read_at=_iso(now - timedelta(seconds=30)))
+    fresh_sample = state_router.build_pace_snapshot(now=now)
+    assert {a["pool"]: a for a in fresh_sample["accounts"]}["codex:a"]["credits_left"]["balance"] == 1250.5
+    writer = snapshot_store.SnapshotStoreWriter(snapshot_store.snapshot_db_path(ctx))
+    now_ts = time.time()
+    writer.write_snapshot(
+        key="state:pace:v1",
+        status_code=200,
+        content_type="application/json",
+        body=json.dumps(fresh_sample, separators=(",", ":")).encode("utf-8"),
+        collected_at=now_ts - 1200.0,
+        observed_at=now_ts - 1260.0,
+        stale_after_s=900.0,
+        unavailable=False,
+        headers={},
+    )
+    writer.close()
+    monkeypatch.setenv(snapshot_store.SNAPSHOT_MODE_ENV, "snapshot")
+    monkeypatch.setenv(snapshot_store.SNAPSHOT_COLLECTOR_ENV, "external")
+    aged_app = api_main.create_app(ctx)
+    aged_resp = _local_client(aged_app).get("/api/state/pace/v1")
+    assert aged_resp.status_code == 200
+    aged_a = {a["pool"]: a for a in aged_resp.json()["accounts"]}["codex:a"]
+    assert aged_a["credits_left"] == {
+        "status": "unknown", "balance": None, "unit": "credits", "reason": "stale_reading",
+    }
+
+
+def test_daily_brief_pace_bars_render_codex_a_credits_left_and_unknown_never_guessed():
+    """Defect class (#3009): daily brief pace UI omits Codex a 'credits left', guesses a balance
+    when unreadable/missing, or fails to withhold credits left when the section ages stale."""
+    js_path = machinery_path("api/dashboards/machinery.js")
+    index_path = machinery_path("api/dashboards/index.html")
+    node_code = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const Machinery = require(process.argv[1]);
+const html = fs.readFileSync(process.argv[2], "utf8");
+const marker = '<script src="/machinery.js"></script>';
+const after = html.slice(html.indexOf(marker) + marker.length);
+const inline = after.slice(after.indexOf("<script>") + "<script>".length, after.indexOf("</script>"));
+const body = inline.slice(0, inline.indexOf("\nconst FOLD_PANELS = {"));
+const api = new Function(
+  "Machinery",
+  body + "\nreturn {renderBriefPace, formatPaceCreditsLeft, renderPaceCreditsLeft};"
+)(Machinery);
+
+const nowMs = Date.parse("2026-12-19T07:20:00Z");
+function mkSection(creditsLeft) {
+  return {
+    schema_version: "state-pace.v1",
+    source: "subscriptions,account_logins",
+    observed_at: "2026-12-19T07:19:00Z",
+    age_s: 60,
+    bound_s: 900,
+    state: "fresh",
+    reason: null,
+    active_count: 2,
+    accounts: [
+      {
+        pool: "codex:a", account: "Codex a", provider: "codex", status: "runs_dry", exhausted: false,
+        spend_down: true,
+        used_pct: 70.0, target_used_pct: 50.0, burn_pp_per_h: 0.83, affordable_pp_per_h: 0.36,
+        headroom_pp_per_h: -0.47, headroom_workers: -2, in_flight: 3,
+        projected_at_reset_pct: 100.0, projected_unused_pct: 0.0,
+        runs_out_at: "2026-12-20T19:20:00Z", runs_out_before_reset_s: 48 * 3600,
+        resets_at: "2026-12-22T19:20:00Z", resets_in_s: 302400,
+        five_hour: {status: "unknown", used_pct: null, resets_at: null, reset_passed: false},
+        credits_left: creditsLeft,
+        sign_in: {status: "signed_in", logged_in: true, expires_at: null, problem: false, reason: null},
+        reading: {status: "fresh", read_at: "2026-12-19T07:19:00Z", age_s: 60, reason: null},
+      },
+      {
+        pool: "codex:b", account: "Codex b", provider: "codex", status: "on_pace", exhausted: false,
+        spend_down: false,
+        used_pct: 50.0, target_used_pct: 50.0, burn_pp_per_h: 0.60, affordable_pp_per_h: 0.60,
+        headroom_pp_per_h: 0.0, headroom_workers: 0, in_flight: 1,
+        projected_at_reset_pct: 100.0, projected_unused_pct: 0.0,
+        runs_out_at: null, runs_out_before_reset_s: null,
+        resets_at: "2026-12-22T19:20:00Z", resets_in_s: 302400,
+        five_hour: {status: "none", used_pct: null, resets_at: null, reset_passed: false},
+        credits_left: {status: "none", balance: null, unit: null, reason: null},
+        sign_in: {status: "signed_in", logged_in: true, expires_at: null, problem: false, reason: null},
+        reading: {status: "fresh", read_at: "2026-12-19T07:19:00Z", age_s: 60, reason: null},
+      },
+    ],
+  };
+}
+
+// Readable balance renders formatted "<balance> credits left" and appears in aria-label.
+const okHtml = api.renderBriefPace(mkSection({status: "ok", balance: 1250.5, unit: "credits", reason: null}), {receivedAt: nowMs}, nowMs);
+assert.match(okHtml, /pace-credits is-ok">1,250\.5 credits left<\/span>/);
+assert.match(okHtml, /aria-label="[^"]*1,250\.5 credits left/);
+// Only Codex a (not Codex b with status=none) renders a pace-credits pill.
+assert.equal((okHtml.match(/class="pace-credits /g) || []).length, 1);
+
+// Zero balance renders "0 credits left" with is-empty class.
+const zeroHtml = api.renderBriefPace(mkSection({status: "ok", balance: 0, unit: "credits", reason: null}), {receivedAt: nowMs}, nowMs);
+assert.match(zeroHtml, /pace-credits is-empty">0 credits left<\/span>/);
+
+// Unreadable / missing balance renders "credits left: unknown", never a guessed number.
+const unkHtml = api.renderBriefPace(mkSection({status: "unknown", balance: null, unit: "credits", reason: "balance_not_read"}), {receivedAt: nowMs}, nowMs);
+assert.match(unkHtml, /pace-credits is-unknown">credits left: unknown<\/span>/);
+assert.doesNotMatch(unkHtml, /\b0 credits left/);
+
+// Client-side stale aging withholds the numeric credit balance and renders "credits left: unknown".
+const staleHtml = api.renderBriefPace(mkSection({status: "ok", balance: 1250.5, unit: "credits", reason: null}), {receivedAt: nowMs}, nowMs + 1000 * 1000);
+assert.match(staleHtml, /pace-credits is-unknown">credits left: unknown<\/span>/);
+assert.doesNotMatch(staleHtml, /1,250\.5 credits left/);
+"""
+    res = subprocess.run(
+        ["node", "-e", node_code, str(js_path), str(index_path)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stderr

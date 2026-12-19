@@ -1745,6 +1745,33 @@ body[data-monitor-home] .owner-waits-home .owner-waits-lead h3 { font-size: clam
   padding: 0;
   font-weight: 500;
 }
+.pace-credits {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 7px;
+  border-radius: 4px;
+  border: 1px solid currentColor;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.pace-credits.is-ok {
+  color: var(--pace-on-pace);
+  background: var(--pace-on-pace-fill);
+}
+.pace-credits.is-empty {
+  color: var(--pace-runs-dry);
+  background: var(--pace-runs-dry-fill);
+}
+.pace-credits.is-unknown {
+  color: var(--muted);
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font-weight: 500;
+}
 .pace-rates {
   color: var(--muted);
   white-space: nowrap;

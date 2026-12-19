@@ -1145,7 +1145,13 @@ def _pool_view(
 
 
 def _extra_workers(row: Mapping[str, Any]) -> int | None:
-    """Workers a behind-pace pool can still take at the current per-worker burn (see :func:`_pool_view`)."""
+    """Workers a behind-pace pool can still take at the current per-worker burn (see :func:`_pool_view`).
+
+    Pools configured with ``spend_down: true`` draw down bought credits with no weekly plan pp/h
+    pace cap: they return ``None`` (uncapped by plan pace) unless exhausted (``near_cap`` -> 0).
+    """
+    if row.get("spend_down") is True:
+        return 0 if row.get("status") == "near_cap" else None
     deficit = panel_values.number(row.get("pace_deficit_pct_per_hour"))
     burn = panel_values.number(row.get("burn_pct_per_hour"))
     in_flight = row.get("in_flight")
@@ -3113,6 +3119,7 @@ def _withdrawn_pools(pools: Mapping[str, Any]) -> dict[str, Any]:
     return {
         pool: {**panel_values.mapping(row), "status": "unknown", "stale": True, "target_verdict": "unknown",
                "spend_allowed": False, "used_pct": None, "required_burn_pct_per_hour": None,
+               "credit_balance": None, "extra_workers": None,
                "unspent_headroom": subscriptions._headroom("unknown", "stale"),
                "projected_left_at_target_pct": None, "burn_pct_per_hour": None}
         for pool, row in pools.items()
@@ -3403,6 +3410,7 @@ _ROUTING_FLAGS = frozenset({
     "uncovered", "available", "exhausted", "verified", "blocked", "observed", "forbidden",
     "allowlist_applies", "raw_deficit", "model_allowed", "snapshot_stale", "window_exhausted", "credit_relief",
     "model_permission", "pace_visible", "is_free_tier", "local_only", "is_available", "conserve", "spend_allowed",
+    "spend_down",
 })
 _ROUTING_TIMES = frozenset({
     "generated_at", "window_start", "starts_on", "resets_at", "weekly_resets_at", "fetched_at",
@@ -3468,6 +3476,7 @@ _ROUTING_ENUMS = {
     "target_model": set(subscriptions.RESET_MODELS),
     "window_start_source": set(subscriptions.WINDOW_START_SOURCES),
     "target_source": set(subscriptions.TARGET_SOURCES),
+    "headroom_source": {"plan", "credits"},
 }
 # Account labels a pool's dispatch route may name: Claude subscriptions and the Codex routes.
 _ROUTE_ACCOUNTS = frozenset({"a", "b", "sub", "b-sub", "api", "b-api", "kk", "szb"})
@@ -4208,6 +4217,31 @@ def _pace_five_hour(
     }
 
 
+def _pace_credits_left(
+    credits: Mapping[str, Any],
+    *,
+    show_credits: bool,
+    fresh: bool,
+    is_stale: bool,
+    reading_reason: str | None,
+) -> dict[str, Any]:
+    """Project remaining plan credits for the weekly pace view; never guesses or fabricates."""
+    credits_status = credits.get("status")
+    if not show_credits and credits_status != "ok":
+        return {"status": "none", "balance": None, "unit": None, "reason": None}
+    raw_unit = credits.get("unit")
+    unit = raw_unit if isinstance(raw_unit, str) and raw_unit else "credits"
+    if is_stale:
+        return {"status": "unknown", "balance": None, "unit": unit, "reason": "stale_reading"}
+    if fresh and credits_status == "ok":
+        balance = panel_values.number(credits.get("balance"))
+        if balance is not None and balance >= 0.0:
+            return {"status": "ok", "balance": round(balance, 1), "unit": unit, "reason": None}
+        return {"status": "unknown", "balance": None, "unit": unit, "reason": "balance_not_read"}
+    reason = str(credits.get("reason") or reading_reason or "balance_not_read")
+    return {"status": "unknown", "balance": None, "unit": unit, "reason": reason}
+
+
 def compute_account_pace(
     account: str,
     pool: str,
@@ -4222,6 +4256,7 @@ def compute_account_pace(
     in_flight: int | None = None,
     recent_burn_pp_per_h: float | None = None,
     recent_avg_workers: float | None = None,
+    has_credit_pool: bool = False,
 ) -> dict[str, Any]:
     """Project one active subscription account's weekly pace using routing-budget arithmetic."""
     reading_raw = panel_values.mapping(row.get("reading"))
@@ -4264,6 +4299,14 @@ def compute_account_pace(
     weekly = panel_values.mapping(row.get("weekly"))
     pace = panel_values.mapping(row.get("pace"))
     verdict = panel_values.mapping(pool_state)
+    spend_down = verdict.get("spend_down") is True
+    credits_left = _pace_credits_left(
+        panel_values.mapping(row.get("credits")),
+        show_credits=has_credit_pool or spend_down or pool == "codex:a",
+        fresh=effective_status == "fresh",
+        is_stale=is_stale,
+        reading_reason=reading_reason,
+    )
 
     used_pct: float | None = None
     target_used_pct: float | None = None
@@ -4445,6 +4488,7 @@ def compute_account_pace(
         "status": status,
         "status_reason": status_reason,
         "exhausted": exhausted,
+        "spend_down": spend_down,
         "used_pct": used_pct,
         "target_used_pct": target_used_pct,
         "burn_pp_per_h": burn_pp_per_h,
@@ -4462,6 +4506,7 @@ def compute_account_pace(
         "resets_in_s": resets_in_s,
         "target_at": target_at,
         "five_hour": five_hour,
+        "credits_left": credits_left,
         "sign_in": sign_in,
         "reading": reading,
     }
@@ -4515,6 +4560,14 @@ def build_pace_snapshot(
     burn_pools = panel_values.mapping(panel_values.mapping(burn_snapshot).get("pools"))
 
     active_pools = subscriptions.active_pool_ids()
+    plan_credit_accounts = {
+        str(model["account"])
+        for model in panel_values.mapping(panel_values.mapping(pace_cfg).get("credit_pools")).values()
+        if isinstance(model, Mapping)
+        and model.get("enabled") is True
+        and model.get("reading") == "plan_credits"
+        and isinstance(model.get("account"), str)
+    }
     accounts: list[dict[str, Any]] = []
     for provider_entry in subs_snap.get("providers") or []:
         if not isinstance(provider_entry, Mapping):
@@ -4547,6 +4600,7 @@ def build_pace_snapshot(
                     in_flight=None if pool_flight is None else pool_flight.get(pool_id, 0),
                     recent_burn_pp_per_h=recent_burn,
                     recent_avg_workers=recent_workers,
+                    has_credit_pool=account_name in plan_credit_accounts,
                 )
             )
 

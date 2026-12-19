@@ -597,6 +597,7 @@ class MeterDefer(StrEnum):
     RATE_LIMITED = "rate_limited"
     NEAR_CAP = "near_cap"
     EXHAUSTED = "exhausted"
+    CREDITS_UNREADABLE = "credits_unreadable"
     CTO_RESERVE = "cto_reserve"
     CONSERVE = "conserve"
 
@@ -3034,6 +3035,42 @@ def _pool_verdict(meter: str, budget: Mapping[str, Any]) -> Mapping[str, Any]:
     return _mapping(_mapping(budget.get("pools")).get(meter_pool(meter)))
 
 
+def _packaged_pace_config() -> Mapping[str, Any] | None:
+    import yaml
+
+    from lu_machinery.api import subscriptions
+
+    try:
+        raw = yaml.safe_load(subscriptions.PACE_CONFIG_PATH.read_text(encoding="utf-8"))
+        return subscriptions.parse_pace_config(raw)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, subscriptions.PaceConfigError):
+        return None
+
+
+def _configured_spend_down(meter: str) -> bool:
+    """Whether ``meter``'s pool has ``spend_down: true`` in the validated local pace config (#3009).
+
+    Reads :func:`subscriptions.read_pace_config` so an unavailable, malformed, or partial
+    routing-budget snapshot still fails closed for ``spend_down`` pools. If a runtime override
+    is unreadable or invalid, falls back to the packaged pace file so configured ``spend_down``
+    pools stay fail-closed without affecting non-``spend_down`` pools.
+    """
+    from lu_machinery.api import subscriptions
+
+    pool_id = meter_pool(meter)
+    try:
+        config: Mapping[str, Any] | None = subscriptions.read_pace_config()
+    except subscriptions.PaceConfigError:
+        config = _packaged_pace_config()
+    if not isinstance(config, Mapping):
+        return False
+    models = config.get("subscription_pools")
+    if not isinstance(models, Mapping):
+        return False
+    model = models.get(pool_id)
+    return isinstance(model, Mapping) and model.get("spend_down") is True
+
+
 def _meter_record(state: Mapping[str, Any]) -> str | None:
     return subscription_meter(
         state.get("agent"), model=state.get("model"),
@@ -3363,9 +3400,11 @@ def _meter_reading(
     from lu_machinery.fleet import credit_lane
 
     if budget is None:
-        return f"unavailable:{_safe_reason_token(budget_error, 'no_budget')}", None
+        defer = MeterDefer.CREDITS_UNREADABLE if _configured_spend_down(meter) else None
+        return f"unavailable:{_safe_reason_token(budget_error, 'no_budget')}", defer
     if not isinstance(budget, Mapping):
-        return "unavailable:invalid_budget", None
+        defer = MeterDefer.CREDITS_UNREADABLE if _configured_spend_down(meter) else None
+        return "unavailable:invalid_budget", defer
     max_age = credit_lane.probe_max_age_s()
     raw_generated_at = budget.get("generated_at")
     snapshot_age = _age_s(raw_generated_at, now)
@@ -3378,16 +3417,23 @@ def _meter_reading(
         # A recent Cursor rate limit still applies to the shared meter when Grok supplies its allowance.
         cursor = _mapping(_mapping(budget.get("agents")).get("cursor"))
         runtime_routes = (*routes, cursor)
+    pool = _pool_verdict(meter, budget)
+    pool_missing = not pool
+    raw_spend_down = pool.get("spend_down")
+    spend_down = raw_spend_down if isinstance(raw_spend_down, bool) else _configured_spend_down(meter)
     runtime_defer = (
         MeterDefer.RATE_LIMITED if any(_meter_rate_limited(route, meter, now) for route in runtime_routes) else None
     )
     if record.get("_malformed"):
-        return "unavailable:invalid_budget", runtime_defer
+        return "unavailable:invalid_budget", runtime_defer or (MeterDefer.CREDITS_UNREADABLE if spend_down else None)
+
+    def _non_fresh(telemetry_code: str) -> tuple[str, MeterDefer | None]:
+        return telemetry_code, runtime_defer or (MeterDefer.CREDITS_UNREADABLE if spend_down else None)
 
     if meter.startswith("claude:"):
         row = routes[0]
         if not row:
-            return "unavailable:meter_missing", runtime_defer
+            return _non_fresh("unavailable:meter_missing")
         row_reason = _safe_reason_token(row.get("reason"), "")
         telemetry = _probe_telemetry(
             record,
@@ -3402,53 +3448,65 @@ def _meter_reading(
             elif updated_age >= max_age:
                 telemetry = "stale:probe_age_exceeded"
         if telemetry != "fresh":
-            return telemetry, runtime_defer
+            return _non_fresh(telemetry)
         remaining = _usable_remaining_pct(record)
         if remaining is None:
-            return "unavailable:allowance_missing", runtime_defer
+            return _non_fresh("unavailable:allowance_missing")
     else:
         if raw_generated_at is None or raw_generated_at == "":
-            return "unavailable:snapshot_timestamp_missing", runtime_defer
+            return _non_fresh("unavailable:snapshot_timestamp_missing")
         if snapshot_age is None or not math.isfinite(snapshot_age) or snapshot_age < 0:
-            return "unavailable:snapshot_timestamp_invalid", runtime_defer
+            return _non_fresh("unavailable:snapshot_timestamp_invalid")
         if snapshot_age >= max_age:
-            return "stale:snapshot_expired", runtime_defer
+            return _non_fresh("stale:snapshot_expired")
         remaining_max_age = max_age - snapshot_age
         if meter == "grok+cursor" and len(routes) == 2:
             grok, cursor = routes
             if not grok and not cursor:
-                return "unavailable:meter_missing", runtime_defer
+                return _non_fresh("unavailable:meter_missing")
             if not record:
-                return "unavailable:binding_unverified", runtime_defer
+                return _non_fresh("unavailable:binding_unverified")
             comp_states = [_probe_telemetry(component, remaining_max_age) for component in (grok, cursor)]
             for comp_telemetry in comp_states:
                 if comp_telemetry.startswith("stale:"):
-                    return comp_telemetry, runtime_defer
+                    return _non_fresh(comp_telemetry)
             for comp_telemetry in comp_states:
                 if comp_telemetry != "fresh":
-                    return comp_telemetry, runtime_defer
+                    return _non_fresh(comp_telemetry)
             if any(_usable_remaining_pct(component) is None for component in (grok, cursor)):
-                return "unavailable:allowance_missing", runtime_defer
+                return _non_fresh("unavailable:allowance_missing")
         elif meter == "agy:claude_gpt":
             if not routes[0]:
-                return "unavailable:meter_missing", runtime_defer
+                return _non_fresh("unavailable:meter_missing")
         elif not record:
-            return "unavailable:meter_missing", runtime_defer
+            return _non_fresh("unavailable:meter_missing")
         telemetry = _probe_telemetry(record, remaining_max_age)
         if telemetry != "fresh":
-            return telemetry, runtime_defer
+            return _non_fresh(telemetry)
         remaining = _usable_remaining_pct(record)
         if remaining is None:
-            return "unavailable:allowance_missing", runtime_defer
+            return _non_fresh("unavailable:allowance_missing")
 
     if runtime_defer is not None:
         return "fresh", runtime_defer
+    if spend_down:
+        if pool_missing:
+            return "fresh", MeterDefer.CREDITS_UNREADABLE
+        sd_defer = credit_lane.spend_down_admission_defer(
+            meter, record, pool, _mapping(budget.get("diagnostics")), model=model, now=now,
+        )
+        if sd_defer == "rate_limited":
+            return "fresh", MeterDefer.RATE_LIMITED
+        if sd_defer == "exhausted":
+            return "fresh", MeterDefer.EXHAUSTED
+        if sd_defer is not None:
+            return "fresh", MeterDefer.CREDITS_UNREADABLE
+        return "fresh", None
     status = record.get("status")
     if status in ("exhausted", "pool_exhausted") or remaining == 0:
         if credit_lane.codex_credit_relief(meter, record, _mapping(budget.get("diagnostics")), model=model, now=now):
             return "fresh", None
         return "fresh", MeterDefer.EXHAUSTED
-    pool = _pool_verdict(meter, budget)
     if meter.startswith("claude:") and credit_lane.cto_reserve_held({**record, "pool_pace": pool}):
         # What is left of this Claude account is the CTO seat's until its reset. This meter's own
         # weekly reading decides, whichever of it and Monitor's pool sample is newer.
