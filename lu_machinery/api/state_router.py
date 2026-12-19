@@ -4115,22 +4115,23 @@ def compute_account_pace(
         effective_status = "fresh"
     else:
         effective_status = "unknown"
-    fresh = effective_status == "fresh"
+    is_fresh: bool = effective_status == "fresh"
     reading_reason = (
         None
-        if fresh
+        if is_fresh
         else str(reading_raw.get("reason") or ("stale_reading" if is_stale else "no_reading"))
     )
+    read_at_iso: str | None = subscriptions._iso(read_dt) if read_dt is not None else None
     reading = {
         "status": effective_status,
-        "read_at": subscriptions._iso(read_dt) if read_dt is not None else None,
+        "read_at": read_at_iso,
         "age_s": round(age_s, 1) if age_s is not None and age_s >= 0 else None,
         "reason": reading_reason,
     }
 
     five_hour = _pace_five_hour(
         panel_values.mapping(row.get("session")),
-        fresh=fresh,
+        fresh=is_fresh,
         is_stale=is_stale,
         reading_reason=reading_reason,
         now=now,
@@ -4155,89 +4156,91 @@ def compute_account_pace(
     status = "unknown"
     status_reason: str | None = reading_reason
 
-    used_exact = subscriptions._window_used_pct(weekly) if fresh and weekly.get("status") == "ok" else None
-    used_display = panel_values.number(weekly.get("used_pct")) if fresh and weekly.get("status") == "ok" else None
-    if fresh and weekly.get("status") == "ok" and used_exact is not None and used_display is not None:
-        used_pct = round(used_display, 1)
-        reset_dt = subscriptions._moment(weekly.get("resets_at"))
-        resets_at = subscriptions._iso(reset_dt) if reset_dt is not None else None
-        resets_in_s = int((reset_dt - now).total_seconds()) if reset_dt is not None else None
-        reset_passed = bool(weekly.get("reset_passed")) or (resets_in_s is not None and resets_in_s <= 0)
-        target_used_pct = panel_values.number(verdict.get("target_used_pct"))
-        burn_pp_per_h = panel_values.number(verdict.get("burn_pct_per_hour"))
-        affordable_pp_per_h = panel_values.number(verdict.get("required_burn_pct_per_hour"))
+    weekly_ok: bool = weekly.get("status") == "ok"
+    used_exact = subscriptions._window_used_pct(weekly) if (is_fresh and weekly_ok) else None
+    used_display = panel_values.number(weekly.get("used_pct")) if (is_fresh and weekly_ok) else None
+    if is_fresh:
+        if weekly_ok and used_exact is not None and used_display is not None:
+            used_pct = round(used_display, 1)
+            reset_dt = subscriptions._moment(weekly.get("resets_at"))
+            resets_at = subscriptions._iso(reset_dt) if reset_dt is not None else None
+            resets_in_s = int((reset_dt - now).total_seconds()) if reset_dt is not None else None
+            reset_passed = bool(weekly.get("reset_passed")) or (resets_in_s is not None and resets_in_s <= 0)
+            target_used_pct = panel_values.number(verdict.get("target_used_pct"))
+            burn_pp_per_h = panel_values.number(verdict.get("burn_pct_per_hour"))
+            affordable_pp_per_h = panel_values.number(verdict.get("required_burn_pct_per_hour"))
 
-        if reset_dt is None or reset_passed:
-            status = "unknown"
-            status_reason = "reset_passed" if reset_passed else "reset_unknown"
-        elif (
-            verdict.get("pace_reason") == "weekly_used_up"
-            or used_exact >= 100.0
-            or (used_exact >= subscriptions._EXHAUSTED_USED_PCT and pace.get("lasts_to_reset") is not True)
-        ):
-            exhausted = True
-            projected_at_reset_pct = 100.0
-            projected_unused_pct = 0.0
-            runs_out_at = panel_values.timestamp(verdict.get("runs_out_at")) or reading["read_at"]
-            runs_out_before_reset_s = max(0, resets_in_s or 0)
-            status = "runs_dry"
-            status_reason = "weekly_used_up"
-        elif burn_pp_per_h is None or burn_pp_per_h < 0 or read_dt is None or reset_dt <= read_dt:
-            status = "unknown"
-            status_reason = str(verdict.get("pace_reason") or pace.get("reason") or "burn_unknown")
-        else:
-            left = max(0.0, 100.0 - used_exact)
-            hours_to_reset = (reset_dt - read_dt).total_seconds() / 3600.0
-            raw_projected = used_exact + burn_pp_per_h * hours_to_reset
-            projected_at_reset_pct = round(min(100.0, max(used_exact, raw_projected)), 1)
-            projected_unused_pct = round(max(0.0, 100.0 - projected_at_reset_pct), 1)
-
-            runout_dt: datetime | None = None
-            if burn_pp_per_h > 0 and raw_projected > 100.0:
-                candidate = subscriptions._moment(verdict.get("runs_out_at") or pace.get("runs_out_at"))
-                if candidate is not None and candidate < reset_dt:
-                    runout_dt = candidate
-                else:
-                    runout_dt = subscriptions._after(read_dt, left * 3600.0 / burn_pp_per_h)
-            before_reset_s = (
-                round((reset_dt - runout_dt).total_seconds())
-                if runout_dt is not None and runout_dt < reset_dt
-                else None
-            )
-            is_runs_dry = verdict.get("pace_reason") in {"runs_out_before_reset", "runs_out_before_target"} or (
-                before_reset_s is not None
-                and before_reset_s > subscriptions._EARLY_RUNOUT_TOLERANCE_S
-                and raw_projected > 100.0 + subscriptions.ON_PACE_BAND_PCT
-            )
-            if is_runs_dry:
+            if reset_dt is None or reset_passed:
+                status = "unknown"
+                status_reason = "reset_passed" if reset_passed else "reset_unknown"
+            elif (
+                verdict.get("pace_reason") == "weekly_used_up"
+                or used_exact >= 100.0
+                or (used_exact >= subscriptions._EXHAUSTED_USED_PCT and pace.get("lasts_to_reset") is not True)
+            ):
+                exhausted = True
+                projected_at_reset_pct = 100.0
+                projected_unused_pct = 0.0
+                runs_out_at = panel_values.timestamp(verdict.get("runs_out_at")) or read_at_iso
+                runs_out_before_reset_s = max(0, resets_in_s or 0)
                 status = "runs_dry"
-                status_reason = "runs_out_before_reset"
-                runs_out_at = subscriptions._iso(runout_dt) if runout_dt is not None else None
-                runs_out_before_reset_s = before_reset_s
+                status_reason = "weekly_used_up"
+            elif burn_pp_per_h is None or burn_pp_per_h < 0 or read_dt is None or reset_dt <= read_dt:
+                status = "unknown"
+                status_reason = str(verdict.get("pace_reason") or pace.get("reason") or "burn_unknown")
             else:
-                material_pct = (
-                    float(thresholds["material_leftover_pct"])
-                    if thresholds and "material_leftover_pct" in thresholds
-                    else _DEFAULT_MATERIAL_LEFTOVER_PCT
+                left = max(0.0, 100.0 - used_exact)
+                hours_to_reset = (reset_dt - read_dt).total_seconds() / 3600.0
+                raw_projected = used_exact + burn_pp_per_h * hours_to_reset
+                projected_at_reset_pct = round(min(100.0, max(used_exact, raw_projected)), 1)
+                projected_unused_pct = round(max(0.0, 100.0 - projected_at_reset_pct), 1)
+
+                runout_dt: datetime | None = None
+                if burn_pp_per_h > 0 and raw_projected > 100.0:
+                    candidate = subscriptions._moment(verdict.get("runs_out_at") or pace.get("runs_out_at"))
+                    if candidate is not None and candidate < reset_dt:
+                        runout_dt = candidate
+                    else:
+                        runout_dt = subscriptions._after(read_dt, left * 3600.0 / burn_pp_per_h)
+                before_reset_s = (
+                    round((reset_dt - runout_dt).total_seconds())
+                    if runout_dt is not None and runout_dt < reset_dt
+                    else None
                 )
-                final_h = thresholds.get("final_day_hours") if thresholds else None
-                final_pct = thresholds.get("final_day_leftover_pct") if thresholds else None
-                is_leaves_unused = projected_unused_pct >= material_pct or (
-                    final_h is not None
-                    and final_pct is not None
-                    and resets_in_s is not None
-                    and resets_in_s <= final_h * 3600
-                    and projected_unused_pct >= final_pct
+                is_runs_dry = verdict.get("pace_reason") in {"runs_out_before_reset", "runs_out_before_target"} or (
+                    before_reset_s is not None
+                    and before_reset_s > subscriptions._EARLY_RUNOUT_TOLERANCE_S
+                    and raw_projected > 100.0 + subscriptions.ON_PACE_BAND_PCT
                 )
-                if is_leaves_unused:
-                    status = "leaves_unused"
-                    status_reason = "unspent_headroom"
+                if is_runs_dry:
+                    status = "runs_dry"
+                    status_reason = "runs_out_before_reset"
+                    runs_out_at = subscriptions._iso(runout_dt) if runout_dt is not None else None
+                    runs_out_before_reset_s = before_reset_s
                 else:
-                    status = "on_pace"
-                    status_reason = "on_pace"
-    elif fresh and weekly.get("status") != "ok":
-        status = "unknown"
-        status_reason = str(weekly.get("reason") or "no_weekly_window")
+                    material_pct = (
+                        float(thresholds["material_leftover_pct"])
+                        if thresholds and "material_leftover_pct" in thresholds
+                        else _DEFAULT_MATERIAL_LEFTOVER_PCT
+                    )
+                    final_h = thresholds.get("final_day_hours") if thresholds else None
+                    final_pct = thresholds.get("final_day_leftover_pct") if thresholds else None
+                    is_leaves_unused = projected_unused_pct >= material_pct or (
+                        final_h is not None
+                        and final_pct is not None
+                        and resets_in_s is not None
+                        and resets_in_s <= final_h * 3600
+                        and projected_unused_pct >= final_pct
+                    )
+                    if is_leaves_unused:
+                        status = "leaves_unused"
+                        status_reason = "unspent_headroom"
+                    else:
+                        status = "on_pace"
+                        status_reason = "on_pace"
+        elif not weekly_ok:
+            status = "unknown"
+            status_reason = str(weekly.get("reason") or "no_weekly_window")
 
     return {
         "pool": pool,
