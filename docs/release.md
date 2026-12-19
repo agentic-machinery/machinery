@@ -239,11 +239,15 @@ container image.
 
 Run one command on the host, outside a dispatched worker. It needs `gh` and
 Git push credentials for both repositories, and the provider credentials and
-user bus that the review-contract canary uses. `$PRIMARY` is the primary
-product checkout:
+user bus that the review-contract canary uses. `$MACHINERY` is the primary
+machinery checkout and `$PRIMARY` is the primary product checkout (do not set
+`LEARN_UKRAINIAN_PRIMARY_REPO_ROOT` to `$PRIMARY`: on a host with a
+`machinery.host.v1` binding, `LU_PRIMARY_REPO_ROOT` and its legacy alias must
+match `repos.machinery` or host-context validation refuses with
+`legacy_conflict`):
 
 ```bash
-LEARN_UKRAINIAN_PRIMARY_REPO_ROOT="$PRIMARY" LU_PRODUCT_ROOT="$PRIMARY" \
+LU_PRIMARY_REPO_ROOT="$MACHINERY" LU_PRODUCT_ROOT="$PRIMARY" \
   "$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut cut \
   --x-agent claude/claude-opus-5-5
 ```
@@ -258,11 +262,11 @@ and dry runs from the release-candidate checkout of machinery `main` as
 `$MACHINERY` with the uv version from `.github/workflows/pins.txt` on `PATH`:
 
 ```bash
-PYTHONPATH="$MACHINERY" LEARN_UKRAINIAN_PRIMARY_REPO_ROOT="$PRIMARY" LU_PRODUCT_ROOT="$PRIMARY" \
+PYTHONPATH="$MACHINERY" LU_PRIMARY_REPO_ROOT="$MACHINERY" LU_PRODUCT_ROOT="$PRIMARY" \
   "$PRIMARY/.venv/bin/python" -P -m lu_machinery.release_cut cut \
   --x-agent claude/claude-opus-5-5
 
-PYTHONPATH="$MACHINERY" LEARN_UKRAINIAN_PRIMARY_REPO_ROOT="$PRIMARY" LU_PRODUCT_ROOT="$PRIMARY" \
+PYTHONPATH="$MACHINERY" LU_PRIMARY_REPO_ROOT="$MACHINERY" LU_PRODUCT_ROOT="$PRIMARY" \
   "$PRIMARY/.venv/bin/python" -P -m lu_machinery.release_cut cut --dry-run \
   --x-agent claude/claude-opus-5-5
 ```
@@ -746,15 +750,16 @@ keeps a changelog section that already exists, which covers a release cut by
 hand. When resuming `post-release` after a cut whose adopt PR has not yet been
 installed on the host, run it with the failed cut's preserved clean-install
 interpreter (the command printed in the cleanup notice, which also carries
-`LU_PYTHON` for custom host interpreters) or from the machinery checkout so
-`pr-create` uses the released publisher:
+`LU_PYTHON` for custom interpreters on unbound hosts; omit `LU_PYTHON` on a
+bound host unless it matches the bound machinery runtime interpreter) or from
+the machinery checkout so `pr-create` uses the released publisher:
 
 ```bash
-LEARN_UKRAINIAN_PRIMARY_REPO_ROOT="$PRIMARY" LU_PRODUCT_ROOT="$PRIMARY" LU_PYTHON="$HOST_PYTHON" \
+LU_PRIMARY_REPO_ROOT="$MACHINERY" LU_PRODUCT_ROOT="$PRIMARY" \
   "$WORK/accept/bin/python" -I -m lu_machinery.release_cut post-release \
   --x-agent claude/claude-opus-5-5
 
-PYTHONPATH="$MACHINERY" LEARN_UKRAINIAN_PRIMARY_REPO_ROOT="$PRIMARY" LU_PRODUCT_ROOT="$PRIMARY" \
+PYTHONPATH="$MACHINERY" LU_PRIMARY_REPO_ROOT="$MACHINERY" LU_PRODUCT_ROOT="$PRIMARY" \
   "$PRIMARY/.venv/bin/python" -P -m lu_machinery.release_cut post-release \
   --x-agent claude/claude-opus-5-5
 ```
@@ -777,7 +782,7 @@ body at `$WORK/post-release-body.md`:
   prior cut's `$WORK/accept/bin/python -I` if present, or otherwise install the
   verified released wheelhouse offline (`pip install --no-index --require-hashes`)
   into a fresh temporary venv and run `<temp-venv>/bin/python -I -m lu_machinery.publish pr-create`
-  with `LEARN_UKRAINIAN_PRIMARY_REPO_ROOT` and `LU_PRODUCT_ROOT` set.
+  with `LU_PRIMARY_REPO_ROOT="$MACHINERY"` and `LU_PRODUCT_ROOT="$PRIMARY"` set.
 
 Installing the wheelhouse files on the host is a host operation, outside this
 repository.
