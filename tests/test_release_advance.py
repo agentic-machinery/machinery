@@ -1802,8 +1802,10 @@ def test_silent_loss_of_product_consumer_pin_update_in_standalone_advance_post_r
 def test_source_transition_advance_invokes_same_source_post_release_not_stale_installed_wheel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defect class: source transition advance launching stale installed -I runtime that rejects --product-commit/--adopt-pr."""
+    """Defect class: source or newer-venv advance launching stale installed runtime that rejects --product-commit/--adopt-pr."""
     import sys
+
+    import lu_machinery
 
     stale_runtime = tmp_path / "stale-installed-venv/bin/python"
     stale_runtime.parent.mkdir(parents=True)
@@ -1823,24 +1825,107 @@ def test_source_transition_advance_invokes_same_source_post_release_not_stale_in
         task_root=tmp_path / "tasks",
         alert=False,
     )
-    seen: list[tuple[list[str], dict[str, str] | None]] = []
 
-    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        seen.append((cmd, kwargs.get("env")))
+    # 1. Source checkout (outside site-packages): launches matching source package via -P -s + PYTHONPATH,
+    #    working identically whether pytest itself runs from source or an installed wheel.
+    source_root = tmp_path / "source-checkout"
+    fake_pkg_init = source_root / "lu_machinery" / "__init__.py"
+    fake_pkg_init.parent.mkdir(parents=True)
+    fake_pkg_init.write_text("", encoding="utf-8")
+    seen_source: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def fake_run_source(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_source.append((cmd, kwargs.get("env")))
         assert cmd[0] != str(stale_runtime), "source advance must not invoke stale installed runtime_python"
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    ports.start_post_release("claude/claude-opus-5-5", product_commit=REL_134_ADOPT_MERGE, adopt_pr=14041)
-    assert len(seen) == 1
-    cmd, child_env = seen[0]
-    expected_root = str(Path(release_cut.__file__).resolve().parents[1])
-    assert cmd == [
+    with monkeypatch.context() as mp:
+        mp.setattr(lu_machinery, "__file__", str(fake_pkg_init))
+        mp.setattr(subprocess, "run", fake_run_source)
+        ports.start_post_release("claude/claude-opus-5-5", product_commit=REL_134_ADOPT_MERGE, adopt_pr=14041)
+    assert len(seen_source) == 1
+    cmd_src, env_src = seen_source[0]
+    assert cmd_src == [
         str(Path(sys.executable).absolute()), "-P", "-s", "-m", "lu_machinery.release_cut",
         "post-release", "--x-agent", "claude/claude-opus-5-5",
         "--product-commit", REL_134_ADOPT_MERGE, "--adopt-pr", "14041", "--no-alert",
     ]
-    assert child_env is not None and child_env["PYTHONPATH"] == expected_root
+    assert env_src is not None and env_src["PYTHONPATH"] == str(source_root.resolve())
+
+    # 2. Newer installed wheel venv (package_root is None): invokes that running interpreter, never stale_runtime.
+    newer_venv_py = tmp_path / "newer-venv/bin/python"
+    seen_venv: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def fake_run_venv(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_venv.append((cmd, kwargs.get("env")))
+        assert cmd[0] != str(stale_runtime), "installed advance must use its own interpreter, not stale runtime_python"
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            release_cut, "_running_module_base",
+            lambda module: ([newer_venv_py, "-I", "-m", module], None),
+        )
+        mp.setattr(subprocess, "run", fake_run_venv)
+        ports.start_post_release("claude/claude-opus-5-5", product_commit=REL_134_ADOPT_MERGE, adopt_pr=14041)
+    assert len(seen_venv) == 1
+    cmd_venv, env_venv = seen_venv[0]
+    assert cmd_venv == [
+        str(newer_venv_py), "-I", "-m", "lu_machinery.release_cut",
+        "post-release", "--x-agent", "claude/claude-opus-5-5",
+        "--product-commit", REL_134_ADOPT_MERGE, "--adopt-pr", "14041", "--no-alert",
+    ]
+    assert env_venv is None
+
+
+def test_promoted_recovery_advance_runs_on_host_runtime_not_candidate_accept_venv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: recovery advance emitted by Cut.clean_up running in work/accept candidate venv and exiting idle/already_installed."""
+    import re
+    import shlex
+
+    env = {release_advance.CONFIG_ENV: str(tmp_path / "missing-config.json")}
+    rel = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+    )
+    host_runtime = tmp_path / "host-runtime/bin/python"
+    accept_venv = tmp_path / "work/accept/bin/python"
+    cut = release_cut.Cut(
+        work=tmp_path / "work", dry_run=False, machinery_remote="", product_remote="",
+        machinery_repo=MACHINERY_REPO, product_repo=PRODUCT_REPO,
+        host_python=host_runtime, runtime_python=host_runtime, primary=tmp_path,
+        alert=False, x_agent="claude/claude-opus-5-5", version="0.1.134",
+        publisher_python=accept_venv,
+    )
+    monkeypatch.setattr(cut, "remote_state", lambda: (True, "released", [14041]))
+    notice = cut.clean_up("mark adopt PR ready")
+    cmd_match = re.search(r"\benv\s+.*?-m\s+lu_machinery\.release_cut\s+advance(?:\s+--[a-z-]+(?:\s+\S+)?)*", notice)
+    assert cmd_match is not None, f"no advance recovery command in {notice!r}"
+    tokens = shlex.split(cmd_match.group(0))
+    interpreter = tokens[tokens.index("-I") - 1]
+    assert interpreter == str(host_runtime.absolute())
+    assert interpreter != str(accept_venv.absolute())
+
+    # Contrast: candidate-wheel venv (0.1.134) exits idle/already_installed; host runtime (0.1.133) advances adoption.
+    adopt_branch = "release/lu-machinery-0.1.134"
+    for interp, installed_ver, expected in (
+        (accept_venv, "0.1.134", ("idle", "already_installed")),
+        (host_runtime, "0.1.133", ("advanced", "adopt_record_review")),
+    ):
+        case_dir = tmp_path / f"case-{installed_ver}"
+        ports = ReplayPorts(task_root=case_dir / "tasks", release=rel, installed=installed_ver)
+        ports.prs[(PRODUCT_REPO, adopt_branch)] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD)]
+        ports.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD)
+        ports.rollups[(PRODUCT_REPO, 14041)] = _green_rollup(REL_134_ADOPT_HEAD)
+        ports.runs[(PRODUCT_REPO, 14041, adopt_branch)] = [
+            _write_review_task(
+                case_dir / "tasks", task_id="relrev-public-pr14041-2a662543", repository=PRODUCT_REPO,
+                pr_number=14041, branch=adopt_branch, head=REL_134_ADOPT_HEAD, status="done",
+            )
+        ]
+        report = release_advance.advance_release(ports, state_dir=case_dir / "state", environ=env)
+        assert (report.status, report.step) == expected, f"unexpected outcome for {interp}"
 
 
 def test_live_ports_record_verdict_uses_git_checkout_when_primary_is_non_repo(

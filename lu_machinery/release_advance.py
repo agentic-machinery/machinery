@@ -1738,7 +1738,7 @@ class LiveAdvancePorts:
         except release_cut.CutError:
             base, package_root = [self.runtime_python, "-I", "-m", "lu_machinery.release_cut"], None
         if package_root is None:
-            return [self.runtime_python, "-I", "-m", "lu_machinery.release_cut", *args], None
+            return [*base, *args], None
         env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
         env["PYTHONPATH"] = str(package_root)
         return [*base, *args], env

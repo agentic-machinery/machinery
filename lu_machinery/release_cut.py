@@ -4290,16 +4290,16 @@ class Cut:
             x_agent_flag = f" --x-agent {shlex.quote(self.x_agent)}" if self.x_agent else ""
             no_alert_flag = "" if self.alert else " --no-alert"
             if adopt or adopt is None:
+                host_runtime = self._machinery_runtime()
                 advance_cmd = (
-                    f"{env_prefix} {shlex.quote(str(self.publisher_python.absolute()))} -I -m lu_machinery.release_cut "
+                    f"{env_prefix} {shlex.quote(str(host_runtime))} -I -m lu_machinery.release_cut "
                     f"advance{x_agent_flag}{no_alert_flag}"
-                    if self.publisher_python is not None
-                    else f"{env_prefix} release_cut advance{x_agent_flag}{no_alert_flag}"
                 )
                 return (
                     f"{tag} is a full release; nothing withdrawn. Remaining: mark the adopt PR "
                     f"{adopt if adopt is not None else 'unknown'} ready, then advance adoption and post-release via "
-                    f"{advance_cmd} (post-release runs only after adoption merges)"
+                    f"{advance_cmd} (for a transition cut before this wheel is installed on the host, run advance from "
+                    "the candidate source checkout per docs/runbooks/release-advance.md)"
                 )
             default_remote = f"https://github.com/{self.machinery_repo}.git"
             custom_remote = bool(self.machinery_remote) and self.machinery_remote != default_remote

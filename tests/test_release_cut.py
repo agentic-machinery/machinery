@@ -3092,11 +3092,14 @@ def test_publisher_uses_release_interpreter_not_stale_host_python(tmp_path, monk
     assert "--milestone" in lines[1] and "--milestone" in lines[4]
     assert lines[2].endswith("--no-prerelease --latest")
 
-    # Cleanup after full release with an open adopt PR routes recovery through advance (never premature post-release).
+    # Cleanup after full release with an open adopt PR routes recovery through the persistent host runtime's
+    # advance command (never work/accept's candidate-wheel interpreter, which would exit idle/already_installed,
+    # and never premature post-release).
     monkeypatch.setattr(cut, "remote_state", lambda: (True, "released", [1275]))
     open_adopt_msg = cut.clean_up("mark adopt PR ready")
-    assert "release_cut advance" in open_adopt_msg
-    assert "post-release runs only after adoption merges" in open_adopt_msg
+    assert f"{shlex.quote(str(host_python.absolute()))} -I -m lu_machinery.release_cut advance" in open_adopt_msg
+    assert str(installed) not in open_adopt_msg
+    assert "docs/runbooks/release-advance.md" in open_adopt_msg
     assert "-m lu_machinery.release_cut post-release" not in open_adopt_msg
 
     # Cleanup after full release once no open adopt PR remains emits a complete post-release resume command with
@@ -3117,7 +3120,9 @@ def test_publisher_uses_release_interpreter_not_stale_host_python(tmp_path, monk
         resume_msg = cut.clean_up("post-release PR")
         default_remote_ctx.setattr(cut, "alert", True)
         alert_on_msg = cut.clean_up("post-release PR")
-    resume_command = resume_msg.partition("after confirming adoption merged, run ")[2]
+    command_match = re.search(r"\benv\s+.*-m\s+lu_machinery\.release_cut\s+post-release[^\n]*", resume_msg)
+    assert command_match is not None, f"no post-release shell command found in {resume_msg!r}"
+    resume_command = command_match.group(0)
     assert resume_command.endswith(
         f"{shlex.quote(str(installed))} -I -m lu_machinery.release_cut post-release "
         "--x-agent claude/claude-opus-5-5 --no-alert"
