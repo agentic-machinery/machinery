@@ -45,6 +45,11 @@ tests/test_driver_tracker_connect.py
 tests/test_driver_tracker_journal.py
 tests/api/test_news_router.py
 tests/control_plane/test_news_store.py
+tests/intake/test_cli_kubedojo_drift.py
+tests/intake/test_http_safe.py
+tests/intake/test_secnews_and_advisories.py
+tests/intake/test_stack_coverage.py
+tests/intake/test_triage_and_alerts.py
 tests/security/test_advisory_match.py
 tests/test_installed_shell_product_roots.py
 tests/repo_contracts/test_catalog_retirement_11327.py
