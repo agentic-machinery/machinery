@@ -14,6 +14,7 @@ import yaml
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import machinery_path, machinery_root
+from lu_machinery.config_layer.loader import read_runtime_yaml
 from lu_machinery.intake.http_safe import resolve_safe_executable, run_checked_command
 from lu_machinery.intake.models import COVERAGE_SCHEMA_VERSION, ComponentRecord
 
@@ -195,7 +196,7 @@ def extract_stack_pins(
     allow_packaged_fallback: bool = False,
 ) -> list[ComponentRecord]:
     """Extract all components declared in lu_machinery/config/stack_pins.yaml."""
-    pins_path = repo_root / "lu_machinery" / "config" / "stack_pins.yaml"
+    pins_path = repo_root.resolve() / "lu_machinery" / "config" / "stack_pins.yaml"
     if not pins_path.is_file() and allow_packaged_fallback:
         packaged = machinery_path("config/stack_pins.yaml")
         if packaged.is_file():
@@ -203,7 +204,7 @@ def extract_stack_pins(
     if not pins_path.is_file():
         return []
     rel = f"{repo_label}lu_machinery/config/stack_pins.yaml"
-    data = yaml.safe_load(pins_path.read_text(encoding="utf-8"))
+    data = read_runtime_yaml(pins_path)
     if not isinstance(data, Mapping) or not isinstance(data.get("pins"), list):
         return []
     out: list[ComponentRecord] = []
