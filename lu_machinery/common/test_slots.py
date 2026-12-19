@@ -857,8 +857,9 @@ def _scan_entries(
     reap: bool,
     own: Path | None = None,
     dir_fd: int | None = None,
-) -> list[tuple[Path, dict[str, object], os.stat_result | None]]:
-    """Live tickets in one verified directory with their records and ``fstat`` metadata."""
+    stat_out: dict[Path, os.stat_result] | None = None,
+) -> list[tuple[Path, dict[str, object]]]:
+    """Live tickets in one verified directory with their records (and optional ``fstat`` map)."""
     owned_fd: int | None = None
     if dir_fd is None:
         owned_fd = _open_private_dir_fd(directory)
@@ -874,11 +875,11 @@ def _scan_entries(
         names = sorted(name for name in os.listdir(scan_fd) if name.endswith(".ticket") and not name.startswith("."))
         if len(names) > MAX_TICKETS and not reap:
             raise SlotError("pool_unavailable", f"more than {MAX_TICKETS} tickets; the queue scan stopped")
-        live: list[tuple[Path, dict[str, object], os.stat_result | None]] = []
+        live = []
         for name in names:
             path = directory / name
             if path == own:
-                live.append((path, {}, None))
+                live.append((path, {}))
                 continue
             try:
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=scan_fd)
@@ -896,7 +897,9 @@ def _scan_entries(
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    live.append((path, _read_record(fd), stat_info))
+                    if stat_out is not None:
+                        stat_out[path] = stat_info
+                    live.append((path, _read_record(fd)))
                     continue
                 if reap:  # names are never reused, so this name still denotes the dead inode
                     with contextlib.suppress(OSError):
@@ -921,15 +924,12 @@ def _scan(directory: Path, *, reap: bool, own: Path | None = None) -> list[tuple
     At most :data:`MAX_TICKETS` may be live. A reaping scan unlinks dead tickets before it counts, so tickets
     left by killed runs or a reboot never refuse the pool for good; the read-only scan stays bounded instead.
     """
-    primary = [(path, record) for path, record, _ in _scan_entries(directory, reap=reap, own=own)]
+    primary = _scan_entries(directory, reap=reap, own=own)
     if directory.name != "queue":
         return primary
-    release = [
-        (path, record)
-        for path, record, _ in _scan_entries(
-            directory.parent / RELEASE_QUEUE_DIR, reap=reap and not user_namespaced(), own=own
-        )
-    ]
+    release = _scan_entries(
+        directory.parent / RELEASE_QUEUE_DIR, reap=reap and not user_namespaced(), own=own
+    )
     if len(primary) + len(release) > MAX_TICKETS:
         raise SlotError("pool_unavailable", f"more than {MAX_TICKETS} live tickets; no further run may queue")
     return [*primary, *release]
@@ -1210,15 +1210,17 @@ def verified_release_state(environ: Mapping[str, str] | None = None) -> dict[str
         if pool_fd is None:
             return {"queue": [], "holders": []}
         os.close(pool_fd)
+        queue_stats: dict[Path, os.stat_result] = {}
         queue_verified = sorted(
             ticket.name
-            for ticket, record, stat_info in _scan_entries(path / RELEASE_QUEUE_DIR, reap=False)
-            if _verify_release_queue_ticket(ticket, record, stat_info=stat_info) == PRIORITY_RELEASE
+            for ticket, record in _scan_entries(path / RELEASE_QUEUE_DIR, reap=False, stat_out=queue_stats)
+            if _verify_release_queue_ticket(ticket, record, stat_info=queue_stats.get(ticket)) == PRIORITY_RELEASE
         )
+        holder_stats: dict[Path, os.stat_result] = {}
         holders_verified = sorted(
             ticket.name
-            for ticket, record, stat_info in _scan_entries(path / "holders", reap=False)
-            if _effective_holder_priority(path, ticket, record, stat_info=stat_info) == PRIORITY_RELEASE
+            for ticket, record in _scan_entries(path / "holders", reap=False, stat_out=holder_stats)
+            if _effective_holder_priority(path, ticket, record, stat_info=holder_stats.get(ticket)) == PRIORITY_RELEASE
         )
         return {"queue": queue_verified, "holders": holders_verified}
     except (SlotError, OSError):
@@ -1241,11 +1243,13 @@ def _ordered_queue(
     write access to ``queue`` can never promote its own or another waiter's ticket to ``release``.
     """
     normal_live = _scan_entries(pool / "queue", reap=reap, own=own if own_priority == PRIORITY_NORMAL else None)
+    release_stats: dict[Path, os.stat_result] = {}
     release_live = _scan_entries(
         pool / RELEASE_QUEUE_DIR,
         reap=reap and (release_dir_fd is not None or not user_namespaced()),
         own=own if own_priority == PRIORITY_RELEASE else None,
         dir_fd=release_dir_fd,
+        stat_out=release_stats,
     )
     if len(normal_live) + len(release_live) > MAX_TICKETS:
         raise SlotError("pool_unavailable", f"more than {MAX_TICKETS} live tickets; no further run may queue")
@@ -1253,16 +1257,18 @@ def _ordered_queue(
     if release_live and _in_private_pid_namespace() and verified_queue is None:
         broker_state = _broker_verified_release_state(environ)
         verified_queue = broker_state[0] if broker_state is not None else frozenset()
-    annotated = [(path, record, PRIORITY_NORMAL) for path, record, _ in normal_live]
+    annotated = [(path, record, PRIORITY_NORMAL) for path, record in normal_live]
     annotated.extend(
         (
             path,
             record,
             own_priority
             if path == own
-            else _verify_release_queue_ticket(path, record, stat_info=stat_info, broker_verified=verified_queue),
+            else _verify_release_queue_ticket(
+                path, record, stat_info=release_stats.get(path), broker_verified=verified_queue
+            ),
         )
-        for path, record, stat_info in release_live
+        for path, record in release_live
     )
     annotated.sort(key=lambda item: (_PRIORITY_RANK[item[2]], item[0].name))
     return annotated
@@ -2263,13 +2269,15 @@ def status(environ: Mapping[str, str] | None = None) -> dict[str, object]:
             raise SlotError("pool_unavailable", "the pool directory is not private to this user")
         report["pool_exists"] = True
         now = time.time()
-        holder_entries = _scan_entries(path / "holders", reap=False)
-        records = [record for _, record, _ in holder_entries]
+        holder_stats: dict[Path, os.stat_result] = {}
+        holder_entries = _scan_entries(path / "holders", reap=False, stat_out=holder_stats)
+        records = [record for _, record in holder_entries]
         claimed = {index for record in records if isinstance(record.get("slots"), list)
                    for value in record["slots"] if (index := _whole(value)) is not None}
         draining = sum(1 for index in range(size) if index not in claimed and _slot_locked(path, index))
         normal_entries = _scan_entries(path / "queue", reap=False)
-        release_entries = _scan_entries(path / RELEASE_QUEUE_DIR, reap=False)
+        release_stats: dict[Path, os.stat_result] = {}
+        release_entries = _scan_entries(path / RELEASE_QUEUE_DIR, reap=False, stat_out=release_stats)
         if len(normal_entries) + len(release_entries) > MAX_TICKETS:
             raise SlotError("pool_unavailable", f"more than {MAX_TICKETS} live tickets; no further run may queue")
         broker_queue: frozenset[str] | None = None
@@ -2286,7 +2294,11 @@ def status(environ: Mapping[str, str] | None = None) -> dict[str, object]:
                 "task_id": _task_label(record.get("task_id")),
                 "kind": _kind(record.get("kind")),
                 "priority": _effective_holder_priority(
-                    path, ticket_path, record, stat_info=stat_info, broker_verified_holders=broker_holders
+                    path,
+                    ticket_path,
+                    record,
+                    stat_info=holder_stats.get(ticket_path),
+                    broker_verified_holders=broker_holders,
                 ),
                 "pid": _whole(record.get("pid")),
                 "requested": _whole(record.get("requested")),
@@ -2294,18 +2306,21 @@ def status(environ: Mapping[str, str] | None = None) -> dict[str, object]:
                 "held_s": _age(record.get("acquired_at"), now),
                 "waited_s": round(max(0.0, _number(record.get("waited_s")) or 0.0), 1),
             }
-            for ticket_path, record, stat_info in holder_entries
+            for ticket_path, record in holder_entries
         ]
-        ordered = [(ticket_path, record, PRIORITY_NORMAL) for ticket_path, record, _ in normal_entries]
+        ordered = [(ticket_path, record, PRIORITY_NORMAL) for ticket_path, record in normal_entries]
         ordered.extend(
             (
                 ticket_path,
                 record,
                 _verify_release_queue_ticket(
-                    ticket_path, record, stat_info=stat_info, broker_verified=broker_queue
+                    ticket_path,
+                    record,
+                    stat_info=release_stats.get(ticket_path),
+                    broker_verified=broker_queue,
                 ),
             )
-            for ticket_path, record, stat_info in release_entries
+            for ticket_path, record in release_entries
         )
         ordered.sort(key=lambda item: (_PRIORITY_RANK[item[2]], item[0].name))
         queue = [
