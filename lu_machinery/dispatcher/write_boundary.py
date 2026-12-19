@@ -138,6 +138,7 @@ BROKER_ENV = "LU_WRITE_BOUNDARY_BROKER"
 _BROKER_VERBS = ("github-read", "fleet-publish", "fleet-deliveries", "test-slots-release-verify")
 AGY_REVIEW_BROKER_ENV = "LU_AGY_REVIEW_BROKER"
 _AGY_REVIEW_VERBS = ("review-dispatch", "review-wait", "test-slots-release-verify")
+_SLOTS_VERIFY_VERBS = ("test-slots-release-verify",)
 _MAX_RELEASE_VERIFY_RECORDS = 16
 _FLEET_CHANNEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _MAX_FINAL_BODY = 64 << 10
@@ -1404,13 +1405,16 @@ class _Broker:
     """Launch-bound requests, served only to descendants of this run's bubblewrap process."""
 
     agy_review: tuple[str, str] | None = None
+    slots_verify_only: bool = False
 
     def __init__(self, boundary: _Boundary | None, path: Path, *, final_delivery: tuple[str, str] | None = None,
-                 deferred_delivery: Path | None = None, agy_review: tuple[str, str] | None = None):
+                 deferred_delivery: Path | None = None, agy_review: tuple[str, str] | None = None,
+                 slots_verify_only: bool = False):
         import socket
 
         self.boundary = boundary
         self.agy_review = agy_review
+        self.slots_verify_only = slots_verify_only
         self.agy_process: subprocess.Popen[bytes] | None = None
         self.final_delivery = final_delivery
         self.deferred_delivery = deferred_delivery
@@ -1429,7 +1433,8 @@ class _Broker:
         # The repository every GitHub verb acts on, and whether it is private, frozen now (#565): a later change
         # of the primary's origin or of the registry never moves this run's authority.
         self.launch_repository: tuple[str, bool] | _BrokerRefusal = (
-            self._resolve_repository() if boundary is not None and deferred_delivery is None
+            self._resolve_repository()
+            if boundary is not None and deferred_delivery is None and not slots_verify_only
             else _BrokerRefusal("GitHub relays are disabled for placed runs")
         )
         # A private read without --pr can bind only the open PR of this run's branch.
@@ -1479,7 +1484,11 @@ class _Broker:
         import struct
 
         with self.state:
-            process = self.agy_process if self.agy_review else self.read_boundary.process
+            process = (
+                self.agy_process
+                if (self.agy_review or (self.slots_verify_only and self.boundary is None))
+                else self.read_boundary.process
+            )
         if process is None:
             return False
         pid = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
@@ -1516,7 +1525,11 @@ class _Broker:
             if not isinstance(request, dict) or set(request) != {"verb", "request_id", "payload"}:
                 raise _BrokerRefusal("the request is malformed")
             raw_verb, raw_request_id, payload = request["verb"], request["request_id"], request["payload"]
-            verbs = _AGY_REVIEW_VERBS if self.agy_review else _BROKER_VERBS
+            verbs = (
+                _SLOTS_VERIFY_VERBS
+                if getattr(self, "slots_verify_only", False)
+                else (_AGY_REVIEW_VERBS if self.agy_review else _BROKER_VERBS)
+            )
             if not isinstance(raw_verb, str) or raw_verb not in verbs:
                 raise _BrokerRefusal("the verb is not one of " + ", ".join(verbs))
             verb = raw_verb
@@ -2403,6 +2416,8 @@ class _Boundary:
         if not self.args.no_github_relays or deferred_delivery is not None:
             self.broker = _Broker(self, boundary / "broker.sock", final_delivery=final_delivery,
                                   deferred_delivery=deferred_delivery)
+        elif slot_mounts:
+            self.broker = _Broker(self, boundary / "broker.sock", slots_verify_only=True)
         argv += ["--ro-bind", str(boundary), _INSIDE]
         if self.manifest is not None:
             # A write run edits its own copy of the view; only the draft taken after it exits leaves (``_draft``).

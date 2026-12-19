@@ -34,8 +34,17 @@ Code: `lu_machinery/common/test_slots.py`. Status: `.venv/bin/python -m lu_machi
   Tickets in `queue` always stay `normal` regardless of JSON contents, and malformed or unverified
   tickets in `queue-release` are downgraded fail-closed to `normal`: host callers verify the managed
   host binding and holder PID's `/proc/<pid>` cgroup/environment directly, while private-PID-namespace
-  sandboxes verify release tickets and holders through the host `write_boundary` broker
-  (`test-slots-release-verify`) and fail closed to `normal` when unverified. `status()` and
+  sandboxes (including `write_boundary`, local `agy_sandbox`, and placed AGY account launches via a
+  minimal slots-verify-only host broker) verify release tickets and holders through the host broker
+  (`test-slots-release-verify`). While a live ticket in `queue-release` awaits classification because
+  the host broker is unreachable or timed out, normal private-PID waiters defer slot acquisition rather
+  than treating an unavailable verdict as negative; an authoritative negative broker verdict downgrades
+  forged tickets to `normal` immediately. Under `NO-WORKER-SANDBOX-1115`, native workspace-write
+  workers run unsandboxed under the host UID:
+  kernel-enforced worker cgroups prevent them from forging release priority, while destructive
+  same-UID filesystem tampering shares the host pool's pre-existing cooperative same-UID trust
+  boundary with `queue`, `holders`, `pool.lock`, `slot-*.lock`, and `memory.v1` (whereas sandboxed
+  read-only and AGY workers are kernel-isolated via `--ro-bind`). `status()` and
   `GET /api/ops/v1/test-slots` report `priority` on each holder and queue entry plus
   `release_queue_depth` under `test-slots.status.v1`.
 - A run holds its slots for its whole session and starts no more processes than it holds.

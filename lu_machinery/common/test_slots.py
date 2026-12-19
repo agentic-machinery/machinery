@@ -1236,6 +1236,7 @@ def _ordered_queue(
     environ: Mapping[str, str] | None = None,
     broker_verified_queue: frozenset[str] | None = None,
     release_dir_fd: int | None = None,
+    verification_unavailable_out: list[bool] | None = None,
 ) -> list[tuple[Path, dict[str, object], str]]:
     """Live queue tickets in acquisition order: verified ``queue-release`` FCFS, then ``queue`` FCFS.
 
@@ -1256,7 +1257,12 @@ def _ordered_queue(
     verified_queue = broker_verified_queue
     if release_live and _in_private_pid_namespace() and verified_queue is None:
         broker_state = _broker_verified_release_state(environ)
-        verified_queue = broker_state[0] if broker_state is not None else frozenset()
+        if broker_state is None:
+            if verification_unavailable_out is not None:
+                verification_unavailable_out.append(True)
+            verified_queue = frozenset()
+        else:
+            verified_queue = broker_state[0]
     annotated = [(path, record, PRIORITY_NORMAL) for path, record in normal_live]
     annotated.extend(
         (
@@ -1636,6 +1642,7 @@ def _acquire(
         while True:
             with _pool_mutex(pool) as deciding:
                 if deciding:
+                    verification_unavailable: list[bool] = []
                     live = [
                         path
                         for path, _, _ in _ordered_queue(
@@ -1645,6 +1652,7 @@ def _acquire(
                             own_priority=effective_priority,
                             environ=env,
                             release_dir_fd=queue_dir_fd,
+                            verification_unavailable_out=verification_unavailable,
                         )
                     ]
                     if ticket not in live:
@@ -1659,7 +1667,17 @@ def _acquire(
                         if queue_dir_fd is not None or not user_namespaced():
                             _reap_pending(pool / RELEASE_QUEUE_DIR, dir_fd=queue_dir_fd)
                             _reap_release_held(pool, dir_fd=queue_dir_fd)
-                        slots = _take_slots(pool, count, size) if memory_available(pool, env, size, count) else None
+                        # When a private-PID normal waiter cannot reach the host broker while live
+                        # queue-release tickets exist, defer acquisition rather than treating an
+                        # unavailable verdict as a negative classification.
+                        defer_for_unverified_release = (
+                            bool(verification_unavailable) and effective_priority == PRIORITY_NORMAL
+                        )
+                        slots = (
+                            _take_slots(pool, count, size)
+                            if (not defer_for_unverified_release and memory_available(pool, env, size, count))
+                            else None
+                        )
                         if slots is not None:
                             return _hold(
                                 pool,

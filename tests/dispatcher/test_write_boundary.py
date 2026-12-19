@@ -621,6 +621,30 @@ def test_write_boundary_broker_bounds_release_verify_polls_and_refuses_when_clos
     assert closing.reply["returncode"] == 2
     assert "closing" in closing.reply["stderr"]
 
+    # slots_verify_only broker serves test-slots-release-verify and refuses every other verb.
+    slots_broker = write_boundary._Broker.__new__(write_boundary._Broker)
+    slots_broker.state, slots_broker.serial = threading.Lock(), threading.Lock()
+    slots_broker.records, slots_broker.seen, slots_broker.closed = [], set(), False
+    slots_broker._release_verify_records = 0
+    slots_broker.slots_verify_only = True
+    monkeypatch.setattr(slots_broker, "_peer_inside", lambda _connection: True)
+    ok_conn = _BrokerTestConnection({
+        "verb": "test-slots-release-verify",
+        "request_id": "d" * 32,
+        "payload": {},
+    })
+    slots_broker._handle(ok_conn)
+    assert ok_conn.reply["returncode"] == 0
+    for forbidden_verb in ("github-read", "fleet-publish", "review-dispatch"):
+        refused_conn = _BrokerTestConnection({
+            "verb": forbidden_verb,
+            "request_id": "e" * 32,
+            "payload": {},
+        })
+        slots_broker._handle(refused_conn)
+        assert refused_conn.reply["returncode"] == 2
+        assert "not one of" in refused_conn.reply["stderr"]
+
 
 # -- publication through the broker (decision PUBLISH-CRED-1113, #434) ------------------------------------------------
 

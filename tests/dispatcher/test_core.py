@@ -1533,6 +1533,29 @@ def test_agy_account_slot_args_bind_release_queue_readonly_and_strip_priority_en
     assert ("--setenv", test_slots.PRIORITY_ENV, test_slots.PRIORITY_NORMAL) in triples
 
 
+def test_placed_agy_account_launch_routes_through_slots_verify_broker(tmp_path, monkeypatch) -> None:
+    """Defect class: placed AGY account B workers run in a private PID namespace without a host verifier broker, blinding release-priority checks (F2)."""
+    from lu_machinery.common import test_slots
+    from lu_machinery.dispatcher import agy_sandbox, ownership
+
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "placed-agy-1")
+    monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, str(tmp_path))
+    monkeypatch.setenv(test_slots.ENABLE_ENV, "on")
+    monkeypatch.setenv(test_slots.PRIORITY_ENV, "release")
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr(agy_sandbox, "_account_argv", lambda *_a, **_kw: (["bwrap", "--", "true"], []))
+    routed: list[tuple[list[str], dict[str, str]]] = []
+    monkeypatch.setattr(
+        agy_sandbox,
+        "_account_with_slots_broker",
+        lambda argv, _fds, env: (routed.append((list(argv), dict(env))), 0)[1],
+    )
+    assert agy_sandbox.account_main(["--agy-account", "b", "--", "true"]) == 0
+    assert len(routed) == 1
+    _, child_env = routed[0]
+    assert test_slots.PRIORITY_ENV not in child_env
+
+
 def test_a_disabled_pool_is_not_mounted(tmp_path, monkeypatch) -> None:
     from lu_machinery.common import test_slots
 

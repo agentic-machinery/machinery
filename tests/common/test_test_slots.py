@@ -2305,4 +2305,56 @@ def test_write_boundary_broker_serves_release_verification_and_rejects_payloads(
     assert test_slots.verified_release_state() == {"queue": [], "holders": []}
 
 
+def test_private_pid_normal_waiter_defers_when_broker_unavailable_and_proceeds_on_negative_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: a private-PID normal waiter treats unavailable broker verification (None) as a negative verdict and steals free slots ahead of a live release waiter (F2)."""
+    fake_pool = tmp_path / "p"
+    (fake_pool / "queue").mkdir(parents=True, mode=0o700)
+    (fake_pool / "holders").mkdir(parents=True, mode=0o700)
+    (fake_pool / test_slots.RELEASE_QUEUE_DIR).mkdir(parents=True, mode=0o700)
+    # Earlier normal arrival would beat this later release ticket if downgraded to normal.
+    rel_ticket = fake_pool / test_slots.RELEASE_QUEUE_DIR / "99999999999999999999-rel.ticket"
+    r_fd = os.open(rel_ticket, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(r_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.write(
+            r_fd,
+            json.dumps(
+                {
+                    "kind": "launcher",
+                    "priority": "release",
+                    "task_id": "release-cut",
+                    "pid": os.getpid(),
+                    "ticket_fd": r_fd,
+                    "requested": 2,
+                    "queued_at": time.time(),
+                }
+            ).encode("utf-8"),
+        )
+        monkeypatch.setattr(test_slots, "_open_pool", lambda _env: fake_pool)
+        monkeypatch.setattr(test_slots, "user_namespaced", lambda: True)
+        monkeypatch.setattr(test_slots, "_in_private_pid_namespace", lambda: True)
+        monkeypatch.setattr(test_slots, "POLL_S", 0.05)
+        monkeypatch.setenv(test_slots.ENABLE_ENV, "on")
+        monkeypatch.setenv(test_slots.COUNT_ENV, "2")
+        monkeypatch.delenv(test_slots.PRIORITY_ENV, raising=False)
+
+        # Unavailable broker (None): normal waiter MUST defer rather than taking a free slot.
+        monkeypatch.setattr(test_slots, "_broker_verified_release_state", lambda _env=None: None)
+        with pytest.raises(test_slots.SlotError) as deferred:
+            test_slots.acquire(1, kind="pytest", wait_s=0.15)
+        assert deferred.value.reason == "wait_timeout"
+
+        # Authoritative negative verdict (frozenset(), frozenset()): forged ticket downgraded, normal waiter acquires.
+        monkeypatch.setattr(
+            test_slots, "_broker_verified_release_state", lambda _env=None: (frozenset(), frozenset())
+        )
+        with test_slots.acquire(1, kind="pytest", wait_s=1.0) as hold:
+            assert hold.count == 1
+            assert hold.priority == test_slots.PRIORITY_NORMAL
+    finally:
+        os.close(r_fd)
+
+
 

@@ -1098,6 +1098,8 @@ def account_main(argv: list[str]) -> int:
     try:
         if (task := env.get(ownership.TASK_ID_ENV)) and not env.get(ownership.PLACED_WORKTREE_ENV):
             return _account_with_review_broker(task, args.agy_account, worktree, bwrap_argv, descriptors, env)
+        if env.get(test_slots.TASK_ENV) and test_slots.enabled(env):
+            return _account_with_slots_broker(bwrap_argv, descriptors, env)
         for descriptor in descriptors:
             os.set_inheritable(descriptor, True)
         # bwrap_argv[0] is the fixed system bwrap (_resolve_fixed_system_executable); the rest is built above from
@@ -1111,6 +1113,46 @@ def account_main(argv: list[str]) -> int:
         for descriptor in descriptors:
             os.close(descriptor)
     return REFUSED
+
+
+def _account_with_slots_broker(argv: list[str], descriptors: list[int], env: dict[str, str]) -> int:
+    """Keep a minimal read-only host test-slot verification broker running for placed AGY account launches."""
+    from tempfile import TemporaryDirectory
+
+    from lu_machinery.dispatcher import write_boundary
+
+    scratch = env.get("LU_TASK_SCRATCH")
+    temp_dir = scratch if scratch and Path(scratch).is_absolute() and Path(scratch).is_dir() else None
+    process: subprocess.Popen[bytes] | None = None
+    cancel_signal: int | None = None
+
+    def cancel(signum, _frame):
+        nonlocal cancel_signal
+        if cancel_signal is None:
+            cancel_signal = signum
+            if process is not None:
+                process.kill()
+
+    with contextlib.ExitStack() as cleanup:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            cleanup.callback(signal.signal, signum, signal.signal(signum, cancel))
+        directory = cleanup.enter_context(TemporaryDirectory(prefix="agy-slots-", dir=temp_dir))
+        path = Path(directory) / "broker.sock"
+        broker = write_boundary._Broker(None, path, slots_verify_only=True)
+        cleanup.callback(broker.cleanup)
+        env[write_boundary.BROKER_ENV] = str(path)
+        entry = argv.index("--")
+        argv[entry:entry] = ["--ro-bind", directory, directory]
+        with broker.state:
+            if cancel_signal is not None:
+                return 128 + cancel_signal
+            process = subprocess.Popen(argv, env=env, pass_fds=tuple(descriptors))  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            if cancel_signal is None:
+                broker.agy_process = process
+            else:
+                process.kill()
+        returncode = process.wait()
+    return 128 + cancel_signal if cancel_signal is not None else returncode
 
 
 def _account_with_review_broker(task: str, account: str, worktree: Path | None, argv: list[str],
