@@ -12,7 +12,7 @@ from typing import Any
 import yaml
 
 from lu_machinery.common import json_depth
-from lu_machinery.common.repo_root import machinery_root
+from lu_machinery.common.repo_root import machinery_path, machinery_root
 from lu_machinery.intake.http_safe import resolve_safe_executable, run_checked_command
 from lu_machinery.intake.models import COVERAGE_SCHEMA_VERSION, ComponentRecord
 
@@ -183,9 +183,18 @@ def _record(component: str, source_file: str, version: str, ecosystem: str, *, f
     )
 
 
-def extract_stack_pins(repo_root: Path, *, repo_label: str = "") -> list[ComponentRecord]:
+def extract_stack_pins(
+    repo_root: Path,
+    *,
+    repo_label: str = "",
+    allow_packaged_fallback: bool = False,
+) -> list[ComponentRecord]:
     """Extract all components declared in lu_machinery/config/stack_pins.yaml."""
     pins_path = repo_root / "lu_machinery" / "config" / "stack_pins.yaml"
+    if not pins_path.is_file() and allow_packaged_fallback:
+        packaged = machinery_path("config/stack_pins.yaml")
+        if packaged.is_file():
+            pins_path = packaged
     if not pins_path.is_file():
         return []
     rel = f"{repo_label}lu_machinery/config/stack_pins.yaml"
@@ -454,7 +463,9 @@ def _default_repo_root() -> Path:
         return source_root
     cwd = Path.cwd().resolve()
     for candidate in (cwd, *cwd.parents):
-        if (candidate / "pyproject.toml").is_file() and (candidate / "lu_machinery").is_dir():
+        if (candidate / "pyproject.toml").is_file() and (
+            (candidate / "lu_machinery").is_dir() or (candidate / ".github" / "workflows").is_dir()
+        ):
             return candidate
     return machinery_root().parent
 
@@ -468,9 +479,15 @@ def collect_stack_inventory(
     dpkg_query_bin: str | None = None,
 ) -> list[ComponentRecord]:
     """Programmatically derive the full-stack watch list across manifests, workflows, IaC, and OS."""
-    root = repo_root if repo_root is not None else _default_repo_root()
+    default_root = _default_repo_root()
+    root = repo_root if repo_root is not None else default_root
+    use_packaged_pins = (
+        repo_root is None
+        or root.resolve() == default_root.resolve()
+        or ((root / "pyproject.toml").is_file() and (root / ".github" / "workflows").is_dir() and not (root / "lu_machinery").exists())
+    )
     records: list[ComponentRecord] = []
-    records.extend(extract_stack_pins(root))
+    records.extend(extract_stack_pins(root, allow_packaged_fallback=use_packaged_pins))
     records.extend(extract_pyproject(root))
     records.extend(extract_uv_lock(root))
     records.extend(extract_npm_manifests(root))

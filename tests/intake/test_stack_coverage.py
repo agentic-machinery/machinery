@@ -99,3 +99,15 @@ def test_coverage_extracts_dpkg_and_package_lock_when_enabled(tmp_path: Path) ->
     by_comp = {row["component"]: row for row in report["entries"]}
     assert by_comp["astro"]["feed"] == "osv:npm"
     assert by_comp["openssh"]["feed"] == "ubuntu-usn"
+
+
+def test_coverage_falls_back_to_packaged_stack_pins_in_wheel_checkout(tmp_path: Path) -> None:
+    """Defect class: installed-wheel runs without a source lu_machinery/ directory omit stack_pins.yaml components."""
+    wheel_checkout = tmp_path / "machinery-wheel"
+    (wheel_checkout / ".github" / "workflows").mkdir(parents=True)
+    (wheel_checkout / "pyproject.toml").write_text('[project]\nname = "lu-machinery"\nrequires-python = ">=3.14"\n', encoding="utf-8")
+    report = stack_inventory.build_coverage_report(repo_root=wheel_checkout)
+    sources = {row["source_file"] for row in report["entries"]}
+    assert "lu_machinery/config/stack_pins.yaml" in sources
+    assert "pyproject.toml" in sources
+    assert report["unmapped"] == 0
