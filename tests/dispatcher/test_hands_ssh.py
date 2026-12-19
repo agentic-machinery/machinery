@@ -188,7 +188,9 @@ def peer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PeerHost:
     return PeerHost(tmp_path / "peer", monkeypatch)
 
 
-@pytest.mark.parametrize("case", ["write", "read-only", "missing", "stale", "symlink", "wrong_version", "bad_link"])
+@pytest.mark.parametrize("case", [
+    "write", "read-only", "missing", "stale", "symlink", "wrong_version", "bad_link", "linked_scope", "linked_bin",
+])
 def test_placed_site_packages_at_provider_start(peer, monkeypatch, case, capsys):
     """Placement-dependent environment drift: a write provider starts without its locked browser packages."""
     for key in (*HOST_BINDING_ENV_VARS, "LEARN_UKRAINIAN_DEP_STORE"):
@@ -207,8 +209,10 @@ def test_placed_site_packages_at_provider_start(peer, monkeypatch, case, capsys)
         if subdir == ".":
             (project / "packages/ui").mkdir(parents=True)
             (project / "packages/ui/package.json").write_text('{"name":"ui"}')
-            (modules / "ui").symlink_to("../packages/ui")
-            packages["node_modules/ui"] = {"link": True, "resolved": "packages/ui"}
+            (modules / "@scope").mkdir()
+            (modules / "@scope/ui").symlink_to("../../packages/ui")
+            (modules / "puppeteer/.astro").write_text("package asset")
+            packages["node_modules/@scope/ui"] = {"link": True, "resolved": "packages/ui"}
         (project / "package.json").write_text("{}")
         lock = json.dumps({"lockfileVersion": 3, "packages": packages})
         (project / "package-lock.json").write_text(lock)
@@ -224,7 +228,20 @@ def test_placed_site_packages_at_provider_start(peer, monkeypatch, case, capsys)
     started = peer.launch(1, inputs={"spec": json.dumps(request).encode(), "prompt": b"Hello"})
     monkeypatch.setenv("INVOCATION_ID", started["invocation_id"])
     checkout = peer.host.run_dir(H) / "checkout"
-    if case == "missing":
+    if case == "write":
+        alias = peer.root / "alias"
+        alias.symlink_to(peer.root)
+        monkeypatch.setenv("LEARN_UKRAINIAN_DEP_STORE", str(alias / "store"))
+    elif case in {"linked_scope", "linked_bin"}:
+        existing = checkout / "node_modules"
+        shutil.copytree(peer.primary / "node_modules", existing, symlinks=True)
+        if case == "linked_scope":
+            shutil.rmtree(existing / "@scope")
+            (existing / "@scope").symlink_to(peer.primary / "node_modules/@scope")
+        else:
+            (existing / ".bin/puppeteer").unlink()
+            (existing / ".bin/puppeteer").symlink_to(peer.primary / "node_modules/.bin/puppeteer")
+    elif case == "missing":
         shutil.rmtree(peer.primary / "site/node_modules/playwright")
     elif case == "wrong_version":
         (peer.primary / "site/node_modules/playwright/package.json").write_text('{"version":"2.0.0"}')
@@ -233,8 +250,8 @@ def test_placed_site_packages_at_provider_start(peer, monkeypatch, case, capsys)
     elif case == "symlink":
         (checkout / "site/node_modules").symlink_to(peer.primary / "site/node_modules")
     elif case == "bad_link":
-        (peer.primary / "node_modules/ui").unlink()
-        (peer.primary / "node_modules/ui").symlink_to(peer.primary / "packages/ui")
+        (peer.primary / "node_modules/@scope/ui").unlink()
+        (peer.primary / "node_modules/@scope/ui").symlink_to(peer.primary / "packages/ui")
 
     def provider(*, worktree, **kwargs):
         assert worktree == checkout
@@ -247,7 +264,8 @@ def test_placed_site_packages_at_provider_start(peer, monkeypatch, case, capsys)
             assert json.loads(installed.read_text()) == {"version": "1.0.0"}
             assert installed.resolve().is_relative_to(worktree)
             assert not installed.samefile(peer.primary / binary)
-        assert (worktree / "node_modules/ui").resolve(strict=True) == worktree / "packages/ui"
+        assert (worktree / "node_modules/puppeteer/.astro").read_text() == "package asset"
+        assert (worktree / "node_modules/@scope/ui").resolve(strict=True) == worktree / "packages/ui"
         return 0
 
     monkeypatch.setattr(worker, "run_placed_provider", provider)
