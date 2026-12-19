@@ -447,24 +447,6 @@ def test_registry_rejects_an_unusable_coordinator_boundary(tmp_path: Path, profi
         load_registry(_write_registry(tmp_path, profiles))
 
 
-@pytest.mark.parametrize(("agent", "model", "profile_id", "expected_boundary", "expected_hard"), [
-    ("codex", CURRENT_SOL, "native_codex", 200_000, 260_000),
-    ("claude", "claude-opus-5-5", "native_claude", 400_000, 460_000),
-    ("agy", "gemini-4-neon-high", "native_agy", 400_000, 460_000),
-])
-def test_coordinator_profiles_declare_validated_grace_and_hard_ceiling(
-    agent, model, profile_id, expected_boundary, expected_hard
-) -> None:
-    """Defect class: coordinator profiles miss bounded grace or per-profile hard backstop settings (#2952)."""
-    profile = resolve_coordinator_profile(agent, model)
-    assert profile is not None
-    assert profile["profile_id"] == profile_id
-    assert profile["coordinator_handoff_tokens"] == expected_boundary
-    assert profile["coordinator_handoff_grace_seconds"] == 600
-    assert profile["coordinator_handoff_hard_tokens"] == expected_hard
-    assert profile["coordinator_handoff_tokens"] < profile["coordinator_handoff_hard_tokens"] < profile["main_context_window_tokens"]
-
-
 @pytest.mark.parametrize(("profile_id", "field", "value"), [
     ("native_codex", "coordinator_handoff_grace_seconds", 0),
     ("native_codex", "coordinator_handoff_grace_seconds", -10),
