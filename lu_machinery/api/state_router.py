@@ -4115,10 +4115,9 @@ def compute_account_pace(
         effective_status = "fresh"
     else:
         effective_status = "unknown"
-    is_fresh: bool = effective_status == "fresh"
     reading_reason = (
         None
-        if is_fresh
+        if effective_status == "fresh"
         else str(reading_raw.get("reason") or ("stale_reading" if is_stale else "no_reading"))
     )
     read_at_iso: str | None = subscriptions._iso(read_dt) if read_dt is not None else None
@@ -4131,7 +4130,7 @@ def compute_account_pace(
 
     five_hour = _pace_five_hour(
         panel_values.mapping(row.get("session")),
-        fresh=is_fresh,
+        fresh=effective_status == "fresh",
         is_stale=is_stale,
         reading_reason=reading_reason,
         now=now,
@@ -4157,9 +4156,17 @@ def compute_account_pace(
     status_reason: str | None = reading_reason
 
     weekly_ok: bool = weekly.get("status") == "ok"
-    used_exact = subscriptions._window_used_pct(weekly) if (is_fresh and weekly_ok) else None
-    used_display = panel_values.number(weekly.get("used_pct")) if (is_fresh and weekly_ok) else None
-    if is_fresh:
+    used_exact = (
+        subscriptions._window_used_pct(weekly)
+        if effective_status == "fresh" and weekly_ok
+        else None
+    )
+    used_display = (
+        panel_values.number(weekly.get("used_pct"))
+        if effective_status == "fresh" and weekly_ok
+        else None
+    )
+    if effective_status == "fresh":
         if weekly_ok and used_exact is not None and used_display is not None:
             used_pct = round(used_display, 1)
             reset_dt = subscriptions._moment(weekly.get("resets_at"))
