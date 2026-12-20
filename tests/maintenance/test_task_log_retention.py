@@ -784,7 +784,7 @@ def test_family_pass_keeps_held_out_cases(
                 interrupted.setattr(os, "unlink", interrupt_at_record)
                 first = task_log_retention.main(["--apply"])
             assert paths[0].exists()
-            assert all(not path.exists() for path in paths[1:])
+            assert all(not path.exists() for path in paths[1:-1]) and paths[-1].is_dir()
             assert first == 1
             assert _held(_summary(capsys))["unlink_refused"] == 1
             assert task_log_retention.main(["--apply"]) == 0
@@ -836,7 +836,7 @@ def test_family_pass_deletes_eligible_bulk_after_floor(
     tasks, archive, logs, _, now, _ = _setup_store(tmp_path, monkeypatch)
     old = now - timedelta(days=40)
     kept_record, kept_result, mid_prompt, mid_artifact = _family(tasks, "midway", now - timedelta(days=12))
-    expired = list(_family(tasks, "expired", old))
+    *expired, old_artifact = _family(tasks, "expired", old)
     for suffix in (".launch-prompt", ".rules-core", ".log", ".diag", ".diag.prev",
                    ".sandbox.json", ".write-boundary.json", ".tool-results.json"):
         sidecar = tasks / f"expired{suffix}"
@@ -875,19 +875,19 @@ def test_family_pass_deletes_eligible_bulk_after_floor(
     preview = _summary(capsys)
     assert _held(preview)["model_stats_missing"] == len(missing_stats)
     assert task_log_retention.main(["--apply"]) == 0
-    assert all(not path.exists() for path in (*expired, mid_prompt, mid_artifact))
+    assert all(not path.exists() for path in (*expired, mid_prompt))
     assert all(path.exists() for path in (
-        kept_record, kept_result, lock, foreign, damaged_record, unmatched_snapshot, *missing_stats,
+        kept_record, kept_result, lock, foreign, damaged_record, unmatched_snapshot, *missing_stats, mid_artifact, old_artifact,
     ))
     summary = _summary(capsys)
-    assert int(summary["deleted_entries"]) == len(expired) + 3
+    assert int(summary["deleted_entries"]) == len(expired) + 2
     assert summary["deleted_entries"] == preview["eligible_entries"]
     assert _held(summary)["model_stats_missing"] == len(missing_stats)
     assert task_log_retention.main([]) == 0
-    assert int(_summary(capsys)["eligible_entries"]) == len(missing_stats)
+    assert int(_summary(capsys)["eligible_entries"]) == len(missing_stats) - 1
     assert task_log_retention.main(["--apply"]) == 0
-    assert int(_summary(capsys)["deleted_entries"]) == len(missing_stats)
-    assert all(not path.exists() for path in missing_stats)
+    assert int(_summary(capsys)["deleted_entries"]) == len(missing_stats) - 1
+    assert all(not path.exists() for path in missing_stats[:-1]) and missing_stats[-1].is_dir()
     assert store.read("expired", missing_ok=True) is None
     assert cli.main(["status", "expired"]) != 0
     capsys.readouterr()
@@ -901,6 +901,37 @@ def test_family_pass_deletes_eligible_bulk_after_floor(
     assert {row["task_id"] for row in process_report.read_model_stats(tasks.parent).rows[0]} == {
         "expired", "midway", f"another.{stamp}.archived", "missing-stats",
     }
+
+
+def test_task_deliverables_are_kept_and_reported_at_any_age(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class (#3080): age alone deleted a settled task's design report, published nowhere else."""
+    tasks, archive, _, _, now, _ = _setup_store(tmp_path, monkeypatch)
+    old = now - timedelta(days=400)
+    record, reply, prompt, settled = _family(tasks, "design", old)
+    orphan, archived, empty = tasks / "gone.artifacts", archive / "design.artifacts", tasks / "idle.artifacts"
+    for folder in (orphan, archived, empty):
+        folder.mkdir()
+    for folder in (settled, orphan, archived):
+        (folder / "design.md").write_text("the only copy\n")
+        os.utime(folder / "design.md", (old.timestamp(), old.timestamp()))
+    for folder in (settled, orphan, archived, empty):
+        os.utime(folder, (old.timestamp(), old.timestamp()))
+    _seed_stats(tasks)
+
+    receipt = tmp_path / "receipt.json"
+    assert task_log_retention.main(["--receipt", str(receipt), "--code-sha", "c" * 40]) == 0
+    assert task_log_retention.main(["--apply"]) == 0
+    assert all((folder / "design.md").read_text() == "the only copy\n" for folder in (settled, orphan, archived))
+    assert not any(path.exists() for path in (record, reply, prompt, empty))
+    reported = {row["path"]: row["allocated_bytes"] for row in json.loads(receipt.read_text())["entries"]
+                if row["reason"] == "task_deliverable"}
+    assert reported.keys() == {"design.artifacts", "gone.artifacts", "archive/design.artifacts"}
+    assert all(reported.values())
+
+    assert task_log_retention.main(["--apply"]) == 0  # still kept once its task record is gone
+    assert all((folder / "design.md").is_file() for folder in (settled, orphan, archived))
 
 
 def test_report_only_mode_deletes_nothing(
@@ -919,7 +950,7 @@ def test_report_only_mode_deletes_nothing(
     # eligible entries and reports that it deleted none.
     assert "preview" not in out or out.startswith("{")
     if out.startswith("task-retention "):
-        assert "eligible_entries=5 " in out
+        assert "eligible_entries=4 " in out
         assert "deleted_entries=0 " in out
 
 
@@ -972,7 +1003,7 @@ def test_keep_source_foreign_entry_skipped(
     """
     tasks, _, _, _, now, _ = _setup_store(tmp_path, monkeypatch)
     old = now - timedelta(days=40)
-    unrelated = _family(tasks, "unrelated", old)
+    unrelated = _family(tasks, "unrelated", old)[:-1]
     match case:
         case "receipts_root_file":
             # The review server writes this diagnostics file beside the per-review directories.
@@ -981,7 +1012,7 @@ def test_keep_source_foreign_entry_skipped(
             (receipts / "review" / "attempt.jsonl").write_text("{}\n")
             (receipts / "receipts-root-permissions.diagnostics.txt").write_text("tightened receipts root\n")
             kept = _family(tasks, "pending-review", old, review_attempt={"review_id": "other", "attempt_id": "a"})
-            reviewed = _family(tasks, "reviewed", old, review_attempt={"review_id": "review", "attempt_id": "attempt"})
+            reviewed = _family(tasks, "reviewed", old, review_attempt={"review_id": "review", "attempt_id": "attempt"})[:-1]
             expected = "review_receipt_missing"
         case "lifecycle_root_file":
             kept = _family(tasks, "ledger-only", old)
