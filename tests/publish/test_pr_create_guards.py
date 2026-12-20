@@ -95,7 +95,7 @@ def _make_runner(
                 repo_slug, num_text = path.removeprefix("repos/").removesuffix("/timeline").split("/issues/", 1)
                 events = (timelines or {}).get((repo_slug.lower(), int(num_text)), [])
                 # One event per page: the gate must read past the first page.
-                return subprocess.CompletedProcess(argv, 0, json.dumps([[event] for event in events]), "")
+                return subprocess.CompletedProcess(argv, 0, json.dumps([[event] for event in events] or [[]]), "")
             if "/issues/" in path:
                 repo_slug = path.removeprefix("repos/").split("/issues/", 1)[0].lower()
                 num = int(path.split("/issues/", 1)[1])
@@ -652,6 +652,13 @@ def test_pr_create_retry_gate_counts_only_failed_attempts_at_the_linked_issue(tm
     tracked = {**_TEST_CATALOG, "public": {**_TEST_CATALOG["public"], "release_issue": "unit/public#300"}}
     _open_pr(tmp_path, monkeypatch, _TWO_FAILED, catalog=tracked)
 
-    unreadable = {"/timeline": subprocess.CompletedProcess([], 1, "", "HTTP 500 Internal Server Error")}
+
+@pytest.mark.parametrize(
+    "returncode, stdout",
+    [(1, ""), (0, "[{}]"), (0, '[[], ""]'), (0, "[]"), (0, "{}"), (0, "[[{}, null]]")],
+)
+def test_pr_create_refuses_when_the_timeline_is_unreadable(tmp_path, monkeypatch, returncode, stdout) -> None:
+    """Defect class: a failed or malformed timeline read counts as "no earlier PRs" and opens the retry."""
+    reply = subprocess.CompletedProcess([], returncode, stdout, "HTTP 500" if returncode else "")
     with pytest.raises(gate.PublishBlocked, match="PR_RETRY_UNVERIFIABLE"):
-        _open_pr(tmp_path, monkeypatch, [], catalog=_TEST_CATALOG, fail_endpoints=unreadable)
+        _open_pr(tmp_path, monkeypatch, [], fail_endpoints={"/timeline": reply})

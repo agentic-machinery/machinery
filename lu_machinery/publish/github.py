@@ -2673,7 +2673,10 @@ def _refuse_undiagnosed_retry(
         failed: dict[int, tuple[datetime, str]] = {}
         diagnosed_at: list[datetime] = []
         try:
-            for event in (event for page in json_depth.loads(result.stdout, max_depth=512) for event in page):
+            pages = json_depth.loads(result.stdout, max_depth=512)
+            if not isinstance(pages, list) or not pages or not all(isinstance(page, list) for page in pages):
+                raise ValueError("timeline pages malformed")
+            for event in (event for page in pages for event in page):
                 kind = event.get("event")
                 if kind == "commented":
                     text = event["body"] or ""
