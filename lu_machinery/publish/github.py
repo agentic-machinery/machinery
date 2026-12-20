@@ -2631,7 +2631,7 @@ def _refuse_undiagnosed_retry(
     Any tracking keyword counts, ``Refs`` included. The release tracking issue of the target repository is
     exempt: every release PR links it, so its closed PRs are not attempts at one change.
     """
-    from lu_machinery.review.record_cf_verdict import TRUSTED_ASSOCIATIONS
+    from lu_machinery.orchestration.integration_sweep import TRUSTED_ASSOCIATIONS
 
     host = dest.split("/", 1)[0]
     entry = _fleet_catalog_entry(dest, environment, bind_inactive=True)
