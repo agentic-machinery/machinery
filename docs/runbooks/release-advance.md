@@ -32,6 +32,14 @@ using the same gate as `release_cut cut --scheduled`:
 3. **At most once per window:** each UTC window slot (`YYYY-MM-DDTHH:MMZ`) is persisted in
    `state.json`, preventing duplicate cuts in the same window.
 
+`advance` starts the cut pinned to the window it admitted
+(`cut --scheduled --now <slot start> --windows-utc <slot HH:MM>`), so configured `windows_utc` or
+`window_grace_minutes`, or a clone that finishes after the grace ends, cannot make the cut skip a
+window `advance` already approved. If the cut's own preflight still skips (for example, `main` was
+already released), the slot is recorded as `cut_skipped`, not as a started cut, and nothing is
+sent. A cut that fails, or is stopped at its one-hour limit, halts the window and alerts
+`claude-cto` once (`step: scheduled_cut_start`).
+
 **Manual blocker cuts:** for genuine blockers that cannot wait for 04:00 or 17:00 UTC, `claude-cto`
 may authorize and run a manual cut directly (`release_cut cut --x-agent <trailer>`, without
 `--scheduled`).
@@ -88,6 +96,14 @@ Each `release_cut advance` invocation acquires a non-blocking exclusive lock, sk
         (`main_install`) and verifies live health **and** exact observed runtime version
         (`main_verify`). On failure or version mismatch, automatically rolls back both **main**
         and **canary** targets to the previous verified release, verifies restoration, and halts.
+   - Before it modifies each target, `advance` records the rollout (stage and previous release) in
+     `state.json`. Main is the runtime `advance` itself runs from, so once main is installed the
+     installed version no longer proves the rollout finished: while a recorded rollout has not
+     sent its success notice, `advance` never reports `already_installed` and never starts a
+     window cut. A halted rollout keeps reporting `stopped` (retrying an undelivered alert) until
+     `--resume`; a rollout interrupted before verification is re-run on the next tick from the
+     recorded previous release; a rollout verified on both targets whose notice failed only
+     retries the notice.
    - When `rollout.enabled` is `false` (default when unconfigured), emits one `ready to install`
      message with the release digests after both PRs are `MERGED`.
 4. **Notification discipline (sent once to `claude-cto`):**
@@ -112,9 +128,11 @@ Set `enabled` to `false` to stop advancement on the next run with no service res
 ```
 
 Example configuration enabling the 04:00 / 17:00 UTC scheduled windows and canary-first rollout
-using generic target roles (supply host-specific target executables in local private host config;
-commands execute as argv arrays with no shell interpolation and accept only `{version}`,
-`{previous_version}`, `{wheel_sha256}`, and `{commit_sha}`):
+using generic target roles (supply host-specific target executables in local private host config).
+Commands execute as argv arrays with no shell interpolation. `install_command` accepts `{version}`,
+`{previous_version}`, `{wheel_sha256}` and `{commit_sha}`; `health_command`, `version_command` and
+`rollback_command` accept only `{version}` and `{previous_version}`. Any other placeholder fails
+closed when the configuration loads, before a target is modified:
 
 ```json
 {

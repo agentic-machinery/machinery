@@ -1988,9 +1988,15 @@ class RolloutReplayPorts(ReplayPorts):
         self.fail_rollback_stages: set[str] = set()
         self.candidate: release_advance.ScheduledCutCandidate | None = None
         self.fail_scheduled_cut: str | None = None
+        self.scheduled_cut_error: release_advance.AdvanceError | None = None
+        self.scheduled_cut_skip: str | None = None
+        # Like LiveAdvancePorts: main is the runtime advance runs from, so installing or restoring main
+        # changes installed_version() and previous_verified_version().
+        self.main_is_runtime = False
+        self.kill_after_install: str | None = None
 
     def previous_verified_version(self) -> str | None:
-        return self.prev_version
+        return self.installed if self.main_is_runtime else self.prev_version
 
     def install_target(
         self, stage: str, digests: release_advance.ReleaseDigests, *, previous_version: str,
@@ -1998,6 +2004,10 @@ class RolloutReplayPorts(ReplayPorts):
         self.events.append(("install_target", (stage, digests.version, previous_version)))
         if stage in self.fail_install_stages:
             raise release_advance.AdvanceStopError(f"{stage}_install", f"simulated {stage} install error")
+        if stage == "main" and self.main_is_runtime:
+            self.installed = digests.version
+        if stage == self.kill_after_install:
+            raise _ProcessKilled(stage)
 
     def verify_target(self, stage: str, expected_version: str) -> release_advance.TargetHealthResult:
         self.events.append(("verify_target", (stage, expected_version)))
@@ -2015,6 +2025,8 @@ class RolloutReplayPorts(ReplayPorts):
             return release_advance.TargetHealthResult(
                 healthy=False, observed_version=failed_version, detail=f"simulated {stage} rollback error",
             )
+        if stage == "main" and self.main_is_runtime:
+            self.installed = previous_version
         return release_advance.TargetHealthResult(
             healthy=True, observed_version=previous_version, detail=f"{stage} restored to {previous_version}",
         )
@@ -2023,10 +2035,17 @@ class RolloutReplayPorts(ReplayPorts):
         assert self.candidate is not None
         return self.candidate
 
-    def start_scheduled_cut(self, x_agent: str, *, window_slot: str) -> None:
+    def start_scheduled_cut(self, x_agent: str, *, window_slot: str) -> str | None:
         self.events.append(("start_scheduled_cut", (x_agent, window_slot)))
         if self.fail_scheduled_cut is not None:
             raise release_advance.AdvanceStopError("scheduled_cut_start", self.fail_scheduled_cut)
+        if self.scheduled_cut_error is not None:
+            raise self.scheduled_cut_error
+        return self.scheduled_cut_skip
+
+
+class _ProcessKilled(BaseException):
+    """Stands in for the advance process being killed between two rollout steps."""
 
 
 def _sample_candidate(
@@ -2349,3 +2368,193 @@ def test_rollout_config_validation_and_live_ports_target_execution_fail_closed(
     rb_res = ports.rollback_target("main", "0.1.133", failed_version="0.1.134")
     assert rb_res.healthy is True and rb_res.observed_version == "0.1.133"
     assert ["/usr/bin/env", "true", "rollback-main", "0.1.133"] in seen_cmds
+
+
+def _merged_rollout_ports(tmp_path: Path, name: str) -> RolloutReplayPorts:
+    """Release 0.1.134 with both release PRs merged, main still on 0.1.133 and main as the advance runtime."""
+    rel = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+    )
+    ports = RolloutReplayPorts(task_root=tmp_path / f"tasks-{name}", release=rel, installed="0.1.133")
+    ports.prs[(PRODUCT_REPO, "release/lu-machinery-0.1.134")] = [
+        _adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD, state="MERGED")
+    ]
+    ports.prs[(MACHINERY_REPO, "release/start-0.1.135")] = [
+        _post_pr("0.1.134", 2904, REL_134_POST_HEAD, state="MERGED")
+    ]
+    ports.main_is_runtime = True
+    ports.candidate = _sample_candidate(
+        changed_paths=("lu_machinery/release_advance.py",),
+        runs=({"headSha": "e" * 40, "event": "push", "status": "completed", "conclusion": "success", "databaseId": 50},),
+    )
+    return ports
+
+
+def test_rollout_stopped_after_main_install_is_settled_before_already_installed_or_a_window_cut(
+    tmp_path: Path,
+) -> None:
+    """Defect class (#3012 AC-03, review F1): once main runs the new version, a later tick treats a failed-and-not-rolled-back, interrupted or un-notified rollout as installed, drops the rollback, alert or notice, and lets a window cut on top of it."""
+    import datetime as dt
+
+    payload = _rollout_config_payload(enabled=True)
+    payload.update({"scheduled_cut": True, "x_agent": "claude/claude-opus-5-5"})
+    cfg = tmp_path / "release_advance.json"
+    cfg.write_text(json.dumps(payload), encoding="utf-8")
+    env = {release_advance.CONFIG_ENV: str(cfg)}
+    before_window = dt.datetime(2026, 12, 19, 3, 0, tzinfo=dt.UTC)
+    in_window = dt.datetime(2026, 12, 19, 4, 5, tzinfo=dt.UTC)
+
+    # 1. Main fails verification and its rollback fails: main stays on 0.1.134. Later ticks report the
+    #    halt, never "already installed", and the 04:00 window does not cut 0.1.135 on top of it.
+    failed = _merged_rollout_ports(tmp_path, "failed")
+    failed.verify_overrides["main"] = release_advance.TargetHealthResult(
+        healthy=False, observed_version="0.1.134", detail="primary API probe failed",
+    )
+    failed.fail_rollback_stages.add("main")
+    state_failed = tmp_path / "state-failed"
+    first = release_advance.advance_release(failed, state_dir=state_failed, environ=env, now=before_window)
+    assert (first.status, first.step, first.notified) == ("stopped", "main_verify", True)
+    assert failed.installed == "0.1.134"
+    later = release_advance.advance_release(failed, state_dir=state_failed, environ=env, now=in_window)
+    assert (later.status, later.step) == ("stopped", "main_verify")
+    assert later.rollback_status is not None and later.rollback_status.startswith("FAILED restoring 0.1.133")
+    assert all(kind != "start_scheduled_cut" for kind, _ in failed.events)
+    assert len(failed.messages) == 1
+
+    # 2. The process dies after installing main and before verifying it. The next tick resumes from the
+    #    recorded previous release (installed_version() already reads 0.1.134), verifies, notifies once.
+    killed = _merged_rollout_ports(tmp_path, "killed")
+    killed.kill_after_install = "main"
+    state_killed = tmp_path / "state-killed"
+    with pytest.raises(_ProcessKilled):
+        release_advance.advance_release(killed, state_dir=state_killed, environ=env, now=before_window)
+    assert killed.installed == "0.1.134" and killed.previous_verified_version() == "0.1.134"
+    killed.kill_after_install = None
+    killed.events.clear()
+    resumed = release_advance.advance_release(killed, state_dir=state_killed, environ=env, now=in_window)
+    assert (resumed.status, resumed.step, resumed.notified) == ("ready", "rollout_complete", True)
+    assert [event for event in killed.events if event[0] != "notify"] == [
+        ("install_target", ("canary", "0.1.134", "0.1.133")),
+        ("verify_target", ("canary", "0.1.134")),
+        ("install_target", ("main", "0.1.134", "0.1.133")),
+        ("verify_target", ("main", "0.1.134")),
+    ]
+    assert len(killed.messages) == 1 and "(from 0.1.133)" in killed.messages[0][1]
+    # Settled: the same window may now cut the next release.
+    settled = release_advance.advance_release(killed, state_dir=state_killed, environ=env, now=in_window)
+    assert (settled.status, settled.step) == ("advanced", "scheduled_cut_start")
+
+    # 3. Both stages verify but the success notice cannot be published. The next tick only retries the
+    #    notice: no target is touched again and the window does not cut first.
+    unsent = _merged_rollout_ports(tmp_path, "unsent")
+    unsent.fail_notify = True
+    state_unsent = tmp_path / "state-unsent"
+    with pytest.raises(release_advance.AdvanceProbeError):
+        release_advance.advance_release(unsent, state_dir=state_unsent, environ=env, now=before_window)
+    assert unsent.installed == "0.1.134" and unsent.messages == []
+    unsent.fail_notify = False
+    unsent.events.clear()
+    retried = release_advance.advance_release(unsent, state_dir=state_unsent, environ=env, now=in_window)
+    assert (retried.status, retried.step, retried.notified) == ("ready", "rollout_complete", True)
+    assert [kind for kind, _ in unsent.events] == ["notify"]
+    assert len(unsent.messages) == 1 and "rollout complete for lu-machinery 0.1.134 (from 0.1.133)" in unsent.messages[0][1]
+
+
+def test_scheduled_cut_uses_the_admitted_window_and_records_skips_and_timeouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3012 review F2, F4): a configured window or grace not reaching the cut, a cut skip recorded as cut_started, or a timed-out cut neither recorded nor alerted."""
+    import datetime as dt
+
+    # Live ports pin the cut to the admitted slot and read the cut's own skip line.
+    ports = release_advance.LiveAdvancePorts(
+        machinery_repo=MACHINERY_REPO, product_repo=PRODUCT_REPO,
+        machinery_checkout=tmp_path, primary=tmp_path,
+        runtime_python=tmp_path / "venv/bin/python", task_root=tmp_path / "tasks", alert=False,
+    )
+    outputs = iter([
+        "[00:00] work directory /w\n[00:41] preflight: skip: unchanged: HEAD is v0.1.134\n",
+        "[00:00] work directory /w\n[00:41] preflight: cut: CI Gate run 9 succeeded\n[09:12] released\n",
+    ])
+    seen: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, next(outputs), "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert ports.start_scheduled_cut("claude/claude-opus-5-5", window_slot="2026-12-19T05:00Z") == (
+        "unchanged: HEAD is v0.1.134"
+    )
+    assert seen[-1][-4:] == ["--now", "2026-12-19T05:00:00+00:00", "--windows-utc", "05:00"]
+    assert ports.start_scheduled_cut("claude/claude-opus-5-5", window_slot="2026-12-19T05:00Z") is None
+    assert release_cut._utc_timestamp_value(seen[-1][-3]) == dt.datetime(2026, 12, 19, 5, 0, tzinfo=dt.UTC)
+
+    cfg = tmp_path / "release_advance.json"
+    cfg.write_text(
+        json.dumps({
+            "scheduled_cut": True, "x_agent": "claude/claude-opus-5-5",
+            "windows_utc": ["05:00"], "window_grace_minutes": 60,
+        }),
+        encoding="utf-8",
+    )
+    env = {release_advance.CONFIG_ENV: str(cfg)}
+    rel = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+    )
+    green = ({"headSha": "e" * 40, "event": "push", "status": "completed", "conclusion": "success", "databaseId": 50},)
+    late_in_window = dt.datetime(2026, 12, 19, 5, 50, tzinfo=dt.UTC)
+
+    # A cut that skips is recorded as a skip, not as a started cut, and the window is not cut twice.
+    skipping = RolloutReplayPorts(task_root=tmp_path / "t-skip", release=rel, installed="0.1.134")
+    skipping.candidate = _sample_candidate(changed_paths=("lu_machinery/release_advance.py",), runs=green)
+    skipping.scheduled_cut_skip = "unchanged: HEAD is v0.1.134"
+    state_skip = tmp_path / "s-skip"
+    skipped = release_advance.advance_release(skipping, state_dir=state_skip, environ=env, now=late_in_window)
+    assert (skipped.status, skipped.step) == ("idle", "window_cut_skipped")
+    assert skipping.events == [("start_scheduled_cut", ("claude/claude-opus-5-5", "2026-12-19T05:00Z"))]
+    window_record = json.loads((state_skip / "state.json").read_text(encoding="utf-8"))["windows"]["2026-12-19T05:00Z"]
+    assert window_record["status"] == "cut_skipped"
+    again = release_advance.advance_release(skipping, state_dir=state_skip, environ=env, now=late_in_window)
+    assert (again.status, again.step) == ("idle", "window_already_handled")
+    assert skipping.messages == []
+
+    # A cut killed at its time limit halts the window and alerts claude-cto once.
+    timing_out = RolloutReplayPorts(task_root=tmp_path / "t-timeout", release=rel, installed="0.1.134")
+    timing_out.candidate = _sample_candidate(changed_paths=("lu_machinery/release_advance.py",), runs=green)
+    timing_out.scheduled_cut_error = release_advance.AdvanceProbeError("command failed (python): timed out after 3600 seconds")
+    state_timeout = tmp_path / "s-timeout"
+    stopped = release_advance.advance_release(timing_out, state_dir=state_timeout, environ=env, now=late_in_window)
+    assert (stopped.status, stopped.step, stopped.notified) == ("stopped", "scheduled_cut_start", True)
+    assert len(timing_out.messages) == 1 and "timed out after 3600 seconds" in timing_out.messages[0][1]
+    repeat = release_advance.advance_release(timing_out, state_dir=state_timeout, environ=env, now=late_in_window)
+    assert (repeat.status, repeat.notified) == ("stopped", False)
+    assert len(timing_out.messages) == 1
+
+
+@pytest.mark.parametrize(
+    ("command", "placeholder", "accepted"),
+    [
+        ("install_command", "{commit_sha}", True),
+        ("install_command", "{wheel_sha256}", True),
+        ("rollback_command", "{wheel_sha256}", False),
+        ("rollback_command", "{previous_version}", True),
+        ("health_command", "{commit_sha}", False),
+        ("version_command", "{wheel_sha256}", False),
+        ("version_command", "{version}", True),
+    ],
+)
+def test_rollout_placeholder_a_command_cannot_render_is_refused_at_load(
+    tmp_path: Path, command: str, placeholder: str, accepted: bool,
+) -> None:
+    """Defect class (#3012 review F3): a placeholder accepted at load that verify or rollback cannot supply, so the check or the rollback fails only after a target was modified."""
+    payload = _rollout_config_payload(enabled=True)
+    payload["rollout"]["main"][command] = ["/usr/bin/env", "true", placeholder]
+    cfg = tmp_path / "release_advance.json"
+    cfg.write_text(json.dumps(payload), encoding="utf-8")
+    env = {release_advance.CONFIG_ENV: str(cfg)}
+    if accepted:
+        assert release_advance.load_settings(env).rollout.main is not None
+    else:
+        with pytest.raises(release_advance.AdvanceConfigError, match=rf"rollout\.main\.{command}\[2\] uses unknown placeholder"):
+            release_advance.load_settings(env)

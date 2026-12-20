@@ -2508,6 +2508,7 @@ class Cut:
     slot_wait_backoff_cap_s: float = SLOT_WAIT_BACKOFF_CAP_S
     scheduled: bool = False
     now: dt.datetime | None = None
+    windows: tuple[tuple[int, int], ...] = SCHEDULED_RELEASE_WINDOWS_UTC
     deferred_result: SlotDeferredResult | None = field(default=None, init=False)
     _consumer_lock: Path | None = field(default=None, init=False)
     _last_pr_verdict_context: tuple[str, int, str, Sequence[Mapping[str, object]]] | None = field(
@@ -2859,9 +2860,10 @@ class Cut:
         self.step = "preflight"
         if self.scheduled:
             now = self.now or dt.datetime.now(dt.UTC)
-            window = active_release_window(now)
+            window = active_release_window(now, windows=self.windows)
             if window is None:
-                return Decision("skip", f"outside scheduled release window ({format_utc_windows()})", ""), [], ""
+                reason = f"outside scheduled release window ({format_utc_windows(self.windows)})"
+                return Decision("skip", reason, ""), [], ""
         self.committer()  # tag and commits need it; refuse before the clone and the wheel build
         clone = self.work / "machinery"
         self.run(["git", "clone", "--quiet", "--no-checkout", self.machinery_remote, clone], timeout=900)
@@ -5173,6 +5175,13 @@ def _utc_timestamp_value(value: str) -> dt.datetime:
     return parsed.astimezone(dt.UTC)
 
 
+def _utc_windows_value(value: str) -> tuple[tuple[int, int], ...]:
+    try:
+        return tuple(parse_utc_window_spec(item.strip()) for item in value.split(","))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m lu_machinery.release_cut",
@@ -5217,6 +5226,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                                  help="Run as a scheduled 04:00/17:00 UTC release window: skip outside window or without runtime-affecting changes, and require green main CI Gate")
             command.add_argument("--now", type=_utc_timestamp_value, default=None,
                                  help="Optional ISO-8601 UTC timestamp override for scheduled window evaluation")
+            command.add_argument("--windows-utc", type=_utc_windows_value, default=SCHEDULED_RELEASE_WINDOWS_UTC,
+                                 help="Optional comma-separated HH:MM UTC window starts for --scheduled (default: 04:00,17:00)")
         elif name == "post-release":
             command.add_argument(
                 "--product-commit",
@@ -5674,7 +5685,8 @@ def _run(args: argparse.Namespace) -> int:
                   machinery_milestone=machinery_milestone, product_milestone=product_milestone,
                   machinery_release_issue=machinery_release_issue, product_release_issue=product_release_issue,
                   scheduled=bool(getattr(args, "scheduled", False)),
-                  now=getattr(args, "now", None))
+                  now=getattr(args, "now", None),
+                  windows=getattr(args, "windows_utc", SCHEDULED_RELEASE_WINDOWS_UTC))
         cut.say(f"work directory {work}")
         name, email = (cut.git(machinery_checkout, "config", "--get", key, check=False) for key in ("user.name", "user.email"))
         if name and email:

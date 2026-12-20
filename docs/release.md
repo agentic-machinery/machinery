@@ -69,6 +69,14 @@ and halts progression (fail closed).
 - No-op windows (outside 04:00/17:00 UTC or no runtime-affecting changes) emit
   no notifications.
 
+**One infra pin PR per window.** A window ships at most one release, and that
+release gets exactly one `infra-private` pin PR, titled
+`chore(release): pin lu-machinery <version> for rehearsal, runtime and CI`,
+which moves the rehearsal, runtime and CI pins together. The Monitor
+Releases page finds the PR by this exact title. If an earlier release's pin
+PR is still open when the next one is cut (for example after a manual blocker
+cut), move that PR to the newer version instead of opening a second one.
+
 ## Rollout gate drill
 
 Record the passing clean-machine drill for the exact release selected for the v0.7.0
@@ -344,8 +352,10 @@ parsing.
 "$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut dispatch-review --repo infra-private --pr 42
 ```
 
-`cut --scheduled` enforces the 04:00 / 17:00 UTC batched window and
-runtime-affecting change gate before cloning or tagging (use plain `cut`
+`cut --scheduled` enforces the 04:00 / 17:00 UTC batched window (or the
+windows named by `--windows-utc HH:MM[,HH:MM]`; `release_cut advance` passes
+the window it admitted) and the runtime-affecting change gate before cloning
+or tagging (use plain `cut`
 without `--scheduled` only for CTO-authorized manual blocker cuts).
 `cut --dry-run` runs the same pre-tag steps as a live cut up to publication,
 omitting the tag, the publish, the two PRs and the live canary (it prints the

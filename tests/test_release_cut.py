@@ -7113,7 +7113,7 @@ def test_scheduled_window_refuses_red_or_pending_main_ci_gate(
 def test_non_bump_changed_paths_excludes_post_release_bump_so_doc_only_after_bump_skips(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defect class (#3012 AC-01): post-release bump touching pyproject.toml/package.json falsely triggering scheduled cut on a doc-only PR."""
+    """Defect class (#3012 AC-01): post-release bump touching pyproject.toml/package.json falsely triggering scheduled cut on a doc-only PR, or a scheduled cut ignoring the configured window and skipping a window advance admitted."""
     import datetime as dt
 
     seed = tmp_path / "seed"
@@ -7188,6 +7188,18 @@ def test_non_bump_changed_paths_excludes_post_release_bump_so_doc_only_after_bum
     decision_out, _, _ = cut_outside.preflight()
     assert decision_out.action == "skip"
     assert "outside scheduled release window" in decision_out.reason
+
+    # 3b. A configured window (as release_cut advance passes it with --windows-utc) is honoured: 05:00 UTC
+    # is outside the default windows but inside a configured 05:00 window, so preflight reaches the path gate.
+    at_five = dt.datetime(2026, 12, 19, 5, 0, tzinfo=dt.UTC)
+    assert "outside scheduled release window" in replace(cut_doc, now=at_five).preflight()[0].reason
+    cut_configured = replace(cut_doc, work=tmp_path / "work-cfg", now=at_five, windows=((5, 0),))
+    cut_configured.work.mkdir()
+    cut_configured.run = fake_run_doc  # type: ignore[method-assign]
+    cut_configured.last_full_release = lambda _clone, tag: tag  # type: ignore[method-assign]
+    decision_cfg, _, _ = cut_configured.preflight()
+    assert decision_cfg.action == "skip"
+    assert "no runtime-affecting changes" in decision_cfg.reason
 
     # 4. Adding a runtime-affecting commit passes scheduled preflight at 17:00 UTC.
     (seed / "lu_machinery").mkdir()

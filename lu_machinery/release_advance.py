@@ -70,6 +70,8 @@ _X_AGENT_TRAILER_RE = re.compile(r"(?m)^X-Agent:\s*(\S+)\s*$")
 _SEMVER_RE = re.compile(r"^(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}$")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _PLACEHOLDER_RE = re.compile(r"\{([a-z0-9_]+)\}")
+# release_cut.execute prints this line (through Cut.say) when its preflight skips and it exits 0.
+_CUT_SKIP_LINE_RE = re.compile(r"(?m)^\[\d{2,}:\d{2}\] preflight: skip: (.*)$")
 _ALLOWED_CONFIG_KEYS = frozenset({
     "enabled", "x_agent", "scheduled_cut", "windows_utc", "window_grace_minutes", "rollout",
 })
@@ -77,7 +79,9 @@ _ALLOWED_ROLLOUT_KEYS = frozenset({"enabled", "canary", "main"})
 _ALLOWED_TARGET_KEYS = frozenset({
     "name", "install_command", "health_command", "version_command", "rollback_command",
 })
-_ALLOWED_COMMAND_PLACEHOLDERS = frozenset({"version", "previous_version", "wheel_sha256", "commit_sha"})
+_INSTALL_PLACEHOLDERS = frozenset({"version", "previous_version", "wheel_sha256", "commit_sha"})
+# verify_target and rollback_target only know the two versions; refuse the rest at load time.
+_CHECK_PLACEHOLDERS = frozenset({"version", "previous_version"})
 STAGE_CANARY = "canary"
 STAGE_MAIN = "main"
 _ACTIVE_REVIEW_STATUSES = frozenset({"spawning", "running"})
@@ -270,7 +274,9 @@ class ScheduledCutPorts(Protocol):
     """Read-only main eligibility probe and scheduled release cut launcher."""
 
     def scheduled_cut_candidate(self) -> ScheduledCutCandidate: ...
-    def start_scheduled_cut(self, x_agent: str, *, window_slot: str) -> None: ...
+    def start_scheduled_cut(self, x_agent: str, *, window_slot: str) -> str | None:
+        """Run the cut for ``window_slot``; return its skip reason when it skipped, else ``None``."""
+        ...
 
 
 class AdvancePorts(Protocol):
@@ -393,7 +399,7 @@ def _read_bounded_regular_file(path: Path, *, max_bytes: int, error_cls: type[Ad
         os.close(fd)
 
 
-def _parse_command_argv(raw: object, *, label: str) -> tuple[str, ...]:
+def _parse_command_argv(raw: object, *, label: str, allowed: frozenset[str]) -> tuple[str, ...]:
     """Validate an argv command list for a rollout target (no shell, strict placeholder allowlist)."""
     if not isinstance(raw, list) or not raw:
         raise AdvanceConfigError(f"{CONFIG_FILE_NAME} {label} must be a non-empty list of strings")
@@ -406,12 +412,21 @@ def _parse_command_argv(raw: object, *, label: str) -> tuple[str, ...]:
         if "{" in stripped or "}" in stripped:
             raise AdvanceConfigError(f"{CONFIG_FILE_NAME} {label}[{index}] has malformed placeholder syntax")
         for placeholder in _PLACEHOLDER_RE.findall(token):
-            if placeholder not in _ALLOWED_COMMAND_PLACEHOLDERS:
+            if placeholder not in allowed:
                 raise AdvanceConfigError(
-                    f"{CONFIG_FILE_NAME} {label}[{index}] uses unknown placeholder {{{placeholder}}}"
+                    f"{CONFIG_FILE_NAME} {label}[{index}] uses unknown placeholder {{{placeholder}}} "
+                    f"(allowed: {', '.join('{' + name + '}' for name in sorted(allowed))})"
                 )
         result.append(token)
     return tuple(result)
+
+
+def _parse_window_slot(window_slot: str) -> dt.datetime:
+    """Parse a ``YYYY-MM-DDTHH:MMZ`` slot from ``release_cut.active_release_window`` into its UTC start."""
+    try:
+        return dt.datetime.strptime(window_slot, "%Y-%m-%dT%H:%MZ").replace(tzinfo=dt.UTC)
+    except ValueError:
+        raise AdvanceStopError("scheduled_cut_start", f"invalid window slot {window_slot!r}") from None
 
 
 def _render_command_argv(argv: Sequence[str], *, values: Mapping[str, str]) -> list[str]:
@@ -449,10 +464,18 @@ def _parse_rollout_target(raw: object, *, role: str) -> RolloutTargetConfig:
     return RolloutTargetConfig(
         role=role,
         name=name.strip(),
-        install_command=_parse_command_argv(raw.get("install_command"), label=f"rollout.{role}.install_command"),
-        health_command=_parse_command_argv(raw.get("health_command"), label=f"rollout.{role}.health_command"),
-        version_command=_parse_command_argv(raw.get("version_command"), label=f"rollout.{role}.version_command"),
-        rollback_command=_parse_command_argv(raw.get("rollback_command"), label=f"rollout.{role}.rollback_command"),
+        install_command=_parse_command_argv(
+            raw.get("install_command"), label=f"rollout.{role}.install_command", allowed=_INSTALL_PLACEHOLDERS,
+        ),
+        health_command=_parse_command_argv(
+            raw.get("health_command"), label=f"rollout.{role}.health_command", allowed=_CHECK_PLACEHOLDERS,
+        ),
+        version_command=_parse_command_argv(
+            raw.get("version_command"), label=f"rollout.{role}.version_command", allowed=_CHECK_PLACEHOLDERS,
+        ),
+        rollback_command=_parse_command_argv(
+            raw.get("rollback_command"), label=f"rollout.{role}.rollback_command", allowed=_CHECK_PLACEHOLDERS,
+        ),
     )
 
 
@@ -623,6 +646,17 @@ def _release_state_entry(state: dict[str, Any], version: str) -> dict[str, Any]:
     entry.setdefault("halted", None)
     entry.setdefault("resume_generation", 0)
     return entry
+
+
+def _rollout_unsettled(state: Mapping[str, Any], version: str) -> bool:
+    """Whether a canary rollout of ``version`` started and has not yet sent its success notice."""
+    releases = state.get("releases")
+    entry = releases.get(version) if isinstance(releases, dict) else None
+    return (
+        isinstance(entry, dict)
+        and isinstance(entry.get("rollout"), dict)
+        and entry.get("ready_notified") is not True
+    )
 
 
 def _resume_generation(rel_state: Mapping[str, Any]) -> int:
@@ -991,14 +1025,25 @@ def _rollback_stages(
     )
 
 
-def run_canary_rollout(ports: RolloutPorts, digests: ReleaseDigests) -> RolloutResult:
+def run_canary_rollout(
+    ports: RolloutPorts,
+    digests: ReleaseDigests,
+    *,
+    previous_version: str | None = None,
+    before_install: Callable[[str, str], None] | None = None,
+) -> RolloutResult:
     """Roll out ``digests.version`` canary-first, verifying health+version before promoting to main.
 
     On any failed install, health check, or runtime version check at either stage, automatically
     rolls back all modified stages to the previous verified release and raises ``AdvanceStopError``
     carrying the exact stopped step and rollback status (fail closed).
+
+    ``previous_version`` is the release recorded when an earlier tick started this rollout; once
+    main is installed, the installed version no longer names the release to roll back to.
+    ``before_install(stage, previous_version)`` runs before each target is modified so the caller
+    can persist the rollout marker first.
     """
-    previous_raw = ports.previous_verified_version()
+    previous_raw = ports.previous_verified_version() if previous_version is None else previous_version
     previous_version = previous_raw.strip() if isinstance(previous_raw, str) else ""
     if not _SEMVER_RE.fullmatch(previous_version) or previous_version == digests.version:
         raise AdvanceStopError(
@@ -1009,6 +1054,8 @@ def run_canary_rollout(ports: RolloutPorts, digests: ReleaseDigests) -> RolloutR
         )
 
     # Stage A: Canary install + live health & version verification.
+    if before_install is not None:
+        before_install(STAGE_CANARY, previous_version)
     try:
         ports.install_target(STAGE_CANARY, digests, previous_version=previous_version)
     except AdvanceError as exc:
@@ -1033,6 +1080,8 @@ def run_canary_rollout(ports: RolloutPorts, digests: ReleaseDigests) -> RolloutR
         raise AdvanceStopError("canary_verify", canary_failure, rollback_status=rb.detail)
 
     # Stage B: Main target install + live health & version verification (only after canary passes).
+    if before_install is not None:
+        before_install(STAGE_MAIN, previous_version)
     try:
         ports.install_target(STAGE_MAIN, digests, previous_version=previous_version)
     except AdvanceError as exc:
@@ -1193,7 +1242,7 @@ def _maybe_trigger_scheduled_cut(
             reason=f"window {window_slot}: missing valid x_agent for scheduled cut",
         )
     try:
-        cut_ports.start_scheduled_cut(resolved_x_agent, window_slot=window_slot)
+        cut_skip_reason = cut_ports.start_scheduled_cut(resolved_x_agent, window_slot=window_slot)
     except AdvanceStopError as exc:
         return _halt_window_and_notify(
             ports,
@@ -1204,6 +1253,32 @@ def _maybe_trigger_scheduled_cut(
             version=decision.version,
             step=exc.step,
             reason=f"window {window_slot}: {exc.reason}",
+        )
+    except AdvanceProbeError as exc:
+        # A cut killed at its time limit cannot clean up after itself, and the window closes meanwhile.
+        return _halt_window_and_notify(
+            ports,
+            state_dir,
+            state,
+            windows_state,
+            window_slot=window_slot,
+            version=decision.version,
+            step="scheduled_cut_start",
+            reason=f"window {window_slot}: release_cut cut --scheduled did not finish: {exc}",
+        )
+    if cut_skip_reason is not None:
+        windows_state[window_slot] = {
+            "status": "cut_skipped",
+            "version": decision.version,
+            "head": candidate.head,
+            "detail": _single_line(cut_skip_reason),
+        }
+        _save_state(state_dir, state)
+        return AdvanceReport(
+            status="idle",
+            step="window_cut_skipped",
+            detail=f"window {window_slot}: release_cut skipped: {_single_line(cut_skip_reason)}",
+            version=decision.version,
         )
     windows_state[window_slot] = {
         "status": "cut_started",
@@ -1680,7 +1755,9 @@ def advance_release(
             )
 
         version = release.version
-        if ports.installed_version() == version:
+        # The rollout installs main itself, so an installed version proves nothing while the rollout that
+        # installed it is unverified, halted, or has not sent its notice: settle that first.
+        if ports.installed_version() == version and not _rollout_unsettled(state, version):
             scheduled_report = _maybe_trigger_scheduled_cut(
                 ports, resolved_state_dir, state, settings, now=effective_now, x_agent=x_agent,
             )
@@ -1841,7 +1918,11 @@ def advance_release(
 
             # Stage 3: both PRs are MERGED and product main pins the wheel.
             verify_product_pin(ports.product_uv_lock(), digests, machinery_repo=ports.machinery_repo)
+            rollout_state = rel_state.get("rollout")
+            if rollout_state is not None and not isinstance(rollout_state, dict):
+                raise AdvanceStateError("state.json has invalid rollout record")
             if settings.rollout.enabled:
+                recorded_previous = rollout_state.get("previous_version") if rollout_state else None
                 if not (
                     hasattr(ports, "previous_verified_version")
                     and hasattr(ports, "install_target")
@@ -1853,11 +1934,31 @@ def advance_release(
                         "rollout is enabled but ports do not implement canary rollout hooks",
                         rollback_status="not_attempted (no target modified)",
                     )
-                rollout_ports: Any = ports
-                rollout_result = run_canary_rollout(rollout_ports, digests)
+                if rollout_state and rollout_state.get("status") == "rolled_out":
+                    # Both stages were verified on an earlier tick; only the success notice is outstanding.
+                    detail = f"canary and main verified on lu-machinery {version} (upgraded from {recorded_previous})"
+                    previous_for_notice = str(recorded_previous)
+                else:
+
+                    def _mark_rollout(stage: str, previous: str) -> None:
+                        rel_state["rollout"] = {"status": "in_progress", "stage": stage, "previous_version": previous}
+                        _save_state(resolved_state_dir, state)
+
+                    rollout_ports: Any = ports
+                    rollout_result = run_canary_rollout(
+                        rollout_ports,
+                        digests,
+                        previous_version=str(recorded_previous) if recorded_previous is not None else None,
+                        before_install=_mark_rollout,
+                    )
+                    detail = rollout_result.detail
+                    previous_for_notice = rollout_result.previous_version
+                    rel_state["rollout"] = {"status": "rolled_out", "previous_version": previous_for_notice}
+                    rel_state["rolled_out"] = True
+                    _save_state(resolved_state_dir, state)
                 body = _rolled_out_message(
                     digests,
-                    previous_version=rollout_result.previous_version,
+                    previous_version=previous_for_notice,
                     product_repo=ports.product_repo,
                     adopt_pr=adopt_pr.number,
                     machinery_repo=ports.machinery_repo,
@@ -1865,13 +1966,12 @@ def advance_release(
                 )
                 key = _message_idempotency_key(version, "rolled-out", body)
                 ports.notify(body, key)
-                rel_state["rolled_out"] = True
                 rel_state["ready_notified"] = True
                 _save_state(resolved_state_dir, state)
                 return AdvanceReport(
                     status="ready",
                     step="rollout_complete",
-                    detail=rollout_result.detail,
+                    detail=detail,
                     version=version,
                     notified=True,
                 )
@@ -2565,9 +2665,18 @@ class LiveAdvancePorts:
                 return current
             current = prev.stdout.strip()
 
-    def start_scheduled_cut(self, x_agent: str, *, window_slot: str) -> None:
+    def start_scheduled_cut(self, x_agent: str, *, window_slot: str) -> str | None:
+        """Run the scheduled cut for the window advance admitted; return the cut's skip reason, if any.
+
+        The cut is pinned to that window (``--now`` at the slot start, ``--windows-utc`` naming the slot)
+        so a configured window or grace, or a clone that outlasts the grace, cannot make it skip a window
+        advance already approved.
+        """
+        slot_start = _parse_window_slot(window_slot)
         argv, env = self._post_release_invocation(
             "cut", "--scheduled", "--x-agent", x_agent, "--no-alert",
+            "--now", slot_start.isoformat(),
+            "--windows-utc", slot_start.strftime("%H:%M"),
         )
         proc = self._run(argv, cwd=self.primary, env=env, timeout=3600)
         if proc.returncode != 0:
@@ -2576,6 +2685,8 @@ class LiveAdvancePorts:
                 f"release_cut cut --scheduled failed in window {window_slot}: "
                 f"{_single_line(proc.stderr or proc.stdout)}",
             )
+        skipped = _CUT_SKIP_LINE_RE.search(proc.stdout or "")
+        return skipped.group(1) if skipped else None
 
     def notify(self, body: str, idempotency_key: str) -> None:
         if not self.alert:
