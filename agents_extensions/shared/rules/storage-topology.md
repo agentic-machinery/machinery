@@ -29,9 +29,8 @@ as directories. If roots are missing or ambiguous, treat bulk as **unavailable**
 3. **Never** set active DB tooling to a path under an external mount or
    a network share.
 4. **Never** delete, move, or auto-evict bulk corpus, Drive objects, or SMB
-   payloads unless a separate operator-authorized task says so. Old Sources
-   generations are removed only that way, through `storage prune --apply`
-   (Sources store generations, rule 5).
+   payloads unless a separate operator-authorized task says so. For local
+   Sources generations use only the backup-verified prune in rule 5 below.
 5. **Local cache:** report-only. Use standard operating system or cloud provider tools to free space.
    Do not invent eviction commands.
 6. **Bulk mirror maintenance:** only
@@ -155,10 +154,28 @@ rebaselined to `DELETE`. Rules:
    unless `--expect-sha256` matches the held digest (re-attesting with
    `reattested_from_sha256`), and on a receiptless live restore verifies the
    filename's 12-hex digest suffix before writing a `published` receipt.
-5. **Inspect read-only; never delete a generation from automation.** Use
-   `.venv/bin/python -m lu_machinery.storage generations [--json]` to inspect the
-   selector, retained generations, pins and `pruned` tombstones. Only an
-   operator removes generations, in two steps:
+5. **Keep the selection and remove older generations after verified backup.**
+   The default (`--keep-newest 1`) protects the selection even after restoring
+   an older name. The last switch's displaced generation follows the same
+   backup and safety checks as every other unselected generation. Rollback
+   uses a restore from backup (rule 4). Inspect the selector, pins and
+   tombstones with `.venv/bin/python -m lu_machinery.storage generations --json`.
+   - After each publish the backup caller must complete a backup, then run
+     the dry run and apply below while serialized against backup retention.
+     The publisher itself never deletes files. The offsite backup caller
+     runs prune after recording a complete run, in its backup environment
+     with `RESTIC_REPOSITORY` and restic available. An oversized stream,
+     30 seconds without progress or a one-hour dump limit stops readback
+     and keeps the generation unless another verified snapshot matches.
+   - Both passes require a `COMPLETE` receipt with a covered entry for the
+     exact generation path in a database snapshot from that run. Its stored
+     database manifest must agree on run, path, successful integrity check,
+     byte count and full digest. Prune streams the snapshot's file through
+     SHA-256 without staging another copy. Its size and full digest must match
+     the local file and its publication receipt. A successful job, an online
+     SQLite copy with changed bytes, or a backup of a different generation
+     cannot authorize removal. Keep any generation skipped between backups
+     until its own exact bytes have been verified.
    - Dry run (read-only apart from momentary write-lease probes):
      `.venv/bin/python -m lu_machinery.storage prune [--keep-newest N] --json`
      prints one row for every generation and every `.<name>.pruning`
@@ -166,8 +183,9 @@ rebaselined to `DELETE`. Rules:
      remove rows free, and the `plan_sha256` of the whole plan (every row,
      reason, file identity, digest, the selection, `--keep-newest` and the
      resolved last switch). It classifies each name together with its
-     quarantine, by the table below. The newest two are a hard floor
-     (`--keep-newest` below 2 refuses `invalid_keep_newest`).
+     quarantine, by the table below. Removal rows bind both snapshot IDs.
+     Explicit N above 1 additionally protects the N newest names. Values
+     below 1 refuse `invalid_keep_newest`.
    - The last switch: every selector switch first writes
      `sources-generations/.last-switch.json`, naming the generation it
      displaces and the new selector link by device, inode and mtime, with the
@@ -176,7 +194,7 @@ rebaselined to `DELETE`. Rules:
      3) when no record names the live link: a store whose selection predates
      records, or a switch made by hand or by another tool. A receipt's
      `previous` never stands in; the next publish or restore records it.
-   - Apply, only as an operator-authorized task that quotes that hash:
+   - Apply only the authorized plan by quoting its hash with
      `prune --apply --expect-plan <plan_sha256> --json`. It takes the writer
      lock (whose recovery may rename a pending quarantine back, which changes
      the plan), re-derives the plan, refuses `prune_plan_changed` (exit 3)
@@ -195,13 +213,13 @@ rebaselined to `DELETE`. Rules:
      (`kept_quarantine_present`). Results per row are `removed`,
      `unlinked_not_durable` (the directory sync failed), `kept_*` or
      `failed:*`, with the bytes each unlinked; exit 1 when any row was not
-     `removed` (run a fresh dry run). No automation, timer, hook or agent runs
-     `--apply`.
+     `removed` (run a fresh dry run). Inspect the keep rows for outstanding
+     backups or other safety holds even when apply succeeds.
    - Quarantine paths are private to the storage tool (the cooperative
      pathname model): no reader opens `.<name>.pruning` by name, so a lease
      checked just before the unlink is the last reader check.
    - Generation rows (an occupied name). Reasons accumulate in this order:
-     `selected`, `newest`, `displaced`, `pinned` (a `<name>.pin.json` of any
+     `selected`, `newest`, `pinned` (a `<name>.pin.json` of any
      content), `quarantine_present` (its quarantine is kept), then
      `not_regular_file`, `receipt_unverified` (no `published`/`pruned` receipt
      naming it with its size), `sidecar_not_regular_file`, `other_links` (the
@@ -209,9 +227,12 @@ rebaselined to `DELETE`. Rules:
      probed: `open_reader` (the kernel refuses a write lease: some process has
      it open), `lease_unprovable` (any other lease failure, or metadata that
      cannot be read), then hashed: `receipt_unverified` when the bytes do not
-     hash to the receipt. Otherwise `remove` with `eligible_for_prune`.
+     hash to the receipt. A nonempty WAL or rollback journal gives
+     `sidecar_data_present`. Missing, unreadable, incomplete or mismatched
+     backup evidence gives `backup_unverified`. Otherwise `remove` with
+     `eligible_for_prune`.
    - Quarantine rows. Beside a vacant name it is never removed: `keep` with
-     any `displaced`/`pinned` mark of its name, then `lease_unprovable`,
+     any `pinned` mark of its name, then `lease_unprovable`,
      `not_regular_file`, `other_links`, `quarantine_sidecars_present` (a
      sidecar at its own name), `sidecar_not_regular_file`, or
      `quarantine_recovery_pending` (the next writer lock renames it back).

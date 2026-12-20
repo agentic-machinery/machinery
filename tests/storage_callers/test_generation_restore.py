@@ -28,7 +28,7 @@ import pytest
 from lu_machinery.api.resilience import connect_sqlite
 from lu_machinery.lib import readonly_sqlite
 from lu_machinery.lib.readonly_sqlite import open_readonly
-from lu_machinery.storage import cli, generations, topology
+from lu_machinery.storage import cli, generation_backups, generations, topology
 from lu_machinery.storage.topology import GENERATIONS_DIRNAME, SELECTOR_NAME
 from lu_machinery.storage.wal_permissions import StorePermissionRefused, hold_database, lift_database
 from tests.wait_helpers import wait_until
@@ -1952,6 +1952,153 @@ def test_publisher_refuses_another_stores_generation_as_candidate(publish_store,
 
 # --- storage prune (#1981): helpers for the two prune tests below -------------------------------------------
 
+@pytest.fixture
+def backup_run(tmp_path, monkeypatch):
+    """A local restic CLI fixture serving independent snapshot bytes and completion receipts."""
+    repo = tmp_path / "restic-fixture"
+    repo.mkdir()
+    script = repo / "restic"
+    script.write_text(
+        '#!/bin/sh\n'
+        'cd "$RESTIC_REPOSITORY" || exit 1\n'
+        'case "$1" in\n'
+        'snapshots) cat snapshots.json ;;\n'
+        'dump) file="./$2$3"\n'
+        '  echo $$ > "$file.pid"\n'
+        '  cat "$file" || exit 1\n'
+        '  if test -p "$file.block"; then exec cat "$file.block"; fi\n'
+        '  test ! -f "$file.fail" ;;\n'
+        '*) exit 1 ;;\n'
+        'esac\n'
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{repo}:{os.environ['PATH']}")
+    monkeypatch.setenv("RESTIC_REPOSITORY", str(repo))
+    snapshots: list[dict] = []
+    inventory = repo / "snapshots.json"
+    inventory.write_text("[]")
+    store = None
+    sequence = itertools.count(1)
+
+    def snapshot(generation, *, complete=True):
+        nonlocal store
+        if store != generation.parent:
+            snapshots.clear()
+            store = generation.parent
+        run = str(len(snapshots))
+        db, manifest = (f"{next(sequence):064x}" for _ in range(2))
+        backup = repo / db / str(generation).lstrip("/")
+        backup.parent.mkdir(parents=True)
+        shutil.copyfile(generation, backup)
+        entry = {"sha256": _sha256_bytes(backup), "bytes": backup.stat().st_size, "integrity": "ok"}
+        database_manifest = repo / db / "lu-offsite/DATABASES.json"
+        database_manifest.parent.mkdir()
+        database_manifest.write_text(json.dumps({"run": run, "databases": {str(generation): entry}}))
+        receipt = repo / manifest / "lu-offsite/RECEIPT.json"
+        receipt.parent.mkdir(parents=True)
+        status = "COMPLETE" if complete else "INCOMPLETE"
+        receipt.write_text(json.dumps({
+            "status": status, "run": run, "db_snapshots": [db],
+            "databases": {str(generation): {**entry, "snapshot": db, "status": "covered"}},
+        }))
+        snapshots.extend([
+            {"id": db, "tags": ["db", f"run-{run}"]},
+            {"id": manifest, "tags": ["receipt", status.lower(), f"run-{run}"]},
+        ])
+        inventory.write_text(json.dumps(snapshots))
+        return backup, receipt, database_manifest
+
+    return snapshot
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("oversized", [False, True])
+def test_prune_stalled_or_oversized_dump_releases_writer_lock(publish_store, backup_run, monkeypatch, oversized):
+    """A restic child blocked after partial or excessive output must be reaped before prune returns."""
+    selector, directory, old = publish_store
+    current = _add_generation(directory, "20261130T020000Z", ["current"])
+    with generations.writer_lock(selector) as held:
+        generations.publish_generation(current, held, mode="restore")
+    copy, _, _ = backup_run(old)
+    os.mkfifo(f"{copy}.block")
+    if oversized:
+        # The default 30s idle deadline exceeds the test deadline. Size alone must stop it.
+        copy.write_bytes(copy.read_bytes() + b"x")
+    else:
+        copy.write_bytes(b"x")
+        monkeypatch.setattr(generation_backups, "_DUMP_IDLE_SECONDS", 0.5)
+    with generations.writer_lock(selector):
+        plan = generations.plan_prune(selector)
+    assert _rows(plan)[old.name] == ("keep", ["backup_unverified"])
+    assert not plan["remove"] and old.exists() and selector.resolve() == current
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(Path(f"{copy}.pid").read_text()), 0)
+
+
+def test_prune_lost_rollback_copy_or_disk_exhaustion(publish_store, backup_run, capsys, monkeypatch):
+    """Only matching completed backups permit removal, even when restoring an older selection."""
+    selector, directory, selected = publish_store
+    old = _add_generation(directory, "20261130T020000Z", ["intermediate"])
+    displaced = _add_generation(directory, "20261130T030000Z", ["last"])
+    with generations.writer_lock(selector) as held:
+        generations.publish_generation(displaced, held, mode="restore")
+        generations.publish_generation(selected, held, mode="restore")
+    store = ["--store", str(selector)]
+    missing = ("keep", ["backup_unverified"])
+    eligible = ("remove", ["eligible_for_prune"])
+    with monkeypatch.context() as patch:
+        patch.delenv("RESTIC_REPOSITORY")
+        assert _rows(generations.plan_prune(selector)) == {
+            selected.name: ("keep", ["selected"]), old.name: missing, displaced.name: missing,
+        }
+    backup_run(selected)
+    backup_run(old, complete=False)
+    copy, receipt, db_manifest = backup_run(displaced)
+    assert cli.main(["prune", "--json", *store]) == 0
+    partial = json.loads(capsys.readouterr().out)
+    assert _rows(partial) == {selected.name: ("keep", ["selected"]), old.name: missing, displaced.name: eligible}
+    original = copy.read_bytes()
+    copy.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    assert _rows(generations.plan_prune(selector))[displaced.name] == missing
+    assert cli.main(["prune", "--apply", "--expect-plan", partial["plan_sha256"], *store]) == 3
+    assert "prune_plan_changed" in capsys.readouterr().err and displaced.exists()
+    copy.write_bytes(original)
+    failed = Path(f"{copy}.fail")
+    failed.touch()
+    assert _rows(generations.plan_prune(selector))[displaced.name] == missing
+    failed.unlink()
+    manifest = receipt.read_bytes()
+    wrong_run = json.loads(manifest)
+    wrong_run["run"] = "different"
+    for bad in (b"{", json.dumps(wrong_run).encode(), manifest.replace(b"covered", b"failed")):
+        receipt.write_bytes(bad)
+        assert _rows(generations.plan_prune(selector))[displaced.name] == missing
+    receipt.write_bytes(manifest)
+    metadata = db_manifest.read_bytes()
+    db_manifest.write_bytes(metadata.replace(b'"ok"', b'"failed"'))
+    assert _rows(generations.plan_prune(selector))[displaced.name] == missing
+    db_manifest.write_bytes(metadata)
+    backup_run(old)
+    # A later online copy with different bytes cannot hide an earlier exact backup.
+    changed, _, _ = backup_run(old)
+    changed.write_bytes(b"short")
+    wal = Path(f"{old}-wal")
+    wal.write_bytes(b"not backed up")
+    assert _rows(generations.plan_prune(selector))[old.name] == ("keep", ["sidecar_data_present"])
+    wal.unlink()
+    assert cli.main(["prune", "--keep-newest", "1", "--json", *store]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["last_switch"]["displaced"] == displaced.name
+    assert _rows(plan) == {selected.name: ("keep", ["selected"]), old.name: eligible, displaced.name: eligible}
+    assert generations.plan_prune(selector)["plan_sha256"] == plan["plan_sha256"]
+    assert cli.main(["prune", "--apply", "--expect-plan", plan["plan_sha256"], "--json", *store]) == 0
+    assert _results(json.loads(capsys.readouterr().out)) == [(old.name, "removed"), (displaced.name, "removed")]
+    assert selector.resolve() == selected and list(directory.glob("*.db")) == [selected]
+    for row in plan["remove"]:
+        tombstone = generations.read_receipt(directory / row["name"])
+        assert tombstone and tombstone["state"] == "pruned" and tombstone["backup"] == row["backup"]
+
+
 _PROTECTIONS = ("selected", "newest", "displaced", "pinned")
 
 
@@ -2108,7 +2255,7 @@ _PAIR_CASES = [
         "vacant_pinned_displaced",
         _steps(_vacant, lambda r, d, t, q: _pin(d, t), lambda r, d, t, q: _record_switch(d.parent / SELECTOR_NAME, t.name)),
         {},
-        ("keep", ["displaced", "pinned", "quarantine_recovery_pending"]),
+        ("keep", ["pinned", "quarantine_recovery_pending"]),
         None,
     ),
     (
@@ -2277,12 +2424,12 @@ def _release(child: subprocess.Popen) -> None:
     child.communicate(timeout=10)
 
 
-def test_prune_plan_gives_every_generation_and_quarantine_state_one_decision(publish_store, tmp_path, capsys):
+def test_prune_plan_gives_every_generation_and_quarantine_state_one_decision(publish_store, tmp_path, capsys, backup_run):
     """Defect class: a generation or quarantine state drops out of both plan sets, or a retained quarantine
     does not keep its generation at its name (#1987 round-3 F7), so apply removes or skips the wrong entry.
 
     Table-driven over the reachable rows of the state table in storage-topology.md: the named table
-    (every subset of the four protections x every reader result, and the structural overrides), the
+    (every subset of selection, recency, displacement and pin x every reader result, and the structural overrides), the
     name/quarantine pair table, the real write-lease reader check, plan hash binding, and every F7
     transition through dry run and apply.
     """
@@ -2294,17 +2441,18 @@ def test_prune_plan_gives_every_generation_and_quarantine_state_one_decision(pub
             for reader in ("free", "busy", "unprovable"):
                 case += 1
                 selector, target = _named_case(tmp_path / f"named{case}", bits, None)
+                backup_run(target)
                 leases = _FakeLeases({target.name: reader})
                 with pytest.MonkeyPatch.context() as patch:
                     patch.setattr(generations, "_generation_lease", leases)
-                    plan = generations.plan_prune(selector)
+                    plan = generations.plan_prune(selector, keep_newest=2)
                 _assert_partition(plan, target.parent)
-                expected = [mark for mark in _PROTECTIONS if mark in bits]
+                expected = [mark for mark in _PROTECTIONS if mark in bits and mark != "displaced"]
                 if not expected:
                     expected = {"free": ["eligible_for_prune"], "busy": ["open_reader"], "unprovable": ["lease_unprovable"]}[reader]
                 action = "remove" if expected == ["eligible_for_prune"] else "keep"
                 assert _rows(plan)[target.name] == (action, expected), (bits, reader)
-                assert (target.name in leases.probed) == (not bits), (bits, reader)
+                assert (target.name in leases.probed) == (not (bits - {"displaced"})), (bits, reader)
     # Structural overrides take precedence over the reader probe and join the protections.
     statics = {
         "receipt_missing": ["receipt_unverified"],
@@ -2335,6 +2483,7 @@ def test_prune_plan_gives_every_generation_and_quarantine_state_one_decision(pub
         root = tmp_path / f"pair-{name}"
         selector, directory, target = _pair_store(root)
         quarantine = _quarantine(target)
+        backup_run(target)
         setup(root, directory, target, quarantine)
         leases = _FakeLeases({quarantine.name: outcomes.get("q", "free"), target.name: outcomes.get("n", "free")})
         real_lstat = generations._lstat_or_error
@@ -2362,6 +2511,7 @@ def test_prune_plan_gives_every_generation_and_quarantine_state_one_decision(pub
 
     # The real reader check: a write lease is refused while any process holds the file open.
     selector, directory, target = _pair_store(tmp_path / "real")
+    backup_run(target)
     child = _hold_open(target)
     try:
         assert _rows(generations.plan_prune(selector))[target.name] == ("keep", ["open_reader"])
@@ -2403,7 +2553,7 @@ def test_prune_plan_gives_every_generation_and_quarantine_state_one_decision(pub
     displaced = directory / first["last_switch"]["displaced"]
     _pin(directory, displaced)
     pinned = generations.plan_prune(selector)
-    assert _rows(pinned)[displaced.name] == ("keep", ["newest", "displaced", "pinned"])
+    assert _rows(pinned)[displaced.name] == ("keep", ["pinned"])
     assert pinned["remove"] == first["remove"] and pinned["plan_sha256"] != first["plan_sha256"]
 
     # F7 transitions through dry run and apply, on a store switched only by recorded restores.
@@ -2417,7 +2567,9 @@ def test_prune_plan_gives_every_generation_and_quarantine_state_one_decision(pub
         generations.publish_generation(g4, held, mode="restore")
     capsys.readouterr()
     assert cli.main(["pin", g2.name, "--reason", "named by a tracked baseline", *store]) == 0
-    assert cli.main(["prune", "--keep-newest", "1", *store]) == 3
+    backup_run(g1)
+    backup_run(g2)
+    assert cli.main(["prune", "--keep-newest", "0", *store]) == 3
     assert "prune refused: invalid_keep_newest" in capsys.readouterr().err
     assert cli.main(["prune", *store]) == 0
     human = capsys.readouterr().out
@@ -2432,8 +2584,8 @@ def test_prune_plan_gives_every_generation_and_quarantine_state_one_decision(pub
     assert _rows(plan) == {
         g1.name: ("remove", ["eligible_for_prune"]),
         g2.name: ("keep", ["pinned"]),
-        g3.name: ("keep", ["newest", "displaced"]),
-        g4.name: ("keep", ["selected", "newest"]),
+        g3.name: ("keep", ["backup_unverified"]),
+        g4.name: ("keep", ["selected"]),
     }
     _crash_at_quarantine_unlink(selector, plan)
     assert quarantine.exists() and not g1.exists()
@@ -2654,10 +2806,10 @@ def test_prune_plan_gives_every_generation_and_quarantine_state_one_decision(pub
     assert not g2.exists() and not _quarantine(g2).exists()
 
 
-def test_prune_refuses_unprovable_displacement(publish_store, capsys):
+def test_prune_refuses_unprovable_displacement(publish_store, capsys, backup_run):
     """Defect class: the generation displaced by an unrecorded selector switch is planned for removal.
 
-    Prune keeps the generation the last selector switch displaced (decision C-9274). Only a switch record
+    Prune still requires evidence of the last selector switch. Only a switch record
     bound to the live selector link proves which one that is: a legacy receipt's ``previous``, a record for
     another link, or a malformed record refuses the plan instead of guessing.
     """
@@ -2682,7 +2834,9 @@ def test_prune_refuses_unprovable_displacement(publish_store, capsys):
     assert cli.main(["prune", *store]) == 3
     assert "the next publish or restore records it" in capsys.readouterr().err
 
-    # A recorded restore proves what it displaced, and a later publish keeps the restored-over state.
+    # Displacement remains auditable but does not keep a backed-up generation.
+    for generation in (g1, g2, g3, g4):
+        backup_run(generation)
     with generations.writer_lock(selector) as held:
         generations.publish_generation(g2, held, mode="restore")
     assert displaced() == g4.name
@@ -2696,10 +2850,10 @@ def test_prune_refuses_unprovable_displacement(publish_store, capsys):
     assert plan["last_switch"]["displaced"] == g2.name
     assert _rows(plan) == {
         g1.name: ("remove", ["eligible_for_prune"]),
-        g2.name: ("keep", ["displaced"]),
+        g2.name: ("remove", ["eligible_for_prune"]),
         g3.name: ("remove", ["eligible_for_prune"]),
-        g4.name: ("keep", ["newest"]),
-        g5.name: ("keep", ["selected", "newest"]),
+        g4.name: ("remove", ["eligible_for_prune"]),
+        g5.name: ("keep", ["selected"]),
     }
 
     # An unrecorded switch away and back leaves the selection's name unchanged but not its link: the generation
