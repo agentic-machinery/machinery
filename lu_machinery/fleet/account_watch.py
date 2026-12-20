@@ -23,6 +23,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 import urllib.parse
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
@@ -477,14 +478,15 @@ def _same_reset_window(stored_iso: object, current: dt.datetime | None) -> bool:
 def _prior_start_may_run(prior: object, reset_key: str, reset: dt.datetime | None, now: dt.datetime) -> bool:
     """Whether this window's last automatic start can still be running: its hard timeout plus a margin has not passed.
 
-    A record without a readable start or duration counts as running for the rest of its window.
+    A launch that was never confirmed, or a record without a readable start or duration, counts as running for the
+    rest of its window.
     """
     if not isinstance(prior, Mapping) or not (
         prior.get("window_resets_at") == reset_key or _same_reset_window(prior.get("window_resets_at"), reset)
     ):
         return False
     started, duration = _moment(prior.get("dispatched_at")), _number(prior.get("max_duration_s"))
-    return started is None or duration is None or now < started + dt.timedelta(seconds=duration, minutes=STOP_MINUTES)
+    return prior.get("status") != "dispatched" or started is None or duration is None or now < started + dt.timedelta(seconds=duration, minutes=STOP_MINUTES)
 
 
 def _reset_order(pool: str, row: object) -> tuple[float, str]:
@@ -631,20 +633,19 @@ def tick(
             elif alert is not None and alert[0] == "waste":
                 note(state, f"waste:{pool}:{reset_key}", "waste", pool, ["claude-cto"],
                      f"Account watch: {pool} {alert[1]} {consumers}")
-            short_only = False
             prior = (state.get("dispatches") or {}).get(pool)
             per_worker = 2.0 if pool.startswith("codex") else 1.5
-            # The target may be an earlier plan or pace moment; allowance is lost only at the reset itself.
-            final_day = reset_moment is not None and (reset_moment - now).total_seconds() <= FINAL_DAY_HOURS * 3600.0
-            left_at_target = projected + MIN_FLOOR_PCT
+            # Starts are timed to the reset itself: the target may be an earlier plan or pace moment, where nothing is lost.
+            if reset_moment is not None:
+                hours = (reset_moment - now).total_seconds() / 3600.0
+                projected = max(0.0, spendable - float(fc["effective_burn_pct_per_hour"]) * hours)
+            left_at_reset, short_only = projected + MIN_FLOOR_PCT, hours <= FINAL_WINDOW_HOURS
             if not enabled:
                 skip: tuple[str, str] | None = ("disabled", "account_watch_disabled")
             elif hours <= STOP_MINUTES / 60.0:
                 skip = ("stop_window", "within_20m_stop_window")
-            elif final_day and left_at_target > TARGET_LEFT_PCT:
+            elif hours <= FINAL_DAY_HOURS and left_at_reset > (STOP_LEFT_PCT if short_only else TARGET_LEFT_PCT):
                 skip = None
-            elif final_day and hours <= FINAL_WINDOW_HOURS and left_at_target > STOP_LEFT_PCT:
-                skip, short_only = None, True
             else:
                 skip = ("observe", "within_pace")
             if skip is None:
@@ -660,7 +661,9 @@ def tick(
                 report["pools"][pool] = {**fc, "action": skip[0], "reason": skip[1]}
                 continue
 
-            idx, item = _select_standby(pool, queue, now=now, available_s=max(0.0, hours * 3600.0 - STOP_MINUTES * 60.0), short_only=short_only)
+            # The job must end before the stop window, and its own use must fit above the stop line and the reserve.
+            available_s = min(hours * 3600.0 - STOP_MINUTES * 60.0, (left_at_reset - STOP_LEFT_PCT) / per_worker * 3600.0)
+            idx, item = _select_standby(pool, queue, now=now, available_s=max(0.0, available_s), short_only=short_only)
             if item is None or idx is None:
                 owners = [i["owner_coordinator"] for i in queue if pool_matches_item(pool, i) and isinstance(i.get("owner_coordinator"), str)]
                 note(state, f"empty:{pool}:{reset_key}", "queue_empty_expiring_allowance", pool, [*coord_recipients, *owners, "claude-cto"],
@@ -681,6 +684,7 @@ def tick(
                 "max_duration_s": item["max_duration_s"],
             }
             _write_json(resolved_state, "account_watch_state.json", state)
+            launch_began = time.monotonic()
             code, detail = dispatch(cmd)
             if code == 124:
                 state["dispatches"][pool]["status"] = "timeout_uncertain"
@@ -697,12 +701,14 @@ def tick(
                 continue
             queue.pop(idx)
             queue_changed = True
-            state["dispatches"][pool]["status"] = "dispatched"
+            # The hold on the pool counts from the confirmed launch, not from the start of this run.
+            launched = now + dt.timedelta(seconds=time.monotonic() - launch_began)
+            state["dispatches"][pool].update(status="dispatched", dispatched_at=_utc(launched))
             state.setdefault("totals", {})[pool] = int(state["totals"].get(pool, 0)) + 1
             _write_json(resolved_state, "account_watch_queue.json", {"schema_version": QUEUE_SCHEMA, "items": queue})
             _write_json(resolved_state, "account_watch_state.json", state)
             note(state, f"start:{pool}:{reset_key}:{task_id}", "auto_start", pool, ["claude-cto", item["owner_coordinator"]],
-                 f"Account watch: started read-only job {task_id} (item {item['item_id']}, {item['issue_ref']}) on {pool} ({projected:.1f}% projected left, {hours:.1f}h to target).")
+                 f"Account watch: started read-only job {task_id} (item {item['item_id']}, {item['issue_ref']}) on {pool} ({projected:.1f}% projected left, {hours:.1f}h to the reset).")
             report["dispatches"].append({"pool": pool, "task_id": task_id, "item_id": item["item_id"]})
             report["pools"][pool] = {**fc, "action": "dispatched", "reason": task_id}
 

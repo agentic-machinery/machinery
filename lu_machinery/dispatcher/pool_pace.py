@@ -14,13 +14,15 @@ runs dry while a sibling still has room (#2906). Equal deficits take the earlies
 the most remaining room, then the default, then the first label in sorted order.
 
 A subscription window in its last day goes before all of that (:func:`in_final_day`, owner order
-2026-12-20): what it has left is lost at the reset, so it takes the work first, earliest reset first.
+2026-12-20): what it has left is lost at the reset, so it takes the work first, earliest reset first,
+even when a sibling's pace is unknown.
 
 Hard filters come first: a used-up or reserved pool (``near_cap``) is unusable, and
 ``refusal(label)`` applies the same admission gates a pinned label meets (binding, plan and
 model pauses, credit period, recent rate limits). A credit pool that only API or batch jobs can
 spend (``use: api_batch``) is never a route. Anything unknown keeps the default account: an
-unreadable, old or malformed snapshot, or an eligible subscription pool whose pace is unknown. So does
+unreadable, old or malformed snapshot, or, with no account in its last day, an eligible subscription
+pool whose pace is unknown. So does
 having no eligible route (``none_behind_pace``). The returned record lists every candidate's inputs; the
 sign of the chosen ``deficit_pct_per_hour`` tells a route behind pace from the least-ahead one.
 """
@@ -194,7 +196,7 @@ def choose(
         best = min(usable, key=lambda item: _rank_key(*item))
         ranked[label] = best
         candidate["final_day"], candidate["deficit_pct_per_hour"] = best[0], best[1]
-    if unknown:
+    if unknown and not any(rank[0] for rank in ranked.values()):  # a proven last-day account needs no sibling's pace
         return keep_default("pace_unknown:" + ",".join(unknown))
     if not ranked:
         return keep_default("none_behind_pace")

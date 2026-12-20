@@ -241,10 +241,9 @@ def bind_agy_review_account(candidate: Any, snapshot: Mapping[str, object] | Non
     reset_b = _future_reset(pace_b, account_b, claude_gpt=claude_gpt, now=now)
     reset_a = _future_reset(pace_a, record_a, claude_gpt=claude_gpt, now=now)
     final_a, final_b = in_final_day(reset_a, room_a, now), in_final_day(reset_b, room_b, now)
-    if final_b and reset_b is not None and (not final_a or (reset_a is not None and reset_b < reset_a)):
-        return replace(candidate, invocation=f"{candidate.invocation} --agy-account b")
-    if final_a and reset_b != reset_a:
-        return candidate
+    if final_a != final_b or (final_a and reset_a != reset_b):
+        b_first = not final_a or (final_b and reset_a is not None and reset_b is not None and reset_b < reset_a)
+        return replace(candidate, invocation=f"{candidate.invocation} --agy-account b") if b_first else candidate
     min_room = 100.0 - credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT
     def_b = _signed_pace_deficit(pace_b)
     def_a = _signed_pace_deficit(pace_a)
