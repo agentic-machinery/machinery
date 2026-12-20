@@ -606,10 +606,15 @@ _LITERAL_SENTINELS.update(_GLOB_SENTINELS)
 # Marks a double-quoted ``$NAME`` or ``${NAME}`` (#2506): its value is one word, never split or
 # matched as a pattern. Expansion drops the marker.
 _QUOTED_EXPANSION = "\ue00c"
+# Marks a word with a quoted or escaped part (#2506): Bash reads no reserved word in it
+# (``"esac"``, ``\done``). `_Expander._segment` drops it once reserved words are read.
+_QUOTED_WORD = "\ue00d"
 # The ``$`` of an unquoted ANSI-C ``$'`` opener (#10633): the span stays
 # undecoded literal text, and ``_expand_word`` marks its value unknown there.
 _ANSI_C_OPENER = "\ue007"
-_UNMASK = str.maketrans({**{v: k for k, v in _LITERAL_SENTINELS.items()}, _ANSI_C_OPENER: "$", _QUOTED_EXPANSION: None})
+_UNMASK = str.maketrans(
+    {**{v: k for k, v in _LITERAL_SENTINELS.items()}, _ANSI_C_OPENER: "$", _QUOTED_EXPANSION: None, _QUOTED_WORD: None}
+)
 
 # Shared shell_shlex.split_operator_run separates punctuation runs before
 # this guard tracks scopes and redirections.
@@ -683,7 +688,8 @@ def _mask_quoted_literals(command: str) -> str:
     ``~`` and ``=`` are literal (``$`` and backtick still expand). Redirect and
     pathname-pattern and brace characters are literal inside either quote style or after a
     backslash; the ``{`` of a double-quoted ``${`` still opens the expansion. A double-quoted
-    ``$NAME`` or ``${NAME}`` gets ``_QUOTED_EXPANSION`` before its ``$``.
+    ``$NAME`` or ``${NAME}`` gets ``_QUOTED_EXPANSION`` before its ``$``; an opening quote or an
+    unquoted backslash gets ``_QUOTED_WORD`` before it.
     An unquoted ``$'`` opener keeps its ``$`` as ``_ANSI_C_OPENER``, so the span
     is never read as a ``$NAME`` reference to its first characters (#10633).
     """
@@ -695,6 +701,8 @@ def _mask_quoted_literals(command: str) -> str:
         char = command[i]
         if char == "\\" and not in_single and i + 1 < len(command):
             following = command[i + 1]
+            if not in_double:
+                out.append(_QUOTED_WORD)
             if following in "$`<>&*?[{" or (not in_double and following in "~="):
                 out.append(_LITERAL_SENTINELS[following])
             else:
@@ -702,8 +710,12 @@ def _mask_quoted_literals(command: str) -> str:
             i += 2
             continue
         if char == "'" and not in_double:
+            if not in_single and out[-1:] != [_ANSI_C_OPENER]:
+                out.append(_QUOTED_WORD)
             in_single = not in_single
         elif char == '"' and not in_single:
+            if not in_double:
+                out.append(_QUOTED_WORD)
             in_double = not in_double
         elif char == "$" and not in_single and not in_double and command.startswith("'", i + 1):
             char = _ANSI_C_OPENER
@@ -1274,6 +1286,7 @@ class _Expander:
 
     def _segment(self, tokens: list[str], prev_op: str, next_op: str) -> list[ShellWord]:
         body, header = self._strip_reserved(tokens, prev_op)
+        body = [tok.replace(_QUOTED_WORD, "") for tok in body]  # quoting matters only to reserved words
         self.uv_dir_bound = self._bound("UV_WORKING_DIR")
         # ``UV_ENV_FILE`` names a dotenv file a nested uv reads ``UV_WORKING_DIR`` from.
         self.uv_env_file_bound = self._bound("UV_ENV_FILE")
@@ -2706,21 +2719,26 @@ class _UnresolvedProgramOperand(ShellWord):
 def _option_values(text: str, cwd: str | None) -> list[str]:
     """Values an option word may carry that name paths.
 
-    ``--name=value`` and ``-o=value`` carry ``value``; ``-ovalue`` carries ``value``. A value counts
+    ``--name=value`` and ``-o=value`` carry ``value``; ``-ovalue`` carries ``value``, ``=`` included
+    (``-o/run=1/x``). A value counts
     when it looks like a path or exists, so ``-la`` and ``--format=json`` name nothing. A bundle of
     flags is ambiguous (``-ab/tmp/x`` is ``-a b/tmp/x`` or ``-a -b /tmp/x``), so both readings count:
     a program may create ``b/`` as it writes.
     """
     option, eq, value = text.partition("=")
-    if not eq and not option.startswith("--"):
-        value = text[2:]
+    candidates = [value] if eq else []
+    if not option.startswith("--"):
+        if not text.startswith("=", 2):  # ``-o=value`` carries ``value`` (above)
+            candidates.append(text[2:])
         # Each later flag may take the rest of the word as its value.
-        values = [text[k:] for k in range(3, len(text)) if text[k:].startswith(("/", "../")) and text[2:k].isalnum()]
-    else:
-        values = []
-    if value and (re.search(r"[./]", value) or (cwd and os.path.lexists(os.path.join(cwd, value)))):
-        values.insert(0, value)
-    return values
+        candidates += [
+            text[k:] for k in range(3, len(text)) if text[k:].startswith(("/", "./", "../")) and text[2:k].isalnum()
+        ]
+    return [
+        candidate
+        for candidate in dict.fromkeys(candidates)
+        if candidate and (re.search(r"[./]", candidate) or (cwd and os.path.lexists(os.path.join(cwd, candidate))))
+    ]
 
 
 _EXTGLOB_RE = re.compile(r"[?*+@!]\([^)]*\)?")

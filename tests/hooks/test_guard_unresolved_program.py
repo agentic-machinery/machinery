@@ -122,6 +122,7 @@ REFUSED_IN_PRIMARY = [
     ("case x in esac; $UNSET AGENTS.md", "$UNSET"),
     ("case x in\nesac\n$UNSET AGENTS.md", "$UNSET"),
     ("case x in a) :;; esac; $UNSET AGENTS.md", "$UNSET"),
+    ('case x in "esac") :;; esac; $UNSET AGENTS.md', "$UNSET"),
     ("[[ -n x ]] && $UNSET AGENTS.md", "$UNSET"),
     ("[[ a && $($UNSET AGENTS.md) ]]", "$UNSET"),
     ("echo $(( 1 + $($UNSET AGENTS.md) ))", "$UNSET"),
@@ -173,6 +174,7 @@ def test_unresolved_program_given_a_primary_path_is_refused_by_name(primary: Pat
         'cd "$ELSEWHERE" && $UNSET AGENTS.md',
         '$UNSET "$ROOT/AGENTS.md"',
         "echo {primary}/AGENTS.md | xargs $UNSET",
+        "$UNSET -o{primary}/run=blue/AGENTS.md",
     ],
 )
 def test_unresolved_program_reaching_the_primary_from_a_worktree_is_refused(primary: Path, command: str):
@@ -201,6 +203,8 @@ def test_unresolved_program_reaching_the_primary_from_a_worktree_is_refused(prim
         'case $m in (a|"$B") "$PYVAR" -m tool docs;; esac',
         'case $m in (done|"$B") "$PYVAR" -m tool docs;; esac',
         'case $m in fi | "$B" | esac) "$PYVAR" -m tool docs;; esac',
+        'case x in "esac") :;; esac; P="$PYVAR"; "$P" -m tool docs',
+        'case x in \\esac) :;; esac; "$PYVAR" -m tool docs',
         'case $m in a) :;& "$B"|c) :;;& "$C") "$PYVAR" -m tool docs;; esac',
         "find docs -name '*.py' -exec \"$PYVAR\" {} +",
         'ls docs | xargs "$PYVAR" -m tool',
@@ -222,6 +226,7 @@ def test_documented_interpreter_variable_keeps_working_in_the_primary(primary: P
         ("export LU_PYTHON=$(command -v tee); $LU_PYTHON AGENTS.md", {}),
         ("E=export; $E LU_PYTHON=tee; $LU_PYTHON AGENTS.md", {}),
         ("source ./env.sh; $LU_PYTHON AGENTS.md", {}),
+        ('"source" ./env.sh; $LU_PYTHON AGENTS.md', {}),
         ("LU_PYTHON=tee bash -c '$LU_PYTHON AGENTS.md'", {}),
     ],
 )
