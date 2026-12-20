@@ -1297,6 +1297,29 @@ def test_inventory_refuses_link_escape_and_mid_read_replacement(tmp_path, monkey
                 assert read_monitor_task(victim, tasks_dir=root)["status"] == "done"
 
 
+def test_warm_inventory_does_not_rebuild_paths_of_unchanged_tasks(tmp_path):
+    """Catch per-file path rebuilding, which made each warm scan of a large archive cost seconds of processor time."""
+    from lu_machinery.common.task_store_paths import CollectorTaskIndex
+    from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME
+
+    archive = tmp_path / ARCHIVE_DIR_NAME
+    archive.mkdir()
+    for path in (tmp_path / "hot.json", tmp_path / "gone.json", archive / "old.json"):
+        path.write_text(json.dumps({"task_id": path.stem, "status": "done"}))
+    index = CollectorTaskIndex(tmp_path, snapshot_collector._project_task)
+    first = index.refresh()
+    (tmp_path / "gone.json").unlink()
+    (tmp_path / "hot.json").write_text('{"task_id":"hot","status":"running"}')
+    second = index.refresh()
+
+    for directory, names in ((tmp_path, ["hot.json"]), (archive, ["old.json"])):
+        assert [path.name for path in second[directory].files] == names
+        before = {path.name: path for path in first[directory].files}
+        assert all(path is before[path.name] for path in second[directory].files)
+    assert second[tmp_path].files[tmp_path / "hot.json"].data["status"] == "running"
+    assert second[archive].files[archive / "old.json"] is first[archive].files[archive / "old.json"]
+
+
 def test_inventory_stalled_or_failed_leader_does_not_poison_next_cycle(tmp_path):
     """A stuck leader must not strand followers or pin failed state into the next batch."""
     from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex

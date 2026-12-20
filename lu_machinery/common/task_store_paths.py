@@ -62,6 +62,7 @@ class NonRegularTaskFile(OSError):
 class _Directory:
     files: dict[Path, _Version] = field(default_factory=dict)
     failures: dict[Path, OSError] = field(default_factory=dict)
+    paths: dict[str, Path] = field(default_factory=dict)  # file name to its key in ``files``
 
 
 class CollectorTaskIndex:
@@ -96,22 +97,25 @@ class CollectorTaskIndex:
     def _scan(self, directory: Path, fd: int) -> _Directory:
         from lu_machinery.orchestration.task_record_store import _DISPATCHER_SIDECAR_SUFFIXES
 
-        previous = self._previous.get(directory, _Directory()).files
+        previous = self._previous.get(directory, _Directory())
         result = _Directory()
         with os.scandir(fd) as entries:
             names = sorted(e.name for e in entries if e.name.endswith(".json")
                            and not e.name.endswith(_DISPATCHER_SIDECAR_SUFFIXES))
         for name in names:
-            path = directory / name
+            # A Path caches its string and hash. Building a new one for every unchanged
+            # file costs more than the stat that proves the file unchanged.
+            path = previous.paths.get(name) or directory / name
             try:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                 if not stat.S_ISREG(info.st_mode):
                     raise NonRegularTaskFile(errno.EINVAL, "not a regular task file", str(path))
-                prior = previous.get(path)
+                prior = previous.files.get(path)
                 if prior is not None and _record_stamp(prior.info) == _record_stamp(info):
                     result.files[path] = prior
                 else:
                     result.files[path] = self._read_version(fd, path, info)
+                result.paths[name] = path
             except FileNotFoundError:
                 continue
             except OSError as exc:
