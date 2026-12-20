@@ -1339,6 +1339,41 @@ def test_a_worktree_that_takes_the_branch_during_its_delete_gets_the_ref_back(
     )
 
 
+def test_a_delete_that_cannot_be_put_back_is_recorded_as_a_removed_local_ref(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: a branch deleted under a worktree and not restored is reported as kept, so the run looks clean.
+
+    The put-back is a ref write and can fail (no space, for one). The branch is then missing while
+    a worktree points at it, and the decision and the outcome receipt have to say the ref is gone.
+    """
+    proven = git(repo, "rev-parse", "main")
+    git(repo, "branch", "codex/landed", proven)
+    linked = tmp_path / "late-worktree"
+    original = sweep._git
+
+    def attach_then_fail_the_put_back(root: Path, *args: str, **kwargs: object):
+        sent = str(kwargs.get("input") or "")
+        if args[:1] == ("update-ref",) and "delete refs/heads/codex/landed" in sent:
+            git(repo, "worktree", "add", str(linked), "codex/landed")
+        if args[:1] == ("update-ref",) and "create refs/heads/codex/landed" in sent:
+            return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: No space left on device")
+        return original(root, *args, **kwargs)
+
+    monkeypatch.setattr(sweep, "_git", attach_then_fail_the_put_back)
+
+    item = by_name(run(repo, apply=True))["codex/landed"]
+
+    assert ref_sha(repo, "codex/landed") is None
+    assert (item.classification, item.local_deleted, item.remote_deleted) == ("report-only", True, False)
+    assert item.reason == (
+        "local ref removed and not restored: a worktree checked the branch out during the delete; "
+        f"refs/heads/codex/landed could not be put back at {proven}: fatal: No space left on device"
+    )
+    outcome = json.loads(sweep._ledger_file(repo).read_text(encoding="utf-8").splitlines()[-1])
+    assert (outcome["branch"], outcome["local_deleted"], outcome["error"]) == ("codex/landed", True, item.reason)
+
+
 def test_rescue_upstream_and_recent_tasks_are_not_archived(repo: Path) -> None:
     """Finding 5: rescue refs, unpushed upstreams, and recent released tasks stay."""
     rescue = commit_unique(repo, "rescue/held-patch", days=8)

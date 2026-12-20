@@ -252,44 +252,47 @@ def test_expired_no_pr_branch_is_archived_and_a_pr_head_is_not(repo: Path, monke
     assert len(bundles) == 1
 
 
-def test_branch_already_on_main_goes_only_with_proven_deletes_and_weaker_proof_stays(repo: Path, monkeypatch) -> None:
-    """Defect class: a landed local branch that still tracks origin/main is listed on every run and never removed.
+def test_a_scheduled_proven_delete_removes_the_remote_ref_and_keeps_every_local_branch(repo: Path, monkeypatch) -> None:
+    """Defect class: an unattended run deletes a local branch, which Git cannot rule a checkout out of.
 
-    The job's own rules cover a branch whose upstream is gone or that was never tracked. One that
-    tracks ``origin/main`` matched neither, so only ``branch_sweep`` proved it and nothing applied
-    the proof (#3080). The switch applies the two ancestry proofs and nothing weaker.
+    The switch applies the two ancestry proofs to the remote ref, where the server compares and
+    deletes in one step, and nothing weaker. A local branch stays and is listed, whether its
+    remote ref went or it never had one (#3080).
     """
     landed = _commit(repo, "codex/landed")
     _git(repo, "merge", "--ff-only", "codex/landed")
+    local_only = _commit(repo, "codex/local-only")
+    _git(repo, "merge", "--ff-only", "codex/local-only")
     same_patch = _commit(repo, "codex/same-patch")
     _git(repo, "cherry-pick", same_patch)
-    _git(repo, "push", "origin", "main")
-    _git(repo, "branch", "--set-upstream-to=origin/main", "codex/landed")
+    _git(repo, "push", "origin", "main", "codex/landed")
+    _git(repo, "branch", "--set-upstream-to=origin/main", "codex/local-only")
     unmerged = _commit(repo, "claude/unmerged")
     assert _git(repo, "rev-parse", "main") != same_patch
     _github(monkeypatch, [])
+    kept = {"codex/landed": landed, "codex/local-only": local_only, "codex/same-patch": same_patch,
+            "claude/unmerged": unmerged}
 
     listed = cleanup.archive_expired_branches(repo, apply=True, github=cleanup.GitHubReads())
 
     assert listed["ok"] is True and listed["deleted"] == []
-    assert (listed["classes"]["delete-ancestor"], listed["classes"]["delete-evidence"]) == (1, 1)
-    assert _git(repo, "rev-parse", "codex/landed") == landed
+    assert (listed["classes"]["delete-ancestor"], listed["classes"]["delete-evidence"]) == (2, 1)
+    assert _git(repo, "ls-remote", "--heads", "origin", "codex/landed").startswith(landed)
 
     dry = cleanup.archive_expired_branches(repo, apply=False, github=cleanup.GitHubReads(), proven_deletes=True)
 
-    assert dry["deleted"] == [] and _git(repo, "rev-parse", "codex/landed") == landed
+    assert dry["deleted"] == [] and _git(repo, "ls-remote", "--heads", "origin", "codex/landed").startswith(landed)
 
     applied = cleanup.archive_expired_branches(repo, apply=True, github=cleanup.GitHubReads(), proven_deletes=True)
 
     assert applied["ok"] is True
     assert [(item["branch"], item["classification"], item["local_sha"], item["local_deleted"], item["remote_deleted"])
-            for item in applied["deleted"]] == [("codex/landed", "delete-ancestor", landed, True, False)]
-    assert subprocess.run(["git", "rev-parse", "--verify", "-q", "refs/heads/codex/landed"], cwd=repo,
-                          check=False, capture_output=True, timeout=30).returncode == 1
-    assert _git(repo, "rev-parse", "codex/same-patch") == same_patch
-    assert _git(repo, "rev-parse", "claude/unmerged") == unmerged
-    assert applied["classes"]["delete-evidence"] == 1
-    assert _git(repo, "merge-base", "--is-ancestor", landed, "origin/main") == ""
+            for item in applied["deleted"]] == [("codex/landed", "delete-ancestor", landed, False, True)]
+    assert applied["deleted"][0]["reason"].endswith(branch_sweep.LOCAL_REF_KEPT)
+    assert _git(repo, "ls-remote", "--heads", "origin", "codex/landed") == ""
+    assert {name: _git(repo, "rev-parse", name) for name in kept} == kept
+    assert (applied["classes"]["delete-ancestor"], applied["classes"]["delete-evidence"]) == (1, 1)
+    assert applied["classes"]["report-only"] == listed["classes"].get("report-only", 0) + 1
 
 
 def test_a_proven_delete_that_stops_after_removing_the_remote_ref_is_listed_and_fails_the_step(
@@ -300,13 +303,21 @@ def test_a_proven_delete_that_stops_after_removing_the_remote_ref_is_listed_and_
     _git(repo, "merge", "--ff-only", "codex/landed")
     _git(repo, "push", "origin", "main", "codex/landed")
     _github(monkeypatch, [])
-    monkeypatch.setattr(branch_sweep, "_delete_proven_ref", lambda *_args: "the local ref is locked")
+    read_origin = branch_sweep._origin_head
+
+    def unreadable_once_gone(root: Path, name: str):
+        head = read_origin(root, name)
+        if name == "codex/landed" and head is None:
+            raise RuntimeError("origin did not answer")
+        return head
+
+    monkeypatch.setattr(branch_sweep, "_origin_head", unreadable_once_gone)
 
     result = cleanup.archive_expired_branches(repo, apply=True, github=cleanup.GitHubReads(), proven_deletes=True)
 
     assert [(item["branch"], item["classification"], item["remote_deleted"], item["local_deleted"], item["reason"])
             for item in result["deleted"]] == [
-        ("codex/landed", "report-only", True, False, "local deletion failed: the local ref is locked"),
+        ("codex/landed", "report-only", True, False, "remote verification failed: origin did not answer"),
     ]
     assert (result["ok"], result["action"]) == (False, "error")
     assert result["error"] == "1 proven branch deletion(s) removed a ref and then stopped; see deleted"
@@ -317,13 +328,17 @@ def test_a_proven_delete_that_stops_after_removing_the_remote_ref_is_listed_and_
 def test_a_partial_proven_delete_is_an_error_even_when_the_sweep_then_defers(repo: Path, monkeypatch) -> None:
     """Defect class: a later transient refusal turns a run that removed a ref and stopped into a green deferral."""
     partial = branch_sweep.Decision(
-        "codex/landed", "report-only", "local deletion failed: occupation evidence: in-progress operation",
+        "codex/landed", "report-only", "remote verification failed: origin did not answer",
         "a" * 40, "a" * 40, 1, remote_deleted=True,
+    )
+    lost = branch_sweep.Decision(
+        "codex/lost", "report-only", "local ref removed and not restored: no space left on device",
+        "b" * 40, None, 1, local_deleted=True,
     )
     transient = f"{cleanup._ARCHIVE_TRANSIENT} in a worktree"
 
     def stops_after_one(*_args, **_kwargs):
-        raise branch_sweep.SweepError(transient, [partial])
+        raise branch_sweep.SweepError(transient, [partial, lost])
 
     _github(monkeypatch, [])
     monkeypatch.setattr(branch_sweep, "sweep", stops_after_one)
@@ -332,9 +347,12 @@ def test_a_partial_proven_delete_is_an_error_even_when_the_sweep_then_defers(rep
 
     assert (result["ok"], result["action"]) == (False, "error")
     assert result["error"] == (
-        f"1 proven branch deletion(s) removed a ref and then stopped; see deleted; {transient}"
+        f"2 proven branch deletion(s) removed a ref and then stopped; see deleted; {transient}"
     )
-    assert [item["branch"] for item in result["deleted"]] == ["codex/landed"]
+    assert [(item["branch"], item["local_deleted"], item["remote_deleted"]) for item in result["deleted"]] == [
+        ("codex/landed", False, True),
+        ("codex/lost", True, False),
+    ]
 
     def only_defers(*_args, **_kwargs):
         raise branch_sweep.SweepError(transient, [])

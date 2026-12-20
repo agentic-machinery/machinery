@@ -597,14 +597,20 @@ verdicts are listed in the receipt and not applied, unless the job runs with
 by ancestry alone, `delete-merged` (the tip is a merged pull request's head)
 and `delete-ancestor` (the tip is already on `origin/main`), through
 `branch_sweep`'s own receipted deletion; `delete-evidence` stays listed. It
-covers what the rules above miss, for example a landed local branch that
-still tracks `origin/main`. The local ref goes in one ref transaction, only
-while it still holds the proven SHA. A ref transaction does not refuse a
-checked-out branch as `git branch -D` does, so the worktrees are read before
-and after it: if a worktree took the branch during the delete, the ref is put
-back at the same SHA and the delete is reported as not done. The repository's
+removes the remote ref only, where the server compares the SHA and deletes in
+one step. The local branch stays and is listed with the reason `local ref
+kept: a scheduled run deletes no local branch`: Git cannot delete a branch and
+rule out a checkout of it in one step, so an unattended run does not try. A
+landed local branch (one that still tracks `origin/main`, for example) goes
+when someone runs `branch_sweep --apply` on that repository. That run deletes
+the local ref in one ref transaction, only while it still holds the proven
+SHA, and reads the worktrees before and after: if a worktree took the branch
+during the delete, the ref is put back at the same SHA and the delete is
+reported as not done. If the put-back fails, the decision and the evidence
+ledger record the local ref as removed, with the SHA to restore
+(`git update-ref refs/heads/<branch> <sha>`). The repository's
 receipt lists every ref removed under `archive.deleted`; a deletion that
-removed the remote ref and then stopped is listed there with its reason and
+removed a ref and then stopped is listed there with its reason and
 fails the step, whatever else the run then defers. Each repository's
 receipt carries `classes` (row counts as `origin:` or `local:` plus
 `<action>/<proof or refusal>`) and `archive` (counts by verdict, archived and

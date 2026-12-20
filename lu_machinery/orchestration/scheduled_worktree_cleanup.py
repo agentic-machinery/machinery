@@ -1920,8 +1920,9 @@ def archive_expired_branches(
     Only the archive applies: an agent branch with no pull request, worktree or live task whose
     local ref is at least the archive age old is bundled, receipted and then removed locally.
     Every other branch_sweep verdict, its ``delete-*`` classes included, is listed only, unless
-    ``proven_deletes`` is set: then the two ancestry-proven classes
-    (``branch_sweep.ANCESTRY_PROOF_CLASSES``) are applied too and returned as ``deleted``. A branch
+    ``proven_deletes`` is set: then the remote refs of the two ancestry-proven classes
+    (``branch_sweep.ANCESTRY_PROOF_CLASSES``) are deleted too and returned as ``deleted``, and their
+    local refs stay (``branch_sweep.LOCAL_REF_KEPT``). A branch
     whose tip is any pull request's head counts as having that pull request, so it is never
     archived as a no-PR branch. Issue-timeline evidence reads stop once the run is degraded.
     """
@@ -2413,9 +2414,9 @@ Related:
         "--proven-branch-deletes",
         action="store_true",
         help=(
-            "With --apply, also delete the branches branch_sweep proves by ancestry alone (the tip is a merged "
-            "pull request's head, or already on origin/main). Default: those verdicts are listed only. "
-            "Example: --fleet-repos --apply --proven-branch-deletes"
+            "With --apply, also delete the remote refs of the branches branch_sweep proves by ancestry alone (the "
+            "tip is a merged pull request's head, or already on origin/main). Their local refs stay and are listed. "
+            "Default: those verdicts are listed only. Example: --fleet-repos --apply --proven-branch-deletes"
         ),
     )
     parser.add_argument(

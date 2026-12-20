@@ -1154,9 +1154,9 @@ def sweep(
     ``archive_only`` keeps every ``delete-*`` verdict as a listed decision and applies only the
     expired-branch archive (bundle, receipt, then local compare-and-delete); remote refs and the
     tracking refs stay untouched, so no closing fetch runs. ``proven_deletes`` names the
-    ``delete-*`` classes such a run applies all the same (the scheduled job passes
-    :data:`ANCESTRY_PROOF_CLASSES`, #3080); the closing fetch then runs only when one of them
-    deleted a remote ref.
+    ``delete-*`` classes whose remote ref such a run deletes all the same (the scheduled job
+    passes :data:`ANCESTRY_PROOF_CLASSES`, #3080); the closing fetch then runs only when one of
+    them did. Their local refs stay and are listed: see :data:`LOCAL_REF_KEPT`.
     """
 
     def applies(classification: str) -> bool:
@@ -1226,7 +1226,7 @@ def sweep(
                     recent_tasks=_recent_released_tasks(repo),
                 )
                 if applies(verdict.classification):
-                    verdict = _apply(repo, branch, verdict)
+                    verdict = _apply(repo, branch, verdict, keep_local=archive_only)
             decisions.append(verdict)
         if apply:
             decisions = _apply_archive(
@@ -1394,10 +1394,12 @@ def _append_outcome(
     )
 
 
-def _apply(repo: Path, branch: Branch, verdict: Decision) -> Decision:
+def _apply(repo: Path, branch: Branch, verdict: Decision, *, keep_local: bool = False) -> Decision:
     from dataclasses import replace
 
     name = branch.name
+    if keep_local and not branch.remote_sha:
+        return replace(verdict, classification="report-only", reason=f"{verdict.reason}; {LOCAL_REF_KEPT}")
     if verdict.classification == "delete-ancestor":
         try:
             main = _origin_head(repo, "main")
@@ -1470,9 +1472,18 @@ def _apply(repo: Path, branch: Branch, verdict: Decision) -> Decision:
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
             reason = f"remote verification failed: {exc}"
             return finish(replace(verdict, classification="report-only", reason=reason), reason)
-    if branch.local_sha:
+    if branch.local_sha and keep_local:
+        kept = f"{verdict.reason}; {LOCAL_REF_KEPT}"
+        if not verdict.remote_deleted:
+            return finish(replace(verdict, classification="report-only", reason=kept), None)
+        verdict = replace(verdict, reason=kept)
+    elif branch.local_sha:
         try:
             error = _delete_proven_ref(repo, name, branch.local_sha)
+        except _ProvenRefLost as exc:
+            # The ref is gone. Say so, or the receipt reports a clean run over a missing branch.
+            reason = f"local ref removed and not restored: {exc}"
+            return finish(replace(verdict, classification="report-only", reason=reason, local_deleted=True), reason)
         except Exception as exc:
             reason = f"local deletion failed: {exc}"
             return finish(replace(verdict, classification="report-only", reason=reason), reason)
@@ -1486,6 +1497,15 @@ def _apply(repo: Path, branch: Branch, verdict: Decision) -> Decision:
     return finish(verdict, None)
 
 
+LOCAL_REF_KEPT = "local ref kept: a scheduled run deletes no local branch"
+"""Git cannot delete a branch and rule out a checkout of it in one step, and a scheduled run has
+no one watching, so it leaves local refs to a ``--apply`` run someone started (#3080)."""
+
+
+class _ProvenRefLost(RuntimeError):
+    """The ref was deleted and could not be put back, so the branch is gone at the recorded SHA."""
+
+
 def _delete_proven_ref(repo: Path, name: str, sha: str) -> str | None:
     """Delete ``refs/heads/name`` only while it still holds ``sha``; return why it stayed, else ``None``.
 
@@ -1494,7 +1514,8 @@ def _delete_proven_ref(repo: Path, name: str, sha: str) -> str | None:
     also refuses a branch some worktree has checked out, which a ref transaction does not, and a
     worktree can attach between the scan here and the delete. So the worktrees are read again
     afterwards: if one holds the branch now, or they cannot be read, the ref is put back at the
-    same SHA and the delete is reported as not done.
+    same SHA and the delete is reported as not done. A put-back that fails raises
+    :class:`_ProvenRefLost`, because the branch is then missing and the caller must record that.
     """
     if not _valid(name, repo) or not SHA_RE.fullmatch(sha):
         return f"unsafe ref {name}"
@@ -1515,10 +1536,13 @@ def _delete_proven_ref(repo: Path, name: str, sha: str) -> str | None:
         held = f"worktrees could not be read after the delete ({exc})"
     if held is None:
         return None
-    restored = _git(repo, "update-ref", "--stdin", "--no-deref", input=f"create {ref} {sha}\n")
-    if restored.returncode != 0:
+    try:
+        restored = _git(repo, "update-ref", "--stdin", "--no-deref", input=f"create {ref} {sha}\n")
         detail = (restored.stderr or restored.stdout or "").strip() or f"git update-ref exited {restored.returncode}"
-        return f"{held}; the ref could not be put back: {detail}"
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _ProvenRefLost(f"{held}; {ref} could not be put back at {sha}: {exc}") from exc
+    if restored.returncode != 0:
+        raise _ProvenRefLost(f"{held}; {ref} could not be put back at {sha}: {detail}")
     return f"{held}; the ref was put back"
 
 
