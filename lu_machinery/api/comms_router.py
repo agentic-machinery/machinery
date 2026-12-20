@@ -11,10 +11,6 @@ Endpoints:
   GET /api/comms/inbox                 Queued Fleet Comms deliveries for one agent (body-free)
   GET /api/comms/v1/metrics            Authority failure metrics
   GET /api/comms/v1/dead-letters       Paginated body-free dead-letter events (delivery + job)
-
-Retired with the legacy broker and channel stores (#515), each a 410 naming
-its replacement: the /channels/{name} reads, /by-module, POST /cleanup,
-POST /acknowledge/{id} and POST /channels/{name}/post.
 """
 
 import asyncio
@@ -28,9 +24,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import MachineryConfigError
@@ -283,98 +278,6 @@ async def live_activity(
         "dispatch_limit": limit,
         "dispatch_next_cursor": None,
     }
-
-
-# ==================== ACTIONS ====================
-
-
-@router.post("/cleanup")
-async def cleanup_zombies(max_age_hours: float = Query(24.0)):
-    """Retired legacy mutation endpoint."""
-    _ = max_age_hours
-    return JSONResponse(
-        status_code=410,
-        content={"error": "legacy comms writes retired; use fleet-comms authority tooling"},
-    )
-
-
-@router.post("/acknowledge/{message_id}")
-async def acknowledge_message(message_id: int):
-    """Retired legacy mutation endpoint."""
-    _ = message_id
-    return JSONResponse(
-        status_code=410,
-        content={"error": "legacy acknowledge retired; use fleet-comms delivery receipts"},
-    )
-
-
-# ══════════════════════════════════════════════════════════════════
-# Retired legacy channel routes (#1190 Phase B.3, removed in #515)
-# ══════════════════════════════════════════════════════════════════
-#
-# Every route answers 410 naming its replacement; authority writes enter
-# through fleet-comms and the Monitor API stays read-only.
-
-
-class ChannelPostRequest(BaseModel):
-    """Pydantic body for POST /channels/{name}/post."""
-
-    body: str
-    to_agents: list[str] = []
-    parent_id: str | None = None
-    correlation_id: str | None = None
-    from_agent: str = "user"
-    auto_snapshot: bool = True
-
-
-def _retired_read(replacement: str) -> JSONResponse:
-    """A legacy store read removed with the broker and channel stores (#515)."""
-    return JSONResponse(
-        status_code=410,
-        content={"error": "retired: the legacy broker and channel stores are removed (#515)", "replacement": replacement},
-    )
-
-
-_CHANNEL_READ_REPLACEMENT = (
-    "channel-wide history is retired; a seat reads its own deliveries with "
-    "<project python> -I -m lu_machinery.fleet_comms deliveries pending --recipient <slot>, then "
-    "<project python> -I -m lu_machinery.fleet_comms deliveries receive --recipient <slot> "
-    "--worker-id <slot>; ACP discussions: "
-    "GET /api/fleet/acp/conversations (metadata) and "
-    "GET /api/runtime/acp/conversations/<conversation-id>/transcript (loopback only)"
-)
-
-
-@router.get("/channels/{name}")
-@router.get("/channels/{name}/messages")
-@router.get("/channels/{name}/deliveries")
-def retired_channel_reads(name: str):
-    """Retired legacy channel store reads."""
-    _ = name
-    return _retired_read(_CHANNEL_READ_REPLACEMENT)
-
-
-@router.get("/channels/{name}/threads/{thread_id}")
-def retired_channel_thread(name: str, thread_id: str):
-    """Retired legacy channel thread read."""
-    _ = (name, thread_id)
-    return _retired_read(_CHANNEL_READ_REPLACEMENT)
-
-
-@router.post("/channels/{name}/post")
-async def post_to_channel(name: str, req: ChannelPostRequest, request: Request):
-    """Retired browser channel mutation endpoint."""
-    _ = (name, req, request)
-    return JSONResponse(
-        status_code=410,
-        content={"error": "browser channel writes retired; the Monitor API is read-only"},
-    )
-
-@router.get("/by-module/{track}/{slug}")
-def retired_messages_by_module(track: str, slug: str):
-    """Retired legacy broker trail for a module."""
-    _ = (track, slug)
-    return _retired_read("GET /api/fleet/requests")
 
 
 # ==================== INBOX (#1309) ====================

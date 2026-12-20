@@ -1279,7 +1279,6 @@ def _registered_endpoints(connection: SQLiteConnection | None) -> dict[str, dict
 
 
 @router.get("/agents")
-@router.get("/endpoints")
 def fleet_agents(
     agent: str | None = Query(default=None),
     state: str | None = Query(default=None),
