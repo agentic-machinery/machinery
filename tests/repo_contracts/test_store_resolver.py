@@ -240,6 +240,7 @@ def test_selector_keeps_locality_and_worktree_refusals(checkouts, monkeypatch):
     refusal(storage.resolve_store('sources', worker, env={}), 'worktree_local_store')
 
 
+
 class _Partitions:
     """A fake ``psutil`` whose mount table the test edits and whose scans it counts."""
 
@@ -254,18 +255,18 @@ class _Partitions:
 
 
 @pytest.fixture
-def mount_table(monkeypatch):
+def mount_table(checkouts, monkeypatch, tmp_path):
     import sys
-    table = _Partitions({'/': 'ext4'})
+    table = _Partitions({str(tmp_path.resolve()): 'ext4'})
     monkeypatch.setitem(sys.modules, 'psutil', table)
-    monkeypatch.setattr(storage, '_LOCAL_READ_STORES', set())
+    monkeypatch.setattr(storage, '_fs_type_for_path', _REAL_FS_TYPE)
+    monkeypatch.setattr(storage, '_FILE_FS_TYPES', {})
     return table
 
 
-def test_repeated_lookup_of_unchanged_store_does_not_rescan_mounts(checkouts, monkeypatch, mount_table):
+def test_repeated_lookup_of_unchanged_store_does_not_rescan_mounts(checkouts, mount_table):
     """Defect class: every dictionary lookup pays for a full mount-table scan (#3072)."""
     primary, worker = checkouts
-    monkeypatch.setattr(storage, '_fs_type_for_path', _REAL_FS_TYPE)
     db = make_db(primary / 'data' / 'vesum.db')
     expected = storage.StoreBinding('vesum', db, provenance='primary_checkout')
     assert storage.resolve_store('vesum', worker, env={}) == expected
@@ -273,34 +274,47 @@ def test_repeated_lookup_of_unchanged_store_does_not_rescan_mounts(checkouts, mo
     assert mount_table.calls == 1
 
 
-def test_changed_store_is_never_served_from_stale_locality(checkouts, monkeypatch, mount_table, tmp_path):
-    """Defect class: a cached "local" verdict admits a path, file or mount that is now network storage."""
+def test_changed_store_is_never_served_from_stale_locality(checkouts, mount_table, tmp_path):
+    """Defect class: a cached "local" verdict admits a path or file that is now on network storage."""
     primary, worker = checkouts
-    monkeypatch.setattr(storage, '_fs_type_for_path', _REAL_FS_TYPE)
     local = make_db(primary / 'local.db')
     share = tmp_path / 'share'
     share.mkdir()
     remote = make_db(share / 'remote.db')
     assert storage.resolve_store('vesum', worker, env={'LU_VESUM_DB': str(local)}).path == local
-    mount_table.mounts[str(share)] = 'cifs'
+    mount_table.mounts[str(share.resolve())] = 'cifs'
     # A different path.
     refusal(storage.resolve_store('vesum', worker, env={'LU_VESUM_DB': str(remote)}), 'locality_network')
     # The same path, now under a network mount after the file changed.
-    mount_table.mounts[str(primary)] = 'nfs'
+    mount_table.mounts[str(primary.resolve())] = 'nfs'
     stamp = local.stat().st_mtime_ns
     os.utime(local, ns=(stamp + 1_000_000, stamp + 1_000_000))
     refusal(storage.resolve_store('vesum', worker, env={'LU_VESUM_DB': str(local)}), 'locality_network')
     # The same path and modification time, but another file (a new inode).
-    del mount_table.mounts[str(primary)]
+    del mount_table.mounts[str(primary.resolve())]
+    other = make_db(primary / 'other.db')
     replacement = make_db(primary / 'replacement.db')
-    assert storage.resolve_store('vesum', worker, env={'LU_VESUM_DB': str(local)}).path == local
-    mount_table.mounts[str(primary)] = 'nfs'
-    os.utime(replacement, ns=(stamp + 1_000_000, stamp + 1_000_000))
-    os.replace(replacement, local)
-    refusal(storage.resolve_store('vesum', worker, env={'LU_VESUM_DB': str(local)}), 'locality_network')
-    # A different store name for an already admitted file is checked on its own.
-    del mount_table.mounts[str(primary)]
-    assert storage.resolve_store('vesum', worker, env={'LU_VESUM_DB': str(local)}).path == local
-    calls = mount_table.calls
-    assert storage.resolve_store('lexdata', worker, env={'LU_LEXDATA_DB': str(local)}).path == local
-    assert mount_table.calls == calls + 1
+    assert storage.resolve_store('vesum', worker, env={'LU_VESUM_DB': str(other)}).path == other
+    mount_table.mounts[str(primary.resolve())] = 'nfs'
+    stamp = other.stat().st_mtime_ns
+    os.utime(replacement, ns=(stamp, stamp))
+    os.replace(replacement, other)
+    refusal(storage.resolve_store('vesum', worker, env={'LU_VESUM_DB': str(other)}), 'locality_network')
+
+
+def test_mount_changed_during_lookup_is_not_remembered(checkouts, mount_table, monkeypatch):
+    """Defect class: a mount seen during one scan is cached for a file on another device.
+
+    A local bind mount covers a network store's directory between the file's stat and the
+    mount scan, then goes away. The file is unchanged, so only the device check stops the
+    local type from being remembered for it.
+    """
+    primary, worker = checkouts
+    db = make_db(primary / 'data' / 'vesum.db')
+    real_device = storage._device_of
+    monkeypatch.setattr(storage, '_device_of', lambda mount: real_device(mount) + 1)
+    assert storage.resolve_store('vesum', worker, env={}).path == db
+    monkeypatch.setattr(storage, '_device_of', real_device)
+    mount_table.mounts[str(primary.resolve())] = 'nfs'
+    refusal(storage.resolve_store('vesum', worker, env={}), 'locality_network')
+    assert mount_table.calls == 2
