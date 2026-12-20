@@ -209,6 +209,20 @@ def test_explicit_pin_of_a_never_list_model_is_refused_through_every_alias(agent
         selected(current(), agent, model, "a")
 
 
+def test_only_a_read_only_review_on_a_catalogued_review_seat_passes_the_never_list():
+    """Defect class: the reviewer exemption admits a never-list model for non-review or write work."""
+    review = ("--mode", "read-only", "--pr", "7", "--review-author-model", "gpt-6.2-sol")
+    selected(current(), "grok", "grok-4.7", None, *review)  # the resolver's native Grok seat
+    for agent, model, flags in (
+        ("grok", "grok-4.7", ("--mode", "read-only")),  # not typed as a review
+        ("grok", "grok-4.7", ("--mode", "workspace-write", "--pr", "7")),
+        ("cursor", "grok-4.7-high", review),  # Grok on a route with no review seat
+        ("agy", "gemini-4-hydrogen-medium", review),  # no review seat at all
+    ):
+        with pytest.raises(job_routing.JobRoutingRefused, match="never list"):
+            selected(current(), agent, model, None, *flags)
+
+
 def test_explicit_pins_meet_the_window_and_pool_limits_on_the_final_account():
     """Defect class: a pin or a default account escapes Fable's window or Astra's limit."""
     near = current(claude_b=pool("claude:b", 0.1, reset_hours=30), codex_b=pool("codex:b", 0.1))
