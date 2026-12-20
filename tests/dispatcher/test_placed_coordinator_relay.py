@@ -613,11 +613,159 @@ def test_placed_coordinator_driver_state_render_and_handoff_note_complete_handof
 
     logged_argv = log_file.read_text(encoding="utf-8").splitlines()
     # Main pinned --owner and --lane to own_lane, never the peer's spoofed owner or foreign lane.
+    render_lines = [line for line in logged_argv if line.startswith("render ")]
+    assert len(render_lines) == 2
+    assert all(f"--lane={placed_coordinator_env.lane}" in line and "--lane-only" in line for line in render_lines)
     add_lines = [line for line in logged_argv if line.startswith("add ")]
     assert len(add_lines) == 2
     assert all(f"--lane={placed_coordinator_env.lane}" in line for line in add_lines)
     assert all(f"--owner={placed_coordinator_env.lane}" in line for line in add_lines)
     assert all("ignored-spoof" not in line and "--lane=cto" not in line for line in add_lines)
+
+
+def test_driver_state_render_lane_only_excludes_other_lane_owner_answers():
+    """Defect class: relayed driver-state-render leaks recent owner answers from other lanes
+    (such as cto) into the peer's rendered response (F1)."""
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    all_answers = [
+        {"id": "C-0001", "lane": "stories", "statement": "Own lane ask", "utc": now, "answer": "Own lane answer"},
+        {"id": "C-0002", "lane": "cto", "statement": "Secret CTO ask", "utc": now, "answer": "Secret CTO answer"},
+    ]
+
+    class _FakeCursor:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return list(self._rows)
+
+    class _FakeConn:
+        def execute(self, sql, params=()):
+            if "SET LOCAL" in sql:
+                return _FakeCursor([])
+            if "FROM driver_state.event" in sql:
+                if "AND i.lane=%s" in sql:
+                    return _FakeCursor([row for row in all_answers if row["lane"] == params[1]])
+                return _FakeCursor(all_answers)
+            return _FakeCursor([])
+
+    conn = _FakeConn()
+    scoped_args = driver_tracker.parser().parse_args(["render", "--lane", "stories", "--lane-only"])
+    scoped_out, code = driver_tracker.execute(conn, scoped_args)
+    assert code == 0
+    assert "Own lane answer" in scoped_out and "Own lane ask" in scoped_out
+    assert "Secret CTO answer" not in scoped_out and "Secret CTO ask" not in scoped_out
+
+    unscoped_args = driver_tracker.parser().parse_args(["render", "--lane", "stories"])
+    unscoped_out, code = driver_tracker.execute(conn, unscoped_args)
+    assert code == 0
+    assert "Secret CTO answer" in unscoped_out
+
+
+def test_mutating_coordinator_review_and_handoff_writes_hold_task_state_lock_against_settlement(
+    placed_coordinator_env, tmp_path, monkeypatch, capsys,
+):
+    """Defect class: mutating coordinator relay writes (turn-review-record, turn-review-finding,
+    driver-state-handoff) release task_state_lock before executing side effects, racing with settlement (F3)."""
+    import fcntl
+
+    lock_path = placed_coordinator_env.tasks / f"{COORD_TASK}.json.lock"
+
+    def _assert_parent_lock_held() -> None:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
+    review_task = "review-lock-check"
+    (placed_coordinator_env.tasks / f"{review_task}.json").write_text(json.dumps({
+        "schema_version": 2,
+        "task_id": review_task,
+        "run_nonce": CHILD_NONCE,
+        "mode": "read-only",
+        "status": "done",
+        "require_review_verdict": True,
+        "review_mode": "cross_family",
+        "review_profile": "infra",
+        "review_branch": PR_BRANCH,
+        "pr": 42,
+        "pinned_head": PR_HEAD,
+        "repo": REPO_KEY,
+        "repository": REPO_SLUG,
+        "parent_task_id": COORD_TASK,
+        "parent_run_nonce": COORD_NONCE,
+        "result_sha256": "e" * 64,
+    }))
+
+    lock_checks: list[str] = []
+
+    def locked_record(task_id, *, pr_number, review_mode, **kw):
+        _assert_parent_lock_held()
+        lock_checks.append("record")
+        return {"status": "posted"}
+
+    def locked_finding(task_id, *, pr_number, finding_id, label, evidence):
+        _assert_parent_lock_held()
+        lock_checks.append("finding")
+        return {"status": "recorded"}
+
+    monkeypatch.setattr(recorder, "record", locked_record)
+    monkeypatch.setattr(recorder, "record_finding_outcome", locked_finding)
+
+    assert recorder.main(["--task-id", review_task, "--pr", "42"]) == 0
+    capsys.readouterr()
+    assert recorder.finding_outcome_main([
+        "--task-id", review_task, "--pr", "42", "--finding", "F1", "--label", "fixed",
+    ]) == 0
+    capsys.readouterr()
+
+    # Subprocess probe: flock on the parent task lock must see it held during driver-state add.
+    probe_cli = tmp_path / "lu-driver-state-lock-probe"
+    probe_cli.write_text(
+        f"#!{sys.executable}\n"
+        f"import fcntl, os, sys\n"
+        f"fd = os.open({str(lock_path)!r}, os.O_RDWR | os.O_CREAT, 0o600)\n"
+        f"try:\n"
+        f"    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        f"except BlockingIOError:\n"
+        f"    print('C-9001')\n"
+        f"    sys.exit(0)\n"
+        f"sys.exit(99)\n",
+        encoding="utf-8",
+    )
+    probe_cli.chmod(0o700)
+    monkeypatch.setenv(store.DRIVER_STATE_CLI_ENV, str(probe_cli))
+    assert driver_tracker.main([
+        "add", "--lane", placed_coordinator_env.lane, "--kind", "handoff_note",
+        "--owner", placed_coordinator_env.lane, "--done-when", "Reconciled",
+        "--statement", "Locked handoff body",
+    ]) == 0
+    assert capsys.readouterr().out.strip() == "C-9001"
+    assert lock_checks == ["record", "finding"]
+
+    # Once settlement begins (settling_at set), all three mutating verbs refuse with zero writes.
+    coord_path = placed_coordinator_env.tasks / f"{COORD_TASK}.json"
+    coord_doc = json.loads(coord_path.read_text())
+    coord_doc["settling_at"] = "2026-12-20T10:00:00+00:00"
+    coord_path.write_text(json.dumps(coord_doc))
+
+    assert recorder.main(["--task-id", review_task, "--pr", "42"]) == EXIT_ERROR
+    assert json.loads(capsys.readouterr().out)["error"] == "relay_task_not_placed_here"
+    assert recorder.finding_outcome_main([
+        "--task-id", review_task, "--pr", "42", "--finding", "F1", "--label", "fixed",
+    ]) == EXIT_ERROR
+    assert json.loads(capsys.readouterr().out)["error"] == "relay_task_not_placed_here"
+    assert driver_tracker.main([
+        "add", "--lane", placed_coordinator_env.lane, "--kind", "handoff_note",
+        "--owner", placed_coordinator_env.lane, "--done-when", "Reconciled",
+        "--statement", "Late handoff body",
+    ]) == EXIT_ERROR
+    assert json.loads(capsys.readouterr().out)["error"] == "relay_task_not_placed_here"
+    assert lock_checks == ["record", "finding"]
 
 
 def test_placed_coordinator_status_report_publish_allowed_while_ordinary_writer_refused(
@@ -657,7 +805,36 @@ def test_placed_coordinator_status_report_publish_allowed_while_ordinary_writer_
     ]) == EXIT_ERROR
     assert json.loads(capsys.readouterr().out)["error"] == "relay_request_invalid"
 
-    # Ordinary placed write worker is still refused --kind status
+    # Spoofing a coordinator's --sender without its bound LU_INBOX_WORKER is refused locally and on authority (F2).
+    with monkeypatch.context() as spoof:
+        spoof.delenv("LU_INBOX_WORKER", raising=False)
+        monkeypatch.setattr("sys.stdin", io.StringIO(body))
+        assert fleet_main([
+            "channel", "publish", "cto", "-",
+            "--sender", COORD_TASK, "--source", "cto", "--recipient", "claude-cto",
+            "--kind", "status", "--idempotency-key", f"status-spoof-cli-{COORD_TASK}",
+        ]) != EXIT_OK
+        capsys.readouterr()
+
+    # Raw relay calls with missing or wrong nonce for --kind status are refused on main with zero publishes.
+    for bad_req, expected_err in (
+        (
+            {"verb": "publish", "task": COORD_TASK, "channel": "cto", "recipients": ["claude-cto"],
+             "idempotency_key": "spoof-no-nonce", "kind": "status"},
+            "relay_request_invalid",
+        ),
+        (
+            {"verb": "publish", "task": COORD_TASK, "nonce": "f" * 32, "channel": "cto", "recipients": ["claude-cto"],
+             "idempotency_key": "spoof-bad-nonce", "kind": "status"},
+            "relay_coordinator_nonce_mismatch",
+        ),
+    ):
+        with monkeypatch.context() as host:
+            host.setenv("LU_TASKS_DIR", str(placed_coordinator_env.tasks))
+            assert peer_relay.serve("peer", json.dumps(bad_req), io.BytesIO(body.encode("utf-8"))) == EXIT_ERROR
+            assert json.loads(capsys.readouterr().out)["error"] == expected_err
+
+    # Ordinary placed write worker is still refused --kind status even with its own matching nonce.
     writer_task = "placed-writer-1"
     (placed_coordinator_env.tasks / f"{writer_task}.json").write_text(json.dumps({
         "schema_version": 2,
@@ -669,10 +846,12 @@ def test_placed_coordinator_status_report_publish_allowed_while_ordinary_writer_
         "initiator": "claude-cto",
         "owned_paths": ["a.py"],
     }))
-    monkeypatch.setattr("sys.stdin", io.StringIO(body))
-    assert fleet_main([
-        "channel", "publish", "cto", "-",
-        "--sender", writer_task, "--source", "cto", "--recipient", "claude-cto",
-        "--kind", "status", "--idempotency-key", f"status-{writer_task}-1",
-    ]) == EXIT_ERROR
-    assert json.loads(capsys.readouterr().out)["error"] == "relay_request_invalid"
+    with monkeypatch.context() as writer_env:
+        writer_env.setenv("LU_INBOX_WORKER", f"{writer_task}-{CHILD_NONCE}")
+        monkeypatch.setattr("sys.stdin", io.StringIO(body))
+        assert fleet_main([
+            "channel", "publish", "cto", "-",
+            "--sender", writer_task, "--source", "cto", "--recipient", "claude-cto",
+            "--kind", "status", "--idempotency-key", f"status-{writer_task}-1",
+        ]) == EXIT_ERROR
+        assert json.loads(capsys.readouterr().out)["error"] == "relay_coordinator_not_authorized"

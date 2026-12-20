@@ -1070,7 +1070,15 @@ def owner_wait_resolve(conn: psycopg.Connection[DictRow], ident: str, reason: st
     return {"id": ident, "resolved_at": _format_utc(resolved_at) if resolved_at else None}
 
 
-def recent_owner_answers(conn: psycopg.Connection[DictRow]) -> list[dict]:
+def recent_owner_answers(conn: psycopg.Connection[DictRow], *, lane: str | None = None) -> list[dict]:
+    if lane is not None:
+        return conn.execute(
+            "SELECT i.id, i.lane, i.statement, e.utc, e.to_value AS answer "
+            "FROM driver_state.event e JOIN driver_state.item i ON i.id=e.item_id "
+            "WHERE i.kind='owner_wait' AND e.what=%s AND i.lane=%s AND e.utc >= now() - interval '24 hours' "
+            "ORDER BY e.utc DESC, i.id",
+            (OWNER_ANSWER_EVENT, lane),
+        ).fetchall()
     return conn.execute(
         "SELECT i.id, i.lane, i.statement, e.utc, e.to_value AS answer "
         "FROM driver_state.event e JOIN driver_state.item i ON i.id=e.item_id "
@@ -1571,6 +1579,11 @@ def parser() -> argparse.ArgumentParser:
             view = sub.add_mutually_exclusive_group()
             view.add_argument("--all", action="store_true", help="Use the full open-item view")
             view.add_argument("--verbose", action="store_true", help="Use the detailed startup view with item previews")
+            sub.add_argument(
+                "--lane-only",
+                action="store_true",
+                help="Restrict recent owner answers to --lane (used by peer relay)",
+            )
         if name == "check":
             sub.add_argument("--all", action="store_true", help="Print all flag rows in text mode")
             sub.add_argument(
@@ -1640,7 +1653,8 @@ def execute(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> tupl
             )
         items = list_items(conn, args)
         if verb == "render":
-            answers = None if full_view else recent_owner_answers(conn)
+            answer_lane = args.lane if getattr(args, "lane_only", False) else None
+            answers = None if full_view else recent_owner_answers(conn, lane=answer_lane)
             return render(items, args.lane, all_items=full_view, verbose=args.verbose, owner_answers=answers), 0
         return items if args.json else "\n".join(
             f"{text(i['id'])} {text(i['alias'])} {text(i['lane'])} {i['kind']} {i['status']} {text(i['owner'])} | {text(i['statement'])}"

@@ -1411,6 +1411,13 @@ def cmd_channel_publish(args: argparse.Namespace) -> int:
             raise FleetCommsCliError("a placed worker's relayed message takes no --deadline-at")
         request = {"verb": "publish", "task": args.sender, "channel": args.name, "recipients": args.recipient,
                    "idempotency_key": args.idempotency_key, "source": args.source, "kind": args.kind}
+        if args.kind == "status":
+            coord_nonce = peer_relay.extract_coordinator_worker_nonce(
+                args.sender, os.environ.get("LU_INBOX_WORKER", "").strip(),
+            )
+            if coord_nonce is None:
+                raise FleetCommsCliError("a relayed status publish requires the coordinator's bound LU_INBOX_WORKER")
+            request["nonce"] = coord_nonce
         request.update({name: value for name in ("conversation_id", "in_reply_to", "correlation_id")
                         if (value := getattr(args, name)) is not None})
         return peer_relay.forward(alias, request, body)
