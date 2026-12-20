@@ -540,7 +540,7 @@ class _CollectorLink:
             self._connection.send(item)
 
     def task_inventory(self) -> tuple[float, dict[Path, Any]] | None:
-        """The collector's inventory of this cycle and when it was read, or None when it has none."""
+        """The collector's inventory as of this request and when it was read, or None when it has none."""
         self.send((_INVENTORY_REQUEST, None, None))
         if not self._connection.poll(_INVENTORY_WAIT_SECONDS):
             raise TimeoutError("collector task inventory busy")
@@ -552,7 +552,7 @@ class _CycleTaskBatch(CollectorTaskBatch):
     """A child's jobs read the task store through the inventory its collector already holds.
 
     A fresh interpreter has no previous inventory, so its own scan parses every task file
-    again. Only a collector without an inventory (a manual job outside a cycle) makes it scan.
+    again. It scans only when its collector's reading fails.
     """
 
     def __init__(self, index: CollectorTaskIndex, link: _CollectorLink) -> None:
@@ -1428,24 +1428,25 @@ class SnapshotCollector:
             self._in_flight.difference_update(keys)
             _trim_heap()
 
-    async def _cycle_task_inventory(self) -> tuple[float, dict[Path, Any]] | None:
-        """This cycle's inventory for an analytics child, read at most once like for every other job."""
-        batch = collector_task_batch(self._task_index.root)
-        if batch is None:
-            return None
+    async def _task_inventory_now(self) -> tuple[float, dict[Path, Any]] | None:
+        """The inventory as of this request, for an analytics child: only changed task files are parsed.
+
+        The cycle's own reading can be older than the scan the child used to make. A report that
+        opens a listed record afterwards would then miss one archived in between.
+        """
+        scanned_at = time.time()
         try:
-            listing = await asyncio.to_thread(batch.directories)
+            listing = await asyncio.to_thread(self._task_index.refresh)
         except (OSError, TimeoutError) as exc:
             logger.warning("analytics child reads the task store itself: %s", type(exc).__name__)
             return None
-        return (batch.started_at if batch.started_at is not None else time.time()), listing
+        return scanned_at, listing
 
     async def _run_analytics(self, specs: list[SnapshotSpec]) -> dict[str, bool]:
         started = time.time()
         pending = {spec.key: spec for spec in specs}
         results: dict[str, bool] = {}
         failure = "analytics_incomplete"
-        inventory_at: float | None = None
         public = specs[0].visibility_gated
         try:
             proof = self._visibility() if public else None
@@ -1475,10 +1476,7 @@ class SnapshotCollector:
                                               or not visibility_epoch_is_current(proof.observed_at, time.time())):
                         raise VisibilityUnconfirmed
                     if key == _INVENTORY_REQUEST:
-                        inventory = await self._cycle_task_inventory()
-                        if inventory is not None:
-                            inventory_at = inventory[0]
-                        await asyncio.to_thread(incoming.send, inventory)
+                        await asyncio.to_thread(incoming.send, await self._task_inventory_now())
                         continue
                     failed = isinstance(value, str)
                     if key.startswith("prep:") or failed:
@@ -1496,10 +1494,8 @@ class SnapshotCollector:
                             with telemetry_reader.public_visibility(proof.confirmed) if proof else nullcontext():
                                 model_stats_router.store_collector_summary(self.ctx, public, value, observed)
                     else:
-                        # A view built on the shared inventory is as old as that scan.
                         results[key] = await self._collect_response(
-                            pending.pop(key), rendered=value, rendered_proof=proof,
-                            loaded_at=observed if inventory_at is None else min(observed, inventory_at),
+                            pending.pop(key), rendered=value, rendered_proof=proof, loaded_at=observed,
                         )
         except Exception as exc:
             failure = type(exc).__name__

@@ -2124,23 +2124,53 @@ def test_hung_analytics_child_is_reaped_without_erasing_last_good_report(
         collector.close()
 
 
+_REPORT_NOW = datetime(2026, 12, 18, 6, tzinfo=UTC)
+
+
+def test_analytics_child_is_handed_an_inventory_as_fresh_as_its_request(tmp_path: Path) -> None:
+    """Catch a child handed the cycle's older listing, in which a record archived since then is missing."""
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch
+    from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME
+
+    ctx = fixture_context(tmp_path).with_roots(batch_state_dir=tmp_path / "custom-batch")
+    tasks = ctx.roots.batch_state_dir / "tasks"
+    (tasks / ARCHIVE_DIR_NAME).mkdir(parents=True)
+    for name in ("kept", "moved"):
+        (tasks / f"{name}.json").write_text(json.dumps({"task_id": name, "status": "done"}))
+    collector = SnapshotCollector(ctx, specs=[], include_metrics=False)
+    try:
+        with (cycle := CollectorTaskBatch(collector._task_index)).use():
+            assert tasks / "moved.json" in cycle.directories()[tasks].files
+            archived = tasks / ARCHIVE_DIR_NAME / "moved.20261217T070100Z.archived.json"
+            (tasks / "moved.json").rename(archived)
+            before = time.time()
+            reply = asyncio.run(collector._task_inventory_now())
+        assert reply is not None and reply[0] >= before
+        assert set(reply[1][tasks].files) == {tasks / "kept.json"}
+        assert set(reply[1][archived.parent].files) == {archived}
+    finally:
+        collector.close()
+
+
 def _child_that_cannot_scan_the_task_store(pipe: Any) -> None:
-    """The real analytics child, in which a task inventory of its own fails."""
+    """The real analytics child on a fixed report clock, in which a task inventory of its own fails."""
     from lu_machinery.common import task_store_paths
+    from lu_machinery.telemetry import query
 
     def refuse(index: Any) -> Any:
         raise RuntimeError("the analytics child scanned the task store itself")
 
     task_store_paths.CollectorTaskIndex.refresh = refuse
+    query._now = lambda: _REPORT_NOW
     snapshot_collector._analytics_child(pipe)
 
 
-def test_process_report_child_uses_the_cycle_inventory_and_keeps_its_age(
+def test_process_report_child_reads_the_collectors_inventory_without_a_second_parse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Catch a spawned report job scanning the task store again, losing a shift, or redating the shared scan."""
+    """Catch a spawned report job scanning the task store itself, an unchanged file parsed twice, or a lost shift."""
     from lu_machinery import host_context
-    from lu_machinery.common import task_store_paths
+    from lu_machinery.orchestration import task_record_store
 
     ctx = fixture_context(tmp_path).with_roots(batch_state_dir=tmp_path / "custom-batch")
     # A spawned interpreter has no pytest monkeypatches: bind it to scratch state.
@@ -2160,22 +2190,22 @@ def test_process_report_child_uses_the_cycle_inventory_and_keeps_its_age(
         "open": {"github": "org/open", "local_name": "open", "role": "public-labs", "default": True},
     }}))
     monkeypatch.setenv("LU_PROFILE_PATH", str(profile))
-    # The report covers the last complete UTC day.
-    day = (datetime.now(UTC) - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    _coordinator_fixture(ctx.roots.batch_state_dir / "tasks", day)
-    scans: list[float] = []
-    refresh = task_store_paths.CollectorTaskIndex.refresh
+    # The report covers the last complete UTC day before its own clock, which the child pins.
+    tasks = ctx.roots.batch_state_dir / "tasks"
+    _coordinator_fixture(tasks, _REPORT_NOW.replace(hour=0) - timedelta(days=1))
+    parsed: list[str] = []
+    parse = task_record_store.parse_task_record
 
-    def timed_refresh(index: Any) -> Any:
-        scans.append(time.time())
-        return refresh(index)
+    def counted_parse(path: Path, *args: Any, **kwargs: Any) -> Any:
+        parsed.append(path.name)
+        return parse(path, *args, **kwargs)
 
     async def skip() -> None:
         pass
 
-    monkeypatch.setattr(task_store_paths.CollectorTaskIndex, "refresh", timed_refresh)
+    monkeypatch.setattr(task_record_store, "parse_task_record", counted_parse)
     monkeypatch.setattr(snapshot_collector, "_analytics_child", _child_that_cannot_scan_the_task_store)
-    # The first wave reads the inventory; the report job of a later wave must reuse that reading.
+    # The first wave reads the inventory; the report job's request parses none of those files again.
     specs = [SNAPSHOT_SPECS_BY_KEY[key] for key in ("delegate:active", "telemetry:process-report:trusted")]
     collector = SnapshotCollector(ctx, specs=specs, include_metrics=False)
     monkeypatch.setattr(collector, "_run_repo_leftovers_refresh", skip)
@@ -2183,9 +2213,9 @@ def test_process_report_child_uses_the_cycle_inventory_and_keeps_its_age(
     reader = SnapshotStoreReader(collector.db_path)
     try:
         assert asyncio.run(collector.run_once()) == {spec.key: True for spec in specs}
-        assert len(scans) == 1
+        assert sorted(parsed) == sorted(path.name for path in tasks.rglob("*.json"))
         stored = reader.read_snapshot("telemetry:process-report:trusted")
-        assert stored is not None and stored.collected_at <= scans[0]
+        assert stored is not None
         section = json.loads(stored.body)["result"]["coordinator_shifts"]
         assert section["denominator"]["unreadable_task_records"] == 1
         shifts = {row["task_id"]: row for row in section["shifts"]}
