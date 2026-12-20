@@ -502,7 +502,7 @@ def test_peer_shortfall_cannot_be_covered_by_idle_main(world, monkeypatch, resou
 @pytest.mark.parametrize("case", ["branch", "pr", "fifo", "write-inputs", "symlink", "not-directory", "link", "hardlink", "unreadable",
                                 "traversal", "count", "budget", "control"])
 def test_main_only_dependencies_never_reach_a_peer(world, local_origin, case):
-    """Automatic placement must keep takeovers and unsafe staged files on main. A forced peer must explain the dependency."""
+    """Automatic placement keeps takeovers on main. Only a branch-bound takeover can opt into a peer."""
     world.enable(("codex:read-only", "codex:workspace-write"), weight="normal")
     args = ["--dry-run"]
     if case in {"branch", "pr", "write-inputs"}:
@@ -549,6 +549,14 @@ def test_main_only_dependencies_never_reach_a_peer(world, local_origin, case):
     assert code == 0, output.err
     assert json.loads(output.out)["server"] == "main"
     code, output = world.dispatch(*args, "--server", PEER)
+    if case == "branch":
+        assert code == 0, output.err
+        assert json.loads(output.out)["server"] == PEER
+        # A caller-supplied commit would skip remote branch discovery and invalidate the publication lease.
+        code, output = world.dispatch(*args, "--server", PEER, "--pinned-head", run_git(local_origin, "rev-parse", "main"))
+        assert code == 2 and "placement_requires_main" in output.err and "ownership" in output.err
+        assert store.read(TASK, missing_ok=True) is None
+        return
     assert code == 2 and "placement_requires_main" in output.err and reason in output.err, output.err
     assert not world.hands.hello_calls and store.read(TASK, missing_ok=True) is None
 
@@ -1328,7 +1336,7 @@ def test_placed_push_hook_uses_runtime_when_checkout_contains_an_old_checker(tmp
 
 
 @pytest.mark.parametrize("case", ["lands", "granted_during_run", "cancel_during_landing", "remote_moved",
-                                  "branch_deleted", "outside_owned_paths", "reverted_outside_owned_paths",
+                                  "branch_deleted", "takeover_pushed", "outside_owned_paths", "reverted_outside_owned_paths",
                                   "pushed_then_deleted", "supervisor_dies_landing", "worker_pushed", "worker_merged",
                                   "advanced_unpublished", "advanced_live", "advanced_squash", "advanced_merge",
                                   "advanced_outside", "advanced_merged_outside", "advanced_wrong_head",
@@ -1452,8 +1460,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         run_git(cwd, "add", "placed.txt")
         run_git(cwd, "-c", "user.name=Peer", "-c", "user.email=peer@example.invalid", "commit", "-q", "-m",
                 f"Placed change\n\nX-Agent: codex/{TASK}")
-        if merged or case in {"worker_pushed", "advanced_live", "stacked_live"}:
-            branch = store.read(TASK)["worktree_branch"]
+        if merged or case in {"worker_pushed", "takeover_pushed", "advanced_live", "stacked_live"}:
+            branch = "pr-head" if case == "takeover_pushed" else store.read(TASK)["worktree_branch"]
             real_git(cwd, "push", "--quiet", "--", str(remote), f"HEAD:refs/heads/{branch}")
             published.append((branch, run_git(cwd, "rev-parse", "HEAD")))
             if merged:  # GitHub keeps the PR head even when closeout deletes the branch.
@@ -1512,8 +1520,10 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
     monkeypatch.setattr(worker, "communicate", running)
     world.enable(("codex:workspace-write",))
     owned = "docs/" if case == "outside_owned_paths" else "placed.txt"
-    if case == "branch_deleted":
-        run_git(remote, "branch", "pr-head", "main")
+    takeover = case in {"branch_deleted", "takeover_pushed"}
+    if takeover:
+        run_git(world.repo, *identity, "commit", "--allow-empty", "-qm", "Previous PR author")
+        run_git(remote, "fetch", "-q", str(world.repo), "HEAD:refs/heads/pr-head")
     stacked = case.startswith("stacked_")
     if stacked:  # The reserved parent commit is not yet on main.
         run_git(world.repo, *identity, "commit", "--allow-empty", "-qm", "Stack parent")
@@ -1521,12 +1531,12 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         run_git(world.repo, "fetch", "-q", "origin")
     code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base",
                                   "origin/parent" if stacked else "origin/main",
-                                  "--owned-path", owned)
+                                  "--owned-path", owned, *(["--branch", "pr-head"] if takeover else []))
     assert code == 0, output.err
     dispatched = store.read(TASK)
-    if case == "branch_deleted":  # Recovery must still protect a takeover admitted before the placement restriction.
-        dispatched["publish_branch"] = "pr-head"
-        store.replace(dispatched, require_existing=True)
+    if takeover:
+        assert dispatched["publish_branch"] == "pr-head"
+        assert dispatched["worktree_start_sha"] == run_git(remote, "rev-parse", "pr-head")
     branch, start = dispatched.get("publish_branch") or dispatched["worktree_branch"], dispatched["worktree_start_sha"]
     if case == "branch_deleted":  # cleanup deleted the PR branch meanwhile: main never recreates it
         run_git(remote, "branch", "-D", "pr-head")
@@ -1575,7 +1585,7 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         assert attempted["ref"] == f"refs/heads/{branch}" and advertised == []
         assert run_git(remote, "log", "-1", "--format=%P %s", attempted["tip"]) == f"{start} Placed change"
         return
-    if case in {"worker_pushed", "worker_merged", "advanced_live", "advanced_squash", "advanced_merge",
+    if case in {"worker_pushed", "takeover_pushed", "worker_merged", "advanced_live", "advanced_squash", "advanced_merge",
                 "advanced_live_merge", "stacked_live", "stacked_retargeted"}:
         assert (record["status"], record["error"]) == ("done", None), record.get("placement_landing_refusal")
         assert not gated and not pushes

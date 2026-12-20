@@ -508,9 +508,9 @@ def _resolve_on_authority(args: argparse.Namespace) -> int:
     target_args = _target_args_from_state(state)
     if (target_args.get("mode") not in {"pr", "branch"} or state.get("target") is None
             or args.review_mode != "cross_family" or not args.author_model or args.author_family
-            or any((args.task_root, args.first_seat_model, args.language_lane,
+            or any((args.task_root, args.language_lane,
                     args.data_egress_policy, args.isolation_required))):
-        raise CloseoutStateError("relay_review_options_unsupported: an own-branch code or infra PR review is required")
+        raise CloseoutStateError("relay_review_options_unsupported: an own-branch cross-family PR review is required")
     target = _target_from_dict(state["target"])
     repository = args.repository
     if repository is None:
@@ -521,7 +521,8 @@ def _resolve_on_authority(args: argparse.Namespace) -> int:
     fields = {
         "repo": repository, "head": target.head_sha, "pr": target_args.get("pr"),
         "branch": target_args.get("branch"), "author_model": args.author_model,
-        "profile": args.review_profile, "risk": args.risk, "domain": args.domain,
+        "profile": args.review_profile.strip().casefold(), "risk": args.risk, "domain": args.domain.strip().casefold(),
+        "first_seat_model": args.first_seat_model,
         "claude_account": args.claude_account, "owned_path": args.owned_path,
         "subject_seat": args.subject_seat, "subject_family": args.subject_family,
         "required_capability": args.required_capability,
@@ -563,7 +564,7 @@ def resolve_placed_pr(
         }})
         argv = ["--state-file", str(state_file), "resolve-reviewer", f"--repository={repository}",
                 f"--author-model={author_model}"]
-        for key in ("profile", "domain", "risk", "claude_account"):
+        for key in ("profile", "domain", "risk", "claude_account", "first_seat_model"):
             if key in fields:
                 flag = "review-profile" if key == "profile" else key.replace("_", "-")
                 argv.append(f"--{flag}={fields[key]}")

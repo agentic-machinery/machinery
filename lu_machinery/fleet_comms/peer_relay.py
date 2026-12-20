@@ -19,6 +19,8 @@ That text is one bounded JSON request with a ``verb`` and a ``task``:
   served.
 - ``review-*``: a live placed writer's own exact-head PR review. Main binds the selectors to the writer
   and GitHub, applies its normal review tooling and keeps a receipt in the writer's artifacts.
+- ``pr-accept``: the same writer and PR binding, for an ordinary takeover of the recorded publish branch.
+  Only main checks competing owners and records the handoff.
 
 A publish body is read first, within a deadline. Then, under the task's state lock (the lock settlement takes
 before it closes the run), the task must be live (spawning or running, not settling) in main's task store and
@@ -82,12 +84,15 @@ _REVIEW_TARGET = frozenset({"repo", "pr", "branch", "head"})
 _REVIEW_POLICY = frozenset({"profile", "risk", "author_model", "owned_path", "subject_seat", "subject_family"})
 _ACCOUNT_FLAGS = ("claude_account", "codex_account", "agy_account")
 _REVIEW_FIELDS = {
-    "review-resolve": _REVIEW_TARGET | _REVIEW_POLICY | {"domain", "claude_account", "required_capability"},
+    "pr-accept": frozenset({"repo", "pr", "head"}),
+    "review-resolve": _REVIEW_TARGET | _REVIEW_POLICY | {
+        "domain", "claude_account", "required_capability", "first_seat_model",
+    },
     "review-dispatch": _REVIEW_TARGET | _REVIEW_POLICY | {
         "agent", "model", "effort", "review_task", "dry_run", "hard_timeout", "silence_timeout", *_ACCOUNT_FLAGS,
     },
     "review-budget": _REVIEW_TARGET | {"profile"},
-    "review-wait": frozenset({"review_task", "review_nonce", "timeout"}),
+    "review-wait": frozenset({"review_task", "review_nonce", "timeout", "reply"}),
     "review-record": frozenset({"review_task", "pr"}),
     "review-finding": frozenset({"review_task", "pr", "finding", "label"}),
 }
@@ -395,11 +400,17 @@ def _validate_coordinator_fields(request: Mapping[str, Any]) -> None:
 
 
 def _validate_review_fields(request: Mapping[str, Any]) -> None:
+    from lu_machinery.review.model_catalog import REVIEW_SELECTION_PROFILES, VALID_REVIEW_PROFILES, VALID_RISKS
+
     verb = request["verb"]
     _token(request.get("nonce"), _NONCE)
     if "head" in _REVIEW_FIELDS[verb]:
         _token(request.get("head"), _HEAD)
     if "pr" in request and (type(request["pr"]) is not int or not 0 < request["pr"] < 2**31):
+        raise Refused("relay_request_invalid")
+    if verb == "pr-accept" and not {"repo", "pr"} <= request.keys():
+        raise Refused("relay_request_invalid")
+    if "reply" in request and type(request["reply"]) is not bool:
         raise Refused("relay_request_invalid")
     if verb == "review-dispatch":
         for key in ("repo", "branch", "pr", "agent", "model", "effort", "profile", "risk"):
@@ -411,7 +422,8 @@ def _validate_review_fields(request: Mapping[str, Any]) -> None:
         _token(request.get("review_nonce"), _NONCE)
     if verb == "review-finding":
         _token(request.get("label"))
-    for key in ("agent", "model", "effort", "review_task", "finding", "label", "author_model", *_ACCOUNT_FLAGS):
+    for key in ("agent", "model", "effort", "review_task", "finding", "label", "author_model",
+                "first_seat_model", *_ACCOUNT_FLAGS):
         if key in request:
             _token(request[key])
     for key in ("repo", "branch"):
@@ -420,11 +432,11 @@ def _validate_review_fields(request: Mapping[str, Any]) -> None:
             if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,255}", value):
                 raise Refused("relay_request_invalid")
     for key, values in (
-        ("profile", ("code", "infra", "ukrainian") if verb == "review-budget" else ("code", "infra")),
-        ("domain", ("code", "infra")),
-        ("risk", ("low", "medium", "high", "critical")),
+        ("profile", REVIEW_SELECTION_PROFILES),
+        ("domain", REVIEW_SELECTION_PROFILES if request.get("profile") == "ukrainian" else VALID_REVIEW_PROFILES),
+        ("risk", VALID_RISKS),
     ):
-        if key in request and request[key] not in values:
+        if key in request and (not isinstance(request[key], str) or request[key] not in values):
             raise Refused("relay_review_policy_unsupported")
     for key in ("owned_path", "subject_seat", "subject_family"):
         if key in request:
@@ -657,7 +669,10 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
     if child is not None and verb == "review-wait" and child["status"] in store.ACTIVE and request.get("timeout"):
         child, _ = worker.wait(child["task_id"], child["run_nonce"], min(request["timeout"], 15))
     try:
-        pr = pr_ownership._gh_pr(repository, number, fields="number,state,headRefOid,headRefName,isCrossRepository")
+        fields = "number,state,headRefOid,headRefName,isCrossRepository"
+        if verb == "pr-accept":
+            fields += ",commits"
+        pr = pr_ownership._gh_pr(repository, number, fields=fields)
     except (OSError, subprocess.SubprocessError, pr_ownership.OwnershipError):
         raise Refused("relay_review_pr_unavailable") from None
     if pr.get("number") != number:
@@ -688,12 +703,21 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
     if verb == "review-wait":
         if child is None:
             raise Refused("relay_review_child_not_owned")
-        return _review_reply(child)
+        return _review_reply(child, include_result=request.get("reply", True))
 
     from lu_machinery.dispatcher import git
 
     root, _ = git.resolve_repo(repo)
     with chdir(root), _login_bin_path():
+        if verb == "pr-accept":
+            try:
+                receipt = pr_ownership.accept_task_pr(repository, number, pr, record["task_id"])
+            except pr_ownership.OwnershipError as exc:
+                raise Refused(exc.code or "relay_pr_ownership_refused") from None
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                raise Refused("relay_pr_ownership_unavailable") from None
+            print(json.dumps(receipt))
+            return 0
         if verb == "review-resolve":
             from lu_machinery.review import closeout_cli
 
@@ -1531,7 +1555,7 @@ def _serve_coordinator(server: str, request: Mapping[str, Any], body: str) -> in
     raise Refused("relay_request_invalid")
 
 
-def _review_reply(child: dict[str, Any]) -> int:
+def _review_reply(child: dict[str, Any], *, include_result: bool = True) -> int:
     from lu_machinery.dispatcher import store
     from lu_machinery.review import record_cf_verdict as recorder
 
@@ -1548,7 +1572,8 @@ def _review_reply(child: dict[str, Any]) -> int:
         if (sealed.get("run_nonce") != nonce or sealed.get("result_sha256") != child.get("result_sha256")
                 or not _has_sealed_digest(sealed)):
             raise Refused("relay_review_reply_unsealed")
-        reply["result"] = result
+        if include_result:
+            reply["result"] = result
         code = 0
     if len((output := json.dumps(reply)).encode()) > REPLY_MAX_BYTES:
         raise Refused("relay_review_reply_too_large")
@@ -1599,7 +1624,7 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
             code = _refusal(exc.code, **exc.details)
         else:
             if request["verb"] == "scope":
-                sys.stdout.write(json.dumps({"scope": _scope(record), "content_included": False}) + "\n")
+                print(json.dumps({"scope": _scope(record), "status": record["status"], "content_included": False}))
                 code = 0
             elif request["verb"] in _REVIEW_FIELDS:
                 from lu_machinery.dispatcher.ownership import TASK_ID_ENV
@@ -1719,7 +1744,7 @@ def forward(alias: str, request: Mapping[str, Any], body: str | None = None) -> 
     return done.returncode
 
 
-def task_scope(alias: str, task: str) -> dict[str, Any]:
+def task_scope(alias: str, task: str, *, include_status: bool = False) -> dict[str, Any]:
     """The peer's half of ``scope``: main's ownership fields for ``task``. Any failure is a ``ValueError``."""
     try:
         done = _ssh(alias, {"verb": "scope", "task": task}, None)
@@ -1734,6 +1759,18 @@ def task_scope(alias: str, task: str) -> dict[str, Any]:
     scope = reply.get("scope") if isinstance(reply, dict) else None
     if not isinstance(scope, dict) or set(scope) != set(SCOPE_FIELDS) or scope.get("task_id") != task:
         raise ValueError("relay_scope_invalid")
+    if launch := os.environ.get("LU_PLACED_LAUNCH"):
+        from lu_machinery.dispatcher.placement import run_hash
+
+        nonce = scope.get("run_nonce")
+        if not isinstance(nonce, str) or not launch.startswith(f"{task}:{run_hash(task, nonce)}:"):
+            raise ValueError("relay_scope_run_mismatch")
+    if include_status:
+        from lu_machinery.dispatcher import store
+
+        if reply.get("status") not in store.ACTIVE:
+            raise ValueError("relay_scope_invalid")
+        return {**scope, "status": reply["status"]}
     return dict(scope)
 
 
