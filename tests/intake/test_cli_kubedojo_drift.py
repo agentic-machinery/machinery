@@ -261,9 +261,9 @@ def test_kubestronaut_requirement_missing_from_rss_reaches_high_triage_separatel
     )
 
     def fetch(url: str, headers: Any, _timeout: float, _cap: int) -> bytes:
-        if "cncf/curriculum/commits" in url:
+        if url == "https://api.github.com/repos/cncf/curriculum/commits?per_page=5":
             return b'[{"sha":"abc123","commit":{"message":"add CKNE and CNPE"}}]'
-        if "api.github.com" in url:
+        if urlsplit(url).hostname == "api.github.com":
             return b"[]"
         assert "Authorization" not in headers
         if url == faq:
@@ -289,11 +289,11 @@ def test_kubestronaut_requirement_missing_from_rss_reaches_high_triage_separatel
 def test_kubedojo_bad_xml_is_isolated_and_does_not_discard_valid_atom_exam_update() -> None:
     """Defect class: XXE, size violations or invalid feed formats are accepted or poison sibling feeds."""
     def fetch(url: str, _headers: Any, _timeout: float, cap: int) -> bytes:
-        if "kubernetes.io" in url:
+        if url == "https://kubernetes.io/feed.xml":
             return b"<!DOCTYPE rss><rss/>"
-        if "www.cncf.io" in url:
+        if url == "https://www.cncf.io/announcements/feed/":
             return b"<rss/>" + b" " * cap
-        if "training.linuxfoundation.org" in url:
+        if url == "https://training.linuxfoundation.org/feed/":
             return (
                 b'<feed><entry><title>Certification news</title><link href="https://training.linuxfoundation.org/blog/cka/"/>'
                 b'<summary>CKA exam objectives have changed</summary><updated>2026-12-19T10:00:00Z</updated></entry></feed>'
