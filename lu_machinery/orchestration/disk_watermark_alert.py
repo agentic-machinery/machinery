@@ -21,7 +21,6 @@ It reuses the backup alert's publisher and state files
 
 from __future__ import annotations
 
-import math
 import os
 import time
 from pathlib import Path
@@ -78,7 +77,7 @@ def _valid_sample(row: Any) -> bool:
     """A damaged row is dropped, so the history recovers with the next census."""
     if not isinstance(row, dict) or not isinstance(row.get("bytes"), dict):
         return False
-    return all(isinstance(value, int | float) and math.isfinite(value) for value in (row.get("at"), *row["bytes"].values()))
+    return all(isinstance(value, int | float) and 0 <= value < 2**63 for value in (row.get("at"), *row["bytes"].values()))
 
 
 def growth_report(state_dir: Path) -> str:

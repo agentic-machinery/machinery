@@ -1424,6 +1424,24 @@ def test_branch_that_moves_at_the_moment_of_deletion_is_kept(tmp_path: Path, mon
     assert _git(repo, "rev-parse", "claude/merged") == new_tip
 
 
+def test_branch_of_a_paused_rebase_is_kept(tmp_path: Path, monkeypatch) -> None:
+    """Defect class (#3080): a paused rebase detaches HEAD, so the branch it still owns looked free and was deleted."""
+    repo, tree = _repo(tmp_path), tmp_path / "tree"
+    _git(repo, "worktree", "add", "--track", "-b", "claude/paused", str(tree), "origin/main")
+    paused = subprocess.run(["git", "rebase", "--root", "--exec", "false"], cwd=tree, check=False,
+                            capture_output=True, timeout=30)
+    assert paused.returncode != 0 and _git(tree, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+    monkeypatch.setattr(cleanup.worktree_git, "_query_pr_states", lambda _repo, _branch: ([], None))
+
+    row = next(row for row in cleanup.cleanup_untracked_local_branches(repo, apply=True) if row["branch"] == "claude/paused")
+
+    assert row["action"] == "skipped" and "in-progress operation (rebase-merge)" in row["reason"]
+    assert _git(repo, "branch", "--list", "claude/paused") != ""
+    _git(tree, "rebase", "--abort")
+    _git(repo, "worktree", "remove", str(tree))
+    assert cleanup.cleanup_untracked_local_branches(repo, apply=True)[0]["action"] == "deleted"
+
+
 def test_rescue_ref_with_unique_commit_and_no_pr_is_skipped(tmp_path: Path, monkeypatch) -> None:
     repo = _repo(tmp_path)
     _git(repo, "checkout", "-b", "rescue/x")

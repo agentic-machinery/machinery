@@ -875,7 +875,8 @@ Each run performs the following in every repository it sweeps (`--repo-root`, or
    containment, and an unproven scratch ref is kept;
 5. deletes local branches whose upstream is gone, that were never tracked, or
    that track `origin/main`, on the same containment evidence (`salvage/` refs
-   and branches a running task names are preserved);
+   and branches a running task names are preserved; while a worktree has a
+   paused rebase, merge or bisect, every branch of that repository stays);
 6. archives expired no-PR agent branches through `branch_sweep` (bundle first,
    local ref only);
 7. preserves and reports unproven gone branches and orphaned worktree

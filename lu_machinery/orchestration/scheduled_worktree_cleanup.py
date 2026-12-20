@@ -1452,6 +1452,17 @@ def cleanup_stale_origin_branches(
     return results
 
 
+_BUSY_CHECKOUT = "a worktree is not at rest"
+
+
+def _local_deletion_row(branch: str, head_sha: str, reason: str, error: str | None) -> dict[str, Any]:
+    """A paused Git operation is normal: the branch waits for a later run and the run does not fail."""
+    if error and error.startswith(_BUSY_CHECKOUT):
+        return {"action": "skipped", "branch": branch, "head_sha": head_sha, "reason": error}
+    return {"action": "error" if error else "deleted", "branch": branch, "head_sha": head_sha,
+            "reason": reason, "error": error}
+
+
 def _delete_local_branch(
     repo_root: Path,
     *,
@@ -1466,7 +1477,12 @@ def _delete_local_branch(
     )
     if current.returncode != 0 or (current.stdout or "").strip() != expected_head:
         return "branch HEAD changed during cleanup"
-    if branch in _checked_out_branches(repo_root):
+    # `update-ref` skips the check of `git branch -D` that no paused rebase or bisect still owns the branch.
+    try:
+        trees = branch_sweep._occupied_worktrees(repo_root)
+    except (OSError, RuntimeError) as exc:
+        return f"{_BUSY_CHECKOUT}: {exc}"
+    if any(tree.branch == branch for tree in trees):
         return "branch became checked out during cleanup"
     # Git compares and deletes in one step, so a commit made after the checks above keeps its branch.
     deleted = _run_git(repo_root, "update-ref", "--no-deref", "-d", f"refs/heads/{branch}", expected_head)
@@ -1551,15 +1567,7 @@ def cleanup_gone_local_branches(
             branch=branch,
             expected_head=head_sha,
         )
-        results.append(
-            {
-                "action": "error" if error else "deleted",
-                "branch": branch,
-                "head_sha": head_sha,
-                "reason": reason,
-                "error": error,
-            }
-        )
+        results.append(_local_deletion_row(branch, head_sha, reason, error))
     return results
 
 
@@ -1739,15 +1747,7 @@ def cleanup_untracked_local_branches(
             branch=branch,
             expected_head=head_sha,
         )
-        results.append(
-            {
-                "action": "error" if error else "deleted",
-                "branch": branch,
-                "head_sha": head_sha,
-                "reason": reason,
-                "error": error,
-            }
-        )
+        results.append(_local_deletion_row(branch, head_sha, reason, error))
     return results
 
 

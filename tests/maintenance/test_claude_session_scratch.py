@@ -186,7 +186,7 @@ def test_numbered_scratch_a_process_holds_open_is_kept(tmp_path: Path, monkeypat
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
         assert child.stdout is not None and child.stdout.readline() == b"ready\n"
         assert reason(_holders()) == "live_session"
-        child.communicate()
+        child.communicate(timeout=30)
     assert reason(_holders(complete=False)) == "holders_unknown"
     assert folder.is_dir()
     assert reason(_holders()) == "idle_unowned" and not folder.exists()
@@ -206,6 +206,18 @@ def test_process_scan_finds_numbered_folders_and_the_oldest_claude(registry, mon
     assert scratch.process_evidence().oldest_claude == math.inf
     old.started = None
     monkeypatch.setattr(scratch.psutil, "process_iter", lambda: iter([old]))
+    assert scratch.process_evidence().oldest_claude == 0.0
+
+
+def test_a_registered_claude_the_scan_misses_still_ages_the_folders(registry, monkeypatch) -> None:
+    """Defect class (#3080): a live session proven by the registry alone did not count as a running Claude."""
+    monkeypatch.setattr(scratch, "_kernel_start", lambda _pid: "100")
+    monkeypatch.setattr(scratch.psutil, "process_iter", lambda: iter([]))
+    process = FakeProcess(pid=123)
+    process.started = 200.0
+    monkeypatch.setattr(scratch.psutil, "Process", lambda _pid: process)
+    assert scratch.process_evidence().oldest_claude == 200.0
+    process.started = None
     assert scratch.process_evidence().oldest_claude == 0.0
 
 

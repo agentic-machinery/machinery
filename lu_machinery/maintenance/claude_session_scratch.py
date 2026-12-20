@@ -184,6 +184,11 @@ def process_evidence() -> ProcessEvidence:
     sessions, registered, complete = _registry_evidence(config / "sessions")
     folders: set[str] = set()
     oldest = math.inf
+    for pid in registered:  # proven live even when the scan below misses or does not recognize it
+        try:
+            oldest = min(oldest, psutil.Process(pid).create_time())
+        except (psutil.Error, OSError):
+            oldest = 0.0
     try:
         for process in psutil.process_iter():
             args: list[str] = []

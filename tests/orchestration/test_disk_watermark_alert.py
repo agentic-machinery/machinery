@@ -144,7 +144,8 @@ def test_growth_returns_after_a_damaged_history(tmp_path: Path, monkeypatch) -> 
     """Defect class (#3080): one damaged row made every later run report unknown growth."""
     (tmp_path / "state").mkdir()
     history = tmp_path / "state" / watermark.GROWTH_NAME
-    damaged = ['"x"', '{"at": "soon"}', '{"at": 999000}', '{"at": 999000, "bytes": {"root/records": "big"}}']
+    damaged = ['"x"', '{"at": "soon"}', '{"at": 999000}', '{"at": 999000, "bytes": {"root/records": "big"}}',
+               f'{{"at": 999000, "bytes": {{"root/records": 1{"0" * 400}}}}}']
     history.write_text(f'{{"samples": [{", ".join(damaged)}]}}')
     publish = _Recorder()
     _census(tmp_path, monkeypatch, 1_000_000, {"records": 10})
