@@ -341,10 +341,13 @@ def test_purge_happens_only_after_the_window(box):
 def _confirm_now(box) -> None:
     """Date the entry's confirmation to the real now: the box clock runs ahead, so no later change would be later."""
     rows = box.records()
-    rows[-1]["at"] = ledger_mod.utc_iso(time.time())
+    now = time.time()
+    rows[-1]["at"] = ledger_mod.utc_iso(now)
     assert rows[-1]["event"] == "quarantined"
-    (box.state / "ledger.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
-    time.sleep(0.02)  # file times tick coarser than the clock
+    ledger = box.state / "ledger.jsonl"
+    ledger.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    while ledger.stat().st_ctime <= now:  # file times tick coarser than the clock
+        os.utime(ledger)
 
 
 def _age_out(*nodes: Path) -> None:

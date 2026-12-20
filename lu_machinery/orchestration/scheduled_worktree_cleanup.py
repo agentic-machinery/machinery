@@ -1647,7 +1647,6 @@ def cleanup_untracked_local_branches(
     """
     github = github or GitHubReads()
     checked_out = _checked_out_branches(repo_root)
-    running, running_error = github.running_task_branches(repo_root)
     results: list[dict[str, Any]] = []
     for branch, head_sha in _untracked_local_branches(repo_root):
         if branch in checked_out:
@@ -1657,16 +1656,6 @@ def cleanup_untracked_local_branches(
                     "branch": branch,
                     "head_sha": head_sha,
                     "reason": "untracked local branch is checked out",
-                }
-            )
-            continue
-        if running is None or branch in running:
-            results.append(
-                {
-                    "action": "skipped",
-                    "branch": branch,
-                    "head_sha": head_sha,
-                    "reason": f"untracked local but {running_error or 'a running task names this branch'}",
                 }
             )
             continue
@@ -1723,6 +1712,17 @@ def cleanup_untracked_local_branches(
             )
             continue
         assert reason is not None
+        running, running_error = github.running_task_branches(repo_root)
+        if running is None or branch in running:
+            results.append(
+                {
+                    "action": "skipped",
+                    "branch": branch,
+                    "head_sha": head_sha,
+                    "reason": f"untracked local but {running_error or 'a running task names this branch'}",
+                }
+            )
+            continue
         if not apply:
             results.append(
                 {
