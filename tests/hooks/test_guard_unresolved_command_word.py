@@ -154,6 +154,9 @@ def _run(places: dict[str, Path], where: str, command: str, *, env: dict[str, st
         ("worktree", "$UNSET -o{primary}/AGENTS.md", "$UNSET"),
         ("worktree", "$UNSET -o../../../../AGENTS.md", "$UNSET"),
         ("worktree", "$UNSET of={primary}/AGENTS.md", "$UNSET"),
+        ("worktree", "$UNSET --output=sub/../../../../../AGENTS.md", "$UNSET"),
+        ("worktree", '$UNSET "copy notes.txt to {primary}/AGENTS.md"', "$UNSET"),
+        ("primary", '$UNSET "{outside}/notes.txt" "my notes.txt"', "$UNSET"),
         ("worktree", "$UNSET -c 'echo x > {primary}/AGENTS.md'", "$UNSET"),
         ("worktree", "$UNSET -c 'cd ../../../.. && touch AGENTS.md'", "$UNSET"),
         ("worktree", '"$TOOL" {primary}/"$NAME"', "$TOOL"),
@@ -262,6 +265,10 @@ def test_command_word_with_a_known_value_is_read_as_that_command(places, command
         ("outside", "$UNSET {outside}/notes.txt"),
         ("outside", "$UNSET notes.txt"),
         ("primary", 'cd "$SOMEWHERE" && $UNSET {outside}/notes.txt'),
+        # One quoted pathname outside is one name, whatever characters it holds.
+        ("primary", '$EDITOR "{outside}/my notes.txt"'),
+        ("primary", '$EDITOR "{outside}/draft > report.txt"'),
+        ("primary", "$TOOL {outside}/a:b,c=d"),
         # No argument names a path, or only local state the primary checkout ignores.
         ("primary", "$UNSET"),
         ("primary", "$(command -v true)"),

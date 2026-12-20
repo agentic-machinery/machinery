@@ -111,14 +111,18 @@ Unresolved command words (#2506)
 When an unknown expansion decides the command word's program name (``$UNSET f``, a
 variable made unknown as above, ``"$BIN/$TOOL" f``, ``${X:-tee} f``, ``$1 f``,
 ``$(cmd) f``), the guard cannot tell which program runs. It then reads the command as a
-writer of every path its arguments name: each argument, each part of one split at
-whitespace, ``=``, ``:``, ``,``, quotes and shell operators, and for an option the text
-from its first ``/`` or ``.``. Those paths take the
+writer of every path its arguments name: each argument as a whole, and each part of one
+that names a place by itself, being absolute or climbing with ``..`` (``--out=/p/f``,
+``of=../f``, ``-o../f``, ``-c 'cd /p && touch f'``). Parts are split at whitespace, ``=``,
+``:``, ``,``, quotes and shell operators; an option also gives the text from its first
+``/`` or ``.``. A part that stays under the working directory is not read on its own, so
+``"/tmp/my notes.txt"`` is one name. Those paths take the
 same containment decision as a known writer's targets, so the command is refused when one
 is inside the primary checkout or may be (a relative path after an unknown ``cd``, a glob
 that can reach it), and allowed when all of them stay in a dispatch worktree or outside
 the repository. From the primary checkout itself every relative argument names a
-primary path, options included, so only a bare unresolved command passes there. An
+primary path, options included, so there it passes only bare or with arguments that all
+name places outside. An
 argument whose own value is unknown is read as an unknown name at that place: refused
 from the primary checkout, not from a dispatch worktree (the ``xargs`` rule below).
 The refusal names the command word as written.
@@ -138,9 +142,11 @@ after a substitution stay operands of the command before it (``$T $(x) f``,
 ``echo $(x) f``). These keywords are read as Bash reads them when written literally, in
 nested command strings too, as everywhere in this parser.
 
-Not covered: an unresolved command with no arguments (``$T`` alone, ``C=$(x); $C``) names
-no path to classify, and a command word spelled as a pathname pattern (``/usr/bin/te? f``)
-is not an unknown value; both stay with the residuals below.
+Not covered: an unknown value can hold a whole command, so an unresolved command with no
+arguments (``$T`` alone, ``C=$(x); $C``) names no path to classify, and neither does a
+relative word inside an argument that is itself a path outside (``$T "/bin/tee f"``). A
+command word spelled as a pathname pattern (``/usr/bin/te? f``) is not an unknown value.
+These stay with the residuals below.
 
 ANSI-C quoting is refused, not decoded (#10633). This guard does not model how
 Bash expands ``$'...'`` escapes, so a Bash command holding an unquoted marker
@@ -1906,6 +1912,9 @@ class _UnresolvedCommandOperand(ShellWord):
 # Characters that end one path inside an operand: ``--out=f``, ``of=f``, ``a:b`` and the words
 # and operators of a nested command string (``sh -c 'cd d && tee f'``).
 _OPERAND_SEPARATORS = re.compile(r"[\s=:,;&|<>()\"'`]+")
+# A part of an operand that names a place whatever surrounds it: absolute, or with a ``..``
+# component. Any other part stays under the working directory the whole operand is read from.
+_PLACE_RE = re.compile(r"/|(?:.*/)?\.\.(?:/|$)")
 
 
 def _unresolved_command(segment: list[str]) -> str | None:
@@ -1934,22 +1943,26 @@ def _unresolved_command(segment: list[str]) -> str | None:
 def _unresolved_command_operands(operands: list[str], command: str) -> list[str]:
     """Every path the operands of an unresolved command word name.
 
-    The program is unknown, so it may write any of them and may read any operand as an
-    option value or a command string: each operand is split at `_OPERAND_SEPARATORS`, and
-    an option also gives the text from its first ``/`` or ``.`` (``-o../f``). An operand
+    The program is unknown, so it may write any operand, and may read one as an option
+    value or a command string: besides the whole operand, each part of it that names a
+    place by itself (`_PLACE_RE`) counts, after splitting at `_OPERAND_SEPARATORS`; an
+    option also gives the text from its first ``/`` or ``.`` (``-o../f``). An operand
     whose own value is unknown is read as an unknown name at that place (``*``).
     """
     targets: list[str] = []
     for operand in operands:
         at = getattr(operand, "unresolved_at", None)
         text = str(operand) if at is None else str(operand)[:at] + "*"
+        paths = [text]
         for piece in _OPERAND_SEPARATORS.split(text):
             attached = re.search(r"[./]", piece) if piece.startswith("-") else None
-            for path in (piece, piece[attached.start() :] if attached else ""):
-                if path:
-                    target = _UnresolvedCommandOperand(path, raw=str(getattr(operand, "raw", operand)))
-                    target.command = command
-                    targets.append(target)
+            for part in (piece, piece[attached.start() :] if attached else ""):
+                if part != text and _PLACE_RE.match(part):
+                    paths.append(part)
+        for path in filter(None, paths):
+            target = _UnresolvedCommandOperand(path, raw=str(getattr(operand, "raw", operand)))
+            target.command = command
+            targets.append(target)
     return targets
 
 
