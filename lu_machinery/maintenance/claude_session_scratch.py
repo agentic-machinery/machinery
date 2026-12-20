@@ -450,6 +450,8 @@ def sweep_sessions(
                             fresh = probe()
                             reason = (_numbered_reason(root / relative, _tree_facts(fd)[1], fresh, holders) if numbered
                                       else _reason(name.lower(), fresh, confirmed))
+                            if numbered and reason in removable and _tree_facts(fd)[1] != used:
+                                reason = "too_recent"  # written and closed while the holder scan ran
                             current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
                             held = os.fstat(fd)
                             if (current.st_dev, current.st_ino) != (held.st_dev, held.st_ino):

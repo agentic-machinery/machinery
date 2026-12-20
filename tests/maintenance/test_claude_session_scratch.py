@@ -209,6 +209,24 @@ def test_process_scan_finds_numbered_folders_and_the_oldest_claude(registry, mon
     assert scratch.process_evidence().oldest_claude == 0.0
 
 
+def test_numbered_scratch_written_during_the_last_holder_scan_is_kept(tmp_path: Path, monkeypatch) -> None:
+    """Defect class (#3080): a file written and closed during the scan leaves no holder, so fresh data was deleted."""
+    root, folder = _numbered(tmp_path)
+    now = time.time()
+    monkeypatch.setattr(scratch, "time", SimpleNamespace(time=lambda: now + scratch.NUMBERED_IDLE_S + 60))
+    scans = []
+
+    def holders(location: Path):
+        scans.append(location)
+        if len(scans) == 2:
+            (folder / "scratchpad" / "fresh").write_text("new")
+        return _holders()(location)
+
+    report = scratch.sweep_sessions(root, apply=True, probe=lambda: _evidence(math.inf), holders=holders)
+    assert len(scans) == 2 and report["summary"]["removed"] == 0
+    assert (folder / "scratchpad" / "fresh").read_text() == "new"
+
+
 def test_a_registered_claude_the_scan_misses_still_ages_the_folders(registry, monkeypatch) -> None:
     """Defect class (#3080): a live session proven by the registry alone did not count as a running Claude."""
     monkeypatch.setattr(scratch, "_kernel_start", lambda _pid: "100")

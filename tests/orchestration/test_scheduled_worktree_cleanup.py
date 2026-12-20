@@ -1424,6 +1424,27 @@ def test_branch_that_moves_at_the_moment_of_deletion_is_kept(tmp_path: Path, mon
     assert _git(repo, "rev-parse", "claude/merged") == new_tip
 
 
+def test_branch_checked_out_at_the_moment_of_deletion_is_put_back(tmp_path: Path, monkeypatch) -> None:
+    """Defect class (#3080): a checkout after the in-use check was left on a branch that no longer existed."""
+    repo, tree = _repo(tmp_path), tmp_path / "tree"
+    _git(repo, "branch", "--track", "claude/merged", "origin/main")
+    tip = _git(repo, "rev-parse", "claude/merged")
+    monkeypatch.setattr(cleanup.worktree_git, "_query_pr_states", lambda _repo, _branch: ([], None))
+    run = cleanup._run_git
+
+    def check_out_first(repo_root, *args):
+        if args[:1] == ("update-ref",) and "-d" in args:
+            _git(repo, "worktree", "add", str(tree), "claude/merged")
+        return run(repo_root, *args)
+
+    monkeypatch.setattr(cleanup, "_run_git", check_out_first)
+    row = cleanup.cleanup_untracked_local_branches(repo, apply=True)[0]
+
+    assert row["action"] != "deleted"
+    assert _git(tree, "rev-parse", "claude/merged", "HEAD").split() == [tip, tip]
+    assert _git(repo, "config", "branch.claude/merged.merge") == "refs/heads/main"
+
+
 def test_branch_of_a_paused_rebase_is_kept(tmp_path: Path, monkeypatch) -> None:
     """Defect class (#3080): a paused rebase detaches HEAD, so the branch it still owns looked free and was deleted."""
     repo, tree = _repo(tmp_path), tmp_path / "tree"

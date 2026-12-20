@@ -1463,6 +1463,15 @@ def _local_deletion_row(branch: str, head_sha: str, reason: str, error: str | No
             "reason": reason, "error": error}
 
 
+def _in_use(repo_root: Path, branch: str) -> str | None:
+    """Why a worktree may own ``branch``; `update-ref` skips the check `git branch -D` makes for rebases and bisects."""
+    try:
+        trees = branch_sweep._occupied_worktrees(repo_root)
+    except (OSError, RuntimeError) as exc:
+        return f"{_BUSY_CHECKOUT}: {exc}"
+    return "branch became checked out during cleanup" if any(tree.branch == branch for tree in trees) else None
+
+
 def _delete_local_branch(
     repo_root: Path,
     *,
@@ -1477,17 +1486,16 @@ def _delete_local_branch(
     )
     if current.returncode != 0 or (current.stdout or "").strip() != expected_head:
         return "branch HEAD changed during cleanup"
-    # `update-ref` skips the check of `git branch -D` that no paused rebase or bisect still owns the branch.
-    try:
-        trees = branch_sweep._occupied_worktrees(repo_root)
-    except (OSError, RuntimeError) as exc:
-        return f"{_BUSY_CHECKOUT}: {exc}"
-    if any(tree.branch == branch for tree in trees):
-        return "branch became checked out during cleanup"
+    if reason := _in_use(repo_root, branch):
+        return reason
     # Git compares and deletes in one step, so a commit made after the checks above keeps its branch.
     deleted = _run_git(repo_root, "update-ref", "--no-deref", "-d", f"refs/heads/{branch}", expected_head)
     if deleted.returncode != 0:
         return (deleted.stderr or deleted.stdout or "").strip() or f"git update-ref exited {deleted.returncode}"
+    # Nothing can check the branch out any more. Whoever did so since the check above gets it back, unchanged.
+    if reason := _in_use(repo_root, branch):
+        restored = _run_git(repo_root, "update-ref", f"refs/heads/{branch}", expected_head, "0" * len(expected_head))
+        return reason if restored.returncode == 0 else f"branch in use but not restored at {expected_head}: {reason}"
     # `git branch -D` would drop these settings too; a branch without any makes this fail harmlessly.
     _run_git(repo_root, "config", "--local", "--remove-section", f"branch.{branch}")
     return None
