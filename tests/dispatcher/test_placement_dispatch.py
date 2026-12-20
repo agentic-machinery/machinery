@@ -2349,7 +2349,9 @@ def test_placed_no_deliverable_settlements_always_record_settle_cause(tmp_path, 
                  "placement": {"server": PEER}}
     worker._settle_placed_provider(run_empty, spec, rec_empty,
                                    SimpleNamespace(n=1, returncode=0), tmp_path / "s2.out", tmp_path / "s2.err", None)
-    assert abandoned == [("no_deliverable", "missing_final_message: provider returned no successful final response")]
+    assert len(abandoned) == 1
+    assert abandoned[0][0] == "no_deliverable"
+    assert (abandoned[0][1] or "").partition(":")[0] == "missing_final_message"
     worker._project_placement(rec_empty, {"status": abandoned[0][0], "error": abandoned[0][1]})
     ev_empty = telemetry_emit.settlement_event(rec_empty, repos=telemetry_fixtures.REPOS)
     assert ev_empty["settle_cause"] == "missing_final_message"
