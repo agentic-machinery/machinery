@@ -47,6 +47,7 @@ SCOPE_NAME = "lu_machinery.telemetry.otlp"
 MAX_SPANS = 64
 _TRACE_ID = re.compile(r"[0-9a-f]{32}\Z")
 _SPAN_ID = re.compile(r"[0-9a-f]{16}\Z")
+_LOOPBACK_NETWORKS = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))
 _KIND_INTERNAL = 1
 _STATUS_OK = 1
 _STATUS_ERROR = 2
@@ -91,9 +92,10 @@ def _loopback(host: str) -> bool:
     if host == "localhost":
         return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        address = ipaddress.ip_address(host)
     except ValueError:
         return False
+    return any(address in network for network in _LOOPBACK_NETWORKS)
 
 
 def _ns(value: object) -> int | None:
