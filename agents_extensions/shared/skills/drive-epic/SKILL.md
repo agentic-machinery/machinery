@@ -85,9 +85,9 @@ needs evidence, dropped needs an operator reference): [handoff](references/hando
 4. **§1 Topology and metrics.** Query the metrics, backlog and dead-letter commands in
    [orient](references/orient.md); never hold fleet state in context.
 5. **§2 Pick the next action and dispose every open issue**: in flight, dispatched now, or on a
-   named §2c hold. Before dispatching, look for a sibling PR:
-   open ones at `/api/git/pull-requests`, merged or closed ones with
-   `gh pr list --state all --search "<issue>"`. While review or CI runs, dispatch the next
+   named §2c hold. Before dispatching, look for a sibling PR
+   (`gh pr list --state all --search "<issue>"`; a PR missing from the cached
+   `/api/git/pull-requests` proves nothing). While review or CI runs, dispatch the next
    ready item or record a §2c code in the same turn:
    [queue-and-capacity](references/queue-and-capacity.md).
 6. **§3 Route** by model and harness fit from live capacity; write a ROUTING_CARD_V1 before every

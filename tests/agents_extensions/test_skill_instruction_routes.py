@@ -277,9 +277,13 @@ def test_instructions_name_only_routes_the_monitor_serves(tmp_path: Path) -> Non
     from lu_machinery.api.product_contribution import EMPTY
 
     # The product adds these routes, and a machinery checkout has no product to ask.
-    product_routes = ("/api/artifacts/{}/{}", "/api/state/module/", "/api/state/range/", "/api/site/deployments")
+    product_routes = {
+        "/api/artifacts/{}/{}/drift", "/api/artifacts/{}/{}/files", "/api/artifacts/{}/{}/force-preview",
+        "/api/artifacts/{}/{}/review-snapshot", "/api/site/deployments", "/api/state/module/{}/slug/{}",
+        "/api/state/range/{}",
+    }
     paths = create_app(fixture_context(tmp_path), product=EMPTY).openapi()["paths"]
-    served = {re.sub(r"\{[^}]+\}", "{}", path) for path in paths}
+    served = {re.sub(r"\{[^}]+\}", "{}", path) for path in paths} | product_routes
     shared = SKILLS.parent
     sources = [*SKILLS.rglob("*.md"), *(shared / "prompts").rglob("*.md"), shared / "rules/workflow.md"]
     named = {
@@ -292,6 +296,6 @@ def test_instructions_name_only_routes_the_monitor_serves(tmp_path: Path) -> Non
     missing = set()
     for source, raw in named:
         route = re.sub(r"<[^>]+>|\{[^}]+\}|\b[A-Z][A-Z_]+\b", "{}", raw).rstrip("./")
-        if route not in served and not route.startswith(product_routes):
+        if route not in served:
             missing.add((source, raw))
     assert not missing

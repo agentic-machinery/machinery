@@ -39,14 +39,16 @@ the owner the way your harness file says ([Claude](claude.md), [Codex](codex.md)
    check whether only the access token expired. Follow the
    private refresh procedure when the refresh token is usable.
 3. **Disk, load and keeper.** Read load, memory and root disk per server
-   (`/api/telemetry/v1/servers`), what fills each disk (`/api/ops/v1/disk`), test slots
+   (`/api/telemetry/v1/servers`), what fills each disk (`/api/ops/v1/disk`), free space where
+   admission measures it (`df -h <primary checkout>/.worktrees`), test slots
    (`/api/ops/v1/test-slots`) and worktree counts per repository
    (`/api/git/cleanup?repo=<fleet repository key>`). For high load, read its causes at
    `/api/ops/v1/load-samples?limit=5`. Address disk pressure through retention and cleanup
    of published worktrees before admitting write workers. Check the [lane keeper](recipes.md#lane-keeper) and wake.
 4. **Open PRs.** Read `/api/git/pull-requests` for every fleet repo's main CI and each open
-   PR's number, draft, merge state, CI, review and queue state. Use `gh pr view` only for what
-   it leaves out: the head, the reviewer model and the CI Gate run at that head. Conflicts
+   PR's number, draft, merge state, CI, review and queue state. It is a cached view without
+   private PR numbers. Use `gh` for what it leaves out: those numbers, the head, the reviewer
+   model and the CI Gate run at that head. Conflicts
    and missing same-head runs need action. Arm a bounded watcher for both and for red
    checks. Give each PR one line with age (flag over an hour), next action and owner.
    Read [queue and ownership](recipes.md#queue-and-ownership) for approved green PRs
