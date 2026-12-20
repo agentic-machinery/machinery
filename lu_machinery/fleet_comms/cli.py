@@ -1033,6 +1033,11 @@ def cmd_deliveries(args: argparse.Namespace) -> int:
             if alias is not None and not broker and coord_task
             else None
         )
+        env_coord_nonce = (
+            peer_relay.extract_coordinator_worker_nonce(coord_task, os.environ.get("LU_INBOX_WORKER", "").strip())
+            if alias is not None and not broker and coord_task
+            else None
+        )
         if args.deliveries_command == "receive":
             if alias is not None and coord_nonce is not None and args.recipient != args.worker_id:
                 if (args.lease_seconds, args.max_attempts) != (300, 3):
@@ -1044,6 +1049,8 @@ def cmd_deliveries(args: argparse.Namespace) -> int:
                 raise FleetCommsCliError("a relayed worker receives as its task id (--recipient and --worker-id "
                                          "match), with the default lease and attempts")
             request = {"verb": "receive", "task": args.recipient}
+            if env_coord_nonce is not None and args.recipient == coord_task:
+                request["nonce"] = env_coord_nonce
         else:
             if args.acknowledgment_artifact_id is not None:
                 raise FleetCommsCliError("a relayed ack takes no --acknowledgment-artifact-id")
@@ -1053,6 +1060,8 @@ def cmd_deliveries(args: argparse.Namespace) -> int:
                 return peer_relay.forward(alias, request)
             request = {"verb": "ack", "task": args.worker_id, "delivery_id": args.delivery_id,
                        "fence_token": args.fence_token}
+            if env_coord_nonce is not None and args.worker_id == coord_task:
+                request["nonce"] = env_coord_nonce
         if alias is not None and not broker:
             return peer_relay.forward(alias, request)
         return _through_broker("fleet-deliveries", request)

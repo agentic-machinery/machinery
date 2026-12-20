@@ -855,3 +855,71 @@ def test_placed_coordinator_status_report_publish_allowed_while_ordinary_writer_
             "--kind", "status", "--idempotency-key", f"status-{writer_task}-1",
         ]) == EXIT_ERROR
         assert json.loads(capsys.readouterr().out)["error"] == "relay_coordinator_not_authorized"
+
+
+def test_coordinator_task_inbox_requires_run_nonce_to_protect_handoff_notice(
+    placed_coordinator_env, tmp_path, monkeypatch, capsys,
+):
+    """Defect class: legacy peer relay receive/ack exposes a live coordinator's task inbox (and its
+    watchdog handoff notice carrying the active run nonce) to any caller on the same peer (F2 R2)."""
+    plane = tmp_path / "plane"
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(plane))
+    monkeypatch.setenv("AB_DB_PATH", str(tmp_path / "unused-legacy.db"))
+    notice = f"CONTEXT HANDOFF REQUIRED run_nonce={COORD_NONCE}"
+    with monkeypatch.context() as host:
+        host.setenv("LU_TASKS_DIR", str(placed_coordinator_env.tasks))
+        with AuthorityService(root=plane) as service:
+            service.create_channel("cto")
+            service.publish_message(
+                sender="coordinator-watchdog",
+                body=notice,
+                channel="cto",
+                recipients=(COORD_TASK,),
+                idempotency_key=f"handoff-notice-{COORD_TASK}",
+            )
+
+    # 1. Unauthenticated caller on the same peer (no LU_INBOX_WORKER) cannot read the coordinator's task inbox.
+    with monkeypatch.context() as spoof:
+        spoof.delenv("LU_INBOX_WORKER", raising=False)
+        spoof.setenv(ownership.TASK_ID_ENV, "other-writer")
+        assert fleet_main([
+            "deliveries", "receive", "--recipient", COORD_TASK, "--worker-id", COORD_TASK,
+        ]) == EXIT_ERROR
+        out = capsys.readouterr().out
+        assert json.loads(out)["error"] == "relay_coordinator_not_authorized"
+        assert COORD_NONCE not in out
+
+    # 2. Wrong nonce on raw receive is also refused with zero leakage.
+    with monkeypatch.context() as host:
+        host.setenv("LU_TASKS_DIR", str(placed_coordinator_env.tasks))
+        assert peer_relay.serve(
+            "peer",
+            json.dumps({"verb": "receive", "task": COORD_TASK, "nonce": "f" * 32}),
+            io.BytesIO(),
+        ) == EXIT_ERROR
+        out = capsys.readouterr().out
+        assert json.loads(out)["error"] == "relay_coordinator_nonce_mismatch"
+        assert COORD_NONCE not in out
+
+    # 3. The owning coordinator run (with bound LU_INBOX_WORKER) drains and acks its task inbox cleanly.
+    assert fleet_main([
+        "deliveries", "receive", "--recipient", COORD_TASK, "--worker-id", COORD_TASK,
+    ]) == EXIT_OK
+    delivery = json.loads(capsys.readouterr().out)["delivery"]
+    assert delivery["body"] == notice
+
+    # 4. Unauthenticated ack of that delivery is refused; owning run acks it cleanly.
+    with monkeypatch.context() as spoof:
+        spoof.delenv("LU_INBOX_WORKER", raising=False)
+        spoof.setenv(ownership.TASK_ID_ENV, "other-writer")
+        assert fleet_main([
+            "deliveries", "ack", delivery["delivery_id"],
+            "--worker-id", COORD_TASK, "--fence-token", str(delivery["fence_token"]),
+        ]) == EXIT_ERROR
+        assert json.loads(capsys.readouterr().out)["error"] == "relay_coordinator_not_authorized"
+
+    assert fleet_main([
+        "deliveries", "ack", delivery["delivery_id"],
+        "--worker-id", COORD_TASK, "--fence-token", str(delivery["fence_token"]),
+    ]) == EXIT_OK
+    assert json.loads(capsys.readouterr().out)["state"] == "acknowledged"

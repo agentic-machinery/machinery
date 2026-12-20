@@ -148,8 +148,8 @@ _BODY_VERBS = frozenset({
 })
 _FIELDS = {
     "publish": frozenset({"verb", "task", "nonce", "channel", "recipients", "idempotency_key", *_OPTIONAL}),
-    "receive": frozenset({"verb", "task"}),
-    "ack": frozenset({"verb", "task", "delivery_id", "fence_token"}),
+    "receive": frozenset({"verb", "task", "nonce"}),
+    "ack": frozenset({"verb", "task", "nonce", "delivery_id", "fence_token"}),
     "scope": frozenset({"verb", "task"}),
     **{verb: fields | {"verb", "task", "nonce"} for verb, fields in _REVIEW_FIELDS.items()},
     **{verb: fields | {"verb", "task", "nonce"} for verb, fields in _COORDINATOR_FIELDS.items()},
@@ -214,7 +214,12 @@ def parse_request(raw: str | None) -> dict[str, Any]:
             _token(request.get("nonce"), _NONCE)
         elif "nonce" in request:
             raise Refused("relay_request_invalid")
+    elif verb == "receive":
+        if "nonce" in request:
+            _token(request["nonce"], _NONCE)
     elif verb == "ack":
+        if "nonce" in request:
+            _token(request["nonce"], _NONCE)
         _token(request.get("delivery_id"))
         fence = request.get("fence_token")
         if type(fence) is not int or not 0 < fence < 2**53:
@@ -1864,6 +1869,19 @@ def _has_sealed_digest(record: Mapping[str, Any]) -> bool:
     return isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest) is not None
 
 
+def _check_coordinator_inbox_auth(request: Mapping[str, Any], record: Mapping[str, Any], server: str) -> dict[str, Any]:
+    """Require the coordinator's run nonce for task-inbox receive/ack; keep legacy inbox for ordinary writers."""
+    if "orchestrator" in record:
+        nonce = request.get("nonce")
+        if not isinstance(nonce, str):
+            raise Refused("relay_coordinator_not_authorized")
+        coord_record, _ = _placed_coordinator_record(request["task"], nonce, server)
+        return coord_record
+    if "nonce" in request:
+        raise Refused("relay_request_invalid")
+    return dict(record)
+
+
 def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
     """Main's half: check one request and run it for the placed task, fenced against the task's settlement."""
     from lu_machinery.dispatcher import store
@@ -1877,7 +1895,9 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
         ):
             _placed_coordinator_record(request["task"], request["nonce"], server)
         else:
-            _placed_record(request["task"], server)  # an unknown task never creates a lock file
+            pre_record = _placed_record(request["task"], server)  # an unknown task never creates a lock file
+            if request["verb"] in {"receive", "ack"}:
+                _check_coordinator_inbox_auth(request, pre_record, server)
     except Refused as exc:
         return _refusal(exc.code, **exc.details)
     os.environ.pop(RELAY_ENV, None)  # this process is the authority's side: it never forwards again
@@ -1902,6 +1922,8 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
                 record, _ = _placed_coordinator_record(request["task"], request["nonce"], server)
             else:
                 record = _placed_record(request["task"], server)
+                if request["verb"] in {"receive", "ack"}:
+                    record = _check_coordinator_inbox_auth(request, record, server)
             _authorize(request, record)
         except Refused as exc:
             code = _refusal(exc.code, **exc.details)
