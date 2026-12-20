@@ -241,29 +241,6 @@ _BROKER_TIMEOUTS = {"gh": 120, "fleet-publish": 30, "fleet-deliveries": 30, "tur
 _BROKER_CONNECTIONS = 8
 
 
-def placed_sources_required(agent: str, options: dict, *, prompt: bytes = b"", repository: dict | None = None) -> bool:
-    """Use the same Sources requirement for host selection, peer preflight and read-only projection."""
-    from lu_machinery.agent_runtime.sources_read_only import sources_server_path
-    from lu_machinery.dispatcher.placement import PLACED_WRITE_AGENTS
-
-    if is_ukrainian_content_task(options):
-        return True
-    if agent not in PLACED_WRITE_AGENTS:
-        return False
-    # Only the uploaded brief counts. The runtime skill catalogue lists this skill on every launch.
-    if b"verify-ukrainian" in prompt:
-        return True
-    # Main knows the target registry row. The peer identifies it from the selected primary clone.
-    if repository is not None:
-        return bool(repository.get("sources_server"))
-    # hands_serve supplies the binding path. If it disappears the worker must still require it.
-    # Registered consumers without a Sources server keep their empty MCP map.
-    if not os.environ.get(PLACEMENT_HOST_CONTEXT_ENV):
-        return False
-    server = sources_server_path()
-    return server is not None and server.is_file()
-
-
 def sources_command() -> list[str]:
     """The MCP stdio argv that reaches the launcher's read-only Sources relay from inside the boundary.
 
@@ -607,7 +584,7 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
         home = Path(invocation.env.get("HOME") or Path.home())
         argv += ["--codex-auth", str(Path(invocation.env.get("CODEX_HOME") or home / ".codex") / "auth.json")]
     if (spec.mode == "read-only" and not savant and (placed_agy or spec.agent in _SOURCES_MCP_ROUTES)
-            and (placement_launch is None or placed_sources_required(spec.agent, spec.options))):
+            and (placement_launch is None or agy_sandbox.placed_sources_required(spec.agent, spec.options))):
         argv += ["--sources-mcp", spec.agent]
     if spec.mode == "read-only" and not savant and placement_launch is None and monitor_reads_eligible(spec):
         argv.append("--monitor-reads")
@@ -2153,7 +2130,7 @@ class _Boundary:
         openai_api = bool(self.args.openai_api_key)
         if placement_launch is not None:
             # Check the projection against the peer's private launch record, never the CLI flag alone.
-            sources_required = placed_sources_required(record.get("agent", ""), record.get("options", {}))
+            sources_required = agy_sandbox.placed_sources_required(record.get("agent", ""), record.get("options", {}))
             retain_sources = is_ukrainian_content_task(record.get("options", {}))
             if self.args.sources_mcp is not None and (
                 not sources_required or self.args.sources_mcp != record.get("agent")

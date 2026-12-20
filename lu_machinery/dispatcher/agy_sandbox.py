@@ -1663,6 +1663,32 @@ def _placed_post(message: dict, *, deadline: float, readers: frozenset[str]) -> 
     return reply, "", retry
 
 
+def placed_sources_required(agent: str, options: dict, *, prompt: bytes = b"", repository: dict | None = None) -> bool:
+    """Use the same Sources requirement for host selection, peer preflight and read-only projection."""
+    from lu_machinery.agent_runtime.sources_read_only import sources_server_path
+    from lu_machinery.dispatcher.placement import PLACED_WRITE_AGENTS
+    from lu_machinery.dispatcher.providers import is_ukrainian_content_task
+
+    if is_ukrainian_content_task(options):
+        return True
+    if agent not in PLACED_WRITE_AGENTS:
+        return False
+    # Only the uploaded brief counts. The runtime skill catalogue lists this skill on every launch.
+    if b"verify-ukrainian" in prompt:
+        return True
+    # Main knows the target registry row. The peer identifies it from the selected primary clone.
+    if repository is not None:
+        return bool(repository.get("sources_server"))
+    from lu_machinery.dispatcher.write_boundary import PLACEMENT_HOST_CONTEXT_ENV
+
+    # hands_serve supplies the binding path. If it disappears the worker must still require it.
+    # Registered consumers without a Sources server keep their empty MCP map.
+    if not os.environ.get(PLACEMENT_HOST_CONTEXT_ENV):
+        return False
+    server = sources_server_path()
+    return server is not None and server.is_file()
+
+
 def placed_sources_probe(readers: frozenset[str]) -> str | None:
     """Discover both dictionary and text readers without creating provider call evidence."""
     from lu_machinery.ops import verify_run

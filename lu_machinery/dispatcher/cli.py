@@ -1260,7 +1260,7 @@ def _dispatch(args) -> int:
             public = False
         if server not in (None, placement.MAIN) and not public:
             raise placement.PlacementError("placement_repo_private_unsupported")
-        from lu_machinery.dispatcher.write_boundary import placed_sources_required
+        from lu_machinery.dispatcher.agy_sandbox import placed_sources_required
 
         requires_sources = placed_sources_required(agent, vars(args), prompt=prompt, repository=info)
         writable = args.mode == "workspace-write" and agent in placement.PLACED_WRITE_AGENTS
