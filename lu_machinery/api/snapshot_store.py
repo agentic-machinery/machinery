@@ -1251,8 +1251,9 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
             aging_kind="milestones", wave=3, visibility_gated=True,
         ),
         SnapshotSpec(
+            # Renders stored collections only; the live worker count in it is good for 60 s.
             "milestones:monitor", "/api/milestones", query="view=monitor",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0,
+            interval_s=30.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0,
             aging_kind="milestones", wave=3, visibility_gated=True,
         ),
         SnapshotSpec(

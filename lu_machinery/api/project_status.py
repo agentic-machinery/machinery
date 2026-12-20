@@ -37,11 +37,12 @@ def _iso(moment: datetime) -> str:
 
 
 class _Readings:
-    """Builds readings at one moment; none outlives the snapshot that carries it."""
+    """Builds readings at one moment; none outlives the snapshot that carries it, or ``goal`` when given."""
 
-    def __init__(self, now: datetime) -> None:
+    def __init__(self, now: datetime, goal: Mapping[str, Any] | None = None) -> None:
         self.now = now
-        self.snapshot_end = now + timedelta(seconds=VISIBILITY_FRESHNESS_BOUND_S)
+        end = now + timedelta(seconds=VISIBILITY_FRESHNESS_BOUND_S)
+        self.end = min(end, parse_iso_datetime(goal["expires_at"]) or now) if goal else end
 
     def missing(self, source: str, reason: str, *, state: str = "unknown", observed: object = None) -> dict[str, Any]:
         seen = parse_iso_datetime(observed) if isinstance(observed, str) else None
@@ -58,7 +59,7 @@ class _Readings:
             if at is None or at.tzinfo is None:
                 return self.missing(source, "observation_time_unknown")
             seen.append((at, at + timedelta(seconds=bound_s)))
-        expires = min([self.snapshot_end, *(end for _, end in seen), *([until] if until else [])])
+        expires = min([self.end, *(end for _, end in seen), *([until] if until else [])])
         reading = {"value": value, "state": "ok", "reason": None, "observed_at": _iso(min(at for at, _ in seen)),
                    "expires_at": _iso(expires), "source": source}
         return _expired(reading, self.now)
@@ -95,7 +96,7 @@ def _goal(row: dict[str, Any], at: _Readings, bound_s: float) -> tuple[dict[str,
     source, observed = "github_milestones", row.get("observed_at")
     if row.get("status") not in {"ok", "partial"}:
         return at.missing(source, row.get("reason") or "milestones_unavailable", observed=observed), None
-    if row["status"] == "partial" and row.get("reason") != "issue_page_limit":
+    if row["status"] == "partial":
         return at.missing(source, row.get("reason") or "milestones_incomplete", state="partial", observed=observed), None
     marked = [(item, text) for item in row["milestones"]
               if (text := goal_text(item.get("description_first_line"))) is not None]
@@ -131,8 +132,6 @@ def _blocked(
     if stored is None:
         return at.missing(source, "planning_unavailable")
     snap, _age = stored
-    if goal["issues_status"] != "ok":
-        return at.missing(source, "goal_issues_incomplete", state="partial", observed=row.get("observed_at"))
     if slug not in snap.public or slug not in snap.complete_repos:
         return at.missing(source, "planning_incomplete", observed=snap.observed_at)
     numbers = {issue["number"] for issue in goal["issues"]}
@@ -143,8 +142,7 @@ def _blocked(
         return at.missing(source, "source_snapshots_differ", observed=snap.observed_at)
     blocked, unsettled = planning.blocked_among(snap, slug, numbers)
     if unsettled:
-        return {**at.missing(source, "goal_dependencies_unresolved", observed=snap.observed_at),
-                "unresolved": unsettled, "open": len(numbers)}
+        return at.missing(source, "goal_dependencies_unresolved", observed=snap.observed_at)
     return at.ok(source, blocked, [(snap.observed_at, planning.ISSUE_STALE_S), (row.get("observed_at"), bound_s)])
 
 
@@ -184,7 +182,7 @@ def _in_progress(ctx: MonitorContext, key: str, row: dict[str, Any], observed: o
         counts, age_s = reading
         live = _row(prs._with_live_workers({"repositories": [{"key": key}]}, counts), key).get("live_workers")
         if live is not None:
-            workers = at.ok("dispatcher_tasks", live, [(_iso(at.now - timedelta(seconds=age_s)), bound_s)])
+            workers = at.ok("dispatcher_tasks", live, [(_iso(at.now - timedelta(seconds=age_s)), prs.LIVE_WORKERS_MAX_AGE_S)])
     # The whole project: GitHub does not say which pull request or worker serves the goal.
     return {"scope": "project", "open_pull_requests": pulls, "live_workers": workers}
 
@@ -232,9 +230,10 @@ def project_status(
                 done, blocked, pace = (at.missing(source, "goal_unknown") for source in (
                     "github_fleet_query", "planning_dependencies", "github_closed_issues"))
             else:
-                done = _done(fleet_row, observed, item["number"], at)
-                blocked = _blocked(ctx, row, item, done, at, goal_bound_s)
-                pace = _pace(history, key, row["repository"], item["number"], at, history_bound_s)
+                of_goal = _Readings(now, goal)  # They describe the goal, so they end with it.
+                done = _done(fleet_row, observed, item["number"], of_goal)
+                blocked = _blocked(ctx, row, item, done, of_goal, goal_bound_s)
+                pace = _pace(history, key, row["repository"], item["number"], of_goal, history_bound_s)
             readings = {"goal": goal, "done": done, "in_progress": _in_progress(ctx, key, fleet_row, observed, at),
                         "blocked": blocked, "pace": pace}
         projects.append({"project_key": project.key, "name": project.name, **readings})

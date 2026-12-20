@@ -94,8 +94,9 @@ The current goal is the one open milestone whose description's first line starts
 
 Every reading has `value`, `state` (`ok`, `partial`, `stale`, `withheld` or `unknown`), `reason`,
 `observed_at`, `expires_at` and `source`. Only `ok` has a value. A reading expires with its own source
-or 210 seconds after the snapshot was built, whichever is first; the server and an open page then
-withdraw the value. `blocked` is unknown, never 0, when a goal issue has no settled dependency answer
+(live workers after 60 seconds) or 210 seconds after the snapshot was built, whichever is first; `done`,
+`blocked` and `pace` also expire with the goal. The server and an open page then withdraw the value.
+An incomplete milestone or issue list withholds the goal. `blocked` is unknown, never 0, when a goal issue has no settled dependency answer
 (`goal_dependencies_unresolved`) or when the sources saw different open issues (`source_snapshots_differ`).
 To settle an issue, give it a `## Dependencies` section with one reference per line, or `none`.
 

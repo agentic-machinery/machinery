@@ -1528,7 +1528,7 @@ class _GoalFleet:
         self.planned = {1, 2, 3}
         self.rest_paths: list[str] = []
         self.queries: list[str] = []
-        self.milestones_complete = True
+        self.milestones_complete = self.issues_complete = True
         for module in (milestones, git_hygiene_router, project_status):
             monkeypatch.setattr(module, "load_fleet_repos", lambda: _GOAL_REPOS)
         monkeypatch.setattr(milestones, "_utc_now", lambda: self.now)
@@ -1565,7 +1565,7 @@ class _GoalFleet:
                     else [self.issue(90, 9, state="closed", closed_at=self.now.isoformat())]), True
         if "/milestones?" in path:
             return self.milestones, self.milestones_complete
-        return (self.closed if "state=closed" in path else self.open_issues), True
+        return (self.closed, True) if "state=closed" in path else (self.open_issues, self.issues_complete)
 
     def _graphql(self, args, **_kwargs):
         from types import SimpleNamespace
@@ -1663,6 +1663,10 @@ def test_goal_is_named_only_when_exactly_one_milestone_states_it(goal_fleet, des
     assert (status["goal"]["value"], status["goal"]["state"], status["goal"]["reason"]) == (None, state, reason)
     for name in ("done", "blocked", "pace"):
         assert (status[name]["value"], status[name]["reason"]) == (None, "goal_unknown")
+    if not complete:  # The issue list's own limit replaces the reason, not the gap.
+        goal_fleet.issues_complete = False
+        goal = goal_fleet.status()["goal"]
+        assert (goal["value"], goal["state"], goal["reason"]) == (None, "partial", "issue_page_limit")
 
 
 def test_blocked_is_unknown_unless_every_goal_issue_is_settled(goal_fleet) -> None:
@@ -1671,8 +1675,8 @@ def test_blocked_is_unknown_unless_every_goal_issue_is_settled(goal_fleet) -> No
     assert goal_fleet.status()["blocked"]["value"] == 1
     goal_fleet.unresolved = {2}  # Planning as a whole still reports ok.
     blocked = goal_fleet.status()["blocked"]
-    assert (blocked["value"], blocked["reason"], blocked["unresolved"], blocked["open"]) == (
-        None, "goal_dependencies_unresolved", 1, 2)
+    assert (blocked["value"], blocked["reason"]) == (None, "goal_dependencies_unresolved")
+    assert not any(type(part) is int for part in blocked.values())  # A gap carries no count: nothing ages it.
     goal_fleet.unresolved, goal_fleet.planned = set(), {1, 3}
     assert goal_fleet.status()["blocked"]["reason"] == "source_snapshots_differ"
     goal_fleet.planned, goal_fleet.totals = {1, 2, 3}, {16: (3, 2)}
@@ -1743,7 +1747,7 @@ def test_goal_status_expires_on_the_server_and_on_an_open_page(goal_fleet) -> No
     now = goal_fleet.now
     (project,) = payload["project_status"]["projects"]
     workers = project["in_progress"]["live_workers"]
-    assert datetime.fromisoformat(workers["expires_at"]) == now + timedelta(seconds=160)
+    assert datetime.fromisoformat(workers["expires_at"]) == now + timedelta(seconds=10)  # A worker count is live for 60 s.
     assert datetime.fromisoformat(project["goal"]["expires_at"]) == now + timedelta(seconds=210)
 
     spec = snapshot_store.SNAPSHOT_SPECS_BY_KEY["milestones:monitor"]
@@ -1753,8 +1757,8 @@ def test_goal_status_expires_on_the_server_and_on_an_open_page(goal_fleet) -> No
         body, etag, stale = snapshot_store._apply_dynamic_aging(spec, record, age_s, {}, now.timestamp() + age_s)
         return json.loads(body)["project_status"]["projects"][0], etag, stale
 
-    assert served(100)[1:] == ('"e"', False)
-    aged, etag, stale = served(170)
+    assert served(9)[1:] == ('"e"', False)
+    aged, etag, stale = served(11)
     assert (aged["in_progress"]["live_workers"]["value"], aged["in_progress"]["live_workers"]["state"]) == (None, "stale")
     assert aged["done"]["value"] == {"closed": 2, "total": 4} and etag != '"e"' and stale is False
     aged, _, stale = served(211)
@@ -1763,16 +1767,35 @@ def test_goal_status_expires_on_the_server_and_on_an_open_page(goal_fleet) -> No
     page = _run_projects_node(
         f"const data = {json.dumps(payload)};\n"
         "const status = goalStatusFor(data, 'kd');\n"
-        "const at = ageS => renderGoalStatus(status, statusClock(data, {ageS}));\n"
+        # Another repository's failed read makes the snapshot's age unknown; the server's Date still moves the clock.
+        "const reading = {state: 'unavailable', ageHeader: null, boundHeader: '210', receivedAt: 5e6,\n"
+        "  dateHeader: new Date(data.project_status.generated_at).toUTCString()};\n"
+        "const freshAt = ageS => milestoneFreshness(data, {...reading}, 5e6 + ageS * 1000);\n"
+        "const at = ageS => renderGoalStatus(status, freshAt(ageS).serverNow);\n"
         "const text = html => html.replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ');\n"
-        "const fresh = text(at(10)), aged = text(at(170)), old = at(211);\n"
+        "const fresh = text(at(9)), aged = text(at(11)), old = at(211);\n"
         "assert.match(fresh, /Ship the routes/); assert.match(fresh, /2 of 4 issues closed/);\n"
         "assert.match(fresh, /Whole project, not only this goal/); assert.match(fresh, /Live workers: 0/);\n"
         "assert.match(fresh, /0 open goal issues blocked/); assert.match(fresh, /0 goal issues closed in 14 days: 0 in the last 7, 0 in the 7 before/);\n"
         "assert.match(aged, /2 of 4 issues closed/); assert.match(aged, /Live workers: Unknown \\(stale\\)/);\n"
         "assert.doesNotMatch(old, /class=\"ok\"/); assert.doesNotMatch(text(old), /2 of 4|0 open goal|Ship the routes/);\n"
         "assert.equal((text(old).match(/Unknown \\(stale\\)/g) || []).length, 6);\n"
-        "assert.notDeepEqual(goalStatusTimeKey(data, {ageS: 10}), goalStatusTimeKey(data, {ageS: 211}));\n"
+        "assert.notDeepEqual(goalStatusTimeKey(data, freshAt(9)), goalStatusTimeKey(data, freshAt(211)));\n"
+        "assert.equal(milestoneFreshness(data, {...reading, dateHeader: null}, 5e6).serverNow, null);\n"
         "assert.doesNotMatch(text(renderGoalStatus(status, null)), /2 of 4/);\n"
         "console.log('ok');\n")
     assert page.strip() == "ok"
+
+
+def test_figures_about_the_goal_expire_with_the_goal(goal_fleet) -> None:
+    """Defect class: done, blocked or pace outlives the milestone reading that says which goal it counts."""
+    from datetime import datetime, timedelta
+
+    goal_fleet.collect()
+    stored = state_helpers.cache_get_stored(state_helpers.ctx_scoped_ttl_key(goal_fleet.ctx, "milestones"))
+    stored[0]["repositories"][0]["observed_at"] = (
+        goal_fleet.now - timedelta(seconds=milestones.FRESHNESS_BOUND_SECONDS - 30)).isoformat()
+    (project,) = goal_fleet.payload()["project_status"]["projects"]
+    for name in ("goal", "done", "blocked", "pace"):
+        assert project[name]["state"] == "ok"
+        assert datetime.fromisoformat(project[name]["expires_at"]) == goal_fleet.now + timedelta(seconds=30)
