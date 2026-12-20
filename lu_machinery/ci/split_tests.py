@@ -378,7 +378,7 @@ def growth_report(progress: Path, weights: dict[str, float], limit: int = 20) ->
     observed: dict[str, float] = defaultdict(float)
     for line in progress.read_text(encoding="utf-8").splitlines():
         try:
-            nodeid, seconds = json.loads(line)
+            nodeid, seconds = json_depth.loads(line, max_depth=2)
         except ValueError:  # the kill can cut the last line short
             continue
         observed[nodeid.split("::", 1)[0]] += seconds
