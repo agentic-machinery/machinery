@@ -833,6 +833,24 @@ def _served_public(snap: IssueSnapshot, confirmed: frozenset[tuple[str, str]]) -
         slug for slug in snap.public if (key := snap.key_by_slug.get(slug)) is not None and (key, slug) in confirmed))
 
 
+def stored_issues(ctx: MonitorContext) -> tuple[IssueSnapshot, float] | None:
+    """The stored issue collection and its age, public as confirmed now; cache-only."""
+    stored = _cached(ctx, "issues", ISSUE_REFRESH_S, collect_issues, schedule=False)
+    if stored is None or not isinstance(stored[0], IssueSnapshot):
+        return None
+    return _served_public(stored[0], confirmed_public_by_key(ctx)), stored[1]
+
+
+def blocked_among(snap: IssueSnapshot, slug: str, numbers: Collection[int]) -> tuple[int, int]:
+    """Of a repository's open issues: how many are blocked, and how many have no settled dependency answer.
+
+    An issue this collection did not list as open is unsettled too: nothing is known about it here.
+    """
+    refs = {(slug.lower(), value) for value in numbers}
+    return (sum(1 for ref in refs if snap.dependencies.get(ref)),
+            sum(1 for ref in refs if ref in snap.unresolved or ref not in snap.issues))
+
+
 def stored_payload(
     ctx: MonitorContext, rates: Mapping[str, Any], *, cache_only: bool = False, monitor: MonitorProjects | None = None,
 ) -> dict[str, Any]:

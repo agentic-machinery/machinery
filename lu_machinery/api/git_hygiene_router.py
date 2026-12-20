@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any, TypeGuard
+from typing import Annotated, Any, TypeGuard, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import JSONResponse
@@ -1348,6 +1348,9 @@ PIN_FILE = "uv.lock"
 # The registry key of the machinery repository itself: its pin column says "self" and its lock
 # is not fetched.
 SELF_KEY = "machinery"
+# The registry keys whose Projects card shows a goal status: only these add their open milestones'
+# issue totals to the one fleet query.
+GOAL_STATUS_KEYS = ("kube-dojo",)
 _CI_STATES = {"success", "failure", "error", "pending", "expected"}
 _QUEUE_STATES = {"queued", "awaiting_checks", "locked", "mergeable", "unmergeable"}
 # A reading older than the delegate panel's own bound is not a live count.
@@ -1364,7 +1367,14 @@ _PR_FIELDS = (
 )
 
 
-def _pull_requests_query(repositories: list[tuple[str, str, bool] | None]) -> str:
+# GitHub's milestone totals count pull requests too; these two connections count issues only.
+_MILESTONE_ISSUES = (
+    "milestoneIssues: milestones(states: OPEN, first: 100) { totalCount nodes { number"
+    " open: issues(states: OPEN) { totalCount } closed: issues(states: CLOSED) { totalCount } } }"
+)
+
+
+def _pull_requests_query(repositories: list[tuple[str, str, str] | None]) -> str:
     pulls = (
         f"pullRequests(states: OPEN, first: {PULL_REQUESTS_PER_REPOSITORY}, orderBy: {{field: CREATED_AT, direction: DESC}})"
     )
@@ -1372,15 +1382,16 @@ def _pull_requests_query(repositories: list[tuple[str, str, bool] | None]) -> st
     for index, entry in enumerate(repositories):
         if entry is None:  # an invalid slug stays out of the query; its row says so
             continue
-        owner, name, own = entry
+        key, owner, name = entry
         header = f'r{index}: repository(owner: "{owner}", name: "{name}")'
         tip = "defaultBranchRef { target { ... on Commit { statusCheckRollup { state } } } }"
         # The machinery repository's own lock is never fetched: its pin reads "self".
-        pin = "" if own else f'pin: object(expression: "HEAD:{PIN_FILE}") {{ ... on Blob {{ isTruncated text }} }}'
+        pin = "" if key == SELF_KEY else f'pin: object(expression: "HEAD:{PIN_FILE}") {{ ... on Blob {{ isTruncated text }} }}'
+        goals = f"{_MILESTONE_ISSUES} " if key in GOAL_STATUS_KEYS else ""
         # nameWithOwner is GitHub's canonical slug: a renamed or transferred repository answers the
         # old slug too, so only a canonical slug equal to the requested one confirms the row public.
         blocks.append(
-            f"{header} {{ nameWithOwner isPrivate {tip} {pin} {pulls} {{ totalCount nodes {{ {_PR_FIELDS} }} }} }}"
+            f"{header} {{ nameWithOwner isPrivate {tip} {pin} {goals}{pulls} {{ totalCount nodes {{ {_PR_FIELDS} }} }} }}"
         )
     return "query { " + " ".join(blocks) + " }"
 
@@ -1562,6 +1573,22 @@ def _default_branch_ci(repo: dict[str, Any], *, errored: bool) -> dict[str, Any]
     return {"ci": state.lower()} if _enum(state, _CI_ENUM) else None
 
 
+def _milestone_issues(repo: dict[str, Any], *, errored: bool) -> dict[int, tuple[int, int]] | None:
+    """``(open, closed)`` issues of each open milestone by number, or None when the list is not whole."""
+    connection = repo.get("milestoneIssues")
+    nodes = connection.get("nodes") if isinstance(connection, dict) and not errored else None
+    if not isinstance(nodes, list) or _mapping(connection).get("totalCount") != len(nodes):
+        return None
+    totals: dict[int, tuple[int, int]] = {}
+    for node in nodes:
+        number = _mapping(node).get("number")
+        opened, closed = (_mapping(_mapping(node).get(state)).get("totalCount") for state in ("open", "closed"))
+        if not _graphql_int(number, 1) or not _graphql_int(opened, 0) or not _graphql_int(closed, 0):
+            return None
+        totals[cast(int, number)] = (cast(int, opened), cast(int, closed))
+    return totals
+
+
 def _errored_fields(document: object, aliases: set[str]) -> dict[str, set[str]] | None:
     """Fields GitHub reported an error for, by repository alias: ``{"r0": {"pin"}}``.
 
@@ -1682,8 +1709,8 @@ def compute_pull_requests(project_root: Path, *, tasks_dir: Path | None = None) 
         for slug in active
     ]
     valid = [reason is None for reason in refused]
-    repositories: list[tuple[str, str, bool] | None] = [
-        (owner, name, key == SELF_KEY) if ok else None for ok, (key, owner, name, _display) in zip(valid, targets, strict=True)
+    repositories: list[tuple[str, str, str] | None] = [
+        (key, owner, name) if ok else None for ok, (key, owner, name, _display) in zip(valid, targets, strict=True)
     ]
 
     def unknown(reason: str) -> dict[str, Any]:
@@ -1737,7 +1764,7 @@ def compute_pull_requests(project_root: Path, *, tasks_dir: Path | None = None) 
         # An error on the repository or anywhere in its PRs leaves them unread (GitHub nulls the
         # failed field and keeps its parent), never an empty queue or a PR with no CI.
         if (not isinstance(repo, dict) or not isinstance(repo.get("pullRequests"), dict)
-                or failed - {"nameWithOwner", "isPrivate", "defaultBranchRef", "pin"}):
+                or failed - {"nameWithOwner", "isPrivate", "defaultBranchRef", "pin", "milestoneIssues"}):
             rows.append(_unreadable_row(entry, "not_readable", observed_at))
             continue
         # Fail closed: anything but an explicit public repository, a registry row that is not public,
@@ -1767,6 +1794,9 @@ def compute_pull_requests(project_root: Path, *, tasks_dir: Path | None = None) 
             "default_branch": _default_branch_ci(repo, errored="defaultBranchRef" in failed),
             "pin": _pin(repo, private=private, errored="pin" in failed, own=key == SELF_KEY),
             "unknown_since": None,
+            # Internal: the goal status reads it; no served pull-request row carries it.
+            **({"_milestone_issues": _milestone_issues(repo, errored="milestoneIssues" in failed)}
+               if key in GOAL_STATUS_KEYS and not private else {}),
             "pull_requests": [
                 _pull_request_row(node, private=private, repository=f"{owner}/{name}",
                                   slugs=frozenset(slug.casefold() for slug in catalog[index].slugs if slug.isascii()),
@@ -1781,7 +1811,13 @@ def compute_pull_requests(project_root: Path, *, tasks_dir: Path | None = None) 
 
 
 def _live_workers(ctx: MonitorContext, *, cache_only: bool = False) -> dict[str, int] | None:
-    """Live workers by claimed repository from the delegate panel's snapshot, or None when it is not live.
+    """Live workers by claimed repository, or None when the reading is not live."""
+    reading = live_worker_reading(ctx, cache_only=cache_only)
+    return None if reading is None else reading[0]
+
+
+def live_worker_reading(ctx: MonitorContext, *, cache_only: bool = False) -> tuple[dict[str, int], float] | None:
+    """Live workers by claimed repository and the age of the delegate panel's snapshot, or None when it is not live.
 
     ``cache_only`` never waits on a dormant writer: it wakes it and reads the stored observation.
     """
@@ -1805,7 +1841,7 @@ def _live_workers(ctx: MonitorContext, *, cache_only: bool = False) -> dict[str,
             raw = claimed if isinstance(claimed, str) else str(claimed)
             key = raw.casefold() if raw.isascii() else raw
             merged[key] = merged.get(key, 0) + n
-    return merged
+    return merged, age
 
 
 def _with_live_workers(payload: dict[str, Any], counts: dict[str, int] | None) -> dict[str, Any]:
@@ -1887,7 +1923,8 @@ def confirmed_public_by_key(ctx: MonitorContext) -> frozenset[tuple[str, str]]:
 def _withhold_repository_row(row: dict[str, Any]) -> dict[str, Any]:
     """A row without current public confirmation: counts and states only, as a private project shows."""
     return {
-        **row, "private": True, "pin": {"state": "withheld", "version": None},
+        **{k: v for k, v in row.items() if k != "_milestone_issues"},
+        "private": True, "pin": {"state": "withheld", "version": None},
         "pull_requests": [
             {
                 **{k: v for k, v in pr.items() if k != "_head_branch"},
@@ -1993,8 +2030,9 @@ async def pull_requests(ctx: MonitorContext = Depends(get_ctx), view: str | None
         "cache_invalid", datetime.now(UTC).isoformat().replace("+00:00", "Z"))
     if isinstance(payload.get("repositories"), list):
         payload = {**payload, "repositories": [
-            {**r, "pull_requests": [{k: v for k, v in p.items() if k != "_head_branch"} if isinstance(p, dict) else p
-                                    for p in r["pull_requests"]]}
+            {**{k: v for k, v in r.items() if k != "_milestone_issues"},
+             "pull_requests": [{k: v for k, v in p.items() if k != "_head_branch"} if isinstance(p, dict) else p
+                               for p in r["pull_requests"]]}
             if isinstance(r, dict) and isinstance(r.get("pull_requests"), list) else r
             for r in payload["repositories"]
         ]}

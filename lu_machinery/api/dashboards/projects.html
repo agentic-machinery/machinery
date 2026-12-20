@@ -28,6 +28,9 @@
   .source-reading-row { border-top: 1px solid var(--line); padding-top: 6px; }
   .source-reading-row:first-child { border-top: 0; padding-top: 0; }
   .source-reading-row h3 { margin: 0 0 2px; font-size: 13px; color: var(--fg); }
+  .goal-status { margin: 6px 0 10px; }
+  .goal-status h4 { margin: 0 0 2px; }
+  .goal-status-text { margin: 0 0 6px; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
   .landed-sub { margin: 10px 0 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
   .cell-val { min-width: 0; overflow-wrap: anywhere; }
   @media (max-width: 640px) {
@@ -419,11 +422,97 @@ function repoAgeSeconds(repo, fresh) {
 
 const EXPIRED_JOIN_PLAN = Object.freeze({...analyzePlanning(null), status: "milestones-stale"});
 
+// The server's clock at this moment: the snapshot's own observation time plus its age on this page.
+function statusClock(data, fresh) {
+  const observed = toDate(data?.observed_at);
+  return observed && isFiniteNonNeg(fresh?.ageS) ? observed.getTime() + fresh.ageS * 1000 : null;
+}
+
+function goalStatusFor(data, projectKey) {
+  const status = data?.project_status;
+  if (status?.schema_version !== "project-status.v1" || !Array.isArray(status.projects) || !projectKey) return null;
+  return status.projects.find(item => item?.project_key === projectKey) ?? null;
+}
+
+// A reading is current only while the server's clock has not passed its expiry; after that it has no value.
+function currentReading(reading, clock) {
+  if (!reading || typeof reading !== "object") return {state: "unknown", reason: "reading_missing", value: null};
+  if (reading.state !== "ok") return {...reading, value: null};
+  const end = toDate(reading.expires_at);
+  if (clock === null || !end) return {...reading, state: "unknown", reason: "reading_age_unknown", value: null};
+  return clock > end.getTime() ? {...reading, state: "stale", reason: "reading_expired", value: null} : reading;
+}
+
+const GOAL_STATUS_REASONS = {
+  goal_not_marked: "no open milestone is marked as the goal",
+  goal_ambiguous: "more than one open milestone is marked as the goal",
+  goal_text_empty: "the marked milestone does not say what the goal is",
+  goal_unknown: "the current goal is unknown",
+  goal_issue_totals_unavailable: "GitHub's issue totals for this goal were not read",
+  goal_issues_incomplete: "the goal's issue list is incomplete",
+  planning_unavailable: "dependencies have not been read yet",
+  planning_incomplete: "dependencies were not read completely",
+  source_snapshots_differ: "the sources disagree on which issues are open; the next refresh settles it",
+  history_unavailable: "closed issues have not been read yet",
+  history_page_limit: "the closed issue list is incomplete",
+  history_days_uncovered: "not all 14 days were read",
+  utc_day_changed: "a new UTC day started; waiting for the next read",
+  worker_snapshot_not_live: "the worker list is not current",
+  public_visibility_unconfirmed: "GitHub has not confirmed that this project is public",
+  reading_expired: "the last reading is too old",
+  reading_age_unknown: "the age of the reading is unknown",
+};
+
+function goalStatusGap(reading) {
+  const open = reading.open, unresolved = reading.unresolved;
+  const why = reading.reason === "goal_dependencies_unresolved" && isNonNegInt(open) && isNonNegInt(unresolved)
+    ? `${unresolved} of ${plural(open, "open goal issue", "open goal issues")} ${unresolved === 1 ? "has" : "have"} no readable dependency list`
+    : GOAL_STATUS_REASONS[reading.reason] || String(reading.reason || "no reason given").replaceAll("_", " ");
+  const word = {withheld: "Withheld", stale: "Unknown (stale)", partial: "Unknown (incomplete)"}[reading.state] || "Unknown";
+  const observed = toDate(reading.observed_at);
+  return `<span class="warn">${word}</span> — ${escapeHtml(why)}${observed ? ` <span class="muted">(read ${escapeHtml(utc(reading.observed_at))})</span>` : ""}`;
+}
+
+function goalStatusLine(reading, clock, valid, text) {
+  const now = currentReading(reading, clock);
+  if (now.state !== "ok") return goalStatusGap(now);
+  return valid(now.value) ? text(now.value) : goalStatusGap({...now, state: "unknown", reason: "reading_invalid"});
+}
+
+function renderGoalStatus(status, clock) {
+  const goal = goalStatusLine(status.goal, clock, v => typeof v?.text === "string" && v.text, v => {
+    const url = safeHttpUrl(v.url), title = escapeHtml(v.title || "milestone");
+    return `${escapeHtml(v.text)} <span class="muted">(${url ? `<a href="${escapeHtml(url)}">${title}</a>` : title})</span>`;
+  });
+  const done = goalStatusLine(status.done, clock, v => isNonNegInt(v?.closed) && isNonNegInt(v?.total),
+    v => `${v.closed} of ${plural(v.total, "issue", "issues")} closed`);
+  const blocked = goalStatusLine(status.blocked, clock, isNonNegInt, v => `${plural(v, "open goal issue", "open goal issues")} blocked`);
+  const pace = goalStatusLine(status.pace, clock,
+    v => [v?.closed, v?.earlier, v?.recent].every(isNonNegInt) && UTC_DAY_RE.test(v.window_start) && UTC_DAY_RE.test(v.window_end),
+    v => `${plural(v.closed, "goal issue", "goal issues")} closed in 14 days: ${v.recent} in the last 7, ${v.earlier} in the 7 before `
+      + `<span class="muted">(${escapeHtml(v.window_start)} to ${escapeHtml(v.window_end)} UTC)</span>`);
+  const pulls = goalStatusLine(status.in_progress?.open_pull_requests, clock, isNonNegInt,
+    v => plural(v, "open pull request", "open pull requests"));
+  const workers = goalStatusLine(status.in_progress?.live_workers, clock, isNonNegInt, v => plural(v, "live worker", "live workers"));
+  return '<section class="goal-status"><h4>Current goal</h4>'
+    + `<p class="goal-status-text">${goal}</p><dl class="project-triage">`
+    + `<dt>Done</dt><dd>${done}</dd><dt>In progress</dt><dd>${pulls}<br>${workers}<br>`
+    + '<span class="muted">Whole project, not only this goal</span></dd>'
+    + `<dt>Blocked</dt><dd>${blocked}</dd><dt>Pace</dt><dd>${pace}</dd></dl></section>`;
+}
+
+function goalStatusTimeKey(data, fresh) {
+  const clock = statusClock(data, fresh);
+  return (Array.isArray(data?.project_status?.projects) ? data.project_status.projects : []).map(item => [
+    item?.goal, item?.done, item?.blocked, item?.pace, item?.in_progress?.open_pull_requests, item?.in_progress?.live_workers,
+  ].map(reading => currentReading(reading, clock).state));
+}
+
 function projectsTimeKey(data, fresh, now) {
   if (!data || typeof data !== "object" || data.status === "pending") return "";
   const repos = Array.isArray(data.repositories) ? data.repositories : [];
   const histFresh = historyFreshness(data.history, fresh, now);
-  return JSON.stringify([fresh.stale, histFresh.stale, repos.map(repo => {
+  return JSON.stringify([fresh.stale, histFresh.stale, goalStatusTimeKey(data, fresh), repos.map(repo => {
     if (!repo || typeof repo !== "object") return null;
     const expired = repoExpired(repo, fresh);
     const items = Array.isArray(repo.milestones) ? repo.milestones : [];
@@ -1032,7 +1121,7 @@ function renderCanStartLine(project, plan, titleMap, gap) {
   return `<strong>${escapeHtml(countText)}</strong> <span class="muted">(${escapeHtml(parts.join(", "))})</span>${leadHtml}`;
 }
 
-function renderProjectCard(project, plan, history, histFresh, titleMap, metadata = null, isSelected = false) {
+function renderProjectCard(project, plan, history, histFresh, titleMap, metadata = null, isSelected = false, goalStatus = "") {
   const badges = [];
   if (project.isPrivate) badges.push('<span class="ms-badge muted">Private · counts only</span>');
   if (project.expired) {
@@ -1050,6 +1139,7 @@ function renderProjectCard(project, plan, history, histFresh, titleMap, metadata
   const parts = [
     `<article class="${cardCls}" id="${escapeHtml(project.anchorId)}">`,
     `<div class="project-card-head"><h3${projectAccent(metadata)}>${escapeHtml(project.displayName)}</h3><div>${badges.join(" ")}</div></div>`,
+    goalStatus,
     `<dl class="project-triage">`
       + `<dt>Delivered</dt><dd>${renderDeliveredLine(project, history, histFresh)}</dd>`
       + `<dt>Blocked</dt><dd>${renderBlockedLine(project, plan, titleMap, gap)}</dd>`
@@ -1380,8 +1470,12 @@ function renderProjectsOverview(data, plan, now, milestoneReading = null, captur
     const byKey = new Map(catalog.map(project => [project.key, project]));
     const selection = selectedMonitorProject(data.monitor);
     const fragment = currentHashId();
-    const cards = (rows, isSelected = false) => `<div class="project-cards">${rows.map(project =>
-      renderProjectCard(project, plan, data.history, histFresh, titleMap, byKey.get(project.repo.monitor_key), isSelected)).join("")}</div>`;
+    const clock = statusClock(data, fresh);
+    const cards = (rows, isSelected = false) => `<div class="project-cards">${rows.map(project => {
+      const status = goalStatusFor(data, project.repo.monitor_key);
+      return renderProjectCard(project, plan, data.history, histFresh, titleMap, byKey.get(project.repo.monitor_key), isSelected,
+        status ? renderGoalStatus(status, clock) : "");
+    }).join("")}</div>`;
     if (selection) {
       out.push(cards(projects.filter(project => project.repo.monitor_key === selection.key), true));
     } else {
