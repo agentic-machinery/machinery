@@ -1139,7 +1139,7 @@ def _tool_readiness_reading(batch_state: Path, *, now: datetime) -> dict:
     No stored run is ``unknown``, never "all tools work". A newest run older than two daily runs is ``stale``.
     """
     base: dict[str, object] = {"schema": TOOL_READINESS_SCHEMA, "observed_at": None, "run_id": None, "counts": None,
-                               "cells": [], "open_cases": None, "unreadable_rows": None}
+                               "cells": [], "open_cases": None, "unreadable_rows": None, "usage": None}
     try:
         runs, unreadable = tool_readiness.read_runs(batch_state)
         cases = tool_readiness.open_cases(batch_state)
@@ -1155,7 +1155,8 @@ def _tool_readiness_reading(batch_state: Path, *, now: datetime) -> dict:
               for name in (tool_readiness.PASS, tool_readiness.FAIL, tool_readiness.NOT_RUN)}
     return {**base, "status": "stale" if stale else "ok", "reason_code": "run_overdue" if stale else None,
             "observed_at": panel_values.isoformat_z(finished), "run_id": panel_values.task_reference(runs[-1]["run_id"]),
-            "counts": counts, "cells": rows, "open_cases": len(cases), "unreadable_rows": unreadable}
+            "counts": counts, "cells": rows, "open_cases": len(cases), "unreadable_rows": unreadable,
+            "usage": runs[-1].get("usage")}
 
 
 @router.get("/v1/tool-readiness")
@@ -1164,6 +1165,7 @@ def tool_readiness_route(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse
 
     ``status`` is ``unknown`` with a ``reason_code`` when no run is stored or the store is unreadable, and ``stale``
     once two daily runs are missing. A cell is ``pass``, ``fail`` or ``not_run``; ``not_run`` measured nothing.
+    ``usage`` counts what real tasks did since the previous run, per role and tool; null when it was not counted.
     """
     stale_after_s = tool_readiness.STALE_AFTER.total_seconds()
     payload = {**_tool_readiness_reading(ctx.roots.batch_state_dir, now=datetime.now(UTC)),

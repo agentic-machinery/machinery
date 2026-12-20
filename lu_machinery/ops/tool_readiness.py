@@ -13,6 +13,9 @@ Runs are appended to ``batch_state/tool-readiness/runs.jsonl`` and case events t
 cell opens one case, and so does a cell two runs in a row could not measure. A case closes only when its cell passes
 again: ``not_run`` leaves it open. Case keys and event
 names are those of ``docs/research/signal-handling-design-2026-12-20.md``, so the cases can move to its shared ledger.
+
+Each run also counts what real tasks did since the previous one (``usage_by_role``): per role and tool, how many tasks
+used it, how often, and how many got an answer that the tool is missing.
 """
 
 from __future__ import annotations
@@ -23,7 +26,6 @@ import json
 import os
 import re
 import secrets
-import subprocess
 import sys
 import tempfile
 import time
@@ -43,7 +45,9 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import jsonl_lines
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.common.safe_open import safe_open_below
+from lu_machinery.orchestration.process_identity import CommandResult, run_command
 from lu_machinery.secret_redactor import redact_text
+from lu_machinery.telemetry import tool_usage
 
 CONFIG_SCHEMA = "tool-readiness-config.v1"
 RUN_SCHEMA = "tool-readiness-run.v1"
@@ -60,6 +64,9 @@ DECLARED_REASONS = frozenset({"cto_seat_only"})
 _MAX_STORE_BYTES = 64 * 1024 * 1024
 _JSON_MAX_DEPTH = 512
 _TOKEN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+# A harness's own frame around a tool's output.
+_FRAME = re.compile(r"TR:|Command exited with code \d+\.$|Command output:$")
+_ERROR_LINE = re.compile(r"error|denied|forbidden|refused|not found|no module|no such|cannot|unavailable|timed out", re.I)
 _HOST_PATH = re.compile(r"(?<![\w.:/-])/(?:[\w.@+-]+/)*[\w.@+-]+")
 # A finished task had its chance to call every tool. Any other end leaves an uncalled tool unmeasured.
 _FINISHED = frozenset({"done", "no_deliverable"})
@@ -81,7 +88,7 @@ class Check:
 # ``{pr}``, ``{slug}`` and ``{branch}`` are filled per run. Each command runs on its own line with an exit marker.
 CHECKS: dict[str, Check] = {
     "github": Check("gh pr view", "gh pr view {pr} --repo {slug} --json number,state", re.compile(r'"number"\s*:\s*\d+')),
-    "tests": Check("-m pytest", ".venv/bin/python -m pytest -q -p no:cacheprovider "
+    "tests": Check("-m pytest", "\"${{LEARN_UKRAINIAN_PYTHON:-.venv/bin/python}}\" -m pytest -q -p no:cacheprovider "
                    "tests/agent_runtime/test_npm_shim_umask.py", re.compile(r"\b[1-9]\d* passed\b")),
     "browser": Check("playwright", "(cd site && node -e \"const {{chromium}}=require('playwright');(async()=>{{"
                      "const b=await chromium.launch({{channel:'chrome'}});const p=await b.newPage();"
@@ -168,7 +175,7 @@ def brief(tools: Sequence[str], nonce: str, values: Mapping[str, str]) -> str:
     numbered = "\n".join(f"{number}. {step}" for number, step in enumerate(steps, 1))
     return ("Tool readiness canary. Change nothing. Do each step once, exactly as written, as its own separate tool "
             "call. If a step fails, do not repair or retry it: go to the next one. Do not explain.\n\n"
-            f"{numbered}\n\nThen reply with the single word DONE.\n")
+            f"{numbered}\n\nThen reply DONE, with any closing line the dispatcher asks for.\n")
 
 
 def _text(value: object) -> str:
@@ -237,9 +244,13 @@ def tool_calls(lines: Iterable[str]) -> Iterator[Call]:
 
 
 def public_error(text: str) -> str:
-    """The last lines of a tool's error, short and fit for the public panel: no secret, host path or OPSEC finding."""
-    lines = [line.strip() for line in text.splitlines() if line.strip() and not line.startswith("TR:")]
-    cleaned = _HOST_PATH.sub("<path>", redact_text(" | ".join(lines[-3:])) or "")[-MAX_ERROR_CHARS:]
+    """The lines that name a tool's error (else its last ones), short and fit for the public panel.
+
+    It carries no secret, host path or OPSEC finding.
+    """
+    lines = [line.strip() for line in text.splitlines() if line.strip() and not _FRAME.match(line.strip())]
+    shown = [line for line in lines if _ERROR_LINE.search(line)][:2] or lines[-3:]
+    cleaned = _HOST_PATH.sub("<path>", redact_text(" | ".join(shown)) or "")[:MAX_ERROR_CHARS]
     return "[withheld: the error text did not pass the privacy scan]" if scan_text(cleaned) else cleaned
 
 
@@ -269,6 +280,88 @@ def judge(tools: Sequence[str], calls: Sequence[Call], nonce: str, task_status: 
         else:
             results[tool] = _cell(NOT_RUN, f"task_{task_status}" if _TOKEN.fullmatch(task_status) else "task_ended_early")
     return results
+
+
+# --- what real tasks did ---------------------------------------------------------------------------------------------
+
+_USES = {"github": re.compile(r"\bgh\s"), "tests": re.compile(r"\bpytest\b"), "browser": re.compile(r"playwright"),
+         "push": re.compile(r"\bgit\b[^;&|\n]*\spush\b|lu_machinery\.publish\s+push"), "fleet": re.compile(r"lu_machinery\.fleet_comms\b")}
+# How a harness, shell or runtime says that a tool is not there or not allowed.
+_MISSING = re.compile(
+    r"No such tool available|unknown (?:MCP )?(?:tool|server)|MCP server \S+ (?:not found|is not connected)|command not found"
+    r"|No module named '?(?:pytest|lu_machinery)|Cannot find module 'playwright'|Executable doesn't exist"
+    r"|(?:python[\d.]*|gh|git|node): No such file or directory|\bForbidden\b|\bHTTP 403\b", re.I)
+_MISSING_MAX_CHARS = 2000  # a missing tool answers briefly; a longer output is real work that may quote such a line
+CANARY_PREFIX = "toolcheck-"
+
+
+def _log_calls(record: Mapping[str, Any]) -> list[Call]:
+    with Path(str(record["log_paths"]["stdout"])).open("rb") as handle:
+        return list(tool_calls(handle.read(tool_usage.MAX_LOG_BYTES).decode("utf-8", errors="replace").splitlines()))
+
+
+def role_of(record: Mapping[str, Any]) -> str:
+    from lu_machinery.review.record_cf_verdict import is_pr_review_dispatch
+
+    if "orchestrator" in record:
+        return "coordinator"
+    if record.get("mode") == "workspace-write":
+        return "writer"
+    return "reviewer" if record.get("review_author_model") or is_pr_review_dispatch(record) else "recon"
+
+
+def usage_by_role(records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Per role and tool over settled tasks: ``used`` tasks, ``calls``, and ``missing`` tasks told the tool is absent.
+
+    ``telemetry.tool_usage`` counts what the task's trace also shows; pushes and Fleet calls are counted here. A task
+    whose log cannot be read is ``unread``, never a task that used nothing.
+    """
+    roles: dict[str, dict[str, Any]] = {}
+    for record in records:
+        row = roles.setdefault(role := role_of(record), {
+            "role": role, "tasks": 0, "unread": 0,
+            "tools": {tool: {"used": 0, "calls": 0, "missing": 0} for tool in TOOLS}})
+        row["tasks"] += 1
+        usage = tool_usage.record_tool_usage(record)
+        try:
+            calls = _log_calls(record)
+        except (OSError, KeyError, TypeError):
+            usage = None
+        if usage is None:
+            row["unread"] += 1
+            continue
+        of_tool = {tool: [call for call in calls if (call.name.startswith("mcp__sources__") if tool == SOURCES
+                                                     else _USES[tool].search(call.command))] for tool in TOOLS}
+        counts = {SOURCES: sum(usage.sources_mcp.values()), "github": usage.github_reads, "tests": usage.test_runs,
+                  "browser": usage.browser_runs, "push": len(of_tool["push"]), "fleet": len(of_tool["fleet"])}
+        for tool, count in counts.items():
+            cell = row["tools"][tool]
+            cell["calls"] += count
+            cell["used"] += bool(count)
+            cell["missing"] += any(len(call.output) <= _MISSING_MAX_CHARS and _MISSING.search(call.output)
+                                   for call in of_tool[tool])
+    return [roles[role] for role in sorted(roles)]
+
+
+def _usage_since_last_run(batch_state: Path) -> dict[str, Any] | None:
+    """Real tasks that ended since the last stored count (at most a week back), or None when it cannot be taken."""
+    from lu_machinery.dispatcher import store
+
+    until = datetime.now(UTC)
+    try:
+        runs, _unreadable = read_runs(batch_state)
+        ends = [parse_time(run["usage"].get("until")) for run in runs if isinstance(run.get("usage"), dict)]
+        since = max([until - timedelta(days=7), *(end for end in ends if end)]) if ends else until - timedelta(days=1)
+
+        def ended(record: Mapping[str, Any]) -> bool:
+            moment = parse_time(record.get("finished_at"))
+            return moment is not None and since < moment <= until and not str(record["task_id"]).startswith(CANARY_PREFIX)
+
+        roles = usage_by_role(store.list_tasks(include_archive=True, match_record=ended))
+    except (OSError, ValueError) as exc:
+        print(f"tool readiness: real use was not counted ({type(exc).__name__})", file=sys.stderr)
+        return None
+    return {"since": _utc(since), "until": until.astimezone(UTC).isoformat(), "roles": roles}
 
 
 # --- stored history --------------------------------------------------------------------------------------------------
@@ -473,6 +566,31 @@ def weekly(runs: Sequence[Mapping[str, Any]], cases: Mapping[str, Mapping[str, A
              "open_cases": opened[key]} for key, count in sorted(counts.items())]
 
 
+def weekly_usage(runs: Sequence[Mapping[str, Any]], *, until: datetime) -> list[dict[str, Any]]:
+    """The last seven days of real use, summed per role and tool."""
+    total: dict[tuple[str, str], Counter[str]] = {}
+    for run in runs:
+        if not (isinstance(run.get("usage"), dict) and until - timedelta(days=7) < (parse_time(run["finished_at"]) or until) <= until):
+            continue
+        for row in run["usage"]["roles"]:
+            for tool, cell in row["tools"].items():
+                total.setdefault((row["role"], tool), Counter()).update(
+                    {"tasks": row["tasks"], "unread": row["unread"], **cell})
+    return [{"role": role, "tool": tool, **{name: count[name] for name in ("tasks", "unread", "used", "calls", "missing")}}
+            for (role, tool), count in sorted(total.items())]
+
+
+def usage_markdown(rows: Sequence[Mapping[str, Any]]) -> str:
+    title = "\n### Real tasks\n\n"
+    if not rows:
+        return title + "No count is stored for this week, so nothing is known.\n"
+    lines = ["| Role | Tool | Tasks | Log unread | Used it | Calls | Told it is missing |",
+             "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+    names = ("role", "tool", "tasks", "unread", "used", "calls", "missing")
+    lines += [f"| {' | '.join(str(row[name]) for name in names)} |" for row in rows]
+    return title + "\n".join(lines) + "\n"
+
+
 def weekly_markdown(rows: Sequence[Mapping[str, Any]], runs: int, until: datetime) -> str:
     """The retro's table. An empty week says so instead of showing an empty table."""
     title = f"## Tool readiness, 7 days to {_utc(until)}\n\n"
@@ -492,7 +610,8 @@ def weekly_markdown(rows: Sequence[Mapping[str, Any]], runs: int, until: datetim
 
 # The dispatcher's exit status for an admission refusal that a later try may pass.
 _DEFERRED = 3
-Command = Callable[[Sequence[str], float], "subprocess.CompletedProcess[str]"]
+MAX_TARGETS = 3  # a PR with failed checks or a used-up review budget is refused, so a reviewer may try the next one
+Command = Callable[[Sequence[str], float], CommandResult]
 
 
 @dataclass(frozen=True)
@@ -506,13 +625,27 @@ class RunSettings:
     clock: Callable[[], float] = time.monotonic
 
 
-def _command_run(argv: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
-    try:
-        return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-            list(argv), capture_output=True, text=True, timeout=timeout, check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(list(argv), 124, "", "timed out")
+def command_in(folder: Path) -> Command:
+    """Runs commands in one checkout. The dispatcher's review gate finds the PR's repository from that folder."""
+    return lambda argv, timeout: run_command(list(argv), cwd=folder, timeout_s=int(timeout))
+
+
+@dataclass(frozen=True)
+class PullRequest:
+    number: int
+    author: str  # the agent name its branch starts with
+
+
+def targets_for(config: Config, seat: Seat, pulls: Sequence[PullRequest]) -> list[tuple[int, str | None]]:
+    """The PRs a canary may read, best first, each with the author model to pass beside it for a reviewer.
+
+    A reviewer needs a PR by another family. The dispatcher compares families only, so that family's writer seat
+    names the model. No review setting is passed, so the task is no review of record and charges no round.
+    """
+    if not seat.pr:
+        return [(pull.number, None) for pull in pulls[:1]]
+    authors = {other.agent: other.model for other in config.seats if other.role == "writer" and other.family != seat.family}
+    return [(pull.number, authors[pull.author]) for pull in pulls if pull.author in authors][:MAX_TARGETS]
 
 
 def servers() -> dict[str, str]:
@@ -523,63 +656,75 @@ def servers() -> dict[str, str]:
     return {f"server-{number}": name for number, name in enumerate(names, 1)}
 
 
-def _launch_args(config: Config, seat: Seat, server: str, task_id: str, prompt: Path, pr: int) -> list[str]:
+def _launch_args(config: Config, seat: Seat, server: str, task_id: str, prompt: Path,
+                 target: tuple[int, str | None]) -> list[str]:
     argv = [sys.executable, "-I", "-m", "lu_machinery.dispatch", "dispatch", "--agent", seat.agent, "--model", seat.model,
             "--mode", seat.mode, "--repo", config.repo, "--server", server, "--worktree", "--task-id", task_id,
             "--prompt-file", str(prompt), "--initiator", config.owner, "--hard-timeout", str(config.hard_timeout_s)]
     if seat.effort:
         argv += ["--effort", seat.effort]
-    if seat.pr:
-        argv += ["--pr", str(pr)]
+    if target[1]:
+        argv += ["--pr", str(target[0]), "--review-author-model", target[1]]
     if seat.mode == "workspace-write":
         argv += ["--owned-path", "LICENSE"]  # the canary changes nothing; a write task must name some path
     return argv
 
 
-def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *, slug: str, pr: int | None,
-             command: Command, read_record: Callable[[str], Mapping[str, Any]], settings: RunSettings) -> dict[str, Any]:
+def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *, slug: str,
+             pulls: Sequence[PullRequest], command: Command, read_record: Callable[[str], Mapping[str, Any]],
+             settings: RunSettings) -> dict[str, Any]:
     """Dispatch one canary, wait for it and judge every tool its role needs."""
-    task_id, nonce = f"{run_id}-{label}-{seat.id}", secrets.token_hex(4)
-    cell = {"server": label, "seat": seat.id, "role": seat.role, "family": seat.family, "mode": seat.mode,
-            "model": seat.model, "task_id": task_id}
+    task_id, nonce = "", secrets.token_hex(4)
+    cell: dict[str, Any] = {"server": label, "seat": seat.id, "role": seat.role, "family": seat.family, "mode": seat.mode,
+            "model": seat.model, "task_id": None}
 
     def unmeasured(reason: str, error: str = "") -> dict[str, Any]:
         return {**cell, "tools": {tool: _cell(NOT_RUN, reason, error) for tool in seat.tools}}
 
-    if pr is None:
+    launched, deadline = None, settings.clock() + settings.launch_window_s
+    for attempt, target in enumerate(targets_for(config, seat, pulls)):
+        task_id = cell["task_id"] = f"{run_id}-{label}-{seat.id}" + (f"-{attempt + 1}" if attempt else "")
+        values = {"pr": str(target[0]), "slug": slug, "branch": task_id, "task_id": task_id}
+        with tempfile.TemporaryDirectory(prefix="tool-readiness-") as folder:
+            prompt = Path(folder) / "canary.md"
+            prompt.write_text(brief(seat.tools, nonce, values), encoding="utf-8")
+            argv = _launch_args(config, seat, server, task_id, prompt, target)
+            while (launched := command(argv, 300.0)).returncode == _DEFERRED and settings.clock() < deadline:
+                settings.sleep(settings.retry_s)
+        if launched.returncode in {0, _DEFERRED}:
+            break
+    if launched is None:
         return unmeasured("no_pull_request")
-    values = {"pr": str(pr), "slug": slug, "branch": task_id, "task_id": task_id}
-    with tempfile.TemporaryDirectory(prefix="tool-readiness-") as folder:
-        prompt = Path(folder) / "canary.md"
-        prompt.write_text(brief(seat.tools, nonce, values), encoding="utf-8")
-        argv, deadline = _launch_args(config, seat, server, task_id, prompt, pr), settings.clock() + settings.launch_window_s
-        while (launched := command(argv, 300.0)).returncode == _DEFERRED and settings.clock() < deadline:
-            settings.sleep(settings.retry_s)
     if launched.returncode:
-        return unmeasured("launch_deferred" if launched.returncode == _DEFERRED else "launch_refused", launched.stderr)
+        refusal = (launched.stderr.strip().splitlines() or [""])[-1]  # what comes before it is admission chatter
+        return unmeasured("launch_deferred" if launched.returncode == _DEFERRED else "launch_refused", refusal)
     limit = config.hard_timeout_s + settings.settle_margin_s
     command([sys.executable, "-I", "-m", "lu_machinery.dispatch", "wait", task_id, "--timeout", str(int(limit))], limit + 60)
+    record: Mapping[str, Any] = {}
     try:
         record = read_record(task_id)
-        with Path(str(record["log_paths"]["stdout"])).open(encoding="utf-8", errors="replace") as lines:
-            calls = list(tool_calls(lines))
+        calls = _log_calls(record)
     except (OSError, ValueError, KeyError, TypeError):
-        return unmeasured("task_log_unreadable")
+        # A task that failed before its agent started has no log. Its record says why.
+        return unmeasured("task_log_unreadable", str(record.get("error") or ""))
     return {**cell, "tools": judge(seat.tools, calls, nonce, str(record.get("status")))}
 
 
-def run_check(config: Config, places: Mapping[str, str], *, slug: str, pr: int | None, command: Command = _command_run,
-              read_record: Callable[[str], Mapping[str, Any]], settings: RunSettings | None = None) -> dict[str, Any]:
-    """Every seat on every server: the servers side by side, and one canary at a time on each."""
-    run_id = f"toolcheck-{datetime.now(UTC):%Y%m%d}-{secrets.token_hex(3)}"
+def run_check(config: Config, places: Mapping[str, str], *, slug: str, pulls: Sequence[PullRequest],
+              read_record: Callable[[str], Mapping[str, Any]], command: Command, only: Sequence[str] = (),
+              settings: RunSettings | None = None) -> dict[str, Any]:
+    """Every seat (or ``only`` these) on every server: the servers side by side, and one canary at a time on each."""
+    run_id = f"{CANARY_PREFIX}{datetime.now(UTC):%Y%m%d}-{secrets.token_hex(3)}"
 
     def on_server(place: tuple[str, str]) -> list[dict[str, Any]]:
         label, server = place
-        cells = [run_seat(config, seat, label, server, run_id, slug=slug, pr=pr, command=command,
-                          read_record=read_record, settings=settings or RunSettings()) for seat in config.seats]
+        cells = [run_seat(config, seat, label, server, run_id, slug=slug, pulls=pulls, command=command,
+                          read_record=read_record, settings=settings or RunSettings())
+                 for seat in config.seats if not only or seat.id in only]
         return cells + [{"server": label, "seat": seat.id, "role": seat.role, "family": seat.family, "mode": seat.mode,
                          "model": None, "task_id": None,
-                         "tools": {tool: _cell(NOT_RUN, seat.reason) for tool in seat.tools}} for seat in config.unmeasured]
+                         "tools": {tool: _cell(NOT_RUN, seat.reason) for tool in seat.tools}}
+                        for seat in config.unmeasured if not only]
 
     started = datetime.now(UTC)
     with ThreadPoolExecutor(max_workers=max(1, len(places))) as pool:
@@ -601,15 +746,17 @@ def _publish(recipient: str, body: str, key: str) -> bool:
     return True
 
 
-def _newest_pull_request(slug: str) -> int | None:
-    """The newest open, same-repository PR that is ready for review, or None."""
-    found = _command_run(["gh", "pr", "list", "--repo", slug, "--state", "open", "--limit", "30", "--json",
-                          "number,isDraft,isCrossRepository"], 60.0)
+def open_pull_requests(slug: str, command: Command) -> list[PullRequest]:
+    """The open, same-repository PRs that are ready for review, newest first. Empty when they cannot be read."""
+    found = command(["gh", "pr", "list", "--repo", slug, "--state", "open", "--limit", "50", "--json",
+                     "number,isDraft,isCrossRepository,headRefName"], 60.0)
     try:
         rows = json_depth.loads(found.stdout, max_depth=8) if found.returncode == 0 else []
-        return max((row["number"] for row in rows if not row["isDraft"] and not row["isCrossRepository"]), default=None)
-    except (ValueError, KeyError, TypeError):
-        return None
+        ready = [PullRequest(row["number"], row["headRefName"].split("/")[0]) for row in rows
+                 if not row["isDraft"] and not row["isCrossRepository"]]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return []
+    return sorted(ready, key=lambda pull: pull.number, reverse=True)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -638,29 +785,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             runs, _unreadable = read_runs(batch_state_dir())
             now = datetime.now(UTC)
             count = sum(now - timedelta(days=7) < (parse_time(item["finished_at"]) or now) <= now for item in runs)
-            print(weekly_markdown(weekly(runs, open_cases(batch_state_dir()), until=now), count, now), end="")
+            print(weekly_markdown(weekly(runs, open_cases(batch_state_dir()), until=now), count, now)
+                  + usage_markdown(weekly_usage(runs, until=now)), end="")
             return 0
     except (OSError, ReadinessError) as exc:
         print(f"tool readiness: {exc if isinstance(exc, ReadinessError) else type(exc).__name__}", file=sys.stderr)
         return 4
     from lu_machinery.dispatcher import store
-    from lu_machinery.orchestration.fleet_repos import resolve_active_fleet_repo
+    from lu_machinery.orchestration.fleet_repos import resolve_active_fleet_repo, resolve_fleet_repo
 
     config, places = load_config(), servers()
     if not set(args.seat) <= {seat.id for seat in config.seats} or not set(args.server) <= set(places):
         parser.error("unknown --seat or --server")
     if (args.seat or args.server) and not args.no_store:
         parser.error("a partial run needs --no-store: stored runs always cover every seat and server")
-    if args.seat:
-        config = Config(config.repo, config.owner, config.hard_timeout_s,
-                        tuple(seat for seat in config.seats if seat.id in args.seat), ())
     places = {label: name for label, name in places.items() if not args.server or label in args.server}
     slug = resolve_active_fleet_repo(config.repo).active_github
-    finished = run_check(config, places, slug=slug, pr=_newest_pull_request(slug),
+    command = command_in(resolve_fleet_repo(config.repo, primary_root=batch_state_dir().parent)[1])
+    finished = run_check(config, places, slug=slug, pulls=open_pull_requests(slug, command), only=args.seat, command=command,
                          read_record=lambda task_id: store.read(task_id) or {})
     if args.no_store:
         print(json.dumps(finished, ensure_ascii=False, indent=2))
         return 0
+    finished["usage"] = _usage_since_last_run(batch_state_dir())
     print(json.dumps(record_run(batch_state_dir(), finished, owner=config.owner, notify=_publish)))
     return 0
 

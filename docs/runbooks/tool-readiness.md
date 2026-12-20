@@ -12,7 +12,7 @@ needs. Steps live in `CHECKS` in `lu_machinery/ops/tool_readiness.py`.
 | --- | --- | --- |
 | `sources` | Sources MCP `verify_word` | the word it asked for |
 | `github` | `gh pr view` | exit 0 and a PR number |
-| `tests` | `.venv/bin/python -m pytest` on one small file | exit 0 and at least one passed test |
+| `tests` | `pytest` on one small file, with the interpreter the worker was given | exit 0 and at least one passed test |
 | `browser` | Playwright opens a page in Chrome | exit 0 and the title the page computed |
 | `push` | `git push --dry-run` | exit 0; nothing is published |
 | `fleet` | `fleet_comms deliveries receive` | exit 0 and a delivery answer |
@@ -26,6 +26,16 @@ The result comes from the tool output the harness recorded, never from the agent
 A seat under `unmeasured` is listed with its reason and opens no case. The coordinator is one: only the CTO seat may
 start an orchestrator turn.
 
+A reviewer canary needs an open, ready PR written by another family. It passes only that family's author model beside
+the PR, so it uses no review round, and it posts no verdict. When a PR is refused, for example for failed checks, it
+tries the next one, three at most. With no such PR its tools are not run.
+
+## Real use
+
+Each stored run also counts the real tasks that ended since the previous one, per role and tool: how many used it, how
+often, and how many were told it is missing or forbidden. The counts come from the task logs, the same source as the
+trace's tool counts (`lu_machinery/telemetry/tool_usage.py`). A log that cannot be read is counted as unread.
+
 ## Commands
 
 ```bash
@@ -35,7 +45,7 @@ start an orchestrator turn.
 ```
 
 A partial run needs `--no-store`, because stored runs always cover every seat and server. `weekly` prints the retro's
-table for the last seven days.
+tables for the last seven days: the daily check and real use.
 
 ## Schedule
 

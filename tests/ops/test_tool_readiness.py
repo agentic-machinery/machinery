@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from lu_machinery.ops import tool_readiness as tr
+from lu_machinery.orchestration.process_identity import CommandResult
 
 NONCE = "ab12cd34"
 
@@ -77,6 +77,25 @@ def test_error_text_carries_no_host_path() -> None:
     """Defect class: a raw tool error puts a host path on a public panel."""
     text = tr.public_error("OSError: /srv/private/area/file.py missing")
     assert "/srv" not in text and "missing" in text
+
+
+def test_error_text_names_the_error_not_the_stack_trace() -> None:
+    """Defect class: the panel shows the tail of a stack trace, so a missing browser package cannot be recognised."""
+    trace = "Command output:\nthrow err;\nError: Cannot find module 'playwright'\n" + "    at Module._load\n" * 9 + "}\nNode.js v26"
+    assert tr.public_error(trace) == "Error: Cannot find module 'playwright'"
+
+
+def test_a_task_that_failed_before_its_agent_started_keeps_its_reason(tmp_path: Path) -> None:
+    """Defect class: a server that cannot start one family shows only "log unreadable" and hides the cause."""
+    config = tr.load_config()
+    seat = next(seat for seat in config.seats if seat.id == "recon-claude")
+    record = {"status": "failed", "error": "placement: node_toolchain_unavailable",
+              "log_paths": {"stdout": str(tmp_path / "absent")}}
+    cell = tr.run_seat(config, seat, "server-2", "peer", "toolcheck-1", slug="o/r", pulls=[tr.PullRequest(7, "codex")],
+                       command=lambda _argv, _timeout: CommandResult(0, "", ""), read_record=lambda _task: record,
+                       settings=tr.RunSettings())
+    assert cell["tools"]["fleet"] == {"status": tr.NOT_RUN, "reason": "task_log_unreadable",
+                                      "error": "placement: node_toolchain_unavailable"}
 
 
 def _run(number: int, **tools: str) -> dict:
@@ -158,9 +177,9 @@ def _seat_run(tmp_path: Path, codes: list[int], log: list[str]) -> tuple[dict, l
 
     def command(argv, _timeout):
         code = codes.pop(0) if "dispatch" in argv[4:5] else 0
-        return subprocess.CompletedProcess(argv, code, "", "release hold active" if code else "")
+        return CommandResult(code, "", "release hold active" if code else "")
 
-    cell = tr.run_seat(config, seat, "server-1", "main", "toolcheck-1", slug="o/r", pr=7, command=command,
+    cell = tr.run_seat(config, seat, "server-1", "main", "toolcheck-1", slug="o/r", pulls=[tr.PullRequest(7, "claude")], command=command,
                        read_record=lambda _task: {"status": "done", "log_paths": {"stdout": str(tmp_path / "log")}},
                        settings=tr.RunSettings(launch_window_s=5, sleep=slept.append, clock=lambda: float(len(slept) * 3)))
     return cell["tools"], slept
@@ -188,3 +207,62 @@ def test_weekly_table_counts_the_week_and_never_hides_a_gap(tmp_path: Path) -> N
                      "last": "not_run", "open_cases": 1}]
     assert "| server-2 | reviewer | github | 1 | 1 | 1 | not run | 1 |" in tr.weekly_markdown(rows, 3, until)
     assert "nothing is known" in tr.weekly_markdown([], 0, until)
+
+
+def test_a_reviewer_canary_reads_another_familys_pr_and_spends_no_round() -> None:
+    """Defect class: a reviewer seat is refused as its own family's reviewer, or the daily check uses up a PR's rounds."""
+    config = tr.load_config()
+    pulls = [tr.PullRequest(9, "claude"), tr.PullRequest(8, "codex"), tr.PullRequest(7, "someone")]
+    chosen = {seat.id: tr.targets_for(config, seat, pulls)[0] for seat in config.seats if seat.pr}
+    assert chosen["reviewer-claude"] == (8, "gpt-6.2-sol")
+    assert {chosen[name][0] for name in ("reviewer-codex", "reviewer-agy")} == {9}
+    seat = next(seat for seat in config.seats if seat.id == "reviewer-claude")
+    argv = tr._launch_args(config, seat, "main", "t", Path("p"), (8, "gpt-6.2-sol"))
+    assert [word for word in argv if word.startswith("--review") or word == "--pr"] == ["--pr", "--review-author-model"]
+    assert tr.targets_for(config, seat, pulls[:1]) == []
+
+
+def test_real_use_counts_each_role_and_a_missing_tool_answer(tmp_path: Path) -> None:
+    """Defect class: real tasks are told a tool is missing and no number shows it, or an unread log counts as no use."""
+    def record(name: str, lines: list[str] | None, **fields: object) -> dict:
+        path = tmp_path / name
+        if lines is not None:
+            path.write_text("\n".join(lines), encoding="utf-8")
+        return {"task_id": name, "schema_version": 2, "mode": "read-only", "log_paths": {"stdout": str(path)}, **fields}
+
+    quoted = "command not found\n" + "real work\n" * 400 + "3 passed in 1.0s"
+    rows = {row["role"]: row for row in tr.usage_by_role([
+        record("w1", _codex("git push origin HEAD", "ok") + _codex(PYTEST, quoted), mode="workspace-write"),
+        record("w2", None, mode="workspace-write"),
+        record("r1", _claude("Bash", {"command": PYTEST}, "No module named pytest", error=True),
+               review_author_model="gpt-6.2-sol"),
+        record("c1", _agy("gh pr list", "[]"), orchestrator={}),
+    ])}
+    assert (rows["writer"]["tasks"], rows["writer"]["unread"]) == (2, 1)
+    assert rows["writer"]["tools"]["push"] == {"used": 1, "calls": 1, "missing": 0}
+    assert rows["writer"]["tools"]["tests"] == {"used": 1, "calls": 1, "missing": 0}
+    assert rows["reviewer"]["tools"]["tests"] == {"used": 1, "calls": 1, "missing": 1}
+    assert rows["coordinator"]["tools"]["github"]["calls"] == 1
+    run = {**_run(12), "usage": {"since": "x", "until": "y", "roles": list(rows.values())}}
+    table = tr.usage_markdown(tr.weekly_usage([run, run], until=datetime(2026, 12, 13, tzinfo=UTC)))
+    assert "| reviewer | tests | 2 | 0 | 2 | 2 | 2 |" in table
+
+
+def test_a_reviewer_tries_the_next_pr_and_keeps_the_refusal_text(tmp_path: Path) -> None:
+    """Defect class: the newest PR has red checks, so reviewers go unmeasured for days with no readable reason."""
+    config = tr.load_config()
+    seat = next(seat for seat in config.seats if seat.id == "reviewer-claude")
+    asked: list[str] = []
+
+    def command(argv, _timeout):
+        if "dispatch" not in argv[4:5]:
+            return CommandResult(0, "", "")
+        asked.append(argv[argv.index("--pr") + 1])
+        return CommandResult(2, "", "admitted: live workers 4\ndispatcher: required checks failed\n")
+
+    cell = tr.run_seat(config, seat, "server-1", "main", "toolcheck-1", slug="o/r", command=command,
+                       pulls=[tr.PullRequest(number, "codex") for number in (9, 8, 7, 6)],
+                       read_record=lambda _task: {}, settings=tr.RunSettings())
+    assert asked == ["9", "8", "7"]
+    assert cell["tools"]["tests"] == {"status": tr.NOT_RUN, "reason": "launch_refused",
+                                      "error": "dispatcher: required checks failed"}
