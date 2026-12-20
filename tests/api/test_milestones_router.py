@@ -1762,7 +1762,7 @@ def test_goal_status_expires_on_the_server_and_on_an_open_page(goal_fleet) -> No
     assert (aged["in_progress"]["live_workers"]["value"], aged["in_progress"]["live_workers"]["state"]) == (None, "stale")
     assert aged["done"]["value"] == {"closed": 2, "total": 4} and etag != '"e"' and stale is False
     aged, _, stale = served(211)
-    assert stale and all(aged[k]["state"] == "stale" and aged[k]["value"] is None for k in ("goal", "done", "blocked", "pace"))
+    assert not stale and all(aged[k]["state"] == "stale" and aged[k]["value"] is None for k in ("goal", "done", "blocked", "pace"))
 
     page = _run_projects_node(
         f"const data = {json.dumps(payload)};\n"
@@ -1788,6 +1788,24 @@ def test_goal_status_expires_on_the_server_and_on_an_open_page(goal_fleet) -> No
         "assert.doesNotMatch(text(renderGoalStatus(status, null)), /2 of 4/);\n"
         "console.log('ok');\n")
     assert page.strip() == "ok"
+
+
+@pytest.mark.parametrize("key", ["milestones:default", "milestones:monitor"])
+def test_milestones_are_stale_only_past_their_own_bound(key) -> None:
+    """Defect class: a healthy collection is called stale for part of each refresh cycle, or an old one never is."""
+    from types import SimpleNamespace
+
+    from lu_machinery.api import snapshot_store
+
+    spec = snapshot_store.SNAPSHOT_SPECS_BY_KEY[key]
+    record = SimpleNamespace(body=b'{"status":"ok","stale":false}', etag='"e"')
+
+    def stale(age_s: float) -> bool:
+        return snapshot_store._apply_dynamic_aging(spec, record, age_s, {}, 1e9)[2]
+
+    # The default record's 120 s tick can refresh a 300 s source up to one tick late.
+    assert not stale(milestones.REFRESH_SECONDS + snapshot_store.SNAPSHOT_SPECS_BY_KEY["milestones:default"].interval_s - 1)
+    assert not stale(milestones.FRESHNESS_BOUND_SECONDS) and stale(milestones.FRESHNESS_BOUND_SECONDS + 1)
 
 
 def test_figures_about_the_goal_expire_with_the_goal(goal_fleet) -> None:

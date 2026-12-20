@@ -56,6 +56,9 @@ logger = logging.getLogger(__name__)
 
 ROUTING_BUDGET_MAX_AGE_S = 900.0
 VISIBILITY_FRESHNESS_BOUND_S = 210.0
+# The milestone source refreshes every 300 s and is healthy up to 420 s (milestones_router.FRESHNESS_BOUND_SECONDS).
+# This is the age of the data only: the visibility gate keeps its own 210 s.
+_MILESTONES_STALE_AFTER_S = 420.0
 _VISIBILITY_KEY = "visibility:current"
 _CONFIRMED_PAIRS = "confirmed-public-pairs"
 VISIBILITY_DIGEST_HEADER = "x-snapshot-visibility-digest"
@@ -1247,13 +1250,13 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
         ),
         SnapshotSpec(
             "milestones:default", "/api/milestones",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0,
+            interval_s=120.0, stale_after_s=_MILESTONES_STALE_AFTER_S, timeout_s=30.0,
             aging_kind="milestones", wave=3, visibility_gated=True,
         ),
         SnapshotSpec(
             # Renders stored collections only; the live worker count in it is good for 60 s.
             "milestones:monitor", "/api/milestones", query="view=monitor",
-            interval_s=30.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0,
+            interval_s=30.0, stale_after_s=_MILESTONES_STALE_AFTER_S, timeout_s=30.0,
             aging_kind="milestones", wave=3, visibility_gated=True,
         ),
         SnapshotSpec(
