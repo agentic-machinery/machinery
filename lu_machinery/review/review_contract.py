@@ -1543,22 +1543,19 @@ def _cited_fact_for(readers: tuple[str, ...], writers: tuple[str, ...]) -> re.Pa
     )
 
 
-# A sentence or line end in prose: terminal punctuation with any closing quotes or brackets and the
-# whitespace after it, or a line break with the whitespace around it.
-_SENTENCE_END = re.compile(r"[.!?][\"'»”’)\]]*[ \t\r\n]+|[ \t]*(?:\r\n|\r|\n)[ \t\r\n]*")
+# A claim unit in prose ends at a blank line or before a new list item (``- ``, ``* ``, ``(2) ``, ``3. ``).
+# Both start at a line break, and a sentence end starts at its stop, so each scan is linear.
+_UNIT_BREAK = re.compile(r"\n[ \t\r]*(?:\n[ \t\r\n]*|(?=(?:[-*•]|\(?\d{1,3}[.)])[ \t]))")
+_SENTENCE_END = re.compile(r"[.!?][\"'»”’)\]]*[ \t\r\n]+")
 
 
-def _prose_sentences(text: str) -> Iterator[str]:
-    """Split prose at sentence and line ends, never inside a citation or word-gloss pairing (#3003).
-
-    A semicolon already splits a clause; this keeps a cited sentence from carrying a neighbouring code, CI
-    or count sentence with it, while ``p. 12`` or a gloss written across a line break stays in one part.
-    """
+def _split_outside_citations(text: str, boundary: re.Pattern[str]) -> Iterator[str]:
+    """Split ``text`` after each ``boundary`` match that falls outside every citation or word-gloss span."""
     spans = _cited_fact_spans(text)
-    covered = 0  # The furthest span end among spans starting before the current split.
+    covered = 0  # The furthest span end among spans starting before the current boundary.
     index = 0
     start = 0
-    for match in _SENTENCE_END.finditer(text):
+    for match in boundary.finditer(text):
         while index < len(spans) and spans[index][0] < match.end():
             covered = max(covered, spans[index][1])
             index += 1
@@ -1572,9 +1569,10 @@ def _prose_sentences(text: str) -> Iterator[str]:
 def _cited_fact_clauses(text: str, *, sources: bool) -> list[str]:
     """Uncited pedagogy is free prose; cited facts must be extractive, never inferred.
 
-    A ``sources`` value is a list of semicolon-separated excerpts. Other prose is also split into sentences,
-    so a code, CI or count sentence beside a cited one is free prose like any uncited clause (#3003). In a
-    clause that cites a source, every sentence with a Ukrainian word stays a claim.
+    A ``sources`` value is a list of semicolon-separated excerpts. In other prose, a semicolon clause that
+    cites a source is read by paragraph and list item (#3003): a unit that cites a source or holds a
+    Ukrainian word is a claim, sentence by sentence, while a unit with neither, such as a note on code, CI
+    or counts, is not. A split never falls inside a citation or a word-gloss pairing.
     """
     if sources:
         parts = text.split(";")
@@ -1583,10 +1581,9 @@ def _cited_fact_clauses(text: str, *, sources: bool) -> list[str]:
         for clause in text.split(";"):
             if not _has_cited_fact(clause):
                 continue
-            parts.extend(
-                sentence for sentence in _prose_sentences(clause)
-                if _has_cited_fact(sentence) or _UKR_TOKEN_RE.search(sentence)
-            )
+            for unit in _split_outside_citations(clause, _UNIT_BREAK):
+                if _has_cited_fact(unit) or _UKR_TOKEN_RE.search(unit):
+                    parts.extend(_split_outside_citations(unit, _SENTENCE_END))
     return [part.strip() for part in parts if part.strip().casefold() not in {"", "none", "n/a", "no sources"}]
 
 
@@ -1634,22 +1631,14 @@ _RESULT_WORD = r"(?:[\u0400-\u04ff][\u0300\u0301]*)+(?:['’ʼ\-\u2010\u2011](?:
 _RESULT_WORDS = rf"{_RESULT_WORD}(?:(?:,[ \t]+|,?[ \t]+and[ \t]+){_RESULT_WORD})*"
 _RESULT_TOOL = re.compile(r"\b(?:verify|query|search|inspect|check|translate|vet|get)_\w+")
 _RESULT_THEM = r"(?:any|all|each)[ \t]+of[ \t]+them"
-# A scope names what the tool was run on. It is plain English, and no word in it may turn the outcome.
-_RESULT_SCOPE = r"[A-Za-z][A-Za-z-]*(?:[ \t]+[A-Za-z][A-Za-z-]*){0,7}"
-_RESULT_SCOPE_EXCEPTIONS = frozenset({
-    "apart", "besides", "but", "except", "excluding", "no", "none", "not", "only", "other", "save", "unless",
-    "without",
-})
 _RESULT_GRAMMAR = {
     "verify_words": re.compile(rf"verify_words[ \t]+found[ \t]+(?P<words>{_RESULT_WORDS})"),
     "check_russian_shadow": re.compile(
         rf"check_russian_shadow[ \t]+returned[ \t]+no[ \t]+(?:Russian[ \t]+)?match(?:es)?[ \t]+for[ \t]+"
         rf"(?:(?P<words>{_RESULT_WORDS})|(?P<them>{_RESULT_THEM}))"
     ),
-    "check_text": re.compile(
-        rf"check_text[ \t]+returned[ \t]+no[ \t]+problems(?P<suspicions>[ \t]+or[ \t]+suspicions)?"
-        rf"(?:[ \t]+for[ \t]+(?P<scope>{_RESULT_SCOPE}))?"
-    ),
+    # No scope: an English phrase cannot say which call it means, so the claim covers every call.
+    "check_text": re.compile(r"check_text[ \t]+returned[ \t]+no[ \t]+problems(?P<suspicions>[ \t]+or[ \t]+suspicions)?"),
 }
 _RESULT_SEGMENT_END = re.compile(r"(?:,[ \t]+and|,)[ \t]*\Z")
 
@@ -1733,9 +1722,6 @@ def _result_segment_holds(
         cited.extend(key for key in keys if key not in cited)
         return True
     if tool == "check_text":
-        scope = groups.get("scope")
-        if scope and _RESULT_SCOPE_EXCEPTIONS & {word.casefold() for word in scope.split()}:
-            return False
         fields = ("problems", "suspicions") if groups.get("suspicions") else ("problems",)
         checked = 0
         for call in calls:

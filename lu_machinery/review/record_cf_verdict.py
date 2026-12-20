@@ -5680,19 +5680,20 @@ def record(
             if current.state == NEEDS_SEAT and mixed_pair:
                 pending_reason = "; awaiting mixed-family review pair"
             elif current.state == NEEDS_SEAT:
-                head_markers = [
+                profiled = [
                     marker
                     for item in comments
                     if isinstance(item.get("body"), str)
                     and (marker := parse_marker(item["body"])) is not None
                     and marker.get("sha") == sha
                     and marker.get("verdict") not in REJECTED
+                    and is_ukrainian_review(marker)
                 ]
-                profiled = [marker for marker in head_markers if is_ukrainian_review(marker)]
-                # Before any Ukrainian approval, this head's other markers attest the same authors the
-                # first Ukrainian seat will carry, so the count is not the unattested pair (#3003).
+                # Before any Ukrainian approval, count from the verified branch authors that this recorder
+                # writes on every marker for the head, not the unattested pair (#3003).
+                branch_authors = [{"author_models": sorted({model for model in facts.author_models if model})}]
                 _, missing = ukrainian_quorum(
-                    attested_author_families(profiled or head_markers), current.ukrainian_seats,
+                    attested_author_families(profiled or branch_authors), current.ukrainian_seats,
                 )
                 pending_reason = f"; awaiting {missing} independent Ukrainian approval(s)"
             elif state == "pending":
