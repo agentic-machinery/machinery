@@ -175,31 +175,77 @@ def test_a_seat_that_is_never_measured_opens_a_case_on_the_second_run(tmp_path: 
     assert [row["opened"] for row in record] == [[], [CASE], []]
 
 
-def _seat_run(tmp_path: Path, codes: list[int], log: list[str]) -> tuple[dict, list[float]]:
-    config = tr.load_config()
-    seat = next(seat for seat in config.seats if seat.id == "recon-claude")
-    slept: list[float] = []
+def _check(tmp_path: Path, codes: dict[str, list[int]], log: list[str]) -> tuple[dict, list[float], list[str]]:
+    """One seat on one server. ``codes`` are the exit codes of its dry runs and launches; then each exits 0."""
     (tmp_path / "log").write_text("\n".join(log), encoding="utf-8")
+    slept: list[float] = []
+    asked: list[str] = []
 
     def command(argv, _timeout):
-        code = codes.pop(0) if "dispatch" in argv[4:5] else 0
-        return CommandResult(code, "", "release hold active" if code else "")
+        kind = "wait" if "wait" in argv[4:5] else "dry" if "--dry-run" in argv else "launch"
+        asked.append(kind)
+        code = codes[kind].pop(0) if codes.get(kind) else 0
+        return CommandResult(code, "", "chatter\nno room" if code else "")
 
-    cell = tr.run_seat(config, seat, "server-1", "main", "toolcheck-1", slug="o/r", pulls=[tr.PullRequest(7, "claude")], command=command,
+    run = tr.run_check(tr.load_config(), {"server-1": "main"}, slug="o/r", pulls=[tr.PullRequest(7, "claude")],
+                       command=command, only=["recon-claude"],
                        read_record=lambda _task: {"status": "done", "log_paths": {"stdout": str(tmp_path / "log")}},
-                       settings=tr.RunSettings(launch_window_s=5, sleep=slept.append, clock=lambda: float(len(slept) * 3)))
-    return cell["tools"], slept
+                       settings=tr.RunSettings(window_s=100, pause_s=10, sleep=slept.append, clock=lambda: sum(slept)))
+    return run["cells"][0]["tools"], slept, asked
 
 
-def test_a_refused_launch_is_not_run_and_a_deferred_one_is_retried(tmp_path: Path) -> None:
-    """Defect class: a busy host or a release hold is reported as broken tools."""
-    tools, slept = _seat_run(tmp_path, [3, 3, 3, 3], [])
-    assert {row["reason"] for row in tools.values()} == {"launch_deferred"} and len(slept) == 2
-    assert {row["status"] for row in tools.values()} == {tr.NOT_RUN}
-    tools, _ = _seat_run(tmp_path, [2], [])
-    assert {(row["status"], row["reason"]) for row in tools.values()} == {(tr.NOT_RUN, "launch_refused")}
-    tools, slept = _seat_run(tmp_path, [3, 0], _claude("mcp__sources__verify_word", {"word": "x"}, "книга: noun"))
-    assert len(slept) == 1 and tools["sources"]["status"] == tr.PASS and tools["github"]["reason"] == "tool_never_called"
+def test_a_busy_server_is_asked_less_and_less_often_and_never_gets_a_refused_launch(tmp_path: Path) -> None:
+    """Defect class: the check retries against a full server, and every refusal is shown to the owner as a failed job."""
+    tools, slept, asked = _check(tmp_path, {"dry": [3] * 99}, [])
+    assert {(row["status"], row["reason"], row["error"]) for row in tools.values()} == {(tr.NOT_RUN, tr.ADMISSION, "no room")}
+    assert slept == [10, 20, 40] and asked == ["dry"] * 4
+    tools, slept, asked = _check(tmp_path, {"dry": [3]}, _claude("mcp__sources__verify_word", {"word": "x"}, "книга: noun"))
+    assert asked == ["dry", "dry", "launch", "wait"]
+    assert tools["sources"]["status"] == tr.PASS and tools["github"]["reason"] == "tool_never_called"
+
+
+def test_a_refused_launch_is_not_run_and_is_not_repeated(tmp_path: Path) -> None:
+    """Defect class: a release hold or an account limit is reported as broken tools, or retried as failed jobs."""
+    for codes, reason in (({"dry": [2]}, "launch_refused"), ({"launch": [3, 3]}, "launch_deferred")):
+        tools, slept, asked = _check(tmp_path, codes, [])
+        assert {(row["status"], row["reason"]) for row in tools.values()} == {(tr.NOT_RUN, reason)}
+        assert slept == [] and asked.count("launch") <= 1
+
+
+def test_canaries_never_overlap_and_a_waiting_cell_does_not_hold_up_the_others(tmp_path: Path) -> None:
+    """Defect class: canaries crowd out real work, or one full server keeps every other cell from being measured."""
+    launched: list[str] = []
+    (tmp_path / "log").write_text("", encoding="utf-8")
+
+    def command(argv, _timeout):
+        server = argv[argv.index("--server") + 1] if "--server" in argv else ""
+        if server == "busy":
+            return CommandResult(3, "", "no room")
+        if server and "--dry-run" not in argv:
+            assert launched.count("start") == launched.count("end")
+            launched.append("start")
+        elif not server:
+            launched.append("end")
+        return CommandResult(0, "", "")
+
+    clock = [0.0]
+    run = tr.run_check(tr.load_config(), {"server-1": "busy", "server-2": "free"}, slug="o/r", command=command,
+                       pulls=[tr.PullRequest(7, "claude"), tr.PullRequest(6, "codex")],
+                       read_record=lambda _task: {"status": "done", "log_paths": {"stdout": str(tmp_path / "log")}},
+                       settings=tr.RunSettings(window_s=100, pause_s=60, sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+                                               clock=lambda: clock[0]))
+    seats = len(tr.load_config().seats)
+    assert launched.count("start") == seats
+    reasons = {cell["server"]: {row["reason"] for row in cell["tools"].values()} for cell in run["cells"] if cell["model"]}
+    assert reasons == {"server-1": {tr.ADMISSION}, "server-2": {"tool_never_called"}}
+
+
+def test_a_pr_with_conflicts_is_never_chosen() -> None:
+    """Defect class: the check picks an old branch that cannot be set up and leaves a failed job every day."""
+    rows = [{"number": number, "isDraft": draft, "isCrossRepository": False, "headRefName": "claude/x", "mergeable": state}
+            for number, draft, state in ((9, False, "CONFLICTING"), (8, True, "MERGEABLE"), (7, False, "MERGEABLE"))]
+    found = tr.open_pull_requests("o/r", lambda _argv, _timeout: CommandResult(0, json.dumps(rows), ""))
+    assert found == [tr.PullRequest(7, "claude")]
 
 
 def test_weekly_table_counts_the_week_and_never_hides_a_gap(tmp_path: Path) -> None:
@@ -269,6 +315,6 @@ def test_a_reviewer_tries_the_next_pr_and_keeps_the_refusal_text(tmp_path: Path)
     cell = tr.run_seat(config, seat, "server-1", "main", "toolcheck-1", slug="o/r", command=command,
                        pulls=[tr.PullRequest(number, "codex") for number in (9, 8, 7, 6)],
                        read_record=lambda _task: {}, settings=tr.RunSettings())
-    assert asked == ["9", "8", "7"]
+    assert asked == ["9", "8"]
     assert cell["tools"]["tests"] == {"status": tr.NOT_RUN, "reason": "launch_refused",
                                       "error": "dispatcher: required checks failed"}

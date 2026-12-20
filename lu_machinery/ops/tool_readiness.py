@@ -31,7 +31,6 @@ import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -610,9 +609,10 @@ def weekly_markdown(rows: Sequence[Mapping[str, Any]], runs: int, until: datetim
 
 # The dispatcher's exit status for an admission refusal that a later try may pass.
 _DEFERRED = 3
-# A PR with failed checks or a used-up review budget is refused, and an old branch may need a retired Node version. A
-# reviewer then tries the next PR, so one bad PR does not read as a seat that cannot be measured.
-MAX_TARGETS = 3
+ADMISSION = "admission"  # the reason of a cell the server had no room for
+# A PR with failed checks or a used-up review budget is refused. A reviewer then tries one more PR, so a single bad PR
+# does not read as a seat that cannot be measured.
+MAX_TARGETS = 2
 Command = Callable[[Sequence[str], float], CommandResult]
 
 
@@ -620,8 +620,8 @@ Command = Callable[[Sequence[str], float], CommandResult]
 class RunSettings:
     """Bounds of one daily run. Production uses the defaults; tests pass their own."""
 
-    launch_window_s: float = 2 * 3600.0  # how long a deferred launch is retried before its cell is ``not_run``
-    retry_s: float = 120.0
+    window_s: float = 4 * 3600.0  # no canary is launched later than this
+    pause_s: float = 600.0  # before the second pass over the cells a busy server did not admit; doubles each pass
     settle_margin_s: float = 600.0
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
@@ -672,10 +672,18 @@ def _launch_args(config: Config, seat: Seat, server: str, task_id: str, prompt: 
     return argv
 
 
+def _refusal(launched: CommandResult) -> str:
+    """The refusal line; what comes before it is admission chatter."""
+    return (launched.stderr.strip().splitlines() or [""])[-1]
+
+
 def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *, slug: str,
              pulls: Sequence[PullRequest], command: Command, read_record: Callable[[str], Mapping[str, Any]],
              settings: RunSettings) -> dict[str, Any]:
-    """Dispatch one canary, wait for it and judge every tool its role needs."""
+    """Dispatch one canary, wait for it and judge every tool its role needs.
+
+    A server without room is asked once. The caller decides when to ask again.
+    """
     nonce = secrets.token_hex(4)
     cell: dict[str, Any] = {"server": label, "seat": seat.id, "role": seat.role, "family": seat.family, "mode": seat.mode,
             "model": seat.model, "task_id": None}
@@ -685,7 +693,6 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
 
     result = unmeasured("no_pull_request")
     limit = config.hard_timeout_s + settings.settle_margin_s
-    deadline = settings.clock() + settings.launch_window_s
     for attempt, target in enumerate(targets_for(config, seat, pulls)):
         task_id = cell["task_id"] = f"{run_id}-{label}-{seat.id}" + (f"-{attempt + 1}" if attempt else "")
         values = {"pr": str(target[0]), "slug": slug, "branch": task_id, "task_id": task_id}
@@ -693,15 +700,16 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
             prompt = Path(folder) / "canary.md"
             prompt.write_text(brief(seat.tools, nonce, values), encoding="utf-8")
             argv = _launch_args(config, seat, server, task_id, prompt, target)
-            launched = command(argv, 300.0)
-            while launched.returncode == _DEFERRED and settings.clock() < deadline:
-                settings.sleep(settings.retry_s)
-                launched = command(argv, 300.0)
-        if launched.returncode:
-            refusal = (launched.stderr.strip().splitlines() or [""])[-1]  # what comes before it is admission chatter
+            # The dry run passes the same admission check and records nothing. A refused launch is a failed task record.
+            launched = command([*argv, "--dry-run"], 300.0)
             if launched.returncode == _DEFERRED:
-                return unmeasured("launch_deferred", refusal)
-            result = unmeasured("launch_refused", refusal)
+                return unmeasured(ADMISSION, _refusal(launched))
+            if not launched.returncode:
+                launched = command(argv, 300.0)
+        if launched.returncode == _DEFERRED:
+            return unmeasured("launch_deferred", _refusal(launched))
+        if launched.returncode:
+            result = unmeasured("launch_refused", _refusal(launched))
             continue
         command([sys.executable, "-I", "-m", "lu_machinery.dispatch", "wait", task_id, "--timeout", str(int(limit))], limit + 60)
         record: Mapping[str, Any] = {}
@@ -717,22 +725,38 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
 def run_check(config: Config, places: Mapping[str, str], *, slug: str, pulls: Sequence[PullRequest],
               read_record: Callable[[str], Mapping[str, Any]], command: Command, only: Sequence[str] = (),
               settings: RunSettings | None = None) -> dict[str, Any]:
-    """Every seat (or ``only`` these) on every server: the servers side by side, and one canary at a time on each."""
+    """Every seat (or ``only`` these) on every server, one canary at a time.
+
+    Real work comes first: a cell whose server has no room waits for the next pass, and the pause between passes
+    doubles. A cell still not admitted when the window closes is stored as not run, with the reason ``admission``.
+    """
+    settings = settings or RunSettings()
     run_id = f"{CANARY_PREFIX}{datetime.now(UTC):%Y%m%d}-{secrets.token_hex(3)}"
 
-    def on_server(place: tuple[str, str]) -> list[dict[str, Any]]:
-        label, server = place
-        cells = [run_seat(config, seat, label, server, run_id, slug=slug, pulls=pulls, command=command,
-                          read_record=read_record, settings=settings or RunSettings())
-                 for seat in config.seats if not only or seat.id in only]
-        return cells + [{"server": label, "seat": seat.id, "role": seat.role, "family": seat.family, "mode": seat.mode,
-                         "model": None, "task_id": None,
-                         "tools": {tool: _cell(NOT_RUN, seat.reason) for tool in seat.tools}}
-                        for seat in config.unmeasured if not only]
+    def unmeasured(label: str, seat: Seat, reason: str | None) -> dict[str, Any]:
+        return {"server": label, "seat": seat.id, "role": seat.role, "family": seat.family, "mode": seat.mode,
+                "model": seat.model or None, "task_id": None, "tools": {tool: _cell(NOT_RUN, reason) for tool in seat.tools}}
 
-    started = datetime.now(UTC)
-    with ThreadPoolExecutor(max_workers=max(1, len(places))) as pool:
-        cells = [cell for group in pool.map(on_server, places.items()) for cell in group]
+    started, deadline, pause = datetime.now(UTC), settings.clock() + settings.window_s, settings.pause_s
+    pending = [(label, seat) for label in places for seat in config.seats if not only or seat.id in only]
+    found = {(label, seat.id): unmeasured(label, seat, "window_closed") for label, seat in pending}
+    while pending:
+        waiting = []
+        for label, seat in pending:
+            if settings.clock() >= deadline:
+                break
+            cell = run_seat(config, seat, label, places[label], run_id, slug=slug, pulls=pulls, command=command,
+                            read_record=read_record, settings=settings)
+            found[label, seat.id] = cell
+            if any(result["reason"] == ADMISSION for result in cell["tools"].values()):
+                waiting.append((label, seat))
+        if settings.clock() + pause >= deadline:
+            break
+        if waiting:
+            settings.sleep(pause)
+            pause *= 2
+        pending = waiting
+    cells = [*found.values(), *(unmeasured(label, seat, seat.reason) for label in places for seat in config.unmeasured if not only)]
     return {"schema": RUN_SCHEMA, "run_id": run_id, "started_at": _utc(started), "finished_at": _utc(datetime.now(UTC)),
             "cells": cells}
 
@@ -751,13 +775,13 @@ def _publish(recipient: str, body: str, key: str) -> bool:
 
 
 def open_pull_requests(slug: str, command: Command) -> list[PullRequest]:
-    """The open, same-repository PRs that are ready for review, newest first. Empty when they cannot be read."""
+    """The open, same-repository PRs that can be reviewed, newest first. An old branch with conflicts cannot. Empty when they cannot be read."""
     found = command(["gh", "pr", "list", "--repo", slug, "--state", "open", "--limit", "50", "--json",
-                     "number,isDraft,isCrossRepository,headRefName"], 60.0)
+                     "number,isDraft,isCrossRepository,headRefName,mergeable"], 60.0)
     try:
         rows = json_depth.loads(found.stdout, max_depth=8) if found.returncode == 0 else []
         ready = [PullRequest(row["number"], row["headRefName"].split("/")[0]) for row in rows
-                 if not row["isDraft"] and not row["isCrossRepository"]]
+                 if not row["isDraft"] and not row["isCrossRepository"] and row["mergeable"] != "CONFLICTING"]
     except (ValueError, KeyError, TypeError, AttributeError):
         return []
     return sorted(ready, key=lambda pull: pull.number, reverse=True)

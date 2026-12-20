@@ -28,7 +28,8 @@ start an orchestrator turn.
 
 A reviewer canary needs an open, ready PR written by another family. It passes only that family's author model beside
 the PR, so it uses no review round, and it posts no verdict. When a PR is refused or its checkout
-cannot be set up, for example for failed checks or an old Node version, it tries the next one, three at most. With no such PR its tools are not run.
+cannot be set up, for example for failed checks or an old Node version, it tries one more. A PR with
+conflicts is never chosen. With no such PR its tools are not run.
 
 ## Real use
 
@@ -43,6 +44,10 @@ trace's tool counts (`lu_machinery/telemetry/tool_usage.py`). A log that cannot 
 "$LU_PYTHON" -I -m lu_machinery.ops.tool_readiness run --seat recon-claude --server server-2 --no-store
 "$LU_PYTHON" -I -m lu_machinery.ops.tool_readiness weekly
 ```
+
+The check runs one canary at a time. It asks for admission with a dry run first, so a busy server leaves no failed task.
+A cell without room waits for the next pass, after a pause that doubles each time, and is stored as not run with the
+reason `admission` if it never gets in. Nothing is launched later than four hours after the start.
 
 A partial run needs `--no-store`, because stored runs always cover every seat and server. `weekly` prints the retro's
 tables for the last seven days: the daily check and real use.
