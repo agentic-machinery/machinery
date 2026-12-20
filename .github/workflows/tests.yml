@@ -756,9 +756,19 @@ jobs:
 
               def note(self, *event):
                   # Flushed per event: a shard killed at its time limit writes
-                  # no JUnit, and this is all that is left of it.
+                  # no JUnit, and this is all that is left of it. Diagnostic
+                  # only: an I/O error disables progress recording without
+                  # interrupting pytest or the outcome hooks.
                   if self.progress:
-                      print(json.dumps(event), file=self.progress, flush=True)
+                      try:
+                          print(json.dumps(event), file=self.progress, flush=True)
+                      except OSError as exc:
+                          try:
+                              self.progress.close()
+                          except OSError:
+                              pass
+                          self.progress = None
+                          print(f"::warning::progress recording disabled: {type(exc).__name__}", flush=True)
 
               def pytest_runtest_logstart(self, nodeid, location):
                   self.note(nodeid, "start", time.time())
@@ -801,7 +811,12 @@ jobs:
 
           def pytest_configure(config):
               if not hasattr(config, "workerinput"):
-                  recorder.progress = open(os.environ["MACHINERY_CI_PROGRESS"], "w", encoding="utf-8")
+                  progress_path = os.environ.get("MACHINERY_CI_PROGRESS")
+                  if progress_path:
+                      try:
+                          recorder.progress = open(progress_path, "w", encoding="utf-8")
+                      except OSError as exc:
+                          print(f"::warning::progress recording disabled: {type(exc).__name__}", flush=True)
               config.pluginmanager.register(recorder, "machinery-recorder")
           PY
           runner="$work/run_pytest.py"
@@ -985,18 +1000,33 @@ jobs:
           "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests durations "$report"
 
       # always(): a shard cancelled at its time limit still says which files grew.
-      # Diagnostic only: prints to the job log only (never GITHUB_STEP_SUMMARY)
-      # and never changes the shard's result when the report cannot be made.
+      # Diagnostic only: runs under env -i in a read-only, networkless bubblewrap
+      # sandbox with RUNNER_TEMP hidden so neither the environment nor the
+      # filesystem exposes GitHub workflow command files; prints to the job log
+      # only and never changes the shard's result when the report cannot be made.
       - name: Files that outgrew their weight
         if: always()
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/pytest"
-          if [ ! -f "$work/progress.jsonl" ]; then
+          if [ ! -f "$work/progress.jsonl" ] || [ -L "$work/progress.jsonl" ]; then
             echo "pytest reported no test; no growth to print"
             exit 0
           fi
-          if ! "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests growth \
+          if [ -x /usr/local/bin/bwrap ]; then
+            bwrap_bin=/usr/local/bin/bwrap
+          elif ! bwrap_bin="$(command -v bwrap)"; then
+            echo "::warning::the growth report could not be made"
+            exit 0
+          fi
+          if ! env -i "$bwrap_bin" --unshare-all --die-with-parent \
+            --ro-bind / / --dev /dev --proc /proc \
+            --tmpfs /tmp --tmpfs "$RUNNER_TEMP" \
+            --ro-bind "$RUNNER_TEMP/test-venv" "$RUNNER_TEMP/test-venv" \
+            --ro-bind "$work/progress.jsonl" "$work/progress.jsonl" \
+            --ro-bind "$PWD/tests/pytest_shard_weights.json" "$PWD/tests/pytest_shard_weights.json" \
+            --chdir "$PWD" -- \
+            "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests growth \
             --progress "$work/progress.jsonl" --durations tests/pytest_shard_weights.json; then
             echo "::warning::the growth report could not be made"
           fi

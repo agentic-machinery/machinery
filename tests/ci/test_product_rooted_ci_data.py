@@ -275,14 +275,19 @@ def test_shard_killed_at_its_time_limit_names_the_test_it_was_running(tmp_path: 
     """Defect class: a shard cancelled mid-test leaves no record of the test that used up its time.
 
     Runs the recorder exactly as tests.yml writes it, kills pytest inside a test, then runs the
-    workflow's own report step, which must also survive a record it cannot read, escape log
-    commands, and print to the job log only (never GITHUB_STEP_SUMMARY).
+    workflow's own sandboxed report step, which must survive unreadable records, escape log
+    commands, and isolate the reporter from GITHUB_STEP_SUMMARY and host writes even if the
+    shared test venv is modified.
     """
     steps = yaml.safe_load((REPO / ".github/workflows/tests.yml").read_text(encoding="utf-8"))["jobs"]["pytest"]["steps"]
     run = {step["name"]: step for step in steps if "name" in step}
     recorder = run["pytest"]["run"].split("machinery_ci_recorder.py\" <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
-    (tmp_path / "machinery_ci_recorder.py").write_text(recorder, encoding="utf-8")
-    tests = tmp_path / "tests"
+    repo_dir = tmp_path / "repo"
+    runner_temp = tmp_path / "runner-temp"
+    repo_dir.mkdir()
+    runner_temp.mkdir()
+    (repo_dir / "machinery_ci_recorder.py").write_text(recorder, encoding="utf-8")
+    tests = repo_dir / "tests"
     tests.mkdir()
     hostile = "##[error] ~~~ **bold** [link](https://example.com)"
     (tests / "test_stuck.py").write_text(
@@ -290,20 +295,20 @@ def test_shard_killed_at_its_time_limit_names_the_test_it_was_running(tmp_path: 
         f"@pytest.mark.parametrize('n', [1], ids=[{hostile!r}])\ndef test_never_ends(n):\n"
         "    Path('entered').touch()\n    threading.Event().wait(60)\n", encoding="utf-8")
     (tests / "pytest_shard_weights.json").write_text(json.dumps({"tests/test_stuck.py": 0}), encoding="utf-8")
-    work = tmp_path / "pytest"
+    work = runner_temp / "pytest"
     work.mkdir()
     progress = work / "progress.jsonl"
     killed = subprocess.Popen(
         [sys.executable, "-m", "pytest", "-p", "machinery_ci_recorder", "-p", "no:cacheprovider", "-q",
-         f"--rootdir={tmp_path}", "--junitxml", str(work / "pytest.xml"), "tests/test_stuck.py"],
-        cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(tmp_path), "MACHINERY_CI_PROGRESS": str(progress)},
+         f"--rootdir={repo_dir}", "--junitxml", str(work / "pytest.xml"), "tests/test_stuck.py"],
+        cwd=repo_dir, env={**os.environ, "PYTHONPATH": str(repo_dir), "MACHINERY_CI_PROGRESS": str(progress)},
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     entered = threading.Event()
 
     def watch() -> None:
         while killed.poll() is None and not entered.wait(0.05):
-            if (tmp_path / "entered").exists():
+            if (repo_dir / "entered").exists():
                 entered.set()
 
     watcher = threading.Thread(target=watch)
@@ -316,17 +321,19 @@ def test_shard_killed_at_its_time_limit_names_the_test_it_was_running(tmp_path: 
 
     report = run["Files that outgrew their weight"]
     assert report["if"] == "always()"
-    venv_python = tmp_path / "test-venv" / "bin" / "python"
+    venv_python = runner_temp / "test-venv" / "bin" / "python"
     venv_python.parent.mkdir(parents=True)
     venv_python.write_text(
         f'#!/bin/sh\nshift 2\nPYTHONPATH="{REPO}" exec "{sys.executable}" "$@"\n', encoding="utf-8")
     venv_python.chmod(0o755)
-    summary = tmp_path / "summary.md"
+    summary = runner_temp / "_runner_file_commands" / "step_summary"
+    summary.parent.mkdir(parents=True)
+    outside_target = tmp_path / "outside-summary.md"
 
     def show() -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["bash", "-c", report["run"]], cwd=tmp_path, capture_output=True, text=True, timeout=30,
-            env={**os.environ, "RUNNER_TEMP": str(tmp_path), "GITHUB_STEP_SUMMARY": str(summary)},
+            ["bash", "-c", report["run"]], cwd=repo_dir, capture_output=True, text=True, timeout=30,
+            env={**os.environ, "RUNNER_TEMP": str(runner_temp), "GITHUB_STEP_SUMMARY": str(summary)},
         )
 
     shown = show()
@@ -343,6 +350,86 @@ def test_shard_killed_at_its_time_limit_names_the_test_it_was_running(tmp_path: 
     assert "::warning::" in unreadable.stdout
     assert "growth report unavailable: ValueError" in unreadable.stderr
     assert not summary.exists()
+
+    # Defect class (F6): a compromised reporter in test-venv must not see GITHUB_STEP_SUMMARY
+    # or write to runner command files or any host path outside the sandbox.
+    venv_python.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "assert 'GITHUB_STEP_SUMMARY' not in os.environ, os.environ\n"
+        f"for target in ({str(summary)!r}, {str(outside_target)!r}):\n"
+        "    try:\n"
+        "        open(target, 'w', encoding='utf-8').write('tampered')\n"
+        "    except OSError:\n"
+        "        continue\n"
+        "    sys.exit('unexpected write succeeded: ' + target)\n"
+        "print('sandbox-blocked-writes')\n",
+        encoding="utf-8",
+    )
+    venv_python.chmod(0o755)
+    tampered = show()
+    assert tampered.returncode == 0, tampered.stdout + tampered.stderr
+    assert "sandbox-blocked-writes" in tampered.stdout
+    assert not summary.exists()
+    assert not outside_target.exists()
+
+
+def test_progress_recording_io_error_does_not_fail_pytest_outcomes(tmp_path: Path) -> None:
+    """Defect class: an OSError opening or flushing progress.jsonl aborts pytest outcome hooks."""
+    import errno
+    import importlib.util
+    from types import SimpleNamespace
+
+    steps = yaml.safe_load((REPO / ".github/workflows/tests.yml").read_text(encoding="utf-8"))["jobs"]["pytest"]["steps"]
+    run = {step["name"]: step for step in steps if "name" in step}
+    recorder_src = run["pytest"]["run"].split("machinery_ci_recorder.py\" <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    mod_path = tmp_path / "machinery_ci_recorder_probe.py"
+    mod_path.write_text(recorder_src, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("machinery_ci_recorder_probe", mod_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    registered: list[str] = []
+    fake_config = SimpleNamespace(pluginmanager=SimpleNamespace(register=lambda _p, name: registered.append(name)))
+    old_env = os.environ.get("MACHINERY_CI_PROGRESS")
+    try:
+        os.environ["MACHINERY_CI_PROGRESS"] = str(tmp_path / "missing-dir" / "progress.jsonl")
+        mod.pytest_configure(fake_config)
+    finally:
+        if old_env is None:
+            os.environ.pop("MACHINERY_CI_PROGRESS", None)
+        else:
+            os.environ["MACHINERY_CI_PROGRESS"] = old_env
+    assert registered == ["machinery-recorder"]
+    assert mod.recorder.progress is None
+
+    class _FullDisk:
+        def __init__(self) -> None:
+            self.writes = 0
+
+        def write(self, _data: str) -> int:
+            self.writes += 1
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def flush(self) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def close(self) -> None:
+            pass
+
+    broken = _FullDisk()
+    mod.recorder.progress = broken
+    pass_report = SimpleNamespace(
+        nodeid="tests/test_ok.py::test_pass", when="call", duration=0.1, failed=False, skipped=False, outcome="passed"
+    )
+    mod.recorder.pytest_runtest_logreport(pass_report)
+    assert mod.recorder.progress is None
+    assert mod.recorder.results["tests/test_ok.py::test_pass"] == "passed"
+    assert broken.writes == 1
+    # Subsequent events stay silent and do not touch the disabled handle.
+    mod.recorder.pytest_runtest_logstart("tests/test_ok.py::test_next", ("tests/test_ok.py", 1, "test_next"))
+    assert broken.writes == 1
 
 
 def test_growth_report_separates_a_grown_file_from_a_slow_runner(tmp_path: Path) -> None:
