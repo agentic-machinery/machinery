@@ -235,11 +235,15 @@ def test_agy_review_does_not_substitute_launcher_for_repository_test_dependencie
     assert not os.path.lexists(worktree / ".venv")
 
 
+@pytest.mark.parametrize("placed", [False, True])
 def test_installed_review_uses_bound_test_environment_without_redirecting_hooks(
-    tmp_path, monkeypatch, configured_roots,  # noqa: F811
+    tmp_path, monkeypatch, placed, configured_roots,  # noqa: F811
 ):
     """Catch the release-only launcher winning over the bound product test runner."""
     from pathlib import Path
+
+    from lu_machinery import host_context
+    from lu_machinery.dispatcher.write_boundary import PLACEMENT_HOST_CONTEXT_ENV
 
     layout = build_host_layout(tmp_path / "host")
     _bind_agy_test_host(monkeypatch, layout, configured_roots.product)
@@ -247,10 +251,18 @@ def test_installed_review_uses_bound_test_environment_without_redirecting_hooks(
     layout.write()
     product = Path(layout.data["repos"]["public"])
     (product / ".venv").symlink_to(layout.python.parents[1])
+    if placed:
+        state = host_context.project_sandbox_state(tmp_path)
+        monkeypatch.setenv(PLACEMENT_HOST_CONTEXT_ENV, str(layout.file))
+        monkeypatch.setenv(host_context.CONTEXT_ENV, str(state.path))
     root = agy_sandbox._review_venv(product, tmp_path, tmp_path)
     assert root == layout.python.parents[1] != agy_sandbox._venv()
     reads = agy_sandbox._review_reads(root)
     assert root in reads and agy_sandbox._venv() in reads
+    if placed:
+        monkeypatch.setenv(PLACEMENT_HOST_CONTEXT_ENV, str(state.path))
+        with pytest.raises(agy_sandbox.Refused, match="placement binding mismatch"):
+            agy_sandbox._review_venv(product, tmp_path, tmp_path)
 
 
 @pytest.mark.parametrize("escape", ["tracked", "directory-link", "python-link", "missing-config"])
@@ -316,3 +328,47 @@ def test_review_cannot_select_a_checkout_installer_through_the_host_link(tmp_pat
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     with pytest.raises(agy_sandbox.Refused, match="trusted uv required"):
         agy_sandbox._machinery_test_venv(primary, worktree, tmp_path)
+
+
+def test_full_review_refuses_installer_timeout_without_leaking_the_command(tmp_path, monkeypatch):
+    """A slow dependency install must give the runner a typed refusal, never an uncaught timeout."""
+    from lu_machinery.agent_runtime.attempt_boundary import AttemptBoundary
+    from lu_machinery.review.isolation import ReviewIsolationError
+    from tests.host_context.conftest import installed_hook_env
+
+    workspace, _ = _linked_worktree(tmp_path)
+    layout = build_host_layout(tmp_path / "host")
+    layout.data["repos"]["machinery"] = str(tmp_path / "repo")
+    for name, value in installed_hook_env(layout).items():
+        monkeypatch.setenv(name, value)
+    boundary = object.__new__(AttemptBoundary)
+    boundary.agent, boundary.full, boundary.consumer = "claude", True, False
+    boundary.workspace, boundary.reject_root = workspace, tmp_path / "repo"
+    boundary.write_root = tmp_path / "runtime"
+
+    def timeout(*_args):
+        raise subprocess.TimeoutExpired(["uv", "sync", "private-argument"], 180)
+
+    monkeypatch.setattr(agy_sandbox, "_machinery_test_venv", timeout)
+    with pytest.raises(agy_sandbox.Refused, match="locked environment setup failed"):
+        agy_sandbox._review_venv(boundary.reject_root, workspace, tmp_path)
+    with pytest.raises(ReviewIsolationError, match=r"^full_review_interpreter_unavailable$"):
+        boundary.wrap(["/bin/sh"], {})
+    assert not os.path.lexists(workspace / ".venv")
+
+
+def test_registered_node_review_without_python_environment_still_launches(tmp_path, monkeypatch):
+    """Reviewing a Node repository must not require a nonexistent primary Python environment."""
+    from tests.host_context.conftest import installed_hook_env
+
+    worktree, _ = _linked_worktree(tmp_path)
+    primary = tmp_path / "repo"
+    layout = build_host_layout(tmp_path / "host")
+    layout.data["repos"]["kube-dojo"] = str(primary)
+    for name, value in installed_hook_env(layout).items():
+        monkeypatch.setenv(name, value)
+    (primary / "package.json").write_text("{}")
+    assert agy_sandbox._review_venv(primary, worktree, tmp_path) == agy_sandbox._venv()
+    (primary / "pyproject.toml").write_text("[project]\n")
+    with pytest.raises(agy_sandbox.Refused, match=r"primary \.venv required"):
+        agy_sandbox._review_venv(primary, worktree, tmp_path)

@@ -2212,7 +2212,7 @@ class _Boundary:
                 self.created_interpreter = agy_sandbox._link_interpreter(self.worktree, review_venv)
             except Refused:
                 raise
-            except (OSError, RuntimeError, ValueError) as exc:
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 raise Refused("the project interpreter cannot be exposed in the worktree") from exc
         checkouts = [] if snapshot_only else [repository, *([product] if product is not None and product != repository
                                                             else [])]

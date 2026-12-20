@@ -1584,14 +1584,14 @@ def _git(worktree: Path, *args: str) -> str:
     return result.stdout
 
 
-def _input_state(worktree: Path, target: Path | None = None) -> dict:
+def _input_state(worktree: Path) -> dict:
     """The reviewed head and clean state, allowing only the untracked project-interpreter link."""
     try:
         head = _git(worktree, "rev-parse", "--verify", "HEAD^{commit}").strip()
         status = _git(worktree, "status", "--porcelain=v1", "-z", "--ignore-submodules=none")
         if status == "?? .venv\0":
             local = worktree / ".venv"
-            if local.is_symlink() and local.resolve(strict=True) == (target or _venv()):
+            if local.is_symlink() and local.resolve(strict=True) == _venv():
                 status = ""
     except (Refused, OSError, RuntimeError, subprocess.SubprocessError):
         return {"head": None, "clean": False}
@@ -2181,7 +2181,7 @@ def _machinery_test_venv(repository: Path, worktree: Path, scratch: Path) -> Pat
     if (candidate.is_symlink() or not candidate.is_file() or candidate.stat().st_size != len(lock)
             or candidate.read_bytes() != lock):
         raise Refused("review_test_environment_stale: uv.lock differs from origin/main")
-    project = scratch / "review-test-project"
+    project = scratch.resolve(strict=True) / "review-test-project"
     project.mkdir(mode=0o700)
     (project / "uv.lock").write_bytes(lock)
     config = _verification_git(repository, "cat-file", "blob", f"{head}:pyproject.toml", strip=False)
@@ -2218,6 +2218,7 @@ def _machinery_test_venv(repository: Path, worktree: Path, scratch: Path) -> Pat
 
 def _review_venv(repository: Path, worktree: Path, scratch: Path) -> Path:
     """Select a trusted test runner independently of the launcher and its hooks."""
+    from lu_machinery.dispatcher.write_boundary import PLACEMENT_HOST_CONTEXT_ENV
     from lu_machinery.orchestration.fleet_repos import fleet_repo_for_checkout
 
     try:
@@ -2226,6 +2227,20 @@ def _review_venv(repository: Path, worktree: Path, scratch: Path) -> Path:
         if exc.code != "missing_context" or host_context.CONTEXT_ENV in os.environ:
             raise
         binding = None
+    if isinstance(binding, host_context.SandboxStateContext) and (source := os.environ.get(PLACEMENT_HOST_CONTEXT_ENV)):
+        # hands_serve selected this checkout as LU_PRODUCT_ROOT after projecting
+        # the original binding. Validate the original only in the host launcher.
+        env = dict(os.environ)
+        env.pop("LU_PRODUCT_ROOT", None)
+        if source == str(host_context.DEFAULT_PATH):
+            env.pop(host_context.CONTEXT_ENV)
+        else:
+            env[host_context.CONTEXT_ENV] = source
+        original = host_context.load_host_context(role="state", env=env)
+        if (not isinstance(original, host_context.HostContext) or original.state_root != binding.state_root
+                or original.host_id != binding.host_id or original.config_dir != binding.config_dir):
+            raise Refused("review_test_environment_unavailable: placement binding mismatch")
+        binding = original
     if isinstance(binding, host_context.HostContext):
         key = next((name for name, path in binding.repos.items() if path == repository), None)
     else:
@@ -2233,7 +2248,10 @@ def _review_venv(repository: Path, worktree: Path, scratch: Path) -> Path:
         row = fleet_repo_for_checkout(repository)
         key = row.key if row is not None else None
     if key == "machinery":
-        return _machinery_test_venv(repository, worktree, scratch)
+        try:
+            return _machinery_test_venv(repository, worktree, scratch)
+        except subprocess.SubprocessError:
+            raise Refused("review_test_environment_unavailable: locked environment setup failed") from None
 
     local = repository / ".venv"
     if os.path.lexists(local) and _git(repository, "ls-files", "-z", "--", ".venv"):
@@ -2243,7 +2261,10 @@ def _review_venv(repository: Path, worktree: Path, scratch: Path) -> Path:
     else:
         product = (next((p for p in binding.products.values() if p.repo == key), None)
                    if isinstance(binding, host_context.HostContext) else None)
-        if key and product is None:
+        # A Node-only checkout keeps the launcher for helpers and its existing site toolchain.
+        manifests = {"pyproject.toml", "uv.lock", "setup.py", "setup.cfg", "Pipfile"}
+        if key and product is None and any(path.name in manifests or path.match("requirements*.txt")
+                                           for tree in (repository, worktree) for path in tree.iterdir()):
             raise Refused("review_test_environment_unavailable: primary .venv required")
         root = product.python.parent.parent.resolve(strict=True) if product else _venv()
         if os.path.lexists(local) and (not local.is_symlink() or local.resolve(strict=True) != root):
@@ -2268,7 +2289,7 @@ def _review_reads(root: Path, *, aliases: dict[Path, Path] | None = None) -> lis
             continue
         # A second managed Python needs its own standard library, too.
         prefix = directory.parent
-        if (directory.name != "bin" or prefix.parent != Path.home() / ".local/share/uv/python"
+        if (directory.name != "bin" or prefix.parent != Path.home().resolve() / ".local/share/uv/python"
                 or not (prefix / "lib").is_dir() or (prefix / "lib").is_symlink()):
             raise ValueError("the review interpreter leaves the trusted Python installations")
         reads.append(prefix / "lib")
@@ -2986,6 +3007,10 @@ class _Boundary:
         if not found:
             raise Refused("the agy executable was not found")
         agy = Path(found).resolve(strict=True)
+        start = _input_state(self.worktree)
+        self.receipt["input"] = {"start": start}
+        if not start["clean"]:
+            raise Refused("the worktree differs from its head before launch")
         git_dir = Path(_git(self.worktree, "rev-parse", "--absolute-git-dir").strip()).resolve(strict=True)
         common = Path(_git(self.worktree, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()).resolve(
             strict=True)
@@ -2995,14 +3020,10 @@ class _Boundary:
         self.common, self.repository = common, repository
         self.base.mkdir(mode=0o700)  # exclusive: an existing scratch is never reused or removed
         self.created = True
-        self.review_venv = _review_venv(repository, self.worktree, self.base)
-        start = _input_state(self.worktree, self.review_venv)
-        self.receipt["input"] = {"start": start}
-        if not start["clean"]:
-            raise Refused("the worktree differs from its head before launch")
         try:
-            created = _link_interpreter(self.worktree, self.review_venv)
-        except (OSError, ValueError) as exc:
+            review_venv = _review_venv(repository, self.worktree, self.base)
+            created = _link_interpreter(self.worktree, review_venv)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise Refused("the project interpreter cannot be exposed in the worktree") from exc
         self.created_interpreter = created
         from lu_machinery.dispatcher import site_deps
@@ -3117,7 +3138,7 @@ class _Boundary:
             raise Refused("the worktree has no tracked regular file to probe")
         probes = self._probes(tracked, git_dir, overlays, databases, repository, tmp / f"canary-{nonce}", nonce)
         probes += [{"op": "stat", "path": str(self.worktree / ".venv/bin/python"), "expect": "OK"},
-                   {"op": "create", "path": str(self.review_venv / f".agy-canary-{nonce}"), "expect": "EROFS"}]
+                   {"op": "create", "path": str(review_venv / f".agy-canary-{nonce}"), "expect": "EROFS"}]
         probes += [{"op": "stat", "path": str(path), "expect": "OK"} for path in own]
         probes.append({"op": "stat", "path": str(tasks / f"{self.args.task_id}.json"), "expect": "ENOENT"})
         probes.append({"op": "create", "path": str(tasks / f"canary-{nonce}"), "expect": "EROFS"})
@@ -3169,7 +3190,7 @@ class _Boundary:
         ]
         sandbox = prepare_host_sandbox(
             engine="agy", snapshot_root=self.worktree, write_root=runtime, reject_root=repository,
-            runtime_reads=[*runtime_files(agy), *_review_reads(self.review_venv, aliases=interpreter_aliases),
+            runtime_reads=[*runtime_files(agy), *_review_reads(review_venv, aliases=interpreter_aliases),
                            *hook_reads, *node_reads, *reads,
                            *(target for _, target in databases), *sidecars, shared, boundary],
             network_allowed=False,
@@ -3388,7 +3409,7 @@ class _Boundary:
             with contextlib.suppress(OSError):
                 (self.worktree / ".venv").unlink()
         if "start" in self.receipt.get("input", {}):
-            self.receipt["input"]["end"] = _input_state(self.worktree, self.review_venv)
+            self.receipt["input"]["end"] = _input_state(self.worktree)
         exported = False
         if self.created:
             try:

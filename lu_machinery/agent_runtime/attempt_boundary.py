@@ -1556,7 +1556,7 @@ class AttemptBoundary:
                         shell_mounts.extend(["--dir", str(git_dir / "objects"), "--dir", str(git_dir / "refs")])
                 if _link_interpreter(self.workspace, self.review_venv):
                     self.created_interpreter = True
-            except (OSError, RuntimeError, ValueError):
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 raise ReviewIsolationError("full_review_interpreter_unavailable") from None
         self.sandbox = prepare_host_sandbox(
             engine=self.agent,
