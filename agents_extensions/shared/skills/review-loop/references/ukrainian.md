@@ -76,6 +76,27 @@ match inside `0.8`. The recorder parses neither signs nor exponents and applies 
 rules. Any other change inside the excerpt, such as a different word, tag, number or mark, or a space
 added or removed away from a line break, fails.
 
+Prose outside `sources` is checked by sentence. A sentence ends at `.`, `!` or `?` and the space or
+line break after it, or at a line break, but never inside a source citation or a word-gloss pairing.
+In a clause that names a source term, every sentence that names one or contains a Ukrainian word is a
+claim. Its other sentences, such as notes on code, CI or counts, are not.
+
+A claim sentence that is not a literal excerpt may instead report results in these forms only, joined
+by `, and`, with nothing before the first tool name except a list marker:
+
+- `verify_words found <word>, <word> and <word>`: some call found each word, and no call that
+  checked it failed to find it.
+- `check_russian_shadow returned no Russian match for <words>`, or `for any of them` to mean the words
+  named earlier in the sentence: each word has a call, and every call for it returned
+  `matches_russian: false`.
+- `check_text returned no problems` or `check_text returned no problems or suspicions`, optionally
+  followed by `for` and up to eight English words. Every `check_text` call in the review must have
+  returned an empty `problems` list (and `suspicions` list). The words after `for` do not select calls:
+  if any call returned a problem, quote the clean call's output instead.
+
+Words are compared without stress marks, case or apostrophe differences, against each call's own
+JSON result. Any other wording needs a literal excerpt, and `sources` excerpts are always literal.
+
 For a bound attempt, include an `evidence` array on the row. Every item `evidence` entry must
 have a receipt id (`receipt_id`) and a non-empty `quote`. The `quote` inside an item `evidence`
 entry quotes captured Sources output from that receipt. For an unbound review, omit
@@ -102,8 +123,9 @@ Use `none` for that string when the reply makes no source claim. Keep source exc
 that names a source term from the trigger list above (source acronyms outside lowercase CLI flag
 arguments, named authorities, Sources tool names, structured POS tags, `rule <N>`, `§ <N>`, page
 citations, `soft-group`/`hard-group`, `source:`/`citation:`/`reference:` markers, Cyrillic
-dictionary/rule/tag terms, or a Ukrainian word paired with a gloss) must also occur literally in
-captured output, compared as for item-packet excerpts above.
+dictionary/rule/tag terms, or a Ukrainian word paired with a gloss) is checked by sentence as for
+item-packet findings above: each claim sentence occurs literally in captured output or uses one of
+the result forms.
 A bound attempt can cite the captured receipt in an `evidence` array. Each entry contains
 `receipt_id` and a literal `quote` from that receipt's output.
 The verdict line and this object are the entire reply.

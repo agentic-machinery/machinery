@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
@@ -1460,7 +1461,7 @@ _WORD_CHAR_RE = re.compile(r"\w")
 
 
 def _scrub_cli_flag_authorities(text: str) -> str:
-    """Replace ``--flag vesum`` / ``--flag=vesum`` CLI arguments with a space in linear time."""
+    """Blank ``--flag vesum`` / ``--flag=vesum`` CLI arguments in linear time, keeping every offset."""
     length = len(text)
     parts: list[str] = []
     last_end = 0
@@ -1484,7 +1485,7 @@ def _scrub_cli_flag_authorities(text: str) -> str:
                 name_end == length or not _WORD_CHAR_RE.match(text[name_end])
             ):
                 parts.append(text[last_end:start])
-                parts.append(" ")
+                parts.append(" " * (name_end - start))
                 last_end = name_end
                 break
     if last_end == 0:
@@ -1493,22 +1494,33 @@ def _scrub_cli_flag_authorities(text: str) -> str:
     return "".join(parts)
 
 
-def _has_ukrainian_gloss(text: str) -> bool:
-    """Whether ``text`` pairs a Cyrillic word with a gloss within a bounded local window."""
+def _ukrainian_gloss_spans(text: str) -> Iterator[tuple[int, int]]:
+    """Spans pairing a Cyrillic word with a gloss within a bounded local window."""
     length = len(text)
     for match in _UKR_TOKEN_RE.finditer(text):
         start, end = match.span()
-        if _GLOSS_BEFORE_RE.search(text[max(0, start - _GLOSS_LEFT_WINDOW) : start]):
-            return True
-        if _GLOSS_AFTER_RE.search(text[end : min(length, end + _GLOSS_RIGHT_WINDOW)]):
-            return True
-    return False
+        window = max(0, start - _GLOSS_LEFT_WINDOW)
+        if before := _GLOSS_BEFORE_RE.search(text[window:start]):
+            yield window + before.start(), end
+        if after := _GLOSS_AFTER_RE.search(text[end : min(length, end + _GLOSS_RIGHT_WINDOW)]):
+            yield start, end + after.end()
+
+
+def _has_ukrainian_gloss(text: str) -> bool:
+    """Whether ``text`` pairs a Cyrillic word with a gloss within a bounded local window."""
+    return next(_ukrainian_gloss_spans(text), None) is not None
 
 
 def _has_cited_fact(text: str) -> bool:
     """Whether ``text`` names a source authority/tool/citation or pairs a Ukrainian word with a gloss."""
     scrubbed = _scrub_cli_flag_authorities(text)
     return bool(_cited_fact().search(scrubbed)) or _has_ukrainian_gloss(text)
+
+
+def _cited_fact_spans(text: str) -> list[tuple[int, int]]:
+    """Every source citation and word-gloss pairing in ``text``, by offset, in start order."""
+    scrubbed = _scrub_cli_flag_authorities(text)
+    return sorted([match.span() for match in _cited_fact().finditer(scrubbed)] + list(_ukrainian_gloss_spans(text)))
 
 
 @lru_cache(maxsize=1)
@@ -1531,13 +1543,51 @@ def _cited_fact_for(readers: tuple[str, ...], writers: tuple[str, ...]) -> re.Pa
     )
 
 
+# A sentence or line end in prose: terminal punctuation with any closing quotes or brackets and the
+# whitespace after it, or a line break with the whitespace around it.
+_SENTENCE_END = re.compile(r"[.!?][\"'»”’)\]]*[ \t\r\n]+|[ \t]*(?:\r\n|\r|\n)[ \t\r\n]*")
+
+
+def _prose_sentences(text: str) -> Iterator[str]:
+    """Split prose at sentence and line ends, never inside a citation or word-gloss pairing (#3003).
+
+    A semicolon already splits a clause; this keeps a cited sentence from carrying a neighbouring code, CI
+    or count sentence with it, while ``p. 12`` or a gloss written across a line break stays in one part.
+    """
+    spans = _cited_fact_spans(text)
+    covered = 0  # The furthest span end among spans starting before the current split.
+    index = 0
+    start = 0
+    for match in _SENTENCE_END.finditer(text):
+        while index < len(spans) and spans[index][0] < match.end():
+            covered = max(covered, spans[index][1])
+            index += 1
+        if covered > match.start():
+            continue
+        yield text[start:match.end()]
+        start = match.end()
+    yield text[start:]
+
+
 def _cited_fact_clauses(text: str, *, sources: bool) -> list[str]:
-    """Uncited pedagogy is free prose; cited facts must be extractive, never inferred."""
-    return [
-        clause.strip() for clause in text.split(";")
-        if clause.strip().casefold() not in {"", "none", "n/a", "no sources"}
-        and (sources or _has_cited_fact(clause))
-    ]
+    """Uncited pedagogy is free prose; cited facts must be extractive, never inferred.
+
+    A ``sources`` value is a list of semicolon-separated excerpts. Other prose is also split into sentences,
+    so a code, CI or count sentence beside a cited one is free prose like any uncited clause (#3003). In a
+    clause that cites a source, every sentence with a Ukrainian word stays a claim.
+    """
+    if sources:
+        parts = text.split(";")
+    else:
+        parts = []
+        for clause in text.split(";"):
+            if not _has_cited_fact(clause):
+                continue
+            parts.extend(
+                sentence for sentence in _prose_sentences(clause)
+                if _has_cited_fact(sentence) or _UKR_TOKEN_RE.search(sentence)
+            )
+    return [part.strip() for part in parts if part.strip().casefold() not in {"", "none", "n/a", "no sources"}]
 
 
 # A raw line break with the spaces and tabs around it (a wrapped line, JSON indentation) counts as one space.
@@ -1575,6 +1625,157 @@ class _ClaimMatcher:
             if re.search(pattern, haystack) is not None:
                 return True
         return False
+
+
+# A prose sentence that reports a Sources result in its own words (#3003). It is supported only when the
+# whole sentence parses as one or more of these tool segments and each segment's outcome holds in the
+# successful calls of that tool, read from each call's own JSON result. Anything else needs an excerpt.
+_RESULT_WORD = r"(?:[\u0400-\u04ff][\u0300\u0301]*)+(?:['’ʼ\-\u2010\u2011](?:[\u0400-\u04ff][\u0300\u0301]*)+)*"
+_RESULT_WORDS = rf"{_RESULT_WORD}(?:(?:,[ \t]+|,?[ \t]+and[ \t]+){_RESULT_WORD})*"
+_RESULT_TOOL = re.compile(r"\b(?:verify|query|search|inspect|check|translate|vet|get)_\w+")
+_RESULT_THEM = r"(?:any|all|each)[ \t]+of[ \t]+them"
+# A scope names what the tool was run on. It is plain English, and no word in it may turn the outcome.
+_RESULT_SCOPE = r"[A-Za-z][A-Za-z-]*(?:[ \t]+[A-Za-z][A-Za-z-]*){0,7}"
+_RESULT_SCOPE_EXCEPTIONS = frozenset({
+    "apart", "besides", "but", "except", "excluding", "no", "none", "not", "only", "other", "save", "unless",
+    "without",
+})
+_RESULT_GRAMMAR = {
+    "verify_words": re.compile(rf"verify_words[ \t]+found[ \t]+(?P<words>{_RESULT_WORDS})"),
+    "check_russian_shadow": re.compile(
+        rf"check_russian_shadow[ \t]+returned[ \t]+no[ \t]+(?:Russian[ \t]+)?match(?:es)?[ \t]+for[ \t]+"
+        rf"(?:(?P<words>{_RESULT_WORDS})|(?P<them>{_RESULT_THEM}))"
+    ),
+    "check_text": re.compile(
+        rf"check_text[ \t]+returned[ \t]+no[ \t]+problems(?P<suspicions>[ \t]+or[ \t]+suspicions)?"
+        rf"(?:[ \t]+for[ \t]+(?P<scope>{_RESULT_SCOPE}))?"
+    ),
+}
+_RESULT_SEGMENT_END = re.compile(r"(?:,[ \t]+and|,)[ \t]*\Z")
+
+
+def _result_word_key(word: str) -> str:
+    """One spelling of a Ukrainian word for lookup: no stress marks, NFC, one apostrophe, casefolded.
+
+    Stress marks are removed after decomposition: under NFC a stressed ``г`` or ``к`` composes into
+    another letter (U+0453, U+045C) that no longer carries a mark to remove.
+    """
+    folded = unicodedata.normalize("NFD", word).replace("\u0301", "").replace("\u0300", "")
+    return unicodedata.normalize("NFC", folded).replace("’", "'").replace("ʼ", "'").casefold()
+
+
+def _result_views(event: Mapping[str, Any], key: str) -> list[Mapping[str, Any]]:
+    """The JSON objects of this one call that carry ``key``, at the top level or in its ``result``.
+
+    A relay event keeps the call's top-level JSON text blocks and ``structuredContent`` apart from the
+    flattened excerpts; a single text result is read as JSON once. A JSON string nested inside a result is
+    never read as another result.
+    """
+    views = event.get("structured")
+    if views is None:
+        text = event.get("result")
+        views = ()
+        if isinstance(text, str) and text.lstrip(" \t\r\n").startswith("{"):
+            try:
+                views = (json_depth.loads(text, max_depth=_JSON_MAX_DEPTH),)
+            except (ValueError, RecursionError):
+                views = ()
+    found = []
+    for view in views if isinstance(views, (list, tuple)) else ():
+        if not isinstance(view, Mapping):
+            continue
+        nested = view.get("result")
+        holder = view if key in view else nested if isinstance(nested, Mapping) and key in nested else None
+        if holder is not None:
+            found.append(holder)
+    return found
+
+
+def _result_segment_holds(
+    tool: str, match: re.Match[str], cited: list[str], calls: Sequence[Mapping[str, Any]],
+) -> bool:
+    groups = match.groupdict()
+    keys = [_result_word_key(word) for word in re.findall(_RESULT_WORD, groups.get("words") or "")]
+    if tool == "verify_words":
+        for key in keys:
+            outcomes = []
+            for call in calls:
+                words = call["arguments"].get("words")
+                asked = isinstance(words, list) and any(
+                    isinstance(word, str) and _result_word_key(word) == key for word in words
+                )
+                for view in _result_views(call, "matches"):
+                    matches = view["matches"]
+                    if not isinstance(matches, Mapping):
+                        return False
+                    analyses = [value for name, value in matches.items() if _result_word_key(str(name)) == key]
+                    if analyses or asked:
+                        outcomes.append(any(isinstance(value, list) and value for value in analyses))
+            # Found by at least one call, and no call that checked it failed to find it.
+            if not outcomes or not all(outcomes):
+                return False
+        cited.extend(keys)
+        return bool(keys)
+    if tool == "check_russian_shadow":
+        if groups.get("them"):
+            keys = list(cited)
+        if not keys:
+            return False
+        for key in keys:
+            verdicts = [
+                view["matches_russian"]
+                for call in calls
+                if isinstance(call["arguments"].get("word"), str) and _result_word_key(call["arguments"]["word"]) == key
+                for view in _result_views(call, "matches_russian")
+            ]
+            if not verdicts or any(verdict is not False for verdict in verdicts):
+                return False
+        cited.extend(key for key in keys if key not in cited)
+        return True
+    if tool == "check_text":
+        scope = groups.get("scope")
+        if scope and _RESULT_SCOPE_EXCEPTIONS & {word.casefold() for word in scope.split()}:
+            return False
+        fields = ("problems", "suspicions") if groups.get("suspicions") else ("problems",)
+        checked = 0
+        for call in calls:
+            for field in fields:
+                views = _result_views(call, field)
+                if not views or any(view[field] != [] for view in views):
+                    return False
+            checked += 1
+        return checked > 0
+    return False
+
+
+def _tool_result_claim_supported(claim: str, events: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether a sentence reporting Sources results in its own words holds in the captured results (#3003).
+
+    The sentence must consist only of known tool segments, optionally after a list marker. Each segment is
+    checked against the successful captured calls of the tool it names.
+    """
+    text = re.sub(r"\A[ \t]*(?:[-*•][ \t]+)?", "", claim).rstrip()
+    text = re.sub(r"[.!]\Z", "", text)
+    starts = [match.start() for match in _RESULT_TOOL.finditer(text)]
+    if not starts or starts[0] != 0:
+        return False
+    cited: list[str] = []
+    for start, end in zip(starts, [*starts[1:], len(text)], strict=True):
+        segment = _RESULT_SEGMENT_END.sub("", text[start:end].rstrip()) if end < len(text) else text[start:end]
+        tool = _RESULT_TOOL.match(segment)
+        grammar = _RESULT_GRAMMAR.get(tool.group(0)) if tool else None
+        match = grammar.fullmatch(segment) if grammar else None
+        if match is None:
+            return False
+        calls = [
+            event for event in events
+            if event.get("tool") == tool.group(0)
+            and isinstance(event.get("arguments"), Mapping)
+            and event.get("status", "ok") == "ok"
+        ]
+        if not _result_segment_holds(tool.group(0), match, cited, calls):
+            return False
+    return True
 
 
 def _captured_output(value: Any) -> str | None:
@@ -1620,6 +1821,18 @@ def _json_text_block_values(text: str) -> Iterator[str]:
             yield value
 
 
+def _json_text_block_object(text: str) -> Iterator[dict[str, Any]]:
+    """A JSON text block that is one object, decoded once."""
+    if not text.lstrip(" \t\n\r").startswith("{"):
+        return
+    try:
+        decoded = json_depth.loads(text, max_depth=_JSON_MAX_DEPTH)
+    except (ValueError, RecursionError):
+        return
+    if isinstance(decoded, dict):
+        yield decoded
+
+
 def _captured_relay_sources_events(trace: str) -> tuple[dict[str, Any], ...]:
     """Decode a hash-verified trace produced outside the reviewer boundary."""
     from lu_machinery.agent_runtime.tool_calls import tool_output_failed
@@ -1642,6 +1855,8 @@ def _captured_relay_sources_events(trace: str) -> tuple[dict[str, Any], ...]:
             raise ContractError("invalid retained Sources response")
         result = event["result"]
         texts: tuple[str, ...] = ()
+        # The call's own JSON objects, for tool-result claims; nested strings are never decoded as results.
+        views: list[dict[str, Any]] = []
         if not tool_output_failed(result):
             candidates: list[str] = []
             for block in result["content"]:
@@ -1652,13 +1867,16 @@ def _captured_relay_sources_events(trace: str) -> tuple[dict[str, Any], ...]:
                     text = block["text"]
                     candidates.append(text)
                     candidates.extend(_json_text_block_values(text))
+                    views.extend(_json_text_block_object(text))
             structured = result.get("structuredContent")
             if isinstance(structured, dict):
                 candidates.append(json.dumps(structured, ensure_ascii=False, separators=(",", ":")))
                 candidates.extend(text for text in _structured_source_texts(structured) if text.strip())
+                views.append(structured)
             texts = tuple(dict.fromkeys(candidates))
         captured.append({
             "receipt_id": f"relay-{index}", "tool": event["tool"], "arguments": event["arguments"], "result": texts,
+            "structured": tuple(views),
         })
     return tuple(captured)
 
@@ -1924,6 +2142,9 @@ def validate_item_claims(
                     and any(claim_matches(claim, text) for text in result_texts(event))
                     for event in candidates
                 ):
+                    continue
+                # Prose may report a tool's result in its own words; a ``sources`` excerpt stays literal.
+                if path[-1] != "sources" and _tool_result_claim_supported(claim, candidates):
                     continue
                 unsupported = True
                 claims_unsupported += 1

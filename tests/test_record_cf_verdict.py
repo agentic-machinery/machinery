@@ -3688,6 +3688,23 @@ def test_one_ukrainian_seat_leaves_the_status_pending_and_the_merge_refused(monk
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
 @pytest.mark.usefixtures("agent_runtime_roots")
+def test_code_approval_of_google_authored_learner_content_counts_one_missing_seat_not_two(monkeypatch, tmp_path):
+    # Defect class: the pending description miscounts missing Ukrainian approvals when no Ukrainian marker
+    # exists yet, reading the authors as unattested although the head's code marker attests them (#3003).
+    tasks, comments, _ = setup_record(monkeypatch, tmp_path, families={"google"})
+    monkeypatch.setattr(recorder, "_learner_content", lambda *_args, **_kwargs: True)
+    statuses = []
+    monkeypatch.setattr(recorder, "post_commit_status", lambda **kwargs: statuses.append(kwargs))
+    write_task(tasks, agent="claude", model="claude-opus-5-5", review_profile="infra", review_risk="critical",
+               reply=attested_approval())
+    recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert statuses[-1]["state"] == "pending"
+    assert statuses[-1]["description"].endswith("; awaiting 1 independent Ukrainian approval(s)")
+    assert sweep.lookup_verdict(comments, SHA, "fleet", learner_content=True).state == sweep.NEEDS_SEAT
+
+
+@pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
+@pytest.mark.usefixtures("agent_runtime_roots")
 def test_two_eligible_ukrainian_seats_at_the_same_head_pass(monkeypatch, tmp_path):
     # An author outside OpenAI and Google is approved once Gemini and Sol have both approved.
     tasks, comments, _ = setup_record(monkeypatch, tmp_path, families={"anthropic"})
@@ -4499,7 +4516,8 @@ def test_unbound_ukrainian_source_claims_refused_before_publication(
     elif reply_format == "plain-mapping":
         reply = "VERDICT: APPROVE\n" + claim + ": Uncited wording.\n"
         audit_id, audit_field = "review-prose", "finding"
-        audit_claim = "VERDICT: APPROVE\n" + claim + ": Uncited wording."
+        # The verdict line is its own sentence, so the audit names only the cited line (#3003).
+        audit_claim = claim + ": Uncited wording."
     elif reply_format == "nested-control":
         payload = {"notes": {"category": claim, "outcome": claim, "id": claim,
                              "location": {"path": claim}, "receipt_id": claim}}
@@ -4524,7 +4542,7 @@ def test_unbound_ukrainian_source_claims_refused_before_publication(
         reply = f"VERDICT: APPROVE\n```{tag}\n{body}\n```\n"
         if reply_format == "fenced-list":
             audit_id, audit_field = "review-prose", "finding"
-            audit_claim = "VERDICT: APPROVE\n\n\n" + body
+            audit_claim = body
         else:
             audit_id, audit_field = None, field
     elif reply_format in {"nested", "top-notes"}:
@@ -5692,3 +5710,183 @@ def test_record_verdict_emits_effort_resolves_prior_findings_and_reads_back(monk
     legacy = recorder.read_verdict("rev-legacy", pr_number=42, task_root=tasks)
     assert legacy["effort"] == "high" and legacy["effort_source"] == "task_record"
     assert legacy["findings_structured"] is False and legacy["findings"] == []
+
+
+# Machinery #3003: rev5e (learn-ukrainian PR 14081 at a2f2e3df) restated its own Sources results in prose.
+REV5E_EXPLANATION = (
+    "verify_words found вода, книга, школа, мова and пісня, and check_russian_shadow returned no Russian match "
+    "for any of them. Contrary to the brief, the diff does add Ukrainian interface text; check_text returned no "
+    "problems or suspicions for those added interface sentences."
+)
+REV5E_WORDS = ("вода", "книга", "школа", "мова", "пісня")
+
+
+def _rev5e_reply(explanation=REV5E_EXPLANATION):
+    return json.dumps({
+        "schema_version": "code-review-findings.v1",
+        "overall": {"correctness": "correct", "explanation": explanation, "confidence": 0.9, "review_complete": True},
+        "findings": [],
+    }, ensure_ascii=False)
+
+
+# Shapes and values from the rev5e relay capture (14 calls, capture sha256 89138c7e), with long texts cut.
+REV5E_INTERFACE_TEXT = "Фольклор та усна традиція — курс у підготовці. Курс готується до публікації."
+REV5E_BIOGRAPHY_TEXT = "Біографія: Андрій Малишко — поетична пам’ять і пісенна стійкість."
+REV5E_BIOGRAPHY_PROBLEMS = [
+    {"form": "Строката", "check": "vesum", "detail": {"status": "no_vesum_row"}, "locations": [[None, 361, 369]]},
+    {"form": "Бадзьо", "check": "vesum", "detail": {"status": "no_vesum_row"}, "locations": [[None, 606, 612]]},
+]
+REV5E_BIOGRAPHY_SUSPICIONS = [{"form": "право", "check": "ua_gec", "detail": {
+    "status": "suspicion", "error_type": "F/Calque", "doc_ids": ["1046", "1370"]}, "locations": [[None, 378, 383]]}]
+
+
+def _relay_line(tool, arguments, text, structured=None, *, ensure_ascii=False):
+    """One retained relay event: the call's text block and, when the server sends one, structuredContent."""
+    result = {"content": [{"type": "text", "text": text}], "isError": False}
+    if structured is not None:
+        result["structuredContent"] = structured
+    return json.dumps({"tool": tool, "arguments": arguments, "result": result}, ensure_ascii=ensure_ascii) + "\n"
+
+
+def _verify_words_result(words, found):
+    """verify_words: a prose text block, and structured analyses per found word (others absent)."""
+    matches = {word: [{"lemma": word, "pos": "noun", "tags": "noun:inanim:f:v_naz"}] for word in found}
+    prose = f"Found: {len(matches)}/{len(words)}\n\n" + "\n".join(
+        f"- **{word}** — {'FOUND' if word in matches else 'NOT FOUND'}" for word in words
+    )
+    return prose, {
+        "tool": "verify_words", "success": True, "summary_prose": prose,
+        "result": {"words": list(words), "pos_filter": None, "found": len(matches), "total": len(words),
+                   "matches": matches},
+    }
+
+
+def _rev5e_trace(*, found=REV5E_WORDS, shadow=None, check_text=((REV5E_INTERFACE_TEXT, [], []),),
+                 ensure_ascii=False, json_ascii=False):
+    """The rev5e capture's kinds of calls: verify_words, then per word CEFR and check_russian_shadow, then check_text."""
+    shadow = {word: False for word in REV5E_WORDS} if shadow is None else shadow
+    line = lambda *args: _relay_line(*args, ensure_ascii=ensure_ascii)  # noqa: E731
+    lines = [line("verify_words", {"words": list(REV5E_WORDS)}, *_verify_words_result(REV5E_WORDS, found))]
+    for word in REV5E_WORDS:
+        cefr = {"schema": "sources.tool-result.v1", "status": "ok", "query": {"query": word}, "hits": [{"level": "A1"}]}
+        lines.append(line("query_cefr_level", {"query": word}, json.dumps(cefr, ensure_ascii=False), cefr))
+    for word, matches_russian in shadow.items():
+        lines.append(line("check_russian_shadow", {"word": word}, json.dumps({
+            "matches_russian": matches_russian, "russian_lemma": None, "ukrainian_alternative": None,
+            "confidence": 0.9 if matches_russian else 0.0,
+        }, indent=2, ensure_ascii=json_ascii)))
+    for text, problems, suspicions in check_text:
+        lines.append(line("check_text", {"text": text}, json.dumps({
+            "summary": {"problems_per_check": {"vesum": len(problems)}, "suspicions_count": len(suspicions),
+                        "truncated": False},
+            "problems": problems, "suspicions": suspicions,
+        }, ensure_ascii=json_ascii)))
+    return "".join(lines)
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+def test_rev5e_prose_restating_its_own_sources_results_is_matched_against_its_relay_capture():
+    """Defect class (#3003): a reviewer's correct prose report of its own captured Sources results
+    (words found, no Russian match, no check_text problems) is refused as claim_not_in_captured_output,
+    so a tool-backed Ukrainian review cannot be recorded.
+    """
+    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
+
+    # rev5e as captured: its second check_text call returned two problems and a suspicion, and the reply's
+    # "for those added interface sentences" cannot say which call it means, so that sentence stays refused.
+    capture = _rev5e_trace(check_text=(
+        (REV5E_INTERFACE_TEXT, [], []), (REV5E_BIOGRAPHY_TEXT, REV5E_BIOGRAPHY_PROBLEMS, REV5E_BIOGRAPHY_SUSPICIONS),
+    ))
+    events = captured_sources_events(capture, trusted_relay=True)
+    assert len(events) == 13  # The capture's 14 calls less its second verify_words call, on other words.
+    _, result = validate_ukrainian_reply_claims(_rev5e_reply(), tool_events=events)
+    assert (result.claims_total, result.claims_unsupported) == (2, 1)
+    assert result.dropped_claims[0]["claim"] == {
+        "overall.explanation": "check_text returned no problems or suspicions for those added interface sentences.",
+    }
+    # With only the clean check_text call, every claim holds, however the capture escapes its JSON.
+    for options in ({}, {"ensure_ascii": True}, {"json_ascii": True}, {"ensure_ascii": True, "json_ascii": True}):
+        events = captured_sources_events(_rev5e_trace(**options), trusted_relay=True)
+        _, result = validate_ukrainian_reply_claims(_rev5e_reply(), tool_events=events)
+        assert (result.claims_total, result.claims_unsupported) == (2, 0), (options, result.dropped_claims)
+    # Stress marks and Cyrillic case in the reply name the same captured words.
+    stressed = REV5E_EXPLANATION.replace("вода", "Вода\u0301").replace("пісня", "пі\u0301сня")
+    _, result = validate_ukrainian_reply_claims(_rev5e_reply(stressed), tool_events=events)
+    assert result.claims_unsupported == 0, result.dropped_claims
+    # The reviewer contract states exactly these result forms.
+    reference = " ".join((Path(__file__).resolve().parents[1] / "agents_extensions/shared/skills/review-loop/"
+                          "references/ukrainian.md").read_text(encoding="utf-8").split())
+    for form in ("`verify_words found <word>, <word> and <word>`",
+                 "`check_russian_shadow returned no Russian match for <words>`, or `for any of them`",
+                 "`check_text returned no problems or suspicions`", "`sources` excerpts are always literal"):
+        assert form in reference
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+@pytest.mark.parametrize("trace_options,explanation", [
+    ({"found": REV5E_WORDS[:-1]}, REV5E_EXPLANATION),
+    ({"shadow": {**{word: False for word in REV5E_WORDS}, "пісня": True}}, REV5E_EXPLANATION),
+    ({"shadow": {word: False for word in REV5E_WORDS[:-1]}}, REV5E_EXPLANATION),
+    ({"check_text": ((REV5E_INTERFACE_TEXT, REV5E_BIOGRAPHY_PROBLEMS, []),)}, REV5E_EXPLANATION),
+    ({"check_text": ((REV5E_INTERFACE_TEXT, [], REV5E_BIOGRAPHY_SUSPICIONS),)}, REV5E_EXPLANATION),
+    ({"check_text": ((REV5E_INTERFACE_TEXT, ['{"problems": [], "suspicions": []}'], []),)}, REV5E_EXPLANATION),
+    ({"check_text": ()}, REV5E_EXPLANATION),
+    ({}, REV5E_EXPLANATION.replace("пісня", "пісня and хліб")),
+    ({}, "It is not true that " + REV5E_EXPLANATION),
+    ({}, REV5E_EXPLANATION.replace("interface sentences", "interface sentences except the title")),
+    ({}, REV5E_EXPLANATION.replace("for any of them", "for any of them on the second try")),
+    ({}, "verify_words found вода. It also found хліб."),
+    ({}, "verify_words found вода, and VESUM lists it as a verb."),
+    ({}, "query_cefr_level returned A1 for вода."),
+], ids=["word-not-found", "russian-match", "word-not-shadow-checked", "check-text-problem", "check-text-suspicion",
+        "nested-string-result", "no-check-text-call", "uncaptured-word", "negating-prefix", "scope-exception",
+        "trailing-qualifier", "continuation-sentence", "mixed-authority", "tool-outside-grammar"])
+def test_tool_result_prose_without_matching_captured_results_stays_refused(trace_options, explanation):
+    """Defect class (#3003 non-goal): prose about Sources results is accepted although a cited word was not
+    found or not checked, a result differs, a nested string poses as a result, or extra wording changes the
+    claim, which would let a reviewer fabricate a source-backed language claim.
+    """
+    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
+
+    events = captured_sources_events(_rev5e_trace(**trace_options), trusted_relay=True)
+    _, result = validate_ukrainian_reply_claims(_rev5e_reply(explanation), tool_events=events)
+    assert result.claims_unsupported >= 1
+    assert {claim["reason"] for claim in result.dropped_claims} == {"claim_not_in_captured_output"}
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+def test_tool_result_paraphrase_is_not_a_literal_sources_excerpt():
+    """Defect class (#3003 non-goal): a ``sources`` excerpt stops having to be literal captured output."""
+    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
+
+    events = captured_sources_events(_rev5e_trace(), trusted_relay=True)
+    reply = "VERDICT: APPROVE\n```json\n" + json.dumps(
+        {"summary": "Looks good.", "sources": "verify_words found вода"}, ensure_ascii=False,
+    ) + "\n```\n"
+    _, result = validate_ukrainian_reply_claims(reply, tool_events=events)
+    assert result.claims_unsupported == 1
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+def test_code_and_ci_sentences_beside_a_language_claim_are_not_language_claims():
+    """Defect class (#3003, rev5d): code, CI and count prose glued to a cited sentence (here by a quoted
+    ``';'``) is matched as one Ukrainian source claim, so no captured Sources output can support it.
+    """
+    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
+
+    events = captured_sources_events(_rev5e_trace(), trusted_relay=True)
+    code = (
+        "APPROVE at exact head a2f2e3df. (1) The old test fails with SyntaxError: Unexpected token ';', the same "
+        "error as in merge-group run 50418570223.\n\n(2) The 83 lines containing assert are identical at both "
+        "heads.\n\n(3) There is exactly one commit since 2f388ca92511. It touches only one test file (+15/-5).\n\n"
+    )
+    _, result = validate_ukrainian_reply_claims(_rev5e_reply(code + "verify_words found вода and книга."),
+                                                tool_events=events)
+    assert (result.claims_total, result.claims_unsupported) == (1, 0), result.dropped_claims
+    # A Ukrainian sentence in that cited text is still a claim, and an unsupported one is refused.
+    _, result = validate_ukrainian_reply_claims(
+        _rev5e_reply(code + "verify_words found вода. Слово хліб теж є в словнику."), tool_events=events,
+    )
+    assert [next(iter(claim["claim"].values())) for claim in result.dropped_claims] == [
+        "Слово хліб теж є в словнику.",
+    ]
