@@ -30,6 +30,7 @@
   .source-reading-row h3 { margin: 0 0 2px; font-size: 13px; color: var(--fg); }
   .goal-status { margin: 6px 0 10px; }
   .goal-status h4 { margin: 0 0 2px; }
+  .lesson-tracks { margin: 4px 0; padding: 0; list-style: none; display: grid; gap: 2px 16px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr)); }
   .goal-status-text { margin: 0 0 6px; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
   .landed-sub { margin: 10px 0 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
   .cell-val { min-width: 0; overflow-wrap: anywhere; }
@@ -423,13 +424,17 @@ function repoAgeSeconds(repo, fresh) {
 const EXPIRED_JOIN_PLAN = Object.freeze({...analyzePlanning(null), status: "milestones-stale"});
 
 // The server's clock at this moment: the snapshot's own observation time plus its age on this page.
-// The server's clock now: the response's Date plus the time since it arrived. Null when either is unknown.
+// HTTP Date has whole seconds and the server renews it on a timer, so it can lag the real time by this much.
+const SERVER_DATE_LAG_MS = 5000;
+
+// The latest the server's clock can be now: the response's Date and its lag, plus the time since the request
+// started, so a slow response never keeps a number past its deadline. Null when either is unknown.
 function serverClock(reading, now) {
   const sent = Date.parse(reading?.dateHeader);
-  if (!Number.isFinite(sent) || typeof reading.receivedAt !== "number") return null;
-  reading._sinceReceipt ??= {ageHeader: "0", receivedAt: reading.receivedAt, receivedMono: reading.receivedMono};
-  const elapsedS = panelAgeSeconds(reading._sinceReceipt, now);
-  return elapsedS === null ? null : sent + elapsedS * 1000;
+  if (!Number.isFinite(sent) || typeof reading.requestedAt !== "number") return null;
+  reading._sinceRequest ??= {ageHeader: "0", receivedAt: reading.requestedAt, receivedMono: reading.requestedMono};
+  const elapsedS = panelAgeSeconds(reading._sinceRequest, now);
+  return elapsedS === null ? null : sent + SERVER_DATE_LAG_MS + elapsedS * 1000;
 }
 
 function goalStatusFor(data, projectKey) {
@@ -463,6 +468,10 @@ const GOAL_STATUS_REASONS = {
   utc_day_changed: "a new UTC day started; waiting for the next read",
   worker_snapshot_not_live: "the worker list is not current",
   public_visibility_unconfirmed: "GitHub has not confirmed that this project is public",
+  lesson_report_not_read: "the lesson report has not been read yet",
+  lesson_report_unreachable: "KubeDojo's lesson report did not answer",
+  lesson_report_incomplete: "KubeDojo could not build a complete lesson report",
+  lesson_report_unreadable: "the lesson report has an unexpected form",
   reading_expired: "the last reading is too old",
   reading_age_unknown: "the age of the reading is unknown",
 };
@@ -501,9 +510,23 @@ function renderGoalStatus(status, clock) {
     + `<dt>Blocked</dt><dd>${blocked}</dd><dt>Pace</dt><dd>${pace}</dd></dl></section>`;
 }
 
+const LESSON_LOCALES = {en: "English", uk: "Ukrainian"};
+
+// The whole project's lessons, per track: the current goal may cover only some of them.
+function renderLessonAcceptance(reading, clock) {
+  const language = code => escapeHtml(LESSON_LOCALES[code] || String(code));
+  const valid = v => isNonNegInt(v?.accepted) && isNonNegInt(v?.total) && Array.isArray(v.tracks) && Array.isArray(v.parked_locales)
+    && v.tracks.every(row => typeof row?.track === "string" && isNonNegInt(row.accepted) && isNonNegInt(row.total));
+  const body = goalStatusLine(reading, clock, valid, v => `${v.accepted} of ${v.total} ${language(v.locale)} lessons accepted`
+    + `<ul class="lesson-tracks">${v.tracks.map(row => `<li>${escapeHtml(row.track)}: ${row.accepted} of ${row.total}</li>`).join("")}</ul>`
+    + (v.parked_locales.length ? `<span class="muted">Parked, not counted: ${v.parked_locales.map(language).join(", ")}</span>` : ""));
+  return `<section class="goal-status"><h4>Accepted lessons by track</h4><div>${body}</div></section>`;
+}
+
 function goalStatusTimeKey(data, fresh) {
   return (Array.isArray(data?.project_status?.projects) ? data.project_status.projects : []).map(item => [
     item?.goal, item?.done, item?.blocked, item?.pace, item?.in_progress?.open_pull_requests, item?.in_progress?.live_workers,
+    item?.lessons,
   ].map(reading => currentReading(reading, fresh.serverNow).state));
 }
 
@@ -1472,7 +1495,7 @@ function renderProjectsOverview(data, plan, now, milestoneReading = null, captur
     const cards = (rows, isSelected = false) => `<div class="project-cards">${rows.map(project => {
       const status = goalStatusFor(data, project.repo.monitor_key);
       return renderProjectCard(project, plan, data.history, histFresh, titleMap, byKey.get(project.repo.monitor_key), isSelected,
-        status ? renderGoalStatus(status, fresh.serverNow) : "");
+        status ? renderGoalStatus(status, fresh.serverNow) + (status.lessons ? renderLessonAcceptance(status.lessons, fresh.serverNow) : "") : "");
     }).join("")}</div>`;
     if (selection) {
       out.push(cards(projects.filter(project => project.repo.monitor_key === selection.key), true));

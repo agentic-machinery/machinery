@@ -1741,13 +1741,13 @@ def test_goal_status_expires_on_the_server_and_on_an_open_page(goal_fleet) -> No
 
     from lu_machinery.api import snapshot_store
 
-    goal_fleet.workers = ({_GOAL_SLUG: 0}, 50.0)
+    goal_fleet.workers = ({_GOAL_SLUG: 0}, 40.0)
     goal_fleet.collect()
     payload = goal_fleet.payload()
     now = goal_fleet.now
     (project,) = payload["project_status"]["projects"]
     workers = project["in_progress"]["live_workers"]
-    assert datetime.fromisoformat(workers["expires_at"]) == now + timedelta(seconds=10)  # A worker count is live for 60 s.
+    assert datetime.fromisoformat(workers["expires_at"]) == now + timedelta(seconds=20)  # A worker count is live for 60 s.
     assert datetime.fromisoformat(project["goal"]["expires_at"]) == now + timedelta(seconds=210)
 
     spec = snapshot_store.SNAPSHOT_SPECS_BY_KEY["milestones:monitor"]
@@ -1757,8 +1757,8 @@ def test_goal_status_expires_on_the_server_and_on_an_open_page(goal_fleet) -> No
         body, etag, stale = snapshot_store._apply_dynamic_aging(spec, record, age_s, {}, now.timestamp() + age_s)
         return json.loads(body)["project_status"]["projects"][0], etag, stale
 
-    assert served(9)[1:] == ('"e"', False)
-    aged, etag, stale = served(11)
+    assert served(19)[1:] == ('"e"', False)
+    aged, etag, stale = served(21)
     assert (aged["in_progress"]["live_workers"]["value"], aged["in_progress"]["live_workers"]["state"]) == (None, "stale")
     assert aged["done"]["value"] == {"closed": 2, "total": 4} and etag != '"e"' and stale is False
     aged, _, stale = served(211)
@@ -1768,20 +1768,23 @@ def test_goal_status_expires_on_the_server_and_on_an_open_page(goal_fleet) -> No
         f"const data = {json.dumps(payload)};\n"
         "const status = goalStatusFor(data, 'kd');\n"
         # Another repository's failed read makes the snapshot's age unknown; the server's Date still moves the clock.
-        "const reading = {state: 'unavailable', ageHeader: null, boundHeader: '210', receivedAt: 5e6,\n"
+        "const reading = {state: 'unavailable', ageHeader: null, boundHeader: '210', requestedAt: 5e6, receivedAt: 5e6,\n"
         "  dateHeader: new Date(data.project_status.generated_at).toUTCString()};\n"
         "const freshAt = ageS => milestoneFreshness(data, {...reading}, 5e6 + ageS * 1000);\n"
         "const at = ageS => renderGoalStatus(status, freshAt(ageS).serverNow);\n"
         "const text = html => html.replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ');\n"
-        "const fresh = text(at(9)), aged = text(at(11)), old = at(211);\n"
+        "const fresh = text(at(14)), aged = text(at(16)), old = at(211);\n"
         "assert.match(fresh, /Ship the routes/); assert.match(fresh, /2 of 4 issues closed/);\n"
         "assert.match(fresh, /Whole project, not only this goal/); assert.match(fresh, /Live workers: 0/);\n"
         "assert.match(fresh, /0 open goal issues blocked/); assert.match(fresh, /0 goal issues closed in 14 days: 0 in the last 7, 0 in the 7 before/);\n"
         "assert.match(aged, /2 of 4 issues closed/); assert.match(aged, /Live workers: Unknown \\(stale\\)/);\n"
         "assert.doesNotMatch(old, /class=\"ok\"/); assert.doesNotMatch(text(old), /2 of 4|0 open goal|Ship the routes/);\n"
         "assert.equal((text(old).match(/Unknown \\(stale\\)/g) || []).length, 6);\n"
-        "assert.notDeepEqual(goalStatusTimeKey(data, freshAt(9)), goalStatusTimeKey(data, freshAt(211)));\n"
+        "assert.notDeepEqual(goalStatusTimeKey(data, freshAt(14)), goalStatusTimeKey(data, freshAt(211)));\n"
         "assert.equal(milestoneFreshness(data, {...reading, dateHeader: null}, 5e6).serverNow, null);\n"
+        # A response that took 16 s to arrive is already past the 20 s deadline: transit and the Date lag count.
+        "const slow = milestoneFreshness(data, {...reading, receivedAt: 5e6 + 16e3}, 5e6 + 16e3).serverNow;\n"
+        "assert.match(text(renderGoalStatus(status, slow)), /Live workers: Unknown \\(stale\\)/);\n"
         "assert.doesNotMatch(text(renderGoalStatus(status, null)), /2 of 4/);\n"
         "console.log('ok');\n")
     assert page.strip() == "ok"
@@ -1799,3 +1802,88 @@ def test_figures_about_the_goal_expire_with_the_goal(goal_fleet) -> None:
     for name in ("goal", "done", "blocked", "pace"):
         assert project[name]["state"] == "ok"
         assert datetime.fromisoformat(project[name]["expires_at"]) == goal_fleet.now + timedelta(seconds=30)
+
+
+_LESSON_REPORT = {
+    "schema": "kubedojo.content_coverage.v1", "coverage_health": "known", "parked_locales": ["uk"],
+    "tracks": {"en": {"k8s": {"acceptance_recorded": 3, "total": 271}, "shared": {"acceptance_recorded": 0, "total": 5}},
+               "uk": {"k8s": {"acceptance_recorded": 9, "total": 9}}},
+}
+
+
+def test_lesson_report_is_read_from_the_project_service(monkeypatch) -> None:
+    """Defect class: a parked language is counted as accepted lessons, or a track is lost on the way."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from lu_machinery.api import lesson_acceptance
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200 if self.path == "/api/content/coverage" else 404)
+            self.end_headers()
+            self.wfile.write(json.dumps(_LESSON_REPORT).encode())
+
+        def log_message(self, *_args) -> None:
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        monkeypatch.setattr(lesson_acceptance, "_PORT", server.server_port)
+        reading = lesson_acceptance.collect()
+        server.shutdown()
+    assert reading["reason"] is None
+    assert reading["value"] == {
+        "locale": "en", "accepted": 3, "total": 276, "parked_locales": ["uk"],
+        "tracks": [{"track": "k8s", "accepted": 3, "total": 271}, {"track": "shared", "accepted": 0, "total": 5}]}
+    assert lesson_acceptance.collect()["reason"] == "lesson_report_unreachable"  # The service is gone now.
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"schema": "kubedojo.content_coverage.v2"}, "lesson_report_unreadable"),
+    ({"tracks": {"en": {}}}, "lesson_report_unreadable"),
+    ({"tracks": {"en": {"k8s": {"acceptance_recorded": 3}}}}, "lesson_report_unreadable"),
+    ({"tracks": {"en": {"k8s": {"acceptance_recorded": 4, "total": 3}}}}, "lesson_report_unreadable"),
+    ({"coverage_health": "unknown"}, "lesson_report_incomplete"),
+])
+def test_a_lesson_report_that_is_not_whole_gives_no_number(monkeypatch, change, reason) -> None:
+    """Defect class: a changed, empty or failed report is shown as zero or partial acceptance."""
+    from lu_machinery.api import lesson_acceptance
+
+    monkeypatch.setattr(lesson_acceptance, "_fetch", lambda: json.dumps({**_LESSON_REPORT, **change}).encode())
+    reading = lesson_acceptance.collect()
+    assert (reading["value"], reading["reason"]) == (None, reason)
+
+
+def test_lessons_show_per_track_and_expire(goal_fleet, monkeypatch) -> None:
+    """Defect class: an unread or old lesson report shows a number, or a failed read is kept until the next full interval."""
+    from datetime import timedelta
+
+    from lu_machinery.api import lesson_acceptance
+
+    def lessons() -> dict:
+        return goal_fleet.payload()["project_status"]["projects"][0]["lessons"]
+
+    goal_fleet.collect()
+    assert (lessons()["value"], lessons()["reason"]) == (None, "lesson_report_not_read")
+    bodies = [None, json.dumps(_LESSON_REPORT).encode()]
+    monkeypatch.setattr(lesson_acceptance, "_fetch", lambda: bodies.pop(0))
+    lesson_acceptance.refresh_if_due(goal_fleet.ctx)
+    assert (lessons()["value"], lessons()["reason"]) == (None, "lesson_report_unreachable")
+    lesson_acceptance.refresh_if_due(goal_fleet.ctx)  # A failed read is tried again at once.
+    lesson_acceptance.refresh_if_due(goal_fleet.ctx)  # A good one is not: a third fetch would fail here.
+    stored = lesson_acceptance.stored(goal_fleet.ctx)
+    stored["observed_at"] = goal_fleet.now.isoformat()
+    payload = goal_fleet.payload()
+    assert lessons()["state"] == "ok" and lessons()["value"]["accepted"] == 3
+    stored["observed_at"] = (goal_fleet.now - timedelta(seconds=421)).isoformat()
+    assert (lessons()["value"], lessons()["state"]) == (None, "stale")
+
+    page = _run_projects_node(
+        f"const reading = {json.dumps(payload['project_status']['projects'][0]['lessons'])};\n"
+        "const text = clock => renderLessonAcceptance(reading, clock).replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ');\n"
+        "const end = Date.parse(reading.expires_at);\n"
+        "assert.match(text(end), /3 of 276 English lessons accepted k8s: 3 of 271 shared: 0 of 5 Parked, not counted: Ukrainian/);\n"
+        "assert.match(text(end + 1), /Unknown \\(stale\\)/); assert.doesNotMatch(text(end + 1), /3 of/);\n"
+        "console.log('ok');\n")
+    assert page.strip() == "ok"

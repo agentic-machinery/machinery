@@ -14,7 +14,7 @@ from typing import Any
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos
 
 from . import git_hygiene_router as prs
-from . import planning
+from . import lesson_acceptance, planning
 from .config import MonitorProjects
 from .monitor_context import MonitorContext
 from .panel_values import mapping, parse_iso_datetime
@@ -187,6 +187,13 @@ def _in_progress(ctx: MonitorContext, key: str, row: dict[str, Any], observed: o
     return {"scope": "project", "open_pull_requests": pulls, "live_workers": workers}
 
 
+def _lessons(ctx: MonitorContext, at: _Readings) -> dict[str, Any]:
+    source, stored = "kubedojo_lesson_report", lesson_acceptance.stored(ctx)
+    if stored.get("value") is None:
+        return at.missing(source, stored.get("reason") or "lesson_report_not_read", observed=stored.get("observed_at"))
+    return at.ok(source, stored["value"], [(stored.get("observed_at"), lesson_acceptance.FRESHNESS_BOUND_SECONDS)])
+
+
 def _withheld(at: _Readings) -> dict[str, Any]:
     def held(source: str) -> dict[str, Any]:
         return at.missing(source, "public_visibility_unconfirmed", state="withheld")
@@ -236,5 +243,7 @@ def project_status(
                 pace = _pace(history, key, row["repository"], item["number"], of_goal, history_bound_s)
             readings = {"goal": goal, "done": done, "in_progress": _in_progress(ctx, key, fleet_row, observed, at),
                         "blocked": blocked, "pace": pace}
+            if key == lesson_acceptance.PROJECT_KEY:
+                readings["lessons"] = _lessons(ctx, at)
         projects.append({"project_key": project.key, "name": project.name, **readings})
     return {"schema_version": SCHEMA_VERSION, "generated_at": _iso(now), "projects": projects}

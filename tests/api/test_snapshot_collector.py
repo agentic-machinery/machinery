@@ -21,6 +21,7 @@ from lu_machinery.api import (
     delegate_router,
     fleet_workers_router,
     git_hygiene_router,
+    lesson_acceptance,
     milestones_router,
     planning,
     snapshot_collector,
@@ -804,6 +805,7 @@ def test_milestones_history_and_milestones_respect_configured_cadences(
     monkeypatch.setattr(milestones_router, "collect_history", fake_collect_history)
     monkeypatch.setattr(api_main, "_sample_host_load", lambda _ctx: None)
     monkeypatch.setattr(snapshot_collector, "load_fleet_repos", lambda: {})
+    monkeypatch.setattr(lesson_acceptance, "collect", lambda: {"observed_at": None, "value": None, "reason": "fixture"})
 
     collector = SnapshotCollector(
         ctx,
@@ -831,6 +833,16 @@ def test_milestones_history_and_milestones_respect_configured_cadences(
             )
         asyncio.run(collector.run_once())
         assert calls == {"prs": 4, "milestones": 1, "history": 2}
+
+        # The Monitor record renders more often; its own ticks never start a GitHub collection, however old the caches are.
+        with state_helpers._ttl_cache_lock:
+            for name in ("milestones", "milestones_history"):
+                key = state_helpers.ctx_scoped_ttl_key(ctx, name)
+                state_helpers._ttl_cache[key] = (state_helpers._ttl_clock() - 1e6, state_helpers._ttl_cache[key][1])
+        asyncio.run(collector._run_prep_wave(3, {"milestones:monitor"}, blocking_history=True))
+        assert calls == {"prs": 4, "milestones": 1, "history": 2}
+        asyncio.run(collector._run_prep_wave(3, {"milestones:default"}, blocking_history=True))
+        assert calls == {"prs": 4, "milestones": 2, "history": 3}
     finally:
         collector.close()
 

@@ -729,7 +729,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "medium if a stale, partial, or uncovered collection is mistaken for complete live progress",
         "Keep as the projects and milestones progress and history reading. The opt-in view=monitor adds the ordered "
         "public project catalog even when pending, applies presentation visibility, and reports typed configuration errors. "
-        "It also adds project_status (project-status.v1): goal, done, in progress, blocked and pace for KubeDojo from stored "
+        "It also adds project_status (project-status.v1): goal, done, in progress, blocked, pace and accepted lessons per track for KubeDojo from stored "
         "collections only, each reading with its state, reason, source, observation time and expiry.",
         response_schema_version="milestones.v1",
     ),
