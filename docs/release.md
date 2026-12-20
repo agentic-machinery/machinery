@@ -698,8 +698,9 @@ does these steps in order:
 11. **Promote.** `release-edit --no-prerelease --latest` writes the final
     Acceptance notes and sets the full release as Latest. The cut marks the
     adopt PR ready for review only after GitHub's `releases/latest` returns
-    the new tag, and immediately starts its automated review of record in
-    parallel with CI using the host's persistent machinery runtime. For
+    the new tag. Review starts only after the required CI Gate succeeds on
+    that PR head and all other CI checks have settled without failures. If CI is
+    still pending, the cut leaves dispatch to `release_cut advance`. For
     product adoption PRs, `start_release_pr_review` routes to Neon
     (`gemini-4-neon-high` via `--agent agy --agy-account b`) instead of Sol
     (`codex:b`) whenever the resolver marks that seat eligible, preserving
@@ -709,8 +710,8 @@ does these steps in order:
     pin carries a fixed reason identifying the review resolver as the source
     of the selection.
 12. **Hand off to `release_cut advance`.** Once the release is promoted, the
-    adopt PR is marked ready, and its adoption review is dispatched (or reused
-    / skipped when already approved or trivial), `release_cut cut` removes
+    adopt PR is marked ready, and its review is dispatched, waiting for CI,
+    reused or unnecessary (approved or trivial), `release_cut cut` removes
     rebuildable scratch, exits 0, and releases `release-cut.lock` immediately.
     It does not block on `complete_adoption_review()`, does not open a
     post-release PR before adoption merges, and sends no duplicate happy-path
@@ -731,7 +732,10 @@ does these steps in order:
     adoption commit whose `uv.lock` pins the release wheel (unless machinery
     `main` moved the pin since the release tag), refreshes `uv.lock`, records
     `claude-cto` decision custody in `pr_ownership`, and starts its
-    resolver-picked review of record in parallel with CI. Once both PRs are
+    resolver-picked review of record once the same CI conditions hold.
+    The review brief supplies the exact head and CI result, the published
+    wheel URL and SHA-256 for adoption, and the merged adoption PR and
+    commit when the product pin changes. Once both PRs are
     `MERGED` and product `main`'s `uv.lock` pins the verified wheel:
     - When `rollout.enabled` is configured in `release_advance.json`,
       `release_cut advance` installs and verifies live health + exact runtime
@@ -753,7 +757,7 @@ does these steps in order:
     cut and advance from the candidate source checkout (`PYTHONPATH="$MACHINERY" ... -P`
     with `LU_RELEASE_ADVANCE_CONFIG` pointing to an enabled config), and
     re-enable the timer config once the new wheel is installed. `release_cut advance`
-    invokes `post-release` from the same trusted package that runs `advance`.
+    invokes `dispatch-review` and `post-release` from the same trusted package that runs `advance`.
 
 `dispatch-review` exposes the same owner-custody and review-dispatch path for
 rehearsal-pin PRs (`infra-private`), retries, and moved heads across all three
@@ -768,10 +772,12 @@ It fails closed on closed, draft, fork or unreadable PRs, budget refusals,
 resolver failures, and unexpected invocation flags; never passes
 `--force-admission` or modifies review tiers or landing gates; deduplicates
 per immutable head (re-invoking on an unchanged head with an active or
-completed review dispatches nothing); and starts a fresh review with updated
+recordable review dispatches nothing); and starts a fresh review with updated
 custody when the PR head moves. Without `--x-agent`, it derives the author
 model from the PR's committed branch facts. It prints one JSON receipt on
-stdout and exits 0 on success or 1 on refusal.
+stdout and exits 0 on success or 1 on refusal. A `waiting_ci` receipt
+means no reviewer started. For a manual dispatch, invoke the command
+again after CI succeeds. Use `--expected-head <sha>` to refuse a moved head.
 
 To finish an interrupted adoption review, use the task ID and run nonce
 from the original dispatch in `cut.log` or the dispatch receipt. Run the

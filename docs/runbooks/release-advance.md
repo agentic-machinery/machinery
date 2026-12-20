@@ -48,7 +48,7 @@ may authorize and run a manual cut directly (`release_cut cut --x-agent <trailer
 ## What one run does
 
 `release_cut cut` releases `release-cut.lock` as soon as the release is promoted, the adoption PR
-is marked ready, and its adoption review is dispatched — without blocking on
+is marked ready, and its adoption review is dispatched or waiting for CI. It exits without waiting for
 `complete_adoption_review()`, without opening a premature post-release PR before adoption merges,
 and without sending a duplicate happy-path `claude-cto` notice.
 
@@ -62,7 +62,12 @@ Each `release_cut advance` invocation acquires a non-blocking exclusive lock, sk
 `release_cut` holds its own lock, and performs at most one due step on the newest promoted release:
 
 1. **Product adoption PR (`release/lu-machinery-<version>`):**
-   - Waits while an exact-head review task is spawning or running.
+   - Before dispatch, waits for the required CI Gate to succeed on the current head and for
+     all other CI checks to settle without failures. The reviewer receives the CI result and
+     published wheel URL and digest inline.
+   - Waits while an exact-head review task is spawning or running. A finding-free reply
+     with `overall.review_complete: false` publishes no verdict. One retry can run on the
+     same green head. A second incomplete attempt stops advancement.
    - Records a settled, attested review of the exact present head through
      `lu_machinery.review.record_cf_verdict` from a real Git checkout (anchoring to the target
      repository checkout even if `primary_root` is a non-repo working directory).
@@ -83,8 +88,10 @@ Each `release_cut advance` invocation acquires a non-blocking exclusive lock, sk
      verified against the release (while still retaining any concurrent pin update merged to
      machinery `main` after the release tag). Standalone `post-release` enforces the same
      merged-adoption and `uv.lock` proof before writing a promoted release's post-release PR.
+   - Applies the same CI check before review dispatch. When the product pin changes,
+     the brief includes the merged adoption PR number and commit.
    - Advances an existing open post-release PR through the same review recording, CI check, and
-     `publish pr-merge` sequence without opening a duplicate PR or dispatching a second review.
+     `publish pr-merge` sequence without opening a duplicate PR or duplicating an active review.
 3. **Canary-first rollout and automatic rollback (Stage 3):**
    - Requires release provenance and verified `uv.lock` pin on product `main`.
    - When `rollout.enabled` is `true`, verifies a valid previous release exists for rollback, then:
@@ -109,12 +116,15 @@ Each `release_cut advance` invocation acquires a non-blocking exclusive lock, sk
      turned off while a recorded rollout is unverified, `advance` stops at `rollout_resume` instead
      of sending `ready to install`; re-enable rollout and run `--resume` to verify or roll back.
    - When `rollout.enabled` is `false` (default when unconfigured), emits one `ready to install`
-     message with the release digests after both PRs are `MERGED`.
+     message with the release digests (version, release commit SHA, and verified wheel, sdist,
+     and `SHA256SUMS` SHA-256 digests) after both PRs are `MERGED`.
 4. **Notification discipline (sent once to `claude-cto`):**
-   - **Failure alert:** sent once on any blocking failure (`scheduled_cut_gate`, review/CI/queue
-     halt, `canary_install`, `canary_verify`, `main_install`, `main_verify`, or digest mismatch),
-     explicitly naming the stopped `step:` and, for rollout failures, the `rollback:` status
-     (previous version, targets restored, and whether rollback verification succeeded or failed).
+   - **Failure alert:** sent once on any blocking failure (`scheduled_cut_gate`, a rejected,
+     unreadable, unattested, or stale-head review, red CI check, moved head, queue ejection,
+     draft/held/closed PR, `canary_install`, `canary_verify`, `main_install`, `main_verify`, or
+     missing or mismatched digests), explicitly naming the stopped `step:` and, for rollout
+     failures, the `rollback:` status (previous version, targets restored, and whether rollback
+     verification succeeded or failed).
    - **Summary success notice:** sent **once** when the release window completes cleanly (either
      after canary + main rollout verification succeeds, or `ready to install` when rollout is
      unconfigured). No intermediate chatter is sent for PR merges, canary pass, or doc-only skips.
@@ -169,9 +179,9 @@ For a transition cut before a release containing new `post-release` or `--schedu
 installed on the host, set `{"enabled": false}` in `~/.config/machinery/release_advance.json` so
 the older installed timer cannot race Stage 2. Run `cut` and `advance` from the candidate source
 checkout (`PYTHONPATH="$MACHINERY" ... -P`, overriding `LU_RELEASE_ADVANCE_CONFIG` to an enabled
-config path); `advance` launches `cut` and `post-release` from that same source package rather
-than the stale installed `-I` wheel. Re-enable `~/.config/machinery/release_advance.json` after
-installing the new wheel.
+config path); `advance` launches `cut`, `dispatch-review` and `post-release` from that same source
+package rather than the stale installed `-I` wheel. Re-enable
+`~/.config/machinery/release_advance.json` after installing the new wheel.
 
 Existing `release_cut` subcommands (`cut`, `post-release`, `dispatch-review`, `check-changelog`)
 keep working unchanged.
