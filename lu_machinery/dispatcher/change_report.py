@@ -1,5 +1,7 @@
 """The provider transport carries a declaration separately from the caller's payload."""
 
+import copy
+import itertools
 import json
 import re
 from pathlib import PurePosixPath
@@ -25,22 +27,63 @@ OUTSIDE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
 MISSING = "changes_report_missing_or_invalid"
 
 
+def _root_definitions(payload: dict) -> dict:
+    """Resolve before moving anything. Codex only accepts references to root definitions."""
+    from referencing import Registry
+    from referencing.exceptions import Unresolvable
+    from referencing.jsonschema import DRAFT202012
+
+    definitions: dict = {}
+    names: dict[int, str] = {}
+    serial = itertools.count()
+    references = []
+    nodes = []
+
+    def define(target, name):
+        if id(target) not in names:
+            while name in definitions or not re.fullmatch(r"[a-zA-Z0-9_.-]+", name):
+                name = f"schema_{next(serial)}"
+            definitions[name] = target
+            names[id(target)] = name
+        return names[id(target)]
+
+    def collect(node, resolver):
+        if not isinstance(node, dict):
+            return
+        nodes.append(node)
+        for name, target in node.get("$defs", {}).items():
+            define(target, name)
+        if "$ref" in node:
+            try:
+                references.append((node, resolver.lookup(node["$ref"]).contents))
+            except Unresolvable as exc:
+                raise ValueError("unresolved output schema reference") from exc
+        # Preserve document order for stable names and digests. Only walk schema
+        # positions, never literal values or user-defined property names.
+        for key, value in node.items():
+            for child in DRAFT202012.subresources_of({key: value}):
+                collect(child, resolver.in_subresource(DRAFT202012.create_resource(child)))
+
+    collect(payload, Registry().resolver_with_root(DRAFT202012.create_resource(payload)))
+    for node in nodes:
+        node.pop("$defs", None)
+        node.pop("$id", None)
+    for node, target in references:
+        node["$ref"] = "#/$defs/" + define(target, "payload")
+    return definitions
+
+
 def transport(schema: dict) -> dict:
     """Derive a wire schema only. Local references still address the payload schema."""
-    def nest(value):
-        if isinstance(value, list):
-            return [nest(item) for item in value]
-        if not isinstance(value, dict):
-            return value
-        return {key: "#/properties/payload" + child[1:]
-                if key == "$ref" and isinstance(child, str) and child.startswith("#")
-                else nest(child) for key, child in value.items()}
 
     changes = {"type": "object", "additionalProperties": False, "required": ["files", "outside"],
                "properties": {k: {"type": "array", "items": {"type": "string"}} for k in ("files", "outside")}}
-    payload = {k: v for k, v in schema.items() if k not in ("$schema", "$id")}
+    payload = copy.deepcopy(schema)
+    payload.pop("$schema", None)
+    definitions = _root_definitions(payload)
     return {"type": "object", "additionalProperties": False, "required": ["payload", "changes"],
-            "properties": {"payload": nest(payload), "changes": {"anyOf": [
+            **({"$defs": definitions} if definitions else {}),
+            "properties": {"payload": payload, "changes": {"anyOf": [
                 {"type": "string", "enum": ["none"]}, changes]}}}
 
 
