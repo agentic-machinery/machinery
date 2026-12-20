@@ -240,8 +240,28 @@ def test_interpreter_variable_without_a_known_value_is_an_unresolved_command_wor
 @pytest.mark.parametrize(
     "command",
     [
+        "n=0; case ${a[n++]} in *) : ;; esac; tee {outside}/log$n",
+        "n=0; case ${s:n++:1} in *) : ;; esac; tee {outside}/log$n",
+        "n=0; case $((n++)) in *) : ;; esac; tee {outside}/log$n",
+        "n=0; [[ -n x && ${a[n++]} ]]; tee {outside}/log$n",
+        "n=0; names=( ${a[n++]} b ); tee {outside}/log$n",
+    ],
+)
+def test_data_whose_expansion_evaluates_arithmetic_leaves_no_stale_binding(places, command: str):
+    """Defect class: data that assigns as it expands keeps an old value, and a later write is checked against it."""
+    result = _run(places, "primary", command)
+    assert result.returncode == 2, command
+    assert "log$n" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         '"$LU_PYTHON" -I -m lu_machinery.dispatch list',
         '"$LU_PYTHON" -m a status && "${LU_PYTHON}" -m b status',
+        # The alias the delivery skill sets: an assignment never splits its value.
+        'PY="$LU_PYTHON"; "$PY" --version',
+        'PY="$LU_PYTHON"\n"$PY" -m lu_machinery.publish pr-view --number 5',
     ],
 )
 def test_interpreter_path_holding_a_space_is_one_command_word(places, command: str):
@@ -257,6 +277,7 @@ def test_interpreter_path_holding_a_space_is_one_command_word(places, command: s
         ('export LU_PYTHON=/usr/bin/tee; "$LU_PYTHON" AGENTS.md', True),
         # A known value that splits, or drops out, is read as the words the shell runs.
         ('C="tee AGENTS.md"; $C', True),
+        ('C="tee AGENTS.md"; D=$C; $D', True),
         ("E=; $E tee AGENTS.md", True),
         ('CMD="git status"; $CMD', False),
         ('CMD="git status --short"; $CMD tracked.md', False),

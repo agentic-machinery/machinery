@@ -135,12 +135,13 @@ A command word whose value is known is read through it: ``"$LU_PYTHON" -m x`` is
 interpreter, ``T=tee; $T f`` is ``tee``, ``C="tee f"; $C`` splits into ``tee f`` and an
 empty value drops out (``E=; $E tee f`` is ``tee f``). A command word that resolves to an
 absolute path names a program file, never a builtin, so it does not make other variables
-unknown (a function of that name has its body read where it is defined). A value the
+unknown (a function of that name has its body read where it is defined). A path the
 session itself provides (the interpreter variables) is read as one word even when it holds
-spaces, since its documented use quotes it. Words that are data are not command words: a ``case`` selector, an array
+spaces, since its documented use quotes it, also through a copy (``PY="$LU_PYTHON"``). Words that are data are not command words: a ``case`` selector, an array
 literal ``NAME=( ... )``, arithmetic ``(( ... ))`` / ``$(( ... ))`` and the inside of
 ``[[ ... ]]``; a command substitution inside them is read as commands again. Data runs
-nothing, so it makes no variable unknown, except arithmetic, which can assign. The words
+nothing, so it makes no variable unknown, unless it is arithmetic or holds an expansion
+that evaluates arithmetic (``${a[n++]}``, ``${s:n++:1}``, ``$((n++))``), which can assign. The words
 after a substitution stay operands of the command before it (``$T $(x) f``,
 ``echo $(x) f``), keywords among them included (``$T $(x) case f``). These keywords are read as Bash reads them when written literally, in
 nested command strings too, as everywhere in this parser.
@@ -907,6 +908,8 @@ _STATEMENT_START = frozenset({"", ";", "\n"})
 _STATEMENT_END = frozenset({";", "\n", "&&", "||"})
 # After these a newline continues the list rather than starting a new statement.
 _CONTINUING_OPS = frozenset({"&&", "||", "|", "|&"})
+# An expansion that evaluates arithmetic, which can assign: a subscript, a substring offset, ``$[ ]``.
+_ARITHMETIC_EXPANSION_RE = re.compile(r"\$\{[^}]*(?:\[|:[^-=?+}])|\$\[")
 # Operators that cannot occur inside ``[[ ]]`` (a newline can): after one, words are commands
 # again. A ``[[`` that never reaches its ``]]`` is a syntax error, after which Bash runs nothing.
 _CONDITIONAL_END = frozenset({";", ";;", "|", "|&", "&"})
@@ -1124,7 +1127,10 @@ class _Expander:
         if match.group(2) or match.group(3) or not unconditional or self.ifs_changed:
             self._forget(name)
             return
-        word = self._expand(token[match.end() :])
+        # An assignment never splits its value: ``PY="$LU_PYTHON"`` copies a path holding a space.
+        reference = _VAR_REF_RE.fullmatch(token[match.end() :])
+        whole = self._lookup(reference.group(1) or reference.group(2)) if reference else None
+        word = ShellWord(whole) if whole else self._expand(token[match.end() :])
         if word.unresolved_at is not None:
             self._forget(name)
             return
@@ -1207,12 +1213,16 @@ class _Expander:
 
     # -- segments ------------------------------------------------------------
 
-    def _segment(self, tokens: list[str], prev_op: str, next_op: str, role: str = "") -> list[ShellWord]:
+    def _segment(
+        self, tokens: list[str], prev_op: str, next_op: str, role: str = "", plain: bool = False
+    ) -> list[ShellWord]:
         """Expand one segment. ``role`` is "" for a command, else what the words are (#2506).
 
         ``operands``: they go on after a substitution in an unresolved command (``$T $(x) case f``),
         where no word is reserved or assigns; that command may be a builtin that binds from them.
-        ``words``: data in which nothing binds or runs (`_inert`).
+        ``words``: data in which nothing binds or runs (`_inert`). ``plain``: no expansion in
+        the segment can evaluate arithmetic, so as data (``words`` or a ``case`` selector) it
+        changes no variable; otherwise it keeps a command's effects.
         """
         if role == "operands":
             body, header = tokens, ""
@@ -1253,13 +1263,13 @@ class _Expander:
         value = self._lookup(name) if reference else None
         if self.timed:
             self.refusal = _timed_refusal(words)  # judged on the words as expanded, before the split
-        if value and name not in self.bindings and _WHITESPACE_RE.search(value):
-            # The session's own value, never assigned here: an interpreter under a directory
-            # with a space in its name. Its documented use quotes it, so it is one word.
+        if value and _WHITESPACE_RE.search(value) and self.inherit and value in map(os.environ.get, _INHERITED_VARIABLES):
+            # A path the session itself provides: an interpreter under a directory with a
+            # space in its name. Its documented use quotes it, so it is one word.
             words[cmd_index] = ShellWord(value, raw=words[cmd_index].raw)
         elif value is not None and (not value or _WHITESPACE_RE.search(value)):
-            # ``C="tee f"; $C`` and ``E=; $E tee f`` (#2506): the command assigned the value, and
-            # unquoted the shell splits it into the command and its first operands, or drops it.
+            # ``C="tee f"; $C`` and ``E=; $E tee f`` (#2506): any other known value, which
+            # unquoted the shell splits into the command and its first operands, or drops.
             words[cmd_index : cmd_index + 1] = [
                 ShellWord(part, raw=words[cmd_index].raw) for part in _WHITESPACE_RE.split(value) if part
             ]
@@ -1270,7 +1280,7 @@ class _Expander:
             self._forget(_ASSIGN_RE.match(tok).group(1))
         if any(frame.startswith("paren:") for frame in self.frames):
             self._forget_leading_names(body[lead:])
-        if role != "words" and not self.selector:  # data runs nothing, so it has no command's effects
+        if not (plain and (role == "words" or self.selector)):
             self._command_effects(body, unconditional=unconditional, external=external)
         return words
 
@@ -1373,7 +1383,11 @@ class _Expander:
                 # still operands of the command before it, not a new command.
                 continues = self.substituted.get(len(self.frames)) if prev_op == ")" and not inert else None
                 role = "operands" if continues else "words" if inert == "words" else ""
-                words = self._segment(current, prev_op, tok, role)
+                # ``${a[n++]}``, ``${s:n++:1}``, ``$[n++]`` and ``$((n++))`` can assign as they expand.
+                following = self.tokens[index + 1 : index + 2]
+                arithmetic = tok == "(" and opener.endswith("$") and isinstance(following and following[0], _GluedParen)
+                plain = not arithmetic and not any(_ARITHMETIC_EXPANSION_RE.search(word) for word in current)
+                words = self._segment(current, prev_op, tok, role, plain)
                 if words:
                     scope = tuple(int(frame.split(":", 1)[1]) for frame in self.frames if frame.startswith("paren:"))
                     segment = ShellSegment(
