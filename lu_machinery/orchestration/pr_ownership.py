@@ -2161,7 +2161,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Exit codes: 0 accepted / may exit / every PR owned / status or inventory printed;\n"
             "  1 refused / keep waiting / a PR is ownerless;\n"
             "  2 GitHub, task records or ownership state unreadable, an owner unobservable (unknown), or a usage\n"
-            "  error such as a missing --repo.\n"
+            "  error such as a missing --repo. 3 means the authority refused a placed takeover.\n"
             f"Related: {_MACHINERY}/fleet/pr_owner_check.py, {_PACKAGE_DIR}/merge_queue_keeper.py, "
             "full-send references/pr-watch.md, epic #10453."
         ),
@@ -2302,9 +2302,37 @@ def _coordinator_accept(args: argparse.Namespace, path: Path) -> int:
     return 0
 
 
+def accept_task_pr(
+    repo: str, number: int, pr: Mapping[str, Any], successor: str, *,
+    predecessor: str | None = None, custody: bool = False,
+) -> dict[str, Any]:
+    """Apply the same live-owner check and ledger update for local and relayed task acceptances."""
+    from lu_machinery.dispatcher import store
+    from lu_machinery.orchestration.fleet_repos import load_fleet_repos
+
+    records = store.list_tasks(strict=True)
+    rerun = _rerun_allowance(repo, number, pr["headRefOid"])
+    with locked(state_path()) as data:
+        receipt = accept(
+            data, repo=repo, number=number, pr=pr, successor=successor, records=records,
+            predecessor=predecessor, custody=custody, now=datetime.now(UTC), rerun=rerun, repos=load_fleet_repos(),
+        )
+    return {"accepted": True, "pr": pr_key(repo, number), **receipt,
+            "review_budget": "carried by the PR's review ledger; read it before acting"}
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.command == "accept":
+            from lu_machinery.fleet_comms import peer_relay
+
+            if peer_relay.placed_review():
+                if args.release or args.reason is not None or args.decision_owner is not None or args.custody or args.predecessor:
+                    raise OwnershipError("placed workers can accept only their own PR takeover")
+                return peer_relay.print_review_call("pr-accept", {
+                    "repo": args.repo, "pr": args.pr, "head": peer_relay.placed_head(),
+                })
         path = state_path()
         if args.command == "run-prs":
             print(json.dumps(_run_prs(args.task_id, args.run_nonce, path), indent=2, sort_keys=True))
@@ -2337,8 +2365,16 @@ def main(argv: list[str] | None = None) -> int:
         from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 
         repo = args.repo
-        records = store.list_tasks(strict=True)
         pr = _gh_pr(repo, args.pr)
+        if args.command == "accept":
+            try:
+                receipt = accept_task_pr(repo, args.pr, pr, me, predecessor=args.predecessor, custody=args.custody)
+            except OwnershipError as exc:
+                print(_refused(exc))
+                return 1
+            print(json.dumps(receipt))
+            return 0
+        records = store.list_tasks(strict=True)
         now = datetime.now(UTC)
         if args.command == "keeper-transfer":
             nonce = args.nonce if args.nonce is not None else os.environ.get(NONCE_ENV, "")
@@ -2378,21 +2414,6 @@ def main(argv: list[str] | None = None) -> int:
                 print(_refused(exc))
                 return 1
             print(json.dumps(ack, sort_keys=True))
-            return 0
-        if args.command == "accept":
-            rerun = _rerun_allowance(repo, args.pr, pr["headRefOid"])
-            with locked(path) as data:
-                try:
-                    receipt = accept(
-                        data, repo=repo, number=args.pr, pr=pr, successor=me, records=records,
-                        predecessor=args.predecessor, custody=args.custody, now=now, rerun=rerun,
-                        repos=load_fleet_repos(),
-                    )
-                except OwnershipError as exc:
-                    print(_refused(exc))
-                    return 1
-            print(json.dumps({"accepted": True, "pr": pr_key(repo, args.pr), **receipt,
-                              "review_budget": "carried by the PR's review ledger; read it before acting"}))
             return 0
         data = load(path)
         handoff = data["handoffs"].get(pr_key(repo, args.pr))
