@@ -27,8 +27,8 @@ A seat under `unmeasured` is listed with its reason and opens no case. The coord
 start an orchestrator turn.
 
 A reviewer canary needs an open, ready PR written by another family. It passes only that family's author model beside
-the PR, so it uses no review round, and it posts no verdict. When a PR is refused, for example for failed checks, it
-tries the next one, three at most. With no such PR its tools are not run.
+the PR, so it uses no review round, and it posts no verdict. When a PR is refused or its checkout
+cannot be set up, for example for failed checks or an old Node version, it tries the next one, three at most. With no such PR its tools are not run.
 
 ## Real use
 

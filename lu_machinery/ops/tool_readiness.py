@@ -610,7 +610,9 @@ def weekly_markdown(rows: Sequence[Mapping[str, Any]], runs: int, until: datetim
 
 # The dispatcher's exit status for an admission refusal that a later try may pass.
 _DEFERRED = 3
-MAX_TARGETS = 3  # a PR with failed checks or a used-up review budget is refused, so a reviewer may try the next one
+# A PR with failed checks or a used-up review budget is refused, and an old branch may need a retired Node version. A
+# reviewer then tries the next PR, so one bad PR does not read as a seat that cannot be measured.
+MAX_TARGETS = 3
 Command = Callable[[Sequence[str], float], CommandResult]
 
 
@@ -674,14 +676,15 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
              pulls: Sequence[PullRequest], command: Command, read_record: Callable[[str], Mapping[str, Any]],
              settings: RunSettings) -> dict[str, Any]:
     """Dispatch one canary, wait for it and judge every tool its role needs."""
-    task_id, nonce = "", secrets.token_hex(4)
+    nonce = secrets.token_hex(4)
     cell: dict[str, Any] = {"server": label, "seat": seat.id, "role": seat.role, "family": seat.family, "mode": seat.mode,
             "model": seat.model, "task_id": None}
 
     def unmeasured(reason: str, error: str = "") -> dict[str, Any]:
         return {**cell, "tools": {tool: _cell(NOT_RUN, reason, error) for tool in seat.tools}}
 
-    launched: CommandResult | None = None
+    result = unmeasured("no_pull_request")
+    limit = config.hard_timeout_s + settings.settle_margin_s
     deadline = settings.clock() + settings.launch_window_s
     for attempt, target in enumerate(targets_for(config, seat, pulls)):
         task_id = cell["task_id"] = f"{run_id}-{label}-{seat.id}" + (f"-{attempt + 1}" if attempt else "")
@@ -694,23 +697,21 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
             while launched.returncode == _DEFERRED and settings.clock() < deadline:
                 settings.sleep(settings.retry_s)
                 launched = command(argv, 300.0)
-        if launched.returncode in {0, _DEFERRED}:
-            break
-    if launched is None:
-        return unmeasured("no_pull_request")
-    if launched.returncode:
-        refusal = (launched.stderr.strip().splitlines() or [""])[-1]  # what comes before it is admission chatter
-        return unmeasured("launch_deferred" if launched.returncode == _DEFERRED else "launch_refused", refusal)
-    limit = config.hard_timeout_s + settings.settle_margin_s
-    command([sys.executable, "-I", "-m", "lu_machinery.dispatch", "wait", task_id, "--timeout", str(int(limit))], limit + 60)
-    record: Mapping[str, Any] = {}
-    try:
-        record = read_record(task_id)
-        calls = _log_calls(record)
-    except (OSError, ValueError, KeyError, TypeError):
-        # A task that failed before its agent started has no log. Its record says why.
-        return unmeasured("task_log_unreadable", str(record.get("error") or ""))
-    return {**cell, "tools": judge(seat.tools, calls, nonce, str(record.get("status")))}
+        if launched.returncode:
+            refusal = (launched.stderr.strip().splitlines() or [""])[-1]  # what comes before it is admission chatter
+            if launched.returncode == _DEFERRED:
+                return unmeasured("launch_deferred", refusal)
+            result = unmeasured("launch_refused", refusal)
+            continue
+        command([sys.executable, "-I", "-m", "lu_machinery.dispatch", "wait", task_id, "--timeout", str(int(limit))], limit + 60)
+        record: Mapping[str, Any] = {}
+        try:
+            record = read_record(task_id)
+            return {**cell, "tools": judge(seat.tools, _log_calls(record), nonce, str(record.get("status")))}
+        except (OSError, ValueError, KeyError, TypeError):
+            # No log: usually the PR's checkout could not be set up, so the agent never started. The record says why.
+            result = unmeasured("no_task_log", str(record.get("error") or ""))
+    return result
 
 
 def run_check(config: Config, places: Mapping[str, str], *, slug: str, pulls: Sequence[PullRequest],

@@ -85,17 +85,23 @@ def test_error_text_names_the_error_not_the_stack_trace() -> None:
     assert tr.public_error(trace) == "Error: Cannot find module 'playwright'"
 
 
-def test_a_task_that_failed_before_its_agent_started_keeps_its_reason(tmp_path: Path) -> None:
-    """Defect class: a server that cannot start one family shows only "log unreadable" and hides the cause."""
+def test_a_task_that_never_started_tries_the_next_pr_and_keeps_its_reason(tmp_path: Path) -> None:
+    """Defect class: an old PR that needs a retired Node version reads as a reviewer seat without any tools."""
     config = tr.load_config()
-    seat = next(seat for seat in config.seats if seat.id == "recon-claude")
-    record = {"status": "failed", "error": "placement: node_toolchain_unavailable",
-              "log_paths": {"stdout": str(tmp_path / "absent")}}
-    cell = tr.run_seat(config, seat, "server-2", "peer", "toolcheck-1", slug="o/r", pulls=[tr.PullRequest(7, "codex")],
-                       command=lambda _argv, _timeout: CommandResult(0, "", ""), read_record=lambda _task: record,
-                       settings=tr.RunSettings())
-    assert cell["tools"]["fleet"] == {"status": tr.NOT_RUN, "reason": "task_log_unreadable",
-                                      "error": "placement: node_toolchain_unavailable"}
+    seat = next(seat for seat in config.seats if seat.id == "reviewer-codex")
+    (tmp_path / "log").write_text("", encoding="utf-8")
+    dead = {"status": "failed", "error": "setup: node_toolchain_unavailable", "log_paths": {"stdout": str(tmp_path / "absent")}}
+    good = {"status": "done", "log_paths": {"stdout": str(tmp_path / "log")}}
+
+    def cell(records: dict[str, dict]) -> dict:
+        return tr.run_seat(config, seat, "server-2", "peer", "t", slug="o/r", pulls=[tr.PullRequest(9, "agy"), tr.PullRequest(8, "claude")],
+                           command=lambda _argv, _timeout: CommandResult(0, "", ""), read_record=records.__getitem__,
+                           settings=tr.RunSettings())["tools"]["fleet"]
+
+    first, second = "t-server-2-reviewer-codex", "t-server-2-reviewer-codex-2"
+    assert cell({first: dead, second: good})["reason"] == "tool_never_called"
+    assert cell({first: dead, second: dead}) == {"status": tr.NOT_RUN, "reason": "no_task_log",
+                                                 "error": "setup: node_toolchain_unavailable"}
 
 
 def _run(number: int, **tools: str) -> dict:
