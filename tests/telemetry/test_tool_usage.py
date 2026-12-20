@@ -1,0 +1,138 @@
+"""Per-task tool usage read from provider stdout logs (#3022 owner addition): under-use visible per seat."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from lu_machinery.telemetry import tool_usage
+
+
+def _log(tmp_path: Path, events: list[dict]) -> Path:
+    path = tmp_path / "stdout.log"
+    path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+    return path
+
+
+def _claude_call(call_id: str, name: str, arguments: dict) -> dict:
+    return {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": call_id, "name": name, "input": arguments}]}}
+
+
+def _claude_result(call_id: str, text: str) -> dict:
+    return {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": call_id, "content": [{"type": "text", "text": text}]}]}}
+
+
+def test_claude_log_counts_sources_tests_github_browser_and_web(tmp_path: Path) -> None:
+    """Defect class: a seat's Sources, test, GitHub, browser or web tool use is missing from its task trace."""
+    usage = tool_usage.summarize_log(_log(tmp_path, [
+        {"type": "system", "subtype": "init", "tools": ["Bash", "mcp__sources__verify_words"]},
+        _claude_call("a", "mcp__sources__verify_words", {"words": ["кіт"]}),
+        _claude_call("b", "mcp__sources__verify_words", {"words": ["пес"]}),
+        _claude_call("c", "mcp__sources__query_ulif_records", {"word": "кіт"}),
+        _claude_call("d", "Bash", {"command": "cd x && timeout 600 .venv/bin/python -m pytest -q tests/a.py"}),
+        _claude_result("d", "..F\n=== 1 failed, 12 passed, 1 error in 2.0s ==="),
+        _claude_call("e", "Bash", {"command": "gh pr view 7 --json state; gh api repos/o/r/pulls/7"}),
+        _claude_call("f", "Bash", {"command": "gh api -X POST repos/o/r/issues/7/comments -f body=x"}),
+        _claude_call("g", "mcp__playwright__browser_navigate", {"url": "http://127.0.0.1:4321/"}),
+        _claude_call("h", "WebFetch", {"url": "https://example.org"}),
+        _claude_call("i", "WebSearch", {"query": "q"}),
+        _claude_call("j", "Bash", {"command": "curl -s https://example.org/x; curl -s http://127.0.0.1:8765/api"}),
+    ]))
+    assert usage is not None
+    data = usage.as_dict()
+    assert data["calls"] == 10
+    assert data["sources_mcp_calls"] == 3
+    assert data["sources_mcp_tools"] == {"verify_words": 2, "query_ulif_records": 1}
+    assert (data["test_runs"], data["tests_passed"], data["tests_failed"], data["test_runs_unparsed"]) == (1, 12, 2, 0)
+    assert data["test_commands"] == ["cd x && timeout 600 .venv/bin/python -m pytest -q tests/a.py"]
+    assert data["github_reads"] == 2  # the POST is a write
+    assert (data["browser_runs"], data["web_fetches"], data["web_searches"]) == (1, 2, 1)  # loopback curl is local
+
+
+def test_quoted_or_heredoc_test_names_are_not_test_runs(tmp_path: Path) -> None:
+    """Defect class: a grep pattern, string or heredoc body naming a test runner is counted as a test run."""
+    usage = tool_usage.summarize_log(_log(tmp_path, [
+        _claude_call("a", "Bash", {"command": "rg -n 'pytest|ruff' .github/ && grep -E \"^pytest\" x"}),
+        _claude_call("b", "Bash", {"command": "cat > brief.md <<'EOF'\npytest -q tests\nEOF\nwc -l brief.md"}),
+        _claude_call("c", "Bash", {"command": "pip install pytest-xdist"}),
+    ]))
+    assert usage is not None
+    assert usage.test_runs == 0
+
+
+def test_test_run_without_a_result_or_count_is_reported_unparsed(tmp_path: Path) -> None:
+    """Defect class: a test run whose outcome is unknown is reported as passing with zero failures."""
+    usage = tool_usage.summarize_log(_log(tmp_path, [
+        _claude_call("a", "Bash", {"command": "npx --no -- vitest run tests/unit"}),
+        _claude_call("b", "Bash", {"command": "pytest -q"}),
+        _claude_result("b", "error: no such file"),
+    ]))
+    assert usage is not None
+    assert (usage.test_runs, usage.tests_passed, usage.tests_failed, usage.test_runs_unparsed) == (2, 0, 0, 2)
+
+
+def test_codex_items_count_mcp_commands_and_skip_exec_wrappers(tmp_path: Path) -> None:
+    """Defect class: Codex tool use is counted twice (exec wrapper plus command) or its MCP server is lost."""
+    usage = tool_usage.summarize_log(_log(tmp_path, [
+        {"type": "item.started", "item": {"type": "mcp_tool_call", "server": "sources", "tool": "search_literary"}},
+        {"type": "item.completed", "item": {"type": "mcp_tool_call", "server": "sources", "tool": "search_literary"}},
+        {"type": "item.completed", "item": {"type": "tool_call", "tool": "exec"}},
+        {"type": "item.completed", "item": {
+            "type": "command_execution", "command": "/bin/bash -lc '.venv/bin/python -m pytest -q tests'",
+            "aggregated_output": "5 passed in 1.0s\n", "exit_code": 0}},
+        {"type": "item.completed", "item": {"type": "web_search", "query": "q"}},
+    ]))
+    assert usage is not None
+    data = usage.as_dict()
+    assert (data["calls"], data["sources_mcp_tools"], data["web_searches"]) == (3, {"search_literary": 1}, 1)
+    assert (data["test_runs"], data["tests_passed"], data["tests_failed"]) == (1, 5, 0)
+
+
+def test_agy_tool_steps_count_mcp_server_tools_and_command_output(tmp_path: Path) -> None:
+    """Defect class: AGY's call_mcp_tool hides which Sources tool a Gemini seat called."""
+    def step(name: str, parameters: dict, output: str = "", state: str = "DONE") -> dict:
+        return {"event": "step_update", "step_update": {"step_type": "tool", "state": state, "tool_name": name,
+                                                        "tool_info": {"name": name, "parameters": parameters,
+                                                                      "output": output}}}
+    usage = tool_usage.summarize_log(_log(tmp_path, [
+        {"event": "step_update", "step_update": {"step_type": "tool", "state": "ACTIVE", "tool_name": "run_command"}},
+        step("call_mcp_tool", {"ServerName": "sources", "ToolName": "verify_words", "Arguments": {}}),
+        step("run_command", {"CommandLine": "cd site && node_modules/.bin/vitest run"},
+             "Command output:\n Test Files  1 failed | 3 passed (4)\n      Tests  2 failed | 30 passed (32)\n"),
+        step("search_web", {"query": "q"}),
+        step("browser_navigate", {"Url": "http://127.0.0.1:4321/"}, state="ERROR"),
+    ]))
+    assert usage is not None
+    data = usage.as_dict()
+    assert (data["calls"], data["sources_mcp_tools"]) == (4, {"verify_words": 1})
+    assert (data["test_runs"], data["tests_passed"], data["tests_failed"]) == (1, 30, 2)
+    assert (data["web_searches"], data["browser_runs"]) == (1, 1)
+
+
+def test_oversized_log_is_read_to_the_cap_and_marked_truncated(tmp_path: Path) -> None:
+    """Defect class: settling a task with a huge provider log reads it without bound."""
+    path = _log(tmp_path, [_claude_call(str(index), "mcp__sources__verify_words", {}) for index in range(100)])
+    usage = tool_usage.summarize_log(path, max_bytes=1000)
+    assert usage is not None
+    assert usage.truncated and usage.bytes_read <= 1000
+    assert 0 < usage.as_dict()["sources_mcp_calls"] < 100
+
+
+def test_missing_log_yields_no_usage(tmp_path: Path) -> None:
+    """Defect class: a record without a readable log reports zero tool use instead of unknown."""
+    assert tool_usage.record_tool_usage({"log_paths": {"stdout": str(tmp_path / "absent.log")}}) is None
+    assert tool_usage.record_tool_usage({}) is None
+
+
+@pytest.mark.parametrize(("output", "expected"), [
+    ("= 3 failed, 10 passed, 2 warnings in 1s =", (10, 3)),
+    ("test result: ok. 7 passed; 0 failed; 0 ignored", (7, 0)),
+    ("# tests 4\n# pass 3\n# fail 1\n", (3, 1)),
+    ("no counts here", None),
+])
+def test_runner_summaries_parse_to_pass_fail_counts(output: str, expected: tuple[int, int] | None) -> None:
+    """Defect class: a test runner's summary line is misread, inverting or losing pass and fail counts."""
+    assert tool_usage.test_counts(output) == expected
