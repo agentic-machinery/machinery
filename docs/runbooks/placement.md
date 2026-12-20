@@ -19,7 +19,8 @@ Two optional settings bound how long a call waits for a server that disappeared.
 the server for a sign of life. `settings.ssh_alive_count_max` (default 3) is how many of
 these requests may stay unanswered before ssh ends the call, about a minute with the
 defaults. An interrupted read is then retried within its transfer budget. A live server
-answers these requests however long a call takes, so a long call is not cut.
+answers these requests however long a call takes, so a long call is not cut. An upload keeps
+its own timeout as the bound, because its data can delay the answers on a slow link.
 
 With `settings.enabled` set to `true`, add `--server <peer> --dry-run` to a dispatch command
 to verify that the peer is eligible.

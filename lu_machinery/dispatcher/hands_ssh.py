@@ -6,7 +6,8 @@ host key must match the pinned known-hosts file under its alias (``StrictHostKey
 ``UpdateHostKeys=no``, so nothing is learned or rewritten), the connection leaves from main's private address
 (``BindAddress``), and no forwarding or connection sharing is set up. The peer's ``authorized_keys`` line
 (``hands_serve.authorized_key_line``) refuses forwarding again on its side. ssh's own keepalive
-(``ServerAliveInterval``, ``ServerAliveCountMax``) ends a call whose server disappeared, long before its timeout.
+(``ServerAliveInterval``, ``ServerAliveCountMax``) ends a call whose server disappeared, long before its timeout; an
+upload is bounded by its timeout alone.
 
 The target is a private IP address from main's placement configuration. A hostname, or an address outside
 ``private_network_subnet_cidr``, is refused as ``placement_address_not_private`` when ``SshHands`` is built, so no
@@ -143,7 +144,7 @@ class SshHands:
         self.alive_interval_s = _positive(alive_interval_s, "alive_interval_s", whole=True)
         self.alive_count_max = _positive(alive_count_max, "alive_count_max", whole=True)
 
-    def argv(self, request: str) -> list[str]:
+    def argv(self, request: str, *, alive_count_max: int | None = None) -> list[str]:
         return [
             str(self.ssh), "-F", "none", "-T",
             "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-i", str(self.identity_file),
@@ -153,7 +154,7 @@ class SshHands:
             "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ControlMaster=no",
             "-o", f"ConnectTimeout={self.connect_timeout_s}", "-o", "LogLevel=VERBOSE",
             "-o", f"ServerAliveInterval={self.alive_interval_s}",
-            "-o", f"ServerAliveCountMax={self.alive_count_max}",
+            "-o", f"ServerAliveCountMax={alive_count_max or self.alive_count_max}",
             "-p", str(self.port), "--", self.address, request,
         ]
 
@@ -163,8 +164,11 @@ class SshHands:
         if len(request.encode()) > REQUEST_MAX_BYTES:
             raise PlacementError("placement_request_too_large", verb)
         limit = self.reply_max_bytes + data_max
-        returncode, out, authenticated = _run(self.argv(request), stdin,
-                                              self.timeout_s if timeout is None else timeout, limit)
+        seconds = self.timeout_s if timeout is None else timeout
+        # ssh's request for a sign of life waits behind the data of an upload, so a slow link delays the answer of a
+        # live server: an upload is bounded by its own timeout instead.
+        alive = max(self.alive_count_max, math.ceil(seconds / self.alive_interval_s)) if stdin else None
+        returncode, out, authenticated = _run(self.argv(request, alive_count_max=alive), stdin, seconds, limit)
         if returncode is None:
             raise HandsReplyLost(verb)  # late or oversize: the request may have run
         if returncode == _SSH_FAILED and not out and not authenticated:
