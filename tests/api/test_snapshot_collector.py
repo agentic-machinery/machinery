@@ -1415,7 +1415,7 @@ def _coordinator_fixture(tasks: Path, day: datetime) -> None:
 
 
 def test_analytics_child_serves_task_reads_from_the_collectors_cycle_inventory(tmp_path, monkeypatch):
-    """Catch a fresh analytics interpreter parsing every unchanged task file again, or dating that read as its own."""
+    """Catch a fresh analytics interpreter parsing every unchanged task file again."""
     from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex, read_monitor_task
     from lu_machinery.orchestration import task_record_store
 
@@ -1436,21 +1436,19 @@ def test_analytics_child_serves_task_reads_from_the_collectors_cycle_inventory(t
             self.requests += 1
             return self.reply
 
-    def read(link: Link) -> tuple[list[str], float | None]:
+    def read(link: Link) -> list[str]:
         child = snapshot_collector._CycleTaskBatch(CollectorTaskIndex(tmp_path, snapshot_collector._project_task), link)
         with child.use():
             paths = list(task_record_store.iter_task_records(tmp_path, include_archive=True))
             names = [read_monitor_task(path, tasks_dir=tmp_path)["task_id"] for path in paths]
             assert child.matching(frozenset({"done"}), archive=False)
         assert link.requests == 1
-        return names, child.started_at
+        return names
 
-    assert read(Link((collector.started_at, listing))) == (["one", "two"], collector.started_at)
+    assert read(Link(listing)) == ["one", "two"]
     assert parsed == []
     # A collector with no inventory for this job still gets an answer, from the child's own scan.
-    names, scanned_at = read(Link(None))
-    assert names == ["one", "two"] and len(parsed) == 2
-    assert scanned_at is not None and scanned_at > collector.started_at
+    assert read(Link(None)) == ["one", "two"] and len(parsed) == 2
 
 
 def test_analytics_child_reports_its_own_peak_memory_not_its_parents(tmp_path):
@@ -2143,11 +2141,10 @@ def test_analytics_child_is_handed_an_inventory_as_fresh_as_its_request(tmp_path
             assert tasks / "moved.json" in cycle.directories()[tasks].files
             archived = tasks / ARCHIVE_DIR_NAME / "moved.20261217T070100Z.archived.json"
             (tasks / "moved.json").rename(archived)
-            before = time.time()
             reply = asyncio.run(collector._task_inventory_now())
-        assert reply is not None and reply[0] >= before
-        assert set(reply[1][tasks].files) == {tasks / "kept.json"}
-        assert set(reply[1][archived.parent].files) == {archived}
+        assert reply is not None
+        assert set(reply[tasks].files) == {tasks / "kept.json"}
+        assert set(reply[archived.parent].files) == {archived}
     finally:
         collector.close()
 

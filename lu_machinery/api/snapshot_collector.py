@@ -539,12 +539,12 @@ class _CollectorLink:
         with self._send_lock:
             self._connection.send(item)
 
-    def task_inventory(self) -> tuple[float, dict[Path, Any]] | None:
-        """The collector's inventory as of this request and when it was read, or None when it has none."""
+    def task_inventory(self) -> dict[Path, Any] | None:
+        """The collector's inventory as of this request, or None when it has none."""
         self.send((_INVENTORY_REQUEST, None, None))
         if not self._connection.poll(_INVENTORY_WAIT_SECONDS):
             raise TimeoutError("collector task inventory busy")
-        reply: tuple[float, dict[Path, Any]] | None = self._connection.recv()
+        reply: dict[Path, Any] | None = self._connection.recv()
         return reply
 
 
@@ -561,12 +561,9 @@ class _CycleTaskBatch(CollectorTaskBatch):
 
     def directories(self) -> dict[Path, Any]:
         def load() -> dict[Path, Any]:
+            self.started_at = time.time()
             shared = self._link.task_inventory()
-            if shared is None:
-                self.started_at = time.time()
-                return self.index.refresh()
-            self.started_at, listing = shared
-            return listing
+            return self.index.refresh() if shared is None else shared
 
         return self.once("tasks", load, timeout=_INVENTORY_WAIT_SECONDS + 5.0)
 
@@ -1428,19 +1425,17 @@ class SnapshotCollector:
             self._in_flight.difference_update(keys)
             _trim_heap()
 
-    async def _task_inventory_now(self) -> tuple[float, dict[Path, Any]] | None:
+    async def _task_inventory_now(self) -> dict[Path, Any] | None:
         """The inventory as of this request, for an analytics child: only changed task files are parsed.
 
         The cycle's own reading can be older than the scan the child used to make. A report that
         opens a listed record afterwards would then miss one archived in between.
         """
-        scanned_at = time.time()
         try:
-            listing = await asyncio.to_thread(self._task_index.refresh)
+            return await asyncio.to_thread(self._task_index.refresh)
         except (OSError, TimeoutError) as exc:
             logger.warning("analytics child reads the task store itself: %s", type(exc).__name__)
             return None
-        return scanned_at, listing
 
     async def _run_analytics(self, specs: list[SnapshotSpec]) -> dict[str, bool]:
         started = time.time()
