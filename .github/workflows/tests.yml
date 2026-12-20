@@ -995,12 +995,13 @@ jobs:
             echo "pytest reported no test; no growth to print"
             exit 0
           fi
-          if "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests growth \
-            --progress "$work/progress.jsonl" --durations tests/pytest_shard_weights.json > "$work/growth.txt"; then
-            cat "$work/growth.txt"
+          # Held in a variable: the tests could write to any file staged in $work.
+          if report="$("$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests growth \
+            --progress "$work/progress.jsonl" --durations tests/pytest_shard_weights.json)"; then
+            printf '%s\n' "$report"
             # A test ID is contributor-controlled and the summary renders Markdown,
             # so it goes in a literal block. No report line can start with a fence.
-            printf '~~~text\n%s\n~~~\n' "$(cat "$work/growth.txt")" >> "$GITHUB_STEP_SUMMARY"
+            printf '~~~text\n%s\n~~~\n' "$report" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "::warning::the growth report could not be made"
           fi
