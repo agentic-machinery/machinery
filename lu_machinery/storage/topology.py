@@ -12,11 +12,14 @@ Contract (storage topology v1):
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import os
 import platform
 import re
+import select
 import stat
+import threading
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
@@ -452,16 +455,71 @@ def _path_looks_like_network(path: Path) -> bool:
     return len(parts) >= 3 and parts[1] == "Volumes" and parts[2] == SMB_SHARE_NAME
 
 
-# Filesystem types of regular files, keyed by resolved path, device, inode and
-# mtime_ns. Scanning the mount table cost most of a dictionary lookup (#3072).
-# A type is kept only when the matched mount point is on the file's own device,
-# so a mount that changed during the scan is never remembered. Cleared when full.
-_FILE_FS_TYPES: dict[tuple[str, int, int, int], str] = {}
+# Filesystem types of regular files, keyed by resolved path and mtime_ns, valid
+# while the mount table is unchanged. Scanning the mount table cost most of a
+# dictionary lookup (#3072). Linux marks /proc/self/mounts with POLLPRI after any
+# mount or unmount in this mount namespace; each poll resets the mark. Any change
+# clears the cache, and a scan that overlapped a change is not kept. Where the
+# table cannot be watched nothing is cached. Cleared when full.
+_FILE_FS_TYPES: dict[tuple[str, int], str] = {}
 _FILE_FS_TYPES_MAX = 64
+_MOUNTS_LOCK = threading.Lock()
+_mounts_watch: int | None = None  # descriptor of /proc/self/mounts
+_mounts_generation = 0
 
 
-def _device_of(path: str) -> int:
-    return os.stat(path).st_dev
+def _close_mounts_watch() -> None:
+    global _mounts_watch
+    if _mounts_watch is not None:
+        with contextlib.suppress(OSError):
+            os.close(_mounts_watch)
+    _mounts_watch = None
+
+
+def _mount_table_changed() -> bool | None:
+    """Whether the mount table changed since the previous call; ``None`` if it cannot be watched."""
+    global _mounts_watch
+    if _mounts_watch is None:
+        try:
+            _mounts_watch = os.open("/proc/self/mounts", os.O_RDONLY | os.O_CLOEXEC)
+        except (OSError, AttributeError):
+            return None
+        return True  # a new watch has seen nothing before now
+    try:
+        poller = select.poll()
+        poller.register(_mounts_watch, select.POLLPRI | select.POLLERR)
+        events = [mask for _, mask in poller.poll(0)]
+    except (OSError, ValueError, AttributeError):
+        events = [select.POLLNVAL]
+    if any(mask & select.POLLNVAL for mask in events):
+        _close_mounts_watch()
+        return None
+    return any(mask & (select.POLLPRI | select.POLLERR) for mask in events)
+
+
+def _reset_mounts_watch_in_child() -> None:
+    # A forked child shares the parent's open description, and so its poll resets.
+    global _MOUNTS_LOCK
+    _MOUNTS_LOCK = threading.Lock()
+    _close_mounts_watch()
+    _FILE_FS_TYPES.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_mounts_watch_in_child)
+
+
+def _mounts_generation_now() -> int | None:
+    """The current mount-table generation, clearing the cache on a change; call under the lock."""
+    global _mounts_generation
+    changed = _mount_table_changed()
+    if changed is None:
+        _FILE_FS_TYPES.clear()
+        return None
+    if changed:
+        _mounts_generation += 1
+        _FILE_FS_TYPES.clear()
+    return _mounts_generation
 
 
 def _fs_type_for_path(path: Path) -> str | None:
@@ -470,23 +528,28 @@ def _fs_type_for_path(path: Path) -> str | None:
         import psutil  # type: ignore
     except ImportError:
         return None
-    path_s = str(path.resolve()) if path.exists() else str(path)
-    key: tuple[str, int, int, int] | None = None
+    key: tuple[str, int] | None = None
+    generation: int | None = None
     try:
+        path_s = str(path.resolve()) if path.exists() else str(path)
         info = os.stat(path_s)
         if stat.S_ISREG(info.st_mode):
-            key = (path_s, info.st_dev, info.st_ino, info.st_mtime_ns)
-    except (OSError, ValueError):
+            key = (path_s, info.st_mtime_ns)
+    except (OSError, RuntimeError, ValueError):
         pass
-    if key is not None and key in _FILE_FS_TYPES:
-        return _FILE_FS_TYPES[key]
+    if key is not None:
+        with _MOUNTS_LOCK:
+            generation = _mounts_generation_now()
+            cached = _FILE_FS_TYPES.get(key) if generation is not None else None
+        if cached is not None:
+            return cached
     try:
         parts = psutil.disk_partitions(all=True)
     except Exception:
         return None
     best: str | None = None
-    best_mount = ""
     best_len = -1
+    path_s = str(path.resolve()) if path.exists() else str(path)
     for part in parts:
         mount = part.mountpoint.rstrip("/") or part.mountpoint
         if (
@@ -494,17 +557,13 @@ def _fs_type_for_path(path: Path) -> str | None:
             and len(mount) > best_len
         ):
             best = (part.fstype or "").lower()
-            best_mount = part.mountpoint
             best_len = len(mount)
-    if key is not None and best:
-        try:
-            same_device = _device_of(best_mount) == key[1]
-        except (OSError, ValueError):
-            same_device = False
-        if same_device:
-            if len(_FILE_FS_TYPES) >= _FILE_FS_TYPES_MAX:
-                _FILE_FS_TYPES.clear()
-            _FILE_FS_TYPES[key] = best
+    if key is not None and generation is not None and best and key[0] == path_s:
+        with _MOUNTS_LOCK:
+            if _mounts_generation_now() == generation:
+                if len(_FILE_FS_TYPES) >= _FILE_FS_TYPES_MAX:
+                    _FILE_FS_TYPES.clear()
+                _FILE_FS_TYPES[key] = best
     return best
 
 

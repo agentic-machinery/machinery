@@ -241,26 +241,50 @@ def test_selector_keeps_locality_and_worktree_refusals(checkouts, monkeypatch):
 
 
 
+
 class _Partitions:
     """A fake ``psutil`` whose mount table the test edits and whose scans it counts."""
 
     def __init__(self, mounts):
         self.mounts = mounts
         self.calls = 0
+        self.during_scan = None
 
     def disk_partitions(self, all=False):
         from types import SimpleNamespace
         self.calls += 1
-        return [SimpleNamespace(mountpoint=mount, fstype=fs) for mount, fs in self.mounts.items()]
+        seen = [SimpleNamespace(mountpoint=mount, fstype=fs) for mount, fs in self.mounts.items()]
+        if self.during_scan:
+            self.during_scan()
+        return seen
+
+
+class _MountEvents:
+    """Stands in for the /proc/self/mounts watch: ``change()`` is one mount or unmount."""
+
+    def __init__(self):
+        self.pending = True  # a new watch has seen nothing yet
+        self.watchable = True
+
+    def change(self):
+        self.pending = True
+
+    def __call__(self):
+        if not self.watchable:
+            return None
+        pending, self.pending = self.pending, False
+        return pending
 
 
 @pytest.fixture
 def mount_table(checkouts, monkeypatch, tmp_path):
     import sys
     table = _Partitions({str(tmp_path.resolve()): 'ext4'})
+    table.events = _MountEvents()
     monkeypatch.setitem(sys.modules, 'psutil', table)
     monkeypatch.setattr(storage, '_fs_type_for_path', _REAL_FS_TYPE)
     monkeypatch.setattr(storage, '_FILE_FS_TYPES', {})
+    monkeypatch.setattr(storage, '_mount_table_changed', table.events)
     return table
 
 
@@ -274,47 +298,105 @@ def test_repeated_lookup_of_unchanged_store_does_not_rescan_mounts(checkouts, mo
     assert mount_table.calls == 1
 
 
-def test_changed_store_is_never_served_from_stale_locality(checkouts, mount_table, tmp_path):
-    """Defect class: a cached "local" verdict admits a path or file that is now on network storage."""
+def test_changed_store_or_mounts_are_never_served_from_stale_locality(checkouts, mount_table, tmp_path):
+    """Defect class: a cached "local" type admits a path, file or mount that is now network storage."""
     primary, worker = checkouts
     local = make_db(primary / 'local.db')
+    assert storage.resolve_store('vesum', worker, env={'LU_VESUM_DB': str(local)}).path == local
+    # Another path to the very same file (same inode and mtime) on a network mount.
     share = tmp_path / 'share'
     share.mkdir()
-    remote = make_db(share / 'remote.db')
-    assert storage.resolve_store('vesum', worker, env={'LU_VESUM_DB': str(local)}).path == local
+    os.link(local, share / 'linked.db')
     mount_table.mounts[str(share.resolve())] = 'cifs'
-    # A different path.
-    refusal(storage.resolve_store('vesum', worker, env={'LU_VESUM_DB': str(remote)}), 'locality_network')
-    # The same path, now under a network mount after the file changed.
+    refusal(storage.resolve_store('vesum', worker, env={'LU_VESUM_DB': str(share / 'linked.db')}),
+            'locality_network')
+    # The same path after the file changed.
+    assert storage.resolve_store('vesum', worker, env={'LU_VESUM_DB': str(local)}).path == local
     mount_table.mounts[str(primary.resolve())] = 'nfs'
     stamp = local.stat().st_mtime_ns
     os.utime(local, ns=(stamp + 1_000_000, stamp + 1_000_000))
     refusal(storage.resolve_store('vesum', worker, env={'LU_VESUM_DB': str(local)}), 'locality_network')
-    # The same path and modification time, but another file (a new inode).
-    del mount_table.mounts[str(primary.resolve())]
-    other = make_db(primary / 'other.db')
-    replacement = make_db(primary / 'replacement.db')
+    # The same unchanged file after a mount or unmount.
+    other = make_db(tmp_path / 'other.db')
     assert storage.resolve_store('vesum', worker, env={'LU_VESUM_DB': str(other)}).path == other
-    mount_table.mounts[str(primary.resolve())] = 'nfs'
-    stamp = other.stat().st_mtime_ns
-    os.utime(replacement, ns=(stamp, stamp))
-    os.replace(replacement, other)
+    mount_table.mounts[str(tmp_path.resolve())] = 'nfs4'
+    mount_table.events.change()
     refusal(storage.resolve_store('vesum', worker, env={'LU_VESUM_DB': str(other)}), 'locality_network')
 
 
-def test_mount_changed_during_lookup_is_not_remembered(checkouts, mount_table, monkeypatch):
-    """Defect class: a mount seen during one scan is cached for a file on another device.
+def test_mount_change_during_a_scan_is_not_remembered(checkouts, mount_table):
+    """Defect class: a type seen while the mount table changed is cached for the settled table.
 
-    A local bind mount covers a network store's directory between the file's stat and the
-    mount scan, then goes away. The file is unchanged, so only the device check stops the
-    local type from being remembered for it.
+    A local bind mount covers a network store's directory while the table is scanned, then
+    goes away. Nothing about the file changes, so only the mount-change signal tells.
     """
     primary, worker = checkouts
     db = make_db(primary / 'data' / 'vesum.db')
-    real_device = storage._device_of
-    monkeypatch.setattr(storage, '_device_of', lambda mount: real_device(mount) + 1)
+
+    def unmount_bind():
+        mount_table.mounts[str(primary.resolve())] = 'nfs'
+        mount_table.events.change()
+
+    mount_table.mounts[str(primary.resolve())] = 'ext4'
+    mount_table.during_scan = unmount_bind
     assert storage.resolve_store('vesum', worker, env={}).path == db
-    monkeypatch.setattr(storage, '_device_of', real_device)
+    mount_table.during_scan = None
+    refusal(storage.resolve_store('vesum', worker, env={}), 'locality_network')
+    assert mount_table.calls == 2
+
+
+
+def test_mount_change_seen_by_another_lookup_during_a_scan_is_not_remembered(checkouts, mount_table, tmp_path):
+    """Defect class: a concurrent lookup consumes the mount-change signal while a scan runs.
+
+    The other lookup clears the cache; the scan that overlapped the change must not then
+    store its type, or the settled network mount is served as local from then on.
+    """
+    primary, worker = checkouts
+    db = make_db(primary / 'data' / 'vesum.db')
+    elsewhere = make_db(tmp_path / 'elsewhere.db')
+
+    def unmount_bind_seen_elsewhere():
+        mount_table.during_scan = None
+        mount_table.mounts[str(primary.resolve())] = 'nfs'
+        mount_table.events.change()
+        assert storage.resolve_store('lexdata', worker, env={'LU_LEXDATA_DB': str(elsewhere)}).path == elsewhere
+
+    mount_table.mounts[str(primary.resolve())] = 'ext4'
+    mount_table.during_scan = unmount_bind_seen_elsewhere
+    assert storage.resolve_store('vesum', worker, env={}).path == db
+    refusal(storage.resolve_store('vesum', worker, env={}), 'locality_network')
+
+def test_unwatchable_mount_table_is_never_cached(checkouts, mount_table):
+    """Defect class: where mount changes cannot be seen, a cached type outlives a remount."""
+    primary, worker = checkouts
+    make_db(primary / 'data' / 'vesum.db')
+    mount_table.events.watchable = False
+    storage.resolve_store('vesum', worker, env={})
     mount_table.mounts[str(primary.resolve())] = 'nfs'
     refusal(storage.resolve_store('vesum', worker, env={}), 'locality_network')
     assert mount_table.calls == 2
+
+
+@pytest.mark.skipif(not os.path.exists('/proc/self/mounts'), reason='needs a Linux mount table')
+@pytest.mark.filterwarnings('ignore:This process .* is multi-threaded:DeprecationWarning')
+def test_mount_watch_starts_changed_and_restarts_after_fork(monkeypatch):
+    """Defect class: a forked child trusts its parent's mount watch, whose resets the parent consumes."""
+    monkeypatch.setattr(storage, '_mounts_watch', None)
+    assert storage._mount_table_changed() is True
+    assert storage._mount_table_changed() in (False, True)
+    watch = storage._mounts_watch
+    assert watch is not None
+    read, write = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - child
+        os.close(read)
+        os.write(write, b'1' if storage._mounts_watch is None and storage._mount_table_changed() is True else b'0')
+        os._exit(0)
+    os.close(write)
+    try:
+        assert os.read(read, 1) == b'1'
+    finally:
+        os.close(read)
+        os.waitpid(pid, 0)
+        storage._close_mounts_watch()
