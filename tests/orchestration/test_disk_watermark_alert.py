@@ -96,10 +96,13 @@ def test_alerts_once_per_level_names_growth_and_rearms_each_level(tmp_path: Path
     assert publish.calls[3][1] != key
 
 
-def test_a_record_from_before_the_levels_counts_as_the_watermark(tmp_path: Path) -> None:
+@pytest.mark.parametrize("level", [None, "nan", "not a number"])
+def test_a_record_without_a_usable_level_counts_as_the_watermark(tmp_path: Path, level: str | None) -> None:
+    """Defect class: a record from before the levels, or a damaged one, re-posts the watermark alert every run."""
     state = tmp_path / "state" / watermark.STATE_NAME
     state.parent.mkdir()
-    state.write_text(json.dumps({"state": "above", "since_utc": "2026-10-15T00:00:00Z"}))
+    record = {"state": "above", "since_utc": "2026-10-15T00:00:00Z"} | ({} if level is None else {"level": level})
+    state.write_text(json.dumps(record))
     publish = _Recorder()
 
     assert "already reported" in _run(tmp_path, 86.0, publish, "2026-10-16T01:00:00Z")

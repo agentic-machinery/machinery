@@ -22,6 +22,7 @@ It reuses the backup alert's publisher and state files
 from __future__ import annotations
 
 import http.client
+import math
 import os
 import urllib.error
 import urllib.request
@@ -185,7 +186,7 @@ def _reported_level(state: dict[str, str], levels: tuple[float, ...]) -> float |
         level = float(state["level"])
     except (KeyError, TypeError, ValueError):
         return levels[-1]
-    return level if level == level else levels[-1]  # NaN is no level
+    return levels[-1] if math.isnan(level) else level
 
 
 def _default_growth() -> str:
