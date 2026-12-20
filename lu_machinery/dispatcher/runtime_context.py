@@ -67,7 +67,9 @@ def worker_reads(task_id: str, *, root: Path | None = None) -> list[Path]:
 
 
 def report_instruction(spec: TaskSpec) -> str:
-    return change_report.STRUCTURED if spec.options.get("output_schema_path") else change_report.TEXT
+    # Standalone skill catalog readers render the header without any task options.
+    options = getattr(spec, "options", {})
+    return change_report.STRUCTURED if options.get("output_schema_path") else change_report.TEXT
 
 
 def prompt(spec: TaskSpec, launch_prompt: bytes | None = None, *, placed_tasks: Path | None = None) -> bytes:
