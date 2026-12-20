@@ -244,6 +244,23 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         response_schema_version="ops-disk-census.v1",
     ),
     RouteContract(
+        "/api/ops/v1/incidents",
+        "exact",
+        "http",
+        "Open journal incidents (infra #2275), oldest first: id, server, unit, owner, area, count, first and last seen, "
+        "age, reopened and alerted. A missing, foreign, malformed or incomplete snapshot is unknown, never an "
+        "empty list; one past the writer's 30-minute bound is stale.",
+        "The SRE watch's lu-journal-incidents.v1 snapshot in batch_state (journal-incidents/latest.json), "
+        "written every 12 minutes from both servers' journals.",
+        "Read per request; no cache. Observation age is exposed in snapshot headers.",
+        ("operators", "agents"),
+        "Complements the alerts reading and the SRE watch's per-incident message to the CTO; log text and "
+        "closed incidents stay server-side.",
+        "low; read-only and allow-listed",
+        "keep",
+        response_schema_version="ops-journal-incidents.v1",
+    ),
+    RouteContract(
         "/artifacts",
         "prefix",
         "http",

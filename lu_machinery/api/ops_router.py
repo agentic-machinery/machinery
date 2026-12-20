@@ -1002,6 +1002,24 @@ class _InvalidIncident(ValueError):
     """An incident row whose required fields cannot be served as given."""
 
 
+def _unique_members(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """A JSON object whose every member name is unique: a repeated name would hide its first value."""
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate member")
+        result[key] = value
+    return result
+
+
+def _non_json_constant(name: str) -> object:
+    raise ValueError(f"non-JSON constant {name}")
+
+
+def _instant(stamp: str) -> datetime:
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+
+
 def _incident_row(item: object, *, now: datetime) -> dict:
     """The allow-listed fields of one open incident; any other field (a log sample among them) stays here."""
     if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not _INCIDENT_ID.fullmatch(item["id"]):
@@ -1013,9 +1031,12 @@ def _incident_row(item: object, *, now: datetime) -> dict:
     last_seen = panel_values.timestamp(item.get("last_seen"))
     if first_seen is None or last_seen is None or len(first_seen) == 10 or len(last_seen) == 10:
         raise _InvalidIncident("time")
-    first = datetime.fromisoformat(first_seen.replace("Z", "+00:00"))
-    if datetime.fromisoformat(last_seen.replace("Z", "+00:00")) < first:
+    first = _instant(first_seen)
+    if _instant(last_seen) < first:
         raise _InvalidIncident("last_seen before first_seen")
+    reopened, alerted = item.get("reopened"), item.get("alerted")
+    if type(reopened) is not bool or type(alerted) is not bool:
+        raise _InvalidIncident("flags")
     unit = item.get("unit")
     return {
         "id": item["id"],
@@ -1027,8 +1048,8 @@ def _incident_row(item: object, *, now: datetime) -> dict:
         "first_seen": first_seen,
         "last_seen": last_seen,
         "age_s": round(max(0.0, (now - first).total_seconds())),
-        "reopened": item.get("reopened") if type(item.get("reopened")) is bool else None,
-        "alerted": item.get("alerted") if type(item.get("alerted")) is bool else None,
+        "reopened": reopened,
+        "alerted": alerted,
     }
 
 
@@ -1052,7 +1073,9 @@ def _incidents_reading(path: Path, *, now: datetime) -> dict:
     try:
         if len(raw) > _INCIDENTS_MAX_BYTES:
             raise ValueError("snapshot too large")
-        snapshot = json_depth.loads(raw, max_depth=16)
+        snapshot = json_depth.loads(
+            raw, max_depth=16, object_pairs_hook=_unique_members, parse_constant=_non_json_constant
+        )
     except (ValueError, RecursionError) as exc:
         logger.warning("journal incidents snapshot refused: %s", type(exc).__name__)
         return {**base, "status": "unknown", "reason_code": "snapshot_invalid"}
@@ -1076,8 +1099,9 @@ def _incidents_reading(path: Path, *, now: datetime) -> dict:
         return {**base, "status": "unknown", "reason_code": "snapshot_invalid"}
     if len({row["id"] for row in incidents}) != len(incidents):
         return {**base, "status": "unknown", "reason_code": "snapshot_invalid"}
-    incidents.sort(key=lambda row: (row["first_seen"], row["id"]))
-    age = (now - datetime.fromisoformat(observed_at.replace("Z", "+00:00"))).total_seconds()
+    # By instant: the normalised text drops a whole second's fraction, so ``…:00Z`` sorts after ``…:00.5Z``.
+    incidents.sort(key=lambda row: (_instant(row["first_seen"]), row["id"]))
+    age = (now - _instant(observed_at)).total_seconds()
     if not snapshot["ok"]:
         status, reason = "unknown", "incomplete_run"
     elif age > INCIDENTS_STALE_AFTER_S:

@@ -121,6 +121,12 @@ def test_missing_snapshot_is_unknown_not_an_empty_list(env) -> None:
         (_snapshot(_incident(first_seen="soon")), "snapshot_invalid"),
         (_snapshot(_incident(last_seen=_stamp(timedelta(days=1)))), "snapshot_invalid"),
         (_snapshot(_incident(), _incident()), "snapshot_invalid"),
+        (_snapshot(_incident("inc-111111111111"), _incident(reopened="no")), "snapshot_invalid"),
+        (_snapshot(_incident("inc-111111111111"), _incident(alerted=1)), "snapshot_invalid"),
+        (_snapshot({k: v for k, v in _incident().items() if k != "alerted"}), "snapshot_invalid"),
+        # A repeated member hides its first value: here the incident behind an empty list.
+        (json.dumps(_snapshot(_incident()))[:-1] + ', "open": []}', "snapshot_invalid"),
+        (json.dumps(_snapshot())[:-1] + ', "suppressed_last_run": NaN}', "snapshot_invalid"),
     ],
 )
 def test_malformed_snapshot_is_unknown_with_no_partial_rows(env, content, reason: str) -> None:
@@ -158,6 +164,16 @@ def test_snapshot_past_the_writer_bound_is_stale(env) -> None:
     payload = response.json()
     assert (payload["status"], payload["reason_code"], payload["open_count"]) == ("stale", "snapshot_stale", 1)
     assert response.headers["X-Snapshot-State"] == "stale"
+
+
+def test_mixed_timestamp_precision_sorts_by_instant(env) -> None:
+    """Defect class: sorting the normalised text puts ``…:00.5Z`` before the earlier ``…:00Z``."""
+    client, write = env
+    whole = (datetime.now(UTC) - timedelta(hours=1)).replace(microsecond=0)
+    later = _incident("inc-000000000000", first_seen=whole.isoformat().replace("+00:00", ".5Z"))
+    earlier = _incident("inc-ffffffffffff", first_seen=whole.isoformat().replace("+00:00", "Z"))
+    write(_snapshot(later, earlier))
+    assert [row["id"] for row in client.get(ROUTE).json()["incidents"]] == ["inc-ffffffffffff", "inc-000000000000"]
 
 
 def test_no_open_incidents_is_ok_and_empty(env) -> None:

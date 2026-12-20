@@ -735,6 +735,14 @@ def test_missing_checkout_is_an_error_only_for_a_repository_with_task_records(ho
     report = scan({SLUG: host.tmp_path, MACHINERY: None})
     assert f"{MACHINERY}: missing_fleet_checkout" not in report["errors"]
 
+    # A settled record past the lookback is never scanned, checkout or not, so it needs no checkout.
+    old = (NOW - timedelta(days=mod.MAX_AGE_DAYS + 1)).isoformat()
+    host.record("old", repository=MACHINERY, finished_at=old, started_at=old, created_at=old)
+    assert [c.task_id for c in mod.load_records(host.tasks, NOW)[0]] == ["one"]
+    report = scan({SLUG: host.tmp_path, MACHINERY: None})
+    assert f"{MACHINERY}: missing_fleet_checkout" not in report["errors"]
+    (host.tasks / "old.json").unlink()
+
     # A record that belongs to machinery makes the missing checkout a real evidence gap.
     host.record("two", repository=MACHINERY)
     report = scan({SLUG: host.tmp_path, MACHINERY: None})
