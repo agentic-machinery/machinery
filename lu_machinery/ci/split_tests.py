@@ -52,6 +52,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 import zlib
 from collections import defaultdict
@@ -368,25 +369,39 @@ def shard_file_seconds(results: Path) -> tuple[dict[str, float], dict[str, float
     return dict(sorted(seconds.items())), speeds
 
 
-def growth_report(progress: Path, weights: dict[str, float], limit: int = 20) -> list[str]:
-    """Which files outgrew their weight, from the test reports a shard wrote before it stopped.
+def growth_report(progress: Path, weights: dict[str, float], now: float, limit: int = 20) -> list[str]:
+    """Which files outgrew their weight, from the records a shard wrote before it stopped.
 
-    ``progress`` holds one ``[node ID, seconds]`` JSON line per test phase, so it is usable when
-    the job was killed and pytest wrote no JUnit. The shard's pace (``runner_speed``) is divided
-    out first: a slow runner slows every file, while a file that grew stands out from the rest.
+    ``progress`` holds one JSON line per event, so it is usable when the job was killed and pytest
+    wrote no JUnit: ``[node ID, "start", epoch seconds]``, then ``[node ID, phase, seconds]`` per
+    finished phase. A test with no teardown was still running, and is charged its time up to ``now``.
+    The shard's pace (``runner_speed``) is divided out: a slow runner slows every file, while a file
+    that grew stands out from the rest.
     """
     observed: dict[str, float] = defaultdict(float)
+    running: dict[str, float] = {}
     for line in progress.read_text(encoding="utf-8").splitlines():
         try:
-            nodeid, seconds = json_depth.loads(line, max_depth=2)
+            nodeid, phase, seconds = json_depth.loads(line, max_depth=2)
         except ValueError:  # the kill can cut the last line short
             continue
+        if phase == "start":
+            running[nodeid] = seconds
+            continue
         observed[nodeid.split("::", 1)[0]] += seconds
+        if phase == "teardown":
+            running.pop(nodeid, None)
+        elif nodeid in running:
+            running[nodeid] += seconds  # this phase is counted already
     pace = runner_speed(observed, {name: weights[name] for name in observed if name in weights})
+    for nodeid, since in running.items():
+        observed[nodeid.split("::", 1)[0]] += now - since
     growth = {name: seconds / pace - weights.get(name, 0.0) for name, seconds in observed.items()}
     ran, recorded_total = sum(observed.values()), sum(weights.get(name, 0.0) for name in observed)
     totals = f"{len(observed)} file(s) ran {ran:.0f} test-seconds against {recorded_total:.0f} recorded"
     lines = [f"{totals}; runner pace {pace:.2f}x the weights."]
+    for nodeid, since in sorted(running.items(), key=lambda item: (item[1], item[0]))[:limit]:
+        lines.append(f"- still running when the shard stopped: {log_text(nodeid)}, {now - since:.1f}s so far")
     for name, extra in sorted(growth.items(), key=lambda item: (-item[1], item[0]))[:limit]:
         if extra > 0:
             recorded = f"{weights[name]:.1f}s recorded" if name in weights else "no recorded weight"
@@ -463,14 +478,14 @@ Related: .github/workflows/ci.yml; issues #9065 and #11040.
         "--limit", type=int, default=SAMPLE_LIMIT, help=f"successful timing samples, 1..20 (default: {SAMPLE_LIMIT})"
     )
     growth = commands.add_parser("growth", help="print the files that outgrew their recorded weight in one shard")
-    growth.add_argument("--progress", required=True, type=Path, help="JSON lines of [node ID, seconds], e.g. progress.jsonl")
+    growth.add_argument("--progress", required=True, type=Path, help="the recorder's JSON lines, e.g. progress.jsonl")
     growth.add_argument("--durations", required=True, type=Path, help="weights the shard was split with")
     args = parser.parse_args(argv)
 
     if args.command == "growth":
         try:
             weights = validate_durations(json_depth.loads(args.durations.read_text(encoding="utf-8"), max_depth=512))
-            print("\n".join(growth_report(args.progress, weights)))
+            print("\n".join(growth_report(args.progress, weights, time.time())))
         except (OSError, ValueError) as exc:
             print(f"growth report unavailable: {type(exc).__name__}", file=sys.stderr)
             return 1

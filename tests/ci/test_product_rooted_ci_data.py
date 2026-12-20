@@ -271,66 +271,71 @@ def test_tracked_test_missing_from_all_manifest_sections_fails_ci(tmp_path: Path
     assert (runner_temp / "pytest" / "all-run-files").read_text(encoding="utf-8") == "tests/test_run.py\n"
 
 
-def test_shard_killed_at_its_time_limit_still_names_the_file_that_grew(tmp_path: Path) -> None:
-    """Defect class: a shard cancelled mid-run leaves no timing, so nobody can see which file grew.
+def test_shard_killed_at_its_time_limit_names_the_test_it_was_running(tmp_path: Path) -> None:
+    """Defect class: a shard cancelled mid-test leaves no record of the test that used up its time.
 
-    Runs the recorder exactly as tests.yml writes it, kills pytest while a test is still running,
-    then runs the workflow's own report step on what is left.
+    Runs the recorder exactly as tests.yml writes it, kills pytest inside a test, then runs the
+    workflow's own report step, which must also survive a record it cannot read.
     """
     steps = yaml.safe_load((REPO / ".github/workflows/tests.yml").read_text(encoding="utf-8"))["jobs"]["pytest"]["steps"]
     run = {step["name"]: step for step in steps if "name" in step}
     recorder = run["pytest"]["run"].split("machinery_ci_recorder.py\" <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
     (tmp_path / "machinery_ci_recorder.py").write_text(recorder, encoding="utf-8")
-    work = tmp_path / "pytest"
-    work.mkdir()
     tests = tmp_path / "tests"
     tests.mkdir()
-    (tests / "test_grown.py").write_text(
-        "import threading\n\ndef test_slow():\n    threading.Event().wait(0.5)\n", encoding="utf-8")
     (tests / "test_stuck.py").write_text(
-        "import threading\n\ndef test_quick():\n    pass\n\ndef test_never_ends():\n    threading.Event().wait(60)\n",
-        encoding="utf-8")
-    (work / "recorded-weights.json").write_text(
-        json.dumps({"tests/test_grown.py": 0.1, "tests/test_stuck.py": 5.0}), encoding="utf-8")
+        "import threading\nfrom pathlib import Path\n\ndef test_quick():\n    pass\n\ndef test_never_ends():\n"
+        "    Path('entered').touch()\n    threading.Event().wait(60)\n", encoding="utf-8")
+    (tests / "pytest_shard_weights.json").write_text(json.dumps({"tests/test_stuck.py": 0}), encoding="utf-8")
+    work = tmp_path / "pytest"
+    work.mkdir()
     progress = work / "progress.jsonl"
-    env = {**os.environ, "PYTHONPATH": str(tmp_path), "MACHINERY_CI_PROGRESS": str(progress)}
     killed = subprocess.Popen(
         [sys.executable, "-m", "pytest", "-p", "machinery_ci_recorder", "-p", "no:cacheprovider", "-q",
-         f"--rootdir={tmp_path}", "--junitxml", str(work / "pytest.xml"), "tests/test_grown.py", "tests/test_stuck.py"],
-        cwd=tmp_path, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+         f"--rootdir={tmp_path}", "--junitxml", str(work / "pytest.xml"), "tests/test_stuck.py"],
+        cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(tmp_path), "MACHINERY_CI_PROGRESS": str(progress)},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
-    try:
-        reached = threading.Event()
+    entered = threading.Event()
 
-        def watch() -> None:
-            while killed.poll() is None and not reached.wait(0.05):
-                if progress.exists() and "test_quick" in progress.read_text(encoding="utf-8"):
-                    reached.set()
+    def watch() -> None:
+        while killed.poll() is None and not entered.wait(0.05):
+            if (tmp_path / "entered").exists():
+                entered.set()
 
-        watcher = threading.Thread(target=watch)
-        watcher.start()
-        watcher.join(timeout=60)
-    finally:
-        killed.kill()
-        output, _ = killed.communicate(timeout=30)
-    assert reached.is_set(), output
+    watcher = threading.Thread(target=watch)
+    watcher.start()
+    watcher.join(timeout=60)
+    killed.kill()
+    output, _ = killed.communicate(timeout=30)
+    assert entered.is_set(), output
     assert not (work / "pytest.xml").exists()
 
     report = run["Files that outgrew their weight"]
     assert report["if"] == "always()"
     venv_python = tmp_path / "test-venv" / "bin" / "python"
     venv_python.parent.mkdir(parents=True)
-    venv_python.write_text(f'#!/bin/sh\nshift 2\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    venv_python.write_text(
+        f'#!/bin/sh\nshift 2\nPYTHONPATH="{REPO}" exec "{sys.executable}" "$@"\n', encoding="utf-8")
     venv_python.chmod(0o755)
     summary = tmp_path / "summary.md"
-    shown = subprocess.run(
-        ["bash", "-c", report["run"]], cwd=REPO, capture_output=True, text=True, timeout=30,
-        env={**os.environ, "RUNNER_TEMP": str(tmp_path), "GITHUB_STEP_SUMMARY": str(summary)},
-    )
+
+    def show() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-c", report["run"]], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+            env={**os.environ, "RUNNER_TEMP": str(tmp_path), "GITHUB_STEP_SUMMARY": str(summary)},
+        )
+
+    shown = show()
     assert shown.returncode == 0, shown.stdout + shown.stderr
-    assert '"tests/test_grown.py": 0.5s run, 0.1s recorded, +0.4s at this pace' in shown.stdout
-    assert "test_stuck" not in shown.stdout
+    assert '- still running when the shard stopped: "tests/test_stuck.py::test_never_ends", ' in shown.stdout
+    assert '- "tests/test_stuck.py": ' in shown.stdout
+    assert "test_quick" not in shown.stdout
     assert summary.read_text(encoding="utf-8") == shown.stdout
+    progress.write_text("5\n", encoding="utf-8")
+    unreadable = show()
+    assert unreadable.returncode == 0, unreadable.stdout + unreadable.stderr
+    assert "::warning::" in unreadable.stdout
 
 
 def test_growth_report_separates_a_grown_file_from_a_slow_runner(tmp_path: Path) -> None:
@@ -339,12 +344,16 @@ def test_growth_report_separates_a_grown_file_from_a_slow_runner(tmp_path: Path)
 
     weights = {f"tests/test_{number}.py": 10.0 for number in range(12)}
     seconds = {name: 15.0 for name in weights} | {"tests/test_3.py": 90.0, "tests/test_new.py": 30.0}
+    events = [[f"{name}::test_x", "call", value] for name, value in seconds.items()]
+    # test_5 started at 100 and spent 2 s in setup; 45 s more have passed by 147.
+    events += [["tests/test_5.py::test_y", "start", 100.0], ["tests/test_5.py::test_y", "setup", 2.0]]
     progress = tmp_path / "progress.jsonl"
-    lines = [json.dumps([f"{name}::test_x", value]) for name, value in seconds.items()]
-    progress.write_text("\n".join(lines) + '\n["tests/test_3.py::cut', encoding="utf-8")
-    assert growth_report(progress, weights) == [
-        "13 file(s) ran 285 test-seconds against 120 recorded; runner pace 1.50x the weights.",
+    progress.write_text("".join(json.dumps(event) + "\n" for event in events) + '["tests/test_3.py::cut', encoding="utf-8")
+    assert growth_report(progress, weights, now=147.0) == [
+        "13 file(s) ran 332 test-seconds against 120 recorded; runner pace 1.50x the weights.",
+        '- still running when the shard stopped: "tests/test_5.py::test_y", 45.0s so far',
         '- "tests/test_3.py": 90.0s run, 10.0s recorded, +50.0s at this pace',
+        '- "tests/test_5.py": 62.0s run, 10.0s recorded, +31.3s at this pace',
         '- "tests/test_new.py": 30.0s run, no recorded weight, +20.0s at this pace',
     ]
 

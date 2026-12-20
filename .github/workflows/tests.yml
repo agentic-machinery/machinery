@@ -15,7 +15,7 @@
 # - The job is a matrix of shards. Each shard gives the validated [run] list
 #   to lu_machinery.ci.split_tests (the source repository's ci.yml pattern):
 #   whole files, longest first onto the least-loaded shard, weighted by
-#   lu_machinery/ci/pytest-file-durations.json, with an unweighted file
+#   tests/pytest_shard_weights.json, with an unweighted file
 #   at the median. Every shard computes every slice and fails unless the
 #   slices partition the [run] list exactly, with no shard empty, so a file is
 #   never dropped and never runs twice. No file is pinned to a shard
@@ -30,10 +30,10 @@
 # - Each shard prints its per-file seconds (`split_tests durations` over its JUnit
 #   report) and the files that outgrew their weight (`split_tests growth`, also after
 #   a kill at the time limit). One run measures its runners as much as its tests, so
-#   refresh the weights from several merge-group runs: divide each shard's seconds by
-#   its pace, take the median per file, and scale the result so the files already
-#   recorded keep their total. pr_affected_tests spends the same numbers as a budget
-#   in seconds, so a larger total would defer more tests from pull requests.
+#   refresh tests/pytest_shard_weights.json from several merge-group runs: divide each
+#   shard's seconds by its pace, then take the median per file. The pull request
+#   planner reads lu_machinery/ci/pytest-file-durations.json instead, as a budget in
+#   seconds: raising those numbers defers tests from pull requests.
 # - `pytest shards` needs the matrix and runs always(). It fails unless every
 #   shard succeeded, so a failed, cancelled or skipped shard fails this
 #   workflow, and with it ci-gate.yml's `pytest` job.
@@ -533,14 +533,12 @@ jobs:
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/pytest"
-          # The pytest step deletes lu_machinery; the growth report still needs the weights.
-          cp lu_machinery/ci/pytest-file-durations.json "$work/recorded-weights.json"
           if [ "$EVENT_NAME" != pull_request ]; then
             # The installed wheel's splitter (-I keeps the checkout off sys.path)
             # reads the committed weights for the full suite.
             for shard in $(seq 1 "$SHARDS"); do
               "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests split \
-                --shard "$shard" --of "$SHARDS" --durations lu_machinery/ci/pytest-file-durations.json \
+                --shard "$shard" --of "$SHARDS" --durations tests/pytest_shard_weights.json \
                 --history /dev/null < "$work/all-run-files" > "$work/slice-$shard"
             done
           fi
@@ -686,6 +684,7 @@ jobs:
           import os
           import shlex
           import sys
+          import time
 
           import pytest
 
@@ -755,11 +754,17 @@ jobs:
                   self.deselected += worker["deselected"]
                   self.collect_errors += worker["collect_errors"]
 
-              def pytest_runtest_logreport(self, report):
+              def note(self, *event):
+                  # Flushed per event: a shard killed at its time limit writes
+                  # no JUnit, and this is all that is left of it.
                   if self.progress:
-                      # Flushed per report: a shard killed at its time limit
-                      # writes no JUnit, and this is all that is left of it.
-                      print(json.dumps([report.nodeid, report.duration]), file=self.progress, flush=True)
+                      print(json.dumps(event), file=self.progress, flush=True)
+
+              def pytest_runtest_logstart(self, nodeid, location):
+                  self.note(nodeid, "start", time.time())
+
+              def pytest_runtest_logreport(self, report):
+                  self.note(report.nodeid, report.when, report.duration)
                   if report.failed:
                       # A cancelled job never reaches the session-end summary,
                       # so name each failed or errored node as its report arrives.
@@ -980,6 +985,7 @@ jobs:
           "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests durations "$report"
 
       # always(): a shard cancelled at its time limit still says which files grew.
+      # Diagnostic only: a report that cannot be made never changes the shard's result.
       - name: Files that outgrew their weight
         if: always()
         run: |
@@ -989,8 +995,10 @@ jobs:
             echo "pytest reported no test; no growth to print"
             exit 0
           fi
-          "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests growth \
-            --progress "$work/progress.jsonl" --durations "$work/recorded-weights.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          if ! "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests growth \
+            --progress "$work/progress.jsonl" --durations tests/pytest_shard_weights.json | tee -a "$GITHUB_STEP_SUMMARY"; then
+            echo "::warning::the growth report could not be made"
+          fi
 
       - &remove_test_files
         name: Remove test files
