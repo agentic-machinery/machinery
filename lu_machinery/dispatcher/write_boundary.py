@@ -241,16 +241,24 @@ _BROKER_TIMEOUTS = {"gh": 120, "fleet-publish": 30, "fleet-deliveries": 30, "tur
 _BROKER_CONNECTIONS = 8
 
 
-def placed_sources_required(agent: str, options: dict) -> bool:
-    """Project the relay for native workers of a Sources product, independently of review evidence."""
+def placed_sources_required(agent: str, options: dict, *, prompt: bytes = b"", repository: dict | None = None) -> bool:
+    """Use the same Sources requirement for host selection, peer preflight and read-only projection."""
     from lu_machinery.agent_runtime.sources_read_only import sources_server_path
     from lu_machinery.dispatcher.placement import PLACED_WRITE_AGENTS
 
     if is_ukrainian_content_task(options):
         return True
+    if agent not in PLACED_WRITE_AGENTS:
+        return False
+    # Only the uploaded brief counts. The runtime skill catalogue lists this skill on every launch.
+    if b"verify-ukrainian" in prompt:
+        return True
+    # Main knows the target registry row. The peer identifies it from the selected primary clone.
+    if repository is not None:
+        return bool(repository.get("sources_server"))
     # hands_serve supplies the binding path. If it disappears the worker must still require it.
     # Registered consumers without a Sources server keep their empty MCP map.
-    if agent not in PLACED_WRITE_AGENTS or not os.environ.get(PLACEMENT_HOST_CONTEXT_ENV):
+    if not os.environ.get(PLACEMENT_HOST_CONTEXT_ENV):
         return False
     server = sources_server_path()
     return server is not None and server.is_file()

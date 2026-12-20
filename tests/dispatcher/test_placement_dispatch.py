@@ -963,11 +963,14 @@ def test_placed_author_cannot_silently_drop_sources_or_enable_writers(world, sou
 @pytest.mark.parametrize("args", [
     ("--language-lane", "ukrainian"), ("--review-profile", "ukrainian"),
     ("--research-track", "l2-uk-a1"), ("--mode", "workspace-write", "--research-task-family", "ukrainian-authoring"),
+    ("--prompt", "Load verify-ukrainian for this review."), ("--research-task-family", "curriculum"),
 ])
-def test_ukrainian_automatic_fallback_and_explicit_refusal_on_old_or_offline_peer(
+def test_sources_automatic_fallback_and_explicit_refusal_on_old_or_offline_peer(
     world, local_origin, sources_product, capabilities, args,
 ):
     """An absent tunnel must neither start a peer nor misdiagnose a supported class."""
+    if "curriculum" in args:
+        world.metadata["sources_server"] = ".mcp/servers/sources/server.py"
     world.enable(("codex:read-only", "codex:workspace-write"), weight="normal")
     world.hands.capabilities = capabilities
     args = (*args, "--base", "origin/main")
@@ -975,6 +978,8 @@ def test_ukrainian_automatic_fallback_and_explicit_refusal_on_old_or_offline_pee
     assert code == 0, output.err
     plan = json.loads(output.out)
     assert plan["server"] == placement.MAIN and plan["placement"]["refused"] == {PEER: "sources_unavailable"}
+    code, output = world.dispatch(*args, "--server", PEER, "--dry-run")
+    assert code == 2 and "placement_sources_unavailable" in output.err
     code, output = world.dispatch(*args, "--server", PEER)
     assert code == 2 and "placement_sources_unavailable" in output.err
     assert world.hands.audit == [("list", "*", None)] and store.read(TASK, missing_ok=True) is None

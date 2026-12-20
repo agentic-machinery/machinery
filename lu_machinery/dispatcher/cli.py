@@ -1260,8 +1260,9 @@ def _dispatch(args) -> int:
             public = False
         if server not in (None, placement.MAIN) and not public:
             raise placement.PlacementError("placement_repo_private_unsupported")
-        # The content classifier covers Ukrainian reviews, language lanes and curriculum tracks.
-        requires_sources = providers.is_ukrainian_content_task(vars(args))
+        from lu_machinery.dispatcher.write_boundary import placed_sources_required
+
+        requires_sources = placed_sources_required(agent, vars(args), prompt=prompt, repository=info)
         writable = args.mode == "workspace-write" and agent in placement.PLACED_WRITE_AGENTS
         from lu_machinery.dispatcher.providers.opencode import main_only_endpoint
 

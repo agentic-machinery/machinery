@@ -2984,10 +2984,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
     from lu_machinery.dispatcher import checks, hands_serve, output_schema
 
     request = placement.validate_request(blobs, task_id, run_nonce, put_quota_bytes=put_quota_bytes)
-    # Inspect the uploaded brief before runtime_context adds the catalogue listing every skill.
-    # A verification brief on a different checkout also needs the host product's reader policy.
-    needs_sources = (write_boundary.placed_sources_required(request["agent"], request["options"])
-                     or (request["agent"] in placement.PLACED_WRITE_AGENTS and b"verify-ukrainian" in blobs["prompt"]))
+    needs_sources = write_boundary.placed_sources_required(request["agent"], request["options"], prompt=blobs["prompt"])
     # A queued launch can outlive its hello. Never start the provider on a stale capability.
     if needs_sources and not hands_serve.sources_available():
         raise placement.PlacementError("placement_sources_unavailable")
