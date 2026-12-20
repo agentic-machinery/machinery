@@ -2940,6 +2940,8 @@ def test_typed_publisher_secondary_rate_limit_is_one_typed_attempt(tmp_path, gh_
         "    endpoint = args[args.index('--method') + 2]\n"
         "    if '/compare/' in endpoint:\n"
         "        payload = {'files': [{'filename': 'lu_machinery/example.py', 'status': 'modified'}]}\n"
+        "    elif '/timeline?' in endpoint:\n"
+        "        payload = []\n"
         "    elif '/issues/' in endpoint:\n"
         "        payload = {'number': 42, 'state': 'open', 'milestone': None}\n"
         "    elif 'state=open' in endpoint:\n"
@@ -3887,7 +3889,7 @@ def test_pr_create_applies_explicit_and_inherited_milestones_and_refuses_invalid
             endpoint = argv[4]
             if "/compare/" in endpoint:
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"files": [{"filename": "README.md", "status": "modified"}]}), "")
-            if "/pulls?state=open" in endpoint:
+            if "/pulls?state=open" in endpoint or "/timeline?" in endpoint:
                 return subprocess.CompletedProcess(argv, 0, json.dumps([[]]), "")
             if "/pulls?state=closed" in endpoint:
                 return subprocess.CompletedProcess(argv, 0, json.dumps([]), "")
@@ -3971,7 +3973,7 @@ def test_pr_create_milestone_patch_confirmation_not_found_and_rate_limit(tmp_pat
             endpoint = argv[4]
             if "/compare/" in endpoint:
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"files": [{"filename": "README.md", "status": "modified"}]}), "")
-            if "/pulls?state=open" in endpoint:
+            if "/pulls?state=open" in endpoint or "/timeline?" in endpoint:
                 return subprocess.CompletedProcess(argv, 0, json.dumps([[]]), "")
             if "/pulls?state=closed" in endpoint:
                 return subprocess.CompletedProcess(argv, 0, json.dumps([]), "")

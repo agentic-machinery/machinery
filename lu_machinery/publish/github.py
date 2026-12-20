@@ -1809,6 +1809,7 @@ _MAX_PR_CLOSING_ISSUES = 20
 _DUPLICATE_CLOSED_WINDOW_DAYS = 14
 _MIN_REPLACEMENT_REASON_CHARS = 20
 _MAX_CLOSED_PR_PAGES = 50
+RETRY_DIAGNOSIS_MARKER = "<!-- retry-diagnosis -->"
 
 
 valid_milestone_text = github_client.valid_milestone_text
@@ -2612,6 +2613,106 @@ def _refuse_duplicate_pr(
         f"PR_DUPLICATE_REFUSED: conflicting PR(s) already exist in {gh_repo}: {rendered_conflicts}. "
         f"Continue the existing PR, or add {' and '.join(missing_parts)} in the PR body; nothing was created."
     )
+
+
+def _refuse_undiagnosed_retry(
+    read_runner,
+    dest: str,
+    gh_repo: str,
+    title: str,
+    body: str,
+    cwd: Path,
+    environment: dict[str, str],
+    *,
+    injected: bool = False,
+) -> None:
+    """Refuse a third PR for an issue, or a same-title retry, until the issue says why the closed ones failed.
+
+    Any tracking keyword counts, ``Refs`` included. The release tracking issue of the target repository is
+    exempt: every release PR links it, so its closed PRs are not attempts at one change.
+    """
+    from lu_machinery.orchestration.integration_sweep import TRUSTED_ASSOCIATIONS
+
+    host = dest.split("/", 1)[0]
+    entry = _fleet_catalog_entry(dest, environment, bind_inactive=True)
+    tracker = entry[1].get("release_issue") if entry is not None else None
+    release_links = _pr_issue_links(f"Refs {tracker}", gh_repo) if tracker else []
+    release_issues = {(repo_name.lower(), num) for repo_name, num, _ in release_links}
+    for ref_repo, number, _is_closing in _pr_issue_links(body, gh_repo):
+        key = (ref_repo.lower(), number)
+        if key in release_issues:
+            continue
+        label = f"#{number}" if same_repository(ref_repo, gh_repo) else f"{ref_repo}#{number}"
+        linked_fleet = _fleet_catalog_row(f"{host}/{ref_repo}", env=environment, bind_inactive=True)
+        query_repo = linked_fleet.active_github if linked_fleet is not None else ref_repo
+        unreadable = f"PR_RETRY_UNVERIFIABLE: timeline of linked issue {label} is unreadable; nothing was created."
+        try:
+            result = read_runner(
+                [
+                    "gh", "api", "--method", "GET", f"repos/{query_repo}/issues/{number}/timeline?per_page=100",
+                    "--paginate", "--slurp", *_hostname_flag(dest),
+                ],
+                cwd=cwd,
+                env=dict(environment),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+        except github_client.GitHubRateLimited:
+            raise
+        except Exception:
+            raise gate.PublishBlocked(unreadable) from None
+        limited = github_client.refusal_of(result, injected=injected)
+        if limited is not None:
+            raise limited
+        if result.returncode:
+            if is_not_found_result(result):
+                continue  # _require_pr_issue_link decides whether a missing issue is acceptable.
+            raise gate.PublishBlocked(unreadable)
+        failed: dict[int, tuple[datetime, str]] = {}
+        diagnosed_at: list[datetime] = []
+        try:
+            pages = json_depth.loads(result.stdout, max_depth=512)
+            if not isinstance(pages, list) or not pages or not all(isinstance(page, list) for page in pages):
+                raise ValueError("timeline pages malformed")
+            for event in (event for page in pages for event in page):
+                kind = event.get("event")
+                if kind == "commented":
+                    text = event["body"] or ""
+                    if (
+                        text.startswith(RETRY_DIAGNOSIS_MARKER)
+                        and event["author_association"] in TRUSTED_ASSOCIATIONS
+                        and len(_visible_text(_markdown_prose(text))) >= _MIN_REPLACEMENT_REASON_CHARS
+                    ):
+                        diagnosed_at.append(_parse_utc_timestamp(event["created_at"]))
+                elif kind == "cross-referenced":
+                    pull = event["source"].get("issue") or {}
+                    if (
+                        not pull.get("pull_request")
+                        or pull["state"] != "closed"
+                        or pull["pull_request"]["merged_at"] is not None
+                        or not same_repository(pull["repository"]["full_name"], gh_repo)
+                    ):
+                        continue
+                    if key in {(name.lower(), num) for name, num, _ in _pr_issue_links(pull["body"] or "", gh_repo)}:
+                        failed[pull["number"]] = (_parse_utc_timestamp(pull["closed_at"]), pull["title"])
+        except (ValueError, TypeError, KeyError, AttributeError):
+            raise gate.PublishBlocked(unreadable) from None
+        by_closure = sorted(failed, key=lambda num: failed[num][0])
+        blocking = set(by_closure[:2]) if len(by_closure) >= 2 else set()
+        blocking |= {num for num in failed if _normalize_pr_title(failed[num][1]) == _normalize_pr_title(title)}
+        if not blocking:
+            continue
+        last_closed = max(failed[num][0] for num in blocking)
+        if any(moment > last_closed for moment in diagnosed_at):
+            continue
+        names = ", ".join(f"#{num} ({failed[num][1]!r})" for num in sorted(blocking))
+        raise gate.PublishBlocked(
+            f"PR_RETRY_REFUSED: PR(s) for issue {label} were closed without being merged: {names}. Before another "
+            f"attempt, comment on {label} why they failed and what changes now. Start the comment with "
+            f"'{RETRY_DIAGNOSIS_MARKER}' and post it after {last_closed:%Y-%m-%dT%H:%M:%SZ}; nothing was created."
+        )
 
 
 def _resolve_linked_issue_milestone(
@@ -6614,6 +6715,10 @@ def publish(
                     readiness_runner, dest, gh_repo, fields["body"], tier, cwd, environment,
                     injected=runner is not None, issue_cache=issue_cache, action_tail="nothing was created",
                 )
+            _refuse_undiagnosed_retry(
+                readiness_runner, dest, gh_repo, fields["title"], fields["body"], cwd, environment,
+                injected=runner is not None,
+            )
             _refuse_duplicate_pr(
                 readiness_runner, dest, gh_repo, fields["title"], fields["body"], cwd, environment,
                 injected=runner is not None,
