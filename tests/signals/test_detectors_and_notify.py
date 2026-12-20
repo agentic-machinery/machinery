@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ssl
 import threading
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -20,6 +21,7 @@ from lu_machinery.signals.detectors.telemetry import (
 from lu_machinery.signals.notify import (
     HEARTBEAT_USER_AGENT,
     FleetCommsNotifier,
+    StandaloneEmailNotifier,
     evaluate_escalation,
     ping_external_heartbeat,
     render_opaque_external_alert,
@@ -237,6 +239,48 @@ def test_telemetry_completeness_replay_freshness_missing_thresholds_and_healthy_
     assert len(out_clean.readings) == 1
     assert out_clean.readings[0].status is ReadingStatus.CLEAR
 
+    # 5. F16: fresh report with per-measure null denominator + reason='telemetry_log_missing' emits UNKNOWN for that measure.
+    missing_log_payloads = {
+        "/api/telemetry/v1/process-report": {
+            "generated_at": fresh_ts,
+            "freshness": {"report_stale": False},
+            "result": {
+                "gaps": {},
+                "metrics": [
+                    {
+                        "id": "lead_time_p50_s",
+                        "this_week": {
+                            "value": None,
+                            "denominator": None,
+                            "known": None,
+                            "unknown": None,
+                            "unknown_share": None,
+                            "reason": "telemetry_log_missing",
+                        },
+                    },
+                ],
+            },
+        },
+        "/api/telemetry/v1/errors?window=7d": {
+            "generated_at": fresh_ts,
+            "freshness": {},
+            "result": {"unknown_by_reason": {}},
+        },
+    }
+
+    def missing_log_fetch(url: str, _timeout: float) -> dict[str, Any]:
+        for suffix, body in missing_log_payloads.items():
+            if url.endswith(suffix):
+                return body
+        raise AssertionError(url)
+
+    out_unavail = detect_telemetry_completeness(spec, now=now, thresholds=thresholds, fetcher=missing_log_fetch)
+    assert not out_unavail.source_unknown
+    by_subj_unavail = {r.subject: r for r in out_unavail.readings}
+    assert "unknown-share:lead_time_p50_s" in by_subj_unavail
+    assert by_subj_unavail["unknown-share:lead_time_p50_s"].status is ReadingStatus.UNKNOWN
+    assert by_subj_unavail["unknown-share:lead_time_p50_s"].reason_code == "telemetry_measure_unavailable"
+
 
 def test_operator_cli_signed_out_and_monitor_health_detectors() -> None:
     """Defect class: CLI sign-out or Monitor outage goes undetected or stale alerts falsely clear (AC-07)."""
@@ -252,12 +296,18 @@ def test_operator_cli_signed_out_and_monitor_health_detectors() -> None:
         fetcher=lambda _u, _t: {
             "status": "ok",
             "observed_at": (now - timedelta(seconds=10)).isoformat(),
-            "alerts": [{"alertname": "CliHealthSignedOut", "subject": "claude"}],
+            "alerts": [
+                {"alertname": "CliHealthSignedOut", "subject": "claude"},
+                {"alertname": "CliHealthSignedOut", "subject": "Cursor agent"},
+            ],
         },
     )
     assert not out_breached.source_unknown
-    assert out_breached.readings[0].status is ReadingStatus.BREACHED
-    assert out_breached.readings[0].subject == "cli:claude"
+    subjects = {r.subject: r for r in out_breached.readings}
+    assert "cli:claude" in subjects and subjects["cli:claude"].status is ReadingStatus.BREACHED
+    # F5: Monitor display labels with spaces ('Cursor agent') normalize to ledger-safe identifiers.
+    assert "cli:cursor-agent" in subjects
+    assert subjects["cli:cursor-agent"].evidence_ref == "alert:CliHealthSignedOut:cli:cursor-agent"
 
     out_stale = detect_operator_cli_signed_out(
         cli_spec,
@@ -476,4 +526,85 @@ def test_fleet_comms_notifier_publishes_durable_message_and_returns_receipt(tmp_
     )
     assert repeat.ok
     assert repeat.receipt_id == receipt.receipt_id
+
+
+def test_smtp_notifier_omits_internal_headers_verifies_tls_and_refuses_plaintext_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: SMTP egress leaks internal signal ID in headers, skips TLS cert verification, or authenticates in plaintext (AC-05, F3, F4)."""
+    now = datetime(2026, 12, 20, 21, 45, tzinfo=UTC)
+    alert = render_opaque_external_alert(
+        level="act-now",
+        opaque_category="auth",
+        case_ref="SIG-ABCDEF012345",
+        occurred_at=now,
+    )
+    captured: dict[str, Any] = {}
+
+    class _FakeSMTP:
+        def __init__(self, host: str, port: int, timeout: float = 10.0) -> None:
+            captured["host"] = host
+            captured["port"] = port
+
+        def __enter__(self) -> _FakeSMTP:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def starttls(self, *, context: ssl.SSLContext | None = None) -> None:
+            captured["tls_context"] = context
+
+        def login(self, user: str, password: str) -> None:
+            captured["login_called"] = True
+
+        def send_message(self, msg: Any) -> dict[str, Any]:
+            captured["raw_msg"] = msg.as_string()
+            captured["headers"] = list(msg.keys())
+            return {}
+
+    monkeypatch.setattr("smtplib.SMTP", _FakeSMTP)
+
+    # 1. Authenticated SMTP without STARTTLS MUST be refused before connecting or logging in (F4).
+    plaintext_sender = StandaloneEmailNotifier(
+        host="smtp.example.invalid",
+        port=587,
+        username="alerts-user",
+        password="dummy-fixture-password",
+        mail_from="from@example.invalid",
+        mail_to="to@example.invalid",
+        use_starttls=False,
+    )
+    refused = plaintext_sender.send(
+        alert=alert,
+        case_ref="SIG-ABCDEF012345",
+        idempotency_key="signal-esc:operator-cli-signed-out:occ-1234:s1",
+    )
+    assert not refused.ok
+    assert refused.error == "smtp_auth_requires_tls"
+    assert "login_called" not in captured
+
+    # 2. Authenticated STARTTLS passes verifying SSLContext and strips internal idempotency/signal IDs (F3, F4).
+    tls_sender = StandaloneEmailNotifier(
+        host="smtp.example.invalid",
+        port=587,
+        username="alerts-user",
+        password="dummy-fixture-password",
+        mail_from="from@example.invalid",
+        mail_to="to@example.invalid",
+        use_starttls=True,
+    )
+    ok_receipt = tls_sender.send(
+        alert=alert,
+        case_ref="SIG-ABCDEF012345",
+        idempotency_key="signal-esc:operator-cli-signed-out:occ-1234:s1",
+    )
+    assert ok_receipt.ok
+    ctx = captured["tls_context"]
+    assert isinstance(ctx, ssl.SSLContext)
+    assert ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.check_hostname is True
+    assert set(captured["headers"]) == {"Subject", "From", "To", "X-Signal-Case-Ref", "Content-Type", "Content-Transfer-Encoding", "MIME-Version"}
+    assert "operator-cli-signed-out" not in captured["raw_msg"]
+    assert "X-Signal-Idempotency-Key" not in captured["raw_msg"]
 

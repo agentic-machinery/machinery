@@ -13,7 +13,7 @@ from typing import Any
 
 import yaml
 
-from lu_machinery.common.repo_root import machinery_root
+from lu_machinery.common.repo_root import MachineryConfigError, configured_primary_root, machinery_root
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.signals.types import (
     ALLOWED_ACT_HANDLERS,
@@ -170,6 +170,30 @@ def _slugify_heading(title: str) -> str:
     lowered = title.strip().lower()
     cleaned = _NON_SLUG_RE.sub("", lowered)
     return re.sub(r"\s+", "-", cleaned).strip("-")
+
+
+def resolve_repo_root(repo_root: Path | None = None) -> Path | None:
+    """Resolve the machinery source checkout root for checkout-owned inputs (runbooks, fixtures, timers).
+
+    When running from an installed wheel (``site-packages/lu_machinery``), ``machinery_root().parent``
+    is ``site-packages`` and does not contain ``docs/runbooks/``. Check explicit ``repo_root`` first,
+    then in-checkout ``machinery_root().parent``, then configured primary checkout, then ``Path.cwd()``.
+    """
+    if repo_root is not None:
+        return repo_root
+    pkg_parent = machinery_root().parent
+    if (pkg_parent / "docs" / "runbooks").is_dir():
+        return pkg_parent
+    try:
+        primary = configured_primary_root()
+    except MachineryConfigError:
+        primary = None
+    if primary is not None and (primary / "docs" / "runbooks").is_dir():
+        return primary
+    cwd = Path.cwd()
+    if (cwd / "docs" / "runbooks").is_dir():
+        return cwd
+    return None
 
 
 def _runbook_anchors(path: Path) -> set[str]:
@@ -411,7 +435,11 @@ def _validate_signal_entry(
         raise RegistryValidationError(
             f"{prefix}.runbook: must match docs/runbooks/<name>.md#<anchor> (public runbook only)"
         )
-    if check_runbooks and repo_root is not None:
+    if check_runbooks:
+        if repo_root is None:
+            raise RegistryValidationError(
+                f"{prefix}.runbook: cannot verify {runbook} without a repository checkout (--repo-root)"
+            )
         rel_file, anchor = runbook.split("#", 1)
         rb_path = repo_root / rel_file
         if not rb_path.is_file():
@@ -541,7 +569,7 @@ def validate_registry_data(
         raise RegistryValidationError("signals must be a non-empty list")
 
     owners = allowed_owners if allowed_owners is not None else registered_owner_lanes()
-    root = repo_root if repo_root is not None else machinery_root().parent
+    root = resolve_repo_root(repo_root)
     specs: list[SignalSpec] = []
     seen_ids: set[str] = set()
     for index, entry in enumerate(raw_signals):

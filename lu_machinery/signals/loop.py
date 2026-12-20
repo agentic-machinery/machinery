@@ -47,6 +47,7 @@ from lu_machinery.signals.ledger import (
     trip_circuit,
 )
 from lu_machinery.signals.notify import (
+    DeliveryReceipt,
     FleetCommsNotifier,
     FleetNotifier,
     OwnerNotifier,
@@ -239,8 +240,10 @@ def _is_observe_only(registry: SignalRegistry, *, observe_only: bool) -> bool:
 def _effective_mode(spec: SignalSpec, *, global_observe: bool, circuit_open: bool) -> str:
     if global_observe or spec.manual_handler:
         return "observe"
-    if circuit_open and spec.mode == "act":
-        return "propose"
+    if circuit_open:
+        # F9: an open circuit demotes 'act' to 'propose' and suppresses 'propose' handler calls
+        # (detection and escalation remain active until circuit-reset).
+        return "propose" if spec.mode == "act" else "observe"
     if spec.mode == "act" and (
         spec.id in SLICE1_FORBIDDEN_ACT_SIGNALS
         or any(spec.handler.startswith(p) for p in SLICE1_FORBIDDEN_ACT_PREFIXES)
@@ -263,22 +266,27 @@ def _send_escalation(
     now: datetime,
     fleet_notifier: FleetNotifier,
     owner_notifier: OwnerNotifier,
+    timeout_s: float,
 ) -> bool:
-    """Deliver one escalation step and append ``escalated`` + ``notified`` rows."""
-    idempotency_key = f"signal-esc:{case.case_id}:s{decision_stage}"
-    if decision_target == "owner_channel":
-        alert = render_opaque_external_alert(
-            level=spec.level,
-            opaque_category=spec.opaque_category,
-            case_ref=case.case_ref,
-            occurred_at=now,
-        )
-        receipt = owner_notifier.send(
-            alert=alert,
-            case_ref=case.case_ref,
-            idempotency_key=idempotency_key,
-        )
-    else:
+    """Deliver one bounded escalation step and append ``escalated`` + ``notified`` rows."""
+    retry_suffix = f":r{case.failed_escalation_attempts}" if case.failed_escalation_attempts > 0 else ""
+    idempotency_key = f"signal-esc:{case.case_id}:s{decision_stage}{retry_suffix}"
+    # F7: end any open read transaction before blocking network delivery.
+    conn.commit()
+
+    def _deliver() -> DeliveryReceipt:
+        if decision_target == "owner_channel":
+            alert = render_opaque_external_alert(
+                level=spec.level,
+                opaque_category=spec.opaque_category,
+                case_ref=case.case_ref,
+                occurred_at=now,
+            )
+            return owner_notifier.send(
+                alert=alert,
+                case_ref=case.case_ref,
+                idempotency_key=idempotency_key,
+            )
         channel, recipient = (
             ("cto", "claude-cto") if decision_target == "cto" else resolve_lane_recipient(spec.owner)
         )
@@ -289,12 +297,31 @@ def _send_escalation(
             f"Acknowledge: .venv/bin/python -I -m lu_machinery.signals ack --case-id {case.case_id} "
             "--actor <lane> --deadline <ISO-UTC> --reason escalation_ack"
         )
-        receipt = fleet_notifier.send(
+        return fleet_notifier.send(
             recipient=recipient,
             channel=channel,
             body=body,
             idempotency_key=idempotency_key,
             correlation_id=f"signal:{case.case_id}",
+        )
+
+    try:
+        receipt = _run_with_timeout(_deliver, timeout_s)
+    except FuturesTimeoutError:
+        receipt = DeliveryReceipt(
+            ok=False,
+            channel="owner-email" if decision_target == "owner_channel" else "fleet-comms",
+            recipient="owner" if decision_target == "owner_channel" else spec.owner,
+            receipt_id=None,
+            error="escalation_delivery_timeout",
+        )
+    except Exception as exc:
+        receipt = DeliveryReceipt(
+            ok=False,
+            channel="owner-email" if decision_target == "owner_channel" else "fleet-comms",
+            recipient="owner" if decision_target == "owner_channel" else spec.owner,
+            receipt_id=None,
+            error=f"escalation_delivery_error:{type(exc).__name__}",
         )
 
     append_action(
@@ -339,7 +366,7 @@ def _send_escalation(
             occurred_at=now,
         )
     conn.commit()
-    return receipt.ok
+    return bool(receipt.ok)
 
 
 def run_tick(
@@ -403,6 +430,9 @@ def run_tick(
                 "SELECT pg_try_advisory_lock(%s) AS locked",
                 (TICK_ADVISORY_LOCK_ID,),
             ).fetchone()
+            # F7: commit immediately so the session-scoped advisory lock stays held
+            # without leaving an idle transaction open across detector/notifier waits.
+            conn.commit()
             advisory_acquired = bool(lock_row and lock_row["locked"])
             if not advisory_acquired:
                 return TickSummary(
@@ -426,8 +456,11 @@ def run_tick(
             breached_signal_ids: set[str] = set()
             deadline_hit = False
 
+            def _remaining_s() -> float:
+                return registry.tick_deadline_s - (monotonic_fn() - t0)
+
             for spec in _topological_signals(registry.signals):
-                remaining = registry.tick_deadline_s - (monotonic_fn() - t0)
+                remaining = _remaining_s()
                 if remaining <= 0:
                     deadline_hit = True
                     notes.append(f"tick_deadline_exceeded_before:{spec.id}")
@@ -443,6 +476,8 @@ def run_tick(
                     else resolve_callable(spec.detector)
                 )
                 det_timeout = min(registry.detector_deadline_s, remaining)
+                # F7: ensure no read transaction is open while waiting on detector I/O.
+                conn.commit()
                 try:
                     det_call: Callable[[], DetectorOutput] = partial(
                         detector_fn,
@@ -482,11 +517,17 @@ def run_tick(
 
                 now = now_fn().astimezone(UTC)
                 open_cases = list_open_cases(conn, signal_id=spec.id)
+                open_subjects = {c.subject for c in open_cases}
+                prefix = f"{spec.id}::"
 
-                # UNKNOWN is NEVER CLEAR: keep all open cases open, never reset hysteresis, take no action.
+                # UNKNOWN is NEVER CLEAR: keep all open cases open, take no action,
+                # and (F11) reset pre-opening hysteresis streaks so non-consecutive breaches cannot open a case.
                 if output.source_unknown or all(r.status is ReadingStatus.UNKNOWN for r in output.readings):
                     unknown_sources += 1
                     reason = output.unknown_reason or "source_unreadable"
+                    for key in list(hysteresis_state.keys()):
+                        if key.startswith(prefix) and key[len(prefix) :] not in open_subjects:
+                            hysteresis_state.pop(key, None)
                     for existing in open_cases:
                         if existing.last_event != "observed" or existing.last_reason_code != "source_unreadable":
                             append_action(
@@ -509,13 +550,36 @@ def run_tick(
                 breached_by_subject = {
                     r.subject: r for r in output.readings if r.status is ReadingStatus.BREACHED
                 }
+                unknown_by_subject = {
+                    r.subject: r for r in output.readings if r.status is ReadingStatus.UNKNOWN
+                }
                 if breached_by_subject:
                     breached_signal_ids.add(spec.id)
 
                 parent_inhibited = bool(spec.parent and spec.parent in breached_signal_ids)
 
-                # Clear subjects that are no longer breached (only when source is NOT unknown).
+                # Clear subjects that are no longer breached AND NOT individually UNKNOWN (F16).
                 for existing in open_cases:
+                    if existing.subject in unknown_by_subject:
+                        unk_reading = unknown_by_subject[existing.subject]
+                        if existing.last_event != "observed" or existing.last_reason_code != "source_unreadable":
+                            append_action(
+                                conn,
+                                case_id=existing.case_id,
+                                case_ref=existing.case_ref,
+                                signal_id=spec.id,
+                                subject=existing.subject,
+                                occurrence_id=existing.occurrence_id,
+                                event="observed",
+                                actor="signal-loop",
+                                registry_version=registry.version_sha256,
+                                reason_code="source_unreadable",
+                                evidence_ref=unk_reading.evidence_ref,
+                                metadata={"unknown_reason": unk_reading.reason_code},
+                                occurred_at=now,
+                            )
+                            conn.commit()
+                        continue
                     if existing.subject not in breached_by_subject:
                         hysteresis_state.pop(f"{spec.id}::{existing.subject}", None)
                         append_action(
@@ -548,16 +612,20 @@ def run_tick(
                         conn.commit()
                         resolved += 1
 
-                # Reset hysteresis streaks for subjects that cleared before ever opening a case.
-                prefix = f"{spec.id}::"
+                # Reset hysteresis streaks for subjects that cleared or went UNKNOWN before opening a case.
                 for key in list(hysteresis_state.keys()):
                     if key.startswith(prefix):
                         subj = key[len(prefix) :]
                         if subj not in breached_by_subject:
                             hysteresis_state.pop(key, None)
 
-                # Process each breached subject.
+                # Process each breached subject, enforcing the tick deadline per subject (F6).
                 for subject, reading in sorted(breached_by_subject.items()):
+                    if _remaining_s() <= 0:
+                        deadline_hit = True
+                        notes.append(f"tick_deadline_exceeded_during:{spec.id}:{subject}")
+                        break
+
                     h_key = f"{spec.id}::{subject}"
                     streak = int(hysteresis_state.get(h_key, 0)) + 1
                     hysteresis_state[h_key] = streak
@@ -569,6 +637,9 @@ def run_tick(
                         occ_id = new_occurrence_id()
                         case_id = new_case_id(spec.id, occ_id)
                         case_ref = new_case_ref()
+                        obs_meta: dict[str, Any] = {"owner": spec.owner, "streak": streak}
+                        if reading.metric_name:
+                            obs_meta["metric_name"] = reading.metric_name
                         append_action(
                             conn,
                             case_id=case_id,
@@ -581,7 +652,7 @@ def run_tick(
                             registry_version=registry.version_sha256,
                             reason_code="inhibited_by_parent" if parent_inhibited else reading.reason_code,
                             evidence_ref=reading.evidence_ref,
-                            metadata={"owner": spec.owner, "streak": streak},
+                            metadata=obs_meta,
                             occurred_at=now,
                         )
                         conn.commit()
@@ -590,7 +661,7 @@ def run_tick(
                         if case is None:
                             continue
                     elif case.status == "accepted":
-                        # #2897 Rule 4: known bug returns by itself above return_threshold or past review_by.
+                        # #2897 Rule 4 & F15: reopen on review_by expiry OR when the exact bound metric exceeds threshold.
                         should_reopen = False
                         reopen_reason = "known_bug_review_due"
                         if case.accepted_review_by is not None and now.date() >= case.accepted_review_by:
@@ -598,6 +669,8 @@ def run_tick(
                             reopen_reason = "known_bug_review_due"
                         elif (
                             case.accepted_return_threshold is not None
+                            and case.accepted_return_metric is not None
+                            and reading.metric_name == case.accepted_return_metric
                             and reading.metric_value is not None
                             and reading.metric_value > case.accepted_return_threshold
                         ):
@@ -617,6 +690,7 @@ def run_tick(
                                 reason_code=reopen_reason,
                                 evidence_ref=reading.evidence_ref,
                                 metadata={
+                                    "metric_name": reading.metric_name,
                                     "metric_value": reading.metric_value,
                                     "return_threshold": case.accepted_return_threshold,
                                 },
@@ -672,6 +746,7 @@ def run_tick(
                     # Handler execution (observe | propose | act) with operation-key fencing & circuit breaker.
                     circuit_open = is_circuit_tripped(conn, spec.id)
                     eff_mode = _effective_mode(spec, global_observe=global_observe, circuit_open=circuit_open)
+                    last_attempt = case.last_attempt_at or case.last_acted_at
 
                     if (
                         eff_mode in {"propose", "act"}
@@ -681,11 +756,13 @@ def run_tick(
                         and case.action_attempts < spec.limits.attempts
                         and count_actions_in_last_hour(conn, signal_id=spec.id, now=now)
                         < spec.limits.max_actions_per_hour
-                        and (
-                            case.last_acted_at is None
-                            or (now - case.last_acted_at).total_seconds() >= spec.limits.cooldown_s
-                        )
+                        and (last_attempt is None or (now - last_attempt).total_seconds() >= spec.limits.cooldown_s)
                     ):
+                        rem_handler = _remaining_s()
+                        if rem_handler <= 0:
+                            deadline_hit = True
+                            notes.append(f"tick_deadline_exceeded_before_handler:{spec.id}:{subject}")
+                            break
                         op_key = f"{spec.id}:{case.occurrence_id}:{eff_mode}:a{case.action_attempts + 1}"
                         intent_id = claim_operation_intent(
                             conn,
@@ -702,7 +779,7 @@ def run_tick(
                             metadata={"mode": eff_mode, "attempt": case.action_attempts + 1},
                             occurred_at=now,
                         )
-                        # Commit intent BEFORE running handler (write-before-act).
+                        # Commit intent BEFORE running handler (write-before-act + F7 short transaction).
                         conn.commit()
                         if intent_id is None:
                             if case.pending_intent_key == op_key:
@@ -727,7 +804,6 @@ def run_tick(
                                 if handler_overrides and spec.id in handler_overrides
                                 else resolve_callable(spec.handler)
                             )
-                            rem_handler = max(1.0, registry.tick_deadline_s - (monotonic_fn() - t0))
                             try:
                                 handler_call: Callable[[], HandlerOutcome] = partial(
                                     handler_fn,
@@ -824,28 +900,45 @@ def run_tick(
                                         occurred_at=now,
                                     )
                                 conn.commit()
-                                actions_executed += 1
+                                if event_name == "acted":
+                                    actions_executed += 1
 
-                    # Re-read case and evaluate escalation schedule (even in observe mode if not global_observe).
+                    # Re-read case and evaluate escalation schedule (bounded by remaining tick budget).
                     case = active_case_for_subject(conn, signal_id=spec.id, subject=subject)
+                    conn.commit()
                     if case is not None and not global_observe and spec.egress_owner == "signal-loop":
                         esc = evaluate_escalation(spec=spec, case=case, now=now)
-                        if esc.should_notify and _send_escalation(
-                            conn=conn,
-                            spec=spec,
-                            case=case,
-                            decision_stage=esc.stage,
-                            decision_target=esc.target,
-                            decision_reason=esc.reason_code,
-                            missed_target=esc.missed_target,
-                            registry_version=registry.version_sha256,
-                            now=now,
-                            fleet_notifier=fleet,
-                            owner_notifier=owner_channel,
-                        ):
-                            escalations_sent += 1
+                        if esc.should_notify:
+                            rem_esc = _remaining_s()
+                            if rem_esc <= 0:
+                                deadline_hit = True
+                                notes.append(f"tick_deadline_exceeded_before_escalation:{spec.id}:{subject}")
+                                break
+                            if _send_escalation(
+                                conn=conn,
+                                spec=spec,
+                                case=case,
+                                decision_stage=esc.stage,
+                                decision_target=esc.target,
+                                decision_reason=esc.reason_code,
+                                missed_target=esc.missed_target,
+                                registry_version=registry.version_sha256,
+                                now=now,
+                                fleet_notifier=fleet,
+                                owner_notifier=owner_channel,
+                                timeout_s=min(registry.detector_deadline_s, rem_esc),
+                            ):
+                                escalations_sent += 1
+
+                if deadline_hit:
+                    break
 
             _atomic_write_json(hysteresis_path, hysteresis_state)
+
+            # F6: also verify remaining tick budget BEFORE emitting the dead-man success heartbeat.
+            if not deadline_hit and _remaining_s() <= 0:
+                deadline_hit = True
+                notes.append("tick_deadline_exceeded_before_heartbeat")
 
             if deadline_hit:
                 return TickSummary(
@@ -865,6 +958,7 @@ def run_tick(
                     notes=tuple(notes),
                 )
 
+            conn.commit()
             hb_ok, hb_detail = heartbeat()
             return TickSummary(
                 status="ok",

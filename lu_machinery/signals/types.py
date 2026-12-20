@@ -290,12 +290,15 @@ class CaseState:
     accepted_return_metric: str | None = None
     accepted_return_threshold: float | None = None
     escalation_stage: int = 0
+    failed_escalation_attempts: int = 0
     action_attempts: int = 0
     failed_verifications: int = 0
     last_acted_at: datetime | None = None
+    last_attempt_at: datetime | None = None
     last_notified_at: datetime | None = None
     last_reason_code: str | None = None
     pending_intent_key: str | None = None
+    observed_metric_name: str | None = None
 
 
 @dataclass(frozen=True)

@@ -83,8 +83,9 @@ def signals_pg(tmp_path: Path):
     suffix = uuid4().hex[:10]
     db_name = f"sig_test_{suffix}"
     role_name = f"sig_svc_{suffix}"
+    role_password = f"pw_{uuid4().hex}"
     owner_dsn = make_conninfo(base_dsn, dbname=db_name)
-    service_dsn = make_conninfo(base_dsn, dbname=db_name, user=role_name)
+    service_dsn = make_conninfo(base_dsn, dbname=db_name, user=role_name, password=role_password)
 
     try:
         if base_dsn_created and bindir is not None and local_cluster is not None and sock_dir is not None:
@@ -122,7 +123,12 @@ def signals_pg(tmp_path: Path):
             started = True
 
         with psycopg.connect(base_dsn, autocommit=True) as admin:
-            admin.execute(sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(role_name)))
+            admin.execute(
+                sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                    sql.Identifier(role_name),
+                    sql.Literal(role_password),
+                )
+            )
             admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
 
         schema_sql = SCHEMA_SQL_PATH.read_text(encoding="utf-8")
@@ -284,6 +290,7 @@ def test_ack_and_accept_known_bug_enforce_2897_rules_4_and_5(signals_pg: dict[st
             actor="signal-loop",
             registry_version=reg.version_sha256,
             reason_code="telemetry_unknown_share_high",
+            metadata={"metric_name": "unknown_share:lead_time_p50_s"},
             occurred_at=now,
         )
         conn.commit()
@@ -361,6 +368,55 @@ def test_ack_and_accept_known_bug_enforce_2897_rules_4_and_5(signals_pg: dict[st
                     today=now.date(),
                     now=now,
                 )
+
+        # F15: mismatched return_metric is refused; non-numeric cases without observed metric_name are refused.
+        with pytest.raises(KnownBugRefusedError, match="does not match case metric"):
+            accept_known_bug(
+                conn,
+                case_id=cid1,
+                spec=telemetry_spec,
+                actor="codex-monitor",
+                owner="monitor",
+                workaround="Read daily telemetry report while fix lands.",
+                review_by=date(2027, 1, 20),
+                return_metric="unrelated_metric",
+                return_threshold=0.25,
+                registry_version=reg.version_sha256,
+                today=now.date(),
+                now=now,
+            )
+
+        occ_nonnum = new_occurrence_id()
+        cid_nonnum = new_case_id(telemetry_spec.id, occ_nonnum)
+        append_action(
+            conn,
+            case_id=cid_nonnum,
+            case_ref=new_case_ref(),
+            signal_id=telemetry_spec.id,
+            subject="missing-source:rework_after_merge",
+            occurrence_id=occ_nonnum,
+            event="observed",
+            actor="signal-loop",
+            registry_version=reg.version_sha256,
+            reason_code="telemetry_measure_missing_source",
+            occurred_at=now,
+        )
+        conn.commit()
+        with pytest.raises(KnownBugRefusedError, match="no measured numeric metric"):
+            accept_known_bug(
+                conn,
+                case_id=cid_nonnum,
+                spec=telemetry_spec,
+                actor="codex-monitor",
+                owner="monitor",
+                workaround="Track gap manually.",
+                review_by=date(2027, 1, 20),
+                return_metric="missing_source_count",
+                return_threshold=1.0,
+                registry_version=reg.version_sha256,
+                today=now.date(),
+                now=now,
+            )
 
         # Valid known-bug acceptance succeeds.
         acc_id = accept_known_bug(
@@ -519,7 +575,7 @@ def test_owner_problem_closure_gate_refuses_every_missing_proof(signals_pg: dict
             )
 
         # 4. Acted row without a verified/resolved row on that case -> refused.
-        with pytest.raises(ClosureGateError, match="no verified outcome row"):
+        with pytest.raises(ClosureGateError, match="verified outcome row"):
             close_problem(
                 conn,
                 problem_id=prob_id,
@@ -532,7 +588,52 @@ def test_owner_problem_closure_gate_refuses_every_missing_proof(signals_pg: dict
                 actor="claude-cto",
             )
 
-        # 5. Once verified row is appended, closure succeeds!
+        # 4b. F14: observe-only clearance (observed -> verified -> resolved with NO acted row) MUST be refused.
+        occ_obs_only = new_occurrence_id()
+        cid_obs_only = new_case_id("telemetry-completeness", occ_obs_only)
+        cref_obs_only = new_case_ref()
+        append_action(
+            conn,
+            case_id=cid_obs_only,
+            case_ref=cref_obs_only,
+            signal_id="telemetry-completeness",
+            subject="unknown-share:lead_time_p50_s",
+            occurrence_id=occ_obs_only,
+            event="observed",
+            actor="signal-loop",
+            registry_version=reg.version_sha256,
+            reason_code="telemetry_unknown_share_high",
+            occurred_at=now,
+        )
+        obs_only_ver_id = append_action(
+            conn,
+            case_id=cid_obs_only,
+            case_ref=cref_obs_only,
+            signal_id="telemetry-completeness",
+            subject="unknown-share:lead_time_p50_s",
+            occurrence_id=occ_obs_only,
+            event="verified",
+            actor="signal-loop",
+            registry_version=reg.version_sha256,
+            reason_code="signal_cleared",
+            metadata={"verified_ok": True},
+            occurred_at=now + timedelta(minutes=5),
+        )
+        conn.commit()
+        with pytest.raises(ClosureGateError, match="no handler execution"):
+            close_problem(
+                conn,
+                problem_id=prob_id,
+                registry=reg,
+                signal_id="telemetry-completeness",
+                cause_fix_ref="pr:agentic-machinery/machinery#3111",
+                replay_test_ref="tests/signals/test_detectors_and_notify.py::test_replay",
+                control_check_ref="tests/signals/test_detectors_and_notify.py::test_control",
+                action_ledger_id=obs_only_ver_id,
+                actor="claude-cto",
+            )
+
+        # 5. Once verified row is appended after acted, closure succeeds!
         verified_id = append_action(
             conn,
             case_id=case_id,

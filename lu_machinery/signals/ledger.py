@@ -282,11 +282,14 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
         acc_metric: str | None = None
         acc_threshold: float | None = None
         escalation_stage = 0
+        failed_escalation_attempts = 0
         action_attempts = 0
         failed_verifications = 0
         last_acted_at: datetime | None = None
+        last_attempt_at: datetime | None = None
         last_notified_at: datetime | None = None
         pending_intent_key: str | None = None
+        observed_metric_name: str | None = None
 
         for row in case_rows:
             ev = str(row["event"])
@@ -298,6 +301,8 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
             if ev == "observed":
                 if status == "resolved":
                     status = "open"
+                if isinstance(meta.get("metric_name"), str) and meta["metric_name"].strip():
+                    observed_metric_name = meta["metric_name"].strip()
             elif ev == "intent":
                 op_key = row.get("operation_key")
                 if isinstance(op_key, str) and op_key.strip():
@@ -310,6 +315,7 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
                 acc_metric = None
                 acc_threshold = None
                 escalation_stage = 0
+                failed_escalation_attempts = 0
             elif ev == "acknowledged":
                 status = "acknowledged"
                 ack_by = str(row["actor"])
@@ -329,18 +335,30 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
             elif ev == "acted":
                 action_attempts += 1
                 last_acted_at = ts
+                last_attempt_at = ts
                 pending_intent_key = None
-            elif ev in {"refused", "ambiguous"}:
+            elif ev == "refused":
+                # F8: a confirmed refusal consumes a bounded attempt and enforces cooldown,
+                # enabling bounded retry with a fresh operation_key on a later tick.
+                action_attempts += 1
+                last_attempt_at = ts
+                pending_intent_key = None
+            elif ev == "ambiguous":
                 pending_intent_key = None
             elif ev == "verified":
                 if meta.get("verified_ok") is False:
                     failed_verifications += 1
             elif ev == "escalated":
-                stage = meta.get("stage")
-                if isinstance(stage, int):
-                    escalation_stage = max(escalation_stage, stage)
+                # F10: only advance escalation_stage on accepted delivery; track failed attempts separately.
+                if meta.get("delivery_ok") is False:
+                    failed_escalation_attempts += 1
                 else:
-                    escalation_stage += 1
+                    stage = meta.get("stage")
+                    if isinstance(stage, int):
+                        escalation_stage = max(escalation_stage, stage)
+                    else:
+                        escalation_stage += 1
+                    failed_escalation_attempts = 0
             elif ev == "notified":
                 last_notified_at = ts
 
@@ -362,12 +380,15 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
             accepted_return_metric=acc_metric,
             accepted_return_threshold=acc_threshold,
             escalation_stage=escalation_stage,
+            failed_escalation_attempts=failed_escalation_attempts,
             action_attempts=action_attempts,
             failed_verifications=failed_verifications,
             last_acted_at=last_acted_at,
+            last_attempt_at=last_attempt_at,
             last_notified_at=last_notified_at,
             last_reason_code=str(last["reason_code"]) if last.get("reason_code") is not None else None,
             pending_intent_key=pending_intent_key,
+            observed_metric_name=observed_metric_name,
         )
     return result
 
@@ -596,6 +617,15 @@ def accept_known_bug(
         raise ValueError(f"case {case_id} belongs to signal {case.signal_id!r}, not {spec.id!r}")
     if case.status == "resolved":
         raise ValueError(f"cannot accept already resolved case: {case_id}")
+    # F15: bind return_metric to the numeric metric actually emitted by the case's detector.
+    if case.observed_metric_name is None:
+        raise KnownBugRefusedError(
+            f"case {case_id} has no measured numeric metric; cannot bind automatic return_threshold (#2897 Rule 4)"
+        )
+    if return_metric.strip() != case.observed_metric_name:
+        raise KnownBugRefusedError(
+            f"return_metric {return_metric.strip()!r} does not match case metric {case.observed_metric_name!r}"
+        )
 
     return append_action(
         conn,
@@ -730,11 +760,11 @@ def close_problem(
     if str(prob_rows[-1]["event"]) == "closed":
         raise ClosureGateError(f"problem {problem_id} is already closed")
 
-    # Verify the referenced action_ledger_id exists, matches signal_id, and proves handler execution/verification.
+    # Verify the referenced action_ledger_id exists, matches signal_id, and proves handler execution + verification.
     try:
         action_row = conn.execute(
             """
-            SELECT id, case_id, signal_id, event, metadata
+            SELECT id, case_id, signal_id, occurrence_id, event, metadata
             FROM driver_state.signal_action
             WHERE id = %s
             """,
@@ -753,23 +783,44 @@ def close_problem(
             f"action_ledger_id {action_ledger_id} has event {action_row['event']!r}; "
             "closure requires a verified handler outcome (acted, verified, or resolved)"
         )
-    # Require a verified/resolved row on the same case so unverified actions cannot close a problem.
+    # F14: require an actual handler execution ('acted') on the same case & occurrence,
+    # followed by an explicit successful verification ('verified' with verified_ok=true or 'resolved').
+    try:
+        acted_row = conn.execute(
+            """
+            SELECT id
+            FROM driver_state.signal_action
+            WHERE case_id = %s AND signal_id = %s AND occurrence_id = %s AND event = 'acted'
+            ORDER BY id ASC
+            LIMIT 1
+            """,
+            (action_row["case_id"], signal_id, action_row["occurrence_id"]),
+        ).fetchone()
+    except Exception as exc:
+        raise LedgerUnavailableError("failed to verify handler execution evidence") from exc
+    if acted_row is None:
+        raise ClosureGateError(
+            f"case {action_row['case_id']} has no handler execution ('acted') row in driver_state.signal_action; "
+            "observe-only clearance cannot close an owner-raised problem"
+        )
     try:
         verified_row = conn.execute(
             """
             SELECT id
             FROM driver_state.signal_action
-            WHERE case_id = %s AND event IN ('verified', 'resolved')
+            WHERE case_id = %s AND signal_id = %s AND occurrence_id = %s
+              AND id > %s
+              AND event IN ('verified', 'resolved')
               AND COALESCE((metadata->>'verified_ok')::boolean, true) = true
             LIMIT 1
             """,
-            (action_row["case_id"],),
+            (action_row["case_id"], signal_id, action_row["occurrence_id"], acted_row["id"]),
         ).fetchone()
     except Exception as exc:
         raise LedgerUnavailableError("failed to verify case verification evidence") from exc
     if verified_row is None:
         raise ClosureGateError(
-            f"case {action_row['case_id']} has no verified outcome row in driver_state.signal_action; "
+            f"case {action_row['case_id']} has no post-action verified outcome row in driver_state.signal_action; "
             "acknowledgement, accepted risk, or unverified action cannot close a problem"
         )
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import os
+import re
 import urllib.error
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -110,6 +111,17 @@ def detect_monitor_health(
     )
 
 
+_SUBJECT_SLUG_RE = re.compile(r"[^a-z0-9._-]+")
+
+
+def _slugify_cli_subject(raw_subject: object) -> str:
+    """Normalize Monitor CLI display labels (e.g. 'Cursor agent') into ledger-safe machine identifiers."""
+    if not isinstance(raw_subject, str) or not raw_subject.strip():
+        return "cli:unknown"
+    slug = _SUBJECT_SLUG_RE.sub("-", raw_subject.strip().lower()).strip("-")
+    return f"cli:{slug or 'unknown'}"
+
+
 def detect_operator_cli_signed_out(
     spec: SignalSpec,
     *,
@@ -150,7 +162,7 @@ def detect_operator_cli_signed_out(
         if row.get("alertname") != "CliHealthSignedOut":
             continue
         raw_subject = row.get("subject")
-        subject = f"cli:{raw_subject}" if isinstance(raw_subject, str) and raw_subject.strip() else "cli:unknown"
+        subject = _slugify_cli_subject(raw_subject)
         if subject in seen_subjects:
             continue
         seen_subjects.add(subject)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -567,14 +566,17 @@ def test_hung_detector_times_out_without_blocking_and_crash_after_intent_logs_am
     state_dir = tmp_path / "hung_and_crash"
     t0 = datetime(2026, 12, 20, 20, 0, tzinfo=UTC)
 
-    # 1. Hung detector aborts promptly within detector_deadline_s (does NOT block waiting for thread exit).
+    # 1. F17: Hung detector aborts while still blocked (synchronized proof, no wall-clock flake).
+    started = threading.Event()
     release = threading.Event()
+    finished = threading.Event()
     try:
         def hung_detector(_sp: SignalSpec, **_kw: Any) -> DetectorOutput:
+            started.set()
             release.wait(timeout=10.0)
+            finished.set()
             return DetectorOutput(spec.id, ())
 
-        wall_start = time.monotonic()
         s_hung = run_tick(
             reg,
             conn_factory=_conn_factory(signals_pg["service_dsn"]),
@@ -585,10 +587,10 @@ def test_hung_detector_times_out_without_blocking_and_crash_after_intent_logs_am
             detector_overrides={spec.id: hung_detector},
             now_fn=lambda: t0,
         )
-        elapsed = time.monotonic() - wall_start
+        assert started.is_set()
+        assert not finished.is_set(), "run_tick blocked until the hung detector exited"
         assert s_hung.status == "ok"
         assert s_hung.unknown_sources == 1
-        assert elapsed < 2.0, f"hung detector blocked tick for {elapsed:.2f}s"
     finally:
         release.set()
 
@@ -683,3 +685,254 @@ def test_hung_detector_times_out_without_blocking_and_crash_after_intent_logs_am
         rows = fetch_action_rows(conn, case_id=cid)
         unreadable_rows = [r for r in rows if r["reason_code"] == "source_unreadable"]
         assert len(unreadable_rows) == 1
+
+
+def test_round1_review_regressions_cursor_retry_circuit_hysteresis_idle_tx_and_unavailable_measure(
+    signals_pg: dict[str, str],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """Defect class: Cursor sign-out label breaks ledger, idle-in-tx kills tick, refused proposal/failed SMTP never retry, open circuit keeps proposing, UNKNOWN preserves pre-open streak, or missing denominator falsely resolves (F5-F11, F16)."""
+    from lu_machinery.signals.detectors.alerts import detect_operator_cli_signed_out
+
+    t0 = datetime(2026, 12, 20, 20, 0, tzinfo=UTC)
+    state_dir = tmp_path / "r1_regs"
+
+    # 1. F5 & F10: 'Cursor agent' sign-out normalizes cleanly, opens case, fails SMTP on tick 1, and retries on tick 2!
+    reg_op = _slice1_registry("operator-cli-signed-out")
+    reg_op = replace(reg_op, signals=(replace(reg_op.signals[0], hysteresis=replace(reg_op.signals[0].hysteresis, min_consecutive_ticks=1)),))
+    fleet = _FakeFleetNotifier()
+
+    class _FlakyOwnerNotifier:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def send(self, *, alert: RenderedExternalAlert, case_ref: str, idempotency_key: str) -> DeliveryReceipt:
+            self.calls.append({"case_ref": case_ref, "idempotency_key": idempotency_key})
+            if len(self.calls) == 1:
+                return DeliveryReceipt(ok=False, channel="owner-email", recipient="owner", receipt_id=None, error="smtp_transient")
+            return DeliveryReceipt(ok=True, channel="owner-email", recipient="owner", receipt_id="email-retry-ok")
+
+    flaky_owner = _FlakyOwnerNotifier()
+
+    def cursor_det(sp: SignalSpec, **kw: Any) -> DetectorOutput:
+        return detect_operator_cli_signed_out(
+            sp,
+            now=kw["now"],
+            fetcher=lambda _u, _t: {
+                "status": "ok",
+                "observed_at": kw["now"].isoformat(),
+                "alerts": [{"alertname": "CliHealthSignedOut", "subject": "Cursor agent"}],
+            },
+        )
+
+    s_op1 = run_tick(
+        reg_op,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir / "op",
+        fleet_notifier=fleet,
+        owner_notifier=flaky_owner,
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={"operator-cli-signed-out": cursor_det},
+        now_fn=lambda: t0,
+    )
+    assert s_op1.status == "ok" and s_op1.cases_opened == 1 and s_op1.escalations_sent == 0
+    assert len(flaky_owner.calls) == 1
+
+    # Next tick 5 minutes later retries failed immediate operator delivery instead of waiting 45m (F10).
+    s_op2 = run_tick(
+        reg_op,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir / "op",
+        fleet_notifier=fleet,
+        owner_notifier=flaky_owner,
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={"operator-cli-signed-out": cursor_det},
+        now_fn=lambda: t0 + timedelta(minutes=5),
+    )
+    assert s_op2.status == "ok" and s_op2.escalations_sent == 1
+    assert len(flaky_owner.calls) == 2
+
+    # 2. F7: Short idle_in_transaction_session_timeout does NOT kill session during detector execution!
+    def short_idle_conn() -> psycopg.Connection[Any]:
+        c = psycopg.connect(signals_pg["service_dsn"], row_factory=dict_row)
+        c.execute("SET idle_in_transaction_session_timeout = '200ms'")
+        c.commit()
+        return c
+
+    def slow_but_within_deadline(sp: SignalSpec, **_kw: Any) -> DetectorOutput:
+        threading.Event().wait(timeout=0.30)
+        return DetectorOutput(sp.id, (SignalReading("_all", ReadingStatus.CLEAR, "no_overdue_decisions"),))
+
+    reg_retro = _slice1_registry("retro-decisions-overdue")
+    s_idle = run_tick(
+        reg_retro,
+        conn_factory=short_idle_conn,
+        state_dir=state_dir / "idle",
+        fleet_notifier=fleet,
+        owner_notifier=_FakeOwnerNotifier(),
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={"retro-decisions-overdue": slow_but_within_deadline},
+        now_fn=lambda: t0,
+    )
+    assert s_idle.status == "ok"
+
+    # 3. F8: Confirmed 'refused' proposal retries after cooldown with a fresh operation_key.
+    class _FlakyFleet:
+        def __init__(self) -> None:
+            self.keys: list[str] = []
+
+        def send(self, *, recipient: str, channel: str, body: str, idempotency_key: str, correlation_id: str) -> DeliveryReceipt:
+            self.keys.append(idempotency_key)
+            if len(self.keys) == 1:
+                return DeliveryReceipt(ok=False, channel=channel, recipient=recipient, receipt_id=None, error="fleet_down")
+            return DeliveryReceipt(ok=True, channel=channel, recipient=recipient, receipt_id="msg-retry-ok")
+
+    flaky_fleet = _FlakyFleet()
+    det_due = lambda sp, **_kw: DetectorOutput(  # noqa: E731
+        sp.id, (SignalReading("R20261213-RETRY", ReadingStatus.BREACHED, "retro_decision_overdue"),)
+    )
+    s_r1 = run_tick(
+        reg_retro,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir / "retry",
+        fleet_notifier=flaky_fleet,
+        owner_notifier=_FakeOwnerNotifier(),
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={"retro-decisions-overdue": det_due},
+        now_fn=lambda: t0,
+    )
+    assert s_r1.actions_executed == 0 and len(flaky_fleet.keys) == 1
+    # After 3600s cooldown, second attempt retries with fresh a2 key and succeeds!
+    s_r2 = run_tick(
+        reg_retro,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir / "retry",
+        fleet_notifier=flaky_fleet,
+        owner_notifier=_FakeOwnerNotifier(),
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={"retro-decisions-overdue": det_due},
+        now_fn=lambda: t0 + timedelta(seconds=3605),
+    )
+    assert s_r2.actions_executed == 1 and len(flaky_fleet.keys) == 2
+    assert flaky_fleet.keys[0] != flaky_fleet.keys[1]
+
+    # 4. F9: Open circuit breaker suppresses propose handler for OTHER subjects under the same signal!
+    handler_calls: list[str] = []
+
+    def crash_once_then_record(**kw: Any) -> HandlerOutcome:
+        subj = kw["case"].subject
+        handler_calls.append(subj)
+        if subj == "R-SUBJ-A":
+            raise RuntimeError("boom")
+        return HandlerOutcome(status="acted", reason_code="proposal_sent")
+
+    s_cb = run_tick(
+        reg_retro,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir / "cb",
+        fleet_notifier=_FakeFleetNotifier(),
+        owner_notifier=_FakeOwnerNotifier(),
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={
+            "retro-decisions-overdue": lambda sp, **_kw: DetectorOutput(
+                sp.id,
+                (
+                    SignalReading("R-SUBJ-A", ReadingStatus.BREACHED, "retro_decision_overdue"),
+                    SignalReading("R-SUBJ-B", ReadingStatus.BREACHED, "retro_decision_overdue"),
+                ),
+            )
+        },
+        handler_overrides={"retro-decisions-overdue": crash_once_then_record},
+        now_fn=lambda: t0,
+    )
+    assert s_cb.circuits_tripped == 1
+    assert handler_calls == ["R-SUBJ-A"], f"tripped circuit must suppress propose on R-SUBJ-B, got {handler_calls}"
+
+    # 5. F11 & F16: UNKNOWN clears pre-opening hysteresis streak, AND per-measure UNKNOWN preserves open case!
+    reg_tel = _slice1_registry("telemetry-completeness")
+    det_breach = lambda sp, **_kw: DetectorOutput(  # noqa: E731
+        sp.id,
+        (
+            SignalReading(
+                "unknown-share:lead_time_p50_s",
+                ReadingStatus.BREACHED,
+                "telemetry_unknown_share_high",
+                metric_name="unknown_share:lead_time_p50_s",
+                metric_value=0.20,
+            ),
+        ),
+    )
+    det_source_unk = lambda sp, **_kw: DetectorOutput(  # noqa: E731
+        sp.id, (SignalReading("_source", ReadingStatus.UNKNOWN, "telemetry_report_stale"),), source_unknown=True
+    )
+    det_measure_unk = lambda sp, **_kw: DetectorOutput(  # noqa: E731
+        sp.id, (SignalReading("unknown-share:lead_time_p50_s", ReadingStatus.UNKNOWN, "telemetry_measure_unavailable"),)
+    )
+    # Breach -> UNKNOWN -> Breach must NOT open a case with min_consecutive_ticks=2 (F11).
+    for dt_min, det_fn in ((0, det_breach), (5, det_source_unk), (10, det_breach)):
+        s_h = run_tick(
+            reg_tel,
+            conn_factory=_conn_factory(signals_pg["service_dsn"]),
+            state_dir=state_dir / "hyst",
+            fleet_notifier=_FakeFleetNotifier(),
+            owner_notifier=_FakeOwnerNotifier(),
+            heartbeat_fn=lambda: (True, "ok"),
+            detector_overrides={"telemetry-completeness": det_fn},
+            now_fn=lambda m=dt_min: t0 + timedelta(minutes=m),
+        )
+        assert s_h.cases_opened == 0
+    # Second consecutive breach opens the case!
+    s_open = run_tick(
+        reg_tel,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir / "hyst",
+        fleet_notifier=_FakeFleetNotifier(),
+        owner_notifier=_FakeOwnerNotifier(),
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={"telemetry-completeness": det_breach},
+        now_fn=lambda: t0 + timedelta(minutes=15),
+    )
+    assert s_open.cases_opened == 1
+    # Per-measure UNKNOWN (telemetry_log_missing) preserves the open case instead of resolving it (F16)!
+    s_keep = run_tick(
+        reg_tel,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir / "hyst",
+        fleet_notifier=_FakeFleetNotifier(),
+        owner_notifier=_FakeOwnerNotifier(),
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={"telemetry-completeness": det_measure_unk},
+        now_fn=lambda: t0 + timedelta(minutes=20),
+    )
+    assert s_keep.cases_resolved == 0
+    with psycopg.connect(signals_pg["service_dsn"], row_factory=dict_row) as conn:
+        still_open = active_case_for_subject(
+            conn, signal_id="telemetry-completeness", subject="unknown-share:lead_time_p50_s"
+        )
+        assert still_open is not None and still_open.status == "open"
+
+    # 6. F6: Tick deadline expiring mid-subject-loop halts remaining subjects AND skips dead-man heartbeat!
+    reg_f6 = replace(reg_retro, tick_deadline_s=10.0)
+    mono_vals = iter([0.0, 1.0, 2.0, 25.0])
+    s_f6 = run_tick(
+        reg_f6,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir / "f6",
+        fleet_notifier=_FakeFleetNotifier(),
+        owner_notifier=_FakeOwnerNotifier(),
+        heartbeat_fn=lambda: pytest.fail("heartbeat must not run after mid-subject deadline expiry"),
+        detector_overrides={
+            "retro-decisions-overdue": lambda sp, **_kw: DetectorOutput(
+                sp.id,
+                (
+                    SignalReading("R-F6-1", ReadingStatus.BREACHED, "retro_decision_overdue"),
+                    SignalReading("R-F6-2", ReadingStatus.BREACHED, "retro_decision_overdue"),
+                ),
+            )
+        },
+        now_fn=lambda: t0,
+        monotonic_fn=lambda: next(mono_vals, 25.0),
+    )
+    assert s_f6.status == "deadline_exceeded"
+    assert s_f6.heartbeat_ok is False
+    assert s_f6.cases_opened == 1

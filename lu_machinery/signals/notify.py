@@ -50,6 +50,7 @@ _ACT_NOW_OWNER_REPEAT_S = 2700.0
 _ACT_NOW_MISSED_TARGET_S = 3600.0
 _THIS_WEEK_CTO_DELAY_S = 86400.0
 _THIS_WEEK_OWNER_DELAY_S = 129600.0
+_MAX_FAILED_ESCALATION_RETRIES = 3
 
 
 @dataclass(frozen=True)
@@ -239,7 +240,7 @@ def evaluate_escalation(
     if spec.level == "act-now":
         # AC-07 & Neon C5: operator-only signals bypass the 10m CTO hop and page owner immediately.
         if spec.escalate_owner_immediately:
-            if case.escalation_stage < 1:
+            if case.escalation_stage < 1 and case.failed_escalation_attempts < _MAX_FAILED_ESCALATION_RETRIES:
                 return EscalationDecision(True, 1, "owner_channel", "operator_immediate_escalation")
             if elapsed_s >= _ACT_NOW_OWNER_REPEAT_S and case.escalation_stage < 2:
                 return EscalationDecision(True, 2, "owner_channel", "operator_repeat_45m")
@@ -252,9 +253,13 @@ def evaluate_escalation(
             return EscalationDecision(False, case.escalation_stage, "none", "awaiting_next_window")
 
         # Standard act-now ladder: 0m owner lane -> 10m CTO -> 30m owner -> 45m owner -> 60m+ hourly missed target.
-        if case.escalation_stage < 1:
+        if case.escalation_stage < 1 and case.failed_escalation_attempts < _MAX_FAILED_ESCALATION_RETRIES:
             return EscalationDecision(True, 1, "owner_lane", "act_now_initial_lane")
-        if elapsed_s >= _ACT_NOW_CTO_DELAY_S and case.escalation_stage < 2:
+        if (
+            elapsed_s >= _ACT_NOW_CTO_DELAY_S
+            and case.escalation_stage < 2
+            and (case.failed_escalation_attempts < _MAX_FAILED_ESCALATION_RETRIES or case.escalation_stage >= 1)
+        ):
             return EscalationDecision(True, 2, "cto", "act_now_escalate_cto_10m")
         if elapsed_s >= _ACT_NOW_OWNER_DELAY_S and case.escalation_stage < 3:
             return EscalationDecision(True, 3, "owner_channel", "act_now_escalate_owner_30m")
@@ -269,7 +274,11 @@ def evaluate_escalation(
         return EscalationDecision(False, case.escalation_stage, "none", "awaiting_next_window")
 
     # this-week ladder: escalate_after_s -> owner lane -> 1 day -> CTO -> 36h -> owner channel.
-    if elapsed_s >= spec.escalate_after_s and case.escalation_stage < 1:
+    if (
+        elapsed_s >= spec.escalate_after_s
+        and case.escalation_stage < 1
+        and case.failed_escalation_attempts < _MAX_FAILED_ESCALATION_RETRIES
+    ):
         return EscalationDecision(True, 1, "owner_lane", "this_week_escalate_lane")
     if elapsed_s >= _THIS_WEEK_CTO_DELAY_S and case.escalation_stage < 2:
         return EscalationDecision(True, 2, "cto", "this_week_escalate_cto_1d")
@@ -378,17 +387,28 @@ class StandaloneEmailNotifier:
                 error="owner_email_unconfigured",
                 failed_closed=alert.failed_closed,
             )
+        if self._username and not self._use_starttls:
+            # F4: refuse authenticated SMTP over unverified plaintext transport.
+            return DeliveryReceipt(
+                ok=False,
+                channel="owner-email",
+                recipient="owner",
+                receipt_id=None,
+                error="smtp_auth_requires_tls",
+                failed_closed=alert.failed_closed,
+            )
+        # F3: emit strictly opaque allowlisted headers only (never include internal idempotency/case_id).
         msg = EmailMessage()
         msg["Subject"] = alert.subject
         msg["From"] = self._mail_from
         msg["To"] = self._mail_to
         msg["X-Signal-Case-Ref"] = _safe_case_ref(case_ref)
-        msg["X-Signal-Idempotency-Key"] = idempotency_key[:128]
         msg.set_content(alert.body)
         try:
             with smtplib.SMTP(self._host, self._port, timeout=self._timeout_s) as smtp:
                 if self._use_starttls:
-                    smtp.starttls()
+                    tls_context = ssl.create_default_context()
+                    smtp.starttls(context=tls_context)
                 if self._username:
                     smtp.login(self._username, self._password)
                 refused = smtp.send_message(msg)

@@ -82,6 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_val = sub.add_parser("validate", help="Validate signals.yaml schema, imports, runbooks, and surface coverage.")
     p_val.add_argument("--registry", type=Path, default=None, help="Explicit signals.yaml path (default: config_layer).")
     p_val.add_argument("--overlay", type=Path, default=None, help="Optional private overlay YAML path.")
+    p_val.add_argument("--repo-root", type=Path, default=None, help="Repository checkout root for runbook/fixture checks.")
     p_val.add_argument("--private-rule", type=Path, action="append", default=[], help="Optional private alert rule YAML.")
     p_val.add_argument("--json", action="store_true", help="Emit JSON summary.")
 
@@ -158,8 +159,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "validate":
-            reg = load_registry(registry_path=args.registry, overlay_path=args.overlay)
-            report = audit_coverage(reg, private_rule_files=tuple(args.private_rule))
+            reg = load_registry(
+                registry_path=args.registry,
+                overlay_path=args.overlay,
+                repo_root=args.repo_root,
+                check_runbooks=True,
+            )
+            report = audit_coverage(reg, repo_root=args.repo_root, private_rule_files=tuple(args.private_rule))
             payload = {
                 "registry_version": reg.version_sha256,
                 "signals_count": len(reg.signals),
@@ -169,7 +175,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if report.ok else 1
 
         if args.command == "tick":
-            reg = load_registry(overlay_path=args.overlay)
+            reg = load_registry(overlay_path=args.overlay, check_runbooks=False)
             summary = run_tick(reg, observe_only=args.observe_only)
             _emit(summary.to_dict(), as_json=args.json)
             return 0 if summary.status in {"ok", "already_running"} else 1
@@ -195,7 +201,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "ack":
-            reg = load_registry(overlay_path=args.overlay)
+            reg = load_registry(overlay_path=args.overlay, check_runbooks=False)
             with connect_ledger() as conn:
                 row_id = acknowledge_case(
                     conn,
@@ -211,7 +217,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "accept":
-            reg = load_registry(overlay_path=args.overlay)
+            reg = load_registry(overlay_path=args.overlay, check_runbooks=False)
             spec = reg.by_id(args.signal_id)
             if spec is None:
                 raise SignalError(f"unknown signal_id: {args.signal_id!r}")
@@ -235,7 +241,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "circuit-reset":
-            reg = load_registry(overlay_path=args.overlay)
+            reg = load_registry(overlay_path=args.overlay, check_runbooks=False)
             spec = reg.by_id(args.signal_id)
             if spec is None:
                 raise SignalError(f"unknown signal_id: {args.signal_id!r}")
@@ -270,7 +276,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 return 0
             if args.problem_cmd == "close":
-                reg = load_registry(overlay_path=args.overlay)
+                reg = load_registry(overlay_path=args.overlay, check_runbooks=False)
                 with connect_ledger() as conn:
                     row_id = close_problem(
                         conn,

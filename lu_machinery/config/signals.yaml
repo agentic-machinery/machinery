@@ -33,7 +33,15 @@ signals:
       - {kind: alert, ref: LuApiProbeSlow}
       - {kind: alert, ref: MonitorApiErrors}
       - {kind: alert, ref: MonitorApiSlowRoute}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.alerts:monitor_health_degraded"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.alerts:monitor_health_unreachable"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.alerts:monitor_healthy"}
       - {kind: ui_predicate, ref: "machinery.js:pageAsOf"}
+      - {kind: ui_predicate, ref: "index.html:sectionMetaFooter"}
+      - {kind: ui_predicate, ref: "index.html:renderBriefMachinery"}
+      - {kind: ui_predicate, ref: "index.html:renderChips"}
+      - {kind: ui_predicate, ref: "index.html:paintBrief"}
+      - {kind: ui_predicate, ref: "index.html:refreshBrief"}
 
   - id: retro-decisions-overdue
     source: {kind: ledger, ref: "lu_machinery.retro_ledger validate --as-of <date>"}
@@ -52,9 +60,19 @@ signals:
     review_by: 2027-03-15
     surfaces:
       - {kind: route, ref: /api/cto/retros}
-      - {kind: watcher, ref: "lu_machinery.retro_ledger:retro_decision_due"}
-      - {kind: watcher, ref: "lu_machinery.retro_ledger:retro_missed"}
-      - {kind: watcher, ref: "lu_machinery.retro_ledger:retro_ledger_invalid"}
+      - {kind: watcher, ref: "lu_machinery.retro_ledger:fn:validate"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.retro:no_overdue_decisions"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.retro:retro_decision_overdue"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.retro:retro_dir_unreadable"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.retro:retro_ledger_invalid"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.retro:retro_missed"}
+      - {kind: ui_predicate, ref: "retros.html:retroDecisionSummary"}
+      - {kind: ui_predicate, ref: "retros.html:renderDocuments"}
+      - {kind: ui_predicate, ref: "retros.html:renderDecisionRows"}
+      - {kind: ui_predicate, ref: "retros.html:renderDecisions"}
+      - {kind: ui_predicate, ref: "retros.html:renderLead"}
+      - {kind: ui_predicate, ref: "retros.html:renderDetail"}
+      - {kind: ui_predicate, ref: "retros.html:renderRetros"}
 
   - id: telemetry-completeness
     source: {kind: api, ref: "GET /api/telemetry/v1/process-report + /api/telemetry/v1/errors?window=7d"}
@@ -78,15 +96,36 @@ signals:
     review_by: 2027-03-15
     surfaces:
       - {kind: route, ref: /api/telemetry}
-      - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:telemetry_unknown_share_high"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:monitor_telemetry_unreachable"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:telemetry_complete"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:telemetry_errors_malformed"}
       - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:telemetry_measure_missing_source"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:telemetry_measure_unavailable"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:telemetry_metrics_missing"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:telemetry_payload_malformed"}
       - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:telemetry_settlement_cause_unrecorded"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:telemetry_unknown_share_high"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:threshold_unconfigured"}
       - {kind: alert, ref: PublicTelemetryEmitOrDropActive}
       - {kind: alert, ref: PublicTelemetryEventsMissing}
       - {kind: alert, ref: PublicTelemetryEventsStale}
       - {kind: alert, ref: PublicTelemetryScrapeDown}
       - {kind: alert, ref: TokenDataStale}
       - {kind: alert, ref: TokenWasteShareHigh}
+      - {kind: ui_predicate, ref: "telemetry.html:renderObservabilityBox"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderTestsResult"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderTriggersSubpanel"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderTaskCapacitySubpanel"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderTrace"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderTasks"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderReportingFaultsSection"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderRawBreakdownDetails"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderErrors"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderCapacityMeter"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderServerCard"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderDeployCheck"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderProcessReport"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderChips"}
 
   - id: operator-cli-signed-out
     source: {kind: api, ref: "GET /api/ops/v1/alerts (CliHealthSignedOut)"}
@@ -109,6 +148,8 @@ signals:
     review_by: 2027-03-15
     surfaces:
       - {kind: alert, ref: CliHealthSignedOut}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.alerts:all_clis_signed_in"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.alerts:cli_signed_out"}
       - {kind: ui_predicate, ref: "machinery.js:signInCell"}
 
   - id: review-verdict-unrecorded
@@ -254,6 +295,9 @@ signals:
       - {kind: alert, ref: TempHygieneStale}
       - {kind: alert, ref: TempHygieneUnreadable}
       - {kind: alert, ref: TempRootBytesHigh}
+      - {kind: ui_predicate, ref: "index.html:diskRow"}
+      - {kind: ui_predicate, ref: "index.html:diskFilesystem"}
+      - {kind: ui_predicate, ref: "index.html:renderDisk"}
 
   - id: service-and-scrape-availability
     source: {kind: alert, ref: "Alertmanager service, systemd, scrape, log-burst, and cluster readiness signals"}
@@ -296,7 +340,11 @@ signals:
       - {kind: alert, ref: SystemdUnitFailed}
       - {kind: alert, ref: TeacherApiProbeDown}
       - {kind: alert, ref: TeacherApiScrapeDown}
-      - {kind: watcher, ref: "lu_machinery.ops.error_digest:service_journal_error_digest"}
+      - {kind: watcher, ref: "lu_machinery.ops.error_digest:fn:_collect_for_publish"}
+      - {kind: watcher, ref: "lu_machinery.ops.error_digest:fn:_deliver"}
+      - {kind: watcher, ref: "lu_machinery.ops.error_digest:fn:_publish_run"}
+      - {kind: ui_predicate, ref: "index.html:alertRow"}
+      - {kind: ui_predicate, ref: "index.html:renderAlerts"}
 
   - id: scheduled-job-overdue
     source: {kind: timer, ref: "Packaged systemd timers and scheduled intake/rehearsal jobs"}
@@ -337,9 +385,10 @@ signals:
       - {kind: timer, ref: "learn-ukrainian-reconcile:outcome"}
       - {kind: timer, ref: "learn-ukrainian-worktree-gc:missed"}
       - {kind: timer, ref: "learn-ukrainian-worktree-gc:outcome"}
-      - {kind: watcher, ref: "lu_machinery.intake.runner:intake_ok"}
-      - {kind: watcher, ref: "lu_machinery.intake.runner:intake_degraded"}
-      - {kind: watcher, ref: "lu_machinery.intake.runner:intake_error"}
+      - {kind: watcher, ref: "lu_machinery.intake.runner:fn:run_intake"}
+      - {kind: ui_predicate, ref: "news.html:renderChips"}
+      - {kind: ui_predicate, ref: "releases.html:summarizeRelease"}
+      - {kind: ui_predicate, ref: "releases.html:showPipeline"}
 
   - id: fleet-coordination-and-watchers
     source: {kind: watcher, ref: "Existing Fleet Comms, coordinator_watch, bottleneck_alerts, stalled_work, and PR/CI health"}
@@ -389,20 +438,86 @@ signals:
       - {kind: alert, ref: MergeQueueStalled}
       - {kind: alert, ref: PRBacklogRising3Days}
       - {kind: alert, ref: PRNeedsOwner}
-      - {kind: watcher, ref: "lu_machinery.fleet_comms.coordinator_watch:coordinator_report"}
-      - {kind: watcher, ref: "lu_machinery.fleet_comms.coordinator_watch:blocking_exception_wake"}
-      - {kind: watcher, ref: "lu_machinery.fleet_comms.coordinator_watch:telemetry_outage_wake"}
-      - {kind: watcher, ref: "lu_machinery.fleet_comms.bottleneck_alerts:stream_bottleneck_alert"}
-      - {kind: watcher, ref: "lu_machinery.fleet_comms.bottleneck_alerts:delivery_failure_reported"}
-      - {kind: watcher, ref: "lu_machinery.fleet_comms.bottleneck_alerts:source_error"}
-      - {kind: watcher, ref: "lu_machinery.orchestration.stalled_work:stranded_work_returned"}
-      - {kind: watcher, ref: "lu_machinery.orchestration.stalled_work:stalled_work_escalated"}
+      - {kind: watcher, ref: "lu_machinery.fleet_comms.coordinator_watch:fn:_publish_authority_message"}
+      - {kind: watcher, ref: "lu_machinery.fleet_comms.bottleneck_alerts:fn:_scan_finalization_attention"}
+      - {kind: watcher, ref: "lu_machinery.fleet_comms.bottleneck_alerts:fn:scan_bottlenecks_at_inbox_checkpoint"}
+      - {kind: watcher, ref: "lu_machinery.orchestration.stalled_work:fn:route"}
       - {kind: ui_predicate, ref: "machinery.js:freshnessCell"}
       - {kind: ui_predicate, ref: "machinery.js:readingCell"}
       - {kind: ui_predicate, ref: "machinery.js:ciLabel"}
       - {kind: ui_predicate, ref: "machinery.js:monitorCatalogNotice"}
       - {kind: ui_predicate, ref: "machinery.js:prChips"}
       - {kind: ui_predicate, ref: "machinery.js:prSnapshotExpired"}
+      - {kind: ui_predicate, ref: "comms.html:renderDeadLetterTable"}
+      - {kind: ui_predicate, ref: "comms.html:renderUnresolved"}
+      - {kind: ui_predicate, ref: "comms.html:renderChips"}
+      - {kind: ui_predicate, ref: "fleet.html:renderWorkers"}
+      - {kind: ui_predicate, ref: "fleet.html:renderRecent"}
+      - {kind: ui_predicate, ref: "fleet.html:renderDecisions"}
+      - {kind: ui_predicate, ref: "fleet.html:renderComms"}
+      - {kind: ui_predicate, ref: "fleet.html:queuedCell"}
+      - {kind: ui_predicate, ref: "fleet.html:tokenCell"}
+      - {kind: ui_predicate, ref: "fleet.html:activityCell"}
+      - {kind: ui_predicate, ref: "fleet.html:oldestCell"}
+      - {kind: ui_predicate, ref: "fleet.html:stateCell"}
+      - {kind: ui_predicate, ref: "fleet.html:renderChips"}
+      - {kind: ui_predicate, ref: "fleet.html:expireWorkerReadings"}
+      - {kind: ui_predicate, ref: "index.html:renderBriefBlocked"}
+      - {kind: ui_predicate, ref: "index.html:renderBriefDelivered"}
+      - {kind: ui_predicate, ref: "index.html:renderRepoStatus"}
+      - {kind: ui_predicate, ref: "index.html:coordinatorRowCells"}
+      - {kind: ui_predicate, ref: "index.html:renderCoordinators"}
+      - {kind: ui_predicate, ref: "model-stats.html:writeRow"}
+      - {kind: ui_predicate, ref: "model-stats.html:reviewRow"}
+      - {kind: ui_predicate, ref: "model-stats.html:neverStarted"}
+      - {kind: ui_predicate, ref: "model-stats.html:recommend"}
+      - {kind: ui_predicate, ref: "model-stats.html:jobs"}
+      - {kind: ui_predicate, ref: "model-stats.html:accuracy"}
+      - {kind: ui_predicate, ref: "model-stats.html:authorLabels"}
+      - {kind: ui_predicate, ref: "model-stats.html:risks"}
+      - {kind: ui_predicate, ref: "model-stats.html:renderLevels"}
+      - {kind: ui_predicate, ref: "model-stats.html:renderCoverage"}
+      - {kind: ui_predicate, ref: "model-stats.html:renderQualityCode"}
+      - {kind: ui_predicate, ref: "model-stats.html:renderQualityRefusals"}
+      - {kind: ui_predicate, ref: "model-stats.html:paintModelAge"}
+      - {kind: ui_predicate, ref: "model-stats.html:setUnavailableState"}
+      - {kind: ui_predicate, ref: "model-stats.html:render"}
+      - {kind: ui_predicate, ref: "projects.html:renderTable"}
+      - {kind: ui_predicate, ref: "projects.html:milestoneFreshness"}
+      - {kind: ui_predicate, ref: "projects.html:historyFreshness"}
+      - {kind: ui_predicate, ref: "projects.html:analyzePlanning"}
+      - {kind: ui_predicate, ref: "projects.html:dueDisplay"}
+      - {kind: ui_predicate, ref: "projects.html:repoExpired"}
+      - {kind: ui_predicate, ref: "projects.html:goalStatusGap"}
+      - {kind: ui_predicate, ref: "projects.html:readyCheckLabel"}
+      - {kind: ui_predicate, ref: "projects.html:readyStatusBadge"}
+      - {kind: ui_predicate, ref: "projects.html:renderGoalBlockerSummary"}
+      - {kind: ui_predicate, ref: "projects.html:renderGoalItem"}
+      - {kind: ui_predicate, ref: "projects.html:renderProjectActivity"}
+      - {kind: ui_predicate, ref: "projects.html:renderDeliveredLine"}
+      - {kind: ui_predicate, ref: "projects.html:renderBlockedLine"}
+      - {kind: ui_predicate, ref: "projects.html:renderCanStartLine"}
+      - {kind: ui_predicate, ref: "projects.html:renderProjectCard"}
+      - {kind: ui_predicate, ref: "projects.html:renderSourceAges"}
+      - {kind: ui_predicate, ref: "projects.html:renderFreshnessBanner"}
+      - {kind: ui_predicate, ref: "projects.html:blockerAge"}
+      - {kind: ui_predicate, ref: "projects.html:renderTopBlockers"}
+      - {kind: ui_predicate, ref: "projects.html:renderReadyNow"}
+      - {kind: ui_predicate, ref: "projects.html:renderProjectsOverview"}
+      - {kind: ui_predicate, ref: "projects.html:countChip"}
+      - {kind: ui_predicate, ref: "projects.html:renderProjectChips"}
+      - {kind: ui_predicate, ref: "projects.html:projectSourceValue"}
+      - {kind: ui_predicate, ref: "projects.html:updatePlanningDom"}
+      - {kind: ui_predicate, ref: "pull-requests.html:renderSummaryStrip"}
+      - {kind: ui_predicate, ref: "pull-requests.html:renderPrs"}
+      - {kind: ui_predicate, ref: "routing.html:recentState"}
+      - {kind: ui_predicate, ref: "routing.html:admissionSplit"}
+      - {kind: ui_predicate, ref: "routing.html:laneRow"}
+      - {kind: ui_predicate, ref: "routing.html:renderFlow"}
+      - {kind: ui_predicate, ref: "routing.html:decisionRow"}
+      - {kind: ui_predicate, ref: "routing.html:renderDecisions"}
+      - {kind: ui_predicate, ref: "routing.html:paintAges"}
+      - {kind: ui_predicate, ref: "routing.html:chips"}
 
   - id: subscription-allowance-and-usage
     source: {kind: watcher, ref: "Account Watch allowance forecast and subscription/credit headroom surfaces"}
@@ -433,11 +548,23 @@ signals:
       - {kind: alert, ref: UsageCacheStale}
       - {kind: alert, ref: UsageFleetAvailabilityLow}
       - {kind: alert, ref: UsagePoolReadingStale}
-      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:start_queued_work"}
-      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:empty_queue_notice"}
-      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:allowance_forecast_unknown"}
+      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:fn:tick"}
       - {kind: ui_predicate, ref: "machinery.js:formatHeadroomCell"}
       - {kind: ui_predicate, ref: "machinery.js:subscriptionChips"}
+      - {kind: ui_predicate, ref: "index.html:formatLimitLine"}
+      - {kind: ui_predicate, ref: "index.html:renderBriefLimits"}
+      - {kind: ui_predicate, ref: "index.html:renderBriefPace"}
+      - {kind: ui_predicate, ref: "subscriptions.html:routingSummary"}
+      - {kind: ui_predicate, ref: "subscriptions.html:renderLimitRow"}
+      - {kind: ui_predicate, ref: "subscriptions.html:weeklyResetCell"}
+      - {kind: ui_predicate, ref: "subscriptions.html:planCell"}
+      - {kind: ui_predicate, ref: "subscriptions.html:dispatchPaceCell"}
+      - {kind: ui_predicate, ref: "subscriptions.html:subscriptionRows"}
+      - {kind: ui_predicate, ref: "subscriptions.html:apiRows"}
+      - {kind: ui_predicate, ref: "subscriptions.html:poolVerdictParts"}
+      - {kind: ui_predicate, ref: "subscriptions.html:poolPaceCell"}
+      - {kind: ui_predicate, ref: "subscriptions.html:poolSessionCell"}
+      - {kind: ui_predicate, ref: "subscriptions.html:tickLimitAges"}
 
 exempt_surfaces:
   - {kind: alert, ref: Watchdog, reason: "Dead-man heartbeat fires continuously by design; not an actionable incident."}

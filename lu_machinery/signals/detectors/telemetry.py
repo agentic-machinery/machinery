@@ -221,6 +221,27 @@ def detect_telemetry_completeness(
             unknown_reason="telemetry_metrics_missing",
         )
 
+    gaps = report_result.get("gaps")
+    if gaps is not None and not isinstance(gaps, Mapping):
+        return DetectorOutput(
+            signal_id=spec.id,
+            readings=(
+                SignalReading(
+                    subject="_source",
+                    status=ReadingStatus.UNKNOWN,
+                    reason_code="telemetry_payload_malformed",
+                    observed_at=report_ts or current,
+                ),
+            ),
+            source_unknown=True,
+            unknown_reason="telemetry_payload_malformed",
+        )
+    gap_keys: set[str] = set()
+    if isinstance(gaps, Mapping):
+        for gap_metric, gap_reason in sorted(gaps.items()):
+            if isinstance(gap_metric, str) and gap_metric.strip() and isinstance(gap_reason, str) and gap_reason.strip():
+                gap_keys.add(gap_metric.strip())
+
     for metric in metrics:
         if not isinstance(metric, Mapping):
             continue
@@ -232,6 +253,21 @@ def detect_telemetry_completeness(
             continue
         unknown_share = this_week.get("unknown_share")
         denominator = this_week.get("denominator")
+        withheld_reason = this_week.get("reason")
+        # F16: per-measure unavailability (e.g. telemetry_log_missing with null denominator)
+        # must emit UNKNOWN for that measure so open unknown-share cases are never falsely cleared.
+        if denominator is None and metric_id not in gap_keys and isinstance(withheld_reason, str) and withheld_reason.strip():
+            readings.append(
+                SignalReading(
+                    subject=f"unknown-share:{metric_id}",
+                    status=ReadingStatus.UNKNOWN,
+                    reason_code="telemetry_measure_unavailable",
+                    evidence_ref=f"api:process-report:unavailable:{metric_id}",
+                    observed_at=report_ts or current,
+                    detail={"metric_id": metric_id, "reason": withheld_reason.strip()},
+                )
+            )
+            continue
         if (
             isinstance(unknown_share, (int, float))
             and not isinstance(unknown_share, bool)
@@ -276,21 +312,6 @@ def detect_telemetry_completeness(
             )
 
     # 2. Any weekly process measure with no recorded source or denominator.
-    gaps = report_result.get("gaps")
-    if gaps is not None and not isinstance(gaps, Mapping):
-        return DetectorOutput(
-            signal_id=spec.id,
-            readings=(
-                SignalReading(
-                    subject="_source",
-                    status=ReadingStatus.UNKNOWN,
-                    reason_code="telemetry_payload_malformed",
-                    observed_at=report_ts or current,
-                ),
-            ),
-            source_unknown=True,
-            unknown_reason="telemetry_payload_malformed",
-        )
     if isinstance(gaps, Mapping):
         for gap_metric, gap_reason in sorted(gaps.items()):
             if isinstance(gap_metric, str) and gap_metric.strip() and isinstance(gap_reason, str) and gap_reason.strip():

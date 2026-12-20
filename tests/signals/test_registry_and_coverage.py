@@ -11,27 +11,34 @@ import yaml
 
 from lu_machinery.common.repo_root import machinery_root
 from lu_machinery.signals.coverage import (
-    DEFAULT_WATCHER_OUTCOMES,
+    WATCHER_MODULE_PATHS,
     audit_coverage,
+    default_dashboard_files,
     extract_ui_predicates_from_text,
 )
 from lu_machinery.signals.registry import load_registry, merge_overlay_data, validate_registry_data
 from lu_machinery.signals.types import RegistryValidationError, SurfaceRef
 
-REPO_ROOT = machinery_root().parent
+# F1: locate checkout root relative to tests/ so installed-wheel runs still find docs/runbooks,
+# tests/api/fixtures/alert_rule_names.txt, and packaging/systemd/.
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _base_registry_dict() -> dict[str, Any]:
-    raw = yaml.safe_load((REPO_ROOT / "lu_machinery" / "config" / "signals.yaml").read_text(encoding="utf-8"))
+    raw = yaml.safe_load((machinery_root() / "config" / "signals.yaml").read_text(encoding="utf-8"))
     assert isinstance(raw, dict)
     return raw
 
 
 def test_packaged_signals_yaml_validates_and_covers_all_surfaces() -> None:
     """Defect class: missing required fields, broken imports, missing runbook anchors, or unmapped signal surfaces."""
-    reg = load_registry(check_imports=True, check_runbooks=True)
+    reg = load_registry(check_imports=True, check_runbooks=True, repo_root=REPO_ROOT)
     assert reg.schema_version == "signal-registry.v1"
     assert reg.thresholds == {}
+
+    # Installed-wheel runtime commands (tick/ack/accept) load packaged config without needing a Git checkout.
+    reg_runtime = load_registry(check_imports=True, check_runbooks=False)
+    assert reg_runtime.schema_version == "signal-registry.v1"
 
     report = audit_coverage(reg, repo_root=REPO_ROOT)
     assert report.ok, report.summary_dict()
@@ -106,33 +113,41 @@ def test_registry_rejects_unregistered_owner_and_missing_runbook_heading(tmp_pat
 
 
 def test_coverage_catches_unmapped_ui_warning_and_new_watcher_outcome(tmp_path: Path) -> None:
-    """Defect class: new dashboard UI warning predicate or watcher branch escapes signal registry (Council Astra C2)."""
+    """Defect class: new dashboard UI warning predicate (JS or HTML) or real watcher source branch escapes coverage (AC-01, F12, F13)."""
     reg = load_registry(check_imports=False, check_runbooks=False)
+    pkg_root = machinery_root()
 
-    # 1. Unmapped UI warning predicate in dashboard JS.
-    js_file = tmp_path / "machinery.js"
-    original_js = (REPO_ROOT / "lu_machinery" / "api" / "dashboards" / "machinery.js").read_text(encoding="utf-8")
-    js_file.write_text(
-        original_js + '\nfunction newUndocumentedAlertBanner(x) { return text("STALE", "bad"); }\n',
+    # 1. Unmapped UI warning predicate in an inline dashboard HTML page (telemetry.html, F13).
+    html_copy = tmp_path / "telemetry.html"
+    original_html = (pkg_root / "api" / "dashboards" / "telemetry.html").read_text(encoding="utf-8")
+    html_copy.write_text(
+        original_html + '\n<script>function newUndocumentedAlertBanner(x) { return text("STALE", "bad"); }</script>\n',
         encoding="utf-8",
     )
-    extracted = extract_ui_predicates_from_text(js_file.read_text(encoding="utf-8"), source_name="machinery.js")
-    assert SurfaceRef(kind="ui_predicate", ref="machinery.js:newUndocumentedAlertBanner") in extracted
+    extracted = extract_ui_predicates_from_text(html_copy.read_text(encoding="utf-8"), source_name="telemetry.html")
+    assert SurfaceRef(kind="ui_predicate", ref="telemetry.html:newUndocumentedAlertBanner") in extracted
 
-    report_ui = audit_coverage(reg, repo_root=REPO_ROOT, ui_js_files=[js_file])
+    dash_files = [html_copy if p.name == "telemetry.html" else p for p in default_dashboard_files()]
+    report_ui = audit_coverage(reg, repo_root=REPO_ROOT, ui_js_files=dash_files)
     assert not report_ui.ok
-    assert SurfaceRef(kind="ui_predicate", ref="machinery.js:newUndocumentedAlertBanner") in report_ui.unmapped
+    assert SurfaceRef(kind="ui_predicate", ref="telemetry.html:newUndocumentedAlertBanner") in report_ui.unmapped
 
-    # 2. New watcher outcome branch not mapped in signals.yaml.
-    expanded_watchers = dict(DEFAULT_WATCHER_OUTCOMES)
-    expanded_watchers["lu_machinery.fleet.account_watch"] = (
-        *expanded_watchers["lu_machinery.fleet.account_watch"],
-        "unexpected_new_outcome_branch",
+    # 2. New outcome branch added directly to a real production watcher source file (F12).
+    watcher_copy = tmp_path / "account_watch.py"
+    original_watcher = (pkg_root / "fleet" / "account_watch.py").read_text(encoding="utf-8")
+    watcher_copy.write_text(
+        original_watcher
+        + "\n\ndef emit_new_unmapped_notice(authority):\n    return authority.publish_message('x')\n",
+        encoding="utf-8",
     )
-    report_watcher = audit_coverage(reg, repo_root=REPO_ROOT, watcher_outcomes=expanded_watchers)
+    watcher_files = [
+        (mod, watcher_copy if mod == "lu_machinery.fleet.account_watch" else pkg_root / rel)
+        for mod, rel in WATCHER_MODULE_PATHS
+    ]
+    report_watcher = audit_coverage(reg, repo_root=REPO_ROOT, watcher_files=watcher_files)
     assert not report_watcher.ok
     assert (
-        SurfaceRef(kind="watcher", ref="lu_machinery.fleet.account_watch:unexpected_new_outcome_branch")
+        SurfaceRef(kind="watcher", ref="lu_machinery.fleet.account_watch:fn:emit_new_unmapped_notice")
         in report_watcher.unmapped
     )
 
