@@ -237,6 +237,47 @@ print(json.dumps({"skills": skills, "prior": (tasks / "previous.result").read_te
         assert str(shared) in directories and str(tasks) not in directories
 
 
+@pytest.mark.parametrize("placed", [False, True])
+def test_claude_writer_grants_only_own_artifacts_and_protects_staged_inputs(tmp_path, monkeypatch, placed):
+    """A placed writer must not grant the host's same-named task or edit staged inputs."""
+    host = tmp_path / "host"
+    host.mkdir()
+    monkeypatch.setenv("LU_TASKS_DIR", str(host))
+    view = tmp_path / ".task" if placed else host
+    inputs = view / "writer.inputs"
+    inputs.mkdir(parents=True)
+    worktree = tmp_path / "checkout"
+    worktree.mkdir()
+    prompt = view / "brief"
+    prompt.write_text("Save the capture.")
+    spec = TaskSpec("writer", "claude", "stub", "high", "workspace-write", worktree, prompt, view / "final")
+    artifacts = view / "writer.artifacts"
+    argv = runtime_context.build(spec, {}, placed_tasks=view if placed else None).argv
+    assert {Path(argv[i + 1]) for i, flag in enumerate(argv) if flag == "--add-dir"} == {
+        artifacts, runtime_context.shared_root(), inputs,
+    }
+    assert artifacts.stat().st_mode & 0o777 == 0o700
+    assert f"Edit(/{inputs}/**)" in argv[argv.index("--disallowedTools") + 1].split(",")
+    assert "Write" in argv[argv.index("--allowedTools") + 1].split(",")
+    if placed:
+        assert not (host / artifacts.name).exists()
+
+
+def test_claude_writer_dry_run_creates_nothing_and_launch_refuses_linked_artifacts(tmp_path):
+    """A pre-existing artifact symlink must never add a sibling task as a working directory."""
+    prompt = tmp_path / "brief"
+    prompt.write_text("Inspect the capture.")
+    spec = TaskSpec("writer", "claude", "stub", "high", "workspace-write", tmp_path, prompt, tmp_path / "final")
+    artifacts = tmp_path / "writer.artifacts"
+    load("claude").build(replace(spec, options={"dry_run": "True"}), {})
+    assert not artifacts.exists()
+    other = tmp_path / "peer.artifacts"
+    other.mkdir()
+    artifacts.symlink_to(other)
+    with pytest.raises(OSError, match="unsafe task artifact directory"):
+        load("claude").build(spec, {})
+
+
 # Read-only AGY runs only inside its bubblewrap boundary, covered below (C-3027).
 @pytest.mark.parametrize(
     "provider,mode,boundary",
@@ -368,6 +409,7 @@ def test_cli_prompt_or_mode_regression(tmp_path, monkeypatch, provider, mode, ef
                 "Bash(gh workflow run *)," + denies
             )
         expected += ["--disallowedTools", denies]
+        expected += ["--add-dir", str(tmp_path / "provider-b.artifacts")]
     elif provider == "cursor":
         expected += (["--disable-project-configs", "--approve-mcps"] if mode == "read-only"
                      else ["--approve-mcps", "--sandbox", "disabled", "--force"])
