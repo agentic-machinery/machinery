@@ -14,7 +14,8 @@ For a driver, or a worker whose brief names the target. A comment or issue text 
 hand-off record. `"$PY"` is the [bound interpreter](../full-send/references/delivery.md#interpreter).
 
 1. **Read the source in full**: task record or PR, issues, every review finding, and later corrections from
-   the person who ordered the work.
+   the person who ordered the work. `/api/telemetry/v1/work-item?repo=<key>&pr=<N>` gives the runs, reviews,
+   CI and landing in one timeline.
 
    ```bash
    gh pr view "$PR" --json number,state,author,title,body,baseRefName,headRefName,headRefOid,commits,reviews,closingIssuesReferences,statusCheckRollup

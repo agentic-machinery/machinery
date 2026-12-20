@@ -9,11 +9,15 @@ shaped like the live ``mergeQueue`` and ``object(oid:)`` reads.
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 from lu_machinery.ci import queue_review_gate as gate
 from tests.helpers import product_tree
@@ -368,3 +372,188 @@ def test_non_trivial_member_still_needs_status(candidate: Candidate, capsys: pyt
     out = capsys.readouterr().out
     assert "::error::queue review gate: #1 " in out
     assert "no fleet/cross-family-review status on the current head (tier medium)" in out
+
+
+WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/ci-gate.yml"
+GATE_COMMAND = '"$RUNNER_TEMP/review-gate/bin/python" -P -m lu_machinery.ci.queue_review_gate'
+MERGE_GROUP = "github.event_name == 'merge_group'"
+
+
+def _gate_job_steps() -> tuple[dict, list[dict], int]:
+    """The CI Gate job, its steps and the index of its one review-gate step."""
+    workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    assert "merge_group" in workflow["on"]
+    job = workflow["jobs"]["ci-gate"]
+    steps = job["steps"]
+    gate_steps = [index for index, step in enumerate(steps) if "lu_machinery.ci.queue_review_gate" in step.get("run", "")]
+    assert len(gate_steps) == 1
+    return job, steps, gate_steps[0]
+
+
+def test_required_ci_gate_runs_the_review_gate_last_on_merge_group() -> None:
+    """Defect class: the review gate exists in code but no required check runs it (#3054).
+
+    Branch protection requires the ``CI Gate`` context and the merge queue waits for it, so
+    the gate must be a failing step of that job on ``merge_group``, run after every other job
+    (a verdict posted while the queue tested still counts), with the token scopes its reads need.
+    """
+    job, steps, index = _gate_job_steps()
+    assert job["name"] == "CI Gate" and job["if"] == "always()"
+    assert job["permissions"] == {"contents": "read", "pull-requests": "read", "statuses": "read"}
+    step = steps[index]
+    assert step["run"] == GATE_COMMAND
+    assert step["if"] == MERGE_GROUP
+    assert "continue-on-error" not in step
+    assert step["env"]["GITHUB_TOKEN"] == "${{ github.token }}"
+    names = [item.get("name") for item in steps]
+    assert index > names.index("Require every job to succeed")
+
+
+def test_review_gate_code_and_policy_come_from_main_not_the_candidate() -> None:
+    """Defect class: the candidate supplies the verifier or tier policy that admits it (#3059 F1).
+
+    Protected main is checked out at the workspace root (code, policy, Python setup, lock); the
+    candidate is checked out under ``candidate/`` as Git data only, where the gate runs.
+    """
+    _job, steps, index = _gate_job_steps()
+    step = steps[index]
+    names = [item.get("name") for item in steps]
+    setup = steps[names.index("Require every job to succeed") + 1 : index]
+    checkouts = [item for item in setup if item.get("uses", "").startswith("actions/checkout@")]
+    assert [item["if"] for item in checkouts] == [MERGE_GROUP, MERGE_GROUP]
+    trusted, candidate = checkouts
+    assert trusted["with"] == {"ref": "${{ github.event.merge_group.base_ref }}", "persist-credentials": "false"}
+    assert candidate["with"] == {
+        "ref": "${{ github.event.merge_group.head_sha }}",
+        "path": "candidate",
+        "persist-credentials": "false",
+        "fetch-depth": "0",
+    }
+    install = next(item for item in setup if "review-gate" in item.get("run", ""))
+    assert "uv sync --locked" in install["run"] and install["if"] == MERGE_GROUP
+    assert "working-directory" not in install
+    uv_python = next(item for item in setup if item.get("uses", "").startswith("./.github/actions/uv-python"))
+    pins = next(item for item in setup if item.get("id") == "main-uv")
+    assert setup.index(candidate) < setup.index(pins) < setup.index(uv_python) < setup.index(install)
+    assert "working-directory" not in pins and pins["if"] == MERGE_GROUP
+    assert uv_python["with"] == {
+        "uv-version": "${{ steps.main-uv.outputs.version }}",
+        "uv-sha256": "${{ steps.main-uv.outputs.sha256 }}",
+    }
+    assert step["working-directory"] == "candidate"
+    assert step["env"]["PYTHONPATH"] == "${{ github.workspace }}"
+
+
+def test_gate_uv_pins_come_from_main_and_match_its_required_version(tmp_path: Path) -> None:
+    """Defect class: the gate's uv binary pin comes from the candidate while ``uv sync`` reads main's
+    ``required-version``, so a queued uv upgrade fails its own merge group (#3059 F2).
+
+    Runs the pin-reading step's literal script on main's ``pins.txt`` and on a malformed copy.
+    """
+    _job, steps, _index = _gate_job_steps()
+    step = next(item for item in steps if item.get("id") == "main-uv")
+    repo = WORKFLOW.parents[2]
+    required = re.search(r'^required-version = "==([0-9.]+)"$', (repo / "pyproject.toml").read_text(encoding="utf-8"), re.M)
+    assert required is not None
+
+    def run(pins: str) -> tuple[int, dict[str, str]]:
+        workspace = tmp_path / f"workspace{len(list(tmp_path.iterdir()))}"
+        (workspace / ".github" / "workflows").mkdir(parents=True)
+        (workspace / ".github" / "workflows" / "pins.txt").write_text(pins, encoding="utf-8")
+        output = workspace / "github-output"
+        output.write_text("", encoding="utf-8")
+        result = subprocess.run(
+            ["bash", "-c", step["run"]],
+            cwd=workspace,
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GITHUB_OUTPUT": str(output)},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        lines = output.read_text(encoding="utf-8").splitlines()
+        return result.returncode, dict(line.split("=", 1) for line in lines)
+
+    main_pins = (WORKFLOW.parent / "pins.txt").read_text(encoding="utf-8")
+    code, outputs = run(main_pins)
+    assert code == 0
+    assert outputs["version"] == required[1]
+    assert f"UV_LINUX_X86_64_SHA256={outputs['sha256']}" in main_pins.splitlines()
+    assert run(main_pins + "UV_VERSION=0.0.1\n") == (1, {})
+
+
+def test_gate_command_imports_the_trusted_verifier_from_the_candidate_directory(tmp_path: Path) -> None:
+    """Defect class: ``python -m`` from the candidate checkout imports the candidate's own verifier.
+
+    Runs the workflow step's literal command, with stub ``lu_machinery`` packages in the
+    workspace root (main) and in ``candidate/``; only the root one may run.
+    """
+    _job, steps, index = _gate_job_steps()
+    step = steps[index]
+    workspace = tmp_path / "workspace"
+    for root, label in ((workspace, "trusted"), (workspace / step["working-directory"], "candidate")):
+        package = root / "lu_machinery" / "ci"
+        package.mkdir(parents=True)
+        (root / "lu_machinery" / "__init__.py").write_text("", encoding="utf-8")
+        (package / "__init__.py").write_text("", encoding="utf-8")
+        (package / "queue_review_gate.py").write_text(f"print({label!r})\n", encoding="utf-8")
+    runner_temp = tmp_path / "runner"
+    (runner_temp / "review-gate" / "bin").mkdir(parents=True)
+    (runner_temp / "review-gate" / "bin" / "python").symlink_to(sys.executable)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "RUNNER_TEMP": str(runner_temp),
+        "PYTHONPATH": step["env"]["PYTHONPATH"].replace("${{ github.workspace }}", str(workspace)),
+    }
+    result = subprocess.run(
+        ["bash", "-c", step["run"]],
+        cwd=workspace / step["working-directory"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "trusted"
+
+
+@pytest.mark.parametrize(("states", "expected"), [("unreviewed", 1), ("reviewed", 0)])
+def test_merge_group_entry_point_fails_unreviewed_and_passes_reviewed(
+    candidate: Candidate,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    states: str,
+    expected: int,
+) -> None:
+    """Defect class: the CI Gate step's entry point lets an unreviewed queued PR land (#3054).
+
+    Drives ``main()``, what the workflow step runs, from a real ``merge_group`` event payload.
+    """
+    payload = {
+        "action": "checks_requested",
+        "repository": {"full_name": REPOSITORY},
+        "merge_group": {
+            "base_sha": candidate.s1,
+            "head_sha": candidate.s2,
+            "base_ref": "refs/heads/main",
+            "head_ref": f"refs/heads/gh-readonly-queue/main/pr-2-{candidate.s1}",
+        },
+    }
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps(payload), encoding="utf-8")
+    approved = {candidate.heads[1]: "SUCCESS", candidate.heads[2]: "SUCCESS"}
+    if states == "unreviewed":
+        del approved[candidate.heads[2]]
+    github = FakeGitHub(candidate.tip, [[candidate.entry(1), candidate.entry(2)]], approved)
+    monkeypatch.setattr(gate, "graphql_post", lambda: github)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "merge_group")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_TOKEN", "unit-token")
+    assert gate.main(["--attempts", "1", "--retry-delay", "0"]) == expected
+    out = capsys.readouterr().out
+    if expected:
+        assert "::error::queue review gate: #2 " in out and "no fleet/cross-family-review status" in out
+    else:
+        assert f"every PR in candidate {candidate.s2} has an approved current head" in out
