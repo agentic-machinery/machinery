@@ -250,6 +250,8 @@ def test_interpreter_variable_without_a_known_value_is_an_unresolved_command_wor
         "n=0; names=( $A [n++]=b ); tee {outside}/log$n",
         "n=0; [[ 1 -eq n++ && $A == y ]]; tee {outside}/log$n",
         "n=0; (( n++ )); case $A in *) : ;; esac; tee {outside}/log$n",
+        "n=0; [[ $A == y && $B != z ]] && [[ $A == y && 1 -ne n++ ]]; tee {outside}/log$n",
+        "n=0; [[ $A == y && $B != z ]]; names[n++]=x; tee {outside}/log$n",
     ],
 )
 def test_data_whose_expansion_evaluates_arithmetic_leaves_no_stale_binding(places, command: str):
@@ -318,6 +320,14 @@ def test_known_empty_command_word_after_time_keeps_the_wrapper_refusal(places):
         ("worktree", '"$TOOL" "$ARG"'),
         ("worktree", "$(git rev-parse --show-toplevel)/.venv/bin/python -m pytest tests/hooks"),
         ("worktree", 'for script in a.sh b.sh; do "./$script" --check; done'),
+        # A flag spelled like a test operator, outside shell data, assigns nothing.
+        (
+            "worktree",
+            'cd "$PWD" && [[ -n "$TASK_ID" && "$TASK_ID" != "-" ]] && "$LU_PYTHON" -m lu_machinery.dispatch status'
+            ' "$TASK_ID"; rg -v "^#" pyproject.toml',
+        ),
+        ("primary", '[[ -n "$A" && "$A" != x ]] && "$LU_PYTHON" -m lu_machinery.dispatch list; sort -v'),
+        ("primary", 'if [[ -z "$A" || "$A" == x ]]; then "$LU_PYTHON" -V; fi; sort -eq; echo [0]=x'),
         ("outside", "$UNSET {outside}/notes.txt"),
         ("outside", "$UNSET notes.txt"),
         ("primary", 'cd "$SOMEWHERE" && $UNSET {outside}/notes.txt'),

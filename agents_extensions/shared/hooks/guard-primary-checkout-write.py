@@ -142,8 +142,8 @@ literal ``NAME=( ... )``, arithmetic ``(( ... ))`` / ``$(( ... ))`` and the insi
 ``[[ ... ]]``; a command substitution inside them is read as commands again. Data runs
 nothing, so it makes no variable unknown, in a command where no word can evaluate
 arithmetic or assign as it is read (``(( ))``, ``$(( ))``, ``${a[n++]}``, ``${s:n++:1}``,
-``-eq``, ``-v a[i]``, ``[i]=x``, ``=~``); in a command that has one, data is read as before
-this rule. The words
+``a[i]=x``, and inside ``[[ ]]`` or an array literal ``-eq``, ``-v a[i]``, ``=~``, ``[i]=x``);
+in a command that has one, data is read as before this rule. The words
 after a substitution stay operands of the command before it (``$T $(x) f``,
 ``echo $(x) f``), keywords among them included (``$T $(x) case f``). These keywords are read as Bash reads them when written literally, in
 nested command strings too, as everywhere in this parser.
@@ -910,12 +910,29 @@ _STATEMENT_START = frozenset({"", ";", "\n"})
 _STATEMENT_END = frozenset({";", "\n", "&&", "||"})
 # After these a newline continues the list rather than starting a new statement.
 _CONTINUING_OPS = frozenset({"&&", "||", "|", "|&"})
-# A word that can assign as shell data reads it: an expansion with a subscript or a substring
-# offset, ``$[ ]``, an arithmetic comparison or ``-v name[i]`` in ``[[ ]]``, ``=~``
-# (``BASH_REMATCH``) and ``[i]=x`` in an array literal. ``(( ))`` and ``$(( ))`` are `_GluedParen`.
-_ARITHMETIC_WORD_RE = re.compile(
-    r"\$\{[^}]*(?:\[|:[^-=?+}])|\$\[|^(?:-(?:eq|ne|lt|le|gt|ge|v)|=~)$|^\[[^\]]*\]\+?="
-)
+# A word that evaluates arithmetic wherever it stands, and so can assign: an expansion with a
+# subscript or a substring offset, ``$[ ]``, a subscripted assignment. ``(( ))`` and ``$(( ))``
+# are `_GluedParen`.
+_ARITHMETIC_WORD_RE = re.compile(r"\$\{[^}]*(?:\[|:[^-=?+}])|\$\[|^\w+\[[^\]]*\]\+?=")
+# A word that assigns only as shell data: an arithmetic comparison or ``-v name[i]`` in
+# ``[[ ]]``, ``=~`` (``BASH_REMATCH``), ``[i]=x`` in an array literal. Elsewhere it is an argument.
+_ASSIGNING_DATA_WORD_RE = re.compile(r"^(?:-(?:eq|ne|lt|le|gt|ge|v)|=~)$|^\[[^\]]*\]\+?=")
+
+
+def _data_can_assign(tokens: list[str]) -> bool:
+    """Whether a word between ``[[`` and ``]]``, or inside ``NAME=( )``, assigns as Bash reads it."""
+    conditional, literal, prev = False, 0, ""
+    for tok in tokens:
+        if tok in ("[[", "]]"):
+            conditional = tok == "[["
+        elif tok == "(":
+            literal = literal + 1 if literal else int(bool(_ASSIGN_RE.fullmatch(prev)))
+        elif tok == ")":
+            literal = max(literal - 1, 0)
+        elif (conditional or literal) and _ASSIGNING_DATA_WORD_RE.search(tok):
+            return True
+        prev = tok
+    return False
 # Operators that cannot occur inside ``[[ ]]`` (a newline can): after one, words are commands
 # again. A ``[[`` that never reaches its ``]]`` is a syntax error, after which Bash runs nothing.
 _CONDITIONAL_END = frozenset({";", ";;", "|", "|&", "&"})
@@ -1080,7 +1097,10 @@ class _Expander:
         self.refusal: Optional[str] = None  # noqa: UP045 - why that segment is undecidable
         self.selector = False  # the segment being built is a ``case WORD in`` header
         # No word of this command can evaluate arithmetic, so its shell data assigns nothing.
-        self.plain = not any(isinstance(tok, _GluedParen) or _ARITHMETIC_WORD_RE.search(tok) for tok in tokens)
+        self.plain = not (
+            any(isinstance(tok, _GluedParen) or _ARITHMETIC_WORD_RE.search(tok) for tok in tokens)
+            or _data_can_assign(tokens)
+        )
         # Open paren frames that hold data, not commands, and which kind (`_inert`).
         self.data_parens: dict[str, str] = {}
         self.conditionals: list[int] = []  # frame depth of each open ``[[``
