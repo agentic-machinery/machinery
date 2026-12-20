@@ -950,7 +950,9 @@ def test_killed_seat_wait_process_stops_reading_as_armed(isolated_env: tuple[Pat
     assert seat_wait_armed(recipient="claude-cto", worker_id=_SEAT, root=plane) is False
 
 
-@pytest.mark.parametrize("fault", ["state-dir-is-a-file", "record-is-a-symlink", "relative-root"])
+@pytest.mark.parametrize(
+    "fault", ["state-dir-is-a-file", "state-dir-is-a-symlink", "record-is-a-symlink", "relative-root"]
+)
 def test_unreadable_or_planted_armed_record_is_unknown_and_the_wait_refuses_it(
     isolated_env: tuple[Path, Path, Path], tmp_path: Path, fault: str
 ) -> None:
@@ -961,6 +963,10 @@ def test_unreadable_or_planted_armed_record_is_unknown_and_the_wait_refuses_it(
     root = plane
     if fault == "state-dir-is-a-file":
         state.write_text("", encoding="utf-8")
+    elif fault == "state-dir-is-a-symlink":
+        # The wait must not lock a record in a directory its Stop gate refuses to read.
+        (tmp_path / "planted").mkdir()
+        state.symlink_to(tmp_path / "planted", target_is_directory=True)
     elif fault == "record-is-a-symlink":
         state.mkdir()
         elsewhere = tmp_path / "elsewhere"

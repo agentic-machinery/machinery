@@ -2,6 +2,8 @@
 
 import contextlib
 import json
+import os
+from pathlib import Path
 
 import pytest
 
@@ -9,6 +11,7 @@ from lu_machinery import driver_state
 from lu_machinery.ai_agent_bridge.monitor_client import MonitorClient
 from lu_machinery.fleet_comms import seat_wait
 from lu_machinery.fleet_comms.authority import AuthorityService
+from lu_machinery.session_canary import claude_lane
 
 SYNTHETIC_WORKER_TARGET = 7
 
@@ -169,7 +172,9 @@ def claude_cto(tmp_path, monkeypatch):
         "FLEET_COMMS_ROOT": str(plane),
     }.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.delenv(driver_state.MIN_WORKERS_ENV, raising=False)
+    # A dispatched worker's own environment must not turn the seat under test into a non-seat.
+    for name in (driver_state.MIN_WORKERS_ENV, *claude_lane._EXCLUDED):
+        monkeypatch.delenv(name, raising=False)
     return plane
 
 
@@ -230,16 +235,44 @@ def test_claude_cto_stop_refuses_unknown_wake_state_and_the_retry_budget_bounds_
     answers = [_stop(**fields) for _ in range(driver_state.MAX_CONSECUTIVE_CONTINUES + 1)]
     assert [a.get("decision") for a in answers[:-1]] == ["block"] * driver_state.MAX_CONSECUTIVE_CONTINUES
     assert all(expected in a["reason"] for a in answers[:-1])
-    assert answers[-1] == {"systemMessage": "DRIVER-GATE-FAILED: corrective retry budget exhausted."}
+    assert "decision" not in answers[-1] and answers[-1]["systemMessage"].startswith("DRIVER-GATE-FAILED")
     # The budget is per run of refusals: the next turn is gated again.
     assert _stop(**fields)["decision"] == "block"
 
 
+@pytest.mark.parametrize("armed", [False, True], ids=["no-wait-refused", "own-wait-allowed"])
+def test_claude_cto_wake_gate_survives_a_failed_driver_state_seed(claude_cto, monkeypatch, tmp_path, armed):
+    """Defect class: the launcher's best-effort pointer seed fails and the missing file silently
+    disables the wake gate, so the CTO seat ends its turn with nothing armed."""
+    pointer = Path(os.environ[driver_state.STATE_ENV])
+    pointer.unlink()
+    pointer.parent.rmdir()
+    # With no pointer only the wake is judged: a worker target or a closing question must not block.
+    monkeypatch.setenv(driver_state.MIN_WORKERS_ENV, "1")
+    with contextlib.ExitStack() as waits:
+        if armed:
+            waits.enter_context(seat_wait._armed_wait(claude_cto, "claude-cto", "claude-cto-s1"))
+        out = _stop("Should I restart?")
+    if armed:
+        assert out == {}
+    else:
+        assert out["decision"] == "block"
+        assert "no inbox wake is armed for this session" in out["reason"] and _WAKE_COMMAND in out["reason"]
+        assert "ends on a question" not in out["reason"] and "worker" not in out["reason"]
+    assert not pointer.exists()
+    # Another checkout that inherits the launcher environment is still not the CTO session.
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path / "elsewhere"))
+    assert _stop() == {}
+
+
 @pytest.mark.parametrize("seat", ["claude-lane", "codex-cto-environment"])
-def test_inbox_wake_gate_is_only_for_the_claude_cto_seat(claude_cto, monkeypatch, seat):
+@pytest.mark.parametrize("pointer", ["seeded", "missing"])
+def test_inbox_wake_gate_is_only_for_the_claude_cto_seat(claude_cto, monkeypatch, seat, pointer):
     """Defect class: the gate leaks onto a seat with no seat-wait protocol and blocks every stop there."""
     if seat == "claude-lane":
         monkeypatch.delenv("SESSION_SEAT")
     else:
         monkeypatch.setenv("SESSION_STREAM_HARNESS", "codex-cli")
+    if pointer == "missing":
+        Path(os.environ[driver_state.STATE_ENV]).unlink()
     assert _stop() == {}

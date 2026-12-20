@@ -84,6 +84,8 @@ _MAX_REPORTED_HISTORY = 1000
 _WORKER_STATE_DIRNAME = "seat_wait_state"
 _WATCHER_LOCK_TIMEOUT_S = 5.0
 _ARMED_RECORD_ERROR = "armed_record_io_error"
+# The wait and its probe must accept exactly the same state directory, never a symlink to one.
+_ARMED_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
 DRIVER_STATE_CLI_ENV = "LU_DRIVER_STATE_CLI"
 DRIVER_STATE_CLI_DEFAULT = "lu-driver-state"
 _TRUSTED_WRAPPER_SYSTEM_PATHS: tuple[Path, ...] = (Path("/usr/local/bin/lu-driver-state"),)
@@ -753,7 +755,11 @@ def _armed_wait(plane_root: Path, recipient: str, worker_id: str) -> Iterator[No
     """
     path = _armed_wait_path(plane_root, recipient, worker_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    directory_fd = os.open(path.parent, _ARMED_DIRECTORY_FLAGS)
+    try:
+        fd = os.open(path.name, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
+    finally:
+        os.close(directory_fd)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(errno.EINVAL, "armed wait record is not a regular file")
@@ -778,7 +784,7 @@ def seat_wait_armed(*, recipient: str, worker_id: str, root: Path | None = None)
     except PlaneRootAnchorError:
         return None
     try:
-        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        directory_fd = os.open(path.parent, _ARMED_DIRECTORY_FLAGS)
     except FileNotFoundError:
         return False
     except OSError:
