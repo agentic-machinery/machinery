@@ -4545,7 +4545,8 @@ def test_unbound_ukrainian_source_claims_refused_before_publication(
         reply = f"VERDICT: APPROVE\n```{tag}\n{body}\n```\n"
         if reply_format == "fenced-list":
             audit_id, audit_field = "review-prose", "finding"
-            audit_claim = body
+            # Each paragraph of the cited clause is its own claim; the list item's marker is not (#3003).
+            audit_claim = claim
         else:
             audit_id, audit_field = None, field
     elif reply_format in {"nested", "top-notes"}:
@@ -4589,11 +4590,12 @@ def test_unbound_ukrainian_source_claims_refused_before_publication(
     with pytest.raises(recorder.RecordError, match="UKRAINIAN_CLAIMS_UNSUPPORTED") as refused:
         recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     audit = json.loads(str(refused.value).split(": ", 1)[1])
-    assert audit[0]["item_id"] == audit_id
-    assert audit[0]["claim"] == {audit_field: audit_claim}
-    assert audit[0]["reason"] == "claim_not_in_captured_output"
-    assert audit[0]["captured_event_ids"] == ["step-4"]
-    assert audit[0]["uncaptured_event_ids"] == (["step-4"] if output is None else [])
+    entry = next((entry for entry in audit if entry["claim"] == {audit_field: audit_claim}), audit[0])
+    assert entry["item_id"] == audit_id
+    assert entry["claim"] == {audit_field: audit_claim}
+    assert entry["reason"] == "claim_not_in_captured_output"
+    assert entry["captured_event_ids"] == ["step-4"]
+    assert entry["uncaptured_event_ids"] == (["step-4"] if output is None else [])
     if reply_format == "nested-control":
         assert {next(iter(entry["claim"])) for entry in audit} == {
             "notes.category", "notes.outcome", "notes.id", "notes.location.path", "notes.receipt_id",
@@ -5722,11 +5724,11 @@ REV5E_EXPLANATION = (
     "problems or suspicions for those added interface sentences."
 )
 REV5E_WORDS = ("вода", "книга", "школа", "мова", "пісня")
-# The same results written to the reviewer contract: the note in its own paragraph, check_text unscoped.
+# The same results written to the reviewer contract: check_text unscoped, the other remark a labelled note.
 REV5E_CONFORMING = (
     "verify_words found вода, книга, школа, мова and пісня, and check_russian_shadow returned no Russian match "
-    "for any of them.\n\nContrary to the brief, the diff does add Ukrainian interface text; check_text returned "
-    "no problems or suspicions."
+    "for any of them; check_text returned no problems or suspicions.\n\nCode: contrary to the brief, the diff "
+    "does add interface text."
 )
 
 
@@ -5801,8 +5803,8 @@ def test_rev5e_prose_restating_its_own_sources_results_is_matched_against_its_re
     """
     from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
 
-    # rev5e as captured. Its first sentence holds. The note on the brief shares that paragraph, so it is part of
-    # the claim, and "for those added interface sentences" cannot say which of the two check_text calls it means
+    # rev5e as captured. Its first sentence holds. The unlabelled remark on the brief is part of that cited
+    # clause, and "for those added interface sentences" cannot say which of the two check_text calls it means
     # (the second returned two problems and a suspicion), so both stay refused.
     capture = _rev5e_trace(check_text=(
         (REV5E_INTERFACE_TEXT, [], []), (REV5E_BIOGRAPHY_TEXT, REV5E_BIOGRAPHY_PROBLEMS, REV5E_BIOGRAPHY_SUSPICIONS),
@@ -5834,7 +5836,8 @@ def test_rev5e_prose_restating_its_own_sources_results_is_matched_against_its_re
                           "references/ukrainian.md").read_text(encoding="utf-8").split())
     for form in ("`verify_words found <word>, <word> and <word>`",
                  "`check_russian_shadow returned no Russian match for <words>`, or `for any of them`",
-                 "`check_text returned no problems or suspicions`", "`sources` excerpts are always literal"):
+                 "`check_text returned no problems or suspicions`", "`sources` excerpts are always literal",
+                 "starts with `Code: `, `CI: ` or `Tests: `", "not only the receipts a row cites"):
         assert form in reference
 
 
@@ -5852,13 +5855,18 @@ def test_rev5e_prose_restating_its_own_sources_results_is_matched_against_its_re
     ({}, REV5E_CONFORMING.replace("suspicions.", "suspicions for the biography sentences.")),
     ({}, REV5E_CONFORMING.replace("for any of them", "for any of them on the second try")),
     ({}, "verify_words found вода. It is an adjective."),
+    ({}, "verify_words found вода.\n\nIt is an adjective."),
+    ({}, "- verify_words found вода.\n- It is an adjective."),
     ({}, "verify_words found вода. It also found хліб."),
     ({}, "verify_words found вода.\n\nхліб is a verb."),
+    ({}, "verify_words found вода.\n\nCode: вода is a verb."),
+    ({}, "verify_words found вода.\n\nNote: it is an adjective."),
     ({}, "verify_words found вода, and VESUM lists it as a verb."),
     ({}, "query_cefr_level returned A1 for вода."),
 ], ids=["word-not-found", "russian-match", "word-not-shadow-checked", "check-text-problem", "check-text-suspicion",
         "nested-string-result", "no-check-text-call", "uncaptured-word", "negating-prefix", "unbound-scope",
-        "trailing-qualifier", "english-continuation", "cyrillic-continuation", "cyrillic-paragraph",
+        "trailing-qualifier", "english-continuation", "english-paragraph", "english-list-item",
+        "cyrillic-continuation", "cyrillic-paragraph", "note-with-ukrainian-word", "unknown-label",
         "mixed-authority", "tool-outside-grammar"])
 def test_tool_result_prose_without_matching_captured_results_stays_refused(trace_options, explanation):
     """Defect class (#3003 non-goal): prose about Sources results is accepted although a cited word was not
@@ -5876,6 +5884,45 @@ def test_tool_result_prose_without_matching_captured_results_stays_refused(trace
         _rev5e_reply(REV5E_CONFORMING), tool_events=captured_sources_events(_rev5e_trace(), trusted_relay=True),
     )
     assert control.claims_unsupported == 0, control.dropped_claims
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+def test_unscoped_check_text_claim_reads_every_captured_call_not_only_cited_receipts():
+    """Defect class (#3003 review round 2, F1): a reply's evidence array narrows the calls a result sentence
+    is checked against, so citing the clean check_text receipt hides a call that returned problems.
+    """
+    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
+
+    reply = "VERDICT: APPROVE\n```json\n" + json.dumps({
+        "summary": "check_text returned no problems or suspicions.", "sources": "none",
+        "evidence": [{"receipt_id": "relay-11", "quote": '"problems": []'}],
+    }) + "\n```\n"
+    dirty = (REV5E_BIOGRAPHY_TEXT, REV5E_BIOGRAPHY_PROBLEMS, REV5E_BIOGRAPHY_SUSPICIONS)
+    events = captured_sources_events(_rev5e_trace(check_text=((REV5E_INTERFACE_TEXT, [], []), dirty)), trusted_relay=True)
+    assert events[11]["tool"] == "check_text" and events[12]["tool"] == "check_text"
+    _, result = validate_ukrainian_reply_claims(reply, tool_events=events)
+    assert [claim["claim"] for claim in result.dropped_claims] == [
+        {"summary": "check_text returned no problems or suspicions."},
+    ]
+    _, control = validate_ukrainian_reply_claims(reply, tool_events=captured_sources_events(_rev5e_trace(), trusted_relay=True))
+    assert control.claims_unsupported == 0, control.dropped_claims
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+@pytest.mark.parametrize("explanation", [
+    "1. check_text returned no problems or suspicions.",
+    "(2) verify_words found вода and книга.",
+    "- check_russian_shadow returned no Russian match for вода.\n- verify_words found пісня.",
+])
+def test_list_markers_are_not_claims(explanation):
+    """Defect class (#3003 review round 2, F5): a numbered or bulleted list marker before a supported result
+    sentence becomes a claim of its own that no Sources output can support, so a valid report is refused.
+    """
+    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
+
+    events = captured_sources_events(_rev5e_trace(), trusted_relay=True)
+    _, result = validate_ukrainian_reply_claims(_rev5e_reply(explanation), tool_events=events)
+    assert result.claims_unsupported == 0, result.dropped_claims
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
@@ -5907,20 +5954,25 @@ def test_tool_result_paraphrase_is_not_a_literal_sources_excerpt():
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
 def test_code_and_ci_sentences_beside_a_language_claim_are_not_language_claims():
-    """Defect class (#3003, rev5d): code, CI and count prose glued to a cited sentence (here by a quoted
-    ``';'``) is matched as one Ukrainian source claim, so no captured Sources output can support it.
+    """Defect class (#3003, rev5d): labelled code, CI and count notes beside a cited sentence (here split by
+    a quoted ``';'``) are matched as Ukrainian source claims, so no captured Sources output can support them.
     """
     from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
 
     events = captured_sources_events(_rev5e_trace(), trusted_relay=True)
     code = (
-        "APPROVE at exact head a2f2e3df. (1) The old test fails with SyntaxError: Unexpected token ';', the same "
-        "error as in merge-group run 50418570223.\n\n(2) The 83 lines containing assert are identical at both "
-        "heads.\n\n(3) There is exactly one commit since 2f388ca92511. It touches only one test file (+15/-5).\n\n"
+        "Code: APPROVE at exact head a2f2e3df. The old test fails with SyntaxError: Unexpected token ';', the same "
+        "error as in merge-group run 50418570223.\n\n- Tests: the 83 lines containing assert are identical at both "
+        "heads.\n- CI: there is exactly one commit since 2f388ca92511. It touches only one test file (+15/-5).\n\n"
     )
     _, result = validate_ukrainian_reply_claims(_rev5e_reply(code + "verify_words found вода and книга."),
                                                 tool_events=events)
     assert (result.claims_total, result.claims_unsupported) == (1, 0), result.dropped_claims
+    # Without the labels, the same notes are part of the cited clause, as on the base.
+    unlabelled = code.replace("Code: ", "").replace("- Tests: ", "- ").replace("- CI: ", "- ")
+    _, result = validate_ukrainian_reply_claims(_rev5e_reply(unlabelled + "verify_words found вода and книга."),
+                                                tool_events=events)
+    assert result.claims_unsupported > 0
     # A Ukrainian sentence in that cited text is still a claim, and an unsupported one is refused.
     _, result = validate_ukrainian_reply_claims(
         _rev5e_reply(code + "verify_words found вода. Слово хліб теж є в словнику."), tool_events=events,

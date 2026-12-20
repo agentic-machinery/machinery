@@ -1566,24 +1566,41 @@ def _split_outside_citations(text: str, boundary: re.Pattern[str]) -> Iterator[s
     yield text[start:]
 
 
+# A note on code, CI or tests starts its paragraph or list item with one of these labels (#3003).
+_NOTE_LABEL = re.compile(r"(?:Code|CI|Tests):[ \t]")
+_LIST_MARKER = re.compile(r"[ \t\r\n]*(?:[-*•]|\(?\d{1,3}[.)])[ \t]+")
+
+
+def _unit_body(unit: str) -> str:
+    """A paragraph or list item without its leading list marker."""
+    marker = _LIST_MARKER.match(unit)
+    return unit[marker.end():] if marker else unit
+
+
+def _labelled_note(unit: str) -> bool:
+    """A labelled note on code, CI or tests that names no source term and holds no Ukrainian word."""
+    return bool(_NOTE_LABEL.match(_unit_body(unit).lstrip())) and not (
+        _has_cited_fact(unit) or _UKR_TOKEN_RE.search(unit)
+    )
+
+
 def _cited_fact_clauses(text: str, *, sources: bool) -> list[str]:
     """Uncited pedagogy is free prose; cited facts must be extractive, never inferred.
 
-    A ``sources`` value is a list of semicolon-separated excerpts. In other prose, a semicolon clause that
-    cites a source is read by paragraph and list item (#3003): a unit that cites a source or holds a
-    Ukrainian word is a claim, sentence by sentence, while a unit with neither, such as a note on code, CI
-    or counts, is not. A split never falls inside a citation or a word-gloss pairing.
+    A ``sources`` value is a list of semicolon-separated excerpts. Other prose first drops each labelled note
+    on code, CI or tests (#3003); then every paragraph, list item and sentence of a semicolon clause that
+    cites a source is a claim. A split never falls inside a citation or a word-gloss pairing.
     """
     if sources:
         parts = text.split(";")
     else:
+        kept = "".join(unit for unit in _split_outside_citations(text, _UNIT_BREAK) if not _labelled_note(unit))
         parts = []
-        for clause in text.split(";"):
+        for clause in kept.split(";"):
             if not _has_cited_fact(clause):
                 continue
             for unit in _split_outside_citations(clause, _UNIT_BREAK):
-                if _has_cited_fact(unit) or _UKR_TOKEN_RE.search(unit):
-                    parts.extend(_split_outside_citations(unit, _SENTENCE_END))
+                parts.extend(_split_outside_citations(_unit_body(unit), _SENTENCE_END))
     return [part.strip() for part in parts if part.strip().casefold() not in {"", "none", "n/a", "no sources"}]
 
 
@@ -1737,11 +1754,10 @@ def _result_segment_holds(
 def _tool_result_claim_supported(claim: str, events: Sequence[Mapping[str, Any]]) -> bool:
     """Whether a sentence reporting Sources results in its own words holds in the captured results (#3003).
 
-    The sentence must consist only of known tool segments, optionally after a list marker. Each segment is
+    The sentence, already without its list marker, must consist only of known tool segments. Each segment is
     checked against the successful captured calls of the tool it names.
     """
-    text = re.sub(r"\A[ \t]*(?:[-*•][ \t]+)?", "", claim).rstrip()
-    text = re.sub(r"[.!]\Z", "", text)
+    text = re.sub(r"[.!]\Z", "", claim.strip())
     starts = [match.start() for match in _RESULT_TOOL.finditer(text)]
     if not starts or starts[0] != 0:
         return False
@@ -2130,8 +2146,10 @@ def validate_item_claims(
                     for event in candidates
                 ):
                     continue
-                # Prose may report a tool's result in its own words; a ``sources`` excerpt stays literal.
-                if path[-1] != "sources" and _tool_result_claim_supported(claim, candidates):
+                # Prose may report a tool's result in its own words; a ``sources`` excerpt stays literal. The
+                # result is read from every captured call, never only the receipts a reply cites, so a cited
+                # clean call cannot hide a contradicting one.
+                if path[-1] != "sources" and _tool_result_claim_supported(claim, list(indexed.values())):
                     continue
                 unsupported = True
                 claims_unsupported += 1

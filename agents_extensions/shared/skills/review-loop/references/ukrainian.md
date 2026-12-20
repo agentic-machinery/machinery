@@ -76,14 +76,15 @@ match inside `0.8`. The recorder parses neither signs nor exponents and applies 
 rules. Any other change inside the excerpt, such as a different word, tag, number or mark, or a space
 added or removed away from a line break, fails.
 
-Prose outside `sources` is checked by paragraph and list item. In a semicolon clause that names a
-source term, each paragraph or list item that names one or contains a Ukrainian word is a claim, and
-every sentence in it must be supported. Put notes on code, CI or counts in a paragraph of their own,
-without source terms or Ukrainian words; such a paragraph is not a claim. A split never falls inside a
-source citation or a word-gloss pairing.
+Prose outside `sources` is checked by sentence. Every sentence, paragraph and list item of a
+semicolon clause that names a source term is a claim, and each of its sentences must be supported. A
+note on code, CI or tests is not a claim when its paragraph or list item starts with `Code: `, `CI: `
+or `Tests: ` and it names no source term and contains no Ukrainian word. A list marker is not part of
+a claim, and a split never falls inside a source citation or a word-gloss pairing.
 
 A claim sentence that is not a literal excerpt may instead report results in these forms only, joined
-by `, and`, with nothing before the first tool name except a list marker:
+by `, and`, with nothing before the first tool name. Each form is checked against every captured call
+of the review, not only the receipts a row cites:
 
 - `verify_words found <word>, <word> and <word>`: some call found each word, and no call that
   checked it failed to find it.
@@ -125,8 +126,8 @@ that names a source term from the trigger list above (source acronyms outside lo
 arguments, named authorities, Sources tool names, structured POS tags, `rule <N>`, `§ <N>`, page
 citations, `soft-group`/`hard-group`, `source:`/`citation:`/`reference:` markers, Cyrillic
 dictionary/rule/tag terms, or a Ukrainian word paired with a gloss) is checked by sentence as for
-item-packet findings above: each sentence of a claim paragraph occurs literally in captured output
-or uses one of the result forms.
+item-packet findings above: each claim sentence occurs literally in captured output or uses one of
+the result forms.
 A bound attempt can cite the captured receipt in an `evidence` array. Each entry contains
 `receipt_id` and a literal `quote` from that receipt's output.
 The verdict line and this object are the entire reply.
