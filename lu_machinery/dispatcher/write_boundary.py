@@ -290,8 +290,11 @@ def broker_path() -> str | None:
     return os.environ.get(BROKER_ENV) or None
 
 
-def broker_call(verb: str, payload: dict, *, path: str | None = None) -> dict:
-    """Send one request to the launcher's broker; the reply holds ``returncode``, ``stdout`` and ``stderr``."""
+def broker_call(verb: str, payload: dict, *, path: str | None = None, timeout: float | None = None) -> dict:
+    """Send one request to the launcher's broker; the reply holds ``returncode``, ``stdout`` and ``stderr``.
+
+    ``timeout`` bounds each socket step and raises ``TimeoutError``; by default a verb may take as long as it needs.
+    """
     import socket
 
     endpoint = path or broker_path()
@@ -301,6 +304,7 @@ def broker_call(verb: str, payload: dict, *, path: str | None = None) -> dict:
     if len(request) > _MAX_REQUEST:
         return {"returncode": 2, "stdout": "", "stderr": "write boundary broker: the request is too large\n"}
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(timeout)
         # A per-task socket can sit beyond the AF_UNIX pathname limit.
         directory, name = os.path.split(endpoint)
         if path is not None and directory:
@@ -1442,7 +1446,6 @@ class _Broker:
         self.final_publish_attempted = False
         self.reply_lease: tuple[str, int] | None = None
         self.records: list[dict] = []
-        self._release_verify_records = 0
         self.seen: set[str] = set()
         self.children: set[subprocess.Popen[bytes]] = set()
         self.connections: set[threading.Thread] = set()
@@ -1590,9 +1593,7 @@ class _Broker:
             reply.update(returncode=1, stderr=f"write boundary broker failed: {type(exc).__name__}\n")
         with self.state:
             if verb in _STATELESS_VERBS:
-                recorded = getattr(self, "_release_verify_records", 0)
-                if recorded < _MAX_RELEASE_VERIFY_RECORDS:
-                    self._release_verify_records = recorded + 1
+                if sum(record["verb"] == verb for record in self.records) < _MAX_RELEASE_VERIFY_RECORDS:
                     self.records.append({"verb": verb, "request_id": request_id, "returncode": reply["returncode"],
                                          "refused": reply["stderr"][:200] if reply["returncode"] == 2 else None})
             else:

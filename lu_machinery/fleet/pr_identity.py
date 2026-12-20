@@ -43,6 +43,8 @@ if TYPE_CHECKING:
 
 DEFAULT_PROBE_TIMEOUT_SECONDS = 30.0
 _REPO_SLUG_TIMEOUT_SECONDS = 15.0
+# PR ownership asks while it holds its shared ledger lock, so a stalled host must not hold the answer open.
+_HOST_LIVENESS_TIMEOUT_SECONDS = 10.0
 ACTIVE_TASK_STATUSES = frozenset({"spawning", "running"})
 
 # Same isolation contract as the reaper modules: gh/git must resolve nothing
@@ -143,11 +145,12 @@ def _host_supervisor_liveness(record: Mapping[str, Any]) -> bool | None:
         return None
     run = {"task_id": record.get("task_id"), "run_nonce": record.get("run_nonce")}
     try:
-        reply = write_boundary.broker_call("supervisor-liveness", run, path=endpoint)
+        reply = write_boundary.broker_call(
+            "supervisor-liveness", run, path=endpoint, timeout=_HOST_LIVENESS_TIMEOUT_SECONDS)
         if reply.get("returncode") != 0:
             return None
         alive = json_depth.loads(reply["stdout"], max_depth=8)["alive"]
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return None
     return alive if isinstance(alive, bool) else None
 

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 
 import pytest
 
-from lu_machinery.dispatcher import agy_sandbox, ownership, store, worker
+from lu_machinery.dispatcher import agy_sandbox, ownership, store, worker, write_boundary
+from lu_machinery.fleet import pr_identity
 from lu_machinery.orchestration import dead_worker_state
 from lu_machinery.telemetry import emit
 
@@ -109,3 +111,23 @@ def test_sandboxed_caller_gets_the_host_verdict_for_every_owner(tmp_path, monkey
         "beside a live owner": "one owner at a time: rival may still own this PR",
         "dead successor": "successor gone is not live",
     }
+
+
+@pytest.mark.parametrize("stdout", [None, "[" * 50, "[]", '{"alive": "yes"}'], ids=["stalled", "deep", "list", "text"])
+def test_broker_without_a_clear_answer_is_unknown(tmp_path, monkeypatch, stdout):
+    """Defect class: a stalled or malformed host reply blocks the PR ownership lock, raises, or reads as a verdict."""
+    monkeypatch.setattr(dead_worker_state, "_pid_namespace", lambda: "pid:[12345]")
+    path = tmp_path / "broker.sock"
+    monkeypatch.setenv(write_boundary.AGY_REVIEW_BROKER_ENV, str(path))
+    record = {"task_id": TASK, "run_nonce": "a" * 32, "status": "running", "pid": 7, "process_start": "boot:1"}
+    if stdout is not None:
+        monkeypatch.setattr(write_boundary, "broker_call", lambda *_a, **_k: {"returncode": 0, "stdout": stdout})
+        assert pr_identity.supervisor_liveness(record) is None
+        return
+    monkeypatch.setattr(pr_identity, "_HOST_LIVENESS_TIMEOUT_SECONDS", 0.2)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        with monkeypatch.context() as context:
+            context.chdir(tmp_path)  # sockaddr_un is short; pytest's directory may not be
+            server.bind(path.name)
+        server.listen(1)  # the kernel accepts the connection; nobody ever replies
+        assert pr_identity.supervisor_liveness(record) is None
