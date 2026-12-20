@@ -3,7 +3,7 @@
 <critical>
 
 **Review admission:** `claude-fable-5` is retired.
-Fable (5.1, 5.2): explicit pin only, per task, CTO-decided and recorded (FABLE-NEED-ONLY-1109); never default, routine, review, advisory or approval (catalog rows).
+Fable 5.1: explicit pin only, per task, CTO-decided and recorded (FABLE-NEED-ONLY-1109). Fable 5.2 (C-12442/C-12447, #3103): only in the `model_catalog.yaml` `job_routing` rows that list it (hard code, machinery security code, advice), and only within 36 hours of that Claude account's reset. A pin with `--model-reason` meets the same limits. Neither is ever a default, review, advisory role or approval seat (catalog rows).
 The native route for Grok 4.7 uses xAI's own Grok CLI (operator decision 2026-12-05, #2133).
 Run `dispatch --agent grok --model grok-4.7 --effort high`. The CLI reports the executed model as
 `grok-4.7-build`. The receipt attests the model and binds the requested effort
@@ -146,10 +146,12 @@ driver and Luna bounded-envelope roles. The Codex home default for scoped
 non-security work, including `multi_agent_v2` children, is GPT-6.1 Terra
 (`gpt-6.1-terra`) at `high`.
 
-**MACHINERY-SECURITY-AUTHOR (operator 2026-12-13, #2699).** In the Machinery
-repository, GPT-6.3 Astra (`gpt-6.3-astra`) at `high` in `workspace-write`
-authors concurrency, launcher and security code. Opus 5.5, Sol 6.2, Neon High
-and Grok 4.7 do not author that code. Review is unchanged: the resolver picks a
+**MACHINERY-SECURITY-AUTHOR (operator 2026-12-13, #2699; #3103).** In the Machinery
+repository, the `machinery_security_code` job kind in `model_catalog.yaml`
+`job_routing` authors concurrency, launcher and security code in `workspace-write`:
+GPT-6.3 Astra (`gpt-6.3-astra`) or Fable 5.2 (36 h window), whichever pool is
+further behind pace; Opus 5.5 only when both are ineligible (CTO decision on
+#3103). Sol 6.2, Neon High and Grok 4.7 do not author that code. Review is unchanged: the resolver picks a
 qualified cross-family seat (`--risk critical` on security paths) and fails
 closed when none is eligible. Security code in other repositories keeps the
 security author list below.
