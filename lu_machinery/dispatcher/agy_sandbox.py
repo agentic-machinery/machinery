@@ -2186,17 +2186,21 @@ def _machinery_test_venv(repository: Path, worktree: Path, scratch: Path) -> Pat
     (project / "uv.lock").write_bytes(lock)
     config = _verification_git(repository, "cat-file", "blob", f"{head}:pyproject.toml", strip=False)
     (project / "pyproject.toml").write_text(config, encoding="utf-8")
-    binary = shutil.which("uv")
+    # Resolve only in the host install locations. A reviewed PATH entry must
+    # never choose the host-side installer, even via a parent directory link.
+    search = os.pathsep.join((str(Path.home() / ".local/bin"), "/usr/local/bin", os.defpath))
+    binary = shutil.which("uv", path=search)
     uv = Path(binary).resolve(strict=True) if binary else None
     if not uv or any(uv.is_relative_to(path) for path in (repository, worktree)):
         raise Refused("review_test_environment_unavailable: trusted uv required")
     # Match tests.yml. Never execute a build backend, resolve unpinned versions, or
     # inherit a project-environment override pointing at a shared installation.
     result = subprocess.run(
-        [uv, "sync", "--locked", "--no-build", "--no-install-project", "--all-extras",
+        ["uv", "sync", "--locked", "--no-build", "--no-install-project", "--all-extras",
          "--group", "test", "--group", "typecheck", "--no-python-downloads",
          "--python", str(Path(sys.executable).resolve(strict=True))],
-        cwd=project, env={"HOME": str(Path.home()), "PATH": os.defpath, "UV_PROJECT_ENVIRONMENT": str(project / ".venv")},
+        executable=uv, cwd=project,
+        env={"HOME": str(Path.home()), "PATH": os.defpath, "UV_PROJECT_ENVIRONMENT": str(project / ".venv")},
         stdin=subprocess.DEVNULL, capture_output=True, timeout=180, check=False,
     )
     if result.returncode:

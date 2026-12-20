@@ -279,15 +279,21 @@ def test_review_environment_cannot_grant_arbitrary_host_reads(tmp_path, escape):
         agy_sandbox._review_reads(agy_sandbox._review_venv(primary, tmp_path / "worktree", tmp_path))
 
 
-@pytest.mark.parametrize("change", ["different", "symlink", "missing"])
-def test_stale_machinery_dependencies_refused_before_install(tmp_path, change):
-    """A stale or redirected reviewed lock cannot authorize a host install or a launcher fallback."""
+def _trusted_test_project(tmp_path):
     worktree, _ = _linked_worktree(tmp_path)
     primary = tmp_path / "repo"
     (primary / "uv.lock").write_text("trusted\n")
-    agy_sandbox._git(primary, "add", "uv.lock")
+    (primary / "pyproject.toml").write_text("[project]\n")
+    agy_sandbox._git(primary, "add", "uv.lock", "pyproject.toml")
     agy_sandbox._git(primary, "-c", "user.email=s@example.invalid", "-c", "user.name=S", "commit", "-qm", "lock")
     agy_sandbox._git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+    return primary, worktree
+
+
+@pytest.mark.parametrize("change", ["different", "symlink", "missing"])
+def test_stale_machinery_dependencies_refused_before_install(tmp_path, change):
+    """A stale or redirected reviewed lock cannot authorize a host install or a launcher fallback."""
+    primary, worktree = _trusted_test_project(tmp_path)
     if change == "different":
         (worktree / "uv.lock").write_text("changed\n")
     elif change == "symlink":
@@ -295,3 +301,18 @@ def test_stale_machinery_dependencies_refused_before_install(tmp_path, change):
     with pytest.raises(agy_sandbox.Refused, match="review_test_environment_stale"):
         agy_sandbox._machinery_test_venv(primary, worktree, tmp_path)
     assert not (tmp_path / "review-test-project").exists()
+
+
+def test_review_cannot_select_a_checkout_installer_through_the_host_link(tmp_path, monkeypatch):
+    """Refuse a host uv link resolving into the review before any untrusted command can run."""
+    primary, worktree = _trusted_test_project(tmp_path)
+    (worktree / "uv.lock").write_text("trusted\n")
+    binary = worktree / "uv"
+    binary.write_text("#!/bin/sh\nexit 1\n")
+    binary.chmod(0o700)
+    install = tmp_path / "home/.local/bin"
+    install.mkdir(parents=True)
+    (install / "uv").symlink_to(binary)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    with pytest.raises(agy_sandbox.Refused, match="trusted uv required"):
+        agy_sandbox._machinery_test_venv(primary, worktree, tmp_path)
