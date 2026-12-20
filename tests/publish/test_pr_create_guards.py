@@ -48,6 +48,7 @@ def _make_runner(
     issues: dict[tuple[str, int], dict[str, object]] | None = None,
     open_prs: list[dict[str, object]] | None = None,
     closed_prs: list[dict[str, object]] | None = None,
+    timelines: dict[tuple[str, int], list[dict[str, object]]] | None = None,
     fail_endpoints: dict[str, subprocess.CompletedProcess[str]] | None = None,
 ):
     sent: list[list[str]] = []
@@ -90,6 +91,11 @@ def _make_runner(
                 per_page = int(query.get("per_page", ["100"])[0])
                 start = (page - 1) * per_page
                 return subprocess.CompletedProcess(argv, 0, json.dumps(closed_list[start : start + per_page]), "")
+            if path.endswith("/timeline"):
+                repo_slug, num_text = path.removeprefix("repos/").removesuffix("/timeline").split("/issues/", 1)
+                events = (timelines or {}).get((repo_slug.lower(), int(num_text)), [])
+                # One event per page: the gate must read past the first page.
+                return subprocess.CompletedProcess(argv, 0, json.dumps([[event] for event in events]), "")
             if "/issues/" in path:
                 repo_slug = path.removeprefix("repos/").split("/issues/", 1)[0].lower()
                 num = int(path.split("/issues/", 1)[1])
@@ -321,7 +327,7 @@ def test_pr_create_and_edit_refuse_missing_or_invalid_issue_link_on_non_trivial_
         base="main", head="feat/code", runner=runner, cwd=tmp_path, capture_output=True, text=True,
     )
     assert res.returncode == 0
-    issue_gets = [call for call in sent if call[:4] == ["gh", "api", "--method", "GET"] and "/issues/42" in call[4]]
+    issue_gets = [call for call in sent if call[:4] == ["gh", "api", "--method", "GET"] and "/issues/42?" in call[4]]
     assert len(issue_gets) == 1, f"expected cached single issue GET, got {issue_gets!r}"
 
     # Prose after a closing fence longer than the opening fence is outside the code block and counts.
@@ -555,3 +561,97 @@ def test_pr_create_refuses_duplicate_pr_by_normalized_title_without_replacement_
     assert rl_res.returncode == 75
     assert github_client.refusal_of(rl_res) is not None
     assert all(call[:3] != ["gh", "pr", "create"] for call in rl_sent)
+
+
+def _failed_pr(number, title, body, closed_at, *, merged=False, state="closed", repo="unit/public"):
+    return {
+        "event": "cross-referenced",
+        "source": {"type": "issue", "issue": {
+            "number": number, "title": title, "body": body, "state": state, "closed_at": _iso(closed_at),
+            "repository": {"full_name": repo}, "pull_request": {"merged_at": _iso(closed_at) if merged else None},
+        }},
+    }
+
+
+def _comment(created_at, body, association="MEMBER"):
+    return {"event": "commented", "body": body, "author_association": association, "created_at": _iso(created_at)}
+
+
+_DIAGNOSIS = f"{pub.RETRY_DIAGNOSIS_MARKER}\nBoth attempts rebuilt every card; the third changes one source only.\n"
+_FIRST_CLOSED, _SECOND_CLOSED = _NOW - timedelta(days=40), _NOW - timedelta(days=30)
+_TWO_FAILED = [
+    _failed_pr(31, "feat: attempt one", "Refs #300\n", _FIRST_CLOSED),
+    _failed_pr(32, "feat: attempt two", "Closes #300\n", _SECOND_CLOSED),
+]
+
+
+def _open_pr(tmp_path, monkeypatch, timeline, *, title="feat: attempt three", body="Refs #300\n", catalog=None, **kwargs):
+    """Run pr-create against *timeline* of issue #300; a refusal must create nothing."""
+    monkeypatch.setattr(gate, "check_texts", lambda *_a, **_kw: None)
+    monkeypatch.setattr(pub, "_utc_now", lambda: _NOW)
+    if catalog is not None:
+        monkeypatch.setattr(gate, "catalog", lambda: catalog)
+    runner, sent = _make_runner(
+        issues={("unit/public", 300): {"number": 300, "state": "open"}},
+        timelines={("unit/public", 300): timeline}, **kwargs,
+    )
+    try:
+        pub.publish(
+            "pr-create", repo="unit/public", title=title, body=body, base="main", head="feat/three",
+            runner=runner, cwd=tmp_path, capture_output=True, text=True,
+        )
+    except gate.PublishBlocked:
+        assert all(call[:3] != ["gh", "pr", "create"] for call in sent)
+        raise
+    assert any(call[:3] == ["gh", "pr", "create"] for call in sent)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param([], id="no-diagnosis"),
+        pytest.param([_comment(_SECOND_CLOSED - timedelta(days=1), _DIAGNOSIS)], id="before-second-closure"),
+        pytest.param([_comment(_NOW, _DIAGNOSIS, "NONE")], id="untrusted-author"),
+        pytest.param([_comment(_NOW, pub.RETRY_DIAGNOSIS_MARKER + "\n")], id="marker-without-text"),
+        pytest.param([_comment(_NOW, f"pr-create asks for `{pub.RETRY_DIAGNOSIS_MARKER}` here")], id="marker-quoted"),
+    ],
+)
+def test_pr_create_refuses_third_pr_after_two_closed_unmerged_without_diagnosis(tmp_path, monkeypatch, extra) -> None:
+    """Defect class: a third PR for one issue opens although nobody wrote down why the first two failed."""
+    with pytest.raises(gate.PublishBlocked, match="PR_RETRY_REFUSED") as refused:
+        _open_pr(tmp_path, monkeypatch, [*_TWO_FAILED, *extra])
+    for named in ("#31", "#32", "#300", pub.RETRY_DIAGNOSIS_MARKER):
+        assert named in str(refused.value)
+
+
+def test_pr_create_refuses_same_title_retry_until_a_diagnosis_follows_that_pr(tmp_path, monkeypatch) -> None:
+    """Defect class: one closed-unmerged PR is reopened under the same title, even after an older diagnosis."""
+    one_failed = _TWO_FAILED[:1]
+    with pytest.raises(gate.PublishBlocked, match=r"PR_RETRY_REFUSED.*#31"):
+        _open_pr(tmp_path, monkeypatch, one_failed, title="  Feat:  attempt ONE. ")
+    _open_pr(tmp_path, monkeypatch, [*one_failed, _comment(_NOW, _DIAGNOSIS)], title="feat: attempt one")
+
+    third = _failed_pr(33, "feat: attempt three", "Refs #300\n", _NOW - timedelta(days=20))
+    diagnosed_between = [*_TWO_FAILED, _comment(_NOW - timedelta(days=25), _DIAGNOSIS), third]
+    with pytest.raises(gate.PublishBlocked, match=r"PR_RETRY_REFUSED.*#33"):
+        _open_pr(tmp_path, monkeypatch, diagnosed_between)
+    _open_pr(tmp_path, monkeypatch, diagnosed_between, title="feat: attempt four")
+
+
+def test_pr_create_retry_gate_counts_only_failed_attempts_at_the_linked_issue(tmp_path, monkeypatch) -> None:
+    """Defect class: merged, open, unrelated or release-tracker PRs block a legitimate PR, or a read error opens one."""
+    _open_pr(tmp_path, monkeypatch, [*_TWO_FAILED, _comment(_NOW, _DIAGNOSIS)])
+    _open_pr(tmp_path, monkeypatch, [
+        _TWO_FAILED[0],
+        _failed_pr(34, "feat: landed", "Refs #300\n", _NOW, merged=True),
+        _failed_pr(35, "feat: running", "Refs #300\n", _NOW, state="open"),
+        _failed_pr(36, "feat: mentions it", "Closes #301, see #300\n", _NOW),
+        _failed_pr(37, "feat: elsewhere", "Refs unit/public#300\n", _NOW, repo="other/repo"),
+        {"event": "labeled"},
+    ])
+    tracked = {**_TEST_CATALOG, "public": {**_TEST_CATALOG["public"], "release_issue": "unit/public#300"}}
+    _open_pr(tmp_path, monkeypatch, _TWO_FAILED, catalog=tracked)
+
+    unreadable = {"/timeline": subprocess.CompletedProcess([], 1, "", "HTTP 500 Internal Server Error")}
+    with pytest.raises(gate.PublishBlocked, match="PR_RETRY_UNVERIFIABLE"):
+        _open_pr(tmp_path, monkeypatch, [], catalog=_TEST_CATALOG, fail_endpoints=unreadable)
