@@ -10,12 +10,12 @@ import time
 from pathlib import Path
 
 
-
-
 def build(spec, env):
     from lu_machinery.dispatcher.types import Invocation
 
     stdin = spec.prompt_file.read_bytes()
+    if spec.options.get("output_schema_path"):
+        env = {**env, "STUB_STRUCTURED": "1"}
     if spec.agent == "agy":
         stdin = (json.dumps({"event": "user", "message": {
             "role": "user", "content": [{"type": "text", "text": stdin.decode()}],
@@ -90,6 +90,7 @@ def main():
             prompt.with_suffix(".grandchild.tmp").replace(prompt.with_suffix(".grandchild"))
         while not prompt.with_suffix(".release").exists():
             time.sleep(0.02)
+    delivered = None
     if model in {"pushed", "unpushed", "dirty", "pushed-dirty", "pushed-nested", "capacity-dirty"}:
         # Temp output a write worker leaves behind; its TMPDIR is the task scratch settlement removes.
         handle, leftover = tempfile.mkstemp(prefix="stub-")
@@ -112,11 +113,24 @@ def main():
     if text.startswith('{"event": "user",'):
         text = json.loads(text)["message"]["content"][0]["text"]
     # Echo the user's request, after the dispatcher resource catalog a real model would consume.
+    report_requested = False
     if text.startswith("Dispatcher-provided shared skills"):
-        text = text.split("\n</dispatch-context>\n\n", 1)[1]
+        header, text = text.split("\n</dispatch-context>\n\n", 1)
+        report_requested = "\nDispatch change-report-v1. " in header
     if model in {"capacity", "capacity-dirty"}:
         print("CAPACITY")
         return 1
+    if report_requested and text != "omit change report":
+        report = {"files": [str(delivered)], "outside": []} if delivered is not None else "none"
+        if os.environ.get("STUB_STRUCTURED"):
+            try:
+                payload = json.loads(text)
+            except ValueError:
+                pass  # The invalid structured response is itself the fixture.
+            else:
+                text = json.dumps({"payload": payload, "changes": report})
+        else:
+            text += "\nchanges: " + json.dumps(report)
     if model == "file":
         Path(final).write_text(text)
     else:
