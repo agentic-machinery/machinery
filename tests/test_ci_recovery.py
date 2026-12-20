@@ -1605,7 +1605,8 @@ pytestmark = pytest.mark.usefixtures("configured_roots")
 
 
 # learn-ukrainian PR #14086 (#2985): three required runs failed in actions/checkout with curl network
-# errors; advisory job 155420976486 (continue-on-error) failed inside run 50377654367, which concluded success.
+# errors; advisory job 155420976486 (continue-on-error) failed the same way inside run 50377654367,
+# which GitHub concluded success.
 _OUTAGE_REPO = "agentic-machinery/machinery"
 _OUTAGE_RUNS = {
     50377587125: ("failure", [(155420700001, "failure")]),
@@ -1616,12 +1617,9 @@ _OUTAGE_RUNS = {
 _ADVISORY_RUN = 50377654367
 
 
-def _outage_reads(*, runs=None, failed_tests_run=None, advisory_jobs=None):
-    """Live reads and trusted records of a head whose failures are checkout network errors only."""
-    runs = dict(_OUTAGE_RUNS if runs is None else runs)
-    if advisory_jobs is not None:
-        runs[_ADVISORY_RUN] = ("success", advisory_jobs)
-    checked = {_ADVISORY_RUN: 155420976486}
+def _outage_reads(*, runs=None, failed_tests_run=None, advisory_record=True):
+    """Live reads and trusted records of a head whose failed jobs are checkout network errors only."""
+    runs = _OUTAGE_RUNS if runs is None else runs
     api, check_runs, failing_rows, records = {}, [], [], []
     for run_id, (conclusion, jobs) in runs.items():
         api[f"repos/{_OUTAGE_REPO}/actions/runs/{run_id}"] = {
@@ -1634,21 +1632,20 @@ def _outage_reads(*, runs=None, failed_tests_run=None, advisory_jobs=None):
             "jobs": [{"id": job, "run_id": run_id, "status": "completed", "conclusion": result}
                      for job, result in jobs],
         }
-        failed = [job for job, result in jobs if result == "failure"]
         for job, result in jobs:
             url = f"https://github.com/{_OUTAGE_REPO}/actions/runs/{run_id}/job/{job}"
-            check_result = "failure" if job == checked.get(run_id) else result
             check_runs.append({
                 "id": job, "name": f"job-{job}", "head_sha": HEAD, "status": "completed",
-                "conclusion": check_result, "app": {"slug": "github-actions", "id": 15368},
+                "conclusion": result, "app": {"slug": "github-actions", "id": 15368},
                 "check_suite": {"id": run_id + 1}, "details_url": url,
                 "started_at": "2026-12-18T20:02:00Z", "completed_at": "2026-12-18T20:03:00Z",
             })
-            if check_result == "failure":
+            if result == "failure":
                 failing_rows.append({"__typename": "CheckRun", "name": f"job-{job}", "detailsUrl": url})
-        if conclusion == "failure" or run_id == failed_tests_run:
+        if run_id != _ADVISORY_RUN or advisory_record:
             records.append({
-                "pr": 42, "head": HEAD, "run_id": run_id, "job_ids": failed, "tested_sha": HEAD,
+                "pr": 42, "head": HEAD, "run_id": run_id, "tested_sha": HEAD,
+                "job_ids": [job for job, result in jobs if result == "failure"],
                 "diagnosis": "infrastructure", "undermines_approval": False,
                 "failure_evidence": "actions/checkout: curl network error before any step of the change ran",
                 "unrelated_to_diff": "GitHub-side network outage; zero test nodes ran",
@@ -1672,7 +1669,8 @@ def _prove_outage(**shape):
 def test_advisory_continue_on_error_failure_does_not_invalidate_infrastructure_evidence():
     """Defect class: a failed continue-on-error job in a run concluded success voids valid infrastructure evidence.
 
-    AC-01 (#2985): the #14086 shape proves the three failed required runs; the advisory job needs no record.
+    AC-01 (#2985): with every failed job diagnosed, the #14086 shape proves the three failed required
+    runs; the advisory run is diagnosed but not returned for rerun.
     """
     proofs = _prove_outage()
     assert sorted(proof["run_id"] for proof in proofs) == sorted(
@@ -1690,11 +1688,16 @@ def test_failed_test_node_in_any_run_invalidates_infrastructure_evidence(run_id)
         _prove_outage(failed_tests_run=run_id)
 
 
-@pytest.mark.parametrize(("shape", "reason"), [
-    ({"runs": {_ADVISORY_RUN: _OUTAGE_RUNS[_ADVISORY_RUN]}}, "only advisory jobs failed"),
-    ({"advisory_jobs": [(155420976486, "success"), (155420976487, "success")]}, "not a failed job of its run"),
-])
-def test_advisory_exemption_never_proves_recovery_on_its_own(shape, reason):
-    """Defect class: an advisory exemption admits a head with no failed run proven, or a check its run calls passing."""
-    with pytest.raises(gate.PublishBlocked, match=f"RECOVERY_RUN_INVALID: .*{reason}"):
-        _prove_outage(**shape)
+def test_undiagnosed_advisory_failure_never_passes_as_infrastructure():
+    """Defect class: an advisory job failure with no record, which may be a failed test node, passes as infrastructure.
+
+    A passing run conclusion cannot tell a checkout outage from a failed test, so the advisory job needs its record.
+    """
+    with pytest.raises(gate.PublishBlocked, match="RECOVERY_EVIDENCE_MISSING"):
+        _prove_outage(advisory_record=False)
+
+
+def test_advisory_failures_alone_never_prove_a_recovery():
+    """Defect class: an advisory exemption admits a head with no failed run proven."""
+    with pytest.raises(gate.PublishBlocked, match="RECOVERY_RUN_INVALID: only advisory jobs failed"):
+        _prove_outage(runs={_ADVISORY_RUN: _OUTAGE_RUNS[_ADVISORY_RUN]})

@@ -429,9 +429,10 @@ def require_infrastructure_failures(
     node, read by :func:`evidence_from_comments`; every other trusted record for that run
     must agree. Each run must be a completed failed first attempt of a PR workflow at this
     exact head and PR. A failed job in a completed PR run that GitHub concluded passing is a
-    ``continue-on-error`` advisory job (#2985): it needs no record and is not recovered, but
-    every trusted record naming its run must still agree, and at least one failed run must
-    remain to prove. The failed checks are the failing rollup rows the guard judged
+    ``continue-on-error`` advisory job (#2985): its run need not be a failed first attempt
+    and is not recovered, but its failed jobs need the same record, because a passing run
+    conclusion cannot tell a checkout outage from a failed test node; at least one failed
+    run must remain to prove. The failed checks are the failing rollup rows the guard judged
     (``failing_rows``) and the latest failed attempt of each check in the head's complete
     check-run listing, collapsed by the guard's workflow-aware supersession rules. Each
     must be a GitHub Actions job of this repository; a third-party check, a status context,
@@ -559,10 +560,6 @@ def require_infrastructure_failures(
             if conclusion in _FAILED_JOB_CONCLUSIONS:
                 failed_ids.add(job_id)
         _require_every_record_infrastructure(comments, number, head, login, run_id)
-        if advisory:
-            if not check_jobs <= failed_ids:
-                raise PublishBlocked("RECOVERY_RUN_INVALID: an advisory check is not a failed job of its run")
-            continue
         evidence = evidence_from_comments(
             comments, number, head, authenticated_login=login, run_id=run_id, require_infra_diagnosis=True,
         )
@@ -570,7 +567,8 @@ def require_infrastructure_failures(
             raise PublishBlocked("RECOVERY_EVIDENCE_MISMATCH: tested SHA does not match run")
         if not failed_ids or failed_ids != set(evidence["job_ids"]) or not check_jobs <= failed_ids:
             raise PublishBlocked("RECOVERY_EVIDENCE_MISMATCH: every failing job must be diagnosed")
-        proofs.append(evidence)
+        if not advisory:
+            proofs.append(evidence)
     if not proofs:
         raise PublishBlocked("RECOVERY_RUN_INVALID: only advisory jobs failed; no failed run to recover")
     return proofs
