@@ -1382,6 +1382,142 @@ def test_task_projection_preserves_privacy_admission_and_billing_evidence(tmp_pa
             assert actual["ticket"] is None
 
 
+def test_task_projection_keeps_what_the_coordinator_shift_report_reads():
+    """Catch a shift losing its tokens or handoff state in the inventory, or every worker regaining its usage."""
+    from lu_machinery.dispatcher.store import HANDOFF_RECEIPT_KEY
+
+    turn = {
+        "task_id": "turn", "run_nonce": "a" * 32, "agent": "claude", "model": "claude-opus-5-5", "status": "no_deliverable",
+        "requested_at": "2026-12-17T07:59:00+00:00", "no_deliverable_reason": "orchestrator_handoff:receipt",
+        "orchestrator": {"stream": "epic:1", "prompt": "not for the index"},
+        "usage": {"input_tokens": 7, "output_tokens": 3},
+        HANDOFF_RECEIPT_KEY: {"outcome": "handoff", "handoff_ref": "not for the index"},
+    }
+    compact = snapshot_collector._project_task(turn)
+    assert "not for the index" not in json.dumps(compact)
+    for field in ("requested_at", "no_deliverable_reason", "usage"):
+        assert compact[field] == turn[field]
+    assert compact[HANDOFF_RECEIPT_KEY] == {"outcome": "handoff"} and compact["orchestrator"] == {"stream": "epic:1"}
+    worker = {key: value for key, value in turn.items() if key != "orchestrator"}
+    assert "usage" not in snapshot_collector._project_task(worker)
+
+
+def _coordinator_fixture(tasks: Path, day: datetime) -> None:
+    """One reporting day with every record shape the coordinator shift report distinguishes."""
+    from lu_machinery.dispatcher.store import HANDOFF_RECEIPT_KEY
+    from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME
+
+    def at(hour: int, minute: int = 0) -> str:
+        return day.replace(hour=hour, minute=minute, second=0, microsecond=0).isoformat()
+
+    def turn(task_id: str, nonce: str, **fields: Any) -> dict[str, Any]:
+        return {"schema_version": 2, "task_id": task_id, "run_nonce": nonce * 32, "agent": "codex",
+                "model": "gpt-6.2-sol", "resolved_model": "gpt-6.2-sol", "resolved_model_known": True,
+                "mode": "workspace-write", "status": "done", "started_at": at(8), "finished_at": at(10),
+                "orchestrator": {"stream": "epic:1"}, "prompt": "never needed by a report", **fields}
+
+    records = {
+        "turn-done.json": turn("turn-done", "a", usage={"input_tokens": 2000, "cached_input_tokens": 500,
+                                                         "output_tokens": 100}),
+        # The same receipt archived again collapses; a different one makes the shift ambiguous.
+        f"{ARCHIVE_DIR_NAME}/turn-done.20261218T001600Z.archived.json": turn(
+            "turn-done", "a", usage={"input_tokens": 2000, "cached_input_tokens": 500, "output_tokens": 100}),
+        "turn-conflict.json": turn("turn-conflict", "b", usage={"input_tokens": 100, "output_tokens": 50}),
+        f"{ARCHIVE_DIR_NAME}/turn-conflict.20261217T070100Z.archived.json": turn(
+            "turn-conflict", "b", usage={"input_tokens": 999, "output_tokens": 50}),
+        "turn-handoff.json": turn("turn-handoff", "c", status="no_deliverable", agent="claude",
+                                  model="claude-opus-5-5", resolved_model="claude-opus-5-5",
+                                  no_deliverable_reason="orchestrator_handoff:receipt",
+                                  usage={"input_tokens": 500, "cache_read_input_tokens": 500, "output_tokens": 100}),
+        "turn-receipt.json": turn("turn-receipt", "d", status="no_deliverable",
+                                  **{HANDOFF_RECEIPT_KEY: {"outcome": "handoff"}}),
+        "turn-failed.json": turn("turn-failed", "e", status="no_deliverable",
+                                 no_deliverable_reason="orchestrator_handoff_receipt_missing"),
+        "turn-requested.json": {**turn("turn-requested", "f", status="running"), "started_at": None,
+                                "finished_at": None, "requested_at": at(20)},
+        "turn-unknown-model.json": turn("turn-unknown-model", "0", resolved_model_known=False, model="made-up"),
+        # A merged delivery reaches its shift through a parent that is itself a worker.
+        "lead.json": {"schema_version": 2, "task_id": "lead", "run_nonce": "1" * 32, "agent": "claude",
+                      "status": "done", "mode": "workspace-write", "parent_task_id": "turn-done",
+                      "parent_run_nonce": "a" * 32, "parent_stream": "epic:1"},
+        "worker.json": {"schema_version": 2, "task_id": "worker", "run_nonce": "2" * 32, "agent": "claude",
+                        "status": "done", "mode": "workspace-write", "parent_task_id": "lead",
+                        "parent_run_nonce": "1" * 32, "delivery_prs": ["org/open#7"], "delivery_pr": 7,
+                        "delivery_merge_sha": "c" * 40, "options": {"repository": "org/open", "command": "x"}},
+        "reviewer.json": {"schema_version": 2, "task_id": "reviewer", "run_nonce": "3" * 32, "agent": "codex",
+                          "status": "done", "mode": "workspace-write", "parent_task_id": "turn-done",
+                          "parent_run_nonce": "a" * 32, "review_risk": "critical", "delivery_pr": 8,
+                          "delivery_merge_sha": "d" * 40, "repository": "org/open"},
+    }
+    for name, record in records.items():
+        path = tasks / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(record))
+    (tasks / "turn-corrupt.json").write_text("{truncated")
+
+
+def test_coordinator_shift_report_reads_the_cycle_inventory_not_its_own_full_scan(tmp_path, monkeypatch):
+    """Catch the report opening and parsing every task file again, and an inventory that changes its answer."""
+    import os
+
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+    from lu_machinery.orchestration import task_record_store
+    from lu_machinery.telemetry import coordinator_shift_report as report
+
+    day = datetime(2026, 12, 17, tzinfo=UTC)
+    state = tmp_path / "batch_state"
+    tasks = state / "tasks"
+    _coordinator_fixture(tasks, day)
+    build = {
+        "until": day + timedelta(days=1, hours=6), "report_day": "2026-12-17", "repos": {},
+        "expected_streams": [report.ExpectedStream("epic:1", "Machinery"), report.ExpectedStream("epic:2", "Folk")],
+    }
+    alone = report.build_coordinator_shifts(state, **build)
+    shifts = {row["task_id"]: row for row in alone["shifts"]}
+    assert shifts["turn-done"]["tokens"]["input_tokens"] == 2000 and shifts["turn-done"]["output"]["prs_merged"] == 1
+    assert shifts["turn-conflict"]["ambiguity_reason"] == "conflicting_duplicate_receipts"
+    assert {state for name in ("turn-handoff", "turn-receipt") for state in [shifts[name]["receipt_state"]]} == {"final"}
+    assert shifts["turn-failed"]["receipt_state"] == "failed" and "turn-requested" in shifts
+    assert alone["denominator"]["unreadable_task_records"] == 1
+
+    batch = CollectorTaskBatch(CollectorTaskIndex(tasks, snapshot_collector._project_task))
+    batch.directories()
+    touched: list[Any] = []
+    opened, parse = os.open, task_record_store.parse_task_record
+
+    def counted_open(path, *args, **kwargs):
+        # The inventory opens a bare name below a directory descriptor; other readers a full path.
+        if kwargs.get("dir_fd") is not None or str(path).startswith(str(tasks)):
+            touched.append(path)
+        return opened(path, *args, **kwargs)
+
+    def counted_parse(path, *args, **kwargs):
+        touched.append(path)
+        return parse(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", counted_open)
+    monkeypatch.setattr(task_record_store, "parse_task_record", counted_parse)
+    monkeypatch.setattr(report, "parse_task_record", counted_parse)
+    with batch.use():
+        shared = report.build_coordinator_shifts(state, **build)
+    assert touched == []
+    assert shared == alone
+
+
+def test_analytics_child_reports_its_own_peak_memory_not_its_parents(tmp_path):
+    """Catch a small child logged with the high-water mark it inherited from the collector that forked it."""
+    import resource
+
+    status = tmp_path / "status"
+    status.write_text("Name:\tpython\nVmPeak:\t 9000000 kB\nVmHWM:\t   17644 kB\nVmRSS:\t   15000 kB\n")
+    assert snapshot_collector._peak_rss_bytes(status) == 17644 * 1024
+    inherited = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1024 if sys.platform == "linux" else 1)
+    for unusable in (tmp_path / "missing", tmp_path):
+        assert snapshot_collector._peak_rss_bytes(unusable) >= inherited
+    status.write_text("VmHWM:\tunknown kB\n")
+    assert snapshot_collector._peak_rss_bytes(status) >= inherited
+
+
 def test_detached_cache_refresh_keeps_its_batch_without_leaking_into_regular_reads(tmp_path):
     """Catch dropped, cross-cycle or leaked context when a pool reuses a detached refresh worker."""
     from contextvars import ContextVar
@@ -2034,6 +2170,74 @@ def test_hung_analytics_child_is_reaped_without_erasing_last_good_report(
         assert not collector._in_flight
         assert reader.read_snapshot(spec.key).body == b'{"previous":true}'
         assert {s.key: s.state for s in reader.read_statuses()}[spec.key] == "timeout"
+    finally:
+        reader.close()
+        collector.close()
+
+
+_REPORT_NOW = datetime(2026, 12, 18, 6, tzinfo=UTC)
+
+
+def _child_whose_report_cannot_read_task_files(pipe: Any) -> None:
+    """The real analytics child on a fixed report clock, in which the shift report's own file read fails."""
+    from lu_machinery.telemetry import coordinator_shift_report, query
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("the coordinator shift report read a task file itself")
+
+    coordinator_shift_report.read_task_record_bytes = refuse
+    coordinator_shift_report.parse_task_record = refuse
+    query._now = lambda: _REPORT_NOW
+    snapshot_collector._analytics_child(pipe)
+
+
+def test_process_report_child_builds_its_shifts_from_the_inventory_it_already_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catch the spawned report job opening every task file a second time, or losing a shift by not doing so."""
+    from lu_machinery import host_context
+
+    ctx = fixture_context(tmp_path).with_roots(batch_state_dir=tmp_path / "custom-batch")
+    # A spawned interpreter has no pytest monkeypatches: bind it to scratch state.
+    isolated = tmp_path / "state"
+    isolated.mkdir(mode=0o700)
+    binding = tmp_path / "fixture.json"
+    binding.write_text(json.dumps({"schema": "machinery.sandbox-state.v1", "state_root": str(isolated)}))
+    monkeypatch.setenv("LU_HOST_CONTEXT", str(binding))
+    for name in host_context._state_assertions(isolated):
+        monkeypatch.delenv(name, raising=False)
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({
+        "schema": "lu-machinery.profile", "version": 1, "profile_id": "test", "github_slug": "org/open",
+        "config": {"fleet_repos": "repos.yaml"},
+    }))
+    (tmp_path / "repos.yaml").write_text(json.dumps({"repos": {
+        "open": {"github": "org/open", "local_name": "open", "role": "public-labs", "default": True},
+    }}))
+    monkeypatch.setenv("LU_PROFILE_PATH", str(profile))
+    # The report covers the last complete UTC day before its own clock, which the child pins.
+    tasks = ctx.roots.batch_state_dir / "tasks"
+    _coordinator_fixture(tasks, _REPORT_NOW.replace(hour=0) - timedelta(days=1))
+
+    async def skip() -> None:
+        pass
+
+    monkeypatch.setattr(snapshot_collector, "_analytics_child", _child_whose_report_cannot_read_task_files)
+    specs = [SNAPSHOT_SPECS_BY_KEY["telemetry:process-report:trusted"]]
+    collector = SnapshotCollector(ctx, specs=specs, include_metrics=False)
+    monkeypatch.setattr(collector, "_run_repo_leftovers_refresh", skip)
+    monkeypatch.setattr(collector, "_run_host_load_sample", skip)
+    reader = SnapshotStoreReader(collector.db_path)
+    try:
+        assert asyncio.run(collector.run_once()) == {spec.key: True for spec in specs}
+        stored = reader.read_snapshot("telemetry:process-report:trusted")
+        assert stored is not None
+        section = json.loads(stored.body)["result"]["coordinator_shifts"]
+        assert section["denominator"]["unreadable_task_records"] == 1  # only the truncated file
+        shifts = {row["task_id"]: row for row in section["shifts"]}
+        assert shifts["turn-done"]["tokens"]["input_tokens"] == 2000
+        assert shifts["turn-done"]["output"]["prs_merged"] == 1
+        assert shifts["turn-conflict"]["ambiguity_reason"] == "conflicting_duplicate_receipts"
     finally:
         reader.close()
         collector.close()
