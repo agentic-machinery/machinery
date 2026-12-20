@@ -269,8 +269,8 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Whether each agent role has the tools its job needs on each server (#3073): one row per server, seat and tool "
         "with pass, fail or not_run, the error text, the change since that cell was last measured and since when its "
         "case is open. not_run measured nothing and is never a pass. status is unknown when no run is stored or the "
-        "store is unreadable, and stale once two daily runs are missing.",
-        f"The append-only runs and case events {_rel('ops', 'tool_readiness.py')} writes in batch_state "
+        "store or its newest run is unreadable, and stale once two daily runs are missing.",
+        f"The append-only runs {_rel('ops', 'tool_readiness.py')} writes in batch_state "
         "(tool-readiness/), from one short real task per seat and server each day.",
         "Read per request; no cache. Observation age is exposed in snapshot headers.",
         ("index.html", "operators", "agents", "weekly retro"),

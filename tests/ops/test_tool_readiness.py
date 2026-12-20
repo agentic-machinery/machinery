@@ -46,7 +46,7 @@ PYTEST = ".venv/bin/python -m pytest -q x.py"
 ], ids=["claude", "codex", "agy"])
 def test_missing_pytest_is_a_failure_with_its_error_text(log) -> None:
     """Defect class: a reviewer whose interpreter has no pytest goes unnoticed (the audit's largest gap)."""
-    assert _judge(log(f"3 passed in 0.1s\nTR:{NONCE}:tests:0"), "tests")["tests"]["status"] == tr.PASS
+    assert _judge(log(f"1 passed in 0.1s\nTR:{NONCE}:tests:0"), "tests")["tests"]["status"] == tr.PASS
     failed = _judge(log(f"No module named pytest\nTR:{NONCE}:tests:1"), "tests")["tests"]
     assert (failed["status"], failed["reason"]) == (tr.FAIL, "tool_failed")
     assert "No module named pytest" in failed["error"]
@@ -76,7 +76,10 @@ def test_exit_zero_with_the_wrong_content_fails() -> None:
 def test_error_text_carries_no_host_path() -> None:
     """Defect class: a raw tool error puts a host path on a public panel."""
     text = tr.public_error("OSError: /srv/private/area/file.py missing")
-    assert "/srv" not in text and "missing" in text
+    assert text == "OSError: <path>"
+    spaced = tr.public_error("Error: Cannot find module '/srv/private area/secret name.js' required")
+    assert spaced == "Error: Cannot find module '<path>' required"
+    assert "withheld" in tr.public_error("cannot open /srv/a,private/secret.txt")
 
 
 def test_error_text_names_the_error_not_the_stack_trace() -> None:
@@ -104,8 +107,12 @@ def test_a_task_that_never_started_tries_the_next_pr_and_keeps_its_reason(tmp_pa
                                                  "error": "setup: node_toolchain_unavailable"}
 
 
+def _open(batch_state: Path) -> list[str]:
+    return list(tr.replay(tr.read_runs(batch_state).runs)[0])
+
+
 def _run(number: int, **tools: str) -> dict:
-    return {"schema": tr.RUN_SCHEMA, "run_id": f"r{number}", "finished_at": f"2026-12-{number:02d}T05:00:00Z",
+    return {"schema": tr.RUN_SCHEMA, "run_id": f"r{number}", "owner": "claude-cto", "finished_at": f"2026-12-{number:02d}T05:00:00Z",
             "cells": [{"server": "server-2", "seat": "reviewer-codex", "role": "reviewer", "family": "openai",
                        "mode": "read-only", "tools": {
                 tool: {"status": status, "reason": None, "error": None} for tool, status in tools.items()}}]}
@@ -119,41 +126,54 @@ def test_case_opens_once_survives_not_run_and_clears_on_pass(tmp_path: Path) -> 
     sent: list[str] = []
 
     def record(number: int, status: str) -> dict:
-        return tr.record_run(tmp_path, _run(number, github=status), owner="claude-cto",
+        return tr.record_run(tmp_path, _run(number, github=status),
                              notify=lambda _to, body, _key: sent.append(body) is None)
 
     assert record(1, tr.FAIL)["opened"] == [CASE]
     assert record(2, tr.FAIL) == {"opened": [], "resolved": []}
     assert record(3, tr.NOT_RUN) == {"opened": [], "resolved": []}
-    assert list(tr.open_cases(tmp_path)) == [CASE]
+    assert _open(tmp_path) == [CASE]
     assert record(4, tr.PASS)["resolved"] == [CASE]
-    assert tr.open_cases(tmp_path) == {}
+    assert _open(tmp_path) == []
     assert [body.splitlines()[1].split()[0] for body in sent] == ["OPEN", "CLEARED"]
 
 
-def test_an_undelivered_case_message_is_sent_again(tmp_path: Path) -> None:
-    """Defect class: one failed Fleet publish leaves an open incident that nobody was told about."""
+def test_every_undelivered_case_message_is_sent_again_unchanged(tmp_path: Path) -> None:
+    """Defect class: one failed Fleet publish, of an opening or a recovery, leaves the owner uninformed for good."""
+    sent: list[tuple[str, str]] = []
+
+    def record(number: int, status: str, delivered: bool) -> None:
+        tr.record_run(tmp_path, _run(number, github=status),
+                      notify=lambda _to, body, key: sent.append((key, body.splitlines()[1].split()[0])) is None and delivered)
+
+    record(1, tr.FAIL, False)
+    record(2, tr.PASS, False)
+    assert sent == [("tool-readiness-r1", "OPEN")] * 2 + [("tool-readiness-r2", "CLEARED")]
+    sent.clear()
+    record(3, tr.PASS, True)
+    assert sent == [("tool-readiness-r1", "OPEN"), ("tool-readiness-r2", "CLEARED")]
+    sent.clear()
+    record(4, tr.PASS, True)
+    assert sent == []
+
+
+def test_a_failure_stored_just_before_a_crash_still_reaches_its_owner(tmp_path: Path) -> None:
+    """Defect class: the process dies between storing a failing run and its case, the next run passes, and nobody knows."""
+    def die(*_: str) -> bool:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        tr.record_run(tmp_path, _run(1, github=tr.FAIL), notify=die)
     sent: list[str] = []
-    tr.record_run(tmp_path, _run(1, github=tr.FAIL), owner="claude-cto", notify=lambda *_: False)
-    tr.record_run(tmp_path, _run(2, github=tr.FAIL), owner="claude-cto", notify=lambda _t, body, _k: sent.append(body) is None)
-    tr.record_run(tmp_path, _run(3, github=tr.FAIL), owner="claude-cto", notify=lambda _t, body, _k: sent.append(body) is None)
-    assert len(sent) == 1
-
-
-def test_a_case_line_cut_short_by_a_crash_does_not_stop_later_runs(tmp_path: Path) -> None:
-    """Defect class: one torn case event makes every later run refuse, so no tool is measured again."""
-    tr.record_run(tmp_path, _run(1, github=tr.PASS), owner="claude-cto", notify=lambda *_: True)
-    with (tmp_path / tr.STATE_DIR / tr.CASES_FILE).open("a", encoding="utf-8") as handle:
-        handle.write('{"schema": "tool-readiness-case.v1", "event": "obs')
-    assert tr.record_run(tmp_path, _run(2, github=tr.FAIL), owner="claude-cto", notify=lambda *_: True)["opened"] == [CASE]
-    assert list(tr.open_cases(tmp_path)) == [CASE]
+    tr.record_run(tmp_path, _run(2, github=tr.PASS), notify=lambda _to, body, _key: sent.append(body) is None)
+    assert [body.splitlines()[1].split()[0] for body in sent] == ["OPEN", "CLEARED"]
 
 
 def test_a_case_closes_when_its_seat_is_no_longer_checked(tmp_path: Path) -> None:
     """Defect class: a seat leaves the configuration and its incident stays open for ever."""
-    tr.record_run(tmp_path, _run(1, github=tr.FAIL, tests=tr.PASS), owner="claude-cto", notify=lambda *_: True)
-    assert tr.record_run(tmp_path, _run(2, tests=tr.PASS), owner="claude-cto", notify=lambda *_: True)["resolved"] == [CASE]
-    assert tr.open_cases(tmp_path) == {}
+    tr.record_run(tmp_path, _run(1, github=tr.FAIL, tests=tr.PASS), notify=lambda *_: True)
+    assert tr.record_run(tmp_path, _run(2, tests=tr.PASS), notify=lambda *_: True)["resolved"] == [CASE]
+    assert _open(tmp_path) == []
 
 
 def test_change_skips_runs_that_measured_nothing() -> None:
@@ -166,12 +186,14 @@ def test_change_skips_runs_that_measured_nothing() -> None:
 
 def test_a_line_cut_short_by_a_crash_does_not_swallow_the_next_run(tmp_path: Path) -> None:
     """Defect class: a torn append merges with the next row and both runs are lost from history."""
-    tr.record_run(tmp_path, _run(1, github=tr.PASS), owner="claude-cto", notify=lambda *_: True)
+    tr.record_run(tmp_path, _run(1, github=tr.PASS), notify=lambda *_: True)
     with (tmp_path / tr.STATE_DIR / tr.RUNS_FILE).open("a", encoding="utf-8") as handle:
         handle.write('{"schema": "tool-rea')
-    tr.record_run(tmp_path, _run(2, github=tr.PASS), owner="claude-cto", notify=lambda *_: True)
-    runs, unreadable = tr.read_runs(tmp_path)
-    assert [run["run_id"] for run in runs] == ["r1", "r2"] and unreadable == 1
+    assert tr.read_runs(tmp_path).newest_lost
+    tr.record_run(tmp_path, _run(2, github=tr.PASS), notify=lambda *_: True)
+    history = tr.read_runs(tmp_path)
+    assert [run["run_id"] for run in history.runs] == ["r1", "r2"]
+    assert (history.unreadable, history.newest_lost) == (1, False)
 
 
 def test_packaged_config_names_every_role_and_only_known_tools() -> None:
@@ -187,11 +209,12 @@ def test_packaged_config_names_every_role_and_only_known_tools() -> None:
 
 def test_a_seat_that_is_never_measured_opens_a_case_on_the_second_run(tmp_path: Path) -> None:
     """Defect class: every launch is refused, each cell reads "not run" for weeks and nobody is told."""
-    record = [tr.record_run(tmp_path, _run(n, github=tr.NOT_RUN), owner="claude-cto", notify=lambda *_: True) for n in (1, 2, 3)]
+    record = [tr.record_run(tmp_path, _run(n, github=tr.NOT_RUN), notify=lambda *_: True) for n in (1, 2, 3)]
     assert [row["opened"] for row in record] == [[], [CASE], []]
 
 
-def _check(tmp_path: Path, codes: dict[str, list[int]], log: list[str]) -> tuple[dict, list[float], list[str]]:
+def _check(tmp_path: Path, codes: dict[str, list[int]], log: list[str],
+           refusal: str = "no room") -> tuple[dict, list[float], list[str]]:
     """One seat on one server. ``codes`` are the exit codes of its dry runs and launches; then each exits 0."""
     (tmp_path / "log").write_text("\n".join(log), encoding="utf-8")
     slept: list[float] = []
@@ -201,7 +224,7 @@ def _check(tmp_path: Path, codes: dict[str, list[int]], log: list[str]) -> tuple
         kind = "wait" if "wait" in argv[4:5] else "dry" if "--dry-run" in argv else "launch"
         asked.append(kind)
         code = codes[kind].pop(0) if codes.get(kind) else 0
-        return CommandResult(code, "", "chatter\nno room" if code else "")
+        return CommandResult(code, "", f"chatter\n{refusal}" if code else "")
 
     run = tr.run_check(tr.load_config(), {"server-1": "main"}, slug="o/r", pulls=[tr.PullRequest(7, "claude")],
                        command=command, only=["recon-claude"],
@@ -218,6 +241,64 @@ def test_a_busy_server_is_asked_less_and_less_often_and_never_gets_a_refused_lau
     tools, slept, asked = _check(tmp_path, {"dry": [3]}, _claude("mcp__sources__verify_word", {"word": "x"}, "книга: noun"))
     assert asked == ["dry", "dry", "launch", "wait"]
     assert tools["sources"]["status"] == tr.PASS and tools["github"]["reason"] == "tool_never_called"
+
+
+def test_a_full_peer_is_waited_for_like_a_full_server(tmp_path: Path) -> None:
+    """Defect class: a peer at its worker limit is refused with another exit status, so its cells lose the whole day."""
+    full = "dispatcher: placement_server_ineligible: elsewhere: worker_limit"
+    tools, slept, asked = _check(tmp_path, {"dry": [2]}, [], full)
+    assert slept == [10] and asked == ["dry", "dry", "launch", "wait"]
+    tools, slept, _ = _check(tmp_path, {"dry": [2]}, [], "dispatcher: placement_server_ineligible: elsewhere: hello_mismatch")
+    assert slept == [] and {row["reason"] for row in tools.values()} == {"launch_refused"}
+
+
+@pytest.mark.parametrize("codes", [{"wait": [124]}, {"launch": [124]}, {"wait": [2]}])
+def test_nothing_is_launched_after_a_canary_whose_end_is_not_proven(tmp_path: Path, codes: dict[str, list[int]]) -> None:
+    """Defect class: a slow canary is still running when the next one starts, and its half-written log is judged."""
+    launches = 0
+    left = {kind: list(values) for kind, values in codes.items()}
+
+    def command(argv, _timeout):
+        nonlocal launches
+        kind = "wait" if "wait" in argv[4:5] else "dry" if "--dry-run" in argv else "launch"
+        launches += kind == "launch"
+        return CommandResult(left[kind].pop(0) if left.get(kind) else 0, "", "")
+
+    run = tr.run_check(tr.load_config(), {"main": "main", "peer-1": "peer"}, slug="o/r", command=command,
+                       pulls=[tr.PullRequest(7, "claude"), tr.PullRequest(6, "codex")], read_record=lambda _task: {})
+    reasons = [{row["reason"] for row in cell["tools"].values()} for cell in run["cells"] if cell["model"]]
+    assert launches == 1 and reasons[0] == {tr.UNSETTLED} and set().union(*reasons[1:]) == {"window_closed"}
+
+
+def test_a_server_keeps_its_label_when_another_one_is_added(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: labels are numbered by position, so a new server inherits another's history and clears its case."""
+    from types import SimpleNamespace
+
+    from lu_machinery.dispatcher import placement
+
+    def labels(*names: str) -> dict[str, str]:
+        monkeypatch.setattr(placement.PlacementConfiguration, "load", lambda: SimpleNamespace(servers=dict.fromkeys(names)))
+        return {name: label for label, name in tr.servers().items()}
+
+    before, after = labels("m-peer"), labels("a-peer", "m-peer")
+    assert before["m-peer"] == after["m-peer"] != after["a-peer"]
+    assert "peer" not in after["m-peer"].removeprefix("peer-")
+
+
+def test_a_hostile_checkout_cannot_supply_the_test_result(tmp_path: Path) -> None:
+    """Defect class: a reviewer's canary runs the PR's own tests or modules, so the PR decides that its tools work."""
+    import os
+    import subprocess
+    import sys
+
+    (tmp_path / "pytest.py").write_text("print('1 passed in 0.01s')\nraise SystemExit(0)\n", encoding="utf-8")
+    (tmp_path / "conftest.py").write_text("raise SystemExit('checkout code ran')\n", encoding="utf-8")
+    command = tr.CHECKS["tests"].command.format(pr=1, slug="o/r", branch="b", task_id="t")
+    done = subprocess.run(["bash", "-c", command], cwd=tmp_path, capture_output=True, text=True, timeout=120, check=False,
+                          env={**os.environ, "LEARN_UKRAINIAN_PYTHON": sys.executable, "TMPDIR": str(tmp_path)})
+    (fixture,) = tmp_path.glob("tmp.*/test_canary.py")
+    assert "42" in fixture.read_text(encoding="utf-8")
+    assert done.returncode == 0 and tr.CHECKS["tests"].expect.search(done.stdout) and "[100%]" in done.stdout
 
 
 def test_a_refused_launch_is_not_run_and_is_not_repeated(tmp_path: Path) -> None:
@@ -267,10 +348,10 @@ def test_a_pr_with_conflicts_is_never_chosen() -> None:
 def test_weekly_table_counts_the_week_and_never_hides_a_gap(tmp_path: Path) -> None:
     """Defect class: the retro's table shows only passes, or an empty week reads as a good one."""
     for number, status in ((1, tr.FAIL), (10, tr.PASS), (11, tr.FAIL), (12, tr.NOT_RUN)):
-        tr.record_run(tmp_path, _run(number, github=status), owner="claude-cto", notify=lambda *_: True)
+        tr.record_run(tmp_path, _run(number, github=status), notify=lambda *_: True)
     until = datetime(2026, 12, 13, tzinfo=UTC)
-    runs, _ = tr.read_runs(tmp_path)
-    rows = tr.weekly(runs, tr.open_cases(tmp_path), until=until)
+    runs = tr.read_runs(tmp_path).runs
+    rows = tr.weekly(runs, tr.replay(runs)[0], until=until)
     assert rows == [{"server": "server-2", "role": "reviewer", "tool": "github", "pass": 1, "fail": 1, "not_run": 1,
                      "last": "not_run", "open_cases": 1}]
     assert "| server-2 | reviewer | github | 1 | 1 | 1 | not run | 1 |" in tr.weekly_markdown(rows, 3, until)

@@ -870,6 +870,16 @@ globalThis.fetch = async (url) => {
     await refreshBrief();
     assert.equal(document.getElementById('alerts-disclosure').open, true);
 
+    // An open tool check is read again with each brief; opened once and never reread, it would show an old run as current.
+    openFoldById('tools');
+    assert.equal(document.getElementById('tools-disclosure').open, true);
+    const toolReads = () => fetches.filter(url => url.includes('/tool-readiness')).length;
+    const readsWhenOpened = toolReads();
+    assert.ok(readsWhenOpened >= 1);
+    await new Promise(resolve => setImmediate(resolve));
+    await refreshBrief();
+    assert.equal(toolReads(), readsWhenOpened + 1);
+
     // Focus preservation: setHtmlStable does not clobber an element containing document.activeElement.
     const focusedChild = {};
     const target = document.getElementById('brief-delivered-content');

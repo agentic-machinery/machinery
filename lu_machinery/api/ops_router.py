@@ -1141,14 +1141,15 @@ def _tool_readiness_reading(batch_state: Path, *, now: datetime) -> dict:
     base: dict[str, object] = {"schema": TOOL_READINESS_SCHEMA, "observed_at": None, "run_id": None, "counts": None,
                                "cells": [], "open_cases": None, "unreadable_rows": None}
     try:
-        runs, unreadable = tool_readiness.read_runs(batch_state)
-        cases = tool_readiness.open_cases(batch_state)
+        runs, unreadable, newest_lost = tool_readiness.read_runs(batch_state)
+        cases, _events = tool_readiness.replay(runs)
         rows = tool_readiness.panel_rows(runs, cases)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         logger.warning("tool readiness store refused: %s", type(exc).__name__)
         return {**base, "status": "unknown", "reason_code": "store_unreadable"}
-    if not runs:
-        return {**base, "status": "unknown", "reason_code": "no_run_recorded", "unreadable_rows": unreadable}
+    if newest_lost or not runs:
+        reason = "newest_run_unreadable" if newest_lost else "no_run_recorded"
+        return {**base, "status": "unknown", "reason_code": reason, "unreadable_rows": unreadable}
     finished = _instant(runs[-1]["finished_at"])
     stale = now - finished > tool_readiness.STALE_AFTER
     counts = {name: sum(row["status"] == name for row in rows)
@@ -1162,7 +1163,8 @@ def _tool_readiness_reading(batch_state: Path, *, now: datetime) -> dict:
 def tool_readiness_route(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """Whether each agent role has the tools it needs on each server, measured daily by short real tasks (#3073).
 
-    ``status`` is ``unknown`` with a ``reason_code`` when no run is stored or the store is unreadable, and ``stale``
+    ``status`` is ``unknown`` with a ``reason_code`` when no run is stored, or the store or its
+    newest run is unreadable, and ``stale``
     once two daily runs are missing. A cell is ``pass``, ``fail`` or ``not_run``; ``not_run`` measured nothing.
     """
     stale_after_s = tool_readiness.STALE_AFTER.total_seconds()

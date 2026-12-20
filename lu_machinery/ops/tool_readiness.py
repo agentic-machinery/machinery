@@ -9,16 +9,18 @@ output. What the agent writes in its reply is never evidence.
 - ``fail``: it ran and did not, or the task finished without ever calling it (how a missing connection looks).
 - ``not_run``: nothing was measured, because the launch was refused or the task was cut short. Never a pass or a fail.
 
-Runs are appended to ``batch_state/tool-readiness/runs.jsonl`` and case events to ``cases.jsonl`` beside it. A failing
-cell opens one case, and so does a cell two runs in a row could not measure. A case closes only when its cell passes
-again: ``not_run`` leaves it open. Case keys and event
-names are those of ``docs/research/signal-handling-design-2026-12-20.md``, so the cases can move to its shared ledger.
+Runs are appended to ``batch_state/tool-readiness/runs.jsonl``, the only record of results. Cases are replayed from it, so
+no crash can lose one: a failing cell opens one case, and so does a cell two runs in a row could not measure. A case
+closes when its cell passes again or leaves the check; ``not_run`` leaves it open. ``notices.jsonl`` beside it names the
+runs whose case changes the owner was told. Case keys and event names are those of
+``docs/research/signal-handling-design-2026-12-20.md``, so the cases can move to its shared ledger.
 """
 
 from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -32,7 +34,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import yaml
 
@@ -46,10 +48,10 @@ from lu_machinery.secret_redactor import redact_text
 
 CONFIG_SCHEMA = "tool-readiness-config.v1"
 RUN_SCHEMA = "tool-readiness-run.v1"
-CASE_SCHEMA = "tool-readiness-case.v1"
+NOTICE_SCHEMA = "tool-readiness-notice.v1"
 SIGNAL_ID = "tool-readiness"
 STATE_DIR = "tool-readiness"
-RUNS_FILE, CASES_FILE = "runs.jsonl", "cases.jsonl"
+RUNS_FILE, NOTICES_FILE = "runs.jsonl", "notices.jsonl"
 PASS, FAIL, NOT_RUN = "pass", "fail", "not_run"
 # A daily check is overdue once two full runs are missing (Prometheus alerting practices, batch jobs).
 STALE_AFTER = timedelta(hours=49)
@@ -63,7 +65,9 @@ _TOKEN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 # A harness's own frame around a tool's output.
 _FRAME = re.compile(r"TR:|Command exited with code \d+\.$|Command output:$")
 _ERROR_LINE = re.compile(r"error|denied|forbidden|refused|not found|no module|no such|cannot|unavailable|timed out", re.I)
-_HOST_PATH = re.compile(r"(?<![\w.:/-])/(?:[\w.@+-]+/)*[\w.@+-]+")
+# A path may hold spaces, so it ends only at a quote, bracket or separator. A path and more text after one is withheld.
+_HOST_PATH = re.compile(r"(?<![\w.:/-])/(?=[\w.@+~-])[^:;,|'\"`()\[\]<>]*")
+_PATH_REMAINS = re.compile(r"<path>[:;,|'\"`()\[\]]\S*/")
 # A finished task had its chance to call every tool. Any other end leaves an uncalled tool unmeasured.
 _FINISHED = frozenset({"done", "no_deliverable"})
 
@@ -84,8 +88,12 @@ class Check:
 # ``{pr}``, ``{slug}`` and ``{branch}`` are filled per run. Each command runs on its own line with an exit marker.
 CHECKS: dict[str, Check] = {
     "github": Check("gh pr view", "gh pr view {pr} --repo {slug} --json number,state", re.compile(r'"number"\s*:\s*\d+')),
-    "tests": Check("-m pytest", "P=.venv/bin/python; [ -x $P ] || P=\"$LEARN_UKRAINIAN_PYTHON\"; \"$P\" -m pytest -q -p no:cacheprovider "
-                   "tests/agent_runtime/test_npm_shim_umask.py", re.compile(r"\b[1-9]\d* passed\b")),
+    # The test is written here and runs isolated: a reviewer's checkout belongs to the PR, so its tests, configuration
+    # and modules are not evidence.
+    "tests": Check("-m pytest", "D=$(mktemp -d); printf 'def test_canary():\\n    assert 6 * 7 == 42\\n' > \"$D/test_canary.py\"; "
+                   "P=.venv/bin/python; [ -x $P ] || P=\"$LEARN_UKRAINIAN_PYTHON\"; \"$P\" -I -m pytest -q "
+                   "-p no:cacheprovider -c /dev/null --rootdir=\"$D\" --confcutdir=\"$D\" "
+                   "\"$D/test_canary.py\"", re.compile(r"^1 passed\b", re.M)),
     "browser": Check("playwright", "(cd site && node -e \"const {{chromium}}=require('playwright');(async()=>{{"
                      "const b=await chromium.launch({{channel:'chrome'}});const p=await b.newPage();"
                      "await p.setContent('<title>canary-'+(6*7)+'</title>');console.log(await p.title());await b.close()"
@@ -247,7 +255,8 @@ def public_error(text: str) -> str:
     lines = [line.strip() for line in text.splitlines() if line.strip() and not _FRAME.match(line.strip())]
     shown = [line for line in lines if _ERROR_LINE.search(line)][:2] or lines[-3:]
     cleaned = _HOST_PATH.sub("<path>", redact_text(" | ".join(shown)) or "")[:MAX_ERROR_CHARS]
-    return "[withheld: the error text did not pass the privacy scan]" if scan_text(cleaned) else cleaned
+    unsafe = scan_text(cleaned) or _PATH_REMAINS.search(cleaned)
+    return "[withheld: the error text did not pass the privacy scan]" if unsafe else cleaned
 
 
 def _cell(status: str, reason: str | None = None, error: str = "") -> dict[str, Any]:
@@ -322,16 +331,22 @@ def _append(dir_fd: int, name: str, rows: Sequence[Mapping[str, Any]]) -> None:
         os.fsync(handle.fileno())
 
 
-def _rows(batch_state: Path, name: str, schema: str) -> tuple[list[dict[str, Any]], int]:
-    """The stored rows and how many lines could not be read. A missing file is an empty history."""
+class History(NamedTuple):
+    runs: list[dict[str, Any]]  # oldest first
+    unreadable: int
+    newest_lost: bool  # the last line is damaged, so what the newest run found is unknown until the next one
+
+
+def _rows(batch_state: Path, name: str, schema: str) -> History:
+    """The stored rows in file order. A missing file is an empty history."""
     try:
         with (batch_state / STATE_DIR / name).open("rb") as handle:
             raw = handle.read(_MAX_STORE_BYTES + 1)
     except FileNotFoundError:
-        return [], 0
+        return History([], 0, False)
     if len(raw) > _MAX_STORE_BYTES:
         raise ReadinessError("store too large")
-    rows, bad = [], 0
+    rows, bad, lost = [], 0, False
     for line in jsonl_lines(raw.decode("utf-8", errors="replace")):
         if not line.strip():
             continue
@@ -339,18 +354,19 @@ def _rows(batch_state: Path, name: str, schema: str) -> tuple[list[dict[str, Any
             row = json_depth.loads(line, max_depth=16)
         except (ValueError, RecursionError):
             row = None
-        if isinstance(row, dict) and row.get("schema") == schema:
-            rows.append(row)
-        else:
+        lost = not (isinstance(row, dict) and row.get("schema") == schema and isinstance(row.get("run_id"), str))
+        if lost:
             bad += 1
-    return rows, bad
+        else:
+            rows.append(row)
+    return History(rows, bad, lost)
 
 
-def read_runs(batch_state: Path) -> tuple[list[dict[str, Any]], int]:
-    """Finished runs, oldest first, and the number of unreadable lines."""
-    rows, bad = _rows(batch_state, RUNS_FILE, RUN_SCHEMA)
+def read_runs(batch_state: Path) -> History:
+    rows, bad, lost = _rows(batch_state, RUNS_FILE, RUN_SCHEMA)
     good = [row for row in rows if parse_time(row.get("finished_at")) and isinstance(row.get("cells"), list)]
-    return sorted(good, key=lambda row: parse_time(row["finished_at"]) or datetime.min), bad + len(rows) - len(good)
+    return History(sorted(good, key=lambda row: parse_time(row["finished_at"]) or datetime.min),
+                   bad + len(rows) - len(good), lost or (bool(rows) and rows[-1] not in good))
 
 
 def results(run: Mapping[str, Any]) -> dict[tuple[str, str, str], dict[str, Any]]:
@@ -384,68 +400,61 @@ def case_id(key: tuple[str, str, str]) -> str:
     return ":".join((SIGNAL_ID, *key))
 
 
-def open_cases(batch_state: Path) -> dict[str, dict[str, Any]]:
-    """Open cases by ID, folded from the append-only events.
-
-    A line a crash cut short is skipped, because the next run repairs each loss: a cell that still fails opens its case
-    again, one that passes closes it again, and an owner who was not marked as told is told again.
-    """
-    events, _unreadable = _rows(batch_state, CASES_FILE, CASE_SCHEMA)
+def replay(runs: Sequence[Mapping[str, Any]]) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """The cases open after the newest run, and each run's case events (``observed``, ``resolved``) by run ID."""
     cases: dict[str, dict[str, Any]] = {}
-    for event in events:
-        if event["event"] == "resolved":
-            cases.pop(event["case_id"], None)
-        elif event["event"] in {"observed", "reopened"}:
-            cases[event["case_id"]] = {**event, "opened_at": event["occurred_at"], "notified": False}
-        elif event["event"] == "notified" and event["case_id"] in cases:
-            cases[event["case_id"]]["notified"] = True
-    return cases
+    events: dict[str, list[dict[str, Any]]] = {}
+    last: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for run in runs:
+        found, changed = results(run), events.setdefault(run["run_id"], [])
+
+        def event(name: str, key: tuple[str, str, str], reason: object, run: Mapping[str, Any] = run) -> dict[str, Any]:
+            return {"event": name, "case_id": case_id(key), "signal_id": SIGNAL_ID, "owner": run.get("owner"), "key": key,
+                    "reason": reason, "occurred_at": run["finished_at"]}
+
+        for key, result in found.items():
+            unseen = (result["status"] == NOT_RUN and result["reason"] not in DECLARED_REASONS
+                      and last.get(key, {}).get("status") == NOT_RUN)
+            if (result["status"] == FAIL or unseen) and case_id(key) not in cases:
+                changed.append(event("observed", key, result["reason"]))
+                cases[case_id(key)] = changed[-1]
+            elif result["status"] == PASS and cases.pop(case_id(key), None):
+                changed.append(event("resolved", key, None))
+        # A stored run covers every configured cell, so a case without one left the check.
+        for case in [case for case, row in cases.items() if row["key"] not in found]:
+            changed.append(event("resolved", cases.pop(case)["key"], "no_longer_checked"))
+        last = found
+    return cases, events
 
 
 Notify = Callable[[str, str, str], bool]
 
 
-def record_run(batch_state: Path, run: Mapping[str, Any], *, owner: str, notify: Notify) -> dict[str, list[str]]:
-    """Append one run, open and resolve its cases, and tell the owner once for each change.
+def _message(events: Sequence[Mapping[str, Any]]) -> str:
+    lines = []
+    for row in events:
+        server, seat, tool = row["key"]
+        lines.append(f"{'OPEN' if row['event'] == 'observed' else 'CLEARED'} {seat} on {server}: {tool}"
+                     + (f" ({row['reason']})" if row["reason"] else ""))
+    return ("Tool readiness: a role's tool changed state in the daily check.\n" + "\n".join(lines)
+            + "\nDetails: GET /api/ops/v1/tool-readiness. A case closes when its tool passes again.")
 
-    A message the owner did not get leaves its case unnotified, so the next run sends it again.
+
+def record_run(batch_state: Path, run: Mapping[str, Any], *, notify: Notify) -> dict[str, list[str]]:
+    """Append one run, then tell the owner about every stored run whose case changes were not delivered yet.
+
+    Both the message and its key come from the stored run, so a repeat after a crash or a failed send is the same message.
     """
-    now, run_results = run["finished_at"], results(run)
-
-    def event(name: str, case: str, key: Sequence[str], result: Mapping[str, Any]) -> dict[str, Any]:
-        return {"schema": CASE_SCHEMA, "event": name, "case_id": case, "signal_id": SIGNAL_ID, "owner": owner,
-                "server": key[0], "seat": key[1], "tool": key[2], "reason": result.get("reason"),
-                "error": result.get("error"), "run_id": run["run_id"], "occurred_at": now}
-
     with _locked(batch_state) as dir_fd:
-        before = open_cases(batch_state)
-        stored, _unreadable = read_runs(batch_state)
-        last = results(stored[-1]) if stored else {}
         _append(dir_fd, RUNS_FILE, [run])
-        opened, resolved = [], []
-        for key, result in run_results.items():
-            case = case_id(key)
-            unseen = (result["status"] == NOT_RUN and result["reason"] not in DECLARED_REASONS
-                      and last.get(key, {}).get("status") == NOT_RUN)
-            if (result["status"] == FAIL or unseen) and case not in before:
-                opened.append(event("observed", case, key, result))
-            elif result["status"] == PASS and case in before:
-                resolved.append(event("resolved", case, key, result))
-        for case, row in before.items():
-            key = (row["server"], row["seat"], row["tool"])
-            if key not in run_results:  # a stored run covers every configured cell, so this one was removed
-                resolved.append(event("resolved", case, key, {"reason": "no_longer_checked"}))
-        _append(dir_fd, CASES_FILE, [*opened, *resolved])
-        gone = {row["case_id"] for row in resolved}
-        waiting = [*opened, *(row for case, row in before.items() if case not in gone and not row["notified"])]
-        if waiting or resolved:
-            lines = [f"OPEN {row['seat']} on {row['server']}: {row['tool']} ({row['reason']})" for row in waiting]
-            lines += [f"CLEARED {row['seat']} on {row['server']}: {row['tool']}" for row in resolved]
-            body = ("Tool readiness: a role's tool changed state in the daily check.\n" + "\n".join(lines)
-                    + "\nDetails: GET /api/ops/v1/tool-readiness. A case closes when its tool passes again.")
-            if notify(owner, body, f"tool-readiness-{run['run_id']}"):
-                _append(dir_fd, CASES_FILE, [{**row, "event": "notified", "occurred_at": now} for row in waiting])
-    return {"opened": [row["case_id"] for row in opened], "resolved": [row["case_id"] for row in resolved]}
+        _cases, events = replay(read_runs(batch_state).runs)
+        told = {row["run_id"] for row in _rows(batch_state, NOTICES_FILE, NOTICE_SCHEMA).runs}
+        for run_id, changed in events.items():
+            if changed and run_id not in told and notify(str(changed[0]["owner"]), _message(changed), f"tool-readiness-{run_id}"):
+                _append(dir_fd, NOTICES_FILE, [{"schema": NOTICE_SCHEMA, "event": "notified", "run_id": run_id,
+                                                "occurred_at": _utc(datetime.now(UTC))}])
+    return {name: [row["case_id"] for row in events[run["run_id"]] if row["event"] == event]
+            for name, event in (("opened", "observed"), ("resolved", "resolved"))}
 
 
 # --- readers ---------------------------------------------------------------------------------------------------------
@@ -461,7 +470,7 @@ def panel_rows(runs: Sequence[Mapping[str, Any]], cases: Mapping[str, Mapping[st
             key = (cell["server"], cell["seat"], tool)
             rows.append({**{name: cell[name] for name in ("server", "seat", "role", "family", "mode")}, "tool": tool,
                          "status": result["status"], "reason": result["reason"], "error": result["error"],
-                         "change": change[key], "case_open_since": cases.get(case_id(key), {}).get("opened_at")})
+                         "change": change[key], "case_open_since": cases.get(case_id(key), {}).get("occurred_at")})
     return rows
 
 
@@ -503,9 +512,13 @@ def weekly_markdown(rows: Sequence[Mapping[str, Any]], runs: int, until: datetim
 
 # --- the runner ------------------------------------------------------------------------------------------------------
 
-# The dispatcher's exit status for an admission refusal that a later try may pass.
-_DEFERRED = 3
+# The dispatcher's exit statuses for a launch that certainly did not happen: refused, no room now, no disk.
+_REFUSED, _DEFERRED, _DISK_FULL = 2, 3, 4
+# A full peer is refused with status 2. These reasons pass with time, as an admission refusal does.
+_PEER_FULL = re.compile(r"placement_server_ineligible: [^:]+: (?:worker_limit|memory_pressure_high|pressure_unknown"
+                        r"|below_memory_floor|does_not_fit|snapshot_stale|snapshot_missing)\b")
 ADMISSION = "admission"  # the reason of a cell the server had no room for
+UNSETTLED = "task_not_settled"  # the canary may still run, so nothing more is launched
 # A PR with failed checks or a used-up review budget is refused. A reviewer then tries one more PR, so a single bad PR
 # does not read as a seat that cannot be measured.
 MAX_TARGETS = 2
@@ -547,11 +560,14 @@ def targets_for(config: Config, seat: Seat, pulls: Sequence[PullRequest]) -> Seq
 
 
 def servers() -> dict[str, str]:
-    """Public label to dispatcher server name: this server first, then every configured peer."""
+    """Public label to dispatcher server name: this server first, then every configured peer.
+
+    A label comes from the server's own name, so its history and cases stay its own when another server comes or goes.
+    """
     from lu_machinery.dispatcher import placement
 
-    names = [placement.MAIN, *sorted(placement.PlacementConfiguration.load().servers)]
-    return {f"server-{number}": name for number, name in enumerate(names, 1)}
+    peers = sorted(placement.PlacementConfiguration.load().servers)
+    return {"main": placement.MAIN, **{f"peer-{hashlib.sha256(name.encode()).hexdigest()[:6]}": name for name in peers}}
 
 
 def _launch_args(config: Config, seat: Seat, server: str, task_id: str, prompt: Path,
@@ -578,6 +594,11 @@ def _refusal(launched: CommandResult) -> str:
     return (launched.stderr.strip().splitlines() or [""])[-1]
 
 
+def _no_room(launched: CommandResult) -> bool:
+    return launched.returncode == _DEFERRED or (
+        launched.returncode == _REFUSED and _PEER_FULL.search(_refusal(launched)) is not None)
+
+
 def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *, slug: str,
              pulls: Sequence[PullRequest], command: Command, read_record: Callable[[str], Mapping[str, Any]],
              settings: RunSettings) -> dict[str, Any]:
@@ -601,18 +622,23 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
             prompt = Path(folder) / "canary.md"
             prompt.write_text(brief(seat.tools, nonce, values), encoding="utf-8")
             argv = _launch_args(config, seat, server, task_id, prompt, target)
-            # The dry run passes the same admission check and records nothing. A refused launch is a failed task record.
+            # The dry run passes the same admission check and records nothing; a refused launch leaves a failed record.
+            # Another task can still take the last slot in between. Then that one record stays and the cell is not retried.
             launched = command([*argv, "--dry-run"], 300.0)
-            if launched.returncode == _DEFERRED:
+            if _no_room(launched):
                 return unmeasured(ADMISSION, _refusal(launched))
             if not launched.returncode:
                 launched = command(argv, 300.0)
-        if launched.returncode == _DEFERRED:
+                if launched.returncode not in {0, _REFUSED, _DEFERRED, _DISK_FULL}:
+                    return unmeasured(UNSETTLED, _refusal(launched))
+        if _no_room(launched):
             return unmeasured("launch_deferred", _refusal(launched))
         if launched.returncode:
             result = unmeasured("launch_refused", _refusal(launched))
             continue
-        command([sys.executable, "-I", "-m", "lu_machinery.dispatch", "wait", task_id, "--timeout", str(int(limit))], limit + 60)
+        waited = command([sys.executable, "-I", "-m", "lu_machinery.dispatch", "wait", task_id, "--timeout", str(int(limit))], limit + 60)
+        if waited.returncode not in {0, 1}:  # 0 done, 1 failed; anything else does not prove that the task ended
+            return unmeasured(UNSETTLED)
         record: Mapping[str, Any] = {}
         try:
             record = read_record(task_id)
@@ -649,6 +675,9 @@ def run_check(config: Config, places: Mapping[str, str], *, slug: str, pulls: Se
             cell = run_seat(config, seat, label, places[label], run_id, slug=slug, pulls=pulls, command=command,
                             read_record=read_record, settings=settings)
             found[label, seat.id] = cell
+            if any(result["reason"] == UNSETTLED for result in cell["tools"].values()):
+                deadline = settings.clock()
+                break
             if any(result["reason"] == ADMISSION for result in cell["tools"].values()):
                 waiting.append((label, seat))
         if settings.clock() + pause >= deadline:
@@ -658,7 +687,7 @@ def run_check(config: Config, places: Mapping[str, str], *, slug: str, pulls: Se
             pause *= 2
         pending = waiting
     cells = [*found.values(), *(unmeasured(label, seat, seat.reason) for label in places for seat in config.unmeasured if not only)]
-    return {"schema": RUN_SCHEMA, "run_id": run_id, "started_at": _utc(started), "finished_at": _utc(datetime.now(UTC)),
+    return {"schema": RUN_SCHEMA, "run_id": run_id, "owner": config.owner, "started_at": _utc(started), "finished_at": _utc(datetime.now(UTC)),
             "cells": cells}
 
 
@@ -695,7 +724,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         prog="python -m lu_machinery.ops.tool_readiness", description=(__doc__ or "").split("\n\n")[0],
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Examples:\n  python -I -m lu_machinery.ops.tool_readiness run\n"
-        "  python -I -m lu_machinery.ops.tool_readiness run --seat recon-claude --server server-2 --no-store\n"
+        "  python -I -m lu_machinery.ops.tool_readiness run --seat recon-claude --server main --no-store\n"
         "  python -I -m lu_machinery.ops.tool_readiness weekly\n"
         "Outputs: run dispatches one short task per seat and server, stores the results and tells the owner about "
         "changed cases; weekly prints a Markdown table.\n"
@@ -705,16 +734,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="Run the check on every server and store it")
     run.add_argument("--seat", action="append", default=[], help="Only this seat id (repeatable; default: all)")
-    run.add_argument("--server", action="append", default=[], help="Only this server label, e.g. server-2 (repeatable; default: all)")
+    run.add_argument("--server", action="append", default=[], help="Only this server label, e.g. main (repeatable; default: all)")
     run.add_argument("--no-store", action="store_true", help="Print the run as JSON; store nothing and tell nobody (default: off)")
     commands.add_parser("weekly", help="Print the last seven days as a table for the retro")
     args = parser.parse_args(argv)
     try:
         if args.command == "weekly":
-            runs, _unreadable = read_runs(batch_state_dir())
+            runs, _unreadable, newest_lost = read_runs(batch_state_dir())
+            if newest_lost:
+                raise ReadinessError("the newest stored run is unreadable")
             now = datetime.now(UTC)
             count = sum(now - timedelta(days=7) < (parse_time(item["finished_at"]) or now) <= now for item in runs)
-            print(weekly_markdown(weekly(runs, open_cases(batch_state_dir()), until=now), count, now), end="")
+            print(weekly_markdown(weekly(runs, replay(runs)[0], until=now), count, now), end="")
             return 0
     except (OSError, ReadinessError) as exc:
         print(f"tool readiness: {exc if isinstance(exc, ReadinessError) else type(exc).__name__}", file=sys.stderr)
@@ -735,7 +766,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.no_store:
         print(json.dumps(finished, ensure_ascii=False, indent=2))
         return 0
-    print(json.dumps(record_run(batch_state_dir(), finished, owner=config.owner, notify=_publish)))
+    print(json.dumps(record_run(batch_state_dir(), finished, notify=_publish)))
     return 0
 
 

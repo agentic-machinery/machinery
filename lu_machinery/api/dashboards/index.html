@@ -1345,6 +1345,7 @@ async function refreshBrief() {
     syncFoldDisclosure("alerts", brief.machinery?.alerts?.problem === true);
     syncFoldDisclosure("coordinators", brief.blocked?.sources?.coordinators?.problem === true);
     syncFoldDisclosure("disk", brief.machinery?.disk?.problem === true);
+    syncFoldDisclosure("tools", false);  // opened by hand only; while open it is read again here
     syncFoldDisclosure("repo-status", brief.repo_status?.main_ci_problem === true);
     // After first paint, populate the 24h Journal via the existing authorized read,
     // throttled to at most once per Journal freshness bound (no extra timer loop).
@@ -1390,7 +1391,7 @@ async function refreshBrief() {
 }
 
 function openFoldById(key) {
-  if (!["alerts", "coordinators", "disk", "repo-status"].includes(key)) return;
+  if (!["alerts", "coordinators", "disk", "tools", "repo-status"].includes(key)) return;
   manualFoldState.set(key, true);
   const details = document.getElementById(`${key}-disclosure`);
   syncFoldDisclosure(key, details?.dataset?.hasProblem === "1");

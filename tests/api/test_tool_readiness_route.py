@@ -31,7 +31,7 @@ def _store(batch_state: Path, number: int, status: str, age: timedelta) -> None:
     stamp = (datetime.now(UTC) - age).isoformat(timespec="seconds").replace("+00:00", "Z")
     tr.record_run(batch_state, {"schema": tr.RUN_SCHEMA, "run_id": f"toolcheck-{number}", "finished_at": stamp, "cells": [
         {"server": "server-2", "seat": "reviewer-codex", "role": "reviewer", "family": "openai", "mode": "read-only",
-         "tools": {"tests": result}}]}, owner="claude-cto", notify=lambda *_: True)
+         "tools": {"tests": result}}], "owner": "claude-cto"}, notify=lambda *_: True)
 
 
 def test_a_regression_is_served_with_its_change_and_open_case(env) -> None:
@@ -58,11 +58,14 @@ def test_no_run_and_an_overdue_run_never_read_as_healthy(env) -> None:
     assert (late.json()["status"], late.headers["X-Snapshot-State"]) == ("stale", "stale")
 
 
-def test_an_unreadable_case_store_is_unknown_not_clear(env) -> None:
-    """Defect class: a damaged case event hides an open incident and the panel shows none open."""
+def test_a_damaged_newest_run_is_unknown_until_the_next_one(env) -> None:
+    """Defect class: the newest run is cut short and the panel shows the older one, and its cases, as current."""
     client, batch_state = env
-    _store(batch_state, 1, tr.FAIL, timedelta(hours=1))
-    with (batch_state / tr.STATE_DIR / tr.CASES_FILE).open("a", encoding="utf-8") as handle:
-        handle.write("{broken\n")
+    _store(batch_state, 1, tr.PASS, timedelta(hours=1))
+    with (batch_state / tr.STATE_DIR / tr.RUNS_FILE).open("a", encoding="utf-8") as handle:
+        handle.write("{broken")
     payload = client.get(ROUTE).json()
-    assert (payload["status"], payload["reason_code"], payload["open_cases"]) == ("unknown", "store_unreadable", None)
+    assert (payload["status"], payload["reason_code"], payload["open_cases"]) == ("unknown", "newest_run_unreadable", None)
+    _store(batch_state, 2, tr.FAIL, timedelta(minutes=1))
+    payload = client.get(ROUTE).json()
+    assert (payload["status"], payload["open_cases"], payload["unreadable_rows"]) == ("ok", 1, 1)
