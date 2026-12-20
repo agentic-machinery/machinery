@@ -921,16 +921,15 @@ class Host:
             # Telemetry from this placed run names this server, never main's identity fallback.
             os.environ[MONITOR_HOST_ID_ENV] = self.settings.server
             os.environ[PRODUCT_ROOT_ENV] = str(primary)
-            # Prepare precedes the upload. Only here is the mode bound to the verified launch,
-            # outside the host lock and before any provider can touch the checkout.
+            # Seed both modes after upload validation, outside the host lock and before
+            # the worker applies the provider's write boundary.
             checkout = run / "checkout"
             if (checkout / site_deps.SITE / "package-lock.json").is_file():
-                request = placement.validate_request(blobs, task_id, nonce, put_quota_bytes=self.settings.put_quota_bytes)
-                if request["mode"] == "workspace-write":
-                    try:
-                        site_deps.provision_placed(primary, checkout)
-                    except (site_deps.NotCacheable, OSError, ValueError, RecursionError) as exc:
-                        raise Refusal("placed_site_deps_invalid") from exc
+                placement.validate_request(blobs, task_id, nonce, put_quota_bytes=self.settings.put_quota_bytes)
+                try:
+                    site_deps.provision_placed(primary, checkout)
+                except (site_deps.NotCacheable, OSError, ValueError, RecursionError) as exc:
+                    raise Refusal("placed_site_deps_invalid") from exc
             return worker.run_placed_provider(task_id=task_id, run_nonce=nonce, launch_number=n,
                                               worktree=checkout, run_dir=launch / "out",
                                               peer_state=self.root, blobs=blobs,
