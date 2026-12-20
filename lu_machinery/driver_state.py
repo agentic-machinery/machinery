@@ -50,7 +50,11 @@ continuation cap as ``agy-stop-hook`` and answers ``{"decision": "block",
 "reason": ...}`` to keep the turn going; gate failures allow the stop with a
 visible ``systemMessage``. In a turn the transcript shows a human prompt
 started, a final question or plan is conversation, so only that check is
-skipped; an unclassifiable turn keeps it. Both act only in the launcher's driver session:
+skipped; an unclassifiable turn keeps it. The Claude CTO seat also may not end a
+turn, an escalation included, unless a ``seat-wait`` of this exact session is
+waiting on the ``claude-cto`` inbox: queued mail starts no turn by itself
+(#3091). Unknown wait state refuses like a missing wait. Only a handover, a
+final message starting ``CTO-HANDOVER:``, ends a turn without one. Both act only in the launcher's driver session:
 the Claude project directory must be the checkout that owns the state file.
 Uses the shared project interpreter and its installed CommonMark parser.
 """
@@ -106,6 +110,9 @@ MAX_CONSECUTIVE_CONTINUES = 4
 MAX_COUNTER_BYTES = 4096
 COUNTER_STORAGE_ERRORS = (OSError, ValueError, InstallError)
 ESCALATION_MARKER = "CTO-ESCALATION:"
+HANDOVER_MARKER = "CTO-HANDOVER:"
+CTO_INBOX_RECIPIENT = "claude-cto"
+_CLAUDE_SESSION_ID_RE = re.compile(r"[A-Za-z0-9._-]+")
 CTO_EPIC = "epics"
 CTO_STATE_LANE = "cto"
 MANAGED_BEGIN = "<!-- BEGIN GENERATED: driver-state -->"
@@ -882,14 +889,16 @@ def cmd_claude_stop_hook(stdin_text: str) -> dict:
     if path is None:
         return {}
     text = payload.get("last_assistant_message")
+    text = text if isinstance(text, str) else ""
     verdict = _stop_policy(
         path,
         _claude_conversation(payload),
-        text if isinstance(text, str) else "",
+        text,
         fully_idle=False,
         hook="claude-stop-hook",
         # Questions and plans are normal conversation in a turn the operator started.
         allow_question_or_plan=claude_turn_started_by_human(payload.get("transcript_path")),
+        wake_reason=None if _starts_with_marker(text, HANDOVER_MARKER) else _claude_cto_wake_reason(payload),
     )
     if verdict is None:
         return {}
@@ -898,25 +907,67 @@ def cmd_claude_stop_hook(stdin_text: str) -> dict:
     return verdict
 
 
+def _starts_with_marker(text: str, marker: str) -> bool:
+    return text.strip().startswith(marker) and _message_prose(text).startswith(marker)
+
+
+def _claude_cto_wake_reason(payload: dict) -> str | None:
+    """Why the Claude CTO seat may not end this turn yet, or None when it may or this is another seat.
+
+    Only a live ``seat-wait`` started with this session's consumer identity counts:
+    a predecessor's surviving wait ends in a process that wakes nobody here.
+    """
+    if os.environ.get("SESSION_SEAT") != "cto" or os.environ.get("SESSION_STREAM_HARNESS") != "claude-code":
+        return None
+    session = payload.get("session_id")
+    if not isinstance(session, str) or not _CLAUDE_SESSION_ID_RE.fullmatch(session):
+        return "this session's identity is missing, so no inbox wake can be confirmed; do not end the turn"
+    worker = f"{CTO_INBOX_RECIPIENT}-{session}"
+    try:
+        from lu_machinery.fleet_comms.seat_wait import seat_wait_armed
+
+        armed = seat_wait_armed(recipient=CTO_INBOX_RECIPIENT, worker_id=worker)
+    except Exception:
+        armed = None  # unknown is refused below, never passed
+    if armed is True:
+        return None
+    state = "no inbox wake is armed for this session" if armed is False else "the inbox wake state is unknown"
+    return (
+        f"{state}, and queued mail starts no turn by itself; start `LU_INBOX_WORKER={worker} "
+        f'"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms seat-wait --recipient {CTO_INBOX_RECIPIENT} '
+        "--watch-cto-tasks --timeout 2700` in the background, then end the turn "
+        f"(after a handover, start the final message with `{HANDOVER_MARKER}` instead)"
+    )
+
+
 def _stop_policy(
-    path: Path, conversation: str, text: str, *, fully_idle: bool, hook: str, allow_question_or_plan: bool = False
+    path: Path,
+    conversation: str,
+    text: str,
+    *,
+    fully_idle: bool,
+    hook: str,
+    allow_question_or_plan: bool = False,
+    wake_reason: str | None = None,
 ) -> str | dict | None:
     """Shared Stop policy: None allows, a string is the continuation reason, a dict is a gate failure."""
-    if text.strip().startswith(ESCALATION_MARKER) and _message_prose(text).startswith(ESCALATION_MARKER):
+    escalation = _starts_with_marker(text, ESCALATION_MARKER)
+    if escalation and wake_reason is None:
         with contextlib.suppress(*COUNTER_STORAGE_ERRORS):
             _reset_counter(path, conversation)
         return None
-    reasons = []
-    seat = os.environ.get("SESSION_HANDOFF_AGENT", "").strip()
-    minimum = minimum_workers()
-    workers = running_workers(seat) if minimum is not None else None
-    if minimum is not None and workers is None:
-        reasons.append("live worker count is unknown; restore worker telemetry before stopping")
-    elif workers is not None and workers < minimum:
-        reasons.append("your running workers are below the privately configured target; dispatch ready work")
-    why = None if allow_question_or_plan else ends_on_question_or_plan(text)
-    if why:
-        reasons.append(f"{why}; decide per the policy and execute it now")
+    reasons = [wake_reason] if wake_reason else []
+    if not escalation:
+        seat = os.environ.get("SESSION_HANDOFF_AGENT", "").strip()
+        minimum = minimum_workers()
+        workers = running_workers(seat) if minimum is not None else None
+        if minimum is not None and workers is None:
+            reasons.append("live worker count is unknown; restore worker telemetry before stopping")
+        elif workers is not None and workers < minimum:
+            reasons.append("your running workers are below the privately configured target; dispatch ready work")
+        why = None if allow_question_or_plan else ends_on_question_or_plan(text)
+        if why:
+            reasons.append(f"{why}; decide per the policy and execute it now")
     if not reasons and fully_idle:
         reasons.append(
             f"nothing is armed to wake you; start a background `{_DISPATCH} wait` or set a `schedule` timer, then end the turn"

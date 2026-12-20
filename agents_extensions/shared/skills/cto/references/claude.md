@@ -15,6 +15,12 @@ mail or a host timer starts nothing by itself.
 So have a background wait running before you end a turn. With one running, ending the turn is the
 normal, cheap way to wait. The only turn that ends without one is the handover.
 
+The Stop hook enforces this. It refuses to end a turn, an escalation to the owner included, unless a
+`seat-wait` started with your own `LU_INBOX_WORKER` identity is still waiting; a wait without that
+identity, or one left by another session, does not count. The refusal prints the command to start.
+After four refusals in a row the turn ends with `DRIVER-GATE-FAILED`, and the seat then has no wake:
+treat that as an incident. A handover passes when its final message starts with `CTO-HANDOVER:`.
+
 ## Start
 
 1. Follow [Startup](startup.md). Your worker identity is `claude-cto-<your session ID>`.
@@ -118,4 +124,5 @@ exceeds about 200K tokens, or on visible quality symptoms (wrong facts, forgotte
 
 Follow [Handoff](handoff.md) for a planned restart. After the last inbox drain,
 stop the local inbox and worker waits. Leave the dispatched workers running.
-Run `lu-start-cto --restart` in the foreground as your last tool call and end the turn.
+Run `lu-start-cto --restart` in the foreground as your last tool call and end the turn with a final
+message that starts with `CTO-HANDOVER:`. Use the same opening after the keeper's `HANDOFF NOW`.

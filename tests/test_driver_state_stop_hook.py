@@ -1,11 +1,14 @@
 """Product PR 12940 Stop-hook regression, ported without changing its four cases."""
 
+import contextlib
 import json
 
 import pytest
 
 from lu_machinery import driver_state
 from lu_machinery.ai_agent_bridge.monitor_client import MonitorClient
+from lu_machinery.fleet_comms import seat_wait
+from lu_machinery.fleet_comms.authority import AuthorityService
 
 SYNTHETIC_WORKER_TARGET = 7
 
@@ -145,3 +148,98 @@ def test_stale_recall_marker_cannot_suppress_driver_pointer_or_stop_policy(drive
     assert driver_state.cmd_claude_stop_hook(json.dumps(event)) == {}
     event.update(hook_event_name="UserPromptSubmit")
     assert driver_state.cmd_claude_hook(json.dumps(event)) == {}
+
+
+@pytest.fixture
+def claude_cto(tmp_path, monkeypatch):
+    """The launcher's Claude CTO session over an isolated Fleet store, with no worker target."""
+    path = tmp_path / ".claude" / "epics-epic" / "DRIVER-STATE.md"
+    path.parent.mkdir(parents=True)
+    path.write_text("# Driver state: epics\n\n## Epic\n- Stream: epics\n", encoding="utf-8")
+    plane = tmp_path / "plane"
+    with AuthorityService(root=plane):
+        pass
+    for name, value in {
+        driver_state.STATE_ENV: str(path),
+        "SESSION_EPIC": "epics",
+        "SESSION_SEAT": "cto",
+        "SESSION_HANDOFF_AGENT": "claude-epics",
+        "SESSION_STREAM_HARNESS": "claude-code",
+        "CLAUDE_PROJECT_DIR": str(tmp_path),
+        "FLEET_COMMS_ROOT": str(plane),
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv(driver_state.MIN_WORKERS_ENV, raising=False)
+    return plane
+
+
+def _stop(text="All workers are running; the armed wait will wake me.", **fields):
+    payload = {"session_id": "s1", "hook_event_name": "Stop", "stop_hook_active": False, "last_assistant_message": text}
+    return driver_state.cmd_claude_stop_hook(json.dumps({**payload, **fields}))
+
+
+_WAKE_COMMAND = (
+    'LU_INBOX_WORKER=claude-cto-s1 "$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms seat-wait '
+    "--recipient claude-cto --watch-cto-tasks --timeout 2700"
+)
+
+
+@pytest.mark.parametrize(
+    ("armed_for", "text", "refusal"),
+    [
+        pytest.param(None, None, "no inbox wake is armed for this session", id="no-wait-refused"),
+        pytest.param("claude-cto-s1", None, None, id="own-wait-allowed"),
+        pytest.param("claude-cto-s0", None, "no inbox wake is armed for this session", id="predecessor-wait-refused"),
+        pytest.param(None, "CTO-ESCALATION: may I delete the old corpus?", "no inbox wake is armed", id="escalation-refused"),
+        pytest.param("claude-cto-s1", "CTO-ESCALATION: may I delete the old corpus?", None, id="escalation-with-wait"),
+        pytest.param(None, "CTO-HANDOVER: note written and restart requested.", None, id="handover-allowed"),
+        pytest.param(None, "Done. CTO-HANDOVER: not the start of the message.", "no inbox wake is armed", id="marker-must-lead"),
+    ],
+)
+def test_claude_cto_cannot_end_a_turn_without_an_armed_inbox_wake_of_its_own_session(
+    claude_cto, armed_for, text, refusal
+):
+    """Defect class: the Claude CTO seat ends a turn with no inbox wake armed, so worker mail waits unread
+    until the owner types (#3091); or the gate counts a wait that cannot wake this session."""
+    with contextlib.ExitStack() as waits:
+        if armed_for:
+            waits.enter_context(seat_wait._armed_wait(claude_cto, "claude-cto", armed_for))
+        out = _stop(text) if text else _stop()
+    if refusal is None:
+        assert out == {}
+        return
+    assert out["decision"] == "block"
+    assert refusal in out["reason"] and _WAKE_COMMAND in out["reason"]
+    # An escalation is not a question to answer: only the missing wake is named.
+    assert "ends on a question" not in out["reason"]
+
+
+@pytest.mark.parametrize("fault", ["unknown-store", "no-session-identity"])
+def test_claude_cto_stop_refuses_unknown_wake_state_and_the_retry_budget_bounds_it(
+    claude_cto, monkeypatch, fault
+):
+    """Defect class: unknown wake state passes as armed, or a wake that cannot be armed re-enters
+    Stop forever (#2191)."""
+    fields = {}
+    if fault == "unknown-store":
+        (claude_cto / "seat_wait_state").write_text("", encoding="utf-8")
+        expected = "the inbox wake state is unknown"
+    else:
+        fields["session_id"] = "../s1"
+        expected = "this session's identity is missing"
+    answers = [_stop(**fields) for _ in range(driver_state.MAX_CONSECUTIVE_CONTINUES + 1)]
+    assert [a.get("decision") for a in answers[:-1]] == ["block"] * driver_state.MAX_CONSECUTIVE_CONTINUES
+    assert all(expected in a["reason"] for a in answers[:-1])
+    assert answers[-1] == {"systemMessage": "DRIVER-GATE-FAILED: corrective retry budget exhausted."}
+    # The budget is per run of refusals: the next turn is gated again.
+    assert _stop(**fields)["decision"] == "block"
+
+
+@pytest.mark.parametrize("seat", ["claude-lane", "codex-cto-environment"])
+def test_inbox_wake_gate_is_only_for_the_claude_cto_seat(claude_cto, monkeypatch, seat):
+    """Defect class: the gate leaks onto a seat with no seat-wait protocol and blocks every stop there."""
+    if seat == "claude-lane":
+        monkeypatch.delenv("SESSION_SEAT")
+    else:
+        monkeypatch.setenv("SESSION_STREAM_HARNESS", "codex-cli")
+    assert _stop() == {}
