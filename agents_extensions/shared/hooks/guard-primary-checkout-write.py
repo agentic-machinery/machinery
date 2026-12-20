@@ -72,7 +72,8 @@ Every Bash word is expanded before classification, in command order.
 ``$NAME`` / ``${NAME}`` take a value only when the variable is **known**, and
 ``~`` / ``$HOME`` expand as the shell would; ``$TMPDIR`` and ``$LU_TASK_SCRATCH`` take the
 hook's own value when it is an absolute path (#2111). Quoted or backslash-escaped ``$``/``~``
-stay literal.
+stay literal, and so do quoted ``*``/``?``/``[``: a path whose every pattern character is quoted
+is judged as that one path.
 
 A variable is KNOWN only when its last assignment before the use is an
 unconditional, top-level, literal assignment: it starts a statement (after
@@ -589,6 +590,9 @@ def _refuse_nested_ansi_c_quoting(command: str, depth: int) -> None:
 # which otherwise strips quotes before redirect tokens can be distinguished from
 # argv words. Restore each sentinel in the expanded word (#8500, #8887).
 _LITERAL_SENTINELS = {"$": "", "`": "", "~": "", "=": "", "<": "", ">": "", "&": ""}
+# Quoted or escaped pathname-pattern characters are literal (#2506): ``"dir?1"`` names one path.
+_GLOB_SENTINELS = {"*": "\ue008", "?": "\ue009", "[": "\ue00a"}
+_LITERAL_SENTINELS.update(_GLOB_SENTINELS)
 # The ``$`` of an unquoted ANSI-C ``$'`` opener (#10633): the span stays
 # undecoded literal text, and ``_expand_word`` marks its value unknown there.
 _ANSI_C_OPENER = "\ue007"
@@ -663,8 +667,8 @@ def _mask_quoted_literals(command: str) -> str:
     """Preserve quote- or backslash-protected expansion and redirect characters.
 
     Inside single quotes expansion characters are literal; inside double quotes
-    ``~`` and ``=`` are literal (``$`` and backtick still expand). Redirect
-    characters are literal inside either quote style or after a backslash.
+    ``~`` and ``=`` are literal (``$`` and backtick still expand). Redirect and
+    pathname-pattern characters are literal inside either quote style or after a backslash.
     An unquoted ``$'`` opener keeps its ``$`` as ``_ANSI_C_OPENER``, so the span
     is never read as a ``$NAME`` reference to its first characters (#10633).
     """
@@ -676,7 +680,7 @@ def _mask_quoted_literals(command: str) -> str:
         char = command[i]
         if char == "\\" and not in_single and i + 1 < len(command):
             following = command[i + 1]
-            if following in "$`<>&" or (not in_double and following in "~="):
+            if following in "$`<>&*?[" or (not in_double and following in "~="):
                 out.append(_LITERAL_SENTINELS[following])
             else:
                 out.extend((char, following))
@@ -688,7 +692,7 @@ def _mask_quoted_literals(command: str) -> str:
             in_double = not in_double
         elif char == "$" and not in_single and not in_double and command.startswith("'", i + 1):
             char = _ANSI_C_OPENER
-        elif char in _LITERAL_SENTINELS and (in_single or (in_double and char in "~=<>&")):
+        elif char in _LITERAL_SENTINELS and (in_single or (in_double and char in "~=<>&*?[")):
             char = _LITERAL_SENTINELS[char]
         out.append(char)
         i += 1
@@ -898,7 +902,8 @@ class ShellWord(str):
     (``None`` when the word resolved completely); from that offset on the text
     is the raw, unexpanded remainder, kept for messages. ``raw`` is the word as
     written. ``shell_redirect`` records an unquoted redirect operator before
-    expansion restores any quote-protected punctuation.
+    expansion restores any quote-protected punctuation. ``literal_pattern`` records that
+    the word's ``*``, ``?`` and ``[`` were all quoted, so it names exactly one path.
     """
 
     unresolved_at: Optional[int]  # noqa: UP045 - Python 3.9 parser
@@ -906,6 +911,7 @@ class ShellWord(str):
     base: str | None
     decision_reason: str | None
     shell_redirect: bool
+    literal_pattern: bool
 
     def __new__(
         cls,
@@ -920,6 +926,8 @@ class ShellWord(str):
         word.base = None
         word.decision_reason = None
         word.shell_redirect = shell_redirect
+        # Every pattern character in the word was quoted or escaped: the shell matches no files.
+        word.literal_pattern = False
         return word
 
     def tail(self, start: int) -> ShellWord:
@@ -986,6 +994,8 @@ def _expand_word(token: str, lookup: Lookup) -> ShellWord:
     """
     raw = token.translate(_UNMASK)
     shell_redirect = token in _REDIRECT_OPS
+    quoted_pattern = any(sentinel in token for sentinel in _GLOB_SENTINELS.values())
+    active_pattern = _PATTERN_RE.search(token) is not None  # unquoted, or a value expanded below
     out: list[str] = []
     i = 0
     if token.startswith("~"):
@@ -997,6 +1007,7 @@ def _expand_word(token: str, lookup: Lookup) -> ShellWord:
             if home is None:
                 return ShellWord(raw, 0, raw, shell_redirect=shell_redirect)
             out.append(home)
+            active_pattern = active_pattern or _PATTERN_RE.search(home) is not None
             i = end
         elif re.fullmatch(r"[A-Za-z0-9._-]+", user):
             home = os.path.expanduser(token[:end])
@@ -1012,11 +1023,14 @@ def _expand_word(token: str, lookup: Lookup) -> ShellWord:
                 prefix = "".join(out).translate(_UNMASK)
                 return ShellWord(prefix + token[i:].translate(_UNMASK), len(prefix), raw, shell_redirect=shell_redirect)
             out.append(value)
+            active_pattern = active_pattern or _PATTERN_RE.search(value) is not None
             i = match.end()
             continue
         out.append(char)
         i += 1
-    return ShellWord("".join(out).translate(_UNMASK), None, raw, shell_redirect=shell_redirect)
+    word = ShellWord("".join(out).translate(_UNMASK), None, raw, shell_redirect=shell_redirect)
+    word.literal_pattern = quoted_pattern and not active_pattern
+    return word
 
 
 class _Expander:
@@ -2632,6 +2646,7 @@ class _UnresolvedProgramOperand(ShellWord):
         word = cls(text, unresolved_at, getattr(operand, "raw", operand) or text)
         # A substitution's token ends at its ``$``; its body is another segment.
         word.program = f"{program.raw}(...)" if program.raw.endswith("$") else program.raw
+        word.literal_pattern = getattr(operand, "literal_pattern", False)  # its text is part of the operand
         return word
 
 
@@ -3764,7 +3779,7 @@ def _bash_path_decision(word: str, base: str, wc, main_root: Path) -> object:
     reason = getattr(word, "decision_reason", None)
     if reason is not None:
         return _UndecidableWrite(reason, "Use a literal target and a known working directory.")
-    if re.search(r"[*?\[\]{}]", word):
+    if re.search(r"[*?\[\]{}]", word) and not getattr(word, "literal_pattern", False):
         parts = Path(word).parts
         first = next(i for i, part in enumerate(parts) if re.search(r"[*?\[\]{}]", part))
         prefix = Path(*parts[:first]) if first else Path(".")

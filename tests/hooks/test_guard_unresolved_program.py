@@ -274,3 +274,35 @@ def test_agy_denial_names_the_unresolved_program(primary: Path):
     answer = json.loads(output)
     assert (code, answer["decision"]) == (0, "deny")
     assert "'$UNSET'" in answer["reason"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        '"$EDITOR" "../dir?1/archive report.txt"',
+        '"$EDITOR" "../outside/draft > report.txt"',
+        "$EDITOR ../'dir*'/notes.md",
+        'tee "../dir?1/archive.txt"',
+        r"tee ../dir\?1/archive.txt",
+    ],
+)
+def test_quoted_pattern_outside_the_primary_is_one_literal_path(primary: Path, command: str):
+    """Defect class: a quoted ``?``/``*`` is read as a glob, so a literal path outside the primary is refused."""
+    code, output = _decide(primary, command, primary)
+    assert code == 0, output
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "$EDITOR ../mai?/AGENTS.md",
+        '$EDITOR "../mai"?/AGENTS.md',
+        'tee "../mai"?/AGENTS.md',
+        "P='?'; tee ../mai$P/AGENTS.md",
+        "P='?'; $EDITOR \"../mai$P/AGENTS.md\"",
+    ],
+)
+def test_unquoted_pattern_that_may_match_the_primary_stays_refused(primary: Path, command: str):
+    """Defect class: a partly quoted or expanded pattern is taken as literal and reaches the primary."""
+    code, output = _decide(primary, command, primary)
+    assert code == 2, output
