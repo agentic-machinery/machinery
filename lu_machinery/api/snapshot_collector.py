@@ -717,8 +717,6 @@ class SnapshotCollector:
             # milestones:monitor only renders what is stored, and more often: GitHub keeps the default record's pace.
             if "milestones:default" in keys:
                 jobs.append(("prep:milestones", self._prep_milestones, 30.0))
-            if "milestones:monitor" in keys:
-                jobs.append(("prep:lesson-acceptance", lambda: lesson_acceptance.refresh_if_due(self.ctx), 20.0))
         elif wave == 4:
             jobs.extend([
                 ("prep:alerts", lambda: ops_router.warm_alerts(self.ctx), 20.0),
@@ -975,6 +973,10 @@ class SnapshotCollector:
                         _MILESTONES_HISTORY_TIMEOUT_S,
                     )
                 )
+        if wave == 3 and "milestones:monitor" in keys:
+            # In the background, at startup too: a slow report must not hold back the wave. The next render shows it.
+            self._spawn_bg(self._run_bounded_sync_job(
+                "prep:lesson-acceptance", partial(lesson_acceptance.refresh_if_due, self.ctx), 20.0))
         if not jobs:
             return
         await asyncio.gather(*(self._run_bounded_sync_job(k, fn, t) for k, fn, t in jobs))
@@ -1089,7 +1091,7 @@ class SnapshotCollector:
     async def _execute_spec(self, spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
         if self._job_runner is not None:
             return await self._job_runner(spec)
-        if spec.key.startswith("milestones:") and self._spec_github_yielded(spec):
+        if spec.key == "milestones:monitor" or (spec.key.startswith("milestones:") and self._spec_github_yielded(spec)):
             return await asyncio.to_thread(self._render_cache_only_milestones, spec)
         if spec.key.startswith("model-stats:planning") and self._spec_github_yielded(spec):
             return await asyncio.to_thread(self._render_cache_only_planning, spec)
@@ -1176,7 +1178,10 @@ class SnapshotCollector:
                 self._in_flight.discard(spec.key)
                 return False
 
-            if unavailable and spec.key != "coordinators:public" and self.writer.has_good_snapshot(spec.key):
+            # One repository's failed read leaves the rest of this view current, so it is stored, marked partial.
+            partial_view = spec.key == "milestones:monitor" and isinstance(parsed, dict) and parsed.get("status") == "partial"
+            if (unavailable and not partial_view and spec.key != "coordinators:public"
+                    and self.writer.has_good_snapshot(spec.key)):
                 # Never overwrite a good snapshot with a transient failure; let it age honestly.
                 self._record_status_safe(
                     key=spec.key, attempt_at=started_epoch, state="error",

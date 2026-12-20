@@ -432,9 +432,12 @@ const SERVER_DATE_LAG_MS = 5000;
 function serverClock(reading, now) {
   const sent = Date.parse(reading?.dateHeader);
   if (!Number.isFinite(sent) || typeof reading.requestedAt !== "number") return null;
-  reading._sinceRequest ??= {ageHeader: "0", receivedAt: reading.requestedAt, receivedMono: reading.requestedMono};
-  const elapsedS = panelAgeSeconds(reading._sinceRequest, now);
-  return elapsedS === null ? null : sent + SERVER_DATE_LAG_MS + elapsedS * 1000;
+  // A browser can pause the monotonic clock while the computer sleeps, so the larger elapsed time counts.
+  const wall = now - reading.requestedAt, held = reading._elapsedMs ?? 0;
+  const mono = typeof reading.requestedMono === "number" ? snapshotClockStamp() - reading.requestedMono : null;
+  if (!Number.isFinite(wall) || (mono === null ? wall < held - 1000 : !Number.isFinite(mono))) return null; // No reliable clock.
+  reading._elapsedMs = Math.max(held, wall, mono ?? 0);
+  return sent + SERVER_DATE_LAG_MS + reading._elapsedMs;
 }
 
 function goalStatusFor(data, projectKey) {

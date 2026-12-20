@@ -1785,6 +1785,11 @@ def test_goal_status_expires_on_the_server_and_on_an_open_page(goal_fleet) -> No
         # A response that took 16 s to arrive is already past the 20 s deadline: transit and the Date lag count.
         "const slow = milestoneFreshness(data, {...reading, receivedAt: 5e6 + 16e3}, 5e6 + 16e3).serverNow;\n"
         "assert.match(text(renderGoalStatus(status, slow)), /Live workers: Unknown \\(stale\\)/);\n"
+        # After sleep the paused monotonic clock lags the wall clock; a rolled-back wall clock alone proves nothing.
+        "let mono = 100; Object.defineProperty(global, 'performance', {configurable: true, value: {now: () => mono}});\n"
+        "const slept = {...reading, requestedMono: 100}; mono += 1000;\n"
+        "assert.match(text(renderGoalStatus(status, serverClock(slept, 5e6 + 120e3))), /Live workers: Unknown \\(stale\\)/);\n"
+        "const rolled = {...reading}; assert.ok(serverClock(rolled, 5e6 + 10e3)); assert.equal(serverClock(rolled, 5e6), null);\n"
         "assert.doesNotMatch(text(renderGoalStatus(status, null)), /2 of 4/);\n"
         "console.log('ok');\n")
     assert page.strip() == "ok"

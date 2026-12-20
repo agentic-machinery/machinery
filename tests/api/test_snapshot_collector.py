@@ -777,6 +777,7 @@ def test_milestones_history_and_milestones_respect_configured_cadences(
     ctx = fixture_context(tmp_path)
     db = snapshot_db_path(ctx)
     calls = {"prs": 0, "milestones": 0, "history": 0}
+    milestones_status = "ok"
 
     def fake_compute_prs(_root: Path, *, tasks_dir: Path | None = None) -> dict[str, Any]:
         calls["prs"] += 1
@@ -786,7 +787,7 @@ def test_milestones_history_and_milestones_respect_configured_cadences(
     def fake_collect_milestones(confirmed: Any = frozenset()) -> dict[str, Any]:
         calls["milestones"] += 1
         ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        return {"status": "ok", "observed_at": ts, "_confirmed_public_pairs": confirmed, "repositories": []}
+        return {"status": milestones_status, "observed_at": ts, "_confirmed_public_pairs": confirmed, "repositories": []}
 
     def fake_collect_history(confirmed: Any = frozenset()) -> dict[str, Any]:
         calls["history"] += 1
@@ -818,6 +819,7 @@ def test_milestones_history_and_milestones_respect_configured_cadences(
         concurrency=2,
         include_metrics=False,
     )
+    reader = SnapshotStoreReader(db)
     try:
         for _ in range(3):
             asyncio.run(collector.run_once())
@@ -839,10 +841,48 @@ def test_milestones_history_and_milestones_respect_configured_cadences(
             for name in ("milestones", "milestones_history"):
                 key = state_helpers.ctx_scoped_ttl_key(ctx, name)
                 state_helpers._ttl_cache[key] = (state_helpers._ttl_clock() - 1e6, state_helpers._ttl_cache[key][1])
-        asyncio.run(collector._run_prep_wave(3, {"milestones:monitor"}, blocking_history=True))
-        assert calls == {"prs": 4, "milestones": 1, "history": 2}
+        scheduled: list[str] = []
+        with monkeypatch.context() as patch:
+            patch.setattr(milestones_router, "schedule_cache_refresh", lambda key, *_a, **_k: scheduled.append(key))
+            asyncio.run(collector._run_prep_wave(3, {"milestones:monitor"}, blocking_history=True))
+            assert asyncio.run(collector.collect_one(SNAPSHOT_SPECS_BY_KEY["milestones:monitor"]))
+        assert calls == {"prs": 4, "milestones": 1, "history": 2} and scheduled == []
+
+        # One repository's failed read must not hide what else the Monitor view learned; the default record keeps its last good one.
+        milestones_status = "partial"
         asyncio.run(collector._run_prep_wave(3, {"milestones:default"}, blocking_history=True))
         assert calls == {"prs": 4, "milestones": 2, "history": 3}
+        for key, status in (("milestones:monitor", "partial"), ("milestones:default", "ok")):
+            asyncio.run(collector.collect_one(SNAPSHOT_SPECS_BY_KEY[key]))
+            record = reader.read_snapshot(key)
+            assert record is not None and json.loads(record.body)["status"] == status, key
+    finally:
+        reader.close()
+        collector.close()
+
+
+def test_a_hanging_lesson_report_does_not_hold_back_its_wave(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: one slow loopback report delays every other snapshot of the wave, at startup or later."""
+    started, release = threading.Event(), threading.Event()
+
+    def hang(_ctx: Any) -> None:
+        started.set()
+        release.wait(30)
+
+    monkeypatch.setattr(lesson_acceptance, "refresh_if_due", hang)
+    ctx = fixture_context(tmp_path)
+    collector = SnapshotCollector(ctx, db_path=snapshot_db_path(ctx), specs=(), concurrency=2, include_metrics=False)
+
+    async def prepare() -> None:
+        try:
+            for blocking in (True, False):
+                await asyncio.wait_for(collector._run_prep_wave(3, {"milestones:monitor"}, blocking_history=blocking), 10)
+            assert await asyncio.to_thread(started.wait, 10) and not release.is_set()
+        finally:
+            release.set()
+
+    try:
+        asyncio.run(prepare())
     finally:
         collector.close()
 
