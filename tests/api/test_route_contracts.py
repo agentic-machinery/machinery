@@ -73,6 +73,11 @@ def test_api_publishes_no_retired_stub_or_duplicate_alias(tmp_path) -> None:
         "/api/ops/v1/retention/plan-dir", "/api/session-streams/v1/plane-continuity",
     ):
         assert client.get(path).status_code == 404, path
+    for path in ("/api/comms/cleanup", "/api/comms/acknowledge/1", "/api/comms/channels/sample/post"):
+        assert client.get(path).status_code == 404, path
+        # The GET-only page catch-all matches every path, so an unknown POST is a 405, not a 404.
+        assert client.post(path, json={"body": "sample"}).status_code == 405, path
+    assert client.post("/api/never-existed", json={"body": "sample"}).status_code == 405
 
 
 def test_product_home_replaces_machinery_index_and_contract(tmp_path, monkeypatch):

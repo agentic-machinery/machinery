@@ -389,7 +389,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/comms",
         "prefix",
         "http",
-        "Fleet Comms metrics, plane status, body-free inbox counts and batch progress; the legacy mutation routes answer 410 (#515).",
+        "Fleet Comms metrics, plane status, body-free inbox counts and batch progress.",
         "Fleet Comms authority plane (read-only) and build state.",
         "Metrics has a startup-warmed 30-second cache with background refresh and a 120-second display bound allowing two page cycles and collection margin. Other routes read live. No route mutates state.",
         ("progress.html", "fleet.html", "agents"),
