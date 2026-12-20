@@ -12,8 +12,10 @@ unresolved conflicts.
 
 Check the stream tail and handoff, the epic's open GitHub issues, the build and review
 queue, and Monitor's project, milestone and PR views in [orient](orient.md).
-Step 0 of any dispatch:
-`gh pr list --state all --search "<issue-nr>"`, because an open issue is not an unfixed one. If
+Step 0 of any dispatch: look for the issue in `/api/git/pull-requests` (open PRs) and
+`/api/issues/upkeep` (already fixed or duplicate; check `generated_at`), then run
+`gh pr list --state all --search "<issue-nr>"` for merged and closed PRs, which no Monitor read
+lists. An open issue is not an unfixed one. If
 nothing fits a free lane, record the §2c `no_ready_work` disposition and leave it idle; never
 manufacture busywork.
 
@@ -76,8 +78,9 @@ critical path, then utilization. A later item never overrides an earlier one.
    is a driver defect unless the epic is done or a disposition applies.
    Report banked follow-ups to the CTO through Fleet Comms.
 5. **Anti-gaming.** No placeholder agents, artificial splitting, premature PRs or speculative
-   work without an integration path. Disk wins every conflict (`df` and `du` of `.worktrees`
-   before fan-out; clear retained worktrees whose content is published first).
+   work without an integration path. Disk wins every conflict (read
+   `/api/telemetry/v1/servers` and `/api/ops/v1/disk` before fan-out; clear retained worktrees
+   whose content is published first).
 
 At every dispatch or review settle, evaluate eligible ready items against the admission WIP
 limits; the reminder fires only when something is eligible, then dispatch or pass a structured

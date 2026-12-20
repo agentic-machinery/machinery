@@ -21,7 +21,7 @@ only a pointer ([handoff](handoff.md)).
 curl -sS --max-time 2 "http://127.0.0.1:8765/api/orient?lean=true" || true
 "$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.api.orient_steering --seat driver  # Monitor steering snapshot
 "$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms fleet progress  # dispatch and idle-settle exceptions
-.venv/bin/python -m lu_machinery.fleet_comms plane-status        # message-plane mode/parity
+curl -sS --max-time 2 "http://127.0.0.1:8765/api/comms/v1/plane-status"  # message-plane mode
 ```
 
 The steering snapshot is a pointer, not evidence: each section says `fresh`, `stale` or
@@ -48,7 +48,7 @@ The prompt hook `check-agent-inbox.sh` (`agents_extensions/shared/hooks/`) repor
 deliveries, and this body-free count is the one-shot equivalent:
 
 ```bash
-.venv/bin/python -I -m lu_machinery.fleet_comms deliveries pending --recipient "$SESSION_HANDOFF_AGENT"
+curl -sS --max-time 2 "http://127.0.0.1:8765/api/comms/inbox?agent=$SESSION_HANDOFF_AGENT"
 ```
 
 It never reads a body and never claims a delivery; the §0a / §4a / §5a / §8a drains in the core
@@ -57,10 +57,13 @@ loop still read, apply and acknowledge everything it points at.
 ## §1. Read topology and metrics (query it, never hold it)
 
 ```bash
-.venv/bin/python -m lu_machinery.fleet_comms metrics        # efficiency metrics (no content)
-.venv/bin/python -m lu_machinery.fleet_comms backlog        # pending/dispatched delivery
-.venv/bin/python -m lu_machinery.fleet_comms dead-letters   # stuck deliveries
+curl -sS "http://127.0.0.1:8765/api/comms/v1/metrics"        # efficiency metrics (no content)
+curl -sS "http://127.0.0.1:8765/api/fleet/seats"             # queued deliveries per seat
+curl -sS "http://127.0.0.1:8765/api/comms/v1/dead-letters"   # stuck deliveries
 ```
+
+When the Monitor does not answer, `.venv/bin/python -I -m lu_machinery.fleet_comms` has the same
+reads: `plane-status`, `deliveries pending`, `metrics`, `backlog` and `dead-letters`.
 
 Per-lane budget health and the pace check before dispatch are in
 [routing-and-dispatch](routing-and-dispatch.md#3-route-by-model--harness-fit).

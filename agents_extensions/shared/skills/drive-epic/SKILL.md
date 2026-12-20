@@ -34,7 +34,8 @@ the operator to merge.
 
 At each turn end and at session end:
 
-- [ ] `.venv/bin/python -m lu_machinery.hygiene.branch_sweep --json` reviewed and its
+- [ ] `/api/git/cleanup?repo=<fleet repository key>` read for what is left, then
+      `.venv/bin/python -m lu_machinery.hygiene.branch_sweep --json` reviewed and its
       proven-safe deletions applied (`--apply`), then `git fetch --prune`. Every `merge_closeout`
       residual and every SKIPPED row gets a decision (remove it safely, or record a verified
       reason to keep it); never force removal.
@@ -84,8 +85,9 @@ needs evidence, dropped needs an operator reference): [handoff](references/hando
 4. **§1 Topology and metrics.** Query the metrics, backlog and dead-letter commands in
    [orient](references/orient.md); never hold fleet state in context.
 5. **§2 Pick the next action and dispose every open issue**: in flight, dispatched now, or on a
-   named §2c hold. Before dispatching, look for a sibling PR
-   (`gh pr list --state all --search "<issue>"`). While review or CI runs, dispatch the next
+   named §2c hold. Before dispatching, look for a sibling PR:
+   open ones at `/api/git/pull-requests`, merged or closed ones with
+   `gh pr list --state all --search "<issue>"`. While review or CI runs, dispatch the next
    ready item or record a §2c code in the same turn:
    [queue-and-capacity](references/queue-and-capacity.md).
 6. **§3 Route** by model and harness fit from live capacity; write a ROUTING_CARD_V1 before every
@@ -98,7 +100,7 @@ needs evidence, dropped needs an operator reference): [handoff](references/hando
    (or Monitor) in the dispatch turn; state a worker's status only after
    `.venv/bin/python -m lu_machinery.dispatch status <task-id>` this turn, and record its task ID,
    full nonce, status and head in its tracker item. For a worker that ended other than `done`
-   or stalled in a stage, read `.venv/bin/python -m lu_machinery.telemetry.query --scope all trace <task-id>`
+   or stalled in a stage, read `/api/telemetry/v1/trace/<task-id>`
    (`docs/runbooks/agent-telemetry.md`) before its logs. Telemetry comes first, never alone:
    when a query does not answer for the task, stage, head or attempt in question (a non-zero exit, a stage missing from the timeline
    or in `unknown_stages`, `log_complete: false`, `missing_coverage`, `missing_junit`,

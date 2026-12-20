@@ -37,7 +37,8 @@ with merged PRs to the tracker owner.
 
 ## 2a. Read the journal, firing alerts and owner promises
 
-Act first on SessionStart's unknown steering snapshot or gate stop. Use the
+Act first on SessionStart's unknown steering snapshot or gate stop. Read the daily brief at
+`/api/monitor/brief/v1` for the current picture. Use the
 [journal and owner-promise recipe](recipes.md#journal-and-owner-promises) for all-project
 activity over 24 hours, firing alerts, owner waits and seven days of decisions and notes.
 Before dispatch, reconcile incidents, each daily error digest (one per day), firing alerts
@@ -46,6 +47,11 @@ Add to a match or make a tracker item with owner and done condition, plus an iss
 The first cycle report states the three reads.
 
 ## 3. Recover the work even after a crash
+
+For the live picture, read `/api/delegate/active`, `/api/delegate/recent` (just settled),
+`/api/fleet/workers/v1` and `/api/session-streams/v1/coordinators`. They do not say who
+dispatched a task and can leave workers unattributed, so they cannot prove that nothing was
+lost.
 
 A note may be old or missing. Inventory every live and just-settled CTO task
 from the hot task store, across all sessions. Capture this output in private

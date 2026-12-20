@@ -127,11 +127,12 @@ enqueue and reconcile its messages with the approved head.
   moves): the evidence requirement, the one-recovery limit and the stop on an uncertain diagnosis
   are stated there. The driver's part is timing and escalation: a queue kick is same-hour work,
   never left overnight, and a second failure or an uncertain cause is reported to the CTO.
-- **Diagnose pytest failures from the JUnit artifact first** (`pr-watch` points here for the
-  command). The live log truncates and stalls, which has read as a silent shard death. Download the
-  artifacts to a scratch directory (never the primary checkout) and parse `<failure>`; a failed test
-  there is a test failure, never infrastructure. Jobs without that artifact use
-  `gh run view <run> --log-failed`.
+- **Diagnose pytest failures from JUnit first** (`pr-watch` points here for the command). Ask
+  `/api/telemetry/v1/tests?repo=<key>&run_id=<run>`, which reads the collected JUnit. A 404 or
+  `missing_junit` means not collected, never zero failures: then download the artifacts to a scratch
+  directory (never the primary checkout) and parse `<failure>`. A failed test there is a test failure,
+  never infrastructure. The live log truncates and stalls, which has read as a silent shard death;
+  use `gh run view <run> --log-failed` only for jobs without that artifact.
 
   ```bash
   gh run download <run> --pattern 'pytest-junit-*' -D "$(mktemp -d)"

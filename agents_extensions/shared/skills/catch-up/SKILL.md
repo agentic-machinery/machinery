@@ -11,7 +11,8 @@ open pull requests and tasks one by one, oldest first, and skip any that a live 
 
 ## 1. Is it still needed?
 
-Check the live state, not what the work says about itself.
+Check the live state, not what the work says about itself. For a pull request, start with its timeline at
+`/api/telemetry/v1/work-item?repo=<key>&pr=<N>`; a 404 means no recorded events, not that nothing happened.
 
 - **Is it finished already?** Look for a merged or closed pull request, or a newer one that does the same.
 - **What became of its issue?** If it was closed as a duplicate, does this work serve the issue that took over?
