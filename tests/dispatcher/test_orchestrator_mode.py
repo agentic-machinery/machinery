@@ -568,6 +568,18 @@ def test_kube_dojo_has_one_live_coordinator_whichever_provider_holds_the_stream(
     assert _reserve("turn-other-stream", OTHER_STREAM)["turn_lease"]["lease"]["stream_id"] == OTHER_STREAM
 
 
+@pytest.mark.parametrize(("agent", "model", "_slot"), _KUBE_DOJO_COORDINATORS)
+def test_kube_dojo_coordinator_slot_maps_to_its_stream_for_terminal_abandon_succession(agent, model, _slot):
+    """Defect class (#3110): the slot a KubeDojo coordinator turn runs under, which its workers record as their
+    initiator, has no succession row for the stream, so a successor holding the stream's lease cannot record
+    terminal abandonment of that coordinator's settled worker trees (STREAM_UNMAPPED)."""
+    from lu_machinery.dispatcher import environment
+    from lu_machinery.fleet import ignored_task_output
+
+    slot = environment.orchestrator_identity(KUBE_DOJO_STREAM, agent=agent, model=model).slot
+    assert ignored_task_output.succession_streams()[0].get(slot) == KUBE_DOJO_STREAM
+
+
 @pytest.mark.parametrize(("agent", "model"), [("grok", "grok-4.7"), ("cursor", "auto"), ("muse", "muse-wonder-full-1.0"),
                                               ("opencode", "deepseek-v4.1-flash")])
 def test_kube_dojo_refuses_a_coordinator_provider_without_a_registered_slot(agent, model):
