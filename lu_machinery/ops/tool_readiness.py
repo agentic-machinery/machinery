@@ -13,9 +13,6 @@ Runs are appended to ``batch_state/tool-readiness/runs.jsonl`` and case events t
 cell opens one case, and so does a cell two runs in a row could not measure. A case closes only when its cell passes
 again: ``not_run`` leaves it open. Case keys and event
 names are those of ``docs/research/signal-handling-design-2026-12-20.md``, so the cases can move to its shared ledger.
-
-Each run also counts what real tasks did since the previous one (``usage_by_role``): per role and tool, how many tasks
-used it, how often, and how many got an answer that the tool is missing.
 """
 
 from __future__ import annotations
@@ -46,7 +43,6 @@ from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.orchestration.process_identity import CommandResult, run_command
 from lu_machinery.secret_redactor import redact_text
-from lu_machinery.telemetry import tool_usage
 
 CONFIG_SCHEMA = "tool-readiness-config.v1"
 RUN_SCHEMA = "tool-readiness-run.v1"
@@ -62,6 +58,7 @@ MAX_ERROR_CHARS = 300
 DECLARED_REASONS = frozenset({"cto_seat_only"})
 _MAX_STORE_BYTES = 64 * 1024 * 1024
 _JSON_MAX_DEPTH = 512
+_MAX_LOG_BYTES = 32 * 1024 * 1024
 _TOKEN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 # A harness's own frame around a tool's output.
 _FRAME = re.compile(r"TR:|Command exited with code \d+\.$|Command output:$")
@@ -281,88 +278,6 @@ def judge(tools: Sequence[str], calls: Sequence[Call], nonce: str, task_status: 
     return results
 
 
-# --- what real tasks did ---------------------------------------------------------------------------------------------
-
-_USES = {"github": re.compile(r"\bgh\s"), "tests": re.compile(r"\bpytest\b"), "browser": re.compile(r"playwright"),
-         "push": re.compile(r"\bgit\b[^;&|\n]*\spush\b|lu_machinery\.publish\s+push"), "fleet": re.compile(r"lu_machinery\.fleet_comms\b")}
-# How a harness, shell or runtime says that a tool is not there or not allowed.
-_MISSING = re.compile(
-    r"No such tool available|unknown (?:MCP )?(?:tool|server)|MCP server \S+ (?:not found|is not connected)|command not found"
-    r"|No module named '?(?:pytest|lu_machinery)|Cannot find module 'playwright'|Executable doesn't exist"
-    r"|(?:python[\d.]*|gh|git|node): No such file or directory|\bForbidden\b|\bHTTP 403\b", re.I)
-_MISSING_MAX_CHARS = 2000  # a missing tool answers briefly; a longer output is real work that may quote such a line
-CANARY_PREFIX = "toolcheck-"
-
-
-def _log_calls(record: Mapping[str, Any]) -> list[Call]:
-    with Path(str(record["log_paths"]["stdout"])).open("rb") as handle:
-        return list(tool_calls(handle.read(tool_usage.MAX_LOG_BYTES).decode("utf-8", errors="replace").splitlines()))
-
-
-def role_of(record: Mapping[str, Any]) -> str:
-    from lu_machinery.review.record_cf_verdict import is_pr_review_dispatch
-
-    if "orchestrator" in record:
-        return "coordinator"
-    if record.get("mode") == "workspace-write":
-        return "writer"
-    return "reviewer" if record.get("review_author_model") or is_pr_review_dispatch(record) else "recon"
-
-
-def usage_by_role(records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Per role and tool over settled tasks: ``used`` tasks, ``calls``, and ``missing`` tasks told the tool is absent.
-
-    ``telemetry.tool_usage`` counts what the task's trace also shows; pushes and Fleet calls are counted here. A task
-    whose log cannot be read is ``unread``, never a task that used nothing.
-    """
-    roles: dict[str, dict[str, Any]] = {}
-    for record in records:
-        row = roles.setdefault(role := role_of(record), {
-            "role": role, "tasks": 0, "unread": 0,
-            "tools": {tool: {"used": 0, "calls": 0, "missing": 0} for tool in TOOLS}})
-        row["tasks"] += 1
-        usage = tool_usage.record_tool_usage(record)
-        try:
-            calls = _log_calls(record)
-        except (OSError, KeyError, TypeError):
-            usage = None
-        if usage is None:
-            row["unread"] += 1
-            continue
-        of_tool = {tool: [call for call in calls if (call.name.startswith("mcp__sources__") if tool == SOURCES
-                                                     else _USES[tool].search(call.command))] for tool in TOOLS}
-        counts = {SOURCES: sum(usage.sources_mcp.values()), "github": usage.github_reads, "tests": usage.test_runs,
-                  "browser": usage.browser_runs, "push": len(of_tool["push"]), "fleet": len(of_tool["fleet"])}
-        for tool, count in counts.items():
-            cell = row["tools"][tool]
-            cell["calls"] += count
-            cell["used"] += bool(count)
-            cell["missing"] += any(len(call.output) <= _MISSING_MAX_CHARS and _MISSING.search(call.output)
-                                   for call in of_tool[tool])
-    return [roles[role] for role in sorted(roles)]
-
-
-def _usage_since_last_run(batch_state: Path) -> dict[str, Any] | None:
-    """Real tasks that ended since the last stored count (at most a week back), or None when it cannot be taken."""
-    from lu_machinery.dispatcher import store
-
-    until = datetime.now(UTC)
-    try:
-        runs, _unreadable = read_runs(batch_state)
-        ends = [parse_time(run["usage"].get("until")) for run in runs if isinstance(run.get("usage"), dict)]
-        since = max([until - timedelta(days=7), *(end for end in ends if end)]) if ends else until - timedelta(days=1)
-
-        def ended(record: Mapping[str, Any]) -> bool:
-            moment = parse_time(record.get("finished_at"))
-            return moment is not None and since < moment <= until and not str(record["task_id"]).startswith(CANARY_PREFIX)
-
-        roles = usage_by_role(store.list_tasks(include_archive=True, match_record=ended))
-    except (OSError, ValueError) as exc:
-        print(f"tool readiness: real use was not counted ({type(exc).__name__})", file=sys.stderr)
-        return None
-    return {"since": _utc(since), "until": until.astimezone(UTC).isoformat(), "roles": roles}
-
-
 # --- stored history --------------------------------------------------------------------------------------------------
 
 
@@ -470,10 +385,12 @@ def case_id(key: tuple[str, str, str]) -> str:
 
 
 def open_cases(batch_state: Path) -> dict[str, dict[str, Any]]:
-    """Open cases by ID, folded from the append-only events."""
-    events, bad = _rows(batch_state, CASES_FILE, CASE_SCHEMA)
-    if bad:
-        raise ReadinessError("unreadable case event")  # a lost event could hide an open case
+    """Open cases by ID, folded from the append-only events.
+
+    A line a crash cut short is skipped, because the next run repairs each loss: a cell that still fails opens its case
+    again, one that passes closes it again, and an owner who was not marked as told is told again.
+    """
+    events, _unreadable = _rows(batch_state, CASES_FILE, CASE_SCHEMA)
     cases: dict[str, dict[str, Any]] = {}
     for event in events:
         if event["event"] == "resolved":
@@ -514,6 +431,10 @@ def record_run(batch_state: Path, run: Mapping[str, Any], *, owner: str, notify:
                 opened.append(event("observed", case, key, result))
             elif result["status"] == PASS and case in before:
                 resolved.append(event("resolved", case, key, result))
+        for case, row in before.items():
+            key = (row["server"], row["seat"], row["tool"])
+            if key not in run_results:  # a stored run covers every configured cell, so this one was removed
+                resolved.append(event("resolved", case, key, {"reason": "no_longer_checked"}))
         _append(dir_fd, CASES_FILE, [*opened, *resolved])
         gone = {row["case_id"] for row in resolved}
         waiting = [*opened, *(row for case, row in before.items() if case not in gone and not row["notified"])]
@@ -563,31 +484,6 @@ def weekly(runs: Sequence[Mapping[str, Any]], cases: Mapping[str, Mapping[str, A
     return [{"server": key[0], "role": key[1], "tool": key[2], **{name: count[name] for name in (PASS, FAIL, NOT_RUN)},
              "last": next((name for name in (FAIL, NOT_RUN, PASS) if newest.get(key, Counter())[name]), None),
              "open_cases": opened[key]} for key, count in sorted(counts.items())]
-
-
-def weekly_usage(runs: Sequence[Mapping[str, Any]], *, until: datetime) -> list[dict[str, Any]]:
-    """The last seven days of real use, summed per role and tool."""
-    total: dict[tuple[str, str], Counter[str]] = {}
-    for run in runs:
-        if not (isinstance(run.get("usage"), dict) and until - timedelta(days=7) < (parse_time(run["finished_at"]) or until) <= until):
-            continue
-        for row in run["usage"]["roles"]:
-            for tool, cell in row["tools"].items():
-                total.setdefault((row["role"], tool), Counter()).update(
-                    {"tasks": row["tasks"], "unread": row["unread"], **cell})
-    return [{"role": role, "tool": tool, **{name: count[name] for name in ("tasks", "unread", "used", "calls", "missing")}}
-            for (role, tool), count in sorted(total.items())]
-
-
-def usage_markdown(rows: Sequence[Mapping[str, Any]]) -> str:
-    title = "\n### Real tasks\n\n"
-    if not rows:
-        return title + "No count is stored for this week, so nothing is known.\n"
-    lines = ["| Role | Tool | Tasks | Log unread | Used it | Calls | Told it is missing |",
-             "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
-    names = ("role", "tool", "tasks", "unread", "used", "calls", "missing")
-    lines += [f"| {' | '.join(str(row[name]) for name in names)} |" for row in rows]
-    return title + "\n".join(lines) + "\n"
 
 
 def weekly_markdown(rows: Sequence[Mapping[str, Any]], runs: int, until: datetime) -> str:
@@ -672,6 +568,11 @@ def _launch_args(config: Config, seat: Seat, server: str, task_id: str, prompt: 
     return argv
 
 
+def _log_calls(record: Mapping[str, Any]) -> list[Call]:
+    with Path(str(record["log_paths"]["stdout"])).open("rb") as handle:
+        return list(tool_calls(handle.read(_MAX_LOG_BYTES).decode("utf-8", errors="replace").splitlines()))
+
+
 def _refusal(launched: CommandResult) -> str:
     """The refusal line; what comes before it is admission chatter."""
     return (launched.stderr.strip().splitlines() or [""])[-1]
@@ -731,7 +632,7 @@ def run_check(config: Config, places: Mapping[str, str], *, slug: str, pulls: Se
     doubles. A cell still not admitted when the window closes is stored as not run, with the reason ``admission``.
     """
     settings = settings or RunSettings()
-    run_id = f"{CANARY_PREFIX}{datetime.now(UTC):%Y%m%d}-{secrets.token_hex(3)}"
+    run_id = f"toolcheck-{datetime.now(UTC):%Y%m%d}-{secrets.token_hex(3)}"
 
     def unmeasured(label: str, seat: Seat, reason: str | None) -> dict[str, Any]:
         return {"server": label, "seat": seat.id, "role": seat.role, "family": seat.family, "mode": seat.mode,
@@ -813,8 +714,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             runs, _unreadable = read_runs(batch_state_dir())
             now = datetime.now(UTC)
             count = sum(now - timedelta(days=7) < (parse_time(item["finished_at"]) or now) <= now for item in runs)
-            print(weekly_markdown(weekly(runs, open_cases(batch_state_dir()), until=now), count, now)
-                  + usage_markdown(weekly_usage(runs, until=now)), end="")
+            print(weekly_markdown(weekly(runs, open_cases(batch_state_dir()), until=now), count, now), end="")
             return 0
     except (OSError, ReadinessError) as exc:
         print(f"tool readiness: {exc if isinstance(exc, ReadinessError) else type(exc).__name__}", file=sys.stderr)
@@ -835,7 +735,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.no_store:
         print(json.dumps(finished, ensure_ascii=False, indent=2))
         return 0
-    finished["usage"] = _usage_since_last_run(batch_state_dir())
     print(json.dumps(record_run(batch_state_dir(), finished, owner=config.owner, notify=_publish)))
     return 0
 

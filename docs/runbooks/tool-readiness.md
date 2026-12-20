@@ -31,12 +31,6 @@ the PR, so it uses no review round, and it posts no verdict. When a PR is refuse
 cannot be set up, for example for failed checks or an old Node version, it tries one more. A PR with
 conflicts is never chosen. With no such PR its tools are not run.
 
-## Real use
-
-Each stored run also counts the real tasks that ended since the previous one, per role and tool: how many used it, how
-often, and how many were told it is missing or forbidden. The counts come from the task logs, the same source as the
-trace's tool counts (`lu_machinery/telemetry/tool_usage.py`). A log that cannot be read is counted as unread.
-
 ## Commands
 
 ```bash
@@ -50,7 +44,7 @@ A cell without room waits for the next pass, after a pause that doubles each tim
 reason `admission` if it never gets in. Nothing is launched later than four hours after the start.
 
 A partial run needs `--no-store`, because stored runs always cover every seat and server. `weekly` prints the retro's
-tables for the last seven days: the daily check and real use.
+table for the last seven days.
 
 ## Schedule
 
@@ -66,7 +60,7 @@ job covers every server, because it launches each canary through the dispatcher'
 - A failing cell opens one case, owned by `owner` in the configuration. So does a cell that two runs in a row could not
   measure. The owner gets one Fleet message when cases open or clear. A message that could not be sent goes out with
   the next run.
-- A case closes only when the same cell passes again.
+- A case closes when the same cell passes again, or when its seat or server is taken out of the check.
 
 ## When a cell fails
 

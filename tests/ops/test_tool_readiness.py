@@ -140,6 +140,22 @@ def test_an_undelivered_case_message_is_sent_again(tmp_path: Path) -> None:
     assert len(sent) == 1
 
 
+def test_a_case_line_cut_short_by_a_crash_does_not_stop_later_runs(tmp_path: Path) -> None:
+    """Defect class: one torn case event makes every later run refuse, so no tool is measured again."""
+    tr.record_run(tmp_path, _run(1, github=tr.PASS), owner="claude-cto", notify=lambda *_: True)
+    with (tmp_path / tr.STATE_DIR / tr.CASES_FILE).open("a", encoding="utf-8") as handle:
+        handle.write('{"schema": "tool-readiness-case.v1", "event": "obs')
+    assert tr.record_run(tmp_path, _run(2, github=tr.FAIL), owner="claude-cto", notify=lambda *_: True)["opened"] == [CASE]
+    assert list(tr.open_cases(tmp_path)) == [CASE]
+
+
+def test_a_case_closes_when_its_seat_is_no_longer_checked(tmp_path: Path) -> None:
+    """Defect class: a seat leaves the configuration and its incident stays open for ever."""
+    tr.record_run(tmp_path, _run(1, github=tr.FAIL, tests=tr.PASS), owner="claude-cto", notify=lambda *_: True)
+    assert tr.record_run(tmp_path, _run(2, tests=tr.PASS), owner="claude-cto", notify=lambda *_: True)["resolved"] == [CASE]
+    assert tr.open_cases(tmp_path) == {}
+
+
 def test_change_skips_runs_that_measured_nothing() -> None:
     """Defect class: pass, not run, fail reads as a first result, so a regression is not reported."""
     runs = [_run(1, github=tr.PASS, tests=tr.FAIL), _run(2, github=tr.NOT_RUN, tests=tr.NOT_RUN),
@@ -272,32 +288,6 @@ def test_a_reviewer_canary_reads_another_familys_pr_and_spends_no_round() -> Non
     argv = tr._launch_args(config, seat, "main", "t", Path("p"), (8, "gpt-6.2-sol"))
     assert [word for word in argv if word.startswith("--review") or word == "--pr"] == ["--pr", "--review-author-model"]
     assert tr.targets_for(config, seat, pulls[:1]) == []
-
-
-def test_real_use_counts_each_role_and_a_missing_tool_answer(tmp_path: Path) -> None:
-    """Defect class: real tasks are told a tool is missing and no number shows it, or an unread log counts as no use."""
-    def record(name: str, lines: list[str] | None, **fields: object) -> dict:
-        path = tmp_path / name
-        if lines is not None:
-            path.write_text("\n".join(lines), encoding="utf-8")
-        return {"task_id": name, "schema_version": 2, "mode": "read-only", "log_paths": {"stdout": str(path)}, **fields}
-
-    quoted = "command not found\n" + "real work\n" * 400 + "3 passed in 1.0s"
-    rows = {row["role"]: row for row in tr.usage_by_role([
-        record("w1", _codex("git push origin HEAD", "ok") + _codex(PYTEST, quoted), mode="workspace-write"),
-        record("w2", None, mode="workspace-write"),
-        record("r1", _claude("Bash", {"command": PYTEST}, "No module named pytest", error=True),
-               review_author_model="gpt-6.2-sol"),
-        record("c1", _agy("gh pr list", "[]"), orchestrator={}),
-    ])}
-    assert (rows["writer"]["tasks"], rows["writer"]["unread"]) == (2, 1)
-    assert rows["writer"]["tools"]["push"] == {"used": 1, "calls": 1, "missing": 0}
-    assert rows["writer"]["tools"]["tests"] == {"used": 1, "calls": 1, "missing": 0}
-    assert rows["reviewer"]["tools"]["tests"] == {"used": 1, "calls": 1, "missing": 1}
-    assert rows["coordinator"]["tools"]["github"]["calls"] == 1
-    run = {**_run(12), "usage": {"since": "x", "until": "y", "roles": list(rows.values())}}
-    table = tr.usage_markdown(tr.weekly_usage([run, run], until=datetime(2026, 12, 13, tzinfo=UTC)))
-    assert "| reviewer | tests | 2 | 0 | 2 | 2 | 2 |" in table
 
 
 def test_a_reviewer_tries_the_next_pr_and_keeps_the_refusal_text(tmp_path: Path) -> None:
