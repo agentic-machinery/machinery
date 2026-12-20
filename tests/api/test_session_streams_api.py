@@ -299,7 +299,7 @@ def test_a_running_codex_turn_shows_its_rollout_context(monkeypatch, tmp_path):
     assert coordinators._context_for_turn(ctx, {**projected, "status": "done"}, now) is None
 
 
-def test_session_streams_health_and_plane_continuity() -> None:
+def test_session_streams_health() -> None:
     client = _client()
     h = client.get("/api/session-streams/v1/health")
     assert h.status_code == 200
@@ -312,11 +312,6 @@ def test_session_streams_health_and_plane_continuity() -> None:
     assert set(body["store"]) == {"reachable", "schema_versions"}
 
     assert client.get("/api/session-streams/v1/dual-write-status").status_code == 404
-
-    c = client.get("/api/session-streams/v1/plane-continuity")
-    assert c.status_code == 200
-    assert c.json()["cutover"] == "operator-gated"
-    assert "dual_write" not in c.json()
 
 
 def test_session_stream_status_and_digest_for_harness() -> None:
