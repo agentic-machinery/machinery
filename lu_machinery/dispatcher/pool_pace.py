@@ -15,7 +15,7 @@ the most remaining room, then the default, then the first label in sorted order.
 
 A subscription window in its last day goes before all of that (:func:`in_final_day`, owner order
 2026-12-20): what it has left is lost at the reset, so it takes the work first, earliest reset first,
-even when a sibling's pace is unknown.
+even when its own or a sibling's pace is unknown.
 
 Hard filters come first: a used-up or reserved pool (``near_cap``) is unusable, and
 ``refusal(label)`` applies the same admission gates a pinned label meets (binding, plan and
@@ -179,8 +179,10 @@ def choose(
                 else:
                     pace_unknown = True
                 continue
-            if row.get("status") == "cool" and deficit is not None and (kind == "credit" or row.get("target_model")):
-                usable.append((final_day, deficit, reset, room))
+            # A cool row has a fresh reading, and in its last day the reset decides: a missing pace does not exclude it.
+            if (row.get("status") == "cool" and (deficit is not None or final_day)
+                    and (kind == "credit" or row.get("target_model"))):
+                usable.append((final_day, deficit if deficit is not None else -math.inf, reset, room))
             elif kind == "subscription":
                 pace_unknown = True  # an unmeasured credit pool adds nothing; an unknown window is unknown
         if not usable and not pace_unknown:
@@ -195,7 +197,8 @@ def choose(
             continue
         best = min(usable, key=lambda item: _rank_key(*item))
         ranked[label] = best
-        candidate["final_day"], candidate["deficit_pct_per_hour"] = best[0], best[1]
+        candidate["final_day"] = best[0]
+        candidate["deficit_pct_per_hour"] = best[1] if math.isfinite(best[1]) else None
     if unknown and not any(rank[0] for rank in ranked.values()):  # a proven last-day account needs no sibling's pace
         return keep_default("pace_unknown:" + ",".join(unknown))
     if not ranked:
@@ -210,7 +213,7 @@ def summary(record: Mapping[str, Any]) -> str:
     parts = []
     for label, candidate in (record.get("candidates") or {}).items():
         deficit = candidate.get("deficit_pct_per_hour")
-        parts.append(f"{label} {deficit:+.3f}%/h" if isinstance(deficit, float) else f"{label} {candidate.get('excluded')}")
+        parts.append(f"{label} {deficit:+.3f}%/h" if isinstance(deficit, float) else f"{label} {candidate.get('excluded') or 'last day, pace unknown'}")
     detail = "; ".join(parts) or "no candidates"
     return (f"dispatcher: {record.get('agent')} account {record.get('chosen')} ({record.get('source')}: "
             f"{record.get('reason')}; {detail})")

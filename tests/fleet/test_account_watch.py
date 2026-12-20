@@ -6,6 +6,7 @@ import copy
 import datetime as dt
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -405,7 +406,8 @@ def _tick(tmp_path: Path, pools: dict[str, dict[str, Any]], now: dt.datetime, di
     pytest.param(97.0, 1.5, 1200, "observe", id="stop-line"),
     pytest.param(90.0, 1.5, 1800, "queue_empty", id="last-two-hours-long-job-with-much-left"),
     pytest.param(96.8, 1.5, 1200, "queue_empty", id="short-job-would-cross-stop-line"),
-    pytest.param(94.5, 20.0, 7200, "queue_empty", id="long-job-would-cross-stop-line"),
+    pytest.param(94.0, 20.0, 3600, "queue_empty", id="long-job-would-cross-target"),
+    pytest.param(96.5, 1.5, 1200, "queue_empty", id="short-job-would-land-on-stop-line"),
 ])
 def test_account_watch_starts_in_last_day_until_target_left(
     tmp_path: Path, used: float, hours: float, duration_s: int, action: str,
@@ -492,6 +494,28 @@ def test_account_watch_starts_the_next_job_only_after_the_last_one_ended(tmp_pat
     assert len(dispatched) == 2
 
 
+def test_account_watch_holds_the_pool_from_the_launch_not_the_start_of_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#2906): time spent before and during the launch shortens the hold, so the next job starts early."""
+    now, clock = dt.datetime(2026, 12, 20, 10, 0, tzinfo=dt.UTC), [0.0]
+    monkeypatch.setattr(aw, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def spend(seconds: float, result: Any) -> Any:
+        clock[0] += seconds
+        return result
+
+    brief, digest = _brief(tmp_path)
+    _enqueue(tmp_path / "state", brief, digest, expires_at=now + dt.timedelta(days=1), now=now)
+    aw.tick(
+        budget=_budget(now, {"agy:gemini:b": _pool_row(now, used_pct=80.0, hours_left=20.0)}),
+        config=subscriptions.read_pace_config(), history_path=tmp_path / "missing.jsonl", state_dir=tmp_path / "state",
+        now=now, dispatch_fn=lambda _cmd: spend(5.0, (0, "ok")), notify_fn=lambda _r, _b, _k: spend(25.0, True),
+    )
+    state = json.loads((tmp_path / "state" / "account_watch_state.json").read_text(encoding="utf-8"))
+    assert state["dispatches"]["agy:gemini:b"]["dispatched_at"] == "2026-12-20T10:00:30Z"  # one warning, then the launch
+
+
 def test_pool_pace_choose_breaks_deficit_ties_by_earliest_reset_then_room() -> None:
     """In-scope #1 defect class: unpinned dispatch account choice broke equal positive pace deficits
     by default/label order instead of earliest reset then remaining room."""
@@ -561,14 +585,16 @@ def test_pool_pace_choose_is_min_max_when_accounts_are_ahead_of_pace(
 
 @pytest.mark.parametrize(("a", "b", "chosen"), [
     pytest.param({"status": "unknown", "pace_deficit_pct_per_hour": None}, {}, "b", id="unknown-sibling"),
+    pytest.param({"pace_deficit_pct_per_hour": None, "weekly_resets_at": "2026-12-20T17:00:00Z"}, {}, "a",
+                 id="earliest-reset-without-pace"),
     pytest.param({"pace_deficit_pct_per_hour": 0.8}, {"spend_down": True, "credit_balance": 50.0}, "b",
                  id="spend-down-plan-allowance-left"),
     pytest.param({"pace_deficit_pct_per_hour": 0.8}, {"spend_down": True, "credit_balance": 50.0, "used_pct": 96.0},
                  "a", id="spend-down-only-credits-left"),
 ])
 def test_pool_pace_choose_last_day_plan_allowance_wins(a: dict[str, Any], b: dict[str, Any], chosen: str) -> None:
-    """Defect class (#2906): a sibling without a reading, or a pool that may also spend credits, makes expiring plan
-    allowance lose its turn; or the turn goes on once only credits are left."""
+    """Defect class (#2906): a missing pace, a sibling without a reading, or a pool that may also spend credits makes
+    expiring plan allowance lose its turn; or the turn goes on once only credits are left."""
     now = dt.datetime(2026, 12, 20, 12, 0, tzinfo=dt.UTC)
 
     def pool(account: str, hours: float, **extra: Any) -> dict[str, Any]:

@@ -28,8 +28,8 @@ automatic starts on the next timer tick with no restart.
 - Warns `claude-cto` once at 48h (>=5% projected left).
 - In the last 24h before a reset, starts pinned read-only jobs while more than 5% of the window would be left.
   In the last 2h only a job of at most 20 minutes may start, while more than 3% would be left. Nothing starts in
-  the last 20 minutes. A job whose own estimated use (1.5 points per hour, Codex 2) would go below 3%, or within
-  2 points of a larger reserve, is passed over.
+  the last 20 minutes. A job is passed over unless its own estimated use (1.5 points per hour, Codex 2) leaves
+  more than that 5% or 3%. A reserve larger than 1% raises both limits by the difference.
 - The pool that resets first is served first. Each pool has at most one automatic job at a time: the next can
   start once the last one's maximum duration plus 20 minutes has passed. A launch that was never confirmed holds
   the pool until the reset.

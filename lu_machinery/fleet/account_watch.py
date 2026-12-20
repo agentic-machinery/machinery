@@ -525,7 +525,7 @@ def _send_once(state: dict[str, Any], key: str, rcpts: list[str], body: str, not
 def _select_standby(pool: str, queue: list[dict[str, Any]], *, now: dt.datetime, available_s: float, short_only: bool) -> tuple[int | None, dict[str, Any] | None]:
     for idx, item in enumerate(queue):
         exp, dur = _moment(item.get("expires_at")), item.get("max_duration_s")
-        if not pool_matches_item(pool, item) or exp is None or exp <= now or not isinstance(dur, int) or dur > available_s:
+        if not pool_matches_item(pool, item) or exp is None or exp <= now or not isinstance(dur, int) or dur >= available_s:
             continue
         if short_only and dur > FINAL_MAX_DURATION_S:
             continue
@@ -544,6 +544,7 @@ def tick(
     coordinators: list[str] | None = None, python_bin: str | None = None,
 ) -> dict[str, Any]:
     """Run one account-watch evaluation cycle on cached readings."""
+    began = time.monotonic()
     now, resolved_state = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC), state_dir or default_state_dir()
     dispatch, notify, py = dispatch_fn or _default_dispatch, notify_fn or _default_notify, python_bin or sys.executable
     env_coords = [c.strip() for c in os.environ.get("LU_ACCOUNT_WATCH_COORDINATORS", "").split(",") if c.strip()]
@@ -640,11 +641,12 @@ def tick(
                 hours = (reset_moment - now).total_seconds() / 3600.0
                 projected = max(0.0, spendable - float(fc["effective_burn_pct_per_hour"]) * hours)
             left_at_reset, short_only = projected + MIN_FLOOR_PCT, hours <= FINAL_WINDOW_HOURS
+            keep_pct = STOP_LEFT_PCT if short_only else TARGET_LEFT_PCT
             if not enabled:
                 skip: tuple[str, str] | None = ("disabled", "account_watch_disabled")
             elif hours <= STOP_MINUTES / 60.0:
                 skip = ("stop_window", "within_20m_stop_window")
-            elif hours <= FINAL_DAY_HOURS and left_at_reset > (STOP_LEFT_PCT if short_only else TARGET_LEFT_PCT):
+            elif hours <= FINAL_DAY_HOURS and left_at_reset > keep_pct:
                 skip = None
             else:
                 skip = ("observe", "within_pace")
@@ -661,8 +663,8 @@ def tick(
                 report["pools"][pool] = {**fc, "action": skip[0], "reason": skip[1]}
                 continue
 
-            # The job must end before the stop window, and its own use must fit above the stop line and the reserve.
-            available_s = min(hours * 3600.0 - STOP_MINUTES * 60.0, (left_at_reset - STOP_LEFT_PCT) / per_worker * 3600.0)
+            # The job must end before the stop window, and its own use must leave more than ``keep_pct`` and the reserve.
+            available_s = min(hours * 3600.0 - STOP_MINUTES * 60.0, (left_at_reset - keep_pct) / per_worker * 3600.0)
             idx, item = _select_standby(pool, queue, now=now, available_s=max(0.0, available_s), short_only=short_only)
             if item is None or idx is None:
                 owners = [i["owner_coordinator"] for i in queue if pool_matches_item(pool, i) and isinstance(i.get("owner_coordinator"), str)]
@@ -684,7 +686,6 @@ def tick(
                 "max_duration_s": item["max_duration_s"],
             }
             _write_json(resolved_state, "account_watch_state.json", state)
-            launch_began = time.monotonic()
             code, detail = dispatch(cmd)
             if code == 124:
                 state["dispatches"][pool]["status"] = "timeout_uncertain"
@@ -702,7 +703,7 @@ def tick(
             queue.pop(idx)
             queue_changed = True
             # The hold on the pool counts from the confirmed launch, not from the start of this run.
-            launched = now + dt.timedelta(seconds=time.monotonic() - launch_began)
+            launched = now + dt.timedelta(seconds=time.monotonic() - began)
             state["dispatches"][pool].update(status="dispatched", dispatched_at=_utc(launched))
             state.setdefault("totals", {})[pool] = int(state["totals"].get(pool, 0)) + 1
             _write_json(resolved_state, "account_watch_queue.json", {"schema_version": QUEUE_SCHEMA, "items": queue})
