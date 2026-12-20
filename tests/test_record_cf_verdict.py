@@ -6067,6 +6067,33 @@ def test_result_assertion_echoed_by_a_sources_query_is_not_an_excerpt(claim):
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+@pytest.mark.parametrize("query", [
+    "check_text\nreturned no problems", "check_text\treturned no problems", 'check_text"returned" no problems',
+    "check_text\\returned no problems", "check_text\u2028returned no problems", "verify_words вода found",
+], ids=["newline", "tab", "quote", "backslash", "line-separator", "cyrillic"])
+def test_json_escaped_echo_of_a_query_is_not_an_excerpt(query):
+    """Defect class (#3003 review F14, round 3): the matcher also reads the serialized result, where an escape
+    joins the word beside a tool name, so the escaped form of an echoed query passes as an excerpt.
+    """
+    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
+
+    def escaped(text, depth, ascii_only):
+        for _ in range(depth):
+            text = json.dumps(text, ensure_ascii=ascii_only)[1:-1]
+        return text
+
+    for ascii_only in (True, False):
+        echo = json.dumps({"query": {"query": query}, "hits": []}, ensure_ascii=ascii_only)
+        nested = json.dumps({"query": {"query": query}, "raw": echo}, ensure_ascii=ascii_only)
+        events = captured_sources_events(_relay_line("search_style_guide", {"query": query}, nested), trusted_relay=True)
+        for depth in (0, 1, 2):
+            claim = escaped(query, depth, ascii_only)
+            assert any(claim in text for text in events[0]["result"]), (claim, depth)
+            _, result = validate_ukrainian_reply_claims(_rev5e_reply(claim), tool_events=events)
+            assert (result.claims_total > 0, result.claims_unsupported > 0) == (True, True), (claim, depth)
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
 def test_json_result_that_mentions_a_result_tool_stays_a_literal_excerpt():
     """Defect class (#3003 review F14, round 2): a verbatim verify_words result is refused because a checked
     word, repeated inside its summary string, is also the name of a Sources tool.

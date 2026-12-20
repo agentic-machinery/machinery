@@ -1803,14 +1803,20 @@ def _check_text_count_zero(view: Mapping[str, Any], field: str) -> bool:
     return type(count) is int and count == 0
 
 
+# A JSON string escape at any nesting depth, matched from the start of its backslash run so the scan is linear.
+_JSON_ESCAPE = re.compile(r"(?<!\\)\\++(?:u([0-9a-fA-F]{4})|[bfnrt])")
+
+
 def _repeats_own_query(clause: str, event: Mapping[str, Any]) -> bool:
     """Whether ``clause`` says about a result-form tool what this call's own query said (#3003 review F14).
 
     Sources repeats a query in its answer even on a miss, so such text shows what was asked, not what was found.
-    It repeats the query when a tool name and the word beside it stand together in both. A clause that is the
-    call's whole JSON result shows its query as a query, so it stays an excerpt.
+    It repeats the query when a tool name and the word beside it stand together in both, read without JSON
+    escapes, because an excerpt can match the serialized result. A clause that is the call's whole JSON result
+    shows its query as a query, so it stays an excerpt.
     """
     def tool_pairs(text: str) -> set[tuple[str, str]]:
+        text = _JSON_ESCAPE.sub(lambda escape: chr(int(escape[1], 16)) if escape[1] else " ", text)
         words = [
             next((tool for tool in _RESULT_GRAMMAR if tool in word), word)
             for word in re.findall(r"\w+", unicodedata.normalize("NFC", text).casefold())
