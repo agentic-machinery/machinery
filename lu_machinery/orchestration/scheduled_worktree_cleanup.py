@@ -1982,8 +1982,10 @@ def archive_expired_branches(
         if item.classification != "archive-expired" and (item.local_deleted or item.remote_deleted)
     ]
     incomplete = sum(item["classification"] not in branch_sweep.ANCESTRY_PROOF_CLASSES for item in deleted)
-    if incomplete and failure is None:
-        failure = f"{incomplete} proven branch deletion(s) removed a ref and then stopped; see deleted"
+    if incomplete:
+        # Ahead of any later refusal, a transient one included: the step removed a ref and must not read as deferred.
+        stopped = f"{incomplete} proven branch deletion(s) removed a ref and then stopped; see deleted"
+        failure = stopped if failure is None else f"{stopped}; {failure}"
     transient = failure is not None and failure.startswith(_ARCHIVE_TRANSIENT)
     return {
         "ok": failure is None or transient,

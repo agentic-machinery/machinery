@@ -1307,6 +1307,38 @@ def test_a_proven_branch_that_moves_before_its_delete_keeps_the_new_tip(
     assert ref_sha(repo, "codex/landed") is None
 
 
+def test_a_worktree_that_takes_the_branch_during_its_delete_gets_the_ref_back(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: a ref transaction deletes a branch a worktree has just checked out, and its HEAD stops resolving.
+
+    ``git branch -D`` refuses a checked-out branch; ``update-ref`` does not. The attach here lands
+    after the last look at the worktrees and before the delete, where no SHA check can see it.
+    """
+    proven = git(repo, "rev-parse", "main")
+    git(repo, "branch", "codex/landed", proven)
+    linked = tmp_path / "late-worktree"
+    original = sweep._git
+
+    def attach_then_delete(root: Path, *args: str, **kwargs: object):
+        if args[:1] == ("update-ref",) and "delete refs/heads/codex/landed" in str(kwargs.get("input") or ""):
+            git(repo, "worktree", "add", str(linked), "codex/landed")
+        return original(root, *args, **kwargs)
+
+    monkeypatch.setattr(sweep, "_git", attach_then_delete)
+
+    item = by_name(run(repo, apply=True))["codex/landed"]
+
+    assert linked.is_dir()
+    assert ref_sha(repo, "codex/landed") == proven
+    assert git(linked, "rev-parse", "HEAD") == proven
+    assert git(linked, "symbolic-ref", "HEAD") == "refs/heads/codex/landed"
+    assert (item.classification, item.local_deleted) == ("report-only", False)
+    assert item.reason == (
+        "local deletion failed: a worktree checked the branch out during the delete; the ref was put back"
+    )
+
+
 def test_rescue_upstream_and_recent_tasks_are_not_archived(repo: Path) -> None:
     """Finding 5: rescue refs, unpushed upstreams, and recent released tasks stay."""
     rescue = commit_unique(repo, "rescue/held-patch", days=8)

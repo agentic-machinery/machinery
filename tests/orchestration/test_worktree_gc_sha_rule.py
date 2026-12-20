@@ -314,6 +314,36 @@ def test_a_proven_delete_that_stops_after_removing_the_remote_ref_is_listed_and_
     assert _git(repo, "rev-parse", "codex/landed") == landed
 
 
+def test_a_partial_proven_delete_is_an_error_even_when_the_sweep_then_defers(repo: Path, monkeypatch) -> None:
+    """Defect class: a later transient refusal turns a run that removed a ref and stopped into a green deferral."""
+    partial = branch_sweep.Decision(
+        "codex/landed", "report-only", "local deletion failed: occupation evidence: in-progress operation",
+        "a" * 40, "a" * 40, 1, remote_deleted=True,
+    )
+    transient = f"{cleanup._ARCHIVE_TRANSIENT} in a worktree"
+
+    def stops_after_one(*_args, **_kwargs):
+        raise branch_sweep.SweepError(transient, [partial])
+
+    _github(monkeypatch, [])
+    monkeypatch.setattr(branch_sweep, "sweep", stops_after_one)
+
+    result = cleanup.archive_expired_branches(repo, apply=True, github=cleanup.GitHubReads(), proven_deletes=True)
+
+    assert (result["ok"], result["action"]) == (False, "error")
+    assert result["error"] == (
+        f"1 proven branch deletion(s) removed a ref and then stopped; see deleted; {transient}"
+    )
+    assert [item["branch"] for item in result["deleted"]] == ["codex/landed"]
+
+    def only_defers(*_args, **_kwargs):
+        raise branch_sweep.SweepError(transient, [])
+
+    monkeypatch.setattr(branch_sweep, "sweep", only_defers)
+    deferred = cleanup.archive_expired_branches(repo, apply=True, github=cleanup.GitHubReads(), proven_deletes=True)
+    assert (deferred["ok"], deferred["action"], deferred["deleted"]) == (True, "deferred", [])
+
+
 def test_fork_closed_pr_at_branch_tip_never_proves_deletion(repo: Path, monkeypatch) -> None:
     """Defect class: a cross-repository (fork) pull request accepted as deletion proof.
 

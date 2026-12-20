@@ -1490,16 +1490,36 @@ def _delete_proven_ref(repo: Path, name: str, sha: str) -> str | None:
     """Delete ``refs/heads/name`` only while it still holds ``sha``; return why it stayed, else ``None``.
 
     One ref transaction compares and deletes. Reading the ref and then running ``git branch -D``
-    would delete a tip that moved in between, which no proof covers (#3080).
+    would delete a tip that moved in between, which no proof covers (#3080). ``git branch -D``
+    also refuses a branch some worktree has checked out, which a ref transaction does not, and a
+    worktree can attach between the scan here and the delete. So the worktrees are read again
+    afterwards: if one holds the branch now, or they cannot be read, the ref is put back at the
+    same SHA and the delete is reported as not done.
     """
     if not _valid(name, repo) or not SHA_RE.fullmatch(sha):
         return f"unsafe ref {name}"
-    if any(tree.branch == name for tree in _occupied_worktrees(repo)):
-        return "branch is checked out in a worktree"
-    result = _git(repo, "update-ref", "--stdin", "--no-deref", input=f"delete refs/heads/{name} {sha}\n")
+    ref = f"refs/heads/{name}"
+
+    def held_by_a_worktree() -> bool:
+        # On the branch, or detached at its tip: ``git worktree add`` registers a tree that way first.
+        return any(tree.branch == name or (tree.detached and tree.head == sha) for tree in _occupied_worktrees(repo))
+
+    if held_by_a_worktree():
+        return "a worktree has the branch or its tip checked out"
+    result = _git(repo, "update-ref", "--stdin", "--no-deref", input=f"delete {ref} {sha}\n")
     if result.returncode != 0:
         return (result.stderr or result.stdout or "").strip() or f"git update-ref exited {result.returncode}"
-    return None
+    try:
+        held = "a worktree checked the branch out during the delete" if held_by_a_worktree() else None
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        held = f"worktrees could not be read after the delete ({exc})"
+    if held is None:
+        return None
+    restored = _git(repo, "update-ref", "--stdin", "--no-deref", input=f"create {ref} {sha}\n")
+    if restored.returncode != 0:
+        detail = (restored.stderr or restored.stdout or "").strip() or f"git update-ref exited {restored.returncode}"
+        return f"{held}; the ref could not be put back: {detail}"
+    return f"{held}; the ref was put back"
 
 
 def _retain_archive(verdict: Decision, reason: str) -> Decision:
