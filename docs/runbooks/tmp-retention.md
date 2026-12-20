@@ -17,7 +17,7 @@ pytest scratch is deleted directly, without quarantine.
 
 `learn-ukrainian-tmp-sweep.timer` runs every hour at 30 minutes past, UTC,
 with up to 10 minutes of random delay. Missed runs catch up. It starts
-`learn-ukrainian-tmp-sweep.service`, which runs five passes in order:
+`learn-ukrainian-tmp-sweep.service`, which runs six passes in order:
 
 1. `lu_machinery.hygiene.batch_state_retention`: the read-only staleness report.
 2. `lu_machinery.hygiene.tmp_sweep --unattributed-scratch --apply --summary`: the
@@ -28,11 +28,18 @@ with up to 10 minutes of random delay. Missed runs catch up. It starts
 3. `lu_machinery.hygiene.tmp_sweep --temp-root /var/tmp --settled-task-only --apply --summary`:
    quarantines and purges only settled-task scratch in `/var/tmp` and skips
    the pytest pass (see Dispatched task scratch below).
-4. `lu_machinery.maintenance.task_log_retention --apply --summary`: expires
+4. `lu_machinery.hygiene.tmp_sweep --temp-root /var/tmp --unattributed-scratch --scratch-age-hours 168 --scratch-quiet-hours 168 --apply --summary`:
+   the persistent temp root's entries that no task owns (#3080). One that is
+   seven days old, with nothing inside written for seven days, is quarantined
+   under the same checks as pass 2 and listed by `tmp_sweep quarantine`; it
+   is purged after the seven-day quarantine window unless something claims
+   or changes it first. Entries with `.git` metadata, hard links, sockets or
+   FIFOs, a live holder or a task reference stay.
+5. `lu_machinery.maintenance.task_log_retention --apply --summary`: expires
    settled task families (records, sidecars and their stdout and stderr logs)
    past their age floors, unless something still needs them (see Dispatch
    stdout and stderr log expiry below).
-5. `lu_machinery.hygiene.tmp_sweep --batch-state --apply --summary`: explicit
+6. `lu_machinery.hygiene.tmp_sweep --batch-state --apply --summary`: explicit
    batch_state scratch expiry (see below).
 
 Every pass except the last is prefixed `-`, so a pass that exits with a
@@ -663,7 +670,7 @@ LU_TMP_SWEEP_HOLDER_PROBE="sudo -n /usr/local/libexec/lu-tmp-holders" \
 # Dry run of the persistent-temp settled-task pass:
 LU_TMP_SWEEP_HOLDER_PROBE="sudo -n /usr/local/libexec/lu-tmp-holders" \
   .venv/bin/python -m lu_machinery.hygiene.tmp_sweep --temp-root /var/tmp --settled-task-only --summary
-# Dry run of the persistent temp root's ownerless folders older than seven days (no unit runs this pass yet, #3080):
+# Dry run of the persistent temp root's ownerless entries older than seven days:
 LU_TMP_SWEEP_HOLDER_PROBE="sudo -n /usr/local/libexec/lu-tmp-holders" \
   .venv/bin/python -m lu_machinery.hygiene.tmp_sweep --temp-root /var/tmp --unattributed-scratch \
   --scratch-age-hours 168 --scratch-quiet-hours 168 --summary
