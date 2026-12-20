@@ -423,10 +423,10 @@ def _legacy_claim(client, stream=STREAM, name="legacy", ttl=900):
                         session_id=f"{name}-session", lease_id=f"{name}-lease")
 
 
-def _reserve(task_id, stream=STREAM, *, launch=None, nonce=None, ttl=3600, force_reason=None):
+def _reserve(task_id, stream=STREAM, *, launch=None, nonce=None, ttl=3600, force_reason=None, agent="claude"):
     """Reserve ``stream`` for turn ``task_id`` as dispatch does, then hand the record on as to a supervisor."""
     decision = host_admission.evaluate("workspace-write", sweep=False, orchestrator=True)
-    with host_admission.reserve(task_id, "workspace-write", decision, agent="claude", disk_guard=lambda: False,
+    with host_admission.reserve(task_id, "workspace-write", decision, agent=agent, disk_guard=lambda: False,
                                 force_reason=force_reason, orchestrator={"stream": stream},
                                 run_nonce=nonce or uuid.uuid4().hex, turn_ttl_s=ttl, launch=launch) as hold:
         store.replace({**hold, "prompt_file": "/prompts/turn.md"}, store.record_path(task_id))
@@ -493,6 +493,90 @@ def test_dispatch_processes_and_a_legacy_launcher_contending_for_one_stream_get_
     with pytest.raises(host_admission.Refused, match=f"orchestrator_stream_leased: {STREAM} has an active lease"):
         _reserve("turn-next", force_reason="operator says go")
     assert store.read("turn-next", missing_ok=True) is None  # refused before any hold
+
+
+# The provider routes that may coordinate the KubeDojo stream, each with the launcher slot it maps to (#3110).
+KUBE_DOJO_STREAM = f"epic:{_STREAMS['kube-dojo'][0]}"
+_KUBE_DOJO_COORDINATORS = (
+    ("claude", "claude-opus-5-5", "claude-kube-dojo"),
+    ("codex", "gpt-6.2-sol", "codex-kube-dojo"),
+    ("agy", "gemini-4-neon-high", "gemini-kube-dojo"),
+)
+
+
+@pytest.mark.parametrize(("agent", "model", "slot"), _KUBE_DOJO_COORDINATORS)
+def test_kube_dojo_dry_run_admits_each_routed_coordinator_provider_on_a_free_stream_only(
+    sandbox, monitor, cto_seat, dispatch_slice_probe, monkeypatch, capsys, agent, model, slot,
+):
+    """Defect class (#3110): a provider the routing policy lets coordinate the KubeDojo stream has no registered
+    slot there, so the CTO's turn on it is refused with orchestrator_slot_unregistered; or its dry run reports the
+    stream free while the standing driver or another provider's coordinator turn holds it."""
+    from lu_machinery.dispatcher import admission, cli
+    from tests.dispatcher.conftest import in_process_repo
+
+    in_process_repo(sandbox, monkeypatch)
+    dispatch_slice_probe["ready"] = True
+    monkeypatch.setattr(admission, "spawn_supervisor", lambda *_a, **_k: pytest.fail("a dry or refused run spawned"))
+    args = ["dispatch", "--agent", agent, "--model", model, "--mode", "orchestrator", "--stream", KUBE_DOJO_STREAM,
+            "--prompt", "drive", "--hard-timeout", "600", "--initiator", "claude-cto", "--task-id", f"turn-kd-{agent}"]
+    leased = f"orchestrator_stream_leased: {KUBE_DOJO_STREAM} has an active lease"
+    standing, _ = _legacy_claim(monitor.client, KUBE_DOJO_STREAM)
+    assert cli.main([*args, "--dry-run"]) == 3
+    assert leased in capsys.readouterr().err
+    monitor.client.release(standing)
+    assert cli.main([*args, "--dry-run"]) == 0, capsys.readouterr().err
+    assert json.loads(capsys.readouterr().out)["orchestrator"] == {"stream": KUBE_DOJO_STREAM}
+    other = next(name for name, _model, _slot in _KUBE_DOJO_COORDINATORS if name != agent)
+    _reserve(f"turn-kd-live-{other}", KUBE_DOJO_STREAM, agent=other, launch={"started": True})
+    for flags in (["--dry-run"], []):
+        assert cli.main([*args, *flags]) == 3
+        assert leased in capsys.readouterr().err
+    assert store.read(f"turn-kd-{agent}", missing_ok=True) is None
+
+
+@pytest.mark.parametrize(("holder", "model", "slot"), _KUBE_DOJO_COORDINATORS)
+def test_kube_dojo_has_one_live_coordinator_whichever_provider_holds_the_stream(task_store, monitor, holder, model,
+                                                                                slot):
+    """Defect class (#3110): a provider's slot on the KubeDojo stream carries its own lease, so a second coordinator
+    (another provider's turn, the same provider's, or a standing launcher driver) starts beside a live one."""
+    from lu_machinery.dispatcher import environment
+
+    identity = environment.orchestrator_identity(KUBE_DOJO_STREAM, agent=holder, model=model)
+    assert (identity.slot, identity.session_epic) == (slot, "kube-dojo")
+    leased = f"orchestrator_stream_leased: {KUBE_DOJO_STREAM} has an active lease"
+    # The stream's standing launcher driver holds it: no provider's turn starts beside that driver.
+    standing, _ = _legacy_claim(monitor.client, KUBE_DOJO_STREAM)
+    assert host_admission.turn_lease_probe(KUBE_DOJO_STREAM).startswith(leased)
+    with pytest.raises(host_admission.Refused, match=leased):
+        _reserve(f"turn-kd-live-{holder}", KUBE_DOJO_STREAM, agent=holder, launch={"started": True})
+    assert store.read(f"turn-kd-live-{holder}", missing_ok=True) is None
+    monitor.client.release(standing)
+    assert host_admission.turn_lease_probe(KUBE_DOJO_STREAM) is None  # free: a dry run would admit the turn
+    # This provider's turn holds it: every provider's second turn and the standing driver are refused.
+    held = _reserve(f"turn-kd-live-{holder}", KUBE_DOJO_STREAM, agent=holder, launch={"started": True})
+    for second, _model, _slot in _KUBE_DOJO_COORDINATORS:
+        with pytest.raises(host_admission.Refused, match=leased) as refusal:
+            _reserve(f"turn-kd-second-{second}", KUBE_DOJO_STREAM, agent=second)
+        assert refusal.value.code == 3
+        assert store.read(f"turn-kd-second-{second}", missing_ok=True) is None
+    assert host_admission.turn_lease_probe(KUBE_DOJO_STREAM).startswith(leased)
+    with pytest.raises(remote.RemoteClaimConflictError, match="turn_lease_uncleared"):
+        _legacy_claim(monitor.client, KUBE_DOJO_STREAM)
+    lease = monitor.client.stream(KUBE_DOJO_STREAM)["lease"]
+    assert (lease["state"], lease["holder"]["agent"], lease["holder"]["task_id"]) == ("active", holder, held["task_id"])
+    # The lease is the stream's own: another stream still admits a turn.
+    assert _reserve("turn-other-stream", OTHER_STREAM)["turn_lease"]["lease"]["stream_id"] == OTHER_STREAM
+
+
+@pytest.mark.parametrize(("agent", "model"), [("grok", "grok-4.7"), ("cursor", "auto"), ("muse", "muse-wonder-full-1.0"),
+                                              ("opencode", "deepseek-v4.1-flash")])
+def test_kube_dojo_refuses_a_coordinator_provider_without_a_registered_slot(agent, model):
+    """Defect class (#3110): registering the routed providers' KubeDojo slots also admits a provider that has no
+    driver role on the stream."""
+    from lu_machinery.dispatcher import environment
+
+    with pytest.raises(ValueError, match=f"orchestrator_slot_unregistered: '{agent}-kube-dojo'"):
+        environment.orchestrator_identity(KUBE_DOJO_STREAM, agent=agent, model=model)
 
 
 def _answer(nonce, ttl=3600, **changes):
