@@ -119,6 +119,9 @@ REFUSED_IN_PRIMARY = [
     ("if ! $UNSET AGENTS.md; then :; fi", "$UNSET"),
     ("case x in x) $UNSET AGENTS.md;; esac", "$UNSET"),
     ("for case in a; do $UNSET AGENTS.md; done", "$UNSET"),
+    ("case x in esac; $UNSET AGENTS.md", "$UNSET"),
+    ("case x in\nesac\n$UNSET AGENTS.md", "$UNSET"),
+    ("case x in a) :;; esac; $UNSET AGENTS.md", "$UNSET"),
     ("[[ -n x ]] && $UNSET AGENTS.md", "$UNSET"),
     ("[[ a && $($UNSET AGENTS.md) ]]", "$UNSET"),
     ("echo $(( 1 + $($UNSET AGENTS.md) ))", "$UNSET"),
@@ -141,6 +144,9 @@ REFUSED_IN_PRIMARY = [
     ("$UNSET -- -x", "$UNSET"),
     ("$UNSET -draft", "$UNSET"),
     ("$UNSET -abdocs/new.md", "$UNSET"),
+    # A program may create the directories of the path it writes.
+    ("$UNSET -onewdir/out.txt", "$UNSET"),
+    ("$UNSET -ab/tmp/out.txt", "$UNSET"),
 ]
 
 
@@ -193,6 +199,8 @@ def test_unresolved_program_reaching_the_primary_from_a_worktree_is_refused(prim
         'case "$MODE" in "$FAST") "$PYVAR" -m tool docs;; esac',
         'case "$MODE" in\n  "$FAST" | slow)\n    "$PYVAR" -m tool docs;;\nesac',
         'case $m in (a|"$B") "$PYVAR" -m tool docs;; esac',
+        'case $m in (done|"$B") "$PYVAR" -m tool docs;; esac',
+        'case $m in fi | "$B" | esac) "$PYVAR" -m tool docs;; esac',
         'case $m in a) :;& "$B"|c) :;;& "$C") "$PYVAR" -m tool docs;; esac',
         "find docs -name '*.py' -exec \"$PYVAR\" {} +",
         'ls docs | xargs "$PYVAR" -m tool',
@@ -261,11 +269,13 @@ def test_safe_command_is_not_refused_as_an_unresolved_program(primary: Path, com
         '"$(git rev-parse --show-toplevel)/bin/tool" docs/guide.md',
         "$TOOL -c 'echo x > out.txt'",
         "ls | xargs $TOOL",
+        '"$TOOL" -ab"{parent}/dir?1/archive AGENTS.md"',
+        "$TOOL -c 'printf x {parent}/main\\ archive/report.txt'",
     ],
 )
 def test_unresolved_program_working_inside_its_worktree_is_allowed(primary: Path, command: str):
     """Defect class: a worker's unknown program is refused although its operands stay in the worktree."""
-    code, output = _decide(primary, command, primary / DISPATCH)
+    code, output = _decide(primary, command.replace("{parent}", str(primary.parent)), primary / DISPATCH)
     assert code == 0, output
 
 
@@ -372,7 +382,8 @@ def test_script_operand_that_cannot_reach_the_primary_is_allowed(primary: Path, 
         ('D="{parent}/archive"; "$EDITOR" "$D $UNSET"', False),
         # Quoted braces and patterns in option values, after bundled short flags.
         ('"$EDITOR" -o"{parent}/dir{a,b}/archive AGENTS.md"', True),
-        ('"$EDITOR" -ab"{parent}/dir?1/archive AGENTS.md"', True),
+        # ``-a b/...`` is one reading of the bundle, and it lands in the primary.
+        ('"$EDITOR" -ab"{parent}/dir?1/archive AGENTS.md"', False),
         ('"$EDITOR" -o="{parent}/dir?1/archive AGENTS.md"', True),
         ('"$EDITOR" -ab"{primary}/AGENTS.md"', False),
         ('"$EDITOR" -o{parent}/mai?/archive', False),

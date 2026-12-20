@@ -112,11 +112,11 @@ name a primary-checkout path, the rule ``xargs`` writers follow: an operand, an 
 a path inside a quoted script that lands in the primary, a relative operand after an unknown
 ``cd``, or a path built on an unknown value (``$T "$ROOT/f"``). An operand that is only an
 unknown value (``$T "$f"``) names no path and is placed by the working directory. Every word
-after ``--`` is an operand, and a short option's value may follow a bundle of flags
-(``-ab/tmp/x``). A quoted script operand is read twice: as written, as a program that is no
+after ``--`` is an operand, and a short option's value may follow a bundle of flags: both
+readings of ``-ab/tmp/x`` (``-a b/tmp/x`` and ``-a -b /tmp/x``) count. A quoted script operand is read twice: as written, as a program that is no
 shell would, and as a shell would, with its own quoting, escapes and patterns; a script pattern
 that matches no existing path stays as written, as Bash leaves it. Words in a ``case`` pattern
-list, up to the arm's ``)``, are patterns, not programs.
+list, up to the arm's ``)``, are patterns, not programs, and none but ``esac`` is reserved there.
 
 A double-quoted ``$NAME`` or ``${NAME}`` is one word: its value is neither split nor matched
 as a pattern, so a known value with spaces or brackets stays known there.
@@ -1216,15 +1216,30 @@ class _Expander:
         elif self.frames[-1:] == ["case:body"] and (op == ";;" or (op == "&" and last_op == ";" and not before)):
             self.frames[-1] = "case"  # ``;;``, ``;&`` and ``;;&`` end an arm; patterns follow
 
-    def _strip_reserved(self, tokens: list[str]) -> tuple[list[str], str]:
-        """Drop leading reserved words (tracking scope); return rest + ``for``/``select``/``case``."""
+    def _strip_reserved(self, tokens: list[str], prev_op: str = "") -> tuple[list[str], str]:
+        """Drop leading reserved words (tracking scope); return rest + ``for``/``select``/``case``.
+
+        In a ``case`` pattern list only ``esac`` is reserved, and only where a pattern list may
+        start (not after ``(`` or ``|``).
+        """
         header = ""
         self.timed = False
         i = 0
         while i < len(tokens):
             tok = tokens[i]
+            if self.frames[-1:] == ["case"]:
+                if tok == "esac" and prev_op not in {"(", "|"}:
+                    self.frames.pop()
+                    i += 1
+                    continue
+                break
             if tok in _COMPOUND_OPENERS:
                 self.frames.append("case" if tok == "case" else "compound")
+                if tok == "case" and tokens[i + 2 : i + 4] == ["in", "esac"]:
+                    self.frames.pop()  # ``case x in esac``: no arms
+                    header = tok
+                    i += 4
+                    continue
                 if tok in ("for", "select", "case"):
                     header = tok
                     i += 1
@@ -1258,7 +1273,7 @@ class _Expander:
     # -- segments ------------------------------------------------------------
 
     def _segment(self, tokens: list[str], prev_op: str, next_op: str) -> list[ShellWord]:
-        body, header = self._strip_reserved(tokens)
+        body, header = self._strip_reserved(tokens, prev_op)
         self.uv_dir_bound = self._bound("UV_WORKING_DIR")
         # ``UV_ENV_FILE`` names a dotenv file a nested uv reads ``UV_WORKING_DIR`` from.
         self.uv_env_file_bound = self._bound("UV_ENV_FILE")
@@ -2691,28 +2706,20 @@ class _UnresolvedProgramOperand(ShellWord):
 def _option_values(text: str, cwd: str | None) -> list[str]:
     """Values an option word may carry that name paths.
 
-    ``--name=value`` and ``-o=value`` carry ``value``. A short option may carry the rest of the
-    word, after any bundle of flags (``-ab/tmp/x`` is ``-a -b /tmp/x`` or ``-a b/tmp/x``). A value
-    counts when it looks like a path or exists. An attached value with a ``/`` counts when it is
-    absolute or its first directory exists (or the working directory is unknown), since a program
-    writes ``b/x`` only into an existing ``b``.
+    ``--name=value`` and ``-o=value`` carry ``value``; ``-ovalue`` carries ``value``. A value counts
+    when it looks like a path or exists, so ``-la`` and ``--format=json`` name nothing. A bundle of
+    flags is ambiguous (``-ab/tmp/x`` is ``-a b/tmp/x`` or ``-a -b /tmp/x``), so both readings count:
+    a program may create ``b/`` as it writes.
     """
-
-    def exists(name: str) -> bool:
-        return bool(cwd) and os.path.lexists(os.path.join(cwd, name))
-
     option, eq, value = text.partition("=")
-    values = [value] if eq and (re.search(r"[./]", value) or exists(value)) else []
-    if option.startswith("--") or len(text) < 3:
-        return values
-    for k in range(2, len(text)):
-        if k > 2 and not text[k - 1].isalnum():
-            break
-        rest = text[k:]
-        first, slash, _ = rest.partition("/")
-        directory = first in {"", ".", ".."} or cwd is None or exists(first)
-        if (directory if slash else k == 2 and ("." in rest or exists(rest))):
-            values.append(rest)
+    if not eq and not option.startswith("--"):
+        value = text[2:]
+        # Each later flag may take the rest of the word as its value.
+        values = [text[k:] for k in range(3, len(text)) if text[k:].startswith(("/", "../")) and text[2:k].isalnum()]
+    else:
+        values = []
+    if value and (re.search(r"[./]", value) or (cwd and os.path.lexists(os.path.join(cwd, value)))):
+        values.insert(0, value)
     return values
 
 
@@ -2743,11 +2750,16 @@ def _inner_path(program: ShellWord, path: str, operand: str, cwd: str | None, *,
 
 
 _INNER_SPLIT_RE = re.compile(r"[\s'\"`=:,;<>|&]+")
+_SHELL_WORD_SPLIT_RE = re.compile(r"[=:,]+")
 
 
-def _inner_paths(text: str) -> list[str]:
-    """Paths inside a longer operand: ``of=/path``, ``-c 'echo x > /path'``, ``x=(/path)``."""
-    pieces = [piece.lstrip("(").rstrip(")") for piece in _INNER_SPLIT_RE.split(text)]
+def _inner_paths(text: str, *, split: re.Pattern[str] = _INNER_SPLIT_RE) -> list[str]:
+    """Paths inside a longer operand: ``of=/path``, ``-c 'echo x > /path'``, ``x=(/path)``.
+
+    A word a shell has already read keeps its spaces: ``split`` then parts only an assignment
+    or a list (`_SHELL_WORD_SPLIT_RE`).
+    """
+    pieces = [piece.lstrip("(").rstrip(")") for piece in [text, *split.split(text)]]
     return list(dict.fromkeys(piece for piece in pieces if piece.startswith(("/", "../")) or piece == ".."))
 
 
@@ -2798,7 +2810,10 @@ def _unresolved_program_targets(program: ShellWord, operands: list[str], cwd: st
             if word.unresolved_at is not None and "/" in known:
                 targets.append(_UnresolvedProgramOperand.of(program, str(word), operand, word.unresolved_at))
             elif word.unresolved_at is None:
-                targets.extend(_inner_path(program, path, operand, cwd, quoted=word.literal_pattern) for path in _inner_paths(word))
+                targets.extend(
+                    _inner_path(program, path, operand, cwd, quoted=word.literal_pattern)
+                    for path in _inner_paths(word, split=_SHELL_WORD_SPLIT_RE)
+                )
     return targets
 
 
