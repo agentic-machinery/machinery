@@ -100,8 +100,23 @@ A path containing any unknown expansion is BLOCKED as
 ``unresolved_shell_variable``: the unknown value may be absolute, empty or hold
 ``..``, so no literal prefix proves it stays out of the primary. ``git -C``
 directories and git pathspecs follow the same rule. Inherited variables that the
-command never assigns (other than ``HOME``, ``TMPDIR`` and ``LU_TASK_SCRATCH``) are
-unknown too.
+command never assigns (other than ``HOME``, ``TMPDIR``, ``LU_TASK_SCRATCH`` and the
+interpreter variables below) are unknown too.
+
+Unresolved programs (issue #2506)
+---------------------------------
+A command whose executable word the guard cannot resolve (an unknown variable, ``$(...)``, a
+pattern, an empty expansion) may run any writer. It is refused when one of its operands may
+name a primary-checkout path, the rule ``xargs`` writers follow: an operand, an option value or
+a path inside a quoted script that lands in the primary, a relative operand after an unknown
+``cd``, or a path built on an unknown value (``$T "$ROOT/f"``). An operand that is only an
+unknown value (``$T "$f"``) names no path and is placed by the working directory.
+
+``$LU_PYTHON`` and ``$LEARN_UKRAINIAN_PYTHON`` (`_INTERPRETER_VARIABLES`), the interpreters the
+launchers export, resolve from the hook's environment like ``$TMPDIR``: they are judged as the
+interpreter they name, and are unknown once the command may have rebound them, when unset or
+relative, and inside a nested shell string. A variable that holds a command line
+(``CMD="git status"; $CMD``) is read both as one program name and split into words.
 
 ANSI-C quoting is refused, not decoded (#10633). This guard does not model how
 Bash expands ``$'...'`` escapes, so a Bash command holding an unquoted marker
@@ -168,6 +183,7 @@ for one shell invocation. Prefer fixing the cwd / using a worktree instead.
 
 from __future__ import annotations
 
+import copy
 import fnmatch
 import json
 import os
@@ -768,6 +784,31 @@ def _normalize_quoted_command_substitutions(command: str, depth: int = 0) -> str
     return "".join(out)
 
 
+class _ArithmeticParen(str):
+    """The inner ``(`` of ``((...))`` or ``$((...))``: its words are an expression, not a command."""
+
+
+def _mark_arithmetic(runs: list[list[str]]) -> list[str]:
+    """Flatten operator runs, marking arithmetic as Bash recognizes it.
+
+    ``((`` is arithmetic only when its two parentheses also close together as ``))``. Otherwise
+    (``((cmd); x)``, ``( (cmd) )``) it opens nested subshells, whose words are commands.
+    """
+    tokens: list[str] = []
+    opened: list[tuple[int, int]] = []  # token index and run of each open parenthesis
+    closed: tuple[int, int, int] | None = None  # the pair the previous token closed, and its run
+    for run, parts in enumerate(runs):
+        for part in parts:
+            pair = (*opened.pop(), run) if part == ")" and opened else None
+            if pair is not None and closed == (pair[0] + 1, pair[1], run):
+                tokens[closed[0]] = _ArithmeticParen("(")
+            closed = pair
+            if part == "(":
+                opened.append((len(tokens), run))
+            tokens.append(part)
+    return tokens
+
+
 def _tokenize(command: str) -> list[str]:
     """Quote-aware tokens with redirection/control operators kept separate.
 
@@ -798,7 +839,7 @@ def _tokenize(command: str) -> list[str]:
         # earlier `sed` invocation's `-i` flag and produce bogus write targets.
         lexer.whitespace = " \t"
         lexer.commenters = ""
-        return [part for token in lexer for part in split_operator_run(token)]
+        return _mark_arithmetic([split_operator_run(token) for token in lexer])
     except RecursionError:
         # A nested executable form cannot be proven harmless after this limit.
         return ["tee", "$__UNDECIDABLE_SHELL_PARSE__"]
@@ -811,11 +852,13 @@ def _tokenize(command: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 # Variables the guard reads from its own environment while the command never binds them:
-# ``HOME`` as the shell would, and the session's temp roots (#2111) only as absolute paths.
+# ``HOME`` as the shell would, and the session's temp roots (#2111) and the interpreters the
+# launchers export for workers (#2506) only as absolute paths.
 # Only the hook's own shell inherits them; a nested script (``sh -c``, ``eval``, ``find -exec``,
 # ``xargs``) may run under rebound values, so there they are unknown. The containment check
 # still decides every expanded path.
-_INHERITED_VARIABLES = ("HOME", "TMPDIR", "LU_TASK_SCRATCH")
+_INTERPRETER_VARIABLES = ("LU_PYTHON", "LEARN_UKRAINIAN_PYTHON")
+_INHERITED_VARIABLES = ("HOME", "TMPDIR", "LU_TASK_SCRATCH", *_INTERPRETER_VARIABLES)
 _VAR_REF_RE = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
 # ``NAME=``, ``NAME+=`` and ``NAME[i]=`` (group 2 subscript, group 3 ``+``).
 _ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(\+?)=", re.DOTALL)
@@ -911,6 +954,21 @@ class ShellSegment(list):
         # Set when the segment's command is undecidable before any wrapper is read (`_timed_refusal`).
         self.refusal = refusal
         self.command_uv_env: str | None = None
+        # The first word names a program; False for a ``case`` word, ``[[``, arithmetic or array.
+        self.names_program = True
+        # The unresolved program whose operands these words continue after a substitution.
+        self.continued_program: ShellWord | None = None
+        # Index of a program word whose known value has whitespace: unquoted, it splits.
+        self.split_at: int | None = None
+
+    def readings(self) -> list[ShellSegment]:
+        """The segment, and its words after Bash splits an unquoted program word."""
+        if self.split_at is None:
+            return [self]
+        split = copy.copy(self)
+        program = self[self.split_at]
+        split[self.split_at : self.split_at + 1] = [ShellWord(part, None, program.raw) for part in program.split()]
+        return [self, split]
 
 
 Bindings = dict[str, Optional[str]]  # noqa: UP045 - Python 3.9 parser
@@ -997,6 +1055,12 @@ class _Expander:
         self.uv_env_file_bound = False  # ... or a bound UV_ENV_FILE
         self.timed = False  # the segment being built started with a ``time`` the expander removed
         self.refusal: Optional[str] = None  # noqa: UP045 - why that segment is undecidable
+        # What the words directly inside each parenthesis (0: none) are: "command", "test" or "data".
+        self.contexts: dict[int, str] = {0: "command"}
+        self.names_program = True  # the segment being built starts with a program name
+        self.split_at: Optional[int] = None  # noqa: UP045 - see ShellSegment
+        self.continued_program: Optional[ShellWord] = None  # noqa: UP045 - see ShellSegment
+        self.suspended: dict[int, ShellWord] = {}  # unresolved program around an open substitution
         if first is not None:
             self.first_opaque = first.opaque_seen
             self.assigned = set(first.values) | first.tainted
@@ -1033,9 +1097,10 @@ class _Expander:
             or bool(replayable and (name in (self.assigned or ()) or self.first_opaque))
         )
 
-    def _opaque(self) -> None:
+    def _opaque(self, *, integers_only: bool = False) -> None:
         self.opaque_seen = True
-        for name in {*self.bindings, *_INHERITED_VARIABLES}:
+        kept = _INTERPRETER_VARIABLES if integers_only else ()  # an integer names no program
+        for name in {*self.bindings, *_INHERITED_VARIABLES}.difference(kept):
             self.bindings[name] = None
             self.tainted.add(name)
 
@@ -1077,18 +1142,36 @@ class _Expander:
 
     # -- scope tracking ------------------------------------------------------
 
-    def _operator(self, op: str) -> None:
+    def _paren(self) -> int:
+        """Serial of the innermost open parenthesis, 0 when there is none."""
+        return next((int(frame.split(":", 1)[1]) for frame in reversed(self.frames) if frame.startswith("paren:")), 0)
+
+    def _operator(self, op: str, before: str, program: Optional[ShellWord]) -> None:  # noqa: UP045
+        """Track scopes; ``before`` is the token this operator follows, ``program`` its command's."""
+        self.continued_program = None
         if op == "(":
+            substitution = before.endswith("$") or before in {"<", ">"}
+            array = (match := _ASSIGN_RE.match(before)) is not None and match.end() == len(before)
+            if substitution:
+                context = "command"
+            elif array or isinstance(op, _ArithmeticParen) or self.contexts[self._paren()] != "command":
+                context = "data"
+            else:
+                context = "command"
             self.paren_serial += 1
             self.frames.append(f"paren:{self.paren_serial}")
+            self.contexts[self.paren_serial] = context
+            if substitution and program is not None:
+                self.suspended[self.paren_serial] = program
         elif op == ")":
             if self.frames and self.frames[-1].startswith("paren:"):
+                self.continued_program = self.suspended.get(self._paren())
                 self.frames.pop()
             elif not self.frames or self.frames[-1] != "case":  # ``pattern)`` is fine
                 self.poisoned = True
 
     def _strip_reserved(self, tokens: list[str]) -> tuple[list[str], str]:
-        """Drop leading reserved words (tracking scope); return rest + loop header."""
+        """Drop leading reserved words (tracking scope); return rest + ``for``/``select``/``case``."""
         header = ""
         self.timed = False
         i = 0
@@ -1096,7 +1179,7 @@ class _Expander:
             tok = tokens[i]
             if tok in _COMPOUND_OPENERS:
                 self.frames.append("case" if tok == "case" else "compound")
-                if tok in ("for", "select"):
+                if tok in ("for", "select", "case"):
                     header = tok
             elif tok in _COMPOUND_CLOSERS:
                 if self.frames and self.frames[-1] in ("compound", "case"):
@@ -1132,8 +1215,15 @@ class _Expander:
         # ``UV_ENV_FILE`` names a dotenv file a nested uv reads ``UV_WORKING_DIR`` from.
         self.uv_env_file_bound = self._bound("UV_ENV_FILE")
         self.refusal = None
+        self.split_at = None
         if not body:
             return []
+        context = self.contexts[self._paren()]
+        arm_pattern = self.frames[-1:] == ["case"] and next_op == ")"
+        self.names_program = context == "command" and not header and not arm_pattern
+        if context != "data":  # ``[[ a && b ]]`` spans segments; no ``;`` or ``&`` can be inside
+            open_test = (context == "test" or body[0] == "[[") and "]]" not in body and next_op not in {";", "&"}
+            self.contexts[self._paren()] = "test" if open_test else "command"
         unconditional = (
             not self.frames and not self.poisoned and prev_op in _STATEMENT_START and next_op in _STATEMENT_END
         )
@@ -1156,7 +1246,13 @@ class _Expander:
         words = [self._expand(tok, eval_arg=cmd == "eval" and i > cmd_index) for i, tok in enumerate(body)]
         if self.timed:
             self.refusal = _timed_refusal(words)
-        if header:
+        program_at = _command_position(words)[0]
+        if self.names_program and program_at < len(words) and words[program_at].unresolved_at is not None:
+            value = self._expand(body[program_at], eval_arg=True)
+            if value.unresolved_at is None:  # known, but it holds whitespace
+                words[program_at] = value
+                self.split_at = program_at
+        if header in {"for", "select"}:
             self._forget_leading_names(body)
         for tok in body[:lead]:  # ``S=x cmd``: cmd's environment, never a binding
             self._forget(_ASSIGN_RE.match(tok).group(1))
@@ -1170,8 +1266,12 @@ class _Expander:
         args = body[idx + 1 :]
         if idx < len(body) and _DYNAMIC_NAME_RE.search(body[idx]):
             # ``E=export; command $E X=1``: the raw command word is an expansion or a
-            # pattern, so it may name ``export``, ``source`` or any builtin that binds.
-            self._opaque()
+            # pattern, so it may name ``export``, ``source`` or any builtin that binds. A known
+            # absolute path runs a program, which binds nothing here. Words that name no program can
+            # only bind through arithmetic, which yields integers.
+            word = self._expand(body[idx])
+            if _unclassifiable(word) or not os.path.isabs(word) or not self.names_program:
+                self._opaque(integers_only=not self.names_program)
             return
         if _command_position(body)[2]:
             return
@@ -1206,28 +1306,35 @@ class _Expander:
             if tok not in _CONTROL_OPS:
                 current.append(tok)
                 continue
+            before, program = "", None
             if current:
+                before = current[-1]
                 # Reserved words and compound frames can defer or repeat this command.
                 simple_command = not self.frames and not self.poisoned
                 words = self._segment(current, prev_op, tok)
+                program = self.continued_program
                 if words:
+                    if program is None and self.names_program:
+                        program = _unresolved_program(words)
                     scope = tuple(int(frame.split(":", 1)[1]) for frame in self.frames if frame.startswith("paren:"))
-                    segments.append(
-                        ShellSegment(
-                            words,
-                            scope,
-                            prev_op,
-                            tok,
-                            self.uv_dir_bound,
-                            self.uv_env_file_bound,
-                            self.refusal,
-                            simple_command=simple_command and not self.frames and len(words) == len(current),
-                        )
+                    segment = ShellSegment(
+                        words,
+                        scope,
+                        prev_op,
+                        tok,
+                        self.uv_dir_bound,
+                        self.uv_env_file_bound,
+                        self.refusal,
+                        simple_command=simple_command and not self.frames and len(words) == len(current),
                     )
+                    segment.names_program = self.names_program
+                    segment.continued_program = self.continued_program
+                    segment.split_at = self.split_at
+                    segments.append(segment)
                 current = []
             elif tok == "\n" and prev_op in _CONTINUING_OPS:
                 continue
-            self._operator(tok)
+            self._operator(tok, before, program)
             prev_op = tok
         return segments
 
@@ -1680,6 +1787,12 @@ def _command_walk(segment: list[str]) -> _CommandWalk:
             continue
         break
     return _CommandWalk(min(i, len(segment)), launch, child, events)
+
+
+def _unresolved_program(words: list[str]) -> ShellWord | None:
+    """The command word when the guard cannot tell which program it runs, else None."""
+    index = _command_position(words)[0]
+    return words[index] if index < len(words) and _unclassifiable(words[index]) else None
 
 
 class _UndecidableWrapper(Exception):
@@ -2509,6 +2622,47 @@ def _trap_coproc_script(segment: list[str]) -> str | None:
     return shlex.join(args)
 
 
+class _UnresolvedProgramOperand(ShellWord):
+    """A path an operand names, given to a program the guard cannot resolve (#2506)."""
+
+    program: str
+
+    @classmethod
+    def of(cls, program: ShellWord, text: str, operand: str = "", unresolved_at: int | None = None):
+        word = cls(text, unresolved_at, getattr(operand, "raw", operand) or text)
+        # A substitution's token ends at its ``$``; its body is another segment.
+        word.program = f"{program.raw}(...)" if program.raw.endswith("$") else program.raw
+        return word
+
+
+def _unresolved_program_targets(program: ShellWord, operands: list[str], cwd: str | None) -> list[str]:
+    """Every path the operands of an unresolved program name; containment decides each one.
+
+    A plain operand always counts, since the program may create it. An option value counts when
+    it looks like a path or exists, so ``-la`` and ``--format=json`` do not.
+    """
+    targets: list[str] = []
+    for operand in operands:
+        text = str(operand)
+        if getattr(operand, "unresolved_at", None) is not None and "/" in text:
+            targets.append(_UnresolvedProgramOperand.of(program, text, operand, operand.unresolved_at))
+            continue
+        paths: list[str] = []
+        if text.startswith("-"):
+            option, _, value = text.partition("=")
+            if not value and not option.startswith("--"):
+                value = text[2:]
+            if value and (re.search(r"[./]", value) or (cwd and os.path.lexists(os.path.join(cwd, value)))):
+                paths.append(value)
+        elif text and "://" not in text:
+            paths.append(text)
+        # Paths inside a longer operand: ``of=/path``, ``-c 'echo x > /path'``.
+        pieces = re.split(r"[\s'\"`=:,;()<>|&]+", text)
+        paths.extend(piece for piece in pieces if piece.startswith(("/", "../")) or piece == "..")
+        targets.extend(_UnresolvedProgramOperand.of(program, path, operand) for path in dict.fromkeys(paths))
+    return targets
+
+
 def _writer_targets(
     segment: list[str],
     *,
@@ -2541,6 +2695,9 @@ def _writer_targets(
         and getattr(segment, "next_op", None) != "("  # ``tar tf A @(x)``: an extended glob
         and "TAR_OPTIONS" not in os.environ
     )
+    # An unresolved program's operands are judged only against a primary, like xargs input.
+    judge_program = main_root is not None and getattr(segment, "names_program", True)
+    program = getattr(segment, "continued_program", None) if main_root is not None else None
     targets = _redirect_targets(segment)
     for target in targets:
         if isinstance(target, ShellWord):
@@ -2558,6 +2715,10 @@ def _writer_targets(
     if refused is not None:
         raise _UndecidableWrapper(refused)
     cmd, idx = _command_word(segment)
+    if program is not None:
+        targets.extend(_unresolved_program_targets(program, segment, cwd))
+    elif judge_program and (program := _unresolved_program(segment)) is not None:
+        targets.extend(_unresolved_program_targets(program, segment[idx + 1 :], cwd))
     if cmd == "tar" and idx == 0 and tar_environment_fixed and _tar_lists_only(segment[1:]):
         pass  # List mode reads the archive and writes nothing; -x/-c/-r/-u/-A stay below.
     elif cmd in _LONG_TAIL_WRITERS:
@@ -2678,7 +2839,7 @@ def _xargs_template(segment: list[str]) -> list[str]:
 
 def _xargs_writer(template: list[str]) -> bool:
     writer, _ = _command_word(template)
-    return writer in {
+    return _unresolved_program(template) is not None or writer in {
         "tee",
         "sed",
         "perl",
@@ -2863,8 +3024,9 @@ def _segments_with_cwd(command: str, cwd: str | None, uv_env: object = _UV_DIR_I
             shell_uv_env = _UV_DIR_UNKNOWN
         else:
             shell_uv_env = uv_env
-        command_cwd, segment.command_uv_env = _command_context(segment, effective_cwd, shell_uv_env)
-        yield segment, command_cwd, effective_cwd
+        for reading in segment.readings():
+            command_cwd, reading.command_uv_env = _command_context(reading, effective_cwd, shell_uv_env)
+            yield reading, command_cwd, effective_cwd
 
 
 def bash_write_targets(
@@ -2916,7 +3078,10 @@ def bash_write_targets(
                 )
             )
         ):
+            program = _unresolved_program(template)
             unknown = ShellWord("xargs stdin write target")
+            if program is not None:
+                unknown = _UnresolvedProgramOperand.of(program, str(unknown))
             unknown.decision_reason = "undecidable_xargs_stdin_target"
             segment_targets.append(unknown)
         if template:
@@ -4003,6 +4168,18 @@ def _main(payload: dict | None) -> int:
                 sys.stderr.write(
                     f"BLOCKED by guard-primary-checkout-write: awk redirects output to '{raw}' "
                     f"[{decision.reason}]. For a comparison, use `print (index($0, \"?\") > 0)`.\n"
+                )
+                return 2
+            if isinstance(raw, _UnresolvedProgramOperand):
+                sys.stderr.write(
+                    f"BLOCKED by guard-primary-checkout-write: cannot tell which program '{raw.program}' runs "
+                    f"[unresolved_executable_word], and its operand '{_label(raw)}' may name a path inside a "
+                    f"protected primary checkout [{decision.reason}] (issue #2506).\n\n"
+                    "Write the program name literally, assign it a literal value earlier in the same command "
+                    "(T=/usr/bin/rg; \"$T\" ...), or name paths in your dispatch worktree. "
+                    "\"$LU_PYTHON\" and \"$LEARN_UKRAINIAN_PYTHON\" are known while they hold an absolute "
+                    "path and the command does not rebind them.\n"
+                    "Hook source: agents_extensions/shared/hooks/guard-primary-checkout-write.py\n"
                 )
                 return 2
             if isinstance(decision, (_UnresolvedWrite, _UndecidableWrite)):
