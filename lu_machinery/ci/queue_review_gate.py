@@ -12,7 +12,9 @@ therefore proven, never guessed:
    candidate. Commits below the merge base have landed, each after its own candidate
    passed this gate. Each chain commit must be one squash commit (exactly one parent, the
    previous commit) whose subject ends in ``(#N)``; the event's base must be an ancestor.
-3. Every chain commit must be the ``headCommit`` of exactly one entry, whose pull request
+3. If the entire candidate has landed, or its last PR now has a different queue commit
+   and no entry uses the event SHA, this run is obsolete. Otherwise every chain commit
+   must be the ``headCommit`` of exactly one entry, whose pull request
    is open against the branch and has the number in the commit subject. The chain's last
    commit must belong to the PR the ref names.
 4. The candidate must be the PR's current head merged onto the queue parent: merging that
@@ -84,6 +86,10 @@ query($owner: String!, $name: String!, $branch: String!, $qualified: String!, $a
 """
 
 Post = Callable[[str, dict], object]
+
+
+class ObsoleteCandidate(Exception):
+    """This run no longer decides a landing. It confers no review on the replacement."""
 
 
 class GateError(Exception):
@@ -202,11 +208,13 @@ def squash_chain(event: Event, tip: str) -> list[Squash]:
     if len(bases) != 1:
         raise GateError("the candidate has no single merge base with the branch tip")
     boundary = bases[0]
-    shas = _git_out("rev-list", "--first-parent", "--reverse", f"{boundary}..{event.head}").split()
-    if not shas or shas[-1] != event.head:
-        raise GateError("the candidate is already on the branch or its chain does not end at it")
     if _git("merge-base", "--is-ancestor", event.base, event.head).returncode != 0:
         raise GateError("the event base is not an ancestor of the candidate")
+    if boundary == event.head:
+        raise ObsoleteCandidate(f"already landed on {event.branch}")
+    shas = _git_out("rev-list", "--first-parent", "--reverse", f"{boundary}..{event.head}").split()
+    if not shas or shas[-1] != event.head:
+        raise GateError("the candidate's chain does not end at it")
     chain: list[Squash] = []
     previous = boundary
     for sha in shas:
@@ -303,41 +311,62 @@ def _timestamp(value: object) -> datetime:
     return parsed
 
 
+def _entry_head(event: Event, entry: dict, number: int) -> tuple[int, str, datetime]:
+    """Validate the live entry before using it as a member or as evidence of replacement."""
+    pr, position = entry["pullRequest"], entry.get("position")
+    if type(position) is not int:
+        raise Retryable("queue entry position malformed")
+    if pr.get("state") != "OPEN" or pr.get("baseRefName") != event.branch:
+        raise Retryable(f"#{number} is not open against {event.branch}")
+    head = pr.get("headRefOid")
+    if not isinstance(head, str) or not _SHA.fullmatch(head):
+        raise Retryable(f"#{number} head unreadable")
+    return position, head, _timestamp(entry.get("enqueuedAt"))
+
+
 def resolve_members(event: Event, chain: list[Squash], entries: list[dict]) -> list[Member]:
     """Map every unlanded chain commit to exactly one queue entry and its PR's current head."""
+    numbers = [squash.pr for squash in chain]
+    if len(set(numbers)) != len(numbers):
+        raise GateError("a pull request appears twice in the candidate")
+    if chain[-1].sha != event.head or numbers[-1] != event.ref_pr:
+        raise GateError(f"the candidate's last commit does not belong to #{event.ref_pr}")
+
     by_commit: dict[str, dict] = {}
+    by_pr: dict[int, str | None] = {}
     for entry in entries:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or "headCommit" not in entry:
             raise Retryable("queue entry malformed")
-        commit = entry.get("headCommit")
+        pr = entry.get("pullRequest")
+        number = pr.get("number") if isinstance(pr, dict) else None
+        if type(number) is not int or number < 1 or number in by_pr:
+            raise Retryable("queue entry PR number malformed or duplicated")
+        commit = entry["headCommit"]
         if commit is None:
-            continue  # not built yet: behind every running candidate
+            by_pr[number] = None  # not built yet, no evidence of a replacement
+            continue
         oid = commit.get("oid") if isinstance(commit, dict) else None
         if not isinstance(oid, str) or not _SHA.fullmatch(oid) or oid in by_commit:
             raise Retryable("queue entry commit malformed or duplicated")
         by_commit[oid] = entry
+        by_pr[number] = oid
+
+    # GitHub rebuilds the last PR without an ejected predecessor. Check that PR
+    # before requiring the old prefix, but never infer replacement from absence.
+    replacement = by_pr.get(event.ref_pr)
+    if event.head not in by_commit and replacement and all(s.sha != replacement for s in chain):
+        _entry_head(event, by_commit[replacement], event.ref_pr)
+        raise ObsoleteCandidate(f"superseded by {replacement} for #{event.ref_pr}")
+
     members: list[Member] = []
     for squash in chain:
         if squash.sha not in by_commit:
             raise Retryable(f"queue commit {squash.sha[:12]} (#{squash.pr}) has no queue entry and has not landed")
         entry = by_commit[squash.sha]
-        pr, position = entry.get("pullRequest"), entry.get("position")
-        if not isinstance(pr, dict) or type(position) is not int:
-            raise Retryable("queue entry pull request malformed")
-        enqueued_at = _timestamp(entry.get("enqueuedAt"))
-        number, head = pr.get("number"), pr.get("headRefOid")
+        number = entry["pullRequest"]["number"]
         if number != squash.pr:
             raise GateError(f"queue commit {squash.sha[:12]} says #{squash.pr} but its entry is #{number}")
-        if pr.get("state") != "OPEN" or pr.get("baseRefName") != event.branch:
-            raise Retryable(f"#{number} is not open against {event.branch}")
-        if not isinstance(head, str) or not _SHA.fullmatch(head):
-            raise Retryable(f"#{number} head unreadable")
-        members.append(Member(squash, position, head, enqueued_at))
-    numbers = [member.squash.pr for member in members]
-    if len(set(numbers)) != len(numbers):
-        raise GateError("a pull request appears twice in the candidate")
-    if members[-1].squash.sha != event.head or numbers[-1] != event.ref_pr:
-        raise GateError(f"the candidate's last commit does not belong to #{event.ref_pr}")
+        members.append(Member(squash, *_entry_head(event, entry, number)))
     return members
 
 
@@ -451,6 +480,9 @@ def run(event: Event, post: Post, *, attempts: int, delay: float, sleep: Callabl
     for attempt in range(1, attempts + 1):
         try:
             findings = evaluate(event, post)
+        except ObsoleteCandidate as outcome:
+            print(f"queue review gate: candidate {event.head} {outcome}; no verdict needed")
+            return 0
         except Retryable as error:
             print(f"attempt {attempt}/{attempts}: {error}", file=sys.stderr)
             if attempt == attempts:
@@ -488,7 +520,8 @@ def main(argv: list[str] | None = None) -> int:
             "Inputs: GITHUB_EVENT_NAME=merge_group, GITHUB_EVENT_PATH, GITHUB_TOKEN; a checkout of the candidate\n"
             "with full first-parent history and an origin remote.\n"
             "Outputs: one line per member PR on stdout, ::error:: annotations; fetches missing commits, no other writes.\n"
-            "Exit codes: 0 every member approved or Trivial; 1 a member unapproved or the candidate unverifiable;\n"
+            "Exit codes: 0 every member approved or Trivial, or candidate obsolete;\n"
+            "1 a member unapproved or the candidate unverifiable;\n"
             "2 invalid arguments.\n"
             "Related: CI Gate in .github/workflows/ci-gate.yml (machinery) and .github/workflows/ci.yml (product);\n"
             "docs/runbooks/ci-gate.md; lu_machinery/review/record_cf_verdict.py."

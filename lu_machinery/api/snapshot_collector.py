@@ -1045,34 +1045,7 @@ class SnapshotCollector:
         """Render ``milestones:*`` strictly from stored caches without scheduling a GitHub refresh."""
         payload = milestones_router.stored_milestones(self.ctx, schedule_refresh=False)
         if spec.query == "view=monitor":
-            monitor = milestones_router.monitor_projects()
-            observed = monitor.repository_rows(payload["repositories"], "milestones")
-            observed_by_key = {row["monitor_key"]: row for row in observed if "monitor_key" in row}
-            named = [
-                observed_by_key.get(
-                    project.key,
-                    {
-                        "key": project.key,
-                        "monitor_key": project.key,
-                        "name": project.name,
-                        "private": False,
-                        "status": "unknown",
-                        "reason": "milestone_source_unavailable",
-                        "milestones": [],
-                    },
-                )
-                for project in monitor.named.values()
-            ]
-            history = payload["history"]
-            payload = {
-                **payload,
-                "monitor": monitor.catalog(),
-                "repositories": named + [row for row in observed if "monitor_key" not in row],
-                "history": {
-                    **history,
-                    "repositories": monitor.repository_rows(history["repositories"], "milestones"),
-                },
-            }
+            payload = milestones_router.monitor_view(self.ctx, payload)
         if payload["status"] == "pending":
             headers = {
                 **milestones_router.snapshot_headers(

@@ -728,7 +728,9 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "dates, issue details, URLs, and recent merges are withheld.",
         "medium if a stale, partial, or uncovered collection is mistaken for complete live progress",
         "Keep as the projects and milestones progress and history reading. The opt-in view=monitor adds the ordered "
-        "public project catalog even when pending, applies presentation visibility, and reports typed configuration errors.",
+        "public project catalog even when pending, applies presentation visibility, and reports typed configuration errors. "
+        "It also adds project_status (project-status.v1): goal, done, in progress, blocked and pace for KubeDojo from stored "
+        "collections only, each reading with its state, reason, source, observation time and expiry.",
         response_schema_version="milestones.v1",
     ),
     RouteContract(
@@ -1086,6 +1088,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "and issue age), then one card per visible fleet project with open goals, native done/total progress bars, "
         "overdue and blocked work first, stale-data warnings, a 14-day completed UTC activity strip (issues closed and "
         "PRs merged in CSS bars with accessible daily counts), up to three recent public merges, and planning details below; "
+        "the KubeDojo card starts with its current goal, done, in progress, blocked and pace; "
         "private repositories show counts only.",
         "GET /api/milestones and GET /api/fleet/model-stats/planning with view=monitor. A selected project requests "
         "GET /api/journal or GET /api/git/pull-requests with view=monitor when configured for those sources.",
