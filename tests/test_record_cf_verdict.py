@@ -5772,6 +5772,15 @@ def _verify_words_result(words, found):
     }
 
 
+def _check_text_json(problems=(), suspicions=(), *, ensure_ascii=False):
+    """A check_text result as Sources returns it: the capped lists and the uncapped summary counts."""
+    return json.dumps({
+        "summary": {"problems_per_check": {"vesum": len(problems)}, "suspicions_count": len(suspicions),
+                    "truncated": False},
+        "problems": list(problems), "suspicions": list(suspicions),
+    }, ensure_ascii=ensure_ascii)
+
+
 def _rev5e_trace(*, found=REV5E_WORDS, shadow=None, check_text=((REV5E_INTERFACE_TEXT, [], []),),
                  ensure_ascii=False, json_ascii=False):
     """The rev5e capture's kinds of calls: verify_words, then per word CEFR and check_russian_shadow, then check_text."""
@@ -5787,11 +5796,7 @@ def _rev5e_trace(*, found=REV5E_WORDS, shadow=None, check_text=((REV5E_INTERFACE
             "confidence": 0.9 if matches_russian else 0.0,
         }, indent=2, ensure_ascii=json_ascii)))
     for text, problems, suspicions in check_text:
-        lines.append(line("check_text", {"text": text}, json.dumps({
-            "summary": {"problems_per_check": {"vesum": len(problems)}, "suspicions_count": len(suspicions),
-                        "truncated": False},
-            "problems": problems, "suspicions": suspicions,
-        }, ensure_ascii=json_ascii)))
+        lines.append(line("check_text", {"text": text}, _check_text_json(problems, suspicions, ensure_ascii=json_ascii)))
     return "".join(lines)
 
 
@@ -5999,7 +6004,7 @@ def test_result_forms_read_codex_exec_and_agy_streams_as_each_provider_writes_th
     # The envelope is read once: an MCP error result kept as text has no results.
     assert claims(agy(json.dumps({**mcp_result, "isError": True}, ensure_ascii=False)), "verify_words found вода.") == 1
 
-    clean = {"content": [{"type": "text", "text": '{"problems": [], "suspicions": []}'}], "structured_content": None}
+    clean = {"content": [{"type": "text", "text": _check_text_json()}], "structured_content": None}
     codex_text = jsonl(*codex("check_text", {"text": REV5E_INTERFACE_TEXT}, clean))
     assert [event["tool"] for event in captured_sources_events(codex_text)] == ["check_text"]
     assert claims(codex_text, "check_text returned no problems or suspicions.") == 0
@@ -6024,7 +6029,7 @@ def test_quoted_check_text_scope_needs_complete_checked_text():
     assert len(long_text) > 500
 
     def call(item_id, arguments, problems):
-        text = json.dumps({"problems": problems, "suspicions": []}, ensure_ascii=False)
+        text = _check_text_json(problems)
         return item_completed(item_id, "mcp_tool_call", server="sources", tool="check_text", arguments=arguments,
                               result={"content": [{"type": "text", "text": text}], "structured_content": None},
                               status="completed")
@@ -6041,11 +6046,20 @@ def test_quoted_check_text_scope_needs_complete_checked_text():
     assert claims(clean, call("item_2", {"words": ["вода"]}, [])) == 1
     # A complete text without the scope is outside it, so a problem there does not matter.
     assert claims(clean, call("item_2", {"text": REV5E_BIOGRAPHY_TEXT}, REV5E_BIOGRAPHY_PROBLEMS)) == 0
-    # Final-round F10: the cut marker is capture metadata, never checked text; the kept part still counts.
+    # Final-round F10: the cut marker is capture metadata, never checked text.
     cut_clean = call("item_3", {"text": long_text}, [])
-    assert claims(cut_clean, quote="Вступ до курсу. Вступ до курсу.") == 0
     for quote in ("[...truncated]", "курсу. Вступ [...truncated]"):
         assert claims(cut_clean, quote=quote) == 1, quote
+    # Extension-round F12: a cut text is lossy at the cut, so it never supports the claim alone; beside a complete
+    # clean text it is in scope and must be clean too.
+    assert claims(cut_clean, quote="Вступ до курсу. Вступ до курсу.") == 1
+    whole = call("item_4", {"text": "Вступ до курсу. Вступ до курсу."}, [])
+    assert claims(whole, cut_clean, quote="Вступ до курсу. Вступ до курсу.") == 0
+    cut_dirty = call("item_3", {"text": long_text}, REV5E_BIOGRAPHY_PROBLEMS)
+    assert claims(whole, cut_dirty, quote="Вступ до курсу. Вступ до курсу.") == 1
+    # A decomposed ї cut between і and its diaeresis reads as і in the kept part alone.
+    split = "а" * 485 + "і\u0308" + "а" * 100
+    assert claims(call("item_5", {"text": split}, []), quote="аааі") == 1
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
@@ -6056,9 +6070,8 @@ def test_quoted_check_text_scope_keeps_tool_names_and_line_breaks_inside_it():
     from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
 
     passage = "Команда check_text перевіряє текст.\nДругий рядок також чистий."
-    clean = _relay_line("check_text", {"text": passage}, json.dumps({"problems": [], "suspicions": []}))
-    dirty = _relay_line("check_text", {"text": REV5E_BIOGRAPHY_TEXT},
-                        json.dumps({"problems": REV5E_BIOGRAPHY_PROBLEMS, "suspicions": []}, ensure_ascii=False))
+    clean = _relay_line("check_text", {"text": passage}, _check_text_json())
+    dirty = _relay_line("check_text", {"text": REV5E_BIOGRAPHY_TEXT}, _check_text_json(REV5E_BIOGRAPHY_PROBLEMS))
     events = captured_sources_events(clean + dirty, trusted_relay=True)
     for explanation in (f'check_text returned no problems for "{passage}".',
                         f"check_text returned no problems for «{passage.replace(chr(10), ' ')}»."):
@@ -6069,6 +6082,32 @@ def test_quoted_check_text_scope_keeps_tool_names_and_line_breaks_inside_it():
                         f'check_text returned no problems for "{REV5E_BIOGRAPHY_TEXT}".'):
         _, result = validate_ukrainian_reply_claims(_rev5e_reply(explanation), tool_events=events)
         assert result.claims_unsupported == 1, (explanation, result.dropped_claims)
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+def test_check_text_no_problems_claim_reads_the_uncapped_summary_counts():
+    """Defect class (#3003 successor extension-round review F13): Sources caps problems and suspicions
+    together, so an earlier suspicion can fill the cap and leave the problems list empty while the summary
+    counts a problem; reading only the list accepts a no-problems claim the same result contradicts.
+    """
+    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
+
+    def claims(result, explanation="check_text returned no problems."):
+        events = captured_sources_events(_relay_line("check_text", {"text": REV5E_INTERFACE_TEXT}, result),
+                                         trusted_relay=True)
+        _, validated = validate_ukrainian_reply_claims(_rev5e_reply(explanation), tool_events=events)
+        return validated.claims_unsupported
+
+    capped = json.dumps({
+        "summary": {"problems_per_check": {"vesum": 1, "stress": 0}, "suspicions_count": 1, "uncut_count": 2,
+                    "truncated": True},
+        "problems": [], "suspicions": REV5E_BIOGRAPHY_SUSPICIONS,
+    }, ensure_ascii=False)
+    assert claims(capped) == 1
+    assert claims(json.dumps({"problems": [], "suspicions": []})) == 1  # no counts: the list may be partial
+    assert claims(_check_text_json(suspicions=REV5E_BIOGRAPHY_SUSPICIONS)) == 0
+    assert claims(_check_text_json(suspicions=REV5E_BIOGRAPHY_SUSPICIONS),
+                  "check_text returned no problems or suspicions.") == 1
+    assert claims(_check_text_json(), "check_text returned no problems or suspicions.") == 0
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")

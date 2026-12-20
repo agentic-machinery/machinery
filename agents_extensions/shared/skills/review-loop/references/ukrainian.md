@@ -98,12 +98,14 @@ of the review, not only the receipts a row cites:
   `matches_russian: false`.
 - `check_text returned no problems` or `check_text returned no problems or suspicions`, with nothing
   after it. It covers every `check_text` call in the review: each must have returned an empty
-  `problems` list (and `suspicions` list).
+  `problems` list (and `suspicions` list), and its summary must count none (`problems_per_check` all
+  zero, and `suspicions_count` zero), because the lists are capped together.
 - The same `check_text` form followed by `for "<text>"` (or `“<text>”`, `«<text>»`) covers only the calls
   whose checked text contains that quoted text as written (whitespace runs count as one space; the
-  quote may span lines): there must be one, and each must have returned the empty lists. Every
-  `check_text` call must show its text; a call without one, or a text the capture cut short whose kept
-  part lacks the quote, refuses the claim. Use it when another call returned a problem.
+  quote may span lines): each must have returned the empty lists and zero counts, and at least one
+  must show its whole text. Every `check_text` call must show its text; a call without one, or a text
+  the capture cut short whose kept part lacks the quote, refuses the claim, and a cut text never
+  supports it alone. Use it when another call returned a problem.
 
 Words are compared in composed form and without stress marks, case or apostrophe differences,
 against each call's own JSON result (its `structuredContent` or a text block that is one JSON object),

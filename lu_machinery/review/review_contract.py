@@ -1760,9 +1760,10 @@ def _calls_in_scope(
     scope: str, calls: Sequence[Mapping[str, Any]],
 ) -> list[Mapping[str, Any]] | None:
     """The check_text calls whose checked text contains the quoted scope, compared in NFC with runs of
-    whitespace as one space (#3003 review F10). None when a call's text cannot settle it: a call with no
-    text, or a provider-stream text cut at the argument summary limit whose kept part does not hold the scope.
-    The cut marker is capture metadata, never checked text, so it is removed first (#3003 review F10).
+    whitespace as one space (#3003 review F10). None when the calls cannot settle it: a call with no text, a
+    provider-stream text cut at the argument summary limit whose kept part does not hold the scope, or no
+    complete text that holds it. A cut text is lossy at the cut (normalising its kept part alone can change
+    the last letter), so it can bring a call into scope but never supports the claim (#3003 review F12).
     """
     from lu_machinery.agent_runtime.tool_calls import TRUNCATION_SUFFIX
 
@@ -1771,16 +1772,19 @@ def _calls_in_scope(
 
     needle = folded(scope)
     covered = []
+    supported = False
     for call in calls:
         text = call["arguments"].get("text")
         if not needle or not isinstance(text, str):
             return None
-        cut = text.endswith(TRUNCATION_SUFFIX)
+        # Only a provider stream's arguments are summaries; the marker is capture metadata, never checked text.
+        cut = bool(call.get("lossy_arguments")) and text.endswith(TRUNCATION_SUFFIX)
         if needle in folded(text.removesuffix(TRUNCATION_SUFFIX) if cut else text):
             covered.append(call)
+            supported = supported or not cut
         elif cut:
             return None
-    return covered
+    return covered if supported else None
 
 
 def _result_segment_holds(
@@ -1835,11 +1839,27 @@ def _result_segment_holds(
         for call in calls:
             for field in fields:
                 views = _result_views(call, field)
-                if not views or any(view[field] != [] for view in views):
+                if not views or any(view[field] != [] or not _check_text_count_zero(view, field) for view in views):
                     return False
             checked += 1
         return checked > 0
     return False
+
+
+def _check_text_count_zero(view: Mapping[str, Any], field: str) -> bool:
+    """Whether a check_text result's uncapped summary counts no ``field`` (#3003 review F13).
+
+    Sources caps problems and suspicions together, so an empty list alone can hide a counted finding; a result
+    without these counts cannot show its list is whole.
+    """
+    summary = view.get("summary")
+    if not isinstance(summary, Mapping):
+        return False
+    if field == "problems":
+        counts = summary.get("problems_per_check")
+        return isinstance(counts, Mapping) and all(type(count) is int and count == 0 for count in counts.values())
+    count = summary.get("suspicions_count")
+    return type(count) is int and count == 0
 
 
 def _tool_result_claim_supported(claim: str, events: Sequence[Mapping[str, Any]]) -> bool:
@@ -2090,6 +2110,8 @@ def captured_sources_events(trace: str, *, trusted_relay: bool = False) -> tuple
                 "receipt_id": f"runtime-{index}",
                 "tool": re.sub(r"^mcp(?:__sources__|_sources_)", "", name),
                 "arguments": call.get("arguments"),
+                # Normalised arguments are summaries: whitespace collapsed and long strings cut (#3003 review F12).
+                "lossy_arguments": True,
                 "result": _captured_output(call.get("result")),
                 "structured": _structured_result_views(call["result"]) if "result" in call else (),
             })
