@@ -5706,7 +5706,12 @@ def record(
                     and marker.get("verdict") not in REJECTED
                     and is_ukrainian_review(marker)
                 ]
-                _, missing = ukrainian_quorum(attested_author_families(profiled), current.ukrainian_seats)
+                # Before any Ukrainian approval, count from the verified branch authors that this recorder
+                # writes on every marker for the head, not the unattested pair (#3003).
+                branch_authors = [{"author_models": sorted({model for model in facts.author_models if model})}]
+                _, missing = ukrainian_quorum(
+                    attested_author_families(profiled or branch_authors), current.ukrainian_seats,
+                )
                 pending_reason = f"; awaiting {missing} independent Ukrainian approval(s)"
             elif state == "pending":
                 pending_reason = f"; head reads {current.state}"
