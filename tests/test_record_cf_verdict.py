@@ -5728,7 +5728,7 @@ REV5E_WORDS = ("вода", "книга", "школа", "мова", "пісня")
 REV5E_CONFORMING = (
     "verify_words found вода, книга, школа, мова and пісня, and check_russian_shadow returned no Russian match "
     "for any of them; check_text returned no problems or suspicions.\n\nCode: contrary to the brief, the diff "
-    "does add interface text."
+    "does add interface text in `curriculum/a1/folklore.yaml`."
 )
 
 
@@ -5822,6 +5822,14 @@ def test_rev5e_prose_restating_its_own_sources_results_is_matched_against_its_re
     assert [claim["claim"]["overall.explanation"] for claim in result.dropped_claims] == [
         "check_text returned no problems or suspicions.",
     ]
+    # Over both calls, the interface claim holds once it quotes the text it covers (review F10), and the same
+    # claim quoting the biography stays refused.
+    scoped = REV5E_CONFORMING.replace("suspicions.", "suspicions for «Фольклор та усна традиція — курс у підготовці».")
+    _, result = validate_ukrainian_reply_claims(_rev5e_reply(scoped), tool_events=events)
+    assert (result.claims_total, result.claims_unsupported) == (2, 0), result.dropped_claims
+    biography = scoped.replace("Фольклор та усна традиція — курс у підготовці", "Андрій Малишко")
+    _, result = validate_ukrainian_reply_claims(_rev5e_reply(biography), tool_events=events)
+    assert result.claims_unsupported == 1, result.dropped_claims
     # With only the clean check_text call, every claim holds, however the capture escapes its JSON.
     for options in ({}, {"ensure_ascii": True}, {"json_ascii": True}, {"ensure_ascii": True, "json_ascii": True}):
         events = captured_sources_events(_rev5e_trace(**options), trusted_relay=True)
@@ -5837,7 +5845,8 @@ def test_rev5e_prose_restating_its_own_sources_results_is_matched_against_its_re
     for form in ("`verify_words found <word>, <word> and <word>`",
                  "`check_russian_shadow returned no Russian match for <words>`, or `for any of them`",
                  "`check_text returned no problems or suspicions`", "`sources` excerpts are always literal",
-                 "starts with `Code: `, `CI: ` or `Tests: `", "not only the receipts a row cites"):
+                 "starts with `Code: `, `CI: ` or `Tests: `", "not only the receipts a row cites",
+                 "each of its sentences names a code artifact", "followed by `for \"<text>\"`"):
         assert form in reference
 
 
@@ -5863,11 +5872,18 @@ def test_rev5e_prose_restating_its_own_sources_results_is_matched_against_its_re
     ({}, "verify_words found вода.\n\nNote: it is an adjective."),
     ({}, "verify_words found вода, and VESUM lists it as a verb."),
     ({}, "query_cefr_level returned A1 for вода."),
+    ({}, "verify_words found вода.\n\nCode: it is an adjective."),
+    ({}, "verify_words found вода.\n\nCode: `vocab.yaml` lists it as an adjective."),
+    ({}, "verify_words found вода.\n\nCode: `vocab.yaml` changed. It is right there."),
+    ({}, 'verify_words found вода, and check_text returned no problems for "Андрій Шевченко"'),
+    ({"check_text": ((REV5E_INTERFACE_TEXT, [], []), (REV5E_INTERFACE_TEXT, REV5E_BIOGRAPHY_PROBLEMS, []))},
+     REV5E_CONFORMING.replace("suspicions.", 'suspicions for "курс у підготовці".')),
 ], ids=["word-not-found", "russian-match", "word-not-shadow-checked", "check-text-problem", "check-text-suspicion",
         "nested-string-result", "no-check-text-call", "uncaptured-word", "negating-prefix", "unbound-scope",
         "trailing-qualifier", "english-continuation", "english-paragraph", "english-list-item",
         "cyrillic-continuation", "cyrillic-paragraph", "note-with-ukrainian-word", "unknown-label",
-        "mixed-authority", "tool-outside-grammar"])
+        "mixed-authority", "tool-outside-grammar", "note-language-assertion", "note-language-term",
+        "note-sentence-without-artifact", "quoted-scope-not-checked", "quoted-scope-one-call-dirty"])
 def test_tool_result_prose_without_matching_captured_results_stays_refused(trace_options, explanation):
     """Defect class (#3003 non-goal): prose about Sources results is accepted although a cited word was not
     found or not checked, a result differs, a nested string poses as a result, or extra wording changes the
@@ -5935,6 +5951,59 @@ def test_result_forms_read_structured_results_from_provider_streams():
     assert _structured_result_views({"Ok": mcp_result}) == (structured,)
     assert _structured_result_views({"Err": "tool failed"}) == ()
     assert _structured_result_views({**mcp_result, "isError": True}) == ()
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+def test_result_forms_read_codex_exec_and_agy_streams_as_each_provider_writes_them():
+    """Defect class (#3003 successor review F6, F9): a ``codex exec --json`` result keeps its structured
+    analyses under ``structured_content`` and AGY keeps the whole MCP result as text, so neither is read and a
+    found word is refused; and Codex's ``item.started`` event for the same call counts as a second call with
+    no result, so an accurate check_text report is refused.
+    """
+    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
+    from tests.helpers.codex_exec_stream import item_completed, item_started, jsonl
+
+    prose, structured = _verify_words_result(("вода", "книга"), ("вода",))
+    arguments = {"words": ["вода", "книга"]}
+    mcp_result = {"content": [{"type": "text", "text": prose}], "structuredContent": structured, "isError": False}
+
+    def claims(stream, explanation):
+        _, result = validate_ukrainian_reply_claims(_rev5e_reply(explanation), tool_events=captured_sources_events(stream))
+        return result.claims_unsupported
+
+    def codex(tool, args, result, *, item_id="item_2", start=True):
+        fields = {"server": "sources", "tool": tool, "arguments": args}
+        events = [item_started(item_id, "mcp_tool_call", **fields, status="in_progress")] if start else []
+        return [*events, item_completed(item_id, "mcp_tool_call", **fields, result=result, status="completed")]
+
+    codex_words = jsonl(*codex("verify_words", arguments, {
+        "content": mcp_result["content"], "structured_content": structured,
+    }))
+    assert [event["tool"] for event in captured_sources_events(codex_words)] == ["verify_words"]
+    assert claims(codex_words, "verify_words found вода.") == 0
+    assert claims(codex_words, "verify_words found книга.") == 1
+
+    def agy(output):
+        return json.dumps({"event": "step_update", "step_update": {
+            "state": "DONE", "step_index": 4, "tool_name": "call_mcp_tool",
+            "tool_info": {"name": "call_mcp_tool", "output": output, "parameters": {
+                "ServerName": "sources", "ToolName": "verify_words", "Arguments": arguments}}}}, ensure_ascii=False) + "\n"
+
+    agy_words = agy(json.dumps(mcp_result, ensure_ascii=False))
+    assert claims(agy_words, "verify_words found вода.") == 0
+    assert claims(agy_words, "verify_words found книга.") == 1
+    # The envelope is read once: an MCP error result kept as text has no results.
+    assert claims(agy(json.dumps({**mcp_result, "isError": True}, ensure_ascii=False)), "verify_words found вода.") == 1
+
+    clean = {"content": [{"type": "text", "text": '{"problems": [], "suspicions": []}'}], "structured_content": None}
+    codex_text = jsonl(*codex("check_text", {"text": REV5E_INTERFACE_TEXT}, clean))
+    assert [event["tool"] for event in captured_sources_events(codex_text)] == ["check_text"]
+    assert claims(codex_text, "check_text returned no problems or suspicions.") == 0
+    # A start that never completes is still a call without a result, so the claim stays refused.
+    dangling = jsonl(*codex("check_text", {"text": REV5E_INTERFACE_TEXT}, clean),
+                     item_started("item_5", "mcp_tool_call", server="sources", tool="check_text",
+                                  arguments={"text": REV5E_BIOGRAPHY_TEXT}, status="in_progress"))
+    assert claims(dangling, "check_text returned no problems or suspicions.") == 1
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")

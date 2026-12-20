@@ -1580,11 +1580,32 @@ def _unit_body(unit: str) -> str:
     return unit[marker.end():] if marker else unit
 
 
+# A code artifact a note sentence must name (#3003 review F8): a code span, a digit (a count, run, issue or
+# commit), or a path or file name. The lookbehinds start each name at a token start, which keeps the scan linear.
+_NOTE_ARTIFACT = re.compile(
+    r"`[^`\n]+`|\d|(?<![\w./-])[\w.-]+/[\w./-]|(?<![\w-])[\w-]+\.(?:py|md|ya?ml|json|toml|sh|txt|js|ts|html|css)\b"
+)
+# English terms that make a sentence a statement about language, which a note may not make (#3003 review F8).
+_NOTE_LANGUAGE_TERM = re.compile(
+    r"\b(?:nouns?|verbs?|adjectives?|adverbs?|pronouns?|numerals?|participles?|lemmas?|declension|conjugation|"
+    r"inflect\w*|stress\w*|spell\w*|misspel\w*|russian\w*|surzhyk|calques?|paronyms?|gloss\w*|mean(?:s|ing)\w*|"
+    r"translat\w*|synonyms?|antonyms?|plural|singular|nominative|genitive|dative|accusative|instrumental|locative|"
+    r"vocative|feminine|masculine|neuter|perfective|imperfective|archaic|colloquial|dialect\w*|syllables?|"
+    r"grammatical\w*|morpholog\w*|vocabulary|idiom\w*)\b",
+    re.IGNORECASE,
+)
+
+
 def _labelled_note(unit: str) -> bool:
-    """A labelled note on code, CI or tests that names no source term and holds no Ukrainian word."""
-    return bool(_NOTE_LABEL.match(_unit_body(unit).lstrip())) and not (
-        _has_cited_fact(unit) or _CYRILLIC_LETTER.search(unit)
-    )
+    """A note on code, CI or tests: it starts with a label, names no source term, holds no Ukrainian word and
+    no language term, and each of its sentences names a code artifact (#3003 review F8).
+    """
+    body = _unit_body(unit).lstrip()
+    label = _NOTE_LABEL.match(body)
+    if label is None or _has_cited_fact(unit) or _CYRILLIC_LETTER.search(unit) or _NOTE_LANGUAGE_TERM.search(unit):
+        return False
+    sentences = [part for part in _SENTENCE_END.split(body[label.end():]) if part.strip()]
+    return bool(sentences) and all(_NOTE_ARTIFACT.search(sentence) for sentence in sentences)
 
 
 def _cited_fact_clauses(text: str, *, sources: bool) -> list[tuple[str, tuple[str, ...]]]:
@@ -1666,8 +1687,12 @@ _RESULT_GRAMMAR = {
         rf"check_russian_shadow[ \t]+returned[ \t]+no[ \t]+(?:Russian[ \t]+)?match(?:es)?[ \t]+for[ \t]+"
         rf"(?:(?P<words>{_RESULT_WORDS})|(?P<them>{_RESULT_THEM}))"
     ),
-    # No scope: an English phrase cannot say which call it means, so the claim covers every call.
-    "check_text": re.compile(r"check_text[ \t]+returned[ \t]+no[ \t]+problems(?P<suspicions>[ \t]+or[ \t]+suspicions)?"),
+    # Unscoped, the claim covers every call: an English phrase cannot say which call it means. A quoted scope
+    # covers the calls whose checked text contains it (#3003 review F10).
+    "check_text": re.compile(
+        r"check_text[ \t]+returned[ \t]+no[ \t]+problems(?P<suspicions>[ \t]+or[ \t]+suspicions)?"
+        r"(?:[ \t]+for[ \t]+(?:\"(?P<plain>[^\"\n]+)\"|“(?P<curly>[^”\n]+)”|«(?P<guillemet>[^»\n]+)»))?"
+    ),
 }
 _RESULT_SEGMENT_END = re.compile(r"(?:,[ \t]+and|,)[ \t]*\Z")
 
@@ -1752,6 +1777,15 @@ def _result_segment_holds(
         return True
     if tool == "check_text":
         fields = ("problems", "suspicions") if groups.get("suspicions") else ("problems",)
+        scope = groups.get("plain") or groups.get("curly") or groups.get("guillemet")
+        if scope is not None:
+            # The quoted text, as written, must lie in the checked text of each call it covers.
+            needle = _LINE_BREAK.sub(" ", unicodedata.normalize("NFC", scope)).strip()
+            calls = [
+                call for call in calls
+                if isinstance(call["arguments"].get("text"), str) and needle
+                and needle in _LINE_BREAK.sub(" ", unicodedata.normalize("NFC", call["arguments"]["text"]))
+            ]
         checked = 0
         for call in calls:
             for field in fields:
@@ -1849,34 +1883,56 @@ def _json_text_block_object(text: str) -> Iterator[dict[str, Any]]:
         yield decoded
 
 
-def _structured_result_views(value: Any) -> tuple[dict[str, Any], ...]:
+# The structured result field of an MCP result: ``structuredContent`` as sent, ``structured_content`` in a
+# ``codex exec --json`` item (#3003 review F6).
+_STRUCTURED_KEYS = ("structuredContent", "structured_content")
+
+
+def _mcp_result_envelope(value: Any) -> bool:
+    """Whether a decoded object is a whole MCP call result rather than a tool's own JSON result."""
+    return isinstance(value, Mapping) and (
+        isinstance(value.get("content"), list) or any(isinstance(value.get(key), dict) for key in _STRUCTURED_KEYS)
+    )
+
+
+def _structured_result_views(value: Any, *, envelope_text: bool = True) -> tuple[dict[str, Any], ...]:
     """A provider-reported call result's own JSON objects, for result forms (#3003).
 
-    That is an MCP result's ``structuredContent`` and its text blocks that are one JSON object, inside a
-    Codex rollout ``{"Ok": ...}`` envelope or not, or a result that is itself one JSON object or JSON text.
-    A failed result has none, and a JSON string nested inside a result is never decoded.
+    That is an MCP result's structured content and its text blocks that are one JSON object, inside a Codex
+    rollout ``{"Ok": ...}`` envelope or not, or a result that is itself one JSON object or JSON text. A result
+    text that is a whole MCP result (AGY keeps one as text) is read as that result, once. A failed result has
+    none, and a JSON string nested inside a result is never decoded.
     """
     from lu_machinery.agent_runtime.tool_calls import tool_output_failed
 
     if tool_output_failed(value) or (isinstance(value, Mapping) and "Err" in value):
         return ()
     if isinstance(value, Mapping) and set(value) == {"Ok"}:
-        return _structured_result_views(value["Ok"])
+        return _structured_result_views(value["Ok"], envelope_text=envelope_text)
+
+    def text_views(text: str) -> list[dict[str, Any]]:
+        decoded = list(_json_text_block_object(text))
+        if envelope_text and len(decoded) == 1 and _mcp_result_envelope(decoded[0]):
+            return list(_structured_result_views(decoded[0], envelope_text=False))
+        return decoded
+
     if isinstance(value, str):
-        return tuple(_json_text_block_object(value))
-    if isinstance(value, Mapping) and not ({"content", "structuredContent"} & set(value)):
+        return tuple(text_views(value))
+    if isinstance(value, Mapping) and not ({"content", *_STRUCTURED_KEYS} & set(value)):
         return (dict(value),)
     blocks = value.get("content") if isinstance(value, Mapping) else value
     views: list[dict[str, Any]] = []
     if isinstance(blocks, str):
         views.extend(_json_text_block_object(blocks))
     elif isinstance(blocks, list):
+        whole = len(blocks) == 1 and not isinstance(value, Mapping)
         for block in blocks:
             if isinstance(block, Mapping) and isinstance(block.get("text"), str):
-                views.extend(_json_text_block_object(block["text"]))
-    structured = value.get("structuredContent") if isinstance(value, Mapping) else None
-    if isinstance(structured, dict):
-        views.append(structured)
+                views.extend(text_views(block["text"]) if whole else _json_text_block_object(block["text"]))
+    if isinstance(value, Mapping):
+        for key in _STRUCTURED_KEYS:
+            if isinstance(value.get(key), dict):
+                views.append(value[key])
     return tuple(views)
 
 
@@ -1963,6 +2019,17 @@ def captured_sources_events(trace: str, *, trusted_relay: bool = False) -> tuple
             "result": None if failed else _captured_output(info.get("output")),
             "structured": () if failed else _structured_result_views(info.get("output")),
         })
+    # ``codex exec --json`` reports one call as ``item.started`` and then ``item.completed`` with the same item
+    # id; only the completion is the call (#3003 review F9). A start that never completes stays, with no result.
+    def item_id(event: Mapping[str, Any]) -> str | None:
+        item = event.get("item")
+        return item["id"] if isinstance(item, dict) and isinstance(item.get("id"), str) else None
+
+    completed = {item_id(event) for event in events if event.get("type") == "item.completed"} - {None}
+    events = [
+        event for event in events
+        if event.get("type") not in {"item.started", "item.updated"} or item_id(event) not in completed
+    ]
     for index, call in enumerate(normalize_tool_calls(events)):
         name = call.get("name", "")
         if name.startswith(("mcp__sources__", "mcp_sources_")):

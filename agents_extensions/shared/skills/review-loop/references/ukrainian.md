@@ -80,8 +80,11 @@ Prose outside `sources` is checked by semicolon clause. A clause that names a so
 claim, supported when the whole clause occurs literally in captured output, or else when every one of
 its sentences, paragraphs and list items (a list marker is not part of a claim) uses a result form
 below. A literal excerpt is never matched in parts. A note on code, CI or tests is not a claim when its
-paragraph or list item starts with `Code: `, `CI: ` or `Tests: ` and it names no source term and
-contains no Ukrainian word. A split never falls inside a source citation or a word-gloss pairing.
+paragraph or list item starts with `Code: `, `CI: ` or `Tests: `, it names no source term, contains no
+Ukrainian word and no language term (such as a part of speech, case, stress, spelling, meaning or
+Russianism), and each of its sentences names a code artifact: a code span, a number, or a path or file
+name. Any other labelled paragraph stays part of its clause. A split never falls inside a source
+citation or a word-gloss pairing.
 
 A result-form sentence reports results in one of these forms only, joined by `, and`, with nothing
 before the first tool name. Each form is checked against every captured call
@@ -94,8 +97,10 @@ of the review, not only the receipts a row cites:
   `matches_russian: false`.
 - `check_text returned no problems` or `check_text returned no problems or suspicions`, with nothing
   after it. It covers every `check_text` call in the review: each must have returned an empty
-  `problems` list (and `suspicions` list). If any call returned a problem, quote the clean call's
-  output instead.
+  `problems` list (and `suspicions` list).
+- The same `check_text` form followed by `for "<text>"` (or `“<text>”`, `«<text>»`) covers only the calls
+  whose checked text contains that quoted text as written: there must be one, and each must have
+  returned the empty lists. Use it when another call returned a problem.
 
 Words are compared in composed form and without stress marks, case or apostrophe differences,
 against each call's own JSON result (its `structuredContent` or a text block that is one JSON object),
