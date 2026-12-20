@@ -6220,7 +6220,10 @@ def test_consumer_checks_names_skipped_pinned_guard_node_hidden_by_a_passing_sib
     cut.consumer_checks(Path(sys.executable), product, ("node", "npm"))
     # ...but the skipped node is named in the cut log and in the Acceptance notes' key-test summary.
     assert cut.key_tests == f"1 case(s) passed, 1 skipped: `{skipped_node}`"
-    assert f"product key tests skipped node(s) with the candidate: {skipped_node}" in capsys.readouterr().out
+    line = f"product key tests skipped node(s) with the candidate: {skipped_node}"
+    assert line in capsys.readouterr().out
+    # stdout is discarded by scheduled cuts; the archived cut.log must hold every skipped node.
+    assert line in (work / "cut.log").read_text(encoding="utf-8")
 
 
 def _make_affected_test_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Cut, Path, Path]:

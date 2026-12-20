@@ -145,8 +145,8 @@ new module), clear it in this order:
    product PR (learn-ukrainian #13695 shows the pattern).
 2. **Then advance the pin.** Open a machinery PR that moves `commit` in
    `.github/workflows/product-consumer.pin` to the green product `main` commit holding that change.
-   Its `Installed wheel` CI job runs the pinned files with the wheel built from the PR head. That
-   proves the guard passes with the candidate.
+   Its `Installed wheel` CI job runs the pinned files with the wheel built from the PR merge
+   candidate. That proves the guard passes with the candidate.
 
 Do not advance the pin first. Until the product change lands, the pinned guard fails every machinery
 wheel that carries the change, and machinery CI turns red. Do not remove the guard from the pin or

@@ -3854,7 +3854,10 @@ class Cut:
                     skipped = [case.node_id for case in cases if case.outcome == "skipped"]
                     self.key_tests = f"{len(cases) - len(skipped)} case(s) passed, {len(skipped)} skipped"
                     if skipped:
-                        self.say(f"{name} skipped node(s) with the candidate: " + ", ".join(skipped))
+                        # stdout is not kept; the archived cut.log is the durable record of every skipped node.
+                        line = f"{name} skipped node(s) with the candidate: " + ", ".join(skipped)
+                        self.say(line)
+                        self._append_cut_log(line)
                         cap = junit_results.SUMMARY_ROW_CAP
                         more = f"; {len(skipped) - cap} more in cut.log" if len(skipped) > cap else ""
                         self.key_tests += ": " + ", ".join(f"`{node}`" for node in skipped[:cap]) + more
