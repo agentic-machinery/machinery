@@ -69,24 +69,6 @@ def retention_latest(ctx: MonitorContext = Depends(get_ctx)) -> dict:
     }
 
 
-@router.get("/v1/retention/plan-dir")
-def retention_plan_dir(ctx: MonitorContext = Depends(get_ctx)) -> dict:
-    """Expose the on-disk plan directory path (for operators)."""
-    plan_dir = _plan_dir(ctx)
-    return {
-        "plan_dir": str(plan_dir),
-        "exists": plan_dir.is_dir(),
-        "archive_root_default": str(
-            Path.home()
-            / "Library"
-            / "Application Support"
-            / "learn-ukrainian"
-            / "retention-archives"
-        ),
-        "scheduled_apply_default": False,
-    }
-
-
 @router.get("/v1/test-slots")
 def test_slots_status(_ctx: MonitorContext = Depends(get_ctx)) -> dict:
     """Host test-slot pool (#10662): holders by task, the FIFO queue and wait times; never a path.

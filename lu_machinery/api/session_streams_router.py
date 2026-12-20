@@ -727,20 +727,3 @@ def session_stream_digest(
         "pinned_count": len(digest.pinned),
         "recent_count": len(digest.recent),
     }
-
-
-@router.get("/v1/plane-continuity")
-def plane_continuity_bundle(ctx: MonitorContext = Depends(get_ctx)) -> dict[str, Any]:
-    """One-shot continuity board: health plus the plane-status pointer.
-
-    Does not mutate streams or flip message-plane defaults.
-    """
-    health = session_streams_health(ctx=ctx)
-    return {
-        "session_streams": health,
-        "message_plane": {
-            "status_path": "/api/comms/v1/plane-status",
-            "default_cutover": "off — operator-gated",
-        },
-        "cutover": "operator-gated",
-    }
