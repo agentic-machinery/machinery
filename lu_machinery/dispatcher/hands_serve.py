@@ -50,7 +50,7 @@ from urllib.parse import urlsplit
 from lu_machinery import host_context
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
-from lu_machinery.dispatcher import admission, placement
+from lu_machinery.dispatcher import admission, placement, site_deps
 from lu_machinery.dispatcher.placement import input_manifest_digest as inputs_digest
 from lu_machinery.ops import verify_run
 from lu_machinery.orchestration import dispatch_admission, dispatch_isolation
@@ -921,8 +921,17 @@ class Host:
             # Telemetry from this placed run names this server, never main's identity fallback.
             os.environ[MONITOR_HOST_ID_ENV] = self.settings.server
             os.environ[PRODUCT_ROOT_ENV] = str(primary)
+            # Seed both modes after upload validation, outside the host lock and before
+            # the worker applies the provider's write boundary.
+            checkout = run / "checkout"
+            if (checkout / site_deps.SITE / "package-lock.json").is_file():
+                placement.validate_request(blobs, task_id, nonce, put_quota_bytes=self.settings.put_quota_bytes)
+                try:
+                    site_deps.provision_placed(primary, checkout)
+                except (site_deps.NotCacheable, OSError, ValueError, RecursionError) as exc:
+                    raise Refusal("placed_site_deps_invalid") from exc
             return worker.run_placed_provider(task_id=task_id, run_nonce=nonce, launch_number=n,
-                                              worktree=run / "checkout", run_dir=launch / "out",
+                                              worktree=checkout, run_dir=launch / "out",
                                               peer_state=self.root, blobs=blobs,
                                               put_quota_bytes=self.settings.put_quota_bytes)
         except (Refusal, placement.PlacementError) as exc:

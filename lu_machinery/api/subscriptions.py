@@ -715,7 +715,7 @@ POOL_TARGET_REASONS = ("reset", "plan", "plan_stale", "plan_invalid")
 POOL_TARGET_VERDICTS = ("behind", "on_target", "exhausted", "unknown")
 POOL_PACE_REASONS = frozenset({
     "lasts_to_reset", "on_pace", "too_early_in_window", "runs_out_before_reset",
-    "weekly_used_up", "session_used_up", "cto_reserve", "conserve",
+    "weekly_used_up", "session_used_up", "cto_reserve", "conserve", "spend_down",
     "no_reading", "read_time_in_future", NO_MONITOR_READING, PROVIDER_ERROR, GROK_USAGE_HTTP_503, "unreadable_reading",
     "usage_cache_missing", "usage_cache_not_configured", "usage_cache_unreadable", "usage_cache_invalid",
     "no_weekly_window", "not_reported", "no_pace", "last_to_reset_unknown", "no_account_row", "stale_reading",
@@ -1058,7 +1058,7 @@ def _config_hours(raw: Any, *, required: bool, limit: float = _MAX_WINDOW_HOURS)
 
 
 def _subscription_model(pool: Any, raw: Any) -> dict[str, Any]:
-    keys = {"route", "reset_model", "window_hours", "deplete_within_hours", "owner_reserve_pct"}
+    keys = {"route", "reset_model", "window_hours", "deplete_within_hours", "owner_reserve_pct", "spend_down"}
     if (pool not in POOL_IDS.values() or not isinstance(raw, dict) or raw.keys() - keys
             or raw.get("reset_model") not in RESET_MODELS):
         raise PaceConfigError("pace_config_invalid")
@@ -1071,10 +1071,14 @@ def _subscription_model(pool: Any, raw: Any) -> dict[str, Any]:
         owner_reserve = _number(raw["owner_reserve_pct"])
         if owner_reserve is None or not 0.0 <= owner_reserve < 100.0:
             raise PaceConfigError("pace_config_invalid")
+    spend_down = raw.get("spend_down", False)
+    if type(spend_down) is not bool:
+        raise PaceConfigError("pace_config_invalid")
     return {
         "route": route, "reset_model": raw["reset_model"], "window_hours": window,
         "deplete_within_hours": _config_hours(raw.get("deplete_within_hours"), required=False, limit=window),
         "owner_reserve_pct": owner_reserve,
+        "spend_down": spend_down,
     }
 
 
@@ -1504,6 +1508,18 @@ def _reset_pool_status(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
     return verdict("unknown", "last_to_reset_unknown")
 
 
+def account_credit_balance(row: Mapping[str, Any]) -> tuple[float | None, str | None]:
+    """Fresh, readable credit balance and unit from an account row, or ``(None, None)``."""
+    reading, credits = _dict(row.get("reading")), _dict(row.get("credits"))
+    if reading.get("status") != "fresh" or credits.get("status") != "ok":
+        return None, None
+    balance = _number(credits.get("balance"))
+    if balance is None or balance < 0:
+        return None, None
+    unit = credits.get("unit")
+    return balance, unit if isinstance(unit, str) and unit else "credits"
+
+
 def pool_status(
     row: Mapping[str, Any],
     *,
@@ -1546,6 +1562,10 @@ def pool_status(
             window_start, start_source, reset_used = readings.window_start(pool, used, reset, read_at, window)
         model_target = _model_target(model, reset, window_start, now)
     target, target_reason, conserve, reserve = _pool_target(pool, reset, plans or {}, now, model_target)
+    spend_down = bool(model.get("spend_down")) if model is not None else False
+    if spend_down:
+        conserve = False
+    credit_balance, _credit_unit = account_credit_balance(row)
     # The window a readable plan entry is bound to, shown beside the meter's own reset
     # (``weekly_resets_at``) so a stale binding names both moments (#2393).
     plan = (plans or {}).get(pool) if pool is not None else None
@@ -1572,6 +1592,8 @@ def pool_status(
                                if plan_reset is not None else None),
         target_reason=target_reason, target_verdict="unknown", conserve=conserve, cto_reserve_pct=reserve,
         owner_reserve_pct=model.get("owner_reserve_pct") if model is not None else None,
+        spend_down=spend_down, credit_balance=credit_balance,
+        headroom_source="credits" if spend_down else "plan",
         spend_allowed=False, required_burn_pct_per_hour=None, projected_left_at_target_pct=None,
         burn_pct_per_hour=None, target_used_pct=None, headroom_pct=None,
     )
@@ -1579,6 +1601,44 @@ def pool_status(
         result["pace_reason"] = "no_account_row"
     if reading.get("status") == "fresh" and pace.get("status") == "ok" and not targeted:
         result.update(target_used_pct=pace.get("expected_used_pct"), headroom_pct=pace.get("headroom_pct"))
+    if spend_down:
+        if reading.get("status") != "fresh":
+            return result
+        if result["pace_reason"] == "session_used_up":
+            result["target_verdict"] = "exhausted"
+            return result
+        if reset is not None and target is not None and target > now and used is not None:
+            left = max(0.0, 100.0 - used)
+            seconds_left = (target - now).total_seconds()
+            result["required_burn_pct_per_hour"] = left * 3600.0 / seconds_left
+            if read_at is not None and read_at < target and pace.get("status") == "ok":
+                window_minutes = weekly.get("window_minutes")
+                sampled = compute_usage_pace(used, reset.isoformat(), window_minutes=window_minutes, now=read_at)
+                sampled_burn = _number(sampled["burn_pct_per_hour"]) if sampled is not None and pace_is_visible(sampled) else None
+                if sampled_burn is not None:
+                    burn = sampled_burn
+                    runout_at = _moment(pace.get("runs_out_at"))
+                    if runout_at is not None and runout_at > read_at:
+                        burn = left * 3600.0 / (runout_at - read_at).total_seconds()
+                    projected_left = max(0.0, left - burn * (target - read_at).total_seconds() / 3600.0)
+                    result.update(projected_left_at_target_pct=projected_left, burn_pct_per_hour=burn)
+        if credit_balance is None:
+            result.update(
+                status="unknown", pace_reason="unmeasured", target_verdict="unknown",
+                spend_allowed=False, pace_deficit_pct_per_hour=None, runs_out_at=None, runs_out_in_s=None,
+            )
+        elif credit_balance <= 0:
+            result.update(
+                status="near_cap", pace_reason="credit_used_up", target_verdict="exhausted",
+                spend_allowed=False, pace_deficit_pct_per_hour=None, runs_out_at=None, runs_out_in_s=None,
+            )
+        else:
+            result.update(
+                status="cool", pace_reason="spend_down", target_verdict="behind",
+                spend_allowed=target_reason in {"reset", "plan"},
+                pace_deficit_pct_per_hour=None, runs_out_at=None, runs_out_in_s=None,
+            )
+        return result
     if result["status"] == "near_cap":
         result["target_verdict"] = "exhausted"
         return result

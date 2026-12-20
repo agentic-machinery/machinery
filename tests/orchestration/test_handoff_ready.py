@@ -200,15 +200,15 @@ def test_peer_reported_context_tokens_and_unknown_flow_into_coordinator_handoff(
     with pytest.raises(ValueError, match="coordinator_context_reason_invalid"):
         ch.reported_occupancy(None, reason="Bad Reason!", now=now)
 
-    # Below boundary does not publish a handoff request.
-    below = ch.check(turn_id, nonce, now=now, occupancy=ch.reported_occupancy(199_999, observed_at=now - 10.0, now=now))
-    assert (below["action"], below["context"], below["context_tokens"]) == ("continue", "below_boundary", 199_999)
+    # Below boundary (native_claude boundary is 400K) does not publish a handoff request.
+    below = ch.check(turn_id, nonce, now=now, occupancy=ch.reported_occupancy(399_999, observed_at=now - 10.0, now=now))
+    assert (below["action"], below["context"], below["context_tokens"]) == ("continue", "below_boundary", 399_999)
     assert not ch.request_path(turn_id, nonce).exists()
 
     # At/above boundary publishes exactly once and repeats idempotently without modifying the task record.
     before_bytes = store.record_path(turn_id).read_bytes()
-    crossed = ch.check(turn_id, nonce, now=now, occupancy=ch.reported_occupancy(200_000, observed_at=now - 5.0, now=now))
-    assert (crossed["action"], crossed["duplicate"], crossed["request"]["context_tokens"]) == ("handoff", False, 200_000)
-    again = ch.check(turn_id, nonce, now=now, occupancy=ch.reported_occupancy(220_000, observed_at=now - 1.0, now=now))
+    crossed = ch.check(turn_id, nonce, now=now, occupancy=ch.reported_occupancy(400_000, observed_at=now - 5.0, now=now))
+    assert (crossed["action"], crossed["duplicate"], crossed["request"]["context_tokens"]) == ("handoff", False, 400_000)
+    again = ch.check(turn_id, nonce, now=now, occupancy=ch.reported_occupancy(420_000, observed_at=now - 1.0, now=now))
     assert (again["action"], again["duplicate"], again["request"]) == ("handoff", True, crossed["request"])
     assert store.record_path(turn_id).read_bytes() == before_bytes

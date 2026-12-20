@@ -123,20 +123,25 @@ def test_claude_stop_hook_blocks_operator_conversation_or_goes_silent_on_autonom
         assert out == {}
 
 
-def test_wildcard_claude_hook_never_races_compact_or_reveals_pending_answers(driver, monkeypatch):
-    """Both hooks can run before the other, followed by a prompt before score."""
+def test_stale_recall_marker_cannot_suppress_driver_pointer_or_stop_policy(driver, monkeypatch):
+    """The compact hook owns recovery. Later events must ignore obsolete private state."""
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(driver))
     monkeypatch.setenv("SESSION_STREAM_HARNESS", "claude-code")
     monkeypatch.setenv("SESSION_HANDOFF_AGENT", "claude-infra")
     monkeypatch.setenv("LU_STATE_ROOT", str(driver))
+    marker = driver / ".agent/sessions/test.recall"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("stale")
     event = {"session_id": "test", "hook_event_name": "SessionStart", "source": "compact"}
     assert driver_state.cmd_claude_hook(json.dumps(event)) == {}
-    from lu_machinery.session_canary import claude_lane
-
-    monkeypatch.setattr(claude_lane, "awaiting_score", lambda sid: sid == "test")
+    event.update(source="resume")
+    context = driver_state.cmd_claude_hook(json.dumps(event))["hookSpecificOutput"]["additionalContext"]
+    assert "render --lane infra" in context and "handoff_note" in context and "recall" not in context
+    event.update(hook_event_name="UserPromptSubmit")
+    assert driver_state.cmd_claude_hook(json.dumps(event))["hookSpecificOutput"]["additionalContext"] == context
+    event.update(hook_event_name="Stop", last_assistant_message="Should I restart?")
+    assert driver_state.cmd_claude_stop_hook(json.dumps(event))["decision"] == "block"
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "worker")
+    assert driver_state.cmd_claude_stop_hook(json.dumps(event)) == {}
     event.update(hook_event_name="UserPromptSubmit")
     assert driver_state.cmd_claude_hook(json.dumps(event)) == {}
-    event.update(hook_event_name="Stop", last_assistant_message="Should I restart?")
-    assert driver_state.cmd_claude_stop_hook(json.dumps(event)) == {}
-    event.update(session_id="other", hook_event_name="UserPromptSubmit")
-    assert "render --lane" in driver_state.cmd_claude_hook(json.dumps(event))["hookSpecificOutput"]["additionalContext"]

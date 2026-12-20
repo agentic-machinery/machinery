@@ -320,3 +320,42 @@ def test_codex_context_checks_rollout_session_and_latest_sample(monkeypatch, tmp
     invalid = cto_report.render("{{context session-1}}", codex_rollout=rollout)
     assert isinstance(invalid, cto_report.RefusedDraft)
     assert invalid.reason == "missing_reading"
+
+
+@pytest.mark.parametrize(
+    ("status", "pace_reason", "expected"),
+    [
+        ("cool", "spend_down", "spending down credits"),
+        ("near_cap", "credit_used_up", "credits used up"),
+    ],
+)
+def test_pool_pace_renders_spend_down_and_credit_used_up_for_codex_a(
+    monkeypatch, status: str, pace_reason: str, expected: str
+) -> None:
+    """Defect class (#3009): {{pool_pace codex:a}} refuses fresh spend_down or credit_used_up verdicts as unknown_reading."""
+    output = {
+        **_POOL_OUTPUT,
+        "pools": {
+            "codex:a": {
+                "stale": False,
+                "status": status,
+                "pace_reason": pace_reason,
+                "used_pct": 100.0 if status == "near_cap" else 42.0,
+            },
+        },
+    }
+    pool_cmd = ["curl", "--disable", "-fsS", "--proto", "=http,https", "--max-filesize", "4194304", "--", _POOL_URL]
+    _reader(monkeypatch, output, expected=pool_cmd)
+    result = cto_report.render("Codex a: {{pool_pace codex:a}}\n")
+    assert result == cto_report.RenderedDraft(
+        f"Codex a: {expected}\n",
+        (cto_report.ReadingEvidence("pool_pace codex:a", expected, shlex.join(pool_cmd)),),
+    )
+
+    unmeasured = {
+        **_POOL_OUTPUT,
+        "pools": {"codex:a": {"stale": False, "status": "unknown", "pace_reason": "unmeasured", "used_pct": 42.0}},
+    }
+    _reader(monkeypatch, unmeasured, expected=pool_cmd)
+    refused = cto_report.render("Codex a: {{pool_pace codex:a}}\n")
+    assert refused == cto_report.RefusedDraft("unknown_reading", "pool_pace", shlex.join(pool_cmd))

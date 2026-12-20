@@ -1418,7 +1418,7 @@ jobs:
           state="$(mktemp -d "$work/affected-state.XXXXXX")"
           cd "$product"
           # Distribute the whole selection by file. A crashed worker fails the run.
-          env -u PYTHONPATH LEARN_UKRAINIAN_PYTHON="$candidate" LU_PRODUCT_ROOT="$product" \
+          env -u PYTHONPATH LEARN_UKRAINIAN_PYTHON="$candidate" LU_BACKUP_PYTHON="$candidate" LU_PRODUCT_ROOT="$product" \
             LU_STATE_ROOT="$state" LEARN_UKRAINIAN_PRIMARY_REPO_ROOT="$product" \
             "$candidate" -m pytest -q -p no:cacheprovider -p no:rerunfailures -n 2 --dist=loadfile --max-worker-restart=0 \
             --timeout=120 --timeout-method=thread --strict-markers -m "$marker" -- "${tests[@]}"

@@ -133,6 +133,7 @@ class Hands(placement.InProcessHands):
         self.exec_refusal = None
         self.source_evidence = {"completed": 3, "initialized": 1}
         self.client_error = b""
+        self.artifacts = {}
         self.final_text = "Placed review complete."
         self.origin = ORIGIN
         self.write = None  # a placed write run's provider: commits in the peer checkout (``write_outputs``)
@@ -193,7 +194,8 @@ class Hands(placement.InProcessHands):
             assert argv[argv.index("--placement-state") + 1] == str(peer_state)
             assert argv[argv.index("--placement-launch") + 1] == str(n)
             assert argv[argv.index("--placement-github-network") + 1] == "192.0.2.0/24"
-            assert "--task-artifacts" not in argv
+            assert "--task-artifacts" in argv
+            assert f"{peer_relay.RELAY_ENV}=main-fleet" in argv and peer_relay.RELAY_ENV not in env
             assert ("--sources-mcp" in argv) is self.expect_sources
             self.boundary_argv = argv
             assert stdin.read() == blobs["prompt"]
@@ -202,6 +204,12 @@ class Hands(placement.InProcessHands):
             assert self.worker_tasks == receipt.parent
             record = json.loads(receipt.with_name("task.json").read_bytes())
             assert (record["task_id"], record["run_nonce"], record["parent_task_id"]) == (task, nonce, "claude-cto")
+            directory = self.worker_tasks / f"{task}.artifacts"
+            directory.mkdir(mode=0o700)
+            for name, body in self.artifacts.items():
+                target = directory / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(body)
             self.write_outputs(receipt, record, n)
             stderr.write(self.client_error)
             stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":3}}\n')
@@ -272,8 +280,12 @@ class Hands(placement.InProcessHands):
         if self.exec_refusal:
             assert files.keys() == {"stderr"} and self.exec_refusal in files["stderr"].decode()
         else:
-            assert files.keys() == ({*placement.PARSER_INPUTS, placement.RECEIPT_BLOB, placement.DELIVERY_BLOB}
-                                    if self.write is None else {*placement.PARSER_INPUTS, placement.COMMITS_BLOB})
+            expected = ({*placement.PARSER_INPUTS, placement.RECEIPT_BLOB, placement.DELIVERY_BLOB}
+                        if self.write is None else {*placement.PARSER_INPUTS, placement.COMMITS_BLOB})
+            if self.artifacts:
+                expected.add(placement.ARTIFACT_MANIFEST)
+                expected.update(f"artifact-{i}" for i in range(len(self.artifacts)))
+            assert files.keys() == expected
         seal = json.loads((launch / "seal").read_bytes())
         assert (seal["launch_digest"], seal["invocation_id"], seal["exit_status"]) == (digest, "a" * 32, exit_status)
         assert seal["files"] == {name: {"size": len(body), "sha256": store.digest(body)} for name, body in files.items()}
@@ -961,6 +973,22 @@ def test_private_repo_placement_never_starts_or_falls_back_to_main(world, args):
     assert store.read(TASK, missing_ok=True) is None
 
 
+def test_placed_read_only_artifacts_survive_peer_release(world):
+    """Placement-dependent artifact loss. Nested binary output must reach main even with a protocol name."""
+    world.enable()
+    world.hands.artifacts = {"nested/plan.md": b"plan", "final": b"\x00\xff"}
+    code, output = world.dispatch("--server", PEER)
+    assert code == 0, output.err
+    record = world.supervise()
+    assert record["status"] == "done", record.get("error")
+    assert world.hands.count("release") == 1
+    root = store.record_path(TASK).with_suffix(".artifacts")
+    summary = record["placement"]["artifacts"]
+    assert (summary["state"], summary["count"], summary["bytes"]) == ("promoted", 2, 6)
+    assert {name: (root / name).read_bytes() for name in world.hands.artifacts} == world.hands.artifacts
+    assert Path(record["result_file"]).read_text() == "Placed review complete."
+
+
 @pytest.mark.parametrize("restart", [False, True])
 @pytest.mark.parametrize("use_default", [False, True])
 def test_success_and_recovery_cannot_publish_a_second_message(world, monkeypatch, restart, use_default):
@@ -1624,9 +1652,8 @@ def test_placed_write_launch_requires_the_push_scanner_and_the_relay(tmp_path, m
         path, "main-fleet", str(checkout))
 
 
-def test_orchestrator_turn_is_never_placed_on_a_peer(world, monkeypatch):
-    """Defect class: a mode that dispatch normalizes to workspace-write (an orchestrator turn) became placeable,
-    though a turn needs main's Monitor lease and Fleet Comms."""
+def test_codex_turn_is_never_placed_on_a_peer(world, monkeypatch):
+    """Normalizing a non-AGY turn to workspace-write must not enable peer placement."""
     world.enable(("codex:workspace-write",))
     monkeypatch.setattr(cli, "_orchestrator_entry", lambda *_a, **_k: {"stream": "epic:9"})
     code, output = world.dispatch("--server", PEER, "--mode", "orchestrator", "--base", "origin/main", "--dry-run",
@@ -1635,11 +1662,36 @@ def test_orchestrator_turn_is_never_placed_on_a_peer(world, monkeypatch):
     assert not world.hands.hello_calls and not world.hands.audit
 
 
-@pytest.mark.parametrize("account", ["a", "b"])
-@pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
-def test_agy_peer_preserves_account_and_delivers(world, account_b, tmp_path, monkeypatch, mode, account):
-    """Defect class: Neon is unplaceable, double sandboxed, or runs with the wrong login or missing inputs."""
+@pytest.mark.parametrize(("mode", "account"), [
+    ("read-only", "a"), ("read-only", "b"), ("workspace-write", "a"), ("workspace-write", "b"), ("orchestrator", "b"),
+])
+def test_agy_peer_preserves_account_and_delivers(world, account_b, tmp_path, monkeypatch, mode, account, dispatch_slice_probe):
+    """Defect class: placement-dependent artifact loss, double sandboxing, wrong login or missing inputs."""
     from lu_machinery.agent_runtime import agy_accounts
+    from lu_machinery.orchestration import dispatch_isolation
+    from lu_machinery.orchestration.issue_stream_audit import load_registry
+
+    turn = mode == "orchestrator"
+    task = "turn-placed" if turn else TASK
+    stream = f"epic:{load_registry()['curriculum-upgrade'][0]}"
+    releases = []
+    if turn:
+        # Simulate the external Monitor and scope. Admission, wire, peer launcher and settlement run for real.
+        dispatch_slice_probe["ready"] = True
+        monkeypatch.setattr(cli, "_orchestrator_entry", lambda *_a, **_k: {"stream": stream})
+        monkeypatch.setattr(cli.host_admission, "claim_turn", lambda *_a, **_k: {"lease": {"stream_id": stream}})
+        monkeypatch.setattr(cli.host_admission, "turn_launch_refusal", lambda *_: None)
+        monkeypatch.setattr(cli.host_admission, "turn_start_deadline", lambda *_: 1e15)
+        monkeypatch.setattr(cli.host_admission, "release_turn", lambda _, **kw: releases.append(kw))
+        monkeypatch.setattr(store, "verify_handoff_note", lambda *_: None)
+        monkeypatch.setattr(worker, "_turn_tree_unproven", lambda _: False)
+        monkeypatch.setattr(worker, "_provider_alive", lambda _: False)
+        (tmp_path / "memory.max").write_text(str(worker.admission.worker_memory_cap_bytes("orchestrator")))
+        (tmp_path / "memory.swap.max").write_text("0")
+        monkeypatch.setattr(dispatch_isolation, "own_cgroup_path", lambda: tmp_path)
+        spawn = worker.admission.spawn_supervisor
+        monkeypatch.setattr(worker.admission, "spawn_supervisor", lambda *a, **kw: (
+            spawn(*a, **kw)[0], {"launch_mode": "scope"}))
 
     remote = tmp_path / "remote.git"
     run_git(tmp_path, "clone", "-q", "--bare", str(world.repo), str(remote))
@@ -1668,23 +1720,31 @@ test "$(cat "$HOME/.gemini/antigravity-cli/antigravity-oauth-token")" = fixture-
 request=$(cat)
 echo "$request" | grep -q 'Review this public checkout'
 echo "$request" | grep -Fq "$LU_TASKS_DIR"
-test "$(cat "$LU_TASKS_DIR/{TASK}.inputs/nested/file")" = staged
+test "$(cat "$LU_TASKS_DIR/{task}.inputs/nested/file")" = staged
 test ! -e "$LU_TASKS_DIR/other.inputs"
 if [ "{mode}" = read-only ]; then
     test ! -e "$LU_TASKS_DIR/task.json"
-    if touch "$LU_TASKS_DIR/{TASK}.inputs/new"; then exit 1; fi
-    if echo changed > "$LU_TASKS_DIR/{TASK}.inputs/nested/file"; then exit 1; fi
+    test -z "${{LU_FLEET_COMMS_RELAY:-}}"
+    echo "proof-{account}" > "$LU_TASKS_DIR/{task}.artifacts/report"
+    if touch "$LU_TASKS_DIR/{task}.inputs/new"; then exit 1; fi
+    if echo changed > "$LU_TASKS_DIR/{task}.inputs/nested/file"; then exit 1; fi
     test "$(cat /agy-inputs/0)" = first
     test "$(cat /agy-inputs/1)" = second
     if echo changed > /agy-inputs/0; then exit 1; fi
     if touch forbidden; then exit 1; fi
+elif [ "{mode}" = orchestrator ]; then
+    test "$LU_INBOX_WORKER" = "{task}-$(cat "{tmp_path}/nonce")"
+    test "$SESSION_EPIC" = curriculum-upgrade
+    test -n "$LU_PLACED_WORKTREE"
+    test "$LU_FLEET_COMMS_RELAY" = fixture
+    case "${{LU_AGY_REVIEW_BROKER:-}}" in ""|*/agy-slots-*/broker.sock) ;; *) exit 1 ;; esac
 else
     grep -q 'example.py' "$LU_TASKS_DIR/task.json"
     echo committed > example.py
     git add example.py
     git -c user.name=Peer -c user.email=peer@example.invalid commit -qm "Fixture
 
-X-Agent: agy/{TASK}"
+X-Agent: agy/{task}"
 fi
 echo '{{"event":"init","model":"gemini-4-neon-high"}}'
 echo '{{"event":"result","result":{{"status":"SUCCESS","response":"Placed response."}}}}'
@@ -1701,48 +1761,71 @@ echo '{{"event":"result","result":{{"status":"SUCCESS","response":"Placed respon
         checkout, out = run_root / "checkout", run_root / "launches" / str(n) / "out"
         out.mkdir(parents=True)
         run_git(world.repo, "worktree", "add", "-b", "peer", str(checkout), "HEAD")
+        if turn:
+            (tmp_path / "nonce").write_text(run.nonce)
+            spec_doc = json.loads(blobs["spec"])
+            assert spec_doc["orchestrator"] == {"stream": stream}
+            assert "orchestrator_run_nonce" not in spec_doc["options"]
+            assert worker._placement_released(store.read(task)) is False
+            for change in ({"agy_account": "a"}, {"mode": "read-only"}, {"model": "other"},
+                           {"orchestrator": {"stream": "bad"}}, {"orchestrator": {"stream": stream, "extra": 1}},
+                           {"owned_paths": ["example.py"]}, {"hard_timeout": 0},
+                           {"options": {**spec_doc["options"], "orchestrator_run_nonce": "a" * 32}}):
+                with pytest.raises(placement.PlacementError, match="placement_request_invalid"):
+                    placement.validate_request({**blobs, "spec": json.dumps({**spec_doc, **change}).encode()},
+                                               task, run.nonce)
         with monkeypatch.context() as unit:
             if host_context.CONTEXT_ENV in os.environ:
                 unit.setenv(host_context.CONTEXT_ENV, os.environ[host_context.CONTEXT_ENV])
             unit.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
             unit.setenv("LU_SCRATCH_ROOT", str(tmp_path / "scratch"))
             unit.setenv(peer_relay.RELAY_ENV, "fixture")
-            unit.setenv(worker.ownership.TASK_ID_ENV, TASK)
+            unit.setenv(worker.ownership.TASK_ID_ENV, task)
             unit.setenv("LU_RUNTIME_TMP_BASE_ROOT", str(peer))
             unit.setenv(write_boundary.PLACEMENT_HOST_CONTEXT_ENV, "")
             unit.setattr(worker.runtime_context, "build", world.build)
             unit.setattr(worker.os, "umask", lambda _: 0o077)
-            code = worker.run_placed_provider(task_id=TASK, run_nonce=run.nonce, launch_number=n,
+            code = worker.run_placed_provider(task_id=task, run_nonce=run.nonce, launch_number=n,
                                               worktree=checkout, run_dir=out, peer_state=peer, blobs=blobs)
         if code != 0:
             pytest.fail((out / "stderr").read_text())
+        if turn:
+            assert not (out / placement.COMMITS_BLOB).exists()
+            with monkeypatch.context() as caller:
+                caller.setenv(worker.ownership.TASK_ID_ENV, task)
+                store.record_handoff_receipt(task, run.nonce, stream, "C-123")
         return placement.FakeProvider({p.name: p.read_bytes() for p in out.iterdir() if p.is_file()})
 
     world.hands.provider = launch
-    staged = world.tasks / f"{TASK}.inputs" / "nested"
+    staged = world.tasks / f"{task}.inputs" / "nested"
     staged.mkdir(parents=True)
     (staged / "file").write_text("staged")
     (world.tasks / "other.inputs").mkdir()
     if mode == "read-only":
         world.bind_state()
-    world.enable((f"agy:{mode}",))
-    extra = ["--owned-path", "example.py"]
+    world.enable(("agy:workspace-write" if turn else f"agy:{mode}",))
+    extra = ["--hard-timeout", "600"] if turn else ["--owned-path", "example.py"]
     if mode == "read-only":
         extra = []
         for name in ("first", "second"):
             (tmp_path / name).write_text(name)
             extra.extend(("--input", str(tmp_path / name)))
     code, output = world.dispatch("--agent", "agy", "--model", "gemini-4-neon-high", "--agy-account", account,
-                                  "--server", PEER, "--mode", mode, "--base", "origin/main", *extra)
+                                  "--server", PEER, "--mode", mode, "--base", "origin/main", *extra, task=task)
     assert code == 0, output.err
-    record = world.supervise()
+    record = world.supervise(task)
     assert (record["server"], record["status"], record["agy_account"]) == (PEER, "done", account), record["error"]
     assert Path(record["result_file"]).read_text() == "Placed response."
     if mode == "read-only":
+        assert (world.tasks / f"{task}.artifacts/report").read_text() == f"proof-{account}\n"
         assert record["write_boundary"]["agy_account"] == account
         assert record["write_boundary"]["canary_passed"] is True
         print("placed test_slots", record["write_boundary"]["test_slots"])
         assert [item["mount"] for item in record["write_boundary"]["inputs"]] == ["/agy-inputs/0", "/agy-inputs/1"]
+    elif turn:
+        assert record[store.HANDOFF_RECEIPT_KEY]["handoff_ref"] == "C-123"
+        assert world.index.count(PEER) == 0
+        assert releases == [{"task_id": task, "run_nonce": record["run_nonce"], "stream": stream}]
     else:
         assert run_git(remote, "show", f'{record["worktree_branch"]}:example.py') == "committed"
 
@@ -2079,3 +2162,57 @@ def test_peer_memory_floor_admits_until_floor_and_falls_back_to_main(
     assert code_exp == 2 and "below_memory_floor" in out_exp.err
 
 
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_neon_b_public_turn_can_use_peer_without_moving_other_turns(
+    world, account_b, local_origin, monkeypatch, dispatch_slice_probe, explicit,
+):
+    """Normalizing a turn to a writer must neither veto b's peer nor enable unapproved accounts."""
+    from lu_machinery.orchestration.issue_stream_audit import load_registry
+
+    stream = f"epic:{load_registry()['curriculum-upgrade'][0]}"
+    world.enable(("agy:workspace-write",), weight="normal")
+    dispatch_slice_probe["ready"] = True
+    monkeypatch.setattr(cli, "_orchestrator_entry", lambda *_a, **_k: {"stream": stream})
+    monkeypatch.setattr(cli.host_admission, "turn_lease_probe", lambda *_: None)
+    args = ("--agent", "agy", "--model", "gemini-4-neon-high", "--mode", "orchestrator",
+            "--base", "origin/main", "--hard-timeout", "600", "--dry-run")
+    target = ("--server", PEER) if explicit else ()
+    code, output = world.dispatch(*args, "--agy-account", "a", *target, task="turn-placed")
+    if explicit:
+        assert code == 2 and "placement_class_unsupported" in output.err, output.err
+    else:
+        assert code == 0 and json.loads(output.out)["server"] == "main", output.err
+    code, output = world.dispatch(*args, "--agy-account", "b", *target, task="turn-placed")
+    assert code == 0, output.err
+    plan = json.loads(output.out)
+    assert (plan["server"], plan["agy_account"], plan["orchestrator"]) == (PEER, "b", {"stream": stream})
+    assert not store.record_path("turn-placed").exists()
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_peer_turn_cannot_export_commits_or_hide_dirty_work(world, tmp_path, committed):
+    """A clean main checkout alone cannot prove a coordinator left the peer worktree unchanged."""
+    start = run_git(world.repo, "rev-parse", "HEAD")
+    (world.repo / "changed").write_text("product")
+    if committed:
+        run_git(world.repo, "add", "changed")
+        run_git(world.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "change")
+    with pytest.raises(placement.PlacementError, match="orchestrator_product_write"):
+        worker._finish_placed_write({"orchestrator": {"stream": "epic:9"}}, world.repo, start, tmp_path)
+    assert not (tmp_path / placement.COMMITS_BLOB).exists()
+
+
+def test_main_refuses_bundle_even_with_valid_turn_response(tmp_path):
+    """An injected commit bundle must never reach the writer landing path for a coordinator."""
+    failure = []
+    output = (b'{"event":"init","model":"gemini-4-neon-high"}\n'
+              b'{"event":"result","result":{"status":"SUCCESS","response":"OK"}}\n')
+    files = {"stdout": output, placement.COMMITS_BLOB: b"bundle"}
+    run = SimpleNamespace(imported_output=lambda n, name: files.get(name), fail=failure.append)
+    spec = TaskSpec("turn-test", "agy", "gemini-4-neon-high", "high", "workspace-write", tmp_path,
+                    tmp_path / "prompt", tmp_path / "final", agy_account="b")
+    worker._settle_placed_provider(run, spec, {"orchestrator": {"stream": "epic:9"}},
+                                   SimpleNamespace(n=1, returncode=0), tmp_path / "stdout", tmp_path / "stderr", None)
+    assert failure == ["orchestrator_product_write"]

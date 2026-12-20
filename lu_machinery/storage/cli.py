@@ -7,8 +7,7 @@ When to use: onboarding, path debugging, quiesced SQLite maintenance, and any
 write to the live Sources store by a script that does not take the lock itself.
 When NOT to use: do not use this to copy, delete, or evict corpus files. The
 only deletion it performs is ``prune --apply``, which removes Sources
-generations under the approved keep rule and only with the plan hash an
-operator authorized; no automation runs it.
+generations only with a matching plan hash and verified backup readback.
 """
 
 from __future__ import annotations
@@ -49,8 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Use status for debugging and hold/lift for quiesced maintenance; "
             "never use this to evict/delete bulk sources.\n"
             "prune removes Sources generations only under the approved keep rule and only\n"
-            "as an operator-authorized prune --apply --expect-plan <plan_sha256>; no\n"
-            "automation runs it."
+            "with verified backup bytes and prune --apply --expect-plan <plan_sha256>."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -163,8 +161,8 @@ def build_parser() -> argparse.ArgumentParser:
             "prints one row for every generation and every .<name>.pruning quarantine,\n"
             "keep or remove, each with reason codes, the bytes the remove rows free, and\n"
             "the plan_sha256 of the whole plan. A generation is kept when it is selected,\n"
-            "among the --keep-newest newest (at least 2), displaced by the last recorded\n"
-            "selector switch, pinned, open by any process (open_reader), not provably\n"
+            "without matching bytes in a completed restic run (backup_unverified),\n"
+            "protected by --keep-newest N (N > 1), pinned, open (open_reader), not provably\n"
             "idle (lease_unprovable), without a receipt its bytes match\n"
             "(receipt_unverified), hard-linked (other_links), not a regular file, with a\n"
             "non-regular sidecar, or beside a quarantine that stays (quarantine_present).\n"
@@ -177,7 +175,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Before the first prune of a store, pin every generation that tracked code,\n"
             "a receipt or a running build names by path (machinery cannot see those\n"
             "names): storage pin <generation> --reason '<who needs it and why>'.\n"
-            "--apply is an operator-authorized step only; no automation runs it. It\n"
+            "Use the active backup environment with RESTIC_REPOSITORY configured.\n"
+            "Dry run and apply both stream backup bytes. After backup, --apply\n"
             "takes the writer lock (which may first rename a pending quarantine back,\n"
             "so the plan changes and needs a fresh dry run), re-derives the plan,\n"
             "refuses prune_plan_changed unless it hashes to --expect-plan, then removes\n"
@@ -190,7 +189,8 @@ def build_parser() -> argparse.ArgumentParser:
             "bytes before and after (--apply) on stdout.\n"
             "Exit codes: 0 planned, or every remove row removed; 1 a remove row was kept,\n"
             "skipped or failed (partial; run a fresh dry run); 2 invalid arguments;\n"
-            "3 refused (reason on stderr)."
+            "3 refused (reason on stderr).\n"
+            "Related: agents_extensions/shared/rules/storage-topology.md"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -199,16 +199,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--keep-newest",
         type=int,
         default=generations.DEFAULT_KEEP_NEWEST,
-        help=(
-            f"Keep this many newest generations, at least {generations.DEFAULT_KEEP_NEWEST} "
-            f"(default: {generations.DEFAULT_KEEP_NEWEST})."
-        ),
+        help="1 keeps the selection alone by default. Larger values also protect the N newest names.",
     )
-    prune.add_argument("--apply", action="store_true", help="Remove the planned generations (operator only).")
+    prune.add_argument("--apply", action="store_true", help="Remove only the planned, backup-verified generations.")
     prune.add_argument(
         "--expect-plan",
         default=None,
-        help="The plan_sha256 of the dry run the operator authorized; required with --apply.",
+        help="The plan_sha256 of the authorized dry run, required with --apply.",
     )
     prune.add_argument("--json", action="store_true", help="Emit JSON (default: human text).")
 

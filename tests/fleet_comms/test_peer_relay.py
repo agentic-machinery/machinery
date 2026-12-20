@@ -116,6 +116,57 @@ def test_placed_worker_publishes_receives_and_acks_on_mains_authority(plane, tas
     assert len(ssh) == 3
 
 
+def test_read_only_question_reaches_coordinator_before_final_delivery(plane, tasks, ssh, tmp_path, monkeypatch):
+    """Placement-dependent artifact loss. A blocked worker must be able to ask for help before settlement."""
+    from contextlib import redirect_stderr, redirect_stdout
+
+    from lu_machinery.dispatcher import write_boundary as wb
+
+    tasks(TASK, mode="read-only")
+    with AuthorityService(root=plane) as service:
+        service.create_channel("cto")
+    broker = wb._Broker.__new__(wb._Broker)
+    broker.boundary = SimpleNamespace(args=SimpleNamespace(task_id=TASK))
+    broker.final_delivery = ("claude-cto", f"dispatch-final:{TASK}:run")
+    broker.deferred_delivery = tmp_path / "final-delivery"
+    broker.final_publish_attempted = broker.question_publish_attempted = False
+    broker.reply_lease = None
+    monkeypatch.setattr(wb, "project_interpreter", lambda: Path(sys.executable))
+
+    def host(argv, key, *, stdin=None):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), monkeypatch.context() as child:
+            child.setattr(sys, "stdin", io.StringIO((stdin or b"").decode()))
+            code = main(argv[4:])
+        return {"returncode": code, "stdout": out.getvalue(), "stderr": err.getvalue()}
+
+    broker._run = host
+    question = {"sender": TASK, "recipient": "claude-cto", "channel": "cto", "body": "question: where?"}
+    with monkeypatch.context() as absent:
+        absent.delenv(peer_relay.RELAY_ENV)
+        with pytest.raises(wb._BrokerRefusal, match="relay"):
+            broker._fleet_publish(question)
+    assert broker._fleet_publish(question)["returncode"] == 0
+    assert not broker.deferred_delivery.exists()
+    with pytest.raises(wb._BrokerRefusal, match="already"):
+        broker._fleet_publish(question)
+    with AuthorityService(root=plane) as service:
+        lease = service.claim_next_delivery("claude-cto", "cto-session")
+        assert service.read_delivery_body(lease.delivery.delivery_id, worker_id="cto-session",
+                                          fence_token=lease.fence_token) == question["body"]
+        service.publish_message(sender="claude-cto", body="answer", channel="cto", recipients=(TASK,),
+                                idempotency_key="reply-1")
+    reply = broker._fleet_deliveries({"verb": "receive", "task": TASK})
+    delivery = json.loads(reply["stdout"])["delivery"]
+    assert delivery["body"] == "answer"
+    ack = broker._fleet_deliveries({"verb": "ack", "task": TASK, "delivery_id": delivery["delivery_id"],
+                                    "fence_token": delivery["fence_token"]})
+    assert json.loads(ack["stdout"])["state"] == "acknowledged"
+    assert len(ssh) == 3
+    broker._fleet_publish({**question, "body": "final"})
+    assert json.loads(broker.deferred_delivery.read_bytes())["body"] == "final" and len(ssh) == 3
+
+
 def published_count(plane):
     with AuthorityService(root=plane) as service:
         return service.store.connection.execute("SELECT COUNT(*) FROM comms_messages").fetchone()[0]
@@ -1181,21 +1232,21 @@ def test_coordinator_turn_context_and_handoff_receipt_flow(tasks, ssh, tmp_path,
     )
     assert not coordinator_handoff.request_path(COORD_TASK, COORD_NONCE).exists()
 
-    # 2. Below boundary -> continue, no handoff request artifact.
-    assert main(["coordinator-relay", "turn-context", "--tokens", "150000"]) == EXIT_OK
+    # 2. Below boundary (native_claude boundary is 400K) -> continue, no handoff request artifact.
+    assert main(["coordinator-relay", "turn-context", "--tokens", "399999"]) == EXIT_OK
     below_out = json.loads(capsys.readouterr().out)
     assert (below_out["action"], below_out["context"], below_out["context_tokens"]) == (
-        "continue", "below_boundary", 150_000,
+        "continue", "below_boundary", 399_999,
     )
     assert not coordinator_handoff.request_path(COORD_TASK, COORD_NONCE).exists()
 
     # 3. Crossing -> publishes one handoff request on main; repeat returns duplicate=True.
-    assert main(["coordinator-relay", "turn-context", "--tokens", "200000"]) == EXIT_OK
+    assert main(["coordinator-relay", "turn-context", "--tokens", "400000"]) == EXIT_OK
     crossed_out = json.loads(capsys.readouterr().out)
     assert (crossed_out["action"], crossed_out["duplicate"], crossed_out["request"]["context_tokens"]) == (
-        "handoff", False, 200_000,
+        "handoff", False, 400_000,
     )
-    assert main(["coordinator-relay", "turn-context", "--tokens", "225000"]) == EXIT_OK
+    assert main(["coordinator-relay", "turn-context", "--tokens", "425000"]) == EXIT_OK
     repeat_out = json.loads(capsys.readouterr().out)
     assert (repeat_out["action"], repeat_out["duplicate"], repeat_out["request"]) == (
         "handoff", True, crossed_out["request"],
@@ -1223,6 +1274,19 @@ def test_coordinator_turn_context_and_handoff_receipt_flow(tasks, ssh, tmp_path,
     )
     stored = store.read(COORD_TASK, COORD_NONCE)
     assert stored is not None and stored[store.HANDOFF_RECEIPT_KEY] == receipt
+
+    # A peer's regular dispatcher must retry the exact receipt on main, never write it in the peer store.
+    from lu_machinery.dispatcher import cli, ownership
+
+    with monkeypatch.context() as placed:
+        placed.setenv(ownership.PLACED_WORKTREE_ENV, "/peer/checkout")
+        args = ["handoff-receipt", COORD_TASK, "--stream", COORD_STREAM, "--handoff-ref", "C-4711",
+                "--outcome", "handoff", "--run-nonce"]
+        assert cli.main([*args, CHILD_NONCE]) == 2
+        assert "relay_coordinator_identity_mismatch" in capsys.readouterr().err
+        assert cli.main([*args, COORD_NONCE]) == EXIT_OK
+        assert json.loads(capsys.readouterr().out) == receipt
+        assert json.loads(ssh[-1][-1])["verb"] == "handoff-receipt"
 
     # Conflicting receipt is refused cleanly; subsequent turn-context sees handoff_receipt_recorded.
     assert main([
@@ -1306,6 +1370,19 @@ def test_coordinator_status_cancel_stage_result_and_driver_state_cli(tasks, ssh,
     cancel_out = json.loads(capsys.readouterr().out)
     assert cancel_out["status"] == "cancelled"
     assert cancelled_calls == [("own-live", "e" * 32)]
+
+    # Placement does not turn a peer's private task directory into a second child authority.
+    from lu_machinery.dispatcher import cli, ownership
+
+    with monkeypatch.context() as placed:
+        placed.setenv(ownership.PLACED_WORKTREE_ENV, "/peer/checkout")
+        assert cli.main(["status", "own-done", "--run-nonce", CHILD_NONCE]) == EXIT_OK
+        assert json.loads(capsys.readouterr().out) == status_out
+        assert cli.main(["stage-result", "own-done", "--run-nonce", CHILD_NONCE, "--to", "own-live"]) == EXIT_OK
+        assert json.loads(capsys.readouterr().out)["status"] == "unchanged"
+        assert cli.main(["cancel", "own-live", "--run-nonce", CHILD_NONCE]) == EXIT_ERROR
+        assert json.loads(capsys.readouterr().out)["error"] == "relay_child_not_owned"
+        assert cancelled_calls == [("own-live", "e" * 32)]
 
     # driver-state show & note bounded to main's CLI with actor binding; path/flag injection refused.
     invocations_log = tmp_path / "ds-argv.log"
@@ -1647,3 +1724,53 @@ def test_coordinator_turn_dispatch_splits_review_cap_from_write_cap(tasks, tmp_p
         assert store.count_pending_relayed_dispatches(COORD_TASK, COORD_NONCE, review_slot=False) == 0
         assert store.count_pending_relayed_dispatches(COORD_TASK, COORD_NONCE) == 1
     assert store.abort_relayed_dispatch(COORD_TASK, COORD_NONCE, "k-pending-rev", res_pending["task_id"]) is None
+
+
+@pytest.mark.parametrize("review", [False, True])
+def test_placed_b_turn_cli_dispatch_and_wait_use_main_child_ledger(tasks, ssh, monkeypatch, capsys, review):
+    """A placed coordinator must not launch on the peer or use the author's own-PR relay."""
+    from lu_machinery.dispatcher import cli, ownership, worker
+
+    _write_coordinator(tasks, agent="agy", agy_account="b", model="gemini-4-neon-high")
+    monkeypatch.setenv(ownership.TASK_ID_ENV, COORD_TASK)
+    monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, "/peer/checkout")
+    monkeypatch.setenv("LU_AGY_REVIEW_BROKER", "/slots-only.sock")
+    monkeypatch.setenv("LU_INBOX_WORKER", f"{COORD_TASK}-{COORD_NONCE}")
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+
+    def launch(args):
+        assert ownership.PLACED_WORKTREE_ENV not in os.environ
+        assert args.repo == "public" and args.prompt == "fixture"
+        assert args.mode == ("read-only" if review else "workspace-write")
+        assert bool(args.require_review_verdict) == review
+        tasks(args.task_id, server=None, run_nonce=CHILD_NONCE, parent_task_id=COORD_TASK, parent_run_nonce=COORD_NONCE)
+        print(args.task_id, CHILD_NONCE, sep="\n")
+        return 0
+
+    monkeypatch.setattr(cli, "_dispatch", launch)
+    args = ["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--repo", "public",
+            "--prompt", "fixture", "--task-id", "child-b", "--worktree"]
+    args += (["--mode", "read-only", "--require-review-verdict", "--pr", "17", "--branch", "feature",
+              "--pinned-head", "c" * 40, "--review-profile", "infra", "--risk", "critical"]
+             if review else ["--mode", "workspace-write", "--owned-path", "example.py"])
+    assert cli.main(args) == 0
+    assert capsys.readouterr().out.splitlines() == ["child-b", CHILD_NONCE]
+
+    def wait(tid, nonce, timeout, poll_interval, reply):
+        assert tid == "child-b" and nonce == CHILD_NONCE and 0 < timeout <= 15 and reply == review
+        return {"task_id": tid, "status": "done", "worktree_path": "/private"}, 0
+
+    monkeypatch.setattr(worker, "wait", wait)
+    assert cli.main(["wait", "child-b", "--run-nonce", CHILD_NONCE, *(["--reply"] if review else [])]) == 0
+    assert json.loads(capsys.readouterr().out) == {"task_id": "child-b", "status": "done"}
+    assert [json.loads(cmd[-1])["verb"] for cmd in ssh] == ["turn-dispatch", "turn-wait"]
+
+
+def test_turn_cannot_obtain_writer_scope_or_expose_its_nonce(tasks, ssh, monkeypatch):
+    """An empty scope would grant unrestricted pushes and disclose the coordinator nonce."""
+    from lu_machinery.dispatcher import ownership
+
+    _write_coordinator(tasks, owned_paths=[])
+    monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, "/peer/checkout")
+    with pytest.raises(ValueError, match="relay_scope_refused"):
+        ownership._load_record(COORD_TASK)

@@ -114,6 +114,7 @@ _TEST_SLOT_SETTINGS = frozenset({
 # interpreter, user bus). The provider's environment is minimal (``environment.child_env``), so the launcher gets
 # these as ``--host-env NAME=VALUE`` and applies them to itself only. The provider gets separate, validated
 # test-slot settings. No credential is ever one of these values.
+_PLACED_FLEET_ENV = ("LU_FLEET_COMMS_RELAY", "LU_FLEET_COMMS_SSH_CONFIG")
 _HOST_CONTEXT = frozenset({
     "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", "LEARN_UKRAINIAN_GITHUB_SLUG", "LEARN_UKRAINIAN_STATE_ROOT",
     "LEARN_UKRAINIAN_PYTHON", "LU_PRODUCT_ROOT", "LU_SCRATCH_ROOT", "LU_RUNTIME_TMP_BASE_ROOT", "LU_TASKS_DIR",
@@ -137,6 +138,7 @@ _BOUND_ROOTS = frozenset({"LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", "LU_PRODUCT_ROOT"
 BROKER_ENV = "LU_WRITE_BOUNDARY_BROKER"
 _BROKER_VERBS = ("github-read", "fleet-publish", "fleet-deliveries", "test-slots-release-verify")
 AGY_REVIEW_BROKER_ENV = "LU_AGY_REVIEW_BROKER"
+_AGY_TURN_VERBS = ("turn-dispatch", "turn-cancel", "test-slots-release-verify")
 _AGY_REVIEW_VERBS = ("review-dispatch", "review-wait", "test-slots-release-verify")
 _SLOTS_VERIFY_VERBS = ("test-slots-release-verify",)
 _MAX_RELEASE_VERIFY_RECORDS = 16
@@ -233,7 +235,8 @@ _CURSOR_SOURCES_SERVER = "sources-relay"
 # rules only from this file and rewrites it at every start through a temporary file beside it, so it is a private
 # copy in HOME's lower layer, as the Claude login's copies are: Cursor's rewrite lands in the discarded upper layer.
 _CURSOR_CLI_CONFIG_HOME = ".cursor/cli-config.json"
-_BROKER_TIMEOUTS = {"gh": 120, "fleet-publish": 30, "fleet-deliveries": 30, "review-dispatch": 300, "review-wait": 120}
+_BROKER_TIMEOUTS = {"gh": 120, "fleet-publish": 30, "fleet-deliveries": 30, "turn-dispatch": 300,
+                    "turn-cancel": 30, "review-dispatch": 300, "review-wait": 120}
 # Connections the broker serves at once; further requests wait in the listen backlog.
 _BROKER_CONNECTIONS = 8
 
@@ -558,9 +561,8 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
             raise ValueError("placement_boundary_unsupported")
         argv += ["--placement-launch", str(placement_launch), "--placement-state", str(placement_state)]
         argv += [arg for network in placement_networks for arg in ("--placement-github-network", network)]
-    elif spec.mode == "read-only" and not savant:
-        # Every native read-only route (Claude, Codex, Cursor, OpenCode) gets its own task artifacts and final
-        # Fleet delivery. Savant has no host broker, which the grant needs.
+    if spec.mode == "read-only" and not savant:
+        # Local and placed routes share the artifact grant. Savant has no host broker, which the grant needs.
         argv.append("--task-artifacts")
     if openai_api:
         if spec.mode != "read-only":
@@ -632,6 +634,7 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
     if placement_launch is not None:
         # The launcher checks the host binding before it masks peer data. Only the provider gets the private view.
         host["LU_TASKS_DIR"] = host_source.get("LU_TASKS_DIR", "")
+        host.update({name: host_source[name] for name in _PLACED_FLEET_ENV if name in host_source})
     # The launcher starts with the provider's environment. Its own GitHub reads (the published address ranges, the
     # github-read relay) use the dispatcher's gh login, never gh under a provider's private config root, where it
     # reads anonymously and the client refuses it below the landing reserve. No GH_* variable reaches the provider.
@@ -1340,13 +1343,13 @@ def _overlaps(path: Path, other: Path) -> bool:
 
 
 def grant_task_artifacts(task_id: str, record: dict, receipt_path: Path, receipt: dict,
-                         protected: tuple[Path, ...]) -> tuple[Path, str]:
+                         protected: tuple[Path, ...], *, placed: bool = False) -> tuple[Path, str]:
     """This read-only run's own ``<task_id>.artifacts`` directory, created if absent, and the run's nonce.
 
     The one grant every read-only boundary uses (this one for Claude, Codex, Cursor and OpenCode, ``agy_sandbox``
     for AGY); the caller binds only the returned directory writable. It needs the task's active read-only record, lies beside
-    that record in the task store, overlaps neither ``protected`` nor the Fleet store, and is a private directory
-    owned by the dispatcher. An existing one is reused only by a relaunch whose earlier receipt at
+    that record (in the launch-private view for a peer), overlaps neither ``protected`` nor the Fleet store, and is
+    a private directory owned by the dispatcher. An existing one is reused only by a relaunch whose earlier receipt at
     ``receipt_path`` names the same run and inode.
     """
     from lu_machinery.dispatcher import store as task_store
@@ -1356,8 +1359,9 @@ def grant_task_artifacts(task_id: str, record: dict, receipt_path: Path, receipt
             or record.get("status") not in ("spawning", "running")
             or not isinstance(nonce, str) or not _REQUEST_ID.fullmatch(nonce)):
         raise Refused("task artifacts require this read-only run's active task record")
-    record_path = task_store.record_path(task_id)
-    path = record_path.parent.resolve(strict=True) / record_path.with_suffix(".artifacts").name
+    # The host task store can hold an unrelated run with this id. Never resolve it for a placed grant.
+    root = receipt_path.parent if placed else task_store.record_path(task_id).parent
+    path = root.resolve(strict=True) / f"{task_id}.artifacts"
     if any(_overlaps(path, other) for other in (*protected, _fleet_plane())):
         raise Refused("task artifacts overlap Git metadata, the worktree or the Fleet store")
     try:
@@ -1405,15 +1409,20 @@ class _Broker:
     """Launch-bound requests, served only to descendants of this run's bubblewrap process."""
 
     agy_review: tuple[str, str] | None = None
+    agy_publish: agy_sandbox._Boundary | None = None
+    agy_turn: bool = False
     slots_verify_only: bool = False
 
     def __init__(self, boundary: _Boundary | None, path: Path, *, final_delivery: tuple[str, str] | None = None,
                  deferred_delivery: Path | None = None, agy_review: tuple[str, str] | None = None,
-                 slots_verify_only: bool = False):
+                 agy_turn: bool = False, slots_verify_only: bool = False,
+                 agy_publish: agy_sandbox._Boundary | None = None):
         import socket
 
         self.boundary = boundary
+        self.agy_publish = agy_publish
         self.agy_review = agy_review
+        self.agy_turn = agy_turn
         self.slots_verify_only = slots_verify_only
         self.agy_process: subprocess.Popen[bytes] | None = None
         self.final_delivery = final_delivery
@@ -1455,6 +1464,10 @@ class _Broker:
             raise _BrokerRefusal("the broker is bound to an AGY review")
         return self.boundary
 
+    @property
+    def publish_boundary(self) -> _Boundary | agy_sandbox._Boundary:
+        return self.agy_publish if self.agy_publish is not None else self.read_boundary
+
     def _serve(self) -> None:
         while not self.closed:
             if not self.slots.acquire(timeout=1):
@@ -1487,7 +1500,7 @@ class _Broker:
             process = (
                 self.agy_process
                 if (self.agy_review or (self.slots_verify_only and self.boundary is None))
-                else self.read_boundary.process
+                else self.publish_boundary.process
             )
         if process is None:
             return False
@@ -1526,9 +1539,11 @@ class _Broker:
                 raise _BrokerRefusal("the request is malformed")
             raw_verb, raw_request_id, payload = request["verb"], request["request_id"], request["payload"]
             verbs = (
+                ("fleet-publish",) if self.agy_publish is not None else
                 _SLOTS_VERIFY_VERBS
                 if getattr(self, "slots_verify_only", False)
-                else (_AGY_REVIEW_VERBS if self.agy_review else _BROKER_VERBS)
+                else _AGY_TURN_VERBS if self.agy_review and self.agy_turn
+                else _AGY_REVIEW_VERBS if self.agy_review else _BROKER_VERBS
             )
             if not isinstance(raw_verb, str) or raw_verb not in verbs:
                 raise _BrokerRefusal("the verb is not one of " + ", ".join(verbs))
@@ -1688,10 +1703,10 @@ class _Broker:
 
     def _run(self, argv: list[str], timeout_key: str, *, stdin: bytes | None = None,
              env: dict[str, str] | None = None, cwd: Path | None = None) -> dict:
-        task_id = self.agy_review[0] if self.agy_review else self.read_boundary.args.task_id
+        task_id = self.agy_review[0] if self.agy_review else self.publish_boundary.args.task_id
         env = {**_host_child_env(task_id), **(env or {})}
         if cwd is None and not self.agy_review:
-            cwd = self.read_boundary.repository
+            cwd = self.publish_boundary.repository
         with self.state:  # cleanup kills every live step, so none may start once it has begun
             if self.closed:
                 raise _BrokerRefusal("the write boundary is closing")
@@ -1725,12 +1740,18 @@ class _Broker:
         return self._module("fleet_comms.peer_relay", [*self.agy_review, verb], verb,
                             stdin=json.dumps(payload).encode(), entry="local_review_main")
 
+    def _require_fleet_route(self) -> None:
+        # Without the relay the CLI would operate on the peer's own Fleet store.
+        if self.deferred_delivery is not None and not os.environ.get("LU_FLEET_COMMS_RELAY", "").strip():
+            raise _BrokerRefusal("placed Fleet relay is unavailable")
+
     def _fleet_deliveries(self, payload: dict) -> dict:
         """Bind the inbox to the launch, and only ack a lease returned to this worker."""
         from lu_machinery.fleet_comms import peer_relay
 
-        if self.final_delivery is None or self.deferred_delivery is not None or self.final_publish_attempted:
+        if self.final_delivery is None or self.final_publish_attempted:
             raise _BrokerRefusal("this launch has no active Fleet reply target")
+        self._require_fleet_route()
         task = self.read_boundary.args.task_id
         if payload.get("task") != task or payload.get("verb") not in ("receive", "ack"):
             raise _BrokerRefusal("only receive and ack for this task are allowed")
@@ -1761,7 +1782,7 @@ class _Broker:
                 "its task record binds no valid recipient other than this task (a parent task ID, when "
                 "present, takes precedence over dispatch --initiator); ask the dispatcher to correct the parent "
                 "task ID or, for a top-level dispatch, to pass a valid --initiator seat such as claude-cto, "
-                "and relaunch" if self.read_boundary.args.task_artifacts else
+                "and relaunch" if self.publish_boundary.args.task_artifacts else
                 "it was launched without task artifacts; ask the dispatcher to relaunch it through a native "
                 "read-only route (Claude, Codex, Cursor or OpenCode, not Savant), which grants them"))
         if self.final_publish_attempted:
@@ -1769,7 +1790,7 @@ class _Broker:
         if set(payload) != {"channel", "body", "sender", "recipient"}:
             raise _BrokerRefusal("fleet-publish takes channel, body, sender and one recipient")
         recipient, key = self.final_delivery
-        task_id = self.read_boundary.args.task_id
+        task_id = self.publish_boundary.args.task_id
         sender, target = payload["sender"], payload["recipient"]
         if not (isinstance(sender, str) and sender == task_id and isinstance(target, str) and target == recipient):
             raise _BrokerRefusal("the sender must be this task and the recipient must be its dispatcher")
@@ -1786,15 +1807,14 @@ class _Broker:
         # the broker's serial lock. Separate run keys also cover format-correction launches.
         question = encoded.lstrip().startswith(b"question:")
         if question:
-            if self.deferred_delivery is not None:
-                raise _BrokerRefusal("a deferred Fleet delivery can only carry a final result")
+            self._require_fleet_route()
             if self.question_publish_attempted:
                 raise _BrokerRefusal("the Fleet question has already been attempted")
             self.question_publish_attempted = True
             key = key.replace("dispatch-final:", "dispatch-question:", 1)
         else:
             self.final_publish_attempted = True
-        if (deferred := getattr(self, "deferred_delivery", None)) is not None:
+        if not question and (deferred := getattr(self, "deferred_delivery", None)) is not None:
             _write_private(deferred, json.dumps({
                 "key": key, "channel": channel, "sender": task_id, "recipient": recipient, "body": body,
             }, ensure_ascii=False).encode(), 0o600)
@@ -2130,11 +2150,6 @@ class _Boundary:
             self.receipt["launch_id"] = f"{self.args.task_id}:{nonce}:{placement_launch}"
             final_delivery = _final_delivery(record, self.args.task_id, nonce)
             deferred_delivery = Path(self.args.receipt).with_name("final-delivery")
-        if self.args.task_artifacts:
-            artifacts, nonce = grant_task_artifacts(self.args.task_id, record, Path(self.args.receipt), self.receipt,
-                                                    (common, self.worktree))
-            outputs.append(artifacts)
-            final_delivery = _final_delivery(record, self.args.task_id, nonce)
         credentials = []
         logins: dict[Path, tuple[Path, bytes]] = {}  # login directory -> its task-local copy, original login
         for raw in self.args.credential or []:
@@ -2201,13 +2216,18 @@ class _Boundary:
         if state_dir is not None:
             peer_state = Path(self.args.placement_state)
             if (not peer_state.is_absolute() or peer_state.resolve() != peer_state or not peer_state.is_dir()
-                    or not state_dir.is_relative_to(peer_state)
+                    or not state_dir.is_relative_to(peer_state) or state_dir.resolve(strict=True) != state_dir
                     or not self.worktree.is_relative_to(peer_state) or _overlaps(state_dir, self.worktree)
                     or any(_overlaps(peer_state, path) for path in checkouts)
                     or any(path.is_relative_to(peer_state) for path in toolchain)):
                 raise Refused("placement_boundary_state_path_invalid")
             # Mask active and released peer data together. Restore this worktree and its inputs below.
             sensitive.append(peer_state)
+        if self.args.task_artifacts:
+            artifacts, nonce = grant_task_artifacts(self.args.task_id, record, Path(self.args.receipt), self.receipt,
+                                                    (common, self.worktree), placed=state_dir is not None)
+            outputs.append(artifacts)
+            final_delivery = _final_delivery(record, self.args.task_id, nonce)
         context_paths = [context_path, host_context.DEFAULT_PATH]
         if placement_launch is not None and (original_context := os.environ.get(PLACEMENT_HOST_CONTEXT_ENV)):
             context_paths.append(Path(original_context))
@@ -3390,7 +3410,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--task-artifacts", action="store_true",
                         help="Grant this read-only task its own persistent artifacts and final Fleet delivery")
     parser.add_argument("--placement-launch", type=_positive_bytes,
-                        help="Placed read-only launch number, e.g. 1. Defer Fleet delivery to main and disable "
+                        help="Placed read-only launch number, e.g. 1. Defer final delivery to main and disable "
                              "GitHub relays. Sources requires a matching task and projection (default: local launch)")
     parser.add_argument("--placement-github-network", action="append", type=ipaddress.ip_network, default=[],
                         help="GitHub egress range verified by main, repeatable and required for placed launches")
@@ -3434,8 +3454,8 @@ def main(argv: list[str]) -> int:
         parser.error(f"--read-path needs --snapshot-bytes and is repeatable at most {MAX_READ_PATHS} times")
     write = args.mode == "workspace-write"
     if args.placement_launch is not None:
-        if write or args.task_artifacts or args.snapshot_bytes is not None:
-            parser.error("--placement-launch requires a read-only launch without artifacts or a snapshot")
+        if write or args.snapshot_bytes is not None:
+            parser.error("--placement-launch requires a read-only launch without a snapshot")
         args.no_github_relays = True
         args.no_sources_relay = args.no_sources_relay or args.sources_mcp is None
         if args.placement_state is None or not any(network.version == 4 for network in args.placement_github_network):
@@ -3444,7 +3464,7 @@ def main(argv: list[str]) -> int:
         parser.error("--placement-github-network and --placement-state require --placement-launch")
     elif args.sources_mcp == "agy":
         parser.error("--sources-mcp agy requires --placement-launch")
-    if args.task_artifacts and (write or args.no_github_relays):
+    if args.task_artifacts and (write or (args.no_github_relays and args.placement_launch is None)):
         parser.error("--task-artifacts requires read-only mode and the host broker")
     if args.monitor_reads and (write or args.no_github_relays):
         parser.error("--monitor-reads requires a local read-only launch with GitHub relays (not Savant or placed)")
@@ -3475,14 +3495,20 @@ def main(argv: list[str]) -> int:
         return REFUSED
     args.provider_env = dict(os.environ)  # the provider's own environment, before the host context is applied
     args.provider_env.pop(PLACEMENT_HOST_CONTEXT_ENV, None)
+    for name in _PLACED_FLEET_ENV:
+        # Only the placed unit's host options may select the relay. The sandbox never gets these settings.
+        args.provider_env.pop(name, None)
+        if args.placement_launch is not None:
+            os.environ.pop(name, None)
     for item in args.host_env:
         name, equals, value = item.partition("=")
-        if name not in _HOST_CONTEXT or not equals or "\0" in value:
+        placed_fleet = args.placement_launch is not None and name in _PLACED_FLEET_ENV
+        if (name not in _HOST_CONTEXT and not placed_fleet) or not equals or "\0" in value:
             receipt["reason"] = f"--host-env names an unknown variable: {name[:40]}"
             _write_receipt(Path(args.receipt), receipt)
             return REFUSED
         # The launcher's own host steps read it; the provider keeps its own environment.
-        if value or name in _HOST_EMPTY_IS_SET:
+        if value or name in _HOST_EMPTY_IS_SET or placed_fleet:
             os.environ[name] = value
         else:
             os.environ.pop(name, None)

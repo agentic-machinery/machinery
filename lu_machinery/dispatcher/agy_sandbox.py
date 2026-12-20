@@ -16,6 +16,8 @@ launches AGY directly. ``providers/agy.py`` returns this module's launcher, whic
   of the Monitor API's read routes (``MonitorReadEgress``, #2468) by sending its own GET from the host;
 * runs the read-only ``gh`` forms on the host through ``_GhBroker`` (argv only, no shell, no token
   inside), so AGY can read, list and search GitHub issues, pull requests and runs;
+* relays a question and a final report to the task's dispatcher through the host Fleet broker.
+  The worker gets only the publish verb and no access to the Fleet store;
 * runs AGY under bubblewrap (``review.isolation``). The root is empty except for read-only binds of
   the system runtime, the AGY binary, the task worktree, its Git metadata, the project virtual environment
   (exposed as the worktree's untracked ``.venv`` link so reviews can run the interpreter and tests) and the selected primary databases and their existing sidecars. PID, IPC, UTS and network namespaces and procfs are private, every capability is
@@ -83,6 +85,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from typing import BinaryIO
 
+    from lu_machinery.dispatcher.write_boundary import _Broker
     from lu_machinery.orchestration.fleet_repos import FleetRepo
 
 # The machinery package's canonical import name: the unresolved name of its directory.
@@ -1192,7 +1195,7 @@ def _account_with_review_broker(task: str, account: str, worktree: Path | None, 
             cleanup.callback(signal.signal, signum, signal.signal(signum, cancel))
         directory = cleanup.enter_context(TemporaryDirectory(prefix="agy-review-", dir=scratch))
         path = Path(directory) / "broker.sock"
-        broker = write_boundary._Broker(None, path, agy_review=(task, nonce))
+        broker = write_boundary._Broker(None, path, agy_review=(task, nonce), agy_turn="orchestrator" in record)
         cleanup.callback(broker.cleanup)
         env[write_boundary.AGY_REVIEW_BROKER_ENV] = str(path)
         entry = argv.index("--")
@@ -2779,6 +2782,7 @@ def _readable(descriptor: int, timeout: float) -> bool:
 class _Boundary:
     created_interpreter = False  # set by run() once it links the project venv into the worktree
     gh: _GhBroker | None = None
+    fleet: _Broker | None = None
     egress: MonitorReadEgress | None = None
 
     def __init__(self, args: argparse.Namespace, receipt: dict):
@@ -2824,7 +2828,7 @@ class _Boundary:
         from lu_machinery.agent_runtime.attempt_boundary import full_review_reads, runtime_files
         from lu_machinery.agent_runtime.review_mcp import _real_agy_token
         from lu_machinery.agent_runtime.sources_read_only import sources_tool_sets
-        from lu_machinery.dispatcher import runtime_context
+        from lu_machinery.dispatcher import runtime_context, write_boundary
         from lu_machinery.dispatcher.git import DATABASE_LINKS
         from lu_machinery.review.isolation import prepare_host_sandbox, wrap_argv_with_sandbox
 
@@ -2861,7 +2865,7 @@ class _Boundary:
         repository = common.parent
         if main_checkout_root(self.worktree).resolve(strict=True) != repository:
             raise Refused("store_primary_disagreement")
-        self.common = common
+        self.common, self.repository = common, repository
         from lu_machinery.dispatcher import site_deps
 
         node_bin: Path | None = None
@@ -2944,14 +2948,15 @@ class _Boundary:
         shared, tasks = runtime_context.read_roots()
         own = runtime_context.task_reads(self.args.task_id)
         artifacts = None
+        final_delivery = None
         if self.args.task_artifacts:
             # The Claude and Codex read-only grant (write_boundary): only this task's own directory is writable.
             from lu_machinery.dispatcher import store as task_store
-            from lu_machinery.dispatcher.write_boundary import grant_task_artifacts
-
             record = task_store.read(self.args.task_id, missing_ok=True) or {}
-            artifacts, _nonce = grant_task_artifacts(self.args.task_id, record, Path(self.args.receipt), self.receipt,
-                                                     (common, self.worktree))
+            artifacts, run_nonce = write_boundary.grant_task_artifacts(
+                self.args.task_id, record, Path(self.args.receipt), self.receipt, (common, self.worktree),
+            )
+            final_delivery = write_boundary._final_delivery(record, self.args.task_id, run_nonce)
         corpus = (repository / "data").resolve()
         reads = [path for path in reads if path != corpus]
         databases = []
@@ -3008,8 +3013,6 @@ class _Boundary:
                 {"op": "stat", "path": str(node_bin / "node"), "expect": "OK"},
                 {"op": "stat", "path": str(node_bin / "npm"), "expect": "OK"},
             ])
-        self.receipt["canary"] = {"targets": sorted({probe["path"] for probe in probes}), "passed": False}
-
         self.gh = _GhBroker(boundary / "gh.sock", self.worktree)
         # This boundary already withholds host credentials and admits only gh reads. Apply the same
         # GitHub egress refusal as every other dispatched seat, without nesting two OS boundaries.
@@ -3043,14 +3046,19 @@ class _Boundary:
             configured_python = configured_interpreter()
             if configured_python != Path(sys.executable):
                 raise Refused("agy_hook_interpreter_binding_mismatch")
+            # The host may name the venv through a release pointer outside the mount.
+            # Keep bin/python itself unresolved so Python still discovers pyvenv.cfg.
+            mounted_python = configured_python.parent.resolve(strict=True) / configured_python.name
+            probes.append({"op": "stat", "path": str(mounted_python), "expect": "OK"})
             for alias, target in interpreter_aliases.items():
                 if not any(alias.is_relative_to(mount) for mount in mounts):
                     hook_runtime_links.extend(("--dir", str(alias.parent), "--symlink", str(target), str(alias)))
             hook_env = {
-                "LU_PYTHON": str(configured_python),
-                "LEARN_UKRAINIAN_PYTHON": str(configured_python),
+                "LU_PYTHON": str(mounted_python),
+                "LEARN_UKRAINIAN_PYTHON": str(mounted_python),
                 "LU_PRODUCT_ROOT": str(product_root()),
             }
+        self.receipt["canary"] = {"targets": sorted({probe["path"] for probe in probes}), "passed": False}
         self.receipt["bwrap"] = str(sandbox.binary)
         report_read, report_write = os.pipe()
         go_read, go_write = os.pipe()
@@ -3071,6 +3079,12 @@ class _Boundary:
             # Before the store's remount, which still needs to create the mount point; it does not recurse.
             masks += ["--bind", str(artifacts), str(artifacts)]
         masks += ["--remount-ro", str(tasks)]
+        if final_delivery is not None:
+            # Use a short socket name even when the host scratch exceeds sockaddr_un.
+            endpoint = boundary / "broker.sock"
+            self.fleet = write_boundary._Broker(None, endpoint, agy_publish=self, final_delivery=final_delivery)
+            masks += ["--ro-bind", str(endpoint), write_boundary._BROKER_INSIDE]
+            hook_env[write_boundary.BROKER_ENV] = write_boundary._BROKER_INSIDE
         masks += [argument for copy, source in overlays for argument in ("--ro-bind", str(copy), str(source))]
         for link, target in databases:
             primary = repository / link.relative_to(self.worktree)
@@ -3212,12 +3226,14 @@ class _Boundary:
             with contextlib.suppress(OSError):
                 self.process.kill()
             self.process.wait()
-        for helper in (self.relay, self.egress, self.gh):
+        for helper in (self.relay, self.egress, self.gh, self.fleet):
             if helper is not None:
                 with contextlib.suppress(Exception):
                     helper.cleanup()
         if self.gh is not None:
             self.receipt["gh"] = list(self.gh.records)
+        if self.fleet is not None:
+            self.receipt["fleet"] = list(self.fleet.records)
         if self.relay is not None:
             self.receipt["sources"] = self.relay.evidence()
         if self.egress is not None:

@@ -165,7 +165,7 @@ def test_claude_driver_disables_advisor_in_provider_environment(tmp_path: Path, 
 
 
 def test_driver_and_interactive_dont_override_provider_auto_compaction(tmp_path: Path) -> None:
-    """An inherited override or a driver-only export silently changes Claude's compact window."""
+    """Catch compact window overrides and driver prompts that reinstate the recall gate."""
     launcher, _, closed, _ = _core_driver_exit_fixture(tmp_path, provider_body="exit 0")
     shutil.copy2(machinery_path("launchers/claude.sh"), launcher.parent / "lu_machinery/launchers/claude.sh")
     shutil.copy2(
@@ -178,7 +178,9 @@ def test_driver_and_interactive_dont_override_provider_auto_compaction(tmp_path:
     assert driver.returncode == 0, driver.stdout + driver.stderr
     assert "compact=unset\n" in driver.stdout
     assert "disabled=unset\n" in driver.stdout
-    assert "BEFORE any state reads" in driver.stdout
+    assert "After any compaction or doubt, first repeat lu-driver-state render" in driver.stdout
+    assert "BEFORE any state reads" not in driver.stdout
+    assert "mint the ten" not in driver.stdout.lower() and "recall" not in driver.stdout.lower()
     assert closed.is_file()
 
     interactive = run_launcher("start-claude.sh", env=env, dry_run=False)

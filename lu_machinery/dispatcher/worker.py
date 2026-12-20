@@ -617,6 +617,10 @@ def _record_failed_launch(path: Path, spec: TaskSpec, record: dict, exc: BaseExc
             # A scope launch ran or ended ambiguously: record launch evidence so per-turn child cap
             # and settlement never exclude this record as a verified pre-launch refusal.
             fields["launch_mode"] = "scope"
+        if isinstance(exc, admission.LaunchRefused) and exc.never_started:
+            # Distinguish "no provider" from a supervisor lost before it reported its group.
+            # Otherwise worktree settlement records provider_liveness_unknown for a refused launch.
+            fields["provider_pgid"] = None
         if cleanup_error is not None:
             fields["launch_cleanup_error"] = _launch_cleanup_text(cleanup_error)
         current.update(fields, finished_at=store.now(), returncode_reason=reason)
@@ -878,6 +882,20 @@ _PRE_LAUNCH_TERMINAL_REASONS = frozenset({
 })
 
 
+def _placement_released(record: dict) -> bool:
+    """A local scope cannot prove a peer stopped. Only reconciliation retires an admitted peer charge."""
+    if placement.is_local_task(record):
+        return True
+    server = _placed_server(record)
+    if not server or server != record.get("server"):
+        return False
+    try:
+        root = placement.state_directory(store.record_path(record["task_id"]).parent)
+        return placement.ChargeIndex(root).lookup(server, record["task_id"], record["run_nonce"]) is None
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def _terminal_child_unsettled_state(other: dict) -> str | None:
     """Return ``'live'`` or ``'unknown'`` when a terminal child lacks proof that its processes and services stopped."""
     from lu_machinery.orchestration import dispatch_isolation
@@ -902,9 +920,23 @@ def _terminal_child_unsettled_state(other: dict) -> str | None:
     if rc_reason is not None and not isinstance(rc_reason, str):
         return "unknown"
 
+    pre_launch_terminated = is_pre_launch_refusal or (
+        isinstance(rc_reason, str)
+        and rc_reason in _PRE_LAUNCH_TERMINAL_REASONS
+        and all(other.get(k) is None for k in NEVER_STARTED_LAUNCH_FIELDS)
+    )
+    if pre_launch_terminated and any(
+        other.get(k) is not None for k in ("provider_started_at", "first_output_at", "last_output_at")
+    ):
+        return "unknown"
     if disp_reason == "provider_processes_alive" or (isinstance(survivors, dict) and bool(survivors)):
         return "live"
-    if disp_reason in {"provider_liveness_unknown", "task_record_damaged"}:
+    # Retention is a snapshot. A verified refusal never launched, and a named scope can
+    # prove whole-tree exit afresh below. A fallback group cannot rule out escaped descendants.
+    if disp_reason == "task_record_damaged" or (
+        disp_reason == "provider_liveness_unknown" and not pre_launch_terminated
+        and not (launch_mode == "scope" and other.get("launch_unit"))
+    ):
         return "unknown"
     try:
         listed_services = dispatch_isolation.listed_task_services(other)
@@ -925,12 +957,9 @@ def _terminal_child_unsettled_state(other: dict) -> str | None:
         }
         if not set(listed_services).issubset(stopped_units):
             return "unknown"
-    pre_launch_terminated = is_pre_launch_refusal or (
-        isinstance(rc_reason, str)
-        and rc_reason in _PRE_LAUNCH_TERMINAL_REASONS
-        and all(other.get(k) is None for k in NEVER_STARTED_LAUNCH_FIELDS)
-    )
     if not pre_launch_terminated:
+        if not _placement_released(other):
+            return "unknown"
         has_launch_evidence = (
             launch_mode in {"scope", "popen-fallback"}
             or other.get("pid") is not None
@@ -1317,6 +1346,8 @@ def _release_stream(record: dict, *, evidence_lost: bool) -> bool:
         elif (services := dispatch_isolation.listed_task_services(published)) != []:
             withheld = ("task_services_unreadable" if services is None
                         else f"task_services_present: {', '.join(services)}")
+        elif not _placement_released(published):
+            withheld = "placement_release_unproven"
         elif (alive := _provider_alive(published)) is not False:
             withheld = "provider_processes_alive" if alive is True else "provider_liveness_unknown"
         else:
@@ -1347,17 +1378,15 @@ def _release_stream(record: dict, *, evidence_lost: bool) -> bool:
 
 
 def _children_hold_may_rerelease(record: dict) -> bool:
-    """True only when this turn's own settlement withheld the claim because children were unsettled.
+    """Retry the full proof only for a recorded child or peer settlement hold.
 
-    That settlement already passed the evidence-lost gate and the rest of the proof, and it recorded
-    the reason. A missing disposition (lost evidence, or a supervisor that died before release) and
-    any other hold reason stay with their existing paths. Never raises.
+    Both holds passed the evidence-lost gate. Missing evidence and other holds stay fenced.
     """
     try:
         if record.get("turn_lease_disposition") != "held":
             return False
         reason = record.get("turn_lease_disposition_reason")
-        return isinstance(reason, str) and reason.startswith("children_unsettled:")
+        return isinstance(reason, str) and (reason.startswith("children_unsettled:") or reason == "placement_release_unproven")
     except Exception:
         return False
 
@@ -1366,7 +1395,7 @@ def _release_parent_stream_if_settled(child: dict) -> None:
     """Release a settled parent turn's stream claim once this child is terminal and nothing else blocks.
 
     The parent's own settlement keeps the claim while any child is live, unknown or unreadable
-    (PR #1310) and does not run again. Only a recorded ``children_unsettled`` hold is re-proved.
+    (PR #1310) and does not run again. Only recorded child or peer settlement holds are re-proved.
     Fail closed: a running parent, a sibling that still blocks, a missing lease, lost evidence,
     or any unreadable state leaves the claim held. Never raises.
     """
@@ -3058,9 +3087,11 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                                        on_stopped_command=partial(_record_stopped_command, record, path))
                 if lingered:
                     _end_lingering(child, spec)
-                    return 0
-                assert child.returncode is not None  # communicate returned after collecting the exit status
-                return child.returncode
+                assert child.returncode is not None  # communicate or _end_lingering collected the exit status
+                status = 0 if lingered else child.returncode
+                if start is None and status == 0:
+                    placement.export_artifacts(state_dir / f"{task_id}.artifacts", run_dir)
+                return status
             except DeadlineExpired:
                 child.terminate()
                 return 124
@@ -3189,8 +3220,16 @@ def _placed_write_start(worktree: Path, *, requires_sources: bool = False) -> st
 def _finish_placed_write(record: dict, worktree: Path, start: str, run_dir: Path) -> None:
     """After the provider's process group has ended (``communicate``, ``_end_lingering``): seal its commits for main
     and remove its scratch."""
-    _bundle_placed_commits(worktree, start, run_dir / placement.COMMITS_BLOB)
-    scratch.settle(record, lambda: True)
+    try:
+        if "orchestrator" in record:
+            # Main checks its own tree separately. Never let a peer turn export a product change.
+            if (git._verification_git(worktree, "rev-parse", "--verify", "HEAD^{commit}") != start
+                    or git._verification_git(worktree, "status", "--porcelain", "--untracked-files=all")):
+                raise placement.PlacementError("orchestrator_product_write")
+        else:
+            _bundle_placed_commits(worktree, start, run_dir / placement.COMMITS_BLOB)
+    finally:
+        scratch.settle(record, lambda: True)
 
 
 def _bundle_placed_commits(worktree: Path, start: str, bundle: Path) -> None:
@@ -3276,6 +3315,8 @@ def _verified_sources_count(boundary: dict) -> int | None:
 def _project_placement(record: dict, outcome: dict) -> None:
     record.update(status=outcome["status"], error=outcome["error"])
     record["placement"]["final_delivery"] = outcome.get("final_delivery")
+    if artifacts := outcome.get("artifacts"):
+        record["placement"]["artifacts"] = artifacts
     if bundle := outcome.get("recovery_bundle"):
         record["placement"]["recovery_bundle"] = bundle
     if (result := outcome.get("result")) and result.get("state") == "promoted":
@@ -3507,7 +3548,12 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             refusal = "review_structured_reply_invalid"
         run.fail(refusal)
         return
-    if spec.mode == "workspace-write":
+    if "orchestrator" in record:
+        # The verified handoff on main is the deliverable. A bundle is a protocol violation.
+        if run.imported_output(n, placement.COMMITS_BLOB) is not None:
+            run.fail("orchestrator_product_write")
+            return
+    elif spec.mode == "workspace-write":
         if run.imported_output(n, placement.COMMITS_BLOB) is None:
             run.abandon("no_deliverable", "placement_commits_missing")
             return
@@ -3516,6 +3562,29 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
         run.commit(spec.final_file, response=text.encode(), land=lambda: _land_placed_commits(run, n, spec, record))
         return
     run.commit(spec.final_file, response=text.encode())
+
+
+def _turn_context_check(task_id: str, run_nonce: str, argv: list[str], last_output_at: str | None) -> None:
+    """Main enforces handoff deadlines for both local and relayed turns."""
+    from lu_machinery.orchestration import coordinator_handoff
+
+    try:
+        decision = coordinator_handoff.enforce_running_turn(task_id, run_nonce)
+    except (OSError, ValueError) as exc:
+        logging.getLogger(__name__).warning(
+            "coordinator context check skipped for %s: %s", task_id, type(exc).__name__
+        )
+        return
+    if decision.get("action") == "terminate":
+        reason = str(decision.get("terminate_reason") or "coordinator_handoff_grace_timeout")
+        seconds = float(decision.get("elapsed_seconds") or decision.get("grace_seconds") or 0.0)
+        raise DeadlineExpired(
+            argv,
+            reason,
+            seconds,
+            last_output_at=last_output_at,
+            diagnostic=str(decision.get("diagnostic") or reason),
+        )
 
 
 def _supervise_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record: dict, path: Path,
@@ -3546,7 +3615,15 @@ def _supervise_placed_provider(run: placement.PlacementRun, spec: TaskSpec, reco
 
         unit = placement.unit_name(run.read()["h"], remote.n)
         # The peer observes its own initial response and silence. Main only sees output at the seal barrier.
-        communicate(remote, Invocation([unit], None, {}, None), stdout, hard_timeout, 0, 0, checkpoint=checkpoint)
+        context_check = None
+        context_interval = 15.0
+        if "orchestrator" in record:
+            from lu_machinery.orchestration import coordinator_handoff
+
+            context_check = partial(_turn_context_check, spec.task_id, record["run_nonce"], [unit], None)
+            context_interval = coordinator_handoff.WATCHDOG_CONTEXT_CHECK_INTERVAL_S
+        communicate(remote, Invocation([unit], None, {}, None), stdout, hard_timeout, 0, 0, checkpoint=checkpoint,
+                    on_context_check=context_check, context_check_interval_s=context_interval)
         if cancelled() or run.cancel_marked():
             if not run.cancel_marked():
                 run.cancel(record["run_nonce"])
@@ -4056,6 +4133,16 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                     nonlocal last_output_at
                     last_output_at = at
 
+                context_check = None
+                context_check_interval = 15.0
+                if "orchestrator" in record:
+                    from lu_machinery.orchestration import coordinator_handoff
+
+                    context_check_interval = coordinator_handoff.WATCHDOG_CONTEXT_CHECK_INTERVAL_S
+
+                    def context_check(argv: list[str] = invocation.argv) -> None:
+                        _turn_context_check(spec.task_id, record["run_nonce"], argv, last_output_at)
+
                 try:
                     lingered = communicate(
                         child, invocation, stdout_path, launch_hard, silence_timeout, initial_response_timeout,
@@ -4064,6 +4151,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                         on_output=record_output,
                         on_first_output=persist_first_output if record.get("first_output_at") is None else None,
                         on_stopped_command=partial(_record_stopped_command, record, path),
+                        on_context_check=context_check,
+                        context_check_interval_s=context_check_interval,
                         initial_last_output_at=record.get("last_output_at"),
                     )
                 finally:
@@ -4579,8 +4668,8 @@ def _orchestrator_review_refusal(record: dict, holder: dict, repo_id: str, branc
     return None
 
 
-def _own_review_reply(record: dict, nonce: str | None) -> dict:
-    """A done review's sealed reply, for its running parent or a settled parent's accepted PR successor (#1075).
+def _own_child_reply(record: dict, nonce: str | None) -> dict:
+    """Return a sealed reply to its authorized caller. Only PR reviews allow successors (#1075).
 
     Write workers run outside the write boundary (#619), whose broker no longer hands an author its review's reply,
     and their launch context forbids reading another task's records. So ``wait --reply`` returns the reply (its
@@ -4591,20 +4680,23 @@ def _own_review_reply(record: dict, nonce: str | None) -> dict:
       or the turn holds accepted PR custody, or
     - when the review's parent task has settled (known terminal status), a running caller that holds the recorded
       accepted PR ownership for that review's PR and repository, on that PR's head branch at the reviewed head.
-    Both paths require ``--run-nonce``. A bound review attempt (#1812) has no branch or PR: see
-    ``_bound_attempt_reply``. Anyone else gets a typed reason, no reply. Opt-in, so plain ``wait``
+    Both paths require ``--run-nonce``. Bound attempts (#1812) and ordinary read-only children
+    (#3035) use ``_direct_child_reply``. Anyone else gets a typed reason, no reply. Opt-in, so plain ``wait``
     output stays an exact copy of the record (task_record_store.is_identical_copy).
     """
     review_branch = _text(record.get("review_branch"))
     bound = not review_branch and _is_bound_attempt(record)
-    if record.get("status") != "done" or not (review_branch or bound):
+    ordinary = (record.get("schema_version") == 2 and record.get("mode") == "read-only"
+                and not admission.review_typed(record)
+                and not any(key in record for key in ("review_branch", "review_attempt", "review_mode", "review_access")))
+    if record.get("status") != "done" or not (review_branch or bound or ordinary):
         return {"result_unavailable": "not_a_done_review"}
     caller = _text(os.environ.get(ownership.TASK_ID_ENV))
     parent_id = _text(record.get("parent_task_id"))
     if not caller or not parent_id:
         return {"result_unavailable": "caller_not_parent"}
-    if bound:
-        return _bound_attempt_reply(record, caller, parent_id, nonce)
+    if bound or ordinary:
+        return _direct_child_reply(record, caller, parent_id, nonce, ordinary=ordinary)
     orchestrator_reply = False
     if caller == parent_id:
         if nonce is None:
@@ -4698,8 +4790,8 @@ def _is_bound_attempt(record: dict) -> bool:
             and all(_text(binding.get(key)) for key in ("review_id", "attempt_id")))
 
 
-def _bound_attempt_reply(record: dict, caller: str, parent_id: str, nonce: str | None) -> dict:
-    """A done bound attempt's sealed reply, for its running parent in the same repository only (#1812).
+def _direct_child_reply(record: dict, caller: str, parent_id: str, nonce: str | None, *, ordinary: bool) -> dict:
+    """A branchless child's sealed reply, for its running parent in the same repository only.
 
     Admission refuses ``--branch`` and ``--pr`` on a bound attempt, so it has no branch or PR head to match; its
     identity is its admitted review and attempt ids, whose manifest pins every input to the dispatch commit
@@ -4715,6 +4807,12 @@ def _bound_attempt_reply(record: dict, caller: str, parent_id: str, nonce: str |
         return {"result_unavailable": "parent_record_unavailable"}
     if holder["status"] not in store.ACTIVE:
         return {"result_unavailable": "parent_not_running"}
+    if ordinary:
+        # A task id can be reused. Only the exact run that dispatched this child may read it.
+        parent_nonce = _text(record.get("parent_run_nonce"))
+        if (not parent_nonce or holder.get("run_nonce") != parent_nonce or holder.get("task_id") != caller
+                or holder.get("settling_at") or not nonce or record.get("run_nonce") != nonce):
+            return {"result_unavailable": "parent_run_mismatch"}
     repo_id = _record_repo_id(record)
     if repo_id is None or not same_repository(_record_repo_id(holder), repo_id):
         return {"result_unavailable": "review_not_of_parent_repository"}
@@ -4788,7 +4886,7 @@ def wait(task_id: str, nonce: str | None = None, timeout: float = 0, poll_interv
                 record["closeout_missing_reason"] = reason or _text(record.get("merged_delivery_lookup")) or "receipt_unavailable"
             if reply:
                 record.update({"result_unavailable": "inside_write_boundary"} if inside
-                              else _own_review_reply(record, nonce))
+                              else _own_child_reply(record, nonce))
             # A failed closeout leaves cleanup to the driver (full-send step 10), so it fails the wait too.
             return record, 0 if record["status"] == "done" and not _closeout_failed(record) else 1
         now_mono = time.monotonic()

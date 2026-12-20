@@ -66,6 +66,8 @@ _POOL_PACE = {
     "conserve": "conserving allowance",
     "behind_target": "behind target",
     "on_target": "on target",
+    "spend_down": "spending down credits",
+    "credit_used_up": "credits used up",
 }
 # Match the context status line's freshness bound. Unlike a recent file mtime,
 # the usage event's timestamp identifies when the context actually was measured.

@@ -34,7 +34,8 @@ SCHEMA = "account-choice.v1"
 MAX_BUDGET_AGE_S = 900.0
 _POOL_FIELDS = ("status", "pace_reason", "target_model", "target_at", "weekly_resets_at", "resets_at",
                 "used_pct", "required_burn_pct_per_hour", "burn_pct_per_hour",
-                "pace_deficit_pct_per_hour", "in_flight", "extra_workers")
+                "pace_deficit_pct_per_hour", "in_flight", "extra_workers",
+                "spend_down", "credit_balance", "headroom_source")
 
 
 def _number(value: object) -> float | None:
@@ -153,6 +154,14 @@ def choose(
             candidate["pools"][pool] = {"kind": kind, **_pool_inputs(row)}
             deficit = _number(row.get("pace_deficit_pct_per_hour"))
             if row.get("status") == "near_cap":
+                continue
+            if kind == "subscription" and row.get("spend_down") is True:
+                credit_balance = _number(row.get("credit_balance"))
+                if row.get("status") == "cool" and credit_balance is not None and credit_balance > 0:
+                    effective_deficit = max(0.0, deficit) if deficit is not None else 0.0
+                    usable.append((effective_deficit, _pool_reset(row, now), _pool_room(row)))
+                else:
+                    pace_unknown = True
                 continue
             if row.get("status") == "cool" and deficit is not None and (kind == "credit" or row.get("target_model")):
                 usable.append((deficit, _pool_reset(row, now), _pool_room(row)))

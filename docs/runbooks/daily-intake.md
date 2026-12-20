@@ -1,0 +1,109 @@
+# Unified Daily On-Server Intake (`lu_machinery.intake`)
+
+Unified daily on-server intake job (`agentic-machinery/machinery#3019`, epic `#2862`).
+Replaces the external security-news and drift-check routines with deterministic
+collection, bounded impact triage, idempotent persistence into `news_store`
+(`/api/news`), and a single concise Fleet Comms alert to `claude-cto` on `HIGH`
+impact items.
+
+## Commands
+
+### 1. Run security news immediately (zero LLM spend)
+
+```bash
+.venv/bin/python -I -m lu_machinery.intake run --collectors secnews --no-llm --json
+```
+
+### 2. Run all collectors with bounded LLM triage
+
+```bash
+.venv/bin/python -I -m lu_machinery.intake run --json
+```
+
+Optional flags:
+
+- `--collectors secnews,advisories,cli,kubedojo,drift`: choose a subset of collectors.
+- `--dry-run`: validate all collected items and triage outputs without persisting or alerting.
+- `--no-llm`: deterministic rule-based impact scoring (`rules-v1`) with zero LLM calls.
+- `--baseline`: run the `cli` collector in baseline mode (`cli-baseline:<cli>:<version>`),
+  covering installed-to-latest deltas and 90-day release feature highlights.
+- `--qualify-helium --qualify-log <path.jsonl>`: week-1 qualification mode running both
+  Gemini Helium (`gemini-helium-medium` via `agy`) and `claude-haiku-5-5`
+  (`mechanical_classification`) on unseen items and appending structured comparison JSONL.
+- `--include-dpkg`: include installed OS packages from `dpkg-query` for `advisories` matching
+  and Ubuntu USN filtering in `secnews`.
+- `--inventory-path <path.json>`: optional OS/kernel inventory JSON forwarded to `advisories`
+  and `secnews` USN matching.
+- `--kubedojo-repo <path>`, `--infra-repo <path>`, `--product-repo <path>`: explicit repo
+  checkouts (auto-discovered from `LU_PRODUCT_ROOT` / sibling checkouts when present).
+- `--state-dir <dir>`: directory for atomic `alerted_keys.json` state tracking delivered and
+  pending HIGH CTO alerts (defaults to `/var/lib/machinery/batch_state/intake` or `$LU_STATE_ROOT/batch_state/intake`).
+
+### 3. Inspect programmatic full-stack coverage
+
+```bash
+.venv/bin/python -I -m lu_machinery.intake coverage --json
+.venv/bin/python -I -m lu_machinery.intake coverage --include-siblings --include-dpkg --json
+```
+
+Exits `0` when every programmatically derived component has a mapped intake feed,
+and `1` when any component is unmapped. `tests/intake/test_stack_coverage.py`
+enforces this guard automatically in CI on `machinery`.
+
+## Collectors
+
+| Collector | Sources | Topic | Event key |
+| --- | --- | --- | --- |
+| `secnews` | The Hacker News RSS, Ubuntu USN RSS (stack-filtered) | `security` | `secnews:thn:<CVE\|sha>` / `usn:<USN-ID>` |
+| `advisories` | `lu_machinery.security.advisory_match` (OSV + CISA KEV + lockfiles/inventory) | `security` | `<CVE\|GHSA\|USN>` |
+| `cli` | `agy` manifest (`stack_pins.yaml`), GitHub releases for `claude`, `codex`, `t3code` | `ai` | `cli:<cli>:<ver>` or `cli-baseline:<cli>:<ver>` |
+| `kubedojo` | Kubernetes releases/deprecations, `cncf/curriculum` (CKA/CKAD/CKS), CNCF projects | `kubedojo` (project `kube-dojo`) | `kubedojo:<slug>:<ver>` |
+| `drift` | Loopback Monitor `/api/orient?lean=true` (`git`, `health`, `runtime`), `/api/ops/v1/alerts`, `lu-driver-state journal list` (`incident`/`escalation`), `gh` PR/milestone checks (honors A1 held PRs `#13700/#13688/#13693/#13696`) | `servers` | `drift:<YYYYMMDD>:<kind>` |
+
+## Security & OPSEC Boundaries
+
+- **SSRF & transport safety (`http_safe.py`):** Explicit HTTPS-only public-host
+  allowlist, port 443 only, no URL credentials, IP-literal rejection, DNS resolution
+  verified against public global IPs (blocking loopback, private, link-local, and
+  cloud metadata ranges), IP-pinned TLS connections with SNI/cert verification,
+  re-validated redirects (max 3 hops), bounded timeouts (`<= 30s`), and byte caps.
+- **XXE-safe XML (`parse_xml_safe`):** Pure-Python XML parser with no DTD or custom
+  entity expansion engine, explicitly rejecting `<!DOCTYPE`, `<!ENTITY`,
+  `<?xml-stylesheet`, null bytes, and excessive nesting depth or payload size.
+- **Untrusted data framing & LLM isolation (`triage.py`):** External RSS/release text is
+  stripped, sanitized, wrapped inside `<<<BEGIN_UNTRUSTED_EXTERNAL_DATA>>>` /
+  `<<<END_UNTRUSTED_EXTERNAL_DATA>>>` markers, and passed on stdin only. Both LLM runners
+  execute in a fresh empty `0700` temporary working directory with a stripped environment
+  (`PATH`/`HOME`/`LANG` only, plus `CLAUDE_CONFIG_DIR` for Claude login when set; no
+  repository cwd or ambient secrets). Primary Helium (`agy`) runs via stream-json stdin/stdout
+  (`--mode plan --input-format stream-json --output-format stream-json
+  --disable-slash-commands --no-server --sandbox --settings <deny-all-tools-and-mcp>`) inside
+  a minimal read-only `bwrap` boundary that masks `$HOME/.gemini/config/mcp_config.json` with
+  an empty `{"mcpServers":{}}` file and mounts the host/repo read-only (failing closed to
+  locked-down Haiku whenever `bwrap` is unavailable); fallback Haiku (`claude`) disables all
+  built-in tools (`--tools ""`), ambient MCP servers
+  (`--strict-mcp-config --mcp-config <empty-json>`), settings (`--setting-sources ""`),
+  slash commands (`--disable-slash-commands`), and session persistence (`--no-session-persistence`).
+- **Proposals only:** Intake never auto-upgrades pins or edits host state; every
+  `suggested_action` is explicitly tagged `[proposal - awaiting security review]`.
+- **OPSEC (P8):** All persisted titles, summaries, and CTO alerts are scrubbed via
+  `lu_machinery.api.opsec_scan` so private hostnames, IPs, and filesystem paths
+  never enter `news_store` or public outputs.
+
+## Persistence & Alerting
+
+- Writes idempotently via `LU_NEWS_STORE_CLI` (`add --event-key ...`) or direct
+  `news_store.add_news` with per-item transaction/savepoint isolation (`0` duplicate rows
+  on re-run; items become visible on `GET /api/news`).
+- Existing `event_key`s are read completely before triage (exact Postgres `ANY(%s)` query
+  or full paginated scan on CLI/HTTP backends) and fail closed on lookup error, so old items
+  past row 100 never re-alert and lookup failures never treat all items as unseen.
+- Sends **one** concise Fleet Comms message to `claude-cto` per run **only** when
+  unalerted `HIGH`-impact, KEV/active-exposure, or urgent-drift items exist; silent otherwise.
+- Pending HIGH alert payloads are durably written to `<state-dir>/alerted_keys.json` before
+  publishing and marked alerted only **after** publish succeeds, so publish failures are
+  retried cleanly on the next run without duplicating already-alerted items.
+
+## Scheduling
+
+The `05:30 UTC` systemd timer and host unit wiring land separately in `machinery-infra`.

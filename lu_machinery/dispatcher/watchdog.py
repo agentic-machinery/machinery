@@ -159,10 +159,14 @@ class DeadlineExpired(subprocess.TimeoutExpired):
         *,
         activity_sources: str | None = None,
         last_output_at: str | None = None,
+        diagnostic: str | None = None,
     ):
         super().__init__(argv, seconds)
         self.kind = kind
         self.last_output_at = last_output_at
+        if diagnostic is not None:
+            self.diagnostic = diagnostic
+            return
         sources = activity_sources or "stdout output"
         if kind == "initial_response_timeout":
             self.diagnostic = (
@@ -211,6 +215,8 @@ def communicate(
     on_output=None,
     on_first_output: Callable[[str], None] | None = None,
     on_stopped_command: Callable[[StoppedCommand], None] | None = None,
+    on_context_check: Callable[[], None] | None = None,
+    context_check_interval_s: float = 15.0,
     initial_last_output_at=None,
 ):
     """Wait for a file-fed child while enforcing hard, initial-response, and stdout-silence deadlines.
@@ -220,6 +226,8 @@ def communicate(
     ``on_output`` receives the UTC ISO-8601 timestamp each time ``stdout_path`` grows.
     ``on_first_output`` receives the observation time of the first valid stdout event.
     ``on_stopped_command`` receives a recovery note when a stopped provider command is killed.
+    ``on_context_check`` runs periodically (every ``context_check_interval_s`` seconds) while the
+    provider runs; raising ``DeadlineExpired`` ends the wait so the supervisor terminates cleanly.
 
     ``checkpoint`` runs between waits; whatever it raises ends the wait with the child still running.
     Returns True when the child was still alive ``TERMINAL_EXIT_GRACE_S`` after its terminal result, so
@@ -233,6 +241,8 @@ def communicate(
     last_output_at = initial_last_output_at
     terminal_at = None
     next_stop_scan = started + _STOPPED_COMMAND_SCAN_S
+    check_interval = max(0.05, float(context_check_interval_s))
+    next_context_check = started + check_interval
     stopped_since: dict[frozenset[tuple[int, int]], float] = {}
 
     def observe_stdout(now, *, exited=False):
@@ -323,6 +333,9 @@ def communicate(
                 activity_sources="AGY conversation stream or model request" if activity is not None else None,
                 last_output_at=last_output_at,
             )
+        if terminal_at is None and on_context_check is not None and now >= next_context_check:
+            next_context_check = now + check_interval
+            on_context_check()
         if terminal_at is None and on_stopped_command is not None and sys.platform == "linux" and now >= next_stop_scan:
             next_stop_scan = now + _STOPPED_COMMAND_SCAN_S
             _recover_stopped_groups(child.pid, now, stopped_since, on_stopped_command)

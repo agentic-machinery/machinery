@@ -94,6 +94,75 @@ def test_placed_opencode_without_inputs_or_outputs_keeps_an_empty_read_only_task
     assert code == 0 and receipt["status"] == "ran", receipt
 
 
+@pytest.mark.parametrize("agent", ["codex", "claude"])
+@pytest.mark.parametrize("placed", [False, True])
+def test_placed_artifacts_writable_only_inside_own_directory(primary, tmp_path, monkeypatch, agent, placed):
+    """Placement-dependent artifact loss or refusal of a question inside a native read-only launch."""
+    from lu_machinery.agent_runtime.read_only_tmp import create_dispatch_lease
+    from lu_machinery.dispatcher.types import Invocation, TaskSpec
+    from lu_machinery.fleet_comms import peer_relay
+
+    repo, checkout, _ = primary
+    tasks = repo / "batch_state/tasks"
+    tasks.mkdir(parents=True)
+    view = tasks
+    placement = {}
+    if placed:
+        peer = tmp_path / "hands"
+        run = peer / "runs" / ("a" * 24)
+        view = run / "launches/1/out/.task"
+        view.mkdir(parents=True)
+        checkout = run / "checkout"
+        _git(repo, "worktree", "add", "-q", "-b", "peer", str(checkout), "HEAD")
+        placement = dict(placement_launch=1, placement_state=peer, placement_networks=(_GITHUB_RANGE,))
+        monkeypatch.setenv(peer_relay.RELAY_ENV, "test-relay")
+    record = view / ("task.json" if placed else "wb-test.json")
+    record.write_text(json.dumps({
+        "task_id": "wb-test", "agent": agent, "mode": "read-only", "status": "running", "run_nonce": "a" * 32,
+        "parent_task_id": "claude-cto", "options": {},
+    }))
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setenv("LU_RUNTIME_TMP_BASE_ROOT", str(view if placed else tmp_path))
+    if agent == "codex":
+        create_dispatch_lease("wb-test", checkout)
+    else:
+        (Path.home() / ".claude").mkdir()
+    calls = []
+
+    def host(self, argv, key, *, stdin):
+        calls.append((write_boundary._host_child_env("wb-test").get(peer_relay.RELAY_ENV), stdin))
+        return {"returncode": 0, "stdout": "sent", "stderr": ""}
+
+    monkeypatch.setattr(write_boundary._Broker, "_run", host)
+    monkeypatch.setattr(write_boundary, "project_interpreter", lambda: Path(sys.executable))
+    script = _BROKER_CLIENT.split("good =")[0] + """
+assert "LU_FLEET_COMMS_RELAY" not in os.environ
+os.chdir(os.environ["LU_TASKS_DIR"])
+open("wb-test.artifacts/report", "w").write("proof")
+for path in ("other.artifacts", "task.json"):
+    try:
+        open(path, "w").close()
+    except OSError:
+        continue
+    raise AssertionError(path)
+question = {"sender": "wb-test", "recipient": "claude-cto", "channel": "cto", "body": "question: where?"}
+assert send("fleet-publish", question, "1" * 32) == 0
+"""
+    spec = TaskSpec("wb-test", agent, "probe-model", "high", "read-only", checkout, view / "prompt", view / "final")
+    env = {name: os.environ[name] for name in ("PATH", "HOME")}
+    invocation = Invocation([sys.executable, "-I", "-c", script], None, env, None)
+    argv = write_boundary.launcher(spec, invocation, record, **placement)
+    monkeypatch.setenv("LU_TASKS_DIR", str(view))
+    monkeypatch.delenv(peer_relay.RELAY_ENV, raising=False)
+    code = write_boundary.main(argv[5:])
+    receipt = json.loads(write_boundary.receipt_file(record).read_text())
+    assert code == 0 and receipt["status"] == "ran", receipt
+    assert (view / "wb-test.artifacts/report").read_text() == "proof"
+    assert calls == [("test-relay" if placed else None, b"question: where?")]
+    if placed:
+        assert not (tasks / "wb-test.artifacts").exists()
+
+
 def test_placed_sources_handshake_order(tmp_path, protocol_server):
     """Check handshake order with the same approved read and request id throughout."""
     from lu_machinery.dispatcher import agy_sandbox
@@ -1250,7 +1319,8 @@ def broker(primary, tmp_path, monkeypatch):
     return instance
 
 
-def test_read_only_question_spends_final_or_receives_another_tasks_reply(broker, monkeypatch, capsys):
+@pytest.mark.parametrize("body", [["question: inputs?"], ["inputs?", "--kind", "question"]])
+def test_read_only_question_spends_final_or_receives_another_tasks_reply(broker, monkeypatch, capsys, body):
     from lu_machinery.fleet_comms.cli import main
 
     broker.final_delivery = ("dispatch-owner", "dispatch-final:wb-test:run")
@@ -1274,7 +1344,7 @@ def test_read_only_question_spends_final_or_receives_another_tasks_reply(broker,
     monkeypatch.setattr(write_boundary, "broker_call", relay)
     broker._run = host
     publish = ["--sender", "wb-test", "--recipient", "dispatch-owner", "--idempotency-key"]
-    ask = ["channel", "publish", "cto", "question: inputs?", *publish]
+    ask = ["channel", "publish", "cto", *body, *publish]
     assert main([*ask, "ask-wb-test-1"]) == 0
     assert main([*ask, "ask-wb-test-2"]) == 3
     assert main(["deliveries", "receive", "--recipient", "other", "--worker-id", "other"]) == 3
