@@ -55,12 +55,16 @@ hard-code or invent a server host.
      snapshot.
 4. Expand only to task-relevant endpoints:
    - `/api/issues/streams` for issue-to-epic membership;
+   - `/api/epics/graph/v1` for areas, epics and their open issues;
+   - `/api/comms/v1/plane-status` for the message-plane mode;
    - `/api/worktrees` for checkout inventory;
    - `/api/runtime/agents`, `/api/runtime/auth`, and
      `/api/runtime/transport-health` for live harnesses, auth, and fresh Codex
      process health;
    - `/api/state/routing-budget` for the API routing view;
-   - `/api/delegate/active` for active external work;
+   - `/api/git/pull-requests` for open PRs, CI, review and queue state;
+   - `/api/delegate/active` for active external work, and
+     `/api/delegate/tasks/<task-id>` for one task;
    - `/api/comms/inbox?agent=<exact-agent>` for unread deliveries.
 5. Give each read a two-second deadline. A timeout, error, stale timestamp, or
    null field is missing evidence, never an empty queue, zero usage, free
@@ -86,7 +90,7 @@ hard-code or invent a server host.
 
 ## Resolve exactly one area and focus epic
 
-- Resolve `TARGET` through `lu_machinery/config/fleet_taxonomy.yaml`. An area is the
+- Resolve `TARGET` through `/api/epics/graph/v1`. An area is the
   projection of its registered epics, not another backlog or independently
   edited plan.
 - Prefer an exact operator target, `SESSION_EPIC`, valid launcher lease, or
@@ -129,13 +133,12 @@ Every substantive change must preserve this trace:
 
 ## Dynamic subscription and capacity routing
 
-Read `/api/state/routing-budget`, `/api/runtime/agents`, and active-work state
-first. Then query the fleet capacity commands as the local quota and health
-probe (`codexbar usage` is retired, 2026-10-16):
+Read `/api/state/routing-budget`, `/api/state/pace/v1`, `/api/runtime/agents`,
+and active-work state first. Then run the fleet capacity pick (`codexbar usage`
+is retired, 2026-10-16):
 
 ```bash
 .venv/bin/python -m lu_machinery.fleet.capacity_pick --json
-.venv/bin/python -m lu_machinery.fleet.usage show
 ```
 
 - If direct Gemini is unauthenticated, use the Antigravity Google AI Ultra
@@ -144,8 +147,10 @@ probe (`codexbar usage` is retired, 2026-10-16):
   `willLastToReset` when present. For other providers use live used percentage,
   reset time, health, and in-flight work, and label the picture partial.
 - Never persist live percentages or fixed fleet width in policy.
-- Before fan-out, resolve the repository common directory and inspect
-  `df -h /`, `.worktrees` size, and `/api/worktrees`. Disk is a hard gate and
+- Before fan-out, read `/api/telemetry/v1/servers` for root disk and load,
+  `/api/ops/v1/disk` for what fills the disk (`project_checkouts` and
+  `worker_scratch`), `df -h <primary checkout>/.worktrees` (the checkout itself before its first worktree) for the filesystem
+  admission measures, and `/api/worktrees`. Disk is a hard gate and
   wins every conflict. Reap only exact, safely terminal worktrees through the
   repository lifecycle.
 - Select routes lexicographically:
@@ -234,7 +239,7 @@ owned paths, lifecycle, state, evidence, PR, reviewer, and disposition.
 
 ## Fleet-comms, review, and closeout
 
-- Run `.venv/bin/python -m lu_machinery.fleet_comms plane-status` before assuming
+- Read `/api/comms/v1/plane-status` before assuming
   message-plane behavior. Use its metrics, bottleneck, backlog, and
   dead-letter surfaces when the cycle needs them.
 - Drain and acknowledge the exact live-driver inbox at the boundaries required

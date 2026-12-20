@@ -479,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Fail a merge-queue candidate unless every PR in it has an approved cross-family review\n"
         f"({STATUS_CONTEXT} = success) on its current head, or no status and a Trivial diff.\n"
-        "Use inside ci.yml on merge_group only.",
+        "Use inside the required CI Gate job on merge_group only.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
@@ -490,7 +490,8 @@ def main(argv: list[str] | None = None) -> int:
             "Outputs: one line per member PR on stdout, ::error:: annotations; fetches missing commits, no other writes.\n"
             "Exit codes: 0 every member approved or Trivial; 1 a member unapproved or the candidate unverifiable;\n"
             "2 invalid arguments.\n"
-            "Related: .github/workflows/ci.yml (CI Gate); docs/runbooks/ci-gate.md; lu_machinery/review/record_cf_verdict.py."
+            "Related: CI Gate in .github/workflows/ci-gate.yml (machinery) and .github/workflows/ci.yml (product);\n"
+            "docs/runbooks/ci-gate.md; lu_machinery/review/record_cf_verdict.py."
         ),
     )
     parser.add_argument("--event-file", help="merge_group event JSON; default: $GITHUB_EVENT_PATH")

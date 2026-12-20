@@ -78,6 +78,8 @@ def protocol_server(monkeypatch):
                 tools = [{"name": "query_wikipedia", "inputSchema": {"type": "object"}}]
                 if fault != "writers":
                     tools.append({"name": "verify_word", "inputSchema": {"type": "object"}})
+                if fault not in ("writers", "no-search"):
+                    tools.append({"name": "search_text", "inputSchema": {"type": "object"}})
                 result = {"tools": tools}
             else:
                 result = {"content": [{"type": "text", "text": "matches in VESUM"}]}
@@ -130,6 +132,7 @@ class Hands(placement.InProcessHands):
         self.hello_calls = 0
         self.capabilities = {}
         self.expect_sources = False
+        self.clone_declares_sources = False
         self.exec_refusal = None
         self.source_evidence = {"completed": 3, "initialized": 1}
         self.client_error = b""
@@ -222,6 +225,13 @@ class Hands(placement.InProcessHands):
                 binding = build_host_layout(self.scratch / "bound-product")
                 product = Path(binding.data["repos"]["public"])
                 shutil.copytree(Path(os.environ["LU_PRODUCT_ROOT"]) / ".mcp", product / ".mcp")
+                # The peer clone identifies the Sources consumer. Only the bound product supplies policy.
+                if self.clone_declares_sources:
+                    from lu_machinery.agent_runtime.sources_read_only import SERVER_RELATIVE_PATH
+
+                    declaration = self.scratch / "repo" / SERVER_RELATIVE_PATH
+                    declaration.parent.mkdir(parents=True)
+                    declaration.write_text("# The relay must not read annotations from this clone.")
                 (product / ".mcp.json").write_text(json.dumps({
                     "mcpServers": {"sources": {"url": verify_run.DEFAULT_SOURCES + "/mcp"}},
                 }))
@@ -492,7 +502,7 @@ def test_peer_shortfall_cannot_be_covered_by_idle_main(world, monkeypatch, resou
 @pytest.mark.parametrize("case", ["branch", "pr", "fifo", "write-inputs", "symlink", "not-directory", "link", "hardlink", "unreadable",
                                 "traversal", "count", "budget", "control"])
 def test_main_only_dependencies_never_reach_a_peer(world, local_origin, case):
-    """Automatic placement must keep takeovers and unsafe staged files on main. A forced peer must explain the dependency."""
+    """Automatic placement keeps takeovers on main. Only a branch-bound takeover can opt into a peer."""
     world.enable(("codex:read-only", "codex:workspace-write"), weight="normal")
     args = ["--dry-run"]
     if case in {"branch", "pr", "write-inputs"}:
@@ -539,6 +549,14 @@ def test_main_only_dependencies_never_reach_a_peer(world, local_origin, case):
     assert code == 0, output.err
     assert json.loads(output.out)["server"] == "main"
     code, output = world.dispatch(*args, "--server", PEER)
+    if case == "branch":
+        assert code == 0, output.err
+        assert json.loads(output.out)["server"] == PEER
+        # A caller-supplied commit would skip remote branch discovery and invalidate the publication lease.
+        code, output = world.dispatch(*args, "--server", PEER, "--pinned-head", run_git(local_origin, "rev-parse", "main"))
+        assert code == 2 and "placement_requires_main" in output.err and "ownership" in output.err
+        assert store.read(TASK, missing_ok=True) is None
+        return
     assert code == 2 and "placement_requires_main" in output.err and reason in output.err, output.err
     assert not world.hands.hello_calls and store.read(TASK, missing_ok=True) is None
 
@@ -688,6 +706,27 @@ def test_unreachable_placed_run_never_falls_back_to_main(world, monkeypatch):
     assert world.index.count(PEER) == 1
 
 
+@pytest.mark.parametrize("verification_brief", [False, True])
+def test_placed_generic_task_gets_sources_without_mandatory_call(world, protocol_server, verification_brief):
+    """Unlabelled peer work lost the relay, but provisioning it must not make an unused tool fail a job."""
+    world.enable(weight="normal")
+    world.hands.capabilities["sources_available"] = True
+    world.hands.expect_sources = True
+    world.hands.source_evidence = {"completed": 0, "initialized": 1}
+    world.hands.clone_declares_sources = not verification_brief
+    prompt = "Check the public checkout."
+    if verification_brief:
+        # A skill request also needs the host product when the target itself declares no Sources server.
+        prompt = "Load verify-ukrainian for the review."
+    code, output = world.dispatch("--research-task-family", "curriculum", "--prompt", prompt, "--server", PEER)
+    assert code == 0, output.err
+    record = world.supervise()
+    assert record["status"] == "done", record["error"]
+    assert record["sources_mcp_call_count"] == 0
+    assert [request["method"] for _, request in protocol_server.calls] == [
+        "initialize", "notifications/initialized", "tools/list"]
+
+
 @pytest.mark.parametrize("flag,value", [
     ("--language-lane", "ukrainian"), ("--review-profile", "ukrainian"),
     ("--research-track", "l2-uk-a1"), ("--research-task-family", "ukrainian-review"),
@@ -719,6 +758,7 @@ def test_ukrainian_peer_preserves_sources_requirement_and_verified_count(world, 
     ([None, "reset"], "initialized_transport"), ([None, None, "eof"], "list_transport"),
     (["id"], "initialize_protocol"), (["rpc"], "initialize_rpc"),
     ([None, 403], "initialized_http_403"), ([None, None, "writers"], "list_protocol"),
+    ([None, None, "no-search"], "list_protocol"),
     (["stall"], "initialize_timeout"),
 ])
 def test_healthy_get_does_not_authorize_unusable_sources(world, protocol_server, faults, reason, monkeypatch):
@@ -804,11 +844,13 @@ def test_placed_writer_cannot_publish_after_denied_initialization(world, local_o
 
 
 @pytest.mark.parametrize("completed", [2, 0])
+@pytest.mark.parametrize("family", ["ukrainian-authoring", "curriculum"])
 def test_placed_writer_settles_with_the_client_count_used_for_admission(
-    world, local_origin, protocol_server, sources_product, tmp_path, monkeypatch, completed,
+    world, local_origin, protocol_server, sources_product, tmp_path, monkeypatch, completed, family,
 ):
     """A placed writer lost its verified count at settlement. A successful probe alone counts for zero."""
     world.enable(("codex:workspace-write",))
+    world.hands.clone_declares_sources = True
     world.hands.capabilities["sources_available"] = True
     world.hands.expect_sources = True
     scratch = tmp_path / "scratch"
@@ -834,13 +876,13 @@ def test_placed_writer_settles_with_the_client_count_used_for_admission(
         return SimpleNamespace(returncode=0)
 
     world.hands.write = provider
-    code, output = world.dispatch("--mode", "workspace-write", "--research-task-family", "ukrainian-authoring",
+    code, output = world.dispatch("--mode", "workspace-write", "--research-task-family", family,
                                   "--base", "origin/main", "--server", PEER, "--owned-path", "placed.txt")
     assert code == 0, output.err
     record = world.supervise()
     assert [request["method"] for _, request in protocol_server.calls] == [
         "initialize", "notifications/initialized", "tools/list"]
-    if completed:
+    if completed or family == "curriculum":
         assert record["status"] == "done", record["error"]
     else:
         assert (record["status"], record["error"]) == ("failed", "placement_sources_read_unproven")
@@ -929,11 +971,14 @@ def test_placed_author_cannot_silently_drop_sources_or_enable_writers(world, sou
 @pytest.mark.parametrize("args", [
     ("--language-lane", "ukrainian"), ("--review-profile", "ukrainian"),
     ("--research-track", "l2-uk-a1"), ("--mode", "workspace-write", "--research-task-family", "ukrainian-authoring"),
+    ("--prompt", "Load verify-ukrainian for this review."), ("--research-task-family", "curriculum"),
 ])
-def test_ukrainian_automatic_fallback_and_explicit_refusal_on_old_or_offline_peer(
+def test_sources_automatic_fallback_and_explicit_refusal_on_old_or_offline_peer(
     world, local_origin, sources_product, capabilities, args,
 ):
     """An absent tunnel must neither start a peer nor misdiagnose a supported class."""
+    if "curriculum" in args:
+        world.metadata["sources_server"] = ".mcp/servers/sources/server.py"
     world.enable(("codex:read-only", "codex:workspace-write"), weight="normal")
     world.hands.capabilities = capabilities
     args = (*args, "--base", "origin/main")
@@ -941,6 +986,8 @@ def test_ukrainian_automatic_fallback_and_explicit_refusal_on_old_or_offline_pee
     assert code == 0, output.err
     plan = json.loads(output.out)
     assert plan["server"] == placement.MAIN and plan["placement"]["refused"] == {PEER: "sources_unavailable"}
+    code, output = world.dispatch(*args, "--server", PEER, "--dry-run")
+    assert code == 2 and "placement_sources_unavailable" in output.err
     code, output = world.dispatch(*args, "--server", PEER)
     assert code == 2 and "placement_sources_unavailable" in output.err
     assert world.hands.audit == [("list", "*", None)] and store.read(TASK, missing_ok=True) is None
@@ -1289,7 +1336,7 @@ def test_placed_push_hook_uses_runtime_when_checkout_contains_an_old_checker(tmp
 
 
 @pytest.mark.parametrize("case", ["lands", "granted_during_run", "cancel_during_landing", "remote_moved",
-                                  "branch_deleted", "outside_owned_paths", "reverted_outside_owned_paths",
+                                  "branch_deleted", "takeover_pushed", "outside_owned_paths", "reverted_outside_owned_paths",
                                   "pushed_then_deleted", "supervisor_dies_landing", "worker_pushed", "worker_merged",
                                   "advanced_unpublished", "advanced_live", "advanced_squash", "advanced_merge",
                                   "advanced_outside", "advanced_merged_outside", "advanced_wrong_head",
@@ -1413,8 +1460,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         run_git(cwd, "add", "placed.txt")
         run_git(cwd, "-c", "user.name=Peer", "-c", "user.email=peer@example.invalid", "commit", "-q", "-m",
                 f"Placed change\n\nX-Agent: codex/{TASK}")
-        if merged or case in {"worker_pushed", "advanced_live", "stacked_live"}:
-            branch = store.read(TASK)["worktree_branch"]
+        if merged or case in {"worker_pushed", "takeover_pushed", "advanced_live", "stacked_live"}:
+            branch = "pr-head" if case == "takeover_pushed" else store.read(TASK)["worktree_branch"]
             real_git(cwd, "push", "--quiet", "--", str(remote), f"HEAD:refs/heads/{branch}")
             published.append((branch, run_git(cwd, "rev-parse", "HEAD")))
             if merged:  # GitHub keeps the PR head even when closeout deletes the branch.
@@ -1473,8 +1520,10 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
     monkeypatch.setattr(worker, "communicate", running)
     world.enable(("codex:workspace-write",))
     owned = "docs/" if case == "outside_owned_paths" else "placed.txt"
-    if case == "branch_deleted":
-        run_git(remote, "branch", "pr-head", "main")
+    takeover = case in {"branch_deleted", "takeover_pushed"}
+    if takeover:
+        run_git(world.repo, *identity, "commit", "--allow-empty", "-qm", "Previous PR author")
+        run_git(remote, "fetch", "-q", str(world.repo), "HEAD:refs/heads/pr-head")
     stacked = case.startswith("stacked_")
     if stacked:  # The reserved parent commit is not yet on main.
         run_git(world.repo, *identity, "commit", "--allow-empty", "-qm", "Stack parent")
@@ -1482,12 +1531,12 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         run_git(world.repo, "fetch", "-q", "origin")
     code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base",
                                   "origin/parent" if stacked else "origin/main",
-                                  "--owned-path", owned)
+                                  "--owned-path", owned, *(["--branch", "pr-head"] if takeover else []))
     assert code == 0, output.err
     dispatched = store.read(TASK)
-    if case == "branch_deleted":  # Recovery must still protect a takeover admitted before the placement restriction.
-        dispatched["publish_branch"] = "pr-head"
-        store.replace(dispatched, require_existing=True)
+    if takeover:
+        assert dispatched["publish_branch"] == "pr-head"
+        assert dispatched["worktree_start_sha"] == run_git(remote, "rev-parse", "pr-head")
     branch, start = dispatched.get("publish_branch") or dispatched["worktree_branch"], dispatched["worktree_start_sha"]
     if case == "branch_deleted":  # cleanup deleted the PR branch meanwhile: main never recreates it
         run_git(remote, "branch", "-D", "pr-head")
@@ -1536,7 +1585,7 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         assert attempted["ref"] == f"refs/heads/{branch}" and advertised == []
         assert run_git(remote, "log", "-1", "--format=%P %s", attempted["tip"]) == f"{start} Placed change"
         return
-    if case in {"worker_pushed", "worker_merged", "advanced_live", "advanced_squash", "advanced_merge",
+    if case in {"worker_pushed", "takeover_pushed", "worker_merged", "advanced_live", "advanced_squash", "advanced_merge",
                 "advanced_live_merge", "stacked_live", "stacked_retargeted"}:
         assert (record["status"], record["error"]) == ("done", None), record.get("placement_landing_refusal")
         assert not gated and not pushes

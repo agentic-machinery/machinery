@@ -584,7 +584,7 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
         home = Path(invocation.env.get("HOME") or Path.home())
         argv += ["--codex-auth", str(Path(invocation.env.get("CODEX_HOME") or home / ".codex") / "auth.json")]
     if (spec.mode == "read-only" and not savant and (placed_agy or spec.agent in _SOURCES_MCP_ROUTES)
-            and (placement_launch is None or is_ukrainian_content_task(spec.options))):
+            and (placement_launch is None or agy_sandbox.placed_sources_required(spec.agent, spec.options))):
         argv += ["--sources-mcp", spec.agent]
     if spec.mode == "read-only" and not savant and placement_launch is None and monitor_reads_eligible(spec):
         argv.append("--monitor-reads")
@@ -2129,17 +2129,19 @@ class _Boundary:
         opencode = self.args.sources_mcp == "opencode"
         openai_api = bool(self.args.openai_api_key)
         if placement_launch is not None:
-            # Only the sealed launch's options can request the peer relay. Other peer tasks keep no socket.
-            sources_required = is_ukrainian_content_task(record.get("options", {}))
+            # Check the projection against the peer's private launch record, never the CLI flag alone.
+            sources_required = agy_sandbox.placed_sources_required(record.get("agent", ""), record.get("options", {}))
+            retain_sources = is_ukrainian_content_task(record.get("options", {}))
             if self.args.sources_mcp is not None and (
                 not sources_required or self.args.sources_mcp != record.get("agent")
             ):
                 raise Refused("placement_sources_projection_invalid")
         else:
             sources_required = is_ukrainian_content_task(record) if opencode else is_ukrainian_review(record)
+            retain_sources = sources_required
         if sources_required and (self.args.sources_mcp is None or self.args.no_sources_relay
                                  or (self.args.sources_mcp == "codex" and self.args.codex_auth is None)):
-            raise Refused("sources_mcp_required: Ukrainian review needs a Sources MCP projection and relay")
+            raise Refused("sources_mcp_required: task needs a Sources MCP projection and relay")
         final_delivery = None
         deferred_delivery = None
         if placement_launch is not None:
@@ -2467,7 +2469,7 @@ class _Boundary:
                 from lu_machinery.agent_runtime.sources_read_only import sources_tool_sets
 
                 readers, _writers = sources_tool_sets()
-                if sources_required and self.args.sources_mcp == "claude":
+                if retain_sources and self.args.sources_mcp == "claude":
                     path = sources_capture_path(Path(self.args.receipt).parent, self.args.task_id, record.get("run_nonce"))
                     if state_dir is not None:
                         path.parent.mkdir(mode=0o700, exist_ok=True)
@@ -2488,7 +2490,7 @@ class _Boundary:
             reason = "relay_setup" if state_dir is not None else f"{type(exc).__name__}: {exc}"[:200]
             self.receipt["sources"] = {"status": "unavailable", "reason": reason}
             if sources_required:
-                raise Refused("sources_mcp_unavailable: the Ukrainian review's Sources relay could not start") from exc
+                raise Refused("sources_mcp_unavailable: the task's Sources relay could not start") from exc
         argv += ["--cap-drop", "ALL", "--chdir", SNAPSHOT_INSIDE if snapshot_only else str(self.worktree)]
         if openai_api:
             # Verify credential isolation against the final projected worktree after all projection and mount setup
@@ -2588,7 +2590,7 @@ class _Boundary:
         self.receipt["returncode"] = returncode
         if state_dir is not None and self.relay is not None and self.relay.placed_failure:
             raise Refused(f"placement_sources_{self.relay.placed_failure}")
-        if agy_home is not None and state_dir is not None and self.args.sources_mcp == "agy":
+        if agy_home is not None and state_dir is not None and retain_sources and self.args.sources_mcp == "agy":
             # AGY can leave a completed step's body only in its temporary home. Export it before cleanup.
             from lu_machinery.agent_runtime.adapters.agy import export_saved_step_outputs
 

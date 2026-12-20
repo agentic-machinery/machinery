@@ -31,10 +31,13 @@ When you pick up an open PR: first [ownership](#owner-changes), settled before y
 
 ## Failing CI
 
-Ask telemetry first, with `"$PY" -m lu_machinery.telemetry.query`
-([recipes](../../../../../docs/runbooks/agent-telemetry.md#recipes)): `trace <task-id>` for the stage,
-`--scope all tests --repo <key> --run-id <id>` for the failing tests, `triggers --repo <key> --pr "$PR"` for the
-runs. An empty, partial or unknown answer never shows that nothing failed: read the job log or JUnit artifact (drive-epic
+Ask telemetry first, on the loopback Monitor
+([recipes](../../../../../docs/runbooks/agent-telemetry.md#recipes)): `/api/telemetry/v1/trace/<task-id>` for
+the stage, `/api/telemetry/v1/tests?repo=<key>&run_id=<id>&run_attempt=<failed attempt>` for that attempt's
+failing tests (without the attempt it answers for the newest recorded one),
+`/api/telemetry/v1/triggers?repo=<key>&pr=<N>` for the runs. Where the Monitor is not reachable, use
+`"$PY" -m lu_machinery.telemetry.query`. A 404 or an empty, partial or unknown answer never shows that
+nothing failed: read that attempt's job log or JUnit artifact (drive-epic
 §7). `test_counts.failed` or `test_counts.error` above zero is a failing test even when `failing_tests` is
 empty. Classify every failed job before you act:
 

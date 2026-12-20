@@ -127,14 +127,24 @@ enqueue and reconcile its messages with the approved head.
   moves): the evidence requirement, the one-recovery limit and the stop on an uncertain diagnosis
   are stated there. The driver's part is timing and escalation: a queue kick is same-hour work,
   never left overnight, and a second failure or an uncertain cause is reported to the CTO.
-- **Diagnose pytest failures from the JUnit artifact first** (`pr-watch` points here for the
-  command). The live log truncates and stalls, which has read as a silent shard death. Download the
-  artifacts to a scratch directory (never the primary checkout) and parse `<failure>`; a failed test
-  there is a test failure, never infrastructure. Jobs without that artifact use
-  `gh run view <run> --log-failed`.
+- **Diagnose pytest failures from JUnit first** (`pr-watch` points here for the command). Ask
+  `/api/telemetry/v1/tests?repo=<key>&run_id=<run>&run_attempt=<failed attempt>`. Without the attempt it
+  answers for the newest recorded one. Only `exact_attempt_junit` for that attempt is evidence. On a 404,
+  `missing_junit` or `unbound_attempt`, never read zero failures: download that attempt's artifacts to a scratch
+  directory (never the primary checkout) and parse `<failure>`. A failed test there is a test failure,
+  never infrastructure. GitHub lists a run's artifacts across attempts under the same names, so
+  `gh run download <run>` can return another attempt's result: take only those created while the failed
+  attempt ran, as below. The live log truncates and stalls, which has read as a silent shard death; use
+  `gh run view <run> --attempt <failed attempt> --log-failed` only for jobs without that artifact. If
+  neither covers the failed job in that attempt, the cause is unknown.
 
   ```bash
-  gh run download <run> --pattern 'pytest-junit-*' -D "$(mktemp -d)"
+  R=repos/<owner>/<repo>/actions; OUT="$(mktemp -d)"
+  read -r FROM TO < <(gh api "$R/runs/<run>/attempts/<failed attempt>" --jq '[.run_started_at, .updated_at] | @tsv')
+  gh api --paginate "$R/runs/<run>/artifacts?per_page=100" --jq ".artifacts[]
+    | select((.name | startswith(\"pytest-junit-\")) and .created_at >= \"$FROM\" and .created_at <= \"$TO\")
+    | [.id, .name] | @tsv" |
+    while read -r ID NAME; do gh api "$R/artifacts/$ID/zip" > "$OUT/$NAME.zip"; done
   ```
 - **Main red: fix main first.** Find the breaking commit and fix main, or delete the test with the
   reason, before re-enqueueing anything (rules core P4).
