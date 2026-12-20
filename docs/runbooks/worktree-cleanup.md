@@ -598,17 +598,26 @@ by ancestry alone, `delete-merged` (the tip is a merged pull request's head)
 and `delete-ancestor` (the tip is already on `origin/main`), through
 `branch_sweep`'s own receipted deletion; `delete-evidence` stays listed. It
 removes the remote ref only, where the server compares the SHA and deletes in
-one step. The local branch stays and is listed with the reason `local ref
-kept: a scheduled run deletes no local branch`: Git cannot delete a branch and
-rule out a checkout of it in one step, so an unattended run does not try. A
+one step. The local branch stays and is listed under `archive.kept_local` with
+its SHA and the reason `local ref kept: a scheduled run deletes no local
+branch`: Git cannot delete a branch and rule out a checkout of it in one step,
+so an unattended run does not try. A
 landed local branch (one that still tracks `origin/main`, for example) goes
 when someone runs `branch_sweep --apply` on that repository. That run deletes
 the local ref in one ref transaction, only while it still holds the proven
 SHA, and reads the worktrees before and after: if a worktree took the branch
 during the delete, the ref is put back at the same SHA and the delete is
 reported as not done. If the put-back fails, the decision and the evidence
-ledger record the local ref as removed, with the SHA to restore
-(`git update-ref refs/heads/<branch> <sha>`). The repository's
+ledger record the local ref as removed, with the SHA to restore. Restore it
+with a create-only ref transaction, which refuses when the branch exists
+again:
+
+```bash
+printf 'create refs/heads/<branch> <sha>\n' | git update-ref --no-deref --stdin
+```
+
+If it refuses, leave the branch as it is and inspect its tip: a worktree or
+another process recreated it, and its new tip may be on no other ref. The repository's
 receipt lists every ref removed under `archive.deleted`; a deletion that
 removed a ref and then stopped is listed there with its reason and
 fails the step, whatever else the run then defers. Each repository's

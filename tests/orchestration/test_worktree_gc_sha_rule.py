@@ -275,7 +275,7 @@ def test_a_scheduled_proven_delete_removes_the_remote_ref_and_keeps_every_local_
 
     listed = cleanup.archive_expired_branches(repo, apply=True, github=cleanup.GitHubReads())
 
-    assert listed["ok"] is True and listed["deleted"] == []
+    assert listed["ok"] is True and listed["deleted"] == [] and listed["kept_local"] == []
     assert (listed["classes"]["delete-ancestor"], listed["classes"]["delete-evidence"]) == (2, 1)
     assert _git(repo, "ls-remote", "--heads", "origin", "codex/landed").startswith(landed)
 
@@ -293,6 +293,12 @@ def test_a_scheduled_proven_delete_removes_the_remote_ref_and_keeps_every_local_
     assert {name: _git(repo, "rev-parse", name) for name in kept} == kept
     assert (applied["classes"]["delete-ancestor"], applied["classes"]["delete-evidence"]) == (1, 1)
     assert applied["classes"]["report-only"] == listed["classes"].get("report-only", 0) + 1
+    # Named with SHA and reason: a count alone leaves nobody able to follow the kept branch up.
+    assert [(item["branch"], item["local_sha"]) for item in applied["kept_local"]] == [
+        ("codex/landed", landed),
+        ("codex/local-only", local_only),
+    ]
+    assert all(item["reason"].endswith(branch_sweep.LOCAL_REF_KEPT) for item in applied["kept_local"])
 
 
 def test_a_proven_delete_that_stops_after_removing_the_remote_ref_is_listed_and_fails_the_step(

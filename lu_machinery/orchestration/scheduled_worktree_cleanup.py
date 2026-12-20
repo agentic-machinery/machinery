@@ -1922,7 +1922,7 @@ def archive_expired_branches(
     Every other branch_sweep verdict, its ``delete-*`` classes included, is listed only, unless
     ``proven_deletes`` is set: then the remote refs of the two ancestry-proven classes
     (``branch_sweep.ANCESTRY_PROOF_CLASSES``) are deleted too and returned as ``deleted``, and their
-    local refs stay (``branch_sweep.LOCAL_REF_KEPT``). A branch
+    local refs stay and are returned as ``kept_local`` (``branch_sweep.LOCAL_REF_KEPT``). A branch
     whose tip is any pull request's head counts as having that pull request, so it is never
     archived as a no-PR branch. Issue-timeline evidence reads stop once the run is degraded.
     """
@@ -1933,7 +1933,7 @@ def archive_expired_branches(
         index, error = None, f"cannot list branch tips ({type(exc).__name__}: {exc})"
     if index is None:
         return {"ok": error == GITHUB_DEFERRED, "action": "deferred" if error == GITHUB_DEFERRED else "error",
-                "error": error, "classes": {}, "archived": [], "would_archive": [], "deleted": []}
+                "error": error, "classes": {}, "archived": [], "would_archive": [], "deleted": [], "kept_local": []}
 
     def pr_lookup(_repo: Path, name: str) -> tuple[list[worktree_git.PullRequestState], str | None]:
         states, _none = index.branch_states(name)
@@ -1982,6 +1982,11 @@ def archive_expired_branches(
         for item in decisions
         if item.classification != "archive-expired" and (item.local_deleted or item.remote_deleted)
     ]
+    # By name, so a landed branch the run kept on purpose can be followed up; no other rule lists it.
+    kept_local = [
+        {"branch": item.branch, "local_sha": item.local_sha, "reason": item.reason}
+        for item in decisions if item.reason.endswith(branch_sweep.LOCAL_REF_KEPT)
+    ]
     incomplete = sum(item["classification"] not in branch_sweep.ANCESTRY_PROOF_CLASSES for item in deleted)
     if incomplete:
         # Ahead of any later refusal, a transient one included: the step removed a ref and must not read as deferred.
@@ -1996,6 +2001,7 @@ def archive_expired_branches(
         "archived": archived,
         "would_archive": would_archive,
         "deleted": deleted,
+        "kept_local": kept_local,
     }
 
 
