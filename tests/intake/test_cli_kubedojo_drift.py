@@ -7,12 +7,14 @@ import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from lu_machinery.control_plane import news_store
 from lu_machinery.intake import cli_watch, drift, kubedojo
 from lu_machinery.intake.http_safe import UnsafeFetchError
+from lu_machinery.intake.triage import deterministic_triage
 
 
 def test_cli_watch_daily_and_baseline_event_keys_for_all_tracked_clis() -> None:
@@ -71,9 +73,9 @@ def test_cli_watch_daily_and_baseline_event_keys_for_all_tracked_clis() -> None:
 
     installed = {"agy": "1.4.2", "claude": "2.1.320", "codex": "0.49.0", "t3code": "0.9.0"}
 
-    # F6: GitHub releases URLs must cap per_page=10 so large release notes (e.g. openai/codex) stay under 2 MiB.
+    # Keep the ten-release window, splitting asset-heavy Codex responses across pages.
     assert "per_page=10" in cli_watch.CLAUDE_RELEASES_URL
-    assert "per_page=10" in cli_watch.CODEX_RELEASES_URL
+    assert "per_page=2" in cli_watch.CODEX_RELEASES_URL
     assert "per_page=10" in cli_watch.T3CODE_RELEASES_URL
 
     daily = cli_watch.collect_cli_releases(fetcher=fake_fetch, installed_versions=installed, baseline=False, now=now)
@@ -95,6 +97,49 @@ def test_cli_watch_daily_and_baseline_event_keys_for_all_tracked_clis() -> None:
     assert "2.1.330" in claude_base.summary
 
 
+def test_codex_oversized_release_list_does_not_hide_stable_versions_behind_alphas() -> None:
+    """Defect class: the asset list exceeds the cap or a prerelease-only first page loses stable notes."""
+    rows = [{"tag_name": "alpha", "prerelease": True}] * 4 + [
+        {"tag_name": "rust-v0.179.0", "body": "sandbox fix"},
+        {"tag_name": "rust-v0.178.0", "body": "older notes"},
+        {"tag_name": "rust-v0.177.0", "draft": True},
+    ]
+
+    def fetch(url: str, _headers: Any, _timeout: float, cap: int) -> bytes:
+        query = parse_qs(urlsplit(url).query)
+        size = int(query["per_page"][0])
+        start = (int(query.get("page", ["1"])[0]) - 1) * size
+        assert cap == 128 and start < len(rows)
+        data = json.dumps(rows[start:start + size]).encode()
+        if len(data) > cap:
+            raise UnsafeFetchError("response_too_large")
+        return data
+
+    for baseline in (False, True):
+        result = cli_watch.collect_cli_releases(
+            clis=["codex"], fetcher=fetch, installed_versions={}, max_bytes=128, baseline=baseline,
+        )
+        assert result.status == "ok"
+        assert result.metadata["clis"]["codex"]["latest"] == "0.179.0"
+        assert "sandbox fix" in result.items[0].summary
+        assert "older notes" in result.items[-1].summary
+
+
+def test_codex_all_prerelease_window_uses_bounded_latest_stable_lookup() -> None:
+    """Defect class: a burst of alphas leaves latest unknown or causes unbounded pagination."""
+    calls = []
+
+    def fetch(url: str, _headers: Any, _timeout: float, _cap: int) -> bytes:
+        calls.append(url)
+        assert len(calls) <= 6
+        if url.endswith("/releases/latest"):
+            return b'{"tag_name":"rust-v0.179.0"}'
+        return b'[{"prerelease":true},{"prerelease":true}]'
+
+    result = cli_watch.collect_cli_releases(clis=["codex"], fetcher=fetch, installed_versions={})
+    assert [item.event_key for item in result.items] == ["cli:codex:0.179.0"]
+
+
 def test_kubedojo_collector_discovers_repo_projects_and_emits_valid_news_projects(tmp_path: Path) -> None:
     """Defect class: KubeDojo releases fail news_store project validation or miss K8s/CKA curriculum updates."""
     kd_repo = tmp_path / "kube-dojo"
@@ -105,6 +150,10 @@ def test_kubedojo_collector_discovers_repo_projects_and_emits_valid_news_project
     now = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
 
     def fake_fetch(url: str, _headers: Any, _timeout: float, _max_bytes: int) -> bytes:
+        if "kubestronaut" in url:
+            return b"<html><p>Kubestronaut</p></html>"
+        if not url.startswith("https://api.github.com/"):
+            return b"<rss><channel/></rss>"
         if "kubernetes/kubernetes" in url:
             return json.dumps(
                 [
@@ -151,6 +200,112 @@ def test_kubedojo_collector_discovers_repo_projects_and_emits_valid_news_project
         assert item.topic == "kubedojo"
         # Must pass real news_store.validate_projects (installed fleet_repos.yaml key).
         assert news_store.validate_projects(item.projects) == ["kube-dojo"]
+
+
+def test_kubedojo_missing_announcements_and_unrelated_news_do_not_pollute_daily_watch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: release-only coverage, stale/duplicate news, leaked tokens or indiscriminate graduation alerts."""
+    monkeypatch.setenv("GH_TOKEN", "test")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/guide.md").write_text("Cilium networking")
+    feeds = {
+        "https://kubernetes.io/feed.xml": [
+            "Kubernetes v1.38: The Lotus of the Heart", "Scheduling the removal of kube-proxy IPVS",
+            "Kubernetes contributor spotlight", "Kubernetes Community Days",
+        ],
+        "https://www.cncf.io/announcements/feed/": [
+            "CNCF announces Cilium graduation", "CNCF graduates Helm", "CNCF welcomes new members",
+            "CNCF announces Cilium graduation", "CNCF launches Certified Kubernetes Network Engineer certification",
+        ],
+        "https://training.linuxfoundation.org/feed/": [
+            "CKA exam update", "CKAD exam changes", "CKS exam changes", "KCNA curriculum update",
+            "KCSA exam revised", "New Kubernetes curriculum", "Save on CKA certification exams",
+            "New embedded Linux course", "How I passed the CKA exam",
+        ],
+    }
+
+    def fetch(url: str, headers: Any, _timeout: float, _cap: int) -> bytes:
+        if url.startswith("https://api.github.com/"):
+            return b"[]"
+        assert "Authorization" not in headers
+        if "kubestronaut" in url:
+            return b"<html><p>Kubestronaut</p></html>"
+        titles = feeds[url]
+        items = "".join(
+            f"<item><title>{title}</title><link>{url}{titles.index(title)}</link>"
+            "<pubDate>Sat, 19 Dec 2026 10:00:00 GMT</pubDate></item>"
+            for title in titles
+        )
+        return (
+            f"<rss><channel>{items}<item><title>CKA exam changes</title><link>{url}old</link>"
+            "<pubDate>Thu, 01 Jan 2026 10:00:00 GMT</pubDate></item></channel></rss>"
+        ).encode()
+
+    result = kubedojo.collect_kubedojo(fetcher=fetch, kubedojo_repo=tmp_path, now=datetime(2026, 12, 20, tzinfo=UTC))
+    assert result.status == "ok"
+    expected = [url + str(i) for url, indexes in zip(feeds, [[0, 1], [0, 4], range(6)], strict=True) for i in indexes]
+    assert sorted(i.link for i in result.items) == sorted(expected)
+    assert len({news_store.validate_event_key(i.event_key) for i in result.items}) == len(expected)
+    assert all(i.projects == ("kube-dojo",) and i.topic == "kubedojo" for i in result.items)
+
+
+def test_kubestronaut_requirement_missing_from_rss_reaches_high_triage_separately_from_commit() -> None:
+    """Defect class: a new certification prerequisite is buried in a commit or repeated for each FAQ answer."""
+    # Recorded excerpts from the two official program pages, 2026-12-20.
+    faq = "https://www.cncf.io/training/kubestronaut/kubestronaut-faq/"
+    golden = "https://training.linuxfoundation.org/certification/golden-kubestronaut-bundle/"
+    notice = (
+        b'<p class="wp-block-paragraph"><em>Starting February 15, 2027, CKNE will be added to the '
+        b'Kubestronaut eligibility requirement.</em></p>'
+    )
+
+    def fetch(url: str, headers: Any, _timeout: float, _cap: int) -> bytes:
+        if "cncf/curriculum/commits" in url:
+            return b'[{"sha":"abc123","commit":{"message":"add CKNE and CNPE"}}]'
+        if "api.github.com" in url:
+            return b"[]"
+        assert "Authorization" not in headers
+        if url == faq:
+            return b"<html>" + notice * 2 + b"</html>"
+        if url == golden:
+            return (
+                b"<html><p><em><strong>NOTE: </strong>Starting <strong>February 15, 2027</strong>, the Certified "
+                b"Kubernetes Network Engineer (CKNE) certification will be required to earn Golden Kubestronaut "
+                b"status.</em></p></html>"
+            )
+        return b"<rss><channel/></rss>"
+
+    result = kubedojo.collect_kubedojo(fetcher=fetch)
+    assert result.status == "ok"
+    assert len({item.event_key for item in result.items}) == len(result.items) == 3
+    notices = [item for item in result.items if item.link in (faq, golden)]
+    assert len(notices) == 2
+    for item in notices:
+        assert "CKNE" in item.title and "February 15, 2027" in item.summary
+        assert deterministic_triage(item).impact == "HIGH"
+
+
+def test_kubedojo_bad_xml_is_isolated_and_does_not_discard_valid_atom_exam_update() -> None:
+    """Defect class: XXE, size violations or invalid feed formats are accepted or poison sibling feeds."""
+    def fetch(url: str, _headers: Any, _timeout: float, cap: int) -> bytes:
+        if "kubernetes.io" in url:
+            return b"<!DOCTYPE rss><rss/>"
+        if "www.cncf.io" in url:
+            return b"<rss/>" + b" " * cap
+        if "training.linuxfoundation.org" in url:
+            return (
+                b'<feed><entry><title>Certification news</title><link href="https://training.linuxfoundation.org/blog/cka/"/>'
+                b'<summary>CKA exam objectives have changed</summary><updated>2026-12-19T10:00:00Z</updated></entry></feed>'
+            )
+        return b"[]"
+
+    result = kubedojo.collect_kubedojo(
+        fetcher=fetch, slugs=list(kubedojo.ANNOUNCEMENT_FEEDS), max_bytes=256, now=datetime(2026, 12, 20, tzinfo=UTC),
+    )
+    assert result.status == "degraded"
+    assert {e.split(":")[-1] for e in result.errors} == {"dtd_or_entity_disallowed", "xml_too_large"}
+    assert len(result.items) == 1 and result.items[0].urgency == "urgent"
 
 
 def test_kubedojo_handles_repo_without_releases_via_commits_fallback() -> None:
