@@ -54,6 +54,7 @@ diff or checks, an issue's comments). Every route is on the loopback Monitor
 | Burn, headroom and projected use at reset per account | `/api/state/pace/v1` |
 | Load, memory and root disk per server | `/api/telemetry/v1/servers` |
 | What fills each server's disk | `/api/ops/v1/disk` |
+| Open journal incidents: owner, count and age | `/api/ops/v1/incidents` |
 | Active dispatches; workers per server; lane coordinators | `/api/delegate/active`; `/api/fleet/workers/v1`; `/api/session-streams/v1/coordinators` |
 | Test slots in use and queued | `/api/ops/v1/test-slots` |
 | Sign-in state per account | `/api/runtime/logins` |

@@ -715,8 +715,38 @@ def test_empty_scan_sends_no_lane_request_or_cto_summary(host):
     service = SimpleNamespace(publish_message=enqueue)
     assert mod.route(report, cycle=1, service=service) == []
     (machinery / ".git").rmdir()
-    assert mod.run(args, now=NOW)["errors"] == [f"{MACHINERY}: missing_fleet_checkout"]
+    assert mod.run(args, now=NOW)["errors"] == []
     assert mod.route(report, cycle=2, service=service) == []
+
+
+def test_missing_checkout_is_an_error_only_for_a_repository_with_task_records(host):
+    """Defect class: a catalogued repository without a checkout on this host is reported as
+    missing_fleet_checkout even though no task record belongs to it (a false owned incident)."""
+    host.monkeypatch.setattr(mod, "_fetch_remote_streams", list)
+
+    def scan(checkouts):
+        return mod.scan(
+            host.tasks, checkouts, repos=REPOS, now=NOW,
+            adapter_factory=lambda path: mod.GitHubAdapter(path, runner=host.gh),
+        )
+
+    # Only the public repository has a record; machinery has none and no checkout here.
+    host.record(repository=SLUG)
+    report = scan({SLUG: host.tmp_path, MACHINERY: None})
+    assert f"{MACHINERY}: missing_fleet_checkout" not in report["errors"]
+
+    # A settled record past the lookback is never scanned, checkout or not, so it needs no checkout.
+    old = (NOW - timedelta(days=mod.MAX_AGE_DAYS + 1)).isoformat()
+    host.record("old", repository=MACHINERY, finished_at=old, started_at=old, created_at=old)
+    assert [c.task_id for c in mod.load_records(host.tasks, NOW)[0]] == ["one"]
+    report = scan({SLUG: host.tmp_path, MACHINERY: None})
+    assert f"{MACHINERY}: missing_fleet_checkout" not in report["errors"]
+    (host.tasks / "old.json").unlink()
+
+    # A record that belongs to machinery makes the missing checkout a real evidence gap.
+    host.record("two", repository=MACHINERY)
+    report = scan({SLUG: host.tmp_path, MACHINERY: None})
+    assert f"{MACHINERY}: missing_fleet_checkout" in report["errors"]
 
 
 def test_route_is_idempotent_per_lane_and_cycle_with_real_authority(host):
