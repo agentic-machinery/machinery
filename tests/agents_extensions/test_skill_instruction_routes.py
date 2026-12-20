@@ -268,3 +268,34 @@ def test_orientation_sources_do_not_direct_agents_to_a_retired_queue():
     ]
     retired = re.compile(r"/api/work/|Work API|Work projection|/next\b|\bnext`? (?:list|queue)\b", re.I)
     assert not {p.name: m.group() for p in sources if (m := retired.search(" ".join(p.read_text().split())))}
+
+
+def test_instructions_name_only_routes_the_monitor_serves(tmp_path: Path) -> None:
+    """Defect class: an instruction sends agents to a Monitor route that does not exist."""
+    from lu_machinery.api.main import create_app
+    from lu_machinery.api.monitor_context import fixture_context
+    from lu_machinery.api.product_contribution import EMPTY
+
+    # The product adds these routes, and a machinery checkout has no product to ask.
+    product_routes = {
+        "/api/artifacts/{}/{}/drift", "/api/artifacts/{}/{}/files", "/api/artifacts/{}/{}/force-preview",
+        "/api/artifacts/{}/{}/review-snapshot", "/api/site/deployments", "/api/state/module/{}/slug/{}",
+        "/api/state/range/{}",
+    }
+    paths = create_app(fixture_context(tmp_path), product=EMPTY).openapi()["paths"]
+    served = {re.sub(r"\{[^}]+\}", "{}", path) for path in paths} | product_routes
+    shared = SKILLS.parent
+    sources = [*SKILLS.rglob("*.md"), *(shared / "prompts").rglob("*.md"), shared / "rules/workflow.md"]
+    named = {
+        (source.relative_to(shared).as_posix(), raw)
+        for source in sources
+        for raw in re.findall(
+            r"(?<![\w.])/api/(?:<[^>\n]+>|\{[^}\n]+\}|[\w./-])+", source.read_text(encoding="utf-8"))
+    }
+    assert named
+    missing = set()
+    for source, raw in named:
+        route = re.sub(r"<[^>]+>|\{[^}]+\}|\b[A-Z][A-Z_]+\b", "{}", raw).rstrip("./")
+        if route not in served:
+            missing.add((source, raw))
+    assert not missing

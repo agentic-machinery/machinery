@@ -20,15 +20,26 @@ A successful plan shows the peer in `placement.server`. The dry run creates no t
 worker reservation.
 
 Automatic placement keeps workspace writes with `--branch` or `--pr` on main.
-Taking over a branch needs ownership and earlier task records. A read-only review
-can still name its branch and PR.
+For an explicit takeover, dispatch with `--server <peer> --branch <PR head branch>`.
+Use `--expected-head <SHA>` to check the remote branch tip. A write with
+`--pinned-head` skips remote branch discovery and cannot use this relay for takeover.
+A write with only `--pr` lacks the publish branch and still needs main. Before
+changing the branch, the successor runs
+`"$LU_PYTHON" -I -m lu_machinery.orchestration.pr_ownership accept --repo OWNER/NAME --pr N`.
+Main verifies the open PR, its repository, publish branch and exact head,
+then checks the successor and competing owners against its live task records
+and writes the shared handoff. A refusal stops the takeover. Coordinator and
+queue custody do not use this relay. A read-only review can still name its
+branch and PR.
 
 For eligible public work, stage files before dispatch in the task store under
 `<task-id>.inputs/`. Refer to them in the brief as
 `$LU_TASKS_DIR/<task-id>.inputs/path`. On the peer, this variable and the dispatch
 context point to this launch's private directory. A write worker can read its
-original owned paths in `$LU_TASKS_DIR/task.json`. The relay still supplies the
-authoritative scope and later grants for the commit and push checks.
+original owned paths in `$LU_TASKS_DIR/task.json`. This file is a launch snapshot.
+Use `"$LU_PYTHON" -I -m lu_machinery.dispatch status "$LEARN_UKRAINIAN_DISPATCH_TASK_ID"`
+to read the live run nonce and grants. Match the grant ID, task ID, nonce and paths
+before editing. Commit and push checks consult the same authority.
 
 Placement accepts up to 128 readable, single-link regular files and 256 directories.
 Use normalized relative paths up to 32 components and 3072 UTF-8 bytes. Links,
@@ -86,18 +97,20 @@ commands on the peer go to main instead of the peer's own store:
 
 The worker's pre-push owned-path check reads the task's owned paths and grants from main through
 the same relay (`LU_PLACED_WORKTREE` binds it to the worker's checkout on the peer). Its review
-tooling (`resolve-reviewer`, the verdict recorder) resolves the worker's own commits the same way.
-Main serves no other task's record, so on the peer a commit by any other task stays unresolved
-and review refuses with `AUTHOR_UNRESOLVED`. Dispatch a worker that continues a pull request
-with other tasks' commits (`--branch`) on main.
+tooling resolves its own commits the same way. Main evaluates the PR's whole
+history, including predecessor authors, without sending other task records to
+the peer. Use the same `code`, `infra` or `ukrainian` profile for reviewer
+selection, budget and dispatch. A Ukrainian second seat can supply
+`--first-seat-model`. Use `dispatch wait TASK --run-nonce NONCE` for the
+review status and add `--reply` to read the sealed result.
 
 For review, the relay verifies the live task, repository and PR on main before
 loading the checkout settings from main's host binding. This covers the default
 product and registered sibling checkouts even when the command starts without
 shell settings. A binding that fails validation returns
-`relay_review_host_context_unavailable`. Resolve the reviewer before checking
-the round budget so the pinned PR commits are available to the read-only budget
-check on main.
+`relay_review_host_context_unavailable`. If the worker pushed a commit main has not seen yet,
+the pinned budget check can fetch that exact PR head without moving refs.
+The recorder still compares local history with the forge's commit list.
 
 `--root` keeps a command on the store it names. A publish body is at most 64 KiB and must arrive
 within 60 seconds. Main then takes the task's state lock, the lock settlement takes, and accepts

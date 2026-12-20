@@ -399,7 +399,10 @@ def build_parser() -> argparse.ArgumentParser:
     handoff.add_argument("--outcome", choices=("done", "blocked", "handoff"), default="done",
                          help="Turn outcome: done settles done; blocked and handoff settle non-done with typed reasons (default: done)")
     for name in ("wait", "status", "cancel", "list"):
-        sub = subs.add_parser(name, help=f"{name.capitalize()} task records")
+        sub = subs.add_parser(name, help=f"{name.capitalize()} task records", description=(
+            "Read a task record. A placed writer can read its own live scope, including grants, from the authority."
+            if name == "status" else None
+        ))
         if name == "list":
             sub.add_argument("--status", help="Filter exact state, e.g. running (default: all states)")
             sub.add_argument("--all", action="store_true", help="Include archived records (default: hot only)")
@@ -1260,8 +1263,9 @@ def _dispatch(args) -> int:
             public = False
         if server not in (None, placement.MAIN) and not public:
             raise placement.PlacementError("placement_repo_private_unsupported")
-        # The content classifier covers Ukrainian reviews, language lanes and curriculum tracks.
-        requires_sources = providers.is_ukrainian_content_task(vars(args))
+        from lu_machinery.dispatcher.agy_sandbox import placed_sources_required
+
+        requires_sources = placed_sources_required(agent, vars(args), prompt=prompt, repository=info)
         writable = args.mode == "workspace-write" and agent in placement.PLACED_WRITE_AGENTS
         from lu_machinery.dispatcher.providers.opencode import main_only_endpoint
 
@@ -1272,10 +1276,13 @@ def _dispatch(args) -> int:
                      and not (agent == "opencode" and (args.provider == SAVANT_PROVIDER
                                                        or main_only_endpoint(args.provider))))
         placement_config = placement.PlacementConfiguration.load()
+        takeover = args.mode == "workspace-write" and (args.branch is not None or args.pr is not None)
+        # --pinned-head skips publish_start. A peer takeover needs the actual remote branch tip.
+        peer_takeover = server is not None and args.branch is not None and not args.pinned_head
         placement_decision, peer_limit = host_admission.plan_placement(
             server, config=placement_config, job_class=f"{agent}:{args.mode}", eligible=placeable, dry_run=args.dry_run,
             check_upload=check_upload, record_path=path, requires_sources=requires_sources,
-            takeover=args.mode == "workspace-write" and (args.branch is not None or args.pr is not None),
+            takeover=takeover and not peer_takeover,
         )
         placed = placement_decision is not None and placement_decision.server != placement.MAIN
     # Absent unless given, so an omitted --read-path leaves every other route's advisory binding unchanged.
@@ -1468,6 +1475,7 @@ def _dispatch(args) -> int:
                 )
     if args.pinned_head and not re.fullmatch(r"[0-9a-fA-F]{40}", args.pinned_head):
         raise ValueError("pinned head must be a full commit SHA")
+    takeover_base = None
     if placed:
         from lu_machinery.dispatcher import agy_sandbox
 
@@ -1478,6 +1486,12 @@ def _dispatch(args) -> int:
             if origin not in git.canonical_origins(info):
                 raise placement.PlacementError("placement_repo_private_unsupported")
             base_sha = git._git(repo, "rev-parse", "--verify", "--end-of-options", f"{args.base}^{{commit}}", isolate=True)
+            if args.mode == "workspace-write" and args.branch:
+                # The PR tip is the start, not an ancestor of upstream. Settlement needs both
+                # that tip (to exclude inherited edits) and its unique fork from the trusted base.
+                takeover_base = git._verification_git(repo, "merge-base", "--all", base_sha, sha)
+                if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", takeover_base):
+                    raise placement.PlacementError("placement_takeover_base_ambiguous")
             prepare_placement = {"branch": branch, "origin_url": origin, "head": sha, "base": base_sha}
     if review_pr is not None and args.pinned_head:
         args.pinned_head = args.pinned_head.lower()
@@ -1827,6 +1841,8 @@ def _dispatch(args) -> int:
                         prefetched_refs = refs_box
             record = store.new_record(spec, info, branch, sha, vars(args), binding=binding, admission_hold=hold)
             if placed:
+                if takeover_base is not None:
+                    record["worktree_base_sha"] = takeover_base
                 record["placement_staged_digest"] = staged_digest
                 record["placement_prepare"] = prepare_placement
                 record["placement_settings_file"] = placement_config.settings_file
@@ -2361,6 +2377,19 @@ def main(
                 return peer_relay.coordinator_forward("handoff-receipt", {
                     "stream": args.stream, "handoff_ref": args.handoff_ref, "outcome": args.outcome,
                 })
+        if placed and args.command == "status" and not turn_nonce:
+            from lu_machinery.dispatcher import ownership
+
+            if not task or args.task_id != task:
+                raise ValueError("relay_scope_task_mismatch")
+            scope = peer_relay.task_scope(os.environ.get(peer_relay.RELAY_ENV, ""), task, include_status=True)
+            if args.run_nonce is not None and args.run_nonce != scope["run_nonce"]:
+                raise ValueError("relay_scope_run_mismatch")
+            ownership.effective_scope(scope)
+            print(json.dumps({key: scope[key] for key in (
+                "task_id", "run_nonce", "status", "mode", "repository", "owned_paths", "owned_path_grants",
+            )}, indent=2))
+            return 0
         if args.command == "status-or-fail":
             return _status_or_fail(args)
         if args.command == "dispatch":
@@ -2418,11 +2447,12 @@ def main(
                 raise ValueError("timeout and keepalive interval must be finite nonnegative and poll interval finite positive")
             if placed and turn_nonce:
                 return peer_relay.turn_wait(args)
-            if args.reply and (placed or agy_broker) and not turn_nonce:
+            if (placed or (agy_broker and args.reply)) and not turn_nonce:
                 if not args.run_nonce:
                     raise ValueError("relay_review_run_nonce_required")
                 return peer_relay.print_review_call(
-                    "review-wait", {"review_task": args.task_id, "review_nonce": args.run_nonce},
+                    "review-wait", {"review_task": args.task_id, "review_nonce": args.run_nonce,
+                                    **({} if args.reply else {"reply": False})},
                     wait_seconds=args.timeout, **({"broker": agy_broker} if agy_broker else {}),
                 )
             result, code = worker.wait(
