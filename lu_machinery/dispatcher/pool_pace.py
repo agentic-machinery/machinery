@@ -13,11 +13,16 @@ deficit: the most behind pace or, when every route is ahead of pace, the least a
 runs dry while a sibling still has room (#2906). Equal deficits take the earliest future reset, then
 the most remaining room, then the default, then the first label in sorted order.
 
+A subscription window in its last day goes before all of that (:func:`in_final_day`, owner order
+2026-12-20): what it has left is lost at the reset, so it takes the work first, earliest reset first,
+even when its own or a sibling's pace is unknown.
+
 Hard filters come first: a used-up or reserved pool (``near_cap``) is unusable, and
 ``refusal(label)`` applies the same admission gates a pinned label meets (binding, plan and
 model pauses, credit period, recent rate limits). A credit pool that only API or batch jobs can
 spend (``use: api_batch``) is never a route. Anything unknown keeps the default account: an
-unreadable, old or malformed snapshot, or an eligible subscription pool whose pace is unknown. So does
+unreadable, old or malformed snapshot, or, with no account in its last day, an eligible subscription
+pool whose pace is unknown. So does
 having no eligible route (``none_behind_pace``). The returned record lists every candidate's inputs; the
 sign of the chosen ``deficit_pct_per_hour`` tells a route behind pace from the least-ahead one.
 """
@@ -32,6 +37,8 @@ from typing import Any
 SCHEMA = "account-choice.v1"
 # The routing-budget snapshot is cached by Monitor; older than this, its pace is not current.
 MAX_BUDGET_AGE_S = 900.0
+# Owner order 2026-12-20: in the last 24 hours before a reset, spend the allowance down to about 5% left.
+FINAL_DAY_HOURS, TARGET_LEFT_PCT = 24.0, 5.0
 _POOL_FIELDS = ("status", "pace_reason", "target_model", "target_at", "weekly_resets_at", "resets_at",
                 "used_pct", "required_burn_pct_per_hour", "burn_pct_per_hour",
                 "pace_deficit_pct_per_hour", "in_flight", "extra_workers",
@@ -99,11 +106,18 @@ def _pool_room(row: Mapping[str, Any]) -> float | None:
     return 100.0 - used if used is not None and 0.0 <= used <= 100.0 else None
 
 
+def in_final_day(reset: datetime | None, room: float | None, now: datetime) -> bool:
+    """Whether a weekly window resets within a day and still has more than the target left to spend."""
+    return (reset is not None and room is not None and room > TARGET_LEFT_PCT
+            and 0 < (reset - now).total_seconds() <= FINAL_DAY_HOURS * 3600.0)
+
+
 def _rank_key(
-    deficit: float, reset: datetime | None, room: float | None,
-) -> tuple[float, tuple[int, float], tuple[int, float]]:
-    """Sort key (smaller is preferred): highest deficit, earliest future reset, highest remaining room."""
+    final_day: bool, deficit: float, reset: datetime | None, room: float | None,
+) -> tuple[tuple[int, float], float, tuple[int, float], tuple[int, float]]:
+    """Sort key (smaller is preferred): final day by earliest reset, highest deficit, earliest reset, most room."""
     return (
+        (0, reset.timestamp()) if final_day and reset is not None else (1, 0.0),
         -deficit,
         (0, reset.timestamp()) if reset is not None else (1, 0.0),
         (0, -room) if room is not None else (1, 0.0),
@@ -143,28 +157,32 @@ def choose(
     if not routes:
         return keep_default("no_paced_route")
 
-    ranked: dict[str, tuple[float, datetime | None, float | None]] = {}
+    ranked: dict[str, tuple[bool, float, datetime | None, float | None]] = {}
     unknown: list[str] = []
     for label in sorted(routes):
         candidate: dict[str, Any] = {"pools": {}, "deficit_pct_per_hour": None, "excluded": None}
         record["candidates"][label] = candidate
-        usable: list[tuple[float, datetime | None, float | None]] = []
+        usable: list[tuple[bool, float, datetime | None, float | None]] = []
         pace_unknown = False
         for kind, pool, row in routes[label]:
             candidate["pools"][pool] = {"kind": kind, **_pool_inputs(row)}
             deficit = _number(row.get("pace_deficit_pct_per_hour"))
+            reset, room = _pool_reset(row, now), _pool_room(row)
+            final_day = kind == "subscription" and in_final_day(reset, room, now)
             if row.get("status") == "near_cap":
                 continue
             if kind == "subscription" and row.get("spend_down") is True:
                 credit_balance = _number(row.get("credit_balance"))
                 if row.get("status") == "cool" and credit_balance is not None and credit_balance > 0:
                     effective_deficit = max(0.0, deficit) if deficit is not None else 0.0
-                    usable.append((effective_deficit, _pool_reset(row, now), _pool_room(row)))
+                    usable.append((final_day, effective_deficit, reset, room))
                 else:
                     pace_unknown = True
                 continue
-            if row.get("status") == "cool" and deficit is not None and (kind == "credit" or row.get("target_model")):
-                usable.append((deficit, _pool_reset(row, now), _pool_room(row)))
+            # A cool row has a fresh reading, and in its last day the reset decides: a missing pace does not exclude it.
+            if (row.get("status") == "cool" and (deficit is not None or final_day)
+                    and (kind == "credit" or row.get("target_model"))):
+                usable.append((final_day, deficit if deficit is not None else -math.inf, reset, room))
             elif kind == "subscription":
                 pace_unknown = True  # an unmeasured credit pool adds nothing; an unknown window is unknown
         if not usable and not pace_unknown:
@@ -179,8 +197,9 @@ def choose(
             continue
         best = min(usable, key=lambda item: _rank_key(*item))
         ranked[label] = best
-        candidate["deficit_pct_per_hour"] = best[0]
-    if unknown:
+        candidate["final_day"] = best[0]
+        candidate["deficit_pct_per_hour"] = best[1] if math.isfinite(best[1]) else None
+    if unknown and not any(rank[0] for rank in ranked.values()):  # a proven last-day account needs no sibling's pace
         return keep_default("pace_unknown:" + ",".join(unknown))
     if not ranked:
         return keep_default("none_behind_pace")
@@ -194,7 +213,7 @@ def summary(record: Mapping[str, Any]) -> str:
     parts = []
     for label, candidate in (record.get("candidates") or {}).items():
         deficit = candidate.get("deficit_pct_per_hour")
-        parts.append(f"{label} {deficit:+.3f}%/h" if isinstance(deficit, float) else f"{label} {candidate.get('excluded')}")
+        parts.append(f"{label} {deficit:+.3f}%/h" if isinstance(deficit, float) else f"{label} {candidate.get('excluded') or 'last day, pace unknown'}")
     detail = "; ".join(parts) or "no candidates"
     return (f"dispatcher: {record.get('agent')} account {record.get('chosen')} ({record.get('source')}: "
             f"{record.get('reason')}; {detail})")

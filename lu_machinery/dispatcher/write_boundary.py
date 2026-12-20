@@ -1444,7 +1444,7 @@ class _Broker:
         self.launch_repository: tuple[str, bool] | _BrokerRefusal = (
             self._resolve_repository()
             if boundary is not None and deferred_delivery is None and not slots_verify_only
-            else _BrokerRefusal("GitHub relays are disabled for placed runs")
+            else _BrokerRefusal("Named GitHub reads are disabled for placed runs")
         )
         # A private read without --pr can bind only the open PR of this run's branch.
         self.bound_pr: int | None = None
@@ -1831,7 +1831,7 @@ class _Broker:
     def _github_read(self, payload: dict) -> dict:
         """A named read of this repository through the publisher's fixed GET templates."""
         if getattr(self, "deferred_delivery", None) is not None:
-            raise _BrokerRefusal("GitHub relays are disabled for placed runs")
+            raise _BrokerRefusal("Named GitHub reads are disabled for placed runs")
         if not set(payload) <= {"name", "number", "sha", "repo", "paginate"} or "name" not in payload:
             raise _BrokerRefusal("github-read takes name, number, sha, repo and paginate")
         name, paginate = payload["name"], payload.get("paginate", False)
@@ -3412,8 +3412,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--task-artifacts", action="store_true",
                         help="Grant this read-only task its own persistent artifacts and final Fleet delivery")
     parser.add_argument("--placement-launch", type=_positive_bytes,
-                        help="Placed read-only launch number, e.g. 1. Defer final delivery to main and disable "
-                             "GitHub relays. Sources requires a matching task and projection (default: local launch)")
+                        help="Placed read-only launch number, e.g. 1. Defer final delivery to main. Only launches "
+                             "with --pr get the public read-only gh shim. Sources requires a matching task and "
+                             "projection (default: local launch)")
     parser.add_argument("--placement-github-network", action="append", type=ipaddress.ip_network, default=[],
                         help="GitHub egress range verified by main, repeatable and required for placed launches")
     parser.add_argument("--placement-state", help="Peer state directory to mask, required for placed launches")
@@ -3458,7 +3459,9 @@ def main(argv: list[str]) -> int:
     if args.placement_launch is not None:
         if write or args.snapshot_bytes is not None:
             parser.error("--placement-launch requires a read-only launch without a snapshot")
-        args.no_github_relays = True
+        # A placed PR review can use the same public-only gh shim as a local review.
+        # Deferred delivery still disables the separate broker's named github-read verb.
+        args.no_github_relays = args.no_github_relays or args.pr is None
         args.no_sources_relay = args.no_sources_relay or args.sources_mcp is None
         if args.placement_state is None or not any(network.version == 4 for network in args.placement_github_network):
             parser.error("--placement-launch requires peer state and a verified GitHub network list")
@@ -3468,7 +3471,7 @@ def main(argv: list[str]) -> int:
         parser.error("--sources-mcp agy requires --placement-launch")
     if args.task_artifacts and (write or (args.no_github_relays and args.placement_launch is None)):
         parser.error("--task-artifacts requires read-only mode and the host broker")
-    if args.monitor_reads and (write or args.no_github_relays):
+    if args.monitor_reads and (write or args.no_github_relays or args.placement_launch is not None):
         parser.error("--monitor-reads requires a local read-only launch with GitHub relays (not Savant or placed)")
     if args.openai_api_key and (
             write or args.placement_launch is not None or args.snapshot_bytes is not None
