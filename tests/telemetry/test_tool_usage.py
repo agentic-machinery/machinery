@@ -130,7 +130,7 @@ def test_missing_log_yields_no_usage(tmp_path: Path) -> None:
 @pytest.mark.parametrize(("runner", "output", "expected"), [
     ("pytest", "= 3 failed, 10 passed, 2 warnings in 1s =", (10, 3)),
     ("cargo test", "test result: ok. 7 passed; 0 failed; 0 ignored\ntest result: FAILED. 2 passed; 1 failed;", (9, 1)),
-    ("node --test", "# tests 4\n# pass 3\n# fail 1\n", (3, 1)),
+    ("node --test", "1..4\n# tests 4\n# suites 0\n# pass 3\n# fail 1\n# duration_ms 9.5\n", (3, 1)),
     ("jest", "Tests:       1 failed, 5 passed, 6 total", (5, 1)),
     ("npx playwright test", "  4 passed (3.1s)\n  1 failed", (4, 1)),
     ("npm test", " Test Files  1 passed (1)\n      Tests  9 passed (9)", (9, 0)),
@@ -237,9 +237,10 @@ def test_test_command_keeps_an_escaped_option_value_whole(tmp_path: Path) -> Non
 
 
 def test_node_counts_come_from_the_tap_footer_not_test_diagnostics() -> None:
-    """Defect class: a test's own ``# pass N`` diagnostic inflates node's counts, or a footerless run reads as parsed."""
-    tap = ("TAP version 13\n# Subtest: a\n# pass 7\nok 1 - a\n1..1\n"
+    """Defect class: a test's own ``# `` diagnostics imitate node's footer, so a cut-off run reads as passing."""
+    tap = ("TAP version 13\n# Subtest: a\n# tests 9\n# pass 7\n# fail 0\n    1..1\nok 1 - a\n1..1\n"
            "# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# duration_ms 4.2\n")
     assert tool_usage.test_counts(tap, "node --test") == (1, 0)
-    assert tool_usage.test_counts("# pass 7\n# fail 0\n", "node --test") is None  # no footer: unparsed
+    cut_off = "TAP version 13\n# Subtest: a\n# tests 1\n# pass 7\n# fail 0\n    1..1\n"  # timed out before the plan
+    assert tool_usage.test_counts(cut_off, "node --test") is None
     assert tool_usage.test_counts("1..1\n# tests 1\n# pass 1\n", "node --test") is None  # incomplete footer

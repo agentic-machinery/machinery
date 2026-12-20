@@ -70,8 +70,9 @@ _SUMMARIES: dict[str, tuple[re.Pattern[str], str]] = {
     "vitest": (re.compile(r"Tests\s+(.*?)\s+\(\d+\)"), "last"),
     "playwright": (re.compile(r"(\d+ (?:passed|failed))(?: \([^)]*\))?"), "all"),
 }
-# ``node --test`` TAP footer lines. Test output is printed as ``# `` diagnostics too, so only the footer counts.
-_NODE_FOOTER = re.compile(r"# (tests|pass|fail) (\d+)")
+# ``node --test`` TAP: the top-level plan (``1..N`` at column 0) and the ``# <name> <number>`` footer lines after it.
+_NODE_PLAN = re.compile(r"1\.\.\d+")
+_NODE_FOOTER = re.compile(r"# ([a-z_]+) (\d+(?:\.\d+)?)")
 _JS_RUNNERS = ("vitest", "jest", "playwright", "node")  # what ``npm test`` and its kin may run
 # What a test command shows: the runner, its flag names and the test paths it selects. A flag's value, and any word
 # right after a flag that may take one, is left out: a path-shaped value can be a credential, which the redactor
@@ -158,10 +159,11 @@ def test_counts(output: str, runner: str) -> tuple[int, int] | None:
     1.2s``), Cargo (``test result: ...``), Playwright (``10 passed (5s)``), the Vitest/Jest ``Tests`` line and
     ``node --test`` (``# pass 5``).
     """
-    lines = [_ANSI.sub("", line).strip() for line in output.splitlines()]
+    raw = [_ANSI.sub("", line).rstrip() for line in output.splitlines()]
+    lines = [line.strip() for line in raw]
     for kind in runner_kinds(runner):
         if kind == "node":
-            if (counts := _node_counts(lines)) is not None:
+            if (counts := _node_counts(raw)) is not None:
                 return counts
             continue
         pattern, which = _SUMMARIES[kind]
@@ -180,17 +182,23 @@ def test_counts(output: str, runner: str) -> tuple[int, int] | None:
 
 
 def _node_counts(lines: list[str]) -> tuple[int, int] | None:
-    """``(passed, failed)`` from the ``# pass``/``# fail`` pair after the last ``# tests`` line; None if incomplete."""
-    footer = [match for line in lines if (match := _NODE_FOOTER.fullmatch(line))]
-    start = max((index for index, match in enumerate(footer) if match.group(1) == "tests"), default=None)
-    if start is None:
+    """``(passed, failed)`` from node's TAP footer; None when the output has none.
+
+    The footer is the run of ``# <name> <number>`` lines right after the top-level plan (``1..N`` at column 0).
+    Test output reaches the TAP stream only as ``# ``-prefixed diagnostics with newlines escaped, so it can imitate
+    footer lines but never the unprefixed plan: a run cut off before node writes its plan stays unparsed.
+    """
+    plan = max((index for index, line in enumerate(lines) if _NODE_PLAN.fullmatch(line)), default=None)
+    if plan is None:
         return None
-    found: dict[str, int] = {}
-    for match in footer[start + 1:]:
-        found.setdefault(match.group(1), int(match.group(2)))
-    if "pass" not in found or "fail" not in found:
+    found: dict[str, str] = {}
+    for line in lines[plan + 1:]:
+        if (match := _NODE_FOOTER.fullmatch(line)) is None:
+            break
+        found.setdefault(match.group(1), match.group(2))
+    if not {"tests", "pass", "fail"} <= found.keys() or not (found["pass"] + found["fail"]).isdigit():
         return None
-    return found["pass"], found["fail"]
+    return int(found["pass"]), int(found["fail"])
 
 
 def _shown_arguments(segment: str) -> list[str]:
