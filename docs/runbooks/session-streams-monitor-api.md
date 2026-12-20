@@ -13,12 +13,9 @@ remain authoritative in every currently implemented plane mode.
 | --- | --- | --- |
 | GET | `/api/fleet/health` | Sanitized mode, health, schema, and pre-flip authority posture |
 | GET | `/api/fleet/overview` | Durable requests/messages/reviews/dead-letter/ACP counts |
-| GET | `/api/fleet/agents` | Configured and durable endpoint metadata; configuration JSON is omitted |
 | GET | `/api/fleet/requests` | Deterministic, paginated request metadata with applicable filters |
 | GET | `/api/fleet/authority/jobs` | Authority queue metadata with canonical `Source` / `Agent` / `Via`; payload and result artifacts are omitted |
 | GET | `/api/fleet/acp/conversations` | Existing body-free ACP conversation and round read model |
-| GET | `/api/fleet/activity` | Recent runtime `Source` / `Agent` / `Via` provenance projection |
-| GET | `/api/fleet/migrations` | Applied migration metadata only; never applies a migration |
 
 Collection routes accept bounded `limit`/`offset`; applicable routes support
 `kind`, `state`, `agent`, `source`, `pr`, `conversation`, `since`, and `until`
@@ -31,7 +28,6 @@ bootstrap attempt.
 | GET | `/api/session-streams/v1/health` | DB reachability / repo identity |
 | GET | `/api/session-streams/v1/status/{stream_id}` | Lease/handoff diagnosis (`epic:N`) |
 | GET | `/api/session-streams/v1/digest/{stream_id}?limit=20` | Pinned + recent entries |
-| GET | `/api/session-streams/v1/plane-continuity` | Bundle board (streams + plane pointer) |
 
 Status and digest never serve a holder's lease identity: status omits `session_id`,
 `holder_instance_id` and `holder_process_id`, and every entry's `session_id` reads

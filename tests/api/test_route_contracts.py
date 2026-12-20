@@ -68,7 +68,9 @@ def test_api_publishes_no_retired_stub_or_duplicate_alias(tmp_path) -> None:
     for path in (
         "/api/comms/channels/sample", "/api/comms/channels/sample/messages",
         "/api/comms/channels/sample/deliveries", "/api/comms/channels/sample/threads/t1",
-        "/api/comms/by-module/a1/sample", "/api/fleet/endpoints",
+        "/api/comms/by-module/a1/sample", "/api/comms/live-activity",
+        "/api/fleet/endpoints", "/api/fleet/agents", "/api/fleet/activity", "/api/fleet/migrations",
+        "/api/ops/v1/retention/plan-dir", "/api/session-streams/v1/plane-continuity",
     ):
         assert client.get(path).status_code == 404, path
 

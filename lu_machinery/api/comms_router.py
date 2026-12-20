@@ -7,7 +7,6 @@ under the same prefix (Monitor split, C-4687).
 
 Endpoints:
   GET /api/comms/v1/plane-status       Message-plane mode + schema + parity (read-only)
-  GET /api/comms/live-activity         Module-level live feed
   GET /api/comms/inbox                 Queued Fleet Comms deliveries for one agent (body-free)
   GET /api/comms/v1/metrics            Authority failure metrics
   GET /api/comms/v1/dead-letters       Paginated body-free dead-letter events (delivery + job)
@@ -20,9 +19,6 @@ import asyncio
 import logging
 import os
 import sqlite3
-import stat
-import time
-from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -31,7 +27,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import MachineryConfigError
 from lu_machinery.common.task_store_paths import collector_task_batch
 from lu_machinery.control_plane.storage import Authority, ControlPlaneError, StoreId, resolve_authority
@@ -92,196 +87,6 @@ def message_plane_status(ctx: MonitorContext = Depends(get_ctx)):
     Never writes or migrates.
     """
     return read_plane_status(repo_root=ctx.roots.state_root)
-
-
-# ==================== LIVE ACTIVITY ====================
-
-
-_LIVE_ACTIVITY_TTL_S = 30.0
-_LIVE_ACTIVITY_MAX_MINUTES = 120
-_LIVE_STATE_MAX_BYTES = 1024 * 1024
-
-
-def _directory_entries(path: Path, *, root: bool = False) -> Iterator[Path]:
-    try:
-        yield from path.iterdir()
-    except FileNotFoundError:
-        return
-    except OSError:
-        if root:
-            raise
-
-
-def _scan_live_activity(track_dirs: tuple[Path, ...], now: float) -> list[dict]:
-    """Scan legacy and v6 state files for live module-level activity."""
-    cutoff = now - (_LIVE_ACTIVITY_MAX_MINUTES * 60)
-    activities: list[dict] = []
-
-    for track_dir in track_dirs:
-        orch_dir = track_dir / "orchestration"
-        track = track_dir.name
-        for module_dir in _directory_entries(orch_dir):
-            state_files = [
-                module_dir / "state.json",
-                module_dir / "state-v3.json",
-            ]
-            recent_state_file = None
-            recent_mtime = 0.0
-            for state_file in state_files:
-                try:
-                    file_stat = state_file.stat()
-                except OSError:
-                    continue
-                mtime = file_stat.st_mtime
-                if not stat.S_ISREG(file_stat.st_mode) or mtime < cutoff or mtime <= recent_mtime:
-                    continue
-                recent_state_file = state_file
-                recent_mtime = mtime
-            if recent_state_file is None:
-                continue
-
-            try:
-                with recent_state_file.open("rb") as handle:
-                    raw = handle.read(_LIVE_STATE_MAX_BYTES + 1)
-                if len(raw) > _LIVE_STATE_MAX_BYTES:
-                    continue
-                state = json_depth.loads(raw, max_depth=512)
-            except (ValueError, RecursionError, OSError):
-                continue
-            if not isinstance(state, dict):
-                continue
-
-            slug = state.get("slug", module_dir.name)
-            phases = state.get("phases", {})
-
-            if not isinstance(phases, dict):
-                continue
-
-            # Find the latest phase
-            latest_phase = None
-            latest_ts = ""
-            for phase_key, phase_data in phases.items():
-                if not isinstance(phase_data, dict):
-                    continue
-                ts = phase_data.get("ts", "")
-                if isinstance(ts, str) and ts > latest_ts:
-                    latest_ts = ts
-                    latest_phase = phase_key
-
-            if not latest_phase:
-                continue
-
-            phase_data = phases[latest_phase]
-            phase_status = phase_data.get("status", "unknown")
-
-            # Check if there are recently modified files in the module dir
-            # (indicates active work beyond just the state file)
-            recent_files = []
-            for f in _directory_entries(module_dir):
-                try:
-                    file_stat = f.stat()
-                except OSError:
-                    continue
-                if stat.S_ISREG(file_stat.st_mode) and file_stat.st_mtime > cutoff:
-                    recent_files.append((f.name, int(now - file_stat.st_mtime)))
-
-            activities.append(
-                {
-                    "track": track,
-                    "slug": slug,
-                    "phase": latest_phase.replace("v3-", "Phase "),
-                    "phase_status": phase_status,
-                    "timestamp": latest_ts,
-                    "seconds_ago": int(now - recent_mtime),
-                    "task_id": phase_data.get("task_id", ""),
-                    "mode": phase_data.get("mode", ""),
-                    "recent_files": recent_files,
-                }
-            )
-
-    # Sort by most recent first
-    activities.sort(key=lambda a: a["seconds_ago"])
-    return activities
-
-
-def _scan_recent_completions(track_dirs: tuple[Path, ...], minutes: int = 60) -> list[dict]:
-    """Scan research files created recently for a completion feed."""
-    now = time.time()
-    cutoff = now - (minutes * 60)
-    completions: list[dict] = []
-
-    for track_dir in track_dirs:
-        research_dir = track_dir / "research"
-        track = track_dir.name
-        for rf in _directory_entries(research_dir):
-            if not rf.name.endswith("-research.md"):
-                continue
-            try:
-                file_stat = rf.stat()
-            except OSError:
-                continue
-            mtime = file_stat.st_mtime
-            if not stat.S_ISREG(file_stat.st_mode) or mtime < cutoff:
-                continue
-            completions.append(
-                {
-                    "track": track,
-                    "slug": rf.stem.replace("-research", ""),
-                    "type": "research",
-                    "seconds_ago": int(now - mtime),
-                    "size_kb": round(file_stat.st_size / 1024, 1),
-                    "timestamp": datetime.fromtimestamp(mtime, tz=UTC).isoformat(),
-                }
-            )
-
-    completions.sort(key=lambda c: c["seconds_ago"])
-    return completions
-
-
-@router.get("/live-activity")
-async def live_activity(
-    minutes: int = Query(15, ge=1, le=_LIVE_ACTIVITY_MAX_MINUTES),
-    limit: int = Query(30, ge=1, le=500, description="Echoed as dispatch_limit; the broker dispatch feed is removed"),
-    ctx: MonitorContext = Depends(get_ctx),
-):
-    """Module-level live feed: in-progress modules, recent completions, recent dispatches."""
-    def collect() -> tuple[datetime, list[dict], list[dict]]:
-        observed_at = datetime.now(UTC)
-        now = time.time()
-        track_dirs = tuple(_directory_entries(ctx.roots.curriculum_root, root=True))
-        return observed_at, _scan_live_activity(track_dirs, now), _scan_recent_completions(track_dirs)
-
-    key = ctx_scoped_ttl_key(ctx, "comms-live-activity", ctx.roots.curriculum_root)
-    try:
-        observed_at, acts, completions = await cache_get_or_compute_async(key, _LIVE_ACTIVITY_TTL_S, collect)
-    except OSError:
-        return JSONResponse({"detail": "live activity could not be read"}, status_code=503)
-
-    age = max(0, int((datetime.now(UTC) - observed_at).total_seconds()))
-    window = minutes * 60
-    in_progress = [
-        {
-            **activity,
-            "seconds_ago": activity["seconds_ago"] + age,
-            "recent_files": [name for name, seconds in activity["recent_files"] if seconds + age < window],
-        }
-        for activity in acts
-        if activity["seconds_ago"] + age <= window
-    ]
-
-    # The broker dispatch feed is removed with the legacy store (#515); its keys stay empty.
-    return {
-        "generated_at": observed_at.isoformat(),
-        "in_progress": in_progress,
-        "recent_completions": [
-            {**completion, "seconds_ago": completion["seconds_ago"] + age}
-            for completion in completions[:30]
-            if completion["seconds_ago"] + age <= 3600
-        ],
-        "recent_dispatches": [],
-        "dispatch_limit": limit,
-        "dispatch_next_cursor": None,
-    }
 
 
 # ==================== ACTIONS ====================

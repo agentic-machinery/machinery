@@ -28,7 +28,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from lu_machinery import state_paths
-from lu_machinery.agent_runtime.accounting import recorded_model_accounting_fields
 from lu_machinery.common import json_depth
 from lu_machinery.control_plane import storage
 from lu_machinery.control_plane.health import read_failure_code
@@ -55,9 +54,7 @@ from lu_machinery.fleet_comms.efficiency_metrics import (
     observation_window_bounds,
     recipient_seat_map,
 )
-from lu_machinery.fleet_comms.endpoints import load_endpoint_registry
 from lu_machinery.fleet_comms.message_plane import read_plane_status
-from lu_machinery.fleet_comms.migrations import MIGRATIONS
 from lu_machinery.fleet_comms.opsec_store import COMMS_RESPONSE_SCHEMA_VERSION, store_descriptor
 from lu_machinery.fleet_comms.paths import (
     RETIRED_LOCAL_PLANE_MESSAGE,
@@ -1254,101 +1251,6 @@ def _populate_fleet_overview(
         )
 
 
-def _registered_endpoints(connection: SQLiteConnection | None) -> dict[str, dict[str, Any]]:
-    if connection is None or not _table_exists(connection, "agent_endpoints"):
-        return {}
-    try:
-        rows = connection.execute(
-            """
-            SELECT canonical_name, registry_version, state, successor, created_at
-            FROM agent_endpoints
-            ORDER BY canonical_name ASC
-            """
-        ).fetchall()
-    except sqlite3.Error:
-        return {}
-    return {
-        _safe_text(row["canonical_name"]): {
-            "registry_version": row["registry_version"],
-            "state": _safe_text(row["state"]),
-            "successor": _safe_text(row["successor"], fallback="") or None,
-            "created_at": row["created_at"],
-        }
-        for row in rows
-    }
-
-
-@router.get("/agents")
-def fleet_agents(
-    agent: str | None = Query(default=None),
-    state: str | None = Query(default=None),
-    ctx: MonitorContext = Depends(get_ctx),
-) -> dict[str, Any]:
-    """Configured and durable endpoint inventory with configuration secrets omitted."""
-    with _read_connection(ctx) as (connection, availability):
-        registered = _registered_endpoints(connection)
-    try:
-        registry = load_endpoint_registry()
-    except (OSError, ValueError):
-        logger.warning("Fleet observer could not load the endpoint registry")
-        registry = None
-
-    endpoints: list[dict[str, Any]] = []
-    if registry is not None:
-        for endpoint in registry.endpoints:
-            durable = registered.pop(endpoint.name, None)
-            item = {
-                "agent": endpoint.name,
-                "aliases": list(endpoint.aliases),
-                "state": durable["state"] if durable else endpoint.state,
-                "successor": durable["successor"] if durable else endpoint.successor,
-                "registry_version": registry.version,
-                "transports": list(endpoint.transports),
-                "completion_evidence": list(endpoint.completion_evidence),
-                "default_ttl_seconds": endpoint.default_ttl_seconds,
-                "concurrency_limit": endpoint.concurrency_limit,
-                "formal_review_eligible": endpoint.formal_review_eligible,
-                "durable_registration": durable is not None,
-                "created_at": durable["created_at"] if durable else None,
-                "read_only": True,
-            }
-            endpoints.append(item)
-    for name, durable in registered.items():
-        endpoints.append(
-            {
-                "agent": name,
-                "aliases": [],
-                "state": durable["state"],
-                "successor": durable["successor"],
-                "registry_version": durable["registry_version"],
-                "transports": [],
-                "completion_evidence": [],
-                "default_ttl_seconds": None,
-                "concurrency_limit": None,
-                "formal_review_eligible": False,
-                "durable_registration": True,
-                "created_at": durable["created_at"],
-                "read_only": True,
-            }
-        )
-    if agent is not None:
-        endpoints = [
-            item for item in endpoints if agent == item["agent"] or agent in item["aliases"]
-        ]
-    if state is not None:
-        endpoints = [item for item in endpoints if state == item["state"]]
-    endpoints.sort(key=lambda item: str(item["agent"]))
-    return {
-        "read_only": True,
-        "availability": availability if registry is None else "available",
-        "registry_version": registry.version if registry is not None else None,
-        "endpoints": endpoints,
-        "total": len(endpoints),
-        "filters": {"agent": agent, "state": state},
-        "configuration_policy": "configuration_json_omitted",
-    }
-
-
 _FleetSeat = FleetSeat
 _fleet_seat_roster = load_fleet_seat_roster
 
@@ -2374,47 +2276,6 @@ def fleet_reviews(
 
 
 
-@router.get("/migrations")
-def fleet_migrations(ctx: MonitorContext = Depends(get_ctx)) -> dict[str, Any]:
-    """Schema migration status from the existing plane, without applying a migration."""
-    known = [{"version": item.version, "name": item.name} for item in MIGRATIONS]
-    with _read_connection(ctx) as (connection, availability):
-        if connection is None:
-            return {
-                "read_only": True,
-                "availability": availability,
-                "known_migrations": known,
-                "migrations": [],
-                "applied_version": None,
-            }
-        if not _table_exists(connection, "comms_schema_migrations"):
-            return {
-                "read_only": True,
-                "availability": "table_missing",
-                "known_migrations": known,
-                "migrations": [],
-                "applied_version": None,
-            }
-        try:
-            rows = connection.execute(
-                "SELECT version, name, applied_at FROM comms_schema_migrations ORDER BY version ASC"
-            ).fetchall()
-        except sqlite3.Error:
-            rows = []
-            availability = "db_unavailable"
-    migrations = [
-        {"version": int(row["version"]), "name": row["name"], "applied_at": row["applied_at"]}
-        for row in rows
-    ]
-    return {
-        "read_only": True,
-        "availability": "available" if migrations else availability,
-        "known_migrations": known,
-        "migrations": migrations,
-        "applied_version": migrations[-1]["version"] if migrations else None,
-    }
-
-
 def _acp_item(item: dict[str, Any]) -> dict[str, Any]:
     participants = item.get("participants") if isinstance(item.get("participants"), list) else []
     agent = " / ".join(_safe_text(value, fallback="") for value in participants if value) or "unknown"
@@ -2679,69 +2540,3 @@ def fleet_message_thread(
     if not 1 <= limit <= MAX_PAGE_SIZE or offset > 2_147_483_647:
         return _message_response(400, state="invalid_page")
     return _read_visible_message(ctx, message_id, page=(limit, offset))
-
-
-@router.get("/activity")
-def fleet_activity(
-    state: str | None = Query(default=None),
-    agent: str | None = Query(default=None),
-    source: str | None = Query(default=None),
-    via: str | None = Query(default=None),
-    since: str | None = Query(default=None),
-    until: str | None = Query(default=None),
-    limit: int = Query(default=DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
-    offset: int = Query(default=0, ge=0),
-    ctx: MonitorContext = Depends(get_ctx),
-) -> dict[str, Any]:
-    """Recent runtime provenance records projected under the unified observer."""
-    since_value = _normalize_time(since, "since")
-    until_value = _normalize_time(until, "until")
-    filters = {
-        "state": state,
-        "agent": agent,
-        "source": source,
-        "via": via,
-        "since": since_value,
-        "until": until_value,
-    }
-    raw_records = recent_runtime_records(limit=MAX_ACTIVITY_SCAN, ctx=ctx).get("records", [])
-    records: list[dict[str, Any]] = []
-    for raw in raw_records:
-        if not isinstance(raw, dict):
-            continue
-        record = {
-            "ts": raw.get("ts"),
-            "source": _safe_text(raw.get("source")),
-            "agent": _safe_text(raw.get("agent")),
-            "via": _safe_text(raw.get("via") or raw.get("entrypoint")),
-            "model": _safe_text(raw.get("model"), fallback="") or None,
-            **recorded_model_accounting_fields(raw),
-            "outcome": _safe_text(raw.get("outcome"), fallback="") or None,
-            "duration_s": raw.get("duration_s"),
-            "source_provenance": _safe_text(raw.get("source_provenance"), fallback="unknown"),
-            "source_task_id": _safe_text(raw.get("source_task_id"), fallback="") or None,
-            "read_only": True,
-        }
-        timestamp = record["ts"]
-        if state is not None and state != record["outcome"]:
-            continue
-        if agent is not None and agent != record["agent"]:
-            continue
-        if source is not None and source != record["source"]:
-            continue
-        if via is not None and via != record["via"]:
-            continue
-        if since_value is not None and (not isinstance(timestamp, str) or timestamp < since_value):
-            continue
-        if until_value is not None and (not isinstance(timestamp, str) or timestamp > until_value):
-            continue
-        records.append(record)
-    return _collection(
-        "records",
-        records[offset : offset + limit],
-        total=len(records),
-        limit=limit,
-        offset=offset,
-        availability="available" if records else "empty",
-        filters=filters,
-    )
