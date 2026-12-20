@@ -1227,6 +1227,8 @@ def approved_dispatcher_spelling(value):
     if isinstance(value, list):
         return [approved_dispatcher_spelling(item) for item in value]
     if isinstance(value, str):
+        # #3103: the resolver's invocations end with this reason; the frozen receipts predate it.
+        value = value.removesuffix(" --model-reason reviewer-resolver")
         if value == f"{package}/dispatch.py":
             return "scripts/dispatch.py"
         for moved in (
@@ -1278,6 +1280,7 @@ def assert_frozen_surfaces(actual, *, surfaces):
                 ("models", "gpt-6.2-sol", "notes"),
                 ("models", "gpt-6.2-astra", "notes"),
                 ("models", "claude-fable-5-1", "notes"),
+                ("models", "claude-fable-5-2", "notes"),  # #3103 table-row note
                 ("models", "claude-opus-5-5", "notes"),
                 ("models", "gemini-4-neon", "notes"),
                 ("orchestrator_seats", "claude", "note"),
@@ -1340,9 +1343,14 @@ def assert_frozen_surfaces(actual, *, surfaces):
             # Savant's routes (read-only trials, public write drafts #898) leave the formal reviewer receipts intact.
             savant = value["models"].pop("subq-savant-1.4")
             assert hashlib.sha256(encode(savant)).hexdigest() == "0c013acfe25090931cd2207a48c531e8e82da1c9fde0d731a51d23101c939679"
+            # #3103 adds the job-kind table, validated at load and pinned by tests/dispatcher/test_job_routing.py;
+            # it changes no reviewer receipt.
+            assert isinstance(value.pop("job_routing"), dict)
             # C-12101 Step 1: trial-only Gemini Helium entry leaves all routing tables and reviewer receipts intact.
+            # #3103 amends only its notes (C-12442/C-12447 table rows), so hash it without them, as for Astra below.
             helium = value["models"].pop("gemini-helium")
-            assert hashlib.sha256(encode(helium)).hexdigest() == "fbd418f1eb6493ac188692c582d9eab66a3065733dcec403b08a8567f51d73b4"
+            helium.pop("notes", None)
+            assert hashlib.sha256(encode(helium)).hexdigest() == "a7e35a84179cb89f3082504b6a4f6d95256ad6fafdac363f4c6646a8be24ae08"
             # #2542 adds the OpenAI advisor/council model. #2630 adds two authoring roles
             # and workspace-write mode. Keep the original advisor row and reviewer receipts frozen.
             # F8: exclude explanatory prose `notes` before hashing so editorial note edits do not break the routing freeze.
