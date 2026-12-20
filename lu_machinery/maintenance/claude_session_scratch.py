@@ -3,9 +3,9 @@
 A folder named after its session ID goes once that session is proven ended; age
 never authorizes it. Newer Claude versions name the folder ``s/<12 digits>``,
 which nothing ties to a session. Such a folder goes only when nothing was written
-to it for a week, no process names it, and every running Claude started after
-its last write, so none of them can have been the one that filled it. Until then each report
-lists it with its size.
+to it for a week, no process names or holds it, and every running Claude started
+after its last write, so none of them can have been the one that filled it.
+Until then, or while some process cannot be checked, each report lists it with its size.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from pathlib import Path
 import psutil
 
 from lu_machinery.common import json_depth
+from lu_machinery.hygiene.tmp_sweep import HolderProbe, liveness_snapshot
 
 # Deepest JSON this module reads (json_depth): Claude session registry and rollover lease records.
 _JSON_MAX_DEPTH = 128
@@ -51,6 +52,10 @@ _SESSION_RE = re.compile(r"(?<![a-zA-Z0-9-])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a
 _NUMBERED_RE = re.compile(r"\d{12}")
 _NUMBERED_PATH_RE = re.compile(r"/claude-\d+/s/(\d{12})(?!\d)")
 NUMBERED_IDLE_S = 7 * 86400
+
+
+# (pid, path) of every file or folder a process holds, whether all processes could be read, and the probe's outcome.
+Holders = Callable[[Path], tuple[list[tuple[int, Path]], bool, HolderProbe]]
 
 
 @dataclass(frozen=True)
@@ -373,14 +378,19 @@ def _reason(session: str, evidence: ProcessEvidence, confirmed: set[str]) -> str
     return "process_gone"
 
 
-def _numbered_reason(name: str, used: float, evidence: ProcessEvidence) -> str:
-    if name in evidence.live_folders:
+def _numbered_reason(folder: Path, used: float, evidence: ProcessEvidence, holders: Holders) -> str:
+    if folder.name in evidence.live_folders:
         return "live_session"
     if time.time() - used < NUMBERED_IDLE_S:
         return "too_recent"
     if used >= evidence.oldest_claude:
         return "unknown_session"
-    return "idle_unowned"
+    # psutil lists no directory descriptors, so the temp sweep's own scan has the last word.
+    # This process holds the folder open itself while it looks.
+    references, complete, _probe = holders(folder)
+    if any(pid != os.getpid() and (ref == folder or folder in ref.parents) for pid, ref in references):
+        return "live_session"
+    return "idle_unowned" if complete else "holders_unknown"
 
 
 def sweep_sessions(
@@ -389,6 +399,7 @@ def sweep_sessions(
     rollover_roots: Iterable[Path] = (),
     apply: bool = False,
     probe: Callable[[], ProcessEvidence] = process_evidence,
+    holders: Holders = liveness_snapshot,
 ) -> dict:
     """Sweep root/session, root/project/session and root/s/<12 digits>; keep unknown entries.
 
@@ -396,7 +407,7 @@ def sweep_sessions(
     Missing roots are empty; all other per-entry errors are recorded, never fatal.
     Recheck ownership immediately before apply. Never create roots or lock files.
     """
-    root = root or Path(f"/tmp/claude-{os.getuid()}")
+    root = Path(os.path.abspath(root or f"/tmp/claude-{os.getuid()}"))
     report: dict = {"mode": "apply" if apply else "dry-run", "entries": [], "summary": {}}
     rows = report["entries"]
     evidence = probe()
@@ -428,11 +439,11 @@ def sweep_sessions(
                     elif numbered or _SESSION_RE.fullmatch(name):
                         row["bytes"], used = _tree_facts(fd)
                         removable = {"idle_unowned"} if numbered else {"confirmed_rollover", "process_gone"}
-                        reason = (_numbered_reason(name, used, evidence) if numbered
+                        reason = (_numbered_reason(root / relative, used, evidence, holders) if numbered
                                   else _reason(name.lower(), evidence, confirmed))
                         if apply and reason in removable:
                             fresh = probe()
-                            reason = (_numbered_reason(name, _tree_facts(fd)[1], fresh) if numbered
+                            reason = (_numbered_reason(root / relative, _tree_facts(fd)[1], fresh, holders) if numbered
                                       else _reason(name.lower(), fresh, confirmed))
                             current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
                             held = os.fstat(fd)

@@ -21,7 +21,9 @@ It reuses the backup alert's publisher and state files
 
 from __future__ import annotations
 
+import math
 import os
+import time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -42,6 +44,8 @@ _NOTICE = "notice"
 _ABOVE = "above"
 _RANK = {_NOTICE: 1, _ABOVE: 2}
 _GROWTH_WINDOW_S = 86400
+# The census runs hourly; three missed runs make its figures stale, as on the ops dashboard.
+_CENSUS_STALE_S = 3 * 3600
 _GROWTH_LISTED = 3
 _GIB = 1024**3
 
@@ -70,14 +74,26 @@ def _shown(paths: tuple[str, ...]) -> str:
     return ", ".join(names) + (f" and {more} more" if more else "")
 
 
+def _valid_sample(row: Any) -> bool:
+    """A damaged row is dropped, so the history recovers with the next census."""
+    if not isinstance(row, dict) or not isinstance(row.get("bytes"), dict):
+        return False
+    return all(isinstance(value, int | float) and math.isfinite(value) for value in (row.get("at"), *row["bytes"].values()))
+
+
 def growth_report(state_dir: Path) -> str:
     """Keep this census run's figures for a day and name the categories that grew most since the oldest kept one."""
     try:
         settings = disk_census.load_settings(disk_census.default_settings_path())
         at, sizes = _census_bytes(Path(settings.prom_out))
+        age = time.time() - at
+        if age > _CENSUS_STALE_S:
+            return f"Largest growth: unknown, the last disk census is {age / 3600:.0f} h old."
         path = state_dir / GROWTH_NAME
         history: Any = alerts.read_state(path)
-        kept = [row for row in history.get("samples") or [] if at - _GROWTH_WINDOW_S <= row["at"] < at]
+        samples = history.get("samples")
+        kept = [row for row in (samples if isinstance(samples, list) else [])
+                if _valid_sample(row) and at - _GROWTH_WINDOW_S <= row["at"] < at]
         alerts.write_state(path, {"samples": [*kept, {"at": at, "bytes": sizes}]})
         if not kept:
             return "Largest growth: unknown until a second census run."

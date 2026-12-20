@@ -1106,9 +1106,11 @@ authorizes deletion.
 
 Newer Claude versions name the folder `s/<12 digits>`, which nothing ties to a
 session. Such a folder goes only when nothing was written to it for seven days
-(`too_recent` until then), no process names it (`live_session`), and every
-running Claude process started after its last write (`unknown_session`
-otherwise). Reads do not count, since a scanner moves every access time. Every
+(`too_recent` until then), no process names it or holds anything in it open
+(`live_session`), and every running Claude process started after its last write
+(`unknown_session` otherwise). The holder check is the temp sweep's own: without
+`LU_TMP_SWEEP_HOLDER_PROBE` in the cleanup's environment some processes cannot
+be read, and every such folder stays as `holders_unknown`. Reads do not count, since a scanner moves every access time. Every
 report lists the folder with its size until then. A session resumed after a
 week without a write can find its old scratch gone.
 

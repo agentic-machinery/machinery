@@ -1765,10 +1765,18 @@ def purge_problem(entry: Entry, task_root: Path) -> str | None:
     for item in current["manifest"]:
         late = item["ctime_ns"] / 1e9 > confirmed
         as_recorded = recorded.get(item["path"]) == {key: value for key, value in item.items() if key != "ctime_ns"}
-        if late and not (as_recorded and item["path"] in thinned):
+        if late and not (as_recorded and item["path"] in thinned and not _has_xattrs(location / item["path"])):
             return "purge_recent_write"
         altered = altered or not as_recorded
     return "purge_manifest_changed" if altered else None
+
+
+def _has_xattrs(node: Path) -> bool:
+    """Whether ``node`` holds extended attributes, which no manifest records; unreadable counts as yes."""
+    try:
+        return bool(top_level_contents(node, node.lstat())[1])
+    except OSError:
+        return True
 
 
 def purge_retry_problem(entry: Entry, confirmed: float) -> str | None:

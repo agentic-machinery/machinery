@@ -1468,12 +1468,13 @@ def _delete_local_branch(
         return "branch HEAD changed during cleanup"
     if branch in _checked_out_branches(repo_root):
         return "branch became checked out during cleanup"
-    return worktree_git._prune_branch(
-        repo_root,
-        branch,
-        force=True,
-        expected_head=expected_head,
-    )
+    # Git compares and deletes in one step, so a commit made after the checks above keeps its branch.
+    deleted = _run_git(repo_root, "update-ref", "--no-deref", "-d", f"refs/heads/{branch}", expected_head)
+    if deleted.returncode != 0:
+        return (deleted.stderr or deleted.stdout or "").strip() or f"git update-ref exited {deleted.returncode}"
+    # `git branch -D` would drop these settings too; a branch without any makes this fail harmlessly.
+    _run_git(repo_root, "config", "--local", "--remove-section", f"branch.{branch}")
+    return None
 
 
 def cleanup_gone_local_branches(

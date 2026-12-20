@@ -371,7 +371,7 @@ def test_purge_removes_an_entry_the_system_cleaner_already_thinned_out(box):
     assert not held.location.exists()
 
 
-@pytest.mark.parametrize("change", ["added", "rewritten", "chmod", "touched-directory"])
+@pytest.mark.parametrize("change", ["added", "rewritten", "chmod", "touched-directory", "xattr"])
 def test_purge_keeps_a_thinned_entry_that_was_also_written(box, change):
     """Defect class (#3080): excusing the cleaner's deletions must not excuse someone's write beside them."""
     box.tree()
@@ -385,6 +385,8 @@ def test_purge_keeps_a_thinned_entry_that_was_also_written(box, change):
         (held.location / "run.sh").write_text("mine")
     elif change == "chmod":
         (held.location / "deep").chmod(0o711)
+    elif change == "xattr":
+        os.setxattr(held.location / "deep", "user.note", b"mine")  # no manifest records it
     else:
         os.utime(held.location / "deep" / "empty", (OLD, OLD))  # lost nothing, yet changed
     box.at(8)

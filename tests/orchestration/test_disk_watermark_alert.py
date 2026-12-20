@@ -6,6 +6,7 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -84,7 +85,8 @@ def test_the_disk_is_reported_at_80_and_again_at_85_percent(tmp_path: Path) -> N
 
 
 def _census(tmp_path: Path, monkeypatch, at: float, sizes: dict[str, float]) -> None:
-    """Install one census run: its settings file and the textfile it wrote."""
+    """Install one census run, a minute old: its settings file and the textfile it wrote."""
+    monkeypatch.setattr(watermark, "time", SimpleNamespace(time=lambda: at + 60))
     prom = tmp_path / "census.prom"
     prom.write_text(
         f'lu_disk_census_last_run_timestamp_seconds{{server="host-a"}} {at}\n'
@@ -136,6 +138,31 @@ def test_an_unreadable_census_never_stops_the_alert(tmp_path: Path, monkeypatch,
     publish = _Recorder()
     _run(tmp_path, 86.0, publish, "t1")
     assert "Largest growth: unknown" in publish.calls[0][0] and "reap watermark of 85%" in publish.calls[0][0]
+
+
+def test_growth_returns_after_a_damaged_history(tmp_path: Path, monkeypatch) -> None:
+    """Defect class (#3080): one damaged row made every later run report unknown growth."""
+    (tmp_path / "state").mkdir()
+    history = tmp_path / "state" / watermark.GROWTH_NAME
+    damaged = ['"x"', '{"at": "soon"}', '{"at": 999000}', '{"at": 999000, "bytes": {"root/records": "big"}}']
+    history.write_text(f'{{"samples": [{", ".join(damaged)}]}}')
+    publish = _Recorder()
+    _census(tmp_path, monkeypatch, 1_000_000, {"records": 10})
+    _run(tmp_path, 70.0, publish, "t1")
+    _census(tmp_path, monkeypatch, 1_003_600, {"records": 12})
+    _run(tmp_path, 81.0, publish, "t2")
+    assert "Largest growth in the last 1 h:\n- records +2.0 GiB" in publish.calls[0][0]
+
+
+def test_a_census_that_stopped_is_not_reported_as_current_growth(tmp_path: Path, monkeypatch) -> None:
+    """Defect class (#3080): growth from days ago named as the cause of today's alert."""
+    publish = _Recorder()
+    for at, gib in ((1_000_000, 10), (1_003_600, 12)):
+        _census(tmp_path, monkeypatch, at, {"records": gib})
+        _run(tmp_path, 70.0, publish, "t1")
+    monkeypatch.setattr(watermark, "time", SimpleNamespace(time=lambda: 1_003_600 + 72 * 3600))
+    _run(tmp_path, 81.0, publish, "t2")
+    assert "unknown, the last disk census is 72 h old" in publish.calls[0][0] and "records" not in publish.calls[0][0]
 
 
 def test_a_failed_publish_keeps_the_disk_unreported_so_the_next_run_retries(tmp_path: Path) -> None:

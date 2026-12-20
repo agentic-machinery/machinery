@@ -1382,6 +1382,7 @@ def test_merged_branch_tracking_origin_main_is_deleted(tmp_path: Path, monkeypat
     assert rows["claude/merged"]["action"] == "deleted"
     assert rows["claude/unmerged"]["action"] == "skipped"
     assert _git(repo, "branch", "--list", "claude/merged") == ""
+    assert "claude/merged" not in (repo / ".git" / "config").read_text()  # its settings went too
     assert _git(repo, "branch", "--list", "claude/unmerged") != ""
 
 
@@ -1397,6 +1398,30 @@ def test_local_branch_of_a_running_task_is_kept(tmp_path: Path, monkeypatch, run
 
     assert row["action"] == "skipped" and "running" in row["reason"]
     assert _git(repo, "branch", "--list", "claude/live") != ""
+
+
+def test_branch_that_moves_at_the_moment_of_deletion_is_kept(tmp_path: Path, monkeypatch) -> None:
+    """Defect class (#3080): the SHA check and the deletion were two steps, so a commit in between lost its only ref."""
+    repo = _repo(tmp_path)
+    _git(repo, "branch", "--track", "claude/merged", "origin/main")
+    new_tip = _git(repo, "commit-tree", "-p", "main", "-m", "unpublished", "main^{tree}")
+    monkeypatch.setattr(cleanup.worktree_git, "_query_pr_states", lambda _repo, _branch: ([], None))
+
+    def move_first(run, is_delete):
+        def wrapped(*args, **kwargs):
+            if is_delete(args):
+                _git(repo, "update-ref", "refs/heads/claude/merged", new_tip)
+            return run(*args, **kwargs)
+        return wrapped
+
+    monkeypatch.setattr(cleanup, "_run_git", move_first(cleanup._run_git, lambda args: args[1] == "update-ref"))
+    monkeypatch.setattr(cleanup.worktree_git, "_run",
+                        move_first(cleanup.worktree_git._run, lambda args: args[0][:3] == ["git", "branch", "-D"]))
+
+    row = cleanup.cleanup_untracked_local_branches(repo, apply=True)[0]
+
+    assert row["action"] == "error" and row["error"]
+    assert _git(repo, "rev-parse", "claude/merged") == new_tip
 
 
 def test_rescue_ref_with_unique_commit_and_no_pr_is_skipped(tmp_path: Path, monkeypatch) -> None:
