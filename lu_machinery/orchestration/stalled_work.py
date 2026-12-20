@@ -523,7 +523,10 @@ def scan(
         live = [c for c in group if c.record.get("status") not in TERMINAL]
         terminal_count += len(terminal)
         if checkout is None:
-            errors.append(f"{stored_slug}: missing_fleet_checkout")
+            # A catalogued repository this host never checked out has no work to inspect here; the
+            # gap is an error only when a task record belongs to that repository.
+            if group:
+                errors.append(f"{stored_slug}: missing_fleet_checkout")
             continue
         try:
             slug = resolve_active_fleet_repo(stored_slug, repos=repos).active_github
