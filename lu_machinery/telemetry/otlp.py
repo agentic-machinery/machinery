@@ -17,21 +17,24 @@ settled record and those events into OTLP spans in that trace and posts them to 
 Export is opt-in and local: it runs only when ``OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`` or
 ``OTEL_EXPORTER_OTLP_ENDPOINT`` names an ``http`` loopback endpoint, and ``OTEL_SDK_DISABLED=true``,
 ``OTEL_TRACES_EXPORTER=none`` or ``LU_TELEMETRY_DISABLED=1`` turn it off. A missing, refused, slow or failing
-receiver is a silent no-op: nothing here raises, and a POST waits at most ``TIMEOUT_S``. Span ids are derived
+receiver is a silent no-op: nothing here raises, a POST takes at most ``TIMEOUT_S`` in total, and a redirect is a
+failure, never followed. Span ids are derived
 from the trace, so a re-exported settlement sends the same span ids again instead of new spans. Attributes are record
-identifiers, counts and tool names; the only free text, test commands, is redacted where it is read (``tool_usage``).
+identifiers, counts and tool names; test commands carry only the runner, flags and test paths (``tool_usage``).
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import http.client
 import ipaddress
 import json
 import logging
 import os
 import re
-import urllib.error
+import socket
+import threading
 import urllib.parse
-import urllib.request
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -388,16 +391,54 @@ def export(spans: Sequence[Mapping[str, Any]], *, host_id: str | None = None,
         if not spans:
             return "empty"
         body = json.dumps(payload(spans, host_id=host_id), separators=(",", ":")).encode()
-        request = urllib.request.Request(url, data=body, method="POST",
-                                         headers={"Content-Type": "application/json"})
-        # Loopback only (``endpoint``): a direct connection, never a configured proxy.
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(request, timeout=TIMEOUT_S) as response:
-            response.read(4096)
-        return "sent"
+        return "sent" if 200 <= _post(url, body) < 300 else "failed"
     except Exception as exc:
         _logger.debug("otlp export failed: %s", type(exc).__name__)
         return "failed"
+
+
+def _post(url: str, body: bytes) -> int:
+    """POST ``body`` to the loopback ``url`` and return the response status, within ``TIMEOUT_S`` in total.
+
+    ``http.client`` connects directly (never through a proxy) and never follows a redirect, so a 3xx is a failed
+    export, not a request to another host. A socket timeout bounds each read, not the whole exchange, so a receiver
+    that keeps answering slowly could hold the settling caller past the cap: the exchange runs on a daemon thread and
+    the caller shuts its socket down at the deadline.
+    """
+    parts = urllib.parse.urlsplit(url)
+    target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    connection = http.client.HTTPConnection(parts.hostname or "", parts.port or 80, timeout=TIMEOUT_S)
+    abandoned = threading.Event()
+    outcome: list[int | BaseException] = []
+
+    def exchange() -> None:
+        try:
+            connection.connect()
+            if abandoned.is_set():  # the caller gave up while this connected; its shutdown saw no socket
+                connection.close()
+                return
+            connection.request("POST", target, body=body, headers={"Content-Type": "application/json"})
+            response = connection.getresponse()
+            response.read(4096)
+            outcome.append(response.status)
+        except BaseException as exc:  # handed to the caller, never raised on this thread
+            outcome.append(exc)
+        finally:
+            if outcome:
+                connection.close()
+
+    worker = threading.Thread(target=exchange, name="otlp-export", daemon=True)
+    worker.start()
+    worker.join(TIMEOUT_S)
+    if not outcome:
+        abandoned.set()
+        if (sock := connection.sock) is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+        raise TimeoutError("otlp export exceeded its deadline")
+    if isinstance(result := outcome[0], BaseException):
+        raise result
+    return result
 
 
 def export_task(record: Mapping[str, Any], *, host_id: str | None = None,

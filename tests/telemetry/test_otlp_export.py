@@ -151,6 +151,82 @@ def test_hung_receiver_is_abandoned_within_the_export_timeout(tmp_path: Path, mo
     assert time.monotonic() - started < 2.0
 
 
+def test_slow_answering_receiver_cannot_hold_the_export_past_its_total_deadline(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a receiver that keeps answering just inside each read timeout stalls settlement past the cap."""
+    monkeypatch.setattr(otlp, "TIMEOUT_S", 0.5)
+
+    class Slow(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            time.sleep(0.45)
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.flush()
+            time.sleep(0.45)
+            self.wfile.write(b"{}")
+
+        def log_message(self, *_args: object) -> None:
+            return None
+
+    server = HTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        started = time.monotonic()
+        result = otlp.export_task(_record(tmp_path),
+                                  environ={otlp.ENDPOINT_ENV: f"http://127.0.0.1:{server.server_port}"})
+        elapsed = time.monotonic() - started
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result == "failed"
+    assert elapsed < 0.8  # the old per-read timeout let this run past 0.9 s
+
+
+def test_redirecting_receiver_is_a_failure_and_never_followed(tmp_path: Path) -> None:
+    """Defect class: a receiver's redirect sends the export to another address or is recorded as sent."""
+    followed: list[str] = []
+
+    class Target(BaseHTTPRequestHandler):
+        def _any(self) -> None:
+            followed.append(self.command)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = do_POST = _any
+
+        def log_message(self, *_args: object) -> None:
+            return None
+
+    target = HTTPServer(("127.0.0.1", 0), Target)
+
+    class Redirect(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(303)
+            self.send_header("Location", f"http://127.0.0.1:{target.server_port}/elsewhere")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_args: object) -> None:
+            return None
+
+    server = HTTPServer(("127.0.0.1", 0), Redirect)
+    for running in (target, server):
+        threading.Thread(target=running.serve_forever, daemon=True).start()
+    try:
+        result = otlp.export_task(_record(tmp_path),
+                                  environ={otlp.ENDPOINT_ENV: f"http://127.0.0.1:{server.server_port}"})
+    finally:
+        for running in (target, server):
+            running.shutdown()
+            running.server_close()
+    assert result == "failed"
+    assert followed == []
+
+
 def test_receiver_error_status_is_a_silent_failure(tmp_path: Path) -> None:
     """Defect class: an OTLP receiver error response raises into the caller."""
     failing = _Receiver(status=503)
@@ -202,7 +278,7 @@ def test_settlement_exports_one_task_trace_with_stage_spans_and_tool_usage(
     assert attrs["lu.tools.sources_mcp.calls"] == 1
     assert attrs["lu.tools.sources_mcp.tools"] == ["verify_words=1"]
     assert (attrs["lu.tools.tests.runs"], attrs["lu.tools.tests.passed"], attrs["lu.tools.tests.failed"]) == (1, 41, 1)
-    assert attrs["lu.tools.tests.commands"] == [".venv/bin/python -m pytest -q tests"]
+    assert attrs["lu.tools.tests.commands"] == ["python -m pytest -q"]  # runner and flags; a bare word is no path
     assert _attrs(spans["dispatch.placement"])["lu.placement.server"] == "main"
 
 

@@ -47,7 +47,7 @@ def test_claude_log_counts_sources_tests_github_browser_and_web(tmp_path: Path) 
     assert data["sources_mcp_calls"] == 3
     assert data["sources_mcp_tools"] == {"verify_words": 2, "query_ulif_records": 1}
     assert (data["test_runs"], data["tests_passed"], data["tests_failed"], data["test_runs_unparsed"]) == (1, 12, 2, 0)
-    assert data["test_commands"] == ["cd x && timeout 600 .venv/bin/python -m pytest -q tests/a.py"]
+    assert data["test_commands"] == ["python -m pytest -q tests/a.py"]
     assert data["github_reads"] == 2  # the POST is a write
     assert (data["browser_runs"], data["web_fetches"], data["web_searches"]) == (1, 2, 1)  # loopback curl is local
 
@@ -131,6 +131,8 @@ def test_missing_log_yields_no_usage(tmp_path: Path) -> None:
     ("= 3 failed, 10 passed, 2 warnings in 1s =", (10, 3)),
     ("test result: ok. 7 passed; 0 failed; 0 ignored", (7, 0)),
     ("# tests 4\n# pass 3\n# fail 1\n", (3, 1)),
+    ("Tests:       1 failed, 5 passed, 6 total", (5, 1)),
+    ("  4 passed (3.1s)\n  1 failed", (4, 1)),
     ("no counts here", None),
 ])
 def test_runner_summaries_parse_to_pass_fail_counts(output: str, expected: tuple[int, int] | None) -> None:
@@ -152,3 +154,60 @@ def test_editing_tools_record_each_file_once_across_providers(tmp_path: Path) ->
     assert usage is not None
     assert usage.edited_paths == {"/w/x.py", "/w/n.ipynb", "/w/y.py", "/etc/z.conf", "/w/q.py"}
     assert usage.as_dict()["edited_files"] == 5
+
+
+def test_counts_come_from_the_runner_summary_not_case_ids_or_output() -> None:
+    """Defect class: a count-shaped case id or output line is read as a result, reporting tests that never passed."""
+    output = ("F.\nFAILED tests/t.py::test_x[2 passed] - assert 1 failed to match\n"
+              "1 failed, 1 passed in 0.05s\n")
+    assert tool_usage.test_counts(output) == (1, 1)
+    assert tool_usage.test_counts("log: 3 passed checks, 0 failed\n") is None  # no runner summary: unparsed
+
+
+def test_test_command_shows_runner_flags_and_paths_but_no_argument_values(tmp_path: Path) -> None:
+    """Defect class: a credential in a test command's arguments or other shell segments reaches the task span."""
+    usage = tool_usage.summarize_log(_log(tmp_path, [_claude_call("a", "Bash", {
+        "command": "curl -u ci:Zq81secretvalue https://x.test/f && TOKEN=abc pytest -q --api-key Hk2plainsecret "
+                   "tests/unit/test_a.py::test_b --base=Mm9othersecret; echo done"})]))
+    assert usage is not None
+    assert usage.test_commands == ["pytest -q --api-key tests/unit/test_a.py::test_b"]
+
+
+def test_one_long_line_is_not_read_past_the_byte_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a single provider record larger than the cap is read and held whole before the cap applies."""
+    path = tmp_path / "stdout.log"
+    path.write_bytes(b'{"type": "tool", "x": "' + b"a" * 100_000 + b'"}\n')
+    consumed: list[int] = []
+    real_open = Path.open
+
+    def counting_open(self: Path, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        stream = real_open(self, *args, **kwargs)  # type: ignore[call-overload]
+        real_readline = stream.readline
+
+        class Counting:
+            def __enter__(self):  # type: ignore[no-untyped-def]
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                stream.close()
+
+            def readline(self, *limit: int) -> bytes:
+                line = real_readline(*limit)
+                consumed.append(len(line))
+                return line
+        return Counting()
+
+    monkeypatch.setattr(Path, "open", counting_open)
+    usage = tool_usage.summarize_log(path, max_bytes=32)
+    assert usage is not None and usage.truncated and usage.bytes_read == 0
+    assert sum(consumed) <= 33
+
+
+def test_normalized_review_trace_records_are_counted(tmp_path: Path) -> None:
+    """Defect class: a bound review's normalized tool-call trace is dropped, reporting zero Sources use."""
+    usage = tool_usage.summarize_log(_log(tmp_path, [
+        {"name": "mcp__sources__verify_words", "arguments": {"words": ["кіт"]}, "timestamp": "2026-12-20T12:00:00Z",
+         "result": {"ok": True}},
+    ]))
+    assert usage is not None
+    assert usage.as_dict()["sources_mcp_tools"] == {"verify_words": 1}

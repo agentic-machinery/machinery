@@ -3,7 +3,7 @@
 One bounded pass over the log the dispatcher kept (``record["log_paths"]["stdout"]``) counts what a seat did with its
 tools: Sources MCP calls by tool name, test runs with their pass and fail counts, GitHub reads, browser runs, web
 fetches and web searches, and the files the agent's own editing tools changed. Only counts, tool names, edited file
-paths and redacted, truncated test commands leave this module, never tool output. Known shapes: Claude ``stream-json`` (``tool_use`` paired with its ``tool_result``), Codex ``exec --json``
+paths and test commands reduced to their runner, flags and test paths leave this module, never tool output. Known shapes: Claude ``stream-json`` (``tool_use`` paired with its ``tool_result``), Codex ``exec --json``
 items, AGY ``step_update`` tool steps; any other provider's lines go through the runtime's generic tool-call parser.
 """
 from __future__ import annotations
@@ -26,8 +26,9 @@ MAX_COMMAND_CHARS = 160
 MAX_SOURCES_TOOLS = 40
 _MAX_DEPTH = 512
 _logger = logging.getLogger(__name__)
-# A line that names none of these carries no tool call (Claude ``tool_use``/``tool_result``, Codex items, AGY steps).
-_TOOL_MARKERS = (b"tool", b"command_execution", b"web_search", b"file_change")
+# A line that names none of these carries no tool call (Claude ``tool_use``/``tool_result``, Codex items, AGY steps,
+# and the normalized ``{name, arguments, ...}`` records a bound review attempt's trace writes in place of its stream).
+_TOOL_MARKERS = (b"tool", b"command_execution", b"web_search", b"file_change", b'"arguments"')
 
 # A command word: the start of the command or of a shell list element, after env assignments and wrappers. Quoted
 # text is blanked first (``_shell_words``), so a quoted ``pytest`` (a grep pattern, a list item) is no command.
@@ -55,7 +56,21 @@ _FETCH_COMMAND = re.compile(
     _CMD_START + r"(?:\S*/)?(?:curl|wget)\b[^;&|\n]*?https?://(?!(?:127\.\d+\.\d+\.\d+|localhost|\[::1\])[:/\s'\"])"
 )
 _COUNT = re.compile(r"\b(\d+) (passed|failed|errors?)\b")
-_NODE_COUNT = re.compile(r"^# (pass|fail) (\d+)\s*$")
+_NODE_COUNT = re.compile(r"# (pass|fail) (\d+)")
+# Whole runner summary lines, the only lines whose counts are read: a count elsewhere (a parametrized case id, an
+# assertion message, test stdout) is no result. Group 1 holds the counts. Vitest's ``Test Files`` line counts files.
+_SUMMARIES = (
+    re.compile(r"=*\s*((?:\d+ [a-z]+, )*\d+ [a-z]+) in [\d.]+s(?: \([^)]*\))?\s*=*"),  # pytest
+    re.compile(r"test result: \w+\. (\d+ passed; \d+ failed)\b.*"),  # cargo
+    re.compile(r"Tests:\s+(.*), \d+ total"),  # jest
+    re.compile(r"Tests\s+(.*?)\s+\(\d+\)"),  # vitest
+    re.compile(r"(\d+ (?:passed|failed))(?: \([^)]*\))?"),  # playwright
+)
+# What a test command shows: the runner, its flags and the test paths it names. Argument values and the command's
+# other shell segments are left out, as they can carry credentials the redactor does not recognize.
+_TEST_PATH = re.compile(r"[\w.-]+(?:/[\w.-]*)+(?:::[\w.:\[\]-]*)?|[\w.-]+\.(?:py|[cm]?[jt]sx?)(?:::[\w.:\[\]-]*)?")
+_FLAG = re.compile(r"--?[A-Za-z][\w-]*")
+_SEGMENT_END = re.compile(r"[;&|\n)]")
 _SOURCES_TOOL = re.compile(r"mcp__sources__([A-Za-z0-9_]+)\Z")
 _GITHUB_MCP_READ = re.compile(r"mcp__github__(?:get|list|search)_")
 _BROWSER_TOOL = re.compile(r"(?:mcp__(?:playwright|puppeteer|chrome-devtools|claude-in-chrome|Claude_Browser)\w*__|browser_)")
@@ -113,24 +128,25 @@ class ToolUsage:
 def test_counts(output: str) -> tuple[int, int] | None:
     """``(passed, failed)`` from a test runner's output, failures including errors; None when it reports no count.
 
-    Reads pytest, Playwright and Cargo summaries (``3 failed, 10 passed``), the Vitest/Jest ``Tests`` line (the
-    ``Test Files`` line counts files, not tests) and ``node --test`` (``# pass 5``).
+    Reads only whole summary lines: pytest (``3 failed, 10 passed in 1.2s``), Cargo (``test result: ...``),
+    Playwright (``10 passed (5s)``), the Vitest/Jest ``Tests`` line and ``node --test`` (``# pass 5``).
     """
     passed = failed = 0
     seen = False
     for line in output.splitlines():
         stripped = line.strip()
-        if stripped.startswith("Test Files"):
-            continue
-        if node := _NODE_COUNT.match(stripped):
+        if node := _NODE_COUNT.fullmatch(stripped):
             seen = True
             if node.group(1) == "pass":
                 passed += int(node.group(2))
             else:
                 failed += int(node.group(2))
             continue
-        for count, kind in _COUNT.findall(stripped):
-            seen = True
+        summary = next((match.group(1) for pattern in _SUMMARIES if (match := pattern.fullmatch(stripped))), None)
+        if summary is None:
+            continue
+        seen = True
+        for count, kind in _COUNT.findall(summary):
             if kind == "passed":
                 passed += int(count)
             else:
@@ -205,10 +221,12 @@ class _Collector:
         usage.github_reads += len(_GH_READ.findall(words)) + len(_PUBLISH_READ.findall(words))
         usage.browser_runs += 1 if _BROWSER_COMMAND.search(words) or _BROWSER_SCRIPT.search(command) else 0
         usage.web_fetches += len(_FETCH_COMMAND.findall(command))
-        if not _TEST_RUNNER.search(words):
+        if not (runner := _TEST_RUNNER.search(words)):
             return
         usage.test_runs += 1
-        shown = (redact_text(" ".join(command.split())) or "")[:MAX_COMMAND_CHARS]
+        segment = _SEGMENT_END.split(words[runner.end():], maxsplit=1)[0]
+        kept = [word for word in segment.split() if _FLAG.fullmatch(word) or _TEST_PATH.fullmatch(word)]
+        shown = (redact_text(" ".join([*runner.group("runner").split(), *kept])) or "")[:MAX_COMMAND_CHARS]
         if shown and shown not in usage.test_commands and len(usage.test_commands) < MAX_TEST_COMMANDS:
             usage.test_commands.append(shown)
         if has_output:
@@ -311,7 +329,8 @@ def _agy(event: Mapping[str, Any], collector: _Collector) -> bool:
 
 def _events(path: Path, max_bytes: int, usage: ToolUsage) -> Iterator[Mapping[str, Any]]:
     with path.open("rb") as stream:
-        for line in stream:
+        # Each read is bounded by the budget left, so one long line is never read or held past the cap.
+        while line := stream.readline(max_bytes - usage.bytes_read + 1):
             if usage.bytes_read + len(line) > max_bytes:
                 usage.truncated = True
                 return
