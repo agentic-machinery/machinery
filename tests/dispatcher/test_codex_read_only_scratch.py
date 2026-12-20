@@ -214,11 +214,15 @@ def test_schema_loss_record_and_real_codex_argv(dispatch, absolute, agent):
     assert record["output_schema_path"] == str(dispatch.schema)
     assert record["output_schema_sha256"] == store.digest(dispatch.schema.read_bytes())
     provider = providers.load(spec.agent)
-    argv = provider.build(spec, {}).argv
+    from lu_machinery.dispatcher import runtime_context
+
+    argv = runtime_context.build(spec, {}).argv
     if agent == "agy":
-        assert json.loads(argv[argv.index("--json-schema") + 1]) == {"type": "object", "required": ["verdict"]}
+        wire = json.loads(argv[argv.index("--json-schema") + 1])
     else:
-        assert argv[argv.index("--output-schema") + 1] == str(dispatch.schema)
+        wire = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text())
+    assert wire["required"] == ["payload", "changes"]
+    assert wire["properties"]["payload"] == {"type": "object", "required": ["verdict"]}
     dispatch.schema.write_text('{}')
     with pytest.raises(ValueError, match="SHA-256 changed"):
         provider.build(spec, {})
@@ -241,7 +245,7 @@ def test_explicit_external_absolute_schema_allowed(dispatch):
     assert record["output_schema_sha256"] == store.digest(b"{}")
     assert (spec.mode, record["mode"]) == ("read-only", "read-only")
     argv = codex.build(spec, {}).argv
-    assert argv[argv.index("--output-schema") + 1] == str(path)
+    assert json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text())["properties"]["payload"] == {}
 
 
 @pytest.mark.usefixtures('configured_roots')
@@ -261,11 +265,17 @@ def test_claude_review_binds_findings_schema(dispatch):
     spec, record = dispatch.invoke(path=None, agent="claude", review=True, task_id="claude-schema")
     assert record["require_review_verdict"] is True
     assert record["output_schema_path"].endswith("/schemas/code-review-findings.v1.schema.json")
-    argv = claude.build(spec, {}).argv
+    from lu_machinery.dispatcher import runtime_context
+
+    argv = runtime_context.build(spec, {}).argv
     schema = json.loads(argv[argv.index("--json-schema") + 1])
     canonical = json.loads(Path(record["output_schema_path"]).read_text(encoding="utf-8"))
     assert "$schema" in canonical and "$schema" not in schema  # Claude Code refuses the meta-schema reference
-    assert schema == {key: value for key, value in canonical.items() if key != "$schema"}
+    from lu_machinery.dispatcher.change_report import transport
+
+    assert schema == transport(canonical)
+    assert schema["required"] == ["payload", "changes"]
+    schema = schema["properties"]["payload"]
     assert schema["properties"]["schema_version"]["const"] == "code-review-findings.v1"
     assert schema["required"] == ["schema_version", "overall", "findings"]
     with pytest.raises(ContractError, match="review_envelope_requires_one_json_block"):
@@ -304,6 +314,8 @@ def test_claude_review_binds_findings_schema(dispatch):
     assert bound_path.parent.parent == codex_spec.final_file.parent
     assert codex_spec.options.get("provider_output_schema_sha256") is not None
     bound = json.loads(bound_path.read_text())
+    assert bound["required"] == ["payload", "changes"]
+    bound = bound["properties"]["payload"]
     assert "if" not in bound and "oneOf" not in json.dumps(bound) and "not" not in bound
     assert "missing_capabilities" not in bound.get("properties", {})
     assert bound["properties"]["schema_version"]["type"] == "string"
@@ -405,7 +417,8 @@ def test_invalid_schema_result_cannot_settle_done(dispatch, monkeypatch, output,
     spec, _record = dispatch.invoke(path=None, agent=agent, review=True)
     path = store.record_path(spec.task_id)
     (path.parent / "logs").mkdir()
-    spec.final_file.write_text(output)
+    wire = json.dumps({"payload": json.loads(output), "changes": "none"}) if output.startswith("{") else output
+    spec.final_file.write_text(wire)
     provider = providers.load(spec.agent)
     invocation = provider.build(spec, {})
     monkeypatch.setattr(provider, "build", lambda *a: invocation)
@@ -415,10 +428,14 @@ def test_invalid_schema_result_cannot_settle_done(dispatch, monkeypatch, output,
     monkeypatch.setattr(git, "snapshot_delivery", lambda *a: {})
     monkeypatch.setattr(worker, "_reap_settled", lambda *a, **k: None)
 
+    launch = worker.subprocess.Popen
+
     def popen(*a, **kw):
+        if a and a[0][0] == git.EXECUTION_SAFE_GIT:
+            return launch(*a, **kw)
         if agent == "agy":
             try:
-                payload = json.loads(output)
+                payload = json.loads(wire)
             except ValueError:
                 payload = output
             events = [
@@ -439,7 +456,7 @@ def test_invalid_schema_result_cannot_settle_done(dispatch, monkeypatch, output,
     monkeypatch.setattr(worker.subprocess, "Popen", popen)
     worker.supervise(path, spec.options, 10)
     settled = json.loads(path.read_text())
-    assert settled["status"] == status
+    assert settled["status"] == status, settled.get("error")
     if agent == "sol":
         assert settled["codex_exec_rejection_reasons"] == ["exec_launch_failed_os_error_7"]
         assert "fixture-private-command" not in json.dumps(settled)
@@ -480,7 +497,11 @@ def test_read_only_codex_policy_refusal_is_the_recorded_terminal_cause(dispatch,
     stream = [{"type": "thread.started", "thread_id": _THREAD}, {"type": "turn.started"},
               {"type": "turn.failed", "error": {"message": "provider text"}}]
 
+    launch = worker.subprocess.Popen
+
     def popen(*a, **kw):
+        if a and a[0][0] == git.EXECUTION_SAFE_GIT:
+            return launch(*a, **kw)
         kw["stdout"].write("".join(json.dumps(event) + "\n" for event in stream).encode())
         return SimpleNamespace(pid=None, returncode=1, wait=lambda *a, **kw: 1)
 
@@ -595,8 +616,12 @@ def test_agy_review_binds_findings_schema(dispatch):
     spec, record = dispatch.invoke(path=None, agent="agy", review=True)
     assert record["require_review_verdict"] is True
     assert record["output_schema_path"].endswith("/schemas/code-review-findings.v1.schema.json")
-    argv = agy.build(spec, {}).argv
+    from lu_machinery.dispatcher import runtime_context
+
+    argv = runtime_context.build(spec, {}).argv
     schema = json.loads(argv[argv.index("--json-schema") + 1])
+    assert schema["required"] == ["payload", "changes"]
+    schema = schema["properties"]["payload"]
     assert schema["properties"]["schema_version"]["const"] == "code-review-findings.v1"
     assert schema["required"] == ["schema_version", "overall", "findings"]
 

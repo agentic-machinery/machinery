@@ -1635,3 +1635,15 @@ def test_coordinator_task_liveness_and_inventory_events_root_and_malformed_statu
     for inv in (inv_batch, inv_direct):
         assert inv["incomplete"] is True and inv["unreadable"] == 1
         assert len(inv["records"]) == 1 and inv["records"][0]["delivery_pr_merged_at"] == {f"{pub_repo}#7": merged_at}
+
+
+def test_recent_preserves_audit_alert_without_exposing_file_names(tmp_path, monkeypatch):
+    tasks = tmp_path / "tasks"
+    _pin_tasks_dir(monkeypatch, tasks)
+    _write_task(tasks / "audit.json", _task_payload(
+        "audit", change_audit_alert=True, change_audit={"unreported": ["private-name"]}))
+    with _snapshot_client() as running:
+        response = running.get("/api/delegate/recent")
+    assert response.status_code == 200
+    assert response.json()["tasks"][0]["change_audit_alert"] is True
+    assert "private-name" not in response.text

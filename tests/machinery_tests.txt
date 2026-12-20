@@ -287,6 +287,7 @@ tests/api/test_occupancy_local.py
 tests/api/test_orient_ctx_isolation.py
 tests/api/test_orient_idle_prs.py
 tests/api/test_orient_runtime_cards.py
+tests/api/test_ops_incidents_route.py
 tests/api/test_orient_runtime_corrupt_usage.py
 tests/api/test_orient_steering.py
 tests/api/test_pace_endpoint.py
@@ -719,6 +720,7 @@ tests/dispatcher/test_installed_dispatch_linked_worktree.py
 tests/dispatcher/test_lineage.py
 tests/dispatcher/test_opencode_provider.py
 tests/dispatcher/test_orchestrator_mode.py
+tests/dispatcher/test_placed_github_read.py
 tests/dispatcher/test_placed_relay.py
 tests/dispatcher/test_placed_sources.py
 tests/dispatcher/test_placement_dispatch.py

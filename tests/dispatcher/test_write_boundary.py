@@ -1,5 +1,6 @@
 """Read-only isolation against real bubblewrap and a disposable primary with one linked worktree."""
 
+import base64
 import fcntl
 import hashlib
 import io
@@ -96,9 +97,10 @@ def test_placed_opencode_without_inputs_or_outputs_keeps_an_empty_read_only_task
 
 @pytest.mark.parametrize("agent", ["codex", "claude"])
 @pytest.mark.parametrize("placed", [False, True])
-def test_placed_artifacts_writable_only_inside_own_directory(primary, tmp_path, monkeypatch, agent, placed):
-    """Placement-dependent artifact loss or refusal of a question inside a native read-only launch."""
+def test_placed_artifacts_writable_only_inside_own_directory(primary, tmp_path, monkeypatch, agent, placed, configured_roots):
+    """Catch missing Claude image access, misplaced artifacts and refused questions in read-only launches."""
     from lu_machinery.agent_runtime.read_only_tmp import create_dispatch_lease
+    from lu_machinery.dispatcher import runtime_context
     from lu_machinery.dispatcher.types import Invocation, TaskSpec
     from lu_machinery.fleet_comms import peer_relay
 
@@ -150,6 +152,33 @@ assert send("fleet-publish", question, "1" * 32) == 0
 """
     spec = TaskSpec("wb-test", agent, "probe-model", "high", "read-only", checkout, view / "prompt", view / "final")
     env = {name: os.environ[name] for name in ("PATH", "HOME")}
+    if agent == "claude":
+        inputs = view / "wb-test.inputs"
+        inputs.mkdir()
+        image = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        (inputs / "capture.png").write_bytes(image)
+        spec.prompt_file.write_text("Inspect the capture.")
+        flags = runtime_context.build(spec, env, placed_tasks=view if placed else None).argv[1:]
+        assert "--restricted" in flags
+        assert {"Read", "Bash"} <= set(flags[flags.index("--tools") + 1].split(","))
+        assert {"Write", "Edit", "NotebookEdit"} <= set(flags[flags.index("--disallowedTools") + 1].split(","))
+        assert not (view / "wb-test.artifacts").exists()  # The boundary owns creation and relaunch checks.
+        assert {Path(flags[i + 1]) for i, flag in enumerate(flags) if flag == "--add-dir"} == {
+            view / "wb-test.artifacts", runtime_context.shared_root(), inputs,
+        }
+        script += """
+from pathlib import Path
+source = Path("wb-test.inputs/capture.png")
+saved = Path("wb-test.artifacts/saved.png")
+saved.write_bytes(source.read_bytes())
+assert saved.read_bytes() == source.read_bytes()
+try:
+    source.write_bytes(b"changed")
+except OSError:
+    pass
+else:
+    raise AssertionError("writable input")
+"""
     invocation = Invocation([sys.executable, "-I", "-c", script], None, env, None)
     argv = write_boundary.launcher(spec, invocation, record, **placement)
     monkeypatch.setenv("LU_TASKS_DIR", str(view))
@@ -158,6 +187,8 @@ assert send("fleet-publish", question, "1" * 32) == 0
     receipt = json.loads(write_boundary.receipt_file(record).read_text())
     assert code == 0 and receipt["status"] == "ran", receipt
     assert (view / "wb-test.artifacts/report").read_text() == "proof"
+    if agent == "claude":
+        assert (view / "wb-test.artifacts/saved.png").read_bytes() == image
     assert calls == [("test-relay" if placed else None, b"question: where?")]
     if placed:
         assert not (tasks / "wb-test.artifacts").exists()
@@ -2892,3 +2923,15 @@ def test_read_only_boundary_reads_the_monitor_only_through_the_relay(primary, fa
     assert result["monitor_reads"]["relayed"] is reads
     assert [row["status"] for row in result["monitor_reads"]["reads"]] == ([200, 200, 403, 403, 403] if reads
                                                                            else [403] * 5)
+
+
+def test_shared_review_does_not_substitute_launcher_for_repository_test_dependencies(
+    primary, review_test_environment, capfd,
+):
+    """Catch missing pytest or repository-only imports in the Codex and Claude boundary."""
+    repo, worktree, _ = primary
+    code, receipt = _run(primary, review_test_environment(repo, worktree))
+    output = capfd.readouterr()
+    assert code == 0, (receipt.get("reason"), output.out, output.err)
+    assert "1 passed" in output.out
+    assert not os.path.lexists(worktree / ".venv")

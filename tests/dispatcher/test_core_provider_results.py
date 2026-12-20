@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import subprocess
 import sys
 from datetime import datetime
 from itertools import pairwise
@@ -74,7 +75,7 @@ def test_cursor_v2_record_never_attests_a_model_the_runtime_did_not_report(sandb
     binary_dir.mkdir()
     executable = binary_dir / "cursor-agent"
     events = [{"type": "system", "subtype": "init", "model": model} for model in models]
-    events.append({"type": "result", "subtype": "success", "result": "VERDICT: APPROVE"})
+    events.append({"type": "result", "subtype": "success", "result": 'VERDICT: APPROVE\nchanges: "none"'})
     stdout = "\n".join(json.dumps(event) for event in events)
     executable.write_text(f"#!{sys.executable}\nimport sys\n{_LEGACY_VERSION}sys.stdin.read()\nprint({stdout!r})\n")
     executable.chmod(0o755)
@@ -125,7 +126,7 @@ def test_review_dispatch_resolves_a_running_cursor_author_only_from_its_stream_a
     emit_init = sandbox.tasks / "cursor.emit-init"
     release = sandbox.tasks / "cursor.release"
     first = json.dumps({"type": "system", "subtype": "init", "model": "Grok 4.7 256K High"})
-    result = {"type": "result", "subtype": "success", "result": "done"}
+    result = {"type": "result", "subtype": "success", "result": 'done\nchanges: "none"'}
     executable = binary_dir / "cursor-agent"
     executable.write_text(
         f"#!{sys.executable}\nimport pathlib, sys, time\n{_LEGACY_VERSION}sys.stdin.read()\n"
@@ -357,7 +358,7 @@ def test_agy_terminal_error_settles_only_a_valid_read_only_review(supervise_agy,
         ),
     }
     if response is not None:
-        terminal["response"] = response
+        terminal["response"] = response + '\nchanges: "none"'
     model = "gemini-4-neon-high"
     attested = "claude-opus-5-5-high" if failure == "wrong_model" else model
     events = [
@@ -520,6 +521,33 @@ def test_prompt_over_pipe_buffer_reaches_late_reading_child_complete(sandbox, mo
     assert received == prompt
     assert hashlib.sha256(received).hexdigest() == hashlib.sha256(prompt).hexdigest()
     assert record["result_sha256"] == hashlib.sha256(prompt).hexdigest()
+
+
+@pytest.mark.parametrize("model,structured", [("echo", False), ("file", True), ("dirty", False)])
+@pytest.mark.parametrize("requested", [False, True])
+def test_fixture_never_adds_unrequested_reports_or_drops_a_requested_edit(tmp_path, model, structured, requested):
+    """A missing report in success fixtures can mask unrelated delivery and receipt regressions."""
+    prompt = tmp_path / "input.prompt"
+    result = tmp_path / "reply"
+    body = '{"message":"Dispatch change-report-v1. user data"}'
+    header = "Dispatcher-provided shared skills\n"
+    if requested:
+        header += "Dispatch change-report-v1. Report persistent changes.\n"
+    run = subprocess.run(
+        [sys.executable, str(Path(__file__).with_name("stub_provider.py")), model, str(prompt), str(result)],
+        input=header + "<dispatch-context>\n{}\n</dispatch-context>\n\n" + body,
+        cwd=tmp_path, env={"TMPDIR": str(tmp_path), "STUB_STRUCTURED": "1" if structured else ""},
+        text=True, capture_output=True, check=True, timeout=15,
+    )
+    reply = result.read_text() if model == "file" else run.stdout.removesuffix("\n")
+    if not requested:
+        assert reply == body
+    elif structured:
+        assert json.loads(reply) == {"payload": json.loads(body), "changes": "none"}
+    else:
+        text, changes = reply.split("\nchanges: ")
+        assert text == body
+        assert json.loads(changes) == ({"files": ["delivered.txt"], "outside": []} if model == "dirty" else "none")
 
 
 pytestmark = pytest.mark.usefixtures("configured_roots")

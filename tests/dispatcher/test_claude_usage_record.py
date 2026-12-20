@@ -63,7 +63,7 @@ def test_settlement_keeps_claude_cost_and_advisor_usage(settle_claude):
     record = settle_claude([
         {"type": "assistant", "parent_tool_use_id": None, "message": {"model": _SONNET}},
         {"type": "assistant", "parent_tool_use_id": "fixture-advisor", "message": {"model": _OPUS}},
-        {"type": "result", "subtype": "success", "is_error": False, "result": "done",
+        {"type": "result", "subtype": "success", "is_error": False, "result": 'done\nchanges: "none"',
          "usage": _USAGE, "total_cost_usd": 0.0108, "modelUsage": _MODELS},
     ])
     assert record["status"] == "done", record["error"]

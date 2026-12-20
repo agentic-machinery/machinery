@@ -279,7 +279,10 @@ def openai_strict_schema(document: dict) -> dict:
 def _strict_schema_path(spec: TaskSpec, document: dict) -> str:
     directory = spec.final_file.parent / ".codex-schemas"
     path = directory / f"{spec.task_id}.json"
-    content = json.dumps(openai_strict_schema(document), separators=(",", ":")).encode("utf-8")
+    from lu_machinery.dispatcher.change_report import transport
+
+    payload = openai_strict_schema(document) if _needs_openai_strict(document) else document
+    content = json.dumps(transport(payload), separators=(",", ":")).encode("utf-8")
     derived_digest = hashlib.sha256(content).hexdigest()
     spec.options["provider_output_schema_sha256"] = derived_digest
     if spec.options.get("dry_run") == "True":
@@ -375,9 +378,7 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         from lu_machinery.dispatcher.output_schema import load
 
         document = load(spec.options)
-        schema_path = spec.options["output_schema_path"]
-        if isinstance(document, dict) and _needs_openai_strict(document):
-            schema_path = _strict_schema_path(spec, document)
+        schema_path = _strict_schema_path(spec, document)
         argv += ["--output-schema", schema_path]
     if spec.effort is not None:
         argv += ["-c", f"model_reasoning_effort={spec.effort}"]

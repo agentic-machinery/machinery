@@ -161,7 +161,9 @@ def bind_agy_review_account(candidate: Any, snapshot: Mapping[str, object] | Non
     (``agy:gemini:b`` or ``agy:claude_gpt:b``) against account a's corresponding meter (``agents.gemini`` for
     Gemini, or ``agents.gemini.claude_gpt_windows`` for Claude/GPT). The choice reads the routing-budget snapshot
     only: b needs its ``agy_accounts`` row (published only while the fleet has two AGY accounts), a fresh reading,
-    and an open pool that is not ``near_cap``. When both accounts have fresh readings, the ranking is:
+    and an open pool that is not ``near_cap``. When both accounts have fresh readings, an account in its last
+    day before the reset with more than the target left goes first, earliest reset first
+    (:func:`lu_machinery.dispatcher.pool_pace.in_final_day`). Otherwise the ranking is:
     (1) highest signed ``pace_deficit_pct_per_hour`` (the least ahead when both are ahead of pace; skipped
     unless both paces are known), (2) earliest future reset, (3) largest remaining room
     (any fresh b when a's reading is unknown). The bound candidate's invocation names ``--agy-account b``, so
@@ -176,6 +178,7 @@ def bind_agy_review_account(candidate: Any, snapshot: Mapping[str, object] | Non
         _reading_window_passed,
         probe_timestamp_fresh,
     )
+    from lu_machinery.dispatcher.pool_pace import in_final_day
 
     if (candidate.route != "agy"
             or "--agy-account" in getattr(candidate, "invocation", "")
@@ -235,6 +238,12 @@ def bind_agy_review_account(candidate: Any, snapshot: Mapping[str, object] | Non
     )
     if room_a is None or a_closed:
         return replace(candidate, invocation=f"{candidate.invocation} --agy-account b")
+    reset_b = _future_reset(pace_b, account_b, claude_gpt=claude_gpt, now=now)
+    reset_a = _future_reset(pace_a, record_a, claude_gpt=claude_gpt, now=now)
+    final_a, final_b = in_final_day(reset_a, room_a, now), in_final_day(reset_b, room_b, now)
+    if final_a != final_b or (final_a and reset_a != reset_b):
+        b_first = not final_a or (final_b and reset_a is not None and reset_b is not None and reset_b < reset_a)
+        return replace(candidate, invocation=f"{candidate.invocation} --agy-account b") if b_first else candidate
     min_room = 100.0 - credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT
     def_b = _signed_pace_deficit(pace_b)
     def_a = _signed_pace_deficit(pace_a)
@@ -243,8 +252,6 @@ def bind_agy_review_account(candidate: Any, snapshot: Mapping[str, object] | Non
             return replace(candidate, invocation=f"{candidate.invocation} --agy-account b")
         if def_a > def_b and room_a > min_room:
             return candidate
-    reset_b = _future_reset(pace_b, account_b, claude_gpt=claude_gpt, now=now)
-    reset_a = _future_reset(pace_a, record_a, claude_gpt=claude_gpt, now=now)
     if reset_b is not None and reset_a is not None and reset_b != reset_a:
         if reset_b < reset_a and room_b > min_room:
             return replace(candidate, invocation=f"{candidate.invocation} --agy-account b")

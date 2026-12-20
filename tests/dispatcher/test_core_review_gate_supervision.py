@@ -139,7 +139,7 @@ def test_schemaless_reviewer_missing_verdict_gets_one_correction_turn(sandbox, s
     executable.write_text('#!/bin/sh\nexec "$(dirname "$0")/muse-bin-0.0.0-R1" "$@"\n')
     native = binary_dir / f"muse-bin-{version}"
     first_event = json.dumps({"payload_type": "run.terminal.completed", "payload": {"text": first}})
-    correction_event = json.dumps({"payload_type": "run.terminal.completed", "payload": {"text": reply}})
+    correction_event = json.dumps({"payload_type": "run.terminal.completed", "payload": {"text": reply + '\nchanges: "none"'}})
     # The real sandbox permits no host counter writes. The dispatcher already
     # captures stderr across launches, so use it to observe the native calls.
     native.write_text(r'''#!/bin/sh

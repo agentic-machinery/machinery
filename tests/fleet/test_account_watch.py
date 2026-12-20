@@ -6,6 +6,7 @@ import copy
 import datetime as dt
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -388,6 +389,137 @@ def test_account_watch_replay_december_16_to_17_agy_gemini_b(tmp_path: Path) -> 
     assert report["pools"]["agy:gemini:b"]["projected_left_pct"] == pytest.approx(2.6, abs=0.05)
 
 
+def _tick(tmp_path: Path, pools: dict[str, dict[str, Any]], now: dt.datetime, dispatched: list[list[str]]) -> dict[str, Any]:
+    return aw.tick(
+        budget=_budget(now, pools), config=subscriptions.read_pace_config(), history_path=tmp_path / "missing.jsonl",
+        state_dir=tmp_path / "state", now=now, dispatch_fn=lambda cmd: (dispatched.append(cmd) or (0, "ok")),
+        notify_fn=lambda _r, _b, _k: True,
+    )
+
+
+@pytest.mark.parametrize(("used", "hours", "duration_s", "action"), [
+    pytest.param(90.0, 20.0, 3600, "dispatched", id="last-day"),
+    pytest.param(50.0, 25.0, 3600, "observe", id="before-last-day"),
+    pytest.param(95.0, 20.0, 1200, "observe", id="target-left"),
+    pytest.param(96.4, 1.5, 1200, "dispatched", id="last-two-hours-short-job"),
+    pytest.param(96.4, 1.5, 1800, "queue_empty", id="last-two-hours-long-job"),
+    pytest.param(97.0, 1.5, 1200, "observe", id="stop-line"),
+    pytest.param(90.0, 1.5, 1800, "queue_empty", id="last-two-hours-long-job-with-much-left"),
+    pytest.param(96.8, 1.5, 1200, "queue_empty", id="short-job-would-cross-stop-line"),
+    pytest.param(94.0, 20.0, 3600, "queue_empty", id="long-job-would-cross-target"),
+    pytest.param(96.5, 1.5, 1200, "queue_empty", id="short-job-would-land-on-stop-line"),
+    pytest.param(94.6, 20.0, 960, "queue_empty", id="job-would-land-on-target"),
+])
+def test_account_watch_starts_in_last_day_until_target_left(
+    tmp_path: Path, used: float, hours: float, duration_s: int, action: str,
+) -> None:
+    """Defect class (#2906, owner order 2026-12-20): starts begin too late to use the rest, or a job
+    starts that is too long or takes the pool below the stop line."""
+    now = dt.datetime(2026, 12, 20, 10, 0, tzinfo=dt.UTC)
+    brief, digest = _brief(tmp_path)
+    _enqueue(tmp_path / "state", brief, digest, max_duration_s=duration_s, expires_at=now + dt.timedelta(days=2), now=now)
+    dispatched: list[list[str]] = []
+    report = _tick(tmp_path, {"agy:gemini:b": _pool_row(now, used_pct=used, hours_left=hours)}, now, dispatched)
+    assert report["pools"]["agy:gemini:b"]["action"] == action
+    assert len(dispatched) == int(action == "dispatched")
+
+
+def test_account_watch_ignores_an_early_target_outside_the_last_day(tmp_path: Path) -> None:
+    """Defect class (#2906): a pace target days before the reset counts as the reset, though nothing expires there."""
+    now = dt.datetime(2026, 12, 20, 10, 0, tzinfo=dt.UTC)
+    brief, digest = _brief(tmp_path)
+    _enqueue(tmp_path / "state", brief, digest, agent="claude", model="claude-sonnet-5-5",
+             expires_at=now + dt.timedelta(days=5), now=now)
+    row = _pool_row(now, used_pct=50.0, hours_left=90.0)
+    row["target_at"] = (now + dt.timedelta(hours=6)).isoformat()
+    dispatched: list[list[str]] = []
+    assert _tick(tmp_path, {"claude:a": row}, now, dispatched)["pools"]["claude:a"]["action"] == "observe"
+    assert dispatched == []
+
+
+@pytest.mark.parametrize(("used", "burn", "hours", "target_hours", "action"), [
+    pytest.param(80.0, 0.0, 6.0, 0.25, "dispatched", id="deadline-is-not-the-stop-window"),
+    pytest.param(88.0, 0.5, 20.0, 2.0, "observe", id="burn-counts-until-the-reset"),
+])
+def test_account_watch_times_last_day_starts_to_the_reset_not_a_plan_deadline(
+    tmp_path: Path, used: float, burn: float, hours: float, target_hours: float, action: str,
+) -> None:
+    """Defect class (#2906): an earlier plan deadline closes the last day too soon or hides burn up to the reset."""
+    now = dt.datetime(2026, 12, 20, 10, 0, tzinfo=dt.UTC)
+    brief, digest = _brief(tmp_path)
+    _enqueue(tmp_path / "state", brief, digest, expires_at=now + dt.timedelta(days=1), now=now)
+    row = _pool_row(now, used_pct=used, hours_left=hours, burn=burn)
+    row["target_at"] = (now + dt.timedelta(hours=target_hours)).isoformat()
+    assert _tick(tmp_path, {"agy:gemini:b": row}, now, [])["pools"]["agy:gemini:b"]["action"] == action
+
+
+def test_account_watch_gives_a_shared_job_to_the_account_that_resets_first(tmp_path: Path) -> None:
+    """Defect class (#2906): pools are served by name, so the one prepared job goes to the account that ends later."""
+    now = dt.datetime(2026, 12, 20, 10, 0, tzinfo=dt.UTC)
+    brief, digest = _brief(tmp_path)
+    _enqueue(tmp_path / "state", brief, digest, expires_at=now + dt.timedelta(days=1), now=now)
+    dispatched: list[list[str]] = []
+    report = _tick(tmp_path, {
+        "agy:gemini": _pool_row(now, used_pct=50.0, hours_left=10.0),
+        "agy:gemini:b": _pool_row(now, used_pct=80.0, hours_left=5.0),
+    }, now, dispatched)
+    assert report["pools"]["agy:gemini:b"]["action"] == "dispatched"
+    assert report["pools"]["agy:gemini"]["action"] == "queue_empty"
+    assert [cmd[cmd.index("--agy-account") + 1] for cmd in dispatched] == ["b"]
+
+
+def test_account_watch_starts_the_next_job_only_after_the_last_one_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#2906): one job per week leaves the rest to expire, or a second runs beside the first."""
+    monkeypatch.setattr(aw, "time", SimpleNamespace(monotonic=lambda: 0.0))  # the hold also counts real run time
+    now = dt.datetime(2026, 12, 20, 10, 0, tzinfo=dt.UTC)
+    reset = now + dt.timedelta(hours=20)
+    for idx in range(3):
+        brief, digest = _brief(tmp_path, f"job-{idx}.md", f"Audit {idx}.\n")
+        _enqueue(tmp_path / "state", brief, digest, item_id=f"job-{idx}", expires_at=reset, now=now)
+    dispatched: list[list[str]] = []
+
+    def action(minutes: int) -> str:
+        at = now + dt.timedelta(minutes=minutes)
+        row = _pool_row(at, used_pct=80.0, hours_left=(reset - at).total_seconds() / 3600.0)
+        return str(_tick(tmp_path, {"agy:gemini:b": row}, at, dispatched)["pools"]["agy:gemini:b"]["action"])
+
+    # A 20-minute job plus the 20-minute margin holds the pool for 40 minutes.
+    assert [action(minutes) for minutes in (0, 10, 39, 40)] == [
+        "dispatched", "already_dispatched", "already_dispatched", "dispatched"]
+    # An unconfirmed launch, and a record from before durations were kept, hold the pool for the rest of its window.
+    state_path = tmp_path / "state" / "account_watch_state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    for change in ({"status": "launching"}, {"status": "timeout_uncertain"}, {"max_duration_s": None}):
+        held = {**state, "dispatches": {"agy:gemini:b": {**state["dispatches"]["agy:gemini:b"], **change}}}
+        state_path.write_text(json.dumps(held), encoding="utf-8")
+        assert action(300) == "already_dispatched", change
+    assert len(dispatched) == 2
+
+
+def test_account_watch_holds_the_pool_from_the_launch_not_the_start_of_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#2906): time spent before and during the launch shortens the hold, so the next job starts early."""
+    now, clock = dt.datetime(2026, 12, 20, 10, 0, tzinfo=dt.UTC), [0.0]
+    monkeypatch.setattr(aw, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def spend(seconds: float, result: Any) -> Any:
+        clock[0] += seconds
+        return result
+
+    brief, digest = _brief(tmp_path)
+    _enqueue(tmp_path / "state", brief, digest, expires_at=now + dt.timedelta(days=1), now=now)
+    aw.tick(
+        budget=_budget(now, {"agy:gemini:b": _pool_row(now, used_pct=80.0, hours_left=20.0)}),
+        config=subscriptions.read_pace_config(), history_path=tmp_path / "missing.jsonl", state_dir=tmp_path / "state",
+        now=now, dispatch_fn=lambda _cmd: spend(5.0, (0, "ok")), notify_fn=lambda _r, _b, _k: spend(25.0, True),
+    )
+    state = json.loads((tmp_path / "state" / "account_watch_state.json").read_text(encoding="utf-8"))
+    assert state["dispatches"]["agy:gemini:b"]["dispatched_at"] == "2026-12-20T10:00:30Z"  # one warning, then the launch
+
+
 def test_pool_pace_choose_breaks_deficit_ties_by_earliest_reset_then_room() -> None:
     """In-scope #1 defect class: unpinned dispatch account choice broke equal positive pace deficits
     by default/label order instead of earliest reset then remaining room."""
@@ -424,17 +556,21 @@ def test_pool_pace_choose_breaks_deficit_ties_by_earliest_reset_then_room() -> N
 
 @pytest.mark.parametrize(("a", "b", "default", "chosen"), [
     pytest.param((-0.55, 48, 50.0), (-0.10, 48, 50.0), "a", "b", id="both-ahead-least-ahead-wins"),
-    pytest.param((-0.10, 48, 50.0), (-0.55, 2, 10.0), "b", "a", id="least-ahead-beats-reset-room-and-default"),
-    pytest.param((-0.20, 2, 10.0), (0.30, 48, 50.0), "a", "b", id="behind-beats-ahead"),
+    pytest.param((-0.10, 48, 50.0), (-0.55, 30, 10.0), "b", "a", id="least-ahead-beats-reset-room-and-default"),
+    pytest.param((-0.20, 30, 10.0), (0.30, 48, 50.0), "a", "b", id="behind-beats-ahead"),
     pytest.param((-0.20, 48, 10.0), (-0.20, 2, 50.0), "a", "b", id="tie-earliest-reset"),
     pytest.param((-0.20, 48, 50.0), (-0.20, 48, 10.0), "a", "b", id="tie-most-room"),
     pytest.param((-0.20, 48, 50.0), (-0.20, 48, 50.0), "b", "b", id="full-tie-keeps-default"),
+    pytest.param((0.80, 100, 30.0), (-0.10, 20, 90.0), "a", "b", id="last-day-beats-larger-deficit"),
+    pytest.param((0.80, 20, 30.0), (0.10, 5, 90.0), "a", "b", id="both-in-last-day-earliest-reset"),
+    pytest.param((0.80, 100, 30.0), (0.10, 20, 95.0), "b", "a", id="last-day-at-target-left"),
 ])
 def test_pool_pace_choose_is_min_max_when_accounts_are_ahead_of_pace(
     a: tuple[float, int, float], b: tuple[float, int, float], default: str, chosen: str,
 ) -> None:
     """Defect class (#2906): a non-positive pace deficit is dropped, so every unpinned dispatch lands on the
-    default account until it runs dry while its sibling still has room. Rows are (deficit, hours to reset, used)."""
+    default account until it runs dry while its sibling still has room, or an account in its last day loses to one
+    with a larger deficit and a later reset, so its rest expires. Rows are (deficit, hours to reset, used)."""
     now = dt.datetime(2026, 12, 18, 12, 0, tzinfo=dt.UTC)
     pools = {
         f"claude:{label}": {
@@ -449,6 +585,29 @@ def test_pool_pace_choose_is_min_max_when_accounts_are_ahead_of_pace(
     assert (record["chosen"], record["source"], record["reason"]) == (chosen, "pace", "largest_deficit")
     assert {label: row["deficit_pct_per_hour"] for label, row in record["candidates"].items()} == {"a": a[0], "b": b[0]}
     assert f"a {a[0]:+.3f}%/h; b {b[0]:+.3f}%/h" in pool_pace.summary(record)
+
+
+@pytest.mark.parametrize(("a", "b", "chosen"), [
+    pytest.param({"status": "unknown", "pace_deficit_pct_per_hour": None}, {}, "b", id="unknown-sibling"),
+    pytest.param({"pace_deficit_pct_per_hour": None, "weekly_resets_at": "2026-12-20T17:00:00Z"}, {}, "a",
+                 id="earliest-reset-without-pace"),
+    pytest.param({"pace_deficit_pct_per_hour": 0.8}, {"spend_down": True, "credit_balance": 50.0}, "b",
+                 id="spend-down-plan-allowance-left"),
+    pytest.param({"pace_deficit_pct_per_hour": 0.8}, {"spend_down": True, "credit_balance": 50.0, "used_pct": 96.0},
+                 "a", id="spend-down-only-credits-left"),
+])
+def test_pool_pace_choose_last_day_plan_allowance_wins(a: dict[str, Any], b: dict[str, Any], chosen: str) -> None:
+    """Defect class (#2906): a missing pace, a sibling without a reading, or a pool that may also spend credits makes
+    expiring plan allowance lose its turn; or the turn goes on once only credits are left."""
+    now = dt.datetime(2026, 12, 20, 12, 0, tzinfo=dt.UTC)
+
+    def pool(account: str, hours: float, **extra: Any) -> dict[str, Any]:
+        return {"route": {"agent": "codex", "account": account}, "status": "cool", "target_model": "rolling",
+                "pace_deficit_pct_per_hour": 0.1, "used_pct": 70.0,
+                "weekly_resets_at": (now + dt.timedelta(hours=hours)).isoformat(), **extra}
+
+    budget = {"generated_at": now.isoformat(), "pools": {"one": pool("a", 100, **a), "two": pool("b", 8, **b)}}
+    assert pool_pace.choose("codex", "a", budget, lambda _label: None, now=now)["chosen"] == chosen
 
 
 def test_pool_pace_schema_validates_new_keys_and_refuses_unknown_keys(tmp_path: Path) -> None:

@@ -677,6 +677,13 @@ def verify(task_file: Path, task_id: str, mode: str = "read-only") -> tuple[dict
         return summary, "write_boundary_unproven: the receipt names another run"
     if receipt.get("mode") != mode:
         return summary, "write_boundary_unproven: the receipt names another mode"
+    if "outside_writes" in receipt:
+        from lu_machinery.dispatcher.change_report import OUTSIDE
+
+        writes = receipt["outside_writes"]
+        if not isinstance(writes, list) or not all(isinstance(s, str) and OUTSIDE.fullmatch(s) for s in writes):
+            return summary, "write_boundary_unproven: invalid outside write inventory"
+        summary["outside_writes"] = writes
     if receipt.get("status") != "ran" or not summary["canary_passed"]:
         return summary, f"write_boundary_refused: {receipt.get('reason') or receipt.get('status')}"
     if not isinstance(imported, dict):
@@ -926,7 +933,8 @@ def _pre_commit_store(home: Path, env: dict[str, str]) -> Path | None:
     return Path(store) if os.path.isabs(store) else None
 
 
-def _toolchain(home: Path, executable: str, env: dict[str, str], *, package: bool = True) -> list[Path]:
+def _toolchain(home: Path, executable: str, env: dict[str, str], *, package: bool = True,
+               review_venv: Path | None = None) -> list[Path]:
     """Read-only restores below HOME and the data roots: the provider's toolchain and this launcher's own
     interpreter and installation (decision A4). Nothing of a provider's configuration is one of them.
 
@@ -945,7 +953,8 @@ def _toolchain(home: Path, executable: str, env: dict[str, str], *, package: boo
     candidates += _package_roots(path_env, [executable, sources_command()[0]])
     candidates += [_interpreter_root(), Path(sys.prefix)]
     if package:
-        candidates += [machinery_path("dispatcher/write_boundary.py").parents[2], *agy_sandbox._venv_reads()]
+        candidates.append(machinery_path("dispatcher/write_boundary.py").parents[2])
+        candidates.extend(agy_sandbox._review_reads(review_venv) if review_venv else agy_sandbox._venv_reads())
     hidden_roots = [home, *_MASKED_ROOTS, *_DATA_ROOTS]
     # Never a whole emptied root or a parent of HOME (a PATH entry such as /opt or /home restores nothing).
     paths = sorted({path for candidate in candidates if (path := _resolved(candidate)) is not None
@@ -1444,7 +1453,7 @@ class _Broker:
         self.launch_repository: tuple[str, bool] | _BrokerRefusal = (
             self._resolve_repository()
             if boundary is not None and deferred_delivery is None and not slots_verify_only
-            else _BrokerRefusal("GitHub relays are disabled for placed runs")
+            else _BrokerRefusal("Named GitHub reads are disabled for placed runs")
         )
         # A private read without --pr can bind only the open PR of this run's branch.
         self.bound_pr: int | None = None
@@ -1831,7 +1840,7 @@ class _Broker:
     def _github_read(self, payload: dict) -> dict:
         """A named read of this repository through the publisher's fixed GET templates."""
         if getattr(self, "deferred_delivery", None) is not None:
-            raise _BrokerRefusal("GitHub relays are disabled for placed runs")
+            raise _BrokerRefusal("Named GitHub reads are disabled for placed runs")
         if not set(payload) <= {"name", "number", "sha", "repo", "paginate"} or "name" not in payload:
             raise _BrokerRefusal("github-read takes name, number, sha, repo and paginate")
         name, paginate = payload["name"], payload.get("paginate", False)
@@ -2195,14 +2204,20 @@ class _Boundary:
         # Read-only OpenAI API-key runs deny bash and never execute .venv/bin/python; omitting the alias prevents
         # projecting an escaping symlink into the worktree (F1).
         link_interpreter = not snapshot_only and not openai_api
+        review_venv = None
         if link_interpreter:
             try:
-                self.created_interpreter = agy_sandbox._link_interpreter(self.worktree)
-            except (OSError, RuntimeError, ValueError) as exc:
+                if self.args.mode == "read-only":
+                    review_venv = agy_sandbox._review_venv(repository, self.worktree, boundary)
+                self.created_interpreter = agy_sandbox._link_interpreter(self.worktree, review_venv)
+            except Refused:
+                raise
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 raise Refused("the project interpreter cannot be exposed in the worktree") from exc
         checkouts = [] if snapshot_only else [repository, *([product] if product is not None and product != repository
                                                             else [])]
-        toolchain = _toolchain(home, command[0], self.args.provider_env, package=not snapshot_only)
+        toolchain = _toolchain(home, command[0], self.args.provider_env, package=not snapshot_only,
+                               review_venv=review_venv)
         data = list(dict.fromkeys(found for root in _DATA_ROOTS if (found := _resolved(root)) is not None
                                   and found.is_dir() and found != Path("/")))
         if state_dir is None:
@@ -2318,6 +2333,9 @@ class _Boundary:
             })
         if link_interpreter:
             probes.append({"op": "stat", "path": str(self.worktree / ".venv/bin/python"), "expect_any": ["OK"]})
+        if review_venv:
+            probes.append({"op": "create", "path": str(review_venv / f".write-boundary-canary-{nonce}"),
+                           "expect_any": ["EROFS"]})
         if state_context is not None:
             probes.extend([
                 {"op": "stat", "path": str(state_context.state_root), "expect_any": ["OK"]},
@@ -3412,8 +3430,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--task-artifacts", action="store_true",
                         help="Grant this read-only task its own persistent artifacts and final Fleet delivery")
     parser.add_argument("--placement-launch", type=_positive_bytes,
-                        help="Placed read-only launch number, e.g. 1. Defer final delivery to main and disable "
-                             "GitHub relays. Sources requires a matching task and projection (default: local launch)")
+                        help="Placed read-only launch number, e.g. 1. Defer final delivery to main. Only launches "
+                             "with --pr get the public read-only gh shim. Sources requires a matching task and "
+                             "projection (default: local launch)")
     parser.add_argument("--placement-github-network", action="append", type=ipaddress.ip_network, default=[],
                         help="GitHub egress range verified by main, repeatable and required for placed launches")
     parser.add_argument("--placement-state", help="Peer state directory to mask, required for placed launches")
@@ -3458,7 +3477,9 @@ def main(argv: list[str]) -> int:
     if args.placement_launch is not None:
         if write or args.snapshot_bytes is not None:
             parser.error("--placement-launch requires a read-only launch without a snapshot")
-        args.no_github_relays = True
+        # A placed PR review can use the same public-only gh shim as a local review.
+        # Deferred delivery still disables the separate broker's named github-read verb.
+        args.no_github_relays = args.no_github_relays or args.pr is None
         args.no_sources_relay = args.no_sources_relay or args.sources_mcp is None
         if args.placement_state is None or not any(network.version == 4 for network in args.placement_github_network):
             parser.error("--placement-launch requires peer state and a verified GitHub network list")
@@ -3468,7 +3489,7 @@ def main(argv: list[str]) -> int:
         parser.error("--sources-mcp agy requires --placement-launch")
     if args.task_artifacts and (write or (args.no_github_relays and args.placement_launch is None)):
         parser.error("--task-artifacts requires read-only mode and the host broker")
-    if args.monitor_reads and (write or args.no_github_relays):
+    if args.monitor_reads and (write or args.no_github_relays or args.placement_launch is not None):
         parser.error("--monitor-reads requires a local read-only launch with GitHub relays (not Savant or placed)")
     if args.openai_api_key and (
             write or args.placement_launch is not None or args.snapshot_bytes is not None

@@ -13,6 +13,7 @@ from lu_machinery.agent_runtime.sources_read_only import sources_server_path, so
 from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import jsonl_lines
 from lu_machinery.common.repo_root import product_root
+from lu_machinery.dispatcher import store
 from lu_machinery.dispatcher.providers import is_ukrainian_content_task, load_product_sources_server
 from lu_machinery.dispatcher.providers.stream_json import SOURCES_SERVER, one_model
 from lu_machinery.dispatcher.types import ClaudeProviderRefusal, Invocation, ParsedResult, TaskSpec, mcp_failure_counts
@@ -308,10 +309,24 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         mcp_config = _sources_mcp_config(spec.mode)
         readers, writers = sources_tool_sets()
     argv += ["--mcp-config", mcp_config, "--strict-mcp-config"]
+    # runtime_context adds the existing .inputs directory. The result lives in the
+    # launch's own task view, even on a peer where LU_TASKS_DIR is set only later.
+    artifacts = spec.final_file.with_name(f"{spec.task_id}.artifacts")
+    if spec.mode == "workspace-write":
+        inputs = spec.final_file.with_name(f"{spec.task_id}.inputs")
+        if inputs.is_dir():
+            # Claude's Edit rule also covers Write. Absolute patterns start with //.
+            denies += f",Edit(/{inputs}/**)"
+        if spec.options.get("dry_run") != "True":
+            with store._record_artifact_directory(artifacts, create=True):
+                pass
     allowed_tools = ",".join([allowed_tools, *(f"mcp__{_SOURCES_SERVER}__{name}" for name in readers)])
     denies = ",".join([denies, *(f"mcp__{_SOURCES_SERVER}__{name}" for name in writers)])
     argv += ["--allowedTools", allowed_tools]
     argv += ["--disallowedTools", denies]
+    # For reviews the boundary creates and validates this directory before exec.
+    # Bash can save captures there. --restricted also needs the grant to Read them.
+    argv += ["--add-dir", str(artifacts)]
     if spec.claude_account not in (None, "a"):
         argv += ["--settings", _LABELLED_SETTINGS, "--setting-sources", _LABELLED_SETTING_SOURCES]
     env = {**env, **_BACKGROUND_ENV}
