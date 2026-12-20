@@ -1570,7 +1570,7 @@ def _split_outside(
 # The quoted scope of a check_text result form (#3003 review F10). Each quote class also excludes its own
 # opening mark, so an unclosed quote ends the scan at the next one and the scan stays linear. The marks
 # are escaped: the pinned Semgrep cannot parse this file with them written literally in a class.
-_QUOTED_SCOPE = r"(?:\"[^\"\n]+\"|\u201c[^\u201c\u201d\n]+\u201d|\u00ab[^\u00ab\u00bb\n]+\u00bb)"
+_QUOTED_SCOPE = r"(?:\"[^\"]+\"|\u201c[^\u201c\u201d]+\u201d|\u00ab[^\u00ab\u00bb]+\u00bb)"
 _QUOTED_SCOPE_FORM = re.compile(
     rf"check_text[ \t]+returned[ \t]+no[ \t]+problems(?:[ \t]+or[ \t]+suspicions)?[ \t]+for[ \t]+{_QUOTED_SCOPE}"
 )
@@ -1761,7 +1761,8 @@ def _calls_in_scope(
 ) -> list[Mapping[str, Any]] | None:
     """The check_text calls whose checked text contains the quoted scope, compared in NFC with runs of
     whitespace as one space (#3003 review F10). None when a call's text cannot settle it: a call with no
-    text, or a provider-stream text cut at the argument summary limit that does not hold the scope.
+    text, or a provider-stream text cut at the argument summary limit whose kept part does not hold the scope.
+    The cut marker is capture metadata, never checked text, so it is removed first (#3003 review F10).
     """
     from lu_machinery.agent_runtime.tool_calls import TRUNCATION_SUFFIX
 
@@ -1774,9 +1775,10 @@ def _calls_in_scope(
         text = call["arguments"].get("text")
         if not needle or not isinstance(text, str):
             return None
-        if needle in folded(text):
+        cut = text.endswith(TRUNCATION_SUFFIX)
+        if needle in folded(text.removesuffix(TRUNCATION_SUFFIX) if cut else text):
             covered.append(call)
-        elif text.endswith(TRUNCATION_SUFFIX):
+        elif cut:
             return None
     return covered
 
@@ -1848,7 +1850,15 @@ def _tool_result_claim_supported(claim: str, events: Sequence[Mapping[str, Any]]
     """
     # Composed, so a letter written with a combining mark (``ї`` as ``і`` and U+0308) reads as one letter.
     text = re.sub(r"[.!]\Z", "", unicodedata.normalize("NFC", claim).strip())
-    starts = [match.start() for match in _RESULT_TOOL.finditer(text)]
+    # A tool name inside a quoted check_text scope is checked text, not a new segment (#3003 review F11).
+    quoted = iter(_quoted_scope_spans(text))
+    span = next(quoted, None)
+    starts = []
+    for name in _RESULT_TOOL.finditer(text):
+        while span is not None and span[1] <= name.start():
+            span = next(quoted, None)
+        if span is None or not span[0] < name.start():
+            starts.append(name.start())
     if not starts or starts[0] != 0:
         return False
     cited: list[str] = []

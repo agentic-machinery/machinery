@@ -100,10 +100,10 @@ of the review, not only the receipts a row cites:
   after it. It covers every `check_text` call in the review: each must have returned an empty
   `problems` list (and `suspicions` list).
 - The same `check_text` form followed by `for "<text>"` (or `“<text>”`, `«<text>»`) covers only the calls
-  whose checked text contains that quoted text as written (whitespace runs count as one space): there
-  must be one, and each must have returned the empty lists. Every `check_text` call must show its whole
-  text; a call without one, or with a text the capture cut short, refuses the claim. Use it when
-  another call returned a problem.
+  whose checked text contains that quoted text as written (whitespace runs count as one space; the
+  quote may span lines): there must be one, and each must have returned the empty lists. Every
+  `check_text` call must show its text; a call without one, or a text the capture cut short whose kept
+  part lacks the quote, refuses the claim. Use it when another call returned a problem.
 
 Words are compared in composed form and without stress marks, case or apostrophe differences,
 against each call's own JSON result (its `structuredContent` or a text block that is one JSON object),

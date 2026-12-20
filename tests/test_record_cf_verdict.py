@@ -6029,9 +6029,9 @@ def test_quoted_check_text_scope_needs_complete_checked_text():
                               result={"content": [{"type": "text", "text": text}], "structured_content": None},
                               status="completed")
 
-    def claims(*calls):
+    def claims(*calls, quote=scope):
         events = captured_sources_events(jsonl(*calls))
-        explanation = f'check_text returned no problems for "{scope}".'
+        explanation = f'check_text returned no problems for "{quote}".'
         _, result = validate_ukrainian_reply_claims(_rev5e_reply(explanation), tool_events=events)
         return result.claims_unsupported
 
@@ -6041,6 +6041,34 @@ def test_quoted_check_text_scope_needs_complete_checked_text():
     assert claims(clean, call("item_2", {"words": ["вода"]}, [])) == 1
     # A complete text without the scope is outside it, so a problem there does not matter.
     assert claims(clean, call("item_2", {"text": REV5E_BIOGRAPHY_TEXT}, REV5E_BIOGRAPHY_PROBLEMS)) == 0
+    # Final-round F10: the cut marker is capture metadata, never checked text; the kept part still counts.
+    cut_clean = call("item_3", {"text": long_text}, [])
+    assert claims(cut_clean, quote="Вступ до курсу. Вступ до курсу.") == 0
+    for quote in ("[...truncated]", "курсу. Вступ [...truncated]"):
+        assert claims(cut_clean, quote=quote) == 1, quote
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+def test_quoted_check_text_scope_keeps_tool_names_and_line_breaks_inside_it():
+    """Defect class (#3003 successor final-round review F11): a quoted check_text scope is cut at a tool name
+    or a line break inside the quote, so a supported claim about a captured clean passage is refused.
+    """
+    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
+
+    passage = "Команда check_text перевіряє текст.\nДругий рядок також чистий."
+    clean = _relay_line("check_text", {"text": passage}, json.dumps({"problems": [], "suspicions": []}))
+    dirty = _relay_line("check_text", {"text": REV5E_BIOGRAPHY_TEXT},
+                        json.dumps({"problems": REV5E_BIOGRAPHY_PROBLEMS, "suspicions": []}, ensure_ascii=False))
+    events = captured_sources_events(clean + dirty, trusted_relay=True)
+    for explanation in (f'check_text returned no problems for "{passage}".',
+                        f"check_text returned no problems for «{passage.replace(chr(10), ' ')}»."):
+        _, result = validate_ukrainian_reply_claims(_rev5e_reply(explanation), tool_events=events)
+        assert (result.claims_total, result.claims_unsupported) == (1, 0), (explanation, result.dropped_claims)
+    # Outside a quote a tool name still starts a segment, and the dirty call keeps its own quote refused.
+    for explanation in (f'check_text returned no problems for "{passage}" check_text returned no problems.',
+                        f'check_text returned no problems for "{REV5E_BIOGRAPHY_TEXT}".'):
+        _, result = validate_ukrainian_reply_claims(_rev5e_reply(explanation), tool_events=events)
+        assert result.claims_unsupported == 1, (explanation, result.dropped_claims)
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
