@@ -1239,6 +1239,38 @@ def test_truncated_receipt_does_not_authorize_delete(repo: Path, monkeypatch: py
     assert ref_sha(repo, "codex/short-receipt") is None
 
 
+def test_branch_whose_upstream_was_deleted_is_archived_not_failed_as_ambiguous(repo: Path) -> None:
+    """Defect class (#3080): a configured upstream whose remote branch was deleted.
+
+    ``rev-parse name@{upstream}`` fails there with "ambiguous argument", which kept every
+    such branch report-only for good. A deleted upstream leaves nothing to be ahead of.
+    """
+    gone = commit_unique(repo, "codex/upstream-gone", days=8)
+    git(repo, "push", "-u", "origin", "codex/upstream-gone")
+    git(repo, "push", "origin", "--delete", "codex/upstream-gone")
+    assert "[gone]" in git(repo, "for-each-ref", "--format=%(upstream:track)", "refs/heads/codex/upstream-gone")
+    assert sweep._git(repo, "rev-parse", "--abbrev-ref", "codex/upstream-gone@{upstream}").returncode != 0
+    behind = commit_unique(repo, "codex/pushed-then-more", days=8)
+    git(repo, "push", "-u", "origin", "codex/pushed-then-more")
+    git(repo, "update-ref", "refs/remotes/origin/codex/pushed-then-more", "refs/heads/main")
+
+    assert sweep._upstream_unpushed(repo, "codex/upstream-gone") is None
+    assert sweep._upstream_unpushed(repo, "codex/pushed-then-more") == (
+        "branch has unpushed commits on upstream origin/codex/pushed-then-more"
+    )
+    assert sweep._upstream_unpushed(repo, "codex/no-such-branch") == (
+        "upstream check failed: local branch is not readable"
+    )
+
+    found = by_name(run(repo, apply=True))
+    assert "upstream check failed" not in found["codex/upstream-gone"].reason
+    assert found["codex/upstream-gone"].classification == "archive-expired"
+    assert found["codex/upstream-gone"].local_deleted is True
+    assert ref_sha(repo, "codex/upstream-gone") is None
+    assert ref_sha(repo, "codex/pushed-then-more") == behind
+    assert gone != behind
+
+
 def test_rescue_upstream_and_recent_tasks_are_not_archived(repo: Path) -> None:
     """Finding 5: rescue refs, unpushed upstreams, and recent released tasks stay."""
     rescue = commit_unique(repo, "rescue/held-patch", days=8)

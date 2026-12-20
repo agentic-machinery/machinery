@@ -8,6 +8,7 @@ import os
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -899,6 +900,125 @@ def test_unreadable_listener_table_keeps_a_socket_tree_held(inventory, monkeypat
         assert path.exists() and report["rows"][0]["reason"] == "special_file"
 
 
+def _settled_scratch(inventory, task_id: str, *, recorded: bool = True) -> Path:
+    """A day-old directory named for a settled task, recorded as its ``task_scratch`` unless told otherwise."""
+    path = inventory.root / task_id
+    path.mkdir()
+    (path / "payload").write_bytes(b"x" * 8192)
+    info = path.lstat()
+    record: dict[str, object] = {"task_id": task_id, "status": "done", "finished_at": "2020-01-01T00:00:00Z"}
+    if recorded:
+        record["task_scratch"] = {"path": str(path), "dev": info.st_dev, "ino": info.st_ino}
+    (inventory.tasks / f"{task_id}.json").write_text(json.dumps(record))
+    return path
+
+
+def _age_tree(root: Path) -> None:
+    old = time.time() - 86400
+    for node in [*sorted(root.rglob("*"), reverse=True), root]:
+        os.utime(node, (old, old), follow_symlinks=False)
+
+
+def _unix_socket(kind: int = socket.SOCK_STREAM) -> socket.socket:
+    try:
+        return socket.socket(socket.AF_UNIX, kind)
+    except PermissionError as error:
+        pytest.skip(f"this sandbox forbids AF_UNIX socket creation: {error}")
+
+
+def test_settled_recorded_scratch_is_not_kept_for_good_by_a_leftover_fifo_or_dead_socket(inventory):
+    """Defect class (#3080): a finished test's FIFO or closed socket keeps a settled task's scratch for good.
+
+    Seventeen settled tasks' scratch (3.5 GB) was held on server 1 by pytest FIFOs and dead
+    browser and multiprocessing sockets. The same files outside a recorded scratch still hold.
+    """
+    with_fifo = _settled_scratch(inventory, "task-fifo")
+    os.mkfifo(with_fifo / "nested-pipe")
+    with_socket = _settled_scratch(inventory, "task-socket")
+    with _unix_socket() as closed:
+        closed.bind(str(with_socket / "sock"))
+    unrecorded = _settled_scratch(inventory, "task-unrecorded-fifo", recorded=False)
+    os.mkfifo(unrecorded / "pipe")
+    for tree in (with_fifo, with_socket, unrecorded):
+        _age_tree(tree)
+
+    dry = {row["name"]: row for row in inventory.run(settled_task_only=True)["rows"]}
+    assert (dry["task-fifo"]["decision"], dry["task-fifo"]["reason"]) == ("would_reap", "dead_attributed_task")
+    assert (dry["task-socket"]["decision"], dry["task-socket"]["reason"]) == ("would_reap", "dead_attributed_task")
+    assert (dry["task-unrecorded-fifo"]["decision"], dry["task-unrecorded-fifo"]["reason"]) == (
+        "preserve", "special_file",
+    )
+
+    applied = inventory.run(settled_task_only=True, apply=True)
+    rows = {row["name"]: row for row in applied["rows"]}
+    assert applied["errors"] == 0
+    assert rows["task-fifo"]["decision"] == rows["task-socket"]["decision"] == "quarantined"
+    assert not with_fifo.exists() and not with_socket.exists() and unrecorded.is_dir()
+    # The ledger describes the special files, so a restore can be checked against it.
+    ledger = sweep.Ledger(sweep.default_state_dir())
+    types = {
+        item["path"]: item["type"]
+        for entry in ledger.entries()[0].values() for item in entry.intent["manifest"]
+        if item["type"] in {"fifo", "socket"}
+    }
+    assert types == {"nested-pipe": "fifo", "sock": "socket"}
+    restored = sweep.restore(ledger, rows["task-fifo"]["ledger_id"])
+    assert restored["verification"] == "verified" and stat.S_ISFIFO((with_fifo / "nested-pipe").lstat().st_mode)
+
+    again = inventory.run(settled_task_only=True, apply=True)
+    assert {row["name"]: row["decision"] for row in again["rows"]}["task-fifo"] == "quarantined"
+    purged = inventory.run(settled_task_only=True, apply=True, quarantine_s=1e-6)
+    assert purged["errors"] == 0 and purged["purged_entries"] == 2
+    assert not with_fifo.exists() and not with_socket.exists() and unrecorded.is_dir()
+
+
+def test_recorded_scratch_with_a_live_socket_or_an_unreadable_socket_table_is_kept(inventory, monkeypatch, tmp_path):
+    """Defect class: removing a settled task's scratch strands a process still bound to a socket in it."""
+    listening = _settled_scratch(inventory, "task-listening")
+    datagram = _settled_scratch(inventory, "task-datagram")
+    closed_path = _settled_scratch(inventory, "task-closed")
+    server, bound = _unix_socket(), _unix_socket(socket.SOCK_DGRAM)
+    with server, bound:
+        server.bind(str(listening / "s"))
+        server.listen()
+        bound.bind(str(datagram / "d"))  # bound, never listening: no listener row names it
+        with _unix_socket() as closed:
+            closed.bind(str(closed_path / "c"))
+        for tree in (listening, datagram, closed_path):
+            _age_tree(tree)
+
+        # Bound before its directory got this name: the table still shows the old path.
+        staging = _settled_scratch(inventory, "task-moved")
+        moved = staging.with_name("task-moved-here")
+        with _unix_socket() as renamed:
+            renamed.bind(str(staging / "m"))
+            staging.rename(moved)
+            (inventory.tasks / "task-moved.json").unlink()
+            info = moved.lstat()
+            (inventory.tasks / "task-moved-here.json").write_text(json.dumps({
+                "task_id": "task-moved-here", "status": "done", "finished_at": "2020-01-01T00:00:00Z",
+                "task_scratch": {"path": str(moved), "dev": info.st_dev, "ino": info.st_ino},
+            }))
+            _age_tree(moved)
+
+            rows = {row["name"]: row for row in inventory.run(settled_task_only=True, apply=True)["rows"]}
+            assert rows["task-moved-here"]["reason"] == "live_socket" and moved.is_dir()
+        assert rows["task-listening"]["reason"] == rows["task-datagram"]["reason"] == "live_socket"
+        assert rows["task-closed"]["decision"] == "quarantined"
+        assert listening.is_dir() and datagram.is_dir() and not closed_path.exists()
+
+    unknown = _settled_scratch(inventory, "task-table-unknown")
+    with _unix_socket() as closed:
+        closed.bind(str(unknown / "c"))
+    _age_tree(unknown)
+    monkeypatch.setattr("lu_machinery.orchestration.tmp_leak_sweep._NET_UNIX", tmp_path / "missing")
+    rows = {row["name"]: row for row in inventory.run(settled_task_only=True, apply=True)["rows"]}
+    assert (rows["task-table-unknown"]["decision"], rows["task-table-unknown"]["reason"]) == (
+        "preserve", "special_file",
+    )
+    assert unknown.is_dir()
+
+
 def test_recorded_task_scratch_reclaims_fixture_git_and_hardlinks_while_preserving_guards(
     inventory, monkeypatch, tmp_path
 ):
@@ -958,28 +1078,6 @@ def test_recorded_task_scratch_reclaims_fixture_git_and_hardlinks_while_preservi
         age_tree(registered)
         monkeypatch.setattr(sweep, "registered_worktrees", lambda _: {(registered / "linked").resolve()})
 
-        # Control 4: recorded task_scratch holding a FIFO must preserve as special_file.
-        with_fifo = make_task_dir("task-fifo")
-        os.mkfifo(with_fifo / "pipe")
-        age_tree(with_fifo)
-
-        # Control 5: recorded task_scratch holding a closed Unix socket must preserve as special_file.
-        with_socket = make_task_dir("task-socket")
-        socket_created = False
-        try:
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        except PermissionError:
-            sock = None
-        if sock is not None:
-            with sock:
-                try:
-                    sock.bind(str(with_socket / "sock"))
-                    socket_created = True
-                except OSError:
-                    pass
-        if socket_created:
-            age_tree(with_socket)
-
         dry = inventory.run(settled_task_only=True)
         dry_rows = {row["name"]: row for row in dry["rows"]}
         assert (dry_rows["task-reclaimable"]["decision"], dry_rows["task-reclaimable"]["reason"]) == (
@@ -990,18 +1088,13 @@ def test_recorded_task_scratch_reclaims_fixture_git_and_hardlinks_while_preservi
         assert dry_rows["task-mismatched"]["reason"] == "git_metadata"
         assert dry_rows["task-unrecorded"]["reason"] == "git_metadata"
         assert dry_rows["task-registered"]["reason"] == "registered_worktree"
-        assert dry_rows["task-fifo"]["reason"] == "special_file"
-        if socket_created:
-            assert dry_rows["task-socket"]["reason"] == "special_file"
 
         applied = inventory.run(settled_task_only=True, apply=True)
         applied_rows = {row["name"]: row for row in applied["rows"]}
         assert applied["errors"] == 0
         assert applied_rows["task-reclaimable"]["decision"] == "quarantined"
         assert not reclaimable.exists()
-        assert all(p.is_dir() for p in (mismatched, unrecorded, registered, with_fifo))
-        if socket_created:
-            assert with_socket.is_dir()
+        assert all(p.is_dir() for p in (mismatched, unrecorded, registered))
 
         purged = inventory.run(settled_task_only=True, apply=True, quarantine_s=1e-6)
         purged_rows = {row["name"]: row for row in purged["rows"] if row.get("ledger_id")}

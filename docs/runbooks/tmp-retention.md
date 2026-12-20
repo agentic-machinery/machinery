@@ -75,10 +75,10 @@ rules use filesystem ages and their own exclusions.
 
 | Entry class | Cleanup owner |
 | --- | --- |
-| Dispatch task scratch | The dispatch supervisor owns settlement cleanup. The settled-task pass quarantines attributed residue once its checks pass and purges it after the quarantine window. When a settled directory matches its task record's recorded `task_scratch` path, device and inode, fixture `.git` metadata and hard-linked files inside it do not block quarantine or purge; registered worktrees, mounts, foreign owners, live processes, task references and sockets/FIFOs still preserve it. |
+| Dispatch task scratch | The dispatch supervisor owns settlement cleanup. The settled-task pass quarantines attributed residue once its checks pass and purges it after the quarantine window. When a settled directory matches its task record's recorded `task_scratch` path, device and inode, fixture `.git` metadata and hard-linked files inside it do not block quarantine or purge, and neither does a leftover FIFO or a socket file no live socket is bound to; registered worktrees, mounts, foreign owners, live processes, task references and a socket some process still has bound (`live_socket`) still preserve it. |
 | Registered Git worktree | Worktree closeout and scheduled worktree cleanup. |
 | Unregistered Git tree or tree with hard-linked content (outside a recorded `task_scratch`) | The producer owns cleanup. Check Git registrations before assigning a `git_metadata` entry. If the producer is unknown, the entry has no task-aware cleanup job. |
-| Tree containing sockets or FIFOs | The producer owns the endpoints and their cleanup. The settled-task sweep keeps these trees and can report `live_socket` or `special_file`. |
+| Tree containing sockets or FIFOs (outside a recorded `task_scratch`) | The producer owns the endpoints and their cleanup. The sweep keeps these trees and can report `live_socket` or `special_file`. |
 | `.lu-tmp-sweep-quarantine-*` | The sweep's ledger owns reconciliation, restore and scheduled purge. |
 | Other quarantine or recovery staging | The recovery job or staging owner. An entry with unknown provenance has no task-aware cleanup job. |
 | `systemd-private-*` | systemd owns service-private temp directories. Its tmpfiles rules cover orphaned private paths. |
@@ -264,10 +264,12 @@ proven gone, so settlement never releases its scratch: it is kept for good
 and purges only settled-task scratch. When a settled task's directory matches
 the exact canonical path, device and inode recorded in its `task_scratch`
 field, in-tree test-fixture `.git` metadata and hard-linked files do not block
-quarantine or purge, while registered worktrees, mounts, foreign owners,
-sockets/FIFOs (`live_socket` / `special_file`), live processes and task
-references still keep it. Unrecorded or inode-mismatched directories keep the
-full `.git` and hard-link guards. It leaves existing unattributed
+quarantine or purge, and neither does a leftover FIFO or a socket file that
+no live socket is bound to (see [Listening sockets](#listening-sockets)).
+Registered worktrees, mounts, foreign owners, a socket still bound by a
+process (`live_socket`), live processes and task references still keep it.
+Unrecorded or inode-mismatched directories keep the full `.git`, hard-link
+and socket/FIFO guards. It leaves existing unattributed
 quarantine in place and skips pytest retention. The common sweep protects
 the managed `lu` scratch directory. The unattributed-scratch and pytest
 passes run with the default temp area, and pytest retention checks Git
@@ -330,26 +332,38 @@ hold a tree needlessly, never release one.
   listener is closed the stale socket file no longer holds the tree and the
   age, ownership and process rules decide as usual.
 - `tmp_sweep`: a live listener is `live_socket`. Any other socket, including
-  the file a closed listener leaves behind, stays `special_file`, because the
-  ledger's manifest cannot describe a socket.
+  the file a closed listener leaves behind, stays `special_file`.
+- `tmp_sweep`, inside a settled task's recorded `task_scratch` only (#3080):
+  the task has ended and its deliverable or report is recorded, so a FIFO
+  keeps nothing, and a socket file keeps the tree only while some socket is
+  still bound to it, listening or not (`live_socket`). The table lists every
+  bound socket, so a file that matches no row is a leftover. The table keeps
+  the path given to `bind`, which a renamed directory (the quarantine itself)
+  or a symlink makes stale, so a row with the file's final name holds the
+  file unless that row's path still leads to a different socket file. The
+  quarantine manifest records such nodes by type (`fifo`, `socket`), and the
+  purge re-checks the table against the quarantined tree.
 - If `/proc/net/unix` cannot be read, its header is not the expected one, it
   has no row or does not end in a newline (a truncated read; a live host
   always has Unix sockets), or any row does not parse, the answer is unknown
   and the candidate is kept (`liveness_unknown` in `tmp_leak_sweep`; a socket tree
-  stays `special_file` in `tmp_sweep`). Hosts without it, such as macOS,
+  stays `special_file` in `tmp_sweep`, recorded task scratch included). Hosts without it, such as macOS,
   remove nothing here.
 - The name exclusions above stay: `tmux-*`, `ssh-*`, `claude-*`, `systemd-*`
   and dot entries are never candidates, listener or not.
 
 A socket bound without listening (datagram) is not in the listener set; in
-`tmp_sweep` it is still kept as `special_file`.
+`tmp_sweep` it is still kept, as `special_file`, or as `live_socket` inside
+recorded task scratch.
 
 The Unix socket table covers the caller's network namespace. A pathname
 socket can be bound in another namespace, and the holder helper reports
 filesystem paths rather than socket descriptors. A process blocked opening
-a FIFO has no descriptor for that FIFO yet. The temp sweep keeps both
-types when a process scan cannot establish that they are unused. The CTO
-owns follow-up work on reclaiming scratch containing either type.
+a FIFO has no descriptor for that FIFO yet. Outside recorded task scratch
+the temp sweep therefore keeps both types. Inside it the task's own
+settlement is the evidence that its endpoints are finished; the holder
+probe, the task-reference check and the seven-day quarantine with restore
+still stand between that decision and the deletion.
 
 ### Process coverage
 
@@ -390,8 +404,8 @@ If `process_probe_complete` is `true` and `bytes_reclaimable` is zero, check
 `by_reason` and `bytes_by_reason` for the retention decisions. `unattributed`
 means the sweep found no matching task record. `git_metadata` and
 `hardlinked_content` protect unrecorded or inode-mismatched trees, while
-`live_socket` and `special_file` protect socket/FIFO trees even inside recorded
-task scratch. Use the ownership table to route those entries. See
+`live_socket` and `special_file` protect socket/FIFO trees; inside recorded
+task scratch only a still-bound socket or an unreadable socket table does. Use the ownership table to route those entries. See
 [Persistent temp ownership](#persistent-temp-ownership).
 
 ### Task coverage
@@ -557,9 +571,22 @@ scan with no holder, the tree safety facts, no change time after its
 a `purge` record written, the common reaper deletes it, and a `purged`
 record follows. Anything else keeps it with a typed reason
 (`purge_live_process`, `purge_liveness_unknown`, `purge_task_reference`,
-`purge_task_inventory_unknown`, `purge_recent_write`,
-`purge_manifest_changed`, `purge_<tree reason>`, `purge_refused`). A dry
-run reports what would go as `would_purge`. Files above the digest limit
+`purge_task_inventory_unknown`, `purge_<tree reason>`, `purge_refused`). A dry
+run reports what would go as `would_purge`.
+
+An entry that changed while it was held (`purge_recent_write`, a change time
+after its `quarantined` record, or `purge_manifest_changed`) can never pass
+that check again, so keeping it would hold its bytes for good (#3080). A
+host-wide age cleaner is enough to cause it: it deletes old files inside the
+quarantine directory, mostly the large ones the sweep never reads, and the
+survivors then stay for ever. Exclude `.lu-tmp-sweep-quarantine-*` from such
+a cleaner. The sweep puts a changed entry back at its original path
+with the ordinary restore (`returned`; a dry run says `would_return`),
+without deleting anything. It is then judged afresh like any other entry: if
+it still qualifies, a later run quarantines it with a new manifest and a new
+seven-day window. If the original path is taken, or the restore fails, the
+entry stays in quarantine, the row carries `return_blocked`, and the run
+counts an error. Files above the digest limit
 pass the manifest check on size and mtime; together with the change-time
 check that is the purge's evidence for them.
 
@@ -634,6 +661,10 @@ LU_TMP_SWEEP_HOLDER_PROBE="sudo -n /usr/local/libexec/lu-tmp-holders" \
 # Dry run of the persistent-temp settled-task pass:
 LU_TMP_SWEEP_HOLDER_PROBE="sudo -n /usr/local/libexec/lu-tmp-holders" \
   .venv/bin/python -m lu_machinery.hygiene.tmp_sweep --temp-root /var/tmp --settled-task-only --summary
+# Dry run of the persistent temp root's ownerless folders older than seven days (no unit runs this pass yet, #3080):
+LU_TMP_SWEEP_HOLDER_PROBE="sudo -n /usr/local/libexec/lu-tmp-holders" \
+  .venv/bin/python -m lu_machinery.hygiene.tmp_sweep --temp-root /var/tmp --unattributed-scratch \
+  --scratch-age-hours 168 --scratch-quiet-hours 168 --summary
 # Full local inventory (contains entry names; keep it out of public issues)
 LU_TMP_SWEEP_HOLDER_PROBE="sudo -n /usr/local/libexec/lu-tmp-holders" \
   .venv/bin/python -m lu_machinery.hygiene.tmp_sweep --unattributed-scratch --json

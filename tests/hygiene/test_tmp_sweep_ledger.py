@@ -378,16 +378,62 @@ def test_purge_keeps_an_entry_on_any_unproven_predicate(box, monkeypatch, probe)
     assert row["reason"] == expected.get(probe, "purge_liveness_unknown") and held.location.is_dir()
 
 
-def test_purge_keeps_an_entry_whose_contents_changed(box):
-    box.tree()
+def test_an_entry_changed_in_quarantine_is_returned_not_held_for_good(box):
+    """Defect class (#3080): a retained entry that changed is refused by every later purge and never leaves.
+
+    On server 1, 67 entries (3.2 GB) sat in quarantine for up to 16 days after another
+    cleaner touched them. A changed tree is put back, never deleted, and qualifies again.
+    """
+    entry = box.tree()
     box.run(apply=True)
     held = only(box.entries())
     (held.location / "deep" / "payload").write_bytes(b"new bytes")
     box.at(8)
-    row = next(r for r in box.run(apply=True)["rows"] if r.get("ledger_id") == held.ledger_id)
-    assert (
-        row["reason"] == "purge_manifest_changed" and (held.location / "deep" / "payload").read_bytes() == b"new bytes"
+
+    dry = next(r for r in box.run()["rows"] if r.get("ledger_id") == held.ledger_id)
+    assert (dry["decision"], dry["reason"]) == ("would_return", "purge_manifest_changed")
+    assert held.location.is_dir() and not entry.exists()
+
+    report = box.run(apply=True)
+    row = next(r for r in report["rows"] if r.get("ledger_id") == held.ledger_id)
+    assert (row["decision"], row["reason"]) == ("returned", "purge_manifest_changed")
+    assert report["errors"] == 0 and report["purged_entries"] == 0
+    assert not held.location.exists() and box.entries()[held.ledger_id].state == "restored"
+    events = [r for r in box.records() if r["ledger_id"] == held.ledger_id]
+    assert [r["event"] for r in events][-2:] == ["restore", "restored"]
+    assert events[-1]["verification"] == "mismatch"
+
+    # Back at its path it was an ordinary candidate, and this box's clock makes it old enough at once:
+    # the same run quarantined it again with a manifest of the tree as it now is. Nothing was deleted.
+    fresh = only({key: e for key, e in box.entries().items() if e.state == "quarantined"})
+    assert fresh.ledger_id != held.ledger_id and report["quarantined_entries"] == 1
+    assert (fresh.location / "deep" / "payload").read_bytes() == b"new bytes" and not entry.exists()
+    box.at(16)
+    purged = box.run(apply=True)
+    assert purged["purged_entries"] == 1 and purged["errors"] == 0, purged["rows"]
+    assert quarantines(box.root) == []
+
+
+def test_a_changed_entry_whose_name_was_taken_stays_and_is_reported(box):
+    """Defect class: returning a changed entry replaces or silently drops the path someone re-created."""
+    entry = box.tree()
+    box.run(apply=True)
+    held = only(box.entries())
+    (held.location / "deep" / "payload").write_bytes(b"new bytes")
+    entry.mkdir()
+    (entry / "fresh").write_bytes(b"someone else")
+    box.at(8)
+
+    report = box.run(apply=True)
+    row = next(r for r in report["rows"] if r.get("ledger_id") == held.ledger_id)
+    assert (row["decision"], row["reason"], row["return_blocked"]) == (
+        "preserve", "purge_manifest_changed", "original_path_exists",
     )
+    assert report["errors"] == 1
+    assert (held.location / "deep" / "payload").read_bytes() == b"new bytes"
+    assert box.entries()[held.ledger_id].state == "quarantined"
+    # The re-created path was never replaced: its bytes exist at the path or in its own quarantine.
+    assert [p.read_bytes() for p in box.root.rglob("fresh")] == [b"someone else"]
 
 
 def _fail_reap(*_args, **_kwargs):
@@ -688,21 +734,26 @@ def test_mode_000_owner_file_quarantines_and_purges_with_unverified_restore(box,
         def late_ctime_manifest(*args, **kwargs):
             result = real_build_manifest(*args, **kwargs)
             for node in result["manifest"]:
-                if node["path"] == "deep/closed.db":
+                # Only the purge check asks for change times; a recorded manifest never carries them.
+                if node["path"] == "deep/closed.db" and kwargs.get("ctime"):
                     node["ctime_ns"] = int((active[0].confirmed_at + 60) * 1e9)
             return result
 
         monkeypatch.setattr(sweep, "build_manifest", late_ctime_manifest)
         refused = box.run(scratch=None, settled_task_only=True, apply=True)
         refused_row = next(r for r in refused["rows"] if r.get("ledger_id") == active[0].ledger_id)
-        assert (refused_row["decision"], refused_row["reason"]) == ("preserve", "purge_recent_write")
-        assert active[0].location.is_dir()
+        # Changed after confirmation: returned to its path, then quarantined afresh in the same run.
+        assert (refused_row["decision"], refused_row["reason"]) == ("returned", "purge_recent_write")
+        assert not active[0].location.exists() and refused["purged_entries"] == 0
         monkeypatch.setattr(sweep, "build_manifest", real_build_manifest)
+        fresh = [e for e in box.entries().values() if e.state == "quarantined"]
+        assert len(fresh) == 1 and fresh[0].ledger_id != active[0].ledger_id
 
+        box.at(16)
         purged = box.run(scratch=None, settled_task_only=True, apply=True)
-        assert purged["errors"] == 0
-        assert purged["purged_entries"] == 1
-        assert not active[0].location.exists()
+        assert purged["errors"] == 0, purged["rows"]
+        assert purged["purged_entries"] == 1, purged["rows"]
+        assert not fresh[0].location.exists()
     finally:
         for p, mode in ((closed, 0o600), (unattr_closed, 0o600), (top_unreadable, 0o600), (locked_dir, 0o700)):
             if os.path.lexists(p):

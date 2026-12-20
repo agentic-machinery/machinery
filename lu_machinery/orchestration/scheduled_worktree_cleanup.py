@@ -1912,12 +1912,16 @@ def _ref_tips(repo_root: Path) -> dict[str, set[str]]:
 _ARCHIVE_TRANSIENT = "occupation evidence: in-progress operation"
 
 
-def archive_expired_branches(repo_root: Path, *, apply: bool, github: GitHubReads) -> dict[str, Any]:
+def archive_expired_branches(
+    repo_root: Path, *, apply: bool, github: GitHubReads, proven_deletes: bool = False
+) -> dict[str, Any]:
     """Run branch_sweep's expired-branch archive on one repository, from this run's bulk pull-request read.
 
     Only the archive applies: an agent branch with no pull request, worktree or live task whose
     local ref is at least the archive age old is bundled, receipted and then removed locally.
-    Every other branch_sweep verdict, its ``delete-*`` classes included, is listed only. A branch
+    Every other branch_sweep verdict, its ``delete-*`` classes included, is listed only, unless
+    ``proven_deletes`` is set: then the two ancestry-proven classes
+    (``branch_sweep.ANCESTRY_PROOF_CLASSES``) are applied too and returned as ``deleted``. A branch
     whose tip is any pull request's head counts as having that pull request, so it is never
     archived as a no-PR branch. Issue-timeline evidence reads stop once the run is degraded.
     """
@@ -1928,7 +1932,7 @@ def archive_expired_branches(repo_root: Path, *, apply: bool, github: GitHubRead
         index, error = None, f"cannot list branch tips ({type(exc).__name__}: {exc})"
     if index is None:
         return {"ok": error == GITHUB_DEFERRED, "action": "deferred" if error == GITHUB_DEFERRED else "error",
-                "error": error, "classes": {}, "archived": [], "would_archive": []}
+                "error": error, "classes": {}, "archived": [], "would_archive": [], "deleted": []}
 
     def pr_lookup(_repo: Path, name: str) -> tuple[list[worktree_git.PullRequestState], str | None]:
         states, _none = index.branch_states(name)
@@ -1955,6 +1959,7 @@ def archive_expired_branches(repo_root: Path, *, apply: bool, github: GitHubRead
         decisions = branch_sweep.sweep(
             repo_root, apply=apply, pr_lookup=pr_lookup, protected_lookup=protected_lookup,
             issue_lookup=issue_lookup, archive_only=True,
+            proven_deletes=branch_sweep.ANCESTRY_PROOF_CLASSES if proven_deletes else frozenset(),
         )
         failure = None
     except branch_sweep.SweepError as exc:
@@ -1967,6 +1972,12 @@ def archive_expired_branches(repo_root: Path, *, apply: bool, github: GitHubRead
         {"branch": item.branch, "local_sha": item.local_sha, "reason": item.reason}
         for item in decisions if item.classification == "archive-expired" and not item.local_deleted
     ]
+    deleted = [
+        {"branch": item.branch, "classification": item.classification, "local_sha": item.local_sha,
+         "remote_sha": item.remote_sha, "local_deleted": item.local_deleted, "remote_deleted": item.remote_deleted}
+        for item in decisions
+        if item.classification in branch_sweep.ANCESTRY_PROOF_CLASSES and (item.local_deleted or item.remote_deleted)
+    ]
     transient = failure is not None and failure.startswith(_ARCHIVE_TRANSIENT)
     return {
         "ok": failure is None or transient,
@@ -1975,6 +1986,7 @@ def archive_expired_branches(repo_root: Path, *, apply: bool, github: GitHubRead
         "classes": dict(Counter(item.classification for item in decisions)),
         "archived": archived,
         "would_archive": would_archive,
+        "deleted": deleted,
     }
 
 
@@ -2032,7 +2044,9 @@ def _empty_repo_result(repo_root: Path) -> dict[str, Any]:
     }
 
 
-def _repo_result_unlocked(repo_root: Path, *, apply: bool, github: GitHubReads | None = None) -> dict[str, Any]:
+def _repo_result_unlocked(
+    repo_root: Path, *, apply: bool, github: GitHubReads | None = None, proven_deletes: bool = False
+) -> dict[str, Any]:
     result = _empty_repo_result(repo_root)
     github = github or GitHubReads()
     if not (repo_root / ".git").exists():
@@ -2099,7 +2113,9 @@ def _repo_result_unlocked(repo_root: Path, *, apply: bool, github: GitHubReads |
                 cleanup_untracked_local_branches(repo_root, apply=apply, fetch_ok=fetch_ok, github=github)
             )
             # After the proven deletions, so an archive never bundles a branch they already removed.
-            result["archive"] = archive_expired_branches(repo_root, apply=apply, github=github)
+            result["archive"] = archive_expired_branches(
+                repo_root, apply=apply, github=github, proven_deletes=proven_deletes
+            )
             if not result["archive"]["ok"]:
                 result["errors"].append(f"branch archive failed: {result['archive']['error']}")
         result["github_degraded"] = github.refusal
@@ -2175,12 +2191,14 @@ def _repo_result_unlocked(repo_root: Path, *, apply: bool, github: GitHubReads |
     return result
 
 
-def _repo_result(repo_root: Path, *, apply: bool, github: GitHubReads | None = None) -> dict[str, Any]:
+def _repo_result(
+    repo_root: Path, *, apply: bool, github: GitHubReads | None = None, proven_deletes: bool = False
+) -> dict[str, Any]:
     if not (repo_root / ".git").exists():
         return _repo_result_unlocked(repo_root, apply=apply, github=github)
     try:
         with _GitHygieneLock(repo_root):
-            return _repo_result_unlocked(repo_root, apply=apply, github=github)
+            return _repo_result_unlocked(repo_root, apply=apply, github=github, proven_deletes=proven_deletes)
     except github_client.GitHubRateLimited:
         raise
     except RuntimeError as exc:
@@ -2195,6 +2213,7 @@ def build_receipt(
     apply: bool,
     observed_at: str | None = None,
     git_maintenance: bool = False,
+    proven_branch_deletes: bool = False,
 ) -> dict[str, Any]:
     timestamp = observed_at or utc_now()
     retained: dict[str, Any] | None = None
@@ -2210,7 +2229,8 @@ def build_receipt(
         except Exception as exc:
             retained = {"complete": False, "error": f"retained worktree scan failed ({type(exc).__name__})",
                         "unreadable": [], "trees": []}
-        repositories = [_repo_result(path.resolve(), apply=apply, github=github) for path in repo_roots]
+        opted_in = {"proven_deletes": True} if proven_branch_deletes else {}
+        repositories = [_repo_result(path.resolve(), apply=apply, github=github, **opted_in) for path in repo_roots]
         # Keep the existing private receipt shape. The retained rows span the fleet.
         if repositories:
             repositories[0]["retained"] = retained
@@ -2382,6 +2402,15 @@ Related:
     )
     parser.add_argument("--apply", action="store_true", help="Apply safe cleanup candidates. Default: dry-run.")
     parser.add_argument(
+        "--proven-branch-deletes",
+        action="store_true",
+        help=(
+            "With --apply, also delete the branches branch_sweep proves by ancestry alone (the tip is a merged "
+            "pull request's head, or already on origin/main). Default: those verdicts are listed only. "
+            "Example: --fleet-repos --apply --proven-branch-deletes"
+        ),
+    )
+    parser.add_argument(
         "--receipt-dir",
         type=Path,
         default=default_state_dir() / "receipts" / "v2",
@@ -2545,7 +2574,10 @@ def main(argv: list[str] | None = None) -> int:
         state_roots = [state_root()]
     except (MachineryConfigError, FleetRepoError, OSError) as exc:
         parser.error(str(exc))
-    receipt = build_receipt(repo_roots, apply=bool(args.apply), **({"git_maintenance": True} if args.git_maintenance else {}))
+    options = {"git_maintenance": True} if args.git_maintenance else {}
+    if args.proven_branch_deletes and not args.git_maintenance:
+        options["proven_branch_deletes"] = True
+    receipt = build_receipt(repo_roots, apply=bool(args.apply), **options)
     if fleet_missing is not None:
         receipt["fleet_repos_without_checkout"] = fleet_missing
     if args.git_maintenance:

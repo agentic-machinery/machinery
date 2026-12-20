@@ -197,6 +197,26 @@ def test_main_session_error_is_recorded_and_returns_failure(tmp_path: Path, monk
     assert summary["summary"]["errors"] == 2
 
 
+def test_main_applies_proven_branch_deletes_only_when_asked(tmp_path: Path, monkeypatch) -> None:
+    """Defect class: the scheduled job starts deleting branch_sweep's proven branches without the unit opting in."""
+    seen: list[dict] = []
+    monkeypatch.setattr(
+        cleanup,
+        "build_receipt",
+        lambda _roots, **kwargs: seen.append(kwargs)
+        or {"observed_at": "2026-12-20T00:00:00Z", "summary": {"errors": 0}, "repositories": []},
+    )
+    monkeypatch.setattr(cleanup.home_session_retention_check, "build_report", lambda: {})
+    monkeypatch.setattr(cleanup.home_session_retention_check, "warning_lines", lambda _report: [])
+    monkeypatch.setattr(cleanup, "sweep_sessions", lambda **_kwargs: {"summary": {"errors": 0}})
+    base = ["--repo-root", str(tmp_path), "--receipt-dir", str(tmp_path / "receipts")]
+
+    assert cleanup.main([*base, "--apply"]) == 0
+    assert cleanup.main([*base, "--apply", "--proven-branch-deletes"]) == 0
+
+    assert seen == [{"apply": True}, {"apply": True, "proven_branch_deletes": True}]
+
+
 def test_main_nested_lease_json_writes_receipt_and_keeps_scratch(tmp_path: Path, monkeypatch, capsys) -> None:
     root = tmp_path / f"claude-{os.getuid()}"
     session = root / "12345678-1234-1234-1234-123456789abc"

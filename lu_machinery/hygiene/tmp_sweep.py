@@ -101,7 +101,9 @@ from lu_machinery.orchestration.task_record_store import (
 from lu_machinery.orchestration.tmp_leak_sweep import (
     _process_state,
     _process_vanished,
+    bound_socket_paths,
     listening_socket_paths,
+    socket_node_bound,
     socket_node_listening,
 )
 from lu_machinery.orchestration.worktree_claims import _SUPERSEDED_RECORD_RE
@@ -126,6 +128,8 @@ SYSTEM_TEMP_AREAS = (Path("/tmp"), Path("/private/tmp"), Path("/var/tmp"))
 # The sweep's own per-run holding directories. The leading dot already keeps
 # them out of candidacy; recovery, not the main scan, reports their entries.
 QUARANTINE_PREFIX = ".lu-tmp-sweep-quarantine-"
+# Purge refusals that stay true for good: the retained tree is no longer the recorded one (#3080).
+CHANGED_IN_QUARANTINE = frozenset({"purge_recent_write", "purge_manifest_changed"})
 _RENAME_NOREPLACE = 1
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
@@ -979,14 +983,21 @@ def tree_facts(
     fixture that dates a file into the future would keep its run young forever.
     ``task_scratch`` marks a directory whose canonical path, device and inode
     match a task record's dispatcher-created ``task_scratch``: pytest/fixture
-    Git metadata and hard links inside it keep nothing, while foreign owners,
-    mounts and special files (sockets/FIFOs) still preserve.
+    Git metadata and hard links inside it keep nothing, and neither does what
+    a finished test leaves behind (#3080): a FIFO, or a socket file that no
+    live socket is bound to. A socket some live socket is bound to, listening
+    or not (``bound_socket_paths``), keeps the tree as ``live_socket``, and an
+    unreadable socket table keeps it as ``special_file``. A process that has
+    a FIFO open holds a path in the tree and is found by the caller's process
+    scan. Foreign owners, mounts and device nodes still preserve.
     """
     allocated = 0
     newest = 0.0
     changed = 0.0
     reason = None
     listeners: frozenset[str] | None = None
+    bound: frozenset[str] | None = None
+    bound_read = False
     allow_scratch_artifacts = run_contents or task_scratch
     try:
         mounts = mount_points()
@@ -1015,11 +1026,21 @@ def tree_facts(
                 # special file keeps the tree, but a socket bound by a live
                 # listener (read from /proc/net/unix) says so; an unreadable
                 # listener table keeps the plain reason, never a clear answer.
-                if stat.S_ISSOCK(info.st_mode):
-                    listeners = listening_socket_paths() if listeners is None else listeners
-                    if listeners and socket_node_listening(node, listeners):
+                if task_scratch and stat.S_ISFIFO(info.st_mode):
+                    pass  # a pipe a finished test left; an open end is a path the process scan finds
+                elif task_scratch and stat.S_ISSOCK(info.st_mode):
+                    if not bound_read:
+                        bound, bound_read = bound_socket_paths(), True
+                    if bound is None:
+                        reason = reason or "special_file"
+                    elif socket_node_bound(node, bound):
                         reason = reason or "live_socket"
-                reason = reason or "special_file"
+                else:
+                    if stat.S_ISSOCK(info.st_mode):
+                        listeners = listening_socket_paths() if listeners is None else listeners
+                        if listeners and socket_node_listening(node, listeners):
+                            reason = reason or "live_socket"
+                    reason = reason or "special_file"
             if info.st_uid != os.geteuid():
                 reason = reason or "foreign_tree_owner"
             if not allow_scratch_artifacts and node.name == ".git":
@@ -1418,6 +1439,7 @@ def verify_restored(entry: Entry, path: Path) -> dict[str, Any]:
             path,
             digest_limit=entry.intent["digest_limit_bytes"],
             allow_unreadable_owner_files=_is_recorded_task_scratch_entry(entry),
+            allow_special_files=_is_recorded_task_scratch_entry(entry),
         )
     except OSError as error:
         return {"verified": False, "verification": "unreadable", "verify_error": _errno_name(error)}
@@ -1616,7 +1638,10 @@ def quarantine_entry(
         and row.get("kind") == "directory"
     )
     try:
-        facts = build_manifest(path, digest_limit=digest_limit, allow_unreadable_owner_files=recorded_scratch)
+        facts = build_manifest(
+            path, digest_limit=digest_limit, allow_unreadable_owner_files=recorded_scratch,
+            allow_special_files=recorded_scratch,
+        )
     except OSError:
         return row | {"decision": "preserve", "reason": "manifest_unknown"}
     entry_id = new_id()
@@ -1719,6 +1744,7 @@ def purge_problem(entry: Entry, task_root: Path) -> str | None:
             digest_limit=entry.intent["digest_limit_bytes"],
             ctime=True,
             allow_unreadable_owner_files=recorded_scratch,
+            allow_special_files=recorded_scratch,
         )
     except OSError:
         return "purge_manifest_changed"
@@ -1746,6 +1772,7 @@ def purge_retry_problem(entry: Entry, confirmed: float) -> str | None:
             digest_limit=entry.intent["digest_limit_bytes"],
             ctime=True,
             allow_unreadable_owner_files=_is_recorded_task_scratch_entry(entry),
+            allow_special_files=_is_recorded_task_scratch_entry(entry),
         )
     except OSError:
         return "purge_kept_ambiguous"
@@ -1773,6 +1800,12 @@ def purge_quarantine(
     a ``purge_kept_ambiguous`` record and is never purged automatically; it
     stays in quarantine and counts as an error every run until a person
     restores or removes it. Entries inside the window get no row.
+
+    An entry that changed after it was confirmed (``CHANGED_IN_QUARANTINE``)
+    can never pass the write check again, so it is not left to wait: it is
+    renamed back to its original path (``returned``), as a restore would, and
+    meets every check again as an ordinary candidate. A name taken at that
+    path keeps it in quarantine and counts as an error. Nothing is deleted.
     """
     rows: list[dict[str, Any]] = []
     errors = 0
@@ -1797,6 +1830,18 @@ def purge_quarantine(
                 ledger.append(_event(entry.ledger_id, run_id, "purge_kept_ambiguous"))
             rows.append(_entry_row(entry, "preserve", reason))
             errors += 1
+            continue
+        if reason in CHANGED_IN_QUARANTINE and entry.state == "quarantined":
+            # Not the tree the ledger recorded, and no later run can find it unchanged again.
+            if not apply:
+                rows.append(_entry_row(entry, "would_return", reason))
+                continue
+            outcome = _restore_entry(ledger, entry, run_id)
+            if outcome["restored"]:
+                rows.append(_entry_row(entry, "returned", reason))
+            else:
+                rows.append(_entry_row(entry, "preserve", reason, return_blocked=outcome["reason"]))
+                errors += 1
             continue
         if reason:
             rows.append(_entry_row(entry, "preserve", reason))
@@ -2114,25 +2159,40 @@ def restore(ledger: Ledger, entry_id: str) -> dict[str, Any]:
     with ledger.exclusive(wait=False):
         entries, _ = ledger.entries()
         entry = entries[entry_id]
-        result: dict[str, Any] = {"ledger_id": entry_id, "original_path": str(entry.original), "restored": False}
         if entry.state not in {"pending", "quarantined", "return_blocked", "purging", "purge_kept_ambiguous"}:
-            return result | {"reason": f"state_{entry.state}"}
-        if not _identity_at(entry.location, entry.intent["identity"]):
-            return result | {"reason": "quarantine_location_missing"}
-        if os.path.lexists(entry.original):
-            return result | {"reason": "original_path_exists"}
-        run_id = new_run_id(time.time())
-        ledger.append(_event(entry_id, run_id, "restore"))
-        try:
-            _rename_path(entry.location, entry.original)
-        except OSError as error:
-            ledger.append(_event(entry_id, run_id, "restore_failed", error=_errno_name(error)))
-            reason = "original_path_exists" if error.errno == errno.EEXIST else "rename_refused"
-            return result | {"reason": reason, "error": _errno_name(error)}
-        verification = verify_restored(entry, entry.original)
-        ledger.append(_event(entry_id, run_id, "restored", **verification))
-        _drop_empty_quarantine(entry.location)
-        return result | {"restored": True} | verification
+            return {
+                "ledger_id": entry_id, "original_path": str(entry.original), "restored": False,
+                "reason": f"state_{entry.state}",
+            }
+        return _restore_entry(ledger, entry, new_run_id(time.time()))
+
+
+def _restore_entry(ledger: Ledger, entry: Entry, run_id: str) -> dict[str, Any]:
+    """Rename a retained entry back to its original path and record it; the caller holds the ledger lock.
+
+    Nothing is replaced: a name taken at the original path refuses the restore.
+    """
+    entry_id = entry.ledger_id
+    result: dict[str, Any] = {"ledger_id": entry_id, "original_path": str(entry.original), "restored": False}
+    try:
+        present = _identity_at(entry.location, entry.intent["identity"])
+    except OSError:
+        present = False
+    if not present:
+        return result | {"reason": "quarantine_location_missing"}
+    if os.path.lexists(entry.original):
+        return result | {"reason": "original_path_exists"}
+    ledger.append(_event(entry_id, run_id, "restore"))
+    try:
+        _rename_path(entry.location, entry.original)
+    except OSError as error:
+        ledger.append(_event(entry_id, run_id, "restore_failed", error=_errno_name(error)))
+        reason = "original_path_exists" if error.errno == errno.EEXIST else "rename_refused"
+        return result | {"reason": reason, "error": _errno_name(error)}
+    verification = verify_restored(entry, entry.original)
+    ledger.append(_event(entry_id, run_id, "restored", **verification))
+    _drop_empty_quarantine(entry.location)
+    return result | {"restored": True} | verification
 
 
 def _since(value: str, *, end: bool = False) -> float:

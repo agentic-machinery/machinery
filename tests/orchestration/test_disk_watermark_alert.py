@@ -37,37 +37,148 @@ class _Recorder:
         self.calls.append((message, key))
 
 
+_GROWTH = "Largest growth over 7 days, by disk census category: worker_scratch +6.0 GiB."
+
+
+@pytest.fixture(autouse=True)
+def _no_host_census(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Runs through the scheduler must not read this host's census settings or call its Monitor."""
+    monkeypatch.setattr(watermark, "_default_growth", lambda: _GROWTH)
+
+
 def _run(tmp_path: Path, used: float, publish: _Recorder, stamp: str) -> str:
     return watermark.check_and_alert(
-        tmp_path / "state", tmp_path, limits=_LIMITS, probe=_disk(used), publish=publish, now=stamp
+        tmp_path / "state", tmp_path, limits=_LIMITS, probe=_disk(used), publish=publish, now=stamp,
+        growth=lambda: _GROWTH,
     )
 
 
-def test_alerts_once_per_crossing_and_rearms_after_falling_below(tmp_path: Path) -> None:
+def test_alerts_once_per_level_names_growth_and_rearms_each_level(tmp_path: Path) -> None:
+    """Defect class (#3080): a disk that fills is first reported at the 85% watermark, with no directory named."""
     publish = _Recorder()
 
-    assert "below the reap watermark" in _run(tmp_path, 84.0, publish, "2026-10-16T01:00:00Z")
+    assert "below the 80% alert level" in _run(tmp_path, 79.9, publish, "2026-10-16T01:00:00Z")
     assert publish.calls == []  # below: nothing to say
 
-    assert "reported to the cto channel" in _run(tmp_path, 85.0, publish, "2026-10-16T02:00:00Z")
-    assert len(publish.calls) == 1
-    message, key = publish.calls[0]
-    assert message.startswith("[sre-timers] disk 85.0% used, 60.0 GiB free on the .worktrees filesystem")
-    assert "reap watermark of 85%" in message and "refused at 90%" in message
-    assert key.startswith("lu-disk-watermark:")
-
-    for hour, used in ((3, 86.0), (4, 91.0), (5, 85.0)):  # stays above, even past the refuse level
-        assert "already reported" in _run(tmp_path, used, publish, f"2026-10-16T0{hour}:00:00Z")
+    assert "crossed the 80% level; reported to the cto channel" in _run(tmp_path, 80.0, publish, "2026-10-16T02:00:00Z")
+    early, early_key = publish.calls[0]
+    assert early.startswith("[sre-timers] disk 80.0% used, 80.0 GiB free on the .worktrees filesystem")
+    assert "at or above the 80% alert level" in early and "the next alert is at 85%" in early
+    assert _GROWTH in early and "refused at 90%" in early
+    assert "already reported" in _run(tmp_path, 84.9, publish, "2026-10-16T02:30:00Z")
     assert len(publish.calls) == 1
 
-    assert "re-armed" in _run(tmp_path, 84.9, publish, "2026-10-16T06:00:00Z")
-    assert not (tmp_path / "state" / watermark.STATE_NAME).exists()
-    assert len(publish.calls) == 1
-
-    _run(tmp_path, 88.0, publish, "2026-10-16T07:00:00Z")
+    assert "crossed the 85% level; reported to the cto channel" in _run(tmp_path, 85.0, publish, "2026-10-16T03:00:00Z")
     assert len(publish.calls) == 2
-    assert publish.calls[1][1].startswith("lu-disk-watermark:")
-    assert publish.calls[1][1] != key
+    message, key = publish.calls[1]
+    assert message.startswith("[sre-timers] disk 85.0% used, 60.0 GiB free on the .worktrees filesystem")
+    assert "reap watermark of 85%" in message and "refused at 90%" in message and _GROWTH in message
+    assert key.startswith("lu-disk-watermark:") and key != early_key
+
+    for hour, used in ((4, 86.0), (5, 91.0), (6, 85.0)):  # stays above, even past the refuse level
+        assert "already reported" in _run(tmp_path, used, publish, f"2026-10-16T0{hour}:00:00Z")
+    assert len(publish.calls) == 2
+
+    # Under the watermark but still above 80%: the watermark re-arms without a report.
+    assert "below the 85% level; that level is re-armed" in _run(tmp_path, 84.0, publish, "2026-10-16T07:00:00Z")
+    assert json.loads((tmp_path / "state" / watermark.STATE_NAME).read_text())["level"] == "80"
+    assert len(publish.calls) == 2
+    _run(tmp_path, 88.0, publish, "2026-10-16T08:00:00Z")
+    assert len(publish.calls) == 3 and "reap watermark of 85%" in publish.calls[2][0]
+
+    assert "re-armed" in _run(tmp_path, 79.0, publish, "2026-10-16T09:00:00Z")
+    assert not (tmp_path / "state" / watermark.STATE_NAME).exists()
+    assert len(publish.calls) == 3
+
+    # A jump from below 80% straight past the watermark is one report, at the higher level.
+    _run(tmp_path, 88.0, publish, "2026-10-16T10:00:00Z")
+    assert len(publish.calls) == 4 and "reap watermark of 85%" in publish.calls[3][0]
+    assert publish.calls[3][1] != key
+
+
+def test_a_record_from_before_the_levels_counts_as_the_watermark(tmp_path: Path) -> None:
+    state = tmp_path / "state" / watermark.STATE_NAME
+    state.parent.mkdir()
+    state.write_text(json.dumps({"state": "above", "since_utc": "2026-10-15T00:00:00Z"}))
+    publish = _Recorder()
+
+    assert "already reported" in _run(tmp_path, 86.0, publish, "2026-10-16T01:00:00Z")
+    assert publish.calls == []
+
+
+def test_a_watermark_at_or_below_80_keeps_one_level(tmp_path: Path) -> None:
+    limits = adm.Thresholds(
+        max_live_write_workers=2, min_mem_available_gib=3.5, max_load_per_cpu=1.5, disk_reap_used_percent=70.0,
+    )
+    assert watermark.alert_levels(limits) == (70.0,)
+    assert watermark.alert_levels(_LIMITS) == (80.0, 85.0)
+    publish = _Recorder()
+    watermark.check_and_alert(
+        tmp_path / "state", tmp_path, limits=limits, probe=_disk(82.0), publish=publish, now="x", growth=lambda: "",
+    )
+    assert len(publish.calls) == 1 and "reap watermark of 70%" in publish.calls[0][0]
+
+
+def _census_settings(tmp_path: Path) -> Path:
+    settings = tmp_path / "disk-census.json"
+    settings.write_text(json.dumps({
+        "schema": "disk-census.settings.v1", "server": "host-one", "prom_out": str(tmp_path / "census.prom"),
+        "filesystems": [{"name": "root", "path": str(tmp_path), "categories": [
+            {"name": "work_records", "paths": [str(tmp_path / "records")]},
+        ]}],
+    }))
+    return settings
+
+
+def _census(server: str, categories: list[dict]) -> dict:
+    return {"servers": [{"server": server, "filesystems": [{"filesystem": "root", "categories": categories}]}]}
+
+
+def test_growth_names_the_largest_growing_categories_of_this_server_only(tmp_path: Path) -> None:
+    settings = _census_settings(tmp_path)
+    document = _census("host-one", [
+        {"category": "work_records", "change_7d_bytes": 3 * _GIB},
+        {"category": "worker_scratch", "change_7d_bytes": 6 * _GIB},
+        {"category": "releases", "change_7d_bytes": -2 * _GIB},
+        {"category": "agent_histories", "change_7d_bytes": _GIB // 2},
+        {"category": "source_data", "change_7d_bytes": 1},
+        {"category": "user_tools", "change_7d_bytes": None},
+        {"category": "/home/private", "change_7d_bytes": 9 * _GIB},
+    ])
+    document["servers"].insert(0, _census("host-two", [{"category": "ci_runners", "change_7d_bytes": 50 * _GIB}])["servers"][0])
+
+    assert watermark.census_growth(tmp_path, settings_path=settings, fetch=lambda: document) == (
+        "Largest growth over 7 days, by disk census category: "
+        "worker_scratch +6.0 GiB, work_records +3.0 GiB, agent_histories +0.5 GiB."
+    )
+    shrinking = _census("host-one", [{"category": "releases", "change_7d_bytes": -1}])
+    assert watermark.census_growth(tmp_path, settings_path=settings, fetch=lambda: shrinking) == (
+        "No disk census category grew over the last 7 days."
+    )
+
+
+def test_growth_says_why_it_is_unknown_and_the_alert_is_still_sent(tmp_path: Path) -> None:
+    """Defect class: a census or Monitor outage silences or fails the disk alert."""
+    settings = _census_settings(tmp_path)
+
+    def down() -> object:
+        raise ConnectionRefusedError("monitor down")
+
+    unknown = watermark.census_growth(tmp_path, settings_path=settings, fetch=down)
+    assert unknown == "Growth by directory is unknown: the disk census could not be read (ConnectionRefusedError)."
+    assert "unknown" in watermark.census_growth(tmp_path, settings_path=tmp_path / "absent.json", fetch=down)
+    other = _census("host-two", [{"category": "ci_runners", "change_7d_bytes": 5}])
+    assert watermark.census_growth(tmp_path, settings_path=settings, fetch=lambda: other) == (
+        "Growth by directory is unknown: Monitor has no seven-day census comparison for this server."
+    )
+    assert "unknown" in watermark.census_growth(tmp_path, settings_path=settings, fetch=lambda: ["not a document"])
+
+    publish = _Recorder()
+    watermark.check_and_alert(
+        tmp_path / "state", tmp_path, limits=_LIMITS, probe=_disk(81.0), publish=publish, now="2026-10-16T01:00:00Z",
+        growth=lambda: unknown,
+    )
+    assert len(publish.calls) == 1 and unknown in publish.calls[0][0]
 
 
 def test_a_failed_publish_keeps_the_disk_unreported_so_the_next_run_retries(tmp_path: Path) -> None:
@@ -219,7 +330,7 @@ def test_oserror_after_publish_preserves_hygiene_receipt_and_retries_same_delive
     monkeypatch.setattr(adm, "probe_disk", lambda: _disk(92.0))
     assert cleanup.main(args) == 0
     assert len(calls) == 2 and calls[0] == calls[1]
-    assert json.loads(state.read_text()) == {"state": "above", "since_utc": "first-at"}
+    assert json.loads(state.read_text()) == {"state": "above", "level": "85", "since_utc": "first-at"}
     assert state.stat().st_mode & 0o777 == 0o600
     assert not pending.exists()
     with AuthorityService(root=root) as service:

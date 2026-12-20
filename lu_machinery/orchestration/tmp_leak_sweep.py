@@ -385,7 +385,7 @@ _NET_UNIX_ROW = re.compile(
 )
 
 
-def listening_socket_paths(net_unix: Path | None = None) -> frozenset[str] | None:
+def listening_socket_paths(net_unix: Path | None = None, *, any_state: bool = False) -> frozenset[str] | None:
     """Return the bound paths of every listening Unix socket, or ``None`` when unknown.
 
     A listener is invisible to the ``/proc/<pid>/fd`` path scan, which shows only
@@ -402,6 +402,10 @@ def listening_socket_paths(net_unix: Path | None = None) -> frozenset[str] | Non
     live host always has Unix sockets, and a header alone cannot be told from a
     table cut after it), a header that is not the expected one, or any row that
     does not parse is unknown: never an empty or partial set.
+
+    ``any_state`` returns the path of every socket the table lists, listening or
+    not: a datagram socket and an accepted connection carry their bound path
+    too (:func:`bound_socket_paths`).
     """
     source = _NET_UNIX if net_unix is None else net_unix
     try:
@@ -421,12 +425,22 @@ def listening_socket_paths(net_unix: Path | None = None) -> frozenset[str] | Non
         if row is None:
             return None
         bound = row.group(8)
-        if not int(row.group(4), 16) & _SO_ACCEPTCON or not bound:
+        if not bound or not (any_state or int(row.group(4), 16) & _SO_ACCEPTCON):
             continue
         paths.add(bound)
         if bound.startswith("/"):
             paths.add(os.path.realpath(bound))
     return frozenset(paths)
+
+
+def bound_socket_paths(net_unix: Path | None = None) -> frozenset[str] | None:
+    """Return the bound path of every live Unix socket, listening or not, or ``None`` when unknown.
+
+    A socket file that no row names belongs to no live socket in this network
+    namespace: its owner closed it or exited. The table cannot see a socket
+    bound in another network namespace.
+    """
+    return listening_socket_paths(net_unix, any_state=True)
 
 
 def socket_node_listening(node: Path, listeners: frozenset[str]) -> bool:
@@ -441,6 +455,35 @@ def socket_node_listening(node: Path, listeners: frozenset[str]) -> bool:
     if str(node) in listeners or os.path.realpath(node) in listeners:
         return True
     return any(not bound.startswith("/") and bound.rpartition("/")[2] == node.name for bound in listeners)
+
+
+def socket_node_bound(node: Path, bound: frozenset[str]) -> bool:
+    """Return True unless every bound path is shown to be some other socket file.
+
+    ``bound`` comes from :func:`bound_socket_paths`. The table keeps the text
+    given to ``bind``, which stops naming the file once a directory above it
+    is renamed (the sweep's own quarantine does that) and can reach it through
+    a symlink. Beyond :func:`socket_node_listening`, a row with the node's
+    final name therefore holds the node unless its path still leads to a
+    different socket file: a row whose file is gone, out of sight or no longer
+    a socket may be this node under another name.
+    """
+    if socket_node_listening(node, bound):
+        return True
+    try:
+        mine = node.lstat()
+    except OSError:
+        return True
+    for path in bound:
+        if not path.startswith("/") or path.rpartition("/")[2] != node.name:
+            continue
+        try:
+            other = os.stat(path)
+        except OSError:
+            return True
+        if not stat.S_ISSOCK(other.st_mode) or (other.st_dev, other.st_ino) == (mine.st_dev, mine.st_ino):
+            return True
+    return False
 
 
 def tree_socket_nodes(path: Path) -> Iterator[Path]:

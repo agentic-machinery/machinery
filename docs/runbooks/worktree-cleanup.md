@@ -592,10 +592,28 @@ After those deletions the job runs `branch_sweep` in archive-only mode on each
 repository, from the same pull-request read: an agent branch with no pull request
 (by name or by tip), worktree or live task, at least seven days old, is bundled and
 receipted, then only its local ref is removed. `branch_sweep`'s own `delete-*`
-verdicts are listed in the receipt, never applied by the timer. Each repository's
+verdicts are listed in the receipt and not applied, unless the job runs with
+`--proven-branch-deletes` (#3080). That switch applies the two verdicts proven
+by ancestry alone, `delete-merged` (the tip is a merged pull request's head)
+and `delete-ancestor` (the tip is already on `origin/main`), through
+`branch_sweep`'s own receipted deletion; `delete-evidence` stays listed. It
+covers what the rules above miss, for example a landed local branch that
+still tracks `origin/main`. The repository's receipt lists them under
+`archive.deleted`. Each repository's
 receipt carries `classes` (row counts as `origin:` or `local:` plus
 `<action>/<proof or refusal>`) and `archive` (counts by verdict, archived and
 would-archive branches).
+
+### Disk-use alert
+
+After its sweeps the applied job reads the state root's filesystem and posts
+to the `cto` channel when use crosses 80% and again when it reaches the
+admission reap watermark (85% by default; one level when that watermark is
+configured at or below 80%). Each level is reported once and re-arms when use
+falls back below it. The message names the up to three disk census
+categories that grew most over the last seven days on that filesystem, read
+from Monitor's `/api/ops/v1/disk`; when the census cannot be read the alert
+is still sent and says growth is unknown and why.
 
 ### Aggregate-only public reporting
 

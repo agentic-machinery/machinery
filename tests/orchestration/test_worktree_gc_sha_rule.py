@@ -252,6 +252,46 @@ def test_expired_no_pr_branch_is_archived_and_a_pr_head_is_not(repo: Path, monke
     assert len(bundles) == 1
 
 
+def test_branch_already_on_main_goes_only_with_proven_deletes_and_weaker_proof_stays(repo: Path, monkeypatch) -> None:
+    """Defect class: a landed local branch that still tracks origin/main is listed on every run and never removed.
+
+    The job's own rules cover a branch whose upstream is gone or that was never tracked. One that
+    tracks ``origin/main`` matched neither, so only ``branch_sweep`` proved it and nothing applied
+    the proof (#3080). The switch applies the two ancestry proofs and nothing weaker.
+    """
+    landed = _commit(repo, "codex/landed")
+    _git(repo, "merge", "--ff-only", "codex/landed")
+    same_patch = _commit(repo, "codex/same-patch")
+    _git(repo, "cherry-pick", same_patch)
+    _git(repo, "push", "origin", "main")
+    _git(repo, "branch", "--set-upstream-to=origin/main", "codex/landed")
+    unmerged = _commit(repo, "claude/unmerged")
+    assert _git(repo, "rev-parse", "main") != same_patch
+    _github(monkeypatch, [])
+
+    listed = cleanup.archive_expired_branches(repo, apply=True, github=cleanup.GitHubReads())
+
+    assert listed["ok"] is True and listed["deleted"] == []
+    assert (listed["classes"]["delete-ancestor"], listed["classes"]["delete-evidence"]) == (1, 1)
+    assert _git(repo, "rev-parse", "codex/landed") == landed
+
+    dry = cleanup.archive_expired_branches(repo, apply=False, github=cleanup.GitHubReads(), proven_deletes=True)
+
+    assert dry["deleted"] == [] and _git(repo, "rev-parse", "codex/landed") == landed
+
+    applied = cleanup.archive_expired_branches(repo, apply=True, github=cleanup.GitHubReads(), proven_deletes=True)
+
+    assert applied["ok"] is True
+    assert [(item["branch"], item["classification"], item["local_sha"], item["local_deleted"], item["remote_deleted"])
+            for item in applied["deleted"]] == [("codex/landed", "delete-ancestor", landed, True, False)]
+    assert subprocess.run(["git", "rev-parse", "--verify", "-q", "refs/heads/codex/landed"], cwd=repo,
+                          check=False, capture_output=True, timeout=30).returncode == 1
+    assert _git(repo, "rev-parse", "codex/same-patch") == same_patch
+    assert _git(repo, "rev-parse", "claude/unmerged") == unmerged
+    assert applied["classes"]["delete-evidence"] == 1
+    assert _git(repo, "merge-base", "--is-ancestor", landed, "origin/main") == ""
+
+
 def test_fork_closed_pr_at_branch_tip_never_proves_deletion(repo: Path, monkeypatch) -> None:
     """Defect class: a cross-repository (fork) pull request accepted as deletion proof.
 

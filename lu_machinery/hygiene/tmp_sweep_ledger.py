@@ -335,6 +335,7 @@ def build_manifest(
     digest_limit: int = DEFAULT_DIGEST_LIMIT,
     ctime: bool = False,
     allow_unreadable_owner_files: bool = False,
+    allow_special_files: bool = False,
 ) -> dict[str, Any]:
     """Describe every node below ``path`` (``.`` is the entry itself), sorted by relative path.
 
@@ -343,7 +344,9 @@ def build_manifest(
     ``digest_skipped_size``; when ``allow_unreadable_owner_files`` is True,
     owner-owned non-readable regular files below a directory carry
     ``digest_skipped_unreadable``; both are counted in ``digest_skipped_files``);
-    symlinks add their target. With ``ctime`` each node also carries
+    symlinks add their target. With ``allow_special_files`` a FIFO or a socket
+    file is a node of type ``fifo`` or ``socket``: it has no content to record.
+    With ``ctime`` each node also carries
     ``ctime_ns``, for comparisons that are never recorded. Symlinks are never
     followed and devices never crossed; raises ``OSError`` when a directory,
     top-level file, foreign-owned file, owner-readable node or disallowed
@@ -408,6 +411,10 @@ def build_manifest(
                 skipped += 1
         elif stat.S_ISLNK(info.st_mode):
             item |= {"type": "symlink", "target": os.readlink(node)}
+        elif allow_special_files and relative != "." and stat.S_ISFIFO(info.st_mode):
+            item["type"] = "fifo"
+        elif allow_special_files and relative != "." and stat.S_ISSOCK(info.st_mode):
+            item["type"] = "socket"
         else:
             raise OSError(f"{relative} is not a file, directory or symlink")
         nodes.append(item)

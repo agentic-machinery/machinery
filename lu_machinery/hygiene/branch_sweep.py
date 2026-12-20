@@ -59,6 +59,9 @@ def _mod(*parts: str) -> str:
 
 AGENTS = frozenset({"codex", "claude", "grok", "agy", "kimi", "cursor", "deepseek", "gemini", "glm"})
 PROTECTED = frozenset({"main", "master", "gh-pages", "production"})
+# Verdicts proven by ancestry alone: the tip is a merged pull request's head, or already on
+# origin/main. Deleting such a ref loses no commit, so the scheduled job may apply them.
+ANCESTRY_PROOF_CLASSES = frozenset({"delete-merged", "delete-ancestor"})
 SHA_RE = re.compile(r"[0-9a-f]{40,64}\Z")
 _ISSUE_NUMBER_RE = re.compile(r"(?<!\d)([0-9]{3,})(?!\d)")
 _COMMIT_ISSUE_RE = re.compile(r"(?<![A-Za-z0-9])#([0-9]{3,})(?!\d)")
@@ -948,19 +951,26 @@ def _pr_checkout_name(name: str) -> bool:
 def _upstream_unpushed(repo: Path, name: str) -> str | None:
     """Refusal when ``name`` has commits its configured upstream does not.
 
-    ``None`` means there is no upstream, or the upstream already contains the tip.
-    Any other upstream failure stays report-only.
+    ``None`` means there is no upstream, the upstream's branch was deleted, or the
+    upstream already contains the tip. Any other upstream failure stays report-only.
+
+    The upstream is read with ``for-each-ref``, which names a configured upstream
+    whose remote-tracking ref is gone as ``[gone]``. ``rev-parse name@{upstream}``
+    fails on such a branch with "ambiguous argument" (#3080). A deleted upstream
+    has no tip to be ahead of: the branch is as local as one never pushed.
     """
-    shown = _git(repo, "rev-parse", "--abbrev-ref", f"{name}@{{upstream}}")
+    shown = _git(
+        repo, "for-each-ref", "--format=%(upstream) %(upstream:short) %(upstream:track)", f"refs/heads/{name}"
+    )
     if shown.returncode != 0:
-        detail = (shown.stderr or shown.stdout or "").strip()
-        if "no upstream configured" in detail:
-            return None
-        return f"upstream check failed: {detail or shown.returncode}"
-    upstream = shown.stdout.strip()
-    if not upstream or upstream.endswith("@{upstream}"):
+        return f"upstream check failed: {(shown.stderr or shown.stdout or '').strip() or shown.returncode}"
+    lines = shown.stdout.splitlines()
+    if len(lines) != 1:
+        return "upstream check failed: local branch is not readable"
+    full, short, track = [*lines[0].split(" ", 2), "", ""][:3]
+    if not full or track.strip() == "[gone]":
         return None
-    ahead = _git(repo, "rev-list", "--count", f"{upstream}..{name}")
+    ahead = _git(repo, "rev-list", "--count", f"{full}..refs/heads/{name}")
     if ahead.returncode != 0:
         detail = (ahead.stderr or ahead.stdout or "").strip()
         return f"upstream check failed: {detail or ahead.returncode}"
@@ -968,7 +978,7 @@ def _upstream_unpushed(repo: Path, name: str) -> str | None:
     if not count.isdecimal():
         return "upstream check failed: unreadable ahead count"
     if count != "0":
-        return f"branch has unpushed commits on upstream {upstream}"
+        return f"branch has unpushed commits on upstream {short or full}"
     return None
 
 
@@ -1137,13 +1147,21 @@ def sweep(
     issue_lookup: IssueLookup | None = None,
     archive_after_days: int | None = None,
     archive_only: bool = False,
+    proven_deletes: frozenset[str] = frozenset(),
 ) -> list[Decision]:
     """Classify every branch; with ``apply``, delete proved-safe branches and archive expired ones.
 
     ``archive_only`` keeps every ``delete-*`` verdict as a listed decision and applies only the
     expired-branch archive (bundle, receipt, then local compare-and-delete); remote refs and the
-    tracking refs stay untouched, so no closing fetch runs.
+    tracking refs stay untouched, so no closing fetch runs. ``proven_deletes`` names the
+    ``delete-*`` classes such a run applies all the same (the scheduled job passes
+    :data:`ANCESTRY_PROOF_CLASSES`, #3080); the closing fetch then runs only when one of them
+    deleted a remote ref.
     """
+
+    def applies(classification: str) -> bool:
+        return classification.startswith("delete-") and (not archive_only or classification in proven_deletes)
+
     decisions: list[Decision] = []
     evidence_cache = _EvidenceCache()
     issues = issue_lookup or _query_issue_closure
@@ -1190,7 +1208,7 @@ def sweep(
                 archive_after_days=days,
                 recent_tasks=recent,
             )
-            if apply and not archive_only and verdict.classification.startswith("delete-"):
+            if apply and applies(verdict.classification):
                 # Recheck all volatile guards before each destructive call. In particular,
                 # stale origin tracking refs cannot authorize deletion of a moved head.
                 current_worktrees = _occupied_worktrees(repo)
@@ -1207,7 +1225,7 @@ def sweep(
                     archive_after_days=days,
                     recent_tasks=_recent_released_tasks(repo),
                 )
-                if verdict.classification.startswith("delete-"):
+                if applies(verdict.classification):
                     verdict = _apply(repo, branch, verdict)
             decisions.append(verdict)
         if apply:
@@ -1222,7 +1240,7 @@ def sweep(
                 classification_snapshot=archive_snapshot,
             )
         decisions.extend(_review_bundle_decisions(repo))
-        if apply and not archive_only:
+        if apply and (not archive_only or any(item.remote_deleted for item in decisions)):
             _checked(repo, "fetch", "--prune", "origin")
     except Exception as exc:
         raise SweepError(str(exc), decisions) from exc
