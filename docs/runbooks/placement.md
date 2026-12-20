@@ -14,6 +14,13 @@ dispatch stays on main and an explicit peer request fails with `placement_disabl
 and the path checked. An invalid settings file or an override pointing to a missing
 file fails with `placement_settings_invalid`.
 
+Two optional settings bound how long a call waits for a server that disappeared.
+`settings.ssh_alive_interval_s` (default 15) is the silence in seconds after which ssh asks
+the server for a sign of life. `settings.ssh_alive_count_max` (default 3) is how many of
+these requests may stay unanswered before ssh ends the call, about a minute with the
+defaults. An interrupted read is then retried within its transfer budget. A live server
+answers these requests however long a call takes, so a long call is not cut.
+
 With `settings.enabled` set to `true`, add `--server <peer> --dry-run` to a dispatch command
 to verify that the peer is eligible.
 A successful plan shows the peer in `placement.server`. The dry run creates no task or

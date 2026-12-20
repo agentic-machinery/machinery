@@ -5,7 +5,8 @@
 host key must match the pinned known-hosts file under its alias (``StrictHostKeyChecking=yes`` with
 ``UpdateHostKeys=no``, so nothing is learned or rewritten), the connection leaves from main's private address
 (``BindAddress``), and no forwarding or connection sharing is set up. The peer's ``authorized_keys`` line
-(``hands_serve.authorized_key_line``) refuses forwarding again on its side.
+(``hands_serve.authorized_key_line``) refuses forwarding again on its side. ssh's own keepalive
+(``ServerAliveInterval``, ``ServerAliveCountMax``) ends a call whose server disappeared, long before its timeout.
 
 The target is a private IP address from main's placement configuration. A hostname, or an address outside
 ``private_network_subnet_cidr``, is refused as ``placement_address_not_private`` when ``SshHands`` is built, so no
@@ -118,7 +119,9 @@ class SshHands:
     def __init__(self, server: str, *, address: str, host_key_alias: str, identity_file: str | Path,
                  known_hosts_file: str | Path, bind_address: str, private_network_subnet_cidr: str,
                  port: int = 22, ssh: str | Path = "/usr/bin/ssh", connect_timeout_s: int = 10,
-                 timeout_s: float = 120.0, reply_max_bytes: int = 1024 * 1024) -> None:
+                 timeout_s: float = 120.0, reply_max_bytes: int = 1024 * 1024,
+                 alive_interval_s: int = placement.PlacementSettings.ssh_alive_interval_s,
+                 alive_count_max: int = placement.PlacementSettings.ssh_alive_count_max) -> None:
         network = _network(private_network_subnet_cidr)
         self.address = _private_address(address, network)
         self.bind_address = _private_address(bind_address, network)
@@ -137,6 +140,8 @@ class SshHands:
         self.connect_timeout_s = _positive(connect_timeout_s, "connect_timeout_s", whole=True)
         self.timeout_s = float(_positive(timeout_s, "timeout_s", whole=False))
         self.reply_max_bytes = _positive(reply_max_bytes, "reply_max_bytes", whole=True)
+        self.alive_interval_s = _positive(alive_interval_s, "alive_interval_s", whole=True)
+        self.alive_count_max = _positive(alive_count_max, "alive_count_max", whole=True)
 
     def argv(self, request: str) -> list[str]:
         return [
@@ -147,6 +152,8 @@ class SshHands:
             "-o", f"BindAddress={self.bind_address}",
             "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ControlMaster=no",
             "-o", f"ConnectTimeout={self.connect_timeout_s}", "-o", "LogLevel=VERBOSE",
+            "-o", f"ServerAliveInterval={self.alive_interval_s}",
+            "-o", f"ServerAliveCountMax={self.alive_count_max}",
             "-p", str(self.port), "--", self.address, request,
         ]
 
