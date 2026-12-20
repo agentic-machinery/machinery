@@ -40,7 +40,7 @@ the owner the way your harness file says ([Claude](claude.md), [Codex](codex.md)
    private refresh procedure when the refresh token is usable.
 3. **Disk, load and keeper.** Read load, memory and root disk per server
    (`/api/telemetry/v1/servers`), what fills each disk (`/api/ops/v1/disk`), free space where
-   admission measures it (`df -h <primary checkout>/.worktrees`), test slots
+   admission measures it (`df -h <primary checkout>/.worktrees`, or the checkout itself before its first worktree), test slots
    (`/api/ops/v1/test-slots`) and worktree counts per repository
    (`/api/git/cleanup?repo=<fleet repository key>`). For high load, read its causes at
    `/api/ops/v1/load-samples?limit=5`. Address disk pressure through retention and cleanup

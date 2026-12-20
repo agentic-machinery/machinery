@@ -149,7 +149,7 @@ is retired, 2026-10-16):
 - Never persist live percentages or fixed fleet width in policy.
 - Before fan-out, read `/api/telemetry/v1/servers` for root disk and load,
   `/api/ops/v1/disk` for what fills the disk (`project_checkouts` and
-  `worker_scratch`), `df -h <primary checkout>/.worktrees` for the filesystem
+  `worker_scratch`), `df -h <primary checkout>/.worktrees` (the checkout itself before its first worktree) for the filesystem
   admission measures, and `/api/worktrees`. Disk is a hard gate and
   wins every conflict. Reap only exact, safely terminal worktrees through the
   repository lifecycle.

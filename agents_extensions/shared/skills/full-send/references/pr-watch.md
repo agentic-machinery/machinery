@@ -37,7 +37,7 @@ the stage, `/api/telemetry/v1/tests?repo=<key>&run_id=<id>&run_attempt=<failed a
 failing tests (without the attempt it answers for the newest recorded one),
 `/api/telemetry/v1/triggers?repo=<key>&pr=<N>` for the runs. Where the Monitor is not reachable, use
 `"$PY" -m lu_machinery.telemetry.query`. A 404 or an empty, partial or unknown answer never shows that
-nothing failed: read the job log or JUnit artifact (drive-epic
+nothing failed: read that attempt's job log or JUnit artifact (drive-epic
 §7). `test_counts.failed` or `test_counts.error` above zero is a failing test even when `failing_tests` is
 empty. Classify every failed job before you act:
 

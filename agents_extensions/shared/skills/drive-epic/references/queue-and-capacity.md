@@ -79,7 +79,7 @@ critical path, then utilization. A later item never overrides an earlier one.
 5. **Anti-gaming.** No placeholder agents, artificial splitting, premature PRs or speculative
    work without an integration path. Disk wins every conflict (read
    `/api/telemetry/v1/servers` and `/api/ops/v1/disk` for every server, and
-   `df -h <primary checkout>/.worktrees` for the filesystem admission measures, before fan-out;
+   `df -h <primary checkout>/.worktrees` (the checkout itself before its first worktree) for the filesystem admission measures, before fan-out;
    clear retained worktrees whose content is published first).
 
 At every dispatch or review settle, evaluate eligible ready items against the admission WIP

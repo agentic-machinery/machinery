@@ -59,8 +59,8 @@ loop still read, apply and acknowledge everything it points at.
 ```bash
 curl -sS "http://127.0.0.1:8765/api/comms/v1/metrics"        # efficiency metrics (no content)
 curl -sS "http://127.0.0.1:8765/api/fleet/seats"             # queued deliveries per seat
-curl -sS "http://127.0.0.1:8765/api/fleet/deliveries?state=running"  # claimed, not acknowledged
-curl -sS "http://127.0.0.1:8765/api/comms/v1/dead-letters"   # stuck deliveries
+curl -sS "http://127.0.0.1:8765/api/fleet/deliveries?state=running&since=all"  # claimed, not acknowledged
+curl -sS "http://127.0.0.1:8765/api/comms/v1/dead-letters?since=all"   # stuck deliveries
 ```
 
 When the Monitor does not answer, `.venv/bin/python -I -m lu_machinery.fleet_comms` has the same
