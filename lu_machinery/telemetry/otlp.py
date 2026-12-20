@@ -78,7 +78,7 @@ def endpoint(environ: Mapping[str, str] | None = None) -> str | None:
     try:
         parsed = urllib.parse.urlsplit(url)
         host = parsed.hostname
-        parsed.port  # noqa: B018 - a malformed port raises here, not at send time
+        _ = parsed.port  # a malformed port raises ValueError here, not at send time
     except ValueError:
         return None
     if parsed.scheme != "http" or host is None or not _loopback(host) or parsed.username or parsed.password:

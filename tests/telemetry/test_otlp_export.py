@@ -166,6 +166,7 @@ def test_export_is_off_unless_a_loopback_http_endpoint_is_configured() -> None:
     assert otlp.endpoint({otlp.ENDPOINT_ENV: "http://10.0.0.7:4318"}) is None
     assert otlp.endpoint({otlp.ENDPOINT_ENV: "https://127.0.0.1:4318"}) is None
     assert otlp.endpoint({otlp.ENDPOINT_ENV: "http://user:pw@127.0.0.1:4318"}) is None
+    assert otlp.endpoint({otlp.ENDPOINT_ENV: "http://127.0.0.1:99999"}) is None  # malformed port
     assert otlp.endpoint({otlp.ENDPOINT_ENV: "http://127.0.0.1:4318/"}) == "http://127.0.0.1:4318/v1/traces"
     assert otlp.endpoint({otlp.TRACES_ENDPOINT_ENV: "http://[::1]:4318/v1/traces"}) == "http://[::1]:4318/v1/traces"
     on = {otlp.ENDPOINT_ENV: "http://localhost:4318"}
