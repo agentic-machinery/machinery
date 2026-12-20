@@ -969,6 +969,7 @@ def run_match(
     *,
     packages: Sequence[PackageRecord],
     fetcher: HttpFetcher | None = None,
+    kev_fetcher: HttpFetcher | None = None,
     osv_querybatch_url: str = OSV_QUERYBATCH_URL,
     osv_vuln_url_template: str = OSV_VULN_URL_TEMPLATE,
     cisa_kev_url: str = CISA_KEV_URL,
@@ -985,7 +986,7 @@ def run_match(
     kev_set: set[str] = set()
     kev_available = False
     try:
-        kev_set = _fetch_cisa_kev(active_fetcher, cisa_kev_url, timeout)
+        kev_set = _fetch_cisa_kev(kev_fetcher or active_fetcher, cisa_kev_url, timeout)
         kev_available = True
         feeds["cisa_kev"] = {"status": "ok", "error": None, "count": len(kev_set)}
     except FeedReadError as exc:
