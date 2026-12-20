@@ -491,12 +491,11 @@ function renderGoalStatus(status, clock) {
     v => [v?.closed, v?.earlier, v?.recent].every(isNonNegInt) && UTC_DAY_RE.test(v.window_start) && UTC_DAY_RE.test(v.window_end),
     v => `${plural(v.closed, "goal issue", "goal issues")} closed in 14 days: ${v.recent} in the last 7, ${v.earlier} in the 7 before `
       + `<span class="muted">(${escapeHtml(v.window_start)} to ${escapeHtml(v.window_end)} UTC)</span>`);
-  const pulls = goalStatusLine(status.in_progress?.open_pull_requests, clock, isNonNegInt,
-    v => plural(v, "open pull request", "open pull requests"));
-  const workers = goalStatusLine(status.in_progress?.live_workers, clock, isNonNegInt, v => plural(v, "live worker", "live workers"));
+  const pulls = goalStatusLine(status.in_progress?.open_pull_requests, clock, isNonNegInt, String);
+  const workers = goalStatusLine(status.in_progress?.live_workers, clock, isNonNegInt, String);
   return '<section class="goal-status"><h4>Current goal</h4>'
     + `<p class="goal-status-text">${goal}</p><dl class="project-triage">`
-    + `<dt>Done</dt><dd>${done}</dd><dt>In progress</dt><dd>${pulls}<br>${workers}<br>`
+    + `<dt>Done</dt><dd>${done}</dd><dt>In progress</dt><dd>Open pull requests: ${pulls}<br>Live workers: ${workers}<br>`
     + '<span class="muted">Whole project, not only this goal</span></dd>'
     + `<dt>Blocked</dt><dd>${blocked}</dd><dt>Pace</dt><dd>${pace}</dd></dl></section>`;
 }

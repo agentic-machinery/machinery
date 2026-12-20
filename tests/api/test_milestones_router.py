@@ -1570,8 +1570,14 @@ class _GoalFleet:
     def _graphql(self, args, **_kwargs):
         from types import SimpleNamespace
 
-        self.queries.append(args[-1])
-        nodes = [{"number": number, "open": {"totalCount": opened}, "closed": {"totalCount": closed}}
+        query = args[-1]
+        self.queries.append(query)
+
+        def total(state: str, issues: int) -> dict:
+            # Answers what the query asks for: any other connection also counts this goal's 34 pull requests.
+            return {"totalCount": issues if f"{state}: issues(states: {state.upper()})" in query else issues + 34}
+
+        nodes = [{"number": number, "open": total("open", opened), "closed": total("closed", closed)}
                  for number, (opened, closed) in self.totals.items()]
         pulls = {"pullRequests": {"totalCount": 3, "nodes": []}}
         return SimpleNamespace(returncode=0, stdout=json.dumps({"data": {
@@ -1761,9 +1767,9 @@ def test_goal_status_expires_on_the_server_and_on_an_open_page(goal_fleet) -> No
         "const text = html => html.replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ');\n"
         "const fresh = text(at(10)), aged = text(at(170)), old = at(211);\n"
         "assert.match(fresh, /Ship the routes/); assert.match(fresh, /2 of 4 issues closed/);\n"
-        "assert.match(fresh, /Whole project, not only this goal/); assert.match(fresh, /0 live workers/);\n"
+        "assert.match(fresh, /Whole project, not only this goal/); assert.match(fresh, /Live workers: 0/);\n"
         "assert.match(fresh, /0 open goal issues blocked/); assert.match(fresh, /0 goal issues closed in 14 days: 0 in the last 7, 0 in the 7 before/);\n"
-        "assert.match(aged, /2 of 4 issues closed/); assert.doesNotMatch(aged, /0 live workers/);\n"
+        "assert.match(aged, /2 of 4 issues closed/); assert.match(aged, /Live workers: Unknown \\(stale\\)/);\n"
         "assert.doesNotMatch(old, /class=\"ok\"/); assert.doesNotMatch(text(old), /2 of 4|0 open goal|Ship the routes/);\n"
         "assert.equal((text(old).match(/Unknown \\(stale\\)/g) || []).length, 6);\n"
         "assert.notDeepEqual(goalStatusTimeKey(data, {ageS: 10}), goalStatusTimeKey(data, {ageS: 211}));\n"
