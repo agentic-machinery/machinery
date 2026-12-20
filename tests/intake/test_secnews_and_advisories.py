@@ -17,6 +17,7 @@ import pytest
 
 from lu_machinery.intake import advisories, persist, runner, secnews
 from lu_machinery.intake.models import CollectorResult, IntakeItem, TriageVerdict
+from lu_machinery.security import advisory_match as am
 
 SAMPLE_THN_RSS = b"""<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel><title>The Hacker News</title>
@@ -102,7 +103,8 @@ def test_secnews_filters_stack_scrubs_opsec_and_preserves_untrusted_boundary() -
     assert "CVE-2026-9002" in usn_item.advisory_ids
 
 
-def test_advisories_collector_reuses_advisory_match_and_maps_kev_to_high_exposure(tmp_path: Path) -> None:
+@pytest.mark.parametrize("blocked", [False, True])
+def test_advisories_collector_reuses_advisory_match_and_maps_kev_to_high_exposure(tmp_path: Path, blocked: bool) -> None:
     """Defect class: advisory_match OSV/KEV findings dropped or downgraded when normalized into daily intake items."""
     repo_dir = tmp_path / "machinery"
     repo_dir.mkdir()
@@ -112,7 +114,11 @@ def test_advisories_collector_reuses_advisory_match_and_maps_kev_to_high_exposur
     )
 
     def fake_am_fetch(url: str, body: bytes | None, _timeout: float) -> bytes:
-        if "known_exploited_vulnerabilities" in url:
+        if url == am.CISA_KEV_URL and blocked:
+            raise am.FeedReadError("http_403")
+        mirror = "https://raw.githubusercontent.com/cisagov/kev-data/develop/known_exploited_vulnerabilities.json"
+        if url == (mirror if blocked else am.CISA_KEV_URL):
+            assert body is None
             return json.dumps({"vulnerabilities": [{"cveID": "CVE-2026-5555"}]}).encode("utf-8")
         if url.endswith("/querybatch"):
             return json.dumps({"results": [{"vulns": [{"id": "GHSA-aaaa-bbbb-cccc"}]}]}).encode("utf-8")
@@ -147,6 +153,23 @@ def test_advisories_collector_reuses_advisory_match_and_maps_kev_to_high_exposur
     assert item.in_kev is True
     assert item.active_exposure is True
     assert item.projects == ("machinery",)
+
+
+def test_kev_blocked_primary_and_oversized_mirror_never_report_clean(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: the 403 fallback bypasses safe HTTP bounds or hides an unreadable catalog."""
+    from lu_machinery.intake.http_safe import HARD_MAX_BYTES, UnsafeFetchError
+
+    def fetch(url: str, *, max_bytes: int, **_kwargs: Any) -> bytes:
+        assert 0 < max_bytes <= HARD_MAX_BYTES
+        if url == am.CISA_KEV_URL:
+            raise UnsafeFetchError("http_403")
+        assert url.startswith("https://raw.githubusercontent.com/cisagov/kev-data/")
+        raise UnsafeFetchError("response_too_large")
+
+    monkeypatch.setattr(advisories, "fetch_https_bytes", fetch)
+    result = advisories.collect_advisories(repo_dirs={})
+    assert result.status == "error"
+    assert "cisa_kev:response_too_large" in result.errors
 
 
 def test_persist_idempotent_via_news_cli_shim_and_direct_seam(tmp_path: Path) -> None:
@@ -328,13 +351,18 @@ def test_fetch_existing_event_keys_paginates_past_100_rows_across_all_backends(t
         active_exposure=True,
     )
     alerts_fired: list[str] = []
+
+    def record_alert(body: str, _idem: str) -> dict[str, Any]:
+        alerts_fired.append(body)
+        return {"ok": True}
+
     rerun = runner.run_intake(
         collectors=("secnews",),
         no_llm=True,
         news_cli=str(shim),
         state_dir=tmp_path / "alert-state",
         collector_overrides={"secnews": lambda: CollectorResult(collector="secnews", status="ok", items=(old_high_item,))},
-        cto_publisher=lambda body, _idem: (alerts_fired.append(body) or {"ok": True}),
+        cto_publisher=record_alert,
     )
     assert rerun["status"] == "ok"
     assert rerun["unseen_total"] == 0

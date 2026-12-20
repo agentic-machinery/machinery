@@ -5692,3 +5692,56 @@ def test_record_verdict_emits_effort_resolves_prior_findings_and_reads_back(monk
     legacy = recorder.read_verdict("rev-legacy", pr_number=42, task_root=tasks)
     assert legacy["effort"] == "high" and legacy["effort_source"] == "task_record"
     assert legacy["findings_structured"] is False and legacy["findings"] == []
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("wrapper", ["bare", "fenced", "envelope", "verdict-line", "evidence"])
+def test_unfinished_empty_review_cannot_veto_later_approval_on_same_head(monkeypatch, tmp_path, wrapper):
+    """Defect class: a missing CI read is published as an irrevocable same-head rejection."""
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    payload = attested_payload("CI logs unavailable.", attestation=None)
+    payload["overall"].update(correctness="uncertain", review_complete=False)
+    reply = json.dumps(payload)
+    if wrapper != "bare":
+        reply = f"```json\n{reply}\n```"
+    if wrapper == "envelope":
+        reply = f"VERDICT: BLOCKED\nSCORE: 5/10\n\n{reply}\n"
+    if wrapper == "verdict-line":
+        reply = f"VERDICT: BLOCKED\n\n{reply}"
+    if wrapper == "evidence":
+        reply += '\n```json\n{"status": "waiting_ci"}\n```'
+    # Capability classification must still read the sealed evidence.
+    assert recorder._review_verdict_and_count(reply)[0] == "BLOCKED"
+    write_task(tasks, reply=reply)
+    with pytest.raises(recorder.RecordError, match="incomplete review"):
+        recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert calls == {"posts": 0, "statuses": 0}
+    assert comments == []
+    write_task(tasks, task_id="review-two", reply=attested_approval(), started_at="2026-09-23T12:05:00+00:00")
+    result = recorder.record("review-two", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert result["verdict"] == sweep.lookup_verdict(comments, SHA, "fleet").state == "APPROVED"
+
+
+@pytest.mark.parametrize("stated", ["APPROVE", "CHANGES_REQUESTED"])
+def test_contradictory_verdict_cannot_be_retried_as_an_incomplete_attempt(stated):
+    """Defect class: release advance retries a malformed reply instead of stopping."""
+    payload = attested_payload("CI logs unavailable.", attestation=None)
+    payload["overall"].update(correctness="uncertain", review_complete=False)
+    reply = f"VERDICT: {stated}\n\n```json\n{json.dumps(payload)}\n```"
+    with pytest.raises(recorder.RecordError, match="contradicting a verdict line"):
+        recorder._review_verdict_and_count(reply, for_publication=True)
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("complete,correctness,findings", [
+    (True, "uncertain", []), (True, "incorrect", []), (False, "incorrect", ["P1"]), (True, "incorrect", ["P1"]),
+])
+def test_incomplete_exception_cannot_discard_rejections(monkeypatch, tmp_path, complete, correctness, findings):
+    """Defect class: losing a reported defect or a complete rejection while ignoring empty attempts."""
+    tasks, comments, _ = setup_record(monkeypatch, tmp_path)
+    payload = json.loads(_blocking_reply(findings))
+    payload["overall"].update(correctness=correctness, review_complete=complete)
+    write_task(tasks, reply=json.dumps(payload))
+    result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert result["verdict"] == sweep.lookup_verdict(comments, SHA, "fleet").state
+    assert result["verdict"] in {"BLOCKED", "CHANGES_REQUESTED"}

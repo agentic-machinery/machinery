@@ -57,8 +57,33 @@ enforces this guard automatically in CI on `machinery`.
 | `secnews` | The Hacker News RSS, Ubuntu USN RSS (stack-filtered) | `security` | `secnews:thn:<CVE\|sha>` / `usn:<USN-ID>` |
 | `advisories` | `lu_machinery.security.advisory_match` (OSV + CISA KEV + lockfiles/inventory) | `security` | `<CVE\|GHSA\|USN>` |
 | `cli` | `agy` manifest (`stack_pins.yaml`), GitHub releases for `claude`, `codex`, `t3code` | `ai` | `cli:<cli>:<ver>` or `cli-baseline:<cli>:<ver>` |
-| `kubedojo` | Kubernetes releases/deprecations, `cncf/curriculum` (CKA/CKAD/CKS), CNCF projects | `kubedojo` (project `kube-dojo`) | `kubedojo:<slug>:<ver>` |
+| `kubedojo` | GitHub releases and commits, official announcements and Kubestronaut requirements | `kubedojo` (project `kube-dojo`) | `kubedojo:<slug>:<version, commit or digest>` |
 | `drift` | Loopback Monitor `/api/orient?lean=true` (`git`, `health`, `runtime`), `/api/ops/v1/alerts`, `lu-driver-state journal list` (`incident`/`escalation`), `gh` PR/milestone checks (honors A1 held PRs `#13700/#13688/#13693/#13696`) | `servers` | `drift:<YYYYMMDD>:<kind>` |
+
+### Feed coverage and failure handling
+
+- Daily intake reads the CISA KEV catalog over pinned HTTPS. Only HTTP 403 triggers
+  one request to [CISA’s official mirror](https://github.com/cisagov/kev-data).
+  Both reads reject redirects and enforce the safe client's 10 MiB hard limit.
+  Check `kev_source` in collector metadata for the last endpoint tried. An unreadable
+  catalog leaves KEV exposure unknown and reports a collector error.
+- Codex releases include large asset lists. Intake reads up to five pages of two
+  candidates each, retaining the 2 MiB limit per response. If no stable release is
+  present, it checks GitHub’s latest stable release endpoint once. Drafts and
+  prereleases stay out of both daily and baseline results.
+- KubeDojo reads the [Kubernetes blog](https://kubernetes.io/feed.xml),
+  [CNCF announcements](https://www.cncf.io/announcements/feed/) and
+  [Linux Foundation Education](https://training.linuxfoundation.org/feed/).
+  It watches Kubernetes releases and deprecations, certification and curriculum
+  changes (including CKA, CKAD, CKS, KCNA, KCSA, CKNE and CNPE), and graduation
+  of watched projects. Entries use a digest of the official article URL.
+- Some eligibility changes appear only in the [Kubestronaut FAQ](https://www.cncf.io/training/kubestronaut/kubestronaut-faq/)
+  or [Golden Kubestronaut requirements](https://training.linuxfoundation.org/certification/golden-kubestronaut-bundle/).
+  Intake checks both pages for dated requirement paragraphs. Each distinct notice
+  gets a digest of its whitespace-normalized text, independent of curriculum commits.
+  Exam and eligibility updates are urgent and score HIGH in deterministic triage.
+  Check `matched_by_slug` and collector errors separately. A failed source leaves
+  successful sources available.
 
 ## Security & OPSEC Boundaries
 
