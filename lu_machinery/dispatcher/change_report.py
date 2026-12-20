@@ -6,10 +6,6 @@ import json
 import re
 from pathlib import PurePosixPath
 
-from referencing import Registry
-from referencing.exceptions import Unresolvable
-from referencing.jsonschema import DRAFT202012
-
 from lu_machinery.common import json_depth
 
 INSTRUCTION = (
@@ -33,6 +29,10 @@ MISSING = "changes_report_missing_or_invalid"
 
 def _root_definitions(payload: dict) -> dict:
     """Resolve before moving anything. Codex only accepts references to root definitions."""
+    from referencing import Registry
+    from referencing.exceptions import Unresolvable
+    from referencing.jsonschema import DRAFT202012
+
     definitions: dict = {}
     names: dict[int, str] = {}
     serial = itertools.count()
