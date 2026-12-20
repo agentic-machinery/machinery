@@ -9,6 +9,31 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.141"></a>
+## [0.1.141] - 2026-12-20
+
+### Added
+
+- Weekly subscription pace bars and fast /api/state/pace/v1 endpoint ([#2999](https://github.com/agentic-machinery/machinery/pull/2999))
+- Actively enforce coordinator context handoff boundary (#2952) ([#3013](https://github.com/agentic-machinery/machinery/pull/3013))
+- Per-pool spend_down setting for codex:a and 'credits left' on weekly pace view (#3009) ([#3011](https://github.com/agentic-machinery/machinery/pull/3011))
+- Unified daily on-server intake package (Part of #3019) ([#3025](https://github.com/agentic-machinery/machinery/pull/3025))
+
+### Changed
+
+- [hold] feat(admission): add separate per-turn cap for read-only reviews (#2983) ([#3005](https://github.com/agentic-machinery/machinery/pull/3005))
+- Replace stale LEARN_UKRAINIAN_PRIMARY_REPO_ROOT in host commands ([#3006](https://github.com/agentic-machinery/machinery/pull/3006))
+- Pin Node 26.15.1 LTS and bundled npm 11.21.3 (#2500) ([#3007](https://github.com/agentic-machinery/machinery/pull/3007))
+
+### Fixed
+
+- Let AGY b coordinators launch children and settle refused starts ([#3026](https://github.com/agentic-machinery/machinery/pull/3026))
+- Preserve placed read-only artifacts and relay questions ([#3029](https://github.com/agentic-machinery/machinery/pull/3029))
+- Supply locked browser packages and verify Sources on placed runs ([#3031](https://github.com/agentic-machinery/machinery/pull/3031))
+- Prune displaced Sources generations after exact backup readback ([#3033](https://github.com/agentic-machinery/machinery/pull/3033))
+- Deliver read-only AGY reports to the parent ([#3036](https://github.com/agentic-machinery/machinery/pull/3036))
+- Retire the compaction recall test for all Claude seats ([#3034](https://github.com/agentic-machinery/machinery/pull/3034))
+
 <a id="v0.1.140"></a>
 ## [0.1.140] - 2026-12-19
 
@@ -3244,7 +3269,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.140...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.141...HEAD
+[0.1.141]: https://github.com/agentic-machinery/machinery/compare/v0.1.140...v0.1.141
 [0.1.140]: https://github.com/agentic-machinery/machinery/compare/v0.1.139...v0.1.140
 [0.1.139]: https://github.com/agentic-machinery/machinery/compare/v0.1.138...v0.1.139
 [0.1.138]: https://github.com/agentic-machinery/machinery/compare/v0.1.137...v0.1.138
