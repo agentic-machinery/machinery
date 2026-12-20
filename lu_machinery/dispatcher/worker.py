@@ -2984,7 +2984,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
     from lu_machinery.dispatcher import checks, hands_serve, output_schema
 
     request = placement.validate_request(blobs, task_id, run_nonce, put_quota_bytes=put_quota_bytes)
-    needs_sources = providers.is_ukrainian_content_task(request["options"])
+    needs_sources = agy_sandbox.placed_sources_required(request["agent"], request["options"], prompt=blobs["prompt"])
     # A queued launch can outlive its hello. Never start the provider on a stale capability.
     if needs_sources and not hands_serve.sources_available():
         raise placement.PlacementError("placement_sources_unavailable")
@@ -3099,10 +3099,11 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 if child.returncode is None:
                     _end_lingering(child, spec)
     finally:
-        if needs_sources and spec.mode == "read-only" and spec.agent == "agy":
+        retain_sources = spec.mode == "read-only" and providers.is_ukrainian_content_task(spec.options)
+        if retain_sources and spec.agent == "agy":
             # Retain matching Sources bodies in the provider stream before the peer seals it.
             agy_sandbox.apply_tool_results(run_dir / "stdout", spec.final_file, task_id, placed=True)
-        if needs_sources and spec.mode == "read-only" and spec.agent == "claude":
+        if retain_sources and spec.agent == "claude":
             capture = write_boundary.sources_capture_path(state_dir, task_id, run_nonce)
             if capture.is_file():
                 os.replace(capture, run_dir / placement.SOURCES_BLOB)
@@ -3502,6 +3503,11 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             oom_kill_delta=placed_oom_kill, cap_bytes=placed_cap_bytes, peak_bytes=placed_peak_bytes,
             provider_failed=False,
         )
+    # Read-only counts come only from the verified boundary. Writers have no boundary, and
+    # their completed calls are observable even when no dictionary evidence is mandatory.
+    count = parsed.sources_mcp_call_count
+    if spec.mode == "workspace-write" and type(count) is int and count >= 0:
+        record["sources_mcp_call_count"] = count
     if providers.is_ukrainian_content_task(spec.options):
         # A probe is never evidence for a result. The actual provider may have failed to initialize
         # later, or returned plausible text without any Sources read. Keep deferred delivery fenced.
@@ -3513,10 +3519,6 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
                 run.fail("placement_sources_protocol_unproven")
                 return
             count = _verified_sources_count(boundary)
-        else:
-            count = parsed.sources_mcp_call_count
-            if type(count) is int and count >= 0:
-                record["sources_mcp_call_count"] = count
         if any(f["server"] == "sources" for f in parsed.mcp_failures):
             run.fail("placement_sources_client_failed")
             return
