@@ -21,16 +21,19 @@
 #   never dropped and never runs twice. No file is pinned to a shard
 #   (--history /dev/null), because every shard has the same shallow checkout.
 #   Weights change only the balance, never which files run.
-# - Shard count: in merge-group run 42600042639 the single job's pytest step
-#   took 35m43s, and setup took under a minute. PR run 42621177146 measured
-#   8,647 test-seconds over the 685 [run] files (the committed weights). That
-#   is 1,441 s per shard over six shards. A shard there ran 1,458 s in 8m24s
-#   of wall time, so each shard should take about 8.5 minutes, under the
-#   20-minute shard limit with room for suite growth. Add shards when the
-#   slowest shard nears 12 minutes.
-# - Each shard prints its per-file seconds (`split_tests durations` over its
-#   JUnit report). To refresh the weights, merge the six objects from one
-#   successful merge-group run into pytest-file-durations.json.
+# - Shard count: nine merge-group runs on 2026-12-20 measured about 13,100
+#   test-seconds over the 767 [run] files on a median runner, so 2,180 s per shard
+#   over six shards on four workers. Runners ran from 0.7 to 1.25 times that pace.
+#   --dist=worksteal keeps all four workers busy to the end: the default hands each
+#   worker a long block up front, and one block of slow tests then outlasts the rest
+#   by minutes. Add shards when the slowest shard nears 15 of its 20 minutes.
+# - Each shard prints its per-file seconds (`split_tests durations` over its JUnit
+#   report) and the files that outgrew their weight (`split_tests growth`, also after
+#   a kill at the time limit). One run measures its runners as much as its tests, so
+#   refresh the weights from several merge-group runs: divide each shard's seconds by
+#   its pace, take the median per file, and scale the result so the files already
+#   recorded keep their total. pr_affected_tests spends the same numbers as a budget
+#   in seconds, so a larger total would defer more tests from pull requests.
 # - `pytest shards` needs the matrix and runs always(). It fails unless every
 #   shard succeeded, so a failed, cancelled or skipped shard fails this
 #   workflow, and with it ci-gate.yml's `pytest` job.
@@ -530,6 +533,8 @@ jobs:
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/pytest"
+          # The pytest step deletes lu_machinery; the growth report still needs the weights.
+          cp lu_machinery/ci/pytest-file-durations.json "$work/recorded-weights.json"
           if [ "$EVENT_NAME" != pull_request ]; then
             # The installed wheel's splitter (-I keeps the checkout off sys.path)
             # reads the committed weights for the full suite.
@@ -678,6 +683,7 @@ jobs:
           site_packages="$("$venv/bin/python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
           cat > "$site_packages/machinery_ci_recorder.py" <<'PY'
           import json
+          import os
           import shlex
           import sys
 
@@ -694,6 +700,7 @@ jobs:
                   self.repeated_reports = []
                   self.workers = {}
                   self.worker_problems = []
+                  self.progress = None
 
               @pytest.hookimpl(optionalhook=True)
               def pytest_xdist_setupnodes(self, config, specs):
@@ -749,6 +756,10 @@ jobs:
                   self.collect_errors += worker["collect_errors"]
 
               def pytest_runtest_logreport(self, report):
+                  if self.progress:
+                      # Flushed per report: a shard killed at its time limit
+                      # writes no JUnit, and this is all that is left of it.
+                      print(json.dumps([report.nodeid, report.duration]), file=self.progress, flush=True)
                   if report.failed:
                       # A cancelled job never reaches the session-end summary,
                       # so name each failed or errored node as its report arrives.
@@ -784,6 +795,8 @@ jobs:
 
 
           def pytest_configure(config):
+              if not hasattr(config, "workerinput"):
+                  recorder.progress = open(os.environ["MACHINERY_CI_PROGRESS"], "w", encoding="utf-8")
               config.pluginmanager.register(recorder, "machinery-recorder")
           PY
           runner="$work/run_pytest.py"
@@ -841,9 +854,9 @@ jobs:
           env -i PATH="$toolchain:/usr/bin:/bin:$RUNNER_TEMP/trufflehog" HOME="$work/home" TMPDIR="$work/tmp" LU_TEST_WHEEL="$LU_TEST_WHEEL" \
             MACHINERY_GATE_SEMGREP_VENV="$RUNNER_TEMP/semgrep-venv" MACHINERY_GATE_RULES_SOURCE="$RUNNER_TEMP/semgrep-rules" \
             LEARN_UKRAINIAN_CP_PG_DSN="$LEARN_UKRAINIAN_CP_PG_DSN" \
-            LEARN_UKRAINIAN_PYTHON="$venv/bin/python" \
+            LEARN_UKRAINIAN_PYTHON="$venv/bin/python" MACHINERY_CI_PROGRESS="$work/progress.jsonl" \
             "$venv/bin/python" -I -B "$runner" "$work/record.json" \
-            -n logical --max-worker-restart=0 -p no:cacheprovider --rootdir="$PWD" \
+            -n logical --dist=worksteal --max-worker-restart=0 -p no:cacheprovider --rootdir="$PWD" \
             -o addopts= -o timeout=120 -o timeout_method=thread -o faulthandler_timeout=0 \
             -W ignore::DeprecationWarning -rfEs --tb=short --junitxml="$work/pytest.xml" "${files[@]}"
           rc=$?
@@ -965,6 +978,19 @@ jobs:
             exit 0
           fi
           "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests durations "$report"
+
+      # always(): a shard cancelled at its time limit still says which files grew.
+      - name: Files that outgrew their weight
+        if: always()
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/pytest"
+          if [ ! -f "$work/progress.jsonl" ]; then
+            echo "pytest reported no test; no growth to print"
+            exit 0
+          fi
+          "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests growth \
+            --progress "$work/progress.jsonl" --durations "$work/recorded-weights.json" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - &remove_test_files
         name: Remove test files

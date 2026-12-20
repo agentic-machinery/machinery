@@ -368,6 +368,32 @@ def shard_file_seconds(results: Path) -> tuple[dict[str, float], dict[str, float
     return dict(sorted(seconds.items())), speeds
 
 
+def growth_report(progress: Path, weights: dict[str, float], limit: int = 20) -> list[str]:
+    """Which files outgrew their weight, from the test reports a shard wrote before it stopped.
+
+    ``progress`` holds one ``[node ID, seconds]`` JSON line per test phase, so it is usable when
+    the job was killed and pytest wrote no JUnit. The shard's pace (``runner_speed``) is divided
+    out first: a slow runner slows every file, while a file that grew stands out from the rest.
+    """
+    observed: dict[str, float] = defaultdict(float)
+    for line in progress.read_text(encoding="utf-8").splitlines():
+        try:
+            nodeid, seconds = json.loads(line)
+        except ValueError:  # the kill can cut the last line short
+            continue
+        observed[nodeid.split("::", 1)[0]] += seconds
+    pace = runner_speed(observed, {name: weights[name] for name in observed if name in weights})
+    growth = {name: seconds / pace - weights.get(name, 0.0) for name, seconds in observed.items()}
+    ran, recorded_total = sum(observed.values()), sum(weights.get(name, 0.0) for name in observed)
+    totals = f"{len(observed)} file(s) ran {ran:.0f} test-seconds against {recorded_total:.0f} recorded"
+    lines = [f"{totals}; runner pace {pace:.2f}x the weights."]
+    for name, extra in sorted(growth.items(), key=lambda item: (-item[1], item[0]))[:limit]:
+        if extra > 0:
+            recorded = f"{weights[name]:.1f}s recorded" if name in weights else "no recorded weight"
+            lines.append(f"- {log_text(name)}: {observed[name]:.1f}s run, {recorded}, +{extra:.1f}s at this pace")
+    return lines
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -378,6 +404,7 @@ def main(argv: list[str] | None = None) -> int:
   .venv/bin/python -m {module_name(__spec__, __file__)} durations --shards ci-artifacts/shards > durations.json
   .venv/bin/python -m {module_name(__spec__, __file__)} refresh --repo owner/repo --output snapshot.json
   .venv/bin/python -m {module_name(__spec__, __file__)} validate snapshot.json
+  .venv/bin/python -m {module_name(__spec__, __file__)} growth --progress progress.jsonl --durations weights.json
   .venv/bin/python -m {module_name(__spec__, __file__)} duration-source --refresh-result success --snapshot ci-artifacts/pytest-file-durations.json
 Outputs: file paths or timing JSON on stdout; refresh writes one immutable timing snapshot.
 duration-source prints the weights path every shard must use, or ``snapshot`` / ``committed`` with ``--decide``.
@@ -435,8 +462,19 @@ Related: .github/workflows/ci.yml; issues #9065 and #11040.
     refresh.add_argument(
         "--limit", type=int, default=SAMPLE_LIMIT, help=f"successful timing samples, 1..20 (default: {SAMPLE_LIMIT})"
     )
+    growth = commands.add_parser("growth", help="print the files that outgrew their recorded weight in one shard")
+    growth.add_argument("--progress", required=True, type=Path, help="JSON lines of [node ID, seconds], e.g. progress.jsonl")
+    growth.add_argument("--durations", required=True, type=Path, help="weights the shard was split with")
     args = parser.parse_args(argv)
 
+    if args.command == "growth":
+        try:
+            weights = validate_durations(json_depth.loads(args.durations.read_text(encoding="utf-8"), max_depth=512))
+            print("\n".join(growth_report(args.progress, weights)))
+        except (OSError, ValueError) as exc:
+            print(f"growth report unavailable: {type(exc).__name__}", file=sys.stderr)
+            return 1
+        return 0
     if args.command == "durations":
         if bool(args.junit) == (args.shards is not None):
             parser.error("durations takes JUnit files or --shards, not both")
