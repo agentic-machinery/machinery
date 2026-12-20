@@ -224,3 +224,22 @@ def test_normalized_review_trace_records_are_counted(tmp_path: Path) -> None:
     ]))
     assert usage is not None
     assert usage.as_dict()["sources_mcp_tools"] == {"verify_words": 1}
+
+
+def test_test_command_keeps_an_escaped_option_value_whole(tmp_path: Path) -> None:
+    """Defect class: an escaped space splits one credential value, leaking a path-shaped fragment to the span."""
+    usage = tool_usage.summarize_log(_log(tmp_path, [
+        _claude_call("a", "Bash", {"command": "pytest --vault-token s3cr3t\\ Zq81/value tests/it/test_vault.py"}),
+        _claude_call("b", "Bash", {"command": "pytest -q tests/a.py --flag \\"}),  # dangling escape: no boundaries
+    ]))
+    assert usage is not None
+    assert usage.test_commands == ["pytest --vault-token tests/it/test_vault.py", "pytest"]
+
+
+def test_node_counts_come_from_the_tap_footer_not_test_diagnostics() -> None:
+    """Defect class: a test's own ``# pass N`` diagnostic inflates node's counts, or a footerless run reads as parsed."""
+    tap = ("TAP version 13\n# Subtest: a\n# pass 7\nok 1 - a\n1..1\n"
+           "# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# duration_ms 4.2\n")
+    assert tool_usage.test_counts(tap, "node --test") == (1, 0)
+    assert tool_usage.test_counts("# pass 7\n# fail 0\n", "node --test") is None  # no footer: unparsed
+    assert tool_usage.test_counts("1..1\n# tests 1\n# pass 1\n", "node --test") is None  # incomplete footer

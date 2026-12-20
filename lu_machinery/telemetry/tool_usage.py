@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+import shlex
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
@@ -55,21 +56,22 @@ _QUOTED = re.compile(r"'[^']*'" + r'|"(?:[^"\\]|\\.)*"')
 _FETCH_COMMAND = re.compile(
     _CMD_START + r"(?:\S*/)?(?:curl|wget)\b[^;&|\n]*?https?://(?!(?:127\.\d+\.\d+\.\d+|localhost|\[::1\])[:/\s'\"])"
 )
-_COUNT = re.compile(r"\b(\d+) (passed|failed|errors?|pass|fail)\b")  # ``pass``/``fail``: node
+_COUNT = re.compile(r"\b(\d+) (passed|failed|errors?)\b")
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 # Each runner's own summary lines, the only lines whose counts are read: a count elsewhere (a parametrized case id,
 # an assertion message, captured test stdout, another runner's format) is no result. Group 1 holds the counts.
 # ``last`` reads the final summary line (pytest, Jest and Vitest print one, after any captured output); ``all`` adds
-# every one (Cargo prints one per test binary, Playwright one per outcome, node one per count). Vitest's
-# ``Test Files`` line counts files and does not match.
+# every one (Cargo prints one per test binary, Playwright one per outcome). Vitest's ``Test Files`` line counts
+# files and does not match. ``node --test`` is read from its TAP footer (``_node_counts``).
 _SUMMARIES: dict[str, tuple[re.Pattern[str], str]] = {
     "pytest": (re.compile(r"=*\s*((?:\d+ [a-z]+, )*\d+ [a-z]+) in [\d.]+s(?: \([^)]*\))?\s*=*"), "last"),
     "cargo": (re.compile(r"test result: \w+\. (\d+ passed; \d+ failed)\b.*"), "all"),
     "jest": (re.compile(r"Tests:\s+(.*), \d+ total"), "last"),
     "vitest": (re.compile(r"Tests\s+(.*?)\s+\(\d+\)"), "last"),
     "playwright": (re.compile(r"(\d+ (?:passed|failed))(?: \([^)]*\))?"), "all"),
-    "node": (re.compile(r"# (pass|fail) (\d+)"), "all"),  # outcome before count: read as "<count> <outcome>"
 }
+# ``node --test`` TAP footer lines. Test output is printed as ``# `` diagnostics too, so only the footer counts.
+_NODE_FOOTER = re.compile(r"# (tests|pass|fail) (\d+)")
 _JS_RUNNERS = ("vitest", "jest", "playwright", "node")  # what ``npm test`` and its kin may run
 # What a test command shows: the runner, its flag names and the test paths it selects. A flag's value, and any word
 # right after a flag that may take one, is left out: a path-shaped value can be a credential, which the redactor
@@ -158,15 +160,18 @@ def test_counts(output: str, runner: str) -> tuple[int, int] | None:
     """
     lines = [_ANSI.sub("", line).strip() for line in output.splitlines()]
     for kind in runner_kinds(runner):
+        if kind == "node":
+            if (counts := _node_counts(lines)) is not None:
+                return counts
+            continue
         pattern, which = _SUMMARIES[kind]
-        summaries = [match.group(1) if pattern.groups == 1 else f"{match.group(2)} {match.group(1)}"
-                     for line in lines if (match := pattern.fullmatch(line))]
+        summaries = [match.group(1) for line in lines if (match := pattern.fullmatch(line))]
         if not summaries:
             continue
         passed = failed = 0
         for summary in summaries[-1:] if which == "last" else summaries:
             for count, outcome in _COUNT.findall(summary):
-                if outcome.startswith("pass"):
+                if outcome == "passed":
                     passed += int(count)
                 else:
                     failed += int(count)
@@ -174,11 +179,33 @@ def test_counts(output: str, runner: str) -> tuple[int, int] | None:
     return None
 
 
+def _node_counts(lines: list[str]) -> tuple[int, int] | None:
+    """``(passed, failed)`` from the ``# pass``/``# fail`` pair after the last ``# tests`` line; None if incomplete."""
+    footer = [match for line in lines if (match := _NODE_FOOTER.fullmatch(line))]
+    start = max((index for index, match in enumerate(footer) if match.group(1) == "tests"), default=None)
+    if start is None:
+        return None
+    found: dict[str, int] = {}
+    for match in footer[start + 1:]:
+        found.setdefault(match.group(1), int(match.group(2)))
+    if "pass" not in found or "fail" not in found:
+        return None
+    return found["pass"], found["fail"]
+
+
 def _shown_arguments(segment: str) -> list[str]:
-    """The flag names and positional test paths of a test runner's own arguments (``segment``), nothing else."""
+    """The flag names and positional test paths of a test runner's own arguments (``segment``), nothing else.
+
+    Words are split as the shell splits them, so an escaped space never splits one value into a path-shaped
+    fragment; a segment the shell syntax cannot split shows no argument at all.
+    """
+    try:
+        words = shlex.split(segment)
+    except ValueError:
+        return []
     kept: list[str] = []
     after_option = False  # the previous word was a flag that may take this word as its value
-    for word in segment.split():
+    for word in words:
         if word.startswith("-"):
             name = word.split("=", 1)[0]
             if _FLAG.fullmatch(name):
