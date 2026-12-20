@@ -248,8 +248,10 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "exact",
         "http",
         "Open journal incidents (infra #2275), oldest first: id, server, unit, owner, area, count, first and last seen, "
-        "age, reopened and alerted. A missing, foreign, malformed or incomplete snapshot is unknown, never an "
-        "empty list; one past the writer's 30-minute bound is stale.",
+        "age, reopened and alerted. status tells an empty list apart: ok is a complete, fresh snapshot; unknown "
+        "with a null open_count and no rows is a missing, unreadable, foreign or malformed snapshot; unknown "
+        "(incomplete_run) keeps the rows and count of a run that could not read every journal, at any age; stale "
+        "is a complete snapshot older than the writer's 30-minute bound, with its rows.",
         "The SRE watch's lu-journal-incidents.v1 snapshot in batch_state (journal-incidents/latest.json), "
         "written every 12 minutes from both servers' journals.",
         "Read per request; no cache. Observation age is exposed in snapshot headers.",
