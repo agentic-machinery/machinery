@@ -611,6 +611,7 @@ class SnapshotCollector:
         self._next_repo_leftovers_due: float = 0.0
         self._in_flight: set[str] = set()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._lesson_read: asyncio.Task[Any] | None = None
         self._started_at = time.time()
         self._cycle_count = 0
         self._last_write_error: str | None = None
@@ -975,7 +976,7 @@ class SnapshotCollector:
                 )
         if wave == 3 and "milestones:monitor" in keys:
             # In the background, at startup too: a slow report must not hold back the wave. The next render shows it.
-            self._spawn_bg(self._run_bounded_sync_job(
+            self._lesson_read = self._spawn_bg(self._run_bounded_sync_job(
                 "prep:lesson-acceptance", partial(lesson_acceptance.refresh_if_due, self.ctx), 20.0))
         if not jobs:
             return
@@ -1170,6 +1171,9 @@ class SnapshotCollector:
                                       or not proof.matches(self._visibility())):
                 raise VisibilityUnconfirmed
             unavailable, parsed = _is_response_unavailable(status_code, headers, body)
+            if spec.key == "milestones:monitor" and isinstance(parsed, dict) and parsed.get("status") == "partial":
+                # One repository's failed read: every row states its own gap, so the view is stored with its real age.
+                unavailable = False
             if status_code >= 500:
                 self._record_status_safe(
                     key=spec.key, attempt_at=started_epoch, state="error",
@@ -1178,10 +1182,7 @@ class SnapshotCollector:
                 self._in_flight.discard(spec.key)
                 return False
 
-            # One repository's failed read leaves the rest of this view current, so it is stored, marked partial.
-            partial_view = spec.key == "milestones:monitor" and isinstance(parsed, dict) and parsed.get("status") == "partial"
-            if (unavailable and not partial_view and spec.key != "coordinators:public"
-                    and self.writer.has_good_snapshot(spec.key)):
+            if unavailable and spec.key != "coordinators:public" and self.writer.has_good_snapshot(spec.key):
                 # Never overwrite a good snapshot with a transient failure; let it age honestly.
                 self._record_status_safe(
                     key=spec.key, attempt_at=started_epoch, state="error",
@@ -1357,10 +1358,11 @@ class SnapshotCollector:
             else:
                 await asyncio.sleep(self._heartbeat_interval_s)
 
-    def _spawn_bg(self, coro: Awaitable[Any]) -> None:
+    def _spawn_bg(self, coro: Awaitable[Any]) -> asyncio.Task[Any]:
         task: asyncio.Task[Any] = asyncio.create_task(coro)  # type: ignore[arg-type]
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
+        return task
 
     async def _collect_analytics(self, specs: list[SnapshotSpec]) -> dict[str, bool]:
         """Only the parent writes. Never relabel a response after a visibility change."""
@@ -1471,7 +1473,12 @@ class SnapshotCollector:
             github_client.caller_budget_scope(self.github_caller_budget, process_wide=True),
             CollectorTaskBatch(self._task_index).use(),
         ):
-            return await self._run_pass()
+            results = await self._run_pass()
+            if self._lesson_read is not None:
+                # No later tick shows a lesson report that arrived after this pass rendered.
+                await self._lesson_read
+                results["milestones:monitor"] = await self.collect_one(SNAPSHOT_SPECS_BY_KEY["milestones:monitor"])
+            return results
 
     async def _run_pass(self) -> dict[str, bool]:
         self.writer.open()

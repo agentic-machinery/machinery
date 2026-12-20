@@ -426,18 +426,20 @@ const EXPIRED_JOIN_PLAN = Object.freeze({...analyzePlanning(null), status: "mile
 // The server's clock at this moment: the snapshot's own observation time plus its age on this page.
 // HTTP Date has whole seconds and the server renews it on a timer, so it can lag the real time by this much.
 const SERVER_DATE_LAG_MS = 5000;
+const CLOCK_SLACK_MS = 2000;
 
 // The latest the server's clock can be now: the response's Date and its lag, plus the time since the request
 // started, so a slow response never keeps a number past its deadline. Null when either is unknown.
 function serverClock(reading, now) {
   const sent = Date.parse(reading?.dateHeader);
   if (!Number.isFinite(sent) || typeof reading.requestedAt !== "number") return null;
-  // A browser can pause the monotonic clock while the computer sleeps, so the larger elapsed time counts.
+  // Sleep can pause the monotonic clock and a correction can move the wall clock. Once they disagree, or the wall
+  // clock runs back, the age of this response is unknown until the next one; NaN keeps it so.
   const wall = now - reading.requestedAt, held = reading._elapsedMs ?? 0;
   const mono = typeof reading.requestedMono === "number" ? snapshotClockStamp() - reading.requestedMono : null;
-  if (!Number.isFinite(wall) || (mono === null ? wall < held - 1000 : !Number.isFinite(mono))) return null; // No reliable clock.
-  reading._elapsedMs = Math.max(held, wall, mono ?? 0);
-  return sent + SERVER_DATE_LAG_MS + reading._elapsedMs;
+  const reliable = wall >= held - CLOCK_SLACK_MS && (mono === null || Math.abs(wall - mono) <= CLOCK_SLACK_MS);
+  reading._elapsedMs = reliable ? Math.max(held, wall, mono ?? 0) : NaN;
+  return reliable ? sent + SERVER_DATE_LAG_MS + reading._elapsedMs : null;
 }
 
 function goalStatusFor(data, projectKey) {

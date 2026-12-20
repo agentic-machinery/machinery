@@ -887,6 +887,82 @@ def test_a_hanging_lesson_report_does_not_hold_back_its_wave(tmp_path: Path, mon
         collector.close()
 
 
+def _monitor_record(status: str, rows: list[dict[str, Any]], **extra: Any) -> tuple[int, dict[str, str], bytes]:
+    observed = datetime.now(UTC) - timedelta(seconds=30)
+    body = {"status": status, "observed_at": observed.isoformat(), "age_seconds": 30.0, "stale": False, "repositories": rows, **extra}
+    headers = milestones_router.snapshot_headers(30.0, milestones_router.FRESHNESS_BOUND_SECONDS, unavailable=status != "ok")
+    return 200, {"content-type": "application/json", **headers}, json.dumps(body).encode()
+
+
+@pytest.mark.usefixtures("public_registry")
+def test_a_partial_monitor_record_keeps_healthy_rows_current(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: one repository's failed read drops the newer record, or makes the page treat every healthy row as stale."""
+    from tests.api.test_milestones_router import _run_projects_node
+
+    ctx, spec = fixture_context(tmp_path), SNAPSHOT_SPECS_BY_KEY["milestones:monitor"]
+    db = snapshot_db_path(ctx)
+    state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(ctx), _public_reading())
+    healthy = {"key": "a", "repository": "fixture/healthy", "private": False, "status": "ok", "age_seconds": 30.0,
+               "stale": False, "milestones": [{"number": 1, "issues_status": "ok", "issues": []}]}
+    failed = {**healthy, "key": "b", "repository": "fixture/failed", "status": "unknown", "reason": "github_unavailable"}
+    renders = [_monitor_record("ok", [healthy, {**failed, "status": "ok"}]), _monitor_record("partial", [healthy, failed])]
+    collector = SnapshotCollector(ctx, db_path=db, specs=(spec,), concurrency=1, include_metrics=False)
+    monkeypatch.setattr(collector, "_render_cache_only_milestones", lambda _spec: renders.pop(0))
+    reader = SnapshotStoreReader(db)
+    try:
+        collector.writer.open()
+        for _ in range(2):
+            assert asyncio.run(collector.collect_one(spec))
+        record = reader.read_snapshot(spec.key)
+        assert record is not None
+        request = Request({"type": "http", "method": "GET", "path": spec.path, "headers": []})
+        response = build_snapshot_response(request, spec, record)
+    finally:
+        reader.close()
+        collector.close()
+    assert response.status_code == 200 and response.headers["X-Snapshot-State"] == "fresh"
+    reading = {"state": response.headers["X-Snapshot-State"], "ageHeader": response.headers["X-Snapshot-Age-S"],
+               "boundHeader": response.headers["X-Snapshot-Stale-After-S"], "receivedAt": 5e6}
+    page = _run_projects_node(
+        f"const data = {bytes(response.body).decode()}, reading = {json.dumps(reading)};\n"
+        "const fresh = milestoneFreshness(data, reading, 5e6);\n"
+        "assert.equal(fresh.partial, true); assert.equal(fresh.stale, false);\n"
+        "assert.deepEqual([...completeMilestoneRepos(data, reading, 5e6)], ['fixture/healthy']);\n"
+        "console.log('ok');\n")
+    assert page.strip() == "ok"
+
+
+@pytest.mark.usefixtures("public_registry")
+def test_one_pass_collection_saves_the_lesson_report_it_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a report that arrives after the only render of a one-pass run is read and then lost."""
+    ctx, spec = fixture_context(tmp_path), SNAPSHOT_SPECS_BY_KEY["milestones:monitor"]
+    db, rendered, lessons = snapshot_db_path(ctx), threading.Event(), ["unread"]
+    state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(ctx), _public_reading())
+
+    def slow_report(_ctx: Any) -> None:
+        assert rendered.wait(10)
+        lessons[0] = "read"
+
+    def render(_spec: Any) -> tuple[int, dict[str, str], bytes]:
+        response = _monitor_record("ok", [], lessons=lessons[0])
+        rendered.set()
+        return response
+
+    monkeypatch.setattr(lesson_acceptance, "refresh_if_due", slow_report)
+    monkeypatch.setattr(api_main, "_sample_host_load", lambda _ctx: None)
+    monkeypatch.setattr(snapshot_collector, "load_fleet_repos", lambda: {})
+    collector = SnapshotCollector(ctx, db_path=db, specs=(spec,), concurrency=1, include_metrics=False)
+    monkeypatch.setattr(collector, "_render_cache_only_milestones", render)
+    reader = SnapshotStoreReader(db)
+    try:
+        assert asyncio.run(collector.run_once())[spec.key]
+        record = reader.read_snapshot(spec.key)
+        assert record is not None and json.loads(record.body)["lessons"] == "read"
+    finally:
+        reader.close()
+        collector.close()
+
+
 def test_cold_start_slow_later_wave_counts_early_wave_next_due_from_wave_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
