@@ -236,6 +236,7 @@ def test_endpoint_absent_private_binding_refuses_without_credential_fallback(mon
 
 
 def test_savant_pins_wire_options_and_records_effort(spec, dispatch, monkeypatch, tmp_path):
+    from lu_machinery.dispatcher.change_report import TEXT
     key_file = tmp_path / "test.key"
     key_file.write_text("fixture-key\n", encoding="ascii")
     key_file.chmod(0o600)
@@ -265,7 +266,7 @@ def test_savant_pins_wire_options_and_records_effort(spec, dispatch, monkeypatch
     assert invocation.env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] == "64000"
     assert "DEEPSEEK_API_KEY" not in invocation.env
     assert "fixture-key" not in invocation.env["OPENCODE_CONFIG_CONTENT"]
-    assert invocation.stdin == b"Reply with exactly: ready\n"
+    assert invocation.stdin == TEXT.encode() + b"Reply with exactly: ready\n"
     assert all("ready" not in arg for arg in invocation.argv)
     override = opencode.build(replace(trial, options={**trial.options, "max_tokens": "12345"}), {})
     assert override.env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] == "12345"
@@ -280,7 +281,7 @@ def test_savant_pins_wire_options_and_records_effort(spec, dispatch, monkeypatch
     # A private class keeps every tool disabled: the prompt is its only input.
     assert private_config["permission"] == {"*": "deny"}
     assert invocation.argv[invocation.argv.index("--dir") + 1] == "/tmp"
-    assert invocation.stdin == b"Reply with exactly: ready\n"
+    assert invocation.stdin == TEXT.encode() + b"Reply with exactly: ready\n"
     store.record_path(record["task_id"]).with_suffix(".result").write_text(json.dumps({
         "schema_version": "code-review-findings.v1",
         "overall": {"correctness": "correct", "explanation": "No findings.", "confidence": 1},

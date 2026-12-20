@@ -278,14 +278,14 @@ class Hands(placement.InProcessHands):
             assert peer.seal(h, n) == 0
         files = {path.name: path.read_bytes() for path in out.iterdir() if path.is_file()}
         if self.exec_refusal:
-            assert files.keys() == {"stderr"} and self.exec_refusal in files["stderr"].decode()
+            assert files.keys() == {"stderr", placement.AUDIT_BLOB} and self.exec_refusal in files["stderr"].decode()
         else:
             expected = ({*placement.PARSER_INPUTS, placement.RECEIPT_BLOB, placement.DELIVERY_BLOB}
                         if self.write is None else {*placement.PARSER_INPUTS, placement.COMMITS_BLOB})
             if self.artifacts:
                 expected.add(placement.ARTIFACT_MANIFEST)
                 expected.update(f"artifact-{i}" for i in range(len(self.artifacts)))
-            assert files.keys() == expected
+            assert files.keys() == expected | {placement.AUDIT_BLOB}
         seal = json.loads((launch / "seal").read_bytes())
         assert (seal["launch_digest"], seal["invocation_id"], seal["exit_status"]) == (digest, "a" * 32, exit_status)
         assert seal["files"] == {name: {"size": len(body), "sha256": store.digest(body)} for name, body in files.items()}
@@ -301,7 +301,9 @@ class Hands(placement.InProcessHands):
         reply = broker._fleet_publish({"channel": "cto", "sender": task, "recipient": "claude-cto",
                                        "body": "Placed review complete."})
         assert json.loads(reply["stdout"]) == {"status": "deferred"}
-        Path(record["result_file"]).write_text(self.final_text)
+        Path(record["result_file"]).write_text(
+            json.dumps({"payload": json.loads(self.final_text), "changes": "none"}) if self.final_text.startswith("{")
+            else self.final_text + '\nchanges: "none"')
         receipt.write_text(json.dumps({
             "schema": 1, "task_id": task, "mode": "read-only", "status": "ran", "canary": {"passed": True},
             "import": {"status": "unchanged"}, "launch_id": f"{task}:{nonce}:{n}",
@@ -826,7 +828,7 @@ def test_placed_writer_settles_with_the_client_count_used_for_admission(
         run_git(cwd, "add", "placed.txt")
         run_git(cwd, "-c", "user.name=Peer", "-c", "user.email=peer@example.invalid", "commit", "-q", "-m",
                 f"Placed change\n\nX-Agent: codex/{TASK}")
-        Path(argv[1]).write_text("Placed write complete.")
+        Path(argv[1]).write_text('Placed write complete.\nchanges: {"files":["placed.txt"],"outside":[]}')
         for i in range(completed):
             item = {"type": "mcp_tool_call", "id": str(i), "server": "sources", "tool": "verify_word", "status": "completed"}
             kwargs["stdout"].write((json.dumps({"type": "item.completed", "item": item}) + "\n").encode())
@@ -1427,7 +1429,7 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
                 run_git(remote, "update-ref", "refs/pull/8/head", tip)
                 if case != "advanced_live_merge":
                     run_git(remote, "update-ref", "-d", f"refs/heads/{branch}")
-        Path(argv[1]).write_text("Placed write complete.")
+        Path(argv[1]).write_text('Placed write complete.\nchanges: {"files":["placed.txt"],"outside":[]}')
         stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":3}}\n')
         return SimpleNamespace(returncode=0)
 
@@ -1542,6 +1544,9 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         assert not gated and not pushes
         (branch, tip), = published
         assert record["placement_landed_commit"] == record["head_sha"] == tip
+        if case in {"advanced_live", "advanced_merge"}:
+            assert record["change_audit"]["actual"]["files"] == ["placed.txt"]
+            assert not record["change_audit"]["unreported"]
         assert record["result_sha256"] == store.digest(Path(record["result_file"]).read_bytes())
         assert run_git(Path(record["worktree_path"]), "rev-parse", "HEAD") == tip
         if not merged:
@@ -1580,6 +1585,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         return
     assert (record["status"], record["returncode"]) == ("done", 0), record.get("error")
     assert "recovery_bundle" not in record["placement"]
+    if case in {"lands", "advanced_unpublished"}:
+        assert record["change_audit"]["actual"]["files"] == ["placed.txt"]
     tip = record["placement_landed_commit"]
     assert advertised == [tip, f"refs/heads/{branch}"] and gated == [(f"refs/heads/{branch}", tip)]
     parent = run_git(remote, "rev-parse", "main") if case == "advanced_unpublished" else start
@@ -1747,7 +1754,7 @@ else
 X-Agent: agy/{task}"
 fi
 echo '{{"event":"init","model":"gemini-4-neon-high"}}'
-echo '{{"event":"result","result":{{"status":"SUCCESS","response":"Placed response."}}}}'
+printf '%s\\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"Placed response.\\nchanges: \\"none\\""}}}}'
 """)
     provider.chmod(0o700)
 
@@ -1874,7 +1881,7 @@ def test_agy_placement_requires_matching_receipt_model_and_structured_result(wor
         if case not in {"schema", "schema-oom"}:
             payload.update(overall={"correctness": "correct", "confidence": 0.9, "explanation": "Approved.",
                                     "review_complete": True}, findings=[])
-        result = {"status": "SUCCESS", "response": "ignore this text", "structured_output": payload}
+        result = {"status": "SUCCESS", "response": "ignore this text", "structured_output": {"payload": payload, "changes": "none"}}
         stream = json.dumps({"event": "init", "model": model}) + "\n" + json.dumps({"event": "result", "result": result})
         memory = (
             {"oom_kill": 1, "memory_peak_bytes": 7_500_000_000, "memory_max_bytes": 8 * 1024**3}

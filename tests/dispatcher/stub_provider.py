@@ -16,6 +16,8 @@ def build(spec, env):
     from lu_machinery.dispatcher.types import Invocation
 
     stdin = spec.prompt_file.read_bytes()
+    if spec.options.get("output_schema_path"):
+        env = {**env, "STUB_STRUCTURED": "1"}
     if spec.agent == "agy":
         stdin = (json.dumps({"event": "user", "message": {
             "role": "user", "content": [{"type": "text", "text": stdin.decode()}],
@@ -90,6 +92,7 @@ def main():
             prompt.with_suffix(".grandchild.tmp").replace(prompt.with_suffix(".grandchild"))
         while not prompt.with_suffix(".release").exists():
             time.sleep(0.02)
+    delivered = None
     if model in {"pushed", "unpushed", "dirty", "pushed-dirty", "pushed-nested", "capacity-dirty"}:
         # Temp output a write worker leaves behind; its TMPDIR is the task scratch settlement removes.
         handle, leftover = tempfile.mkstemp(prefix="stub-")
@@ -117,6 +120,17 @@ def main():
     if model in {"capacity", "capacity-dirty"}:
         print("CAPACITY")
         return 1
+    if text != "omit change report":
+        report = {"files": [str(delivered)], "outside": []} if delivered is not None else "none"
+        if os.environ.get("STUB_STRUCTURED"):
+            try:
+                payload = json.loads(text)
+            except ValueError:
+                pass  # The invalid structured response is itself the fixture.
+            else:
+                text = json.dumps({"payload": payload, "changes": report})
+        else:
+            text += "\nchanges: " + json.dumps(report)
     if model == "file":
         Path(final).write_text(text)
     else:

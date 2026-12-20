@@ -1,0 +1,113 @@
+"""The provider transport carries a declaration separately from the caller's payload."""
+
+import json
+import re
+from pathlib import PurePosixPath
+
+from lu_machinery.common import json_depth
+
+INSTRUCTION = (
+    "Dispatch change-report-v1. Report persistent changes, including committed and untracked files "
+    "(both paths for a rename). Use checkout-relative files and opaque outside resource IDs for host "
+    "data, other checkouts, settings or services. Exclude task scratch and dispatcher bookkeeping. "
+    "Never report host paths or secrets. "
+)
+TEXT = (
+    INSTRUCTION + 'Append exactly one final line after the requested payload, even for JSON or review replies: '
+    'changes: {"files":["relative/path"],"outside":["resource-id"]} (empty array for either empty category), '
+    'or changes: "none" if nothing changed. This transport line is removed before payload validation.\n'
+)
+STRUCTURED = (
+    INSTRUCTION + 'Return the requested result under payload and a sibling changes field, '
+    'either {"files":["relative/path"],"outside":["resource-id"]} or "none".\n'
+)
+OUTSIDE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
+MISSING = "changes_report_missing_or_invalid"
+
+
+def transport(schema: dict) -> dict:
+    """Derive a wire schema only. Local references still address the payload schema."""
+    def nest(value):
+        if isinstance(value, list):
+            return [nest(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        return {key: "#/properties/payload" + child[1:]
+                if key == "$ref" and isinstance(child, str) and child.startswith("#")
+                else nest(child) for key, child in value.items()}
+
+    changes = {"type": "object", "additionalProperties": False, "required": ["files", "outside"],
+               "properties": {k: {"type": "array", "items": {"type": "string"}} for k in ("files", "outside")}}
+    payload = {k: v for k, v in schema.items() if k not in ("$schema", "$id")}
+    return {"type": "object", "additionalProperties": False, "required": ["payload", "changes"],
+            "properties": {"payload": nest(payload), "changes": {"anyOf": [
+                {"type": "string", "enum": ["none"]}, changes]}}}
+
+
+def filename(value: object) -> bool:
+    return (isinstance(value, str) and 0 < len(value) <= 4096 and value != "." and "\x00" not in value
+            and not value.startswith("/") and ".." not in value.split("/") and str(PurePosixPath(value)) == value
+            and not re.search(r"[\ud800-\udfff]", value))
+
+
+def normalize(value: object) -> dict:
+    if value == "none":
+        return {"files": [], "outside": []}
+    if not isinstance(value, dict) or set(value) != {"files", "outside"}:
+        raise ValueError(MISSING)
+    files, outside = value["files"], value["outside"]
+    if (not isinstance(files, list) or not isinstance(outside, list) or not (files or outside)
+            or not all(filename(name) for name in files)
+            or not all(isinstance(name, str) and OUTSIDE.fullmatch(name) for name in outside)):
+        raise ValueError(MISSING)
+    return {"files": sorted(set(files)), "outside": sorted(set(outside))}
+
+
+def _unique(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError(MISSING)
+    return result
+
+
+def extract(record: dict, text: str | None, *, structured: bool = False) -> str | None:
+    """Only the final attempt counts. Keep legacy payload errors diagnosable when a report is missing."""
+    record["changes_report"] = None
+    if not text:
+        return text
+    try:
+        if structured:
+            obj = json_depth.loads(text, max_depth=512, object_pairs_hook=_unique)
+            if not isinstance(obj, dict) or set(obj) != {"payload", "changes"}:
+                return text
+            text = json.dumps(obj["payload"], ensure_ascii=False, allow_nan=False)
+            value = obj["changes"]
+        else:
+            body, sep, line = text.rstrip().rpartition("\n")
+            if not sep or not line.startswith("changes:") or re.search(r"(?m)^changes:", body):
+                return text
+            text = body.removesuffix("\r")
+            value = json.loads(line[len("changes:"):], object_pairs_hook=_unique)
+        report = normalize(value)
+        if len(json.dumps(report)) <= 256 * 1024:
+            record["changes_report"] = report
+    except (ValueError, RecursionError, UnicodeError):
+        pass
+    return text
+
+
+def enforce(record: dict) -> None:
+    """A merge, retry or recovered placement cannot supply a missing declaration."""
+    audit = record.get("change_audit")
+    report = audit.get("reported") if isinstance(audit, dict) else None
+    if report == {"files": [], "outside": []}:
+        return
+    try:
+        if isinstance(report, dict) and normalize(report) == report:
+            return
+    except ValueError:
+        pass
+    if record.get("status") in {"done", "failed", "no_deliverable"}:
+        record.pop("merged_delivery_recheck_until", None)
+        if record.get("status") == "done":
+            record.update(status="failed", error=MISSING)

@@ -624,7 +624,11 @@ void staleReading;
     };
   };
   const fleetBody = extractScript('fleet.html', '\nrunner.start();');
-  const {runner: fleetRunner, prSnapshotFresh} = new Function('Machinery', fleetBody + '\nreturn {runner, prSnapshotFresh};')(M);
+  const {runner: fleetRunner, prSnapshotFresh, renderRecent} = new Function('Machinery', fleetBody + '\nreturn {runner, prSnapshotFresh, renderRecent};')(M);
+  // A finished task's audit alert must be visible even when the outcome is successful.
+  const row = {task_id: 'changed', status: 'done', change_audit_alert: true};
+  assert.match(renderRecent({tasks: [row]}), /Audit alert/);
+  assert.doesNotMatch(renderRecent({tasks: [{...row, change_audit_alert: false}]}), /Audit alert/);
   await fleetRunner.refreshAll();
   await new Promise(resolve => setImmediate(resolve));
   const partialHtml = document.getElementById('workers-content').innerHTML;

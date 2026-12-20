@@ -49,6 +49,9 @@ from lu_machinery.common.task_scratch import TaskScratchError
 from lu_machinery.dispatcher import (
     admission,
     agy_sandbox,
+    change_audit,
+    change_capture,
+    change_report,
     git,
     headroom,
     ownership,
@@ -357,6 +360,7 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                     datetime.fromisoformat(current["finished_at"]) - datetime.fromisoformat(current["started_at"])
                 ).total_seconds()
                 current.update(git.snapshot_delivery(_spec(current, {}), current))
+                change_audit.settle(current, _spec(current, {}).worktree, placed=bool(_placed_server(current)))
                 store.replace(current, path)
                 if current.get("worktree_disposition_reason") != "task_record_damaged":
                     _reap_settled(current, patience=0)
@@ -1494,6 +1498,8 @@ def _enforce_delivery(record: dict) -> None:
                     upstream_sha = run("rev-parse", "--verify", "refs/heads/upstream^{commit}")
                     paths = ownership.delivered_paths(run, record["head_sha"], upstream_sha, start_sha,
                                                       commits_expected=True)
+                if "audit_before" in record or "audit_peer" in record:
+                    record["audit_committed"] = [path for path in paths if path]
                 cause = _outside_cause(paths, owned)
         except ownership.TaskBaseError as exc:
             record["owned_path_grants_used"] = []
@@ -1550,6 +1556,8 @@ def _forge_merge_timestamp(value: object) -> str | None:
 
 def _record_delivery(record: dict, merged: dict) -> None:
     """Name the merged pull requests ``git.merged_delivery`` attributed to this task."""
+    if "audit_before" in record or "change_audit" in record or "audit_peer" in record:
+        change_audit.merged(record, merged.get("paths", []))
     prs = merged.get("pull_requests") or [merged]
     record["delivery_pr"] = f"{merged['repo']}#{merged['number']}"
     record["delivery_merge_sha"] = merged["merge_sha"]
@@ -1579,6 +1587,7 @@ def _answer_merged_refusal(record: dict, merged: dict) -> None:
     cause = _outside_cause(merged["paths"], owned) if owned else None
     record.update(status="done", error=None)
     record.pop("no_deliverable_reason", None)
+    change_report.enforce(record)
     cause = cause or _record_grants_used(record, merged["paths"])
     if cause:
         record.update(status="no_deliverable", error=cause, no_deliverable_reason=cause)
@@ -3267,6 +3276,7 @@ def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, re
         return exc.code
 
     def outside(paths: list[str]) -> str | None:
+        record["audit_committed"] = [path for path in paths if path]
         try:
             owned = ownership.effective_scope(record)
         except (ValueError, TypeError):
@@ -3331,6 +3341,8 @@ def _project_placement(record: dict, outcome: dict) -> None:
                     record["worker_memory_peak_bytes"] = mem["memory_peak_bytes"]
                 if type(mem.get("memory_max_bytes")) is int:
                     record.setdefault("worker_memory_cap_bytes", mem["memory_max_bytes"])
+        if "change_capture" in launch:
+            record["audit_peer"] = launch["change_capture"]
         if boundary := launch.get("boundary"):
             record["write_boundary"] = boundary
             if (count := _verified_sources_count(boundary)) is not None:
@@ -3383,7 +3395,7 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     # staging on a failed launch, even when the provider never opened stdout.
     error_text = errors.decode(errors="replace")
     provider = providers.load(spec.agent)
-    parse_options = {"output_schema": schema} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
+    parse_options = {"output_schema": change_report.transport(schema)} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
     parsed = provider.parse(output.decode(errors="replace"), error_text, code,
                             final.decode(errors="replace") if final is not None else None, **parse_options)
     tail = ""
@@ -3459,7 +3471,7 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             )
         run.abandon("rate_limited", failure(parsed.error))
         return
-    text = parsed.text
+    text = change_report.extract(record, parsed.text, structured=schema is not None)
     if code != 0 or parsed.error:
         if (spec.agent == "agy" and record.get("require_review_verdict") is True
                 and (rejection := getattr(parsed, "schema_rejection", None))):
@@ -3523,7 +3535,7 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
         if type(count) is not int or count <= 0:
             run.fail("placement_sources_read_unproven")
             return
-    if schema is not None and spec.agent != "agy":  # AGY validates structured_output in its parser.
+    if schema is not None:
         from lu_machinery.agent_runtime.adapters._output_schema import (
             has_submitted_payload,
             json_value,
@@ -3548,12 +3560,15 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             refusal = "review_structured_reply_invalid"
         run.fail(refusal)
         return
-    if "orchestrator" in record:
-        # The verified handoff on main is the deliverable. A bundle is a protocol violation.
-        if run.imported_output(n, placement.COMMITS_BLOB) is not None:
-            run.fail("orchestrator_product_write")
-            return
-    elif spec.mode == "workspace-write":
+    # The verified handoff on main is the deliverable. A bundle is a protocol violation.
+    if "orchestrator" in record and run.imported_output(n, placement.COMMITS_BLOB) is not None:
+        run.fail("orchestrator_product_write")
+        return
+    if record.get("changes_report") is None:
+        run.fail(change_report.MISSING)
+        return
+    store.replace(record, store.record_path(spec.task_id), require_existing=True)
+    if "orchestrator" not in record and spec.mode == "workspace-write":
         if run.imported_output(n, placement.COMMITS_BLOB) is None:
             run.abandon("no_deliverable", "placement_commits_missing")
             return
@@ -3888,6 +3903,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             status, error = "failed", refusal
             start_refusal = StartRefusal.SETUP
             return
+        if placed_server is None:
+            record["audit_before"] = change_capture.snapshot(spec.worktree)
         if record.get("review_attempt"):
             # A bound formal attempt runs only inside the agent runtime's attempt boundary, with the rendered
             # prompt's exact bytes: no dispatch context, no task-store grant, no ordinary launch (#12114).
@@ -4168,8 +4185,9 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             final_text = final.read_text(errors="replace") if final and final.exists() else None
             stdout = stdout_path.read_text(errors="replace")
             stderr = stderr_path.read_text(errors="replace")
+            change_capture.record_tools(record, stdout, spec.worktree)
             parse_options: dict[str, object] = (
-                {"output_schema": schema} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
+                {"output_schema": change_report.transport(schema)} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
             )
             if observe_agy_model_request is not None:
                 parse_options["observe_model_request"] = observe_agy_model_request
@@ -4189,7 +4207,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                 pending_conversation = conversation
                 continuations += 1
                 continue
-            text = parsed.text
+            text = change_report.extract(record, parsed.text, structured=schema is not None)
             receipt_checked = parsed.error is None and schema is None
             review_refusal = _receipt_failure(record, text, lock=locked) if receipt_checked else None
             if review_refusal and not claude_identity_refusal and (
@@ -4302,7 +4320,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             if parsed.provider_terminal_error_code is not None and not (continuations or correction_launches):
                 record["provider_terminal_error_code"] = parsed.provider_terminal_error_code
         validate = status == "done" or (spec.mode == "workspace-write" and record["provider_terminal_failure"])
-        if validate and schema is not None and (spec.agent != "agy" or record["provider_terminal_failure"]):
+        if validate and schema is not None:
             from lu_machinery.agent_runtime.adapters._output_schema import (
                 has_submitted_payload,
                 json_value,
@@ -4470,6 +4488,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                     cause = ("orchestrator_tree_unproven: the turn's processes were not proven gone before its tree "
                              "was checked")
                     record.update(status="no_deliverable", error=cause, no_deliverable_reason=cause)
+            change_audit.settle(record, spec.worktree, placed=placed_server is not None, drafts=_savant_draft(record))
             if "orchestrator" not in record and (running_children := _running_children(record)):
                 # A run that ends while a task it dispatched still runs left that result unconsumed (#12156).
                 record["orphaned_child_tasks"] = running_children
