@@ -606,8 +606,8 @@ _LITERAL_SENTINELS.update(_GLOB_SENTINELS)
 # Marks a double-quoted ``$NAME`` or ``${NAME}`` (#2506): its value is one word, never split or
 # matched as a pattern. Expansion drops the marker.
 _QUOTED_EXPANSION = "\ue00c"
-# Marks a word with a quoted or escaped part (#2506): Bash reads no reserved word in it
-# (``"esac"``, ``\done``). `_Expander._segment` drops it once reserved words are read.
+# Marks a word with a quoted or escaped part (#2506): Bash reads no reserved word in it, so a
+# quoted ``"esac"`` stays a case pattern. Only `_Expander._strip_reserved` reads it.
 _QUOTED_WORD = "\ue00d"
 # The ``$`` of an unquoted ANSI-C ``$'`` opener (#10633): the span stays
 # undecoded literal text, and ``_expand_word`` marks its value unknown there.
@@ -1231,23 +1231,25 @@ class _Expander:
     def _strip_reserved(self, tokens: list[str], prev_op: str = "") -> tuple[list[str], str]:
         """Drop leading reserved words (tracking scope); return rest + ``for``/``select``/``case``.
 
-        In a ``case`` pattern list only ``esac`` is reserved, and only where a pattern list may
-        start (not after ``(`` or ``|``).
+        In a ``case`` pattern list only an unquoted ``esac`` is reserved, and only where a pattern
+        list may start (not after ``(`` or ``|``). Elsewhere a quoted reserved word is still read
+        as reserved, which errs toward the compound reading.
         """
         header = ""
         self.timed = False
+        marked, tokens = tokens, [tok.replace(_QUOTED_WORD, "") for tok in tokens]
         i = 0
         while i < len(tokens):
             tok = tokens[i]
             if self.frames[-1:] == ["case"]:
-                if tok == "esac" and prev_op not in {"(", "|"}:
+                if marked[i] == "esac" and prev_op not in {"(", "|"}:
                     self.frames.pop()
                     i += 1
                     continue
                 break
             if tok in _COMPOUND_OPENERS:
                 self.frames.append("case" if tok == "case" else "compound")
-                if tok == "case" and tokens[i + 2 : i + 4] == ["in", "esac"]:
+                if tok == "case" and marked[i + 2 : i + 4] == ["in", "esac"]:
                     self.frames.pop()  # ``case x in esac``: no arms
                     header = tok
                     i += 4
@@ -1286,7 +1288,6 @@ class _Expander:
 
     def _segment(self, tokens: list[str], prev_op: str, next_op: str) -> list[ShellWord]:
         body, header = self._strip_reserved(tokens, prev_op)
-        body = [tok.replace(_QUOTED_WORD, "") for tok in body]  # quoting matters only to reserved words
         self.uv_dir_bound = self._bound("UV_WORKING_DIR")
         # ``UV_ENV_FILE`` names a dotenv file a nested uv reads ``UV_WORKING_DIR`` from.
         self.uv_env_file_bound = self._bound("UV_ENV_FILE")
