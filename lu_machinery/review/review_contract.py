@@ -18,6 +18,7 @@ from functools import lru_cache
 from importlib.resources import (  # nosemgrep: python.lang.compatibility.python37-compatibility-importlib2
     files as _package_files,
 )
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -1691,10 +1692,6 @@ _RESULT_GRAMMAR = {
     # The claim covers every check_text call and takes no scope: a phrase or quote after it is refused.
     "check_text": re.compile(r"check_text[ \t]+returned[ \t]+no[ \t]+problems(?P<suspicions>[ \t]+or[ \t]+suspicions)?"),
 }
-# Prose that names one of these tools, in any wording. In a JSON excerpt the name is a whole string token.
-_RESULT_TOOL_PROSE = re.compile(
-    rf"(?:{'|'.join(_RESULT_GRAMMAR)})(?!\w)(?!\\*\"[ \t]*(?:[,:}}\]]|\Z))", re.IGNORECASE,
-)
 _RESULT_SEGMENT_END = re.compile(r"(?:,[ \t]+and|,)[ \t]*\Z")
 
 
@@ -1804,6 +1801,30 @@ def _check_text_count_zero(view: Mapping[str, Any], field: str) -> bool:
         return isinstance(counts, Mapping) and all(type(count) is int and count == 0 for count in counts.values())
     count = summary.get("suspicions_count")
     return type(count) is int and count == 0
+
+
+def _repeats_own_query(clause: str, event: Mapping[str, Any]) -> bool:
+    """Whether ``clause`` says about a result-form tool what this call's own query said (#3003 review F14).
+
+    Sources repeats a query in its answer even on a miss, so such text shows what was asked, not what was found.
+    It repeats the query when a tool name and the word beside it stand together in both. A clause that is the
+    call's whole JSON result shows its query as a query, so it stays an excerpt.
+    """
+    def tool_pairs(text: str) -> set[tuple[str, str]]:
+        words = [
+            next((tool for tool in _RESULT_GRAMMAR if tool in word), word)
+            for word in re.findall(r"\w+", unicodedata.normalize("NFC", text).casefold())
+        ]
+        return {pair for pair in pairwise(words) if not _RESULT_GRAMMAR.keys().isdisjoint(pair)}
+
+    said = tool_pairs(clause)
+    if not said:
+        return False
+    results = event.get("structured") or ()
+    if any(decoded in results for decoded in _json_text_block_object(clause)):
+        return False
+    asked = [event.get("arguments"), *(view.get("query") for view in results)]
+    return any(not said.isdisjoint(tool_pairs(text)) for text in _structured_source_texts(asked))
 
 
 def _tool_result_claim_supported(claim: str, events: Sequence[Mapping[str, Any]]) -> bool:
@@ -2263,13 +2284,14 @@ def validate_item_claims(
                 claims_total += len(claims)
                 # A cited clause is supported as one excerpt, as on the base, or else part by part through the
                 # result forms only (#3003). An excerpt is never matched in parts, so a fragment cannot borrow
-                # the output of another word than the one its clause names. Prose that names a result-form tool is
-                # never an excerpt: Sources echoes a query even on a miss, so it could quote itself (review F14).
-                if (sources or not _RESULT_TOOL_PROSE.search(clause)) and any(
+                # the output of another word than the one its clause names, and prose about a result-form tool
+                # cannot quote the call's own query back (review F14).
+                if any(
                     isinstance(event.get("tool"), str)
                     and isinstance(event.get("arguments"), Mapping)
                     and event.get("status", "ok") == "ok"
                     and any(claim_matches(clause, text) for text in result_texts(event))
+                    and (sources or not _repeats_own_query(clause, event))
                     for event in candidates
                 ):
                     continue

@@ -6044,6 +6044,7 @@ def test_check_text_claim_takes_no_quoted_scope_and_unscoped_reads_every_call(st
     "check_text returned no problems.", f"check_text returned no problems for «{REV5E_BIOGRAPHY_TEXT}».",
     "check_text\nreturned no problems.", '"check_text" gave no problems.', "mcp__sources__check_text returned no problems.",
     "verify_words found хліб.", "Check_russian_shadow returned no Russian match for хліб.",
+    '"check_text", as run, returned no problems.',
 ])
 def test_result_assertion_echoed_by_a_sources_query_is_not_an_excerpt(claim):
     """Defect class (#3003 review F14): Sources repeats a query in its answer even on a miss, so a reviewer's
@@ -6056,11 +6057,29 @@ def test_result_assertion_echoed_by_a_sources_query_is_not_an_excerpt(claim):
         "search_style_guide", {"query": claim}, f'No results in style guide for: "{claim}"', echo)
     events = captured_sources_events(trace, trusted_relay=True)
     assert any(claim in text for text in events[-1]["result"])
-    _, result = validate_ukrainian_reply_claims(_rev5e_reply(claim), tool_events=events)
-    assert result.claims_unsupported == 1, claim
-    # A JSON excerpt that holds the tool name as a value is still literal captured output.
-    _, result = validate_ukrainian_reply_claims(_rev5e_reply('"tool":"verify_words","success":true'), tool_events=events)
-    assert (result.claims_total, result.claims_unsupported) == (1, 0), result.dropped_claims
+    for echoed in (claim, f'for: "{claim}"'):
+        _, result = validate_ukrainian_reply_claims(_rev5e_reply(echoed), tool_events=events)
+        assert result.claims_unsupported == 1, echoed
+    # The same call's whole JSON result shows the query as a query, so it is still literal captured output.
+    _, result = validate_ukrainian_reply_claims(
+        _rev5e_reply(json.dumps(echo, ensure_ascii=False, separators=(",", ":"))), tool_events=events)
+    assert result.claims_unsupported == 0, result.dropped_claims
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+def test_json_result_that_mentions_a_result_tool_stays_a_literal_excerpt():
+    """Defect class (#3003 review F14, round 2): a verbatim verify_words result is refused because a checked
+    word, repeated inside its summary string, is also the name of a Sources tool.
+    """
+    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
+
+    words = ["вода", "check_text"]
+    prose, structured = _verify_words_result(words, ["вода"])
+    events = captured_sources_events(_relay_line("verify_words", {"words": words}, prose, structured), trusted_relay=True)
+    whole = json.dumps(structured, ensure_ascii=False, separators=(",", ":"))
+    for excerpt in (whole, whole[1:whole.index(',"result"')], "**check_text** — NOT FOUND"):
+        _, result = validate_ukrainian_reply_claims(_rev5e_reply(excerpt), tool_events=events)
+        assert (result.claims_total > 0, result.claims_unsupported) == (True, 0), (excerpt, result.dropped_claims)
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
