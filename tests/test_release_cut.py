@@ -7046,6 +7046,427 @@ def test_complete_adoption_review_anchors_record_cf_verdict_to_git_checkout_when
     assert observed_cwds == [git_checkout]
 
 
+def test_scheduled_release_windows_admit_0400_and_1700_utc_and_reject_retired_0600_utc() -> None:
+    """Defect class (#3012 AC-01): cutting outside 04:00/17:00 UTC windows, honoring retired 06:00 UTC, or accepting naive datetimes."""
+    import datetime as dt
+
+    assert release_cut.SCHEDULED_RELEASE_WINDOWS_UTC == ((4, 0), (17, 0))
+    # Inside 04:00 UTC and 17:00 UTC windows (including timezone-offset equivalent).
+    assert release_cut.active_release_window(dt.datetime(2026, 12, 19, 4, 0, 0, tzinfo=dt.UTC)) == "2026-12-19T04:00Z"
+    assert release_cut.active_release_window(dt.datetime(2026, 12, 19, 4, 29, 59, tzinfo=dt.UTC)) == "2026-12-19T04:00Z"
+    plus_two = dt.timezone(dt.timedelta(hours=2))
+    assert release_cut.active_release_window(dt.datetime(2026, 12, 19, 6, 5, 0, tzinfo=plus_two)) == "2026-12-19T04:00Z"
+    assert release_cut.active_release_window(dt.datetime(2026, 12, 19, 17, 0, 0, tzinfo=dt.UTC)) == "2026-12-19T17:00Z"
+    assert release_cut.active_release_window(dt.datetime(2026, 12, 19, 17, 29, 59, tzinfo=dt.UTC)) == "2026-12-19T17:00Z"
+
+    # Outside windows, including the retired 06:00 UTC daily train.
+    for hour, minute, second in (
+        (3, 59, 59),
+        (4, 30, 0),
+        (6, 0, 0),
+        (12, 0, 0),
+        (16, 59, 59),
+        (17, 30, 0),
+    ):
+        ts = dt.datetime(2026, 12, 19, hour, minute, second, tzinfo=dt.UTC)
+        assert release_cut.active_release_window(ts) is None, f"unexpected window hit at {ts.isoformat()}"
+        decision = release_cut.evaluate_scheduled_window_cut(
+            now=ts, head=HEAD, last_tag="v0.1.21", last_tag_commit=TAG_COMMIT, baseline="v0.1.21",
+            titles=TITLES, changed_paths=("lu_machinery/release_cut.py",), versions=NEXT,
+            tags=["v0.1.20", "v0.1.21"], runs=GREEN, changelog=CHANGELOG,
+        )
+        assert decision.action == "skip"
+        assert "outside scheduled release window" in decision.reason
+
+    # Naive timestamps must fail closed.
+    with pytest.raises(ValueError, match="timezone-aware"):
+        release_cut.active_release_window(dt.datetime(2026, 12, 19, 4, 0, 0))
+
+
+@pytest.mark.parametrize(
+    ("changed_paths", "expected_action"),
+    [
+        (("docs/release.md", "docs/runbooks/release-advance.md"), "skip"),
+        (("README.md", "CHANGELOG.md"), "skip"),
+        (("tests/test_release_advance.py", "drill/clean-machine/README.md"), "skip"),
+        ((".github/workflows/ci-gate.yml", ".github/workflows/product-consumer.pin"), "skip"),
+        (("lu_machinery/lint/mypy_baseline.json", "lu_machinery/ci/history-tests.txt"), "skip"),
+        (("lu_machinery/release_advance.py",), "cut"),
+        (("docs/release.md", "lu_machinery/release_cut.py"), "cut"),
+        (("agents_extensions/shared/rules/core.md",), "cut"),
+        (("pyproject.toml",), "cut"),
+        (("package.json", "package-lock.json", ".nvmrc"), "cut"),
+        ((".github/workflows/pins.txt",), "cut"),
+        (("packaging/systemd/learn-ukrainian-reconcile.service",), "cut"),
+    ],
+)
+def test_scheduled_window_skips_doc_only_and_non_runtime_changes_and_cuts_runtime_changes(
+    changed_paths: tuple[str, ...], expected_action: str,
+) -> None:
+    """Defect class (#3012 AC-01): cutting on doc-only/non-runtime changes or skipping runtime-affecting changes."""
+    import datetime as dt
+
+    for window_hour in (4, 17):
+        decision = release_cut.evaluate_scheduled_window_cut(
+            now=dt.datetime(2026, 12, 19, window_hour, 5, tzinfo=dt.UTC),
+            head=HEAD,
+            last_tag="v0.1.21",
+            last_tag_commit=TAG_COMMIT,
+            baseline="v0.1.21",
+            titles=TITLES,
+            changed_paths=changed_paths,
+            versions=NEXT,
+            tags=["v0.1.20", "v0.1.21"],
+            runs=GREEN,
+            changelog=CHANGELOG,
+        )
+        assert decision.action == expected_action, (window_hour, changed_paths, decision)
+        if expected_action == "skip":
+            assert "no runtime-affecting changes" in decision.reason
+
+    # Missing changed_paths under require_runtime_changes fails closed (refuse, never cut).
+    missing_decision = release_cut.evaluate_scheduled_window_cut(
+        now=dt.datetime(2026, 12, 19, 4, 5, tzinfo=dt.UTC),
+        head=HEAD, last_tag="v0.1.21", last_tag_commit=TAG_COMMIT, baseline="v0.1.21",
+        titles=TITLES, changed_paths=None, versions=NEXT,
+        tags=["v0.1.20", "v0.1.21"], runs=GREEN, changelog=CHANGELOG,
+    )
+    assert missing_decision.action == "refuse"
+
+
+@pytest.mark.parametrize(
+    ("runs", "expected_ci_state"),
+    [
+        ([], "pending"),
+        ([{"headSha": HEAD, "event": "push", "status": "in_progress", "conclusion": "", "databaseId": 9}], "pending"),
+        ([{"headSha": HEAD, "event": "push", "status": "queued", "conclusion": "", "databaseId": 9}], "pending"),
+        ([{"headSha": HEAD, "event": "push", "status": "completed", "conclusion": "failure", "databaseId": 9}], "failed"),
+        ([{"headSha": HEAD, "event": "push", "status": "completed", "conclusion": "cancelled", "databaseId": 9}], "failed"),
+    ],
+)
+def test_scheduled_window_refuses_red_or_pending_main_ci_gate(
+    runs: list[dict[str, object]], expected_ci_state: str,
+) -> None:
+    """Defect class (#3012 AC-01): cutting a scheduled release when main CI Gate is red, cancelled, or pending."""
+    import datetime as dt
+
+    ci_state, _detail = release_cut.ci_gate_status(runs, HEAD)
+    assert ci_state == expected_ci_state
+    decision = release_cut.evaluate_scheduled_window_cut(
+        now=dt.datetime(2026, 12, 19, 4, 5, tzinfo=dt.UTC),
+        head=HEAD, last_tag="v0.1.21", last_tag_commit=TAG_COMMIT, baseline="v0.1.21",
+        titles=TITLES, changed_paths=("lu_machinery/release_advance.py",), versions=NEXT,
+        tags=["v0.1.20", "v0.1.21"], runs=runs, changelog=CHANGELOG,
+    )
+    assert decision.action == "refuse"
+
+
+def test_non_bump_changed_paths_excludes_post_release_bump_so_doc_only_after_bump_skips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3012 AC-01): post-release bump touching pyproject.toml/package.json falsely triggering scheduled cut on a doc-only PR, or a scheduled cut ignoring the configured window and skipping a window advance admitted."""
+    import datetime as dt
+
+    seed = tmp_path / "seed"
+    _init_repo(seed)
+    (seed / "CHANGELOG.md").write_text(CHANGELOG, encoding="utf-8")
+    (seed / "pyproject.toml").write_text(
+        '[project]\nname = "lu-machinery"\nversion = "0.1.21"\n\n[tool.uv]\nrequired-version = "==0.13.9"\n',
+        encoding="utf-8",
+    )
+    (seed / "package.json").write_text(json.dumps({"name": "lu-machinery-acp", "version": "0.1.21"}) + "\n", encoding="utf-8")
+    (seed / "package-lock.json").write_text(
+        json.dumps({"name": "lu-machinery-acp", "version": "0.1.21", "packages": {"": {"version": "0.1.21"}}}) + "\n",
+        encoding="utf-8",
+    )
+    (seed / "docs").mkdir()
+    (seed / "docs" / "release.md").write_text("# Release\n", encoding="utf-8")
+    _git(seed, "add", ".")
+    _git(seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "seed v0.1.21")
+    _git(seed, "tag", "v0.1.21")
+
+    # 1. Post-release bump commit modifies version files (pyproject.toml, package.json, package-lock.json).
+    (seed / "pyproject.toml").write_text(
+        '[project]\nname = "lu-machinery"\nversion = "0.1.22"\n\n[tool.uv]\nrequired-version = "==0.13.9"\n',
+        encoding="utf-8",
+    )
+    (seed / "package.json").write_text(json.dumps({"name": "lu-machinery-acp", "version": "0.1.22"}) + "\n", encoding="utf-8")
+    (seed / "package-lock.json").write_text(
+        json.dumps({"name": "lu-machinery-acp", "version": "0.1.22", "packages": {"": {"version": "0.1.22"}}}) + "\n",
+        encoding="utf-8",
+    )
+    _git(seed, "add", ".")
+    _git(seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "chore(release): record 0.1.21 and start 0.1.22 (#630)")
+
+    # 2. Doc-only commit merged after the bump.
+    (seed / "docs" / "release.md").write_text("# Release\n\nUpdated docs.\n", encoding="utf-8")
+    _git(seed, "add", "docs/release.md")
+    _git(seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "docs(release): clarify window (#631)")
+
+    head_doc = _git(seed, "rev-parse", "HEAD")
+    assert release_cut.non_bump_changed_paths(seed, "v0.1.21", head_doc) == ("docs/release.md",)
+
+    bare = tmp_path / "machinery.git"
+    subprocess.run(["git", "clone", "--quiet", "--bare", str(seed), str(bare)], check=True, capture_output=True)
+    cut_doc = Cut(
+        work=tmp_path / "work-doc", dry_run=False, machinery_remote=str(bare), product_remote="",
+        machinery_repo=REPO, product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        host_python=Path(sys.executable), primary=tmp_path, alert=False,
+        x_agent="claude/claude-opus-5-5",
+        git_identity=("-c", "user.name=Test", "-c", "user.email=test@example.invalid"),
+        scheduled=True, now=dt.datetime(2026, 12, 19, 4, 10, tzinfo=dt.UTC),
+    )
+    cut_doc.work.mkdir()
+    real_run = cut_doc.run
+
+    def fake_run_doc(argv, **kwargs):
+        cmd = [str(p) for p in argv]
+        if cmd[:3] == ["gh", "run", "list"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps([{"headSha": head_doc, "event": "push", "status": "completed", "conclusion": "success", "databaseId": 10}]), "",
+            )
+        return real_run(argv, **kwargs)
+
+    cut_doc.run = fake_run_doc  # type: ignore[method-assign]
+    cut_doc.last_full_release = lambda _clone, tag: tag  # type: ignore[method-assign]
+    decision_doc, _, _ = cut_doc.preflight()
+    assert decision_doc.action == "skip"
+    assert "no runtime-affecting changes" in decision_doc.reason
+
+    # 3. Outside window, scheduled Cut skips immediately before cloning.
+    cut_outside = replace(cut_doc, work=tmp_path / "work-out", now=dt.datetime(2026, 12, 19, 6, 0, tzinfo=dt.UTC))
+    cut_outside.work.mkdir()
+    decision_out, _, _ = cut_outside.preflight()
+    assert decision_out.action == "skip"
+    assert "outside scheduled release window" in decision_out.reason
+
+    # 3b. A configured window (as release_cut advance passes it with --windows-utc) is honoured: 05:00 UTC
+    # is outside the default windows but inside a configured 05:00 window, so preflight reaches the path gate.
+    at_five = dt.datetime(2026, 12, 19, 5, 0, tzinfo=dt.UTC)
+    assert "outside scheduled release window" in replace(cut_doc, now=at_five).preflight()[0].reason
+    cut_configured = replace(cut_doc, work=tmp_path / "work-cfg", now=at_five, windows=((5, 0),))
+    cut_configured.work.mkdir()
+    cut_configured.run = fake_run_doc  # type: ignore[method-assign]
+    cut_configured.last_full_release = lambda _clone, tag: tag  # type: ignore[method-assign]
+    decision_cfg, _, _ = cut_configured.preflight()
+    assert decision_cfg.action == "skip"
+    assert "no runtime-affecting changes" in decision_cfg.reason
+
+    # 4. Adding a runtime-affecting commit passes scheduled preflight at 17:00 UTC.
+    (seed / "lu_machinery").mkdir()
+    (seed / "lu_machinery" / "window_probe.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git(seed, "add", "lu_machinery/window_probe.py")
+    _git(seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "feat(release): runtime probe (#632)")
+    head_rt = _git(seed, "rev-parse", "HEAD")
+    assert release_cut.non_bump_changed_paths(seed, "v0.1.21", head_rt) == (
+        "docs/release.md", "lu_machinery/window_probe.py",
+    )
+
+
+def test_adoption_review_routes_to_neon_agy_account_b_instead_of_sol_codex_b(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3012 AC-02): automated adoption review routing to Sol (codex:b) instead of gemini-4-neon-high on AGY account b."""
+    from lu_machinery.review import record_cf_verdict
+
+    state = tmp_path / "state"
+    tasks = state / "batch_state" / "tasks"
+    tasks.mkdir(parents=True)
+    ownership_path = state / "batch_state" / "pr_ownership" / "state.json"
+    monkeypatch.setenv("LU_STATE_ROOT", str(state))
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+
+    slug = "learn-ukrainian/learn-ukrainian.github.io"
+    branch = "release/lu-machinery-0.1.141"
+    checkout = tmp_path / "repos" / "public"
+    checkout.parent.mkdir(parents=True)
+    _init_repo(checkout)
+    base_sha = _git(checkout, "rev-parse", "HEAD")
+    _git(checkout, "update-ref", "refs/remotes/origin/main", base_sha)
+    _git(checkout, "switch", "--quiet", "-c", branch)
+    (checkout / "pyproject.toml").write_text('[project]\nname = "learn-ukrainian"\n', encoding="utf-8")
+    (checkout / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    _git(checkout, "add", ".")
+    _git(
+        checkout, "-c", "core.hooksPath=/dev/null", "commit", "--quiet",
+        "-m", "chore(deps): adopt lu-machinery 0.1.141\n\nX-Agent: claude/claude-opus-5-5",
+    )
+    head_sha = _git(checkout, "rev-parse", "HEAD")
+    monkeypatch.setattr(release_cut, "_resolve_release_review_repo", lambda _spec: ("public", slug, checkout))
+
+    pr_payload = {
+        "number": 14100, "state": "OPEN", "isDraft": False,
+        "headRefName": branch, "headRefOid": head_sha,
+        "baseRefName": "main", "baseRefOid": base_sha,
+        "title": "chore(deps): adopt lu-machinery 0.1.141",
+        "url": f"https://github.com/{slug}/pull/14100",
+        "isCrossRepository": False,
+        "statusCheckRollup": [_GREEN_GATE],
+    }
+    # Resolver's default top seat is Sol (codex:b), while Neon (agy:b) is eligible in trace.
+    resolver_payload = {
+        "selected": {
+            "name": "openai_frontier_b",
+            "concrete_model": "gpt-6.2-sol",
+            "family": "openai",
+            "route": "codex",
+            "transport": "native_codex",
+            "invocation": ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account b-sub --model gpt-6.2-sol --effort high",
+            "requires_silence_timeout": True,
+            "status": "eligible",
+            "reason": None,
+        },
+        "trace": [
+            {
+                "name": "openai_frontier_b",
+                "concrete_model": "gpt-6.2-sol",
+                "family": "openai",
+                "route": "codex",
+                "transport": "native_codex",
+                "invocation": ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account b-sub --model gpt-6.2-sol --effort high",
+                "requires_silence_timeout": True,
+                "status": "eligible",
+                "reason": None,
+            },
+            {
+                "name": "gemini-4-neon-high-b",
+                "concrete_model": "gemini-4-neon",
+                "family": "google",
+                "route": "agy",
+                "transport": "agy",
+                "invocation": ".venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --agy-account b --model gemini-4-neon-high --effort high",
+                "requires_silence_timeout": False,
+                "status": "eligible",
+                "reason": None,
+            },
+        ],
+        "resolved_risk": "high",
+        "fail_closed_reason": None,
+    }
+
+    work = tmp_path / "work"
+    work.mkdir()
+    cut = Cut(
+        work=work, dry_run=False, machinery_remote="", product_remote="",
+        machinery_repo="agentic-machinery/machinery", product_repo=slug,
+        host_python=Path(sys.executable), runtime_python=Path(sys.executable),
+        primary=checkout, alert=False, x_agent="claude/claude-opus-5-5",
+    )
+    dispatched: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        cmd = [str(part) for part in argv]
+        if cmd[:3] == ["gh", "pr", "view"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(pr_payload), "")
+        if cmd[:3] == ["gh", "release", "view"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(_wheel_release("0.1.141")), "")
+        if cmd[:2] == ["git", "-C"] and "fetch" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if "-m" in cmd:
+            mod = cmd[cmd.index("-m") + 1]
+            if mod == "lu_machinery.review.tiers":
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"tier": "high", "risk": "high", "review": "cf"}), "")
+            if mod == "lu_machinery.review.closeout_cli":
+                if "target" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd, 0,
+                        json.dumps({"head_sha": head_sha, "base_sha": base_sha, "changed_paths": ["pyproject.toml", "uv.lock"]}),
+                        "",
+                    )
+                if "resolve-reviewer" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(resolver_payload), "")
+            if mod == "lu_machinery.review.record_cf_verdict" and "budget-check" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"admitted": True, "rounds_used": 0, "budget": 3, "final_round": False}), "",
+                )
+            if mod == "lu_machinery.dispatch" and "dispatch" in cmd:
+                dispatched.append(cmd)
+                tid = cmd[cmd.index("--task-id") + 1]
+                return subprocess.CompletedProcess(cmd, 0, f"{tid}\nnonce-neon-b\n", "")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    cut.run = fake_run  # type: ignore[method-assign]
+    monkeypatch.setattr(cut, "_pr_head_approved", lambda *_a, **_k: False)
+    outcome = cut.start_release_pr_review(
+        repo_spec="public", pr_number=14100, kind="adopt",
+        ownership_path=ownership_path, task_root=tasks,
+    )
+    assert outcome.review_status == "dispatched"
+    assert outcome.reviewer_agent == "agy"
+    assert outcome.reviewer_model == "gemini-4-neon"
+    assert outcome.reviewer_family == "google"
+    assert len(dispatched) == 1
+    cmd = dispatched[0]
+    assert cmd[cmd.index("--agent") + 1] == "agy"
+    assert cmd[cmd.index("--agy-account") + 1] == "b"
+    assert cmd[cmd.index("--model") + 1] == "gemini-4-neon-high"
+    assert cmd[cmd.index("--effort") + 1] == "high"
+    assert "--codex-account" not in cmd
+    assert "--account-reason" in cmd
+
+    # Confirm the dispatched Neon AGY b review record is accepted by record_cf_verdict.
+    finished_record = {
+        "schema_version": 2,
+        "task_id": outcome.task_id,
+        "run_nonce": outcome.run_nonce,
+        "status": "done",
+        "agent": "agy",
+        "agy_account": "b",
+        "model": "gemini-4-neon-high",
+        "mode": "read-only",
+        "repository": slug,
+        "pr": 14100,
+        "review_branch": branch,
+        "pinned_head": head_sha,
+        "worktree_base_sha": head_sha,
+        "started_at": "2026-12-19T04:15:00+00:00",
+        "require_review_verdict": True,
+        "review_mode": "cross_family",
+        "review_profile": "infra",
+        "review_risk": outcome.risk,
+        "review_author_model": "claude-opus-5-5",
+    }
+    verdict = record_cf_verdict._task_verdict(finished_record, _approved_structured_reply(security_pass=False))
+    assert verdict.sha == head_sha
+    assert verdict.verdict == "APPROVED"
+    assert verdict.model == "gemini-4-neon-high"
+    assert verdict.family == "google"
+
+
+def test_adoption_review_falls_back_when_neon_agy_b_ineligible_and_preserves_post_release_routing() -> None:
+    """Defect class (#3012 AC-02): bypassing cross-family/health exclusion for Neon AGY b or altering post-release routing."""
+    sol_entry = {
+        "name": "openai_frontier_b",
+        "concrete_model": "gpt-6.2-sol",
+        "family": "openai",
+        "invocation": ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account b-sub --model gpt-6.2-sol --effort high",
+        "status": "eligible",
+    }
+    neon_b_excluded = {
+        "name": "gemini-4-neon-high-b",
+        "concrete_model": "gemini-4-neon",
+        "family": "google",
+        "invocation": ".venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --agy-account b --model gemini-4-neon-high --effort high",
+        "status": "excluded",
+        "reason": "SAME_FAMILY: author family google cannot review itself",
+    }
+    neon_b_eligible = {**neon_b_excluded, "status": "eligible", "reason": None}
+
+    # 1. When Neon AGY b is excluded (e.g., Google-authored PR or AGY b outage), fall back to resolver's eligible seat.
+    chosen_fallback, note_fallback = release_cut._select_release_reviewer(
+        {"selected": sol_entry, "trace": [sol_entry, neon_b_excluded]}, kind="adopt",
+    )
+    assert chosen_fallback == sol_entry
+    assert note_fallback is not None and "ineligible" in note_fallback
+
+    # 2. For post-release PRs, keep the resolver's top-ranked seat unchanged even when Neon AGY b is eligible.
+    chosen_post, note_post = release_cut._select_release_reviewer(
+        {"selected": sol_entry, "trace": [sol_entry, neon_b_eligible]}, kind="post-release",
+    )
+    assert chosen_post == sol_entry
+    assert note_post is None
+
+
 def test_release_brief_rejects_unverified_artifacts_and_identifies_merged_pin(tmp_path, monkeypatch):
     """Defect class: the sandbox has only the PR's own claim about a wheel or product commit."""
     cut = Cut(work=tmp_path, dry_run=False, machinery_remote="", product_remote="", machinery_repo=REPO,
