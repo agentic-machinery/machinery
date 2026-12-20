@@ -155,16 +155,17 @@ def test_slow_answering_receiver_cannot_hold_the_export_past_its_total_deadline(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: a receiver that keeps answering just inside each read timeout stalls settlement past the cap."""
     monkeypatch.setattr(otlp, "TIMEOUT_S", 0.5)
+    released = threading.Event()  # each phase answers late, just inside the per-read timeout; set at teardown
 
     class Slow(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             self.rfile.read(int(self.headers["Content-Length"]))
-            time.sleep(0.45)
+            released.wait(0.45)
             self.send_response(200)
             self.send_header("Content-Length", "2")
             self.end_headers()
             self.wfile.flush()
-            time.sleep(0.45)
+            released.wait(0.45)
             self.wfile.write(b"{}")
 
         def log_message(self, *_args: object) -> None:
@@ -178,6 +179,7 @@ def test_slow_answering_receiver_cannot_hold_the_export_past_its_total_deadline(
                                   environ={otlp.ENDPOINT_ENV: f"http://127.0.0.1:{server.server_port}"})
         elapsed = time.monotonic() - started
     finally:
+        released.set()
         server.shutdown()
         server.server_close()
     assert result == "failed"
