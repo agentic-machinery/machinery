@@ -1,4 +1,5 @@
-"""Read-only ops surfaces: retention plans, test slots, high-load samples, firing alerts and the disk census."""
+"""Read-only ops surfaces: retention plans, test slots, high-load samples, firing alerts, the disk census and
+open journal incidents."""
 
 from __future__ import annotations
 
@@ -6,6 +7,7 @@ import http.client
 import json
 import logging
 import math
+import re
 import time
 import urllib.parse
 from datetime import UTC, datetime
@@ -975,6 +977,131 @@ async def disk_census_reading(ctx: MonitorContext = Depends(get_ctx)) -> JSONRes
     return JSONResponse(content=payload, headers=panel_values.snapshot_headers(
         panel_values.observation_age_s(payload.get("observed_at")), DISK_STALE_AFTER_S,
         unavailable=payload.get("status") != "ok",
+    ))
+
+
+# Journal incidents (infra #2275): the host SRE watch writes this snapshot every 12 minutes.
+INCIDENTS_SCHEMA = "lu-journal-incidents.v1"
+INCIDENTS_READING_SCHEMA = "ops-journal-incidents.v1"
+# The writer's own bound: a snapshot older than this no longer describes the journals.
+INCIDENTS_STALE_AFTER_S = 30 * 60.0
+_INCIDENTS_MAX_BYTES = 2_000_000
+_INCIDENT_ID = re.compile(r"^inc-[0-9a-f]{12}$")
+# A systemd unit name with no dot in its stem, so a host name is never echoed as one. Mount,
+# automount, swap and device units are withheld: their names encode filesystem paths.
+_INCIDENT_UNIT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@_-]{0,119}(?:\.(?:service|timer|socket|path|scope|slice|target))?$")
+# The writer's public server labels; any other value is withheld.
+_INCIDENT_SERVERS = frozenset({"server-1", "server-2"})
+
+
+def _incidents_path(ctx: MonitorContext) -> Path:
+    return ctx.roots.batch_state_dir / "journal-incidents" / "latest.json"
+
+
+class _InvalidIncident(ValueError):
+    """An incident row whose required fields cannot be served as given."""
+
+
+def _incident_row(item: object, *, now: datetime) -> dict:
+    """The allow-listed fields of one open incident; any other field (a log sample among them) stays here."""
+    if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not _INCIDENT_ID.fullmatch(item["id"]):
+        raise _InvalidIncident("id")
+    count = item.get("count")
+    if type(count) is not int or not 1 <= count <= 10**12:
+        raise _InvalidIncident("count")
+    first_seen = panel_values.timestamp(item.get("first_seen"))
+    last_seen = panel_values.timestamp(item.get("last_seen"))
+    if first_seen is None or last_seen is None or len(first_seen) == 10 or len(last_seen) == 10:
+        raise _InvalidIncident("time")
+    first = datetime.fromisoformat(first_seen.replace("Z", "+00:00"))
+    if datetime.fromisoformat(last_seen.replace("Z", "+00:00")) < first:
+        raise _InvalidIncident("last_seen before first_seen")
+    unit = item.get("unit")
+    return {
+        "id": item["id"],
+        "server": panel_values.choice(item.get("server"), _INCIDENT_SERVERS),
+        "unit": unit if isinstance(unit, str) and _INCIDENT_UNIT.fullmatch(unit) else None,
+        "owner": panel_values.task_reference(item.get("owner")),
+        "area": panel_values.task_reference(item.get("area")),
+        "count": count,
+        "first_seen": first_seen,
+        "last_seen": last_seen,
+        "age_s": round(max(0.0, (now - first).total_seconds())),
+        "reopened": item.get("reopened") if type(item.get("reopened")) is bool else None,
+        "alerted": item.get("alerted") if type(item.get("alerted")) is bool else None,
+    }
+
+
+def _incidents_reading(path: Path, *, now: datetime) -> dict:
+    """Open journal incidents from the SRE watch's snapshot, oldest first.
+
+    A missing, unreadable, foreign or malformed snapshot is ``unknown`` with no rows, never "no
+    incidents". A snapshot whose writer reports an incomplete run is ``unknown`` and a snapshot older
+    than the writer's bound is ``stale``; both still list the incidents it holds.
+    """
+    base: dict[str, object] = {"schema": INCIDENTS_READING_SCHEMA, "requested_at": panel_values.isoformat_z(now),
+            "observed_at": None, "read_to": None, "open_count": None, "incidents": []}
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(_INCIDENTS_MAX_BYTES + 1)
+    except FileNotFoundError:
+        return {**base, "status": "unknown", "reason_code": "snapshot_missing"}
+    except OSError as exc:
+        logger.warning("journal incidents snapshot unreadable: %s", type(exc).__name__)
+        return {**base, "status": "unknown", "reason_code": "snapshot_unreadable"}
+    try:
+        if len(raw) > _INCIDENTS_MAX_BYTES:
+            raise ValueError("snapshot too large")
+        snapshot = json_depth.loads(raw, max_depth=16)
+    except (ValueError, RecursionError) as exc:
+        logger.warning("journal incidents snapshot refused: %s", type(exc).__name__)
+        return {**base, "status": "unknown", "reason_code": "snapshot_invalid"}
+    if not isinstance(snapshot, dict) or snapshot.get("schema") != INCIDENTS_SCHEMA:
+        return {**base, "status": "unknown", "reason_code": "schema_mismatch"}
+    observed_at = panel_values.timestamp(snapshot.get("observed_at"))
+    read_to = snapshot.get("read_to")
+    if (
+        observed_at is None
+        or len(observed_at) == 10
+        or type(snapshot.get("ok")) is not bool
+        or not isinstance(snapshot.get("open"), list)
+        or (read_to is not None and panel_values.timestamp(read_to) is None)
+    ):
+        return {**base, "status": "unknown", "reason_code": "snapshot_invalid"}
+    try:
+        incidents = [_incident_row(item, now=now) for item in snapshot["open"]]
+    except _InvalidIncident as exc:
+        # A dropped row would make an incomplete list read as complete.
+        logger.warning("journal incident refused: %s", exc)
+        return {**base, "status": "unknown", "reason_code": "snapshot_invalid"}
+    if len({row["id"] for row in incidents}) != len(incidents):
+        return {**base, "status": "unknown", "reason_code": "snapshot_invalid"}
+    incidents.sort(key=lambda row: (row["first_seen"], row["id"]))
+    age = (now - datetime.fromisoformat(observed_at.replace("Z", "+00:00"))).total_seconds()
+    if not snapshot["ok"]:
+        status, reason = "unknown", "incomplete_run"
+    elif age > INCIDENTS_STALE_AFTER_S:
+        status, reason = "stale", "snapshot_stale"
+    else:
+        status, reason = "ok", None
+    return {**base, "status": status, "reason_code": reason, "observed_at": observed_at,
+            "read_to": None if read_to is None else panel_values.timestamp(read_to),
+            "open_count": len(incidents), "incidents": incidents}
+
+
+@router.get("/v1/incidents")
+def journal_incidents(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """Open journal incidents (infra #2275): id, server, unit, owner, area, count, first and last seen, and age.
+
+    Read per request from the SRE watch's snapshot (one small local file). ``status`` is ``unknown``
+    with a ``reason_code`` when the snapshot is missing, foreign, malformed or from an incomplete run,
+    and ``stale`` past the writer's 30-minute bound. Only allow-listed fields are served; log text never is.
+    """
+    payload = {**_incidents_reading(_incidents_path(ctx), now=datetime.now(UTC)),
+               "stale_after_s": INCIDENTS_STALE_AFTER_S}
+    return JSONResponse(content=payload, headers=panel_values.snapshot_headers(
+        panel_values.observation_age_s(payload.get("observed_at")), INCIDENTS_STALE_AFTER_S,
+        unavailable=payload.get("status") == "unknown",
     ))
 
 
