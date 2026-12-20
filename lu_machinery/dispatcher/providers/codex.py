@@ -257,7 +257,7 @@ def _needs_openai_strict(node: object) -> bool:
     return False
 
 
-def openai_strict_schema(document: dict) -> dict:
+def openai_strict_schema(document: dict, *, wrapped: bool = False) -> dict:
     """The schema Codex can bind. The receipt schema is unchanged.
 
     Strict mode rejects ``if``, unrequired properties, and forbidden keywords.
@@ -265,8 +265,12 @@ def openai_strict_schema(document: dict) -> dict:
     uncertain, so the bound schema omits it. A Codex reply never carries the field,
     which the receipt already accepts, and a correct reply still cannot smuggle one in.
     """
-    schema = copy.deepcopy(document)
-    properties = schema.get("properties")
+    from lu_machinery.dispatcher.change_report import transport
+
+    # Resolve references before strict normalization drops $id and siblings of $ref.
+    schema = transport(document) if wrapped else copy.deepcopy(document)
+    payload = schema["properties"]["payload"] if wrapped else schema
+    properties = payload.get("properties")
     if isinstance(properties, dict):
         properties.pop("missing_capabilities", None)
     _normalize_provider_schema_types(schema)
@@ -281,8 +285,8 @@ def _strict_schema_path(spec: TaskSpec, document: dict) -> str:
     path = directory / f"{spec.task_id}.json"
     from lu_machinery.dispatcher.change_report import transport
 
-    payload = openai_strict_schema(document) if _needs_openai_strict(document) else document
-    content = json.dumps(transport(payload), separators=(",", ":")).encode("utf-8")
+    wire = openai_strict_schema(document, wrapped=True) if _needs_openai_strict(document) else transport(document)
+    content = json.dumps(wire, separators=(",", ":")).encode("utf-8")
     derived_digest = hashlib.sha256(content).hexdigest()
     spec.options["provider_output_schema_sha256"] = derived_digest
     if spec.options.get("dry_run") == "True":
