@@ -1409,15 +1409,18 @@ class _Broker:
     """Launch-bound requests, served only to descendants of this run's bubblewrap process."""
 
     agy_review: tuple[str, str] | None = None
+    agy_publish: agy_sandbox._Boundary | None = None
     agy_turn: bool = False
     slots_verify_only: bool = False
 
     def __init__(self, boundary: _Boundary | None, path: Path, *, final_delivery: tuple[str, str] | None = None,
                  deferred_delivery: Path | None = None, agy_review: tuple[str, str] | None = None,
-                 agy_turn: bool = False, slots_verify_only: bool = False):
+                 agy_turn: bool = False, slots_verify_only: bool = False,
+                 agy_publish: agy_sandbox._Boundary | None = None):
         import socket
 
         self.boundary = boundary
+        self.agy_publish = agy_publish
         self.agy_review = agy_review
         self.agy_turn = agy_turn
         self.slots_verify_only = slots_verify_only
@@ -1461,6 +1464,10 @@ class _Broker:
             raise _BrokerRefusal("the broker is bound to an AGY review")
         return self.boundary
 
+    @property
+    def publish_boundary(self) -> _Boundary | agy_sandbox._Boundary:
+        return self.agy_publish if self.agy_publish is not None else self.read_boundary
+
     def _serve(self) -> None:
         while not self.closed:
             if not self.slots.acquire(timeout=1):
@@ -1493,7 +1500,7 @@ class _Broker:
             process = (
                 self.agy_process
                 if (self.agy_review or (self.slots_verify_only and self.boundary is None))
-                else self.read_boundary.process
+                else self.publish_boundary.process
             )
         if process is None:
             return False
@@ -1532,6 +1539,7 @@ class _Broker:
                 raise _BrokerRefusal("the request is malformed")
             raw_verb, raw_request_id, payload = request["verb"], request["request_id"], request["payload"]
             verbs = (
+                ("fleet-publish",) if self.agy_publish is not None else
                 _SLOTS_VERIFY_VERBS
                 if getattr(self, "slots_verify_only", False)
                 else _AGY_TURN_VERBS if self.agy_review and self.agy_turn
@@ -1695,10 +1703,10 @@ class _Broker:
 
     def _run(self, argv: list[str], timeout_key: str, *, stdin: bytes | None = None,
              env: dict[str, str] | None = None, cwd: Path | None = None) -> dict:
-        task_id = self.agy_review[0] if self.agy_review else self.read_boundary.args.task_id
+        task_id = self.agy_review[0] if self.agy_review else self.publish_boundary.args.task_id
         env = {**_host_child_env(task_id), **(env or {})}
         if cwd is None and not self.agy_review:
-            cwd = self.read_boundary.repository
+            cwd = self.publish_boundary.repository
         with self.state:  # cleanup kills every live step, so none may start once it has begun
             if self.closed:
                 raise _BrokerRefusal("the write boundary is closing")
@@ -1774,7 +1782,7 @@ class _Broker:
                 "its task record binds no valid recipient other than this task (a parent task ID, when "
                 "present, takes precedence over dispatch --initiator); ask the dispatcher to correct the parent "
                 "task ID or, for a top-level dispatch, to pass a valid --initiator seat such as claude-cto, "
-                "and relaunch" if self.read_boundary.args.task_artifacts else
+                "and relaunch" if self.publish_boundary.args.task_artifacts else
                 "it was launched without task artifacts; ask the dispatcher to relaunch it through a native "
                 "read-only route (Claude, Codex, Cursor or OpenCode, not Savant), which grants them"))
         if self.final_publish_attempted:
@@ -1782,7 +1790,7 @@ class _Broker:
         if set(payload) != {"channel", "body", "sender", "recipient"}:
             raise _BrokerRefusal("fleet-publish takes channel, body, sender and one recipient")
         recipient, key = self.final_delivery
-        task_id = self.read_boundary.args.task_id
+        task_id = self.publish_boundary.args.task_id
         sender, target = payload["sender"], payload["recipient"]
         if not (isinstance(sender, str) and sender == task_id and isinstance(target, str) and target == recipient):
             raise _BrokerRefusal("the sender must be this task and the recipient must be its dispatcher")
