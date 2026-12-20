@@ -108,8 +108,7 @@ Let native compaction run (about 367K tokens on 1M models, per the Claude Code d
 30%, and 35% of the model window remain save-state points: keep the tracker current, save state,
 and keep working in small steps.
 
-The [Claude recall](../../thread-rollover/references/health.md#claude-judgment-recall) test is no
-longer a handover trigger for the Claude CTO. After each compaction, reread this file, run
+After each compaction, reread this file, run
 `lu-driver-state render --lane cto` and `lu-driver-state check --lane cto`, read the newest
 handoff note, and verify the lease and live workers before acting. Hand off using
 [Hand over](#hand-over) below after a compaction only when the post-compaction starting context
