@@ -382,9 +382,20 @@ def growth_report(progress: Path, weights: dict[str, float], now: float, limit: 
     running: dict[str, float] = {}
     for line in progress.read_text(encoding="utf-8").splitlines():
         try:
-            nodeid, phase, seconds = json_depth.loads(line, max_depth=2)
+            entry = json_depth.loads(line, max_depth=2)
         except ValueError:  # the kill can cut the last line short
             continue
+        if (
+            not isinstance(entry, list)
+            or len(entry) != 3
+            or not isinstance(entry[0], str)
+            or not isinstance(entry[1], str)
+            or not isinstance(entry[2], (int, float))
+            or isinstance(entry[2], bool)
+            or not math.isfinite(entry[2])
+        ):
+            raise ValueError("invalid progress event")
+        nodeid, phase, seconds = entry
         if phase == "start":
             running[nodeid] = seconds
             continue

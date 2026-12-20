@@ -985,7 +985,8 @@ jobs:
           "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests durations "$report"
 
       # always(): a shard cancelled at its time limit still says which files grew.
-      # Diagnostic only: a report that cannot be made never changes the shard's result.
+      # Diagnostic only: prints to the job log only (never GITHUB_STEP_SUMMARY)
+      # and never changes the shard's result when the report cannot be made.
       - name: Files that outgrew their weight
         if: always()
         run: |
@@ -995,14 +996,8 @@ jobs:
             echo "pytest reported no test; no growth to print"
             exit 0
           fi
-          # Held in a variable: the tests could write to any file staged in $work.
-          if report="$("$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests growth \
-            --progress "$work/progress.jsonl" --durations tests/pytest_shard_weights.json)"; then
-            printf '%s\n' "$report"
-            # A test ID is contributor-controlled and the summary renders Markdown,
-            # so it goes in a literal block. No report line can start with a fence.
-            printf '~~~text\n%s\n~~~\n' "$report" >> "$GITHUB_STEP_SUMMARY"
-          else
+          if ! "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests growth \
+            --progress "$work/progress.jsonl" --durations tests/pytest_shard_weights.json; then
             echo "::warning::the growth report could not be made"
           fi
 

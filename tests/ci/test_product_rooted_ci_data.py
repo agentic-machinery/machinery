@@ -275,8 +275,8 @@ def test_shard_killed_at_its_time_limit_names_the_test_it_was_running(tmp_path: 
     """Defect class: a shard cancelled mid-test leaves no record of the test that used up its time.
 
     Runs the recorder exactly as tests.yml writes it, kills pytest inside a test, then runs the
-    workflow's own report step, which must also survive a record it cannot read and keep a
-    contributor's test ID literal in the Markdown summary.
+    workflow's own report step, which must also survive a record it cannot read, escape log
+    commands, and print to the job log only (never GITHUB_STEP_SUMMARY).
     """
     steps = yaml.safe_load((REPO / ".github/workflows/tests.yml").read_text(encoding="utf-8"))["jobs"]["pytest"]["steps"]
     run = {step["name"]: step for step in steps if "name" in step}
@@ -284,7 +284,7 @@ def test_shard_killed_at_its_time_limit_names_the_test_it_was_running(tmp_path: 
     (tmp_path / "machinery_ci_recorder.py").write_text(recorder, encoding="utf-8")
     tests = tmp_path / "tests"
     tests.mkdir()
-    hostile = "~~~ **bold** [link](https://example.com)"
+    hostile = "##[error] ~~~ **bold** [link](https://example.com)"
     (tests / "test_stuck.py").write_text(
         "import threading\nfrom pathlib import Path\n\nimport pytest\n\ndef test_quick():\n    pass\n\n"
         f"@pytest.mark.parametrize('n', [1], ids=[{hostile!r}])\ndef test_never_ends(n):\n"
@@ -331,15 +331,18 @@ def test_shard_killed_at_its_time_limit_names_the_test_it_was_running(tmp_path: 
 
     shown = show()
     assert shown.returncode == 0, shown.stdout + shown.stderr
-    assert f'- still running when the shard stopped: "tests/test_stuck.py::test_never_ends[{hostile}]", ' in shown.stdout
+    escaped_hostile = hostile.replace("#", "\\u0023")
+    assert f'- still running when the shard stopped: "tests/test_stuck.py::test_never_ends[{escaped_hostile}]", ' in shown.stdout
+    assert "##[" not in shown.stdout
     assert '- "tests/test_stuck.py": ' in shown.stdout
     assert "test_quick" not in shown.stdout
-    assert summary.read_text(encoding="utf-8") == f"~~~text\n{shown.stdout}~~~\n"
-    assert not [line for line in shown.stdout.splitlines() if line.lstrip().startswith(("~", "`"))]
+    assert not summary.exists()
     progress.write_text("5\n", encoding="utf-8")
     unreadable = show()
     assert unreadable.returncode == 0, unreadable.stdout + unreadable.stderr
     assert "::warning::" in unreadable.stdout
+    assert "growth report unavailable: ValueError" in unreadable.stderr
+    assert not summary.exists()
 
 
 def test_growth_report_separates_a_grown_file_from_a_slow_runner(tmp_path: Path) -> None:
