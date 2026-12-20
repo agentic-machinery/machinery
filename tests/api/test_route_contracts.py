@@ -1,5 +1,6 @@
 """Fleet-comms observer routes keep their observer contract."""
 
+import re
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -42,6 +43,36 @@ def test_credits_route_has_exact_read_only_contract() -> None:
     assert contract.match == "exact"
     assert contract.mutates is False
     assert contract.response_schema_version == "credits_api.v1"
+
+
+def test_api_publishes_no_retired_stub_or_duplicate_alias(tmp_path) -> None:
+    """Defect class: the OpenAPI schema advertises a retired stub, or one handler under two paths."""
+    from fastapi.testclient import TestClient
+
+    from lu_machinery.api import main
+    from lu_machinery.api.monitor_context import fixture_context
+    from lu_machinery.api.product_contribution import EMPTY
+
+    client = TestClient(main.create_app(fixture_context(tmp_path), product=EMPTY))
+    operations: dict[tuple[str, str], list[str]] = {}
+    for path, methods in client.get("/openapi.json").json()["paths"].items():
+        if not path.startswith("/api/"):
+            continue  # /files is the documented artifact alias of /artifacts
+        for method, operation in methods.items():
+            slug = re.sub(r"\W", "_", path)
+            handler = operation["operationId"].removesuffix(f"{slug}_{method}")
+            operations.setdefault((path.split("/")[2], handler), []).append(f"{method} {path}")
+    assert len(operations) > 50
+    assert {key: paths for key, paths in operations.items() if len(paths) > 1} == {}
+
+    for path in (
+        "/api/comms/channels/sample", "/api/comms/channels/sample/messages",
+        "/api/comms/channels/sample/deliveries", "/api/comms/channels/sample/threads/t1",
+        "/api/comms/by-module/a1/sample", "/api/comms/live-activity",
+        "/api/fleet/endpoints", "/api/fleet/agents", "/api/fleet/activity", "/api/fleet/migrations",
+        "/api/ops/v1/retention/plan-dir", "/api/session-streams/v1/plane-continuity",
+    ):
+        assert client.get(path).status_code == 404, path
 
 
 def test_product_home_replaces_machinery_index_and_contract(tmp_path, monkeypatch):
