@@ -68,15 +68,16 @@ xAI reviewers.
 
 **Use active catalog seats with headroom.** Live check:
 `.venv/bin/python -m lu_machinery.fleet.capacity_pick` (preferred) +
-`.venv/bin/python -m lu_machinery.fleet.usage show` (per-lane remaining% + pace lines)
+`/api/runtime/subscriptions` and `/api/state/pace/v1` (per-account remaining% and pace;
+CLI fallback `.venv/bin/python -m lu_machinery.fleet.usage show`)
 + `/api/delegate/active` + disk. (`codexbar usage` is retired — do not cite it.)
 
 **Mandatory pre-dispatch (binding):** Before every implement `dispatch.py dispatch`, run:
 
 ```bash
 .venv/bin/python -m lu_machinery.fleet.capacity_pick
-# pace detail per lane (remaining%, pace lines, will_last, deficit):
-.venv/bin/python -m lu_machinery.fleet.usage show
+# pace detail per account (remaining%, pace, will_last, deficit); CLI fallback: fleet.usage show
+curl -sS --max-time 3 "http://127.0.0.1:8765/api/state/pace/v1"
 # then dispatch with an explicit eligible provider/model:
 .venv/bin/python -m lu_machinery.dispatch dispatch --agent <lane> --model <catalog-model> --prompt-file <brief> --worktree
 ```

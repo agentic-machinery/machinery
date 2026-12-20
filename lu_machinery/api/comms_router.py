@@ -93,7 +93,7 @@ def message_plane_status(ctx: MonitorContext = Depends(get_ctx)):
 # Retired writes (#515). The product's OPSEC sweep still has a recipe for each, so they go after it drops them (#3016).
 
 
-@router.post("/cleanup")
+@router.post("/cleanup", deprecated=True)
 async def cleanup_zombies(max_age_hours: float = Query(24.0)):
     """Retired legacy mutation endpoint."""
     _ = max_age_hours
@@ -103,7 +103,7 @@ async def cleanup_zombies(max_age_hours: float = Query(24.0)):
     )
 
 
-@router.post("/acknowledge/{message_id}")
+@router.post("/acknowledge/{message_id}", deprecated=True)
 async def acknowledge_message(message_id: int):
     """Retired legacy mutation endpoint."""
     _ = message_id
@@ -124,7 +124,7 @@ class ChannelPostRequest(BaseModel):
     auto_snapshot: bool = True
 
 
-@router.post("/channels/{name}/post")
+@router.post("/channels/{name}/post", deprecated=True)
 async def post_to_channel(name: str, req: ChannelPostRequest, request: Request):
     """Retired browser channel mutation endpoint."""
     _ = (name, req, request)

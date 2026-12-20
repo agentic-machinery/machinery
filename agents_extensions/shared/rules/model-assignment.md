@@ -848,8 +848,8 @@ Typical live driver count (names rotate; count is the constraint):
 **Before every dispatch / CF spend**, read live headroom (do not cache percentages into policy):
 
 ```bash
-python -m lu_machinery.fleet.usage show
-curl -s http://localhost:8765/api/delegate/active
+curl -sS http://127.0.0.1:8765/api/runtime/subscriptions   # CLI fallback: .venv/bin/python -m lu_machinery.fleet.usage show
+curl -sS http://127.0.0.1:8765/api/delegate/active
 repo_root=$(dirname "$(git rev-parse --git-common-dir)")
 df -h /; du -sh "$repo_root/.worktrees"
 ```

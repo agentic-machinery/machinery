@@ -642,7 +642,10 @@ def stored_milestones(ctx: MonitorContext, *, schedule_refresh: bool = True) -> 
 
 @router.get("")
 def milestones(ctx: MonitorContext = Depends(get_ctx), view: str | None = None) -> JSONResponse:
-    """Serve one snapshot and its hourly history key, refreshing off-loop via single-flight TTL caches."""
+    """Open milestones with their issue progress and a 14-day history key.
+
+    Serve one snapshot and its hourly history key, refreshing off-loop via single-flight TTL caches.
+    """
     payload = stored_milestones(ctx)
     if view == "monitor":
         monitor = monitor_projects()

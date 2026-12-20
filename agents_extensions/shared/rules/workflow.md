@@ -512,14 +512,38 @@ an explicitly approved router-oriented cold start.
 
 Older `current.md` rows are HTML-only. Backfill is OPTIONAL — only worth it if a future thread needs to re-pickup that session. The cold-start fallback handles the missing-brief case.
 
-## Scoped queries — call the API instead of filesystem spelunking
+## Monitor API URL map
 
-When you need deterministic answers about a specific module / range /
-worktree, use these endpoints instead of grepping `orchestration/`,
-`status/`, or `review/` directly. They are the source of truth for
-agent-side reasoning.
+The Monitor (`http://127.0.0.1:8765`) answers most state questions in one call.
+**Never guess a route.** `GET /api` lists every active route, grouped by purpose and
+generated from the live OpenAPI schema, so it is never stale. `/openapi.json` has
+the parameters and `/docs` is the interactive explorer. The primary routes:
 
-| Question | Endpoint |
+| Question | Route |
+| --- | --- |
+| Which routes exist? | `GET /api` |
+| Rules, orientation, daily brief, my handoff | `GET /api/rules?scope=core&format=markdown`, `GET /api/orient?lean=true`, `GET /api/monitor/brief/v1`, `GET /api/session/current` |
+| Is the Monitor up, and which release? | `GET /api/health` |
+| Which dispatches are running or just finished? One task? | `GET /api/delegate/active`, `GET /api/delegate/recent`, `GET /api/delegate/tasks/{task_id}` |
+| Coordinators and their teams | `GET /api/session-streams/v1/coordinators` |
+| One stream's lease and recent entries | `GET /api/session-streams/v1/status/{stream_id}`, `GET /api/session-streams/v1/digest/{stream_id}` |
+| Message plane, Fleet Comms metrics, dead letters | `GET /api/comms/v1/plane-status`, `GET /api/comms/v1/metrics`, `GET /api/comms/v1/dead-letters` |
+| Queued deliveries per seat; my inbox count | `GET /api/fleet/seats`, `GET /api/comms/inbox?agent=<seat>` |
+| Open PRs with CI, review and queue state | `GET /api/git/pull-requests` |
+| Issues by category, stream hygiene, daily upkeep | `GET /api/issues/map`, `GET /api/issues/streams`, `GET /api/issues/upkeep` |
+| Which worktrees exist and which branches are they on? | `GET /api/worktrees` |
+| Subscription usage, pace and limits | `GET /api/runtime/subscriptions`, `GET /api/state/pace/v1`, `GET /api/ai-accounts/v1` |
+| Routing budget and recent routing decisions | `GET /api/state/routing-budget`, `GET /api/runtime/routing` |
+| Account sign-ins; per-agent auth mode | `GET /api/runtime/logins`, `GET /api/runtime/auth` |
+| Disk per server; server load and memory | `GET /api/ops/v1/disk`, `GET /api/telemetry/v1/servers` |
+| Test-slot queue; alerts firing now | `GET /api/ops/v1/test-slots`, `GET /api/ops/v1/alerts` |
+| One task's timeline; failing tests of a CI attempt | `GET /api/telemetry/v1/trace/{task_id}`, `GET /api/telemetry/v1/tests` |
+| Find a document, data store or research record | `GET /api/knowledge/find`, `GET /api/knowledge/manifest` |
+| Decisions waiting on the owner | `GET /api/state/owner-waits/v1` |
+
+The product adds curriculum routes, also listed by `GET /api` on a product Monitor:
+
+| Question | Route |
 | --- | --- |
 | What's module `{slug}` doing right now? | `GET /api/state/module/{track}/slug/{slug}` |
 | Give me the dashboard for modules N..M on {track} | `GET /api/state/range/{track}?start=N&end=M` |
@@ -528,17 +552,10 @@ agent-side reasoning.
 | Latest main + style reviews + "reviewer gaming" flag | `GET /api/artifacts/{track}/{slug}/review-snapshot` |
 | Does state.json agree with audit / reviews / published MDX? | `GET /api/artifacts/{track}/{slug}/drift` |
 | Recent GH Pages deployments | `GET /api/site/deployments` |
-| Which worktrees exist and which branches are they on? | `GET /api/worktrees` |
-| Open issues grouped by category, with supersede hints | `GET /api/issues/map` |
-| Per-agent auth mode (Gemini subscription vs API) | `GET /api/runtime/auth` |
 
-**Rule of thumb:** if you're about to run `ls`, `cat`, `grep`, or
-`find` against `curriculum/` / `orchestration/` / `review/` /
-`status/` / `.git/worktrees/` — check the table above first. A
-single API call almost always returns the structured answer you
-were trying to reconstruct.
-
-**Full reference:** [`docs/MONITOR-API.md`](../../../docs/MONITOR-API.md).
+**Rule of thumb:** before you run `ls`, `cat`, `grep`, `find`, `gh` or a
+Python CLI for state the Monitor holds, look the question up here or in
+`GET /api`. A CLI stays the fallback when the Monitor does not answer.
 
 ### Don't confuse `claude agents` with active-dispatch state
 

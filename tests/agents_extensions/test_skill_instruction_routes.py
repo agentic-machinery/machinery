@@ -285,17 +285,39 @@ def test_instructions_name_only_routes_the_monitor_serves(tmp_path: Path) -> Non
     paths = create_app(fixture_context(tmp_path), product=EMPTY).openapi()["paths"]
     served = {re.sub(r"\{[^}]+\}", "{}", path) for path in paths} | product_routes
     shared = SKILLS.parent
-    sources = [*SKILLS.rglob("*.md"), *(shared / "prompts").rglob("*.md"), shared / "rules/workflow.md"]
+    sources = [*SKILLS.rglob("*.md"), *(shared / "prompts").rglob("*.md"), *(shared / "rules").glob("*.md")]
     named = {
         (source.relative_to(shared).as_posix(), raw)
         for source in sources
         for raw in re.findall(
-            r"(?<![\w.])/api/(?:<[^>\n]+>|\{[^}\n]+\}|[\w./-])+", source.read_text(encoding="utf-8"))
+            # A route alone or after a host and port, as in a curl command.
+            r"(?:(?<![\w.])|(?<=:\d{4}))/api/(?:<[^>\n]+>|\{[^}\n]+\}|[\w./:-])+", source.read_text(encoding="utf-8"))
     }
     assert named
     missing = set()
     for source, raw in named:
-        route = re.sub(r"<[^>]+>|\{[^}]+\}|\b[A-Z][A-Z_]+\b", "{}", raw).rstrip("./")
+        # A path segment holding a placeholder, such as `epic:<N>`, is one parameter.
+        route = re.sub(r"[^/]*(?:<[^>]+>|\{[^}]+\}|\b[A-Z][A-Z_]+\b)[^/]*", "{}", raw.rstrip(".:/"))
         if route not in served:
             missing.add((source, raw))
     assert not missing
+
+
+def test_url_map_points_at_the_index_and_covers_every_route_group(tmp_path: Path) -> None:
+    """Defect class: the rules URL map drops the /api index or a whole group of live machinery routes."""
+    from fastapi.testclient import TestClient
+
+    from lu_machinery.api.api_index import group_of
+    from lu_machinery.api.main import create_app
+    from lu_machinery.api.monitor_context import fixture_context
+    from lu_machinery.api.product_contribution import EMPTY
+
+    workflow = (SKILLS.parent / "rules/workflow.md").read_text(encoding="utf-8")
+    url_map = workflow.split("## Monitor API URL map", 1)[1].split("\n## ", 1)[0].split("\n### ", 1)[0]
+    mapped = set(re.findall(r"`GET (/api[^`?\s]*)", url_map))
+    assert "/api" in mapped
+    index = TestClient(create_app(fixture_context(tmp_path), product=EMPTY)).get("/api").json()
+    listed = {route["path"] for group in index["groups"] for route in group["routes"]}
+    machinery = mapped & listed
+    assert len(machinery) >= 30
+    assert {group["name"] for group in index["groups"]} <= {group_of(path) for path in machinery}

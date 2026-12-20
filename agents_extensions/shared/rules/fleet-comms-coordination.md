@@ -72,6 +72,8 @@ Use the launcher-provided worker identity throughout the
 ## Plane modes
 
 ```bash
+curl -sS "http://127.0.0.1:8765/api/comms/v1/plane-status"
+# When the Monitor does not answer:
 .venv/bin/python -I -m lu_machinery.fleet_comms plane-status
 ```
 
@@ -98,13 +100,17 @@ cold-prompts; silent plane flips; “for now” cutovers.
 ## Required primitives (tool-backed)
 
 ```bash
-# Topology / health / parity
-.venv/bin/python -I -m lu_machinery.fleet_comms plane-status
-.venv/bin/python -I -m lu_machinery.fleet_comms metrics
-.venv/bin/python -I -m lu_machinery.fleet_comms backlog
-.venv/bin/python -I -m lu_machinery.fleet_comms dead-letters
+# Topology / health / parity: ask the Monitor (workflow.md § Monitor API URL map)
+curl -sS "http://127.0.0.1:8765/api/comms/v1/plane-status"
+curl -sS "http://127.0.0.1:8765/api/comms/v1/metrics"
+curl -sS "http://127.0.0.1:8765/api/fleet/seats"                    # queued deliveries per seat
+curl -sS "http://127.0.0.1:8765/api/comms/v1/dead-letters?since=all"
+# When the Monitor does not answer, the CLI has the same reads:
+.venv/bin/python -I -m lu_machinery.fleet_comms plane-status   # also metrics, backlog, dead-letters
 
 # Continuity (lease already claimed by launcher — do not re-open)
+curl -sS "http://127.0.0.1:8765/api/session-streams/v1/digest/epic:<N>?limit=20"
+# When the Monitor does not answer:
 .venv/bin/python -m lu_machinery.session_streams tail --stream epic:<N> --limit 20
 
 # Cross-family PR review and landing: the review-loop and full-send / full-stop skills.
@@ -128,7 +134,7 @@ concentration to an orchestrator or scheduler. A “No ledger update” cue is
 stale activity evidence, not provider-liveness proof and not authority to
 reclaim a lease early. Corroborate headroom with
 `.venv/bin/python -m lu_machinery.fleet.capacity_pick` and
-`.venv/bin/python -m lu_machinery.fleet.usage show` (2026-10-16) and durable authority
+`GET /api/runtime/subscriptions` (CLI fallback: `.venv/bin/python -m lu_machinery.fleet.usage show`) and durable authority
 job/reservation state. The dashboard is read-only: its filters, search,
 details, and load-more controls never select, retry, cancel, reclaim, or reroute
 work.
