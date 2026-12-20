@@ -84,9 +84,13 @@ def test_the_disk_is_reported_at_80_and_again_at_85_percent(tmp_path: Path) -> N
     assert len(publish.calls) == 3
 
 
-def _census(tmp_path: Path, monkeypatch, at: float, sizes: dict[str, float]) -> None:
-    """Install one census run, a minute old: its settings file and the textfile it wrote."""
+def _census(tmp_path: Path, monkeypatch, at: float, sizes: dict[str, float], other: float | None = None) -> None:
+    """Install one census run, a minute old: its settings file and the textfile it wrote.
+
+    ``other`` is the size of a category on a second disk; ``/proc`` stands in for it, a device of its own.
+    """
     monkeypatch.setattr(watermark, "time", SimpleNamespace(time=lambda: at + 60))
+    monkeypatch.setattr(adm, "worktrees_disk_path", lambda: Path("/"))
     prom = tmp_path / "census.prom"
     prom.write_text(
         f'lu_disk_census_last_run_timestamp_seconds{{server="host-a"}} {at}\n'
@@ -94,13 +98,15 @@ def _census(tmp_path: Path, monkeypatch, at: float, sizes: dict[str, float]) -> 
             f'lu_disk_census_category_bytes{{category="{name}",filesystem="root",server="host-a"}} {gib * _GIB}\n'
             for name, gib in sizes.items()
         )
+        + ("" if other is None else
+           f'lu_disk_census_category_bytes{{category="dumps",filesystem="other",server="host-a"}} {other * _GIB}\n')
     )
     settings = tmp_path / "census.json"
     settings.write_text(json.dumps({
         "schema": "disk-census.settings.v1", "server": "host-a", "prom_out": str(prom),
         "filesystems": [{"name": "root", "path": "/", "categories": [
             {"name": name, "paths": [f"/srv/{name}"]} for name in ("records", "scratch", "caches", "tools")
-        ]}],
+        ]}, {"name": "other", "path": "/proc", "categories": [{"name": "dumps", "paths": ["/proc/dumps"]}]}],
     }))
     settings.chmod(0o600)
     monkeypatch.setenv("LU_DISK_CENSUS_SETTINGS", str(settings))
@@ -122,6 +128,25 @@ def test_the_alert_names_the_directories_that_grew_most(tmp_path: Path, monkeypa
     _census(tmp_path, monkeypatch, 1_000_000 + 48 * hour, {"records": 12, "scratch": 1, "caches": 8, "tools": 1})
     _run(tmp_path, 81.0, publish, "t3")
     assert len(json.loads((tmp_path / "state" / watermark.GROWTH_NAME).read_text())["samples"]) == 1
+
+
+@pytest.mark.parametrize(("full", "expected"), [
+    ("/", "Largest growth in the last 1 h:\n- records +2.0 GiB"),
+    ("/proc", "Largest growth in the last 1 h:\n- dumps +40.0 GiB"),
+    ("/sys", "Largest growth: unknown, the disk census does not cover this filesystem."),
+])
+def test_growth_is_named_only_for_the_disk_that_is_full(tmp_path: Path, monkeypatch, full: str, expected: str) -> None:
+    """Defect class (#3080): a category on another disk named as the cause of this disk's alert."""
+    publish = _Recorder()
+    _census(tmp_path, monkeypatch, 1_000_000, {"records": 10}, other=10)
+    _run(tmp_path, 70.0, publish, "t1")
+    _census(tmp_path, monkeypatch, 1_003_600, {"records": 12}, other=50)
+    monkeypatch.setattr(adm, "worktrees_disk_path", lambda: Path(full))
+    _run(tmp_path, 81.0, publish, "t2")
+
+    text = publish.calls[0][0]
+    assert expected in text
+    assert [name for name in ("records", "dumps") if name in text] == [n for n in ("records", "dumps") if n in expected]
 
 
 @pytest.mark.parametrize("damage", ["missing", "no-run", "bad-history"])

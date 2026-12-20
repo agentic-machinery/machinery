@@ -876,7 +876,11 @@ Each run performs the following in every repository it sweeps (`--repo-root`, or
 5. deletes local branches whose upstream is gone, that were never tracked, or
    that track `origin/main`, on the same containment evidence (`salvage/` refs
    and branches a running task names are preserved; while a worktree has a
-   paused rebase, merge or bisect, every branch of that repository stays);
+   paused rebase, merge or bisect, every branch of that repository stays).
+   Known limit: a `git switch` to such a branch that is still writing files
+   during the deletion is not seen, and its worktree ends on a missing branch
+   ("No commits yet"). No commit is lost: take the branch's `head_sha` from the
+   receipt and run `git branch <name> <head_sha>`;
 6. archives expired no-PR agent branches through `branch_sweep` (bundle first,
    local ref only);
 7. preserves and reports unproven gone branches and orphaned worktree

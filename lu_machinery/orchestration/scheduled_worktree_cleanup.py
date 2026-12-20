@@ -1492,7 +1492,8 @@ def _delete_local_branch(
     deleted = _run_git(repo_root, "update-ref", "--no-deref", "-d", f"refs/heads/{branch}", expected_head)
     if deleted.returncode != 0:
         return (deleted.stderr or deleted.stdout or "").strip() or f"git update-ref exited {deleted.returncode}"
-    # Nothing can check the branch out any more. Whoever did so since the check above gets it back, unchanged.
+    # No new checkout can start now. Whoever finished one since the check above gets the branch back, unchanged.
+    # Known limit: a `git switch` that is still writing files shows in neither check; the runbook has the repair.
     if reason := _in_use(repo_root, branch):
         restored = _run_git(repo_root, "update-ref", f"refs/heads/{branch}", expected_head, "0" * len(expected_head))
         return reason if restored.returncode == 0 else f"branch in use but not restored at {expected_head}: {reason}"

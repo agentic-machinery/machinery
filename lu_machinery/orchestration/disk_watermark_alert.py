@@ -8,7 +8,7 @@ posts another; the recorded level keeps later readings quiet while the disk
 stays there. Falling below a level re-arms it. A publish that fails leaves the
 record unchanged so the next run retries.
 
-Each report names the directories that grew most. The hourly disk census
+Each report names the directories that grew most on that filesystem. The hourly disk census
 (:mod:`lu_machinery.hygiene.disk_census`) already measures them by category; every
 run keeps its figures for a day in :data:`GROWTH_NAME` to compare against. A
 census that cannot be read makes the growth unknown and never stops the alert.
@@ -66,6 +66,19 @@ def _census_bytes(prom_out: Path) -> tuple[float, dict[str, float]]:
     return at, sizes
 
 
+def _on_worktrees_disk(settings: disk_census.Settings) -> set[str]:
+    """Census names of the filesystem the alert is about; growth on another disk did not fill this one."""
+    device = os.stat(admission.worktrees_disk_path()).st_dev
+    names = set()
+    for filesystem in settings.filesystems:
+        try:
+            if os.stat(filesystem.path).st_dev == device:
+                names.add(filesystem.name)
+        except OSError:  # an unmounted disk is not this one
+            continue
+    return names
+
+
 def _shown(paths: tuple[str, ...]) -> str:
     home = str(Path.home())
     names = [f"~{path.removeprefix(home)}" if path.startswith(f"{home}/") else path for path in paths[:_GROWTH_LISTED]]
@@ -96,9 +109,12 @@ def growth_report(state_dir: Path) -> str:
         alerts.write_state(path, {"samples": [*kept, {"at": at, "bytes": sizes}]})
         if not kept:
             return "Largest growth: unknown until a second census run."
+        measured = _on_worktrees_disk(settings)
+        if not any(name.partition("/")[0] in measured for name in sizes):
+            return "Largest growth: unknown, the disk census does not cover this filesystem."
         # A category one of the two runs left out has no known growth.
-        grown = sorted(((sizes[name] - kept[0]["bytes"][name], name) for name in sizes if name in kept[0]["bytes"]),
-                       reverse=True)
+        grown = sorted(((sizes[name] - kept[0]["bytes"][name], name) for name in sizes
+                        if name in kept[0]["bytes"] and name.partition("/")[0] in measured), reverse=True)
     except (disk_census.SettingsError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         return f"Largest growth: unknown, the disk census could not be read ({type(error).__name__})."
     directories = {f"{fs.name}/{category.name}": category.paths for fs in settings.filesystems for category in fs.categories}
