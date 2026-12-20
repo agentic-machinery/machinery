@@ -275,7 +275,8 @@ def test_shard_killed_at_its_time_limit_names_the_test_it_was_running(tmp_path: 
     """Defect class: a shard cancelled mid-test leaves no record of the test that used up its time.
 
     Runs the recorder exactly as tests.yml writes it, kills pytest inside a test, then runs the
-    workflow's own report step, which must also survive a record it cannot read.
+    workflow's own report step, which must also survive a record it cannot read and keep a
+    contributor's test ID literal in the Markdown summary.
     """
     steps = yaml.safe_load((REPO / ".github/workflows/tests.yml").read_text(encoding="utf-8"))["jobs"]["pytest"]["steps"]
     run = {step["name"]: step for step in steps if "name" in step}
@@ -283,8 +284,10 @@ def test_shard_killed_at_its_time_limit_names_the_test_it_was_running(tmp_path: 
     (tmp_path / "machinery_ci_recorder.py").write_text(recorder, encoding="utf-8")
     tests = tmp_path / "tests"
     tests.mkdir()
+    hostile = "~~~ **bold** [link](https://example.com)"
     (tests / "test_stuck.py").write_text(
-        "import threading\nfrom pathlib import Path\n\ndef test_quick():\n    pass\n\ndef test_never_ends():\n"
+        "import threading\nfrom pathlib import Path\n\nimport pytest\n\ndef test_quick():\n    pass\n\n"
+        f"@pytest.mark.parametrize('n', [1], ids=[{hostile!r}])\ndef test_never_ends(n):\n"
         "    Path('entered').touch()\n    threading.Event().wait(60)\n", encoding="utf-8")
     (tests / "pytest_shard_weights.json").write_text(json.dumps({"tests/test_stuck.py": 0}), encoding="utf-8")
     work = tmp_path / "pytest"
@@ -328,10 +331,11 @@ def test_shard_killed_at_its_time_limit_names_the_test_it_was_running(tmp_path: 
 
     shown = show()
     assert shown.returncode == 0, shown.stdout + shown.stderr
-    assert '- still running when the shard stopped: "tests/test_stuck.py::test_never_ends", ' in shown.stdout
+    assert f'- still running when the shard stopped: "tests/test_stuck.py::test_never_ends[{hostile}]", ' in shown.stdout
     assert '- "tests/test_stuck.py": ' in shown.stdout
     assert "test_quick" not in shown.stdout
-    assert summary.read_text(encoding="utf-8") == shown.stdout
+    assert summary.read_text(encoding="utf-8") == f"~~~text\n{shown.stdout}~~~\n"
+    assert not [line for line in shown.stdout.splitlines() if line.lstrip().startswith(("~", "`"))]
     progress.write_text("5\n", encoding="utf-8")
     unreadable = show()
     assert unreadable.returncode == 0, unreadable.stdout + unreadable.stderr
