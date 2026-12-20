@@ -575,6 +575,26 @@ def store_locality(path: Path) -> Literal["local", "network", "unknown"]:
     return _store_locality(path)
 
 
+# Read stores already proven local, keyed by the resolved file's identity. The
+# mount scan costs most of a dictionary lookup (#3072). A new path, file, device
+# (a mount), or modification time misses and is checked again; only "local" is
+# kept, so a refusal is never served from here. The set is cleared when full.
+_LOCAL_READ_STORES: set[tuple[str, str, int, int, int]] = set()
+_LOCAL_READ_STORES_MAX = 64
+
+
+def _read_store_locality(store: StoreId, path: Path, info: os.stat_result) -> Literal["local", "network", "unknown"]:
+    key = (store, str(path), info.st_dev, info.st_ino, info.st_mtime_ns)
+    if key in _LOCAL_READ_STORES:
+        return "local"
+    locality = _store_locality(path)
+    if locality == "local":
+        if len(_LOCAL_READ_STORES) >= _LOCAL_READ_STORES_MAX:
+            _LOCAL_READ_STORES.clear()
+        _LOCAL_READ_STORES.add(key)
+    return locality
+
+
 # --- Sources store selector (generations are published by lu_machinery/storage/generations.py) ---
 
 GENERATIONS_DIRNAME = "sources-generations"
@@ -811,9 +831,10 @@ def resolve_store(
             if state.layout == "invalid":
                 return StoreRefusal(store, state.reason)
         path = path.resolve(strict=True)
-        if not path.is_file():
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode):
             return StoreRefusal(store, "not_a_file")
-        locality = _store_locality(path)
+        locality = _read_store_locality(store, path, info)
         if locality != "local":
             return StoreRefusal(store, f"locality_{locality}")
         return StoreBinding(store, path, provenance=provenance)
