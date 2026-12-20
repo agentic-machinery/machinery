@@ -1703,6 +1703,39 @@ def validate_owner_wait(args: argparse.Namespace) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    from lu_machinery.fleet_comms import peer_relay
+
+    if peer_relay.placed_coordinator():
+        if args.verb == "render":
+            fields: dict[str, Any] = {"lane": args.lane}
+            if args.all:
+                fields["all"] = True
+            if args.verbose:
+                fields["verbose"] = True
+            return peer_relay.coordinator_forward("driver-state-render", fields)
+        if args.verb == "show":
+            return peer_relay.coordinator_forward("driver-state-show", {"item_id": args.id})
+        if args.verb == "note":
+            return peer_relay.coordinator_forward("driver-state-note", {"item_id": args.id}, args.text)
+        if args.verb == "add" and args.kind == "handoff_note":
+            if any((args.parent, args.target, args.task_id)):
+                print(
+                    "driver-state: placed coordinator handoff_note takes no --parent, --target, or --task-id",
+                    file=sys.stderr,
+                )
+                return 2
+            fields = {"lane": args.lane, "done_when": args.done_when}
+            if args.alias is not None:
+                fields["alias"] = args.alias
+            if args.source is not None:
+                fields["source"] = args.source
+            return peer_relay.coordinator_forward("driver-state-handoff", fields, args.statement)
+        print(
+            f"driver-state: placed coordinator relay supports render, show, note, and add --kind handoff_note "
+            f"(got {args.verb})",
+            file=sys.stderr,
+        )
+        return 2
     try:
         import psycopg
     except ModuleNotFoundError as exc:

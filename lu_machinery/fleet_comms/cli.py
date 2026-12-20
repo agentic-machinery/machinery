@@ -805,6 +805,27 @@ def cmd_coordinator_relay(args: argparse.Namespace) -> int:
             return peer_relay.coordinator_forward(
                 "driver-state-show", {"item_id": args.item_id}, task=task, nonce=nonce,
             )
+        if args.driver_state_verb == "render":
+            fields = {}
+            if args.lane is not None:
+                fields["lane"] = args.lane
+            if args.all:
+                fields["all"] = True
+            if args.verbose:
+                fields["verbose"] = True
+            return peer_relay.coordinator_forward("driver-state-render", fields, task=task, nonce=nonce)
+        if args.driver_state_verb == "handoff-note":
+            body = _body_argument(args.statement)
+            fields = {}
+            if args.lane is not None:
+                fields["lane"] = args.lane
+            if args.done_when is not None:
+                fields["done_when"] = args.done_when
+            if args.alias is not None:
+                fields["alias"] = args.alias
+            if args.source is not None:
+                fields["source"] = args.source
+            return peer_relay.coordinator_forward("driver-state-handoff", fields, body, task=task, nonce=nonce)
         body = _body_argument(args.text)
         return peer_relay.coordinator_forward(
             "driver-state-note", {"item_id": args.item_id}, body, task=task, nonce=nonce,
@@ -925,8 +946,14 @@ def _add_coordinator_relay_parser(sub: Any) -> None:
     hr.add_argument("--outcome", choices=("done", "blocked", "handoff"), default="done")
     hr.set_defaults(func=cmd_coordinator_relay)
 
-    ds = ops.add_parser("driver-state", help="Bounded driver-state show/note forwarded to main's CLI")
+    ds = ops.add_parser("driver-state", help="Bounded driver-state render/show/note/handoff-note forwarded to main's CLI")
     ds_ops = ds.add_subparsers(dest="driver_state_verb", required=True)
+    ds_render = ds_ops.add_parser("render", help="Render this coordinator's own lane startup context")
+    ds_render.add_argument("--lane", default=None, help="Expected lane (must match this turn's stream lane)")
+    ds_render_view = ds_render.add_mutually_exclusive_group()
+    ds_render_view.add_argument("--all", action="store_true", help="Use the full open-item view")
+    ds_render_view.add_argument("--verbose", action="store_true", help="Use the detailed startup view")
+    ds_render.set_defaults(func=cmd_coordinator_relay)
     ds_show = ds_ops.add_parser("show", help="Show one driver-state item by ID or alias")
     ds_show.add_argument("item_id", help="Item ID or alias, e.g. C-0001")
     ds_show.set_defaults(func=cmd_coordinator_relay)
@@ -934,6 +961,13 @@ def _add_coordinator_relay_parser(sub: Any) -> None:
     ds_note.add_argument("item_id", help="Item ID or alias, e.g. C-0001")
     ds_note.add_argument("text", help="Note text or '-' to read stdin")
     ds_note.set_defaults(func=cmd_coordinator_relay)
+    ds_handoff = ds_ops.add_parser("handoff-note", help="Create a handoff_note item on this coordinator's own lane")
+    ds_handoff.add_argument("--lane", default=None, help="Expected lane (must match this turn's stream lane)")
+    ds_handoff.add_argument("--done-when", default=None, help="Acceptance condition for the handoff note")
+    ds_handoff.add_argument("--alias", default=None, help="Optional unique alias for the handoff note")
+    ds_handoff.add_argument("--source", default=None, help="Optional source reference, e.g. epic:4431")
+    ds_handoff.add_argument("statement", help="Handoff body text or '-' to read stdin")
+    ds_handoff.set_defaults(func=cmd_coordinator_relay)
 
     srec = ops.add_parser("seat-receive", help="Receive the next delivery from this coordinator's own seat inbox")
     srec.add_argument("--recipient", default=None, help="Optional expected seat slot (must match main's resolved slot)")
