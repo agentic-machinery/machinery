@@ -328,6 +328,7 @@ def test_settlement_exports_one_task_trace_with_stage_spans_and_tool_usage(
 def test_task_span_sets_checkout_changes_beside_the_agents_tool_edits(tmp_path: Path) -> None:
     """Defect class: a write outside the task checkout by the agent's own tools is invisible in the task trace."""
     checkout = tmp_path / "checkout"
+    checkout.mkdir()
     record = _record(tmp_path, worktree_path=str(checkout), commits_ahead=2, worktree_dirty_on_exit=False,
                      push_state="pushed", credited_commits=["a" * 40, "b" * 40])
     log = Path(record["log_paths"]["stdout"])
@@ -342,6 +343,48 @@ def test_task_span_sets_checkout_changes_beside_the_agents_tool_edits(tmp_path: 
     assert (attrs["lu.changes.tool_edited_files"], attrs["lu.changes.tool_edited_outside_checkout"]) == (2, 1)
     assert attrs["lu.changes.tool_edited_paths"] == ["lu_machinery/x.py"]
     assert attrs["lu.changes.tool_edited_overflow"] is False
+
+
+def test_escaped_symlink_and_ambiguous_edit_targets_are_counted_without_names(tmp_path: Path) -> None:
+    """Defect class: edit targets escaping the checkout via parent traversal, symlinks or an absent checkout leak
+    names into ``lu.changes.tool_edited_paths`` instead of being counted as outside."""
+    checkout = tmp_path / "checkout"
+    (checkout / "lu_machinery").mkdir(parents=True)
+    (checkout / "sub").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (checkout / "link").symlink_to(outside)
+    (checkout / "sub" / "link").symlink_to(outside)
+    (checkout / "dangling").symlink_to(outside / "missing.txt")
+    (checkout / "loop_a").symlink_to(checkout / "loop_b")
+    (checkout / "loop_b").symlink_to(checkout / "loop_a")
+    (checkout / "alias.py").symlink_to(checkout / "lu_machinery" / "ok.py")
+
+    escaped = {
+        "../outside/rel.py",
+        "sub/../../outside/nested.py",
+        f"{checkout}/../outside/abs.py",
+        f"{checkout}-other/sibling.py",
+        "link/secret.txt",
+        f"{checkout}/link/secret2.txt",
+        "sub/link/../secret3.txt",
+        "dangling",
+        "loop_a",
+        ".",
+        str(checkout),
+        "bad\x00path",
+    }
+    inside_spellings = {"lu_machinery/ok.py", str(checkout / "lu_machinery" / "ok.py"), "alias.py"}
+    usage = otlp.tool_usage.ToolUsage(edited_paths=escaped | inside_spellings)
+
+    attrs = otlp.change_attributes({"worktree_path": str(checkout)}, usage)
+    assert attrs["lu.changes.tool_edited_paths"] == ["lu_machinery/ok.py"]
+    assert attrs["lu.changes.tool_edited_outside_checkout"] == len(escaped)
+    assert attrs["lu.changes.tool_edited_files"] == len(escaped | inside_spellings)
+
+    missing_attrs = otlp.change_attributes({"worktree_path": str(tmp_path / "removed")}, usage)
+    assert missing_attrs["lu.changes.tool_edited_paths"] == []
+    assert missing_attrs["lu.changes.tool_edited_outside_checkout"] == len(escaped | inside_spellings)
 
 
 def test_change_audit_reaches_the_task_span_as_counts_without_paths(tmp_path: Path) -> None:

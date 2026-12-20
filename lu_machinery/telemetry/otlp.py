@@ -200,12 +200,39 @@ def tool_usage_attributes(usage: tool_usage.ToolUsage | None) -> dict[str, objec
 MAX_EDITED_PATH_ATTRIBUTES = 20
 
 
+def _resolve_checkout(checkout: object) -> Path | None:
+    """Resolve an existing absolute checkout directory, or None when it cannot be verified on disk."""
+    if not isinstance(checkout, str) or not checkout or "\x00" in checkout or not os.path.isabs(checkout):
+        return None
+    try:
+        resolved = Path(os.path.realpath(checkout, strict=True))
+    except (OSError, ValueError):
+        return None
+    return resolved if resolved.is_dir() else None
+
+
+def _inside_checkout(raw: str, resolved_root: Path) -> str | None:
+    """Relative POSIX path for ``raw`` only when proven strictly inside ``resolved_root``, else None."""
+    if not raw or "\x00" in raw:
+        return None
+    candidate = Path(raw) if os.path.isabs(raw) else resolved_root / raw
+    try:
+        resolved = Path(os.path.realpath(candidate, strict=os.path.ALLOW_MISSING))
+    except (OSError, ValueError):
+        return None
+    if resolved == resolved_root or not resolved.is_relative_to(resolved_root):
+        return None
+    return resolved.relative_to(resolved_root).as_posix()
+
+
 def change_attributes(record: Mapping[str, Any], usage: tool_usage.ToolUsage | None) -> dict[str, object]:
     """The ``lu.changes.*`` attributes: what the checkout shows changed beside what the agent's tools edited.
 
     From the record: commits ahead of the start, a dirty tree at exit, the push state and the credited commits. From
-    the log: the files the agent's editing tools named, as paths relative to the task checkout, and how many lay
-    outside it. A shell write (``sed -i``, a redirect) is no editing tool call and shows only in the checkout facts.
+    the log: the files the agent's editing tools named, resolved against the live checkout so only targets proven
+    inside it are named as relative paths, and any outside or ambiguous targets (including escapes through ``..`` or
+    symlinks) are counted without their names. A shell write (``sed -i``, a redirect) is no editing tool call and
+    shows only in the checkout facts.
     """
     credited = record.get("credited_commits")
     values: dict[str, object] = {
@@ -217,20 +244,23 @@ def change_attributes(record: Mapping[str, Any], usage: tool_usage.ToolUsage | N
     if usage is None:
         return values
     checkout = record.get("worktree_path")
-    root = Path(checkout) if isinstance(checkout, str) and checkout else None
-    inside: list[str] = []
+    has_checkout = isinstance(checkout, str) and bool(checkout)
+    resolved_root = _resolve_checkout(checkout)
+    inside_seen: set[str] = set()
     outside = 0
-    for raw in sorted(usage.edited_paths):
-        path = Path(raw)
-        if not path.is_absolute() and root is not None:
-            inside.append(path.as_posix())
-        elif root is not None and path.is_relative_to(root):
-            inside.append(path.relative_to(root).as_posix())
-        else:
-            outside += 1
+    if resolved_root is None:
+        outside = len(usage.edited_paths)
+    else:
+        for raw in sorted(usage.edited_paths):
+            relative = _inside_checkout(raw, resolved_root)
+            if relative is not None:
+                inside_seen.add(relative)
+            else:
+                outside += 1
+    inside = sorted(inside_seen)
     values.update({
         "lu.changes.tool_edited_files": len(usage.edited_paths),
-        "lu.changes.tool_edited_outside_checkout": outside if root is not None else None,
+        "lu.changes.tool_edited_outside_checkout": outside if has_checkout else None,
         "lu.changes.tool_edited_paths": inside[:MAX_EDITED_PATH_ATTRIBUTES],
         "lu.changes.tool_edited_overflow": usage.edited_paths_overflow or len(inside) > MAX_EDITED_PATH_ATTRIBUTES,
     })

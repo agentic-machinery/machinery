@@ -22,6 +22,10 @@ from lu_machinery.common import json_depth
 from lu_machinery.secret_redactor import redact_text
 
 MAX_LOG_BYTES = 32 * 1024 * 1024
+MAX_COMMAND_INPUT_CHARS = 8_192
+MAX_TOTAL_COMMAND_CHARS = 256 * 1024
+MAX_TEST_OUTPUT_CHARS = 512 * 1024
+MAX_SUMMARY_LINE_CHARS = 1024
 MAX_TEST_COMMANDS = 10
 MAX_COMMAND_CHARS = 160
 MAX_SOURCES_TOOLS = 40
@@ -31,31 +35,28 @@ _logger = logging.getLogger(__name__)
 # and the normalized ``{name, arguments, ...}`` records a bound review attempt's trace writes in place of its stream).
 _TOOL_MARKERS = (b"tool", b"command_execution", b"web_search", b"file_change", b'"arguments"')
 
-# A command word: the start of the command or of a shell list element, after env assignments and wrappers. Quoted
-# text is blanked first (``_shell_words``), so a quoted ``pytest`` (a grep pattern, a list item) is no command.
-_CMD_START = r"(?:^|[;&|(\n]|\$\()\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:(?:timeout|nice|env|time|uv\s+run|xvfb-run)(?:\s+-\S+)*(?:\s+\d+\S*)?\s+)*"
-_TEST_RUNNER = re.compile(
-    _CMD_START + r"(?:\S*/)?(?P<runner>"
-    r"python3?(?:\.\d+)?(?:\s+-[A-Za-z]+)*\s+-m\s+pytest|pytest|py\.test|vitest|jest"
-    r"|npx(?:\s+-\S+)*\s+(?:vitest|jest|playwright\s+test)|playwright\s+test"
-    r"|(?:npm|pnpm|yarn)\s+(?:run\s+)?test(?::\S+)?|go\s+test|cargo\s+test|node\s+--test)(?![\w.-])"
-)
-_GH_READ = re.compile(
-    _CMD_START + r"(?:\S*/)?gh\s+(?:(?:pr|issue|run|repo|release|workflow|label|search|cache)\s+"
-    r"(?:view|list|diff|checks|status|search|download|watch)\b|search\s+\w+|api\b(?![^;&|\n]*(?:-X|--method)\s*(?:POST|PATCH|PUT|DELETE)))"
-)
-_PUBLISH_READ = re.compile(r"lu_machinery\.publish\s+read\b")
-_BROWSER_COMMAND = re.compile(_CMD_START + r"(?:\S*/)?(?:npx(?:\s+-\S+)*\s+)?playwright\b|lu_machinery\.ops\.verify_pages\b")
-# A script handed to an interpreter (a heredoc, ``node -e``) that drives Playwright, read from the raw command.
+# Single-pass, per-segment command recognizers: each segment is isolated once before inspecting its executable,
+# avoiding cross-separator backtracking.
+_TOKEN = re.compile(r"\S+")
+_ENV_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_DURATION = re.compile(r"\d+(?:\.\d+)?[smhd]?\Z")
+_PYTHON_EXE = re.compile(r"python3?(?:\.\d+)?\Z")
+_HEREDOC_OP = re.compile(r"""<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1""")
+_WRAPPER_VALUE_FLAGS = frozenset({
+    "-s", "--signal", "-k", "--kill-after", "-n", "--adjustment", "-u", "--unset", "-C", "--chdir",
+    "-f", "--format", "-o", "--output", "--with", "--python", "--directory", "--project",
+})
+_NPX_VALUE_FLAGS = frozenset({
+    "--prefix", "-C", "-p", "--package", "-c", "--call", "--cache", "--registry", "--userconfig",
+    "--workspace", "-w", "--shell", "--cwd", "--dir",
+})
+_PYTHON_VALUE_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+_GH_READ_GROUPS = frozenset({"pr", "issue", "run", "repo", "release", "workflow", "label", "search", "cache"})
+_GH_READ_VERBS = frozenset({"view", "list", "diff", "checks", "status", "search", "download", "watch"})
+_GH_WRITE_METHODS = frozenset({"POST", "PATCH", "PUT", "DELETE"})
+# A script handed to an interpreter (a heredoc, ``node -e``) that drives Playwright, read from the bounded command.
 _BROWSER_SCRIPT = re.compile(r"""(?:require|import)\s*\(?\s*['"](?:playwright|@playwright/test)['"]|from\s+playwright\b""")
-# ``bash -lc '<script>'`` (how Codex runs every command); the script's own quotes are escaped as '"'"'.
-_SHELL_WRAPPER = re.compile(r"\A\s*(?:\S*/)?(?:bash|sh|zsh)\s+-[A-Za-z]*c\s+'(.*)'\s*\Z", re.S)
-# A heredoc body is data for the command that reads it, never a command of its own.
-_HEREDOC = re.compile(r"""<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n.*?^\s*\2\s*$""", re.S | re.M)
-_QUOTED = re.compile(r"'[^']*'" + r'|"(?:[^"\\]|\\.)*"')
-_FETCH_COMMAND = re.compile(
-    _CMD_START + r"(?:\S*/)?(?:curl|wget)\b[^;&|\n]*?https?://(?!(?:127\.\d+\.\d+\.\d+|localhost|\[::1\])[:/\s'\"])"
-)
+_EXTERNAL_URL = re.compile(r"https?://(?!(?:127\.\d+\.\d+\.\d+|localhost|\[::1\])(?:[:/\s'\"]|\Z))")
 _COUNT = re.compile(r"\b(\d+) (passed|failed|errors?)\b")
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 # Each runner's own summary lines, the only lines whose counts are read: a count elsewhere (a parametrized case id,
@@ -65,16 +66,16 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 # files and does not match. ``node --test`` has no entry: its default reporter passes a test's own output through
 # unmarked, so a run that was cut off can show any footer a test printed. Its runs are counted, their results are not.
 _SUMMARIES: dict[str, tuple[re.Pattern[str], str]] = {
-    "pytest": (re.compile(r"=*\s*((?:\d+ [a-z]+, )*\d+ [a-z]+) in [\d.]+s(?: \([^)]*\))?\s*=*"), "last"),
+    "pytest": (re.compile(r"((?:\d+ [a-z]+, )*\d+ [a-z]+) in [\d.]+s(?: \([^)]*\))?"), "last"),
     "cargo": (re.compile(r"test result: \w+\. (\d+ passed; \d+ failed)\b.*"), "all"),
     "jest": (re.compile(r"Tests:\s+(.*), \d+ total"), "last"),
-    "vitest": (re.compile(r"Tests\s+(.*?)\s+\(\d+\)"), "last"),
+    "vitest": (re.compile(r"Tests\s+([^(]+?)\s+\(\d+\)"), "last"),
     "playwright": (re.compile(r"(\d+ (?:passed|failed))(?: \([^)]*\))?"), "all"),
 }
 _JS_RUNNERS = ("vitest", "jest", "playwright")  # what ``npm test`` and its kin may run
-# What a test command shows: the runner, its flag names and the test paths it selects. A flag's value, and any word
-# right after a flag that may take one, is left out: a path-shaped value can be a credential, which the redactor
-# cannot always recognize. So are the command's other shell segments.
+# What a test command shows: the canonical runner, its flag names and the test paths it selects. Wrapper option
+# values and any word right after a flag that may take one are left out: a path-shaped value can be a credential or
+# private location, which the redactor cannot always recognize. So are the command's other shell segments.
 _TEST_PATH = re.compile(r"[\w.-]+(?:/[\w.-]*)+(?:::[\w.:\[\]-]*)?|[\w.-]+\.(?:py|[cm]?[jt]sx?)(?:::[\w.:\[\]-]*)?")
 _FLAG = re.compile(r"--?[A-Za-z][\w-]*")
 _VALUELESS_FLAGS = frozenset({
@@ -83,7 +84,6 @@ _VALUELESS_FLAGS = frozenset({
     "--no-summary", "--showlocals", "--runxfail", "--strict-markers", "--release", "--headed", "--ui", "--run",
     "--watch", "--coverage", "--ci", "--silent", "--test",
 })
-_SEGMENT_END = re.compile(r"[;&|\n)]")
 _SOURCES_TOOL = re.compile(r"mcp__sources__([A-Za-z0-9_]+)\Z")
 _GITHUB_MCP_READ = re.compile(r"mcp__github__(?:get|list|search)_")
 _BROWSER_TOOL = re.compile(r"(?:mcp__(?:playwright|puppeteer|chrome-devtools|claude-in-chrome|Claude_Browser)\w*__|browser_)")
@@ -156,10 +156,20 @@ def test_counts(output: str, runner: str) -> tuple[int, int] | None:
     Reads only that runner's own summary lines, with terminal colors removed: pytest (``3 failed, 10 passed in
     1.2s``), Cargo (``test result: ...``), Playwright (``10 passed (5s)``) and the Vitest/Jest ``Tests`` line.
     """
-    lines = [_ANSI.sub("", line).strip() for line in output.splitlines()]
+    if len(output) > MAX_TEST_OUTPUT_CHARS:
+        output = output[-MAX_TEST_OUTPUT_CHARS:]
+    lines = [
+        _ANSI.sub("", line).strip()
+        for line in output.splitlines()
+        if len(line) <= MAX_SUMMARY_LINE_CHARS
+    ]
     for kind in runner_kinds(runner):
         pattern, which = _SUMMARIES[kind]
-        summaries = [match.group(1) for line in lines if (match := pattern.fullmatch(line))]
+        summaries = [
+            match.group(1)
+            for line in lines
+            if (match := pattern.fullmatch(line.strip("= \t") if kind == "pytest" else line))
+        ]
         if not summaries:
             continue
         passed = failed = 0
@@ -198,11 +208,280 @@ def _shown_arguments(segment: str) -> list[str]:
     return kept
 
 
-def _shell_words(command: str) -> str:
-    """``command`` unwrapped from ``bash -c '...'``, heredoc bodies and quoted strings blanked, for command words."""
-    if wrapped := _SHELL_WRAPPER.match(command):
-        command = wrapped.group(1).replace("'\"'\"'", "'")
-    return _QUOTED.sub("''", _HEREDOC.sub("<<''", command))
+def _unwrap_shell(command: str) -> str:
+    """Unwrap ``bash|sh|zsh -<flags>c '<script>'`` in linear time, restoring ``'"'"'`` single quotes."""
+    stripped = command.strip()
+    parts = stripped.split(None, 2)
+    if len(parts) != 3:
+        return command
+    exe = parts[0].rsplit("/", 1)[-1]
+    flag, rest = parts[1], parts[2]
+    if (exe not in {"bash", "sh", "zsh"} or len(flag) < 2 or not flag.startswith("-")
+            or not flag.endswith("c") or not flag[1:].isalpha()
+            or len(rest) < 2 or rest[0] != "'" or rest[-1] != "'"):
+        return command
+    inner = rest[1:-1]
+    if "'" in inner.replace("'\"'\"'", ""):
+        return command
+    return inner.replace("'\"'\"'", "'")
+
+
+def _heredoc_opener(line: str) -> re.Match[str] | None:
+    """First unquoted ``<<`` heredoc opener on ``line``, or None."""
+    quote: str | None = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote is None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch in {"'", '"'}:
+                quote = ch
+            elif ch == "<" and i + 1 < n and line[i + 1] == "<" and (match := _HEREDOC_OP.match(line, i)):
+                return match
+        elif quote == "'":
+            if ch == "'":
+                quote = None
+        else:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+        i += 1
+    return None
+
+
+def _strip_heredocs(script: str) -> str:
+    """Remove heredoc bodies in a single linear pass over lines."""
+    if "<<" not in script:
+        return script
+    out: list[str] = []
+    terminator: str | None = None
+    for line in script.splitlines():
+        if terminator is not None:
+            if line.strip() == terminator:
+                terminator = None
+            continue
+        if match := _heredoc_opener(line):
+            terminator = match.group(2)
+            line = line[:match.start()] + "<<''" + line[match.end():]
+        out.append(line)
+    return "\n".join(out)
+
+
+def _split_segments(command: str) -> list[tuple[str, str]]:
+    """Split ``command`` into ``(raw_segment, blanked_segment)`` pairs in one linear pass.
+
+    Quoted text is replaced with ``''`` in ``blanked_segment`` so quoted strings (grep patterns, arguments) are never
+    treated as shell operators or executables, while ``raw_segment`` retains URLs for loopback/external checks.
+    """
+    script = _strip_heredocs(_unwrap_shell(command))
+    segments: list[tuple[str, str]] = []
+    raw_buf: list[str] = []
+    blank_buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(script)
+
+    def flush() -> None:
+        raw = "".join(raw_buf).strip()
+        blank = "".join(blank_buf).strip()
+        raw_buf.clear()
+        blank_buf.clear()
+        if raw or blank:
+            segments.append((raw, blank))
+
+    while i < n:
+        ch = script[i]
+        if quote is None:
+            if ch == "\\" and i + 1 < n:
+                pair = script[i:i + 2]
+                raw_buf.append(pair)
+                blank_buf.append(pair)
+                i += 2
+                continue
+            if ch in {"'", '"'}:
+                quote = ch
+                raw_buf.append(ch)
+                blank_buf.append("''")
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and script[i + 1] == "(":
+                flush()
+                i += 2
+                continue
+            if ch in ";|\n()" or (ch == "&" and not (i > 0 and script[i - 1] in {">", "<"})):
+                flush()
+                i += 1
+                continue
+            raw_buf.append(ch)
+            blank_buf.append(ch)
+            i += 1
+        elif quote == "'":
+            raw_buf.append(ch)
+            if ch == "'":
+                quote = None
+            i += 1
+        else:
+            if ch == "\\" and i + 1 < n:
+                raw_buf.append(script[i:i + 2])
+                i += 2
+                continue
+            raw_buf.append(ch)
+            if ch == '"':
+                quote = None
+            i += 1
+    flush()
+    return segments
+
+
+def _skip_wrappers(tokens: list[str]) -> int:
+    """Index of the segment's executable after env assignments and command wrappers."""
+    idx = 0
+    n = len(tokens)
+    while idx < n:
+        token = tokens[idx]
+        if _ENV_ASSIGN.match(token):
+            idx += 1
+            continue
+        exe = token.rsplit("/", 1)[-1]
+        if exe in {"timeout", "nice", "env", "time", "xvfb-run"}:
+            idx += 1
+            while idx < n:
+                arg = tokens[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if arg.startswith("-"):
+                    idx += 1
+                    if "=" not in arg and arg in _WRAPPER_VALUE_FLAGS and idx < n:
+                        idx += 1
+                    continue
+                if exe == "timeout" and _DURATION.fullmatch(arg):
+                    idx += 1
+                    continue
+                if exe == "nice" and arg.isdigit():
+                    idx += 1
+                    continue
+                if exe == "env" and _ENV_ASSIGN.match(arg):
+                    idx += 1
+                    continue
+                break
+            continue
+        if exe == "uv" and idx + 1 < n and tokens[idx + 1] == "run":
+            idx += 2
+            while idx < n and tokens[idx].startswith("-"):
+                arg = tokens[idx]
+                idx += 1
+                if arg == "--":
+                    break
+                if "=" not in arg and arg in _WRAPPER_VALUE_FLAGS and idx < n:
+                    idx += 1
+            continue
+        break
+    return idx
+
+
+def _wrapper_target(tokens: list[str], start: int) -> int:
+    """Index of the target command after ``npx``/``npm``/``pnpm``/``yarn`` wrapper options."""
+    idx = start
+    n = len(tokens)
+    while idx < n:
+        arg = tokens[idx]
+        if arg == "--":
+            return idx + 1
+        if arg.startswith("-"):
+            idx += 1
+            if "=" not in arg and arg in _NPX_VALUE_FLAGS and idx < n:
+                idx += 1
+            continue
+        return idx
+    return n
+
+
+def _is_gh_api_write(tokens: list[str], start: int) -> bool:
+    idx = start
+    n = len(tokens)
+    while idx < n:
+        arg = tokens[idx]
+        if arg in {"-X", "--method"} and idx + 1 < n:
+            if tokens[idx + 1].upper() in _GH_WRITE_METHODS:
+                return True
+            idx += 2
+            continue
+        if arg.startswith("-X") and arg[2:].upper() in _GH_WRITE_METHODS:
+            return True
+        if arg.startswith("--method=") and arg.partition("=")[2].upper() in _GH_WRITE_METHODS:
+            return True
+        idx += 1
+    return False
+
+
+def _token_end(text: str, token_index: int) -> int:
+    for idx, match in enumerate(_TOKEN.finditer(text)):
+        if idx == token_index:
+            return match.end()
+    return len(text)
+
+
+def _match_test_runner(tokens: list[str], idx: int) -> tuple[str, int] | None:
+    """Return ``(canonical_runner_name, last_runner_token_index)`` for a test runner segment, else None.
+
+    The displayed runner is built strictly from fixed executable and subcommand names so wrapper options
+    (such as ``npx --prefix=...`` or ``npm --prefix ...``) never bypass argument stripping.
+    """
+    n = len(tokens)
+    exe = tokens[idx].rsplit("/", 1)[-1]
+    if _PYTHON_EXE.fullmatch(exe):
+        j = idx + 1
+        while j < n:
+            arg = tokens[j]
+            if arg == "-m":
+                if j + 1 < n and tokens[j + 1] == "pytest":
+                    return "python -m pytest", j + 1
+                return None
+            if arg == "-c" or not arg.startswith("-") or arg == "--":
+                return None
+            if "=" not in arg and arg in _PYTHON_VALUE_FLAGS:
+                j += 2
+                continue
+            j += 1
+        return None
+    if exe in {"pytest", "py.test", "vitest", "jest"}:
+        return exe, idx
+    if exe == "playwright" and idx + 1 < n and tokens[idx + 1] == "test":
+        return "playwright test", idx + 1
+    if exe == "npx":
+        j = _wrapper_target(tokens, idx + 1)
+        if j < n:
+            cmd = tokens[j].rsplit("/", 1)[-1]
+            if cmd in {"vitest", "jest"}:
+                return f"npx {cmd}", j
+            if cmd == "playwright" and j + 1 < n and tokens[j + 1] == "test":
+                return "npx playwright test", j + 1
+        return None
+    if exe in {"npm", "pnpm", "yarn"}:
+        j = _wrapper_target(tokens, idx + 1)
+        if j < n and tokens[j] == "run":
+            j += 1
+        if j < n and (tokens[j] == "test" or tokens[j].startswith("test:")):
+            return f"{exe} test", j
+        return None
+    if exe == "go" and idx + 1 < n and tokens[idx + 1] == "test":
+        return "go test", idx + 1
+    if exe == "cargo":
+        j = idx + 1
+        if j < n and tokens[j].startswith("+"):
+            j += 1
+        if j < n and tokens[j] == "test":
+            return "cargo test", j
+        return None
+    if exe == "node" and idx + 1 < n and tokens[idx + 1] == "--test":
+        return "node --test", idx + 1
+    return None
 
 
 def _command(arguments: object) -> str | None:
@@ -235,6 +514,7 @@ class _Collector:
     def __init__(self) -> None:
         self.usage = ToolUsage()
         self._pending_tests: dict[str, str] = {}  # Claude tool_use ids of test runs awaiting their tool_result
+        self._command_chars = 0
 
     def call(self, name: str, arguments: object, *, output: object = None, has_output: bool = False,
              call_id: str | None = None) -> None:
@@ -259,17 +539,50 @@ class _Collector:
             self.edited(arguments)
             return
         command = _command(arguments)
-        if command is None:
+        if command is None or len(command) > MAX_COMMAND_INPUT_CHARS:
             return
-        words = _shell_words(command)
-        usage.github_reads += len(_GH_READ.findall(words)) + len(_PUBLISH_READ.findall(words))
-        usage.browser_runs += 1 if _BROWSER_COMMAND.search(words) or _BROWSER_SCRIPT.search(command) else 0
-        usage.web_fetches += len(_FETCH_COMMAND.findall(command))
-        if not (runner := _TEST_RUNNER.search(words)):
+        if self._command_chars + len(command) > MAX_TOTAL_COMMAND_CHARS:
+            self._command_chars = MAX_TOTAL_COMMAND_CHARS
+            return
+        self._command_chars += len(command)
+        saw_browser = bool(_BROWSER_SCRIPT.search(command))
+        matched_test: tuple[str, str] | None = None
+        for raw_seg, blank_seg in _split_segments(command):
+            tokens = blank_seg.split()
+            if not tokens:
+                continue
+            idx = _skip_wrappers(tokens)
+            if idx >= len(tokens):
+                continue
+            exe = tokens[idx].rsplit("/", 1)[-1]
+            if exe == "gh" and idx + 1 < len(tokens):
+                sub = tokens[idx + 1]
+                sub2 = tokens[idx + 2] if idx + 2 < len(tokens) else ""
+                if (sub in _GH_READ_GROUPS and sub2 in _GH_READ_VERBS) or (
+                        sub == "search" and bool(sub2) and sub2[0].isalnum()) or (
+                        sub == "api" and not _is_gh_api_write(tokens, idx + 2)):
+                    usage.github_reads += 1
+            for pos in range(idx, len(tokens) - 1):
+                if tokens[pos] == "lu_machinery.publish" and tokens[pos + 1] == "read":
+                    usage.github_reads += 1
+            if not saw_browser:
+                if exe == "playwright" or "lu_machinery.ops.verify_pages" in tokens[idx:]:
+                    saw_browser = True
+                elif exe == "npx":
+                    target_idx = _wrapper_target(tokens, idx + 1)
+                    if target_idx < len(tokens) and tokens[target_idx].rsplit("/", 1)[-1] == "playwright":
+                        saw_browser = True
+            if exe in {"curl", "wget"} and _EXTERNAL_URL.search(raw_seg):
+                usage.web_fetches += 1
+            if matched_test is None and (found := _match_test_runner(tokens, idx)) is not None:
+                runner_name, end_tok = found
+                matched_test = (runner_name, blank_seg[_token_end(blank_seg, end_tok):])
+        if saw_browser:
+            usage.browser_runs += 1
+        if matched_test is None:
             return
         usage.test_runs += 1
-        name = " ".join(runner.group("runner").split())
-        segment = _SEGMENT_END.split(words[runner.end():], maxsplit=1)[0]
+        name, segment = matched_test
         shown = (redact_text(" ".join([name, *_shown_arguments(segment)])) or "")[:MAX_COMMAND_CHARS]
         if shown and shown not in usage.test_commands and len(usage.test_commands) < MAX_TEST_COMMANDS:
             usage.test_commands.append(shown)

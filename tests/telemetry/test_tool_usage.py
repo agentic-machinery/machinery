@@ -243,3 +243,70 @@ def test_a_node_run_is_counted_but_its_footer_is_never_a_result(tmp_path: Path) 
     assert usage is not None
     assert (usage.test_runs, usage.tests_passed, usage.test_runs_unparsed) == (1, 0, 1)
     assert tool_usage.test_counts(forged, "npm test") is None
+
+
+def test_wrapper_option_values_are_stripped_from_exported_test_commands(tmp_path: Path) -> None:
+    """Defect class: wrapper option values (such as ``npx --prefix=...``) bypass argument stripping and reach spans."""
+    usage = tool_usage.summarize_log(_log(tmp_path, [
+        _claude_call("1", "Bash", {"command": "npx --prefix=/private/dir -- vitest run tests/a.test.ts"}),
+        _claude_call("2", "Bash", {"command": "npx --prefix /private/dir jest tests/b.test.js"}),
+        _claude_call("3", "Bash", {"command": "npx -C /private/dir --no -- playwright test tests/c.spec.ts"}),
+        _claude_call("4", "Bash", {"command": "npm --prefix=/private/dir run test:secret/path -- tests/d.test.js"}),
+        _claude_call("5", "Bash", {"command": "pnpm -C /private/dir test"}),
+        _claude_call("6", "Bash", {"command": "yarn --cwd /private/dir test"}),
+        _claude_call("7", "Bash", {"command": "python3 -W ignore:/private/dir -m pytest -q tests/e.py"}),
+    ]))
+    assert usage is not None
+    assert usage.test_runs == 7
+    assert usage.browser_runs == 1
+    assert usage.test_commands == [
+        "npx vitest tests/a.test.ts",
+        "npx jest tests/b.test.js",
+        "npx playwright test tests/c.spec.ts",
+        "npm test tests/d.test.js",
+        "pnpm test",
+        "yarn test",
+        "python -m pytest -q tests/e.py",
+    ]
+    assert all("/private/dir" not in cmd and "secret/path" not in cmd for cmd in usage.test_commands)
+
+
+def test_compound_and_oversized_commands_stay_bounded_and_preserve_task_span(tmp_path: Path) -> None:
+    """Defect class: a long compound shell command causes quadratic scanning or delays locked settlement export."""
+    import time
+
+    from lu_machinery.telemetry import otlp
+
+    compound = ";a" * 3900 + "/x"
+    unclosed_heredocs = "<<EOF\n" * 1000
+    oversized = "pytest -q tests/a.py; " + "x" * tool_usage.MAX_COMMAND_INPUT_CHARS
+    events = [
+        _claude_call("1", "Bash", {"command": compound}),
+        _claude_call("2", "Bash", {"command": unclosed_heredocs}),
+        _claude_call("3", "Bash", {"command": oversized}),
+    ]
+    started = time.monotonic()
+    usage = tool_usage.summarize_log(_log(tmp_path, events))
+    elapsed = time.monotonic() - started
+
+    assert usage is not None
+    assert elapsed < 0.5
+    assert usage.calls == 3
+    assert usage.github_reads == 0
+    assert usage.test_runs == 0  # oversized command skipped for command-derived details
+    spans = otlp.task_spans({
+        "task_id": "t", "run_nonce": "a" * 32, "status": "done",
+        "trace_id": "5b0c8070a514a1f9f27e8d20186490e2", "span_id": "e1c539c3088b6d3e",
+        "requested_at": "2026-12-20T11:00:00+00:00", "finished_at": "2026-12-20T11:00:01+00:00",
+    }, usage)
+    assert spans and spans[0]["name"] == "task"
+
+    # Total per-log command budget stops parsing command details once exhausted while preserving call count.
+    filler = "a" * (tool_usage.MAX_COMMAND_INPUT_CHARS - 10)
+    count = tool_usage.MAX_TOTAL_COMMAND_CHARS // len(filler) + 2
+    budget_events = [_claude_call(str(i), "Bash", {"command": filler}) for i in range(count)]
+    budget_events.append(_claude_call("after", "Bash", {"command": "pytest -q tests/a.py"}))
+    budget_usage = tool_usage.summarize_log(_log(tmp_path, budget_events))
+    assert budget_usage is not None
+    assert budget_usage.calls == count + 1
+    assert budget_usage.test_runs == 0
