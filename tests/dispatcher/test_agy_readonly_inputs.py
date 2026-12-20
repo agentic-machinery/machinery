@@ -446,6 +446,98 @@ def test_read_only_agy_cannot_read_sibling_task_records(tmp_path, monkeypatch, c
     assert run.stdout == "own packet\nreviewed\n"
 
 
+def test_parent_wait_recovers_only_its_own_sealed_read_only_reply(tmp_path, monkeypatch):
+    """A done non-review child loses its report, or leaks it to another run or repository."""
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "writer")
+    monkeypatch.delenv(worker.write_boundary.BROKER_ENV, raising=False)
+    body = b"review notes\r\n"
+    parent = dict(task_id="writer", run_nonce="p1", status="running", schema_version=2, repository_id="org/repo")
+    child = dict(task_id="reader", run_nonce="c1", status="done", schema_version=2, repository_id="org/repo",
+                 agent="agy", mode="read-only", parent_task_id="writer", parent_run_nonce="p1",
+                 result_sha256=hashlib.sha256(body).hexdigest())
+    (tmp_path / "reader.result").write_bytes(body)
+
+    def wait(*, holder=parent, task=child, nonce="c1"):
+        (tmp_path / "writer.json").write_text(json.dumps(holder))
+        (tmp_path / "reader.json").write_text(json.dumps(task))
+        return worker.wait("reader", nonce, reply=True)[0]
+
+    assert wait()["result"].encode() == body
+    assert "result" not in worker.wait("reader", "c1")[0]
+    assert wait(nonce=None)["result_unavailable"] == "run_nonce_required"
+    for changed in (dict(run_nonce="p2"), dict(status="done"), dict(settling_at="now"), dict(repository_id="org/other")):
+        assert "result" not in wait(holder={**parent, **changed})
+    for changed in (dict(parent_task_id="other"), dict(parent_run_nonce=None), dict(mode="workspace-write"),
+                    dict(status="failed"), dict(review_attempt={}), dict(pr=1), dict(result_sha256=None)):
+        assert "result" not in wait(task={**child, **changed})
+    (tmp_path / "reader.result").write_bytes(b"other run")
+    assert "digest_mismatch" in wait()["result_unavailable"]
+
+
+def test_agy_unreachable_delivery_tool_in_sandbox(tmp_path, monkeypatch, configured_roots, host_layout):  # noqa: F811
+    """A release symlink outside the mount must not strand the advertised Fleet command."""
+
+    if not _bwrap_usable():
+        pytest.skip("needs a usable unprivileged bubblewrap")
+    _, worktree = _linked_worktree(tmp_path)
+    _bind_agy_test_host(monkeypatch, host_layout, configured_roots.product)
+    tasks = Path(os.environ["LU_TASKS_DIR"])
+    parent, child = "lesson-writer", "agy-reader"
+    for task, mode in ((parent, "workspace-write"), (child, "read-only")):
+        record = dict(task_id=task, mode=mode, status="running", run_nonce="2" * 32)
+        if task == child:
+            record.update(parent_task_id=parent, initiator="different-seat")
+        (tasks / f"{task}.json").write_text(json.dumps(record))
+    plane = Path(os.environ["FLEET_COMMS_ROOT"])
+
+    # The host launches via a moving release pointer. Only the pinned venv is mounted.
+    current = tmp_path / "current"
+    current.symlink_to(Path(sys.executable).parents[1], target_is_directory=True)
+    python = str(current / "bin" / Path(sys.executable).name)
+    host_layout.data["runtime"]["python"] = python
+    host_layout.data["products"]["public"]["python"] = python
+    host_layout.write()
+    monkeypatch.setenv("LU_PYTHON", python)
+    monkeypatch.setenv("LEARN_UKRAINIAN_PYTHON", python)
+
+    def fleet(*args):
+        proc = subprocess.run([python, "-I", "-m", "lu_machinery.fleet_comms", *args],
+                              capture_output=True, text=True, timeout=30)
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+
+    fleet("channel", "create", "cto")
+
+    script = f"""
+        set -eu
+        test -x "$LU_PYTHON" || {{ echo "LU_PYTHON unreachable" >&2; exit 127; }}
+        test ! -e {shlex.quote(str(plane))}
+        "$LU_PYTHON" -I - <<'PY'
+from lu_machinery.dispatcher.write_boundary import broker_call
+for verb in ("github-read", "fleet-deliveries", "test-slots-release-verify"):
+    refused = broker_call(verb, {{}})
+    assert refused["returncode"] == 2 and "verb is not one of fleet-publish" in refused["stderr"]
+PY
+        publish() {{
+            printf %s 'lesson report' | "$LU_PYTHON" -I -m lu_machinery.fleet_comms channel publish cto - \
+                --sender {child} --source cto --recipient "$1" --idempotency-key example
+        }}
+        if publish different-seat; then exit 3; fi
+        publish {parent}
+        if publish {parent}; then exit 4; fi
+    """
+    argv, env = _launch(tmp_path, worktree, child, ["/bin/sh", "-c", script], [])
+    argv[0] = python
+    argv.insert(argv.index("--"), "--task-artifacts")
+    run = subprocess.run(argv, env=env, cwd=worktree, capture_output=True, text=True, timeout=90)
+    assert run.returncode == 0, run.stderr
+    assert "recipient must be its dispatcher" in run.stderr
+    assert "already been attempted" in run.stderr
+    received = fleet("deliveries", "receive", "--recipient", parent, "--worker-id", parent)
+    assert received["delivery"]["body"] == "lesson report"
+
+
 def test_read_only_agy_writes_only_its_own_task_artifacts(tmp_path, monkeypatch, configured_roots, host_layout):  # noqa: F811
     """Defect class: a read-only AGY report is lost with the scratch because its own ``.artifacts`` is read-only,
     or the grant reaches further: another task's artifacts, the task store or the checkout become writable."""

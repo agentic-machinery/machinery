@@ -4668,8 +4668,8 @@ def _orchestrator_review_refusal(record: dict, holder: dict, repo_id: str, branc
     return None
 
 
-def _own_review_reply(record: dict, nonce: str | None) -> dict:
-    """A done review's sealed reply, for its running parent or a settled parent's accepted PR successor (#1075).
+def _own_child_reply(record: dict, nonce: str | None) -> dict:
+    """Return a sealed reply to its authorized caller. Only PR reviews allow successors (#1075).
 
     Write workers run outside the write boundary (#619), whose broker no longer hands an author its review's reply,
     and their launch context forbids reading another task's records. So ``wait --reply`` returns the reply (its
@@ -4680,20 +4680,23 @@ def _own_review_reply(record: dict, nonce: str | None) -> dict:
       or the turn holds accepted PR custody, or
     - when the review's parent task has settled (known terminal status), a running caller that holds the recorded
       accepted PR ownership for that review's PR and repository, on that PR's head branch at the reviewed head.
-    Both paths require ``--run-nonce``. A bound review attempt (#1812) has no branch or PR: see
-    ``_bound_attempt_reply``. Anyone else gets a typed reason, no reply. Opt-in, so plain ``wait``
+    Both paths require ``--run-nonce``. Bound attempts (#1812) and ordinary read-only children
+    (#3035) use ``_direct_child_reply``. Anyone else gets a typed reason, no reply. Opt-in, so plain ``wait``
     output stays an exact copy of the record (task_record_store.is_identical_copy).
     """
     review_branch = _text(record.get("review_branch"))
     bound = not review_branch and _is_bound_attempt(record)
-    if record.get("status") != "done" or not (review_branch or bound):
+    ordinary = (record.get("schema_version") == 2 and record.get("mode") == "read-only"
+                and not admission.review_typed(record)
+                and not any(key in record for key in ("review_branch", "review_attempt", "review_mode", "review_access")))
+    if record.get("status") != "done" or not (review_branch or bound or ordinary):
         return {"result_unavailable": "not_a_done_review"}
     caller = _text(os.environ.get(ownership.TASK_ID_ENV))
     parent_id = _text(record.get("parent_task_id"))
     if not caller or not parent_id:
         return {"result_unavailable": "caller_not_parent"}
-    if bound:
-        return _bound_attempt_reply(record, caller, parent_id, nonce)
+    if bound or ordinary:
+        return _direct_child_reply(record, caller, parent_id, nonce, ordinary=ordinary)
     orchestrator_reply = False
     if caller == parent_id:
         if nonce is None:
@@ -4787,8 +4790,8 @@ def _is_bound_attempt(record: dict) -> bool:
             and all(_text(binding.get(key)) for key in ("review_id", "attempt_id")))
 
 
-def _bound_attempt_reply(record: dict, caller: str, parent_id: str, nonce: str | None) -> dict:
-    """A done bound attempt's sealed reply, for its running parent in the same repository only (#1812).
+def _direct_child_reply(record: dict, caller: str, parent_id: str, nonce: str | None, *, ordinary: bool) -> dict:
+    """A branchless child's sealed reply, for its running parent in the same repository only.
 
     Admission refuses ``--branch`` and ``--pr`` on a bound attempt, so it has no branch or PR head to match; its
     identity is its admitted review and attempt ids, whose manifest pins every input to the dispatch commit
@@ -4804,6 +4807,12 @@ def _bound_attempt_reply(record: dict, caller: str, parent_id: str, nonce: str |
         return {"result_unavailable": "parent_record_unavailable"}
     if holder["status"] not in store.ACTIVE:
         return {"result_unavailable": "parent_not_running"}
+    if ordinary:
+        # A task id can be reused. Only the exact run that dispatched this child may read it.
+        parent_nonce = _text(record.get("parent_run_nonce"))
+        if (not parent_nonce or holder.get("run_nonce") != parent_nonce or holder.get("task_id") != caller
+                or holder.get("settling_at") or not nonce or record.get("run_nonce") != nonce):
+            return {"result_unavailable": "parent_run_mismatch"}
     repo_id = _record_repo_id(record)
     if repo_id is None or not same_repository(_record_repo_id(holder), repo_id):
         return {"result_unavailable": "review_not_of_parent_repository"}
@@ -4877,7 +4886,7 @@ def wait(task_id: str, nonce: str | None = None, timeout: float = 0, poll_interv
                 record["closeout_missing_reason"] = reason or _text(record.get("merged_delivery_lookup")) or "receipt_unavailable"
             if reply:
                 record.update({"result_unavailable": "inside_write_boundary"} if inside
-                              else _own_review_reply(record, nonce))
+                              else _own_child_reply(record, nonce))
             # A failed closeout leaves cleanup to the driver (full-send step 10), so it fails the wait too.
             return record, 0 if record["status"] == "done" and not _closeout_failed(record) else 1
         now_mono = time.monotonic()

@@ -414,7 +414,7 @@ def build_parser() -> argparse.ArgumentParser:
                              help="Emit a stderr keepalive line every SECS while waiting; stderr never resets a "
                                   "child's stdout silence timeout, so keepalives do not keep a silent run alive; 0 disables (default: 60)")
             sub.add_argument("--reply", action="store_true",
-                             help="Add the sealed reply of a done review this task dispatched, as result, or a typed "
+                             help="Add the sealed reply of a done read-only child of this run as result, or a typed "
                                   "result_unavailable. Placed authors use this for their own exact-head PR reviews "
                                   "through the main dispatcher "
                                   "(needs --run-nonce; default: the record only)")
