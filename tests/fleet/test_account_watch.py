@@ -408,6 +408,7 @@ def _tick(tmp_path: Path, pools: dict[str, dict[str, Any]], now: dt.datetime, di
     pytest.param(96.8, 1.5, 1200, "queue_empty", id="short-job-would-cross-stop-line"),
     pytest.param(94.0, 20.0, 3600, "queue_empty", id="long-job-would-cross-target"),
     pytest.param(96.5, 1.5, 1200, "queue_empty", id="short-job-would-land-on-stop-line"),
+    pytest.param(94.6, 20.0, 960, "queue_empty", id="job-would-land-on-target"),
 ])
 def test_account_watch_starts_in_last_day_until_target_left(
     tmp_path: Path, used: float, hours: float, duration_s: int, action: str,
@@ -467,8 +468,11 @@ def test_account_watch_gives_a_shared_job_to_the_account_that_resets_first(tmp_p
     assert [cmd[cmd.index("--agy-account") + 1] for cmd in dispatched] == ["b"]
 
 
-def test_account_watch_starts_the_next_job_only_after_the_last_one_ended(tmp_path: Path) -> None:
+def test_account_watch_starts_the_next_job_only_after_the_last_one_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Defect class (#2906): one job per week leaves the rest to expire, or a second runs beside the first."""
+    monkeypatch.setattr(aw, "time", SimpleNamespace(monotonic=lambda: 0.0))  # the hold also counts real run time
     now = dt.datetime(2026, 12, 20, 10, 0, tzinfo=dt.UTC)
     reset = now + dt.timedelta(hours=20)
     for idx in range(3):

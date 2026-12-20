@@ -664,7 +664,8 @@ def tick(
                 continue
 
             # The job must end before the stop window, and its own use must leave more than ``keep_pct`` and the reserve.
-            available_s = min(hours * 3600.0 - STOP_MINUTES * 60.0, (left_at_reset - keep_pct) / per_worker * 3600.0)
+            # Rounded, so float drift cannot admit a job that would land exactly on the limit.
+            available_s = round(min(hours * 3600.0 - STOP_MINUTES * 60.0, (left_at_reset - keep_pct) / per_worker * 3600.0), 3)
             idx, item = _select_standby(pool, queue, now=now, available_s=max(0.0, available_s), short_only=short_only)
             if item is None or idx is None:
                 owners = [i["owner_coordinator"] for i in queue if pool_matches_item(pool, i) and isinstance(i.get("owner_coordinator"), str)]
