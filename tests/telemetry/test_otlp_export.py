@@ -225,6 +225,32 @@ def test_task_span_sets_checkout_changes_beside_the_agents_tool_edits(tmp_path: 
     assert attrs["lu.changes.tool_edited_overflow"] is False
 
 
+def test_change_audit_reaches_the_task_span_as_counts_without_paths(tmp_path: Path) -> None:
+    """Defect class: an unreported or out-of-scope change found by the change audit is missing from the trace,
+    or its file paths leak into span attributes."""
+    audit = {
+        "reported": {"files": ["a.py"], "outside": []},
+        "actual": {"files": {"path": "task-a.artifacts/audit_files-x.json", "sha256": "f" * 64, "count": 140},
+                   "outside": ["svc:lu-api"], "protected": ["agent-config", "/not/an/id"]},
+        "unreported": ["b.py", "svc:lu-api"], "out_of_scope": {"path": "p", "sha256": "e" * 64, "count": 3},
+        "alert": True, "gaps": ["outside_coverage_partial", "Bad Gap"],
+        "write_boundary": {"contained": False, "receipt_writes": [], "tool_writes": ["svc:lu-api"]},
+    }
+    (task, *_) = otlp.task_spans(_record(tmp_path, change_audit=audit))
+    attrs = {key: value for key, value in _attrs(task).items() if key.startswith("lu.change_audit.")}
+    assert attrs == {
+        "lu.change_audit.reported": True, "lu.change_audit.reported.files": 1, "lu.change_audit.reported.outside": 0,
+        "lu.change_audit.actual.files": 140, "lu.change_audit.actual.outside": 1,
+        "lu.change_audit.actual.protected": ["agent-config"], "lu.change_audit.unreported": 2,
+        "lu.change_audit.out_of_scope": 3, "lu.change_audit.alert": True,
+        "lu.change_audit.gaps": ["outside_coverage_partial"], "lu.change_audit.contained": False,
+    }
+    (no_report, *_) = otlp.task_spans(_record(tmp_path, change_audit={**audit, "reported": None}))
+    assert _attrs(no_report)["lu.change_audit.reported"] is False
+    (unaudited, *_) = otlp.task_spans(_record(tmp_path))
+    assert not any(key.startswith("lu.change_audit.") for key in _attrs(unaudited))
+
+
 def test_re_exported_settlement_names_the_same_spans(tmp_path: Path, receiver: _Receiver) -> None:
     """Defect class: each re-emitted terminal write adds a duplicate set of spans to the task's trace."""
     record = _record(tmp_path)

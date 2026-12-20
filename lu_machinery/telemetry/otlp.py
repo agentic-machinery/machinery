@@ -8,7 +8,8 @@ settled record and those events into OTLP spans in that trace and posts them to 
   the inherited ``parent_span_id``) and its stage children: ``dispatch.admission``, ``dispatch.placement``,
   ``worker.run`` and ``worker.settle``. The task span carries the seat (agent, model, effort), the research task
   family and role, the task's tool usage (``tool_usage``) and its changes (``change_attributes``): what the
-  checkout shows beside what the agent's editing tools touched, so a mismatch is visible in the trace.
+  checkout shows beside what the agent's editing tools touched, and the dispatcher's change audit
+  (``change_audit_attributes``: reported against actual changes, counts only), so a mismatch is visible in the trace.
 - ``event_spans`` builds a ``review.verdict``, ``ci.result`` or ``merge_group.result`` span under the span the
   event names, or one span per linked owner when the event carries ``span_links``.
 - ``export`` posts spans as OTLP/HTTP JSON (the protocol's stable JSON encoding, no SDK dependency).
@@ -233,6 +234,55 @@ def change_attributes(record: Mapping[str, Any], usage: tool_usage.ToolUsage | N
     return values
 
 
+_OPAQUE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}\Z")
+_GAP = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
+MAX_AUDIT_LIST = 20
+
+
+def _row_count(value: object) -> int | None:
+    """The number of rows in a change-audit list: inline, or published beside the record as ``{count, ...}``."""
+    if isinstance(value, list):
+        return len(value)
+    count = value.get("count") if isinstance(value, Mapping) else None
+    return count if isinstance(count, int) and not isinstance(count, bool) else None
+
+
+def change_audit_attributes(record: Mapping[str, Any]) -> dict[str, object]:
+    """The ``lu.change_audit.*`` attributes of the dispatcher's change audit (#3051), counts only.
+
+    ``change_audit`` compares the task's own change report with what changed: checkout files, writes outside the
+    checkout and changed protected host resources. Files and outside writes are counted, never named; protected
+    resources and gaps are opaque identifiers, kept only when they match their identifier form. A record without an
+    audit gets no attributes.
+    """
+    audit = record.get("change_audit")
+    if not isinstance(audit, Mapping):
+        return {}
+    raw_reported, raw_actual = audit.get("reported"), audit.get("actual")
+    reported: Mapping[str, Any] = raw_reported if isinstance(raw_reported, Mapping) else {}
+    actual: Mapping[str, Any] = raw_actual if isinstance(raw_actual, Mapping) else {}
+    raw_protected, raw_gaps = actual.get("protected"), audit.get("gaps")
+    protected: list[Any] = raw_protected if isinstance(raw_protected, list) else []
+    gaps: list[Any] = raw_gaps if isinstance(raw_gaps, list) else []
+    boundary = audit.get("write_boundary")
+    alert = audit.get("alert")
+    return {
+        "lu.change_audit.reported": isinstance(raw_reported, Mapping),
+        "lu.change_audit.reported.files": _row_count(reported.get("files")),
+        "lu.change_audit.reported.outside": _row_count(reported.get("outside")),
+        "lu.change_audit.actual.files": _row_count(actual.get("files")),
+        "lu.change_audit.actual.outside": _row_count(actual.get("outside")),
+        "lu.change_audit.actual.protected": [item for item in protected
+                                             if isinstance(item, str) and _OPAQUE_ID.match(item)][:MAX_AUDIT_LIST],
+        "lu.change_audit.unreported": _row_count(audit.get("unreported")),
+        "lu.change_audit.out_of_scope": _row_count(audit.get("out_of_scope")),
+        "lu.change_audit.alert": alert if isinstance(alert, bool) else None,
+        "lu.change_audit.gaps": [gap for gap in gaps if isinstance(gap, str) and _GAP.match(gap)][:MAX_AUDIT_LIST],
+        "lu.change_audit.contained": (boundary.get("contained") if isinstance(boundary, Mapping)
+                                      and isinstance(boundary.get("contained"), bool) else None),
+    }
+
+
 def task_spans(record: Mapping[str, Any], usage: tool_usage.ToolUsage | None = None) -> list[dict[str, Any]]:
     """The task span of a settled record and its stage children; empty when the record has no valid trace."""
     ids = _ids(record)
@@ -247,7 +297,8 @@ def task_spans(record: Mapping[str, Any], usage: tool_usage.ToolUsage | None = N
     raw_placement = record.get("placement")
     placement: Mapping[str, Any] = raw_placement if isinstance(raw_placement, Mapping) else {}
     spans = [_span(trace_id, span_id, "task", requested, finished, parent=parent,
-                   attributes={**seat, **tool_usage_attributes(usage), **change_attributes(record, usage)},
+                   attributes={**seat, **tool_usage_attributes(usage), **change_attributes(record, usage),
+                               **change_audit_attributes(record)},
                    error=error, ok=error is None)]
     admitted = _ns(record.get("admitted_at"))
     running = _ns(record.get("running_at")) or _ns(record.get("provider_started_at"))
