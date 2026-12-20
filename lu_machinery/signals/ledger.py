@@ -9,6 +9,7 @@ circuit breaker state are reconstructed exclusively from that log.
 from __future__ import annotations
 
 import json
+import math
 import re
 import secrets
 from collections.abc import Mapping, Sequence
@@ -285,6 +286,7 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
         failed_verifications = 0
         last_acted_at: datetime | None = None
         last_notified_at: datetime | None = None
+        pending_intent_key: str | None = None
 
         for row in case_rows:
             ev = str(row["event"])
@@ -296,6 +298,10 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
             if ev == "observed":
                 if status == "resolved":
                     status = "open"
+            elif ev == "intent":
+                op_key = row.get("operation_key")
+                if isinstance(op_key, str) and op_key.strip():
+                    pending_intent_key = op_key
             elif ev == "reopened":
                 status = "open"
                 ack_by = None
@@ -319,9 +325,13 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
                     acc_threshold = float(meta["return_threshold"])
             elif ev == "resolved":
                 status = "resolved"
+                pending_intent_key = None
             elif ev == "acted":
                 action_attempts += 1
                 last_acted_at = ts
+                pending_intent_key = None
+            elif ev in {"refused", "ambiguous"}:
+                pending_intent_key = None
             elif ev == "verified":
                 if meta.get("verified_ok") is False:
                     failed_verifications += 1
@@ -356,6 +366,8 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
             failed_verifications=failed_verifications,
             last_acted_at=last_acted_at,
             last_notified_at=last_notified_at,
+            last_reason_code=str(last["reason_code"]) if last.get("reason_code") is not None else None,
+            pending_intent_key=pending_intent_key,
         )
     return result
 
@@ -571,7 +583,7 @@ def accept_known_bug(
         )
     if not return_metric or not return_metric.strip():
         raise KnownBugRefusedError("return_metric is required (#2897 Rule 4)")
-    if isinstance(return_threshold, bool) or not isinstance(return_threshold, (int, float)):
+    if isinstance(return_threshold, bool) or not isinstance(return_threshold, (int, float)) or not math.isfinite(return_threshold):
         raise KnownBugRefusedError("return_threshold must be a finite number (#2897 Rule 4)")
     clean_workaround = assert_opsec_clean(workaround, field_name="workaround")
 
@@ -689,7 +701,7 @@ def close_problem(
     spec = registry.by_id(signal_id)
     if spec is None:
         raise ClosureGateError(f"signal {signal_id!r} is not registered in signals.yaml")
-    if spec.is_manual or not spec.detector:
+    if spec.manual_handler or not spec.detector:
         raise ClosureGateError(
             f"signal {signal_id!r} uses a manual placeholder; closure requires a registered detector and coded handler"
         )

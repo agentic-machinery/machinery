@@ -202,7 +202,7 @@ class SignalSpec:
     surfaces: tuple[SurfaceRef, ...] = ()
 
     @property
-    def is_manual(self) -> bool:
+    def manual_handler(self) -> bool:
         return self.handler == "manual"
 
     @property
@@ -294,6 +294,8 @@ class CaseState:
     failed_verifications: int = 0
     last_acted_at: datetime | None = None
     last_notified_at: datetime | None = None
+    last_reason_code: str | None = None
+    pending_intent_key: str | None = None
 
 
 @dataclass(frozen=True)

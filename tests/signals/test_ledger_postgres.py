@@ -344,6 +344,24 @@ def test_ack_and_accept_known_bug_enforce_2897_rules_4_and_5(signals_pg: dict[st
                 now=now,
             )
 
+        # Non-finite return_threshold (NaN/inf) is refused (#2897 Rule 4).
+        for bad_threshold in (float("nan"), float("inf")):
+            with pytest.raises(KnownBugRefusedError, match="finite number"):
+                accept_known_bug(
+                    conn,
+                    case_id=cid1,
+                    spec=telemetry_spec,
+                    actor="codex-monitor",
+                    owner="monitor",
+                    workaround="Read daily telemetry report while fix lands.",
+                    review_by=date(2027, 1, 20),
+                    return_metric="unknown_share:lead_time_p50_s",
+                    return_threshold=bad_threshold,
+                    registry_version=reg.version_sha256,
+                    today=now.date(),
+                    now=now,
+                )
+
         # Valid known-bug acceptance succeeds.
         acc_id = accept_known_bug(
             conn,

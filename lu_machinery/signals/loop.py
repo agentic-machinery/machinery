@@ -18,9 +18,9 @@ import contextlib
 import json
 import os
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -209,9 +209,24 @@ def _topological_signals(specs: tuple[SignalSpec, ...]) -> list[SignalSpec]:
 
 
 def _run_with_timeout(fn: Callable[[], Any], timeout_s: float) -> Any:
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(fn)
-        return future.result(timeout=max(0.05, timeout_s))
+    """Run ``fn`` in a daemon thread with a real non-blocking wall-clock deadline."""
+    result_box: list[Any] = []
+    error_box: list[BaseException] = []
+
+    def _target() -> None:
+        try:
+            result_box.append(fn())
+        except BaseException as exc:
+            error_box.append(exc)
+
+    worker = threading.Thread(target=_target, daemon=True)
+    worker.start()
+    worker.join(timeout=max(0.05, timeout_s))
+    if worker.is_alive():
+        raise FuturesTimeoutError("signal callable exceeded deadline")
+    if error_box:
+        raise error_box[0]
+    return result_box[0]
 
 
 def _is_observe_only(registry: SignalRegistry, *, observe_only: bool) -> bool:
@@ -222,7 +237,7 @@ def _is_observe_only(registry: SignalRegistry, *, observe_only: bool) -> bool:
 
 
 def _effective_mode(spec: SignalSpec, *, global_observe: bool, circuit_open: bool) -> str:
-    if global_observe or spec.is_manual:
+    if global_observe or spec.manual_handler:
         return "observe"
     if circuit_open and spec.mode == "act":
         return "propose"
@@ -473,7 +488,7 @@ def run_tick(
                     unknown_sources += 1
                     reason = output.unknown_reason or "source_unreadable"
                     for existing in open_cases:
-                        if existing.last_event != "observed" or reason != "source_unreadable":
+                        if existing.last_event != "observed" or existing.last_reason_code != "source_unreadable":
                             append_action(
                                 conn,
                                 case_id=existing.case_id,
@@ -641,7 +656,8 @@ def run_tick(
                         case = active_case_for_subject(conn, signal_id=spec.id, subject=subject)
                         if case is None:
                             continue
-                        if case.failed_verifications >= 2 and not is_circuit_tripped(conn, spec.id):
+                        trip_threshold = 1 if spec.mode == "act" else 2
+                        if case.failed_verifications >= trip_threshold and not is_circuit_tripped(conn, spec.id):
                             trip_circuit(
                                 conn,
                                 case=case,
@@ -688,7 +704,24 @@ def run_tick(
                         )
                         # Commit intent BEFORE running handler (write-before-act).
                         conn.commit()
-                        if intent_id is not None:
+                        if intent_id is None:
+                            if case.pending_intent_key == op_key:
+                                append_action(
+                                    conn,
+                                    case_id=case.case_id,
+                                    case_ref=case.case_ref,
+                                    signal_id=spec.id,
+                                    subject=subject,
+                                    occurrence_id=case.occurrence_id,
+                                    event="ambiguous",
+                                    actor="signal-loop",
+                                    registry_version=registry.version_sha256,
+                                    reason_code="prior_intent_unreconciled",
+                                    metadata={"operation_key": op_key},
+                                    occurred_at=now,
+                                )
+                                conn.commit()
+                        else:
                             handler_fn = (
                                 handler_overrides[spec.id]
                                 if handler_overrides and spec.id in handler_overrides

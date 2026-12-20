@@ -29,8 +29,7 @@ def _base_registry_dict() -> dict[str, Any]:
 
 def test_packaged_signals_yaml_validates_and_covers_all_surfaces() -> None:
     """Defect class: missing required fields, broken imports, missing runbook anchors, or unmapped signal surfaces."""
-    runbook_exists = (REPO_ROOT / "docs" / "runbooks" / "signals.md").is_file()
-    reg = load_registry(check_imports=True, check_runbooks=runbook_exists)
+    reg = load_registry(check_imports=True, check_runbooks=True)
     assert reg.schema_version == "signal-registry.v1"
     assert reg.thresholds == {}
 
@@ -169,3 +168,38 @@ def test_coverage_catches_unmapped_route_and_alert(tmp_path: Path) -> None:
     assert not report.ok
     assert SurfaceRef(kind="route", ref="/api/brand-new-unmapped") in report.unmapped
     assert SurfaceRef(kind="alert", ref="BrandNewUnmappedAlert") in report.unmapped
+
+
+def test_registry_rejects_non_finite_thresholds_and_arbitrary_callable_prefixes() -> None:
+    """Defect class: NaN/inf thresholds silently bypass checks, or runtime overlay points detector/handler outside lu_machinery.signals."""
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        merged = merge_overlay_data(_base_registry_dict(), {"thresholds": {"telemetry.unknown_share_max": bad_val}})
+        with pytest.raises(RegistryValidationError, match="finite number"):
+            validate_registry_data(merged, check_imports=False, check_runbooks=False, allow_thresholds=True)
+
+    bad_det = _base_registry_dict()
+    bad_det["signals"][0]["detector"] = "lu_machinery.dispatcher.cli:main"
+    with pytest.raises(RegistryValidationError, match=r"lu_machinery\.signals\.detectors\."):
+        validate_registry_data(bad_det, check_imports=False, check_runbooks=False)
+
+    bad_handler = _base_registry_dict()
+    bad_handler["signals"][0]["handler"] = "lu_machinery.publish:main"
+    with pytest.raises(RegistryValidationError, match=r"lu_machinery\.signals\.handlers\."):
+        validate_registry_data(bad_handler, check_imports=False, check_runbooks=False)
+
+
+def test_config_layer_override_cannot_weaken_packaged_signal_guards(tmp_path: Path) -> None:
+    """Defect class: runtime config override weakens security_sensitive or drops a packaged signal."""
+    from lu_machinery.config_layer import ConfigOverrideError, load_config
+
+    override_dir = tmp_path / "cfg"
+    override_dir.mkdir(mode=0o755)
+    data = _base_registry_dict()
+    for entry in data["signals"]:
+        if entry["id"] == "operator-cli-signed-out":
+            entry["security_sensitive"] = False
+    path = override_dir / "signals.yaml"
+    path.write_text(yaml.safe_dump({"merge_mode": "replace", **data}), encoding="utf-8")
+    path.chmod(0o644)
+    with pytest.raises(ConfigOverrideError, match="security_sensitive"):
+        load_config("signals.yaml", override_dir=override_dir)

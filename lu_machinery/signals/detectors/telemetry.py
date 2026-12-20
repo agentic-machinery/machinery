@@ -13,12 +13,16 @@ fail closed as ``UNKNOWN`` — never ``CLEAR``.
 
 from __future__ import annotations
 
+import http.client
+import math
 import os
+import ssl
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 from lu_machinery.common import json_depth
 from lu_machinery.signals.types import DetectorOutput, ReadingStatus, SignalReading, SignalSpec
@@ -47,17 +51,34 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
     return dt.astimezone(UTC)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
 def default_json_fetcher(url: str, timeout_s: float) -> Mapping[str, Any]:
-    """Fetch a bounded JSON mapping from the local Monitor API."""
+    """Fetch a bounded JSON mapping from the local Monitor API over HTTP/HTTPS only."""
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("monitor URL must be http or https with a hostname")
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirect(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+    )
     req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "signal-loop/1"})
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+    with opener.open(req, timeout=timeout_s) as resp:
+        if getattr(resp, "status", 200) != 200:
+            raise ValueError(f"monitor returned HTTP {getattr(resp, 'status', 'unknown')}")
         raw = resp.read(_MAX_RESPONSE_BYTES + 1)
     if len(raw) > _MAX_RESPONSE_BYTES:
         raise ValueError("monitor response exceeded size bound")
-    parsed = json_depth.loads(raw.decode("utf-8"), max_depth=_JSON_MAX_DEPTH)
-    if not isinstance(parsed, Mapping):
+    parsed_json = json_depth.loads(raw.decode("utf-8"), max_depth=_JSON_MAX_DEPTH)
+    if not isinstance(parsed_json, Mapping):
         raise ValueError("monitor response is not a JSON object")
-    return parsed
+    return parsed_json
 
 
 def _check_freshness(
@@ -117,7 +138,7 @@ def detect_telemetry_completeness(
     try:
         report_payload = fetch(f"{base}/api/telemetry/v1/process-report", timeout_s)
         errors_payload = fetch(f"{base}/api/telemetry/v1/errors?window=7d", timeout_s)
-    except (OSError, urllib.error.URLError, ValueError, KeyError):
+    except (OSError, http.client.HTTPException, urllib.error.URLError, ValueError, KeyError):
         return DetectorOutput(
             signal_id=spec.id,
             readings=(
@@ -214,6 +235,24 @@ def detect_telemetry_completeness(
         if (
             isinstance(unknown_share, (int, float))
             and not isinstance(unknown_share, bool)
+            and not math.isfinite(float(unknown_share))
+        ):
+            return DetectorOutput(
+                signal_id=spec.id,
+                readings=(
+                    SignalReading(
+                        subject="_source",
+                        status=ReadingStatus.UNKNOWN,
+                        reason_code="telemetry_payload_malformed",
+                        observed_at=report_ts or current,
+                    ),
+                ),
+                source_unknown=True,
+                unknown_reason="telemetry_payload_malformed",
+            )
+        if (
+            isinstance(unknown_share, (int, float))
+            and not isinstance(unknown_share, bool)
             and isinstance(denominator, int)
             and denominator > 0
             and float(unknown_share) > unknown_share_max
@@ -238,6 +277,20 @@ def detect_telemetry_completeness(
 
     # 2. Any weekly process measure with no recorded source or denominator.
     gaps = report_result.get("gaps")
+    if gaps is not None and not isinstance(gaps, Mapping):
+        return DetectorOutput(
+            signal_id=spec.id,
+            readings=(
+                SignalReading(
+                    subject="_source",
+                    status=ReadingStatus.UNKNOWN,
+                    reason_code="telemetry_payload_malformed",
+                    observed_at=report_ts or current,
+                ),
+            ),
+            source_unknown=True,
+            unknown_reason="telemetry_payload_malformed",
+        )
     if isinstance(gaps, Mapping):
         for gap_metric, gap_reason in sorted(gaps.items()):
             if isinstance(gap_metric, str) and gap_metric.strip() and isinstance(gap_reason, str) and gap_reason.strip():

@@ -1651,6 +1651,32 @@ def _active_packaged_catalog_models() -> dict[str, dict[str, Any]] | None:
     }
 
 
+def _validate_signals(data: Any, file_path: Path) -> None:
+    root = _require_dict(data, file_path, "<root>")
+    if "global_mode" in root:
+        gm = _require_str(root["global_mode"], file_path, "global_mode")
+        if gm not in {"observe", "propose", "act"}:
+            _fail(file_path, "global_mode", f"must be observe, propose, or act; got {gm!r}")
+    from lu_machinery.signals.registry import validate_registry_data
+    from lu_machinery.signals.types import RegistryValidationError
+
+    try:
+        validate_registry_data(
+            root,
+            check_imports=False,
+            check_runbooks=False,
+            allow_thresholds=True,
+        )
+    except RegistryValidationError as exc:
+        msg = str(exc)
+        key_path = "signals.yaml"
+        if ":" in msg:
+            head = msg.split(":", 1)[0].strip()
+            if head and " " not in head:
+                key_path = head
+        _fail(file_path, key_path, msg)
+
+
 _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "admission_limits.json": _validate_admission_limits,
     "agent_budgets.yaml": _validate_agent_budgets,
@@ -1682,6 +1708,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "review_parameters.yaml": _validate_review_parameters,
     "review_tiers.yaml": _validate_review_tiers,
     "routing_defaults.yaml": _validate_routing_defaults,
+    "signals.yaml": _validate_signals,
     "stack_pins.yaml": _validate_stack_pins,
     "terminal_abandon_succession.yaml": _validate_terminal_abandon_succession,
 }
@@ -1752,3 +1779,25 @@ def validate_override_authority(name: str, base: Any, merged: Any, path: Path) -
         for index, row in enumerate(merged["pins"]):
             if row.get("cli_health") != original_pins[row["name"]].get("cli_health"):
                 _fail(path, f"pins[{index}].cli_health", "CLI commands are pinned to the installed package")
+    elif name == "signals.yaml":
+        base_signals = {
+            row["id"]: row
+            for row in base.get("signals", ())
+            if isinstance(row, dict) and isinstance(row.get("id"), str)
+        }
+        merged_signals = {
+            row["id"]: row
+            for row in merged.get("signals", ())
+            if isinstance(row, dict) and isinstance(row.get("id"), str)
+        }
+        for sig_id, orig in base_signals.items():
+            cur = merged_signals.get(sig_id)
+            if cur is None:
+                _fail(path, "signals", f"packaged signal {sig_id!r} cannot be removed by a runtime override")
+            for guard_flag in ("security_sensitive", "learner_visible", "lost_data_risk", "escalate_owner_immediately"):
+                if orig.get(guard_flag) is True and cur.get(guard_flag) is not True:
+                    _fail(
+                        path,
+                        f"signals[{sig_id}].{guard_flag}",
+                        f"runtime override cannot weaken {guard_flag} on packaged signal {sig_id!r}",
+                    )

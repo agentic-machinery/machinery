@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import re
 import smtplib
+import ssl
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -436,20 +437,31 @@ def ping_external_heartbeat(
     if method.upper() not in {"HEAD", "GET"}:
         return False, "heartbeat_method_forbidden"
     parsed = urlsplit(target)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
         return False, "heartbeat_url_invalid"
 
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req: object, fp: object, code: int, msg: str, headers: object, newurl: str) -> None:
+            return None
+
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirect(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+    )
     req = urllib.request.Request(
         target,
         method=method.upper(),
         headers={"User-Agent": HEARTBEAT_USER_AGENT},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            status = getattr(resp, "status", 200)
-            if 200 <= int(status) < 300:
-                return True, f"heartbeat_ok:{int(status)}"
-            return False, f"heartbeat_http_{int(status)}"
+        with opener.open(req, timeout=timeout_s) as resp:
+            status = int(getattr(resp, "status", 200))
+            if 200 <= status < 300:
+                return True, f"heartbeat_ok:{status}"
+            return False, f"heartbeat_http_{status}"
     except urllib.error.HTTPError as exc:
         return False, f"heartbeat_http_{exc.code}"
     except Exception as exc:

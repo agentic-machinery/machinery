@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -543,3 +545,141 @@ def test_cli_status_and_problem_lifecycle_end_to_end(
     assert rc_list == 0
     out_list = json.loads(capsys.readouterr().out)
     assert out_list["count"] == 1
+
+
+def test_hung_detector_times_out_without_blocking_and_crash_after_intent_logs_ambiguous(
+    signals_pg: dict[str, str],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """Defect class: hung detector blocks tick past deadline, UNKNOWN spams ledger, or crash after intent duplicates/drops audit."""
+    from lu_machinery.signals.ledger import (
+        append_action,
+        claim_operation_intent,
+        new_case_id,
+        new_case_ref,
+        new_occurrence_id,
+    )
+
+    reg = replace(_slice1_registry("retro-decisions-overdue"), detector_deadline_s=0.15)
+    spec = reg.signals[0]
+    fleet = _FakeFleetNotifier()
+    owner = _FakeOwnerNotifier()
+    state_dir = tmp_path / "hung_and_crash"
+    t0 = datetime(2026, 12, 20, 20, 0, tzinfo=UTC)
+
+    # 1. Hung detector aborts promptly within detector_deadline_s (does NOT block waiting for thread exit).
+    release = threading.Event()
+    try:
+        def hung_detector(_sp: SignalSpec, **_kw: Any) -> DetectorOutput:
+            release.wait(timeout=10.0)
+            return DetectorOutput(spec.id, ())
+
+        wall_start = time.monotonic()
+        s_hung = run_tick(
+            reg,
+            conn_factory=_conn_factory(signals_pg["service_dsn"]),
+            state_dir=state_dir,
+            fleet_notifier=fleet,
+            owner_notifier=owner,
+            heartbeat_fn=lambda: (True, "ok"),
+            detector_overrides={spec.id: hung_detector},
+            now_fn=lambda: t0,
+        )
+        elapsed = time.monotonic() - wall_start
+        assert s_hung.status == "ok"
+        assert s_hung.unknown_sources == 1
+        assert elapsed < 2.0, f"hung detector blocked tick for {elapsed:.2f}s"
+    finally:
+        release.set()
+
+    # 2. Simulate crash after committing intent (before writing acted): next tick must NOT execute handler
+    # again and must record one 'ambiguous' row for the unreconciled intent.
+    with psycopg.connect(signals_pg["service_dsn"], row_factory=dict_row) as conn:
+        occ = new_occurrence_id()
+        cid = new_case_id(spec.id, occ)
+        cref = new_case_ref()
+        append_action(
+            conn,
+            case_id=cid,
+            case_ref=cref,
+            signal_id=spec.id,
+            subject="R20261213-CRASH",
+            occurrence_id=occ,
+            event="observed",
+            actor="signal-loop",
+            registry_version=reg.version_sha256,
+            reason_code="retro_decision_overdue",
+            metadata={"owner": spec.owner},
+            occurred_at=t0,
+        )
+        op_key = f"{spec.id}:{occ}:propose:a1"
+        claimed = claim_operation_intent(
+            conn,
+            case_id=cid,
+            case_ref=cref,
+            signal_id=spec.id,
+            subject="R20261213-CRASH",
+            occurrence_id=occ,
+            actor="signal-loop",
+            registry_version=reg.version_sha256,
+            reason_code="intent_propose",
+            operation_key=op_key,
+            occurred_at=t0,
+        )
+        assert claimed is not None
+        conn.commit()
+
+    def breached_crash(sp: SignalSpec, **_kw: Any) -> DetectorOutput:
+        return DetectorOutput(
+            sp.id, (SignalReading("R20261213-CRASH", ReadingStatus.BREACHED, "retro_decision_overdue"),)
+        )
+
+    handler_calls: list[str] = []
+
+    def must_not_reexecute(**_kw: Any) -> HandlerOutcome:
+        handler_calls.append("called")
+        return HandlerOutcome(status="acted", reason_code="proposal_sent")
+
+    s_rec = run_tick(
+        reg,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir,
+        fleet_notifier=fleet,
+        owner_notifier=owner,
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={spec.id: breached_crash},
+        handler_overrides={spec.id: must_not_reexecute},
+        now_fn=lambda: t0 + timedelta(minutes=5),
+    )
+    assert s_rec.status == "ok"
+    assert handler_calls == []
+    with psycopg.connect(signals_pg["service_dsn"], row_factory=dict_row) as conn:
+        rows = fetch_action_rows(conn, case_id=cid)
+        amb_rows = [r for r in rows if r["event"] == "ambiguous"]
+        assert len(amb_rows) == 1
+        assert amb_rows[0]["reason_code"] == "prior_intent_unreconciled"
+
+    # 3. Repeated UNKNOWN ticks on an open case write only ONE 'source_unreadable' row (no ledger spam).
+    def unknown_det(sp: SignalSpec, **_kw: Any) -> DetectorOutput:
+        return DetectorOutput(
+            sp.id,
+            (SignalReading("_source", ReadingStatus.UNKNOWN, "retro_ledger_invalid"),),
+            source_unknown=True,
+            unknown_reason="retro_ledger_invalid",
+        )
+
+    for step in (10, 15, 20):
+        run_tick(
+            reg,
+            conn_factory=_conn_factory(signals_pg["service_dsn"]),
+            state_dir=state_dir,
+            fleet_notifier=fleet,
+            owner_notifier=owner,
+            heartbeat_fn=lambda: (True, "ok"),
+            detector_overrides={spec.id: unknown_det},
+            now_fn=lambda s=step: t0 + timedelta(minutes=s),
+        )
+    with psycopg.connect(signals_pg["service_dsn"], row_factory=dict_row) as conn:
+        rows = fetch_action_rows(conn, case_id=cid)
+        unreadable_rows = [r for r in rows if r["reason_code"] == "source_unreadable"]
+        assert len(unreadable_rows) == 1

@@ -801,6 +801,11 @@ tests/security/test_alerts.py
 tests/test_retro_ledger.py
 # Track-agnostic curriculum-lifecycle pilot validator (machinery#2781).
 tests/orchestration/test_curriculum_lifecycle_pilot.py
+# Signal handling slice 1: registry, coverage, Postgres ledger, loop, detectors (machinery#3112).
+tests/signals/test_detectors_and_notify.py
+tests/signals/test_ledger_postgres.py
+tests/signals/test_loop_integration.py
+tests/signals/test_registry_and_coverage.py
 # [support]
 tests/host_context/__init__.py
 tests/host_context/conftest.py
@@ -964,6 +969,7 @@ tests/review/fixtures/routing-11327.json
 tests/review/fixtures/word-card-tool-11084.json
 tests/review/test_model_catalog.py
 tests/rules_core_view.py
+tests/signals/__init__.py
 tests/sparse_trees.py
 tests/storage/__init__.py
 tests/test_sibling_git.py

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-import importlib
 import json
+import math
 import re
 from collections.abc import Mapping
 from datetime import date
@@ -188,20 +188,46 @@ def _runbook_anchors(path: Path) -> set[str]:
     return anchors
 
 
-def resolve_callable(ref: str) -> Any:
-    """Import ``module.path:attribute`` and verify it is callable."""
+_DETECTOR_MODULE_PREFIX = "lu_machinery.signals.detectors."
+_HANDLER_MODULE_PREFIX = "lu_machinery.signals.handlers."
+
+
+def _registered_callables() -> dict[str, Any]:
+    """Static allowlist of slice-1 detector and handler callables (zero dynamic imports)."""
+    from lu_machinery.signals.detectors import alerts as alerts_detectors
+    from lu_machinery.signals.detectors import retro as retro_detectors
+    from lu_machinery.signals.detectors import telemetry as telemetry_detectors
+    from lu_machinery.signals.handlers import propose as propose_handlers
+
+    return {
+        "lu_machinery.signals.detectors.alerts:detect_monitor_health": alerts_detectors.detect_monitor_health,
+        "lu_machinery.signals.detectors.alerts:detect_operator_cli_signed_out": (
+            alerts_detectors.detect_operator_cli_signed_out
+        ),
+        "lu_machinery.signals.detectors.retro:detect_overdue_decisions": retro_detectors.detect_overdue_decisions,
+        "lu_machinery.signals.detectors.telemetry:detect_telemetry_completeness": (
+            telemetry_detectors.detect_telemetry_completeness
+        ),
+        "lu_machinery.signals.handlers.propose:propose_lane_action": propose_handlers.propose_lane_action,
+    }
+
+
+def resolve_callable(
+    ref: str,
+    *,
+    allowed_prefixes: tuple[str, ...] = (_DETECTOR_MODULE_PREFIX, _HANDLER_MODULE_PREFIX),
+) -> Any:
+    """Resolve ``module.path:attribute`` from the static allowlist of signal callables."""
     if not _CALLABLE_REF_RE.fullmatch(ref):
         raise RegistryValidationError(f"invalid callable reference: {ref!r}")
-    module_name, attr_name = ref.split(":", 1)
-    if not module_name.startswith("lu_machinery."):
-        raise RegistryValidationError(f"callable reference must be inside lu_machinery.*: {ref!r}")
-    try:
-        mod = importlib.import_module(module_name)
-    except Exception as exc:
-        raise RegistryValidationError(f"cannot import module for {ref!r}: {exc}") from exc
-    target = getattr(mod, attr_name, None)
+    module_name, _attr_name = ref.split(":", 1)
+    if not any(module_name.startswith(prefix) for prefix in allowed_prefixes):
+        raise RegistryValidationError(
+            f"callable reference must be inside {', '.join(allowed_prefixes)}: {ref!r}"
+        )
+    target = _registered_callables().get(ref)
     if not callable(target):
-        raise RegistryValidationError(f"attribute is not callable for {ref!r}")
+        raise RegistryValidationError(f"callable reference is not registered: {ref!r}")
     return target
 
 
@@ -287,15 +313,23 @@ def _validate_signal_entry(
     if handler != "manual":
         if not _CALLABLE_REF_RE.fullmatch(handler):
             raise RegistryValidationError(f"{prefix}.handler: invalid callable reference {handler!r}")
+        if not handler.startswith(_HANDLER_MODULE_PREFIX):
+            raise RegistryValidationError(
+                f"{prefix}.handler: callable must live under {_HANDLER_MODULE_PREFIX} (forbidden: {handler!r})"
+            )
         if check_imports:
-            resolve_callable(handler)
+            resolve_callable(handler, allowed_prefixes=(_HANDLER_MODULE_PREFIX,))
 
     detector = raw["detector"]
     if detector is not None:
         if not isinstance(detector, str) or not _CALLABLE_REF_RE.fullmatch(detector):
             raise RegistryValidationError(f"{prefix}.detector: must be module:callable or null")
+        if not detector.startswith(_DETECTOR_MODULE_PREFIX):
+            raise RegistryValidationError(
+                f"{prefix}.detector: callable must live under {_DETECTOR_MODULE_PREFIX} (forbidden: {detector!r})"
+            )
         if check_imports:
-            resolve_callable(detector)
+            resolve_callable(detector, allowed_prefixes=(_DETECTOR_MODULE_PREFIX,))
     elif handler != "manual":
         raise RegistryValidationError(f"{prefix}.detector: coded handler requires a non-null detector")
 
@@ -470,26 +504,36 @@ def validate_registry_data(
 
     max_actions_per_tick = _req_int(data, "max_actions_per_tick", "<root>", min_val=1, max_val=100)
     tick_deadline_s = data["tick_deadline_s"]
-    if isinstance(tick_deadline_s, bool) or not isinstance(tick_deadline_s, (int, float)) or not (10 <= tick_deadline_s <= 240):
-        raise RegistryValidationError("tick_deadline_s must be a number in [10, 240] (strictly under 5 minutes)")
+    if (
+        isinstance(tick_deadline_s, bool)
+        or not isinstance(tick_deadline_s, (int, float))
+        or not math.isfinite(tick_deadline_s)
+        or not (10 <= tick_deadline_s <= 240)
+    ):
+        raise RegistryValidationError("tick_deadline_s: must be a finite number in [10, 240] (strictly under 5 minutes)")
     detector_deadline_s = data["detector_deadline_s"]
-    if isinstance(detector_deadline_s, bool) or not isinstance(detector_deadline_s, (int, float)) or not (1 <= detector_deadline_s <= tick_deadline_s):
-        raise RegistryValidationError("detector_deadline_s must be a number in [1, tick_deadline_s]")
+    if (
+        isinstance(detector_deadline_s, bool)
+        or not isinstance(detector_deadline_s, (int, float))
+        or not math.isfinite(detector_deadline_s)
+        or not (1 <= detector_deadline_s <= tick_deadline_s)
+    ):
+        raise RegistryValidationError("detector_deadline_s: must be a finite number in [1, tick_deadline_s]")
     direct_alert_cooldown_s = _req_int(data, "direct_alert_cooldown_s", "<root>", min_val=60, max_val=86400)
 
     thresholds_raw = data.get("thresholds", {})
     if not isinstance(thresholds_raw, Mapping):
-        raise RegistryValidationError("thresholds must be a mapping")
+        raise RegistryValidationError("thresholds: must be a mapping")
     if thresholds_raw and not allow_thresholds:
         raise RegistryValidationError(
-            "public signals.yaml must not contain numeric thresholds; supply thresholds via private overlay"
+            "thresholds: public signals.yaml must not contain numeric thresholds; supply thresholds via private overlay"
         )
     thresholds: dict[str, Any] = {}
     for tk, tv in thresholds_raw.items():
         if not isinstance(tk, str) or not _THRESHOLD_KEY_RE.fullmatch(tk):
             raise RegistryValidationError(f"thresholds.{tk}: invalid key")
-        if isinstance(tv, bool) or not isinstance(tv, (int, float)):
-            raise RegistryValidationError(f"thresholds.{tk}: must be a number")
+        if isinstance(tv, bool) or not isinstance(tv, (int, float)) or not math.isfinite(tv):
+            raise RegistryValidationError(f"thresholds.{tk}: must be a finite number")
         thresholds[tk] = float(tv)
 
     raw_signals = data["signals"]

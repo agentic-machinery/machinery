@@ -268,7 +268,7 @@ def audit_coverage(
                 )
             else:
                 signal_by_surface[surface] = spec.id
-                is_manual_by_surface[surface] = spec.is_manual
+                is_manual_by_surface[surface] = spec.manual_handler
 
     exempt_by_surface: dict[SurfaceRef, ExemptSurface] = {}
     for item in registry.exempt_surfaces:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import os
 import urllib.error
 from collections.abc import Mapping
@@ -32,7 +33,7 @@ def _read_ops_alerts(
     max_age_s = spec.freshness.max_age_s if spec.freshness is not None else 120
     try:
         payload = fetch(f"{base}/api/ops/v1/alerts", timeout_s)
-    except (OSError, urllib.error.URLError, ValueError):
+    except (OSError, http.client.HTTPException, urllib.error.URLError, ValueError):
         return None, None, "monitor_alerts_unreachable"
 
     if payload.get("status") != "ok":
@@ -69,7 +70,7 @@ def detect_monitor_health(
     fetch = fetcher or default_json_fetcher
     try:
         payload = fetch(f"{base}/api/health", timeout_s)
-    except (OSError, urllib.error.URLError, ValueError):
+    except (OSError, http.client.HTTPException, urllib.error.URLError, ValueError):
         return DetectorOutput(
             signal_id=spec.id,
             readings=(
