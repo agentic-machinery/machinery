@@ -124,6 +124,14 @@ def test_takeover_checks_the_live_successor_and_persists_only_on_authority(place
         assert receipt["successor"] == TASK and receipt["head"] == placed.pr["headRefOid"]
 
 
+def test_placed_accept_never_drops_an_explicit_empty_predecessor(placed, monkeypatch):
+    """An empty queue-custody argument must not silently become an ordinary ownership transfer."""
+    monkeypatch.setattr(pr_ownership, "liveness", bool)
+    monkeypatch.setattr(pr_ownership, "_rerun_allowance", lambda *args: "unspent")
+    assert pr_ownership.main(["accept", "--repo", REPO, "--pr", "17", "--from", ""]) == 2
+    assert not (placed.tasks.parent / "pr_ownership" / "state.json").exists()
+
+
 def test_budget_before_resolution_fetches_only_pinned_head_without_moving_refs(placed, tmp_path, monkeypatch, capsys):
     """The peer pushed a new commit whose object is absent from the authority's otherwise related history."""
     origin = tmp_path / "origin"

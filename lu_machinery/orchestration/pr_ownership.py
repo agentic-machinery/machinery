@@ -2328,7 +2328,8 @@ def main(argv: list[str] | None = None) -> int:
             from lu_machinery.fleet_comms import peer_relay
 
             if peer_relay.placed_review():
-                if args.release or args.reason is not None or args.decision_owner is not None or args.custody or args.predecessor:
+                if (args.release or args.reason is not None or args.decision_owner is not None
+                        or args.custody or args.predecessor is not None):
                     raise OwnershipError("placed workers can accept only their own PR takeover")
                 return peer_relay.print_review_call("pr-accept", {
                     "repo": args.repo, "pr": args.pr, "head": peer_relay.placed_head(),
