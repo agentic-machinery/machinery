@@ -206,6 +206,25 @@ def test_settlement_exports_one_task_trace_with_stage_spans_and_tool_usage(
     assert _attrs(spans["dispatch.placement"])["lu.placement.server"] == "main"
 
 
+def test_task_span_sets_checkout_changes_beside_the_agents_tool_edits(tmp_path: Path) -> None:
+    """Defect class: a write outside the task checkout by the agent's own tools is invisible in the task trace."""
+    checkout = tmp_path / "checkout"
+    record = _record(tmp_path, worktree_path=str(checkout), commits_ahead=2, worktree_dirty_on_exit=False,
+                     push_state="pushed", credited_commits=["a" * 40, "b" * 40])
+    log = Path(record["log_paths"]["stdout"])
+    with log.open("a", encoding="utf-8") as stream:
+        for index, path in enumerate((checkout / "lu_machinery" / "x.py", tmp_path / "elsewhere" / "y.json")):
+            stream.write(json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": f"e{index}", "name": "Write", "input": {"file_path": str(path)}}]}}) + "\n")
+    (task, *_) = otlp.task_spans(record, otlp.tool_usage.record_tool_usage(record))
+    attrs = _attrs(task)
+    assert (attrs["lu.changes.commits_ahead"], attrs["lu.changes.dirty_on_exit"], attrs["lu.changes.push_state"],
+            attrs["lu.changes.credited_commits"]) == (2, False, "pushed", 2)
+    assert (attrs["lu.changes.tool_edited_files"], attrs["lu.changes.tool_edited_outside_checkout"]) == (2, 1)
+    assert attrs["lu.changes.tool_edited_paths"] == ["lu_machinery/x.py"]
+    assert attrs["lu.changes.tool_edited_overflow"] is False
+
+
 def test_re_exported_settlement_names_the_same_spans(tmp_path: Path, receiver: _Receiver) -> None:
     """Defect class: each re-emitted terminal write adds a duplicate set of spans to the task's trace."""
     record = _record(tmp_path)

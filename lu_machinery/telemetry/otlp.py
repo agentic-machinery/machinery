@@ -7,7 +7,8 @@ settled record and those events into OTLP spans in that trace and posts them to 
 - ``task_spans`` builds the task span (``requested_at`` to ``finished_at``, the record's own ``span_id``, under
   the inherited ``parent_span_id``) and its stage children: ``dispatch.admission``, ``dispatch.placement``,
   ``worker.run`` and ``worker.settle``. The task span carries the seat (agent, model, effort), the research task
-  family and role, and the task's tool usage (``tool_usage``).
+  family and role, the task's tool usage (``tool_usage``) and its changes (``change_attributes``): what the
+  checkout shows beside what the agent's editing tools touched, so a mismatch is visible in the trace.
 - ``event_spans`` builds a ``review.verdict``, ``ci.result`` or ``merge_group.result`` span under the span the
   event names, or one span per linked owner when the event carries ``span_links``.
 - ``export`` posts spans as OTLP/HTTP JSON (the protocol's stable JSON encoding, no SDK dependency).
@@ -16,7 +17,7 @@ Export is opt-in and local: it runs only when ``OTEL_EXPORTER_OTLP_TRACES_ENDPOI
 ``OTEL_EXPORTER_OTLP_ENDPOINT`` names an ``http`` loopback endpoint, and ``OTEL_SDK_DISABLED=true``,
 ``OTEL_TRACES_EXPORTER=none`` or ``LU_TELEMETRY_DISABLED=1`` turn it off. A missing, refused, slow or failing
 receiver is a silent no-op: nothing here raises, and a POST waits at most ``TIMEOUT_S``. Span ids are derived
-from the trace, so a re-exported settlement replaces its spans instead of adding new ones. Attributes are record
+from the trace, so a re-exported settlement sends the same span ids again instead of new spans. Attributes are record
 identifiers, counts and tool names; the only free text, test commands, is redacted where it is read (``tool_usage``).
 """
 from __future__ import annotations
@@ -32,6 +33,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from lu_machinery.telemetry import tool_usage
@@ -191,6 +193,46 @@ def tool_usage_attributes(usage: tool_usage.ToolUsage | None) -> dict[str, objec
     }
 
 
+MAX_EDITED_PATH_ATTRIBUTES = 20
+
+
+def change_attributes(record: Mapping[str, Any], usage: tool_usage.ToolUsage | None) -> dict[str, object]:
+    """The ``lu.changes.*`` attributes: what the checkout shows changed beside what the agent's tools edited.
+
+    From the record: commits ahead of the start, a dirty tree at exit, the push state and the credited commits. From
+    the log: the files the agent's editing tools named, as paths relative to the task checkout, and how many lay
+    outside it. A shell write (``sed -i``, a redirect) is no editing tool call and shows only in the checkout facts.
+    """
+    credited = record.get("credited_commits")
+    values: dict[str, object] = {
+        "lu.changes.commits_ahead": record.get("commits_ahead"),
+        "lu.changes.dirty_on_exit": record.get("worktree_dirty_on_exit"),
+        "lu.changes.push_state": record.get("push_state"),
+        "lu.changes.credited_commits": len(credited) if isinstance(credited, list) else None,
+    }
+    if usage is None:
+        return values
+    checkout = record.get("worktree_path")
+    root = Path(checkout) if isinstance(checkout, str) and checkout else None
+    inside: list[str] = []
+    outside = 0
+    for raw in sorted(usage.edited_paths):
+        path = Path(raw)
+        if not path.is_absolute() and root is not None:
+            inside.append(path.as_posix())
+        elif root is not None and path.is_relative_to(root):
+            inside.append(path.relative_to(root).as_posix())
+        else:
+            outside += 1
+    values.update({
+        "lu.changes.tool_edited_files": len(usage.edited_paths),
+        "lu.changes.tool_edited_outside_checkout": outside if root is not None else None,
+        "lu.changes.tool_edited_paths": inside[:MAX_EDITED_PATH_ATTRIBUTES],
+        "lu.changes.tool_edited_overflow": usage.edited_paths_overflow or len(inside) > MAX_EDITED_PATH_ATTRIBUTES,
+    })
+    return values
+
+
 def task_spans(record: Mapping[str, Any], usage: tool_usage.ToolUsage | None = None) -> list[dict[str, Any]]:
     """The task span of a settled record and its stage children; empty when the record has no valid trace."""
     ids = _ids(record)
@@ -205,7 +247,8 @@ def task_spans(record: Mapping[str, Any], usage: tool_usage.ToolUsage | None = N
     raw_placement = record.get("placement")
     placement: Mapping[str, Any] = raw_placement if isinstance(raw_placement, Mapping) else {}
     spans = [_span(trace_id, span_id, "task", requested, finished, parent=parent,
-                   attributes={**seat, **tool_usage_attributes(usage)}, error=error, ok=error is None)]
+                   attributes={**seat, **tool_usage_attributes(usage), **change_attributes(record, usage)},
+                   error=error, ok=error is None)]
     admitted = _ns(record.get("admitted_at"))
     running = _ns(record.get("running_at")) or _ns(record.get("provider_started_at"))
     exited = _ns(record.get("provider_exited_at"))

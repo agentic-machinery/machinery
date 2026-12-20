@@ -2,8 +2,8 @@
 
 One bounded pass over the log the dispatcher kept (``record["log_paths"]["stdout"]``) counts what a seat did with its
 tools: Sources MCP calls by tool name, test runs with their pass and fail counts, GitHub reads, browser runs, web
-fetches and web searches. Only counts, tool names and redacted, truncated test commands leave this module, never tool
-output. Known shapes: Claude ``stream-json`` (``tool_use`` paired with its ``tool_result``), Codex ``exec --json``
+fetches and web searches, and the files the agent's own editing tools changed. Only counts, tool names, edited file
+paths and redacted, truncated test commands leave this module, never tool output. Known shapes: Claude ``stream-json`` (``tool_use`` paired with its ``tool_result``), Codex ``exec --json``
 items, AGY ``step_update`` tool steps; any other provider's lines go through the runtime's generic tool-call parser.
 """
 from __future__ import annotations
@@ -27,7 +27,7 @@ MAX_SOURCES_TOOLS = 40
 _MAX_DEPTH = 512
 _logger = logging.getLogger(__name__)
 # A line that names none of these carries no tool call (Claude ``tool_use``/``tool_result``, Codex items, AGY steps).
-_TOOL_MARKERS = (b"tool", b"command_execution", b"web_search")
+_TOOL_MARKERS = (b"tool", b"command_execution", b"web_search", b"file_change")
 
 # A command word: the start of the command or of a shell list element, after env assignments and wrappers. Quoted
 # text is blanked first (``_shell_words``), so a quoted ``pytest`` (a grep pattern, a list item) is no command.
@@ -62,6 +62,11 @@ _BROWSER_TOOL = re.compile(r"(?:mcp__(?:playwright|puppeteer|chrome-devtools|cla
 _FETCH_TOOLS = frozenset({"WebFetch", "web_fetch", "webfetch", "read_url_content", "fetch"})
 _SEARCH_TOOLS = frozenset({"WebSearch", "web_search", "websearch", "search_web"})
 _COMMAND_KEYS = ("command", "cmd", "CommandLine")
+# File-editing tools (Claude, Codex ``apply_patch``/``file_change``, AGY, OpenCode) and the argument naming the file.
+_EDIT_TOOLS = frozenset({"Edit", "MultiEdit", "Write", "NotebookEdit", "apply_patch", "edit_file", "write_file",
+                         "edit", "write", "replace", "write_to_file"})
+_PATH_KEYS = ("file_path", "notebook_path", "Path", "path", "filePath", "TargetFile")
+MAX_EDITED_PATHS = 500
 
 
 @dataclass
@@ -79,6 +84,8 @@ class ToolUsage:
     browser_runs: int = 0
     web_fetches: int = 0
     web_searches: int = 0
+    edited_paths: set[str] = field(default_factory=set)
+    edited_paths_overflow: bool = False
     bytes_read: int = 0
     truncated: bool = False
 
@@ -96,6 +103,8 @@ class ToolUsage:
             "browser_runs": self.browser_runs,
             "web_fetches": self.web_fetches,
             "web_searches": self.web_searches,
+            "edited_files": len(self.edited_paths),
+            "edited_paths_overflow": self.edited_paths_overflow,
             "bytes_read": self.bytes_read,
             "truncated": self.truncated,
         }
@@ -186,6 +195,9 @@ class _Collector:
         if name in _SEARCH_TOOLS:
             usage.web_searches += 1
             return
+        if name in _EDIT_TOOLS:
+            self.edited(arguments)
+            return
         command = _command(arguments)
         if command is None:
             return
@@ -205,6 +217,22 @@ class _Collector:
             self._pending_tests.add(call_id)
         else:
             usage.test_runs_unparsed += 1
+
+    def edited(self, arguments: object) -> None:
+        """Record the files an editing tool call names (``changes`` lists them for a Codex ``file_change``)."""
+        if not isinstance(arguments, Mapping):
+            return
+        changes = arguments.get("changes")
+        items = changes if isinstance(changes, list) else [arguments]
+        for item in items:
+            path = next((item[key] for key in _PATH_KEYS if isinstance(item, Mapping)
+                         and isinstance(item.get(key), str) and item[key]), None)
+            if path is None:
+                continue
+            if len(self.usage.edited_paths) >= MAX_EDITED_PATHS and path not in self.usage.edited_paths:
+                self.usage.edited_paths_overflow = True
+                continue
+            self.usage.edited_paths.add(path)
 
     def result(self, output: object, call_id: str | None = None) -> None:
         if call_id is not None:
@@ -254,7 +282,9 @@ def _codex(event: Mapping[str, Any], collector: _Collector) -> bool:
                        has_output=True)
     elif kind == "web_search":
         collector.call("web_search", {"query": item.get("query")})
-    elif kind in {"file_change", "collab_tool_call", "todo_list"} or (kind == "tool_call" and item.get("tool") != "exec"):
+    elif kind == "file_change":
+        collector.call("apply_patch", {"changes": item.get("changes")})
+    elif kind in {"collab_tool_call", "todo_list"} or (kind == "tool_call" and item.get("tool") != "exec"):
         # A ``tool_call`` named ``exec`` wraps the ``command_execution`` item counted above.
         collector.call(str(item.get("tool") or kind), None)
     return True

@@ -136,3 +136,19 @@ def test_missing_log_yields_no_usage(tmp_path: Path) -> None:
 def test_runner_summaries_parse_to_pass_fail_counts(output: str, expected: tuple[int, int] | None) -> None:
     """Defect class: a test runner's summary line is misread, inverting or losing pass and fail counts."""
     assert tool_usage.test_counts(output) == expected
+
+
+def test_editing_tools_record_each_file_once_across_providers(tmp_path: Path) -> None:
+    """Defect class: a file an agent's own tools changed is missing from its task's change record."""
+    usage = tool_usage.summarize_log(_log(tmp_path, [
+        _claude_call("a", "Edit", {"file_path": "/w/x.py", "old_string": "a", "new_string": "b"}),
+        _claude_call("b", "Write", {"file_path": "/w/x.py", "content": "c"}),
+        _claude_call("c", "NotebookEdit", {"notebook_path": "/w/n.ipynb"}),
+        {"type": "item.completed", "item": {"type": "file_change", "changes": [
+            {"path": "/w/y.py", "kind": "update"}, {"path": "/etc/z.conf", "kind": "add"}]}},
+        {"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "edit_file",
+                                                 "tool_info": {"parameters": {"Path": "/w/q.py"}}}},
+    ]))
+    assert usage is not None
+    assert usage.edited_paths == {"/w/x.py", "/w/n.ipynb", "/w/y.py", "/etc/z.conf", "/w/q.py"}
+    assert usage.as_dict()["edited_files"] == 5
