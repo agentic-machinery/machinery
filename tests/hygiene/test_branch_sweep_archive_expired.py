@@ -1271,6 +1271,42 @@ def test_branch_whose_upstream_was_deleted_is_archived_not_failed_as_ambiguous(r
     assert gone != behind
 
 
+def test_a_proven_branch_that_moves_before_its_delete_keeps_the_new_tip(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: the local delete reads the ref, then deletes by name, and takes a tip that moved in between.
+
+    The proof covers one SHA. A commit made on the branch after the last check is on no other
+    ref, so the delete has to compare and remove in one ref transaction.
+    """
+    proven = git(repo, "rev-parse", "main")
+    git(repo, "branch", "codex/landed", proven)
+    moved: list[str] = []
+    original = sweep._git
+
+    def move_then_delete(root: Path, *args: str, **kwargs: object):
+        if args[:1] == ("update-ref",) and "refs/heads/codex/landed" in str(kwargs.get("input") or "") and not moved:
+            tree = git(repo, "rev-parse", "main^{tree}")
+            moved.append(git(repo, "commit-tree", tree, "-p", proven, "-m", "work nothing else holds"))
+            git(repo, "update-ref", "refs/heads/codex/landed", moved[0])
+        return original(root, *args, **kwargs)
+
+    monkeypatch.setattr(sweep, "_git", move_then_delete)
+
+    item = by_name(run(repo, apply=True))["codex/landed"]
+
+    assert moved and moved[0] != proven
+    assert ref_sha(repo, "codex/landed") == moved[0]
+    assert (item.classification, item.local_deleted) == ("report-only", False)
+    assert item.reason.startswith("local deletion failed:")
+
+    monkeypatch.setattr(sweep, "_git", original)
+    git(repo, "update-ref", "refs/heads/codex/landed", proven)
+    again = by_name(run(repo, apply=True))["codex/landed"]
+    assert (again.classification, again.local_deleted) == ("delete-ancestor", True)
+    assert ref_sha(repo, "codex/landed") is None
+
+
 def test_rescue_upstream_and_recent_tasks_are_not_archived(repo: Path) -> None:
     """Finding 5: rescue refs, unpushed upstreams, and recent released tasks stay."""
     rescue = commit_unique(repo, "rescue/held-patch", days=8)

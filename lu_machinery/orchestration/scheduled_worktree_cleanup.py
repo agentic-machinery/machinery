@@ -1972,12 +1972,18 @@ def archive_expired_branches(
         {"branch": item.branch, "local_sha": item.local_sha, "reason": item.reason}
         for item in decisions if item.classification == "archive-expired" and not item.local_deleted
     ]
+    # Every ref a proven delete removed, whatever the decision says now: a later step that failed
+    # turns the verdict into report-only with its reason, and the ref it removed is still gone.
     deleted = [
-        {"branch": item.branch, "classification": item.classification, "local_sha": item.local_sha,
-         "remote_sha": item.remote_sha, "local_deleted": item.local_deleted, "remote_deleted": item.remote_deleted}
+        {"branch": item.branch, "classification": item.classification, "reason": item.reason,
+         "local_sha": item.local_sha, "remote_sha": item.remote_sha,
+         "local_deleted": item.local_deleted, "remote_deleted": item.remote_deleted}
         for item in decisions
-        if item.classification in branch_sweep.ANCESTRY_PROOF_CLASSES and (item.local_deleted or item.remote_deleted)
+        if item.classification != "archive-expired" and (item.local_deleted or item.remote_deleted)
     ]
+    incomplete = sum(item["classification"] not in branch_sweep.ANCESTRY_PROOF_CLASSES for item in deleted)
+    if incomplete and failure is None:
+        failure = f"{incomplete} proven branch deletion(s) removed a ref and then stopped; see deleted"
     transient = failure is not None and failure.startswith(_ARCHIVE_TRANSIENT)
     return {
         "ok": failure is None or transient,

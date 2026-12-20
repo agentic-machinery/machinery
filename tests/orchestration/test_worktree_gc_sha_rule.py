@@ -292,6 +292,28 @@ def test_branch_already_on_main_goes_only_with_proven_deletes_and_weaker_proof_s
     assert _git(repo, "merge-base", "--is-ancestor", landed, "origin/main") == ""
 
 
+def test_a_proven_delete_that_stops_after_removing_the_remote_ref_is_listed_and_fails_the_step(
+    repo: Path, monkeypatch
+) -> None:
+    """Defect class: a deletion that removed one ref and then failed is dropped from the receipt of a green run."""
+    landed = _commit(repo, "codex/landed")
+    _git(repo, "merge", "--ff-only", "codex/landed")
+    _git(repo, "push", "origin", "main", "codex/landed")
+    _github(monkeypatch, [])
+    monkeypatch.setattr(branch_sweep, "_delete_proven_ref", lambda *_args: "the local ref is locked")
+
+    result = cleanup.archive_expired_branches(repo, apply=True, github=cleanup.GitHubReads(), proven_deletes=True)
+
+    assert [(item["branch"], item["classification"], item["remote_deleted"], item["local_deleted"], item["reason"])
+            for item in result["deleted"]] == [
+        ("codex/landed", "report-only", True, False, "local deletion failed: the local ref is locked"),
+    ]
+    assert (result["ok"], result["action"]) == (False, "error")
+    assert result["error"] == "1 proven branch deletion(s) removed a ref and then stopped; see deleted"
+    assert _git(repo, "ls-remote", "--heads", "origin", "codex/landed") == ""
+    assert _git(repo, "rev-parse", "codex/landed") == landed
+
+
 def test_fork_closed_pr_at_branch_tip_never_proves_deletion(repo: Path, monkeypatch) -> None:
     """Defect class: a cross-repository (fork) pull request accepted as deletion proof.
 

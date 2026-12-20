@@ -821,19 +821,13 @@ def test_listener_table_parsing_keeps_only_bound_listening_paths(tmp_path: Path)
     assert "/run/connected" not in paths
 
 
-def test_a_bound_row_holds_a_socket_file_unless_it_leads_to_another_one(tmp_path: Path) -> None:
+def test_a_bound_row_with_the_files_name_holds_it_wherever_the_row_points(tmp_path: Path) -> None:
     """Defect class: a live socket whose table path no longer names its file is taken for a leftover.
 
-    The table keeps the text given to ``bind``. A renamed parent directory or a
-    symlinked spelling leaves a row that is not the file's path, so only a row
-    that still leads to a different socket file clears the node.
+    The table keeps the text given to ``bind``. After a directory is renamed the row still
+    shows the old path, and another socket file can be created there, so what the row's
+    path holds today proves nothing: the final name alone decides.
     """
-    import socket
-
-    def bind(path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as made:
-            made.bind(str(path))
 
     def table(*rows: str) -> frozenset[str]:
         net_unix = tmp_path / "unix"
@@ -844,23 +838,15 @@ def test_a_bound_row_holds_a_socket_file_unless_it_leads_to_another_one(tmp_path
         assert bound is not None
         return bound
 
-    node, elsewhere = tmp_path / "scratch" / "s", tmp_path / "other" / "s"
-    bind(node)
-    bind(elsewhere)
-    (tmp_path / "link").symlink_to(tmp_path / "scratch")
-    plain = tmp_path / "plain" / "s"
-    plain.parent.mkdir()
-    plain.write_text("not a socket", encoding="utf-8")
+    node = tmp_path / "scratch" / "endpoint"
 
     assert tls.socket_node_bound(node, table(str(node)))
-    assert tls.socket_node_bound(node, table(str(tmp_path / "link" / "s")))  # reached through a symlink
-    assert tls.socket_node_bound(node, table(str(tmp_path / "renamed-away" / "s")))  # its file is gone
-    assert tls.socket_node_bound(node, table(str(plain)))  # the row's file is no socket any more
-    assert tls.socket_node_bound(node, table("s"))  # relative: the directory is not recorded
-    assert tls.socket_node_bound(tmp_path / "vanished" / "s", table(str(elsewhere)))  # unreadable node
-    assert not tls.socket_node_bound(node, table(str(elsewhere)))  # that row is the other file's
-    assert not tls.socket_node_bound(node, table(str(tmp_path / "renamed-away" / "t")))  # another name
-    assert not tls.socket_node_bound(node, table("/run/unrelated"))
+    assert tls.socket_node_bound(node, table(str(tmp_path / "old-name" / "endpoint")))  # renamed after bind
+    assert tls.socket_node_bound(node, table("/run/elsewhere/endpoint", "/run/elsewhere/endpoint"))  # path reused
+    assert tls.socket_node_bound(node, table("endpoint"))  # relative: the directory is not recorded
+    assert not tls.socket_node_bound(node, table(str(tmp_path / "scratch" / "other")))
+    assert not tls.socket_node_bound(node, table("/run/unrelated", "@endpoint-abstract"))
+    assert not tls.socket_node_bound(node, frozenset())
 
 
 @pytest.mark.parametrize(

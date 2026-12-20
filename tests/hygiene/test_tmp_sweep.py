@@ -919,6 +919,10 @@ def _age_tree(root: Path) -> None:
         os.utime(node, (old, old), follow_symlinks=False)
 
 
+# A socket file name no live socket on the host has: the sweep holds a file whose name a bound row shares.
+_LEFTOVER = "lu-3080-leftover-socket"
+
+
 def _unix_socket(kind: int = socket.SOCK_STREAM) -> socket.socket:
     try:
         return socket.socket(socket.AF_UNIX, kind)
@@ -936,7 +940,7 @@ def test_settled_recorded_scratch_is_not_kept_for_good_by_a_leftover_fifo_or_dea
     os.mkfifo(with_fifo / "nested-pipe")
     with_socket = _settled_scratch(inventory, "task-socket")
     with _unix_socket() as closed:
-        closed.bind(str(with_socket / "sock"))
+        closed.bind(str(with_socket / _LEFTOVER))
     unrecorded = _settled_scratch(inventory, "task-unrecorded-fifo", recorded=False)
     os.mkfifo(unrecorded / "pipe")
     for tree in (with_fifo, with_socket, unrecorded):
@@ -961,7 +965,7 @@ def test_settled_recorded_scratch_is_not_kept_for_good_by_a_leftover_fifo_or_dea
         for entry in ledger.entries()[0].values() for item in entry.intent["manifest"]
         if item["type"] in {"fifo", "socket"}
     }
-    assert types == {"nested-pipe": "fifo", "sock": "socket"}
+    assert types == {"nested-pipe": "fifo", _LEFTOVER: "socket"}
     restored = sweep.restore(ledger, rows["task-fifo"]["ledger_id"])
     assert restored["verification"] == "verified" and stat.S_ISFIFO((with_fifo / "nested-pipe").lstat().st_mode)
 
@@ -979,20 +983,24 @@ def test_recorded_scratch_with_a_live_socket_or_an_unreadable_socket_table_is_ke
     closed_path = _settled_scratch(inventory, "task-closed")
     server, bound = _unix_socket(), _unix_socket(socket.SOCK_DGRAM)
     with server, bound:
-        server.bind(str(listening / "s"))
+        server.bind(str(listening / "lu-3080-listening"))
         server.listen()
-        bound.bind(str(datagram / "d"))  # bound, never listening: no listener row names it
+        bound.bind(str(datagram / "lu-3080-datagram"))  # bound, never listening: no listener row names it
         with _unix_socket() as closed:
-            closed.bind(str(closed_path / "c"))
+            closed.bind(str(closed_path / _LEFTOVER))
         for tree in (listening, datagram, closed_path):
             _age_tree(tree)
 
         # Bound before its directory got this name: the table still shows the old path.
         staging = _settled_scratch(inventory, "task-moved")
         moved = staging.with_name("task-moved-here")
-        with _unix_socket() as renamed:
-            renamed.bind(str(staging / "m"))
+        with _unix_socket() as renamed, _unix_socket() as reused:
+            renamed.bind(str(staging / "lu-3080-moved"))
             staging.rename(moved)
+            # The old path is taken again: the table now has two rows for it, and the file
+            # there is not the one the first socket is bound to.
+            staging.mkdir()
+            reused.bind(str(staging / "lu-3080-moved"))
             (inventory.tasks / "task-moved.json").unlink()
             info = moved.lstat()
             (inventory.tasks / "task-moved-here.json").write_text(json.dumps({
@@ -1009,7 +1017,7 @@ def test_recorded_scratch_with_a_live_socket_or_an_unreadable_socket_table_is_ke
 
     unknown = _settled_scratch(inventory, "task-table-unknown")
     with _unix_socket() as closed:
-        closed.bind(str(unknown / "c"))
+        closed.bind(str(unknown / _LEFTOVER))
     _age_tree(unknown)
     monkeypatch.setattr("lu_machinery.orchestration.tmp_leak_sweep._NET_UNIX", tmp_path / "missing")
     rows = {row["name"]: row for row in inventory.run(settled_task_only=True, apply=True)["rows"]}

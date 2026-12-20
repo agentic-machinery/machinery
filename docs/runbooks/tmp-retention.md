@@ -339,8 +339,10 @@ hold a tree needlessly, never release one.
   still bound to it, listening or not (`live_socket`). The table lists every
   bound socket, so a file that matches no row is a leftover. The table keeps
   the path given to `bind`, which a renamed directory (the quarantine itself)
-  or a symlink makes stale, so a row with the file's final name holds the
-  file unless that row's path still leads to a different socket file. The
+  or a symlink makes stale, and whatever sits at that old path today does
+  not say which file the socket was bound to. So every row with the file's
+  final name holds the file, wherever the row points; a same-named live
+  socket elsewhere on the host holds it too, until that socket closes. The
   quarantine manifest records such nodes by type (`fifo`, `socket`), and the
   purge re-checks the table against the quarantined tree.
 - If `/proc/net/unix` cannot be read, its header is not the expected one, it

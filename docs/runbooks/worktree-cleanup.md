@@ -598,8 +598,10 @@ by ancestry alone, `delete-merged` (the tip is a merged pull request's head)
 and `delete-ancestor` (the tip is already on `origin/main`), through
 `branch_sweep`'s own receipted deletion; `delete-evidence` stays listed. It
 covers what the rules above miss, for example a landed local branch that
-still tracks `origin/main`. The repository's receipt lists them under
-`archive.deleted`. Each repository's
+still tracks `origin/main`. The local ref goes in one ref transaction, only
+while it still holds the proven SHA. The repository's receipt lists every ref
+removed under `archive.deleted`; a deletion that removed the remote ref and
+then stopped is listed there with its reason and fails the step. Each repository's
 receipt carries `classes` (row counts as `origin:` or `local:` plus
 `<action>/<proof or refusal>`) and `archive` (counts by verdict, archived and
 would-archive branches).

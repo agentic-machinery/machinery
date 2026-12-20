@@ -458,32 +458,18 @@ def socket_node_listening(node: Path, listeners: frozenset[str]) -> bool:
 
 
 def socket_node_bound(node: Path, bound: frozenset[str]) -> bool:
-    """Return True unless every bound path is shown to be some other socket file.
+    """Return True when a live socket may be bound to the socket file ``node``.
 
     ``bound`` comes from :func:`bound_socket_paths`. The table keeps the text
-    given to ``bind``, which stops naming the file once a directory above it
-    is renamed (the sweep's own quarantine does that) and can reach it through
-    a symlink. Beyond :func:`socket_node_listening`, a row with the node's
-    final name therefore holds the node unless its path still leads to a
-    different socket file: a row whose file is gone, out of sight or no longer
-    a socket may be this node under another name.
+    given to ``bind``, not the file: a directory renamed afterwards (the
+    sweep's own quarantine does that) or a symlinked spelling leaves a row that
+    is not the file's path, and whatever sits at that old path today says
+    nothing about which file the socket was bound to. So every row with the
+    node's final name holds it, wherever the row points. A same-named socket
+    elsewhere on the host holds the node needlessly; nothing releases it wrongly
+    short of renaming the socket file itself.
     """
-    if socket_node_listening(node, bound):
-        return True
-    try:
-        mine = node.lstat()
-    except OSError:
-        return True
-    for path in bound:
-        if not path.startswith("/") or path.rpartition("/")[2] != node.name:
-            continue
-        try:
-            other = os.stat(path)
-        except OSError:
-            return True
-        if not stat.S_ISSOCK(other.st_mode) or (other.st_dev, other.st_ino) == (mine.st_dev, mine.st_ino):
-            return True
-    return False
+    return any(path.rpartition("/")[2] == node.name for path in bound)
 
 
 def tree_socket_nodes(path: Path) -> Iterator[Path]:

@@ -222,7 +222,7 @@ def _check_locked(
         return f"disk {used:.1f}% used is below the {levels[0]:g}% alert level"
     if reported is not None and reached < reported:
         # Fell back under a reported level without leaving the lower one: re-arm the higher, quietly.
-        alerts.write_state(path, {**state, "state": _ABOVE, "level": f"{reached:g}"})
+        alerts.write_state(path, {**state, "state": _ABOVE, "level": repr(reached)})
         return f"disk {used:.1f}% used is below the {reported:g}% level; that level is re-armed"
     if reported is not None and reached == reported:
         return f"disk {used:.1f}% used is above the {reached:g}% level; already reported, not re-posting"
@@ -233,6 +233,6 @@ def _check_locked(
         send,
         alert_message(probe, limits, stamp, level=reached, growth=named),
         f"lu-disk-watermark:{uuid4().hex}",
-        {"state": _ABOVE, "level": f"{reached:g}", "since_utc": stamp},
+        {"state": _ABOVE, "level": repr(reached), "since_utc": stamp},
     )
     return f"disk {used:.1f}% used crossed the {reached:g}% level; reported to the {alerts.CHANNEL} channel"

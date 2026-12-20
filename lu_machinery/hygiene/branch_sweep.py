@@ -1471,9 +1471,8 @@ def _apply(repo: Path, branch: Branch, verdict: Decision) -> Decision:
             reason = f"remote verification failed: {exc}"
             return finish(replace(verdict, classification="report-only", reason=reason), reason)
     if branch.local_sha:
-        # The reaper checks the exact local head again before deleting it.
         try:
-            error = reaper._prune_branch(repo, name, force=True, expected_head=branch.local_sha)
+            error = _delete_proven_ref(repo, name, branch.local_sha)
         except Exception as exc:
             reason = f"local deletion failed: {exc}"
             return finish(replace(verdict, classification="report-only", reason=reason), reason)
@@ -1485,6 +1484,22 @@ def _apply(repo: Path, branch: Branch, verdict: Decision) -> Decision:
         reason = "remote head already absent; no local ref"
         return finish(replace(verdict, classification="already-absent", reason=reason), reason)
     return finish(verdict, None)
+
+
+def _delete_proven_ref(repo: Path, name: str, sha: str) -> str | None:
+    """Delete ``refs/heads/name`` only while it still holds ``sha``; return why it stayed, else ``None``.
+
+    One ref transaction compares and deletes. Reading the ref and then running ``git branch -D``
+    would delete a tip that moved in between, which no proof covers (#3080).
+    """
+    if not _valid(name, repo) or not SHA_RE.fullmatch(sha):
+        return f"unsafe ref {name}"
+    if any(tree.branch == name for tree in _occupied_worktrees(repo)):
+        return "branch is checked out in a worktree"
+    result = _git(repo, "update-ref", "--stdin", "--no-deref", input=f"delete refs/heads/{name} {sha}\n")
+    if result.returncode != 0:
+        return (result.stderr or result.stdout or "").strip() or f"git update-ref exited {result.returncode}"
+    return None
 
 
 def _retain_archive(verdict: Decision, reason: str) -> Decision:

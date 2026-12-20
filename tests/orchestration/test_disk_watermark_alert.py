@@ -81,7 +81,7 @@ def test_alerts_once_per_level_names_growth_and_rearms_each_level(tmp_path: Path
 
     # Under the watermark but still above 80%: the watermark re-arms without a report.
     assert "below the 85% level; that level is re-armed" in _run(tmp_path, 84.0, publish, "2026-10-16T07:00:00Z")
-    assert json.loads((tmp_path / "state" / watermark.STATE_NAME).read_text())["level"] == "80"
+    assert json.loads((tmp_path / "state" / watermark.STATE_NAME).read_text())["level"] == "80.0"
     assert len(publish.calls) == 2
     _run(tmp_path, 88.0, publish, "2026-10-16T08:00:00Z")
     assert len(publish.calls) == 3 and "reap watermark of 85%" in publish.calls[2][0]
@@ -107,6 +107,27 @@ def test_a_record_without_a_usable_level_counts_as_the_watermark(tmp_path: Path,
 
     assert "already reported" in _run(tmp_path, 86.0, publish, "2026-10-16T01:00:00Z")
     assert publish.calls == []
+
+
+def test_a_fractional_watermark_is_reported_once_not_on_every_run(tmp_path: Path) -> None:
+    """Defect class: the recorded level is rounded, never equals the configured one, and the alert repeats hourly."""
+    limits = adm.Thresholds(
+        max_live_write_workers=2, min_mem_available_gib=3.5, max_load_per_cpu=1.5, disk_reap_used_percent=85.00001,
+    )
+    publish = _Recorder()
+
+    outcomes = [
+        watermark.check_and_alert(
+            tmp_path / "state", tmp_path, limits=limits, probe=_disk(86.0), publish=publish, now=f"run-{run}",
+            growth=lambda: _GROWTH,
+        )
+        for run in range(3)
+    ]
+
+    assert len(publish.calls) == 1
+    assert "reported to the cto channel" in outcomes[0]
+    assert "already reported" in outcomes[1] and "already reported" in outcomes[2]
+    assert float(json.loads((tmp_path / "state" / watermark.STATE_NAME).read_text())["level"]) == 85.00001
 
 
 def test_a_watermark_at_or_below_80_keeps_one_level(tmp_path: Path) -> None:
@@ -333,7 +354,7 @@ def test_oserror_after_publish_preserves_hygiene_receipt_and_retries_same_delive
     monkeypatch.setattr(adm, "probe_disk", lambda: _disk(92.0))
     assert cleanup.main(args) == 0
     assert len(calls) == 2 and calls[0] == calls[1]
-    assert json.loads(state.read_text()) == {"state": "above", "level": "85", "since_utc": "first-at"}
+    assert json.loads(state.read_text()) == {"state": "above", "level": "85.0", "since_utc": "first-at"}
     assert state.stat().st_mode & 0o777 == 0o600
     assert not pending.exists()
     with AuthorityService(root=root) as service:
