@@ -1545,7 +1545,7 @@ def _cited_fact_for(readers: tuple[str, ...], writers: tuple[str, ...]) -> re.Pa
 
 # A claim unit in prose ends at a blank line or before a new list item (``- ``, ``* ``, ``(2) ``, ``3. ``).
 # Both start at a line break, and a sentence end starts at its stop, so each scan is linear.
-_UNIT_BREAK = re.compile(r"\n[ \t\r]*(?:\n[ \t\r\n]*|(?=(?:[-*•]|\(?\d{1,3}[.)])[ \t]))")
+_UNIT_BREAK = re.compile(r"\n[ \t\r]*(?:\n[ \t\r\n]*|(?=(?:[-*\u2022]|\(?\d{1,3}[.)])[ \t]))")
 _SENTENCE_END = re.compile(r"[.!?][\"'»”’)\]]*[ \t\r\n]+")
 
 
@@ -1568,7 +1568,10 @@ def _split_outside_citations(text: str, boundary: re.Pattern[str]) -> Iterator[s
 
 # A note on code, CI or tests starts its paragraph or list item with one of these labels (#3003).
 _NOTE_LABEL = re.compile(r"(?:Code|CI|Tests):[ \t]")
-_LIST_MARKER = re.compile(r"[ \t\r\n]*(?:[-*•]|\(?\d{1,3}[.)])[ \t]+")
+# The bullet is escaped: with a literal U+2022 here the pinned Semgrep cannot parse this file.
+_LIST_MARKER = re.compile(r"[ \t\r\n]*(?:[-*\u2022]|\(?\d{1,3}[.)])[ \t]+")
+# Any Cyrillic letter, which every Ukrainian word token holds.
+_CYRILLIC_LETTER = re.compile(r"[\u0400-\u04ff]")
 
 
 def _unit_body(unit: str) -> str:
@@ -1580,7 +1583,7 @@ def _unit_body(unit: str) -> str:
 def _labelled_note(unit: str) -> bool:
     """A labelled note on code, CI or tests that names no source term and holds no Ukrainian word."""
     return bool(_NOTE_LABEL.match(_unit_body(unit).lstrip())) and not (
-        _has_cited_fact(unit) or _UKR_TOKEN_RE.search(unit)
+        _has_cited_fact(unit) or _CYRILLIC_LETTER.search(unit)
     )
 
 

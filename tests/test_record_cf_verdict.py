@@ -5913,6 +5913,7 @@ def test_unscoped_check_text_claim_reads_every_captured_call_not_only_cited_rece
     "1. check_text returned no problems or suspicions.",
     "(2) verify_words found вода and книга.",
     "- check_russian_shadow returned no Russian match for вода.\n- verify_words found пісня.",
+    "\u2022 check_russian_shadow returned no Russian match for вода.\n\u2022 verify_words found пісня.",
 ])
 def test_list_markers_are_not_claims(explanation):
     """Defect class (#3003 review round 2, F5): a numbered or bulleted list marker before a supported result
