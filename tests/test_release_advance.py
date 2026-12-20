@@ -2463,7 +2463,7 @@ def test_rollout_stopped_after_main_install_is_settled_before_already_installed_
 def test_scheduled_cut_uses_the_admitted_window_and_records_skips_and_timeouts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defect class (#3012 review F2, F4): a configured window or grace not reaching the cut, a cut skip recorded as cut_started, or a timed-out cut neither recorded nor alerted."""
+    """Defect class (#3012 review F2, F4): a configured window or grace not reaching the cut, a cut skip recorded as cut_started, or a timed-out cut neither recorded nor alerted, including an alert stranded after its window closed."""
     import datetime as dt
 
     # Live ports pin the cut to the admitted slot and read the cut's own skip line.
@@ -2531,6 +2531,20 @@ def test_scheduled_cut_uses_the_admitted_window_and_records_skips_and_timeouts(
     assert (repeat.status, repeat.notified) == ("stopped", False)
     assert len(timing_out.messages) == 1
 
+    # The alert for a cut that timed out cannot be published; it is resent after the window has closed.
+    stranded = RolloutReplayPorts(task_root=tmp_path / "t-stranded", release=rel, installed="0.1.134")
+    stranded.candidate = _sample_candidate(changed_paths=("lu_machinery/release_advance.py",), runs=green)
+    stranded.scheduled_cut_error = release_advance.AdvanceProbeError("command failed (python): timed out after 3600 seconds")
+    stranded.fail_notify = True
+    state_stranded = tmp_path / "s-stranded"
+    unsent = release_advance.advance_release(stranded, state_dir=state_stranded, environ=env, now=late_in_window)
+    assert (unsent.status, unsent.notified) == ("stopped", False)
+    stranded.fail_notify = False
+    after_window = dt.datetime(2026, 12, 19, 7, 0, tzinfo=dt.UTC)
+    for _ in range(2):
+        release_advance.advance_release(stranded, state_dir=state_stranded, environ=env, now=after_window)
+    assert len(stranded.messages) == 1 and "step: scheduled_cut_start" in stranded.messages[0][1]
+
 
 @pytest.mark.parametrize(
     ("command", "placeholder", "accepted"),
@@ -2558,3 +2572,65 @@ def test_rollout_placeholder_a_command_cannot_render_is_refused_at_load(
     else:
         with pytest.raises(release_advance.AdvanceConfigError, match=rf"rollout\.main\.{command}\[2\] uses unknown placeholder"):
             release_advance.load_settings(env)
+
+
+def test_interrupted_main_rollout_stays_blocked_when_disabled_and_rolls_main_back_on_a_later_canary_failure(
+    tmp_path: Path,
+) -> None:
+    """Defect class (#3012 AC-03, review r2 F1 and F5): disabling rollout clears the guard on an unverified main so a window cuts on top of it, or a retry that fails on canary restores canary only and reports success while main still runs the failed release."""
+    import datetime as dt
+
+    payload = _rollout_config_payload(enabled=True)
+    payload.update({"scheduled_cut": True, "x_agent": "claude/claude-opus-5-5"})
+    cfg = tmp_path / "release_advance.json"
+    env = {release_advance.CONFIG_ENV: str(cfg)}
+    before_window = dt.datetime(2026, 12, 19, 3, 0, tzinfo=dt.UTC)
+    in_window = dt.datetime(2026, 12, 19, 4, 5, tzinfo=dt.UTC)
+
+    # F1: interrupted after main install, then rollout is disabled. Every later tick stays stopped, sends one
+    # alert, never sends ready-to-install and never cuts; re-enabling with --resume verifies and finishes.
+    cfg.write_text(json.dumps(payload), encoding="utf-8")
+    disabled = _merged_rollout_ports(tmp_path, "disabled")
+    disabled.kill_after_install = "main"
+    state_disabled = tmp_path / "state-disabled"
+    with pytest.raises(_ProcessKilled):
+        release_advance.advance_release(disabled, state_dir=state_disabled, environ=env, now=before_window)
+    disabled.kill_after_install = None
+    payload["rollout"]["enabled"] = False
+    cfg.write_text(json.dumps(payload), encoding="utf-8")
+    for tick in (before_window, in_window, in_window):
+        report = release_advance.advance_release(disabled, state_dir=state_disabled, environ=env, now=tick)
+        assert (report.status, report.step) == ("stopped", "rollout_resume")
+    assert all(kind != "start_scheduled_cut" for kind, _ in disabled.events)
+    assert len(disabled.messages) == 1 and "reached the main target unverified" in disabled.messages[0][1]
+    payload["rollout"]["enabled"] = True
+    cfg.write_text(json.dumps(payload), encoding="utf-8")
+    finished = release_advance.advance_release(
+        disabled, state_dir=state_disabled, environ=env, now=in_window, resume=True,
+    )
+    assert (finished.status, finished.step) == ("ready", "rollout_complete")
+    assert ("install_target", ("canary", "0.1.134", "0.1.133")) in disabled.events
+
+    # F5: interrupted after main install; the retry fails on canary. Rollback restores main and canary,
+    # and the record keeps the main stage for the next attempt.
+    cfg.write_text(json.dumps(payload), encoding="utf-8")
+    retried = _merged_rollout_ports(tmp_path, "retried")
+    retried.kill_after_install = "main"
+    state_retried = tmp_path / "state-retried"
+    with pytest.raises(_ProcessKilled):
+        release_advance.advance_release(retried, state_dir=state_retried, environ=env, now=before_window)
+    retried.kill_after_install = None
+    retried.verify_overrides["canary"] = release_advance.TargetHealthResult(
+        healthy=False, observed_version="0.1.134", detail="canary service unhealthy",
+    )
+    retried.events.clear()
+    stopped = release_advance.advance_release(retried, state_dir=state_retried, environ=env, now=before_window)
+    assert (stopped.status, stopped.step) == ("stopped", "canary_verify")
+    assert [payload_ for kind, payload_ in retried.events if kind == "rollback_target"] == [
+        ("main", "0.1.133", "0.1.134"),
+        ("canary", "0.1.133", "0.1.134"),
+    ]
+    assert retried.installed == "0.1.133"
+    assert stopped.rollback_status is not None and "main=restored(0.1.133); canary=restored(0.1.133)" in stopped.rollback_status
+    saved = json.loads((state_retried / "state.json").read_text(encoding="utf-8"))["releases"]["0.1.134"]["rollout"]
+    assert saved == {"status": "in_progress", "stage": "main", "previous_version": "0.1.133"}

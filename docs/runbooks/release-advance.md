@@ -38,7 +38,8 @@ using the same gate as `release_cut cut --scheduled`:
 window `advance` already approved. If the cut's own preflight still skips (for example, `main` was
 already released), the slot is recorded as `cut_skipped`, not as a started cut, and nothing is
 sent. A cut that fails, or is stopped at its one-hour limit, halts the window and alerts
-`claude-cto` once (`step: scheduled_cut_start`).
+`claude-cto` once (`step: scheduled_cut_start`). An alert that could not be published is resent
+on a later tick, even after its window has closed.
 
 **Manual blocker cuts:** for genuine blockers that cannot wait for 04:00 or 17:00 UTC, `claude-cto`
 may authorize and run a manual cut directly (`release_cut cut --x-agent <trailer>`, without
@@ -103,7 +104,10 @@ Each `release_cut advance` invocation acquires a non-blocking exclusive lock, sk
      window cut. A halted rollout keeps reporting `stopped` (retrying an undelivered alert) until
      `--resume`; a rollout interrupted before verification is re-run on the next tick from the
      recorded previous release; a rollout verified on both targets whose notice failed only
-     retries the notice.
+     retries the notice. Once a rollout has reached main, the record keeps the main stage, and a
+     canary failure on a later attempt rolls back main as well as canary. If `rollout.enabled` is
+     turned off while a recorded rollout is unverified, `advance` stops at `rollout_resume` instead
+     of sending `ready to install`; re-enable rollout and run `--resume` to verify or roll back.
    - When `rollout.enabled` is `false` (default when unconfigured), emits one `ready to install`
      message with the release digests after both PRs are `MERGED`.
 4. **Notification discipline (sent once to `claude-cto`):**

@@ -1031,6 +1031,7 @@ def run_canary_rollout(
     *,
     previous_version: str | None = None,
     before_install: Callable[[str, str], None] | None = None,
+    main_touched: bool = False,
 ) -> RolloutResult:
     """Roll out ``digests.version`` canary-first, verifying health+version before promoting to main.
 
@@ -1041,7 +1042,8 @@ def run_canary_rollout(
     ``previous_version`` is the release recorded when an earlier tick started this rollout; once
     main is installed, the installed version no longer names the release to roll back to.
     ``before_install(stage, previous_version)`` runs before each target is modified so the caller
-    can persist the rollout marker first.
+    can persist the rollout marker first. ``main_touched`` says an earlier attempt reached the main
+    install, so a canary failure on this attempt rolls main back too.
     """
     previous_raw = ports.previous_verified_version() if previous_version is None else previous_version
     previous_version = previous_raw.strip() if isinstance(previous_raw, str) else ""
@@ -1053,13 +1055,17 @@ def run_canary_rollout(
             rollback_status="not_attempted (no target modified)",
         )
 
+    canary_rollback_stages = (STAGE_MAIN, STAGE_CANARY) if main_touched else (STAGE_CANARY,)
+
     # Stage A: Canary install + live health & version verification.
     if before_install is not None:
         before_install(STAGE_CANARY, previous_version)
     try:
         ports.install_target(STAGE_CANARY, digests, previous_version=previous_version)
     except AdvanceError as exc:
-        rb = _rollback_stages(ports, (STAGE_CANARY,), previous_version=previous_version, failed_version=digests.version)
+        rb = _rollback_stages(
+            ports, canary_rollback_stages, previous_version=previous_version, failed_version=digests.version,
+        )
         raise AdvanceStopError(
             "canary_install",
             f"canary install failed for {digests.version}: {_single_line(str(exc))}",
@@ -1069,14 +1075,18 @@ def run_canary_rollout(
     try:
         canary_check = ports.verify_target(STAGE_CANARY, digests.version)
     except AdvanceError as exc:
-        rb = _rollback_stages(ports, (STAGE_CANARY,), previous_version=previous_version, failed_version=digests.version)
+        rb = _rollback_stages(
+            ports, canary_rollback_stages, previous_version=previous_version, failed_version=digests.version,
+        )
         raise AdvanceStopError(
             "canary_verify",
             f"canary verification errored for {digests.version}: {_single_line(str(exc))}",
             rollback_status=rb.detail,
         ) from None
     if canary_failure := _verify_health_and_version(canary_check, stage=STAGE_CANARY, expected_version=digests.version):
-        rb = _rollback_stages(ports, (STAGE_CANARY,), previous_version=previous_version, failed_version=digests.version)
+        rb = _rollback_stages(
+            ports, canary_rollback_stages, previous_version=previous_version, failed_version=digests.version,
+        )
         raise AdvanceStopError("canary_verify", canary_failure, rollback_status=rb.detail)
 
     # Stage B: Main target install + live health & version verification (only after canary passes).
@@ -1124,6 +1134,45 @@ def run_canary_rollout(
             f"(upgraded from {previous_version})"
         ),
     )
+
+
+def _retry_stranded_window_alerts(
+    ports: AdvancePorts,
+    state_dir: Path,
+    state: dict[str, Any],
+    settings: AdvanceSettings,
+    *,
+    now: dt.datetime,
+) -> None:
+    """Resend an undelivered stopped-window alert whose window has closed, under its saved key.
+
+    A cut that runs to its time limit is recorded after its window closes, and the active-window path
+    only retries the current slot's alert.
+    """
+    windows_state = state.get("windows")
+    if not isinstance(windows_state, dict):
+        return
+    active = (
+        release_cut.active_release_window(now, windows=settings.windows_utc, grace_minutes=settings.window_grace_minutes)
+        if settings.scheduled_cut
+        else None
+    )
+    for slot, record in sorted(windows_state.items()):
+        if (
+            slot == active
+            or not isinstance(record, dict)
+            or record.get("status") != "stopped"
+            or record.get("notified") is not False
+            or not isinstance(record.get("body"), str)
+            or not isinstance(record.get("key"), str)
+        ):
+            continue
+        try:
+            ports.notify(record["body"], record["key"])
+        except AdvanceError:
+            return
+        record["notified"] = True
+        _save_state(state_dir, state)
 
 
 def _maybe_trigger_scheduled_cut(
@@ -1738,6 +1787,7 @@ def advance_release(
             return AdvanceReport(status="busy", step="release_cut_lock", detail="release_cut is running")
 
         state = _load_state(resolved_state_dir)
+        _retry_stranded_window_alerts(ports, resolved_state_dir, state, settings, now=effective_now)
         release = ports.latest_release(ports.machinery_repo)
         if release is None:
             scheduled_report = _maybe_trigger_scheduled_cut(
@@ -1921,27 +1971,39 @@ def advance_release(
             rollout_state = rel_state.get("rollout")
             if rollout_state is not None and not isinstance(rollout_state, dict):
                 raise AdvanceStateError("state.json has invalid rollout record")
-            if settings.rollout.enabled:
+            if settings.rollout.enabled or rollout_state is not None:
                 recorded_previous = rollout_state.get("previous_version") if rollout_state else None
-                if not (
-                    hasattr(ports, "previous_verified_version")
-                    and hasattr(ports, "install_target")
-                    and hasattr(ports, "verify_target")
-                    and hasattr(ports, "rollback_target")
-                ):
-                    raise AdvanceStopError(
-                        "rollout_preflight",
-                        "rollout is enabled but ports do not implement canary rollout hooks",
-                        rollback_status="not_attempted (no target modified)",
-                    )
                 if rollout_state and rollout_state.get("status") == "rolled_out":
                     # Both stages were verified on an earlier tick; only the success notice is outstanding.
                     detail = f"canary and main verified on lu-machinery {version} (upgraded from {recorded_previous})"
                     previous_for_notice = str(recorded_previous)
                 else:
+                    main_touched = rollout_state is not None and rollout_state.get("stage") == STAGE_MAIN
+                    if not settings.rollout.enabled:
+                        # The ready-to-install path would mark the release settled with a target unverified.
+                        raise AdvanceStopError(
+                            "rollout_resume",
+                            f"rollout of {version} from {recorded_previous} reached the "
+                            f"{STAGE_MAIN if main_touched else STAGE_CANARY} target unverified and rollout is "
+                            "disabled; re-enable rollout and run --resume to verify or roll back",
+                            rollback_status="not_attempted (rollout disabled)",
+                        )
+                    if not (
+                        hasattr(ports, "previous_verified_version")
+                        and hasattr(ports, "install_target")
+                        and hasattr(ports, "verify_target")
+                        and hasattr(ports, "rollback_target")
+                    ):
+                        raise AdvanceStopError(
+                            "rollout_preflight",
+                            "rollout is enabled but ports do not implement canary rollout hooks",
+                            rollback_status="not_attempted (no target modified)",
+                        )
 
                     def _mark_rollout(stage: str, previous: str) -> None:
-                        rel_state["rollout"] = {"status": "in_progress", "stage": stage, "previous_version": previous}
+                        # Never move the record back from main: main may have changed on an earlier attempt.
+                        reached = STAGE_MAIN if main_touched else stage
+                        rel_state["rollout"] = {"status": "in_progress", "stage": reached, "previous_version": previous}
                         _save_state(resolved_state_dir, state)
 
                     rollout_ports: Any = ports
@@ -1950,6 +2012,7 @@ def advance_release(
                         digests,
                         previous_version=str(recorded_previous) if recorded_previous is not None else None,
                         before_install=_mark_rollout,
+                        main_touched=main_touched,
                     )
                     detail = rollout_result.detail
                     previous_for_notice = rollout_result.previous_version
