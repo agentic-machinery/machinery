@@ -4,7 +4,7 @@ One command assembles the daily improvement loop's rolling 7-day data pack from 
 the loop reads data, not memory:
 
 - the ``telemetry-event.v2`` log (``lu_machinery.telemetry.query``): lead time from dispatch to merge, review rounds
-  per merged PR, PR CI failure rate (with failure causes), merge-queue ejections and the share of
+  per merged PR, PR CI failure rate (with failure causes), merge-queue re-entry and the share of
   delivered tasks with a complete stage split;
 - the durable model-stats ledgers: first-pass review approval (``lu_machinery.review.first_pass_report``) and worker
   outcomes (``model_stats_rows.read_rows``).
@@ -86,8 +86,10 @@ class _Spec:
 SPECS = (
     _Spec("lead_time_p50_s", "Lead time, dispatch to merge (p50)", "seconds", "lower", TELEMETRY, True,
           "Per PR merged in the week (pr.landed merged_at): merge time minus the requested_at of the run that "
-          "recorded the PR as its delivery (the earliest such run). Earlier failed runs and predecessor tasks are not "
-          "included. Unknown: no delivering run in the retained log, or one without requested_at."),
+          "recorded the PR as its delivery (the earliest such run), or, when no run recorded delivery_prs, the "
+          "unique workspace-write run that recorded the PR in opened_prs. Earlier failed runs and predecessor tasks "
+          "are not included when a delivering run exists. Unknown: no delivering or unique opening run in the "
+          "retained log, or one without requested_at."),
     _Spec("review_rounds_per_merged_pr", "Review rounds per merged PR (mean)", "rounds", "lower", TELEMETRY, True,
           "Per PR merged in the week: the highest review_round in its review.round events (the recorder numbers "
           "each distinct reviewed head, so earlier rounds that aged out still count). Unknown: no review event for "
@@ -104,9 +106,6 @@ SPECS = (
           True, "PRs merged in the week (pr.landed) with more than one merge-queue stay: they left the queue and "
           "were enqueued again (an ejection, or a deliberate dequeue such as CI recovery; the timeline records no "
           "removal cause). Unknown: the PR's queue timeline was not recorded. Detail: failed merge-group attempts."),
-    _Spec("merge_queue_ejections", "Merge-queue ejections", "rate", "lower", TELEMETRY, False,
-          "Gap: merge_group.result is written only for failing runs, so ejections have no denominator. Their count "
-          "is in the re-entry metric's detail."),
     _Spec("rework_after_merge", "Rework after merge", "rate", "lower", TELEMETRY, False,
           "Gap: no event or ledger links a merged PR to later corrective work, so there is no denominator."),
     _Spec("stage_data_complete_share", "Tasks with complete stage data", "rate", "higher", TELEMETRY, False,
@@ -117,7 +116,13 @@ SPECS = (
           "Detail: done, no_deliverable, failed, timeout and the other terminal statuses; never-started tasks are "
           "counted apart. Unknown: a status label outside the terminal set."),
 )
-GAPS = {"merge_queue_ejections": "no_recorded_denominator", "rework_after_merge": "no_recorded_source"}
+GAPS = {"rework_after_merge": "no_recorded_source"}
+REMOVED_METRICS = {
+    "merge_queue_ejections": (
+        "covered by merge_queue_reentry_rate (complete pr.landed queue-timeline denominator with "
+        "failed_merge_group_attempts in detail); merge_group.result is emitted only on ejection diagnosis"
+    ),
+}
 
 
 def _iso(value: datetime) -> str:
@@ -189,16 +194,27 @@ def _landings(events: Sequence[Mapping[str, Any]], window: tuple[datetime, datet
 
 def _lead_time(read: query._Read, window: tuple[datetime, datetime], share: float) -> dict[str, Any]:
     # Each delivering run's own requested_at, from the settlement that names the PR: no earlier event is needed, so
-    # nothing that aged out of the log can shorten a lead time that still reads as known.
+    # nothing that aged out of the log can shorten a lead time that still reads as known. When no settlement recorded
+    # delivery_prs (for example, a worker that settled while its PR was still open or in the merge queue), fall back
+    # to the unique workspace-write opener recorded in opened_prs (matching query._opened_landings).
     starts: dict[tuple[object, int], list[datetime | None]] = {}  # a settlement repo can be absent (null)
+    openers: dict[tuple[object, int], list[datetime | None]] = {}
     for event in read.all_events:
         if event["event_type"] == emit.SETTLEMENT_EVENT and event.get("mode") != query._REVIEW_MODE:
+            requested_at = _ts(event.get("requested_at"))
             for pr in event.get("delivery_prs") or ():
-                starts.setdefault((event.get("repo"), pr), []).append(_ts(event.get("requested_at")))
+                starts.setdefault((event.get("repo"), pr), []).append(requested_at)
+            if event.get("mode") == "workspace-write":
+                for pr in event.get("opened_prs") or ():
+                    openers.setdefault((event.get("repo"), pr), []).append(requested_at)
     landed = _landings(read.events, window)
     seconds = []
     for landing in landed:
-        requested = starts.get((landing["repo"], landing["pr"]), [])
+        key = (landing["repo"], landing["pr"])
+        requested = starts.get(key)
+        if not requested:
+            opened = openers.get(key, [])
+            requested = opened if len(opened) == 1 else []
         merged = _ts(landing["merged_at"])
         if requested and None not in requested and merged is not None:
             first = min(moment for moment in requested if moment is not None)
@@ -558,6 +574,7 @@ def build(read: query._Read, *, until: str | None = None, junit: Path | None = N
         "min_samples": settings.min_samples,
         "bottleneck": None,
         "gaps": dict(GAPS),
+        "removed_metrics": dict(REMOVED_METRICS),
         "metrics": metrics,
         "events_by_host": query.event_counts_by_host(report_events),
         "anomaly": _anomaly(read, trusted, inputs, end, withheld_reason, pool_pace),
@@ -661,7 +678,11 @@ def render_text(document: Mapping[str, Any]) -> str:
                      f"delivered tasks complete, {stages['legacy_unclassified_runs']} runs unclassified; p50 seconds "
                      f"(complete splits only): {stages['stage_p50_s']}.")
     lines.append("Gaps (no denominator or no recorded source): "
-                 + ", ".join(f"{name} ({reason})" for name, reason in report["gaps"].items()) + ".")
+                 + (", ".join(f"{name} ({reason})" for name, reason in report["gaps"].items()) or "none") + ".")
+    removed = report.get("removed_metrics")
+    if isinstance(removed, Mapping) and removed:
+        lines.append("Removed metrics: "
+                     + "; ".join(f"{name} ({reason})" for name, reason in removed.items()) + ".")
     anomaly = report.get("anomaly")
     if isinstance(anomaly, Mapping):
         from lu_machinery.telemetry.anomaly_report import render_anomaly  # lazy-ok: text only
