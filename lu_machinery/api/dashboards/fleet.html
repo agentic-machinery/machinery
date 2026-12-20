@@ -299,11 +299,12 @@ const OUTCOME_LABEL = {
 
 function renderRecent(list) {
   const tasks = (Array.isArray(list.tasks) ? list.tasks : []).filter(task => !ACTIVE.has(task.status));
-  return table(["Task", "Project", "Model", "Outcome", "Finished", "Took", "PR"], tasks.map(task => [
+  return table(["Task", "Project", "Model", "Outcome", "Changes", "Finished", "Took", "PR"], tasks.map(task => [
     text(task.task_id),
     text(projectOf(task)),
     text(modelOf(task) || displayAgent(task.agent)),
     text(OUTCOME_LABEL[task.status] || task.status, OUTCOME_CLASS[task.status] || "bad"),
+    task.change_audit_alert === true ? text("Audit alert", "bad") : text(task.change_audit_alert === false ? "No alert" : "Unknown", "muted"),
     text(task.finished_at ? relative(task.finished_at) : null, "num"),
     text(span(task.duration_s), "num"),
     text(task.delivery_pr || null, task.delivery_pr ? "" : "muted"),

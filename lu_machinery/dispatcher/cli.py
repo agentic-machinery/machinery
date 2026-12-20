@@ -1522,13 +1522,15 @@ def _dispatch(args) -> int:
         gate_fields.update(start_page=page, start_page_sha256=options["start_page_sha256"])
     if options.get("output_schema_path") is not None:
         if agent == "agy":
+            from lu_machinery.dispatcher.output_schema import provider_options
             from lu_machinery.dispatcher.providers.agy import schema_argument
 
-            schema_argument(options)
+            schema_argument(provider_options(options))
         elif agent == "claude":
+            from lu_machinery.dispatcher.output_schema import provider_options
             from lu_machinery.dispatcher.providers.claude import schema_argument
 
-            schema_argument(options)
+            schema_argument(provider_options(options))
     spec = TaskSpec(
         task_id,
         agent,

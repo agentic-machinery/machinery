@@ -258,6 +258,14 @@ def test_read_only_agy_run_needs_a_verified_boundary_receipt(sandbox, monkeypatc
     monkeypatch.setattr(worker.providers, "load", lambda _agent: stub_provider)
     monkeypatch.setattr(worker, "_reap_settled", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(agy_sandbox, "unavailable", lambda: None)
+
+    def parse_agy_echo(stdout, *_args, **_kwargs):
+        # AGY echoes the rules before the catalog. Reply only to the original request.
+        header, request = stdout.split("\n</dispatch-context>\n\n", 1)
+        assert "Dispatch change-report-v1." in header
+        return ParsedResult(request.strip() + '\nchanges: "none"', None, None)
+
+    monkeypatch.setattr(stub_provider, "parse", parse_agy_echo)
     monkeypatch.setattr(worker.headroom, "check_plan", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(worker.headroom, "check_runtime", lambda *_args, **_kwargs: None)
     discarded = []
@@ -283,6 +291,7 @@ def test_read_only_agy_run_needs_a_verified_boundary_receipt(sandbox, monkeypatc
     assert discarded == ["agy-ro"]
     if receipt == "ran":
         assert (result["status"], result["sources_mcp_call_count"]) == ("done", 4)
+        assert result["change_audit"]["reported"] == {"files": [], "outside": []}
         assert result["read_only_boundary"]["canary"] == {"passed": True}
     else:
         assert result["status"] == "failed" and "sources_mcp_call_count" not in result

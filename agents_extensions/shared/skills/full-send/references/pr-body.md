@@ -7,6 +7,8 @@ words in a title or body (rules core P8).
 ## Before creating
 
 - One PR per branch: `gh pr list --head "$BRANCH" --state all`, and `pr-edit` an existing one.
+- If two PRs for the issue were closed unmerged, or one had this title, `pr-create` refuses until the issue
+  has a `<!-- retry-diagnosis -->` comment ([how to write it](../../../../../docs/runbooks/pr-retries.md)).
 - Read the diff against the base: it holds the outcome and nothing else.
 - Title: `type(scope): what the change achieves`, not which functions moved.
 

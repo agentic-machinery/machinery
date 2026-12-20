@@ -60,6 +60,7 @@ _SHA256 = re.compile(r"[a-f0-9]{64}")
 # Files a seal may list besides declared result files; the parser reads the first three in full.
 PARSER_INPUTS = ("stdout", "stderr", "final")
 RECEIPT_BLOB = "receipt"
+AUDIT_BLOB = "change-audit"
 SOURCES_BLOB = "sources-capture"
 DELIVERY_BLOB = "final-delivery"
 ARTIFACT_MANIFEST = "artifact-manifest"
@@ -1967,7 +1968,7 @@ class PlacementRun:
                 raise PlacementImportRefused("seal_invalid", repr(name))
             if name in (*PARSER_INPUTS, SOURCES_BLOB) and entry["size"] > self.settings.parser_input_bytes:
                 raise PlacementImportRefused("parser_input_too_large", name)
-            if name in (RECEIPT_BLOB, DELIVERY_BLOB, ARTIFACT_MANIFEST) and entry["size"] > self.settings.control_doc_bytes:
+            if name in (RECEIPT_BLOB, DELIVERY_BLOB, ARTIFACT_MANIFEST, AUDIT_BLOB) and entry["size"] > self.settings.control_doc_bytes:
                 raise PlacementImportRefused("control_doc_too_large", name)
             total += entry["size"]
         # Main's own budget, checked before the first blob byte is written.
@@ -1983,6 +1984,8 @@ class PlacementRun:
         memory = _parse_seal_memory(seal)
         for name, entry in sorted(files.items()):
             self._get_all(h, n, name, entry, entry["size"], deadline, staged=staged)
+        capture = (_load_json((staged / AUDIT_BLOB).read_bytes(), "change_audit_invalid")
+                   if AUDIT_BLOB in files else None)
         boundary = self._verify_receipt(record, launch, staged) if bounded else None
         _artifact_paths(files, staged, bounded=bounded)
         if DELIVERY_BLOB in files:
@@ -1996,6 +1999,7 @@ class PlacementRun:
             _fsync_dir(self.import_root)
             current["launches"][str(n)].update(
                 state="imported", exit_status=exit_status, boundary=boundary, memory=memory,
+                change_capture=capture,
                 files={name: {"size": entry["size"], "sha256": entry["sha256"]}
                        for name, entry in files.items()
                        if name in (*PARSER_INPUTS, DELIVERY_BLOB, COMMITS_BLOB, SOURCES_BLOB)

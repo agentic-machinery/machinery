@@ -750,6 +750,11 @@ def test_refusal_settled_before_the_merge_is_answered_by_the_later_merge(
     monkeypatch.setattr(worker, "_stop_task_services", lambda _: None)
     monkeypatch.setattr(worker.scratch, "settleable", lambda _: False)
     worker._enforce_delivery(record)
+    # The report predates the merge proof. Declaring a path cannot authorize it.
+    record["changes_report"] = {"files": [merged_path], "outside": []}
+    notify = Mock(return_value="received")
+    monkeypatch.setattr(worker.change_audit, "_alert", notify)
+    worker.change_audit.settle(record, tree, placed=True)
     worker._reap_settled(record)
     assert (record["status"], record["no_deliverable_reason"]) == ("no_deliverable", "work_not_pushed_or_unknown")
     assert record["worktree_disposition"] == "retained" and "delivery_pr" not in record
@@ -759,6 +764,8 @@ def test_refusal_settled_before_the_merge_is_answered_by_the_later_merge(
     record = json.loads(path.read_text())
     assert (record["status"], record["error"], record.get("no_deliverable_reason")) == (status, error, error)
     assert (record["delivery_pr"], record["delivery_merge_sha"]) == ("org/repo#9", "c" * 40)
+    assert record["change_audit"]["actual"]["files"] == [merged_path]
+    assert notify.call_count == int(status == "no_deliverable")
     assert removals == ["github_deferred" if at_exit == "refused" else "provider_processes_alive", "removed"]
     assert record["merged_delivery_recheck"] == "answered" and "merged_delivery_recheck_until" not in record
     closeout.assert_called_once_with({"pr": 9, "repo": "org/repo", "repo_root": str(tmp_path)})

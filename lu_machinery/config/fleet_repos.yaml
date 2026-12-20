@@ -113,7 +113,7 @@ repos:
     sources_server: .mcp/servers/sources/server.py
     admission_policy: scripts/curriculum/admission_policy.v1.json
     credits_map: credits/surfaces.v1.json
-    release_issue: agentic-machinery/machinery#1705
+    release_issue: agentic-machinery/machinery#3066
     monitor: {key: lu, name: Learn Ukrainian, accent: "#e7ac32", sources: [owner_waits, journal], order: 20}
   infra-private:
     github: agentic-machinery/machinery-infra
@@ -196,7 +196,7 @@ repos:
     role: public-machinery
     verdict_recorder: true
     required_workflow: .github/workflows/ci-gate.yml
-    release_issue: agentic-machinery/machinery#1705
+    release_issue: agentic-machinery/machinery#3066
   # ukrainian-llm-eval: the public model-evaluation repository (EVAL-PROJECT-1103). Reuses the
   # public-labs role: consumers only read the "public-" / "private" prefix, and it runs studies.
   ukrainian-llm-eval:

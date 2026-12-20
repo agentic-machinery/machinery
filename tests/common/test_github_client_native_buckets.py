@@ -1209,6 +1209,8 @@ def test_pr_create_postcreate_failures_report_pr_number_and_url_in_typed_detail(
             endpoint = cmd[4]
             if "/compare/" in endpoint:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps({"files": [{"filename": "lu_machinery/example.py", "status": "modified"}]}), "")
+            if "/timeline?" in endpoint:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps([[]]), "")
             if "/issues/42" in endpoint:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps({"number": 42, "state": "open", "milestone": None}), "")
             if "/pulls?state=open" in endpoint:
