@@ -44,14 +44,12 @@ def _stub_claude(tmp_path: Path) -> Path:
 def test_claude_interactive_keeps_tui_model_unless_explicit() -> None:
     default = run_launcher("start-claude.sh")
     fable = run_launcher("start-claude.sh", "--model", "fable")
-    sonnet = run_launcher("start-claude.sh", "--model", "sonnet")
-    assert default.returncode == sonnet.returncode == 0
+    assert default.returncode == 0
     assert fable.returncode == 0
     assert "would exec claude --model" not in default.stdout
     assert "--effort" not in default.stdout
     assert "would exec claude " in default.stdout
     assert "would exec claude --model claude-fable-5-1" in fable.stdout
-    assert "would exec claude --model claude-sonnet-5-5" in sonnet.stdout
     fable52 = run_launcher("start-claude.sh", "--model", "claude-fable-5-2")
     assert fable52.returncode == 0, fable52.stderr
     assert "would exec claude --model claude-fable-5-2" in fable52.stdout
@@ -76,15 +74,10 @@ def test_claude_rejects_models_outside_native_profile(model: str) -> None:
 
 
 def test_certified_claude_driver_models_are_revalidated() -> None:
-    for model in ("fable", "sonnet"):
+    for model in ("fable", "opus"):
         result = run_launcher("start-claude-driver.sh", "--epic", "devops", "--model", model)
         assert result.returncode == 0, result.stderr
         assert "would claim lease" in result.stdout
-    # Opus stays certified in the catalog but is always blocked by the cap policy.
-    opus = run_launcher("start-claude-driver.sh", "--epic", "devops", "--model", "opus")
-    assert opus.returncode == 7, opus.stderr
-    assert "Opus is blocked by operator policy" in opus.stderr
-    assert "would claim lease" not in opus.stdout
     untrusted = run_launcher("start-claude-driver.sh", "--epic", "devops", "--model", "claude-haiku-5")
     assert untrusted.returncode == 4
 
@@ -128,13 +121,11 @@ def test_interactive_launcher_refuses_every_retired_catalog_id(model, suffix, vi
 OPUS_5_5_1M = "claude-opus-5-5\\[1m\\]"  # printf %q form of claude-opus-5-5[1m]
 
 
-def test_claude_driver_default_opus_seat_runs_on_sonnet_at_high() -> None:
-    """The seat default stays Opus 5.5 (1M) at high; the cap policy always blocks Opus."""
+def test_claude_driver_default_seat_runs_opus_at_high() -> None:
+    """#2643: the seat default, Opus 5.5 (1M) at high, is what launches."""
     result = run_launcher("start-claude-driver.sh", "--epic", "devops")
     assert result.returncode == 0, result.stderr
-    assert "driver default switched from Opus to claude-sonnet-5-5" in result.stderr
-    assert "would exec claude --model claude-sonnet-5-5 --effort high" in result.stdout
-    assert OPUS_5_5_1M not in result.stdout
+    assert f"would exec claude --model {OPUS_5_5_1M} --effort high" in result.stdout
 
 
 @pytest.mark.parametrize("inherited", ["", "0", "1"])
@@ -236,7 +227,7 @@ def test_claude_driver_default_yields_to_launcher_env() -> None:
 def test_claude_driver_accepts_effort_before_or_after_epic(argv: tuple[str, ...]) -> None:
     result = run_launcher("start-claude-driver.sh", *argv)
     assert result.returncode == 0, result.stderr
-    assert "would exec claude --model claude-sonnet-5-5 --effort xhigh" in result.stdout
+    assert f"would exec claude --model {OPUS_5_5_1M} --effort xhigh" in result.stdout
 
 
 def test_claude_rejects_unknown_effort() -> None:
@@ -278,7 +269,7 @@ def test_claude_headless_and_isolated_review_do_not_inherit_seat_or_window(tmp_p
     for name, value in parent.items():
         monkeypatch.setenv(name, value)
     for provider in ("claude", "acpx-claude-shadow"):
-        child = build_agent_env(provider=provider, model="claude-sonnet-5-5")
+        child = build_agent_env(provider=provider, model="claude-opus-5-5")
         assert not child.keys() & parent.keys()
     isolated = build_reviewer_env(
         engine="claude", reject_root=tmp_path, source={**parent, "HOME": str(Path.home()), "PATH": "/usr/bin"},

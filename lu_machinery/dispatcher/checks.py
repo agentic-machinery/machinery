@@ -12,6 +12,8 @@ from urllib.parse import unquote
 import yaml
 
 from lu_machinery.agent_runtime import bounded_advisory as advisory
+from lu_machinery.agent_runtime.mechanical_admission import MechanicalAdmissionRefused, refuse_mechanical_task
+from lu_machinery.agent_runtime.retired_seat_admission import worktree_trees
 from lu_machinery.ai_agent_bridge.routing_guard import (
     SAVANT_MODEL,
     SAVANT_PROVIDER,
@@ -217,7 +219,6 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
     if not red_team_only and (refusal := retired_model_refusal(normalized_model, catalog)):
         raise ValueError(refusal)
     if agent == "agy":
-        from lu_machinery.agent_runtime.adapters.agy import is_retired_agy_launch_model
         from lu_machinery.dispatcher.providers.agy import _agy_model_ids, transport_model
 
         # A generic effort suffix still names a catalog model (gemini-4-argon-xhigh), but agy
@@ -228,8 +229,6 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
             names = sorted(name for name in listed if canonical_model_id(name, catalog) == identity)
             raise ValueError(f"model {model!r} is not an AGY selector the model catalog lists for "
                              f"{identity}; listed: {', '.join(names) or 'none'}")
-        if is_retired_agy_launch_model(wire_model):
-            raise ValueError(f"model {model!r} is retired for AGY dispatch")
     # Operator 2026-11-17: an effort outside the model's catalog list is refused, never mapped.
     if refusal := effort_refusal(identity, options.get("effort"), catalog):
         raise ValueError(refusal)
@@ -338,7 +337,9 @@ def advisory_binding(args, prompt: bytes) -> tuple[dict, str, str]:
 
 
 def check_bounded_advisory(args, model: str, repo: Path, prompt: bytes) -> dict:
-    """Apply the legacy bounded-worker policy before creating a worktree or starting a provider."""
+    """Apply the bounded-worker and helper-only policy before creating a worktree or starting a provider."""
+    from lu_machinery.dispatcher.admission import review_typed
+
     try:
         model = canonical_model_id(_normalize_native_claude_alias(args.agent, model))
         requirement = advisory.bounded_requirement(
@@ -349,6 +350,13 @@ def check_bounded_advisory(args, model: str, repo: Path, prompt: bytes) -> dict:
         if task is not None and (not task.strip() or task.strip() == args.task_id or requirement is None):
             raise advisory.AdvisoryRefused(advisory.FLAG_CONFLICT, "--advisory-task must name another task for a bounded worker")
         if requirement is None:
+            # A helper-only model has no default work: unclassified and excluded tasks stop here (#2643).
+            refuse_mechanical_task(
+                (model,), mode=args.mode, task_family=args.research_task_family, task_role=args.research_role,
+                paths=[*args.owned_path, *args.research_owned_path], review=review_typed(vars(args)) or bool(args.risk),
+                language_lane=bool(args.language_lane), research_track=args.research_track,
+                task_prompt=prompt.decode("utf-8", "surrogateescape"), trees=lambda: worktree_trees(repo),
+            )
             return {}
         bound, prompt_sha, binding = advisory_binding(args, prompt)
         if task is None:
@@ -368,7 +376,7 @@ def check_bounded_advisory(args, model: str, repo: Path, prompt: bytes) -> dict:
         return {"advisory_envelope": envelope.state_record(
             requirement, args=bound, prompt_sha256=prompt_sha, repo_root=repo, execution=None,
         )}
-    except advisory.AdvisoryRefused as exc:
+    except (advisory.AdvisoryRefused, MechanicalAdmissionRefused) as exc:
         raise ValueError(str(exc)) from None
 
 

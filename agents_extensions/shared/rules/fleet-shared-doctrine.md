@@ -89,13 +89,12 @@ Assign by **role × task family × harness × route/egress**, not marketing rank
 
 | Model | Effort |
 |---|---|
-| GPT-6.3 Astra (OpenAI advisor and designated-approval council member with Opus 5.5 and Neon High, #2542) | **`high`** default for advisory and council judgment (read-only only; supports `low`–`max`) |
-| GPT-6.2 Sol (coding, review, Ukrainian work and Luna bounded-execution envelopes) | **`high`** for accountable driving, coding, adversarial review and Luna bounded envelopes |
+| GPT-6.3 Astra (OpenAI advisor and designated-approval council member with Opus 5.5 and Neon High, #2542) | **`high`** default: workspace-write authoring of complex or accountable code and content (#2630), read-only for advisory and council judgment (supports `low`–`max`); never a formal reviewer |
+| GPT-6.2 Sol (coding, review, Ukrainian work and Luna bounded-execution envelopes) | **`high`** for accountable driving, everyday coding, adversarial review and Luna bounded envelopes |
 | GPT-6 Luna (bounded work and scouting) | **`high`** with exact owned paths and an objective scope ceiling from a complete Sol advisory envelope (always required, #9275); never sole authority |
 | **Opus 5.5** (default Claude model + driver seat, operator 2026-09-22) | Orchestrating / epic driving **`high`** (the launcher default). Routine turns **`medium`** (the API default — and Opus 5.5 at `medium` beats Opus 5 at `high` on coding and knowledge work). See subsection below. |
-| **Sonnet 5.5** (provisional Claude practical seat) | Fleet dispatches **`high`** by default. Well-specified agentic coding may use `medium`; harder or longer coding and reviews use `high`. See subsection below. |
 | Opus 5.5 (advisory consults only) | **`high`**; `xhigh` only for a documented hard turn |
-| Claude Haiku recon | **`medium`** default; never sole authority |
+| Claude Haiku (typed helper work only: lockfile, pointer and smoke work and typed classification) | **`high`**; never sole authority |
 
 **Standing exceptions (do not step down):** skills whose frontmatter pins
 `effort: xhigh` — `content-review`, `plan-review`, `plan-review-seminar`,
@@ -119,19 +118,6 @@ Quirks that change the choice:
 - **Thinking is always on.** Effort is the only control; `thinking: disabled` and `budget_tokens` return a 400. To get less thinking, **lower effort before adding "think less" prompts**.
 - **More thinking per level than Opus 5**, most of all at `xhigh`/`max`. A setting carried over from Opus 5 means longer turns and more output tokens.
 - **Effort ≠ response length**: trim output with prompting, not the dial.
-
-#### Sonnet 5.5 /effort decision topology (operator 2026-09-28)
-
-Sonnet 5.5 effort levels are recalibrated versus Sonnet 5; do not carry settings over. The API default is **`high`**, and fleet dispatches default to **`high`** until measured outcomes support a narrower choice.
-
-| Level | When |
-|---|---|
-| **`medium`** | Well-specified agentic coding with a bounded task and explicit verification. |
-| **`high`** | Default for fleet dispatches, harder or longer agentic coding, and code reviews. |
-| **`low`** | Avoid for dispatched work: it can skip verification. |
-| **`xhigh` / `max`** | Only after a measured quality gain on the task family. |
-
-At `low` or `medium`, Sonnet 5.5 can check in before finishing. Make completion criteria and verification explicit even when choosing `medium`. Escalate complex, open-ended judgment to Opus 5.5 / GPT-6.3 Astra; designated authority decisions still require operator approval or approval by the Opus 5.5, GPT-6.3 Astra and Neon High council (`operator-expectations.md` item 12).
 
 ---
 
@@ -157,7 +143,7 @@ For work in the **repository review-gate scope** (consequential PRs that must pa
 2. Reviewer must be **qualified for the task family** (code/infra vs VESUM language vs folk).
 3. Use a qualified native toolful review lane and the review-worktree contract in `agents_extensions/shared/skills/local-code-review/SKILL.md`; sealed formal review is retired.
 4. Record provenance on the PR (implementer + reviewer model/family/harness; note advisor if material).
-5. **Conditional selection:** do not offer GPT-6.2 Sol as CF for OpenAI-authored PRs, or Sonnet as CF for Anthropic-authored PRs, etc.
+5. **Conditional selection:** do not offer GPT-6.2 Sol as CF for OpenAI-authored PRs, or Opus 5.5 as CF for Anthropic-authored PRs, etc.
 
 Authoritative CF quality ladder remains in `model-assignment.md`; this doctrine does not lower that floor.
 
@@ -244,3 +230,4 @@ When a preferred lane is at quota/outage:
 | 2026-09-28 | Sonnet 5.5 replaces Sonnet 5 as the provisional Claude practical seat; recalibrated `/effort` topology and high fleet default | codex/impl-9111 |
 | 2026-10-03 | Opus 5.5 and Sol 6.1 replace Fable / Astra as advisors and designated approvers (both approve, neither the author; operator decides on disagreement); Fable 5.1 stays selectable with no advisory, approval or review role (#9583) | claude/impl-9583 |
 | 2026-10-03 | Designated approval: Opus 5.5 and Sol 6.1 agreeing; when one of them authored the proposal, the other's approval completes it; any other author needs both; operator decides on disagreement (#9616) | claude/impl-9616 |
+| 2026-12-20 | Sonnet 5.5 is retired from every route; Haiku takes typed helper work only; Astra 6.3 row states its workspace-write authoring scope (#2643) | claude/cto-opus-2643 |

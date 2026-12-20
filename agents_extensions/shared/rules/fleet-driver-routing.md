@@ -1,7 +1,7 @@
 # Fleet driver routing — mandatory card + breadth (operator GO 2026-08-06)
 
 **Failure prevented:** Epic drivers fixate on a small subset of
-seats (e.g. Claude Sonnet only), under-use heap/economical workers, and rarely
+seats (e.g. one Claude model only), under-use heap/economical workers, and rarely
 use **advisor → cheap implement** even when a Sol advisory envelope would unlock Luna
 or weaker models. Measured incident: atlas night drive 2026-08-06 used 2/9
 catalog seats with 33% dispatch `done` rate while free lanes sat idle.
@@ -100,8 +100,8 @@ stampede one hot lane.
 | **Cursor, Other Models** | named third-party model, non-review work only; never a review (D-129, #10464) | Pin only an approved concrete slug from § Cursor pools. Draws the API pool. A review goes to the `resolve-reviewer` pick instead. |
 | **DeepSeek V4.1 Flash** | Latest `deepseek-v4.1-flash` coding through opencode | Direct DeepSeek API or OpenRouter with a named US provider allow-list; never private-repository content or secrets. Pro and older are retired. Review-of-record and Ukrainian work need measured evidence first. `lu_machinery/ai_agent_bridge/routing_guard.py` still refuses `openrouter/deepseek` until a named US provider allow-list exists. `ask-deepseek` remains consult-only for non-language work. |
 | **Kimi** | retired (OO-58, #11327) | do not dispatch; every Kimi id is refused |
-| **AGY Gemini** | agentic scripts; Ukrainian review uses `gemini-4-neon-high` with Sources MCP and VESUM | `gemini-4-hydrogen-medium` (work default, HYDROGEN-REPLACES-38) |
-| **Claude Sonnet** | routine judgment/CF | Opus 5.5 / GPT-6.3 Astra for hard advice, Astra 6.3 for complex Codex coding, Sol 6.2 for eligible review |
+| **AGY Gemini** | agentic scripts; Ukrainian review uses `gemini-4-neon-high` with Sources MCP and VESUM | `gemini-4-hydrogen-medium` (available fallback for well-defined work) |
+| **Claude Opus 5.5** | Claude-lane coding, English prose, eligible CF | GPT-6.3 Astra for hard advice and complex Codex coding, Sol 6.2 for eligible review |
 
 **OpenRouter:** use only active catalog routes with their data and provider restrictions.
 
@@ -151,7 +151,6 @@ Source: [cursor.com/docs/models-and-pricing](https://cursor.com/docs/models-and-
 
 | Model | Input | Cache write | Cache read | Output | Slug |
 | --- | --- | --- | --- | --- | --- |
-| Claude Sonnet 5.5 | $2 | $2.50 | $0.20 | $10 | `claude-sonnet-5-5-high` — not a review route (D-129) |
 | Claude Opus 5.5 | — | — | — | — | `claude-opus-5-5-high` — not a review route (D-129) |
 | Claude Fable 5.1 | $10 | $12.50 | $0.25 | $50 | native Claude CLI only; unavailable through Cursor; not a review route (D-129) |
 | Gemini 3.8 Flash | $0.75 | — | $0.075 | $3.50 | pass only if `cursor-agent --list-models` shows it |
@@ -166,7 +165,7 @@ Full table: `model-assignment.md` § *No-idle utilization + transport map*. Issu
 ## 2. Default execution shape (binding)
 
 For **bounded** work (clear owned paths, objective acceptance command, no open
-architecture decision), the #10919 exception admits Luna/Haiku from a complete
+architecture decision), the #10919 exception admits Luna from a complete
 nonempty driver brief, typed task role, narrow `--owned-path` and `--verify-command`.
 `readonly_recon` with role `recon` and `mechanical_classification` with role
 `classification` or `triage` require read-only mode. `bounded_implementation`
@@ -174,8 +173,8 @@ with role `implementation` requires `workspace-write`. No separate `--advisory-t
 is needed. Caller identity/provenance and the exact brief SHA are recorded; replay
 rechecks the brief, ownership, execution and core instructions. Attribution records
 a caller, not an authenticated driver role. Security paths, Ukrainian content,
-review, design/approval and driver roles remain excluded. Haiku bounded writes
-are `workspace-write` only through every route, including explicit envelopes.
+review, design/approval and driver roles remain excluded. Haiku uses this exception
+for `mechanical_classification` only; recon and bounded implementation refuse it (#2643).
 Existing Luna envelopes retain their mode rules, free-form research roles and
 non-security code containing Cyrillic; security paths remain refused.
 
@@ -201,12 +200,12 @@ driver-brief exception, Luna dispatches need a complete envelope from a finished
 otherwise (`BOUNDED_ENVELOPE_REQUIRED`), including after a budget substitution, and fails
 the worker at finalize when it exceeds the envelope ceilings (a completion gate checked after
 the worker exits, not a limit on what it does while running). The envelope's `owned_paths`
-must equal the worker's `--owned-path` set. Gemini on AGY (`gemini-4-hydrogen-medium` by default) is a general
+must equal the worker's `--owned-path` set. Gemini on AGY (`gemini-4-hydrogen-medium` as a fallback) is a general
 read-only and workspace-write worker and does not take an advisory task (#12291). Outside the #10919 exception, a brief
 that is not a Sol envelope does not admit a bounded worker (the packet path used to be "Fable or Astra"; it is now the catalog
 advisor route only). Routine lockfile, pointer and smoke tasks take
-no advisory seat, so they go to a non-bounded worker (for example `claude-sonnet-5-5`)
-instead of a bounded one. Native Codex subagents spawned in-session by a `gpt-6.2-sol`
+no advisory seat, so they go to Haiku through `routine_mechanical`, or to Sol @ `high`,
+instead of a bounded worker. Native Codex subagents spawned in-session by a `gpt-6.2-sol`
 parent run under that parent's own contract; the parent is their advisor and sets their
 owned paths and ceilings. Advisory family **never** satisfies cross-family PR CF.
 

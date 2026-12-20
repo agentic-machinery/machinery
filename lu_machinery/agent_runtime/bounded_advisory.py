@@ -1,6 +1,6 @@
 """Bounded admission from a driver brief (#10919) or sealed advisor envelope (#9275).
 
-Luna/Haiku bounded implementation can use the dispatching driver's complete
+Luna bounded implementation can use the dispatching driver's complete
 brief, owned paths and verify command. Caller attribution is recorded, not
 authenticated. Other Luna work still needs the catalog advisor envelope.
 Gemini 3.8 Flash High does not. Both Luna admission sources bind the exact

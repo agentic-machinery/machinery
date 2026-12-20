@@ -498,7 +498,7 @@ def test_help_is_machine_usable(name: str) -> None:
     assert "EXIT CODES:" in result.stdout
     assert "LAUNCHER_DRY_RUN=1" in result.stdout
     if name in {"start-claude.sh", "start-claude-driver.sh"}:
-        assert "project settings (Sonnet 5.5)" in result.stdout
+        assert "the project settings model" in result.stdout
 
 
 @pytest.mark.parametrize("name", PUBLIC)
@@ -1982,14 +1982,13 @@ def test_claude_driver_injects_lane_agent_type() -> None:
     result = run_launcher("start-claude-driver.sh", "--epic", "infra")
     assert result.returncode == 0, result.stderr
     assert "launcher: would select agent infra-orchestrator for lane infra" in result.stdout
-    # Opus is always blocked, so the defaulted Opus driver seat runs on Sonnet.
     command = shlex.split(next(line for line in result.stdout.splitlines() if line.startswith("would exec ")))
     assert command[:9] == [
         "would",
         "exec",
         "claude",
         "--model",
-        "claude-sonnet-5-5",
+        "claude-opus-5-5[1m]",
         "--effort",
         "high",
         "--agent",

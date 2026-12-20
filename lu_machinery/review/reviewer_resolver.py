@@ -937,7 +937,6 @@ _SCHEDULER_POLICY: dict[str, Any] = _LiveCatalogDict(_live_scheduler_policy)
 # Compatibility constants for direct candidate evaluation and callers that
 # explicitly imported the old default. Medium is the balanced default risk.
 OPENAI_FRONTIER = REVIEW_CANDIDATES["openai_frontier"]
-SONNET_5_5 = REVIEW_CANDIDATES["claude-sonnet-5-5"]
 # Medium = practical formal CF default ladder (not authority-first).
 DEFAULT_CODE_LADDER = REVIEW_LADDERS["medium"]
 CRITICAL_CODE_LADDER = REVIEW_LADDERS["critical"]
@@ -1808,8 +1807,6 @@ def _evaluate_candidate(
         refusal = "reviewer family unknown: a known concrete family is required"
     if candidate.family == "deepseek" or model_family == "deepseek" or candidate.route == "deepseek":
         refusal = "DeepSeek is excluded from review-of-record by core.md P2; review-of-record needs measured evidence"
-    if inputs.risk.strip().casefold() == "critical" and (model_id or "").startswith("claude-sonnet-"):
-        refusal = "Sonnet is excluded from security review by core.md P2"
     if refusal:
         return CandidateResult(
             name=candidate.name,

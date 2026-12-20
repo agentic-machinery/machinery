@@ -415,7 +415,6 @@ def test_launch_explicitly_pins_current_review_models():
     assert {row.model_id for row in launched.candidates} == {
         CURRENT_SOL,
         "claude-opus-5-5",
-        "claude-sonnet-5-5",
         "gemini-4-neon",
         "grok-4.7",
     }
@@ -676,14 +675,14 @@ def test_family_capability_isolation_subject_and_explicit_pin_exclusions():
         assert ("isolation_required" in opus.exclusion_reasons) == (opus.route_name == "agy")
     result = resolve_role("legacy_reviewers", purpose="inspect", family="openai", context={
         "required_capabilities": ["unsupported"], "isolation_required": True,
-        "excluded_seats": ["anthropic_practical"], "excluded_families": ["anthropic"],
+        "excluded_seats": ["anthropic_authority"], "excluded_families": ["anthropic"],
         "pinned_model": CURRENT_SOL,
     })
-    (sonnet_agy,) = (row for row in result.candidates
-                     if row.seat == "anthropic_practical" and row.route_name == "agy")
+    (opus_agy,) = (row for row in result.candidates
+                   if row.seat == "anthropic_authority" and row.route_name == "agy")
     assert {"family_mismatch", "subject_seat_excluded", "subject_family_excluded",
-            "required_capability_missing", "explicit_pin_mismatch"} <= set(sonnet_agy.exclusion_reasons)
-    assert "isolation_required" in sonnet_agy.exclusion_reasons
+            "required_capability_missing", "explicit_pin_mismatch"} <= set(opus_agy.exclusion_reasons)
+    assert "isolation_required" in opus_agy.exclusion_reasons
 
 
 def test_risk_roles_use_existing_hard_gate_evidence():
@@ -696,10 +695,10 @@ def test_risk_roles_use_existing_hard_gate_evidence():
 
 
 def test_role_evidence_uses_supplied_catalog_and_egress_policy(catalog):
-    catalog["review_scheduler"]["profile_risk_role_order"]["code"]["low"] = ["critical_review"]
+    catalog["review_scheduler"]["profile_risk_role_order"]["code"]["low"] = ["ukrainian_review"]
     result = resolve_role("code_review_low", catalog=catalog, purpose="inspect")
-    practical = next(row for row in result.candidates if row.seat == "anthropic_practical")
-    assert "review_role_suitability_missing" in practical.exclusion_reasons
+    grok = next(row for row in result.candidates if row.seat == "xai_reviewer")
+    assert "review_role_suitability_missing" in grok.exclusion_reasons
     unknown = resolve_role("legacy_reviewers", purpose="inspect")
     admitted = resolve_role("legacy_reviewers", purpose="inspect", context={"data_egress_policy": "local_interactive"})
     for selection in (unknown, admitted):
@@ -777,7 +776,7 @@ def test_role_cycle_fails_closed(catalog):
 
 
 def test_authority_family_cannot_have_two_logical_holders(catalog):
-    catalog["seats"]["anthropic_practical"]["bindings"].append("design_approval")
+    catalog["seats"]["mechanical_worker"]["bindings"].append("design_approval")
     with pytest.raises(ModelCatalogError, match="one holder per independence family"):
         validate_catalog(catalog)
 
@@ -788,8 +787,9 @@ def test_tier_alone_does_not_grant_design_authority(catalog):
         validate_catalog(catalog)
 
 
-@pytest.mark.parametrize("seat", ["anthropic_practical"])
+@pytest.mark.parametrize("seat", ["mechanical_worker"])
 def test_review_role_does_not_relax_family_or_risk_exclusions(catalog, seat):
+    """#2643 defect class: a routing role turns the Haiku helper into a reviewer."""
     catalog["roles"]["forbidden_review"] = {"seat": seat, "risk": "critical"}
     with pytest.raises(ModelCatalogError, match=r"outside the existing risk ladder|family exclusions"):
         validate_catalog(catalog)
@@ -819,17 +819,17 @@ def test_duplicate_routes_labels_and_missing_legacy_coverage(catalog):
     with pytest.raises(ModelCatalogError, match="duplicate expanded routes"):
         validate_catalog(catalog)
     catalog = deepcopy(load_model_catalog())
-    catalog["seats"]["anthropic_practical"]["routes"]["agy"]["legacy_name"] = "openai_frontier"
+    catalog["seats"]["anthropic_authority"]["routes"]["agy"]["legacy_name"] = "openai_frontier"
     with pytest.raises(ModelCatalogError, match="legacy receipt labels"):
         validate_catalog(catalog)
     catalog = deepcopy(load_model_catalog())
-    del catalog["seats"]["anthropic_practical"]["routes"]["agy"]["legacy_name"]
+    del catalog["seats"]["anthropic_authority"]["routes"]["agy"]["legacy_name"]
     with pytest.raises(ModelCatalogError, match="cover every legacy"):
         validate_catalog(catalog)
 
 
 def test_moving_last_resort_or_any_legacy_routing_value_is_rejected(catalog):
-    catalog["seats"]["anthropic_practical"]["routes"]["agy"]["last_resort"] = True
+    catalog["seats"]["anthropic_authority"]["routes"]["agy"]["last_resort"] = True
     with pytest.raises(ModelCatalogError, match="changes the legacy candidate"):
         validate_catalog(catalog)
 

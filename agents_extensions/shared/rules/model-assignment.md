@@ -27,8 +27,8 @@ eligibility settings before ranking the rotation. Sol 6.2 never reviews Google-a
 At every risk the resolver applies its hard filters and cross-family exclusions, then compares fit
 (primary before last resort, then profile suitability, then quality tier). The group's seats tie on
 fit, so among them the eligible seat with the fewest recent reviews of record wins, and catalog order
-breaks remaining ties; no seat is ranked first. Sonnet 5.5 is a medium-risk and low-risk fallback
-with lower fit, used only when no rotation peer is eligible. Critical review requires the
+breaks remaining ties; no seat is ranked first. When no rotation peer is eligible the
+resolver refuses with a reason. Critical review requires the
 catalog's `critical_review` role.
 Designated approval is the council of Opus 5.5, GPT-6.3 Astra and Neon High (`operator-expectations.md` item 12; #2542). Kimi models are retired (OO-58, #11327).
 Operator decision MUSE-RETIRE-1112 (2026-11-12, C-5321) retires `muse-wonder-full-1.0`: lifecycle retired, no transport, and no review-ladder row, so the resolver never selects it. The 2026-11-01 admission of Muse Wonder Full as the low-risk and medium-risk formal reviewer, and operator order MUSE-REVIEW-1110 (2026-11-10) which admitted a healthy Muse lane at low and medium risk, are superseded. `muse-spark-1.3` stays on hold and is not a reviewer. Muse has no high, critical, security-final, Ukrainian, design or driver authority (AC-02).
@@ -47,7 +47,7 @@ Grok-authored work stays cross-family and non-xAI.
 tiers to automatic ladders, explicit pins, custom ladders and reviewer admission.
 The legacy force-agent and budget substitution switches are retired. DeepSeek V4.1 Flash coding
 through opencode is allowed; review-of-record and Ukrainian work need measured evidence first.
-Sonnet is excluded from critical security review. Historical capability and transport descriptions
+Sonnet is retired and refused on every route (#2643). Historical capability and transport descriptions
 below confer no routing permission.
 
 The Gemini epic driver uses `start-gemini-driver.sh --epic <lane>` with the sole certified
@@ -56,8 +56,7 @@ Design input stays with `gpt-6.3-astra` and `claude-opus-5-5` (#9583, #2542); de
 
 **Resolver preference:** the review rotation at the top of this file is the order. After hard gates,
 `review_scheduler.profile_risk_role_order` decides fit; health and quota exclusions apply before the
-rotation count. At `medium` and `low`, Sonnet 5.5 has lower fit than the rotation peers and is chosen
-only when none of those seats is eligible. The resolver's returned
+rotation count. The resolver's returned
 `suitability_rank` and selection trace are the authority: inspect them rather than
 inferring eligibility or priority from rung position or from this text.
 
@@ -133,7 +132,7 @@ does not add a model to a ladder.
 **Default author and reviewer pairs (operator C-2903, 2026-10-27).** This is the single
 statement of these defaults; other rules and skills point here.
 
-- **Code:** a Claude author, Sonnet 5.5 by default and Opus 5.5 for hard or security work
+- **Code:** a Claude author, Opus 5.5 (#2643),
   outside MACHINERY-SECURITY-AUTHOR below, reviewed by the reviewer resolver's pick. REVIEW-ROTATION-GROK-1127 replaces C-2903's Sol 6.2
   reviewer default: the resolver applies every exclusion and risk floor, then follows the review
   rotation at the top of this file.
@@ -157,15 +156,13 @@ security author list below.
 
 Use Claude workers through the native
 Claude CLI as heavily as their subscription allows, within task fit, provider
-health and hard gates. Operator 2026-10-16: native Claude workers use Sonnet 5.5
-by default and Opus 5.5 only for complex or security work; Claude-lane Ukrainian
-stays Opus 5.5. Gemini routes are language-free overflow
+health and hard gates. Native Claude workers use Opus 5.5,
+Claude-lane Ukrainian included; Haiku takes typed helper work only (#2643). Gemini routes are language-free overflow
 only. Grok 4.7 codes through xAI's Grok CLI. It holds no default author,
 driver or Ukrainian seat. Live catalog
 admission and headroom/load evidence decide availability.
-Luna/Haiku read-only recon/classification and workspace-write bounded implementation accept the #10919 driver brief. Other Luna work requires a Sol envelope. The 2026-10-09 order changed worker defaults, not reviewer
-resolution or Ukrainian-content routing; the 2026-10-16 order adds the Sonnet
-default. See the review rotation and Ukrainian-content routes above.
+Luna read-only recon/classification and workspace-write bounded implementation, and Haiku `mechanical_classification`, accept the #10919 driver brief. Other Luna work requires a Sol envelope. The 2026-10-09 order changed worker defaults, not reviewer
+resolution or Ukrainian-content routing. See the review rotation and Ukrainian-content routes above.
 
 ### Terra coder boundary
 
@@ -194,23 +191,24 @@ limits informed by those findings, not OpenAI product restrictions.
 ## Haiku mechanical placement (#9996)
 
 Claude Haiku 5.5 (`claude-haiku-5-5`, existing `economical` tier, native Claude,
-`high` fleet effort) handles routine lockfile/pointer/smoke work first, with
-Sonnet 5.5 fallback; mechanical classification, extraction and triage
-(CI failure classification and issue/DoR card checks);
-and read-only recon/search as a peer of Luna. Deterministic checks still precede
+`high` fleet effort) is a helper (#2643). It handles routine lockfile/pointer/smoke
+work, and mechanical classification, extraction and triage
+(CI failure classification and issue/DoR card checks). Implementation, read-only
+recon/search, review, driving and advice refuse it; Luna takes recon. When Haiku is
+unavailable, Sol @ `high` takes the routine work. Deterministic checks still precede
 model calls. Resolve catalog roles `routine_mechanical`, `mechanical_classification`
 and `readonly_recon`; never pin model IDs in routing consumers.
 
 Haiku dispatches declare the matching `--research-task-family` and narrow
-`--owned-path` scopes. Classification and recon require `--mode read-only`.
+`--owned-path` scopes. Classification requires `--mode read-only`.
 Admission checks original and resolved pins, owned descendants and input content;
 missing typing or unreadable input fails closed. Mechanical-only inputs are plain
 UTF-8 without Cyrillic. Never route Ukrainian authoring/review/content, formal
 review of record, design/advice/designated approval, security-sensitive code or
 driver seats to Haiku. Claude's Ukrainian seat stays Opus 5.5.
 
-Haiku recon/classification and bounded implementation use the #10919 driver-brief contract
-below, or an explicit bound Sol envelope. Haiku bounded writes use `workspace-write` only, never `danger`, through either route. Routine mechanical admission stays unchanged. Broader investigation stays with the
+Haiku classification uses the #10919 driver-brief contract below. Routine mechanical
+admission stays unchanged and never uses `danger`. Broader investigation stays with the
 existing Luna and AGY routes. Haiku is not
 a blanket budget substitute for stronger seats. Its API base prices are
 $0.10/$0.50 per MTok input/output and $0.01 cache read through 100,000 prompt
@@ -343,37 +341,33 @@ author's family is excluded and both remaining members approve; a proposal by an
 no member's family needs two members; a split goes to the operator. Council membership is
 approval authority only: it changes no review ladder, reviewer exclusion or routing row.
 
-**Claude interactive default: Sonnet 5.5 with Opus 5.5 advisor (#10083):**
+**Claude interactive default: Opus 5.5 from project settings (#2643):**
 
-- **Routine interactive sessions**: `agents_extensions/shared/settings.json` sets
-  `model: claude-sonnet-5-5` and `advisorModel: claude-opus-5-5`. Interactive
+- **Routine interactive sessions**: the product repository's `agents_extensions/shared/settings.json`
+  sets `model: claude-opus-5-5`. Interactive
   `start-claude.sh` injects no model unless explicitly requested; settings and
   resumed-session model resolution remain Claude Code's responsibility.
-  The settings do not select a default `agent`: selecting an Opus-pinned
-  orchestrator here would override the routine Sonnet default. Choose a named
+  An explicit interactive `--model opus` is admitted below the 99% weekly stop.
+  The settings do not select a default `agent`. Choose a named
   agent explicitly for its reserved seat; stream launchers select their driver agent.
 - **Reserved repository agents**: `curriculum-orchestrator`,
-  `curriculum-track-orchestrator` and `curriculum-writer` pin
-  `model: claude-opus-5-5`, so Ukrainian writing seats never inherit
-  the routine interactive model. `infra-orchestrator` pins
-  `model: claude-sonnet-5-5`, matching its frontmatter. This infra-orchestrator
+  `curriculum-track-orchestrator`, `curriculum-writer` and `infra-orchestrator` pin
+  `model: claude-opus-5-5`, so a reserved seat never inherits
+  another session model. The infra-orchestrator
   subagent has an approved router-only exception (CTO decision, 2026-10-09):
   it never writes or reviews security code; it routes Machinery concurrency,
   launcher and security-code workers to `gpt-6.3-astra` (MACHINERY-SECURITY-AUTHOR),
   and every other security-code worker and every security-code review to
   `claude-opus-5-5` (Opus); review independence
   still binds: Opus-authored security code is reviewed by the resolver's
-  `--risk critical` cross-family seat, never Sonnet. Security code
-  (hooks, launchers, credentials, admission, sandbox) is never written or reviewed
-  on Sonnet. Interactive sessions use the
+  `--risk critical` cross-family seat. Interactive sessions use the
   configured `advisorModel`. Headless dispatcher runs follow the next bullet and
   otherwise set `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1`. Subagents inherit the configured advisor
   and apply the pairing check against their own model. Route reserved subagent
   work to an explicitly pinned qualified seat.
 - **Claude headless advisor (#12094, operator decision 2026-10-30)**: a dispatcher
-  workspace-write run on Sonnet 5.5 starts with `--advisor opus`, on subscription and API-key
-  accounts alike. A Haiku 5.5 workspace-write run gets the same advisor only when the dispatch
-  passes `--advisor opus` (a step up in intelligence); a one-shot Haiku job gets none. Read-only
+  Haiku 5.5 workspace-write run gets the Opus advisor only when the dispatch
+  passes `--advisor opus`, on subscription and API-key accounts alike; a one-shot Haiku job gets none. Read-only
   reviews, Opus runs, every other model and every other headless path (the `agent_runtime`
   adapters) keep `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1`. Claude Code has no call cap, so the worker
   brief limits an advised worker to two consultations per task, before committing to an approach
@@ -405,9 +399,7 @@ seat's model. See Claude Code's [advisor](https://code.claude.com/docs/en/adviso
 [model configuration](https://code.claude.com/docs/en/model-config) and
 [subagent model selection](https://code.claude.com/docs/en/sub-agents) documentation.
 
-**Claude Seat Routing: Opus 5.5 first, Sonnet practical (operator directive 2026-09-17;
-Sonnet practical seat updated 2026-09-28; orchestration and advanced non-linguistic work
-moved to Opus 5.5 on 2026-09-22, above):**
+**Claude Seat Routing: Opus 5.5 (operator directive 2026-09-17; Sonnet retired 2026-12-20, #2643):**
 
 Operationalizes the Claude seat selection within the 2-Tier Formal Review Routing Policy and day-to-day task dispatch:
 - **Advanced non-linguistic execution** (architecture, hard coding, deep code review, contested architectural implementation):
@@ -415,25 +407,24 @@ Operationalizes the Claude seat selection within the 2-Tier Formal Review Routin
 - **Ukrainian-specific linguistic judgment**: no Claude review seat. Seats are the `review-loop` `ukrainian` profile.
 - **Advice and critical review.** Opus 5.5 and GPT-6.3 Astra advise. Designated approval follows the three-member council rule above. Orchestration alone confers no approval. The resolver selects critical reviewers from the rotation above.
 - **Everyday routine infrastructure and standard non-linguistic coding**:
-  Use **`claude-sonnet-5-5` (Sonnet 5.5)** for well-scoped non-security work to preserve
-  frontier rate limits and execution speed. Route authoring of security-sensitive code (hooks/guards,
+  Use Codex Sol 6.2 for everyday coding and **`claude-opus-5-5` (Opus 5.5)** in the Claude lane.
+  Route authoring of security-sensitive code (hooks/guards,
   launchers, credentials/secrets, dispatch admission, sandbox/permissions) to
   Opus 5.5, Codex Sol, Gemini 4 Neon High, or `grok-4.7` on xAI's Grok CLI at high effort;
   Machinery concurrency, launcher and security code goes to GPT-6.3 Astra (MACHINERY-SECURITY-AUTHOR).
-- **Polished written deliverables in English**: Use **Sonnet 5.5** for reports, runbooks, write-ups,
+- **Polished written deliverables in English**: Use **Opus 5.5** for reports, runbooks, write-ups,
   PR/issue prose, decks, spreadsheets, and design review of pages or artifacts. Ukrainian curriculum
   content stays with sanctioned language lanes; use **Opus 5.5** for Claude-lane Ukrainian work.
 - **Security-sensitive code authoring**: Route hooks and guards, launchers, credential or secret handling,
   dispatch admission, and sandbox/permission logic to Opus 5.5, Codex Sol, Gemini 4 Neon High,
   or `grok-4.7` on xAI's Grok CLI at high effort. Machinery concurrency, launcher and
   security code goes only to GPT-6.3 Astra @ `high` (MACHINERY-SECURITY-AUTHOR).
-  Sonnet 5.5 is barred from security work.
 
 ### 2-Tier Formal Review Routing Policy (user directive 2026-07-22)
 
 * **Everyday Routine Formal Reviews** (practical roles; Codex and other seats @ `high` effort):
   * **Seat order:** follow the review rotation above for every risk.
-  * **Claude fallback**: `claude-sonnet-5-5`, at medium and low risk only, when no rotation seat is eligible. For the `code` and `infra` review profiles, security-sensitive changed paths automatically raise effective review risk to `critical`, even when the author requests low, medium or high. The shared `lu_machinery/review/security_paths.py` classifier includes both rename names and deletions; owned paths can only add coverage. Resolve the target first. The resolver and every code/infra review-typed dispatch collect target changed paths before admission, require the catalog `critical_review` role at effective critical risk, preserve cross-family and subject-seat exclusions, and refuse with a reason when no qualified reviewer is available (#9125). Catalog weaknesses remain descriptive.
+  * **Risk floor**: there is no seat below the rotation. For the `code` and `infra` review profiles, security-sensitive changed paths automatically raise effective review risk to `critical`, even when the author requests low, medium or high. The shared `lu_machinery/review/security_paths.py` classifier includes both rename names and deletions; owned paths can only add coverage. Resolve the target first. The resolver and every code/infra review-typed dispatch collect target changed paths before admission, require the catalog `critical_review` role at effective critical risk, preserve cross-family and subject-seat exclusions, and refuse with a reason when no qualified reviewer is available (#9125). Catalog weaknesses remain descriptive.
   * **Codex seat**: `gpt-6.2-sol` @ `high`, in the review rotation
   * **Claude Ukrainian seat:** Native `claude-opus-5-5` can fill a first or sampled second seat with the Sources MCP and `verify-ukrainian`.
   * **Gemini seat:** `gemini-4-neon-high` through native AGY. The resolver admits code and infra review at every risk tier, including critical and security paths, as a peer of Sol 6.2 and Opus 5.5 (NEON-SOLTIER-1120), in the review rotation at the top of this file. Ukrainian review requires the Sources MCP and VESUM.
@@ -453,7 +444,7 @@ code and infra profiles, regardless of case.
   * **Execution**: `claude-opus-5-5` for architecture, hard coding, and deep code review.
   * **Non-binding advisory consultation**: `claude-opus-5-5`. Operator directive 2026-07-31: when requesting
     Anthropic advisory input, use `ab ask-claude --type advisory --to-model claude-opus-5-5`;
-    never substitute Sonnet. This consultation does not confer designated approval
+    never substitute another model. This consultation does not confer designated approval
     authority and does not satisfy the formal cross-family review gate.
 * **Escalatory Advisor / Critical Authority Reviews** (reserved for architecture, security, or design escalation):
   * **Top advisors**: Opus 5.5 / GPT-6.3 Astra for advice and design input; with Neon High
@@ -473,7 +464,7 @@ code and infra profiles, regardless of case.
     but is never the review of record.
 
 
-*Everyday routine non-security PRs use practical seats (`sonnet` / Sol @ `high`);
+*Everyday routine non-security PRs use the everyday seats (Sol / Opus 5.5 @ `high`);
 authoring of security-sensitive code goes to Opus 5.5, Codex Sol, Gemini 4 Neon High,
 or `grok-4.7` on xAI's Grok CLI at high effort, and Machinery concurrency, launcher and
 security code to GPT-6.3 Astra (MACHINERY-SECURITY-AUTHOR). Ukrainian curriculum
@@ -526,7 +517,7 @@ or count as a formal review.
   ladder or substitution may select the retired ones. GLM is neither local nor free.
 * **Current subscriptions:** Codex Sol 6.2 and Luna,
   AGY Gemini 4 Hydrogen, 3.8 Flash High, 4 Neon and 4 Argon, OpenCode DeepSeek V4.1 Flash on OpenCode credit,
-  native Claude Opus 5.5, Sonnet 5.5 and Haiku 5.5, Grok 4.7 through xAI's Grok CLI, and Cursor.
+  native Claude Opus 5.5 and Haiku 5.5, Grok 4.7 through xAI's Grok CLI, and Cursor.
   Muse Wonder Full is retired (MUSE-RETIRE-1112, 2026-11-12) and is not a current subscription.
 * **OpenRouter:** no general fleet routing. Existing DeepSeek compatibility
   remains subject to the named US provider allow-list and data restrictions.
@@ -534,7 +525,7 @@ or count as a formal review.
 | Task | Tool + model |
 | --- | --- |
 | Inline code edit ≤5 LOC, fixing a CI failure I just caused | Me, current model |
-| Claude-side ROUTINE work — formulaic reviews, config/fixture edits, monitoring-only sessions, mechanical English wiki fixes, mechanical PR babysitting; polished English reports, runbooks, write-ups, PR/issue prose, decks, spreadsheets, and design review of pages/artifacts | **Sonnet 5.5** (user 2026-07-07: "use Sonnet more often for routine work") — dispatch `--model sonnet` / Sonnet session. Route authoring of security-sensitive code (hooks/guards, launchers, credentials/secrets, dispatch admission, sandbox/permissions) to Opus 5.5, Codex Sol, Gemini 4 Neon High, or `grok-4.7` on xAI's Grok CLI at high effort, and Machinery concurrency, launcher and security code to GPT-6.3 Astra (MACHINERY-SECURITY-AUTHOR). Sonnet 5.5 is barred from security work; Claude-lane Ukrainian curriculum uses **Opus 5.5**. Reserve the frontier Claude tier (Opus 5.5 / whatever frontier model is active) for judgment work: architecture, adversarial review, pedagogy, hard bugs. **Route by TIER-FIT, not model name — the Claude lane rotates**. **Motive = SAVE THE FRONTIER WINDOW** (user-confirmed 2026-07-07): if Sonnet is busy, QUEUE routine work or reroute to agy/codex — do not burn the frontier window on it. |
+| Claude-side ROUTINE work — formulaic reviews, config/fixture edits, monitoring-only sessions, mechanical English wiki fixes, mechanical PR babysitting; polished English reports, runbooks, write-ups, PR/issue prose, decks, spreadsheets, and design review of pages/artifacts | **Opus 5.5** (#2643), or Codex Sol @ `high` to save the Claude window. Route authoring of security-sensitive code (hooks/guards, launchers, credentials/secrets, dispatch admission, sandbox/permissions) to Opus 5.5, Codex Sol, Gemini 4 Neon High, or `grok-4.7` on xAI's Grok CLI at high effort, and Machinery concurrency, launcher and security code to GPT-6.3 Astra (MACHINERY-SECURITY-AUTHOR). Lockfile, pointer and smoke work and typed classification go to Haiku. **Route by TIER-FIT, not model name — the Claude lane rotates**. |
 | Code change >5 LOC, mechanical / pattern-applying / fixtures | use **Codex Sol 6.2** for everyday coding and **Astra 6.3 @ `high`**, **Claude Opus 5.5 @ `high`** or **Gemini 4 Neon High** for complex or accountable code. Security tasks use Sol 6.2, Opus 5.5, Neon High or `grok-4.7` on xAI's Grok CLI at high effort; Machinery concurrency, launcher and security tasks use **Astra 6.3 @ `high`** (MACHINERY-SECURITY-AUTHOR). [Worker resource policy](#worker-resource-policy) sets the default code author and the scoped Terra child route. Explicit **Luna @ `high`** bounded implementation uses exact owned paths and the #10919 driver brief or a bound Sol envelope; read-only recon/classification accepts the same brief; other Luna work needs that envelope. For Grok coding, run `dispatch --agent grok --model grok-4.7 --effort high`. Escalate consequential ambiguity to Opus 5.5 / GPT-6.3 Astra @ `high` (resolve `openai_advisor`; falls back to `gpt-6.2-sol` @ `high` when unavailable, never `gpt-6.2-astra`) for advice while Sol retains disposition. |
 | Code Review (PR diff) | Reviewer order and eligibility follow the review rotation above at every risk. Resolve the target first with `closeout_cli target` in the same state file (or supply `--owned-path`); code-profile resolution without either refuses. Resolve with `.venv/bin/python -m lu_machinery.review.closeout_cli ... resolve-reviewer --author-model <exact-model> --review-profile <profile> --risk <low\|medium\|high\|critical>`, deriving `<profile>` from the target as the `review-loop` skill (step 2) does. When the diff governs a seat's adapter or reviewer hooks, also pass repeatable `--owned-path` (inferred when unambiguous) or `--subject-seat` / `--subject-family`; that seat is excluded and the trace records why. Ambiguous paths require the explicit argument. The resolver applies hard filters first, then suitability for the review profile and risk, then the #5293 quality prior within equally suitable candidates, then the review rotation at the top of this file. A lower tier can precede an eligible higher tier when it is more suitable. Execute the returned `invocation`; preserve its concrete model, family, `route`, `transport`, health trace, and `requires_silence_timeout` receipt. Use the reviewer the resolver returns. |
 | Content review with VESUM verification | Follow the `review-loop` Ukrainian seat policy. Use `verify-ukrainian` and Sources MCP tools `verify_words`, `query_cefr_level` and `check_russian_shadow`. Grok holds no Ukrainian seat (C-5307). |
@@ -773,15 +764,15 @@ the system until it returns) is broken by ROLE SPLIT, not by a better single dri
   any owned-path or scope-ceiling overrun, consequential architecture, security,
   release, high-risk go/no-go, unresolved consequential ambiguity, broader
   integration, or final disposition.
-* **Driver brief for bounded implementation (#10919):** `gpt-6-luna` and
-  `claude-haiku-5-5` accept `--research-task-family bounded_implementation`,
+* **Driver brief for bounded implementation (#10919):** `gpt-6-luna`
+  accepts `--research-task-family bounded_implementation`,
   `--research-role implementation`, a complete nonempty brief, narrow `--owned-path`
   values and `--verify-command` in `workspace-write` mode, without `--advisory-task`. The
   dispatching driver's brief supplies the advisory. The task records the exact
   brief SHA and caller identity/provenance from existing attribution; this records
   a caller, not an authenticated driver role. Missing attribution is explicitly
   `unknown`. Security paths, Ukrainian content, formal review, design/approval
-  and driver roles remain excluded for both models. Replay rechecks the brief,
+  and driver roles remain excluded, and Haiku is refused (#2643). Replay rechecks the brief,
   ownership, launch parameters and current core instructions before execution.
   Explicit `--advisory-task` remains supported with its integrity and ceiling gates.
 * **Other bounded execution (#9275):** other Luna work still requires a complete
@@ -789,7 +780,7 @@ the system until it returns) is broken by ROLE SPLIT, not by a better single dri
   completion gates for that work, checked after the worker exits, not runtime limits.
   Hydrogen Medium on AGY handles read-only and workspace-write tasks without an advisory envelope.
 * **Routine lockfile, pointer and smoke tasks** take no advisory seat (core `p2-retired`),
-  so they take a non-bounded route — `claude-sonnet-5-5`, or Sol @ `high` — outside the #10919 driver-brief exception, never a
+  so they take a non-bounded route — Haiku through `routine_mechanical`, or Sol @ `high` — outside the #10919 driver-brief exception, never a
   bounded worker without an envelope.
 * **Native Codex subagents** (`agents_extensions/codex/config.toml` defaults them to
   `gpt-6-luna` @ `high`) are spawned in-session by a `gpt-6.2-sol` parent and run under
@@ -860,7 +851,7 @@ df -h /; du -sh "$repo_root/.worktrees"
 | --- | --- | --- |
 | **cursor** | approved coding dispatch | Use only the designated primary host. |
 | **deepseek** | Latest `deepseek-v4.1-flash` coding through opencode | No private-repository content or secrets; review-of-record and Ukrainian work need measured evidence first; Pro and older retired |
-| **claude** (Sonnet for well-scoped non-security routine work and polished English deliverables; Opus for security-sensitive code; Opus for Ukrainian curriculum) | native Claude CLI implementation as subscription headroom allows (Sonnet 5.5 by default; Opus 5.5 only for complex or security work, operator 2026-10-16; Claude-lane Ukrainian stays Opus 5.5); hard judgment, CF, architecture briefs | don't burn Opus on queue grind |
+| **claude** (Opus 5.5 for code, polished English deliverables and Ukrainian curriculum; Haiku for typed helper work) | native Claude CLI implementation as subscription headroom allows (Opus 5.5, #2643); hard judgment, CF, architecture briefs | don't burn Opus on queue grind |
 | **agy** (Gemini 4 Hydrogen Medium for routine work and Gemini 4 Neon High for hard/security coding and code/infra/Ukrainian review) | Hard/security coding, code/infra review at every risk tier, Ukrainian review, and well-defined implementation tasks; **worker with complete briefs** (#5737) — not self-decomposing micro-PR spray | metered — cost-aware, not absent; complete brief required |
 | **grok-4.7** | `dispatch --agent grok --model grok-4.7 --effort high` for coding | Formal code and infra reviewer while `review_scheduler.endpoints.grok.formal_review_eligible` is true (C-10094). |
 | **kimi** (**retired**, OO-58) | no dispatch | catalog refuses every Kimi id; do not substitute |
@@ -906,11 +897,11 @@ lane's current strengths/caveats live in the catalog, the per-task table, and th
 
 | Work type | 1st pick | 2nd | 3rd | gate / never |
 | --- | --- | --- | --- | --- |
-| **Coding / impl / fixtures** | **Codex Sol 6.2** for everyday coding; **Astra 6.3 @ `high`**, **Claude Opus 5.5 @ `high`** or **Gemini 4 Neon High** for complex or accountable code. Security tasks use Sol 6.2, Opus 5.5, Neon High or `grok-4.7` on xAI's Grok CLI at high effort; Machinery concurrency, launcher and security tasks use **Astra 6.3 @ `high`** (MACHINERY-SECURITY-AUTHOR). [Worker resource policy](#worker-resource-policy) sets the default code author and the scoped Terra child route; explicit **Luna @ `high`** bounded implementation and read-only recon/classification accept the #10919 driver brief; other bounded work requires a Sol envelope (`--advisory-task`, #9275). For Grok coding, run `dispatch --agent grok --model grok-4.7 --effort high`. | **agy** `gemini-4-hydrogen-medium` for read-only and workspace-write work, with no advisory task (#12291) | — | LANGUAGE-LANES / advisor / authority never on Cursor; `cursor:auto` never CF identity; when Codex near_cap, shed mechanical work unless a verified operator reset reserve applies; native Claude CLI workers eligible within subscription headroom and task fit (Sonnet 5.5 by default; Opus 5.5 only for complex or security work, operator 2026-10-16; Claude-lane Ukrainian stays Opus 5.5); Workers never sole authority; retired Pro pins are historical only |
-| **Code review** (cross-family = outside author's family) | **All risks:** follow the rotation above. Critical and security final sign-off require `critical_review`. | `claude-sonnet-5-5` is the medium/low fallback when no rotation peer qualifies | **Disputes:** escalate under rules core P6; no second review | For the `code` and `infra` review profiles, security-sensitive changed paths automatically raise effective review risk to `critical`, even when the author requests low, medium or high. The shared `lu_machinery/review/security_paths.py` classifier includes both rename names and deletions; owned paths can only add coverage. Resolve the target first. The resolver and every code/infra review-typed dispatch collect target changed paths before admission, require the catalog `critical_review` role at effective critical risk, preserve cross-family and subject-seat exclusions, and refuse with a reason when no qualified reviewer is available (#9125). Catalog weaknesses remain descriptive. **Gemini code/infra review (2026-10-08; GEMINI-TIERS-1119; NEON-SOLTIER-1120, 2026-11-20): native AGY Gemini 4 Neon High is admitted for code and infra review at every risk tier, including critical and security paths, as a peer of Sol 6.2 and Opus 5.5, and for Ukrainian work with the Sources MCP; the source-blind ACP wrapper remains excluded.** DeepSeek is excluded from formal review; Native Grok 4.7 is in the rotation at every risk while `review_scheduler.endpoints.grok.formal_review_eligible` is on (C-10094). The resolver excludes xAI reviewers for xAI-authored work. |
+| **Coding / impl / fixtures** | **Codex Sol 6.2** for everyday coding; **Astra 6.3 @ `high`**, **Claude Opus 5.5 @ `high`** or **Gemini 4 Neon High** for complex or accountable code. Security tasks use Sol 6.2, Opus 5.5, Neon High or `grok-4.7` on xAI's Grok CLI at high effort; Machinery concurrency, launcher and security tasks use **Astra 6.3 @ `high`** (MACHINERY-SECURITY-AUTHOR). [Worker resource policy](#worker-resource-policy) sets the default code author and the scoped Terra child route; explicit **Luna @ `high`** bounded implementation and read-only recon/classification accept the #10919 driver brief; other bounded work requires a Sol envelope (`--advisory-task`, #9275). For Grok coding, run `dispatch --agent grok --model grok-4.7 --effort high`. | **agy** `gemini-4-hydrogen-medium` for read-only and workspace-write work, with no advisory task (#12291) | — | LANGUAGE-LANES / advisor / authority never on Cursor; `cursor:auto` never CF identity; when Codex near_cap, shed mechanical work unless a verified operator reset reserve applies; native Claude CLI workers eligible within subscription headroom and task fit (Opus 5.5, #2643); Workers never sole authority; retired Pro pins are historical only |
+| **Code review** (cross-family = outside author's family) | **All risks:** follow the rotation above. Critical and security final sign-off require `critical_review`. | — (the resolver refuses when no rotation peer qualifies) | **Disputes:** escalate under rules core P6; no second review | For the `code` and `infra` review profiles, security-sensitive changed paths automatically raise effective review risk to `critical`, even when the author requests low, medium or high. The shared `lu_machinery/review/security_paths.py` classifier includes both rename names and deletions; owned paths can only add coverage. Resolve the target first. The resolver and every code/infra review-typed dispatch collect target changed paths before admission, require the catalog `critical_review` role at effective critical risk, preserve cross-family and subject-seat exclusions, and refuse with a reason when no qualified reviewer is available (#9125). Catalog weaknesses remain descriptive. **Gemini code/infra review (2026-10-08; GEMINI-TIERS-1119; NEON-SOLTIER-1120, 2026-11-20): native AGY Gemini 4 Neon High is admitted for code and infra review at every risk tier, including critical and security paths, as a peer of Sol 6.2 and Opus 5.5, and for Ukrainian work with the Sources MCP; the source-blind ACP wrapper remains excluded.** DeepSeek is excluded from formal review; Native Grok 4.7 is in the rotation at every risk while `review_scheduler.endpoints.grok.formal_review_eligible` is on (C-10094). The resolver excludes xAI reviewers for xAI-authored work. |
 | **UK content authoring** (author immersion-first, never translate) | **fresh-build lesson writer: agy `gemini-4-neon-high`** (operator order UK-WRITER-NEON-1121, 2026-11-21) · **Codex Astra 6.3 or Sol 6.2 @ high** (writer alternatives) | **claude** (B1–C2, sparingly — save the window) | — | **LANGUAGE-LANES RULE below binds**: claude, codex (GPT), or agy (Gemini). Grok and Cursor stay excluded from Ukrainian content (C-5307) |
 | **Content / factual / CEFR review** (VESUM-gated) | **Neon High (AGY), Sol (Codex), Opus 5.5 (native Claude)** | — | — | Every seat uses Sources MCP and `verify-ukrainian`. Apply the `review-loop` Ukrainian seat policy. |
-| **Research / recon / triage** | **Haiku 5.5** alongside **Luna @ `high`**: `readonly_recon` and `mechanical_classification` use the #10919 driver brief or an explicit Sol envelope; broader Luna investigation keeps its Sol envelope | Sol @ `high` for broader work; GPT-6.3 Astra @ `high` for hard advice | agy `gemini-4-hydrogen-medium`, no advisory task (#12291) | Workers never sole authority on consequential calls |
+| **Research / recon / triage** | **Luna @ `high`** for `readonly_recon`, **Haiku 5.5** for `mechanical_classification`, both with the #10919 driver brief; broader Luna investigation keeps its Sol envelope | Sol @ `high` for broader work; GPT-6.3 Astra @ `high` for hard advice | agy `gemini-4-hydrogen-medium`, no advisory task (#12291) | Workers never sole authority on consequential calls |
 | **Live web fact-check** (pricing/URL/citation currency) | eligible fleet lanes with browsing tools; DeepSeek V4.1 Flash coding through opencode is allowed; review-of-record and Ukrainian work need measured evidence first (`ask-deepseek` is consult-only for non-language work) | — | — | browsing = harness property, not a model trait |
 
 **Gemini code-review gate — accepted residuals.** Two calls stay outside the path check. `--review-profile ukrainian` without `--pr` or `--branch` is a self-assertion: nothing inspects the changed paths. `delegate --agent agy` with no review-typing flag is an implementation dispatch and is not gated; code/infra review-typed dispatches to AGY apply the resolver's risk, cross-family and transport gates. A copy of code into a content path is out of scope: the Ukrainian profile does not grant code-review eligibility, and a file under a content path is content by definition and is not executed.
@@ -999,9 +990,8 @@ in `/api/rules`):
 
 - **ROUTING_CARD_V1** before every implement dispatch (tier · model×harness · advisor packet · alternatives).
 - **Default code author:** the C-2903 pair under § Worker resource policy. **Codex workers:** Sol for everyday coding, Astra for complex or accountable code and content, Terra for scoped `multi_agent_v2` children. Native Claude CLI workers run within
-  task fit and subscription headroom (Sonnet 5.5 by default; Opus 5.5 only for complex or
-  security work, operator 2026-10-16); Gemini routes are language-free
-  overflow only. Luna/Haiku read-only recon/classification and workspace-write bounded implementation may use the complete driver brief below. Other Luna
+  task fit and subscription headroom (Opus 5.5, #2643); Gemini routes are language-free
+  overflow only. Luna read-only recon/classification and workspace-write bounded implementation, and Haiku classification, may use the complete driver brief below. Other Luna
   work uses the catalog Sol envelope and `--advisory-task`. A complete envelope defines the work;
   it does not turn the Sol advisor (`gpt-6.2-sol` @ high) into an implementer.
 - **Session breadth:** after ≥3 implement dispatches, ≥2 agents and ≥2 tiers, or a tool-backed
@@ -1064,14 +1054,14 @@ permanent capability claim. Confirm exact live strings in native CLI catalogs an
 
 ## Gemini routing on AGY
 
-Hydrogen Medium is the default AGY work and certified `start-gemini-driver.sh` pin. Neon High is
+Hydrogen Medium is an available fallback for AGY work and the certified `start-gemini-driver.sh` pin. Neon High is
 the pinned consultation model, a peer of Opus 5.5 and Sol 6.2 for hard/security coding and stream
 driving, and the native AGY reviewer for code and infra at every risk tier, including critical and
 security paths (NEON-SOLTIER-1120), in the review rotation at the top of this file. Neon High handles Ukrainian review with Sources MCP and VESUM.
 
 | Model | AGY selector | Tier | Use |
 | --- | --- | --- | --- |
-| Gemini 4 Hydrogen (Medium) | `gemini-4-hydrogen-medium` | `frontier_practical` | Default AGY work dispatch, interactive launcher, and certified `start-gemini-driver.sh` pin |
+| Gemini 4 Hydrogen (Medium) | `gemini-4-hydrogen-medium` | `frontier_practical` | Fallback for AGY work, the interactive launcher, and the certified `start-gemini-driver.sh` pin |
 | Gemini 4 Neon | `gemini-4-neon-high`, `gemini-4-neon-medium` | `frontier_practical` | High for hard/security coding, stream driving, formal code/infra review at every risk tier (peer of Opus 5.5 and Sol 6.2, NEON-SOLTIER-1120), Ukrainian review with Sources MCP, fresh-build lesson writing (UK-WRITER-NEON-1121), ACP consultation, and High as a designated-approval council member (#2391). High or Medium for [supplemental review](#gemini-4-neon-advisory-routing) only under the complete `MEASURE:` brief line (`review-loop` step 3). |
 | Gemini 4 Carbon | `gemini-4-carbon-medium` | `frontier_practical` | Retired. Existing receipts retain their Carbon model IDs. |
 | Gemini 3.8 Flash (High) | `gemini-3.8-flash-high` | `frontier_practical` | Explicit pin only until Google retires it. Existing receipts retain the original ID. |
@@ -1210,9 +1200,10 @@ no filesystem, tool, or driver authority.
 
 The compatibility key `execution_routing.sol_advised_bounded` retains its name.
 Its current advisor is the Sol advisor (`gpt-6.2-sol` @ high) and its bounded worker is Luna high, with Sol
-high for broader autonomous integration. The #10919 driver-brief exception admits Luna/Haiku `readonly_recon` with role `recon`,
+high for broader autonomous integration. The #10919 driver-brief exception admits Luna `readonly_recon` with role `recon`,
 `mechanical_classification` with role `classification` or `triage` (both read-only), and
-`bounded_implementation` with role `implementation` (`workspace-write` only, never `danger`).
+`bounded_implementation` with role `implementation` (`workspace-write` only, never `danger`);
+Haiku takes `mechanical_classification` only (#2643).
 All three require a nonempty exact-hashed brief, explicit `--owned-path`, `--verify-command`,
 current core instructions and recorded caller provenance; worker replay rechecks those bindings.
 Catalog-qualified `readonly_recon` with role `recon` in `read-only` mode may inspect valid UTF-8
@@ -1222,9 +1213,9 @@ Explicit language work, language judgments, review, design, driver roles, writes
 invalid UTF-8 and disallowed C0/C1 controls remain excluded; existing path and egress guards bind.
 Caller attribution is not driver authentication. Luna explicit envelopes retain their mode rules,
 non-security code containing Cyrillic and free-form research roles such as diagnosis, quality
-and investigation. Haiku bounded implementation is `workspace-write` only through either route.
+and investigation.
 Security paths and excluded activities remain refused. Haiku routine mechanical work retains its existing typed admission.
-Gemini on AGY (`gemini-4-hydrogen-medium` by default) is a general read-only and workspace-write worker and does not take that envelope (#12291). Current designated advice uses **Opus 5.5 / GPT-6.3 Astra** (#2542);
+Gemini on AGY (`gemini-4-hydrogen-medium` as a fallback) is a general read-only and workspace-write worker and does not take that envelope (#12291). Current designated advice uses **Opus 5.5 / GPT-6.3 Astra** (#2542);
 designated approval is the Opus 5.5 / GPT-6.3 Astra / Neon High council (`operator-expectations.md` item 12; #9583, #9616, #2391, #2542). Where #9275 requires an envelope, its advisor is Sol 6.2 alone; an envelope is not an approval.
 Kimi is retired (OO-58, #11327) and is not a coding lane. All GPT-6 models are OpenAI-family and
 cannot independently review OpenAI-authored commits.

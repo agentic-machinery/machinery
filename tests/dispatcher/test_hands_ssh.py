@@ -374,7 +374,7 @@ def test_placed_claude_exec_opens_only_product_paths_its_registered_clone_declar
                            encoding="utf-8")
     fake_claude.chmod(0o700)
     request = {"version": 1, "task_id": TASK, "run_nonce": NONCE, "mode": "read-only", "agent": "claude",
-               "model": "claude-sonnet-5-5", "effort": "high", "provider": None, "claude_account": "a",
+               "model": "claude-opus-5-5", "effort": "high", "provider": None, "claude_account": "a",
                "codex_account": None, "recipient": None, "options": {"placement_github_networks": "192.0.2.0/24"},
                "hard_timeout": 600, "silence_timeout": 300, "initial_response_timeout": 300}
     inputs = {"spec": json.dumps(request).encode(), "prompt": b"Review this public checkout."}

@@ -3423,7 +3423,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
     with contextlib.redirect_stdout(out_buf):
         rc_review = cli.main(
             [
-                "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--mode", "read-only",
+                "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
                 "--repo", "public", "--pr", "42", "--review-profile", "code", "--require-review-verdict",
                 "--task-id", "dry-review-ok", "--prompt", "Review PR #42", "--dry-run",
             ],
@@ -3436,7 +3436,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
     recon_refusals: list[cli.DispatchRefusal] = []
     rc_recon = cli.main(
         [
-            "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--mode", "read-only",
+            "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
             "--repo", "public", "--task-id", "dry-recon-refused", "--prompt", "Recon repo", "--dry-run",
         ],
         refusal_out=recon_refusals,
@@ -3447,7 +3447,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
     smuggle_refusals: list[cli.DispatchRefusal] = []
     rc_smuggle = cli.main(
         [
-            "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--mode", "workspace-write",
+            "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "workspace-write",
             "--repo", "public", "--pr", "42", "--review-profile", "code",
             "--task-id", "dry-smuggle-refused", "--prompt", "Implement change", "--dry-run",
         ],
@@ -3466,7 +3466,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
     rev_cap_refusals: list[cli.DispatchRefusal] = []
     rc_rev_cap = cli.main(
         [
-            "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--mode", "read-only",
+            "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
             "--repo", "public", "--pr", "42", "--review-profile", "code", "--require-review-verdict",
             "--task-id", "dry-review-over-cap", "--prompt", "Review PR #42", "--dry-run",
         ],
@@ -3554,7 +3554,7 @@ def test_child_dispatch_refused_with_coordinator_handoff_required_at_profile_bou
 
     # --dry-run refuses without creating context-handoff-<nonce>.json.
     rc_dry = cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
         "--task-id", "child-dry", "--prompt", "Inspect", "--dry-run",
     ])
     err_dry = capsys.readouterr().err
@@ -3565,7 +3565,7 @@ def test_child_dispatch_refused_with_coordinator_handoff_required_at_profile_bou
 
     # Live child dispatch refuses, names the durable request path, and publishes the request once.
     rc_live = cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
         "--task-id", "child-blocked", "--prompt", "Inspect",
     ])
     err_live = capsys.readouterr().err
@@ -3595,21 +3595,21 @@ def test_child_dispatch_refused_with_coordinator_handoff_required_at_profile_bou
     if boundary > 205_000:
         _write_harness_session(task_store, home_dir, parent_id, agent, model, 205_000)
         assert cli.main([
-            "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--mode", "read-only",
+            "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
             "--task-id", "child-below-205k", "--prompt", "Inspect", "--dry-run",
         ]) == 0
         capsys.readouterr()
 
     _write_harness_session(task_store, home_dir, parent_id, agent, model, boundary - 1)
     assert cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
         "--task-id", "child-below", "--prompt", "Inspect", "--dry-run",
     ]) == 0
     capsys.readouterr()
 
     stdout.unlink()
     assert cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
         "--task-id", "child-unknown", "--prompt", "Inspect", "--dry-run",
     ]) == 0
     capsys.readouterr()
@@ -3623,14 +3623,14 @@ def test_child_dispatch_refused_with_coordinator_handoff_required_at_profile_bou
     ))
     monkeypatch.setenv(TASK_ENV, worker_id)
     assert cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
         "--task-id", "child-of-worker", "--prompt", "Inspect", "--dry-run",
     ]) == 0
     capsys.readouterr()
 
     monkeypatch.delenv(TASK_ENV, raising=False)
     assert cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
         "--task-id", "child-of-cto", "--prompt", "Inspect", "--dry-run",
     ]) == 0
     capsys.readouterr()
@@ -3821,7 +3821,7 @@ def test_cli_child_dispatch_still_refused_at_profile_boundary_when_existing_chil
     monkeypatch.setattr(coordinator_handoff, "notify_handoff", lambda *_a, **_k: {"delivered": True})
 
     rc = cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
         "--task-id", "child-new-blocked", "--prompt", "Inspect",
     ])
     err = capsys.readouterr().err

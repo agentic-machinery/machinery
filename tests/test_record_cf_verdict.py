@@ -824,13 +824,13 @@ def test_security_sensitive_verdicts_publish_the_finding_count_only(monkeypatch,
         assert statuses[-1]["description"].startswith(f"VERDICT: {verdict} ")
         assert statuses[-1]["state"] == ("success" if verdict == "APPROVED" else "failure")
 
-    # A security profile is a critical infra sign-off. Sonnet is not one of those seats.
+    # A security profile is a critical infra sign-off. Retired Sonnet is not one of those seats.
     task = _seal(tasks, comments, statuses, reply=attested_approval(_FINDING), profile="security")
     task["model"] = "claude-sonnet-5-5"
     task["agent"] = "claude"
     (tasks / "review-one.json").write_text(json.dumps(task))
     monkeypatch.setattr(recorder, "_pr", lambda *_a, task=task: _pr_view(task))
-    with pytest.raises(recorder.RecordError, match="not qualified"):
+    with pytest.raises(recorder.RecordError, match=r"retired|not qualified"):
         recorder.record("review-one", pr_number=1, task_root=tasks, lock_root=tmp_path / "locks")
     assert comments == [] and statuses == []
 
@@ -3006,7 +3006,7 @@ def test_split_approval_never_substitutes_for_either_required_review(monkeypatch
                                 else ("agy", "gemini-4-neon-high", "google"))
         marker["body"] = marker["body"].replace(task["model"], model).replace("anthropic", family)
         task.update(agent=agent, model=model)
-        refusal = "SECURITY_APPROVAL_REFUSED|not qualified|APPROVE_REFUSED"
+        refusal = "SECURITY_APPROVAL_REFUSED|retired|not qualified|APPROVE_REFUSED"
     elif case == "edited":
         marker["updated_at"] = "2026-09-23T13:05:00Z"
         refusal = "APPROVE_REFUSED.*edited"
@@ -3425,7 +3425,7 @@ def test_detached_review_refuses_wrong_pr_identity(monkeypatch, tmp_path, pr, re
     ({"pinned_head": "a" * 7}, {"google"}, "conflicts with pinned head"),
     ({"agent": "grok", "model": "grok-4.7"}, {"google"}, "unattested"),
     ({"review_risk": "critical", "model": "claude-sonnet-5-5", "agent": "claude"},
-     {"google"}, "not qualified"),
+     {"google"}, "retired|not qualified"),
     ({}, {"openai"}, "equals an author family"),
 ])
 @pytest.mark.usefixtures("agent_runtime_roots")
@@ -4027,7 +4027,7 @@ def test_a_sonnet_ukrainian_alias_cannot_record_a_verdict(monkeypatch, tmp_path,
         tasks, reply="VERDICT: REQUEST_CHANGES", agent="claude", model="claude-sonnet-5-5",
         review_profile="code", sources_mcp_call_count=3, **alias,
     )
-    with pytest.raises(recorder.RecordError, match="eligible Sources-enabled seat"):
+    with pytest.raises(recorder.RecordError, match=r"retired|eligible Sources-enabled seat"):
         recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert not comments
     assert calls == {"posts": 0, "statuses": 0}

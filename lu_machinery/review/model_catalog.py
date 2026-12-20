@@ -1053,10 +1053,6 @@ def validate_catalog(data: Any) -> dict[str, Any]:
                 seen.add(candidate_name)
                 model_id = candidates[candidate_name]["model_id"]
                 rung_models.add(model_id)
-                if risk == "critical" and model_id.startswith("claude-sonnet-"):
-                    raise ModelCatalogError(
-                        f"review_ladders.{risk}: Sonnet is excluded from security review by core.md P2"
-                    )
                 if refusal := risk_reviewer_refusal(model_id, risk, catalog):
                     raise ModelCatalogError(f"review_ladders.{risk} candidate {candidate_name!r}: {refusal}")
                 if models[model_id]["lifecycle"] != "active":
@@ -1341,13 +1337,15 @@ class BoundedExecutionPolicy:
 
 
 def driver_brief_models(catalog: dict[str, Any] | None = None) -> frozenset[str]:
-    """Active bounded implementers in the preferred-worker or mechanical-only class."""
+    """Models whose typed work needs a driver brief: the bounded worker and every mechanical-only helper."""
     catalog = catalog or load_model_catalog()
     preferred = bounded_execution_policy(catalog).bounded_worker_model_id
     return frozenset(
         identity for identity, model in catalog["models"].items()
-        if model["lifecycle"] == "active" and "bounded_implementation" in model["roles"]
-        and (identity == preferred or "mechanical_only" in model["roles"])
+        if model["lifecycle"] == "active" and (
+            "mechanical_only" in model["roles"]
+            or (identity == preferred and "bounded_implementation" in model["roles"])
+        )
     )
 
 

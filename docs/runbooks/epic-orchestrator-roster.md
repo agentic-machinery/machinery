@@ -32,7 +32,6 @@ The routing table below lists the recommended seat per epic.
 | **a1-upgrade** (#7995 closed 2026-09-24) | Retired selector; no driver launch | — |
 | **eval-harness** (#4913 closed 2026-09-24) | Retired selector; route new infra work through `infra` | — |
 | **any epic** — incident · architecture cutover · contested review | Opus 5.5 @ high (default Anthropic) | `./start-claude-driver.sh --epic <epic>` |
-| **any epic** — routine Anthropic alternate | Sonnet 5.5 | `./start-claude-driver.sh --epic <epic> --model claude-sonnet-5-5` |
 
 **Driver launcher convention:** `./start-codex-driver.sh --epic <epic>` or
 `./start-claude-driver.sh --epic <epic>`. The core owns all launcher flags; provider
@@ -86,7 +85,7 @@ Driver stream leases remain separate from worker dispatch. Full charter:
 **Opus 5.5 @ high is the DEFAULT Anthropic driver seat** (operator decision 2026-09-22,
 superseding the 2026-08-03 Opus 5 @ xhigh pin). `./start-claude-driver.sh --epic <epic>`
 pins `claude-opus-5-5[1m]` with `--effort high` by default; pass
-`--model sonnet` for the supported alternate and `--effort …` to override effort. Fable 5.1 is parked: not routed by default, explicit pin only; reintroduction or a successor model is an operator decision.
+`--effort …` to override effort. Sonnet is retired and refused (#2643). Fable 5.1 is parked: not routed by default, explicit pin only; reintroduction or a successor model is an operator decision.
 (Opus 5.5's API default is `medium`; `xhigh` thinks much longer than it did on Opus 5). Keep the SUMMONED cadence —
 1-2 short scheduled sessions/day, dispatch-heavy, never a resident polling loop
 (see model-assignment.md § Orchestration operating pattern). Both Anthropic wrappers
@@ -95,12 +94,11 @@ Anthropic driver per lane. The legacy `lu_machinery/start-bio-driver.sh` runs Cl
 `curriculum-track-orchestrator` agent-def if you specifically want that agent.
 
 Both Claude launchers apply the weekly usage guard. Every Claude launch is
-refused at **99% weekly used or above**. **Opus is always blocked**: explicit
-Opus requests are refused and a defaulted Opus driver switches to
-`claude-sonnet-5-5`. Sonnet launches below 99%. These policy values are constants
+refused at **99% weekly used or above**; below it, drivers and interactive sessions launch
+Opus. These policy values are constants
 in code; no environment variable changes them. `LU_CLAUDE_CAP_OVERRIDE=1` bypasses
-only the 99% stop, with a warning; Opus stays blocked. Unknown, invalid or stale
-usage warns and allows a non-Opus launch. `LU_MONITOR_LOOPBACK`
+only the 99% stop, with a warning. Unknown, invalid or stale
+usage warns and allows the launch. `LU_MONITOR_LOOPBACK`
 selects the telemetry base URL; proxies and redirects cannot replace that target.
 Forwarded model, settings and fallback-model selectors are refused: choose the
 startup model through the launcher `--model` or `LAUNCHER_MODEL`. Attached `-m`
@@ -173,8 +171,7 @@ language + review lanes free and puts the loop on the most replaceable capacity:
   content review, never a stream.
 - **Grok** → product/track coordination: best-on-board agentic tool use, on its **own**
   subscription window, so driving it doesn't steal review or writing capacity.
-- **Sonnet 5.5** → well-scoped routine work and bug fixes on practical Anthropic capacity;
-  it does **not** consume the Opus review-of-record seat.
+- **Haiku 5.5** → typed helper work only (lockfile, pointer, smoke, classification), never a driver.
 - **HydrationCapsuleV1** supplies the score-and-hydrate path for the authorized Codex alternate.
   Use the selected runtime's validated context profile; a historical model's window is not
   a current capability or permission grant. The alternate never co-owns a stream lease.
@@ -186,7 +183,7 @@ language + review lanes free and puts the loop on the most replaceable capacity:
 ## What each driver does on cold-start
 
 1. Launcher pins `SESSION_EPIC`, claims the stream lease, and — for grok —
-   mints the session canary; Claude/Sonnet use the SessionStart hook chain (no canary lane).
+   mints the session canary; Claude uses the SessionStart hook chain (no canary lane).
    The Codex DevOps alternate preflights its dedicated `codex-devops` rollover namespace
    before acquiring `epic:5703`, independently of Infra's `codex-infra` / `epic:6943`
    ownership. It then selects at most one applicable rollover: zero packets starts fresh,
@@ -201,7 +198,7 @@ language + review lanes free and puts the loop on the most replaceable capacity:
    exact-head CF → CI Gate green on that head → merge queue (`drive-epic` §6/§7; never
    `.venv/bin/python -m lu_machinery.publish pr-merge --auto` first) → dual-write handoff.
 4. Driver ends on its seat's handoff signal (canary **FAIL-HANDOFF** < 8/10 for
-   grok; the thread-handoff for Claude/Sonnet), not on a compact count.
+   grok; the thread-handoff for Claude), not on a compact count.
 
 ---
 

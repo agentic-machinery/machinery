@@ -802,7 +802,7 @@ def _coordinator_requests():
             "turn-dispatch",
             {
                 "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
-                "idempotency_key": "k-auth", "agent": "claude", "model": "claude-sonnet-5-5",
+                "idempotency_key": "k-auth", "agent": "claude", "model": "claude-opus-5-5",
                 "mode": "read-only",
             },
             b"Do bounded recon",
@@ -1006,7 +1006,7 @@ def test_coordinator_turn_dispatch_idempotent_across_ssh_drops_and_lock_free(tas
     req1 = {
         "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
         "idempotency_key": "k-drop-after-commit", "agent": "claude",
-        "model": "claude-sonnet-5-5", "mode": "read-only",
+        "model": "claude-opus-5-5", "mode": "read-only",
     }
     # First call succeeds (peer misses reply due to SSH drop).
     code1, out1, _ = serve(json.dumps(req1), b"Research task 1")
@@ -1082,7 +1082,7 @@ def test_coordinator_turn_dispatch_forbids_unsafe_args(tasks, tmp_path, mutation
     req = {
         "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
         "idempotency_key": "k-unsafe", "agent": "claude",
-        "model": "claude-sonnet-5-5", "mode": "read-only",
+        "model": "claude-opus-5-5", "mode": "read-only",
         **mutation,
     }
     tasks_root = tmp_path / "tasks"
@@ -1131,7 +1131,7 @@ def test_coordinator_turn_dispatch_enforces_configured_max_children_per_turn(tas
         req = {
             "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
             "idempotency_key": f"k-child-{idx}", "agent": "claude",
-            "model": "claude-sonnet-5-5", "mode": "read-only",
+            "model": "claude-opus-5-5", "mode": "read-only",
         }
         code, out, _ = serve(json.dumps(req), f"brief {idx}".encode())
         assert code == EXIT_OK, out
@@ -1143,7 +1143,7 @@ def test_coordinator_turn_dispatch_enforces_configured_max_children_per_turn(tas
     req8 = {
         "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
         "idempotency_key": "k-child-8", "agent": "claude",
-        "model": "claude-sonnet-5-5", "mode": "read-only",
+        "model": "claude-opus-5-5", "mode": "read-only",
     }
     code8, out8, _ = serve(json.dumps(req8), b"brief 8")
     assert (code8, json.loads(out8)) == (EXIT_ERROR, {"error": "turn_child_cap", "content_included": False})
@@ -1484,7 +1484,7 @@ def test_coordinator_turn_dispatch_does_not_promote_admission_hold_or_setup_refu
     req_hold = {
         "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
         "idempotency_key": "k-hold-race", "agent": "claude",
-        "model": "claude-sonnet-5-5", "mode": "read-only",
+        "model": "claude-opus-5-5", "mode": "read-only",
     }
     retry_results: list[tuple[int, dict]] = []
     phase = {"mode": "hold_then_discard"}
@@ -1672,7 +1672,7 @@ def test_coordinator_turn_dispatch_splits_review_cap_from_write_cap(tasks, tmp_p
             req = {
                 "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
                 "idempotency_key": f"k-{key_suffix}-{dry_run}", "agent": "claude",
-                "model": "claude-sonnet-5-5", "dry_run": dry_run, **fields,
+                "model": "claude-opus-5-5", "dry_run": dry_run, **fields,
             }
             code, out, _ = serve(json.dumps(req), b"brief")
             assert (code, json.loads(out)) == (EXIT_ERROR, {"error": "turn_child_cap", "content_included": False})
@@ -1681,7 +1681,7 @@ def test_coordinator_turn_dispatch_splits_review_cap_from_write_cap(tasks, tmp_p
     # Verified read-only review dry-run succeeds while all 4 write-worker slots are busy.
     review_base = {
         "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
-        "agent": "claude", "model": "claude-sonnet-5-5", "mode": "read-only",
+        "agent": "claude", "model": "claude-opus-5-5", "mode": "read-only",
         "pr": 42, "review_profile": "code", "require_review_verdict": True,
     }
     code_dry, out_dry, _ = serve(

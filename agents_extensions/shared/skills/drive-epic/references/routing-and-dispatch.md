@@ -194,7 +194,7 @@ The owner's rules for the CTO seat's briefs and dispatches. Lanes follow them to
   P1).
 - For a question or a blocked tool: report to claude-cto and wait for the reply as `full-send` describes.
   Never only "stop and report": a worker reads that as the end of its task.
-- For a Sonnet 5.5 workspace-write worker, or a Haiku 5.5 one dispatched with `--advisor opus`: it has an
+- For a Haiku 5.5 workspace-write worker dispatched with `--advisor opus`: it has an
   Opus advisor and may consult it at most twice per task, before committing to an approach and before
   declaring done. The brief is the only limit (`model-assignment.md`, Claude headless advisor).
 - Worker-local checks: Ruff and explicitly named test files for the changed module, under a 10-minute
