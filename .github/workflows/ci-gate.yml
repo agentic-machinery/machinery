@@ -1682,11 +1682,26 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      # main's uv pins, not this workflow's env copy: a queued uv upgrade changes
+      # the env copy, while main's pyproject.toml still requires the old uv.
+      - name: Read the uv pins of main
+        id: main-uv
+        if: github.event_name == 'merge_group'
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^UV_VERSION=//p' .github/workflows/pins.txt)"
+          sha256="$(sed -n 's/^UV_LINUX_X86_64_SHA256=//p' .github/workflows/pins.txt)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::main's pins.txt must hold one UV_VERSION and one UV_LINUX_X86_64_SHA256"
+            exit 1
+          fi
+          { echo "version=$version"; echo "sha256=$sha256"; } >> "$GITHUB_OUTPUT"
+
       - uses: ./.github/actions/uv-python # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
         if: github.event_name == 'merge_group'
         with:
-          uv-version: ${{ env.UV_VERSION }}
-          uv-sha256: ${{ env.UV_LINUX_X86_64_SHA256 }}
+          uv-version: ${{ steps.main-uv.outputs.version }}
+          uv-sha256: ${{ steps.main-uv.outputs.sha256 }}
 
       - name: Install the lu_machinery runtime closure (uv.lock)
         if: github.event_name == 'merge_group'

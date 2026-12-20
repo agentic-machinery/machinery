@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -428,12 +429,57 @@ def test_review_gate_code_and_policy_come_from_main_not_the_candidate() -> None:
         "persist-credentials": "false",
         "fetch-depth": "0",
     }
-    assert setup.index(candidate) < next(i for i, item in enumerate(setup) if item.get("uses", "").startswith("./"))
     install = next(item for item in setup if "review-gate" in item.get("run", ""))
     assert "uv sync --locked" in install["run"] and install["if"] == MERGE_GROUP
     assert "working-directory" not in install
+    uv_python = next(item for item in setup if item.get("uses", "").startswith("./.github/actions/uv-python"))
+    pins = next(item for item in setup if item.get("id") == "main-uv")
+    assert setup.index(candidate) < setup.index(pins) < setup.index(uv_python) < setup.index(install)
+    assert "working-directory" not in pins and pins["if"] == MERGE_GROUP
+    assert uv_python["with"] == {
+        "uv-version": "${{ steps.main-uv.outputs.version }}",
+        "uv-sha256": "${{ steps.main-uv.outputs.sha256 }}",
+    }
     assert step["working-directory"] == "candidate"
     assert step["env"]["PYTHONPATH"] == "${{ github.workspace }}"
+
+
+def test_gate_uv_pins_come_from_main_and_match_its_required_version(tmp_path: Path) -> None:
+    """Defect class: the gate's uv binary pin comes from the candidate while ``uv sync`` reads main's
+    ``required-version``, so a queued uv upgrade fails its own merge group (#3059 F2).
+
+    Runs the pin-reading step's literal script on main's ``pins.txt`` and on a malformed copy.
+    """
+    _job, steps, _index = _gate_job_steps()
+    step = next(item for item in steps if item.get("id") == "main-uv")
+    repo = WORKFLOW.parents[2]
+    required = re.search(r'^required-version = "==([0-9.]+)"$', (repo / "pyproject.toml").read_text(encoding="utf-8"), re.M)
+    assert required is not None
+
+    def run(pins: str) -> tuple[int, dict[str, str]]:
+        workspace = tmp_path / f"workspace{len(list(tmp_path.iterdir()))}"
+        (workspace / ".github" / "workflows").mkdir(parents=True)
+        (workspace / ".github" / "workflows" / "pins.txt").write_text(pins, encoding="utf-8")
+        output = workspace / "github-output"
+        output.write_text("", encoding="utf-8")
+        result = subprocess.run(
+            ["bash", "-c", step["run"]],
+            cwd=workspace,
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GITHUB_OUTPUT": str(output)},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        lines = output.read_text(encoding="utf-8").splitlines()
+        return result.returncode, dict(line.split("=", 1) for line in lines)
+
+    main_pins = (WORKFLOW.parent / "pins.txt").read_text(encoding="utf-8")
+    code, outputs = run(main_pins)
+    assert code == 0
+    assert outputs["version"] == required[1]
+    assert f"UV_LINUX_X86_64_SHA256={outputs['sha256']}" in main_pins.splitlines()
+    assert run(main_pins + "UV_VERSION=0.0.1\n") == (1, {})
 
 
 def test_gate_command_imports_the_trusted_verifier_from_the_candidate_directory(tmp_path: Path) -> None:
