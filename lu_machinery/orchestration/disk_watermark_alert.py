@@ -94,7 +94,7 @@ def _valid_sample(row: Any) -> bool:
 
 
 def growth_report(state_dir: Path) -> str:
-    """Keep this census run's figures for a day and name the categories that grew most since the oldest kept one."""
+    """Keep this census run's figures for a day and name the categories that grew most since their oldest one."""
     try:
         settings = disk_census.load_settings(disk_census.default_settings_path())
         at, sizes = _census_bytes(Path(settings.prom_out))
@@ -107,24 +107,28 @@ def growth_report(state_dir: Path) -> str:
         kept = [row for row in (samples if isinstance(samples, list) else [])
                 if _valid_sample(row) and at - _GROWTH_WINDOW_S <= row["at"] < at]
         alerts.write_state(path, {"samples": [*kept, {"at": at, "bytes": sizes}]})
-        if not kept:
-            return "Largest growth: unknown until a second census run."
         measured = _on_worktrees_disk(settings)
-        if not any(name.partition("/")[0] in measured for name in sizes):
-            return "Largest growth: unknown, the disk census does not cover this filesystem."
-        # A category one of the two runs left out has no known growth.
-        grown = sorted(((sizes[name] - kept[0]["bytes"][name], name) for name in sizes
-                        if name in kept[0]["bytes"] and name.partition("/")[0] in measured), reverse=True)
+        here = [name for name in sizes if name.partition("/")[0] in measured]
+        if not here:
+            return "Largest growth: unknown, the disk census has no figures for this filesystem."
+        # A census leaves out a category it could not finish, so each one has its own oldest figure.
+        oldest = {name: (row["at"], size) for row in reversed(kept) for name, size in row["bytes"].items()}
+        grown = sorted(((sizes[name] - oldest[name][1], name) for name in here if name in oldest), reverse=True)
+        if not grown:
+            return "Largest growth: unknown until a second census run."
     except (disk_census.SettingsError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         return f"Largest growth: unknown, the disk census could not be read ({type(error).__name__})."
     directories = {f"{fs.name}/{category.name}": category.paths for fs in settings.filesystems for category in fs.categories}
+    compared = {name for _, name in grown}
+    missing = [name.partition("/")[2] for name in directories if name.partition("/")[0] in measured and name not in compared]
     rows = [
-        f"- {name.partition('/')[2]} +{delta / _GIB:.1f} GiB, now {sizes[name] / _GIB:.1f} GiB"
+        f"- {name.partition('/')[2]} +{delta / _GIB:.1f} GiB in {(at - oldest[name][0]) / 3600:.0f} h, now {sizes[name] / _GIB:.1f} GiB"
         + (f" ({_shown(directories[name])})" if name in directories else "")
         for delta, name in grown[:_GROWTH_LISTED] if delta > 0
     ]
-    hours = (at - kept[0]["at"]) / 3600
-    return f"Largest growth in the last {hours:.0f} h:\n" + ("\n".join(rows) or "- none")
+    if missing:
+        rows.append(f"- unknown for {', '.join(missing)}: no two complete census figures")
+    return "Largest growth in the last day:\n" + ("\n".join(rows) or "- none")
 
 
 def _level(used: float, limits: admission.Thresholds) -> str | None:

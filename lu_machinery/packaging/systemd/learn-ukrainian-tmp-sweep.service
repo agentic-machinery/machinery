@@ -13,7 +13,9 @@ ExecStart=-@PYTHON@ -m lu_machinery.maintenance.task_log_retention --scheduled
 # Read-only report first; then reap quiet, unreferenced scratch (#9737).
 ExecStart=-@PYTHON@ -m lu_machinery.hygiene.batch_state_retention
 ExecStart=-@PYTHON@ -m lu_machinery.hygiene.tmp_sweep --unattributed-scratch --apply --summary
-ExecStart=-@PYTHON@ -m lu_machinery.hygiene.tmp_sweep --temp-root /var/tmp --unattributed-scratch --scratch-age-hours 168 --scratch-quiet-hours 168 --apply --summary
+ExecStart=-@PYTHON@ -m lu_machinery.hygiene.tmp_sweep --temp-root /var/tmp --settled-task-only --apply --summary
+# Report only: nothing proves that output no task owns was published (#3080).
+ExecStart=-@PYTHON@ -m lu_machinery.hygiene.tmp_sweep --temp-root /var/tmp --unattributed-scratch --scratch-age-hours 168 --scratch-quiet-hours 168 --summary
 ExecStart=@PYTHON@ -m lu_machinery.hygiene.tmp_sweep --batch-state --apply --summary
 TimeoutStartSec=3600
 TimeoutStopSec=300

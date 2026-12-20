@@ -121,7 +121,7 @@ def test_the_alert_names_the_directories_that_grew_most(tmp_path: Path, monkeypa
     _run(tmp_path, 81.0, publish, "t2")
 
     text = publish.calls[0][0]
-    assert "Largest growth in the last 6 h:\n- scratch +8.5 GiB, now 13.5 GiB (/srv/scratch)\n- records +2.0 GiB" in text
+    assert "Largest growth in the last day:\n- scratch +8.5 GiB in 6 h, now 13.5 GiB (/srv/scratch)\n- records +2.0 GiB" in text
     assert "caches" not in text and "tools" not in text  # shrank, unchanged
 
     # A day later only runs inside the window remain, so the history cannot grow without bound.
@@ -131,9 +131,9 @@ def test_the_alert_names_the_directories_that_grew_most(tmp_path: Path, monkeypa
 
 
 @pytest.mark.parametrize(("full", "expected"), [
-    ("/", "Largest growth in the last 1 h:\n- records +2.0 GiB"),
-    ("/proc", "Largest growth in the last 1 h:\n- dumps +40.0 GiB"),
-    ("/sys", "Largest growth: unknown, the disk census does not cover this filesystem."),
+    ("/", "Largest growth in the last day:\n- records +2.0 GiB"),
+    ("/proc", "Largest growth in the last day:\n- dumps +40.0 GiB"),
+    ("/sys", "Largest growth: unknown, the disk census has no figures for this filesystem."),
 ])
 def test_growth_is_named_only_for_the_disk_that_is_full(tmp_path: Path, monkeypatch, full: str, expected: str) -> None:
     """Defect class (#3080): a category on another disk named as the cause of this disk's alert."""
@@ -147,6 +147,25 @@ def test_growth_is_named_only_for_the_disk_that_is_full(tmp_path: Path, monkeypa
     text = publish.calls[0][0]
     assert expected in text
     assert [name for name in ("records", "dumps") if name in text] == [n for n in ("records", "dumps") if n in expected]
+
+
+@pytest.mark.parametrize(("runs", "expected"), [
+    # The oldest run finished nothing on this disk; a later one did.
+    ([{}, {"records": 5}, {"records": 12}], "- records +7.0 GiB in 1 h"),
+    # The oldest run finished one category of two.
+    ([{"caches": 1}, {"caches": 1, "records": 5}, {"caches": 1, "records": 12}], "- records +7.0 GiB in 1 h"),
+    # The newest run did not finish the category that may have grown.
+    ([{"caches": 1, "records": 5}, {"caches": 1}], "- unknown for records, scratch, tools: no two complete"),
+    ([{}, {"records": 12}], "Largest growth: unknown until a second census run."),
+    ([{"records": 5}, {}], "Largest growth: unknown, the disk census has no figures"),
+])
+def test_a_partial_census_is_never_reported_as_no_growth(tmp_path: Path, monkeypatch, runs, expected: str) -> None:
+    """Defect class (#3080): an unfinished category read as "none" while it was filling the disk."""
+    publish = _Recorder()
+    for hour, sizes in enumerate(runs):
+        _census(tmp_path, monkeypatch, 1_000_000 + hour * 3600, sizes, other=10)
+        _run(tmp_path, 81.0 if hour == len(runs) - 1 else 70.0, publish, "t")
+    assert expected in publish.calls[0][0] and "- none" not in publish.calls[0][0]
 
 
 @pytest.mark.parametrize("damage", ["missing", "no-run", "bad-history"])
@@ -177,7 +196,7 @@ def test_growth_returns_after_a_damaged_history(tmp_path: Path, monkeypatch) -> 
     _run(tmp_path, 70.0, publish, "t1")
     _census(tmp_path, monkeypatch, 1_003_600, {"records": 12})
     _run(tmp_path, 81.0, publish, "t2")
-    assert "Largest growth in the last 1 h:\n- records +2.0 GiB" in publish.calls[0][0]
+    assert "Largest growth in the last day:\n- records +2.0 GiB in 1 h" in publish.calls[0][0]
 
 
 def test_a_census_that_stopped_is_not_reported_as_current_growth(tmp_path: Path, monkeypatch) -> None:
