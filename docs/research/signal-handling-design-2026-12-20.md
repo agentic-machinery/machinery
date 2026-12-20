@@ -129,7 +129,7 @@ passes.
 
 ## 5. The handler loop
 
-`python -m lu_machinery.signals tick`, started by one timer every five minutes, single instance, on one host.
+`python -m lu_machinery.signals tick`, started by one timer every five minutes, never two at once.
 
 ```text
 read signals ──> unknown? ──> keep the case open, raise "source unreadable"
