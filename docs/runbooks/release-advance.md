@@ -11,7 +11,7 @@ reconciliation.
 ## What one run does
 
 `release_cut cut` releases `release-cut.lock` as soon as the release is promoted, the adoption PR
-is marked ready, and its adoption review is dispatched — without blocking on
+is marked ready, and its adoption review is dispatched or waiting for CI. It exits without waiting for
 `complete_adoption_review()`, without opening a premature post-release PR before adoption merges,
 and without sending a duplicate happy-path `claude-cto` notice.
 
@@ -19,7 +19,12 @@ Each `release_cut advance` invocation acquires a non-blocking exclusive lock, sk
 `release_cut` holds its own lock, and performs at most one due step on the newest promoted release:
 
 1. **Product adoption PR (`release/lu-machinery-<version>`):**
-   - Waits while an exact-head review task is spawning or running.
+   - Before dispatch, waits for the required CI Gate to succeed on the current head and for
+     all other CI checks to settle without failures. The reviewer receives the CI result and
+     published wheel URL and digest inline.
+   - Waits while an exact-head review task is spawning or running. A finding-free reply
+     with `overall.review_complete: false` publishes no verdict. One retry can run on the
+     same green head. A second incomplete attempt stops advancement.
    - Records a settled, attested review of the exact present head through
      `lu_machinery.review.record_cf_verdict` from a real Git checkout (anchoring to the target
      repository checkout even if `primary_root` is a non-repo working directory).
@@ -40,8 +45,10 @@ Each `release_cut advance` invocation acquires a non-blocking exclusive lock, sk
      verified against the release (while still retaining any concurrent pin update merged to
      machinery `main` after the release tag). Standalone `post-release` enforces the same
      merged-adoption and `uv.lock` proof before writing a promoted release's post-release PR.
+   - Applies the same CI check before review dispatch. When the product pin changes,
+     the brief includes the merged adoption PR number and commit.
    - Advances an existing open post-release PR through the same review recording, CI check, and
-     `publish pr-merge` sequence without opening a duplicate PR or dispatching a second review.
+     `publish pr-merge` sequence without opening a duplicate PR or duplicating an active review.
 3. **Messages (two only, sent once to `claude-cto`):**
    - **Ready to install:** sent once after both PRs are `MERGED`, carrying the version, release
      commit SHA, and verified wheel, sdist, and `SHA256SUMS` SHA-256 digests.
@@ -62,7 +69,7 @@ For the first transition cut before a release containing new `post-release` flag
 the host, set `{"enabled": false}` in `~/.config/machinery/release_advance.json` so the older
 installed timer cannot race Stage 2 without `--product-commit`. Run both `cut` and `advance` from
 the candidate source checkout (`PYTHONPATH="$MACHINERY" ... -P`, overriding
-`LU_RELEASE_ADVANCE_CONFIG` to an enabled config path); `advance` launches `post-release` from
+`LU_RELEASE_ADVANCE_CONFIG` to an enabled config path); `advance` launches `dispatch-review` and `post-release` from
 that same source package rather than the stale installed `-I` wheel. Re-enable
 `~/.config/machinery/release_advance.json` after installing the new wheel.
 

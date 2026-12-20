@@ -348,10 +348,11 @@ class ReplayPorts:
     def list_review_runs(self, repository: str, pr_number: int, branch: str) -> list[ReviewRun]:
         return list(self.runs.get((repository, pr_number, branch), []))
 
-    def dispatch_review(self, fleet_repo: str, pr_number: int, kind: str) -> None:
+    def dispatch_review(self, fleet_repo: str, pr_number: int, kind: str, head_sha: str) -> bool:
         self.events.append(("dispatch_review", (fleet_repo, pr_number, kind)))
         if self.on_dispatch_review is not None:
             self.on_dispatch_review(fleet_repo, pr_number, kind)
+        return True
 
     def record_verdict(
         self,
@@ -860,6 +861,7 @@ def test_ac04_concurrency_lock_and_crash_restart_prevent_duplicate_pr_review_or_
     ports.cut_busy = False
 
     # 3. Missing review dispatches ONCE; restart before task appears refuses instead of dispatching a second review.
+    ports.rollups[(PRODUCT_REPO, 14041)] = _green_rollup(REL_134_ADOPT_HEAD)
     r_disp = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
     assert (r_disp.status, r_disp.step) == ("advanced", "adopt_dispatch_review")
     r_dup_rev = release_advance.advance_release(ports, state_dir=state_dir, environ=env)
@@ -1951,3 +1953,86 @@ def test_live_ports_record_verdict_uses_git_checkout_when_primary_is_non_repo(
         REL_134_POST_HEAD, "release/start-0.1.135", post_run.record["result_sha256"],
     )
     assert cwds == [product_checkout, machinery_checkout]
+
+
+@pytest.mark.parametrize("post", [False, True])
+def test_pending_release_ci_never_consumes_review_dispatch(tmp_path: Path, post: bool) -> None:
+    """Defect class: a tick starts or reserves a review before the required check succeeds."""
+    ports = ReplayPorts(task_root=tmp_path / "tasks", release=_release_134(REL_134_COMMIT))
+    ports.prs[(PRODUCT_REPO, "release/lu-machinery-0.1.134")] = [
+        _adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD, state="MERGED" if post else "OPEN")
+    ]
+    if post:
+        ports.prs[(MACHINERY_REPO, "release/start-0.1.135")] = [_post_pr("0.1.134", 2904, REL_134_POST_HEAD)]
+        key, head, stage = (MACHINERY_REPO, 2904), REL_134_POST_HEAD, "post_release"
+    else:
+        key, head, stage = (PRODUCT_REPO, 14041), REL_134_ADOPT_HEAD, "adopt"
+    ports.qstatus[key] = _qstatus(head)
+    missing = _green_rollup(head)
+    missing["statusCheckRollup"][0]["name"] = "lint"
+    for rollup in (missing, _pending_rollup(head)):
+        ports.rollups[key] = rollup
+        report = _advance_at_stage(ports, tmp_path, stage)
+        assert (report.status, report.step) == ("waiting", f"{stage}_ci")
+        assert ports.events == []
+    ports.rollups[key] = _green_rollup(head)
+    report = _advance_at_stage(ports, tmp_path, stage)
+    assert (report.status, report.step) == ("advanced", f"{stage}_dispatch_review")
+    assert [event for event, _ in ports.events] == ["dispatch_review"]
+
+
+def test_incomplete_release_attempt_neither_loops_nor_masks_same_head_verdict(tmp_path: Path) -> None:
+    """Defect class: recording the unfinished run ahead of a completed retry or retrying without a bound."""
+    ports = ReplayPorts(task_root=tmp_path / "tasks", release=_release_134(REL_134_COMMIT))
+    branch = "release/lu-machinery-0.1.134"
+    head = REL_134_ADOPT_HEAD
+    ports.prs[(PRODUCT_REPO, branch)] = [_adopt_pr("0.1.134", 14041, head)]
+    ports.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(head)
+    ports.rollups[(PRODUCT_REPO, 14041)] = _green_rollup(head)
+    payload = json.loads(_review_reply(head=head))
+    payload["overall"].update(correctness="uncertain", review_complete=False, explanation="Could not read CI.")
+    runs = ports.runs[(PRODUCT_REPO, 14041, branch)] = [_write_review_task(
+        ports.task_root, task_id="incomplete", repository=PRODUCT_REPO, pr_number=14041,
+        branch=branch, head=head, reply_override=json.dumps(payload),
+    )]
+    assert _advance_at_stage(ports, tmp_path, "retry").step == "adopt_dispatch_review"
+    assert [event for event, _ in ports.events] == ["dispatch_review"]
+    runs.append(_write_review_task(
+        ports.task_root, task_id="complete", repository=PRODUCT_REPO, pr_number=14041, branch=branch, head=head,
+    ))
+    assert _advance_at_stage(ports, tmp_path, "retry").step == "adopt_record_review"
+    assert ports.events[-1] == ("record_verdict", ("complete", 14041, PRODUCT_REPO, head))
+    ports.comments.clear()
+    runs[1] = _write_review_task(
+        ports.task_root, task_id="unfinished", repository=PRODUCT_REPO, pr_number=14041,
+        branch=branch, head=head, reply_override=json.dumps(payload),
+    )
+    assert _advance_at_stage(ports, tmp_path, "second").status == "stopped"
+    assert sum(event == "dispatch_review" for event, _ in ports.events) == 1
+
+
+def test_ci_rerun_at_dispatch_never_strands_head_or_accepts_unbound_receipt(tmp_path, monkeypatch):
+    """Defect class: CI restarted during dispatch and a reservation persisted without a review."""
+    head = REL_134_ADOPT_HEAD
+    ports = ReplayPorts(task_root=tmp_path / "tasks", release=_release_134(REL_134_COMMIT))
+    ports.prs[(PRODUCT_REPO, "release/lu-machinery-0.1.134")] = [_adopt_pr("0.1.134", 14041, head)]
+    ports.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(head)
+    ports.rollups[(PRODUCT_REPO, 14041)] = _green_rollup(head)
+    live = _live_ports(tmp_path / "live")
+    monkeypatch.setattr(ports, "dispatch_review", live.dispatch_review)
+    receipt = {"head": head, "review_status": "waiting_ci"}
+
+    def run(cmd, **kwargs):
+        assert cmd[cmd.index("--expected-head") + 1] == head
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(receipt), "")
+
+    monkeypatch.setattr(live, "_run", run)
+    assert _advance_at_stage(ports, tmp_path, "race").status == "waiting"
+    receipt["review_status"] = "dispatched"
+    assert _advance_at_stage(ports, tmp_path, "race").step == "adopt_dispatch_review"
+    receipt["review_status"] = "unknown"
+    with pytest.raises(release_advance.AdvanceStopError, match="unexpected release review status"):
+        live.dispatch_review("public", 14041, "adopt", head)
+    receipt["head"] = REL_134_POST_HEAD
+    with pytest.raises(release_advance.AdvanceStopError, match="mismatched release review receipt"):
+        live.dispatch_review("public", 14041, "adopt", head)
