@@ -186,3 +186,67 @@ own message. When main refuses a relayed review dispatch, the reply carries the 
 registered reason (and `defer` / `retry_after_s` in whole seconds for deferrals such as meter
 cadence or release holds) without unchecked text, host paths or account labels. Every other answer
 is the ordinary command's output and exit status.
+
+## Placement by measured load (proposal for #2960)
+
+An eligible peer currently wins even when the local host has more room.
+A comparison needs a live sample from each candidate, including the local host.
+Use the existing placement planner, admission reservation and Monitor capacity
+view. Keep the existing worker memory accounting, limits and coordinator scope.
+
+### Selection
+
+1. Preserve private input and repository restrictions, coordinator and class
+   eligibility, explicit pins, manual-only peers, quarantine, staged input,
+   protocol, Sources health and resource checks. Apply these before ranking.
+   A pin restricts the candidate set. Local-only work still observes the band
+   when placement is enabled. Disabling placement keeps local admission intact.
+2. Sample CPU count, one- and five-minute load, available memory, active worker
+   count and current CI CPU use. Derive CI cores from the change in the runner
+   slice's cgroup v2 `cpu.stat` usage over a measured interval. An absent slice
+   on a working hierarchy is idle. Reject unusable or stale samples. Host load
+   already includes running CI jobs. Use
+   `max(load1, load5, runner_cores) / cpu_count` so a new CI spike counts
+   immediately without adding it twice.
+3. Validate configurable lower and upper edges (defaults 0.6 and 0.9 per CPU).
+   Select the greatest positive difference between the upper edge and load.
+   This prefers any host below the lower edge over one inside the band.
+   Break ties by fewer active tasks, more available memory and stable identifier.
+   Keep CPU fit, memory floor, PSI and all other hard admission gates.
+   Record the measured inputs and any explicit force decision. Force can skip
+   the band wait but grants no new exemption from existing protections.
+
+### Waiting and recovery
+
+When load leaves no room on otherwise eligible hosts, wait before creating
+a worker or holding resources. Use a short locked section for ordered waiter
+tickets in placement state. Prioritize coordinator turns and formal reviews
+that unblock active work, then ordinary requests. Within each tier use FIFO
+among waiters that can use the available host. New arrivals respect the queue.
+Re-evaluate fresh measurements on a bounded cadence outside admission locks,
+then recheck under serialization before reserving. Stop on cancellation or
+a hard failure. Dry runs only report the decision.
+
+A relayed dispatch must not sleep through the transport deadline or hold
+a parent lock while waiting. Return a specific pre-launch waiting signal
+to the caller, which continues the same ticket after a bounded delay.
+Expire abandoned tickets. Never retry a lost response or a possible launch.
+Keep task bodies out of the queue. Expose measured load, band, sample age,
+queue depth and forced starts through the existing capacity view with
+caller visibility controls. Mark missing or stale observations explicitly.
+
+### Rationale and proof
+
+[Kubernetes scheduling](https://kubernetes.io/docs/concepts/scheduling-eviction/scheduling-framework/)
+separates filtering, scoring and reservation. [Nomad scheduling](https://developer.hashicorp.com/nomad/docs/job-scheduling)
+shows the tradeoff between packing work for density and spreading it.
+Here the objective is spare capacity across eligible hosts.
+[Kueue's BestEffortFIFO](https://kueue.sigs.k8s.io/docs/concepts/cluster_queue/#queueing-strategy)
+orders by priority and age while allowing work that fits past a blocked request.
+The [kernel cgroup interface](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+defines the cumulative CPU counter.
+
+Test both directions of overload, recovery from saturation, simultaneous
+waiters, interrupted calls, runner spikes, private work and unhealthy Sources.
+Verify Monitor output and forced starts. Keep live calibration and post-install
+measurements separate from simulated placement results.
