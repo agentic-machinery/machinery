@@ -1004,7 +1004,11 @@ def _autocrlf_binary(data: bytes) -> bool:
 
 
 def _hidden_tracked_changes(tree: Path) -> bool:
-    """Whether the tree holds uncommitted tracked work that ``git status --porcelain`` cannot see.
+    return next(_hidden_paths(tree), None) is not None
+
+
+def _hidden_paths(tree: Path) -> Iterator[str]:
+    """Identify where the tree holds uncommitted tracked work that ``git status --porcelain`` cannot see.
 
     Status trusts the assume-unchanged and skip-worktree index flags, so every flagged entry is compared here:
     a missing file is a deletion, except a skip-worktree entry the sparse-checkout rules exclude; a present one
@@ -1048,37 +1052,40 @@ def _hidden_tracked_changes(tree: Path) -> bool:
     for skip, mode, oid, name in flagged:
         path = tree / name
         if mode == "160000" or under_symlink(PurePosixPath(name).parts):
-            return True
+            yield name
+            continue
         if not os.path.lexists(path):
             if not skip:
-                return True
+                yield name
+                continue
             absent.append(name)
             continue
         info = os.lstat(path)
         if mode == "120000":
             if not (stat.S_ISLNK(info.st_mode) or (not symlinks and stat.S_ISREG(info.st_mode))):
-                return True
+                yield name
+                continue
             raw.append((oid, path))
         elif not stat.S_ISREG(info.st_mode) or (executable and bool(info.st_mode & 0o100) != (mode == "100755")):
-            return True
+            yield name
         else:
             converted.append((oid, name))
     if absent:
         if local(["config", "--type=bool", "core.sparseCheckout"], check=False).stdout.strip() != b"true":
-            return True
-        # check-rules reads only configuration and the rules file, never the index, so no fsmonitor or hook runs.
-        # The fixed Git executable and literal argv run in the sanitized Git environment; no shell runs.
-        included = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-            [EXECUTION_SAFE_GIT, "--no-pager", "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
-             "-C", str(tree), "sparse-checkout", "check-rules", "-z"],
-            input=b"".join(os.fsencode(name) + b"\0" for name in absent), env=safe_git_env(),
-            capture_output=True, check=True, timeout=30,
-        ).stdout
-        if any(included.split(b"\0")):
-            return True
+            yield from absent
+        else:
+            # check-rules reads only configuration and the rules file, never the index, so no fsmonitor or hook runs.
+            # The fixed Git executable and literal argv run in the sanitized Git environment; no shell runs.
+            included = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                [EXECUTION_SAFE_GIT, "--no-pager", "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
+                 "-C", str(tree), "sparse-checkout", "check-rules", "-z"],
+                input=b"".join(os.fsencode(name) + b"\0" for name in absent), env=safe_git_env(),
+                capture_output=True, check=True, timeout=30,
+            ).stdout
+            yield from (os.fsdecode(entry) for entry in included.split(b"\0") if entry)
     for (_oid, path), blob in zip(raw, _batch_blobs(local, [oid for oid, _ in raw]), strict=True):
         if (os.fsencode(os.readlink(path)) if path.is_symlink() else path.read_bytes()) != blob:
-            return True
+            yield str(path.relative_to(tree))
     # One request per entry: a batch request strips a path's leading blanks, and with --filters its header
     # gives the stored size, not the converted one.
     autocrlf = None
@@ -1111,23 +1118,24 @@ def _hidden_tracked_changes(tree: Path) -> bool:
             # already contains CR stays different after autocrlf is turned on.
             if work_bytes.replace(b"\r\n", b"\n") == local(["cat-file", "blob", oid]).stdout:
                 continue
-            return True
+            yield name
+            continue
         if work_bytes != filtered:
-            return True
+            yield name
     for name in submodules:
         path = tree / name
         if under_symlink((*PurePosixPath(name).parts, ".git")):
-            return True
+            yield name
+            continue
         if not os.path.lexists(path / ".git"):
             # An uninitialized submodule is an empty directory or none; files left without their Git metadata are
             # invisible to the superproject's status and may be tracked work.
             if os.path.isdir(path) and os.listdir(path):
-                return True
+                yield name
             continue
         nested = partial(execution_safe_git, cwd=path, stat_integrity=True, capture_output=True, check=True, timeout=30)
         if nested(["status", "--porcelain", "--ignore-submodules=none"]).stdout or _hidden_tracked_changes(path):
-            return True
-    return False
+            yield name
 
 
 def _batch_blobs(local, oids: list[str]) -> list[bytes]:
@@ -1247,10 +1255,12 @@ def snapshot_delivery(spec: TaskSpec, record: dict) -> dict:
         changed, untracked = _porcelain(local(
             ["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"],
             stat_integrity=True, text=False).stdout)
-        hidden = _hidden_tracked_changes(spec.worktree)
+        hidden = list(_hidden_paths(spec.worktree))
+        if hidden:
+            delivery["audit_hidden"] = hidden
         # Untracked files alone, which settlement's removal preserves, leave the merge rescue open
         # (worker._enforce_delivery); it reads this status, taken with head_sha, never the tree again.
-        delivery.update(worktree_dirty_on_exit=bool(changed or untracked) or hidden,
+        delivery.update(worktree_dirty_on_exit=bool(changed or untracked) or bool(hidden),
                         worktree_untracked_only_on_exit=bool(untracked) and not changed and not hidden)
         if spec.mode == "read-only":
             delivery["push_state"] = "not_applicable"

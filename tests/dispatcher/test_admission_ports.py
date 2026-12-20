@@ -391,10 +391,12 @@ def headroom_box(tmp_path, monkeypatch, sandbox):
     monkeypatch.setattr(admission, "claude_launch", lambda _spec, invocation: invocation)
     launches = []
 
+    reply = 'literal final response\nchanges: "none"'
+
     def build(spec, env):
         launches.append((spec.agent, spec.model, spec.claude_account))
         stdin = json.dumps({"message": {"content": [{"text": "fixture"}]}}).encode() if spec.agent == "agy" else None
-        output = "literal final response"
+        output = reply
         if spec.agent == "claude":
             events = (
                 {"type": "assistant", "parent_tool_use_id": None, "message": {"model": spec.model}},
@@ -404,7 +406,7 @@ def headroom_box(tmp_path, monkeypatch, sandbox):
             output = "\n".join(map(json.dumps, events))
         return Invocation([sys.executable, "-c", f"print({output!r})"], stdin, env, None)
 
-    stub = SimpleNamespace(build=build, parse=lambda *_a: ParsedResult("literal final response", None, None))
+    stub = SimpleNamespace(build=build, parse=lambda *_a: ParsedResult(reply, None, None))
     monkeypatch.setattr(claude, "build", build)
     monkeypatch.setattr(providers, "load", lambda agent: claude if agent == "claude" else stub)
 

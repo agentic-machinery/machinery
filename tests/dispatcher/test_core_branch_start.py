@@ -1018,6 +1018,8 @@ def test_tracked_edit_hidden_by_an_index_flag_keeps_the_worktree(sandbox, flag):
     record = sandbox.settle(task, expected=1)
     assert (record["worktree_disposition"], record["worktree_disposition_reason"]) == ("retained", "dirty")
     assert (tree / "lu_machinery/dispatch.py").read_text() == "uncommitted tracked edit\n"
+    assert "lu_machinery/dispatch.py" in record["change_audit"]["unreported"]
+    assert record["change_audit_alert"] is True
 
 
 @pytest.mark.usefixtures('configured_roots')

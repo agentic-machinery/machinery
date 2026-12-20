@@ -592,6 +592,8 @@ def test_manifest_bound_ukrainian_review_supported_claim_accepted(attempt, tmp_p
     done, final_text, _ = _run_manifest_ukrainian_attempt(attempt, tmp_path, monkeypatch, reply,
                                                           ledger_records=[_receipt()])
     assert done["status"] == "done", done["error"]
+    assert done["change_audit"]["reported"] == {"files": [], "outside": []}
+    assert done["changes_report_source"] == "bound_review_runtime"
     assert done["claims_total"] == 2
     assert done["claims_unsupported"] == 0
     assert done["unknown_items"] == 0
