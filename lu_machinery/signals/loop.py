@@ -1,0 +1,874 @@
+"""Deterministic, non-LLM 5-minute signal handler loop (AC-02, AC-03, AC-05, AC-07).
+
+Safety controls enforced on every tick:
+- Single-flight host FileLock plus PostgreSQL ``pg_try_advisory_lock``.
+- Hard wall-clock tick deadline (< 5 minutes) and per-detector execution deadline.
+- Consecutive-tick hysteresis before opening a case; ``UNKNOWN`` never clears an open case.
+- Parent notification inhibition (tracking continues; children reassess when parent clears).
+- Atomic ``operation_key`` intent fencing committed before handler execution.
+- Per-signal circuit breaking on handler exceptions, timeouts, or verification failures.
+- Global observe-only kill switch and per-tick / per-hour action caps.
+- Fail-closed Postgres-unavailable path with bounded local cooldown emergency notice.
+- External empty HEAD/GET dead-man heartbeat pinged only after a clean tick.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import tempfile
+import time
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from functools import partial
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from filelock import FileLock
+from filelock import Timeout as FileLockTimeout
+
+from lu_machinery.common import json_depth
+from lu_machinery.signals.ledger import (
+    TICK_ADVISORY_LOCK_ID,
+    active_case_for_subject,
+    append_action,
+    claim_operation_intent,
+    connect_ledger,
+    count_actions_in_last_hour,
+    is_circuit_tripped,
+    list_open_cases,
+    new_case_id,
+    new_case_ref,
+    new_occurrence_id,
+    trip_circuit,
+)
+from lu_machinery.signals.notify import (
+    FleetCommsNotifier,
+    FleetNotifier,
+    OwnerNotifier,
+    StandaloneEmailNotifier,
+    evaluate_escalation,
+    ping_external_heartbeat,
+    render_opaque_external_alert,
+    resolve_lane_recipient,
+)
+from lu_machinery.signals.registry import resolve_callable
+from lu_machinery.signals.types import (
+    ALLOWED_ACT_HANDLERS,
+    SLICE1_FORBIDDEN_ACT_PREFIXES,
+    SLICE1_FORBIDDEN_ACT_SIGNALS,
+    CaseState,
+    DetectorOutput,
+    HandlerOutcome,
+    LedgerUnavailableError,
+    ReadingStatus,
+    SignalReading,
+    SignalRegistry,
+    SignalSpec,
+)
+from lu_machinery.state_paths import state_root
+
+if TYPE_CHECKING:
+    import psycopg
+    from psycopg.rows import DictRow
+
+OBSERVE_ONLY_ENV = "LU_SIGNALS_OBSERVE_ONLY"
+STATE_DIR_ENV = "LU_SIGNALS_STATE_DIR"
+_JSON_MAX_DEPTH = 16
+
+
+@dataclass(frozen=True)
+class TickSummary:
+    """Structured outcome of one ``signals tick`` invocation."""
+
+    status: str  # "ok" | "already_running" | "ledger_unavailable" | "deadline_exceeded"
+    started_at: str
+    finished_at: str
+    evaluated_signals: int = 0
+    cases_opened: int = 0
+    cases_resolved: int = 0
+    cases_reopened: int = 0
+    actions_executed: int = 0
+    escalations_sent: int = 0
+    circuits_tripped: int = 0
+    unknown_sources: int = 0
+    heartbeat_ok: bool | None = None
+    heartbeat_detail: str | None = None
+    emergency_alert_sent: bool = False
+    notes: tuple[str, ...] = field(default_factory=tuple)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "evaluated_signals": self.evaluated_signals,
+            "cases_opened": self.cases_opened,
+            "cases_resolved": self.cases_resolved,
+            "cases_reopened": self.cases_reopened,
+            "actions_executed": self.actions_executed,
+            "escalations_sent": self.escalations_sent,
+            "circuits_tripped": self.circuits_tripped,
+            "unknown_sources": self.unknown_sources,
+            "heartbeat_ok": self.heartbeat_ok,
+            "heartbeat_detail": self.heartbeat_detail,
+            "emergency_alert_sent": self.emergency_alert_sent,
+            "notes": list(self.notes),
+        }
+
+
+def default_state_dir() -> Path:
+    override = os.environ.get(STATE_DIR_ENV, "").strip()
+    if override:
+        return Path(override)
+    return state_root() / "signals"
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        parsed = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
+    except Exception:
+        return {}
+    return dict(parsed) if isinstance(parsed, Mapping) else {}
+
+
+def _send_ledger_unavailable_emergency(
+    *,
+    state_dir: Path,
+    cooldown_s: int,
+    now: datetime,
+    owner_notifier: OwnerNotifier,
+) -> bool:
+    """Rate-limited opaque emergency notice when PostgreSQL ledger is unreachable (Neon C3)."""
+    cooldown_file = state_dir / "direct_alert_cooldown.json"
+    state = _read_json_dict(cooldown_file)
+    last_raw = state.get("last_sent_ts")
+    if isinstance(last_raw, (int, float)) and (now.timestamp() - float(last_raw)) < cooldown_s:
+        return False
+
+    case_ref = new_case_ref()
+    alert = render_opaque_external_alert(
+        level="act-now",
+        opaque_category="availability",
+        case_ref=case_ref,
+        occurred_at=now,
+    )
+    receipt = owner_notifier.send(
+        alert=alert,
+        case_ref=case_ref,
+        idempotency_key=f"ledger-down:{int(now.timestamp()) // max(cooldown_s, 1)}",
+    )
+    if receipt.ok:
+        _atomic_write_json(
+            cooldown_file,
+            {"last_sent_ts": now.timestamp(), "last_case_ref": case_ref, "receipt": receipt.receipt_id},
+        )
+        return True
+    return False
+
+
+def _topological_signals(specs: tuple[SignalSpec, ...]) -> list[SignalSpec]:
+    """Order parent signals before child signals so parent inhibition sees current state."""
+    by_id = {s.id: s for s in specs}
+    ordered: list[SignalSpec] = []
+    visited: set[str] = set()
+
+    def visit(spec: SignalSpec) -> None:
+        if spec.id in visited:
+            return
+        if spec.parent and spec.parent in by_id:
+            visit(by_id[spec.parent])
+        visited.add(spec.id)
+        ordered.append(spec)
+
+    for s in specs:
+        visit(s)
+    return ordered
+
+
+def _run_with_timeout(fn: Callable[[], Any], timeout_s: float) -> Any:
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(fn)
+        return future.result(timeout=max(0.05, timeout_s))
+
+
+def _is_observe_only(registry: SignalRegistry, *, observe_only: bool) -> bool:
+    if observe_only or registry.global_mode == "observe":
+        return True
+    env_flag = os.environ.get(OBSERVE_ONLY_ENV, "").strip().lower()
+    return env_flag in {"1", "true", "yes", "on"}
+
+
+def _effective_mode(spec: SignalSpec, *, global_observe: bool, circuit_open: bool) -> str:
+    if global_observe or spec.is_manual:
+        return "observe"
+    if circuit_open and spec.mode == "act":
+        return "propose"
+    if spec.mode == "act" and (
+        spec.id in SLICE1_FORBIDDEN_ACT_SIGNALS
+        or any(spec.handler.startswith(p) for p in SLICE1_FORBIDDEN_ACT_PREFIXES)
+        or spec.handler not in ALLOWED_ACT_HANDLERS
+    ):
+        return "propose"
+    return spec.mode
+
+
+def _send_escalation(
+    *,
+    conn: psycopg.Connection[DictRow],
+    spec: SignalSpec,
+    case: CaseState,
+    decision_stage: int,
+    decision_target: str,
+    decision_reason: str,
+    missed_target: bool,
+    registry_version: str,
+    now: datetime,
+    fleet_notifier: FleetNotifier,
+    owner_notifier: OwnerNotifier,
+) -> bool:
+    """Deliver one escalation step and append ``escalated`` + ``notified`` rows."""
+    idempotency_key = f"signal-esc:{case.case_id}:s{decision_stage}"
+    if decision_target == "owner_channel":
+        alert = render_opaque_external_alert(
+            level=spec.level,
+            opaque_category=spec.opaque_category,
+            case_ref=case.case_ref,
+            occurred_at=now,
+        )
+        receipt = owner_notifier.send(
+            alert=alert,
+            case_ref=case.case_ref,
+            idempotency_key=idempotency_key,
+        )
+    else:
+        channel, recipient = (
+            ("cto", "claude-cto") if decision_target == "cto" else resolve_lane_recipient(spec.owner)
+        )
+        body = (
+            f"[signal-escalation:{spec.id}] case={case.case_ref} stage={decision_stage} "
+            f"level={spec.level} owner={spec.owner} subject={case.subject} reason={decision_reason}\n"
+            f"Runbook: {spec.runbook}\n"
+            f"Acknowledge: .venv/bin/python -I -m lu_machinery.signals ack --case-id {case.case_id} "
+            "--actor <lane> --deadline <ISO-UTC> --reason escalation_ack"
+        )
+        receipt = fleet_notifier.send(
+            recipient=recipient,
+            channel=channel,
+            body=body,
+            idempotency_key=idempotency_key,
+            correlation_id=f"signal:{case.case_id}",
+        )
+
+    append_action(
+        conn,
+        case_id=case.case_id,
+        case_ref=case.case_ref,
+        signal_id=spec.id,
+        subject=case.subject,
+        occurrence_id=case.occurrence_id,
+        event="escalated",
+        actor="signal-loop",
+        registry_version=registry_version,
+        reason_code=decision_reason,
+        evidence_ref=receipt.receipt_id or receipt.error,
+        metadata={
+            "stage": decision_stage,
+            "target": decision_target,
+            "missed_target": missed_target,
+            "delivery_ok": receipt.ok,
+        },
+        occurred_at=now,
+    )
+    if receipt.ok:
+        append_action(
+            conn,
+            case_id=case.case_id,
+            case_ref=case.case_ref,
+            signal_id=spec.id,
+            subject=case.subject,
+            occurrence_id=case.occurrence_id,
+            event="notified",
+            actor="signal-loop",
+            registry_version=registry_version,
+            reason_code="provider_accepted",
+            evidence_ref=receipt.receipt_id,
+            metadata={
+                "channel": receipt.channel,
+                "recipient": receipt.recipient,
+                "stage": decision_stage,
+                "failed_closed": receipt.failed_closed,
+            },
+            occurred_at=now,
+        )
+    conn.commit()
+    return receipt.ok
+
+
+def run_tick(
+    registry: SignalRegistry,
+    *,
+    conn_factory: Callable[[], psycopg.Connection[DictRow]] = connect_ledger,
+    state_dir: Path | None = None,
+    observe_only: bool = False,
+    fleet_notifier: FleetNotifier | None = None,
+    owner_notifier: OwnerNotifier | None = None,
+    heartbeat_fn: Callable[[], tuple[bool, str]] | None = None,
+    detector_overrides: Mapping[str, Callable[..., DetectorOutput]] | None = None,
+    handler_overrides: Mapping[str, Callable[..., HandlerOutcome]] | None = None,
+    now_fn: Callable[[], datetime] = lambda: datetime.now(UTC),
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> TickSummary:
+    """Execute one bounded, single-flight signal handling tick."""
+    started = now_fn().astimezone(UTC)
+    t0 = monotonic_fn()
+    sdir = state_dir if state_dir is not None else default_state_dir()
+    sdir.mkdir(parents=True, exist_ok=True)
+    lock_path = sdir / "tick.lock"
+    hysteresis_path = sdir / "hysteresis.json"
+
+    fleet = fleet_notifier if fleet_notifier is not None else FleetCommsNotifier()
+    owner_channel = owner_notifier if owner_notifier is not None else StandaloneEmailNotifier()
+    heartbeat = heartbeat_fn if heartbeat_fn is not None else ping_external_heartbeat
+
+    file_lock = FileLock(str(lock_path), timeout=0)
+    try:
+        file_lock.acquire(blocking=False)
+    except FileLockTimeout:
+        return TickSummary(
+            status="already_running",
+            started_at=started.isoformat(),
+            finished_at=now_fn().astimezone(UTC).isoformat(),
+            notes=("host_file_lock_held",),
+        )
+
+    try:
+        try:
+            conn = conn_factory()
+        except Exception:
+            sent = _send_ledger_unavailable_emergency(
+                state_dir=sdir,
+                cooldown_s=registry.direct_alert_cooldown_s,
+                now=now_fn().astimezone(UTC),
+                owner_notifier=owner_channel,
+            )
+            return TickSummary(
+                status="ledger_unavailable",
+                started_at=started.isoformat(),
+                finished_at=now_fn().astimezone(UTC).isoformat(),
+                emergency_alert_sent=sent,
+                notes=("ledger_connect_failed_no_actions_taken",),
+            )
+
+        advisory_acquired = False
+        try:
+            lock_row = conn.execute(
+                "SELECT pg_try_advisory_lock(%s) AS locked",
+                (TICK_ADVISORY_LOCK_ID,),
+            ).fetchone()
+            advisory_acquired = bool(lock_row and lock_row["locked"])
+            if not advisory_acquired:
+                return TickSummary(
+                    status="already_running",
+                    started_at=started.isoformat(),
+                    finished_at=now_fn().astimezone(UTC).isoformat(),
+                    notes=("pg_advisory_lock_held",),
+                )
+
+            hysteresis_state = _read_json_dict(hysteresis_path)
+            global_observe = _is_observe_only(registry, observe_only=observe_only)
+            evaluated = 0
+            opened = 0
+            resolved = 0
+            reopened = 0
+            actions_executed = 0
+            escalations_sent = 0
+            circuits_tripped = 0
+            unknown_sources = 0
+            notes: list[str] = []
+            breached_signal_ids: set[str] = set()
+            deadline_hit = False
+
+            for spec in _topological_signals(registry.signals):
+                remaining = registry.tick_deadline_s - (monotonic_fn() - t0)
+                if remaining <= 0:
+                    deadline_hit = True
+                    notes.append(f"tick_deadline_exceeded_before:{spec.id}")
+                    break
+
+                if spec.detector is None:
+                    continue
+
+                evaluated += 1
+                detector_fn = (
+                    detector_overrides[spec.id]
+                    if detector_overrides and spec.id in detector_overrides
+                    else resolve_callable(spec.detector)
+                )
+                det_timeout = min(registry.detector_deadline_s, remaining)
+                try:
+                    det_call: Callable[[], DetectorOutput] = partial(
+                        detector_fn,
+                        spec,
+                        now=now_fn().astimezone(UTC),
+                        thresholds=registry.thresholds,
+                    )
+                    output: DetectorOutput = _run_with_timeout(det_call, det_timeout)
+                except FuturesTimeoutError:
+                    output = DetectorOutput(
+                        signal_id=spec.id,
+                        readings=(
+                            SignalReading(
+                                subject="_source",
+                                status=ReadingStatus.UNKNOWN,
+                                reason_code="detector_timeout",
+                                observed_at=now_fn().astimezone(UTC),
+                            ),
+                        ),
+                        source_unknown=True,
+                        unknown_reason="detector_timeout",
+                    )
+                except Exception:
+                    output = DetectorOutput(
+                        signal_id=spec.id,
+                        readings=(
+                            SignalReading(
+                                subject="_source",
+                                status=ReadingStatus.UNKNOWN,
+                                reason_code="detector_error",
+                                observed_at=now_fn().astimezone(UTC),
+                            ),
+                        ),
+                        source_unknown=True,
+                        unknown_reason="detector_error",
+                    )
+
+                now = now_fn().astimezone(UTC)
+                open_cases = list_open_cases(conn, signal_id=spec.id)
+
+                # UNKNOWN is NEVER CLEAR: keep all open cases open, never reset hysteresis, take no action.
+                if output.source_unknown or all(r.status is ReadingStatus.UNKNOWN for r in output.readings):
+                    unknown_sources += 1
+                    reason = output.unknown_reason or "source_unreadable"
+                    for existing in open_cases:
+                        if existing.last_event != "observed" or reason != "source_unreadable":
+                            append_action(
+                                conn,
+                                case_id=existing.case_id,
+                                case_ref=existing.case_ref,
+                                signal_id=spec.id,
+                                subject=existing.subject,
+                                occurrence_id=existing.occurrence_id,
+                                event="observed",
+                                actor="signal-loop",
+                                registry_version=registry.version_sha256,
+                                reason_code="source_unreadable",
+                                metadata={"unknown_reason": reason},
+                                occurred_at=now,
+                            )
+                    conn.commit()
+                    continue
+
+                breached_by_subject = {
+                    r.subject: r for r in output.readings if r.status is ReadingStatus.BREACHED
+                }
+                if breached_by_subject:
+                    breached_signal_ids.add(spec.id)
+
+                parent_inhibited = bool(spec.parent and spec.parent in breached_signal_ids)
+
+                # Clear subjects that are no longer breached (only when source is NOT unknown).
+                for existing in open_cases:
+                    if existing.subject not in breached_by_subject:
+                        hysteresis_state.pop(f"{spec.id}::{existing.subject}", None)
+                        append_action(
+                            conn,
+                            case_id=existing.case_id,
+                            case_ref=existing.case_ref,
+                            signal_id=spec.id,
+                            subject=existing.subject,
+                            occurrence_id=existing.occurrence_id,
+                            event="verified",
+                            actor="signal-loop",
+                            registry_version=registry.version_sha256,
+                            reason_code="signal_cleared",
+                            metadata={"verified_ok": True},
+                            occurred_at=now,
+                        )
+                        append_action(
+                            conn,
+                            case_id=existing.case_id,
+                            case_ref=existing.case_ref,
+                            signal_id=spec.id,
+                            subject=existing.subject,
+                            occurrence_id=existing.occurrence_id,
+                            event="resolved",
+                            actor="signal-loop",
+                            registry_version=registry.version_sha256,
+                            reason_code="verified_clear",
+                            occurred_at=now,
+                        )
+                        conn.commit()
+                        resolved += 1
+
+                # Reset hysteresis streaks for subjects that cleared before ever opening a case.
+                prefix = f"{spec.id}::"
+                for key in list(hysteresis_state.keys()):
+                    if key.startswith(prefix):
+                        subj = key[len(prefix) :]
+                        if subj not in breached_by_subject:
+                            hysteresis_state.pop(key, None)
+
+                # Process each breached subject.
+                for subject, reading in sorted(breached_by_subject.items()):
+                    h_key = f"{spec.id}::{subject}"
+                    streak = int(hysteresis_state.get(h_key, 0)) + 1
+                    hysteresis_state[h_key] = streak
+
+                    case = active_case_for_subject(conn, signal_id=spec.id, subject=subject)
+                    if case is None:
+                        if streak < spec.hysteresis.min_consecutive_ticks:
+                            continue
+                        occ_id = new_occurrence_id()
+                        case_id = new_case_id(spec.id, occ_id)
+                        case_ref = new_case_ref()
+                        append_action(
+                            conn,
+                            case_id=case_id,
+                            case_ref=case_ref,
+                            signal_id=spec.id,
+                            subject=subject,
+                            occurrence_id=occ_id,
+                            event="observed",
+                            actor="signal-loop",
+                            registry_version=registry.version_sha256,
+                            reason_code="inhibited_by_parent" if parent_inhibited else reading.reason_code,
+                            evidence_ref=reading.evidence_ref,
+                            metadata={"owner": spec.owner, "streak": streak},
+                            occurred_at=now,
+                        )
+                        conn.commit()
+                        opened += 1
+                        case = active_case_for_subject(conn, signal_id=spec.id, subject=subject)
+                        if case is None:
+                            continue
+                    elif case.status == "accepted":
+                        # #2897 Rule 4: known bug returns by itself above return_threshold or past review_by.
+                        should_reopen = False
+                        reopen_reason = "known_bug_review_due"
+                        if case.accepted_review_by is not None and now.date() >= case.accepted_review_by:
+                            should_reopen = True
+                            reopen_reason = "known_bug_review_due"
+                        elif (
+                            case.accepted_return_threshold is not None
+                            and reading.metric_value is not None
+                            and reading.metric_value > case.accepted_return_threshold
+                        ):
+                            should_reopen = True
+                            reopen_reason = "known_bug_return_limit_exceeded"
+                        if should_reopen:
+                            append_action(
+                                conn,
+                                case_id=case.case_id,
+                                case_ref=case.case_ref,
+                                signal_id=spec.id,
+                                subject=subject,
+                                occurrence_id=case.occurrence_id,
+                                event="reopened",
+                                actor="signal-loop",
+                                registry_version=registry.version_sha256,
+                                reason_code=reopen_reason,
+                                evidence_ref=reading.evidence_ref,
+                                metadata={
+                                    "metric_value": reading.metric_value,
+                                    "return_threshold": case.accepted_return_threshold,
+                                },
+                                occurred_at=now,
+                            )
+                            conn.commit()
+                            reopened += 1
+                            case = active_case_for_subject(conn, signal_id=spec.id, subject=subject)
+                            if case is None:
+                                continue
+
+                    # Parent inhibition suppresses redundant notifications/actions only; case stays tracked.
+                    if parent_inhibited:
+                        continue
+
+                    # Post-action verification check on subsequent ticks.
+                    if (
+                        case.last_acted_at is not None
+                        and (now - case.last_acted_at).total_seconds() >= spec.verify.clears_within_s
+                        and case.last_event in {"acted", "notified"}
+                    ):
+                        append_action(
+                            conn,
+                            case_id=case.case_id,
+                            case_ref=case.case_ref,
+                            signal_id=spec.id,
+                            subject=subject,
+                            occurrence_id=case.occurrence_id,
+                            event="verified",
+                            actor="signal-loop",
+                            registry_version=registry.version_sha256,
+                            reason_code="verify_window_expired_still_breached",
+                            metadata={"verified_ok": False},
+                            occurred_at=now,
+                        )
+                        conn.commit()
+                        case = active_case_for_subject(conn, signal_id=spec.id, subject=subject)
+                        if case is None:
+                            continue
+                        if case.failed_verifications >= 2 and not is_circuit_tripped(conn, spec.id):
+                            trip_circuit(
+                                conn,
+                                case=case,
+                                actor="signal-loop",
+                                registry_version=registry.version_sha256,
+                                reason_code="circuit_tripped_failed_verifications",
+                                occurred_at=now,
+                            )
+                            conn.commit()
+                            circuits_tripped += 1
+
+                    # Handler execution (observe | propose | act) with operation-key fencing & circuit breaker.
+                    circuit_open = is_circuit_tripped(conn, spec.id)
+                    eff_mode = _effective_mode(spec, global_observe=global_observe, circuit_open=circuit_open)
+
+                    if (
+                        eff_mode in {"propose", "act"}
+                        and case.status == "open"
+                        and spec.egress_owner == "signal-loop"
+                        and actions_executed < registry.max_actions_per_tick
+                        and case.action_attempts < spec.limits.attempts
+                        and count_actions_in_last_hour(conn, signal_id=spec.id, now=now)
+                        < spec.limits.max_actions_per_hour
+                        and (
+                            case.last_acted_at is None
+                            or (now - case.last_acted_at).total_seconds() >= spec.limits.cooldown_s
+                        )
+                    ):
+                        op_key = f"{spec.id}:{case.occurrence_id}:{eff_mode}:a{case.action_attempts + 1}"
+                        intent_id = claim_operation_intent(
+                            conn,
+                            case_id=case.case_id,
+                            case_ref=case.case_ref,
+                            signal_id=spec.id,
+                            subject=subject,
+                            occurrence_id=case.occurrence_id,
+                            actor="signal-loop",
+                            registry_version=registry.version_sha256,
+                            reason_code=f"intent_{eff_mode}",
+                            operation_key=op_key,
+                            evidence_ref=reading.evidence_ref,
+                            metadata={"mode": eff_mode, "attempt": case.action_attempts + 1},
+                            occurred_at=now,
+                        )
+                        # Commit intent BEFORE running handler (write-before-act).
+                        conn.commit()
+                        if intent_id is not None:
+                            handler_fn = (
+                                handler_overrides[spec.id]
+                                if handler_overrides and spec.id in handler_overrides
+                                else resolve_callable(spec.handler)
+                            )
+                            rem_handler = max(1.0, registry.tick_deadline_s - (monotonic_fn() - t0))
+                            try:
+                                handler_call: Callable[[], HandlerOutcome] = partial(
+                                    handler_fn,
+                                    spec=spec,
+                                    case=case,
+                                    reading=reading,
+                                    operation_key=op_key,
+                                    fleet_notifier=fleet,
+                                )
+                                outcome: HandlerOutcome = _run_with_timeout(
+                                    handler_call,
+                                    min(registry.detector_deadline_s, rem_handler),
+                                )
+                            except FuturesTimeoutError:
+                                append_action(
+                                    conn,
+                                    case_id=case.case_id,
+                                    case_ref=case.case_ref,
+                                    signal_id=spec.id,
+                                    subject=subject,
+                                    occurrence_id=case.occurrence_id,
+                                    event="ambiguous",
+                                    actor="signal-loop",
+                                    registry_version=registry.version_sha256,
+                                    reason_code="handler_timeout",
+                                    occurred_at=now,
+                                )
+                                trip_circuit(
+                                    conn,
+                                    case=case,
+                                    actor="signal-loop",
+                                    registry_version=registry.version_sha256,
+                                    reason_code="circuit_tripped_handler_timeout",
+                                    occurred_at=now,
+                                )
+                                conn.commit()
+                                circuits_tripped += 1
+                            except Exception as exc:
+                                append_action(
+                                    conn,
+                                    case_id=case.case_id,
+                                    case_ref=case.case_ref,
+                                    signal_id=spec.id,
+                                    subject=subject,
+                                    occurrence_id=case.occurrence_id,
+                                    event="refused",
+                                    actor="signal-loop",
+                                    registry_version=registry.version_sha256,
+                                    reason_code="handler_exception",
+                                    metadata={"error_type": type(exc).__name__},
+                                    occurred_at=now,
+                                )
+                                trip_circuit(
+                                    conn,
+                                    case=case,
+                                    actor="signal-loop",
+                                    registry_version=registry.version_sha256,
+                                    reason_code="circuit_tripped_handler_exception",
+                                    occurred_at=now,
+                                )
+                                conn.commit()
+                                circuits_tripped += 1
+                            else:
+                                event_name = outcome.status if outcome.status in {"acted", "refused", "ambiguous"} else "acted"
+                                append_action(
+                                    conn,
+                                    case_id=case.case_id,
+                                    case_ref=case.case_ref,
+                                    signal_id=spec.id,
+                                    subject=subject,
+                                    occurrence_id=case.occurrence_id,
+                                    event=event_name,
+                                    actor="signal-loop",
+                                    registry_version=registry.version_sha256,
+                                    reason_code=outcome.reason_code,
+                                    evidence_ref=outcome.evidence_ref,
+                                    metadata=outcome.metadata,
+                                    occurred_at=now,
+                                )
+                                if outcome.destination_receipt:
+                                    append_action(
+                                        conn,
+                                        case_id=case.case_id,
+                                        case_ref=case.case_ref,
+                                        signal_id=spec.id,
+                                        subject=subject,
+                                        occurrence_id=case.occurrence_id,
+                                        event="notified",
+                                        actor="signal-loop",
+                                        registry_version=registry.version_sha256,
+                                        reason_code="handler_notified",
+                                        evidence_ref=outcome.destination_receipt,
+                                        metadata=outcome.metadata,
+                                        occurred_at=now,
+                                    )
+                                conn.commit()
+                                actions_executed += 1
+
+                    # Re-read case and evaluate escalation schedule (even in observe mode if not global_observe).
+                    case = active_case_for_subject(conn, signal_id=spec.id, subject=subject)
+                    if case is not None and not global_observe and spec.egress_owner == "signal-loop":
+                        esc = evaluate_escalation(spec=spec, case=case, now=now)
+                        if esc.should_notify and _send_escalation(
+                            conn=conn,
+                            spec=spec,
+                            case=case,
+                            decision_stage=esc.stage,
+                            decision_target=esc.target,
+                            decision_reason=esc.reason_code,
+                            missed_target=esc.missed_target,
+                            registry_version=registry.version_sha256,
+                            now=now,
+                            fleet_notifier=fleet,
+                            owner_notifier=owner_channel,
+                        ):
+                            escalations_sent += 1
+
+            _atomic_write_json(hysteresis_path, hysteresis_state)
+
+            if deadline_hit:
+                return TickSummary(
+                    status="deadline_exceeded",
+                    started_at=started.isoformat(),
+                    finished_at=now_fn().astimezone(UTC).isoformat(),
+                    evaluated_signals=evaluated,
+                    cases_opened=opened,
+                    cases_resolved=resolved,
+                    cases_reopened=reopened,
+                    actions_executed=actions_executed,
+                    escalations_sent=escalations_sent,
+                    circuits_tripped=circuits_tripped,
+                    unknown_sources=unknown_sources,
+                    heartbeat_ok=False,
+                    heartbeat_detail="skipped_deadline_exceeded",
+                    notes=tuple(notes),
+                )
+
+            hb_ok, hb_detail = heartbeat()
+            return TickSummary(
+                status="ok",
+                started_at=started.isoformat(),
+                finished_at=now_fn().astimezone(UTC).isoformat(),
+                evaluated_signals=evaluated,
+                cases_opened=opened,
+                cases_resolved=resolved,
+                cases_reopened=reopened,
+                actions_executed=actions_executed,
+                escalations_sent=escalations_sent,
+                circuits_tripped=circuits_tripped,
+                unknown_sources=unknown_sources,
+                heartbeat_ok=hb_ok,
+                heartbeat_detail=hb_detail,
+                notes=tuple(notes),
+            )
+        except LedgerUnavailableError:
+            sent = _send_ledger_unavailable_emergency(
+                state_dir=sdir,
+                cooldown_s=registry.direct_alert_cooldown_s,
+                now=now_fn().astimezone(UTC),
+                owner_notifier=owner_channel,
+            )
+            return TickSummary(
+                status="ledger_unavailable",
+                started_at=started.isoformat(),
+                finished_at=now_fn().astimezone(UTC).isoformat(),
+                emergency_alert_sent=sent,
+                notes=("ledger_write_failed_no_actions_taken",),
+            )
+        finally:
+            if advisory_acquired:
+                with contextlib.suppress(Exception):
+                    conn.execute("SELECT pg_advisory_unlock(%s)", (TICK_ADVISORY_LOCK_ID,))
+                    conn.commit()
+            with contextlib.suppress(Exception):
+                conn.close()
+    finally:
+        file_lock.release()

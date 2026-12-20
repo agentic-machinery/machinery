@@ -1,0 +1,171 @@
+"""Registry validation and multi-producer surface coverage tests (AC-01, Council Astra C2, Neon C1/C2)."""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from lu_machinery.common.repo_root import machinery_root
+from lu_machinery.signals.coverage import (
+    DEFAULT_WATCHER_OUTCOMES,
+    audit_coverage,
+    extract_ui_predicates_from_text,
+)
+from lu_machinery.signals.registry import load_registry, merge_overlay_data, validate_registry_data
+from lu_machinery.signals.types import RegistryValidationError, SurfaceRef
+
+REPO_ROOT = machinery_root().parent
+
+
+def _base_registry_dict() -> dict[str, Any]:
+    raw = yaml.safe_load((REPO_ROOT / "lu_machinery" / "config" / "signals.yaml").read_text(encoding="utf-8"))
+    assert isinstance(raw, dict)
+    return raw
+
+
+def test_packaged_signals_yaml_validates_and_covers_all_surfaces() -> None:
+    """Defect class: missing required fields, broken imports, missing runbook anchors, or unmapped signal surfaces."""
+    runbook_exists = (REPO_ROOT / "docs" / "runbooks" / "signals.md").is_file()
+    reg = load_registry(check_imports=True, check_runbooks=runbook_exists)
+    assert reg.schema_version == "signal-registry.v1"
+    assert reg.thresholds == {}
+
+    report = audit_coverage(reg, repo_root=REPO_ROOT)
+    assert report.ok, report.summary_dict()
+    assert len(report.unmapped) == 0
+    assert len(report.unreadable_inputs) == 0
+    assert len(report.duplicate_mappings) == 0
+    # Council Astra C2: covered_coded, uncovered_manual, and exempt are tracked separately.
+    assert len(report.covered_coded) > 0
+    assert len(report.uncovered_manual) > 0
+    assert len(report.exempt) > 0
+    summary = report.summary_dict()
+    assert summary["counts"]["uncovered_total"] == len(report.uncovered_manual)
+
+
+@pytest.mark.parametrize("missing_key", ["owner", "handler", "runbook", "verify", "escalate_after_s"])
+def test_registry_rejects_signal_missing_mandatory_field(missing_key: str) -> None:
+    """Defect class: a signal entry omits owner, handler, runbook, verification, or escalation time (AC-01)."""
+    data = _base_registry_dict()
+    del data["signals"][0][missing_key]
+    with pytest.raises(RegistryValidationError, match=missing_key):
+        validate_registry_data(data, check_imports=False, check_runbooks=False)
+
+
+def test_registry_rejects_numeric_thresholds_in_public_file() -> None:
+    """Defect class: private numeric thresholds leak into public lu_machinery/config/signals.yaml (AC-05)."""
+    data = _base_registry_dict()
+    data["thresholds"] = {"telemetry.unknown_share_max": 0.05}
+    with pytest.raises(RegistryValidationError, match="private overlay"):
+        validate_registry_data(data, check_imports=False, check_runbooks=False, allow_thresholds=False)
+    # Allowed when merged from a private overlay.
+    merged = merge_overlay_data(_base_registry_dict(), {"thresholds": {"telemetry.unknown_share_max": 0.05}})
+    reg = validate_registry_data(merged, check_imports=False, check_runbooks=False, allow_thresholds=True)
+    assert reg.thresholds["telemetry.unknown_share_max"] == 0.05
+
+
+def test_registry_forbids_act_mode_on_review_publication_and_dispatch() -> None:
+    """Defect class: slice-1 loop enables automated review publication or dispatch (AC-02, Council C1)."""
+    data = _base_registry_dict()
+    for entry in data["signals"]:
+        if entry["id"] == "review-verdict-unrecorded":
+            entry["detector"] = "lu_machinery.signals.detectors.retro:detect_overdue_decisions"
+            entry["handler"] = "lu_machinery.signals.handlers.propose:propose_lane_action"
+            entry["mode"] = "act"
+            entry.pop("manual_reason", None)
+    with pytest.raises(RegistryValidationError, match="forbidden"):
+        validate_registry_data(data, check_imports=False, check_runbooks=False)
+
+    data2 = _base_registry_dict()
+    target = copy.deepcopy(data2["signals"][0])
+    target["id"] = "auto-dispatch-attempt"
+    target["handler"] = "lu_machinery.dispatcher.cli:main"
+    target["mode"] = "act"
+    target["surfaces"] = []
+    data2["signals"].append(target)
+    with pytest.raises(RegistryValidationError, match="forbidden"):
+        validate_registry_data(data2, check_imports=False, check_runbooks=False)
+
+
+def test_registry_rejects_unregistered_owner_and_missing_runbook_heading(tmp_path: Path) -> None:
+    """Defect class: signal assigned to unknown owner lane or pointing to nonexistent runbook heading."""
+    data = _base_registry_dict()
+    data["signals"][0]["owner"] = "nonexistent-lane-xyz"
+    with pytest.raises(RegistryValidationError, match="not a registered lane"):
+        validate_registry_data(data, check_imports=False, check_runbooks=False)
+
+    rb = tmp_path / "docs" / "runbooks" / "signals.md"
+    rb.parent.mkdir(parents=True)
+    rb.write_text("# Signals\n\n## Existing Heading\n", encoding="utf-8")
+    data2 = _base_registry_dict()
+    with pytest.raises(RegistryValidationError, match="heading #monitor-api-unhealthy not found"):
+        validate_registry_data(data2, repo_root=tmp_path, check_imports=False, check_runbooks=True)
+
+
+def test_coverage_catches_unmapped_ui_warning_and_new_watcher_outcome(tmp_path: Path) -> None:
+    """Defect class: new dashboard UI warning predicate or watcher branch escapes signal registry (Council Astra C2)."""
+    reg = load_registry(check_imports=False, check_runbooks=False)
+
+    # 1. Unmapped UI warning predicate in dashboard JS.
+    js_file = tmp_path / "machinery.js"
+    original_js = (REPO_ROOT / "lu_machinery" / "api" / "dashboards" / "machinery.js").read_text(encoding="utf-8")
+    js_file.write_text(
+        original_js + '\nfunction newUndocumentedAlertBanner(x) { return text("STALE", "bad"); }\n',
+        encoding="utf-8",
+    )
+    extracted = extract_ui_predicates_from_text(js_file.read_text(encoding="utf-8"), source_name="machinery.js")
+    assert SurfaceRef(kind="ui_predicate", ref="machinery.js:newUndocumentedAlertBanner") in extracted
+
+    report_ui = audit_coverage(reg, repo_root=REPO_ROOT, ui_js_files=[js_file])
+    assert not report_ui.ok
+    assert SurfaceRef(kind="ui_predicate", ref="machinery.js:newUndocumentedAlertBanner") in report_ui.unmapped
+
+    # 2. New watcher outcome branch not mapped in signals.yaml.
+    expanded_watchers = dict(DEFAULT_WATCHER_OUTCOMES)
+    expanded_watchers["lu_machinery.fleet.account_watch"] = (
+        *expanded_watchers["lu_machinery.fleet.account_watch"],
+        "unexpected_new_outcome_branch",
+    )
+    report_watcher = audit_coverage(reg, repo_root=REPO_ROOT, watcher_outcomes=expanded_watchers)
+    assert not report_watcher.ok
+    assert (
+        SurfaceRef(kind="watcher", ref="lu_machinery.fleet.account_watch:unexpected_new_outcome_branch")
+        in report_watcher.unmapped
+    )
+
+
+def test_coverage_fails_closed_on_unreadable_or_unparseable_private_rule_file(tmp_path: Path) -> None:
+    """Defect class: unparseable private alert rule file silently passes coverage audit (Council Astra C2)."""
+    reg = load_registry(check_imports=False, check_runbooks=False)
+    bad_rule = tmp_path / "broken-rules.yml"
+    bad_rule.write_text("groups: [\n  unclosed: {yaml\n", encoding="utf-8")
+    missing_rule = tmp_path / "does-not-exist.yml"
+
+    report = audit_coverage(reg, repo_root=REPO_ROOT, private_rule_files=[bad_rule, missing_rule])
+    assert not report.ok
+    assert len(report.unreadable_inputs) == 2
+    assert any("broken-rules.yml" in msg for msg in report.unreadable_inputs)
+    assert any("does-not-exist.yml" in msg for msg in report.unreadable_inputs)
+
+
+def test_coverage_catches_unmapped_route_and_alert(tmp_path: Path) -> None:
+    """Defect class: new API route or private alert rule lacks a signal entry or exemption (AC-01)."""
+    reg = load_registry(check_imports=False, check_runbooks=False)
+    extra_rules = tmp_path / "extra-alert.yml"
+    extra_rules.write_text(
+        "groups:\n  - name: extra\n    rules:\n      - alert: BrandNewUnmappedAlert\n        expr: up == 0\n",
+        encoding="utf-8",
+    )
+    report = audit_coverage(
+        reg,
+        repo_root=REPO_ROOT,
+        extra_route_patterns=["/api/brand-new-unmapped"],
+        private_rule_files=[extra_rules],
+    )
+    assert not report.ok
+    assert SurfaceRef(kind="route", ref="/api/brand-new-unmapped") in report.unmapped
+    assert SurfaceRef(kind="alert", ref="BrandNewUnmappedAlert") in report.unmapped

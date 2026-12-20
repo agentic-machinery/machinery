@@ -1,0 +1,479 @@
+"""Replay tests, healthy controls, OPSEC egress, escalation schedules, and external heartbeat tests (AC-04, AC-05, AC-07)."""
+
+from __future__ import annotations
+
+import threading
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from lu_machinery.signals.detectors.alerts import detect_monitor_health, detect_operator_cli_signed_out
+from lu_machinery.signals.detectors.retro import detect_overdue_decisions
+from lu_machinery.signals.detectors.telemetry import (
+    UNKNOWN_SHARE_THRESHOLD_KEY,
+    UNRECORDED_CAUSE_THRESHOLD_KEY,
+    detect_telemetry_completeness,
+)
+from lu_machinery.signals.notify import (
+    HEARTBEAT_USER_AGENT,
+    FleetCommsNotifier,
+    evaluate_escalation,
+    ping_external_heartbeat,
+    render_opaque_external_alert,
+)
+from lu_machinery.signals.registry import load_registry
+from lu_machinery.signals.types import CaseState, ReadingStatus
+
+
+def _write_retro_ledger(base: Path, retro_date: str, decisions_yaml: str) -> None:
+    folder = base / retro_date
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "decisions.yaml").write_text(decisions_yaml, encoding="utf-8")
+
+
+def test_retro_detector_replays_due_id_missed_retro_invalid_ledger_and_healthy_control(tmp_path: Path) -> None:
+    """Defect class: overdue retro decisions, missed retro, or invalid ledger misclassified as clear (AC-04)."""
+    reg = load_registry(check_imports=False, check_runbooks=False)
+    spec = reg.by_id("retro-decisions-overdue")
+    assert spec is not None
+
+    # 1. Replay recorded overdue decision (review_by <= as_of).
+    overdue_dir = tmp_path / "overdue"
+    _write_retro_ledger(
+        overdue_dir,
+        "2026-12-13",
+        """schema: retro-decisions.v2
+retro_date: 2026-12-13
+decisions:
+  - id: R20261213-1
+    change: Ship signal handling slice 1
+    repo: agentic-machinery/machinery
+    milestone: null
+    issues: ["agentic-machinery/machinery#3112"]
+    owner: cto
+    status: in_progress
+    status_reason: Tracked for delivery
+    evidence: ["https://github.com/agentic-machinery/machinery/issues/3112"]
+    updated: 2026-12-13
+    review_by: 2026-12-19
+    successor_ids: []
+""",
+    )
+    out = detect_overdue_decisions(spec, now=datetime(2026, 12, 20, 12, 0, tzinfo=UTC), retros_dir=overdue_dir)
+    assert not out.source_unknown
+    subjects = {r.subject: r for r in out.readings}
+    assert "R20261213-1" in subjects
+    assert subjects["R20261213-1"].status is ReadingStatus.BREACHED
+    assert subjects["R20261213-1"].reason_code == "retro_decision_overdue"
+
+    # 2. Missed weekly retro (>7 days since newest retro) produces distinct subject 'retro-missed'.
+    out_missed = detect_overdue_decisions(
+        spec, now=datetime(2026, 12, 22, 12, 0, tzinfo=UTC), retros_dir=overdue_dir
+    )
+    missed_subjects = {r.subject: r for r in out_missed.readings}
+    assert "retro-missed" in missed_subjects
+    assert missed_subjects["retro-missed"].reason_code == "retro_missed"
+
+    # 3. Invalid ledger (exit 2) returns UNKNOWN, never CLEAR.
+    broken_dir = tmp_path / "broken"
+    _write_retro_ledger(broken_dir, "2026-12-13", "schema: [unclosed\n")
+    out_invalid = detect_overdue_decisions(
+        spec, now=datetime(2026, 12, 20, 12, 0, tzinfo=UTC), retros_dir=broken_dir
+    )
+    assert out_invalid.source_unknown
+    assert out_invalid.readings[0].status is ReadingStatus.UNKNOWN
+
+    # 4. Healthy control (future review_by, recent retro) returns CLEAR.
+    healthy_dir = tmp_path / "healthy"
+    _write_retro_ledger(
+        healthy_dir,
+        "2026-12-18",
+        """schema: retro-decisions.v2
+retro_date: 2026-12-18
+decisions:
+  - id: R20261218-1
+    change: Keep retro decisions fresh
+    repo: agentic-machinery/machinery
+    milestone: null
+    issues: ["agentic-machinery/machinery#3112"]
+    owner: cto
+    status: in_progress
+    status_reason: Active work
+    evidence: ["https://github.com/agentic-machinery/machinery/issues/3112"]
+    updated: 2026-12-18
+    review_by: 2026-12-27
+    successor_ids: []
+""",
+    )
+    out_clear = detect_overdue_decisions(
+        spec, now=datetime(2026, 12, 20, 12, 0, tzinfo=UTC), retros_dir=healthy_dir
+    )
+    assert not out_clear.source_unknown
+    assert len(out_clear.readings) == 1
+    assert out_clear.readings[0].status is ReadingStatus.CLEAR
+
+
+def test_telemetry_completeness_replay_freshness_missing_thresholds_and_healthy_control() -> None:
+    """Defect class: telemetry gaps (#3111) go undetected, or stale/unconfigured reads clear silently (AC-04)."""
+    reg = load_registry(check_imports=False, check_runbooks=False)
+    spec = reg.by_id("telemetry-completeness")
+    assert spec is not None
+    now = datetime(2026, 12, 20, 21, 30, tzinfo=UTC)
+    fresh_ts = (now - timedelta(seconds=30)).isoformat()
+    stale_ts = (now - timedelta(hours=2)).isoformat()
+    thresholds = {UNKNOWN_SHARE_THRESHOLD_KEY: 0.05, UNRECORDED_CAUSE_THRESHOLD_KEY: 0}
+
+    # 1. Missing private overlay thresholds -> fails closed as UNKNOWN, never CLEAR.
+    out_no_cfg = detect_telemetry_completeness(spec, now=now, thresholds={})
+    assert out_no_cfg.source_unknown
+    assert out_no_cfg.unknown_reason == "threshold_unconfigured"
+
+    # 2. Replay recorded #3111 bad state: 20.4% unknown lead time, 2 gaps, 8 unrecorded settlement causes.
+    bad_payloads: dict[str, dict[str, Any]] = {
+        "/api/telemetry/v1/process-report": {
+            "generated_at": fresh_ts,
+            "freshness": {"report_stale": False},
+            "result": {
+                "gaps": {
+                    "merge_queue_ejections": "no_recorded_denominator",
+                    "rework_after_merge": "no_recorded_source",
+                },
+                "metrics": [
+                    {
+                        "id": "lead_time_p50_s",
+                        "this_week": {"denominator": 462, "known": 368, "unknown": 94, "unknown_share": 0.2035},
+                    },
+                    {
+                        "id": "review_rounds_per_merged_pr",
+                        "this_week": {"denominator": 462, "known": 462, "unknown": 0, "unknown_share": 0.0},
+                    },
+                ],
+            },
+        },
+        "/api/telemetry/v1/errors?window=7d": {
+            "generated_at": fresh_ts,
+            "freshness": {},
+            "result": {
+                "unknown_by_reason": {"settlement_cause_not_recorded": 8},
+            },
+        },
+    }
+
+    def bad_fetch(url: str, _timeout: float) -> dict[str, Any]:
+        for suffix, body in bad_payloads.items():
+            if url.endswith(suffix):
+                return body
+        raise AssertionError(f"unexpected URL {url}")
+
+    out_bad = detect_telemetry_completeness(spec, now=now, thresholds=thresholds, fetcher=bad_fetch)
+    assert not out_bad.source_unknown
+    by_subj = {r.subject: r for r in out_bad.readings}
+    assert set(by_subj) == {
+        "unknown-share:lead_time_p50_s",
+        "missing-source:merge_queue_ejections",
+        "missing-source:rework_after_merge",
+        "settlement-cause-unrecorded",
+    }
+    assert by_subj["unknown-share:lead_time_p50_s"].metric_value == pytest.approx(0.2035)
+    assert by_subj["settlement-cause-unrecorded"].metric_value == 8.0
+
+    # 3. Stale cached read -> UNKNOWN (never CLEAR, never BREACHED).
+    stale_payloads = {
+        "/api/telemetry/v1/process-report": {
+            "generated_at": stale_ts,
+            "freshness": {"report_stale": False},
+            "result": {"gaps": {}, "metrics": []},
+        },
+        "/api/telemetry/v1/errors?window=7d": {
+            "generated_at": fresh_ts,
+            "freshness": {},
+            "result": {"unknown_by_reason": {}},
+        },
+    }
+
+    def stale_fetch(url: str, _timeout: float) -> dict[str, Any]:
+        for suffix, body in stale_payloads.items():
+            if url.endswith(suffix):
+                return body
+        raise AssertionError(url)
+
+    out_stale = detect_telemetry_completeness(spec, now=now, thresholds=thresholds, fetcher=stale_fetch)
+    assert out_stale.source_unknown
+    assert out_stale.unknown_reason == "telemetry_source_stale"
+
+    # 4. Healthy control -> CLEAR.
+    clean_payloads = {
+        "/api/telemetry/v1/process-report": {
+            "generated_at": fresh_ts,
+            "freshness": {"report_stale": False},
+            "result": {
+                "gaps": {},
+                "metrics": [
+                    {
+                        "id": "lead_time_p50_s",
+                        "this_week": {"denominator": 400, "known": 396, "unknown": 4, "unknown_share": 0.01},
+                    },
+                ],
+            },
+        },
+        "/api/telemetry/v1/errors?window=7d": {
+            "generated_at": fresh_ts,
+            "freshness": {},
+            "result": {"unknown_by_reason": {}},
+        },
+    }
+
+    def clean_fetch(url: str, _timeout: float) -> dict[str, Any]:
+        for suffix, body in clean_payloads.items():
+            if url.endswith(suffix):
+                return body
+        raise AssertionError(url)
+
+    out_clean = detect_telemetry_completeness(spec, now=now, thresholds=thresholds, fetcher=clean_fetch)
+    assert not out_clean.source_unknown
+    assert len(out_clean.readings) == 1
+    assert out_clean.readings[0].status is ReadingStatus.CLEAR
+
+
+def test_operator_cli_signed_out_and_monitor_health_detectors() -> None:
+    """Defect class: CLI sign-out or Monitor outage goes undetected or stale alerts falsely clear (AC-07)."""
+    reg = load_registry(check_imports=False, check_runbooks=False)
+    cli_spec = reg.by_id("operator-cli-signed-out")
+    health_spec = reg.by_id("monitor-api-unhealthy")
+    assert cli_spec is not None and health_spec is not None
+    now = datetime(2026, 12, 20, 21, 30, tzinfo=UTC)
+
+    out_breached = detect_operator_cli_signed_out(
+        cli_spec,
+        now=now,
+        fetcher=lambda _u, _t: {
+            "status": "ok",
+            "observed_at": (now - timedelta(seconds=10)).isoformat(),
+            "alerts": [{"alertname": "CliHealthSignedOut", "subject": "claude"}],
+        },
+    )
+    assert not out_breached.source_unknown
+    assert out_breached.readings[0].status is ReadingStatus.BREACHED
+    assert out_breached.readings[0].subject == "cli:claude"
+
+    out_stale = detect_operator_cli_signed_out(
+        cli_spec,
+        now=now,
+        fetcher=lambda _u, _t: {
+            "status": "ok",
+            "observed_at": (now - timedelta(minutes=10)).isoformat(),
+            "alerts": [],
+        },
+    )
+    assert out_stale.source_unknown
+    assert out_stale.unknown_reason == "alerts_source_stale"
+
+    out_down = detect_monitor_health(
+        health_spec,
+        now=now,
+        fetcher=lambda _u, _t: (_ for _ in ()).throw(OSError("connection refused")),
+    )
+    assert out_down.readings[0].status is ReadingStatus.BREACHED
+
+    out_up = detect_monitor_health(health_spec, now=now, fetcher=lambda _u, _t: {"status": "ok"})
+    assert out_up.readings[0].status is ReadingStatus.CLEAR
+
+
+def test_external_alert_enforces_strict_opaque_template_and_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: external notification leaks signal name, host, IP, secret, or passes on scanner failure (AC-05)."""
+    now = datetime(2026, 12, 20, 21, 45, tzinfo=UTC)
+    ref = "SIG-ABCDEF012345"
+
+    # Normal render contains ONLY level, opaque category, case_ref, and UTC time.
+    clean = render_opaque_external_alert(
+        level="act-now",
+        opaque_category="auth",
+        case_ref=ref,
+        occurred_at=now,
+    )
+    assert not clean.failed_closed
+    assert clean.subject == "ACT NOW | auth | SIG-ABCDEF012345"
+    assert clean.body == "ACT NOW | category=auth | case=SIG-ABCDEF012345 | 2026-12-20T21:45:00Z | open Monitor"
+    assert "CliHealthSignedOut" not in clean.body
+    assert "backup" not in clean.body
+
+    # Any non-opaque enrichment is stripped (fails closed).
+    stripped = render_opaque_external_alert(
+        level="act-now",
+        opaque_category="backup",
+        case_ref=ref,
+        occurred_at=now,
+        candidate_body="Secondary database backup overdue on 192.0.2.5",
+    )
+    assert stripped.failed_closed
+    assert stripped.fail_reason == "non_opaque_payload_stripped"
+    assert "backup overdue" not in stripped.body
+    assert "192.0.2.5" not in stripped.body
+
+    # Canary or scanner exception fails closed to opaque ops fallback.
+    canary_hit = render_opaque_external_alert(
+        level="act-now",
+        opaque_category="auth",
+        case_ref=ref,
+        occurred_at=now,
+        canaries=("auth",),
+    )
+    assert canary_hit.failed_closed
+    assert canary_hit.fail_reason == "opsec_or_secret_finding"
+    assert "category=ops" in canary_hit.body
+
+    monkeypatch.setattr(
+        "lu_machinery.signals.notify.scan_text",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("scanner crash")),
+    )
+    err_fallback = render_opaque_external_alert(
+        level="act-now",
+        opaque_category="security",
+        case_ref=ref,
+        occurred_at=now,
+    )
+    assert err_fallback.failed_closed
+    assert err_fallback.fail_reason == "scanner_error"
+    assert "category=ops" in err_fallback.body
+
+
+def test_escalation_schedule_immediate_operator_vs_standard_act_now_and_ack() -> None:
+    """Defect class: operator-only signal waits behind CTO hop, or provider acceptance stops escalation (AC-07)."""
+    reg = load_registry(check_imports=False, check_runbooks=False)
+    op_spec = reg.by_id("operator-cli-signed-out")
+    mon_spec = reg.by_id("monitor-api-unhealthy")
+    assert op_spec is not None and mon_spec is not None
+    t0 = datetime(2026, 12, 20, 20, 0, tzinfo=UTC)
+
+    # Operator-only signal pages owner_channel immediately at t=0 (no 10m CTO delay).
+    op_case = CaseState(
+        case_id="operator-cli-signed-out:occ-1",
+        case_ref="SIG-111111111111",
+        signal_id=op_spec.id,
+        subject="cli:claude",
+        occurrence_id="occ-1",
+        status="open",
+        first_observed_at=t0,
+        last_event="observed",
+        last_event_at=t0,
+        escalation_stage=0,
+    )
+    d0 = evaluate_escalation(spec=op_spec, case=op_case, now=t0)
+    assert d0.should_notify and d0.target == "owner_channel" and d0.stage == 1
+
+    # Standard act-now: 0m owner_lane -> 10m cto -> 30m owner_channel -> 60m missed_target.
+    mon_case = CaseState(
+        case_id="monitor-api-unhealthy:occ-1",
+        case_ref="SIG-222222222222",
+        signal_id=mon_spec.id,
+        subject="monitor-api",
+        occurrence_id="occ-1",
+        status="open",
+        first_observed_at=t0,
+        last_event="notified",
+        last_event_at=t0,
+        escalation_stage=1,
+    )
+    # Provider acceptance ('notified') does NOT prevent 10m escalation to CTO.
+    d10 = evaluate_escalation(spec=mon_spec, case=mon_case, now=t0 + timedelta(minutes=10))
+    assert d10.should_notify and d10.target == "cto" and d10.stage == 2
+
+    mon_case_s2 = CaseState(**{**mon_case.__dict__, "escalation_stage": 2})
+    d30 = evaluate_escalation(spec=mon_spec, case=mon_case_s2, now=t0 + timedelta(minutes=30))
+    assert d30.should_notify and d30.target == "owner_channel" and d30.stage == 3
+
+    mon_case_s4 = CaseState(**{**mon_case.__dict__, "escalation_stage": 4})
+    d60 = evaluate_escalation(spec=mon_spec, case=mon_case_s4, now=t0 + timedelta(minutes=60))
+    assert d60.should_notify and d60.missed_target and d60.stage == 5
+
+    # Authenticated acknowledgement pauses escalation until follow-through deadline expires.
+    ack_case = CaseState(
+        **{
+            **mon_case.__dict__,
+            "status": "acknowledged",
+            "acknowledged_by": "claude-infra",
+            "follow_through_deadline_at": t0 + timedelta(hours=2),
+        }
+    )
+    assert not evaluate_escalation(spec=mon_spec, case=ack_case, now=t0 + timedelta(hours=1)).should_notify
+    d_expired = evaluate_escalation(spec=mon_spec, case=ack_case, now=t0 + timedelta(hours=2, minutes=1))
+    assert d_expired.should_notify and d_expired.reason_code == "ack_follow_through_expired"
+
+
+def test_external_heartbeat_sends_empty_head_with_opaque_user_agent_and_redacts_url() -> None:
+    """Defect class: heartbeat leaks logs/body/identifying headers or exposes secret ping URL (AC-07, Neon C5)."""
+    received: list[dict[str, Any]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self) -> None:
+            received.append({
+                "method": "HEAD",
+                "path": self.path,
+                "ua": self.headers.get("User-Agent"),
+                "content_length": self.headers.get("Content-Length"),
+            })
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.handle_request, daemon=True)
+    thread.start()
+    try:
+        secret_token = "opaque-secret-ping-998877"
+        ok, detail = ping_external_heartbeat(url=f"http://127.0.0.1:{port}/{secret_token}", method="HEAD")
+    finally:
+        thread.join(timeout=5.0)
+        server.server_close()
+
+    assert ok
+    assert detail == "heartbeat_ok:200"
+    assert secret_token not in detail
+    assert len(received) == 1
+    assert received[0]["method"] == "HEAD"
+    assert received[0]["ua"] == HEARTBEAT_USER_AGENT
+    assert received[0]["content_length"] is None
+
+    # POST method is explicitly refused.
+    ok_post, detail_post = ping_external_heartbeat(url=f"http://127.0.0.1:{port}/secret", method="POST")
+    assert not ok_post and detail_post == "heartbeat_method_forbidden"
+
+
+def test_fleet_comms_notifier_publishes_durable_message_and_returns_receipt(tmp_path: Path) -> None:
+    """Defect class: FleetCommsNotifier passes invalid AuthorityService arguments or mishandles AuthorityMessage."""
+    from lu_machinery.fleet_comms.authority import AuthorityService
+
+    plane = tmp_path / "plane"
+    with AuthorityService(root=plane) as svc:
+        svc.create_channel("cto", subscribers=("claude-cto",))
+
+    notifier = FleetCommsNotifier(sender="signal-loop", plane_root=plane)
+    receipt = notifier.send(
+        recipient="claude-cto",
+        channel="cto",
+        body="[signal:retro-decisions-overdue] case=SIG-ABCDEF012345 test proposal",
+        idempotency_key="signal-test-idem-1",
+        correlation_id="signal:retro-decisions-overdue:occ-test",
+    )
+    assert receipt.ok, receipt.error
+    assert receipt.receipt_id is not None and receipt.receipt_id.startswith("message_")
+    assert receipt.channel == "fleet-comms:cto"
+    assert receipt.recipient == "claude-cto"
+
+    # Exact repeat with the same idempotency_key returns the same durable message_id without duplicating.
+    repeat = notifier.send(
+        recipient="claude-cto",
+        channel="cto",
+        body="[signal:retro-decisions-overdue] case=SIG-ABCDEF012345 test proposal",
+        idempotency_key="signal-test-idem-1",
+        correlation_id="signal:retro-decisions-overdue:occ-test",
+    )
+    assert repeat.ok
+    assert repeat.receipt_id == receipt.receipt_id
+

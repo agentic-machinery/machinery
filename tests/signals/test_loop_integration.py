@@ -1,0 +1,545 @@
+"""End-to-end integration tests for the bounded signal loop, hysteresis, parent inhibition, circuit breaker, DB-down cooldown, and CLI (#3112)."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import psycopg
+import pytest
+from filelock import FileLock
+from psycopg.rows import dict_row
+
+from lu_machinery.signals import cli
+from lu_machinery.signals.ledger import (
+    accept_known_bug,
+    active_case_for_subject,
+    fetch_action_rows,
+    is_circuit_tripped,
+    reset_circuit,
+)
+from lu_machinery.signals.loop import run_tick
+from lu_machinery.signals.notify import DeliveryReceipt, RenderedExternalAlert
+from lu_machinery.signals.registry import load_registry
+from lu_machinery.signals.types import (
+    DetectorOutput,
+    HandlerOutcome,
+    LedgerUnavailableError,
+    ReadingStatus,
+    SignalReading,
+    SignalRegistry,
+    SignalSpec,
+)
+from tests.signals.test_ledger_postgres import signals_pg  # noqa: F401
+
+
+class _FakeFleetNotifier:
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+
+    def send(
+        self,
+        *,
+        recipient: str,
+        channel: str,
+        body: str,
+        idempotency_key: str,
+        correlation_id: str,
+    ) -> DeliveryReceipt:
+        self.sent.append({
+            "recipient": recipient,
+            "channel": channel,
+            "body": body,
+            "idempotency_key": idempotency_key,
+            "correlation_id": correlation_id,
+        })
+        return DeliveryReceipt(
+            ok=True,
+            channel=f"fleet-comms:{channel}",
+            recipient=recipient,
+            receipt_id=f"msg-{len(self.sent)}",
+        )
+
+
+class _FakeOwnerNotifier:
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+
+    def send(
+        self,
+        *,
+        alert: RenderedExternalAlert,
+        case_ref: str,
+        idempotency_key: str,
+    ) -> DeliveryReceipt:
+        self.sent.append({
+            "subject": alert.subject,
+            "body": alert.body,
+            "case_ref": case_ref,
+            "idempotency_key": idempotency_key,
+            "failed_closed": alert.failed_closed,
+        })
+        return DeliveryReceipt(
+            ok=True,
+            channel="owner-email",
+            recipient="owner",
+            receipt_id=f"email-{len(self.sent)}",
+            failed_closed=alert.failed_closed,
+        )
+
+
+def _slice1_registry(*signal_ids: str) -> SignalRegistry:
+    full = load_registry(check_imports=False, check_runbooks=False)
+    selected = tuple(s for s in full.signals if s.id in set(signal_ids))
+    return replace(full, signals=selected)
+
+
+def _conn_factory(dsn: str):
+    return lambda: psycopg.connect(dsn, row_factory=dict_row)
+
+
+def test_hysteresis_propose_idempotency_unknown_stays_open_and_verified_resolve(
+    signals_pg: dict[str, str],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """Defect class: 1-tick blip causes churn, repeat ticks duplicate proposals, or UNKNOWN falsely clears a case (AC-02, AC-03)."""
+    reg = _slice1_registry("monitor-api-unhealthy", "telemetry-completeness")
+    fleet = _FakeFleetNotifier()
+    owner = _FakeOwnerNotifier()
+    heartbeats: list[bool] = []
+    state_dir = tmp_path / "sigstate"
+    t0 = datetime(2026, 12, 20, 20, 0, tzinfo=UTC)
+
+    def clear_monitor(spec: SignalSpec, **_kw: Any) -> DetectorOutput:
+        return DetectorOutput(
+            spec.id, (SignalReading("monitor-api", ReadingStatus.CLEAR, "monitor_healthy"),)
+        )
+
+    def breached_telemetry(spec: SignalSpec, **_kw: Any) -> DetectorOutput:
+        return DetectorOutput(
+            spec.id,
+            (
+                SignalReading(
+                    "unknown-share:lead_time_p50_s",
+                    ReadingStatus.BREACHED,
+                    "telemetry_unknown_share_high",
+                    evidence_ref="api:process-report:lead_time_p50_s",
+                    metric_name="unknown_share:lead_time_p50_s",
+                    metric_value=0.20,
+                ),
+            ),
+        )
+
+    def unknown_telemetry(spec: SignalSpec, **_kw: Any) -> DetectorOutput:
+        return DetectorOutput(
+            spec.id,
+            (SignalReading("_source", ReadingStatus.UNKNOWN, "monitor_telemetry_unreachable"),),
+            source_unknown=True,
+            unknown_reason="monitor_telemetry_unreachable",
+        )
+
+    def clear_telemetry(spec: SignalSpec, **_kw: Any) -> DetectorOutput:
+        return DetectorOutput(
+            spec.id, (SignalReading("_all", ReadingStatus.CLEAR, "telemetry_complete"),)
+        )
+
+    # Tick 1: first breach stays below hysteresis (min_consecutive_ticks=2) -> 0 cases opened, 0 actions.
+    s1 = run_tick(
+        reg,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir,
+        fleet_notifier=fleet,
+        owner_notifier=owner,
+        heartbeat_fn=lambda: (heartbeats.append(True) or True, "heartbeat_ok:200"),
+        detector_overrides={"monitor-api-unhealthy": clear_monitor, "telemetry-completeness": breached_telemetry},
+        now_fn=lambda: t0,
+    )
+    assert s1.status == "ok"
+    assert s1.cases_opened == 0
+    assert s1.actions_executed == 0
+    assert len(fleet.sent) == 0
+    assert len(heartbeats) == 1
+
+    # Tick 2: second consecutive breach opens case and executes propose handler ONCE.
+    s2 = run_tick(
+        reg,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir,
+        fleet_notifier=fleet,
+        owner_notifier=owner,
+        heartbeat_fn=lambda: (heartbeats.append(True) or True, "heartbeat_ok:200"),
+        detector_overrides={"monitor-api-unhealthy": clear_monitor, "telemetry-completeness": breached_telemetry},
+        now_fn=lambda: t0 + timedelta(minutes=5),
+    )
+    assert s2.status == "ok"
+    assert s2.cases_opened == 1
+    assert s2.actions_executed == 1
+    assert len(fleet.sent) == 1
+
+    # Tick 3 (within cooldown): double-execution idempotency -> 0 duplicate proposals!
+    s3 = run_tick(
+        reg,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir,
+        fleet_notifier=fleet,
+        owner_notifier=owner,
+        heartbeat_fn=lambda: (heartbeats.append(True) or True, "heartbeat_ok:200"),
+        detector_overrides={"monitor-api-unhealthy": clear_monitor, "telemetry-completeness": breached_telemetry},
+        now_fn=lambda: t0 + timedelta(minutes=10),
+    )
+    assert s3.status == "ok"
+    assert s3.cases_opened == 0
+    assert s3.actions_executed == 0
+    assert len(fleet.sent) == 1
+
+    # Tick 4: source becomes UNKNOWN -> case MUST remain OPEN (never falsely cleared!).
+    s4 = run_tick(
+        reg,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir,
+        fleet_notifier=fleet,
+        owner_notifier=owner,
+        heartbeat_fn=lambda: (heartbeats.append(True) or True, "heartbeat_ok:200"),
+        detector_overrides={"monitor-api-unhealthy": clear_monitor, "telemetry-completeness": unknown_telemetry},
+        now_fn=lambda: t0 + timedelta(minutes=15),
+    )
+    assert s4.status == "ok"
+    assert s4.unknown_sources == 1
+    assert s4.cases_resolved == 0
+    with psycopg.connect(signals_pg["service_dsn"], row_factory=dict_row) as conn:
+        active = active_case_for_subject(
+            conn, signal_id="telemetry-completeness", subject="unknown-share:lead_time_p50_s"
+        )
+        assert active is not None and active.status == "open"
+
+    # Tick 5: source returns CLEAR -> case is verified and resolved!
+    s5 = run_tick(
+        reg,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir,
+        fleet_notifier=fleet,
+        owner_notifier=owner,
+        heartbeat_fn=lambda: (heartbeats.append(True) or True, "heartbeat_ok:200"),
+        detector_overrides={"monitor-api-unhealthy": clear_monitor, "telemetry-completeness": clear_telemetry},
+        now_fn=lambda: t0 + timedelta(minutes=20),
+    )
+    assert s5.status == "ok"
+    assert s5.cases_resolved == 1
+    with psycopg.connect(signals_pg["service_dsn"], row_factory=dict_row) as conn:
+        assert (
+            active_case_for_subject(
+                conn, signal_id="telemetry-completeness", subject="unknown-share:lead_time_p50_s"
+            )
+            is None
+        )
+        events = [r["event"] for r in fetch_action_rows(conn, signal_id="telemetry-completeness")]
+        assert "observed" in events
+        assert "intent" in events
+        assert "acted" in events
+        assert "notified" in events
+        assert "verified" in events
+        assert "resolved" in events
+
+
+def test_parent_inhibition_suppresses_child_notifications_until_parent_recovers(
+    signals_pg: dict[str, str],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """Defect class: Monitor outage floods child alerts instead of inhibiting notifications and reassessing on recovery (Council Astra C3)."""
+    reg = _slice1_registry("monitor-api-unhealthy", "telemetry-completeness")
+    # Set hysteresis=1 so parent + child evaluate immediately.
+    reg = replace(
+        reg,
+        signals=tuple(replace(s, hysteresis=replace(s.hysteresis, min_consecutive_ticks=1)) for s in reg.signals),
+    )
+    fleet = _FakeFleetNotifier()
+    owner = _FakeOwnerNotifier()
+    state_dir = tmp_path / "inhibit"
+    t0 = datetime(2026, 12, 20, 20, 0, tzinfo=UTC)
+
+    def breached_monitor(spec: SignalSpec, **_kw: Any) -> DetectorOutput:
+        return DetectorOutput(spec.id, (SignalReading("monitor-api", ReadingStatus.BREACHED, "monitor_health_unreachable"),))
+
+    def clear_monitor(spec: SignalSpec, **_kw: Any) -> DetectorOutput:
+        return DetectorOutput(spec.id, (SignalReading("monitor-api", ReadingStatus.CLEAR, "monitor_healthy"),))
+
+    def breached_telemetry(spec: SignalSpec, **_kw: Any) -> DetectorOutput:
+        return DetectorOutput(
+            spec.id, (SignalReading("missing-source:rework_after_merge", ReadingStatus.BREACHED, "telemetry_measure_missing_source"),)
+        )
+
+    # Tick 1: parent breached -> child case is opened (tracked!) but child does NOT send notification/proposal.
+    s1 = run_tick(
+        reg,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir,
+        fleet_notifier=fleet,
+        owner_notifier=owner,
+        heartbeat_fn=lambda: (True, "heartbeat_ok:200"),
+        detector_overrides={"monitor-api-unhealthy": breached_monitor, "telemetry-completeness": breached_telemetry},
+        now_fn=lambda: t0,
+    )
+    assert s1.status == "ok"
+    assert s1.cases_opened == 2
+    assert all("telemetry-completeness" not in m["body"] for m in fleet.sent)
+
+    # Tick 2: parent clears while child stays breached -> child is reassessed and proposes!
+    s2 = run_tick(
+        reg,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir,
+        fleet_notifier=fleet,
+        owner_notifier=owner,
+        heartbeat_fn=lambda: (True, "heartbeat_ok:200"),
+        detector_overrides={"monitor-api-unhealthy": clear_monitor, "telemetry-completeness": breached_telemetry},
+        now_fn=lambda: t0 + timedelta(minutes=5),
+    )
+    assert s2.status == "ok"
+    assert s2.cases_resolved == 1
+    assert any("telemetry-completeness" in m["body"] for m in fleet.sent)
+
+
+def test_known_bug_reopens_automatically_above_return_threshold(
+    signals_pg: dict[str, str],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """Defect class: accepted known bug stays silent even after crossing its return threshold (#2897 Rule 4)."""
+    reg = _slice1_registry("telemetry-completeness")
+    reg = replace(reg, signals=(replace(reg.signals[0], hysteresis=replace(reg.signals[0].hysteresis, min_consecutive_ticks=1)),))
+    spec = reg.signals[0]
+    fleet = _FakeFleetNotifier()
+    owner = _FakeOwnerNotifier()
+    state_dir = tmp_path / "knownbug"
+    t0 = datetime(2026, 12, 20, 20, 0, tzinfo=UTC)
+
+    metric_val = [0.15]
+
+    def det(sp: SignalSpec, **_kw: Any) -> DetectorOutput:
+        return DetectorOutput(
+            sp.id,
+            (
+                SignalReading(
+                    "unknown-share:lead_time_p50_s",
+                    ReadingStatus.BREACHED,
+                    "telemetry_unknown_share_high",
+                    metric_name="unknown_share:lead_time_p50_s",
+                    metric_value=metric_val[0],
+                ),
+            ),
+        )
+
+    run_tick(
+        reg,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir,
+        fleet_notifier=fleet,
+        owner_notifier=owner,
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={spec.id: det},
+        now_fn=lambda: t0,
+    )
+    with psycopg.connect(signals_pg["service_dsn"], row_factory=dict_row) as conn:
+        case = active_case_for_subject(conn, signal_id=spec.id, subject="unknown-share:lead_time_p50_s")
+        assert case is not None
+        accept_known_bug(
+            conn,
+            case_id=case.case_id,
+            spec=spec,
+            actor="codex-monitor",
+            owner="monitor",
+            workaround="Read report daily while fix lands.",
+            review_by=date(2027, 1, 20),
+            return_metric="unknown_share:lead_time_p50_s",
+            return_threshold=0.25,
+            registry_version=reg.version_sha256,
+            today=t0.date(),
+            now=t0 + timedelta(minutes=1),
+        )
+        conn.commit()
+
+    # At 0.20 (below 0.25 return_threshold) -> stays accepted, does not reopen.
+    metric_val[0] = 0.20
+    s_quiet = run_tick(
+        reg,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir,
+        fleet_notifier=fleet,
+        owner_notifier=owner,
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={spec.id: det},
+        now_fn=lambda: t0 + timedelta(minutes=10),
+    )
+    assert s_quiet.cases_reopened == 0
+
+    # At 0.30 (above 0.25 return_threshold) -> automatically reopens!
+    metric_val[0] = 0.30
+    s_reopen = run_tick(
+        reg,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir,
+        fleet_notifier=fleet,
+        owner_notifier=owner,
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={spec.id: det},
+        now_fn=lambda: t0 + timedelta(minutes=15),
+    )
+    assert s_reopen.cases_reopened == 1
+    with psycopg.connect(signals_pg["service_dsn"], row_factory=dict_row) as conn:
+        case_after = active_case_for_subject(conn, signal_id=spec.id, subject="unknown-share:lead_time_p50_s")
+        assert case_after is not None and case_after.status == "open"
+
+
+def test_circuit_breaker_single_flight_deadline_and_db_down_cooldown(
+    signals_pg: dict[str, str],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """Defect class: crashing handler loops without tripping breaker, overlapping ticks run, or DB outage storms owner email (AC-02, AC-05)."""
+    reg = _slice1_registry("retro-decisions-overdue")
+    spec = reg.signals[0]
+    fleet = _FakeFleetNotifier()
+    owner = _FakeOwnerNotifier()
+    state_dir = tmp_path / "safety"
+    t0 = datetime(2026, 12, 20, 20, 0, tzinfo=UTC)
+
+    # 1. Handler exception trips per-signal circuit breaker immediately.
+    def failing_handler(**_kw: Any) -> HandlerOutcome:
+        raise RuntimeError("simulated handler crash")
+
+    s_trip = run_tick(
+        reg,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir,
+        fleet_notifier=fleet,
+        owner_notifier=owner,
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={
+            spec.id: lambda sp, **_kw: DetectorOutput(
+                sp.id, (SignalReading("R20261213-1", ReadingStatus.BREACHED, "retro_decision_overdue"),)
+            )
+        },
+        handler_overrides={spec.id: failing_handler},
+        now_fn=lambda: t0,
+    )
+    assert s_trip.circuits_tripped == 1
+    with psycopg.connect(signals_pg["service_dsn"], row_factory=dict_row) as conn:
+        assert is_circuit_tripped(conn, spec.id)
+        reset_circuit(conn, spec=spec, actor="claude-cto", registry_version=reg.version_sha256, occurred_at=t0)
+        conn.commit()
+        assert not is_circuit_tripped(conn, spec.id)
+
+    # 2. Single-flight host FileLock prevents overlapping ticks.
+    held = FileLock(str(state_dir / "tick.lock"), timeout=0)
+    held.acquire(blocking=False)
+    try:
+        s_locked = run_tick(
+            reg,
+            conn_factory=_conn_factory(signals_pg["service_dsn"]),
+            state_dir=state_dir,
+            fleet_notifier=fleet,
+            owner_notifier=owner,
+            heartbeat_fn=lambda: pytest.fail("heartbeat must not run when lock is held"),
+            now_fn=lambda: t0,
+        )
+        assert s_locked.status == "already_running"
+    finally:
+        held.release()
+
+    # 3. Hard tick deadline aborts cleanly and skips dead-man heartbeat.
+    mono_calls = iter([0.0, 500.0])
+    s_deadline = run_tick(
+        reg,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir,
+        fleet_notifier=fleet,
+        owner_notifier=owner,
+        heartbeat_fn=lambda: pytest.fail("heartbeat must not run when deadline is exceeded"),
+        now_fn=lambda: t0,
+        monotonic_fn=lambda: next(mono_calls),
+    )
+    assert s_deadline.status == "deadline_exceeded"
+    assert s_deadline.heartbeat_ok is False
+
+    # 4. Postgres unavailable -> zero actions, no heartbeat, rate-limited opaque emergency alert (Neon C3).
+    def broken_db():
+        raise LedgerUnavailableError("db down")
+
+    s_db1 = run_tick(
+        reg,
+        conn_factory=broken_db,
+        state_dir=state_dir,
+        fleet_notifier=fleet,
+        owner_notifier=owner,
+        heartbeat_fn=lambda: pytest.fail("heartbeat must not run when ledger is unavailable"),
+        now_fn=lambda: t0,
+    )
+    assert s_db1.status == "ledger_unavailable"
+    assert s_db1.emergency_alert_sent is True
+    assert len(owner.sent) == 1
+    assert "category=availability" in owner.sent[0]["body"]
+
+    # Second tick 5 minutes later (within 1800s cooldown) -> rate-limited, NO second alert!
+    s_db2 = run_tick(
+        reg,
+        conn_factory=broken_db,
+        state_dir=state_dir,
+        fleet_notifier=fleet,
+        owner_notifier=owner,
+        heartbeat_fn=lambda: pytest.fail("heartbeat must not run when ledger is unavailable"),
+        now_fn=lambda: t0 + timedelta(minutes=5),
+    )
+    assert s_db2.status == "ledger_unavailable"
+    assert s_db2.emergency_alert_sent is False
+    assert len(owner.sent) == 1
+
+    # Third tick 31 minutes later (past cooldown) -> sends bounded follow-up notice.
+    s_db3 = run_tick(
+        reg,
+        conn_factory=broken_db,
+        state_dir=state_dir,
+        fleet_notifier=fleet,
+        owner_notifier=owner,
+        heartbeat_fn=lambda: pytest.fail("heartbeat must not run when ledger is unavailable"),
+        now_fn=lambda: t0 + timedelta(minutes=31),
+    )
+    assert s_db3.emergency_alert_sent is True
+    assert len(owner.sent) == 2
+
+
+def test_cli_status_and_problem_lifecycle_end_to_end(
+    signals_pg: dict[str, str],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: CLI subcommands fail argument parsing, DB wiring, or JSON output contract."""
+    monkeypatch.setenv("LU_DRIVER_STATE_DSN", signals_pg["service_dsn"])
+
+    rc_status = cli.main(["status", "--json"])
+    assert rc_status == 0
+    out_status = json.loads(capsys.readouterr().out)
+    assert out_status["count"] == 0
+
+    rc_add = cli.main([
+        "problem",
+        "add",
+        "--summary",
+        "Telemetry completeness gap missed without a signal",
+        "--owner",
+        "monitor",
+        "--gap-class",
+        "no_signal",
+        "--actor",
+        "claude-cto",
+        "--json",
+    ])
+    assert rc_add == 0
+    out_add = json.loads(capsys.readouterr().out)
+    assert out_add["status"] == "opened"
+    assert out_add["problem_ref"].startswith("PRB-")
+
+    rc_list = cli.main(["problem", "list", "--json"])
+    assert rc_list == 0
+    out_list = json.loads(capsys.readouterr().out)
+    assert out_list["count"] == 1
