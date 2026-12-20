@@ -35,7 +35,7 @@ Signals exist, but nothing is bound to act on them. Three measurements from toda
 | --- | --- | --- |
 | Firing alerts | Several have been firing for days with no recorded decision (#2897 found the same on 17 December) | `GET /api/ops/v1/alerts` |
 | Alert rules that name an owner and an action | 132 of the 133 rules that could be parsed have an `action` text; 132 have a specific owner | private rule files, parsed today; 4 of 22 files did not parse |
-| Finished formal reviews, 18 December 21:20Z to 20 December 12:17Z | 136 finished. 126 have a row in the publication ledger: median delay 1.9 minutes, 90th percentile 2.5, maximum 111.6, four above 30. **Ten have no row** | Monitor task API joined to `batch_state/model-stats/publications.jsonl` |
+| Finished formal reviews, 18 December 21:20Z to 20 December 12:17Z | 136 finished. 126 have a row in the publication ledger: median delay 1.9 minutes, 90th percentile 2.5, maximum 111.6, four above 30. Ten have no row. Of those, **five have no verdict on the pull request for the reviewed commit**, four have one that this check could not tie to the task, and one was posted and only its row is missing | Monitor task API joined to `batch_state/model-stats/publications.jsonl`, then the ten pull requests |
 
 The second row corrects an impression the inventory can leave. It reports 129 rules without a runbook reference, but
 those rules do name an owner and an action. What is missing is anything that **performs** the action, **checks** it or
@@ -92,7 +92,7 @@ One file, `lu_machinery/config/signals.yaml`, schema `signal-registry.v1`. Examp
 
 ```yaml
 - id: review-verdict-unrecorded
-  source: {kind: ledger, ref: "task store + publications.jsonl"}
+  source: {kind: ledger, ref: "task store + verdicts posted on the PR"}
   detector: lu_machinery.signals.detectors.reviews:unrecorded
   level: this-week            # act-now | this-week | record-only
   owner: cto                  # a registered lane
@@ -193,12 +193,13 @@ day and raises a signal if it breaks.
 
 | Level | First | Not cleared or acknowledged | Then |
 | --- | --- | --- | --- |
-| act now | Handler, plus Fleet Comms to the owner lane | 15 minutes: the CTO seat | 60 minutes: owner by email and push, repeated once after another hour |
+| act now | Handler, plus Fleet Comms to the owner lane | 10 minutes: the CTO seat | 30 minutes: owner by email and push, repeated at 45. Still unacknowledged at 60 minutes: recorded as a missed target, and repeated every hour |
 | this week | Handler | `escalate_after_s`: owner lane through Fleet Comms | One day without a decision: the CTO seat, then the owner's daily email |
 | record only | Ledger | nothing | Weekly count |
 
 The owner is contacted directly only for things on the operator-only list, such as an expired sign-in, or when both
-earlier steps failed. The 60 minutes come from rule 14 of #2897: "act now" is seen within an hour.
+earlier steps failed. Rule 14 of #2897 wants "act now" seen within an hour, so the last step starts at
+minute 30 and leaves half an hour for delivery and an answer.
 
 **"Sent" is not "seen".** The ledger records the provider's acceptance as `notified`. Only a reply, an acknowledgement in
 the Monitor or the signal clearing ends the escalation.
@@ -249,13 +250,13 @@ were meant. "Cause fix" comes first in every row; the handler is the backstop.
 
 | # | Problem | What we found | Cause fix | Detector | Handler and mode |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Finished reviews recorded late | Records live in `batch_state/model-stats/publications.jsonl`, which answers the inventory's open question. Recording is a separate command someone must run | Later: record at settlement, in the dispatcher | Formal review `done` for 10 minutes without a ledger row (four times the 90th percentile) | **act:** run `record_cf_verdict`, which checks the head and reports `already recorded` on a repeat. A `BLOCKED` reply goes to the author lane, because policy forbids recording one that only waits for CI. A refusal goes there too |
+| 1 | Finished reviews recorded late | A verdict is posted on the pull request, and a row goes to `batch_state/model-stats/publications.jsonl`. That answers the inventory's open question. Recording is a separate command someone must run | Later: record at settlement, in the dispatcher | Formal review `done` for 10 minutes (four times the 90th percentile) with no trusted verdict on the pull request for that task and commit. A missing ledger row alone proves nothing: binding second reviews go to another file, and a row can fail to be written after the verdict is posted | **act:** run `record_cf_verdict`, which checks the head. Posted but no row: run the recorder's import for that pull request instead. A `BLOCKED` reply or a refusal goes to the author lane; policy forbids recording a `BLOCKED` that only waits for CI |
 | 2 | Unspent allowance | Account Watch already forecasts, starts queued read-only work and notifies once per window. If its queue is empty, nothing follows the notice | Coordinators keep the queue filled | Existing forecast; queue empty with allowance expiring | **act** (existing): start queued work. New: escalate an empty queue after two hours and verify that the forecast falls |
 | 3 | Host overloaded | A CPU-pressure rule exists. Admission already refuses work on memory pressure; CPU pressure is only observed (`docs/runbooks/admission-psi-shadow.md`) | Decide on CPU admission under #2960, with data | Existing rule, plus `GET /api/ops/v1/load-samples` | **propose:** name the largest consumers and their owners. Never kill a task |
 | 4 | Idle host not noticed | **Proven defect: the reading cannot tell idle from busy.** `_atlas_load_is_active` (`lu_machinery/api/occupancy.py:383`) counts any load average of 1.0 or more as work, and `occupancy.py` never counts workers placed on a peer host. Example with made-up values: a host with load 1.2 and nothing to do reads `active`, and so does a host with three placed workers, shown with no occupants | Count placed workers and named jobs, then stop using load. In that order: dropping load first would mark a busy host idle | Existing empty-host item, once corrected | **propose:** tell the coordinators there is room. Placement already prefers a peer with headroom |
 | 5 | Errors in the service journal | A burst rule exists. Slow, steady errors may stay below it; the rate was not measured | Per error, in its own lane | Daily count by unit and error fingerprint; new or doubled | **propose:** one case per fingerprint to the owning lane, reusing `lu_machinery/ops/error_digest.py` |
-| 6 | Daily news intake not scheduled | Scheduling landed today; `GET /api/news` had no items yet when read | Finish #3019 | `scheduled-job-overdue`: no success in 26 hours. A run that stores nothing is not a success | **act:** start the job once, then escalate |
-| 7 | Research started read-only | `--mode read-only` without a review or coordinator role becomes `research` (`lu_machinery/dispatcher/cli.py:921`). It cannot write the file its brief asks for | Refuse at dispatch when a read-only brief names a file or pull request to deliver | A read-only research task that ends `no_deliverable` | **propose:** send the dispatcher the corrected command. Never restart with write access automatically |
+| 6 | Daily news intake not scheduled | Scheduling landed today; `GET /api/news` had no items yet when read | Finish #3019 | `scheduled-job-overdue`: no run in 26 hours that reported `ok` or `degraded`. The status comes from the run's own report (`lu_machinery/intake/runner.py`), never from the item count: a healthy run may find nothing | **act:** start the job once, then escalate. A `degraded` run is not overdue; it opens a this-week case of its own |
+| 7 | Research started read-only | `--mode read-only` without a review or coordinator role becomes `research` (`lu_machinery/dispatcher/cli.py:921`). It cannot write the file its brief asks for, yet it settles as `done` if it replies at all, because delivery is not enforced for read-only work (`lu_machinery/dispatcher/worker.py:1442`) | Refuse at dispatch when a read-only task declares a file or pull request to deliver | The same declaration, checked at admission and again at settlement. The final status cannot be the signal: `no_deliverable` there only means an empty reply | **propose:** send the dispatcher the corrected command. Never restart with write access automatically |
 | 8 | Retro follow-ups not done | `retro_ledger validate --as-of <date>` already exits 1 when rows are due. In this repository only a CTO recipe mentions it. Four of the five decisions of 13 December are open and unchanged since that day | None: the check exists and needs a scheduled reader | That command, daily | **propose:** one case per due decision to its owner, then the CTO seat |
 
 Three of the eight (1, 2 and 6) can act by themselves from the start. The other five propose, because the right action
@@ -289,8 +290,8 @@ goal for the second is zero.
 
 ## 10. Fit with the rules in #2897
 
-#2897 already sets approved rules for errors and warnings. This design is the mechanism for them, not a second process. Three
-points need an explicit decision:
+#2897 already sets approved rules for errors and warnings. This design is the mechanism for them, not a second
+process. Three points need an explicit decision:
 
 | #2897 says | Conflict | Proposed resolution |
 | --- | --- | --- |
@@ -305,8 +306,8 @@ changed).
 
 Each step is one pull request and is useful without the next.
 
-1. **Fix the proven defect** in `occupancy.py`, with two tests: a host with a placed worker is busy, and a host with load but no worker
-   and no named job is idle.
+1. **Fix the proven defect** in `occupancy.py`, with two tests: a host with a placed worker is busy, and a host with
+   load but no worker and no named job is idle.
 2. **Registry and CI tests.** Unhandled signals enter as `manual` with a review date. This gives the first true count.
 3. **Ledger**: table, writer, chain check and the two routes. The schema change goes through the infrastructure lane.
 4. **Loop in observe mode** for one week. It writes cases and takes no action; compare them with what people did.
@@ -352,7 +353,7 @@ Each has a recommendation; please approve, change or reject it.
    `BLOCKED`. It publishes the reviewer's verdict and adds no approval of its own.
 4. **Amend #2897 as section 10 proposes?** Yes.
 5. **Discord for "act now", with case numbers only?** Yes.
-6. **Are 15 and 60 minutes right for "act now"?** Start there and adjust from the 14-day numbers.
+6. **Are 10 and 30 minutes right for "act now"?** Start there and adjust from the 14-day numbers.
 
 **Alternatives rejected.** *Alertmanager alone:* it routes messages but neither repairs nor records, and most of the eight
 problems are not metrics. *Rundeck, StackStorm or PagerDuty:* they bring the limits we want, but also another service or
@@ -362,7 +363,7 @@ sign-in expires, and is hard to audit. Agents belong behind the loop, for cases 
 ## 15. Not established
 
 - Whether the seven or the eight problems are the owner's list; all eight are covered.
-- Why each of the ten unrecorded reviews has no row. At least three belong to a pull request whose head moved before
-  recording, so for those the handler escalates instead of recording.
+- Why five finished reviews have no posted verdict. Three belong to one pull request whose head moved before recording, so
+  for those the handler escalates instead of recording.
 - The past host load and the journal error rate. Observe mode measures both before any threshold is set.
 - Which phone system the owner uses. It matters only if ntfy replaces Discord.
