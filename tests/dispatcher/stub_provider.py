@@ -10,8 +10,6 @@ import time
 from pathlib import Path
 
 
-
-
 def build(spec, env):
     from lu_machinery.dispatcher.types import Invocation
 
@@ -115,12 +113,14 @@ def main():
     if text.startswith('{"event": "user",'):
         text = json.loads(text)["message"]["content"][0]["text"]
     # Echo the user's request, after the dispatcher resource catalog a real model would consume.
+    report_requested = False
     if text.startswith("Dispatcher-provided shared skills"):
-        text = text.split("\n</dispatch-context>\n\n", 1)[1]
+        header, text = text.split("\n</dispatch-context>\n\n", 1)
+        report_requested = "\nDispatch change-report-v1. " in header
     if model in {"capacity", "capacity-dirty"}:
         print("CAPACITY")
         return 1
-    if text != "omit change report":
+    if report_requested and text != "omit change report":
         report = {"files": [str(delivered)], "outside": []} if delivered is not None else "none"
         if os.environ.get("STUB_STRUCTURED"):
             try:

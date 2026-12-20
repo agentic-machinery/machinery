@@ -22,8 +22,8 @@ Before picking a seat, read fresh tool output from all of these:
 
 ```bash
 curl -sS --max-time 3 "http://127.0.0.1:8765/api/state/routing-budget"
+curl -sS --max-time 3 "http://127.0.0.1:8765/api/state/pace/v1"   # pace per account
 .venv/bin/python -m lu_machinery.fleet.capacity_pick
-.venv/bin/python -m lu_machinery.fleet.usage show     # pace (also the capacity_pick pace column)
 ```
 
 Prefer cooler, higher-headroom seats; do not habit-route to a hot, `near_cap` or in-flight-saturated
@@ -272,7 +272,8 @@ is a §2c fill window, not an idle period.
 Dispatch v2 terminal statuses: **`done` = success**; `failed | timeout | rate_limited | cancelled |
 crashed | no_deliverable` are not. `--dry-run` creates no task record. Emit on any status not in
 `{spawning, running, ""}`. The task file is truth (`/api/delegate/active` can omit live tasks).
-**Before declaring a dispatch dead:** `gh pr list --state open`, then check the worktree for
+**Before declaring a dispatch dead:** look for its PR with `gh pr list --state all --head <branch>`
+(`/api/git/pull-requests` is cached and names no branch, so a missing row proves nothing), then check the worktree for
 finished-but-unpushed work. After a terminal status, read `worktree_disposition` and its reason;
 resolve a `retained` or `error` tree as the [SKILL.md](../SKILL.md#delivery-and-done) checklist says.
 

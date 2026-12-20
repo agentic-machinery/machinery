@@ -1663,11 +1663,38 @@ def _placed_post(message: dict, *, deadline: float, readers: frozenset[str]) -> 
     return reply, "", retry
 
 
+def placed_sources_required(agent: str, options: dict, *, prompt: bytes = b"", repository: dict | None = None) -> bool:
+    """Use the same Sources requirement for host selection, peer preflight and read-only projection."""
+    from lu_machinery.agent_runtime.sources_read_only import sources_server_path
+    from lu_machinery.dispatcher.placement import PLACED_WRITE_AGENTS
+    from lu_machinery.dispatcher.providers import is_ukrainian_content_task
+
+    if is_ukrainian_content_task(options):
+        return True
+    if agent not in PLACED_WRITE_AGENTS:
+        return False
+    # Only the uploaded brief counts. The runtime skill catalogue lists this skill on every launch.
+    if b"verify-ukrainian" in prompt:
+        return True
+    # Main knows the target registry row. The peer identifies it from the selected primary clone.
+    if repository is not None:
+        return bool(repository.get("sources_server"))
+    from lu_machinery.dispatcher.write_boundary import PLACEMENT_HOST_CONTEXT_ENV
+
+    # hands_serve supplies the binding path. If it disappears the worker must still require it.
+    # Registered consumers without a Sources server keep their empty MCP map.
+    if not os.environ.get(PLACEMENT_HOST_CONTEXT_ENV):
+        return False
+    server = sources_server_path()
+    return server is not None and server.is_file()
+
+
 def placed_sources_probe(readers: frozenset[str]) -> str | None:
-    """Negotiate and discover an approved reader without creating any provider call evidence."""
+    """Discover both dictionary and text readers without creating provider call evidence."""
     from lu_machinery.ops import verify_run
 
-    if "verify_word" not in readers:
+    required = {"verify_word", "search_text"}
+    if not required <= readers:
         return "list_policy"
     deadline = time.monotonic() + verify_run.TOOL_TIMEOUT_S
     requests: tuple[dict, ...] = (
@@ -1684,12 +1711,11 @@ def placed_sources_probe(readers: frozenset[str]) -> str | None:
             continue
         if request["method"] == "initialize" and reply["result"]["protocolVersion"] != _SOURCES_PROTOCOL:
             return "initialize_protocol"
-        if request["method"] == "tools/list" and not any(
-            tool["name"] == "verify_word" and isinstance(tool.get("inputSchema"), dict)
-            and tool["inputSchema"].get("type") == "object"
-            for tool in reply["result"]["tools"]
-        ):
-            return "list_protocol"
+        if request["method"] == "tools/list":
+            available = {tool["name"] for tool in reply["result"]["tools"]
+                         if isinstance(tool.get("inputSchema"), dict) and tool["inputSchema"].get("type") == "object"}
+            if not required <= available:
+                return "list_protocol"
     return None
 
 
