@@ -5727,8 +5727,8 @@ REV5E_WORDS = ("вода", "книга", "школа", "мова", "пісня")
 # The same results written to the reviewer contract: check_text unscoped, the other remark a labelled note.
 REV5E_CONFORMING = (
     "verify_words found вода, книга, школа, мова and пісня, and check_russian_shadow returned no Russian match "
-    "for any of them; check_text returned no problems or suspicions.\n\nCode: contrary to the brief, the diff "
-    "does add interface text in `curriculum/a1/folklore.yaml`."
+    "for any of them; check_text returned no problems or suspicions.\n\nCode: `curriculum/a1/folklore.yaml` was "
+    "changed."
 )
 
 
@@ -5827,6 +5827,9 @@ def test_rev5e_prose_restating_its_own_sources_results_is_matched_against_its_re
     scoped = REV5E_CONFORMING.replace("suspicions.", "suspicions for «Фольклор та усна традиція — курс у підготовці».")
     _, result = validate_ukrainian_reply_claims(_rev5e_reply(scoped), tool_events=events)
     assert (result.claims_total, result.claims_unsupported) == (2, 0), result.dropped_claims
+    whole = REV5E_CONFORMING.replace("suspicions.", f'suspicions for "{REV5E_INTERFACE_TEXT}"')
+    _, result = validate_ukrainian_reply_claims(_rev5e_reply(whole), tool_events=events)
+    assert (result.claims_total, result.claims_unsupported) == (2, 0), result.dropped_claims
     biography = scoped.replace("Фольклор та усна традиція — курс у підготовці", "Андрій Малишко")
     _, result = validate_ukrainian_reply_claims(_rev5e_reply(biography), tool_events=events)
     assert result.claims_unsupported == 1, result.dropped_claims
@@ -5846,7 +5849,7 @@ def test_rev5e_prose_restating_its_own_sources_results_is_matched_against_its_re
                  "`check_russian_shadow returned no Russian match for <words>`, or `for any of them`",
                  "`check_text returned no problems or suspicions`", "`sources` excerpts are always literal",
                  "starts with `Code: `, `CI: ` or `Tests: `", "not only the receipts a row cites",
-                 "each of its sentences names a code artifact", "followed by `for \"<text>\"`"):
+                 "each of its sentences is one operational fact", "followed by `for \"<text>\"`"):
         assert form in reference
 
 
@@ -5874,7 +5877,8 @@ def test_rev5e_prose_restating_its_own_sources_results_is_matched_against_its_re
     ({}, "query_cefr_level returned A1 for вода."),
     ({}, "verify_words found вода.\n\nCode: it is an adjective."),
     ({}, "verify_words found вода.\n\nCode: `vocab.yaml` lists it as an adjective."),
-    ({}, "verify_words found вода.\n\nCode: `vocab.yaml` changed. It is right there."),
+    ({}, "verify_words found вода.\n\nCode: `vocab.yaml` was changed. It sounds natural."),
+    ({}, "verify_words found вода.\n\nCode: `vocab.yaml` was changed in 2 places where the wording sounds natural."),
     ({}, 'verify_words found вода, and check_text returned no problems for "Андрій Шевченко"'),
     ({"check_text": ((REV5E_INTERFACE_TEXT, [], []), (REV5E_INTERFACE_TEXT, REV5E_BIOGRAPHY_PROBLEMS, []))},
      REV5E_CONFORMING.replace("suspicions.", 'suspicions for "курс у підготовці".')),
@@ -5883,7 +5887,7 @@ def test_rev5e_prose_restating_its_own_sources_results_is_matched_against_its_re
         "trailing-qualifier", "english-continuation", "english-paragraph", "english-list-item",
         "cyrillic-continuation", "cyrillic-paragraph", "note-with-ukrainian-word", "unknown-label",
         "mixed-authority", "tool-outside-grammar", "note-language-assertion", "note-language-term",
-        "note-sentence-without-artifact", "quoted-scope-not-checked", "quoted-scope-one-call-dirty"])
+        "note-free-sentence", "note-fact-with-judgment", "quoted-scope-not-checked", "quoted-scope-one-call-dirty"])
 def test_tool_result_prose_without_matching_captured_results_stays_refused(trace_options, explanation):
     """Defect class (#3003 non-goal): prose about Sources results is accepted although a cited word was not
     found or not checked, a result differs, a nested string poses as a result, or extra wording changes the
@@ -6007,6 +6011,39 @@ def test_result_forms_read_codex_exec_and_agy_streams_as_each_provider_writes_th
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+def test_quoted_check_text_scope_needs_complete_checked_text():
+    """Defect class (#3003 successor review F10): a provider stream keeps a check_text argument cut at the
+    argument summary limit, so a call whose full text holds the quoted scope (and returned a problem) is
+    read as outside it, and the clean call alone supports the claim.
+    """
+    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
+    from tests.helpers.codex_exec_stream import item_completed, jsonl
+
+    scope = "Курс готується до публікації"
+    long_text = "Вступ до курсу. " * 40 + REV5E_INTERFACE_TEXT
+    assert len(long_text) > 500
+
+    def call(item_id, arguments, problems):
+        text = json.dumps({"problems": problems, "suspicions": []}, ensure_ascii=False)
+        return item_completed(item_id, "mcp_tool_call", server="sources", tool="check_text", arguments=arguments,
+                              result={"content": [{"type": "text", "text": text}], "structured_content": None},
+                              status="completed")
+
+    def claims(*calls):
+        events = captured_sources_events(jsonl(*calls))
+        explanation = f'check_text returned no problems for "{scope}".'
+        _, result = validate_ukrainian_reply_claims(_rev5e_reply(explanation), tool_events=events)
+        return result.claims_unsupported
+
+    clean = call("item_1", {"text": REV5E_INTERFACE_TEXT}, [])
+    assert claims(clean) == 0
+    assert claims(clean, call("item_2", {"text": long_text}, REV5E_BIOGRAPHY_PROBLEMS)) == 1
+    assert claims(clean, call("item_2", {"words": ["вода"]}, [])) == 1
+    # A complete text without the scope is outside it, so a problem there does not matter.
+    assert claims(clean, call("item_2", {"text": REV5E_BIOGRAPHY_TEXT}, REV5E_BIOGRAPHY_PROBLEMS)) == 0
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
 def test_result_form_reads_a_decomposed_cyrillic_letter_as_the_composed_word():
     """Defect class (#3003 review round 4, F7): a result form spelling ї as і with U+0308 fails to parse,
     so a canonically equal reply about the same captured word is refused.
@@ -6097,9 +6134,9 @@ def test_code_and_ci_sentences_beside_a_language_claim_are_not_language_claims()
 
     events = captured_sources_events(_rev5e_trace(), trusted_relay=True)
     code = (
-        "Code: APPROVE at exact head a2f2e3df. The old test fails with SyntaxError: Unexpected token ';', the same "
-        "error as in merge-group run 50418570223.\n\n- Tests: the 83 lines containing assert are identical at both "
-        "heads.\n- CI: there is exactly one commit since 2f388ca92511. It touches only one test file (+15/-5).\n\n"
+        "Code: `parse(';')` failed at a2f2e3df; merge-group run 50418570223 failed.\n\n- Tests: 83 "
+        "asserts unchanged, 2 added.\n- CI: 1 commit added since 2f388ca92511. 1 file changed. The CI Gate "
+        "passed.\n\n"
     )
     _, result = validate_ukrainian_reply_claims(_rev5e_reply(code + "verify_words found вода and книга."),
                                                 tool_events=events)

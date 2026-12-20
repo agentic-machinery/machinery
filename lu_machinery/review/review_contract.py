@@ -1549,9 +1549,10 @@ _UNIT_BREAK = re.compile(r"\n[ \t\r]*(?:\n[ \t\r\n]*|(?=(?:[-*\u2022]|\(?\d{1,3}
 _SENTENCE_END = re.compile(r"[.!?][\"'»”’)\]]*[ \t\r\n]+")
 
 
-def _split_outside_citations(text: str, boundary: re.Pattern[str]) -> Iterator[str]:
-    """Split ``text`` after each ``boundary`` match that falls outside every citation or word-gloss span."""
-    spans = _cited_fact_spans(text)
+def _split_outside(
+    text: str, boundary: re.Pattern[str], spans: Sequence[tuple[int, int]], *, keep_boundary: bool = True,
+) -> Iterator[str]:
+    """Split ``text`` at each ``boundary`` match that falls outside every span (sorted by start)."""
     covered = 0  # The furthest span end among spans starting before the current boundary.
     index = 0
     start = 0
@@ -1561,9 +1562,29 @@ def _split_outside_citations(text: str, boundary: re.Pattern[str]) -> Iterator[s
             index += 1
         if covered > match.start():
             continue
-        yield text[start:match.end()]
+        yield text[start:match.end() if keep_boundary else match.start()]
         start = match.end()
     yield text[start:]
+
+
+# The quoted scope of a check_text result form (#3003 review F10). Each quote class also excludes its own
+# opening mark, so an unclosed quote ends the scan at the next one and the scan stays linear. The marks
+# are escaped: the pinned Semgrep cannot parse this file with them written literally in a class.
+_QUOTED_SCOPE = r"(?:\"[^\"\n]+\"|\u201c[^\u201c\u201d\n]+\u201d|\u00ab[^\u00ab\u00bb\n]+\u00bb)"
+_QUOTED_SCOPE_FORM = re.compile(
+    rf"check_text[ \t]+returned[ \t]+no[ \t]+problems(?:[ \t]+or[ \t]+suspicions)?[ \t]+for[ \t]+{_QUOTED_SCOPE}"
+)
+_SEMICOLON = re.compile(";")
+
+
+def _quoted_scope_spans(text: str) -> list[tuple[int, int]]:
+    """Each check_text result form with a quoted scope, which no split may cut (#3003 review F11)."""
+    return [match.span() for match in _QUOTED_SCOPE_FORM.finditer(text)]
+
+
+def _split_outside_citations(text: str, boundary: re.Pattern[str]) -> Iterator[str]:
+    """Split ``text`` after each ``boundary`` match outside every citation, word-gloss or quoted-scope span."""
+    yield from _split_outside(text, boundary, sorted([*_cited_fact_spans(text), *_quoted_scope_spans(text)]))
 
 
 # A note on code, CI or tests starts its paragraph or list item with one of these labels (#3003).
@@ -1580,32 +1601,33 @@ def _unit_body(unit: str) -> str:
     return unit[marker.end():] if marker else unit
 
 
-# A code artifact a note sentence must name (#3003 review F8): a code span, a digit (a count, run, issue or
-# commit), or a path or file name. The lookbehinds start each name at a token start, which keeps the scan linear.
-_NOTE_ARTIFACT = re.compile(
-    r"`[^`\n]+`|\d|(?<![\w./-])[\w.-]+/[\w./-]|(?<![\w-])[\w-]+\.(?:py|md|ya?ml|json|toml|sh|txt|js|ts|html|css)\b"
+# The operational facts a note may state, and nothing else (#3003 review F8): counts of tests, asserts,
+# commits or files in a state, or the status of a code span, run, job, CI Gate, head or commit.
+_NOTE_SHA = r"`?[0-9a-f]{7,40}`?"
+_NOTE_COUNT = (
+    r"\d+(?:[ ](?:tests?|asserts?|assertions?|commits?|files?|lines?|checks?|jobs?|cases?|findings?))?"
+    r"[ ](?:passed|failed|skipped|errored|added|removed|changed|unchanged)"
 )
-# English terms that make a sentence a statement about language, which a note may not make (#3003 review F8).
-_NOTE_LANGUAGE_TERM = re.compile(
-    r"\b(?:nouns?|verbs?|adjectives?|adverbs?|pronouns?|numerals?|participles?|lemmas?|declension|conjugation|"
-    r"inflect\w*|stress\w*|spell\w*|misspel\w*|russian\w*|surzhyk|calques?|paronyms?|gloss\w*|mean(?:s|ing)\w*|"
-    r"translat\w*|synonyms?|antonyms?|plural|singular|nominative|genitive|dative|accusative|instrumental|locative|"
-    r"vocative|feminine|masculine|neuter|perfective|imperfective|archaic|colloquial|dialect\w*|syllables?|"
-    r"grammatical\w*|morpholog\w*|vocabulary|idiom\w*)\b",
-    re.IGNORECASE,
+_NOTE_SUBJECT = (
+    rf"(?:`[^`\s]+`|(?:[Mm]erge-group[ ])?(?:[Rr]un|[Jj]ob)[ ]\d+|(?:[Tt]he[ ])?CI(?:[ ]Gate)?"
+    rf"|(?:[Hh]ead|[Cc]ommit)[ ]{_NOTE_SHA})"
 )
+_NOTE_STATUS = r"(?:passed|failed|succeeded|is[ ](?:green|red|pending|unchanged)|was[ ](?:cancelled|added|removed|changed))"
+_NOTE_FACT = re.compile(rf"(?:{_NOTE_COUNT}|{_NOTE_SUBJECT}[ ]{_NOTE_STATUS})(?:[ ](?:on|at|since)[ ]{_NOTE_SHA})?")
+# Facts end at a period or semicolon, or are listed with commas and "and".
+_NOTE_FACT_END = re.compile(r"[.;](?:[ ]|\Z)|,[ ](?:and[ ])?|[ ]and[ ]")
 
 
 def _labelled_note(unit: str) -> bool:
-    """A note on code, CI or tests: it starts with a label, names no source term, holds no Ukrainian word and
-    no language term, and each of its sentences names a code artifact (#3003 review F8).
+    """A note on code, CI or tests: it starts with a label, names no source term, holds no Ukrainian word, and
+    each of its sentences states one operational fact form (#3003 review F8). Other labelled text is prose.
     """
     body = _unit_body(unit).lstrip()
     label = _NOTE_LABEL.match(body)
-    if label is None or _has_cited_fact(unit) or _CYRILLIC_LETTER.search(unit) or _NOTE_LANGUAGE_TERM.search(unit):
+    if label is None or _has_cited_fact(unit) or _CYRILLIC_LETTER.search(unit):
         return False
-    sentences = [part for part in _SENTENCE_END.split(body[label.end():]) if part.strip()]
-    return bool(sentences) and all(_NOTE_ARTIFACT.search(sentence) for sentence in sentences)
+    facts = [fact for fact in _NOTE_FACT_END.split(" ".join(body[label.end():].split())) if fact]
+    return bool(facts) and all(_NOTE_FACT.fullmatch(fact) for fact in facts)
 
 
 def _cited_fact_clauses(text: str, *, sources: bool) -> list[tuple[str, tuple[str, ...]]]:
@@ -1623,7 +1645,7 @@ def _cited_fact_clauses(text: str, *, sources: bool) -> list[tuple[str, tuple[st
         return [(clause.strip(), (clause.strip(),)) for clause in text.split(";") if kept_part(clause)]
     kept = "".join(unit for unit in _split_outside_citations(text, _UNIT_BREAK) if not _labelled_note(unit))
     groups = []
-    for clause in kept.split(";"):
+    for clause in _split_outside(kept, _SEMICOLON, _quoted_scope_spans(kept), keep_boundary=False):
         if not _has_cited_fact(clause):
             continue
         parts = tuple(
@@ -1691,7 +1713,7 @@ _RESULT_GRAMMAR = {
     # covers the calls whose checked text contains it (#3003 review F10).
     "check_text": re.compile(
         r"check_text[ \t]+returned[ \t]+no[ \t]+problems(?P<suspicions>[ \t]+or[ \t]+suspicions)?"
-        r"(?:[ \t]+for[ \t]+(?:\"(?P<plain>[^\"\n]+)\"|“(?P<curly>[^”\n]+)”|«(?P<guillemet>[^»\n]+)»))?"
+        rf"(?:[ \t]+for[ \t]+(?P<scope>{_QUOTED_SCOPE}))?"
     ),
 }
 _RESULT_SEGMENT_END = re.compile(r"(?:,[ \t]+and|,)[ \t]*\Z")
@@ -1732,6 +1754,31 @@ def _result_views(event: Mapping[str, Any], key: str) -> list[Mapping[str, Any]]
         if holder is not None:
             found.append(holder)
     return found
+
+
+def _calls_in_scope(
+    scope: str, calls: Sequence[Mapping[str, Any]],
+) -> list[Mapping[str, Any]] | None:
+    """The check_text calls whose checked text contains the quoted scope, compared in NFC with runs of
+    whitespace as one space (#3003 review F10). None when a call's text cannot settle it: a call with no
+    text, or a provider-stream text cut at the argument summary limit that does not hold the scope.
+    """
+    from lu_machinery.agent_runtime.tool_calls import TRUNCATION_SUFFIX
+
+    def folded(text: str) -> str:
+        return " ".join(unicodedata.normalize("NFC", text).split())
+
+    needle = folded(scope)
+    covered = []
+    for call in calls:
+        text = call["arguments"].get("text")
+        if not needle or not isinstance(text, str):
+            return None
+        if needle in folded(text):
+            covered.append(call)
+        elif text.endswith(TRUNCATION_SUFFIX):
+            return None
+    return covered
 
 
 def _result_segment_holds(
@@ -1777,15 +1824,11 @@ def _result_segment_holds(
         return True
     if tool == "check_text":
         fields = ("problems", "suspicions") if groups.get("suspicions") else ("problems",)
-        scope = groups.get("plain") or groups.get("curly") or groups.get("guillemet")
-        if scope is not None:
-            # The quoted text, as written, must lie in the checked text of each call it covers.
-            needle = _LINE_BREAK.sub(" ", unicodedata.normalize("NFC", scope)).strip()
-            calls = [
-                call for call in calls
-                if isinstance(call["arguments"].get("text"), str) and needle
-                and needle in _LINE_BREAK.sub(" ", unicodedata.normalize("NFC", call["arguments"]["text"]))
-            ]
+        if groups.get("scope"):
+            covered = _calls_in_scope(groups["scope"][1:-1], calls)
+            if covered is None:
+                return False
+            calls = covered
         checked = 0
         for call in calls:
             for field in fields:
