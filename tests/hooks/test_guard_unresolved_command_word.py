@@ -245,6 +245,11 @@ def test_interpreter_variable_without_a_known_value_is_an_unresolved_command_wor
         "n=0; case $((n++)) in *) : ;; esac; tee {outside}/log$n",
         "n=0; [[ -n x && ${a[n++]} ]]; tee {outside}/log$n",
         "n=0; names=( ${a[n++]} b ); tee {outside}/log$n",
+        "n=0; [[ -n x && $A -eq n++ ]]; tee {outside}/log$n",
+        "n=0; [[ -n x && $A == y && -v a[n++] ]]; tee {outside}/log$n",
+        "n=0; names=( $A [n++]=b ); tee {outside}/log$n",
+        "n=0; [[ 1 -eq n++ && $A == y ]]; tee {outside}/log$n",
+        "n=0; (( n++ )); case $A in *) : ;; esac; tee {outside}/log$n",
     ],
 )
 def test_data_whose_expansion_evaluates_arithmetic_leaves_no_stale_binding(places, command: str):

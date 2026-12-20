@@ -140,8 +140,10 @@ session itself provides (the interpreter variables) is read as one word even whe
 spaces, since its documented use quotes it, also through a copy (``PY="$LU_PYTHON"``). Words that are data are not command words: a ``case`` selector, an array
 literal ``NAME=( ... )``, arithmetic ``(( ... ))`` / ``$(( ... ))`` and the inside of
 ``[[ ... ]]``; a command substitution inside them is read as commands again. Data runs
-nothing, so it makes no variable unknown, unless it is arithmetic or holds an expansion
-that evaluates arithmetic (``${a[n++]}``, ``${s:n++:1}``, ``$((n++))``), which can assign. The words
+nothing, so it makes no variable unknown, in a command where no word can evaluate
+arithmetic or assign as it is read (``(( ))``, ``$(( ))``, ``${a[n++]}``, ``${s:n++:1}``,
+``-eq``, ``-v a[i]``, ``[i]=x``, ``=~``); in a command that has one, data is read as before
+this rule. The words
 after a substitution stay operands of the command before it (``$T $(x) f``,
 ``echo $(x) f``), keywords among them included (``$T $(x) case f``). These keywords are read as Bash reads them when written literally, in
 nested command strings too, as everywhere in this parser.
@@ -908,8 +910,12 @@ _STATEMENT_START = frozenset({"", ";", "\n"})
 _STATEMENT_END = frozenset({";", "\n", "&&", "||"})
 # After these a newline continues the list rather than starting a new statement.
 _CONTINUING_OPS = frozenset({"&&", "||", "|", "|&"})
-# An expansion that evaluates arithmetic, which can assign: a subscript, a substring offset, ``$[ ]``.
-_ARITHMETIC_EXPANSION_RE = re.compile(r"\$\{[^}]*(?:\[|:[^-=?+}])|\$\[")
+# A word that can assign as shell data reads it: an expansion with a subscript or a substring
+# offset, ``$[ ]``, an arithmetic comparison or ``-v name[i]`` in ``[[ ]]``, ``=~``
+# (``BASH_REMATCH``) and ``[i]=x`` in an array literal. ``(( ))`` and ``$(( ))`` are `_GluedParen`.
+_ARITHMETIC_WORD_RE = re.compile(
+    r"\$\{[^}]*(?:\[|:[^-=?+}])|\$\[|^(?:-(?:eq|ne|lt|le|gt|ge|v)|=~)$|^\[[^\]]*\]\+?="
+)
 # Operators that cannot occur inside ``[[ ]]`` (a newline can): after one, words are commands
 # again. A ``[[`` that never reaches its ``]]`` is a syntax error, after which Bash runs nothing.
 _CONDITIONAL_END = frozenset({";", ";;", "|", "|&", "&"})
@@ -1073,6 +1079,8 @@ class _Expander:
         self.timed = False  # the segment being built started with a ``time`` the expander removed
         self.refusal: Optional[str] = None  # noqa: UP045 - why that segment is undecidable
         self.selector = False  # the segment being built is a ``case WORD in`` header
+        # No word of this command can evaluate arithmetic, so its shell data assigns nothing.
+        self.plain = not any(isinstance(tok, _GluedParen) or _ARITHMETIC_WORD_RE.search(tok) for tok in tokens)
         # Open paren frames that hold data, not commands, and which kind (`_inert`).
         self.data_parens: dict[str, str] = {}
         self.conditionals: list[int] = []  # frame depth of each open ``[[``
@@ -1213,16 +1221,14 @@ class _Expander:
 
     # -- segments ------------------------------------------------------------
 
-    def _segment(
-        self, tokens: list[str], prev_op: str, next_op: str, role: str = "", plain: bool = False
-    ) -> list[ShellWord]:
+    def _segment(self, tokens: list[str], prev_op: str, next_op: str, role: str = "") -> list[ShellWord]:
         """Expand one segment. ``role`` is "" for a command, else what the words are (#2506).
 
         ``operands``: they go on after a substitution in an unresolved command (``$T $(x) case f``),
         where no word is reserved or assigns; that command may be a builtin that binds from them.
-        ``words``: data in which nothing binds or runs (`_inert`). ``plain``: no expansion in
-        the segment can evaluate arithmetic, so as data (``words`` or a ``case`` selector) it
-        changes no variable; otherwise it keeps a command's effects.
+        ``words``: data in which nothing runs (`_inert`). Such data, and a ``case`` selector,
+        changes no variable in a command where no word can evaluate arithmetic (``self.plain``);
+        in any other command it keeps a command's effects.
         """
         if role == "operands":
             body, header = tokens, ""
@@ -1280,7 +1286,7 @@ class _Expander:
             self._forget(_ASSIGN_RE.match(tok).group(1))
         if any(frame.startswith("paren:") for frame in self.frames):
             self._forget_leading_names(body[lead:])
-        if not (plain and (role == "words" or self.selector)):
+        if not (self.plain and (role == "words" or self.selector)):
             self._command_effects(body, unconditional=unconditional, external=external)
         return words
 
@@ -1383,11 +1389,7 @@ class _Expander:
                 # still operands of the command before it, not a new command.
                 continues = self.substituted.get(len(self.frames)) if prev_op == ")" and not inert else None
                 role = "operands" if continues else "words" if inert == "words" else ""
-                # ``${a[n++]}``, ``${s:n++:1}``, ``$[n++]`` and ``$((n++))`` can assign as they expand.
-                following = self.tokens[index + 1 : index + 2]
-                arithmetic = tok == "(" and opener.endswith("$") and isinstance(following and following[0], _GluedParen)
-                plain = not arithmetic and not any(_ARITHMETIC_EXPANSION_RE.search(word) for word in current)
-                words = self._segment(current, prev_op, tok, role, plain)
+                words = self._segment(current, prev_op, tok, role)
                 if words:
                     scope = tuple(int(frame.split(":", 1)[1]) for frame in self.frames if frame.startswith("paren:"))
                     segment = ShellSegment(
