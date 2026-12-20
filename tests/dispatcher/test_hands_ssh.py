@@ -7,6 +7,7 @@ on ``PATH``; the fakes run the unit's real ``ExecStartPre`` (gate) and ``ExecSto
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import errno
 import hashlib
@@ -15,11 +16,13 @@ import io
 import json
 import os
 import shutil
+import signal
 import socket
 import stat
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -29,7 +32,7 @@ import pytest
 from lu_machinery import host_context
 from lu_machinery.agent_runtime.sources_read_only import SERVER_RELATIVE_PATH
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root, state_root
-from lu_machinery.dispatcher import environment, ownership, worker, write_boundary
+from lu_machinery.dispatcher import environment, hands_ssh, ownership, worker, write_boundary
 from lu_machinery.dispatcher import hands_serve as hs
 from lu_machinery.dispatcher import placement as pl
 from lu_machinery.dispatcher.hands_ssh import HELLO_FIELDS, SshHands
@@ -39,6 +42,7 @@ from tests.agent_runtime.test_claude_account_worker import _calls
 from tests.agent_runtime.test_claude_account_worker import accounts as accounts
 from tests.conftest import HOST_BINDING_ENV_VARS
 from tests.dispatcher.conftest import CURRENT_SOL
+from tests.dispatcher.test_placement_faults import World, finish, outputs
 from tests.host_context.conftest import build_host_layout
 from tests.wait_helpers import wait_until
 
@@ -1146,12 +1150,12 @@ class Sshd:
         assert "Address already in use" in self.log_text(), self.log_text() or "sshd exited"
         return False
 
-    def hands(self, pinned_key: str) -> SshHands:
+    def hands(self, pinned_key: str, **options: Any) -> SshHands:
         known_hosts = self.root / f"known_hosts_{hashlib.sha256(pinned_key.encode()).hexdigest()[:8]}"
         known_hosts.write_text(f"peer-alias {' '.join(pinned_key.split()[:2])}\n")
         return SshHands(SERVER, address=LOOPBACK, host_key_alias="peer-alias", identity_file=self.root / "client_key",
                         known_hosts_file=known_hosts, bind_address=LOOPBACK, private_network_subnet_cidr="127.0.0.0/8",
-                        port=self.port, timeout_s=30.0)
+                        port=self.port, timeout_s=30.0, **options)
 
     def log_text(self) -> str:
         return self.log.read_text() if self.log.exists() else ""
@@ -1200,6 +1204,146 @@ def test_port_forward_refused(sshd: Sshd) -> None:
     remote = subprocess.run([*asking, "-N", "-o", "ExitOnForwardFailure=yes", "-R", f"0:{LOOPBACK}:{sshd.port}",
                              LOOPBACK], capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
     assert remote.returncode == 255 and b"forwarding failed" in remote.stderr, remote.stderr
+
+
+# A peer whose ``get`` answers with the blob the test left in its directory. The first ``get`` of the blob named in
+# ``freeze`` stops every sshd process of its own connection instead: it stays open and nothing answers on it again.
+QUIET_PEER = """\
+import json, os, pathlib, re, signal, sys, time
+
+root = pathlib.Path(sys.argv[1])
+request = json.loads(os.environ["SSH_ORIGINAL_COMMAND"])
+with open(root / "requests", "a") as log:
+    log.write(request["name"] + "\\n")
+if request["name"] == (root / "freeze").read_text() and not (root / "stopped").exists():
+    listener, pid, chain = int((root / "sshd.pid").read_text()), os.getppid(), []
+    while pid != listener:
+        chain.append(pid)
+        pid = int(re.search(r"PPid:\\s+(\\d+)", pathlib.Path(f"/proc/{pid}/status").read_text())[1])
+    (root / "stopped").write_text(json.dumps(chain))
+    for pid in chain:
+        os.kill(pid, signal.SIGSTOP)
+    sys.exit()
+time.sleep(float((root / "quiet_s").read_text()))
+data = (root / "blob").read_bytes()
+sys.stdout.buffer.write(json.dumps({"ok": True, "len": len(data)}).encode() + b"\\n" + data)
+"""
+
+
+@pytest.fixture
+def quiet_peer(sshd: Sshd) -> Any:
+    script = sshd.root / "quiet_peer.py"
+    script.write_text(QUIET_PEER)
+    key = (sshd.root / "client_key.pub").read_text().strip()
+    (sshd.root / "authorized_keys").write_text(f'restrict,command="{sys.executable} -I {script} {sshd.root}" {key}\n')
+    (sshd.root / "freeze").write_text("")
+    (sshd.root / "quiet_s").write_text("0")
+    try:
+        yield sshd
+    finally:
+        stopped = sshd.root / "stopped"
+        for pid in json.loads(stopped.read_text()) if stopped.exists() else []:
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_every_ssh_call_carries_the_configured_liveness_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: an SSH call without a liveness bound (#2884), or one that ignores the placement settings."""
+    started: list[list[str]] = []
+
+    def run(argv: list[str], *_args: object) -> tuple[int, bytes, bool]:
+        started.append(argv)
+        return 255, b"", False
+
+    monkeypatch.setattr(hands_ssh, "_run", run)
+    calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = [
+        ("hello", (), {}), ("prepare", (H, TASK, NONCE, {}), {}), ("start", (H, 1, WHEEL), {}), ("check", (H,), {}),
+        ("put", (H, "spec", WHEEL, 1, 0, b"x"), {"timeout": 1}), ("get", (H, 1, "final", 0, 1), {"timeout": 1}),
+        ("stop", (H,), {}), ("release", (H,), {}), ("list", (), {}),
+    ]
+    for settings, interval, count in (({}, 15, 3), ({"ssh_alive_interval_s": 7, "ssh_alive_count_max": 2}, 7, 2)):
+        started.clear()
+        hands = pl.PlacementConfiguration.parse({
+            "settings": settings, "protocol_version": 1, "wheel_sha256": WHEEL, "bind_address": "10.0.0.1",
+            "private_network_subnet_cidr": "10.0.0.0/8", "classes": {},
+            "servers": {SERVER: {"address": "10.0.0.2", "host_key_alias": "peer", "identity_file": "/k/id",
+                                 "known_hosts_file": "/k/known_hosts", "weight": "normal", "worker_limit": 1,
+                                 "classes": [], "runner_reserve_bytes": 0}},
+        }).hands(SERVER)
+        for verb, args, limits in calls:
+            with pytest.raises(pl.HandsUnreachable):
+                getattr(hands, verb)(*args, **limits)
+        assert len(started) == len(calls)
+        for argv in started:
+            for option in (f"ServerAliveInterval={interval}", f"ServerAliveCountMax={count}"):
+                assert argv[argv.index(option) - 1] == "-o" and argv.index(option) < argv.index("--")
+
+
+def test_read_from_a_server_that_disappeared_is_repeated_and_the_task_settles(
+        quiet_peer: Sshd, tmp_path: Path) -> None:
+    """Defect class: a fetch hangs when the server disappears during the call (#2884).
+
+    The finished run's blobs come over real SSH. The connection that fetches ``final`` goes silent while it stays
+    open; ssh must end that call by itself, well inside the transfer budget, and the import's own retry gets the blob.
+    """
+    settings = pl.PlacementSettings(enabled=True, import_free_floor_bytes=1, import_seconds=25.0, retry_interval_s=0.1)
+    world = World(tmp_path, pl.Clock(), settings)  # type: ignore[arg-type]
+    (quiet_peer.root / "freeze").write_text("final")
+    ssh, original = quiet_peer.hands(quiet_peer.host_key, alive_interval_s=1, alive_count_max=2), world.hands.get
+
+    def get(h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
+        (quiet_peer.root / "blob").write_bytes(original(h, n, name, offset, limit, timeout=timeout))
+        return ssh.get(h, n, name, offset, limit, timeout=timeout)
+
+    world.hands.get = get  # type: ignore[method-assign]
+    assert finish(world) == 0
+    assert (quiet_peer.root / "stopped").exists()
+    assert (quiet_peer.root / "requests").read_text().split().count("final") == 2
+    assert world.run.commit(world.final) == "done"
+    assert world.final.read_bytes() == outputs()["final"]
+
+
+def test_long_healthy_call_outlives_the_liveness_bound(quiet_peer: Sshd) -> None:
+    """Defect class: the liveness bound cuts a healthy call that is silent for longer than the bound (#2884)."""
+    (quiet_peer.root / "quiet_s").write_text("5")
+    (quiet_peer.root / "blob").write_bytes(b"late")
+    hands = quiet_peer.hands(quiet_peer.host_key, alive_interval_s=1, alive_count_max=2)
+    began = time.monotonic()
+    assert hands.get(H, 1, "final", 0, 16, timeout=30) == b"late"
+    assert time.monotonic() - began >= 5 > hands.alive_interval_s * (hands.alive_count_max + 1)
+
+
+def test_slow_healthy_upload_outlives_the_liveness_bound(quiet_peer: Sshd) -> None:
+    """Defect class: the liveness bound cuts an upload that still moves, because its data delays ssh's keepalive (#2884)."""
+    (quiet_peer.root / "quiet_peer.py").write_text(
+        "import json, sys\nprint(json.dumps({'ok': True, 'committed': len(sys.stdin.buffer.read())}))\n")
+    data, over = b"x" * 65536, threading.Event()  # once the test is over, the link is slow no longer
+    with socket.create_server((LOOPBACK, 0)) as listener:
+        def forward(source: socket.socket, sink: socket.socket, pause_s: float) -> None:
+            with contextlib.suppress(OSError):
+                while block := source.recv(1024):
+                    sink.sendall(block)
+                    over.wait(pause_s)
+                sink.shutdown(socket.SHUT_WR)
+
+        def link() -> None:
+            near, _ = listener.accept()
+            with near, socket.create_connection((LOOPBACK, quiet_peer.port)) as far:
+                back = threading.Thread(target=forward, args=(far, near, 0.0))
+                back.start()
+                forward(near, far, 0.08)  # at most 12.5 KiB/s: the upload takes over 5 s
+                back.join()
+
+        relay = threading.Thread(target=link)
+        relay.start()
+        hands = quiet_peer.hands(quiet_peer.host_key, alive_interval_s=1, alive_count_max=2)
+        hands.port = listener.getsockname()[1]
+        began = time.monotonic()
+        try:
+            assert hands.put(H, "prompt", WHEEL, len(data), 0, data, timeout=30) == len(data)
+        finally:
+            over.set()
+            relay.join(timeout=30)
+    assert time.monotonic() - began >= 5 > hands.alive_interval_s * (hands.alive_count_max + 1)
 
 
 def test_wrong_host_key_refused_before_authentication(sshd: Sshd) -> None:
