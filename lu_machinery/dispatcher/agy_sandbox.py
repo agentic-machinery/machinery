@@ -1664,10 +1664,11 @@ def _placed_post(message: dict, *, deadline: float, readers: frozenset[str]) -> 
 
 
 def placed_sources_probe(readers: frozenset[str]) -> str | None:
-    """Negotiate and discover an approved reader without creating any provider call evidence."""
+    """Discover both dictionary and text readers without creating provider call evidence."""
     from lu_machinery.ops import verify_run
 
-    if "verify_word" not in readers:
+    required = {"verify_word", "search_text"}
+    if not required <= readers:
         return "list_policy"
     deadline = time.monotonic() + verify_run.TOOL_TIMEOUT_S
     requests: tuple[dict, ...] = (
@@ -1684,12 +1685,11 @@ def placed_sources_probe(readers: frozenset[str]) -> str | None:
             continue
         if request["method"] == "initialize" and reply["result"]["protocolVersion"] != _SOURCES_PROTOCOL:
             return "initialize_protocol"
-        if request["method"] == "tools/list" and not any(
-            tool["name"] == "verify_word" and isinstance(tool.get("inputSchema"), dict)
-            and tool["inputSchema"].get("type") == "object"
-            for tool in reply["result"]["tools"]
-        ):
-            return "list_protocol"
+        if request["method"] == "tools/list":
+            available = {tool["name"] for tool in reply["result"]["tools"]
+                         if isinstance(tool.get("inputSchema"), dict) and tool["inputSchema"].get("type") == "object"}
+            if not required <= available:
+                return "list_protocol"
     return None
 
 
