@@ -436,7 +436,9 @@ def _truncated(connection, *, close_notify=False):
 # How a server can end a connection before Git has a complete HTTP response, with the
 # labels Git's wording may earn. Each was observed with the host's Git and libcurl.
 _PRE_RESPONSE_ENDINGS = {
-    "close-before-hello": (False, lambda raw, tls: raw.close(), {"TLS handshake failed"}),
+    # Closing with a ClientHello already received but unread makes the kernel send a reset,
+    # so whether Git sees a close or a reset depends on scheduling; both are named.
+    "close-before-handshake": (False, lambda raw, tls: raw.close(), {"TLS handshake failed", "connection reset"}),
     "reset-before-hello": (False, lambda raw, tls: _reset(raw), {"connection reset", "TLS handshake failed"}),
     "plain-http-peer": (
         False,
