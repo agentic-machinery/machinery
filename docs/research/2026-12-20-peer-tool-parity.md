@@ -6,30 +6,33 @@ AC-03 (repeatable drift-failing check) is out of scope for this document (follow
 
 ## 1. Summary
 
-- **Method:** The exact same allowlisted, read-only Python census script (`census_v2.py`, schema
-  `tool-census.v2`, SHA-256 `c3a836013afb84defd435db8f9e9900e13fbf04b4cf6ddb4fafca2e428cae8db`) was executed with `"$LU_PYTHON" -I` from a `machinery`
+- **Method:** The exact same allowlisted, read-only Python census script (`census_v3.py`, schema
+  `tool-census.v3`, SHA-256 `d64d425667308be4f52dd039031a0c40478f32f5afb944f37ed5f365fa21c9d4`) was executed with `"$LU_PYTHON" -I` from a `machinery`
   checkout on both placements on 2026-12-20:
-  - **Peer placement:** 2026-12-20T23:29:41Z (exit 0).
-  - **Primary placement:** 2026-12-20T23:30:54Z (exit 0, returned by `claude-cto`).
-- **Sanitization:** `census_v2.py` emits only tool presence/versions, pass/fail statuses, aggregate
-  repository counts, directory-grouped deploy drift counts, and coarse resource headroom statuses.
-  It emits no tokens, credentials, account identities, emails, organizations, host labels, addresses,
-  URLs, private repository names, exact permission levels, private-tool keys, raw storage/memory/CPU
-  capacities, or paths outside the repository.
-- **Read-only guarantee:** Claude login checks use direct `claude auth status --json` and do not call
+  - **Peer placement:** 2026-12-20T23:40:29Z (exit 0).
+  - **Primary placement:** 2026-12-20T23:41:44Z (exit 0, returned by `claude-cto`).
+- **Sanitization:** `census_v3.py` emits only tool presence/versions, pass/fail statuses, aggregate
+  repository counts, directory-grouped deploy drift counts, minimal checkout-hook configuration status,
+  and coarse resource headroom statuses. It emits no tokens, credentials, account identities, emails,
+  organizations, host labels, addresses, URLs, private repository names, exact permission levels,
+  private-tool keys, individual hook flags, raw storage/memory/CPU capacities, or paths outside the
+  repository.
+- **Read-only guarantee:** Claude subscription checks require `authMethod == "claude.ai"` and
+  `apiProvider == "firstParty"` via direct `claude auth status --json` and do not call
   `account_logins._claude_row()`, which can renew an eligible login in place; binding verification is
-  reported as `untested_in_readonly_census`. (An earlier pre-review probe that called `_claude_row()`
-  was retired and replaced by `census_v2.py`.)
-- **Result:** All 5 agent CLIs, all 6 subscription account logins (direct CLI checks), `gh` auth and
-  9/9 fleet repositories (readable and push-capable), runtime Python `3.14.10` / `lu-machinery 0.1.141`,
-  `node 26.15.1`, `npm 11.21.3`, `uv 0.13.9`, `google-chrome 157.0.8103.78`, `site` Playwright `1.65.2`,
-  Sources MCP `verify_word` lookup (HTTP 200), and `LU_PRODUCT_ROOT` checkout hook configuration match
-  across both placements.
-- **Differences observed in `tool-census.v2`:** 4 tool/config differences (section 4), 2 shared
-  repository-lock drifts affecting both placements identically, and 1 coarse disk-utilization threshold
-  difference (primary above the 70% target, peer under it). One additional placement-specific
-  account-verification item from the pre-v2 diagnostic was reported privately to `claude-cto` without
-  disclosing security-control details in this public document.
+  reported as `untested_in_readonly_census`. Fleet repository counts are computed independently of
+  `gh` availability or auth (access counts are `None` with `repo_access_status: "untested"` if the
+  probe cannot run).
+- **Result:** All 5 agent CLIs, all 6 subscription account logins (direct CLI checks, with Claude
+  `subscription_auth: true`), `gh` auth and `9 / 9` fleet repositories (readable and push-capable),
+  runtime Python `3.14.10` / `lu-machinery 0.1.141`, `node 26.15.1`, `npm 11.21.3`, `uv 0.13.9`,
+  `google-chrome 157.0.8103.78`, `site` Playwright `1.65.2`, Sources MCP `verify_word` lookup (HTTP 200),
+  and `LU_PRODUCT_ROOT` checkout-hook configuration match across both placements.
+- **Differences observed in `tool-census.v3`:** 4 tool/config differences (section 4; placement mapping
+  for checkout-hook configuration D3 is kept private), 2 shared repository-lock drifts affecting both
+  placements identically, and 1 coarse disk-utilization threshold difference (primary above the 70%
+  target, peer under it). One additional placement-specific account-verification observation from an
+  earlier diagnostic was reported privately to `claude-cto`.
 
 ## 2. Side-by-side census table
 
@@ -47,8 +50,8 @@ at base `6fbe0666d` (`package.json` `0.1.143`; tag `v0.1.143`), and from `LU_PRO
 | `grok` CLI | host | present, `1.0.116` | present, `1.0.116` | Yes |
 | `opencode` CLI | host | present, `1.19.6` | present, `1.19.6` | Yes |
 | `claude_accounts.json` | present | present | present | Yes |
-| `claude` account `a` (`auth status --json`) | logged in | pass (`logged_in: true`) | pass (`logged_in: true`) | Yes |
-| `claude` account `b` (`auth status --json`) | logged in | pass (`logged_in: true`) | pass (`logged_in: true`) | Yes |
+| `claude` account `a` (`auth status --json`, `firstParty` `claude.ai`) | subscription login | pass (`subscription_auth: true`) | pass (`subscription_auth: true`) | Yes |
+| `claude` account `b` (`auth status --json`, `firstParty` `claude.ai`) | subscription login | pass (`subscription_auth: true`) | pass (`subscription_auth: true`) | Yes |
 | Claude binding verification | read-only probe | `untested_in_readonly_census` | `untested_in_readonly_census` | Yes (untested) |
 | `codex` account `sub` (`codex login status`) | pass | pass (`logged_in: true`) | pass (`logged_in: true`) | Yes |
 | `codex` account `b-sub` (`codex login status`) | pass | pass (`logged_in: true`) | pass (`logged_in: true`) | Yes |
@@ -62,6 +65,7 @@ at base `6fbe0666d` (`package.json` `0.1.143`; tag `v0.1.143`), and from `LU_PRO
 | --- | --- | --- | --- | --- |
 | `gh` CLI | host | present, `2.98.0` | present, `2.98.0` | Yes |
 | `gh auth status` | pass | pass | pass | Yes |
+| `repo_access_status` | `checked` | `checked` | `checked` | Yes |
 | `fleet_repos.yaml` readable repos | `9 / 9` | `9 / 9` | `9 / 9` | Yes |
 | `fleet_repos.yaml` push-capable repos | `9 / 9` | `9 / 9` | `9 / 9` | Yes |
 
@@ -115,7 +119,7 @@ at base `6fbe0666d` (`package.json` `0.1.143`; tag `v0.1.143`), and from `LU_PRO
 | `LU_PRODUCT_ROOT` `site:playwright` | `^1.65.2` | `1.65.2` | `1.65.2` | Yes |
 | `LU_PRODUCT_ROOT` `site:@playwright/test` | `^1.65.2` | `1.65.2` | `1.65.2` | Yes |
 
-*Supplemental peer browser smoke check (run separately from `census_v2.py`):* in `LU_PRODUCT_ROOT/site`,
+*Supplemental peer browser smoke check (run separately from `census_v3.py`):* in `LU_PRODUCT_ROOT/site`,
 `playwright` `1.65.2` launched host `google-chrome` `157.0.8103.78` headless with `--no-sandbox`, loaded
 `<title>parity</title>`, and returned `pw_chrome_title=parity` with exit 0.
 
@@ -124,8 +128,8 @@ at base `6fbe0666d` (`package.json` `0.1.143`; tag `v0.1.143`), and from `LU_PRO
 | Tool / Check | Expected / Pin | Primary placement | Peer placement | Match |
 | --- | --- | --- | --- | --- |
 | `git` | host | present, `2.53.0` | present, `2.53.0` | Yes |
-| `machinery` checkout delegating `hooks/pre-push` | configured | **not configured** (`.githooks/pre-push` exec) | **configured** (`.githooks/pre-push` exec) | **No (D3)** |
-| `LU_PRODUCT_ROOT` checkout delegating `hooks/pre-push` | configured | configured | configured | Yes |
+| `machinery` checkout-hook configuration | consistent | (private) | (private) | **No (D3 — differs across placements)** |
+| `LU_PRODUCT_ROOT` checkout-hook configuration | consistent | configured | configured | Yes |
 | Runtime push-gate enforcement | separate proof | `unverified` | `unverified` | Yes (unverified) |
 
 ### Coarse resource headroom
@@ -171,21 +175,21 @@ with `ownership manifest drift: true`.
 ## 4. Mismatch summary (detailed proposals filed privately to `claude-cto`)
 
 Per worker rules, this task does not open GitHub issues. Complete issue proposals (with internal
-diagnostics, exact evidence, and duplicate-search notes against open issues in `machinery` and
-`machinery-infra`) were delivered privately to `claude-cto` via Fleet Comms.
+diagnostics, placement mapping, exact evidence, and duplicate-search notes against open issues in
+`machinery` and `machinery-infra`) were delivered privately to `claude-cto` via Fleet Comms.
 
 | ID | Summary | Proposed owner | Related existing issues |
 | --- | --- | --- | --- |
 | **D1** | `LU_PRODUCT_ROOT` `agent_deploy --check` fails on both placements (peer deploy state does not match installed runtime, 124 drifts; primary matches runtime, 8 drifts) | Infra / release lane | Related rollout context: `machinery-infra #2154` |
 | **D2** | User-home `.claude/skills` and `.codex/skills` entry counts differ (`60/58` primary vs `2/1` peer; `.gemini/config` matches at `4`) | Infra / release lane | None found |
-| **D3** | Primary `machinery` checkout lacks configured delegating `hooks/pre-push` (peer configured; runtime push-gate enforcement remains unverified by the census) | DevOps / Infra lane | Related: `machinery #2883`, `machinery-infra #2194` |
+| **D3** | `machinery` checkout-hook configuration differs across placements (placement mapping and control details kept private; runtime push-gate enforcement remains unverified by the census) | DevOps / Infra lane | Related: `machinery #2883`, `machinery-infra #2194` |
 | **D4** | `LU_PRODUCT_ROOT` `root:puppeteer` is `25.6.0` on primary vs `26.0.0` on peer (`^26.0.0` in product `package.json`) | DevOps / Infra lane | Related: `machinery #3030` |
 | **S1** | Shared drift: both placements have `zizmor 1.30.1` on `PATH` vs `machinery/pyproject.toml` pin `1.31.1` | DevOps / Infra lane | None found |
 | **S2** | Shared informational: neither placement has a `machinery`-pinned `.venv` (product `.venv` holds `ruff 0.17.4` and `mypy 2.1.0` vs `machinery` pins `0.15.21` and `2.4.0`) | DevOps / Infra lane | None found |
 
-One additional placement-specific account-verification observation from the pre-v2 diagnostic was
-sent privately to `claude-cto` for triage without publishing internal security-control details.
-Primary repo disk status (`above_70_pct`) is already tracked under `machinery-infra #778`.
+One additional placement-specific account-verification observation from an earlier diagnostic was sent
+privately to `claude-cto` for triage without publishing internal security-control details. Primary
+repo disk status (`above_70_pct`) is already tracked under `machinery-infra #778`.
 
 ## 5. Related merged PRs and issues checked
 
@@ -196,12 +200,12 @@ Primary repo disk status (`above_70_pct`) is already tracked under `machinery-in
 - `agentic-machinery/machinery` `#3050` (`MERGED`): provide Sources to untagged placed curriculum workers.
 - `agentic-machinery/machinery` issue `#3044` (`CLOSED`, 2026-12-20): closed issue (not a PR) covering GitHub checks/logs access for peer reviewers.
 
-## 6. Exact commands and `census_v2.py`
+## 6. Exact commands and `census_v3.py`
 
 Run from a `machinery` checkout on each placement using the bound project runtime interpreter (`"$LU_PYTHON"`):
 
 ```bash
-"$LU_PYTHON" -I census_v2.py
+"$LU_PYTHON" -I census_v3.py
 ```
 
 Additional peer-only diagnostic commands used to populate section 3 and the browser smoke check:
@@ -230,17 +234,18 @@ const { chromium } = require("playwright");
 '
 ```
 
-### `census_v2.py` (SHA-256 `c3a836013afb84defd435db8f9e9900e13fbf04b4cf6ddb4fafca2e428cae8db`)
+### `census_v3.py` (SHA-256 `d64d425667308be4f52dd039031a0c40478f32f5afb944f37ed5f365fa21c9d4`)
 
 ```python
 #!/usr/bin/env python3
 """Sanitized, allowlisted read-only tool census for one placement (machinery #3118).
 
 Emits only tool presence/versions, pass/fail statuses, aggregate repository counts,
-directory-grouped deploy drift counts, and coarse resource headroom statuses.
-Never calls login-renewal helpers; never prints tokens, account identities, host
-names, addresses, URLs, private repo keys, exact permission levels, private-tool
-keys, raw storage/memory/CPU capacities, or paths outside the repository.
+directory-grouped deploy drift counts, minimal checkout-hook configuration status,
+and coarse resource headroom statuses. Never calls login-renewal helpers; never
+prints tokens, account identities, host names, addresses, URLs, private repo keys,
+exact permission levels, private-tool keys, individual hook flags, raw capacities,
+or paths outside the repository.
 """
 
 from __future__ import annotations
@@ -303,6 +308,27 @@ def _bin(name: str, args: list[str] | None = None) -> dict[str, Any]:
     }
 
 
+def _claude_status_from_output(rc: int, out: str) -> dict[str, Any]:
+    """Require claude.ai firstParty subscription auth, matching account_logins._claude_row."""
+    try:
+        data = json.loads(out) if out.strip().startswith("{") else {}
+    except Exception:
+        data = {}
+    logged_in = data.get("loggedIn")
+    is_sub = data.get("authMethod") == "claude.ai" and data.get("apiProvider") == "firstParty"
+    if rc == 0 and logged_in is True and is_sub:
+        status = "pass"
+    elif logged_in is False or (rc == 0 and logged_in is True and not is_sub):
+        status = "fail"
+    else:
+        status = "unknown"
+    return {
+        "logged_in": logged_in if isinstance(logged_in, bool) else None,
+        "subscription_auth": is_sub if isinstance(logged_in, bool) and logged_in else None,
+        "status": status,
+    }
+
+
 def _claude_direct(config_dir: str | None) -> dict[str, Any]:
     env = dict(os.environ)
     if config_dir:
@@ -310,16 +336,7 @@ def _claude_direct(config_dir: str | None) -> dict[str, Any]:
     else:
         env.pop("CLAUDE_CONFIG_DIR", None)
     rc, out, _ = _run(["claude", "auth", "status", "--json"], env=env, timeout=20)
-    try:
-        data = json.loads(out) if out.strip().startswith("{") else {}
-    except Exception:
-        data = {}
-    logged_in = data.get("loggedIn")
-    status = "pass" if rc == 0 and logged_in is True else ("fail" if logged_in is False else "unknown")
-    return {
-        "logged_in": logged_in if isinstance(logged_in, bool) else None,
-        "status": status,
-    }
+    return _claude_status_from_output(rc, out)
 
 
 def _cli_accounts() -> dict[str, Any]:
@@ -342,11 +359,11 @@ def _cli_accounts() -> dict[str, Any]:
                 try:
                     cdir = str(load_claude_account_binding(label).config_dir)
                 except Exception:
-                    claude_rows.append({"account": label, "logged_in": None, "status": "error"})
+                    claude_rows.append({"account": label, "logged_in": None, "subscription_auth": None, "status": "error"})
                     continue
             claude_rows.append({"account": label, **_claude_direct(cdir)})
     except Exception:
-        claude_rows.append({"account": "probe", "logged_in": None, "status": "error"})
+        claude_rows.append({"account": "probe", "logged_in": None, "subscription_auth": None, "status": "error"})
     out["claude_accounts"] = claude_rows
 
     codex_rows: list[dict[str, Any]] = []
@@ -408,36 +425,58 @@ def _cli_accounts() -> dict[str, Any]:
 
 
 def _gh(repo_root: Path) -> dict[str, Any]:
-    info = _bin("gh")
-    if not info["present"]:
-        return {"cli": info, "auth": "absent", "repos_total": 0, "repos_readable": 0, "repos_push_capable": 0}
-    rc, _, _ = _run(["gh", "auth", "status"], timeout=20)
-    auth = "pass" if rc == 0 else "fail"
-    total = readable = push_capable = 0
+    """Count configured fleet repos independently of gh availability or auth."""
+    slugs: list[str | None] = []
     fleet_yaml = repo_root / "lu_machinery" / "config" / "fleet_repos.yaml"
-    if fleet_yaml.is_file() and auth == "pass":
+    if fleet_yaml.is_file():
         import yaml
 
         data = yaml.safe_load(fleet_yaml.read_text(encoding="utf-8")) or {}
         repos = data.get("repos", data)
-        for key in sorted(repos):
-            entry = repos[key] or {}
-            slug = entry.get("slug") or entry.get("github") or entry.get("repo")
-            total += 1
-            if not slug or "/" not in str(slug):
-                continue
-            rrc, rout, _ = _run(["gh", "repo", "view", str(slug), "--json", "viewerPermission"], timeout=20)
-            if rrc == 0:
-                readable += 1
-                try:
-                    perm = json.loads(rout).get("viewerPermission")
-                except Exception:
-                    perm = None
-                if perm in {"ADMIN", "MAINTAIN", "WRITE"}:
-                    push_capable += 1
+        if isinstance(repos, dict):
+            for key in sorted(repos):
+                entry = repos[key] or {}
+                slug = entry.get("slug") or entry.get("github") or entry.get("repo")
+                slugs.append(str(slug) if slug and "/" in str(slug) else None)
+    total = len(slugs)
+
+    info = _bin("gh")
+    if not info["present"]:
+        return {
+            "cli": info,
+            "auth": "absent",
+            "repo_access_status": "untested",
+            "repos_total": total,
+            "repos_readable": None,
+            "repos_push_capable": None,
+        }
+    rc, _, _ = _run(["gh", "auth", "status"], timeout=20)
+    if rc != 0:
+        return {
+            "cli": info,
+            "auth": "fail",
+            "repo_access_status": "untested",
+            "repos_total": total,
+            "repos_readable": None,
+            "repos_push_capable": None,
+        }
+    readable = push_capable = 0
+    for slug in slugs:
+        if not slug:
+            continue
+        rrc, rout, _ = _run(["gh", "repo", "view", slug, "--json", "viewerPermission"], timeout=20)
+        if rrc == 0:
+            readable += 1
+            try:
+                perm = json.loads(rout).get("viewerPermission")
+            except Exception:
+                perm = None
+            if perm in {"ADMIN", "MAINTAIN", "WRITE"}:
+                push_capable += 1
     return {
         "cli": info,
-        "auth": auth,
+        "auth": "pass",
+        "repo_access_status": "checked",
         "repos_total": total,
         "repos_readable": readable,
         "repos_push_capable": push_capable,
@@ -574,7 +613,7 @@ def _sources_mcp(product_root: Path | None) -> dict[str, Any]:
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "tool-census", "version": "2.0"},
+                "clientInfo": {"name": "tool-census", "version": "3.0"},
             },
         })
         if s1 != 200 or "error" in ib:
@@ -629,9 +668,10 @@ def _dev_and_browsers(product_root: Path | None) -> dict[str, Any]:
 
 
 def _git_checkout_hooks(repo_root: Path, product_root: Path | None) -> dict[str, Any]:
+    """Emit only aggregate configuration status; keep individual hook flags private."""
     def _one(root: Path | None) -> dict[str, Any]:
         if not root or not root.is_dir():
-            return {"present": False}
+            return {"present": False, "checkout_hook_configured": None, "runtime_push_gate": "unverified"}
         rc_hp, out_hp, _ = _run(["git", "config", "--get", "core.hooksPath"], cwd=root)
         hp_val = out_hp.strip() if rc_hp == 0 else ""
         gh_exec = (root / ".githooks" / "pre-push").is_file() and os.access(root / ".githooks" / "pre-push", os.X_OK)
@@ -645,11 +685,7 @@ def _git_checkout_hooks(repo_root: Path, product_root: Path | None) -> dict[str,
                 deleg = "delegates to the tracked hook" in head or ".githooks/pre-push" in head
         hp_gh = bool(hp_val and Path(hp_val).name == ".githooks")
         return {
-            "hooks_path_set": bool(hp_val),
-            "hooks_path_is_githooks": hp_gh,
-            "githooks_pre_push_exec": gh_exec,
-            "default_pre_push_exec": def_exec,
-            "default_pre_push_delegates_to_tracked": deleg,
+            "present": True,
             "checkout_hook_configured": bool((hp_gh and gh_exec) or (def_exec and deleg and gh_exec)),
             "runtime_push_gate": "unverified",
         }
@@ -692,7 +728,7 @@ def main() -> int:
     prod_env = os.environ.get("LU_PRODUCT_ROOT")
     product_root = Path(prod_env) if prod_env and Path(prod_env).is_dir() else None
     out = {
-        "schema_version": "tool-census.v2",
+        "schema_version": "tool-census.v3",
         "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "agent_clis": {key: _bin(key) for key in ("claude", "codex", "agy", "grok", "opencode")},
         "cli_accounts": _cli_accounts(),
