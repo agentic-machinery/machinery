@@ -125,8 +125,9 @@ def test_missing_snapshot_is_unknown_not_an_empty_list(env) -> None:
         (_snapshot(_incident("inc-111111111111"), _incident(alerted=1)), "snapshot_invalid"),
         (_snapshot({k: v for k, v in _incident().items() if k != "alerted"}), "snapshot_invalid"),
         # A repeated member hides its first value: here the incident behind an empty list.
-        (json.dumps(_snapshot(_incident()))[:-1] + ', "open": []}', "snapshot_invalid"),
-        (json.dumps(_snapshot())[:-1] + ', "suppressed_last_run": NaN}', "snapshot_invalid"),
+        # Both texts hold the current time, so they need a fixed id: pytest-xdist workers must collect the same names.
+        pytest.param(json.dumps(_snapshot(_incident()))[:-1] + ', "open": []}', "snapshot_invalid", id="repeated-member"),
+        pytest.param(json.dumps(_snapshot())[:-1] + ', "suppressed_last_run": NaN}', "snapshot_invalid", id="nan-constant"),
     ],
 )
 def test_malformed_snapshot_is_unknown_with_no_partial_rows(env, content, reason: str) -> None:
