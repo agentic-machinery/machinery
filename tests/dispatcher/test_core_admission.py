@@ -2268,6 +2268,7 @@ def test_supervisor_readback_mismatch_refuses_before_provider_start(
     assert settled["never_started_reason"] == "worker_placement"
     assert settled["error"].startswith("worker_memory_cap_unverified: ")
     assert expected_detail in settled["error"]
+    assert "provider_not_started" in settled["change_audit"]["gaps"]
 
 
 @pytest.mark.parametrize("provider_succeeded", [False, True], ids=["provider-failed", "provider-succeeded"])

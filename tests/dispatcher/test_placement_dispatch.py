@@ -658,6 +658,34 @@ def test_dispatched_task_record_names_its_server(world, server):
     assert store.read(TASK)["server"] == server
 
 
+def test_placed_product_projection_cannot_report_false_protected_drift(world, monkeypatch, tmp_path):
+    from lu_machinery.dispatcher import change_capture
+
+    world.enable()
+    original = os.environ["LU_PRODUCT_ROOT"]
+    (tmp_path / "store").touch()
+
+    def resources():
+        return {"product.data": tmp_path / ("store" if os.environ["LU_PRODUCT_ROOT"] == original else "other")}
+
+    monkeypatch.setattr(change_capture, "resources", resources)
+    seal = hands_serve.Host.seal
+
+    def stop_post(host, h, n):
+        # ExecStopPost is a new process with the original service environment.
+        with monkeypatch.context() as unit:
+            unit.setenv("LU_PRODUCT_ROOT", str(original))
+            return seal(host, h, n)
+
+    monkeypatch.setattr(hands_serve.Host, "seal", stop_post)
+    code, output = world.dispatch("--server", PEER)
+    assert code == 0, output.err
+    audit = world.supervise()["change_audit"]
+    a, b = audit["fingerprints"]["product.data"]
+    assert a == b and a != "absent"
+    assert not audit["actual"]["protected"]
+
+
 def test_placed_settlement_event_names_the_placement_server(world):
     """Defect class: a placed run's settlement, written on main, names main's emitter or unknown, not its server."""
     world.enable()

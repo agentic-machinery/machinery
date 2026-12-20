@@ -477,6 +477,62 @@ def test_verified_delivery_excludes_upstream_files_but_keeps_local_edits(checkou
     assert not alerts
 
 
+@pytest.mark.parametrize("late", [False, True])
+def test_merged_proof_replaces_upstream_commit_noise_but_preserves_dirty_edits(checkout, late):
+    root, _, alerts = checkout
+    record = task(root, {"files": ["old"], "outside": []})
+    (root / "incoming").write_text("upstream")
+    run_git(root, "add", "incoming")
+    run_git(root, "commit", "-m", "upstream")
+    if late:
+        record["audit_peer"] = {"files": ["incoming", "leftover"], "dirty": ["leftover"]}
+    else:
+        change_audit.merged(record, ["old"])
+    change_audit.settle(record, root, placed=late)
+    if late:
+        change_audit.merged(record, ["old"])
+    audit = record["change_audit"]
+    assert audit["actual"]["files"] == (["leftover", "old"] if late else ["old"])
+    assert audit["unreported"] == audit["out_of_scope"] == (["leftover"] if late else [])
+    assert len(alerts) == int(late)
+
+
+def test_unencodable_name_and_nested_repo_cannot_suppress_an_outside_edit(checkout):
+    root, _, alerts = checkout
+    record = task(root)
+    (root / "other").touch()
+    (root / "bad-\udcff").touch()
+    run_git(root, "init", "nested")
+    change_audit.settle(record, root, placed=False)
+    assert record["change_audit"]["unreported"] == ["nested", "other"]
+    assert "invalid_files" in record["change_audit"]["gaps"]
+    assert len(alerts) == 1
+
+
+def test_overflow_preserves_peer_drift_and_outside_writes_and_never_appears_clean(checkout):
+    root, _, alerts = checkout
+    capture = {"files": ["x" * 2048], "dirty": [], "outside": ["service"], "gaps": [],
+               "fingerprints": {"product.data": ["a" * 64, "b" * 64]}}
+    change_capture.bound_peer(capture, 512)
+    assert len(json.dumps(capture)) <= 512
+    row = dict(task(root), audit_peer=capture)
+    change_audit.settle(row, root, placed=True)
+    assert row["change_audit"]["actual"] == {"files": [], "outside": ["service"], "protected": ["product.data"]}
+    assert "peer_capture_too_large" in row["change_audit"]["gaps"]
+    assert len(alerts) == 2
+    alone = dict(task(root), audit_peer={"gaps": ["peer_capture_too_large"]}, run_nonce="b" * 32)
+    change_audit.settle(alone, root, placed=True)
+    assert alone["change_audit_alert"] and len(alerts) == 3
+
+
+def test_verified_agy_canary_does_not_create_spurious_coverage_gap(checkout):
+    root, _, _ = checkout
+    record = dict(task(root), read_only_boundary={"status": "ran", "canary": {"passed": True}})
+    change_audit.settle(record, root, placed=False)
+    assert record["change_audit"]["write_boundary"]["contained"] is True
+    assert "outside_coverage_partial" not in record["change_audit"]["gaps"]
+
+
 def test_late_merge_never_creates_a_declaration_for_a_missing_audit():
     record = {"task_id": "audit", "status": "failed", "merged_delivery_recheck_until": "future"}
     worker._answer_merged_refusal(record, {"paths": []})

@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from lu_machinery.common import json_depth, repo_root
-from lu_machinery.dispatcher import change_report, git
+from lu_machinery.dispatcher import git
 
 _ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
 LIMIT = 4096
@@ -64,15 +64,24 @@ def _git(tree: Path, deadline: float, *args: str) -> bytes:
     return value
 
 
-def _dirty(tree: Path, deadline: float, *, primary: bool = False) -> dict[str, str]:
+def _dirty(tree: Path, deadline: float, *, primary: bool = False, gaps: list[str] | None = None) -> dict[str, str]:
     raw = _git(tree, deadline, "status", "--porcelain", "--no-renames", "-z", "--ignore-submodules=none",
                "--untracked-files=no" if primary else "--untracked-files=all")
-    names = [os.fsdecode(row[3:]) for row in raw.split(b"\0") if row]
+    names = [os.fsdecode(row[3:]).removesuffix("/") for row in raw.split(b"\0") if row]
     if len(names) > LIMIT:
-        raise ValueError("checkout inventory too large")
-    if any(not change_report.filename(name) for name in names):
-        raise ValueError("invalid checkout path")
-    return {name: _stat(tree / name) for name in names}
+        if gaps is None:
+            raise ValueError("checkout inventory too large")
+        gaps.append("checkout_inventory_incomplete")
+    rows = {}
+    for name in names[:LIMIT]:
+        try:
+            rows[name] = _stat(tree / name)
+        except OSError:
+            if gaps is None:
+                raise
+            gaps.append("checkout_inventory_incomplete")
+            rows[name] = "unknown"
+    return rows
 
 
 def fingerprint(key: str, root: Path, deadline: float) -> str:
@@ -106,19 +115,24 @@ def _raise(error: OSError) -> None:
     raise error
 
 
-def snapshot(tree: Path) -> dict:
+def protected_paths() -> dict[str, Path]:
+    try:
+        return resources()
+    except _ERRORS:
+        return {}
+
+
+def snapshot(tree: Path, paths: dict[str, Path] | None = None) -> dict:
     deadline = time.monotonic() + 5
     gaps: list[str] = []
     state: dict = {"protected": {}, "dirty": {}, "gaps": gaps}
     try:
         state["head"] = _git(tree, deadline, "rev-parse", "HEAD").decode().strip()
-        state["dirty"] = _dirty(tree, deadline)
+        state["dirty"] = _dirty(tree, deadline, gaps=gaps)
     except _ERRORS:
         gaps.append("checkout_status")
-    try:
-        paths = resources()
-    except _ERRORS:
-        paths = {}
+    if paths is None:
+        paths = protected_paths()
     if not paths:
         gaps.append("protected_resources")
     if not any(k.startswith("product.") for k in paths):
@@ -153,8 +167,18 @@ def observe(tree: Path, before: dict, start: str | None = None, *, committed: li
         except _ERRORS:
             gaps.add("checkout_diff")
     old, new = before.get("protected", {}), after["protected"]
-    return {"files": sorted(files), "dirty": dirty, "fingerprints": {k: [old.get(k), new.get(k)] for k in old.keys() | new.keys()},
+    return {"head": head, "files": sorted(files), "dirty": dirty, "fingerprints": {k: [old.get(k), new.get(k)] for k in old.keys() | new.keys()},
             "gaps": sorted(gaps)}
+
+
+def bound_peer(capture: dict, limit: int) -> None:
+    """Preserve independent evidence when a checkout inventory exceeds the seal budget."""
+    if len(json.dumps(capture)) <= limit:
+        return
+    capture["gaps"].append("peer_capture_too_large")
+    for field in ("files", "dirty", "outside"):
+        while capture.get(field) and len(json.dumps(capture)) > limit:
+            capture[field] = capture[field][:len(capture[field]) // 2]
 
 
 def outside_id(path: str) -> str:
