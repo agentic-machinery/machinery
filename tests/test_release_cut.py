@@ -6096,7 +6096,8 @@ def test_consumer_checks_names_failing_whole_wheel_guard_node_and_blocks_publish
     cut_pass, published_pass, order_pass = _run_cut("replay-corrected", include_release_advance=True)
     assert release_cut.execute(cut_pass) == 0
     assert len(published_pass) == 2
-    assert order_pass == ["consumer_collection", "product_key_tests", "agents_deploy", "publish", "open_adopt_pr", "promote"]
+    assert "- Product key tests (1 case(s) passed, 0 skipped) and the Verify Agent Deployment" in published_pass[-1]
+    assert order_pass ==["consumer_collection", "product_key_tests", "agents_deploy", "publish", "open_adopt_pr", "promote"]
 
 
 def test_consumer_checks_refuses_missing_empty_or_corrupt_junit_and_invalid_pin(tmp_path):
@@ -6185,6 +6186,44 @@ def test_consumer_checks_refuses_missing_empty_or_corrupt_junit_and_invalid_pin(
     cut._sandboxed = write_corrupt
     with pytest.raises(CutError, match="unreadable JUnit report"):
         cut.consumer_checks(Path(sys.executable), product, ("node", "npm"))
+
+
+def test_consumer_checks_names_skipped_pinned_guard_node_hidden_by_a_passing_sibling(tmp_path, capsys):
+    """Defect class (#1705, #2927 F1): a skipped pinned invariant node hides behind a passing sibling with no node-level evidence."""
+    work = tmp_path / "work"
+    (work / "src/.github/workflows").mkdir(parents=True)
+    (work / "src/.github/workflows/product-consumer.pin").write_text(
+        f"commit {HEAD}\ntest tests/test_a.py\n", encoding="utf-8",
+    )
+    product = work / "product"
+    product.mkdir()
+    cut = Cut(
+        work=work, dry_run=True, machinery_remote="", product_remote="", machinery_repo=REPO,
+        product_repo="example/product", host_python=Path(sys.executable), primary=tmp_path,
+        alert=False, x_agent="agy/test",
+    )
+    junit = work / "product-key-tests.xml"
+    skipped_node = "tests/test_a.py::test_account_pinned_seat[neon]"
+
+    def write_report(argv, **_kw):
+        junit.write_text(
+            '<testsuite><testcase classname="tests.test_a" name="test_guard" file="tests/test_a.py"/>'
+            '<testcase classname="tests.test_a" name="test_account_pinned_seat[neon]" file="tests/test_a.py">'
+            '<skipped message="installed machinery has no Neon seat pinned"/></testcase></testsuite>',
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    cut._sandboxed = write_report
+    cut._consumer_env = lambda *_a: {"PATH": "/usr/bin:/bin"}  # Verify Agent Deployment needs no host binding here
+    # A wheel-conditional skip is legitimate (the product's both-wheel pattern), so the cut proceeds...
+    cut.consumer_checks(Path(sys.executable), product, ("node", "npm"))
+    # ...but the skipped node is named in the cut log and in the Acceptance notes' key-test summary.
+    assert cut.key_tests == f"1 case(s) passed, 1 skipped: `{skipped_node}`"
+    line = f"product key tests skipped node(s) with the candidate: {skipped_node}"
+    assert line in capsys.readouterr().out
+    # stdout is discarded by scheduled cuts; the archived cut.log must hold every skipped node.
+    assert line in (work / "cut.log").read_text(encoding="utf-8")
 
 
 def _make_affected_test_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Cut, Path, Path]:

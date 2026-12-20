@@ -2505,6 +2505,8 @@ class Cut:
     # The bound machinery runtime (``runtime.python``); ``None`` without a host binding.
     runtime_python: Path | None = None
     review_outcomes: dict[str, ReleasePrReviewOutcome | str] = field(default_factory=dict)
+    # Product key tests' node-level outcome for the Acceptance notes: passed count and skipped node IDs.
+    key_tests: str = ""
     product_test_exec_timeout_s: float = PRODUCT_TESTS_EXEC_TIMEOUT_S
     slot_wait_timeout_s: float | None = None
     slot_wait_max_attempts: int = SLOT_WAIT_MAX_ATTEMPTS
@@ -3847,7 +3849,19 @@ class Cut:
                             + ", ".join(unpassed)
                             + f" ({len(cases)} case(s) reported); see cut.log"
                         )
-                    self.say(f"{name} passed with the candidate wheel ({len(cases)} case(s))")
+                    # A skipped invariant node is not proven even when a sibling in its file passed. Skips can
+                    # legitimately depend on the installed wheel, so name each one instead of refusing it.
+                    skipped = [case.node_id for case in cases if case.outcome == "skipped"]
+                    self.key_tests = f"{len(cases) - len(skipped)} case(s) passed, {len(skipped)} skipped"
+                    if skipped:
+                        # stdout is not kept; the archived cut.log is the durable record of every skipped node.
+                        line = f"{name} skipped node(s) with the candidate: " + ", ".join(skipped)
+                        self.say(line)
+                        self._append_cut_log(line)
+                        cap = junit_results.SUMMARY_ROW_CAP
+                        more = f"; {len(skipped) - cap} more in cut.log" if len(skipped) > cap else ""
+                        self.key_tests += ": " + ", ".join(f"`{node}`" for node in skipped[:cap]) + more
+                    self.say(f"{name} passed with the candidate wheel ({self.key_tests})")
                     continue
                 if result.returncode:
                     failure = "product runtime sandbox could not start" if result.stderr.startswith("bwrap:") else f"{name} failed"
@@ -5164,7 +5178,8 @@ def execute(cut: Cut) -> int:
         "consumer.\n"
         f"- Product tests that import or read a wheel file changed since v{cut.baseline}, before the tag: {affected}.\n"
         f"- Product test collection with the candidate first, before the tag: {collected}.\n"
-        "- Product key tests and the Verify Agent Deployment entry point passed with the candidate wheel, before the tag.\n"
+        f"- Product key tests ({cut.key_tests}) and the Verify Agent Deployment entry point passed with the "
+        "candidate wheel, before the tag.\n"
         f"- Review-contract canary at `{cut.head}`: {'; '.join(table)}; receipt check passed."
     )
     cut.promote(release_body(cut, section, files, consumer_lock, ci, acceptance))
