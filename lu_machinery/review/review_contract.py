@@ -1615,7 +1615,7 @@ def _cited_fact_clauses(text: str, *, sources: bool) -> list[tuple[str, tuple[st
     Returns each cited clause with its claim parts. A ``sources`` value is a list of semicolon-separated
     excerpts, each its own part. Other prose first drops each labelled note on code, CI or tests (#3003);
     a semicolon clause that cites a source is then one claim whose parts are its paragraphs, list items
-    (without their markers) and sentences. A split never falls inside a citation or a word-gloss pairing.
+    (without their markers) and sentences. Only these later splits avoid citations and word-gloss pairings.
     """
     def kept_part(part: str) -> bool:
         return part.strip().casefold() not in {"", "none", "n/a", "no sources"}
@@ -1688,9 +1688,13 @@ _RESULT_GRAMMAR = {
         rf"check_russian_shadow[ \t]+returned[ \t]+no[ \t]+(?:Russian[ \t]+)?match(?:es)?[ \t]+for[ \t]+"
         rf"(?:(?P<words>{_RESULT_WORDS})|(?P<them>{_RESULT_THEM}))"
     ),
-    # The claim covers every check_text call and takes no scope: a phrase or quote after it needs an excerpt.
+    # The claim covers every check_text call and takes no scope: a phrase or quote after it is refused.
     "check_text": re.compile(r"check_text[ \t]+returned[ \t]+no[ \t]+problems(?P<suspicions>[ \t]+or[ \t]+suspicions)?"),
 }
+# Prose that names one of these tools, in any wording. In a JSON excerpt the name is a whole string token.
+_RESULT_TOOL_PROSE = re.compile(
+    rf"(?:{'|'.join(_RESULT_GRAMMAR)})(?!\w)(?!\\*\"[ \t]*(?:[,:}}\]]|\Z))", re.IGNORECASE,
+)
 _RESULT_SEGMENT_END = re.compile(r"(?:,[ \t]+and|,)[ \t]*\Z")
 
 
@@ -1740,14 +1744,15 @@ def _result_segment_holds(
         for key in keys:
             outcomes = []
             for call in calls:
-                words = call["arguments"].get("words")
-                asked = isinstance(words, list) and any(
-                    isinstance(word, str) and _result_word_key(word) == key for word in words
-                )
                 for view in _result_views(call, "matches"):
                     matches = view["matches"]
-                    if not isinstance(matches, Mapping):
+                    # The result lists every word it checked; a provider stream can cut the arguments (review F15).
+                    words = view.get("words", call["arguments"].get("words"))
+                    if not isinstance(matches, Mapping) or not isinstance(words, list) or not all(
+                        isinstance(word, str) for word in words
+                    ):
                         return False
+                    asked = any(_result_word_key(word) == key for word in words)
                     analyses = [value for name, value in matches.items() if _result_word_key(str(name)) == key]
                     if analyses or asked:
                         outcomes.append(any(isinstance(value, list) and value for value in analyses))
@@ -2258,8 +2263,9 @@ def validate_item_claims(
                 claims_total += len(claims)
                 # A cited clause is supported as one excerpt, as on the base, or else part by part through the
                 # result forms only (#3003). An excerpt is never matched in parts, so a fragment cannot borrow
-                # the output of another word than the one its clause names.
-                if any(
+                # the output of another word than the one its clause names. Prose that names a result-form tool is
+                # never an excerpt: Sources echoes a query even on a miss, so it could quote itself (review F14).
+                if (sources or not _RESULT_TOOL_PROSE.search(clause)) and any(
                     isinstance(event.get("tool"), str)
                     and isinstance(event.get("arguments"), Mapping)
                     and event.get("status", "ok") == "ok"

@@ -84,12 +84,14 @@ paragraph or list item starts with `Code: `, `CI: ` or `Tests: `, it names no so
 Ukrainian word, and each of its sentences is one operational fact: a count in a state
 (`12 tests passed, 0 failed`, `1 commit added since <sha>`), or the status of a code span (a single
 token in backticks), run, job, CI Gate, head or commit (`` `x.py` was changed ``, `run 123 passed`,
-`the CI Gate passed on <sha>`). Any other labelled paragraph stays part of its clause. A split never
-falls inside a source citation or a word-gloss pairing.
+`the CI Gate passed on <sha>`). Any other labelled paragraph stays part of its clause. Every semicolon
+ends a clause; splits into paragraphs, list items and sentences never fall inside a source citation or
+a word-gloss pairing.
 
 A result-form sentence reports results in one of these forms only, joined by `, and`, with nothing
-before the first tool name. Each form is checked against every captured call
-of the review, not only the receipts a row cites:
+before the first tool name. Prose that names one of these three tools must use its form: it is never
+matched as an excerpt, because Sources repeats a query in its answer. Each form is checked against
+every captured call of the review, not only the receipts a row cites:
 
 - `verify_words found <word>, <word> and <word>`: some call found each word, and no call that
   checked it failed to find it.

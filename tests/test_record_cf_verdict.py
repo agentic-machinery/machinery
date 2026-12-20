@@ -6040,6 +6040,58 @@ def test_check_text_claim_takes_no_quoted_scope_and_unscoped_reads_every_call(st
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+@pytest.mark.parametrize("claim", [
+    "check_text returned no problems.", f"check_text returned no problems for «{REV5E_BIOGRAPHY_TEXT}».",
+    "check_text\nreturned no problems.", '"check_text" gave no problems.', "mcp__sources__check_text returned no problems.",
+    "verify_words found хліб.", "Check_russian_shadow returned no Russian match for хліб.",
+])
+def test_result_assertion_echoed_by_a_sources_query_is_not_an_excerpt(claim):
+    """Defect class (#3003 review F14): Sources repeats a query in its answer even on a miss, so a reviewer's
+    own assertion about a result tool matches as a literal excerpt and the contradicting calls are never read.
+    """
+    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
+
+    echo = {"schema": "sources.tool-result.v1", "status": "ok", "query": {"query": claim}, "hits": []}
+    trace = _rev5e_trace(check_text=((REV5E_BIOGRAPHY_TEXT, REV5E_BIOGRAPHY_PROBLEMS, []),)) + _relay_line(
+        "search_style_guide", {"query": claim}, f'No results in style guide for: "{claim}"', echo)
+    events = captured_sources_events(trace, trusted_relay=True)
+    assert any(claim in text for text in events[-1]["result"])
+    _, result = validate_ukrainian_reply_claims(_rev5e_reply(claim), tool_events=events)
+    assert result.claims_unsupported == 1, claim
+    # A JSON excerpt that holds the tool name as a value is still literal captured output.
+    _, result = validate_ukrainian_reply_claims(_rev5e_reply('"tool":"verify_words","success":true'), tool_events=events)
+    assert (result.claims_total, result.claims_unsupported) == (1, 0), result.dropped_claims
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+def test_verify_words_claim_reads_the_whole_batch_from_the_result():
+    """Defect class (#3003 review F15): a Codex stream keeps only the first 50 argument words, so a batch that
+    failed to find a later word adds no outcome, and another call's hit alone supports the claim.
+    """
+    from lu_machinery.agent_runtime.tool_calls import ARGUMENT_ITEM_LIMIT
+    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
+    from tests.helpers.codex_exec_stream import item_completed, jsonl
+
+    batch = ["слово" + "а" * count for count in range(ARGUMENT_ITEM_LIMIT)] + ["пісня"]
+
+    def unsupported(*calls):
+        items = []
+        for index, (words, found) in enumerate(calls):
+            prose, structured = _verify_words_result(words, found)
+            items.append(item_completed(
+                f"item_{index}", "mcp_tool_call", server="sources", tool="verify_words", arguments={"words": words},
+                result={"content": [{"type": "text", "text": prose}], "structured_content": structured},
+                status="completed",
+            ))
+        _, result = validate_ukrainian_reply_claims(
+            _rev5e_reply("verify_words found пісня."), tool_events=captured_sources_events(jsonl(*items)))
+        return result.claims_unsupported
+
+    assert unsupported((["пісня"], ["пісня"]), (batch, batch)) == 0
+    assert unsupported((["пісня"], ["пісня"]), (batch, batch[:-1])) == 1
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
 def test_check_text_no_problems_claim_reads_the_uncapped_summary_counts():
     """Defect class (#3003 successor extension-round review F13): Sources caps problems and suspicions
     together, so an earlier suspicion can fill the cap and leave the problems list empty while the summary
