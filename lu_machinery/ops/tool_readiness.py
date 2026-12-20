@@ -636,7 +636,7 @@ class PullRequest:
     author: str  # the agent name its branch starts with
 
 
-def targets_for(config: Config, seat: Seat, pulls: Sequence[PullRequest]) -> list[tuple[int, str | None]]:
+def targets_for(config: Config, seat: Seat, pulls: Sequence[PullRequest]) -> Sequence[tuple[int, str | None]]:
     """The PRs a canary may read, best first, each with the author model to pass beside it for a reviewer.
 
     A reviewer needs a PR by another family. The dispatcher compares families only, so that family's writer seat
@@ -681,7 +681,8 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
     def unmeasured(reason: str, error: str = "") -> dict[str, Any]:
         return {**cell, "tools": {tool: _cell(NOT_RUN, reason, error) for tool in seat.tools}}
 
-    launched, deadline = None, settings.clock() + settings.launch_window_s
+    launched: CommandResult | None = None
+    deadline = settings.clock() + settings.launch_window_s
     for attempt, target in enumerate(targets_for(config, seat, pulls)):
         task_id = cell["task_id"] = f"{run_id}-{label}-{seat.id}" + (f"-{attempt + 1}" if attempt else "")
         values = {"pr": str(target[0]), "slug": slug, "branch": task_id, "task_id": task_id}
@@ -689,8 +690,10 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
             prompt = Path(folder) / "canary.md"
             prompt.write_text(brief(seat.tools, nonce, values), encoding="utf-8")
             argv = _launch_args(config, seat, server, task_id, prompt, target)
-            while (launched := command(argv, 300.0)).returncode == _DEFERRED and settings.clock() < deadline:
+            launched = command(argv, 300.0)
+            while launched.returncode == _DEFERRED and settings.clock() < deadline:
                 settings.sleep(settings.retry_s)
+                launched = command(argv, 300.0)
         if launched.returncode in {0, _DEFERRED}:
             break
     if launched is None:
