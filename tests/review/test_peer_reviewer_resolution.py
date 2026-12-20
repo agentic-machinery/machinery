@@ -10,9 +10,12 @@ from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.review import closeout_cli
 
 
-@pytest.mark.parametrize("browser", [False, True])
-def test_placed_pr_resolution_uses_the_authority_reply(tmp_path, monkeypatch, capsys, browser):
-    """Defect class: a placed author resolves against absent peer routing state."""
+@pytest.mark.parametrize(("profile", "browser", "first"), [
+    ("infra", False, None), ("infra", True, None), ("code", False, None),
+    ("ukrainian", False, None), ("ukrainian", False, "gemini-4-neon-high"),
+])
+def test_placed_pr_resolution_uses_the_authority_reply(tmp_path, monkeypatch, capsys, profile, browser, first):
+    """A placed author must reach the authority without losing the domain or the first seat's exclusion."""
     state = tmp_path / "review.json"
     head = "b" * 40
     state.write_text(json.dumps({
@@ -33,12 +36,15 @@ def test_placed_pr_resolution_uses_the_authority_reply(tmp_path, monkeypatch, ca
         request = peer_relay.parse_request(json.dumps(request))
         assert request["verb"] == "review-resolve" and request["head"] == head and request["pr"] == 17
         assert request.get("required_capability") == (["browser"] if browser else None)
+        assert request["profile"] == request["domain"] == profile
+        assert request.get("first_seat_model") == first
         return subprocess.CompletedProcess([], 0, json.dumps(result).encode(), b"")
 
     monkeypatch.setattr(peer_relay, "_ssh", ssh)
     assert closeout_cli.main([
         "--state-file", str(state), "resolve-reviewer", "--author-model", "gpt-6.2-sol",
-        "--review-profile", "infra", "--risk", "critical", "--repository", "example/machinery",
+        "--review-profile", profile, "--domain", profile, "--risk", "critical", "--repository", "example/machinery",
+        *(["--first-seat-model", first] if first else []),
         *(["--required-capability", "browser"] if browser else []),
     ]) == 0
     assert json.loads(capsys.readouterr().out) == result
