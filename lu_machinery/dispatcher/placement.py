@@ -737,7 +737,7 @@ def main_only_reason(record_path: Path, *, takeover: bool, budget: int = Placeme
                      check_upload: Callable[[dict[str, bytes]], None] | None = None) -> str | None:
     """Dependencies that launch_blobs and the live task's relay cannot provide on a peer."""
     if takeover:
-        return "branch or PR takeover needs ownership and prior task records on main"
+        return "PR ownership on a peer requires explicit --server and --branch without --pinned-head (use --expected-head)"
     try:
         staged = _staged_files(record_path.with_suffix(".inputs"), budget)
         if check_upload is not None:
