@@ -14,7 +14,7 @@ are proposals; nothing was changed in either product.
      KubeDojo `/`, `/quality`, `/quality/{module}` and `/uk`. [#2949](https://github.com/agentic-machinery/machinery/issues/2949)
      is its first slice.
   2. **One document list** for all projects, also in the project detail. It replaces both `/artifacts` browsers.
-- **Do not copy KubeDojo `/quality` as it is.** It works, but it has eight defects (section 5). The worst: the first
+- **Do not copy KubeDojo `/quality` as it is.** It works, but it has nine defects (section 5). The worst: the first
   load takes 25 to 31 seconds, and the page keeps saying "Connected" after its API has stopped.
 - **Do not copy the Learn Ukrainian totals as they are.** They leave out the current A1 track, which has all 55 planned
   modules published (section 3).
@@ -56,6 +56,7 @@ declaring a home page, the machinery home takes over `/`.
 | `/` (`/index.html`) | Totals: tracks, modules, published, plans reviewed, research documents | `/api/dashboard/overview` | 200, **wrong**: 20 tracks, 1,979 modules, 351 published. The current A1 track is missing | Move: `/projects`, curriculum section |
 | `/curriculum-dashboard.html` | The same totals by track, then each module's plan and content | `/api/dashboard/overview`, `/track/{track_id}`, `/module/{track_id}/{slug}` | 200, **partial**: same A1 gap; the audit, review and build fields are empty | Move: `/projects`, curriculum section. Leave out the empty fields |
 | `/artifacts/` (`/artifacts.html`) | Reports, handoffs and decisions, with filters: 1,465 in Git, 1,757 live | `/api/artifacts/html` | 200, current | Move: the shared document list. Duplicates KubeDojo `/artifacts` |
+| `/artifacts/{root}/{path}`, alias `/files/{root}/{path}` | One document, opened from a card in that list | The file, through the Monitor's own `lu_machinery/api/docs_router.py` | 200, current: 40 of 40 sampled documents opened in the clone. Not requested live | Keep: it is already Monitor code. The shared list keeps these links, and the KubeDojo documents need the same route |
 | `/monitor.css`, `/product-nav.js` | Page assets | Static files | 200 | Drop with the pages |
 
 No page overflowed sideways or raised a script error at either width.
@@ -98,7 +99,7 @@ filters out tracks whose `module_source` is `plans-fallback`, and A1 is the only
 | `/api/batch/dispatcher`, `/api/batch/dispatcher/running`, `/api/batch/dispatcher/logs`, `/api/batch/failures`, `/api/batch/checkpoints`, `POST /api/batch/dispatcher/scan` | The old batch dispatcher | Batch state files, process list | None found | 200, empty; POST not requested | Drop. Duplicates Monitor `/fleet` |
 | `/api/comms/batch-progress`, `/api/comms/batch-progress/{track}` | Progress of batch builds | Batch state files | Monitor fleet projection | 200, empty | Drop, with the projection |
 | `/ws/batch` | A heartbeat every 5 seconds, no data | None | None found | Not requested | Drop |
-| `/api/config` | Version and 21 levels | Constants, manifest | None found | 200, current | Drop: `/api/health` has the version |
+| `/api/config` | Version and 21 levels | Constants, manifest | `lu_machinery/ops/verify_run.py`, through the route contract | 200, current | Drop, with its route contract: `/api/health` has the version, and the manifest has the levels |
 | `/api/sources/search_text`, `/api/sources/search_literary`, `/api/sources/stats`, `/api/sources/browse_images`, `/images/{path}` | Textbook search, statistics, page images | `data/sources.db`, image files | Agent quick reference | Live: text and literary search return results in 0.4 s and 1.3 s; `browse_images` finds 0 images. In the clone all are empty | Drop, once live request logs show no reader. Duplicates the Sources MCP server |
 | `/api/site/deployments` | The last public site deployments | GitHub Actions, through `gh` | `workflow.md` | 200, current: 5 runs, newest the same day | Move: `/projects`, one line "last deployed" |
 | `/api/telemetry/module-builds`, `/api/telemetry/module-builds/{level}/{slug}`, `POST /api/telemetry/module-builds` | Tokens used per module build | Telemetry database | Build prompts, `lint_prompts.py` | 200, empty: 0 records, live too; POST not requested | Drop, after the prompts and the lint rule change: nothing has reported to it. Duplicates the KubeDojo routes |
@@ -108,13 +109,19 @@ filters out tracks whose `module_source` is `plans-fallback`, and A1 is the only
 `/api/state/ready-to-build` and `/api/rag/*` are already retired and answer 404. `hramatka_router.py` is in the same
 folder, but the Monitor does not mount it, so its three routes are out of scope.
 
+**The API verifier also reads most of these routes.** `lu_machinery/ops/verify_run.py` requests every route without a
+path parameter that the product's `route_contracts.py` covers: all of them in this table except
+`/api/comms/batch-progress` and `/api/telemetry/module-builds`. "None found" does not count it. Remove each
+route's contract together with its handler: the verifier counts a 404 as a pass, so it would keep requesting a removed
+route and report success.
+
 **Why so many rows are dead.** At this commit the curriculum has no tracked `orchestration/`, `status/` or `review/` file
 and no `llm_qg.json`. The live
 service returned the same zero counts.
 
 ## 4. KubeDojo
 
-A separate service, `scripts/local_api.py`, on port 8768.
+A separate service, `scripts/local_api.py`.
 
 ### Pages
 
@@ -122,7 +129,7 @@ A separate service, `scripts/local_api.py`, on port 8768.
 | --- | --- | --- | --- | --- |
 | `/` (alias `/dashboard`) | Accepted pages by track; recorded work | `/api/content/coverage` | 200, current: 54 of 1,093 English pages accepted. Same slow first load as `/quality` | Move: `/projects`, KubeDojo (#2949). Drop the alias |
 | `/quality` | Every page with its acceptance, blockers and recorded work | `/api/content/coverage` | 200, **partial**: see section 5 | Move: `/projects`, curriculum section, with the defects fixed |
-| `/quality/{module}` | Acceptance, layers and evidence of one page | The coverage report, page frontmatter | 200; an unknown module gives a 404 page. 31 s when it is the first request; 2.4 s live | Move: the drill-down of that section |
+| `/quality/{module}` | Acceptance, layers and evidence of one page | The coverage report, page frontmatter | 200; an unknown module gives a 404 page. 31 s when it is the first request; 2.4 s live. Its two source links are broken (Q9) | Move: the drill-down of that section |
 | `/operations` | Active leases and the pipeline snapshot | `/api/pipeline/leases`, `/api/pipeline/v2/status` | 200, **dead**. Live: the database exists, with 0 leases, 0 events and nothing queued. In the clone, which has no database, both halves say "Unavailable" | Drop. Duplicates Monitor `/fleet` |
 | `/uk` | Ukrainian translation by page | `/api/uk/board` | 200, current: 396 current, 166 stale, 531 missing | Move: the Ukrainian row of the curriculum section |
 | `/telemetry` | Tokens per module build | `/api/telemetry/module-builds` | 200, empty: 0 records, live too | Drop. Its path also clashes with Monitor `/telemetry` |
@@ -141,12 +148,12 @@ No page overflowed sideways or raised a script error at either width.
 | `/api/uk/board` | Translation state by page | Page files, word ratio, calque-review stamps | `/uk` | 200, current, 1.9 s | Move: the Ukrainian row |
 | `/api/artifacts` | The document list | Documentation tree | `/artifacts` | 200, current | Move: the shared document list |
 | `/api/telemetry/module-builds`, `/api/telemetry/module-builds/{track}/{slug}`, `POST /api/telemetry/module-builds` | Tokens per module build | `.pipeline/telemetry/module_builds.db` | `/telemetry` | 200, empty: 0 records, live too; POST not requested | Drop, with the recording step in `finalize_module.sh` |
-| `/api/tracks/readiness` | Share of pages ready, by track | Two old frontmatter flags | `AGENTS.md` | 200 after **160 s** (156 s live), **wrong**: Prerequisites 0% ready, while 50 of its 51 pages are accepted | Drop: coverage replaces it |
-| `/api/quality/scores` | A score from page length and headings | Page files | `rubric_gaps.py`, `run_section_v3.py`, `AGENTS.md` | 200, **no signal**: 827 of 831 modules score 5.0 | Drop, after the two scripts call the function directly |
+| `/api/tracks/readiness` | Two measures by track and section: `readiness_pct`, and `source_accepted`, the pages whose source receipt matches the live page | Two old frontmatter flags for the first; page files, the ledger and citation seeds for the second | `AGENTS.md`, `CLAUDE.md` | 200 after **160 s** (156 s live). `readiness_pct` is **wrong**: Prerequisites 0%, while 50 of its 51 pages are accepted. `source_accepted` is current: 46 of 831, live too | Move `source_accepted` to the curriculum section: the coverage report has no such count. Then drop the route and `readiness_pct`, after both files change |
+| `/api/quality/scores` | A score from page length and headings | Page files | `rubric_gaps.py`, `run_section_v3.py`, `AGENTS.md` | 200, **no signal**: 827 of 831 modules score 5.0 | Drop, after the two scripts call the function directly and `AGENTS.md` changes |
 | `/api/citations/status` | Pages that fail the citation check | Page files | None found | 200, current: 101 of 831 fail | Drop the route; the check still runs as a script |
-| `/api/reviews` | 829 older review records | `.pipeline/reviews/` | `AGENTS.md`, onboarding | 200, old: they predate the current acceptance workflow | Drop, after `AGENTS.md` changes |
-| `/api/module/{key}/state` | State and advice for one page | Page files, pipeline stores | `AGENTS.md` | 200, partial: it advises the removed `scripts/pipeline_v2` command | Drop: the drill-down replaces it |
-| `/api/module/{key}/lease`, `/api/module/{key}/orchestration/latest`, `/api/pipeline/leases`, `/api/pipeline/v2/events`, `/api/pipeline/v2/stuck` | Pipeline leases, events, stuck jobs | `.pipeline/v2.db` | `/operations`, `AGENTS.md` (`leases`) | 200, dead. Live: 0 leases, 0 events, 0 stuck jobs. Clone: `exists: false` | Drop, after `AGENTS.md` changes |
+| `/api/reviews` | 829 older review records | `.pipeline/reviews/` | `AGENTS.md`, `CLAUDE.md`, onboarding | 200, old: they predate the current acceptance workflow | Drop, after both files change |
+| `/api/module/{key}/state` | State and advice for one page | Page files, pipeline stores | `AGENTS.md`, `CLAUDE.md` | 200, partial: it advises the removed `scripts/pipeline_v2` command | Drop, after both files change: the drill-down replaces it |
+| `/api/module/{key}/lease`, `/api/module/{key}/orchestration/latest`, `/api/pipeline/leases`, `/api/pipeline/v2/events`, `/api/pipeline/v2/stuck` | Pipeline leases, events, stuck jobs | `.pipeline/v2.db` | `/operations`, `AGENTS.md` and `CLAUDE.md` (`leases`) | 200, dead. Live: 0 leases, 0 events, 0 stuck jobs. Clone: `exists: false` | Drop, after both files change |
 | `/api/pipeline/v2/status` | Pipeline queue | `.pipeline/v2.db` | `/operations` | Live: 200 with nothing queued. Clone: **404** `missing_db` | Drop |
 | `/api/translation/v2/status` | Translation queue | `.pipeline/translation_v2.db` | None found | 200, dead: `queue: null` | Drop |
 | `/api/388/batches`, `/api/388/batch/{log_stem}` | Runs of the retired #388 batch tool | `logs/388_*.jsonl` | None found | 200 with none; 404 | Drop |
@@ -175,6 +182,7 @@ rejected records and the same size to the byte. These defects were reproduced in
 | Q6 | **Three pages are labelled "Not recorded" although the ledger has work for them** | `ai-history/ch-01-the-laws-of-thought.md` and `part3-cumulative-quiz.md` (CKA) are `awaiting_review`, and `module-3.1-services.md` (CKA) is `preparing`. All three are among the rejected records | Show "record out of date" and the last recorded state |
 | Q7 | **Each refresh sends 3.0 MB, uncompressed, every 60 seconds** | 3,029,277 bytes, no `Content-Encoding`. About 91% of the page rows belong to pages with no review. `new_pages`, 1,601 paths, is never used by the page | Send totals first, and rows on request |
 | Q8 | **The list opens on pages with nothing to act on** | The first row is the 404 page, then unreviewed chapters. On a phone the list starts 1,745 pixels down. "Process time: Not measured" is on all 1,655 rows; its source, `.agent/module-timing.jsonl`, is not in Git, and the live value was not checked | Open on waiting, blocked and rejected work |
+| Q9 | **The "english" and "ukrainian" links on a page's detail view are broken** | Both point to `/src/content/docs/…`, which the service does not serve: 404 for both | Link to the file on GitHub or to the published page |
 
 Two things look wrong but are not defects:
 
@@ -193,9 +201,10 @@ pages, is parked. It would protect pages that this plan removes, so I recommend 
    new section copies wrong figures.
 2. **Build the curriculum section** on `/projects` after #2949, then retire the six pages it replaces.
 3. **Build the document list**, then retire both `/artifacts` browsers.
-4. **Move the callers** named in the tables: the session scripts, `workflow.md`, KubeDojo's `AGENTS.md`, and the learner
-   site's `LiveStatus.tsx`.
-5. **Remove the rest.** Before each removal, check the live request log for readers that a code search cannot find.
+4. **Move the callers** named in the tables: the session scripts, `workflow.md`, KubeDojo's `AGENTS.md` and `CLAUDE.md`,
+   and the learner site's `LiveStatus.tsx`.
+5. **Remove the rest**, each Learn Ukrainian route with its route contract. Before each removal, check the live request
+   log for readers that a code search cannot find.
 
 **For the owner:** `/api/state/preparation/{track}/{slug}` and the Atlas job control routes are not UI features. They need
 a home, or an explicit exception, before AC-03 can close.
