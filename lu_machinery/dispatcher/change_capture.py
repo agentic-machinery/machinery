@@ -127,7 +127,7 @@ def snapshot(tree: Path) -> dict:
         try:
             state["protected"][key] = fingerprint(key, path, deadline)
         except _ERRORS:
-            gaps.append(key)
+            gaps.append(key.replace(".", "_"))
     return state
 
 

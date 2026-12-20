@@ -135,6 +135,6 @@ def settle(record: dict, tree: Path, *, placed: bool, drafts: list[str] | None =
         audit["actual"]["protected"] = sorted(k for k, (a, b) in fingerprints.items() if a and b and a != b)
         audit["gaps"] = sorted(gaps)
         _compare(record, audit, files)
-    except Exception as exc:
-        audit["gaps"].append("capture_failed_" + type(exc).__name__)
+    except Exception:
+        audit["gaps"].append("capture_failed")
     change_report.enforce(record)
