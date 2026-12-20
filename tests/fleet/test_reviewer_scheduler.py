@@ -116,9 +116,9 @@ def test_unknown_load_counts_rank_after_observed_counts():
 @pytest.mark.usefixtures("configured_roots")
 @pytest.mark.parametrize(("a", "b", "b_pool", "b_reading", "account"), [
     # Rows are (pace deficit, hours to reset, remaining %).
-    pytest.param((-0.55, 2, 90.0), (-0.10, 48, 40.0), {}, {}, "b", id="both-ahead-least-ahead-b"),
-    pytest.param((-0.10, 48, 40.0), (-0.55, 2, 90.0), {}, {}, "a", id="both-ahead-least-ahead-a"),
-    pytest.param((-0.20, 2, 90.0), (0.30, 48, 40.0), {}, {}, "b", id="behind-beats-ahead"),
+    pytest.param((-0.55, 30, 90.0), (-0.10, 48, 40.0), {}, {}, "b", id="both-ahead-least-ahead-b"),
+    pytest.param((-0.10, 48, 40.0), (-0.55, 30, 90.0), {}, {}, "a", id="both-ahead-least-ahead-a"),
+    pytest.param((-0.20, 30, 90.0), (0.30, 48, 40.0), {}, {}, "b", id="behind-beats-ahead"),
     pytest.param((-0.20, 48, 90.0), (-0.20, 2, 40.0), {}, {}, "b", id="tie-earliest-reset"),
     pytest.param((-0.20, 48, 40.0), (-0.20, 48, 90.0), {}, {}, "b", id="tie-most-room"),
     pytest.param((-0.20, 48, 40.0), (-0.20, 48, 40.0), {}, {}, "a", id="full-tie-keeps-a"),
@@ -127,10 +127,15 @@ def test_unknown_load_counts_rank_after_observed_counts():
     pytest.param((-0.55, 48, 40.0), (-0.10, 2, 90.0), {"status": "near_cap"}, {}, "a", id="b-near-cap"),
     pytest.param((-0.55, 48, 40.0), (-0.10, 2, 90.0), {"conserve": True}, {}, "a", id="b-plan-closed"),
     pytest.param((-0.55, 48, 40.0), (-0.10, 2, 90.0), {}, {"freshness": "stale"}, "a", id="b-stale-reading"),
+    pytest.param((0.80, 100, 70.0), (-0.10, 20, 10.0), {}, {}, "b", id="b-last-day-beats-larger-deficit"),
+    pytest.param((-0.10, 20, 10.0), (0.80, 100, 70.0), {}, {}, "a", id="a-last-day-beats-larger-deficit"),
+    pytest.param((0.80, 20, 70.0), (0.10, 5, 10.0), {}, {}, "b", id="both-in-last-day-earliest-reset"),
+    pytest.param((0.80, 100, 70.0), (0.10, 20, 5.0), {}, {}, "a", id="b-last-day-at-target-left"),
 ])
 def test_agy_review_account_is_min_max_on_the_signed_pace(a, b, b_pool, b_reading, account):
     """Defect class (#2906): negative pace deficits clamp to zero, so with both AGY accounts ahead of pace
-    the review goes by reset or room to the one further ahead, or an ineligible b wins on its deficit."""
+    the review goes by reset or room to the one further ahead, or an ineligible b wins on its deficit; or the
+    account in its last day loses to a larger deficit with a later reset and its rest expires."""
     now = datetime.now(UTC)
 
     def reading(row, **extra):

@@ -36,14 +36,16 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import configured_state_root
 from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
 from lu_machinery.common.safe_unit_install import InstallError, open_unit_dir
+from lu_machinery.dispatcher.pool_pace import FINAL_DAY_HOURS, TARGET_LEFT_PCT
 from lu_machinery.fleet import credit_lane, quota_history
 
 QUEUE_SCHEMA, STATE_SCHEMA = "account-watch-queue.v1", "account-watch-state.v1"
 STATE_DIR_ENV, ROUTING_BUDGET_PATH = "LU_ACCOUNT_WATCH_STATE_DIR", "/api/state/routing-budget"
 MAX_RESPONSE_BYTES, _JSON_MAX_DEPTH = 4 * 1024 * 1024, 64
 WARN_HOURS, WARN_PROJECTED_LEFT_PCT = 48.0, 5.0
-DRAIN_HOURS, DRAIN_LEFT_PCT = 12.0, 2.0
-FINAL_WINDOW_HOURS, FINAL_LEFT_PCT, FINAL_MAX_DURATION_S = 2.0, 1.5, 1200
+# Owner order 2026-12-20: in the last day before a reset, start prepared work until about TARGET_LEFT_PCT of the
+# window would be left; in the last two hours a short job may still start, but nothing starts near 3% left.
+FINAL_WINDOW_HOURS, STOP_LEFT_PCT, FINAL_MAX_DURATION_S = 2.0, 3.0, 1200
 STOP_MINUTES, MAX_SESSION_USED_PCT = 20.0, 85.0
 MIN_FLOOR_PCT = 100.0 - credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT
 IDLE_ZERO_BURN_HOURS, TRAILING_BURN_HOURS, MIN_BURN_SPAN_S = 2.0, 6.0, 600.0
@@ -472,6 +474,25 @@ def _same_reset_window(stored_iso: object, current: dt.datetime | None) -> bool:
     return abs((stored - current).total_seconds()) <= RESET_MATCH_TOLERANCE_S
 
 
+def _prior_start_may_run(prior: object, reset_key: str, reset: dt.datetime | None, now: dt.datetime) -> bool:
+    """Whether this window's last automatic start can still be running: its hard timeout plus a margin has not passed.
+
+    A record without a readable start or duration counts as running for the rest of its window.
+    """
+    if not isinstance(prior, Mapping) or not (
+        prior.get("window_resets_at") == reset_key or _same_reset_window(prior.get("window_resets_at"), reset)
+    ):
+        return False
+    started, duration = _moment(prior.get("dispatched_at")), _number(prior.get("max_duration_s"))
+    return started is None or duration is None or now < started + dt.timedelta(seconds=duration, minutes=STOP_MINUTES)
+
+
+def _reset_order(pool: str, row: object) -> tuple[float, str]:
+    """Earliest reset first, so a standby job that fits two accounts goes to the one that ends first."""
+    reset = _moment(row.get("weekly_resets_at") or row.get("resets_at")) if isinstance(row, Mapping) else None
+    return (reset.timestamp() if reset is not None else float("inf"), pool)
+
+
 def _canonical_window_key(state: dict[str, Any], pool: str, reset_iso: str | None) -> str:
     current = _moment(reset_iso)
     if current is None:
@@ -577,7 +598,7 @@ def tick(
         today = f"{now:%Y-%m-%d}"
         for key in [k for k in state.get("notices", {}) if k.startswith("overspend:") and not k.endswith(today)]:
             state["notices"].pop(key, None)
-        for pool in sorted(pools_map):
+        for pool in sorted(pools_map, key=lambda name: _reset_order(name, pools_map[name])):
             if not isinstance(row := pools_map[pool], Mapping):
                 continue
             fc = forecast_pool(pool, row, sub_cfg.get(pool), samples, now=now)
@@ -613,13 +634,16 @@ def tick(
             short_only = False
             prior = (state.get("dispatches") or {}).get(pool)
             per_worker = 2.0 if pool.startswith("codex") else 1.5
+            # The target may be an earlier plan or pace moment; allowance is lost only at the reset itself.
+            final_day = reset_moment is not None and (reset_moment - now).total_seconds() <= FINAL_DAY_HOURS * 3600.0
+            left_at_target = projected + MIN_FLOOR_PCT
             if not enabled:
                 skip: tuple[str, str] | None = ("disabled", "account_watch_disabled")
             elif hours <= STOP_MINUTES / 60.0:
                 skip = ("stop_window", "within_20m_stop_window")
-            elif hours <= DRAIN_HOURS and spendable >= DRAIN_LEFT_PCT and projected >= DRAIN_LEFT_PCT:
+            elif final_day and left_at_target > TARGET_LEFT_PCT:
                 skip = None
-            elif hours <= FINAL_WINDOW_HOURS and spendable >= FINAL_LEFT_PCT and projected >= FINAL_LEFT_PCT:
+            elif final_day and hours <= FINAL_WINDOW_HOURS and left_at_target > STOP_LEFT_PCT:
                 skip, short_only = None, True
             else:
                 skip = ("observe", "within_pace")
@@ -630,10 +654,8 @@ def tick(
                     skip = ("blocked_guard", "in_flight_unknown")
                 elif fc["in_flight"] > 0 and fc["in_flight"] * per_worker * hours >= spendable:
                     skip = ("covered", "covered_by_in_flight")
-                elif isinstance(prior, Mapping) and (
-                    prior.get("window_resets_at") == reset_key or _same_reset_window(prior.get("window_resets_at"), reset_moment)
-                ):
-                    skip = ("already_dispatched", "one_worker_per_pool_window")
+                elif _prior_start_may_run(prior, reset_key, reset_moment, now):
+                    skip = ("already_dispatched", "one_worker_per_pool")
             if skip is not None:
                 report["pools"][pool] = {**fc, "action": skip[0], "reason": skip[1]}
                 continue
@@ -656,6 +678,7 @@ def tick(
             state.setdefault("dispatches", {})[pool] = {
                 "window_resets_at": reset_key, "task_id": task_id, "item_id": item["item_id"],
                 "issue_ref": item["issue_ref"], "status": "launching", "dispatched_at": _utc(now),
+                "max_duration_s": item["max_duration_s"],
             }
             _write_json(resolved_state, "account_watch_state.json", state)
             code, detail = dispatch(cmd)

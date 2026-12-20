@@ -25,8 +25,12 @@ automatic starts on the next timer tick with no restart.
 
 ## Limits
 
-- Warns `claude-cto` once at 48h (>=5% projected left); starts at most one pinned read-only job per
-  pool from 12h (>=2%, or >=1.5% for <=20m jobs in the final 2h); no starts in the last 20 minutes.
+- Warns `claude-cto` once at 48h (>=5% projected left).
+- In the last 24h before a reset, starts pinned read-only jobs while more than 5% of the window would be left.
+  In the last 2h a job of at most 20 minutes may start while more than 3% would be left. Nothing starts in the
+  last 20 minutes.
+- The pool that resets first is served first. Each pool has at most one automatic job at a time: the next can
+  start once the last one's maximum duration plus 20 minutes has passed.
 - Stops on `owner_reserve_pct`, `cto_reserve_pct`, `conserve: true`, stale/unknown/corrupt state,
   5h session >=85%, and the 1% floor. Paid credits stay refused unless `credit_auto_drain` sets
   `enabled: true`, `daily_usd_cap > 0`, and `owner_approval_ref`.

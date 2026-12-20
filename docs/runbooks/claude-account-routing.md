@@ -98,7 +98,8 @@ Use account a up before its reset and close account b:
 - `preferred_claude_account`: the account an unpinned Claude dispatch takes now
   (`dispatcher.pool_pace.choose` on the served pools), or null.
 - `preferred_claude_account_reason`: why. `largest_deficit` names the account furthest
-  behind its target. `none_behind_pace`, `pace_unknown` and `no_paced_route` mean the
+  behind its target. An account in the last 24 hours before its reset with more than 5% left
+  goes before that, earliest reset first, under the same reason. `none_behind_pace`, `pace_unknown` and `no_paced_route` mean the
   dispatcher keeps its default account, and no account is named. `budget_stale` and
   `budget_malformed` mean the snapshot cannot be routed on; `default_account_refused` means
   the default account could not be resolved.
