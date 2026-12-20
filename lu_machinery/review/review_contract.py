@@ -1769,7 +1769,8 @@ def _tool_result_claim_supported(claim: str, events: Sequence[Mapping[str, Any]]
     The sentence, already without its list marker, must consist only of known tool segments. Each segment is
     checked against the successful captured calls of the tool it names.
     """
-    text = re.sub(r"[.!]\Z", "", claim.strip())
+    # Composed, so a letter written with a combining mark (``ї`` as ``і`` and U+0308) reads as one letter.
+    text = re.sub(r"[.!]\Z", "", unicodedata.normalize("NFC", claim).strip())
     starts = [match.start() for match in _RESULT_TOOL.finditer(text)]
     if not starts or starts[0] != 0:
         return False
@@ -1846,6 +1847,37 @@ def _json_text_block_object(text: str) -> Iterator[dict[str, Any]]:
         return
     if isinstance(decoded, dict):
         yield decoded
+
+
+def _structured_result_views(value: Any) -> tuple[dict[str, Any], ...]:
+    """A provider-reported call result's own JSON objects, for result forms (#3003).
+
+    That is an MCP result's ``structuredContent`` and its text blocks that are one JSON object, inside a
+    Codex rollout ``{"Ok": ...}`` envelope or not, or a result that is itself one JSON object or JSON text.
+    A failed result has none, and a JSON string nested inside a result is never decoded.
+    """
+    from lu_machinery.agent_runtime.tool_calls import tool_output_failed
+
+    if tool_output_failed(value) or (isinstance(value, Mapping) and "Err" in value):
+        return ()
+    if isinstance(value, Mapping) and set(value) == {"Ok"}:
+        return _structured_result_views(value["Ok"])
+    if isinstance(value, str):
+        return tuple(_json_text_block_object(value))
+    if isinstance(value, Mapping) and not ({"content", "structuredContent"} & set(value)):
+        return (dict(value),)
+    blocks = value.get("content") if isinstance(value, Mapping) else value
+    views: list[dict[str, Any]] = []
+    if isinstance(blocks, str):
+        views.extend(_json_text_block_object(blocks))
+    elif isinstance(blocks, list):
+        for block in blocks:
+            if isinstance(block, Mapping) and isinstance(block.get("text"), str):
+                views.extend(_json_text_block_object(block["text"]))
+    structured = value.get("structuredContent") if isinstance(value, Mapping) else None
+    if isinstance(structured, dict):
+        views.append(structured)
+    return tuple(views)
 
 
 def _captured_relay_sources_events(trace: str) -> tuple[dict[str, Any], ...]:
@@ -1929,6 +1961,7 @@ def captured_sources_events(trace: str, *, trusted_relay: bool = False) -> tuple
             "tool": params.get("ToolName"),
             "arguments": params.get("Arguments"),
             "result": None if failed else _captured_output(info.get("output")),
+            "structured": () if failed else _structured_result_views(info.get("output")),
         })
     for index, call in enumerate(normalize_tool_calls(events)):
         name = call.get("name", "")
@@ -1938,6 +1971,7 @@ def captured_sources_events(trace: str, *, trusted_relay: bool = False) -> tuple
                 "tool": re.sub(r"^mcp(?:__sources__|_sources_)", "", name),
                 "arguments": call.get("arguments"),
                 "result": _captured_output(call.get("result")),
+                "structured": _structured_result_views(call["result"]) if "result" in call else (),
             })
     return tuple(captured)
 

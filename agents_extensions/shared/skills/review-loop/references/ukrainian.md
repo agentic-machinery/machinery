@@ -97,8 +97,9 @@ of the review, not only the receipts a row cites:
   `problems` list (and `suspicions` list). If any call returned a problem, quote the clean call's
   output instead.
 
-Words are compared without stress marks, case or apostrophe differences, against each call's own
-JSON result. Any other wording needs a literal excerpt, and `sources` excerpts are always literal.
+Words are compared in composed form and without stress marks, case or apostrophe differences,
+against each call's own JSON result (its `structuredContent` or a text block that is one JSON object),
+whichever seat captured the call. Any other wording needs a literal excerpt, and `sources` excerpts are always literal.
 
 For a bound attempt, include an `evidence` array on the row. Every item `evidence` entry must
 have a receipt id (`receipt_id`) and a non-empty `quote`. The `quote` inside an item `evidence`

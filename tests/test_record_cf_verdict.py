@@ -5909,6 +5909,49 @@ def test_unscoped_check_text_claim_reads_every_captured_call_not_only_cited_rece
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+def test_result_forms_read_structured_results_from_provider_streams():
+    """Defect class (#3003 review round 4, F6): a Codex or AGY review's captured call keeps only its text
+    blocks, so a result form backed by the call's structuredContent is refused for every seat but Claude.
+    """
+    from lu_machinery.review.review_contract import (
+        _structured_result_views,
+        captured_sources_events,
+        validate_ukrainian_reply_claims,
+    )
+
+    prose, structured = _verify_words_result(("вода", "книга"), ("вода",))
+    mcp_result = {"content": [{"type": "text", "text": prose}], "structuredContent": structured, "isError": False}
+    stream = json.dumps({"type": "item.completed", "item": {
+        "type": "mcp_tool_call", "server": "sources", "tool": "verify_words",
+        "arguments": {"words": ["вода", "книга"]}, "result": mcp_result, "status": "completed",
+    }}, ensure_ascii=False) + "\n"
+    events = captured_sources_events(stream)
+    assert [event["tool"] for event in events] == ["verify_words"]
+    _, result = validate_ukrainian_reply_claims(_rev5e_reply("verify_words found вода."), tool_events=events)
+    assert result.claims_unsupported == 0, result.dropped_claims
+    _, result = validate_ukrainian_reply_claims(_rev5e_reply("verify_words found книга."), tool_events=events)
+    assert result.claims_unsupported == 1
+    # A Codex rollout keeps the same result inside an Ok envelope; an Err or MCP error result has no views.
+    assert _structured_result_views({"Ok": mcp_result}) == (structured,)
+    assert _structured_result_views({"Err": "tool failed"}) == ()
+    assert _structured_result_views({**mcp_result, "isError": True}) == ()
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+def test_result_form_reads_a_decomposed_cyrillic_letter_as_the_composed_word():
+    """Defect class (#3003 review round 4, F7): a result form spelling ї as і with U+0308 fails to parse,
+    so a canonically equal reply about the same captured word is refused.
+    """
+    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
+
+    capture = _relay_line("verify_words", {"words": ["їжа"]}, *_verify_words_result(("їжа",), ("їжа",)))
+    events = captured_sources_events(capture, trusted_relay=True)
+    for spelling in ("їжа", "і\u0308жа", "і\u0308жа\u0301"):
+        _, result = validate_ukrainian_reply_claims(_rev5e_reply(f"verify_words found {spelling}."), tool_events=events)
+        assert result.claims_unsupported == 0, (spelling, result.dropped_claims)
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
 def test_cited_clause_excerpt_is_not_stitched_from_another_words_output():
     """Defect class (#3003 review round 3, F2): once a cited clause is split, a literal fragment is matched on
     its own, so it can borrow a result that belongs to another word in the same call ("pos":"adj" of кращий
