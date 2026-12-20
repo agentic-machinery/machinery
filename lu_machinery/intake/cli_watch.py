@@ -28,7 +28,8 @@ from lu_machinery.intake.models import (
 )
 
 CLAUDE_RELEASES_URL = "https://api.github.com/repos/anthropics/claude-code/releases?per_page=10"
-CODEX_RELEASES_URL = "https://api.github.com/repos/openai/codex/releases?per_page=10"
+_CODEX_PAGE_SIZE = 2
+CODEX_RELEASES_URL = f"https://api.github.com/repos/openai/codex/releases?per_page={_CODEX_PAGE_SIZE}"
 T3CODE_RELEASES_URL = "https://api.github.com/repos/pingdotgg/t3code/releases?per_page=10"
 DEFAULT_AGY_MANIFEST_URL = (
     "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json"
@@ -198,19 +199,33 @@ def _collect_github_cli(
     timeout: float,
     max_bytes: int,
 ) -> tuple[list[IntakeItem], list[str], dict[str, Any]]:
+    def read_json(target: str) -> Any:
+        raw = fetcher(target, _github_headers(), timeout, max_bytes)
+        return json_depth.loads(raw.decode("utf-8"), max_depth=24)
+
+    # Asset metadata dominates Codex responses. Keep the same ten candidates,
+    # discard prereleases page by page and never follow a feed-supplied page URL.
+    page_size = _CODEX_PAGE_SIZE if cli_name == "codex" else 10
+    releases: list[Mapping[str, Any]] = []
     try:
-        raw = fetcher(url, _github_headers(), timeout, max_bytes)
-        payload = json_depth.loads(raw.decode("utf-8"), max_depth=24)
+        for page in range(1, 10 // page_size + 1):
+            payload = read_json(url if page == 1 else f"{url}&page={page}")
+            if not isinstance(payload, list):
+                raise UnsafeFetchError("invalid_releases_schema")
+            releases.extend(
+                r for r in payload if isinstance(r, Mapping) and not r.get("draft") and not r.get("prerelease")
+            )
+            if len(payload) < page_size:
+                break
+        if cli_name == "codex" and not releases:
+            latest = read_json(f"https://api.github.com/repos/{repo_slug}/releases/latest")
+            if not isinstance(latest, Mapping) or not latest.get("tag_name") or latest.get("draft") or latest.get("prerelease"):
+                raise UnsafeFetchError("invalid_releases_schema")
+            releases.append(latest)
     except (UnsafeFetchError, UnicodeDecodeError, ValueError, RecursionError, TypeError) as exc:
         reason = exc.reason if isinstance(exc, UnsafeFetchError) else type(exc).__name__
         return [], [f"{cli_name}:{reason}"], {"installed": installed or "unknown", "latest": "unknown"}
 
-    if not isinstance(payload, list):
-        return [], [f"{cli_name}:invalid_releases_schema"], {"installed": installed or "unknown", "latest": "unknown"}
-
-    releases: list[Mapping[str, Any]] = [
-        r for r in payload if isinstance(r, Mapping) and not r.get("draft") and not r.get("prerelease")
-    ]
     if not releases:
         return [], [], {"installed": installed or "unknown", "latest": "unknown", "releases_seen": 0}
 

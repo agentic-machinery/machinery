@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from lu_machinery.common import json_depth
+from lu_machinery.control_plane import news_store
 from lu_machinery.intake.http_safe import (
     DEFAULT_MAX_BYTES,
     DEFAULT_TIMEOUT_S,
     HttpBytesFetcher,
     UnsafeFetchError,
+    UnsafeXmlError,
     fetch_https_bytes,
+    parse_xml_safe,
 )
 from lu_machinery.intake.models import (
     CollectorResult,
@@ -23,7 +29,9 @@ from lu_machinery.intake.models import (
     safe_summary,
     safe_title,
     sanitize_event_key,
+    strip_html_text,
 )
+from lu_machinery.intake.secnews import _parse_feed_datetime, _rss_entries
 
 # Registered project key in fleet_repos.yaml (accepted by news_store.validate_projects).
 KUBEDOJO_PROJECT_KEY = "kube-dojo"
@@ -40,6 +48,24 @@ KUBEDOJO_CNCF_FEEDS: dict[str, tuple[str, str]] = {
     "coredns": ("coredns/coredns", "https://api.github.com/repos/coredns/coredns/releases?per_page=5"),
     "envoy": ("envoyproxy/envoy", "https://api.github.com/repos/envoyproxy/envoy/releases?per_page=5"),
 }
+
+ANNOUNCEMENT_FEEDS = {
+    "kubernetes-blog": "https://kubernetes.io/feed.xml",
+    "cncf-announcements": "https://www.cncf.io/announcements/feed/",
+    "lf-training": "https://training.linuxfoundation.org/feed/",
+}
+_PROGRAM_PAGES = {
+    "kubestronaut": "https://www.cncf.io/training/kubestronaut/kubestronaut-faq/",
+    "golden-kubestronaut": "https://training.linuxfoundation.org/certification/golden-kubestronaut-bundle/",
+}
+_EXAM_RE = re.compile(r"\b(?:cka|ckad|cks|kcna|kcsa|ckne|cnpe|kubestronaut)\b", re.I)
+_CHANGE_RE = re.compile(
+    r"\b(?:new|updat\w*|chang\w*|revis\w*|launch\w*|introduc\w*|retir\w*|announc\w*|transition\w*|"
+    r"effective|version|refresh\w*|releas\w*|expir\w*|mov\w*|replac\w*|require\w*|mandatory|added)\b", re.I,
+)
+_DEPRECATION_RE = re.compile(r"\b(?:deprecat\w*|remov(?:als?|ed|ing|es?)|end of life|sunset\w*)\b", re.I)
+_K8S_VERSION_RE = re.compile(r"\b(?:kubernetes|k8s)\s+v?1\.\d+\b", re.I)
+_GRADUATION_RE = re.compile(r"\bgraduat(?:e[ds]?|ion|ing)\b", re.I)
 
 _DEPRECATION_OR_EXAM_RE = re.compile(
     r"\b(?:deprecat(?:ed|ion)|removed|breaking|cka|ckad|cks|kubernetes\s+1\.\d+|v1\.\d+\.0\b|security|cve-\d{4}-\d{4,7})\b",
@@ -89,7 +115,7 @@ def discover_kubedojo_projects(kubedojo_repo: Path | None) -> tuple[str, ...]:
         if slug in discovered:
             continue
         token = slug.replace("-", " ")
-        if slug in corpus or token in corpus:
+        if slug in corpus or token in corpus or (slug == "argocd" and "argo cd" in corpus):
             discovered.append(slug)
     return tuple(discovered)
 
@@ -159,7 +185,7 @@ def _collect_commits_fallback(
         if not link.startswith("https://"):
             link = f"https://github.com/{repo_slug}/commits"
 
-        is_exam_update = slug == "cncf-curriculum" or bool(re.search(r"\b(?:cka|ckad|cks)\b", message, re.IGNORECASE))
+        is_exam_update = slug == "cncf-curriculum" or bool(_EXAM_RE.search(message))
         has_signal = bool(_DEPRECATION_OR_EXAM_RE.search(message))
         urgency = "urgent" if is_exam_update else "daily"
         severity = "high" if is_exam_update else ("medium" if has_signal else "low")
@@ -184,6 +210,121 @@ def _collect_commits_fallback(
     return items
 
 
+class _ProgramNotices(HTMLParser):
+    """Read dated prerequisite notices that do not appear in the announcement feeds."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] | None = None
+        self.notices: set[str] = set()
+        self.has_program = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "p":
+            self.parts = []
+
+    def handle_data(self, data: str) -> None:
+        if self.parts is not None:
+            self.parts.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag != "p" or self.parts is None:
+            return
+        text = " ".join("".join(self.parts).split())
+        self.parts = None
+        if "kubestronaut" in text.lower():
+            self.has_program = True
+            if re.search(r"\b20\d\d\b", text) and re.search(r"\b(?:require\w*|mandatory|prerequisites?)\b", text, re.I):
+                self.notices.add(text)
+
+
+def _program_entries(url: str, raw: bytes) -> list[dict[str, str]]:
+    parser = _ProgramNotices()
+    try:
+        parser.feed(raw.decode("utf-8"))
+        parser.close()
+    except ValueError:
+        raise UnsafeFetchError("invalid_program_html") from None
+    if not parser.has_program:
+        raise UnsafeFetchError("missing_program_content")
+    return [{"title": text, "description": text, "link": url, "published": ""} for text in sorted(parser.notices)]
+
+
+def _announcement_topic(slug: str, title: str, summary: str, watched: Sequence[str]) -> str | None:
+    """Use the headline and lead, excluding long article bodies and promotional footers."""
+    if re.search(r"\b(?:save|discount|sale|black friday)\b|\d+%\s*off", title, re.I):
+        return None
+    lead = f"{title} {summary[:400]}"
+    if _GRADUATION_RE.search(title):
+        for project in watched:
+            if project not in KUBEDOJO_CNCF_FEEDS or project == "cncf-curriculum":
+                continue
+            pattern = r"argo[ -]?cd" if project == "argocd" else re.escape(project)
+            if re.search(rf"\b{pattern}\b", title, re.I):
+                return "graduation"
+        return None
+    k8s = re.search(r"\b(?:kubernetes|k8s)\b", lead, re.I)
+    exam = _EXAM_RE.search(lead) or (
+        re.search(r"\b(?:exams?|certifications?|curricul(?:um|a))\b", lead, re.I)
+        and (k8s or slug == "cncf-announcements" or re.search(r"\b(?:CNCF|cloud native)\b", lead, re.I))
+    )
+    if exam and (_CHANGE_RE.search(lead) or _K8S_VERSION_RE.search(lead)):
+        return "exam"
+    if _K8S_VERSION_RE.search(title) or (
+        (slug == "kubernetes-blog" or k8s) and _DEPRECATION_RE.search(title)
+    ) or re.search(r"\b(?:kubernetes|k8s)\s+release\b", title, re.I):
+        return "kubernetes"
+    return None
+
+
+def _collect_announcements(
+    slug: str, watched: Sequence[str], fetcher: HttpBytesFetcher, cutoff: datetime | None, timeout: float, max_bytes: int,
+) -> list[IntakeItem]:
+    if slug in _PROGRAM_PAGES:
+        url = _PROGRAM_PAGES[slug]
+        raw = fetcher(url, {"Accept": "text/html"}, timeout, max_bytes)
+        if len(raw) > max_bytes:
+            raise UnsafeFetchError("response_too_large")
+        entries = _program_entries(url, raw)
+    else:
+        url = ANNOUNCEMENT_FEEDS[slug]
+        headers = {"Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml"}
+        root = parse_xml_safe(fetcher(url, headers, timeout, max_bytes), max_bytes=max_bytes)
+        if root.local_name not in {"rss", "feed"}:
+            raise UnsafeXmlError("invalid_feed")
+        entries = _rss_entries(root)
+    items: dict[str, IntakeItem] = {}
+    for entry in entries:
+        title = strip_html_text(entry["title"][:512])
+        summary = strip_html_text(entry["description"][:1600])
+        topic = "exam" if slug in _PROGRAM_PAGES else _announcement_topic(slug, title, summary, watched)
+        if not title or not topic:
+            continue
+        try:
+            link = news_store.validate_http_url(entry["link"])
+            pub = _parse_feed_datetime(entry["published"])
+        except (ValueError, OverflowError):
+            continue
+        if not link.startswith(f"https://{urlsplit(url).netloc}/") or (cutoff and pub and pub < cutoff):
+            continue
+        identity = entry["title"] if slug in _PROGRAM_PAGES else link
+        digest = hashlib.sha256(identity.encode()).hexdigest()[:24]
+        items[digest] = IntakeItem(
+            event_key=f"kubedojo:{slug}:{digest}",
+            title=safe_title(title),
+            link=link,
+            source=f"kubedojo:{slug}",
+            topic="kubedojo",
+            projects=(KUBEDOJO_PROJECT_KEY,),
+            urgency="urgent" if topic == "exam" else "daily",
+            severity="high" if topic == "exam" else "medium",
+            summary=safe_summary(summary or title),
+            collector="kubedojo",
+            published_at=pub,
+        )
+    return list(items.values())
+
+
 def collect_kubedojo(
     *,
     fetcher: HttpBytesFetcher | None = None,
@@ -199,12 +340,23 @@ def collect_kubedojo(
     current_now = (now or datetime.now(UTC)).astimezone(UTC)
     cutoff = current_now - timedelta(days=lookback_days) if lookback_days > 0 else None
 
-    target_slugs = tuple(slugs) if slugs is not None else discover_kubedojo_projects(kubedojo_repo)
+    watched = discover_kubedojo_projects(kubedojo_repo)
+    target_slugs = tuple(slugs) if slugs is not None else (*watched, *ANNOUNCEMENT_FEEDS, *_PROGRAM_PAGES)
     items: list[IntakeItem] = []
     errors: list[str] = []
     matched_by_slug: dict[str, int] = {}
 
     for slug in target_slugs:
+        if slug in ANNOUNCEMENT_FEEDS or slug in _PROGRAM_PAGES:
+            try:
+                announcements = _collect_announcements(slug, watched, active_fetcher, cutoff, timeout, max_bytes)
+            except (UnsafeFetchError, UnsafeXmlError) as exc:
+                errors.append(f"{slug}:{exc.reason}")
+                matched_by_slug[slug] = 0
+                continue
+            items.extend(announcements)
+            matched_by_slug[slug] = len(announcements)
+            continue
         feed = KUBEDOJO_CNCF_FEEDS.get(slug)
         if feed is None:
             errors.append(f"unknown_slug:{slug}")
@@ -260,7 +412,7 @@ def collect_kubedojo(
                 link = f"https://github.com/{repo_slug}/releases"
 
             is_major_k8s = slug == "kubernetes" and bool(re.fullmatch(r"1\.\d+\.0", ver))
-            is_exam_update = slug == "cncf-curriculum" or bool(re.search(r"\b(?:cka|ckad|cks)\b", f"{ver} {body}", re.IGNORECASE))
+            is_exam_update = slug == "cncf-curriculum" or bool(_EXAM_RE.search(f"{ver} {body}"))
             has_signal = bool(_DEPRECATION_OR_EXAM_RE.search(f"{ver} {body}"))
             urgency = "urgent" if (is_major_k8s or is_exam_update) else "daily"
             severity = "high" if (is_major_k8s or is_exam_update) else ("medium" if has_signal else "low")

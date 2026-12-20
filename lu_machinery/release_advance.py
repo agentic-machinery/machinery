@@ -70,6 +70,7 @@ _ALLOWED_CONFIG_KEYS = frozenset({"enabled", "x_agent"})
 _ACTIVE_REVIEW_STATUSES = frozenset({"spawning", "running"})
 _SUPPORTED_TIERS = frozenset({"trivial", "low", "medium", "high", "critical"})
 _READY_MERGE_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
+_PR_HEAD_KEYS = ("head", "review_dispatched_head", "review_retry_head", "queued_head", "merge_state_waiting_head")
 _REQUIRED_ENV_CHECK = "LEARN_UKRAINIAN_DISPATCH_TASK_ID"
 
 
@@ -189,7 +190,7 @@ class AdvancePorts(Protocol):
     def review_tier(self, repository: str, pr_number: int) -> str: ...
     def pr_comments(self, repository: str, pr_number: int) -> tuple[str, list[dict[str, Any]]]: ...
     def list_review_runs(self, repository: str, pr_number: int, branch: str) -> list[ReviewRun]: ...
-    def dispatch_review(self, fleet_repo: str, pr_number: int, kind: str) -> None: ...
+    def dispatch_review(self, fleet_repo: str, pr_number: int, kind: str, head_sha: str) -> bool: ...
     def record_verdict(
         self,
         task_id: str,
@@ -578,8 +579,8 @@ def _validate_settled_review_run(
     pr_number: int,
     branch: str,
     head_sha: str,
-) -> tuple[str, str, str]:
-    """Validate one settled review task before recording. Returns ``(model, family, verdict)``."""
+) -> tuple[str, str, str] | None:
+    """Return (model, family, verdict), or None for a finding-free incomplete attempt."""
     from lu_machinery.orchestration.fleet_repos import same_repository
     from lu_machinery.review import record_cf_verdict
     from lu_machinery.review.review_lineage import UNATTESTED_FAMILIES
@@ -612,6 +613,8 @@ def _validate_settled_review_run(
         raise AdvanceStopError("review", f"review {run.task_id} has an empty reply")
     try:
         verdict = record_cf_verdict._task_verdict(dict(record), run.reply)
+    except record_cf_verdict.IncompleteReview:
+        return None
     except (record_cf_verdict.RecordError, ValueError, TypeError) as exc:
         raise AdvanceStopError("review", f"unreadable or unattested review {run.task_id}: {_single_line(str(exc))}") from None
     if verdict.sha.lower() != head_sha:
@@ -702,6 +705,94 @@ def _halt_and_notify(
     )
 
 
+def read_pr_checks_rollup(
+    run: Callable[..., subprocess.CompletedProcess[str]], repository: str, pr_number: int
+) -> tuple[dict[str, Any], Callable[[str], object]]:
+    proc = run(
+        [
+            "gh", "pr", "view", str(pr_number), "--repo", repository,
+            "--json", "headRefOid,statusCheckRollup",
+        ],
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        raise AdvanceProbeError(
+            f"gh pr view checks failed for {repository}#{pr_number}: {_single_line(proc.stderr or proc.stdout)}"
+        )
+    try:
+        bound = json_depth.loads(proc.stdout, max_depth=256)
+    except ValueError as exc:
+        raise AdvanceProbeError(f"invalid statusCheckRollup JSON: {exc}") from None
+    if not isinstance(bound, dict):
+        raise AdvanceProbeError("statusCheckRollup payload is not a JSON object")
+
+    def get_json(endpoint: str) -> object:
+        api = run(["gh", "api", "--method", "GET", endpoint], timeout=60)
+        if api.returncode != 0:
+            return None
+        try:
+            return json_depth.loads(api.stdout, max_depth=256)
+        except ValueError:
+            return None
+
+    return bound, get_json
+
+
+def release_ci_wait(
+    bound: dict[str, Any], get_json: Callable[[str], object], repository: str, pr_number: int,
+    head_sha: str, step_prefix: str, version: str, *, before_review: bool = False,
+) -> AdvanceReport | None:
+    """Only a successful required check at this head admits either dispatch or enqueue."""
+    from lu_machinery.fleet_comms.review_publication import DEFAULT_STATUS_CONTEXT
+    from lu_machinery.github_check_rollup import collapse_status_rollup
+    from lu_machinery.orchestration.integration_sweep import REQUIRED_CHECKS
+    from lu_machinery.publish.merge_guard import bound_rollup_judgment
+
+    judged = bound_rollup_judgment(bound, head_sha, repository, get_json)
+    if judged is None:
+        raise AdvanceStopError(
+            f"{step_prefix}_ci",
+            f"CI check state unverifiable or head moved on {repository}#{pr_number}",
+        )
+    failing, pending, count = judged
+    if failing:
+        names = ", ".join(sorted(set(failing)))
+        raise AdvanceStopError(
+            f"{step_prefix}_ci",
+            f"failing CI checks on {repository}#{pr_number}@{head_sha[:12]}: {names}",
+        )
+    if before_review:
+        # The review cannot wait for its own pending status. Keep all check runs,
+        # failures and the entire enqueue rollup subject to the normal gate.
+        rows = bound["statusCheckRollup"]
+        if not any(row.get("name") == DEFAULT_STATUS_CONTEXT for row in rows):
+            pending = [name for name in pending if name != DEFAULT_STATUS_CONTEXT]
+    if pending or count == 0:
+        detail = (
+            f"CI checks pending on {repository}#{pr_number}@{head_sha[:12]}"
+            if pending
+            else f"waiting for CI checks on {repository}#{pr_number}@{head_sha[:12]}"
+        )
+        return AdvanceReport(status="waiting", step=f"{step_prefix}_ci", detail=detail, version=version)
+
+    rows = collapse_status_rollup(bound["statusCheckRollup"])
+    successful = {
+        str(row.get("name") or row.get("context") or "").strip()
+        for row in rows
+        if str(row.get("conclusion") or row.get("state") or "").upper() == "SUCCESS"
+    }
+    missing_required = [name for name in REQUIRED_CHECKS if name not in successful]
+    if missing_required:
+        return AdvanceReport(
+            status="waiting",
+            step=f"{step_prefix}_ci",
+            detail=f"waiting for required check(s) {', '.join(missing_required)} on {repository}#{pr_number}@{head_sha[:12]}",
+            version=version,
+        )
+
+    return None
+
+
 def _advance_pr(
     ports: AdvancePorts,
     state_dir: Path,
@@ -717,8 +808,7 @@ def _advance_pr(
     allow_pr_replacement: bool = False,
 ) -> AdvanceReport | None:
     """Advance one release PR by at most one step. Returns None when the PR is MERGED."""
-    from lu_machinery.orchestration.integration_sweep import REJECTED, REQUIRED_CHECKS, lookup_verdict
-    from lu_machinery.publish.merge_guard import bound_rollup_judgment
+    from lu_machinery.orchestration.integration_sweep import REJECTED, lookup_verdict
 
     step_prefix = kind.replace("-", "_")
     if pr.state == "MERGED":
@@ -740,7 +830,7 @@ def _advance_pr(
     tracked_pr = pr_state.get("pr")
     if tracked_pr is not None and tracked_pr != pr.number:
         if allow_pr_replacement:
-            for head_key in ("head", "review_dispatched_head", "queued_head", "merge_state_waiting_head"):
+            for head_key in _PR_HEAD_KEYS:
                 pr_state.pop(head_key, None)
         else:
             raise AdvanceStopError(
@@ -822,42 +912,10 @@ def _advance_pr(
             stale_verdict=(verdict.state == "CF-stale"),
         )
 
-    bound, get_json = ports.pr_checks_rollup(repository, pr.number)
-    judged = bound_rollup_judgment(bound, head_sha, repository, get_json)
-    if judged is None:
-        raise AdvanceStopError(
-            f"{step_prefix}_ci",
-            f"CI check state unverifiable or head moved on {repository}#{pr.number}",
-        )
-    failing, pending, count = judged
-    if failing:
-        names = ", ".join(sorted(set(failing)))
-        raise AdvanceStopError(
-            f"{step_prefix}_ci",
-            f"failing CI checks on {repository}#{pr.number}@{head_sha[:12]}: {names}",
-        )
-    if pending or count == 0:
-        detail = (
-            f"CI checks pending on {repository}#{pr.number}@{head_sha[:12]}"
-            if pending
-            else f"waiting for CI checks on {repository}#{pr.number}@{head_sha[:12]}"
-        )
-        return AdvanceReport(status="waiting", step=f"{step_prefix}_ci", detail=detail, version=version)
-
-    raw_rows = bound.get("statusCheckRollup")
-    present_checks = {
-        str(row.get("name") or row.get("context") or "").strip()
-        for row in (raw_rows if isinstance(raw_rows, list) else [])
-        if isinstance(row, dict)
-    }
-    missing_required = [name for name in REQUIRED_CHECKS if name not in present_checks]
-    if missing_required:
-        return AdvanceReport(
-            status="waiting",
-            step=f"{step_prefix}_ci",
-            detail=f"waiting for required check(s) {', '.join(missing_required)} on {repository}#{pr.number}@{head_sha[:12]}",
-            version=version,
-        )
+    if waiting := release_ci_wait(
+        *ports.pr_checks_rollup(repository, pr.number), repository, pr.number, head_sha, step_prefix, version,
+    ):
+        return waiting
 
     # Re-read queue_status after the CI rollup is confirmed green so a check that
     # completed between the initial probe and the rollup cannot halt a healthy PR.
@@ -959,26 +1017,41 @@ def _advance_pr_review(
     except AdvanceStopError as exc:
         raise AdvanceStopError(f"{step_prefix}_review", exc.reason) from None
     runs = [run for run in raw_runs if _is_code_review_run(run)]
-    if not runs:
+
+    def dispatch(marker: str) -> AdvanceReport:
         if stale_verdict:
             raise AdvanceStopError(
                 f"{step_prefix}_review",
                 f"PR {repository}#{pr_number} has stale review verdict for an earlier head",
             )
-        if pr_state.get("review_dispatched_head") == head_sha:
+        if pr_state.get(marker) == head_sha:
             raise AdvanceStopError(
                 f"{step_prefix}_review",
                 f"review was already dispatched for {repository}#{pr_number}@{head_sha[:12]} but no task record exists",
             )
-        pr_state["review_dispatched_head"] = head_sha
+        if waiting := release_ci_wait(
+            *ports.pr_checks_rollup(repository, pr_number), repository, pr_number, head_sha, step_prefix, version,
+            before_review=True,
+        ):
+            return waiting
+        pr_state[marker] = head_sha
         _save_state(state_dir, state)
-        ports.dispatch_review(fleet_repo, pr_number, kind)
+        if not ports.dispatch_review(fleet_repo, pr_number, kind, head_sha):
+            # A rerun began between the tick and the dispatcher's fresh CI read.
+            pr_state.pop(marker)
+            _save_state(state_dir, state)
+            return AdvanceReport(
+                status="waiting", step=f"{step_prefix}_ci", detail="CI pending at dispatch", version=version,
+            )
         return AdvanceReport(
             status="advanced",
             step=f"{step_prefix}_dispatch_review",
             detail=f"dispatched review for {repository}#{pr_number}@{head_sha[:12]}",
             version=version,
         )
+
+    if not runs:
+        return dispatch("review_dispatched_head")
 
     exact_runs: list[ReviewRun] = []
     stale_runs: list[ReviewRun] = []
@@ -1018,12 +1091,20 @@ def _advance_pr_review(
     validated: list[tuple[ReviewRun, str, str, str]] = []
     for run in done_runs:
         try:
-            model, family, verdict_label = _validate_settled_review_run(
+            result = _validate_settled_review_run(
                 run, repository=repository, pr_number=pr_number, branch=branch, head_sha=head_sha,
             )
         except AdvanceStopError as exc:
             raise AdvanceStopError(f"{step_prefix}_review", exc.reason) from None
-        validated.append((run, model, family, verdict_label))
+        if result is not None:
+            validated.append((run, *result))
+
+    if not validated:
+        # One retry at the same head per review policy. Keep the crash fence separate
+        # from the original attempt and never retry over another failed execution.
+        if len(exact_runs) == 1:
+            return dispatch("review_retry_head")
+        raise AdvanceStopError(f"{step_prefix}_review", "no complete review after multiple attempts")
 
     # If any settled run at this head rejected, record it first so GitHub holds the rejection, then stop.
     selected_run, model, _family, _verdict_label = next(
@@ -1133,7 +1214,7 @@ def advance_release(
                 for stage_key in stages_to_clear:
                     stage_state = rel_state.get(stage_key)
                     if isinstance(stage_state, dict):
-                        for tracked_key in ("pr", "head", "review_dispatched_head", "queued_head", "merge_state_waiting_head"):
+                        for tracked_key in ("pr", *_PR_HEAD_KEYS):
                             stage_state.pop(tracked_key, None)
                 if halted_step == "post_release_start" and isinstance(rel_state.get("post_release"), dict):
                     rel_state["post_release"].pop("started", None)
@@ -1612,20 +1693,30 @@ class LiveAdvancePorts:
             raise AdvanceStopError("review", f"review lineage check failed: {_single_line(str(exc))}") from None
         return list(runs)
 
-    def dispatch_review(self, fleet_repo: str, pr_number: int, kind: str) -> None:
-        proc = self._run(
-            [
-                self.runtime_python, "-I", "-m", "lu_machinery.release_cut",
-                "dispatch-review", "--repo", fleet_repo, "--pr", str(pr_number), "--kind", kind,
-            ],
-            cwd=self.primary,
-            timeout=300,
+    def dispatch_review(self, fleet_repo: str, pr_number: int, kind: str, head_sha: str) -> bool:
+        argv, env = self._release_cut_invocation(
+            "dispatch-review", "--repo", fleet_repo, "--pr", str(pr_number), "--kind", kind,
+            "--expected-head", head_sha,
         )
+        proc = self._run(argv, cwd=self.primary, env=env, timeout=300)
         if proc.returncode != 0:
             raise AdvanceStopError(
                 f"{kind.replace('-', '_')}_dispatch_review",
                 f"dispatch-review refused: {_single_line(proc.stderr or proc.stdout)}",
             )
+
+        try:
+            receipt = json_depth.loads(proc.stdout, max_depth=128)
+        except ValueError:
+            receipt = None
+        if not isinstance(receipt, dict) or receipt.get("head") != head_sha:
+            raise AdvanceStopError("dispatch_review", "missing or mismatched release review receipt")
+        status = receipt.get("review_status")
+        if status == "waiting_ci":
+            return False
+        if status not in ("dispatched", "already_in_flight", "already_completed", "already_approved", "trivial_skipped"):
+            raise AdvanceStopError("dispatch_review", "unexpected release review status")
+        return True
 
     def record_verdict(
         self,
@@ -1685,34 +1776,7 @@ class LiveAdvancePorts:
     def pr_checks_rollup(
         self, repository: str, pr_number: int
     ) -> tuple[dict[str, Any], Callable[[str], object]]:
-        proc = self._run(
-            [
-                "gh", "pr", "view", str(pr_number), "--repo", repository,
-                "--json", "headRefOid,statusCheckRollup",
-            ],
-            timeout=60,
-        )
-        if proc.returncode != 0:
-            raise AdvanceProbeError(
-                f"gh pr view checks failed for {repository}#{pr_number}: {_single_line(proc.stderr or proc.stdout)}"
-            )
-        try:
-            bound = json_depth.loads(proc.stdout, max_depth=256)
-        except ValueError as exc:
-            raise AdvanceProbeError(f"invalid statusCheckRollup JSON: {exc}") from None
-        if not isinstance(bound, dict):
-            raise AdvanceProbeError("statusCheckRollup payload is not a JSON object")
-
-        def get_json(endpoint: str) -> object:
-            api = self._run(["gh", "api", "--method", "GET", endpoint], timeout=60)
-            if api.returncode != 0:
-                return None
-            try:
-                return json_depth.loads(api.stdout, max_depth=256)
-            except ValueError:
-                return None
-
-        return bound, get_json
+        return read_pr_checks_rollup(self._run, repository, pr_number)
 
     def queue_pr(self, repository: str, pr_number: int, head_sha: str, *, expect_queue: bool) -> None:
         proc = self._run(
@@ -1731,7 +1795,7 @@ class LiveAdvancePorts:
                 f"{_single_line(proc.stderr or proc.stdout)}",
             )
 
-    def _post_release_invocation(self, *args: str) -> tuple[list[str | Path], dict[str, str] | None]:
+    def _release_cut_invocation(self, *args: str) -> tuple[list[str | Path], dict[str, str] | None]:
         """Run ``lu_machinery.release_cut`` from the same trusted package that is running ``release_advance``."""
         try:
             base, package_root = release_cut._running_module_base("lu_machinery.release_cut")
@@ -1748,7 +1812,7 @@ class LiveAdvancePorts:
             raise AdvanceStopError("post_release_start", f"invalid product commit SHA {product_commit!r}")
         if type(adopt_pr) is not int or adopt_pr <= 0:
             raise AdvanceStopError("post_release_start", f"invalid adoption PR number {adopt_pr!r}")
-        argv, env = self._post_release_invocation(
+        argv, env = self._release_cut_invocation(
             "post-release", "--x-agent", x_agent,
             "--product-commit", product_commit,
             "--adopt-pr", str(adopt_pr),
