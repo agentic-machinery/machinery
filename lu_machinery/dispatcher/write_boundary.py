@@ -138,9 +138,11 @@ _BOUND_ROOTS = frozenset({"LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", "LU_PRODUCT_ROOT"
 BROKER_ENV = "LU_WRITE_BOUNDARY_BROKER"
 _BROKER_VERBS = ("github-read", "fleet-publish", "fleet-deliveries", "test-slots-release-verify")
 AGY_REVIEW_BROKER_ENV = "LU_AGY_REVIEW_BROKER"
-_AGY_TURN_VERBS = ("turn-dispatch", "turn-cancel", "test-slots-release-verify")
-_AGY_REVIEW_VERBS = ("review-dispatch", "review-wait", "test-slots-release-verify")
+_AGY_TURN_VERBS = ("turn-dispatch", "turn-cancel", "test-slots-release-verify", "supervisor-liveness")
+_AGY_REVIEW_VERBS = ("review-dispatch", "review-wait", "test-slots-release-verify", "supervisor-liveness")
 _SLOTS_VERIFY_VERBS = ("test-slots-release-verify",)
+# Read-only host probes that keep no state: a caller may repeat them, so they skip replay tracking.
+_STATELESS_VERBS = frozenset({"test-slots-release-verify", "supervisor-liveness"})
 _MAX_RELEASE_VERIFY_RECORDS = 16
 _FLEET_CHANNEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _MAX_FINAL_BODY = 64 << 10
@@ -1561,13 +1563,13 @@ class _Broker:
                 raise _BrokerRefusal("the request is malformed")
             # Keep replay detection and receipt correlation without storing caller text.
             request_id = hashlib.sha256(raw_request_id.encode("ascii")).hexdigest()
-            if verb == "test-slots-release-verify":
+            if verb in _STATELESS_VERBS:
                 # Stateless read-only polling verb: skip unbounded replay tracking so long slot waits
                 # or repeated probes cannot exhaust host broker memory.
                 with self.state:
                     if self.closed:
                         raise _BrokerRefusal("the read-only boundary is closing")
-                reply = self._test_slots_release_verify(payload)
+                reply = getattr(self, "_" + verb.replace("-", "_"))(payload)
             else:
                 with self.state:
                     if request_id in self.seen:
@@ -1587,7 +1589,7 @@ class _Broker:
         except Exception as exc:  # a host step that fails is reported, never retried
             reply.update(returncode=1, stderr=f"write boundary broker failed: {type(exc).__name__}\n")
         with self.state:
-            if verb == "test-slots-release-verify":
+            if verb in _STATELESS_VERBS:
                 recorded = getattr(self, "_release_verify_records", 0)
                 if recorded < _MAX_RELEASE_VERIFY_RECORDS:
                     self._release_verify_records = recorded + 1
@@ -1604,6 +1606,21 @@ class _Broker:
             raise _BrokerRefusal("test-slots-release-verify takes an empty payload")
         state = test_slots.verified_release_state(os.environ)
         return {"returncode": 0, "stdout": json.dumps(state, sort_keys=True), "stderr": ""}
+
+    def _supervisor_liveness(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Whether one exact run's supervisor lives, read from the host's own record and /proc (``null``: unknown).
+
+        The caller names only the run. A PID or start time from inside the sandbox is never accepted.
+        """
+        from lu_machinery.dispatcher import store
+        from lu_machinery.fleet.pr_identity import supervisor_liveness
+
+        task_id, nonce = payload.get("task_id"), payload.get("run_nonce")
+        if (set(payload) != {"task_id", "run_nonce"} or not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id)
+                or not isinstance(nonce, str) or not _REQUEST_ID.fullmatch(nonce)):
+            raise _BrokerRefusal("supervisor-liveness takes one task_id and its run_nonce")
+        alive = supervisor_liveness(store.read(task_id, nonce))
+        return {"returncode": 0, "stdout": json.dumps({"alive": alive}), "stderr": ""}
 
     # -- launch-bound facts --------------------------------------------------------------------------------------
 

@@ -14,6 +14,10 @@ dispatch stays on main and an explicit peer request fails with `placement_disabl
 and the path checked. An invalid settings file or an override pointing to a missing
 file fails with `placement_settings_invalid`.
 
+A worker on a bound AGY account needs more: no part of the `LU_PLACEMENT_SETTINGS` path,
+parent directories included, may be a symbolic link. Otherwise its launch fails with
+`placement_settings_invalid`. Set the variable to the resolved path.
+
 With `settings.enabled` set to `true`, add `--server <peer> --dry-run` to a dispatch command
 to verify that the peer is eligible.
 A successful plan shows the peer in `placement.server`. The dry run creates no task or
