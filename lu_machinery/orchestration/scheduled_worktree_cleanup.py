@@ -1563,6 +1563,11 @@ def cleanup_gone_local_branches(
 
 
 def _untracked_local_branches(repo_root: Path) -> list[tuple[str, str]]:
+    """Local branches with no remote branch of their own: no upstream, or ``origin/main`` as upstream.
+
+    ``git checkout -b <name> origin/main`` records main as the upstream. That upstream is never
+    gone, so without this such a branch would be in neither local pass and stay for good (#3080).
+    """
     proc = _run_git(
         repo_root,
         "for-each-ref",
@@ -1579,7 +1584,7 @@ def _untracked_local_branches(repo_root: Path) -> list[tuple[str, str]]:
         branch, head_sha, upstream = parts
         if _is_protected_local_branch(branch):
             continue
-        if upstream:
+        if upstream not in {"", "refs/remotes/origin/main"}:
             continue
         untracked.append((branch, head_sha))
     return untracked
@@ -1636,9 +1641,13 @@ def cleanup_untracked_local_branches(
     fetch_ok: bool = True,
     github: GitHubReads | None = None,
 ) -> list[dict[str, Any]]:
-    """Delete never-tracked local branches only with containment proof."""
+    """Delete local branches without a remote branch of their own only with containment proof.
+
+    A branch a running task names is kept, and so is every one when that check is unavailable.
+    """
     github = github or GitHubReads()
     checked_out = _checked_out_branches(repo_root)
+    running, running_error = github.running_task_branches(repo_root)
     results: list[dict[str, Any]] = []
     for branch, head_sha in _untracked_local_branches(repo_root):
         if branch in checked_out:
@@ -1648,6 +1657,16 @@ def cleanup_untracked_local_branches(
                     "branch": branch,
                     "head_sha": head_sha,
                     "reason": "untracked local branch is checked out",
+                }
+            )
+            continue
+        if running is None or branch in running:
+            results.append(
+                {
+                    "action": "skipped",
+                    "branch": branch,
+                    "head_sha": head_sha,
+                    "reason": f"untracked local but {running_error or 'a running task names this branch'}",
                 }
             )
             continue

@@ -338,6 +338,57 @@ def test_purge_happens_only_after_the_window(box):
     assert not entry.exists()
 
 
+def _confirm_now(box) -> None:
+    """Date the entry's confirmation to the real now: the box clock runs ahead, so no later change would be later."""
+    rows = box.records()
+    rows[-1]["at"] = ledger_mod.utc_iso(time.time())
+    assert rows[-1]["event"] == "quarantined"
+    (box.state / "ledger.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    time.sleep(0.02)  # file times tick coarser than the clock
+
+
+def _age_out(*nodes: Path) -> None:
+    """What the system temp cleaner does: delete, then put the directory's own times back."""
+    for node in nodes:
+        info = node.parent.stat()
+        node.rmdir() if node.is_dir() else node.unlink()
+        os.utime(node.parent, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+
+def test_purge_removes_an_entry_the_system_cleaner_already_thinned_out(box):
+    """Defect class (#3080): a deletion by the system's temp cleaner read as a write, so the entry stayed forever."""
+    box.tree()
+    box.run(apply=True)
+    _confirm_now(box)
+    held = only(box.entries())
+    _age_out(held.location / "deep" / "payload", held.location / "link")
+    assert (held.location / "deep").stat().st_ctime > held.confirmed_at
+    box.at(8)
+    assert box.run(apply=True)["purged_entries"] == 1
+    assert not held.location.exists()
+
+
+@pytest.mark.parametrize("change", ["added", "rewritten", "chmod", "touched-directory"])
+def test_purge_keeps_a_thinned_entry_that_was_also_written(box, change):
+    """Defect class (#3080): excusing the cleaner's deletions must not excuse someone's write beside them."""
+    box.tree()
+    box.run(apply=True)
+    _confirm_now(box)
+    held = only(box.entries())
+    _age_out(held.location / "deep" / "payload")
+    if change == "added":
+        (held.location / "deep" / "new").write_text("mine")
+    elif change == "rewritten":
+        (held.location / "run.sh").write_text("mine")
+    elif change == "chmod":
+        (held.location / "deep").chmod(0o711)
+    else:
+        os.utime(held.location / "deep" / "empty", (OLD, OLD))  # lost nothing, yet changed
+    box.at(8)
+    assert box.run(apply=True)["purged_entries"] == 0
+    assert held.location.is_dir()
+
+
 def test_purge_keeps_an_entry_held_again(box, monkeypatch, tmp_path):
     box.tree()
     box.run(apply=True)

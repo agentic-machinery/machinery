@@ -948,13 +948,20 @@ def _pr_checkout_name(name: str) -> bool:
 def _upstream_unpushed(repo: Path, name: str) -> str | None:
     """Refusal when ``name`` has commits its configured upstream does not.
 
-    ``None`` means there is no upstream, or the upstream already contains the tip.
-    Any other upstream failure stays report-only.
+    ``None`` means there is no upstream, the upstream's tracking ref is gone, or the
+    upstream already contains the tip. A gone upstream (its remote branch was deleted)
+    holds nothing to compare with, the same as no upstream: the archive still bundles
+    and verifies the commits before it removes the local ref. Any other upstream
+    failure stays report-only.
     """
     shown = _git(repo, "rev-parse", "--abbrev-ref", f"{name}@{{upstream}}")
     if shown.returncode != 0:
         detail = (shown.stderr or shown.stdout or "").strip()
         if "no upstream configured" in detail:
+            return None
+        # rev-parse calls a gone upstream an "ambiguous argument"; for-each-ref names it.
+        track = _git(repo, "for-each-ref", "--format=%(upstream:track)", f"refs/heads/{name}")
+        if track.returncode == 0 and track.stdout.strip() == "[gone]":
             return None
         return f"upstream check failed: {detail or shown.returncode}"
     upstream = shown.stdout.strip()

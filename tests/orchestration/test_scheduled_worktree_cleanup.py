@@ -1366,6 +1366,39 @@ def test_untracked_ancestor_local_branch_is_deleted(tmp_path: Path, monkeypatch)
     assert _git(repo, "branch", "--list", branch) == ""
 
 
+def test_merged_branch_tracking_origin_main_is_deleted(tmp_path: Path, monkeypatch) -> None:
+    """Defect class (#3080): a merged branch whose upstream is origin/main was in neither local pass and stayed."""
+    repo = _repo(tmp_path)
+    _git(repo, "branch", "--track", "claude/merged", "origin/main")
+    _git(repo, "checkout", "-b", "claude/unmerged", "--track", "origin/main")
+    (repo / "unique.txt").write_text("keep me\n", encoding="utf-8")
+    _git(repo, "add", "unique.txt")
+    _git(repo, "commit", "-m", "unpublished")
+    _git(repo, "checkout", "main")
+    monkeypatch.setattr(cleanup.worktree_git, "_query_pr_states", lambda _repo, _branch: ([], None))
+
+    rows = {row["branch"]: row for row in cleanup.cleanup_untracked_local_branches(repo, apply=True)}
+
+    assert rows["claude/merged"]["action"] == "deleted"
+    assert rows["claude/unmerged"]["action"] == "skipped"
+    assert _git(repo, "branch", "--list", "claude/merged") == ""
+    assert _git(repo, "branch", "--list", "claude/unmerged") != ""
+
+
+@pytest.mark.parametrize("running", [(frozenset({"claude/live"}), None), (None, "running-task check unavailable (OSError)")])
+def test_local_branch_of_a_running_task_is_kept(tmp_path: Path, monkeypatch, running) -> None:
+    """Defect class (#3080): deleting a branch a live task still names, or guessing when that is unknown."""
+    repo = _repo(tmp_path)
+    _git(repo, "branch", "claude/live", "main")
+    monkeypatch.setattr(cleanup.worktree_git, "_query_pr_states", lambda _repo, _branch: ([], None))
+    monkeypatch.setattr(cleanup, "_running_task_branches", lambda _repo: running)
+
+    row = cleanup.cleanup_untracked_local_branches(repo, apply=True)[0]
+
+    assert row["action"] == "skipped" and "running" in row["reason"]
+    assert _git(repo, "branch", "--list", "claude/live") != ""
+
+
 def test_rescue_ref_with_unique_commit_and_no_pr_is_skipped(tmp_path: Path, monkeypatch) -> None:
     repo = _repo(tmp_path)
     _git(repo, "checkout", "-b", "rescue/x")

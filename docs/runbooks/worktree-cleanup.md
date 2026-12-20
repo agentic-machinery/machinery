@@ -591,7 +591,8 @@ called, so review, rescue and renamed copies are found too:
 After those deletions the job runs `branch_sweep` in archive-only mode on each
 repository, from the same pull-request read: an agent branch with no pull request
 (by name or by tip), worktree or live task, at least seven days old, is bundled and
-receipted, then only its local ref is removed. `branch_sweep`'s own `delete-*`
+receipted, then only its local ref is removed. A branch whose configured
+upstream was deleted counts as having none. `branch_sweep`'s own `delete-*`
 verdicts are listed in the receipt, never applied by the timer. Each repository's
 receipt carries `classes` (row counts as `origin:` or `local:` plus
 `<action>/<proof or refusal>`) and `archive` (counts by verdict, archived and
@@ -872,8 +873,9 @@ Each run performs the following in every repository it sweeps (`--repo-root`, or
    tip is reachable from some other `refs/remotes/origin/*` ref. Its own
    remote ref does not count. A git error during that check is not
    containment, and an unproven scratch ref is kept;
-5. deletes local branches whose upstream is gone, or that were never tracked,
-   on the same containment evidence (`salvage/` refs are preserved);
+5. deletes local branches whose upstream is gone, that were never tracked, or
+   that track `origin/main`, on the same containment evidence (`salvage/` refs
+   and branches a running task names are preserved);
 6. archives expired no-PR agent branches through `branch_sweep` (bundle first,
    local ref only);
 7. preserves and reports unproven gone branches and orphaned worktree
@@ -1099,8 +1101,18 @@ Claude executable/first argument, native executable under `claude/versions/`, or
 Node running Claude Code's `claude-code/cli.js` entrypoint without a matching
 registry entry prevents absence proof, including for confirmed v2 thread-handoff
 predecessors. Access denied on unrelated processes and later data argument paths
-containing `claude` do not block absence proof. Unknown entries remain preserved; session age never
-authorizes deletion. Deep-tree recursion errors are reported per entry and do
+containing `claude` do not block absence proof. Unknown entries remain preserved; a named session's age never
+authorizes deletion.
+
+Newer Claude versions name the folder `s/<12 digits>`, which nothing ties to a
+session. Such a folder goes only when nothing was written to it for seven days
+(`too_recent` until then), no process names it (`live_session`), and every
+running Claude process started after its last write (`unknown_session`
+otherwise). Reads do not count, since a scanner moves every access time. Every
+report lists the folder with its size until then. A session resumed after a
+week without a write can find its old scratch gone.
+
+Deep-tree recursion errors are reported per entry and do
 not abort the remaining hygiene run. Registry JSON parse failures, including
 excessive nesting, prevent absence proof. Lease JSON parse failures are recorded
 as errors and preserve sessions without a positive live match as `unknown_session`;
