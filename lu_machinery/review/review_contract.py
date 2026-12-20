@@ -1762,18 +1762,19 @@ def _tool_result_claim_supported(claim: str, events: Sequence[Mapping[str, Any]]
     cited: list[str] = []
     for start, end in zip(starts, [*starts[1:], len(text)], strict=True):
         segment = _RESULT_SEGMENT_END.sub("", text[start:end].rstrip()) if end < len(text) else text[start:end]
-        tool = _RESULT_TOOL.match(segment)
-        grammar = _RESULT_GRAMMAR.get(tool.group(0)) if tool else None
+        named = _RESULT_TOOL.match(segment)
+        tool = named.group(0) if named else ""
+        grammar = _RESULT_GRAMMAR.get(tool)
         match = grammar.fullmatch(segment) if grammar else None
         if match is None:
             return False
         calls = [
             event for event in events
-            if event.get("tool") == tool.group(0)
+            if event.get("tool") == tool
             and isinstance(event.get("arguments"), Mapping)
             and event.get("status", "ok") == "ok"
         ]
-        if not _result_segment_holds(tool.group(0), match, cited, calls):
+        if not _result_segment_holds(tool, match, cited, calls):
             return False
     return True
 
