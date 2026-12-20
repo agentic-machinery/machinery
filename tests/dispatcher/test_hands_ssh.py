@@ -1316,13 +1316,13 @@ def test_slow_healthy_upload_outlives_the_liveness_bound(quiet_peer: Sshd) -> No
     """Defect class: the liveness bound cuts an upload that still moves, because its data delays ssh's keepalive (#2884)."""
     (quiet_peer.root / "quiet_peer.py").write_text(
         "import json, sys\nprint(json.dumps({'ok': True, 'committed': len(sys.stdin.buffer.read())}))\n")
-    data = b"x" * 65536
+    data, over = b"x" * 65536, threading.Event()  # once the test is over, the link is slow no longer
     with socket.create_server((LOOPBACK, 0)) as listener:
         def forward(source: socket.socket, sink: socket.socket, pause_s: float) -> None:
             with contextlib.suppress(OSError):
                 while block := source.recv(1024):
                     sink.sendall(block)
-                    time.sleep(pause_s)
+                    over.wait(pause_s)
                 sink.shutdown(socket.SHUT_WR)
 
         def link() -> None:
@@ -1341,6 +1341,7 @@ def test_slow_healthy_upload_outlives_the_liveness_bound(quiet_peer: Sshd) -> No
         try:
             assert hands.put(H, "prompt", WHEEL, len(data), 0, data, timeout=30) == len(data)
         finally:
+            over.set()
             relay.join(timeout=30)
     assert time.monotonic() - began >= 5 > hands.alive_interval_s * (hands.alive_count_max + 1)
 
