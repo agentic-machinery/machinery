@@ -2,7 +2,7 @@
 
 Owner request (2026-12-20): every signal the Monitor API, dashboards, alerts, timers and watchers produce must have a handler in code, a runbook and an audit log. This document gathers facts only. An Opus researcher designs the handling next.
 
-**Publication scope.** This repository is public. Host names, addresses, host paths, notification topology, the layout of the private infrastructure repository, and per-rule thresholds are kept out of this document. They are in a private detail file outside the repository, cited below as "private detail" with a section letter (A to H). Repository paths are repo-relative. Product-repository paths are prefixed `product:` and refer to `learn-ukrainian` at `7cd98e1b0e5`.
+**Publication scope.** This repository is public. Host names, addresses, host paths, notification topology, the layout of the private infrastructure repository, and per-rule thresholds are kept out of this document. They are in a private detail file outside the repository, cited below as "private detail" with a section letter (A to I). Repository paths are repo-relative. Product-repository paths are prefixed `product:` and refer to `learn-ukrainian` at `7cd98e1b0e5`.
 
 **Read time.** Live reads were taken 2026-12-20 between 11:08 and 11:40 UTC from the local Monitor API, the alert manager's active set, and the systemd timer lists on server 1 and server 2. Values are point-in-time. Raw captures are kept outside the repository (private detail I).
 
@@ -17,7 +17,7 @@ Owner request (2026-12-20): every signal the Monitor API, dashboards, alerts, ti
 | Alert rules with a runbook annotation | 13 (text, not a link) | private detail A |
 | Alert rules with no runbook reference | 129 | private detail A |
 | Rule names with no Monitor display text | 7 (one was firing at read time) | private detail B |
-| Firing alert instances at 11:40Z | 12 instances of 9 names, plus the heartbeat | alert manager active set (private detail I) |
+| Firing alert instances at 11:40Z and 11:56Z | 12 instances of 9 names each time, plus the heartbeat | alert manager active set (private detail I) |
 | Server 1 user-scope timers | 58: acts on state 26, wakes or notifies 15, reports or writes state 17 | private detail G |
 | System-scope timer names, both servers | 47 unique: OS vendor 18, acts on state 6, notifies 1, reports or writes state 22 | private detail G |
 | Server 2 user-scope timers | 3: acts on state 2, reports or writes state 1 | private detail G |
@@ -39,7 +39,7 @@ Handler is the route decorator (`file:line`). Pages are files under `lu_machiner
 | `GET /api/ops/v1/disk` | `lu_machinery/api/ops_router.py:964` | Disk use by host and filesystem | pages: `index.html`; API: `snapshot_store.py`; code: `lu_machinery/hygiene/disk_census.py` |
 | `GET /api/ops/v1/load-samples` | `lu_machinery/api/ops_router.py:981` | CPU load attribution | none outside the API package; docs 2 |
 | `GET /api/ops/v1/test-slots` | `lu_machinery/api/ops_router.py:72` | Test-slot holders | code: `lu_machinery/common/test_slots.py`; docs 2 |
-| `GET /api/ops/v1/retention/latest` | `lu_machinery/api/ops_router.py:36` | Latest retention run | none; docs 1 |
+| `GET /api/ops/v1/retention/latest` | `lu_machinery/api/ops_router.py:36` | Latest retention plan JSON (a dry-run artifact, read-only; reports `missing` when absent) | none; docs 1 |
 | `GET /api/fleet/health` | `lu_machinery/api/fleet_router.py:809` | Fleet health | none; docs 3 |
 | `GET /api/fleet/overview` | `lu_machinery/api/fleet_router.py:1177` | Requests, jobs, messages, dead letters | none; docs 3 |
 | `GET /api/fleet/operations` | `lu_machinery/api/fleet_router.py:788` | Batch progress | none; docs 2 |
@@ -143,7 +143,7 @@ Whether each timer's result is read by anything else is not established here. Se
 
 1. **Monitor pull.** `GET /api/ops/v1/alerts` (`ops_router.py:652`) serves the active alert set. Its result is cached for 15 seconds (`lu_machinery/api/route_contracts.py:221`).
 2. **Bottleneck breach alerts to Fleet Comms.** The breach publisher selects recipients (`lu_machinery/fleet_comms/bottleneck_alerts.py:524`) and publishes the alert (`lu_machinery/fleet_comms/bottleneck_alerts.py:537–543`). Other watcher messages are in private detail C.
-3. **Heartbeat.** The dead-man heartbeat is published by a timer. Its delivery path is in private detail C and was not verified here.
+3. **Heartbeat.** The Monitor reports the heartbeat alert as a flag (`ops_router.py:104`, `:626`). The publisher of the heartbeat alert was not verified here.
 4. **Other timers' messages.** Senders and delivery paths are in private detail C.
 5. **Pull surfaces.** The daily brief (`/api/monitor/brief/v1`) and owner-waits (`/api/state/owner-waits/v1`) are read by dashboard pages and code in this repository (sections 1B and 1C).
 
@@ -156,15 +156,15 @@ Owner-reported times are taken as reported and are not verified here.
 | Problem | Signal that existed | Evidence | Acted on |
 | --- | --- | --- | --- |
 | Finished reviews `rev-14118-47745eab-m` and `rev-kd4765-f8db224d-m`, owner-reported as finished 08:55Z and recorded 10:03Z | **None found.** | Searched at machinery `5468445ba84d`, learn-ukrainian `7cd98e1b0e5` and machinery-infra `bfea51897f0`: the only tracked match for either ID is this document. No alert rule name concerns review-record lag (private detail A). The place where review records are stored was not located, so this search does not show the records are absent. | Not applicable |
-| Unspent Claude allowance | The unspent verdict on `GET /api/ai-accounts/v1` and `GET /api/runtime/subscriptions` (section 1C). | At 11:12 to 11:18Z the four Claude-labelled accounts were two `red` (`unspent_urgent`) and two `runs_out`. | Not recorded |
-| Server 1 overload | A host CPU-pressure rule exists (private detail A). `GET /api/ops/v1/load-samples` exposes CPU attribution. | At 11:40Z the rule was not among the firing alerts. One reading cannot establish a past overload, and no history was queried, so whether the rule covered any overload event is not established. | Not recorded |
-| Server 2 idle | The empty-host attention item (`occupancy.py:109`) runs only for hosts flagged idle or empty (`occupancy.py:139–147`). The flag is `"idle_or_empty": burn_state == "idle"` (`occupancy.py:483`). `_burn_state` returns `active` if any burn source is `active` (`occupancy.py:450`). | At 11:12:49Z the host the owner reports as idle had zero occupants, but one burn source was `active`, so the flag was false and no attention item was raised. Host mapping: private detail H. | Not recorded |
+| Unspent Claude allowance | The unspent verdict on `GET /api/ai-accounts/v1` and `GET /api/runtime/subscriptions` (section 1C). The account-watch module forecasts unspent headroom and sends a `waste` notice through Fleet Comms (`lu_machinery/fleet/account_watch.py:384`; waste branch `:407–408`; notify `:443`). | At 11:12 to 11:18Z the four Claude-labelled accounts were two `red` (`unspent_urgent`) and two `runs_out` (I: `_api_ai-accounts_v1.json`). Whether a waste notice fired for this case is not established; no notice history was read. | Not established |
+| Server 1 overload | A host CPU-pressure rule exists (private detail A). `GET /api/ops/v1/load-samples` exposes CPU attribution. | At 11:40Z and 11:56Z the rule was not among the firing alerts (I: `alertmanager-active-1156Z.json`). One reading cannot establish a past overload, and no history was queried, so whether the rule covered any overload event is not established. | Not recorded |
+| Server 2 idle | The empty-host attention item (`occupancy.py:109`) runs only for hosts flagged idle or empty (`occupancy.py:139–147`). The flag is `"idle_or_empty": burn_state == "idle"` (`occupancy.py:483`). `_burn_state` returns `active` if any burn source is `active` (`occupancy.py:450–453`). | At 11:12:49Z the host the owner reports as idle had zero occupants, but one burn source was `active`, so the flag was false and no attention item was raised. Host mapping: private detail H. | Not recorded |
 | Journal errors (infrastructure issue #2275, owner-cited, not read here) | A service-log error-burst rule (private detail A). | The error rate was not measured in this inventory, so whether the rule covers this event is not established. | Not verified; issue #2275 not read |
-| Daily news intake not scheduled | `GET /api/news` exists. No rule name refers to news; the only intake-named rule concerns log-ingest volume (private detail A). | No intake timer appears in the four timer lists read (private detail F). The runbook describes the 05:30 UTC timer as separate work (`docs/runbooks/daily-intake.md:134`). At read time `GET /api/news?since=7d` returned `total: 0`. | No intake timer in the timer lists read, 11:08–11:40Z |
-| Research tasks started read-only | The dispatcher assigns role `research` when `--mode read-only` is set and no reviewer or coordinator branch applies (`lu_machinery/dispatcher/cli.py:921–922`). `no_deliverable` is a dispatch status (`lu_machinery/api/lane_health.py`). | No rule file mentions `no_deliverable` (0 matches). The affected dispatch rows were not identified. | Not recorded |
-| Retro follow-ups not acted on | `GET /api/cto/retros/{retro_date}` shows each decision's delivery status. The list route shows counts only. | For 2026-12-13 at read time: 5 decisions, `done` 1, `in_progress` 3, `slotted` 1, `not_started` 0. No rule file mentions retros or decisions (0 matches). | Three in progress and one slotted at read time |
+| Daily news intake not scheduled | `GET /api/news` exists. No rule name refers to news; the only intake-named rule concerns log-ingest volume (private detail A). | No intake timer appears in the four timer lists read (private detail F). The runbook describes the intake timer as separate work (`docs/runbooks/daily-intake.md:134`). At read time `GET /api/news?since=7d` returned `total: 0` (I: `_news.json`). | No intake timer in the timer lists read, 11:08–11:40Z |
+| Research tasks started read-only | The dispatcher assigns role `research` when `--mode read-only` is set and no reviewer or coordinator branch applies (`lu_machinery/dispatcher/cli.py:921–922`). `no_deliverable` is a dispatch status (`lu_machinery/api/lane_health.py`). | A keyword search of the rule files found no `no_deliverable` match (not a complete audit). The affected dispatch rows were not identified. | Not recorded |
+| Retro follow-ups not acted on | `GET /api/cto/retros/{retro_date}` shows each decision's delivery status. The list route shows counts only. | For 2026-12-13 at read time: 5 decisions, `done` 1, `in_progress` 3, `slotted` 1, `not_started` 0 (I: `_retro_1213.json`). A keyword search of the rule files found no retro or decision match (not a complete audit). | Three in progress and one slotted at read time |
 
-Buckets: **no signal** 1 (review records). **Monitor read, no alert** 4 (unspent allowance, news intake, research read-only, retro follow-ups). **Signal existed; the guard was shown not to cover the case** 1 (server 2 idle). **Signal existed; coverage of the event not established** 2 (server 1 overload, journal errors).
+Buckets: **no signal** 1 (review records). **Monitor read, no alert** 3 (news intake, research read-only, retro follow-ups). **Signal existed; the guard was shown not to cover the case** 1 (server 2 idle). **Signal existed; coverage of the event not established** 3 (unspent allowance, server 1 overload, journal errors).
 
 ## 6. Facts the design still needs and does not have
 
