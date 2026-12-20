@@ -75,7 +75,7 @@ def test_cursor_v2_record_never_attests_a_model_the_runtime_did_not_report(sandb
     binary_dir.mkdir()
     executable = binary_dir / "cursor-agent"
     events = [{"type": "system", "subtype": "init", "model": model} for model in models]
-    events.append({"type": "result", "subtype": "success", "result": "VERDICT: APPROVE"})
+    events.append({"type": "result", "subtype": "success", "result": 'VERDICT: APPROVE\nchanges: "none"'})
     stdout = "\n".join(json.dumps(event) for event in events)
     executable.write_text(f"#!{sys.executable}\nimport sys\n{_LEGACY_VERSION}sys.stdin.read()\nprint({stdout!r})\n")
     executable.chmod(0o755)
@@ -126,7 +126,7 @@ def test_review_dispatch_resolves_a_running_cursor_author_only_from_its_stream_a
     emit_init = sandbox.tasks / "cursor.emit-init"
     release = sandbox.tasks / "cursor.release"
     first = json.dumps({"type": "system", "subtype": "init", "model": "Grok 4.7 256K High"})
-    result = {"type": "result", "subtype": "success", "result": "done"}
+    result = {"type": "result", "subtype": "success", "result": 'done\nchanges: "none"'}
     executable = binary_dir / "cursor-agent"
     executable.write_text(
         f"#!{sys.executable}\nimport pathlib, sys, time\n{_LEGACY_VERSION}sys.stdin.read()\n"
@@ -358,7 +358,7 @@ def test_agy_terminal_error_settles_only_a_valid_read_only_review(supervise_agy,
         ),
     }
     if response is not None:
-        terminal["response"] = response
+        terminal["response"] = response + '\nchanges: "none"'
     model = "gemini-4-neon-high"
     attested = "claude-opus-5-5-high" if failure == "wrong_model" else model
     events = [

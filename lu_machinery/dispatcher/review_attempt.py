@@ -315,6 +315,11 @@ def run(spec: Any, record: dict, prompt: str, deadlines: tuple[float, int, int])
         trace.append(_redacted(json_depth.loads(json.dumps(entry, default=str), max_depth=512)))
     record["sources_bodies_retained"] = retained_bodies
     record["sources_bodies_missing"] = missing_bodies
+    if ok:
+        # The isolated runtime owns this immutable, read-only review envelope. Its only
+        # product is the validated document. Compare this claim independently at settlement.
+        record["changes_report"] = {"files": [], "outside": []}
+        record["changes_report_source"] = "bound_review_runtime"
     return Outcome("done" if ok else "failed", error, response_text if ok else None,
                    _ledger_count(ledger, plan.ledger_path), identity, trace)
 

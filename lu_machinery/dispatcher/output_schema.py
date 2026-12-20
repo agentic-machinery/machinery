@@ -262,7 +262,21 @@ def _load_packaged_schema(options: dict) -> dict:
     return schema
 
 
+def provider_options(options: dict) -> dict:
+    """Ask the inline schema loaders for the wire contract only during admission and launch."""
+    return dict(options, change_report_transport="v1")
+
+
 def load(options):
+    schema = _load_payload(options)
+    if schema is not None and options.get("change_report_transport") == "v1":
+        from lu_machinery.dispatcher.change_report import transport
+
+        return transport(schema)
+    return schema
+
+
+def _load_payload(options):
     try:
         if _requires_packaged_review_schema(options):
             if not _uses_packaged_schema(options):

@@ -123,6 +123,8 @@ def _task_observations(task: dict[str, Any]) -> dict[str, Any]:
         "claude_account", "codex_account", "agy_account", "delivery_pr", "research_role",
     )
     result = {key: task[key] for key in fields if key in task}
+    if type(task.get("change_audit_alert")) is bool:
+        result["change_audit_alert"] = task["change_audit_alert"]
     if "agy_account" in result:
         result["agy_account"] = panel_values.choice(result["agy_account"], AGY_ACCOUNT_LABELS)
     if "delivery_pr" in result:
@@ -1485,7 +1487,7 @@ def _panel_task(
     row = panel_values.mapping(raw)
     out = panel_values.scalars(
         row, numbers=("age_s", "duration_s", "commits_ahead", "returncode"),
-        flags=("alive", "worktree_dirty_on_exit"), times=("started_at", "finished_at", "updated_at"),
+        flags=("alive", "worktree_dirty_on_exit", "change_audit_alert"), times=("started_at", "finished_at", "updated_at"),
     )
     account = row.get("codex_account")
     if account is None and row.get("agent") == "codex":

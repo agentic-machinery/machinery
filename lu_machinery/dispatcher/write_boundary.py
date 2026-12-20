@@ -677,6 +677,13 @@ def verify(task_file: Path, task_id: str, mode: str = "read-only") -> tuple[dict
         return summary, "write_boundary_unproven: the receipt names another run"
     if receipt.get("mode") != mode:
         return summary, "write_boundary_unproven: the receipt names another mode"
+    if "outside_writes" in receipt:
+        from lu_machinery.dispatcher.change_report import OUTSIDE
+
+        writes = receipt["outside_writes"]
+        if not isinstance(writes, list) or not all(isinstance(s, str) and OUTSIDE.fullmatch(s) for s in writes):
+            return summary, "write_boundary_unproven: invalid outside write inventory"
+        summary["outside_writes"] = writes
     if receipt.get("status") != "ran" or not summary["canary_passed"]:
         return summary, f"write_boundary_refused: {receipt.get('reason') or receipt.get('status')}"
     if not isinstance(imported, dict):

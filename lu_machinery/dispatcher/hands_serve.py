@@ -826,6 +826,28 @@ class Host:
         recorded = _read_doc(launch / "launch.json") or {}
         files = {}
         out = launch / "out"
+        before = _read_doc(launch / "audit-before")
+        if before is not None:
+            from lu_machinery.dispatcher import change_capture, git
+
+            checkout = self.run_dir(h) / "checkout"
+            capture = change_capture.observe(checkout, before)
+            try:
+                hidden = set(git._hidden_paths(checkout))
+                for field in ("dirty", "files"):
+                    capture[field] = sorted(hidden.union(capture[field]))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                capture["gaps"].append("checkout_inventory_incomplete")
+            if before.get("agent") in ("claude", "codex"):
+                try:
+                    with os.fdopen(_open_regular(out, "stdout"), "rb") as stream:
+                        data = stream.read(placement.PlacementSettings().parser_input_bytes + 1)
+                    capture["outside"] = sorted(change_capture.tool_writes(
+                        before["agent"], data.decode(errors="replace"), checkout))
+                except (Refusal, OSError):
+                    capture["gaps"].append("tool_stream_unavailable")
+            change_capture.bound_peer(capture, placement.PlacementSettings().control_doc_bytes)
+            placement._write_json(out / placement.AUDIT_BLOB, capture, root=self.root)
         for name in sorted(os.listdir(out)):
             if not placement._BLOB.fullmatch(name) or name.endswith(".part") or name in _RESERVED_OUTPUTS:
                 continue
@@ -912,6 +934,10 @@ class Host:
             if primary is None:
                 raise Refusal("origin_unknown")
             self._open_run(h)
+            from lu_machinery.dispatcher import change_capture
+
+            # ExecStopPost sees the unit's original binding, not this worker's product projection.
+            protected = change_capture.protected_paths()
             # Validate the original host binding before selecting a product for this unit.
             # The state projection keeps the host's durable state independent of the selected clone.
             context_source = os.environ.get(host_context.CONTEXT_ENV, str(host_context.DEFAULT_PATH))
@@ -930,6 +956,13 @@ class Host:
                     site_deps.provision_placed(primary, checkout)
                 except (site_deps.NotCacheable, OSError, ValueError, RecursionError) as exc:
                     raise Refusal("placed_site_deps_invalid") from exc
+            before = change_capture.snapshot(checkout, protected)
+            # A missing input belongs to validate_request's typed refusal, not a KeyError here.
+            if "spec" in blobs:
+                request = placement._load_json(blobs["spec"], "placement_request_invalid")
+                if isinstance(request, dict):
+                    before["agent"] = request.get("agent")
+            placement._write_json(launch / "audit-before", before, root=self.root)
             return worker.run_placed_provider(task_id=task_id, run_nonce=nonce, launch_number=n,
                                               worktree=checkout, run_dir=launch / "out",
                                               peer_state=self.root, blobs=blobs,

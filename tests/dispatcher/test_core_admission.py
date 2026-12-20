@@ -230,7 +230,7 @@ def test_claude_worker_settles_from_executed_model(
                   for model in main_thread)
     events.extend({"type": "assistant", "parent_tool_use_id": "fixture-tool", "message": {"model": model}}
                   for model in auxiliary)
-    events.append({"type": "result", "subtype": "success", "is_error": False, "result": "done",
+    events.append({"type": "result", "subtype": "success", "is_error": False, "result": 'done\nchanges: "none"',
                    "modelUsage": {model: {"canonicalModel": model} for model in usage}})
     stream = "\n".join(map(json.dumps, events))
     code = f"import sys\nsys.stdin.read()\nprint({stream!r})\n"
@@ -2268,6 +2268,7 @@ def test_supervisor_readback_mismatch_refuses_before_provider_start(
     assert settled["never_started_reason"] == "worker_placement"
     assert settled["error"].startswith("worker_memory_cap_unverified: ")
     assert expected_detail in settled["error"]
+    assert "provider_not_started" in settled["change_audit"]["gaps"]
 
 
 @pytest.mark.parametrize("provider_succeeded", [False, True], ids=["provider-failed", "provider-succeeded"])
@@ -2291,7 +2292,7 @@ def test_supervisor_oom_attribution_on_failure_and_warning_on_success(
     events = [
         {"type": "system", "subtype": "init", "model": _SONNET},
         {"type": "assistant", "parent_tool_use_id": None, "message": {"model": _SONNET}},
-        {"type": "result", "subtype": "success", "is_error": False, "result": "done",
+        {"type": "result", "subtype": "success", "is_error": False, "result": 'done\nchanges: "none"',
          "modelUsage": {_SONNET: {"canonicalModel": _SONNET}}},
     ]
     stream = "\n".join(map(json.dumps, events))

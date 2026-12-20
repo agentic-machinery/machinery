@@ -971,7 +971,7 @@ def test_provider_process_lingering_after_its_final_result_settles_with_that_res
         "import json, sys, time\n"
         "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-4-hydrogen-medium'}}), flush=True)\n"
         "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', "
-        "'response': 'literal final response'}}), flush=True)\n"
+        "'response': 'literal final response\\nchanges: \"none\"'}}), flush=True)\n"
         "with open(sys.argv[2], 'a') as log:\n"
         "    while True:\n"
         "        log.write('idle housekeeping\\n'); log.flush(); time.sleep(0.02)\n"

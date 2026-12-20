@@ -278,7 +278,7 @@ def test_muse_cli_forces_contributor_mode_off_and_keeps_the_request_auditable(sa
     executable = binary_dir / "muse"
     executable.write_text(f'#!/bin/sh\nexec "$(dirname "$0")/muse-bin-{version}" "$@"\n')
     native = binary_dir / f"muse-bin-{version}"
-    event = json.dumps({"payload_type": "run.terminal.completed", "payload": {"text": "Finished."}})
+    event = json.dumps({"payload_type": "run.terminal.completed", "payload": {"text": 'Finished.\nchanges: "none"'}})
     native.write_text(r'''#!/bin/sh
 set -eu
 mode=""
@@ -305,4 +305,5 @@ esac
     task = sandbox.cli(*args).stdout.splitlines()
     record = sandbox.settle(task)
     assert record["status"] == "done", record.get("error")
+    assert record["change_audit"]["reported"] == {"files": [], "outside": []}
     assert (record["contributor_mode"], record["requested_contributor_mode"]) == ("off", contributor or "off")
