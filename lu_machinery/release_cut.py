@@ -439,7 +439,7 @@ _RELEASE_REVIEW_PROFILES = ("infra", "code")
 _RISK_ORDER: Mapping[str, int] = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 _DISPATCH_ACCOUNT_FLAGS = frozenset({"--codex-account", "--claude-account", "--agy-account"})
 _DISPATCH_REVIEWER_FLAGS = _DISPATCH_ACCOUNT_FLAGS | {
-    "--agent", "--model", "--effort", "--provider", "--contributor-mode",
+    "--agent", "--model", "--model-reason", "--effort", "--provider", "--contributor-mode",
 }
 _DISPATCH_FORBIDDEN_FLAGS = frozenset({
     "--force-admission", "--admin", "--auto", "--delete-branch", "--expect-queue",

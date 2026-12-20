@@ -696,6 +696,7 @@ class RefusalStage(StrEnum):
     DISPATCH_ACCOUNT = "dispatch_account"
     DISPATCH_CAPACITY = "dispatch_capacity"
     DISPATCH_BOUNDARY = "dispatch_boundary"
+    DISPATCH_ROUTE = "dispatch_route"
     WORKER_BOUNDARY = "worker_boundary"
     REVIEW_TARGET = "review_target"
     REVIEW_AUTHORSHIP = "review_authorship"
@@ -746,6 +747,11 @@ class RefusalReason(StrEnum):
     SHORT_SECURITY = ("short_rules_security", RefusalStage.DISPATCH_BOUNDARY, False, "Security-sensitive scope requires the full rules.")
     SHORT_CONTENT = ("short_rules_content", RefusalStage.DISPATCH_BOUNDARY, False, "Content paths require the full rules.")
     SHORT_BINDING = ("short_rules_binding", RefusalStage.DISPATCH_BOUNDARY, False, "Restore the verified short rules and their dispatch binding.")
+
+    JOB_KIND_INVALID = ("job_kind_invalid", RefusalStage.DISPATCH_ROUTE, False, "Name a job kind of the routing table with the options its row needs.")
+    JOB_NO_ELIGIBLE_MODEL = ("job_no_eligible_model", RefusalStage.DISPATCH_ROUTE, True, "Read each candidate's refusal; wait for a pool or fix the request.")
+    MODEL_REASON_REQUIRED = ("model_reason_required", RefusalStage.DISPATCH_ROUTE, False, "Use --job-kind, or give --model-reason with --agent and --model.")
+    MODEL_NOT_ROUTABLE = ("model_not_routable", RefusalStage.DISPATCH_ROUTE, False, "The routing table does not allow this model here now; use --job-kind.")
 
     READ_ONLY_BOUNDARY = ("read_only_boundary", RefusalStage.DISPATCH_BOUNDARY, False, "Restore the required read-only boundary or choose an eligible route.")
     WORKSPACE_SOURCES_BOUNDARY = ("workspace_sources_boundary", RefusalStage.DISPATCH_BOUNDARY, False, "Restore the required Sources boundary for the workspace.")
@@ -811,6 +817,8 @@ class RefusalReason(StrEnum):
             return StartRefusal.ACCOUNT
         if self.stage is RefusalStage.DISPATCH_CAPACITY:
             return StartRefusal.CAPACITY
+        if self.stage is RefusalStage.DISPATCH_ROUTE:
+            return StartRefusal.ELIGIBILITY
         if self.stage in {RefusalStage.DISPATCH_BOUNDARY, RefusalStage.WORKER_BOUNDARY, RefusalStage.REVIEW_BOUNDARY}:
             return StartRefusal.BOUNDARY
         return StartRefusal.REVIEW_SETUP

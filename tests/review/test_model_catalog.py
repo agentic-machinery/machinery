@@ -84,7 +84,8 @@ def test_critical_resolver_admits_grok_when_other_seats_excluded(tmp_path, monke
     assert all(row["concrete_model"] != "gpt-6.3-astra" for row in resolution["trace"])
     seat = resolution["selected"]
     assert (seat["name"], seat["family"], seat["transport"]) == ("grok-4.7-native", "xai", "native_grok")
-    assert seat["invocation"].endswith("--agent grok --model grok-4.7 --effort high")
+    assert seat["invocation"].endswith(
+        "--agent grok --model grok-4.7 --effort high --model-reason reviewer-resolver")
 
 
 @pytest.mark.parametrize("profile", ["code", "infra"])
@@ -1454,15 +1455,20 @@ def test_gemini_helium_trial_admission_and_routing_exclusion():
         "gemini-helium-xhigh",
     )
     raw = yaml.safe_load(CATALOG_PATH.read_text(encoding="utf-8"))
-    routing_raw = {key: value for key, value in raw.items() if key != "models"}
+    # Only the approved job-kind table (C-12442) routes it.
+    routing_raw = {key: value for key, value in raw.items() if key not in {"models", "job_routing"}}
     assert "gemini-helium" not in json.dumps(routing_raw, default=str)
 
     catalog = load_model_catalog()
-    routing_expanded = {key: value for key, value in catalog.items() if key != "models"}
+    routing_expanded = {key: value for key, value in catalog.items() if key not in {"models", "job_routing"}}
     assert "gemini-helium" not in json.dumps(routing_expanded, default=str)
 
     fallbacks_path = CATALOG_PATH.with_name("agent_fallback_substitutions.yaml")
     assert "gemini-helium" not in fallbacks_path.read_text(encoding="utf-8")
+
+    assert {kind for kind, job in catalog["job_routing"]["jobs"].items()
+            if any("gemini-helium" in tier for tier in job.get("tiers", ()))} == {
+        "everyday_code", "bounded_code", "fact_gathering", "mechanical"}
 
     entry = catalog["models"]["gemini-helium"]
     assert entry["family"] == "google"

@@ -460,7 +460,8 @@ def _build_dispatch_command(pool: str, item: Mapping[str, Any], task_id: str, py
     if flag_pair is not None and flag_pair[1] in _API_KEY_LABELS:
         raise AccountWatchError("api_key_label_refused")
     cmd = [python_bin, "-I", "-m", "lu_machinery.dispatch", "dispatch",
-           "--agent", str(item["agent"]), "--model", str(item["model"]), "--mode", "read-only",
+           "--agent", str(item["agent"]), "--model", str(item["model"]), "--model-reason", f"account-watch expiring {pool}",
+           "--mode", "read-only",
            "--repo", str(item["repo"]), "--worktree", "--hard-timeout", str(item["max_duration_s"]),
            "--task-id", task_id, "--prompt-file", str(item["brief_path"])]
     if flag_pair is not None:

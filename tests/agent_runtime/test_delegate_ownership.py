@@ -46,7 +46,7 @@ def test_normalize_literal_subtree_unknown(capsys):
     from lu_machinery.dispatcher import cli
 
     assert owned_path_matcher("scripts/../docs") is None
-    assert cli.main(["dispatch", "--agent", "codex", "--task-id", "invalid-claim", "--prompt", "test", "--model", "gpt-6.1-sol",
+    assert cli.main(["dispatch", "--agent", "codex", "--task-id", "invalid-claim", "--prompt", "test", "--model", "gpt-6.1-sol", "--model-reason", "test",
                      "--owned-path", "scripts/../docs", "--dry-run"]) == 2
     assert "invalid owned path" in capsys.readouterr().err
 

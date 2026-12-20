@@ -4131,7 +4131,7 @@ def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypat
                 tokens = shlex.split(candidate.invocation)
                 assert release_cut._parse_reviewer_invocation(candidate.invocation) == tokens[tokens.index("dispatch") + 1:]
 
-    agy_flags = ["--agent", "agy", "--model", "gemini-4-neon-high", "--agy-account"]
+    agy_flags = ["--agent", "agy", "--model", "gemini-4-neon-high", "--model-reason", "test", "--agy-account"]
     invocation_prefix = ".venv/bin/python -m lu_machinery.dispatch dispatch "
     for account in ("a", "b"):
         flags = [*agy_flags, account]
@@ -4166,7 +4166,7 @@ def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypat
     brief.write_text(brief_text, encoding="utf-8")
     argv = release_cut._build_release_review_dispatch_argv(
         runtime_python=Path(sys.executable),
-        reviewer_flags=["--agent", "codex", "--model", "gpt-6.2-sol", "--effort", "high"],
+        reviewer_flags=["--agent", "codex", "--model", "gpt-6.2-sol", "--model-reason", "test", "--effort", "high"],
         fleet_repo="machinery", task_id="relrev-machinery-pr99-12345678",
         brief_path=brief, branch="release/start-0.1.99", head_sha=head_sha, pr_number=99,
         review_profile="infra", author_model="claude-opus-5-5", resolved_risk="critical",

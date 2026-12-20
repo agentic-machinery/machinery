@@ -163,7 +163,7 @@ def test_entry_refuses_anything_but_the_cto_seat_on_a_canonical_stream(task_stor
     for target, name in ((git, "create_worktree"), (worker, "start"), (host_admission, "reserve")):
         monkeypatch.setattr(target, name, lambda *_a, _name=name, **_k: pytest.fail(f"{_name} ran before refusal"))
     task_id = [] if "--task-id" in flags else ["--task-id", "turn-1"]
-    code = cli.main(["dispatch", "--agent", "claude", "--model", "claude-opus-5-5", *task_id,
+    code = cli.main(["dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--model-reason", "test", *task_id,
                      "--prompt", "drive", *flags])
     assert code == 2
     assert reason in capsys.readouterr().err
@@ -179,7 +179,7 @@ def test_entry_refuses_a_caller_inside_a_dispatched_task(task_store, cto_seat, m
 
     monkeypatch.setenv(marker, value)
     monkeypatch.setattr(worker, "start", lambda *_a, **_k: pytest.fail("spawned"))
-    assert cli.main(["dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--task-id", "turn-1",
+    assert cli.main(["dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--model-reason", "test", "--task-id", "turn-1",
                      "--prompt", "drive", "--mode", "orchestrator", "--stream", STREAM,
                      "--initiator", "claude-cto"]) == 2
     assert "only the CTO seat" in capsys.readouterr().err
@@ -202,7 +202,7 @@ def test_entry_refuses_a_turn_without_a_turn_id_its_own_tree_or_a_bounded_deadli
 
     for target, name in ((git, "create_worktree"), (worker, "start"), (host_admission, "reserve")):
         monkeypatch.setattr(target, name, lambda *_a, _name=name, **_k: pytest.fail(f"{_name} ran before refusal"))
-    assert cli.main(["dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--prompt", "drive", "--mode",
+    assert cli.main(["dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--model-reason", "test", "--prompt", "drive", "--mode",
                      "orchestrator", "--stream", STREAM, "--initiator", "claude-cto", *flags]) == 2
     assert reason in capsys.readouterr().err
 
@@ -361,7 +361,7 @@ def test_pinned_neon_turn_cannot_run_or_bill_as_the_other_account(
     monkeypatch.setattr(admission, "spawn_supervisor", lambda *_a, **_kw: (
         SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), {"launch_mode": "scope"}))
     stream = f"epic:{_STREAMS['curriculum-upgrade'][0]}"
-    args = ["dispatch", "--agent", "agy", "--model", "gemini-4-neon-high", "--mode", "orchestrator",
+    args = ["dispatch", "--agent", "agy", "--model", "gemini-4-neon-high", "--model-reason", "test", "--mode", "orchestrator",
             "--stream", stream, "--prompt", "drive", "--hard-timeout", "600", "--account-reason", "fixture"]
     assert cli.main([*args, "--agy-account", "b", "--initiator", "worker"]) == 2
     assert "only the CTO seat" in capsys.readouterr().err
@@ -1785,7 +1785,7 @@ def turn_box(sandbox, monitor, tmp_path):
         return result
 
     def turn(task_id, expected=0, stream=STREAM, isolated=True):
-        return run("dispatch", "--agent", "sol", "--model", "blocked", "--mode", "orchestrator", "--stream", stream,
+        return run("dispatch", "--agent", "sol", "--model", "blocked", "--model-reason", "test", "--mode", "orchestrator", "--stream", stream,
                    "--initiator", "claude-cto", "--task-id", task_id, "--prompt", "drive one wave",
                    "--hard-timeout", "600", expected=expected, isolated=isolated)
 
@@ -1820,16 +1820,16 @@ def test_a_turn_end_to_end_holds_its_lease_links_children_and_never_shares_its_t
     with pytest.raises(remote.RemoteClaimConflictError, match="turn_lease_uncleared"):
         _legacy_claim(box.monitor.client)
     await_file(box.tasks / "turn-1.started")  # the turn's provider runs, as when it dispatches
-    attach = box.run("dispatch", "--agent", "sol", "--model", "echo", "--task-id", "borrower", "--prompt", "edit",
+    attach = box.run("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--task-id", "borrower", "--prompt", "edit",
                      "--cwd", record["worktree_path"], task_env="turn-1", expected=2)
     assert "orchestrator_turn_writer_refused: a task an orchestrator turn dispatches cannot borrow" in attach.stderr
-    orphan = box.run("dispatch", "--agent", "sol", "--model", "echo", "--task-id", "orphan", "--prompt", "edit",
+    orphan = box.run("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--task-id", "orphan", "--prompt", "edit",
                      "--cwd", record["worktree_path"], task_env="turn-9", expected=2)  # turn-9 has no record
     assert "orchestrator_turn_writer_refused: a task an orchestrator turn dispatches cannot borrow" in orphan.stderr
-    outsider = box.run("dispatch", "--agent", "sol", "--model", "echo", "--task-id", "outsider", "--prompt", "edit",
+    outsider = box.run("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--task-id", "outsider", "--prompt", "edit",
                        "--cwd", record["worktree_path"], expected=2)
     assert "orchestrator_turn_writer_refused: turn-1 is an orchestrator turn's tree" in outsider.stderr
-    child = box.run("dispatch", "--agent", "sol", "--model", "echo", "--task-id", "child-1",
+    child = box.run("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--task-id", "child-1",
                     "--prompt", "map the flags", task_env="turn-1").stdout.splitlines()
     linked = json.loads(box.run("wait", *child[:1], "--run-nonce", child[1], "--timeout", "15").stdout)
     assert (linked["parent_task_id"], linked["parent_run_nonce"], linked["parent_stream"]) == ("turn-1", nonce, STREAM)
@@ -1847,7 +1847,7 @@ def test_a_turn_end_to_end_holds_its_lease_links_children_and_never_shares_its_t
         "started_at": linked["started_at"], "finished_at": linked["finished_at"],
     }]
     assert settled["first_child_dispatched_at"] == linked["started_at"]
-    late = box.run("dispatch", "--agent", "sol", "--model", "echo", "--task-id", "child-late", "--prompt", "late",
+    late = box.run("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--task-id", "child-late", "--prompt", "late",
                    task_env="turn-1", expected=2)
     assert "orchestrator_parent_not_running" in late.stderr
     # Nor afterwards: the settled turn keeps its stream's lease until an operator releases it.
@@ -3519,7 +3519,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
     with contextlib.redirect_stdout(out_buf):
         rc_review = cli.main(
             [
-                "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+                "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--model-reason", "test", "--mode", "read-only",
                 "--repo", "public", "--pr", "42", "--review-profile", "code", "--require-review-verdict",
                 "--task-id", "dry-review-ok", "--prompt", "Review PR #42", "--dry-run",
             ],
@@ -3532,7 +3532,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
     recon_refusals: list[cli.DispatchRefusal] = []
     rc_recon = cli.main(
         [
-            "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+            "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--model-reason", "test", "--mode", "read-only",
             "--repo", "public", "--task-id", "dry-recon-refused", "--prompt", "Recon repo", "--dry-run",
         ],
         refusal_out=recon_refusals,
@@ -3543,7 +3543,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
     smuggle_refusals: list[cli.DispatchRefusal] = []
     rc_smuggle = cli.main(
         [
-            "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "workspace-write",
+            "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--model-reason", "test", "--mode", "workspace-write",
             "--repo", "public", "--pr", "42", "--review-profile", "code",
             "--task-id", "dry-smuggle-refused", "--prompt", "Implement change", "--dry-run",
         ],
@@ -3562,7 +3562,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
     rev_cap_refusals: list[cli.DispatchRefusal] = []
     rc_rev_cap = cli.main(
         [
-            "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+            "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--model-reason", "test", "--mode", "read-only",
             "--repo", "public", "--pr", "42", "--review-profile", "code", "--require-review-verdict",
             "--task-id", "dry-review-over-cap", "--prompt", "Review PR #42", "--dry-run",
         ],
@@ -3650,7 +3650,7 @@ def test_child_dispatch_refused_with_coordinator_handoff_required_at_profile_bou
 
     # --dry-run refuses without creating context-handoff-<nonce>.json.
     rc_dry = cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--model-reason", "test", "--mode", "read-only",
         "--task-id", "child-dry", "--prompt", "Inspect", "--dry-run",
     ])
     err_dry = capsys.readouterr().err
@@ -3661,7 +3661,7 @@ def test_child_dispatch_refused_with_coordinator_handoff_required_at_profile_bou
 
     # Live child dispatch refuses, names the durable request path, and publishes the request once.
     rc_live = cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--model-reason", "test", "--mode", "read-only",
         "--task-id", "child-blocked", "--prompt", "Inspect",
     ])
     err_live = capsys.readouterr().err
@@ -3691,21 +3691,21 @@ def test_child_dispatch_refused_with_coordinator_handoff_required_at_profile_bou
     if boundary > 205_000:
         _write_harness_session(task_store, home_dir, parent_id, agent, model, 205_000)
         assert cli.main([
-            "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+            "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--model-reason", "test", "--mode", "read-only",
             "--task-id", "child-below-205k", "--prompt", "Inspect", "--dry-run",
         ]) == 0
         capsys.readouterr()
 
     _write_harness_session(task_store, home_dir, parent_id, agent, model, boundary - 1)
     assert cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--model-reason", "test", "--mode", "read-only",
         "--task-id", "child-below", "--prompt", "Inspect", "--dry-run",
     ]) == 0
     capsys.readouterr()
 
     stdout.unlink()
     assert cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--model-reason", "test", "--mode", "read-only",
         "--task-id", "child-unknown", "--prompt", "Inspect", "--dry-run",
     ]) == 0
     capsys.readouterr()
@@ -3719,14 +3719,14 @@ def test_child_dispatch_refused_with_coordinator_handoff_required_at_profile_bou
     ))
     monkeypatch.setenv(TASK_ENV, worker_id)
     assert cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--model-reason", "test", "--mode", "read-only",
         "--task-id", "child-of-worker", "--prompt", "Inspect", "--dry-run",
     ]) == 0
     capsys.readouterr()
 
     monkeypatch.delenv(TASK_ENV, raising=False)
     assert cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--model-reason", "test", "--mode", "read-only",
         "--task-id", "child-of-cto", "--prompt", "Inspect", "--dry-run",
     ]) == 0
     capsys.readouterr()
@@ -3917,7 +3917,7 @@ def test_cli_child_dispatch_still_refused_at_profile_boundary_when_existing_chil
     monkeypatch.setattr(coordinator_handoff, "notify_handoff", lambda *_a, **_k: {"delivered": True})
 
     rc = cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--model-reason", "test", "--mode", "read-only",
         "--task-id", "child-new-blocked", "--prompt", "Inspect",
     ])
     err = capsys.readouterr().err

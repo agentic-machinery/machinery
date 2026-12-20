@@ -147,8 +147,9 @@ def build_parser() -> argparse.ArgumentParser:
         "Related: docs/design/dispatch-v2.md, docs/runbooks/write-worker-boundary.md.",
     )
     for flag, default, help_text in (
-        ("agent", None, "Provider or alias, e.g. sol; Grok is grok with --model grok-4.7 (required)"),
-        ("model", None, "Exact provider model, e.g. gpt-6.2-sol (required)"),
+        ("agent", None, "Provider or alias of an explicit --model, e.g. sol (default: the --job-kind choice)"),
+        ("model", None, "Exact provider model, e.g. gpt-6.2-sol; needs --agent and --model-reason "
+         "(default: the --job-kind choice)"),
         ("task-id", None, "Unique safe task ID (default: random UUID)"),
         ("prompt-file", None, "UTF-8 prompt path; '-' reads stdin (one source required). An AGY brokered PR review "
          "requires a regular brief directly in the calling task's artifacts directory."),
@@ -201,8 +202,13 @@ def build_parser() -> argparse.ArgumentParser:
         elif flag in {"max-budget-usd", "max-tokens"}:
             dispatch.add_argument(f"--{flag}", default=default, help=help_text, type=_no_non_finite)
         else:
-            dispatch.add_argument(f"--{flag}", default=default, required=flag in {"agent", "model"}, help=help_text)
+            dispatch.add_argument(f"--{flag}", default=default, help=help_text)
     # Absent unless given (SUPPRESS), so every other dispatch's advisory binding stays unchanged.
+    dispatch.add_argument(
+        "--job-kind", default=argparse.SUPPRESS, metavar="KIND",
+        help="Kind of work, e.g. everyday_code; the job_routing table of model_catalog.yaml picks the model and the "
+             "pool furthest behind pace, and the task records why (default: none; then --model is required)",
+    )
     dispatch.add_argument(
         "--model-reason", default=argparse.SUPPRESS, metavar="TEXT",
         help="Why --model pins a model, recorded on the task (optional; default: none)",
@@ -719,7 +725,27 @@ def _review_ticket(author_task_id: str | None, repo_key: str) -> dict[str, objec
     return {"ticket": ticket, "ticket_source_private": emit.record_visibility(author) != emit.PUBLIC}
 
 
-def choose_account(args, agent: str, requested_mode: str | None = None) -> dict | None:
+def _read_budget() -> dict | None:
+    """The routing-budget snapshot, or ``None`` when Monitor cannot give one; every reader then records that."""
+    from lu_machinery.dispatcher import pool_selector
+
+    try:
+        return pool_selector.read_budget()
+    except Exception:
+        return None
+
+
+def _read_prompt(args) -> bytes:
+    if (args.prompt is None) == (args.prompt_file is None):
+        raise ValueError("provide exactly one of --prompt or --prompt-file")
+    source = args.prompt if args.prompt is not None else args.prompt_file
+    if source == "-":
+        return sys.stdin.buffer.read()
+    return args.prompt.encode() if args.prompt is not None else Path(source).read_bytes()
+
+
+def choose_account(args, agent: str, requested_mode: str | None = None, *, routed: dict | None = None,
+                   read_budget=None) -> dict | None:
     """The account choice record of a Claude, Codex or AGY dispatch; it sets an unpinned dispatch's label.
 
     A pinned label wins and records its ``--account-reason`` (``None`` when unstated). A review
@@ -729,9 +755,10 @@ def choose_account(args, agent: str, requested_mode: str | None = None) -> dict 
     inputs and goes on the task record; a pace choice is also printed as one stderr line (a kept
     default is recorded, not printed). An AGY dispatch has a choice only while the fleet has two AGY accounts (agy_accounts.json exists).
     ``requested_mode`` is the mode admission checks when it differs from ``args.mode`` (an orchestrator turn
-    runs as workspace-write), so pace never picks a label admission then refuses.
+    runs as workspace-write), so pace never picks a label admission then refuses. ``routed`` is the account choice
+    ``--job-kind`` already made with the model; it is applied, not made again.
     """
-    from lu_machinery.dispatcher import admission, pool_pace, pool_selector
+    from lu_machinery.dispatcher import admission, job_routing, pool_pace
 
     if agent == "agy":
         from lu_machinery.agent_runtime.agy_accounts import agy_accounts_configured
@@ -768,13 +795,15 @@ def choose_account(args, agent: str, requested_mode: str | None = None) -> dict 
             # only a pin moves it to account b's Claude/GPT pool.
             return {**base, "default": default, "default_source": default_source, "chosen": default,
                     "source": "default", "reason": "agy_claude_gpt_keeps_default"}
-    try:
-        budget = pool_selector.read_budget()
-    except Exception:  # an unreadable snapshot keeps the default; the reason is recorded
-        budget = None
-    gated = vars(args) if requested_mode is None else {**vars(args), "mode": requested_mode}
-    record = pool_pace.choose(
-        agent, default, budget, lambda label: admission.account_refusal(agent, args.model, label, gated))
+    if routed is not None:
+        record = routed
+    else:
+        read_budget = read_budget or _read_budget
+        gated = vars(args) if requested_mode is None else {**vars(args), "mode": requested_mode}
+        limited = job_routing.account_limits(args, agent, read_budget)
+        record = pool_pace.choose(
+            agent, default, read_budget(),
+            lambda label: limited(label) or admission.account_refusal(agent, args.model, label, gated))
     record["default_source"] = default_source
     if record["source"] == "pace":
         if agent == "claude":
@@ -838,6 +867,7 @@ def _dispatch(args) -> int:
         git,
         headroom,
         host_admission,
+        job_routing,
         ownership,
         placement,
         providers,
@@ -860,6 +890,13 @@ def _dispatch(args) -> int:
     with record_refusal(args, aliases_map.get(args.agent, args.agent), StartRefusal.ELIGIBILITY):
         emit.join_inbound_trace(trace, os.environ)
     refusal_context.update(trace)
+    # One prompt read (stdin has no second) and one pool snapshot serve the choice and every later check.
+    read_prompt = functools.cache(lambda: _read_prompt(args))
+    read_budget = functools.cache(_read_budget)
+    with record_refusal(args, aliases_map.get(args.agent, args.agent), StartRefusal.ELIGIBILITY):
+        job_choice = job_routing.route(args, aliases_map, read_prompt, read_budget)
+    if job_choice is not None:
+        print(job_routing.summary(job_choice), file=sys.stderr)
     short = getattr(args, "rules", None) == "short"
     if short:
         from lu_machinery.dispatcher import runtime_context
@@ -903,14 +940,8 @@ def _dispatch(args) -> int:
             raise ValueError("attempt_manifest_hash_mismatch: the manifest changed during admission")
     if args.require_review_verdict and args.mode != "read-only":
         raise ValueError("--require-review-verdict requires --mode read-only")
-    if (args.prompt is None) == (args.prompt_file is None):
-        raise ValueError("provide exactly one of --prompt or --prompt-file")
+    prompt = read_prompt()
     source = args.prompt if args.prompt is not None else args.prompt_file
-    prompt = (
-        sys.stdin.buffer.read()
-        if source == "-"
-        else (args.prompt.encode() if args.prompt is not None else Path(source).read_bytes())
-    )
     try:
         brief = prompt.decode("utf-8")
     except UnicodeDecodeError:
@@ -1072,7 +1103,9 @@ def _dispatch(args) -> int:
         prompt_text = prompt_text.rstrip("\r\n") + "\n\n" + manifest
     prompt = prompt_text.encode()
     with record_refusal(args, agent, StartRefusal.ACCOUNT):
-        account_choice = choose_account(args, agent, "orchestrator" if orchestrator_requested else None)
+        account_choice = choose_account(
+            args, agent, "orchestrator" if orchestrator_requested else None,
+            routed=None if job_choice is None else job_choice["account_choice"], read_budget=read_budget)
         account_fields = admission.claude_account(agent, args.claude_account)
         if agent != "claude" and args.claude_account is not None:
             raise ValueError("brief_account_refused: claude_account_seat_unsupported")
@@ -1320,8 +1353,10 @@ def _dispatch(args) -> int:
     if args.allow_open_dependency and not args.task_card:
         raise ValueError("--allow-open-dependency requires --task-card")
     gate_fields: dict[str, object] = {"ticket": _dispatch_ticket(args.task_card, brief, github)}
-    if (model_reason := selectors.get("model_reason")) is not None:
-        gate_fields["model_reason"] = model_reason
+    gate_fields.update({key: value for key in ("job_kind", "model_reason") if (value := selectors.get(key)) is not None})
+    if job_choice is not None:
+        # The account choice is recorded once, as account_choice.
+        gate_fields["job_choice"] = {key: value for key, value in job_choice.items() if key != "account_choice"}
     if selectors.get("provider") != SAVANT_PROVIDER:
         gate_fields["rules_seat"] = seat
         if short:
@@ -1376,6 +1411,9 @@ def _dispatch(args) -> int:
         with record_refusal(args, agent, reason):
             raise
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
+        # The final model and account, whichever path chose them: a default or a pin must not skip a table limit.
+        job_routing.check_selected(
+            args, agent, account_fields.get(f"{agent}_account") or (account_choice or {}).get("chosen"), read_budget)
         advisory_fields = checks.check_bounded_advisory(args, args.model, repo, prompt)
         advisory_fields.update(checks.check_advisory_role(args, agent, args.model))
     force_reason = args.force_admission
@@ -2112,7 +2150,11 @@ def _relay_review_dispatch(args, *, broker: str | None = None) -> int:
     fields.update({key: getattr(args, key) for key in option_fields})
     allowed = {*option_fields, "command", "repo", "pr", "branch", "pinned_head", "agent", "model", "effort",
                "task_id", "review_profile", "risk", "review_author_model", "mode", "worktree",
-               "require_review_verdict", "review_mode", "prompt", "prompt_file"}
+               "require_review_verdict", "review_mode", "prompt", "prompt_file", "model_reason"}
+    if (reason := getattr(args, "model_reason", None)) is not None:
+        fields["model_reason"] = reason
+    if args.agent is None or args.model is None:
+        raise ValueError("relay_review_options_unsupported: run the reviewer resolver's command, with --agent and --model")
     defaults = vars(build_parser().parse_args(["dispatch", "--agent", args.agent, "--model", args.model]))
     if (args.mode != "read-only" or not args.require_review_verdict or args.worktree not in (None, "")
             or args.review_mode not in (None, "cross_family") or not all((args.pr, args.repo, args.branch, args.pinned_head))
@@ -2352,6 +2394,8 @@ def main(
     args = parser.parse_args(words)
     if hasattr(args, "rules") and not any(word.partition("=")[0] == "--rules" for word in words):
         parser.error("spell --rules short explicitly")
+    if args.command == "dispatch" and not hasattr(args, "job_kind") and (args.agent is None or args.model is None):
+        parser.error("dispatch needs --job-kind, or --agent and --model with --model-reason")
     # Loaded after parsing, so help and a usage error never pay for them, and before the ``try``, whose handlers name them.
     import json
     import subprocess

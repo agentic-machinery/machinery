@@ -71,7 +71,7 @@ def attempt(tmp_path, monkeypatch):
 
 
 def invoke(attempt, *flags):
-    return cli.main(["dispatch", "--agent", "sol", "--model", CURRENT_SOL, "--prompt", "Review", *attempt, *flags])
+    return cli.main(["dispatch", "--agent", "sol", "--model", CURRENT_SOL, "--model-reason", "test", "--prompt", "Review", *attempt, *flags])
 
 
 @pytest.mark.parametrize("flags", [("--mode", "workspace-write"), ("--cwd", "existing")])
@@ -437,7 +437,7 @@ def test_lexical_render_admission_rejects_tampering(tmp_path, monkeypatch, pages
                            machinery_dependencies={"rules_core": dependency})
     render_record_path(prompt_file).write_text(json.dumps({RENDER_RECORD_KEY: record, "files_read": []}))
     args = cli.build_parser().parse_args([
-        "dispatch", "--agent", "agy", "--model", "gemini-4-neon-high", "--effort", "high",
+        "dispatch", "--agent", "agy", "--model", "gemini-4-neon-high", "--model-reason", "test", "--effort", "high",
         "--mode", "read-only", "--review-profile", "ukrainian", "--review-author-model", CURRENT_SOL,
         "--review-id", "review", "--attempt-id", "attempt", "--review-attempt", str(manifest_path),
         "--prompt-file", str(prompt_file), "--review-access", "isolated",
@@ -509,7 +509,7 @@ def _run_manifest_ukrainian_attempt(
 
     _ledger_hook(monkeypatch)
     args = cli.build_parser().parse_args([
-        "dispatch", "--agent", "agy", "--model", "gemini-3.8-flash-high", *attempt, "--review-profile", "ukrainian",
+        "dispatch", "--agent", "agy", "--model", "gemini-3.8-flash-high", "--model-reason", "test", *attempt, "--review-profile", "ukrainian",
     ])
     binding = store.review_binding(vars(args))
     prefix, dependency = _public_review_core(monkeypatch)

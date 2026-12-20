@@ -81,6 +81,7 @@ def test_cursor_v2_record_never_attests_a_model_the_runtime_did_not_report(sandb
     executable.chmod(0o755)
     sandbox.env["PATH"] = str(binary_dir) + os.pathsep + os.defpath
     sandbox.env["CURSOR_API_KEY"] = "stub-process-key"
+    sandbox.routable("grok-4.7")
     # Exercise runtime attribution without requesting a review from a route without a review profile.
     if mode == "workspace-write":
         run_git(sandbox.repo, "branch", "review-source", "HEAD")
@@ -91,6 +92,8 @@ def test_cursor_v2_record_never_attests_a_model_the_runtime_did_not_report(sandb
         "cursor",
         "--model",
         "grok-4.7-high",
+        "--model-reason",
+        "test",
         "--prompt",
         "The prompt claims Grok 4.7 256K High",
         "--mode",
@@ -139,7 +142,8 @@ def test_review_dispatch_resolves_a_running_cursor_author_only_from_its_stream_a
     executable.chmod(0o755)
     sandbox.env["PATH"] = str(binary_dir) + os.pathsep + os.defpath
     sandbox.env["CURSOR_API_KEY"] = "stub-process-key"
-    author = sandbox.cli("dispatch", "--agent", "cursor", "--model", "grok-4.7-high", "--prompt", "Author a change",
+    sandbox.routable("grok-4.7")
+    author = sandbox.cli("dispatch", "--agent", "cursor", "--model", "grok-4.7-high", "--model-reason", "test", "--prompt", "Author a change",
                          "--mode", "workspace-write").stdout.splitlines()
     record_path = sandbox.tasks / f"{author[0]}.json"
     before_init = json.loads(await_file(record_path, ready=lambda content: bool(json.loads(content)["last_output_at"])))
@@ -159,7 +163,7 @@ def test_review_dispatch_resolves_a_running_cursor_author_only_from_its_stream_a
     run_git(sandbox.repo, "branch", "review-source", head)
     run_git(sandbox.repo, "push", "origin", "review-source")
     review = sandbox.cli(
-        "dispatch", "--agent", "sol", "--model", "echo", "--prompt",
+        "dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt",
         '{"schema_version":"code-review-findings.v1","overall":{"correctness":"correct","explanation":"No defects.",'
         '"confidence":0.9,"review_complete":true},"findings":[]}',
         "--require-review-verdict", "--mode", "read-only", "--branch", "review-source",
@@ -239,7 +243,7 @@ def test_agy_stream_from_another_model_family_settles_as_a_failure(sandbox, term
         executable.chmod(0o755)
         sandbox.env["PATH"] = str(binary_dir) + os.pathsep + os.defpath
         dispatched = sandbox.cli(
-            "dispatch", "--agent", "agy", "--model", "claude-opus-5-5", "--prompt", "Reply with one word.",
+            "dispatch", "--agent", "agy", "--model", "claude-opus-5-5", "--model-reason", "test", "--prompt", "Reply with one word.",
             "--mode", "workspace-write",
         )
         record = sandbox.settle(dispatched.stdout.splitlines(), expected=1)
@@ -494,7 +498,7 @@ def test_provider_capacity_is_rate_limited_when_an_output_schema_is_bound(sandbo
 
 def test_provider_final_file_and_exact_stdin_bytes(sandbox):
     result = sandbox.cli(
-        "dispatch", "--agent", "codex", "--model", "file", "--prompt-file", "-", stdin="exact\nbytes\n"
+        "dispatch", "--agent", "codex", "--model", "file", "--model-reason", "test", "--prompt-file", "-", stdin="exact\nbytes\n"
     )
     record = sandbox.settle(result.stdout.splitlines())
     assert Path(record["result_file"]).read_bytes() == b"exact\nbytes\n"
@@ -511,7 +515,7 @@ def test_prompt_over_pipe_buffer_reaches_late_reading_child_complete(sandbox, mo
     ))
     prompt = ("0123456789abcdef" * 65536).encode()
     result = sandbox.cli(
-        "dispatch", "--agent", "codex", "--model", model, "--prompt-file", "-",
+        "dispatch", "--agent", "codex", "--model", model, "--model-reason", "test", "--prompt-file", "-",
         stdin=prompt.decode(),
     )
     record = sandbox.settle(result.stdout.splitlines())

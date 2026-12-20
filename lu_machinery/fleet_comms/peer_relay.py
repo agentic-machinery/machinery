@@ -89,7 +89,7 @@ _REVIEW_FIELDS = {
         "domain", "claude_account", "required_capability", "first_seat_model",
     },
     "review-dispatch": _REVIEW_TARGET | _REVIEW_POLICY | {
-        "agent", "model", "effort", "review_task", "dry_run", "hard_timeout", "silence_timeout", *_ACCOUNT_FLAGS,
+        "agent", "model", "model_reason", "effort", "review_task", "dry_run", "hard_timeout", "silence_timeout", *_ACCOUNT_FLAGS,
     },
     "review-budget": _REVIEW_TARGET | {"profile"},
     "review-wait": frozenset({"review_task", "review_nonce", "timeout", "reply"}),
@@ -107,7 +107,7 @@ _DRIVER_STATE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _SAFE_LOWER_REASON = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _HANDOFF_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:#/-]{0,255}")
 _COORDINATOR_DISPATCH_FIELDS = frozenset({
-    "idempotency_key", "agent", "model", "mode", "task_id", "effort", "repo", "base", "branch",
+    "idempotency_key", "job_kind", "agent", "model", "model_reason", "mode", "task_id", "effort", "repo", "base", "branch",
     "pinned_head", "expected_head", "pr", "owned_path", "research_owned_path", "sparse_include",
     "full_checkout", "refuse_on_overlap", "dry_run",
     "hard_timeout", "silence_timeout", "initial_response_timeout",
@@ -241,13 +241,19 @@ def _validate_relative_path(value: object) -> str:
     return value
 
 
+def _reason(value: object) -> None:
+    """Accept one printable line that cannot read as a flag."""
+    if (not isinstance(value, str) or not value.strip() or len(value) > 200
+            or value.startswith("-") or not value.isprintable()
+            or any(unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for ch in value)):
+        raise Refused("relay_request_invalid")
+
+
 def _validate_coordinator_fields(request: Mapping[str, Any]) -> None:
     verb = request["verb"]
     _token(request.get("nonce"), _NONCE)
     if verb == "turn-dispatch":
         _token(request.get("idempotency_key"))
-        _token(request.get("agent"))
-        _token(request.get("model"))
         mode = request.get("mode")
         if not isinstance(mode, str) or mode not in _COORDINATOR_DISPATCH_MODES:
             raise Refused("relay_dispatch_mode_forbidden")
@@ -337,14 +343,14 @@ def _validate_coordinator_fields(request: Mapping[str, Any]) -> None:
                     raise Refused("relay_request_invalid")
                 for item in items:
                     _token(item)
-        if "account_reason" in request:
-            reason = request["account_reason"]
-            if (not isinstance(reason, str) or not reason.strip() or len(reason) > 200
-                    or reason.startswith("-") or not reason.isprintable()
-                    or any(unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for ch in reason)):
-                raise Refused("relay_request_invalid")
+        for key in ("account_reason", "model_reason"):
+            if key in request:
+                _reason(request[key])
+        # The dispatcher requires a job kind, or an agent and model with a reason.
+        if "job_kind" not in request and not {"agent", "model"} <= request.keys():
+            raise Refused("relay_request_invalid")
         for key in (
-            "effort", *_ACCOUNT_FLAGS, "provider", "research_role", "research_task_family", "research_track",
+            "job_kind", "agent", "model", "effort", *_ACCOUNT_FLAGS, "provider", "research_role", "research_task_family", "research_track",
             "language_lane", "review_author_model", "review_mode", "advisory_task", "advisory_role",
             "advisory_binding", "trial_role", "trial_qualified_task",
         ):
@@ -516,6 +522,8 @@ def _validate_review_fields(request: Mapping[str, Any]) -> None:
         for key in ("repo", "branch", "pr", "agent", "model", "effort", "profile", "risk"):
             if key not in request:
                 raise Refused("relay_request_invalid")
+        if "model_reason" in request:
+            _reason(request["model_reason"])
     if verb in {"review-wait", "review-record", "review-finding"}:
         _token(request.get("review_task"), _TASK)
     if verb == "review-wait":
@@ -1036,7 +1044,7 @@ def _dispatch_review(
     argv = ["dispatch", "--mode=read-only", "--worktree", "--require-review-verdict", "--review-mode=cross_family",
             f"--repo={repo}", f"--pr={pr}", f"--pinned-head={head}", f"--branch={branch}", f"--review-author-model={model}",
             f"--review-profile={request['profile']}", f"--prompt={body}"]
-    for key in ("agent", "model", "effort", "risk", "hard_timeout", "silence_timeout", *_ACCOUNT_FLAGS):
+    for key in ("agent", "model", "model_reason", "effort", "risk", "hard_timeout", "silence_timeout", *_ACCOUNT_FLAGS):
         if key in request:
             argv.append(f"--{key.replace('_', '-')}={request[key]}")
     for key in ("owned_path", "subject_seat", "subject_family"):
@@ -1236,15 +1244,13 @@ def _coordinator_dispatch_argv(request: Mapping[str, Any], body: str, *, child_t
     argv = [
         "dispatch",
         "--worktree",
-        f"--agent={request['agent']}",
-        f"--model={request['model']}",
         f"--mode={request['mode']}",
         f"--prompt={body}",
     ]
     if child_task_id is not None:
         argv.append(f"--task-id={child_task_id}")
     for key in (
-        "effort", "repo", "base", "branch", "pinned_head", "expected_head", "pr",
+        "job_kind", "agent", "model", "model_reason", "effort", "repo", "base", "branch", "pinned_head", "expected_head", "pr",
         "hard_timeout", "silence_timeout", "initial_response_timeout",
         *_ACCOUNT_FLAGS, "account_reason", "provider", "data_class", "max_budget_usd", "max_tokens",
         "research_role", "research_task_family", "research_track", "language_lane",

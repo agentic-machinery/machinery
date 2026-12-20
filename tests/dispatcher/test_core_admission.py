@@ -69,7 +69,8 @@ def test_dispatch_records_claude_account_refusal_before_worktree_or_slot(tmp_pat
     for target, name in ((git, "create_worktree"), (git, "resolve_repo"), (worker, "start")):
         monkeypatch.setattr(target, name, lambda *_a, _name=name, **_k: pytest.fail(f"{_name} ran before refusal"))
 
-    assert cli.main(["dispatch", "--task-id", "claude-account-refused", "--prompt", "test", "--model", "m", *extra]) == 2
+    assert cli.main(["dispatch", "--task-id", "claude-account-refused", "--prompt", "test", "--model", "m",
+                     "--model-reason", "test", *extra]) == 2
 
     err = capsys.readouterr().err
     assert f"CLAUDE_ACCOUNT_REFUSED: {code}\n" in err
@@ -421,7 +422,7 @@ def admission_dispatch(sandbox, monkeypatch):
     monkeypatch.setattr(worker, "start", start)
 
     def dispatch(*flags, model="echo", mode="workspace-write", task_id="adm-worker"):
-        return cli.main(["dispatch", "--agent", "sol", "--model", model, "--mode", mode,
+        return cli.main(["dispatch", "--agent", "sol", "--model", model, "--model-reason", "test", "--mode", mode,
                          "--task-id", task_id, "--prompt", "Map the parser flags.", *flags])
 
     yield SimpleNamespace(dispatch=dispatch, box=sandbox, spawned=spawned)
@@ -734,7 +735,7 @@ def test_pre_start_checks_do_not_reserve_a_worker(tmp_path, monkeypatch, gate, c
             raise headroom.RateLimitedError(agent, model, "fixture headroom exhausted")
 
         monkeypatch.setattr(headroom, "check_runtime", refused)
-    args = ["dispatch", "--agent", "codex", "--codex-account", "b", "--model", CURRENT_SOL, "--mode", "read-only",
+    args = ["dispatch", "--agent", "codex", "--codex-account", "b", "--model", CURRENT_SOL, "--model-reason", "test", "--mode", "read-only",
             "--task-id", "adm-worker", "--prompt", "Fixture prompt"]
     assert cli.main(args) == rc
     refused = _admission_refusal("adm-worker")
@@ -1011,7 +1012,7 @@ def _provision(*args, **kwargs):
         _die()
 site_deps.provision = _provision
 ''')
-    sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--mode", mode,
+    sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--mode", mode,
                 "--task-id", "killed", "--prompt", "literal final response", expected=-signal.SIGKILL)
     tree = sandbox.repo / ".worktrees/dispatch/codex/killed"
     orphan = store.read("killed")
@@ -1025,7 +1026,7 @@ site_deps.provision = _provision
     assert (crashed["worktree_path"], crashed["worktree_branch"]) == (str(tree), "codex/killed")
 
     def relaunch(expected):
-        return sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--mode", mode,
+        return sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--mode", mode,
                            "--task-id", "killed", "--prompt", "literal final response", expected=expected)
 
     def superseded():
@@ -1543,7 +1544,7 @@ def test_dispatch_prompt_destination_collision_settles_failed_spawn(sandbox, mod
     sandbox.tasks.mkdir(exist_ok=True)
     prompt = sandbox.tasks / "prompt-collision.prompt"
     prompt.write_text("the operator's submitted prompt")
-    sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--task-id", "prompt-collision",
+    sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--task-id", "prompt-collision",
                 "--mode", mode, "--prompt-file", str(prompt))
     state = json.loads(sandbox.cli("status", "prompt-collision").stdout)
     assert state["status"] in {"spawning", "running", "done"}
@@ -1957,8 +1958,8 @@ def test_short_rules_refusal_is_attributed_before_any_launch(tmp_path, monkeypat
     monkeypatch.delenv(worker.ownership.PLACED_WORKTREE_ENV, raising=False)
     monkeypatch.setattr(worker, "start", lambda *_a, **_kw: pytest.fail("worker started"))
     monkeypatch.setattr(providers, "load", lambda *_a: pytest.fail("provider loaded"))
-    flags = {"task-id": "short-refused", "agent": "codex", "model": "gpt-6.3-astra", "mode": "workspace-write",
-             "rules": "short", "research-role": "author", "research-task-family": "code", "owned-path": "src/x.py",
+    flags = {"task-id": "short-refused", "agent": "codex", "model": "gpt-6.3-astra", "model-reason": "test",
+             "mode": "workspace-write", "rules": "short", "research-role": "author", "research-task-family": "code", "owned-path": "src/x.py",
              "prompt": "Full-send. Write code.", **changes}
     argv = ["dispatch"]
     for key, value in flags.items():

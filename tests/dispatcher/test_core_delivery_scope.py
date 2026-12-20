@@ -306,7 +306,7 @@ def test_settlement_closes_only_merged_delivery_after_worktree_disposition(
 
 
 def test_success_without_terminal_report_refused_before_reap(sandbox):
-    result = sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--mode", "read-only",
+    result = sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--mode", "read-only",
                          "--prompt", "omit change report")
     record = sandbox.settle(result.stdout.splitlines(), expected=1)
     assert record["status"] == "failed"

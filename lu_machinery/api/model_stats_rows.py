@@ -1321,6 +1321,8 @@ def summary_row(path: Path, record: Mapping[str, Any], source_mtime_ns: int | No
         "effort": effective_effort(record),
         "role": role,
         "class": task_class,
+        # The routing-table row the dispatch named (#3103); absent on an explicit model pin without one.
+        "job_kind": label(record.get("job_kind")) if record.get("job_kind") is not None else None,
         "status": NEVER_STARTED if refusal else label(status, "other"),
         "never_started_reason": refusal,
         "no_deliverable_cause": _no_deliverable_cause(record) if status == "no_deliverable" and not refusal else None,
@@ -2587,7 +2589,8 @@ def _well_formed(row: Mapping[str, Any], *, check_sample_visibility: bool = True
         and all(_count_value(v) for v in tokens_.values()),
         _optional(row.get("usage_known"), lambda v: type(v) is bool),
         _optional(row.get("mode"), lambda v: isinstance(v, str) and _LABEL.fullmatch(v) is not None and ".." not in v),
-        _optional(row.get("research_role"), lambda v: isinstance(v, str) and _LABEL.fullmatch(v) is not None and ".." not in v),
+        *(_optional(row.get(name), lambda v: isinstance(v, str) and _LABEL.fullmatch(v) is not None and ".." not in v)
+          for name in ("research_role", "job_kind")),
         _optional(row.get("implementation"), lambda v: type(v) is bool and (not v or row.get("role") == "write")),
         _optional(allowance, lambda a: isinstance(a, dict) and a.keys() == {"pool", "start", "finish"}
                   and (a["pool"] is None or (isinstance(a["pool"], str) and a["pool"] in POOLS))

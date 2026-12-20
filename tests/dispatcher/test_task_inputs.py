@@ -505,14 +505,14 @@ def test_dispatch_input_from_task_stages_dedupes_rolls_back_and_preserves_adviso
 
     # Omitting --input-from-task must keep vars(args) free of the key (advisory binding invariant).
     base_args = cli.build_parser().parse_args([
-        "dispatch", "--agent", "codex", "--model", current_sol(), "--prompt", "hi",
+        "dispatch", "--agent", "codex", "--model", current_sol(), "--model-reason", "test", "--prompt", "hi",
     ])
     assert "input_from_task" not in vars(base_args)
     assert checks.advisory_binding(base_args, b"hi")[2] == checks.advisory_binding(base_args, b"hi")[2]
 
     # Dry-run verifies and reports planned task_inputs without creating any .inputs directory on disk.
     dry_cmd = [
-        "dispatch", "--agent", "codex", "--model", current_sol(),
+        "dispatch", "--agent", "codex", "--model", current_sol(), "--model-reason", "test",
         "--task-id", "next-task",
         "--mode", "read-only",
         "--prompt", f"Read $LU_TASKS_DIR/next-task.inputs/finished-child.{src_nonce}.result",
@@ -570,7 +570,7 @@ def test_dispatch_input_from_task_stages_dedupes_rolls_back_and_preserves_adviso
         emit.PRIVATE if record.get("task_id") == "priv-child" else emit.PUBLIC
     ))
     assert cli.main([
-        "dispatch", "--agent", "codex", "--model", current_sol(),
+        "dispatch", "--agent", "codex", "--model", current_sol(), "--model-reason", "test",
         "--task-id", "peer-next", "--mode", "read-only", "--server", "peer-a",
         "--prompt", "Inspect staged input.", "--input-from-task", f"priv-child:{'b' * 32}", "--dry-run",
     ]) == 2
@@ -578,21 +578,21 @@ def test_dispatch_input_from_task_stages_dedupes_rolls_back_and_preserves_adviso
 
     # Unsupported target providers and self-reference are refused before admission.
     assert cli.main([
-        "dispatch", "--agent", "muse", "--model", "muse-wonder-full-1.0",
+        "dispatch", "--agent", "muse", "--model", "muse-wonder-full-1.0", "--model-reason", "test",
         "--task-id", "muse-next", "--mode", "read-only",
         "--prompt", "Inspect.", "--input-from-task", f"finished-child:{src_nonce}", "--dry-run",
     ]) == 2
     assert "task_input_refused: target_provider_unsupported" in capsys.readouterr().err
 
     assert cli.main([
-        "dispatch", "--agent", "opencode", "--provider", "subq", "--model", "savant-1",
+        "dispatch", "--agent", "opencode", "--provider", "subq", "--model", "savant-1", "--model-reason", "test",
         "--task-id", "savant-next", "--mode", "read-only", "--data-class", "public-code",
         "--prompt", "Inspect.", "--input-from-task", f"finished-child:{src_nonce}", "--dry-run",
     ]) == 2
     assert "task_input_refused: target_provider_unsupported" in capsys.readouterr().err
 
     assert cli.main([
-        "dispatch", "--agent", "codex", "--model", current_sol(),
+        "dispatch", "--agent", "codex", "--model", current_sol(), "--model-reason", "test",
         "--task-id", "finished-child", "--mode", "read-only",
         "--prompt", "Inspect.", "--input-from-task", f"finished-child:{src_nonce}", "--dry-run",
     ]) == 2
@@ -607,7 +607,7 @@ def test_dispatch_input_from_task_stages_dedupes_rolls_back_and_preserves_adviso
         _write_task(tasks, f"cap-{index}", run_nonce=nonce, result_bytes=b"ok\n")
         extra_flags += ["--input-from-task", f"cap-{index}:{nonce}"]
     assert cli.main([
-        "dispatch", "--agent", "agy", "--model", "gemini-4-hydrogen-medium",
+        "dispatch", "--agent", "agy", "--model", "gemini-4-hydrogen-medium", "--model-reason", "test",
         "--task-id", "over-cap", "--mode", "read-only",
         "--prompt", "Inspect.", *extra_flags, "--dry-run",
     ]) == 2
@@ -644,7 +644,7 @@ def test_orchestrator_turn_accepts_input_from_task_on_dry_run(tmp_path, monkeypa
     src_nonce = "c" * 32
     _write_task(tasks, "prior-audit", run_nonce=src_nonce, result_bytes=b"audit findings\n")
     assert cli.main([
-        "dispatch", "--agent", "codex", "--model", current_sol(),
+        "dispatch", "--agent", "codex", "--model", current_sol(), "--model-reason", "test",
         "--mode", "orchestrator", "--stream", "epic:1122", "--initiator", "claude-cto",
         "--task-id", "turn-next", "--prompt", "Drive epic:1122 with the prior audit.",
         "--input-from-task", f"prior-audit:{src_nonce}", "--dry-run",
@@ -772,7 +772,7 @@ def test_private_source_refused_for_opencode_and_propagates_across_hops(tmp_path
 
     # Command 1: dispatch --input-from-task into opencode on a public repo is refused with zero staged files.
     assert cli.main([
-        "dispatch", "--agent", "opencode", "--model", "deepseek-v4.1-flash", "--repo", "machinery",
+        "dispatch", "--agent", "opencode", "--model", "deepseek-v4.1-flash", "--model-reason", "test", "--repo", "machinery",
         "--task-id", "leak-dispatch", "--mode", "read-only", "--prompt", "Inspect staged input.",
         "--input-from-task", f"priv-child:{priv_nonce}", "--dry-run",
     ]) == 2
@@ -799,7 +799,7 @@ def test_private_source_refused_for_opencode_and_propagates_across_hops(tmp_path
 
     monkeypatch.setattr(worker, "start", fake_start)
     assert cli.main([
-        "dispatch", "--agent", "codex", "--model", current_sol(), "--repo", "machinery",
+        "dispatch", "--agent", "codex", "--model", current_sol(), "--model-reason", "test", "--repo", "machinery",
         "--task-id", "hop-1-dispatch", "--mode", "read-only", "--prompt", "Inspect staged input.",
         "--input-from-task", f"priv-child:{priv_nonce}",
     ]) == 0, capsys.readouterr().err
@@ -816,7 +816,7 @@ def test_private_source_refused_for_opencode_and_propagates_across_hops(tmp_path
     store.replace(captured["record"], path=tasks / "hop-1-dispatch.json", require_existing=True)
 
     assert cli.main([
-        "dispatch", "--agent", "opencode", "--model", "deepseek-v4.1-flash", "--repo", "machinery",
+        "dispatch", "--agent", "opencode", "--model", "deepseek-v4.1-flash", "--model-reason", "test", "--repo", "machinery",
         "--task-id", "hop-2-opencode", "--mode", "read-only", "--prompt", "Inspect derived input.",
         "--input-from-task", f"hop-1-dispatch:{hop1_nonce}", "--dry-run",
     ]) == 2
@@ -826,7 +826,7 @@ def test_private_source_refused_for_opencode_and_propagates_across_hops(tmp_path
     assert "task_input_refused: private_source_unsupported" in capsys.readouterr().err
 
     assert cli.main([
-        "dispatch", "--agent", "codex", "--model", current_sol(), "--repo", "machinery",
+        "dispatch", "--agent", "codex", "--model", current_sol(), "--model-reason", "test", "--repo", "machinery",
         "--task-id", "hop-2-peer", "--mode", "read-only", "--server", "peer-a",
         "--prompt", "Inspect derived input.", "--input-from-task", f"hop-1-dispatch:{hop1_nonce}", "--dry-run",
     ]) == 2
@@ -897,7 +897,7 @@ def test_private_source_refused_for_opencode_and_propagates_across_hops(tmp_path
     assert len(pub_target["task_inputs"]) == 1
 
     assert cli.main([
-        "dispatch", "--agent", "codex", "--model", current_sol(), "--repo", "machinery",
+        "dispatch", "--agent", "codex", "--model", current_sol(), "--model-reason", "test", "--repo", "machinery",
         "--task-id", "pub-dispatched", "--mode", "read-only", "--prompt", "Inspect public input.",
         "--input-from-task", f"pub-child:{pub_nonce}",
     ]) == 0, capsys.readouterr().err

@@ -197,6 +197,12 @@ it raised (a timeout inside the collect included), answers 503 and the page show
 - **First-round matrix** (`first_round_matrix`): per author, first reviewer and review class of that first
   review (`profile/risk`, and `all`), the PRs and how many the first round approved. See [Author or
   reviewer](#author-or-reviewer).
+- **Job kinds** (`job_kinds`): per job kind of the routing table (`job_routing` in `model_catalog.yaml`) and model,
+  the dispatches that started in the window, and the share of their landed PRs whose first published review
+  approved (`first_review_passed`, with its PR count `n`). A PR belongs to the earliest write task that a commit
+  trailer of its merge names, or that delivered it, and to the window of its first published review. Dispatches
+  with an explicit `--model` and no `--job-kind` are not counted here. Read it with
+  `curl -s "$MONITOR/api/fleet/model-stats?window=30d"` (`job_kinds`).
 - **Author results per risk tier** (`author_risks[].by_risk`): PRs, first-round approval and P0-P1 and P0-P2
   findings per PR with a known count, from published reviews only (see [Publication ledger](#publication-ledger)).
   This cohort is built from the published reviews alone: a round is a head with a published review, each review

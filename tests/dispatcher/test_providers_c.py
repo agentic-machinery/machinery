@@ -751,6 +751,7 @@ def test_codex_exec_shell_keeps_the_dispatcher_task_binding(tmp_path, mode, conf
     assert all(invocation.env[name] == value for name, value in binding.items())
 
 
+@pytest.mark.usefixtures("no_never_list")
 @pytest.mark.parametrize("agent", ["agy", "cursor"])
 def test_agy_and_cursor_workspace_sources_fail_closed_for_ukrainian_and_warn_otherwise(
     tmp_path, monkeypatch, caplog, capsys, agent,
@@ -797,7 +798,7 @@ def test_agy_and_cursor_workspace_sources_fail_closed_for_ukrainian_and_warn_oth
     monkeypatch.setattr(checks, "check_resources", lambda _: None)
     monkeypatch.setattr(worker, "start", Mock())
     rc = cli.main([
-        "dispatch", "--agent", agent, "--model", model, "--mode", "workspace-write",
+        "dispatch", "--agent", agent, "--model", model, "--model-reason", "test", "--mode", "workspace-write",
         "--task-id", f"{agent}-uk-missing", "--prompt", "Author lesson",
         "--research-task-family", "ukrainian-authoring",
     ])

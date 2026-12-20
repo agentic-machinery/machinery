@@ -978,6 +978,42 @@ def _matrix(prs: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
             for (author, reviewer, review_class), (approved, n) in sorted(cells.items())]
 
 
+def _stamp_jobs(prs: Iterable[dict[str, Any]], rows: Iterable[_Row], landing: Landing) -> None:
+    """Set ``job`` (job kind, model) on each PR from the earliest-started write task that landed it: the one a
+    commit trailer of its merge names, or whose own merged delivery it is. A PR no such task names keeps none."""
+    tasks = {row.task_id: row for row in rows if row.role == "write"}
+    delivered: dict[tuple[str, str], list[_Row]] = defaultdict(list)
+    for row in tasks.values():
+        if delivery := row.raw.get("landing"):
+            delivered[(str(row.raw.get("repo") or "public"), str(delivery["pr"]))].append(row)
+    for pr in prs:
+        merged = landing.prs.get(pr["key"])
+        named = [tasks[task_id] for task_id in (merged.task_ids if merged else ()) if task_id in tasks]
+        authors = [*named, *delivered.get(pr["key"], ())]
+        if authors:
+            first = min(authors, key=lambda row: (row.started or row.moment, row.task_id))
+            if kind := first.raw.get("job_kind"):
+                pr["job"] = (kind, first.model)
+
+
+def _job_kinds(rows: Iterable[_Row], record_prs: Iterable[Mapping[str, Any]],
+               name: Callable[[str], str]) -> list[dict[str, Any]]:
+    """Per job kind and model: the dispatches that started, and of the PRs they landed with a published review,
+    the share whose first review approved (#3103). Only dispatches that named a job kind count."""
+    dispatched = Counter((str(kind), row.model) for row in rows
+                         if row.status != NEVER_STARTED and (kind := row.raw.get("job_kind")))
+    reviewed: Counter[tuple[str, str]] = Counter()
+    passed: Counter[tuple[str, str]] = Counter()
+    for pr in record_prs:
+        if job := pr.get("job"):
+            key = (job[0], name(job[1]))
+            reviewed[key] += 1
+            passed[key] += pr["first"] == "correct"
+    return [{"job_kind": kind, "model": model, "identity": identity(model), "dispatches": dispatched[(kind, model)],
+             "first_review_passed": _rate(passed[(kind, model)], reviewed[(kind, model)])}
+            for kind, model in sorted(dispatched.keys() | reviewed.keys())]
+
+
 FINDING_OUTCOMES = ("fixed", "dismissed", "open", "unknown")
 # Holds for every window: the rows carry no seeded or known-answer defect result.
 PLANTED_DEFECT_RECALL = {
@@ -2543,6 +2579,7 @@ def summarize(rows: Iterable[_Row], fine: _Fine | None = None,
     return {
         "models": models, "authors": authors, "author_risks": _author_risks(record_prs, prs),
         "first_round_matrix": _matrix(prs),
+        "job_kinds": _job_kinds(selected, record_prs, author_name),
         "reviewer_accuracy": reviewer_accuracy,
         "review_levels": _review_levels(selected, models, selected if history is None else history),
         "allowance": _allowance_rows(selected), "charts": charts, "records": len(selected),
@@ -2783,6 +2820,7 @@ def _collect_pinned(batch_state_dir: Path, primary_root: Path, now: datetime | N
     for pr in all_record_prs:
         if (merged := landing.prs.get(pr["key"])) and merged.at < until:
             pr["diff_size"] = merged.size
+    _stamp_jobs(all_record_prs, rows, landing)
     # Token spend covers every recorded model and effort, including historical routes absent from today's tables.
     token_rows = rows
     token_work = _token_work(token_rows)

@@ -177,7 +177,7 @@ def test_exhausted_api_account_is_refused_before_worktree(tmp_path, monkeypatch,
         "returncode": 1, "error": "Credit balance is too low",
     }))
     assert cli.main(["dispatch", "--agent", "claude", "--claude-account", "kk",
-                     "--model", "claude-opus-5-5", "--worktree", "--prompt", "test"]) == 2
+                     "--model", "claude-opus-5-5", "--model-reason", "test", "--worktree", "--prompt", "test"]) == 2
     assert "credit_exhausted" in capsys.readouterr().err
     [refused] = [json.loads(p.read_text()) for p in tasks.glob("*.json") if p.stem != "spent"]
     assert refused["never_started_reason"] == "account_check"
@@ -286,7 +286,7 @@ def test_delegate_dispatch_without_the_core_refuses(tmp_path, monkeypatch, missi
     """Ported from tests/test_rules_core_loading.py::test_delegate_dispatch_without_the_core_refuses."""
     tasks = _refuse_side_effects(monkeypatch, tmp_path)
 
-    assert cli.main(["dispatch", "--agent", "codex", "--model", "m", "--prompt", "the source prompt"]) == 2
+    assert cli.main(["dispatch", "--agent", "codex", "--model", "m", "--model-reason", "test", "--prompt", "the source prompt"]) == 2
 
     err = capsys.readouterr().err
     assert "dispatch refused" in err
@@ -304,7 +304,7 @@ def test_delegate_content_seat_without_the_addendum_refuses(
     monkeypatch.setenv(rules_core.SEAT_ENV, "content")
     tasks = _refuse_side_effects(monkeypatch, tmp_path)
 
-    assert cli.main(["dispatch", "--agent", "codex", "--model", "m", "--prompt", "the source prompt"]) == 2
+    assert cli.main(["dispatch", "--agent", "codex", "--model", "m", "--model-reason", "test", "--prompt", "the source prompt"]) == 2
 
     assert "core-curriculum.md" in capsys.readouterr().err
     [record] = tasks.glob("*.json")
@@ -450,7 +450,7 @@ def headroom_box(tmp_path, monkeypatch, sandbox):
         policy.write_text(json.dumps(value))
 
     def dispatch(*flags, agent="claude", model="claude-opus-5-5"):
-        return cli.main(["dispatch", "--agent", agent, "--model", model, "--prompt", "Explain the result",
+        return cli.main(["dispatch", "--agent", agent, "--model", model, "--model-reason", "test", "--prompt", "Explain the result",
                          "--dry-run", *flags])
 
     def supervise(label="a", *, agent="claude", model="claude-opus-5-5", mode="read-only"):
@@ -574,7 +574,7 @@ def test_headroom_stop_refuses_matching_models_only(headroom_box, capsys, monkey
     assert headroom_box.dispatch(agent="agy", model="claude-opus-5-5-high") == 2
     assert "MODEL_HEADROOM_USAGE_UNKNOWN" in capsys.readouterr().err
     headroom_box.meter(agy_weekly=100.0)
-    assert headroom_box.dispatch(agent="agy", model="gemini-4-hydrogen-medium") == 0
+    assert headroom_box.dispatch(agent="agy", model="gemini-4-neon-high") == 0
     headroom_box.meter(agy_weekly={"used_pct": float("nan"), "remaining_pct": 90})
     assert headroom_box.dispatch(agent="agy", model="claude-opus-5-5-high") == 2
     assert "MODEL_HEADROOM_USAGE_UNKNOWN" in capsys.readouterr().err
@@ -857,7 +857,7 @@ def test_unknown_pace_is_never_treated_as_a_preference():
 def test_short_rules_never_skip_content_or_verification(tmp_path, monkeypatch, capsys, case, reason):
     """Trial selection cannot override the content seat or survive missing release evidence."""
     tasks = _refuse_side_effects(monkeypatch, tmp_path)
-    argv = ["dispatch", "--agent", "codex", "--model", "gpt-6.3-astra", "--mode", "workspace-write",
+    argv = ["dispatch", "--agent", "codex", "--model", "gpt-6.3-astra", "--model-reason", "test", "--mode", "workspace-write",
             "--research-role", "author", "--research-task-family", "code", "--owned-path", "parser.py",
             "--prompt", "Full-send. Repair the parser."]
     if case == "abbreviation":

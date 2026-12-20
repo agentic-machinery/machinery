@@ -532,7 +532,8 @@ def review_argv(evalset: EvalSet, item: Item, brief: Path, task_id: str) -> list
     seat = evalset.protocol["seats"][item.seat]
     head = item.entry["head_sha"]
     return [
-        "dispatch", "--agent", seat["agent"], "--model", seat["model"], "--effort", seat["effort"],
+        "dispatch", "--agent", seat["agent"], "--model", seat["model"], "--model-reason", "review evaluation seat",
+        "--effort", seat["effort"],
         "--mode", "read-only", "--worktree", "--task-id", task_id,
         "--prompt-file", str(brief), "--repo", evalset.protocol["repositories"][item.entry["repository"]],
         "--base", head, "--pinned-head", head,
@@ -544,7 +545,8 @@ def review_argv(evalset: EvalSet, item: Item, brief: Path, task_id: str) -> list
 
 def judge_argv(evalset: EvalSet, judge: dict[str, Any], task_id: str, brief: Path) -> list[str]:
     return [
-        "dispatch", "--agent", judge["agent"], "--model", judge["model"], "--effort", "high",
+        "dispatch", "--agent", judge["agent"], "--model", judge["model"], "--model-reason", "review evaluation judge",
+        "--effort", "high",
         "--mode", "read-only", "--worktree", "--task-id", task_id, "--prompt-file", str(brief),
         "--repo", "machinery", "--hard-timeout", str(evalset.protocol["limits"]["judge_hard_timeout_s"]),
     ]

@@ -77,7 +77,7 @@ def dispatch(batch, tmp_path, monkeypatch):
 
     def invoke(*args, expected=2, with_repo=True, mode="read-only"):
         repo = ["--repo", "public"] if with_repo else []
-        assert cli.main(["dispatch", "--agent", "sol", "--model", current_sol(), "--mode", mode,
+        assert cli.main(["dispatch", "--agent", "sol", "--model", current_sol(), "--model-reason", "test", "--mode", mode,
                          "--task-id", "refused", "--prompt", UNSAFE, *repo, *args]) == expected
         worker.start.assert_not_called()
         git.create_worktree.assert_not_called()

@@ -369,6 +369,8 @@ def test_v2_gaps_are_forwarded_for_explicit_refusal(tmp_path: Path, option):
             "codex",
             "--model",
             "gpt-6.1-sol",
+            "--model-reason",
+            "test",
             "--silence-timeout",
             "0",
             "--initial-response-timeout",

@@ -680,16 +680,18 @@ models:
     family: anthropic
     tier: frontier_authority
     lifecycle: active
-    # #9583: no architecture/advisory or review role; launchable model only.
-    # Explicit pin only (C-4965); no resolver, ladder or default routes it.
+    # #9583: no architecture/advisory or review role. C-12442/C-12447 (#3103): a trial in the job_routing rows
+    # that list it, only within 36 hours of the account's reset. The advice row needs no role here, and one would
+    # admit asks and consults, which check no reset. No resolver, ladder or default routes it.
     roles: [long_horizon_coding, orchestration]
     transports: [native_claude]
     strengths: [long_horizon_work, always_on_thinking]
     weaknesses: [no_zero_data_retention, forced_tool_choice_unsupported]
     notes: >-
-      Operator order C-4965 (2026-11-09): Fable 5.2 is prepared for use by explicit
-      pin only and is not routed by default until the operator decides after
-      evaluation. Probe 2026-11-09 (Claude Code 2.1.321, account a):
+      C-12442/C-12447 (2026-12-20): trial in the job_routing rows hard_code,
+      machinery_security_code and advice, only within 36 hours of a Claude
+      account's weekly reset; an explicit pin meets the same limits. Before that,
+      C-4965 (2026-11-09) allowed explicit pins only. Probe 2026-11-09 (Claude Code 2.1.321, account a):
       claude -p --model claude-fable-5-2 succeeded with modelUsage key
       claude-fable-5-2. Like claude-fable-5-1 (#9583) it holds no advisory,
       approval, review or critique role and is not a last resort for any of them.
@@ -1019,14 +1021,15 @@ models:
       - no_published_ukrainian_quality_result
       - agy_selector_thinking_level_mapping_unverified
     notes: >-
-      Trial-only admission (C-12101 Step 1, 2026-12-18) for bounded code
+      C-12442/C-12447 (2026-12-20): the job_routing rows that list it route work
+      here by job kind; qualification stays pending. Before that, trial-only
+      admission (C-12101 Step 1, 2026-12-18) for bounded code
       writing and medium-risk code/infra qualification runs under
       docs/runbooks/agy-authority-qualification.md. Live `agy models` lists
       gemini-helium-low, gemini-helium-medium, gemini-helium-high and
       gemini-helium-xhigh (display labels Gemini Helium (Low), Gemini Helium
-      (Medium), Gemini Helium (High) and Gemini Helium (XHigh)). Explicit pin
-      only: `python -m lu_machinery.dispatch dispatch --agent agy --model
-      gemini-helium-high` (or -low, -medium, -xhigh). Holds no review, consult,
+      (Medium), Gemini Helium (High) and Gemini Helium (XHigh)). An explicit pin
+      (gemini-helium-low, -medium, -high or -xhigh) needs --model-reason. Holds no review, consult,
       driver, council/approval or Ukrainian role and is excluded from all
       review candidates, ladders, schedulers, substitutions and automatic
       resolvers.
@@ -1627,7 +1630,7 @@ seats:
         suitability_roles: [standard_review, critical_review]
         route: grok
         transport: native_grok
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent grok --model {wire_id} --effort high
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent grok --model {wire_id} --effort high --model-reason reviewer-resolver
         review_profiles: [code, infra]
         capabilities: [code_review]
   openai_advisor:
@@ -1642,12 +1645,12 @@ seats:
         effort: high
         route: codex
         transport: native_codex
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account b-sub --model {wire_id} --effort high
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account b-sub --model {wire_id} --effort high --model-reason reviewer-resolver
       native:
         effort: high
         route: codex
         transport: native_codex
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account sub --model {wire_id} --effort high
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account sub --model {wire_id} --effort high --model-reason reviewer-resolver
   openai_frontier:
     model_id: gpt-6.2-sol
     bindings:
@@ -1660,7 +1663,7 @@ seats:
         effort: high
         route: codex
         transport: native_codex
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account b-sub --model {wire_id} --effort high
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account b-sub --model {wire_id} --effort high --model-reason reviewer-resolver
         review_profiles:
         - code
         - infra
@@ -1680,7 +1683,7 @@ seats:
         effort: high
         route: codex
         transport: native_codex
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model {wire_id} --effort high
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model {wire_id} --effort high --model-reason reviewer-resolver
         review_profiles:
         - code
         - infra
@@ -1706,7 +1709,7 @@ seats:
         effort: high
         route: claude
         transport: native_claude
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent claude --model {wire_id} --effort high
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent claude --model {wire_id} --effort high --model-reason reviewer-resolver
         review_profiles:
         - code
         - infra
@@ -1722,7 +1725,7 @@ seats:
         route: agy
         transport: agy
         transport_fallback_for: claude-opus-5-5
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model {wire_id} --effort high
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model {wire_id} --effort high --model-reason reviewer-resolver
         review_profiles:
         - code
         - infra
@@ -1738,7 +1741,7 @@ seats:
         route: claude
         transport: native_claude
         effort: high
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent claude --model {wire_id} --effort high
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent claude --model {wire_id} --effort high --model-reason reviewer-resolver
   bounded_worker:
     model_id: gpt-6-luna
     bindings:
@@ -1750,7 +1753,7 @@ seats:
         route: codex
         transport: native_codex
         effort: high
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model {wire_id} --effort high
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model {wire_id} --effort high --model-reason reviewer-resolver
   google_bounded:
     model_id: gemini-4-neon
     bindings:
@@ -1767,7 +1770,7 @@ seats:
         route: agy
         transport: agy
         effort: high
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model {wire_id} --effort high
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model {wire_id} --effort high --model-reason reviewer-resolver
       native_b:
         legacy_name: gemini-4-neon-high-b
         # The pinned route uses its own capacity and health. Do not inherit the
@@ -1777,7 +1780,7 @@ seats:
         route: agy
         transport: agy
         effort: high
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --agy-account b --model {wire_id} --effort high
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --agy-account b --model {wire_id} --effort high --model-reason reviewer-resolver
 roles:
   routine_mechanical:
     seat: mechanical_worker
@@ -1864,3 +1867,93 @@ roles:
     risk: critical
     required_model_roles:
     - critical_review
+
+# Job kinds (#3103; approval C-12442, C-12447): a dispatch names --job-kind and the dispatcher picks the model
+# (lu_machinery/dispatcher/job_routing.py). This table is the single statement of which models do which work.
+#   never        models no job kind may list and no dispatch may pin. The reviewer resolver keeps its own ladders.
+#   routes       how each model launches. max_hours_to_reset: eligible only on an account whose weekly window
+#                resets within that many hours (Fable, before a Claude reset). An unknown reset is not eligible.
+#   pool_limits  while the account's pool is over_pace (measured burn above required burn, or burn unknown) the
+#                model serves only the listed job kinds. It returns by itself once the pool is back on pace.
+#   jobs         tiers: the models of one tier are equal and pool pace picks among them; the next tier is used only
+#                when no model of the tier before it is eligible. modes: the dispatch modes of the job kind.
+#                security_paths: refuse = needs an owned path and refuses security-sensitive ones.
+#                review: true = needs --review-author-model and never picks that model's family.
+#                pick: named = the caller names the member with --model. via = another command picks the model.
+job_routing:
+  schema_version: job-routing.v1
+  approval: [C-12442, C-12447]
+  never: [claude-sonnet-5-5, grok-4.7, gemini-4-hydrogen]
+  routes:
+    gpt-6.2-sol: {agent: codex, effort: high}
+    gpt-6.3-astra: {agent: codex, effort: high}
+    gpt-6-luna: {agent: codex, effort: high}
+    claude-opus-5-5: {agent: claude, effort: high}
+    claude-fable-5-2: {agent: claude, effort: high, max_hours_to_reset: 36}
+    claude-haiku-5-5: {agent: claude, effort: high}
+    gemini-4-neon: {agent: agy, effort: high}
+    gemini-helium: {agent: agy, effort: medium}
+  pool_limits:
+    - {model: gpt-6.3-astra, while: over_pace, only: [ukrainian_writing, council]}
+  jobs:
+    coordinator:
+      tiers: [[gpt-6.2-sol, claude-opus-5-5, gemini-4-neon]]
+      modes: [orchestrator]
+    hard_code:
+      tiers: [[gpt-6.3-astra, claude-opus-5-5, gemini-4-neon, claude-fable-5-2]]
+      modes: [workspace-write]
+      security_paths: refuse
+    machinery_security_code:
+      # Opus only when Astra and Fable are both ineligible, so the row never empties (CTO decision on #3103).
+      tiers: [[gpt-6.3-astra, claude-fable-5-2], [claude-opus-5-5]]
+      modes: [workspace-write]
+    security_code:
+      tiers: [[gpt-6.3-astra, claude-opus-5-5, gemini-4-neon]]
+      modes: [workspace-write]
+    everyday_code:
+      tiers: [[gpt-6.2-sol, gemini-helium, claude-opus-5-5]]
+      modes: [workspace-write]
+      security_paths: refuse
+    bounded_code:
+      tiers: [[gemini-helium, gpt-6.2-sol, claude-haiku-5-5]]
+      modes: [workspace-write, read-only]
+      security_paths: refuse
+    fact_gathering:
+      tiers: [[gemini-helium, claude-haiku-5-5, gpt-6-luna]]
+      modes: [read-only]
+    mechanical:
+      tiers: [[gemini-helium, claude-haiku-5-5]]
+      modes: [workspace-write, read-only]
+      security_paths: refuse
+    ukrainian_writing:
+      tiers: [[gpt-6.3-astra]]
+      modes: [workspace-write]
+    ukrainian_review:
+      tiers: [[gemini-4-neon, claude-opus-5-5]]
+      modes: [read-only]
+      review: ukrainian
+    advice:
+      tiers: [[gpt-6.3-astra, claude-fable-5-2], [claude-opus-5-5, gemini-4-neon]]
+      modes: [read-only]
+    council:
+      tiers: [[gpt-6.3-astra, claude-opus-5-5, gemini-4-neon]]
+      modes: [read-only]
+      pick: named
+    code_review:
+      via: reviewer_resolver
+    kubedojo_coordinator:
+      tiers: [[claude-opus-5-5]]
+      modes: [orchestrator]
+    kubedojo_writing:
+      tiers: [[claude-opus-5-5, gemini-4-neon]]
+      modes: [workspace-write]
+    kubedojo_hard_writing:
+      tiers: [[gpt-6.3-astra], [claude-opus-5-5, gemini-4-neon]]
+      modes: [workspace-write]
+    kubedojo_review:
+      tiers: [[gpt-6.2-sol, gemini-4-neon, claude-opus-5-5]]
+      modes: [read-only]
+      review: any
+    kubedojo_research:
+      tiers: [[claude-opus-5-5, gemini-4-neon]]
+      modes: [read-only]

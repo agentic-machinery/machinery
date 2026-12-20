@@ -581,7 +581,7 @@ def _run_steps(
         argv += [f"--setenv={key}={env[key]}" for key in context if env.get(key)]
         argv.append(f"--setenv={ENV_RELEASE_HOLD_NONCE}={hold_nonce}")
         argv += [python, "-I", "-B", "-c", _RUN_ROUTE, f"{admit_by:.3f}", "dispatch", "--repo", repo_key,
-                 "--agent", route, "--model", model, *account_args, "--effort", "high", "--mode", "read-only",
+                 "--agent", route, "--model", model, "--model-reason", "contract canary", *account_args, "--effort", "high", "--mode", "read-only",
                  "--server", placement.MAIN, "--worktree", "--task-id", f"{unit}", "--pinned-head", head, "--base", head,
                  "--review-profile", "code", "--require-review-verdict", "--hard-timeout", str(hard_timeout),
                  "--prompt", prompt]

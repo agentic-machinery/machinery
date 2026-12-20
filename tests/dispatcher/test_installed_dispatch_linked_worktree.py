@@ -104,6 +104,8 @@ def test_installed_dispatch_from_linked_product_worktree_stays_installed(tmp_pat
             "sol",
             "--model",
             CURRENT_SOL,
+            "--model-reason",
+            "test",
             "--effort",
             "high",
             "--mode",
@@ -368,11 +370,11 @@ def test_child_dispatch_inherits_worktree_root_variables_and_crashes_supervisor(
         return json.loads(cli("wait", *task[:1], "--run-nonce", task[1], "--timeout", "30",
                               "--poll-interval", "0.05", expected=expected).stdout)
 
-    plan = json.loads(cli("dispatch", "--agent", "sol", "--model", "echo", "--prompt", "plan", "--dry-run").stdout)
+    plan = json.loads(cli("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "plan", "--dry-run").stdout)
     assert Path(plan["record_path"]).parent == tasks
     assert Path(plan["worktree"]).parents[1] == product / ".worktrees" / "dispatch"
 
-    ordinary = cli("dispatch", "--agent", "sol", "--model", "echo", "--prompt", "literal final response")
+    ordinary = cli("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "literal final response")
     record = settle(ordinary.stdout.splitlines())
     assert (record["status"], record["returncode"], record["error"]) == ("done", 0, None)
     assert Path(record["result_file"]).read_text() == "literal final response"
@@ -381,12 +383,12 @@ def test_child_dispatch_inherits_worktree_root_variables_and_crashes_supervisor(
 
     receipt = ('{"schema_version":"code-review-findings.v1","overall":{"correctness":"correct",'
                '"explanation":"No defects.","confidence":0.9,"review_complete":true},"findings":[]}')
-    reviewed = cli("dispatch", "--agent", "sol", "--model", "echo", "--prompt", receipt,
+    reviewed = cli("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", receipt,
                    "--require-review-verdict", *sandbox.review_target("echo"))
     review = settle(reviewed.stdout.splitlines())
     assert (review["status"], review["error"]) == ("done", None)
 
-    blocked = cli("dispatch", "--agent", "sol", "--model", "blocked", "--prompt", "wait").stdout.splitlines()
+    blocked = cli("dispatch", "--agent", "sol", "--model", "blocked", "--model-reason", "test", "--prompt", "wait").stdout.splitlines()
     await_file(tasks / f"{blocked[0]}.started")
     cancelled = json.loads(cli("cancel", blocked[0], "--run-nonce", blocked[1]).stdout)
     assert (cancelled["status"], cancelled["error"]) == ("cancelled", "cancelled by client")
@@ -403,12 +405,12 @@ def test_child_dispatch_inherits_worktree_root_variables_and_crashes_supervisor(
         ("unregistered_product", "LU_PRODUCT_ROOT", str(tmp_path)),
     ]
     for _label, name, value in conflicts:
-        refused = cli("dispatch", "--agent", "sol", "--model", "echo", "--prompt", "refuse",
+        refused = cli("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "refuse",
                       expected=2, overrides={name: value})
         assert refused.stderr.startswith("dispatcher: ") and name in refused.stderr, refused.stderr
     assert sorted(path.name for path in tasks.glob("*.json")) == sorted(
         f"{item['task_id']}.json" for item in (record, review, cancelled))
-    missing = cli("dispatch", "--agent", "sol", "--model", "echo", "--prompt", "refuse", "--dry-run",
+    missing = cli("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "refuse", "--dry-run",
                   expected=2, overrides={"LU_HOST_CONTEXT": str(tmp_path / "absent.json")})
     assert "dispatcher: " in missing.stderr
 

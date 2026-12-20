@@ -304,6 +304,10 @@
         <p class="note">Each cell shows the share of an author's PRs that the named reviewer approved first time. Read down one reviewer column in a single class for higher first-round approval, and check the count before comparing.</p>
         <label>Review class <select id="matrix-class"><option value="all">all classes</option></select></label>
         <div id="matrix">Loading…</div></section>
+      <section class="wide" id="job-kinds-section"><h3>Which model passes first review most often in each job kind?</h3>
+        <p class="answer" id="job-kinds-answer">Loading…</p>
+        <p class="note">Dispatches that named a job kind, by the model the routing table picked. First review passed is the share of their landed PRs whose first published review approved. Compare models within one job kind, and check the PR count first.</p>
+        <div id="job-kinds">Loading…</div></section>
     </div>
   </details>
 
@@ -624,6 +628,7 @@ function pickerModels(data) {
     ...[...(data.authors || []), ...(data.author_risks || []), ...(data.post_merge_rework_proxy || [])]
       .flatMap((a) => members(a.model)),
     ...(data.first_round_matrix || []).flatMap((c) => [...members(c.author), c.reviewer]),
+    ...(data.job_kinds || []).map((c) => c.model),
     ...(data.reviewer_accuracy?.findings || []).map((r) => r.model),
     ...(data.reviewer_accuracy?.labels || []).map((r) => r.model),
   ])].sort();
@@ -1311,6 +1316,25 @@ function ukrainian(items) {
     `<tr><td>${named(item)}</td><td>${esc(item.role)}</td><td>${esc(item.class)}</td>${cell(nOf({n: item.tasks, low_sample: item.low_sample}))}`
     + `${cell(share(item.rate, item.tasks), item.landed ? "good" : "")}${cell(share(item.approve, item.approve_n || 0))}</tr>`), [0, 1, 2]);
 }
+function jobKindsAnswer(data) {
+  const shown = (data.job_kinds || []).filter((item) => keepModel(item.model));
+  if (!shown.length) return "No dispatch named a job kind in this window.";
+  const ranked = shown.filter((item) => enough(item.first_review_passed.n))
+    .sort((a, b) => b.first_review_passed.value - a.first_review_passed.value);
+  const total = plural(shown.reduce((sum, item) => sum + item.dispatches, 0), "dispatch", "dispatches");
+  if (!ranked.length) return `${total} named a job kind; no model has ${lowBelow()} reviewed PRs in one job kind yet.`;
+  const {job_kind: kind, model, first_review_passed: passed} = ranked[0];
+  return `${total} named a job kind; ${esc(model)} in ${esc(kind)} passed first review most often, ${pc(passed.value)} of ${num(passed.n)} PRs.`;
+}
+function jobKinds(data) {
+  const shown = (data.job_kinds || []).filter((item) => keepModel(item.model));
+  if (!shown.length) return '<p class="muted">No dispatch named a job kind in this window.</p>';
+  return table(["Job kind", "Model", "Dispatches", "First review passed", "Reviewed PRs"], shown.map((item) => {
+    const passed = item.first_review_passed;
+    return `<tr><td>${esc(item.job_kind)}</td><td>${named(item)}</td>${cell(num(item.dispatches))}`
+      + `${cell(share(passed.value, passed.n))}${cell(nOf(passed))}</tr>`;
+  }), [0, 1]);
+}
 function matrix(data, cls) {
   const cells = (data.first_round_matrix || []).filter((c) => c.class === cls && (keepAuthor(c.author) || keepModel(c.reviewer)));
   if (!cells.length) return '<p class="muted">No parsed review of record in this window and class.</p>';
@@ -1840,13 +1864,13 @@ const PERIOD_ANSWER_IDS = [
   "glance-code", "glance-review", "glance-content", "glance-work",
   "quality-code-answer", "quality-review-answer", "quality-refusals-answer", "quality-content-answer",
   "work-mix-answer", "rework-answer", "frontier-answer", "trends-answer", "boxes-answer", "ukrainian-answer",
-  "jobs-answer", "accuracy-answer", "strictness-answer", "levels-answer", "matrix-answer",
+  "jobs-answer", "job-kinds-answer", "accuracy-answer", "strictness-answer", "levels-answer", "matrix-answer",
   "tokens-answer", "failures-answer", "delivery-answer", "never-answer",
   "write-answer", "review-answer", "author-answer", "risk-answer", "allowance-answer", "about-answer", "idle",
 ];
 const PERIOD_BODY_IDS = [
   "quality-code-body", "quality-review-body", "quality-refusals-body", "quality-content-body", "work-mix-body",
-  "rework", "chart", "recommend", "trends", "boxes", "ukrainian", "jobs-body",
+  "rework", "chart", "recommend", "trends", "boxes", "ukrainian", "jobs-body", "job-kinds",
   "accuracy", "strictness", "levels", "matrix",
   "tokens-body", "failures", "delivery-causes", "never-started",
   "write", "review", "author", "risk", "allowance", "coverage", "limits",
@@ -1989,6 +2013,8 @@ function render() {
   const cls = $("matrix-class").value;
   $("matrix-meta").textContent = `${label}; ${cls === "all" ? "all review classes" : cls}`;
   $("matrix").innerHTML = matrix(data, cls);
+  setAnswer("job-kinds-answer", jobKindsAnswer(data));
+  $("job-kinds").innerHTML = jobKinds(data);
   setAnswer("matrix-answer", matrixAnswer(data, cls));
   const writes = data.models.filter((m) => m.role === "write"), reviews = data.models.filter((m) => m.role === "review");
   const total = (rows) => rows.filter((r) => keepModel(r.model)).reduce((s, r) => s + r.tasks, 0);

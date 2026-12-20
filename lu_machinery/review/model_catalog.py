@@ -763,6 +763,77 @@ def _validate_ukrainian_seat_catalog(models: Mapping[str, Any]) -> None:
         )
 
 
+JOB_ROUTING_SCHEMA = "job-routing.v1"
+JOB_MODES = frozenset({"read-only", "workspace-write", "orchestrator"})
+# The catalog transport of each agent a job route may launch (``models.<id>.transports``).
+JOB_AGENT_TRANSPORTS = {"codex": "native_codex", "claude": "native_claude", "agy": "agy"}
+
+
+def validate_job_routing(catalog: Mapping[str, Any]) -> None:
+    """Validate the job-kind table (#3103): every listed model is active, launchable and not on the never list."""
+    raw = _require_mapping(catalog.get("job_routing"), "job_routing")
+    _require_exact_keys(
+        raw, frozenset({"schema_version", "approval", "never", "routes", "pool_limits", "jobs"}), "job_routing")
+    if raw["schema_version"] != JOB_ROUTING_SCHEMA:
+        raise ModelCatalogError(f"job_routing.schema_version must be {JOB_ROUTING_SCHEMA!r}")
+    _require_string_list(raw["approval"], "job_routing.approval")
+    models = catalog["models"]
+    never = _require_string_list(raw["never"], "job_routing.never")
+    if unknown := set(never) - set(models):
+        raise ModelCatalogError(f"job_routing.never names unknown models {sorted(unknown)}")
+
+    routes = _require_mapping(raw["routes"], "job_routing.routes")
+    for model, route in routes.items():
+        label = f"job_routing.routes.{model}"
+        route = _require_mapping(route, label)
+        if not {"agent", "effort"} <= set(route) <= {"agent", "effort", "max_hours_to_reset"}:
+            raise ModelCatalogError(f"{label} needs agent and effort, and may set max_hours_to_reset")
+        if model in never:
+            raise ModelCatalogError(f"{label} is on the never list")
+        transport = JOB_AGENT_TRANSPORTS.get(route["agent"])
+        info = models.get(model)
+        if info is None or info["lifecycle"] != "active" or transport not in info["transports"]:
+            raise ModelCatalogError(f"{label} must name an active model that runs on agent {route['agent']!r}")
+        if info.get("efforts") is not None and route["effort"] not in info["efforts"]:
+            raise ModelCatalogError(f"{label}.effort is not in models.{model}.efforts")
+        hours = route.get("max_hours_to_reset")
+        if hours is not None and (isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 < hours <= 168):
+            raise ModelCatalogError(f"{label}.max_hours_to_reset must be within a week")
+
+    jobs = _require_mapping(raw["jobs"], "job_routing.jobs")
+    for kind, job in jobs.items():
+        label = f"job_routing.jobs.{kind}"
+        job = _require_mapping(job, label)
+        if "via" in job:
+            if job != {"via": "reviewer_resolver"}:
+                raise ModelCatalogError(f"{label}.via must be the only field and name reviewer_resolver")
+            continue
+        if not {"tiers", "modes"} <= set(job) <= {"tiers", "modes", "security_paths", "review", "pick"}:
+            raise ModelCatalogError(f"{label} has missing or unknown fields")
+        if not set(_require_string_list(job["modes"], f"{label}.modes")) <= JOB_MODES:
+            raise ModelCatalogError(f"{label}.modes must be within {sorted(JOB_MODES)}")
+        if (job.get("security_paths", "refuse"), job.get("pick", "named")) != ("refuse", "named") or (
+                job.get("review", "any") not in {"any", "ukrainian"}):
+            raise ModelCatalogError(
+                f"{label}: security_paths is refuse, pick is named and review is any or ukrainian, or absent")
+        if not isinstance(job["tiers"], list) or not job["tiers"]:
+            raise ModelCatalogError(f"{label}.tiers must be a non-empty list")
+        listed = [model for tier in job["tiers"] for model in _require_string_list(tier, f"{label}.tiers")]
+        if banned := set(listed) & set(never):
+            raise ModelCatalogError(f"{label} lists never-list models {sorted(banned)}")
+        if len(listed) != len(set(listed)) or set(listed) - set(routes):
+            raise ModelCatalogError(f"{label} repeats a model or lists one without a job_routing route")
+
+    if not isinstance(raw["pool_limits"], list):
+        raise ModelCatalogError("job_routing.pool_limits must be a list")
+    for limit in raw["pool_limits"]:
+        limit = _require_mapping(limit, "job_routing.pool_limits")
+        _require_exact_keys(limit, frozenset({"model", "while", "only"}), "job_routing.pool_limits")
+        only = _require_string_list(limit["only"], "job_routing.pool_limits.only")
+        if limit["model"] not in routes or limit["while"] != "over_pace" or set(only) - set(jobs):
+            raise ModelCatalogError("job_routing.pool_limits must name a routed model, over_pace and known job kinds")
+
+
 def validate_catalog(data: Any) -> dict[str, Any]:
     """Validate the catalog structure without enforcing wall-clock freshness."""
     # Normalize the top-level date without mutating the caller's object. This
@@ -1084,6 +1155,8 @@ def validate_catalog(data: Any) -> dict[str, Any]:
             if offered is not None and route.get("effort") not in offered:
                 raise ModelCatalogError(f"seats.{seat_name}.{route_name} effort is not in models.{seat['model_id']}.efforts")
     _validate_ukrainian_seat_catalog(catalog["models"])
+    if "job_routing" in catalog:
+        validate_job_routing(catalog)
     return catalog
 
 

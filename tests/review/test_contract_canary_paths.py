@@ -456,7 +456,7 @@ def test_canary_dry_run_and_config_cli_follow_account_override(runner_roots, tmp
     assert canary.main(args) == 0
     output = capsys.readouterr().out
     assert "--codex-account sub" in output and "--claude-account a" in output
-    assert "--agent agy --model gemini-4-neon-high --agy-account b --effort high" in output
+    assert "--agent agy --model gemini-4-neon-high --model-reason 'contract canary' --agy-account b --effort high" in output
 
     override.write_text("codex: b-api\n", encoding="utf-8")
     assert cli.main(["check", override.name]) == 1

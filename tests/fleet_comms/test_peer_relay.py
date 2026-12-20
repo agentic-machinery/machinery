@@ -1748,7 +1748,7 @@ def test_placed_b_turn_cli_dispatch_and_wait_use_main_child_ledger(tasks, ssh, m
         return 0
 
     monkeypatch.setattr(cli, "_dispatch", launch)
-    args = ["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--repo", "public",
+    args = ["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--model-reason", "test", "--repo", "public",
             "--prompt", "fixture", "--task-id", "child-b", "--worktree"]
     args += (["--mode", "read-only", "--require-review-verdict", "--pr", "17", "--branch", "feature",
               "--pinned-head", "c" * 40, "--review-profile", "infra", "--risk", "critical"]

@@ -642,6 +642,7 @@ def _validate_model_catalog(data: Any, file_path: Path) -> None:
             "review_ladders",
             "usage_pools",
             "budget_substitution_models",
+            "job_routing",
             "routing_schema_version",
             "seats",
             "roles",

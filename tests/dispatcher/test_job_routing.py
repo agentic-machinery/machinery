@@ -1,0 +1,241 @@
+"""Job-kind routing: the approved table picks the model, pool pace picks among equals (#3103)."""
+
+from __future__ import annotations
+
+import copy
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from lu_machinery.dispatcher import cli, job_routing
+from lu_machinery.review.model_catalog import ModelCatalogError, load_model_catalog, validate_job_routing
+
+NOW = datetime(2026, 12, 20, 18, 42, tzinfo=UTC)
+ROUTES = {"claude:a": ("claude", "a"), "claude:b": ("claude", "b"), "codex:a": ("codex", "sub"),
+          "codex:b": ("codex", "b-sub"), "agy:gemini": ("agy", "a"), "agy:gemini:b": ("agy", "b")}
+
+
+def pool(name, deficit, *, reset_hours=100.0, used=50.0, **row):
+    """One fresh pool row whose measured burn misses the required burn by ``deficit`` %/h."""
+    agent, account = ROUTES[name]
+    return {"route": {"agent": agent, "account": account}, "status": "cool", "target_model": "rolling",
+            "weekly_resets_at": (NOW + timedelta(hours=reset_hours)).isoformat(), "used_pct": used,
+            "required_burn_pct_per_hour": 1.0, "burn_pct_per_hour": 1.0 - deficit,
+            "pace_deficit_pct_per_hour": deficit, **row}
+
+
+def budget(**overrides):
+    """Every pool slightly over pace, except the ones a test names (``claude_b=pool(...)``)."""
+    pools = {name: pool(name, -0.1) for name in ROUTES}
+    pools.update({key.replace("_", ":"): row for key, row in overrides.items()})
+    return {"generated_at": NOW.isoformat(), "pools": pools}
+
+
+def choose(kind, snapshot, *, author_model=None, refusal=lambda agent, model, account: None):
+    return job_routing.choose(kind, load_model_catalog(), snapshot, author_model=author_model, refusal=refusal,
+                              default_account=lambda agent: {"claude": "a", "codex": "sub", "agy": "a"}[agent], now=NOW)
+
+
+def test_model_on_the_pool_behind_pace_beats_an_equal_model_on_an_over_pace_pool():
+    """Defect class: a red (unspent) pool's eligible model loses to an over-pace pool's model in the same row."""
+    record = choose("everyday_code", budget(claude_b=pool("claude:b", 0.27)))
+    assert (record["model"], record["account"]) == ("claude-opus-5-5", "b")
+    record = choose("everyday_code", budget(codex_b=pool("codex:b", 0.27)))
+    assert (record["model"], record["account"]) == ("gpt-6.2-sol", "b-sub")
+
+
+def test_spend_down_pool_is_compared_by_its_measured_burn():
+    """Defect class: a spend-down pool publishes no deficit, reads as 0 and beats every pool ahead of pace."""
+    codex_a = pool("codex:a", -0.5, spend_down=True, credit_balance=10.0, pace_deficit_pct_per_hour=None)
+    record = choose("everyday_code", budget(codex_a=codex_a, codex_b=pool("codex:b", -0.5)))
+    assert record["model"] != "gpt-6.2-sol"
+
+
+@pytest.mark.parametrize("model", ["claude-sonnet-5-5", "grok-4.7", "gemini-4-hydrogen"])
+def test_a_row_holding_a_never_list_model_is_refused(model):
+    """Defect class: a never-list model is selected because a row lists it."""
+    catalog = copy.deepcopy(load_model_catalog())
+    assert model in catalog["job_routing"]["never"]
+    catalog["job_routing"]["jobs"]["everyday_code"]["tiers"][0].append(model)
+    with pytest.raises(ModelCatalogError, match="never"):
+        validate_job_routing(catalog)
+
+
+def test_reviewer_of_the_authors_family_is_never_selected():
+    """Defect class: a same-family reviewer is selected because its pool is furthest behind pace."""
+    snapshot = budget(agy_gemini=pool("agy:gemini", 5.0))
+    assert choose("ukrainian_review", snapshot, author_model="gpt-6.3-astra")["model"] == "gemini-4-neon"
+    assert choose("ukrainian_review", snapshot, author_model="gemini-4-neon")["model"] == "claude-opus-5-5"
+    with pytest.raises(job_routing.JobRoutingRefused, match="author"):
+        choose("ukrainian_review", snapshot)
+
+
+def test_pool_limited_model_stays_in_its_job_kinds_until_the_pool_is_back_on_pace():
+    """Defect class: a pool-limited model is chosen outside its allowed job kinds, or never returns."""
+    # Every other pool is further over pace, so only the limit keeps Astra out of hard code.
+    over = {name.replace(":", "_"): pool(name, -5.0) for name in ROUTES if not name.startswith("codex")}
+    assert choose("hard_code", budget(**over))["model"] != "gpt-6.3-astra"
+    assert choose("ukrainian_writing", budget(**over))["model"] == "gpt-6.3-astra"
+    # Per account: one Codex pool back on pace readmits the model there.
+    back = choose("hard_code", budget(**over, codex_b=pool("codex:b", 0.1)))
+    assert (back["model"], back["account"]) == ("gpt-6.3-astra", "b-sub")
+
+
+def test_unmeasured_burn_keeps_the_pool_limit():
+    """Defect class: a pool with no measured burn reads as on pace and lifts the limit."""
+    unknown = {f"codex_{label}": pool(f"codex:{label}", 1.0, burn_pct_per_hour=None) for label in ("a", "b")}
+    assert choose("hard_code", budget(**unknown))["model"] != "gpt-6.3-astra"
+
+
+def test_window_limited_model_is_eligible_only_on_an_account_near_its_reset():
+    """Defect class: Fable is selected outside the 36 hours before its own account's reset."""
+    far = budget(claude_a=pool("claude:a", 5.0, reset_hours=37), claude_b=pool("claude:b", 5.0, reset_hours=90))
+    assert choose("hard_code", far)["model"] != "claude-fable-5-2"
+    only_fable = lambda agent, model, account: None if model == "claude-fable-5-2" else "test"  # noqa: E731
+    near = budget(claude_a=pool("claude:a", 5.0, reset_hours=90), claude_b=pool("claude:b", 0.1, reset_hours=35))
+    record = choose("hard_code", near, refusal=only_fable)
+    assert (record["model"], record["account"]) == ("claude-fable-5-2", "b")
+
+
+def test_refused_candidates_are_recorded_and_no_survivor_refuses_the_dispatch():
+    """Defect class: a hard gate is skipped for the pace favourite, or an empty row still dispatches."""
+    snapshot = budget(claude_b=pool("claude:b", 5.0))
+    record = choose("everyday_code", snapshot,
+                    refusal=lambda agent, model, account: "paused" if agent == "claude" else None)
+    assert record["model"] != "claude-opus-5-5"
+    assert "paused" in str(record["candidates"]["claude-opus-5-5"])
+    with pytest.raises(job_routing.JobRoutingRefused, match="paused"):
+        choose("everyday_code", snapshot, refusal=lambda agent, model, account: "paused")
+
+
+def test_model_whose_every_account_is_excluded_is_dropped_not_run_on_the_default():
+    """Defect class: pool_pace keeps its default account when all are excluded, so an ineligible model still runs."""
+    spent = {f"claude_{label}": pool(f"claude:{label}", 9.0, status="near_cap") for label in ("a", "b")}
+    record = choose("everyday_code", budget(**spent))
+    assert record["model"] != "claude-opus-5-5"
+    assert record["candidates"]["claude-opus-5-5"]["excluded"] == "no_eligible_account"
+    with pytest.raises(job_routing.JobRoutingRefused, match="no_capacity"):
+        choose("kubedojo_writing", budget(**spent, agy_gemini=pool("agy:gemini", 1.0, status="near_cap"),
+                                          agy_gemini_b=pool("agy:gemini:b", 1.0, status="near_cap")))
+
+
+def test_imminent_reset_orders_accounts_but_never_beats_a_larger_deficit_of_another_provider():
+    """Defect class: a pool in its last day outranks another provider that is further behind pace."""
+    last_day = pool("claude:a", 0.1, reset_hours=3)
+    record = choose("everyday_code", budget(claude_a=last_day, codex_b=pool("codex:b", 0.4)))
+    assert (record["model"], record["account"]) == ("gpt-6.2-sol", "b-sub")
+    # Within the provider the last-day account still goes first (the existing account choice).
+    record = choose("everyday_code", budget(claude_a=last_day, claude_b=pool("claude:b", 0.4)))
+    assert (record["model"], record["account"]) == ("claude-opus-5-5", "a")
+
+
+def test_each_spend_down_account_is_ranked_by_its_own_measured_burn():
+    """Defect class: spend-down reads as deficit 0, hiding that the account is far behind pace."""
+    codex_a = pool("codex:a", 0.6, spend_down=True, credit_balance=10.0, pace_deficit_pct_per_hour=None)
+    record = choose("everyday_code", budget(codex_a=codex_a, claude_b=pool("claude:b", 0.3)))
+    assert record["model"] == "gpt-6.2-sol"
+    assert record["candidates"]["gpt-6.2-sol"]["deficit_pct_per_hour"] == pytest.approx(0.6)
+
+
+def test_without_a_current_snapshot_limited_models_are_out_and_the_row_order_decides():
+    """Defect class: a stale or unreadable snapshot opens the Fable window or lifts Astra's pool limit."""
+    stale = budget(claude_a=pool("claude:a", 5.0, reset_hours=1), codex_a=pool("codex:a", 5.0))
+    stale["generated_at"] = (NOW - timedelta(hours=1)).isoformat()
+    for snapshot in (None, stale, {"generated_at": NOW.isoformat(), "pools": "damaged"}):
+        record = choose("hard_code", snapshot)
+        assert (record["model"], record["reason"]) == ("claude-opus-5-5", "row_order_pace_unknown")
+        # Astra and Fable are both out, so the second tier decides.
+        record = choose("machinery_security_code", snapshot)
+        assert (record["model"], record["tier"]) == ("claude-opus-5-5", 2)
+        assert {model: item["excluded"] for model, item in record["candidates"].items() if item["tier"] == 1} == {
+            "gpt-6.3-astra": "no_eligible_account", "claude-fable-5-2": "no_eligible_account"}
+
+
+def test_a_second_tier_waits_for_the_first_to_empty():
+    """Defect class: a lower tier wins because its pool is further behind pace than an eligible first-tier model."""
+    snapshot = budget(claude_a=pool("claude:a", 5.0), claude_b=pool("claude:b", 0.1, reset_hours=20),
+                      codex_a=pool("codex:a", -0.5))
+    record = choose("machinery_security_code", snapshot)
+    assert (record["model"], record["account"], record["tier"]) == ("claude-fable-5-2", "b", 1)
+
+
+SECURE = "lu_machinery/dispatcher/cli.py"
+
+
+@pytest.mark.parametrize(("kind", "flags", "why"), [
+    ("everyday_code", [], "needs --owned-path"),
+    ("hard_code", [], "needs --owned-path"),
+    ("everyday_code", ["--owned-path", SECURE], "security-sensitive"),
+    ("everyday_code", ["--owned-path", "lu_machinery/**"], "security-sensitive"),
+    ("everyday_code", ["--owned-path", f"docs/../{SECURE}"], "security-sensitive"),
+    ("everyday_code", ["--owned-path", "docs/x.md", "--language-lane", "uk"], "ukrainian_writing"),
+    ("everyday_code", ["--owned-path", "docs/x.md", "--agent", "claude"], "--agent"),
+    ("fact_gathering", [], "read-only"),
+    ("code_review", [], "reviewer resolver"),
+    ("council", [], "one member"),
+    ("poetry", [], "unknown job kind"),
+])
+def test_row_limits_refuse_before_any_model_is_chosen(monkeypatch, capsys, tmp_path, kind, flags, why):
+    """Defect class: a row's own limit (security paths, empty scope, mode, Ukrainian) is skipped or fails open."""
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    monkeypatch.setattr(job_routing, "choose", lambda *_a, **_k: pytest.fail("chose a model"))
+    mode = "read-only" if kind in {"code_review", "council"} else "workspace-write"
+    assert cli.main(["dispatch", "--job-kind", kind, "--mode", mode, "--prompt", "x", *flags]) == 2
+    error = capsys.readouterr().err
+    assert "job_kind_invalid" in error and why in error
+
+
+def current(**overrides):
+    snapshot = budget(**overrides)
+    now = datetime.now(UTC)
+    for row in snapshot["pools"].values():
+        row["weekly_resets_at"] = (now + (datetime.fromisoformat(row["weekly_resets_at"]) - NOW)).isoformat()
+    return {**snapshot, "generated_at": now.isoformat()}
+
+
+def selected(snapshot, agent, model, account, *flags):
+    """Run only the last check: the resolved model and account of an explicit pin."""
+    args = cli.build_parser().parse_args(["dispatch", "--agent", agent, "--model", model, *flags])
+    job_routing.check_selected(args, agent, account, lambda: snapshot)
+
+
+@pytest.mark.parametrize(("agent", "model"), [
+    ("claude", "sonnet"), ("claude", "claude-sonnet-5-5"), ("grok", "grok-4.7"), ("cursor", "grok-4.7-high"),
+    ("agy", "gemini-4-hydrogen-medium"),
+])
+def test_explicit_pin_of_a_never_list_model_is_refused_through_every_alias(agent, model):
+    """Defect class: an explicit --model, or an alias of it, launches a never-list model."""
+    with pytest.raises(job_routing.JobRoutingRefused, match="never list"):
+        selected(current(), agent, model, "a")
+
+
+def test_explicit_pins_meet_the_window_and_pool_limits_on_the_final_account():
+    """Defect class: a pin or a default account escapes Fable's window or Astra's limit."""
+    near = current(claude_b=pool("claude:b", 0.1, reset_hours=30), codex_b=pool("codex:b", 0.1))
+    selected(near, "claude", "fable", "b", "--job-kind", "hard_code")
+    selected(near, "codex", "gpt-6.3-astra", "b-sub")
+    selected(near, "codex", "gpt-6.3-astra", "sub", "--job-kind", "council")
+    for snapshot, agent, model, account, flags in (
+        (near, "claude", "fable", "a", ("--job-kind", "hard_code")),  # the other account is far from its reset
+        (near, "claude", "claude-fable-5-2", "b", ()),  # no job kind lists it
+        (near, "claude", "claude-fable-5-2", "b", ("--job-kind", "everyday_code")),
+        (None, "claude", "claude-fable-5-2", "b", ("--job-kind", "hard_code")),
+        (near, "codex", "gpt-6.3-astra", "sub", ("--job-kind", "hard_code")),
+        (None, "codex", "gpt-6.3-astra", "b-sub", ()),
+        (near, "codex", "gpt-6.3-astra", None, ()),
+    ):
+        with pytest.raises(job_routing.JobRoutingRefused, match="model_not_routable"):
+            selected(snapshot, agent, model, account, *flags)
+
+
+def test_dispatch_names_a_job_kind_or_gives_a_reason(monkeypatch, capsys, tmp_path):
+    """Defect class: a model is pinned with no recorded reason."""
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    pin = ["--agent", "claude", "--model", "claude-opus-5-5"]
+    for flags in (pin, [*pin, "--model-reason", " "]):
+        assert cli.main(["dispatch", "--prompt", "x", *flags]) == 2
+        assert "model_reason_required" in capsys.readouterr().err
+    for flags in (["--agent", "claude"], ["--model", "x"], []):
+        with pytest.raises(SystemExit) as usage:
+            cli.main(["dispatch", "--prompt", "x", *flags])
+        assert usage.value.code == 2 and "needs --job-kind" in capsys.readouterr().err

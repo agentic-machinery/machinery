@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tomllib
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -239,10 +240,16 @@ def test_dispatch_rules_reach_codex_without_peer_downgrade_or_ambient_opt_in(
     (inputs / "case").write_bytes(b"fixture")
     prompt = (f"Card: #42\nDelivery: Full-send\nNew path: example.py\nInput: {TASK}.inputs/case\n"
               "Document --rules short in the parser.")
-    flags = ["dispatch", "--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "high",
+    flags = ["dispatch", "--agent", "codex", "--model", "gpt-6.3-astra", "--model-reason", "test", "--effort", "high",
              "--repo", "machinery", "--mode", "workspace-write", "--task-id", TASK, "--worktree",
              "--research-role", "author", "--research-task-family", "code", "--owned-path", "example.py",
              "--prompt", prompt, "--server", server]
+    # Astra runs outside its limited job kinds only on a pool measured behind pace.
+    monkeypatch.setattr(cli, "_read_budget", lambda: {
+        "generated_at": datetime.now(UTC).isoformat(),
+        "pools": {"codex:a": {"route": {"agent": "codex", "account": "sub"}, "status": "cool", "target_model": "rolling",
+                              "required_burn_pct_per_hour": 1.0, "burn_pct_per_hour": 0.5,
+                              "pace_deficit_pct_per_hour": 0.5}}})
     if seat == "short":
         monkeypatch.setattr(rules_core, "start_pages_enabled", lambda: True)
         flags.extend(["--rules", "short"])
@@ -376,7 +383,7 @@ def test_short_rules_scope_and_clauses_cover_legacy_and_generated_paths(
     run_git(world.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "paths")
     request.getfixturevalue("local_origin")
     monkeypatch.setattr(worker, "start", lambda *_a, **_kw: pytest.fail("worker started"))
-    assert cli.main(["dispatch", "--agent", "codex", "--model", "gpt-6.3-astra", "--mode", "workspace-write",
+    assert cli.main(["dispatch", "--agent", "codex", "--model", "gpt-6.3-astra", "--model-reason", "test", "--mode", "workspace-write",
                      "--task-id", TASK, "--rules", "short", "--research-role", "author",
                      "--research-task-family", "code", "--owned-path", path, "--prompt", prompt]) == 2
     assert error in capsys.readouterr().err
@@ -409,7 +416,7 @@ def test_review_launch_cannot_lose_protections_or_repeat_core(
     switch.touch()
 
     models = {"codex": MODEL, "claude": "claude-opus-5-5", "agy": "gemini-4-neon-high"}
-    code, output = world.dispatch("--agent", agent, "--model", models[agent], "--review-profile", profile,
+    code, output = world.dispatch("--agent", agent, "--model", models[agent], "--model-reason", "test", "--review-profile", profile,
                                   "--risk", risk, "--require-review-verdict")
     assert code == 0, output.err
     record = store.read(TASK)
@@ -523,7 +530,7 @@ def test_welcome_cannot_drop_protections_or_mistake_a_turn_for_a_writer(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     switch.parent.mkdir(exist_ok=True)
     models = {"codex": MODEL, "claude": "claude-opus-5-5", "agy": "gemini-4-neon-high"}
-    flags = ["--agent", agent, "--model", models[agent], "--base", "origin/main"]
+    flags = ["--agent", agent, "--model", models[agent], "--model-reason", "test", "--base", "origin/main"]
     task = "turn-example" if role == "coordinator" else "task-example"
     if role == "coordinator":
         client = request.getfixturevalue("monitor").client

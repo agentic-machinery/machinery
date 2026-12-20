@@ -89,6 +89,35 @@ def _routes(agent: str, budget: Mapping[str, Any]) -> dict[str, list[tuple[str, 
     return routes
 
 
+def is_current(budget: Mapping[str, Any] | None, now: datetime) -> bool:
+    """Whether the routing-budget snapshot is readable and recent enough to rank by."""
+    generated = _moment(budget.get("generated_at")) if budget is not None else None
+    return generated is not None and 0 <= (now - generated).total_seconds() <= MAX_BUDGET_AGE_S
+
+
+def subscription_rows(agent: str, budget: Mapping[str, Any] | None, now: datetime) -> dict[str, Mapping[str, Any]]:
+    """Account label -> its fresh subscription pool row. Empty when the snapshot is missing, stale or malformed."""
+    if budget is None or not is_current(budget, now):
+        return {}
+    return {label: row for label, pools in (_routes(agent, budget) or {}).items()
+            for kind, _pool, row in pools if kind == "subscription" and row.get("status") in ("cool", "near_cap")}
+
+
+def measured_deficit(row: Mapping[str, Any] | None) -> float | None:
+    """Required burn minus measured burn (%/h): positive is behind pace. ``None`` when either is unknown.
+
+    Unlike ``pace_deficit_pct_per_hour`` it also exists for a ``spend_down`` pool, whose published deficit is null.
+    """
+    required, burn = (_number((row or {}).get(f"{name}_pct_per_hour")) for name in ("required_burn", "burn"))
+    return None if required is None or burn is None else required - burn
+
+
+def hours_to_reset(row: Mapping[str, Any] | None, now: datetime) -> float | None:
+    """Hours until the account's weekly window resets, or ``None`` when no future reset is known."""
+    reset = _moment((row or {}).get("weekly_resets_at"))
+    return (reset - now).total_seconds() / 3600.0 if reset is not None and reset > now else None
+
+
 def _pool_inputs(row: Mapping[str, Any]) -> dict[str, Any]:
     return {field: row.get(field) for field in _POOL_FIELDS if field in row}
 
@@ -147,9 +176,8 @@ def choose(
 
     if budget is None:
         return keep_default("budget_unreadable")
-    generated = _moment(budget.get("generated_at"))
-    record["budget_generated_at"] = budget.get("generated_at") if generated is not None else None
-    if generated is None or not 0 <= (now - generated).total_seconds() <= MAX_BUDGET_AGE_S:
+    record["budget_generated_at"] = budget.get("generated_at") if _moment(budget.get("generated_at")) else None
+    if not is_current(budget, now):
         return keep_default("budget_stale")
     routes = _routes(agent, budget)
     if routes is None:

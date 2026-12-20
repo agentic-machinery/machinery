@@ -41,7 +41,7 @@ def test_dispatched_worktree_is_registered_before_creation_and_archived_at_remov
     # A non-empty directory at the path makes creation fail after registration, which must not leave a phantom.
     (primary / ".worktrees/dispatch/codex/doomed").mkdir(parents=True)
     (primary / ".worktrees/dispatch/codex/doomed/occupant").write_text("x")
-    sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--prompt", "never created", "--repo", "declared",
+    sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "never created", "--repo", "declared",
                 "--base", "main", "--task-id", "doomed", "--initiator", "claude-cto", expected=2)
     data = json.loads(registry.read_text())
     doomed = data["worktrees"][str(primary / ".worktrees/dispatch/codex/doomed")]
@@ -456,7 +456,7 @@ def test_a_deployment_that_cannot_be_applied_refuses_the_launch_with_its_reason(
     run_git(primary, "init", "--bare", "--initial-branch=main", str(tmp_path / "declared.git"))
     run_git(primary, "remote", "add", "origin", str(tmp_path / "declared.git"))
     run_git(primary, "push", "-u", "origin", "main")
-    refused = sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--prompt", "never launched",
+    refused = sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "never launched",
                           "--repo", "declared", "--base", "origin/main", "--mode", "workspace-write",
                           "--task-id", "refused", expected=2)
     assert refused.stderr.splitlines()[-1].startswith("dispatcher: " + reason), refused.stderr
@@ -481,7 +481,7 @@ def test_a_deployment_that_cannot_be_applied_refuses_the_launch_with_its_reason(
     record = sandbox.settle(sandbox.dispatch("echo", "--repo", "declared", "--cwd", str(tree), "--base", "origin/main",
                                              "--task-id", "read-attached"))
     assert (record["status"], record["mode"], (tree / ".claude").exists()) == ("done", "read-only", False)
-    attached = sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--prompt", "never launched",
+    attached = sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "never launched",
                            "--repo", "declared", "--base", "origin/main", "--mode", "workspace-write",
                            "--cwd", str(tree), "--task-id", "attached", expected=2)
     assert attached.stderr.splitlines()[-1] == ("dispatcher: agent_deploy_attach_refused: a write task cannot borrow "
@@ -515,7 +515,7 @@ def test_cwd_attach_lock_timeout_is_a_typed_setup_refusal(sandbox, monkeypatch, 
 
     monkeypatch.setattr(git, "worktree_path_lock", timed_out)
     assert cli.main([
-        "dispatch", "--agent", "sol", "--model", "echo", "--prompt", "attach",
+        "dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "attach",
         "--cwd", str(tree), "--task-id", "cwd-lock-timeout",
     ]) == 2
     assert capsys.readouterr().err.splitlines()[-1] == (

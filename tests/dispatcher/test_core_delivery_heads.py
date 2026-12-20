@@ -166,6 +166,8 @@ def test_review_uses_exact_commit_on_fresh_branch_and_cwd_reuses(sandbox):
         "sol",
         "--model",
         "echo",
+        "--model-reason",
+        "test",
         "--prompt",
         "review",
         "--branch",
@@ -207,7 +209,7 @@ def test_selected_sibling_repo_keeps_records_in_shared_store(sandbox):
 def test_dry_run_and_invalid_flags_create_nothing(sandbox, mode):
     before = run_git(sandbox.repo, "branch", "--list")
     result = sandbox.cli(
-        "dispatch", "--agent", "sol", "--model", "echo", "--prompt", "preview",
+        "dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "preview",
         "--mode", mode, "--dry-run",
     )
     plan = json.loads(result.stdout)
@@ -215,13 +217,13 @@ def test_dry_run_and_invalid_flags_create_nothing(sandbox, mode):
     assert not Path(plan["worktree"]).exists()
     assert not sandbox.tasks.exists()
     assert run_git(sandbox.repo, "branch", "--list") == before
-    sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--prompt", "x", "--force-new", expected=2)
-    sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--prompt", "x", "--prompt-file", "y", expected=2)
+    sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "x", "--force-new", expected=2)
+    sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "x", "--prompt-file", "y", expected=2)
     for include in ("../curriculum", "site/src", "unknown", ""):
-        sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--prompt", "x", "--sparse-include", include, expected=2)
+        sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "x", "--sparse-include", include, expected=2)
     for branch in ("unsafe..branch", "origin/feature", "refs/heads/feature", "bad:name", ""):
         sandbox.cli(
-            "dispatch", "--agent", "sol", "--model", "echo", "--prompt", "x",
+            "dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "x",
             "--mode", mode, "--branch", branch,
             "--pinned-head", run_git(sandbox.repo, "rev-parse", "HEAD"), expected=2,
         )
@@ -239,6 +241,8 @@ def test_contributor_mode_refuses_non_muse_agents_without_side_effects(sandbox, 
         agent,
         "--model",
         "echo",
+        "--model-reason",
+        "test",
         "--prompt",
         "public input",
         "--contributor-mode",
@@ -259,7 +263,7 @@ def test_muse_cli_forces_contributor_mode_off_and_keeps_the_request_auditable(sa
     ``muse-spark-1.3``, which the catalog holds (``lifecycle: hold``) rather than retires.
     Defect classes: an explicit contributor request reaches the provider; the request leaves no audit record.
     """
-    args = ["dispatch", "--agent", "muse", "--model", "muse-spark-1.3", "--prompt", "public input"]
+    args = ["dispatch", "--agent", "muse", "--model", "muse-spark-1.3", "--model-reason", "test", "--prompt", "public input"]
     if contributor is not None:
         args += ["--contributor-mode", contributor]
     plan = json.loads(sandbox.cli(*args, "--dry-run").stdout)

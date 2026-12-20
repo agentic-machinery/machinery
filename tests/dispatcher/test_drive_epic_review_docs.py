@@ -247,6 +247,8 @@ def test_detached_exact_head_review_launch_settle_and_publication_guards(monkeyp
             "claude",
             "--model",
             "claude-opus-5-5",
+            "--model-reason",
+            "test",
             "--effort",
             "high",
             "--mode",

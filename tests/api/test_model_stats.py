@@ -126,6 +126,7 @@ def test_model_value_sections_ask_a_question_answer_it_and_explain_the_figures()
         "durations-section": ("box spans the middle half of timed writes", "Shorter times are better"),
         "ukrainian-section": ("report merged writes and how often reviewers approved", "Prefer a higher merged share"),
         "allowance-section": ("Lower points per merged task",),
+        "job-kinds-section": ("first published review approved", "check the PR count first"),
         "matrix-section": ("approved first time", "Read down one reviewer column"),
         "write-section": ("includes settled writes", "higher merged share"),
         "never-section": ("refused before execution by cause and role", "Fewer refusals"),
@@ -1924,6 +1925,38 @@ def test_first_round_matrix_splits_author_from_reviewer_and_class(tmp_path):
     assert after[sol]["blocked"] == 1 and after[sol]["approved_on_new_head"]["value"] == 1.0
     assert after[grok]["blocked"] == 2
     assert [after[grok][k]["value"] for k in stats.AFTER_BLOCK] == [0.0, 0.5, 0.5]
+
+
+def test_job_kinds_count_dispatches_and_first_published_reviews_of_the_prs_they_wrote(tmp_path):
+    """Defect class: a PR credited to its fix round or to its reviewer instead of the dispatch that wrote it, an
+    unpublished or later verdict taken for the first review, or a refused dispatch counted as one that ran."""
+    batch_state, tasks = _state(tmp_path)
+    sol, opus = {"agent": "codex", "model": "gpt-6.2-sol"}, {"agent": "claude", "model": "claude-opus-5-5"}
+    write = {"mode": "workspace-write", "repo": "machinery"}
+    _record(tasks, "wrote-1", **write, **sol, job_kind="everyday_code", started_at=_at(30))
+    _record(tasks, "fixed-1", **write, **opus, job_kind="hard_code", started_at=_at(20))
+    _record(tasks, "wrote-2", **write, **sol, job_kind="everyday_code", started_at=_at(30))
+    _record(tasks, "idle", **write, **sol, job_kind="everyday_code", started_at=_at(30))
+    _record(tasks, "refused", **write, **sol, job_kind="everyday_code", status="failed",
+            never_started_reason="account_check", duration_s=0)
+    _record(tasks, "pinned", **write, **opus, started_at=_at(30))
+    first, second, only, loose = ("1" * 40, "2" * 40, "3" * 40, "4" * 40)
+    review = {"repo": "machinery", "review_author_model": "gpt-6.2-sol"}
+    _review(tasks, "r1", "incorrect", ["P1"], pr=1, pinned_head=first, started_at=_at(10), **review)
+    _review(tasks, "r1-again", "correct", [], pr=1, pinned_head=second, started_at=_at(8), **review)
+    _review(tasks, "r2", "correct", [], pr=2, pinned_head=only, started_at=_at(9), **review)
+    _review(tasks, "r3-unpublished", "correct", [], pr=3, pinned_head=loose, started_at=_at(9), **review)
+    rows.backfill(tasks, batch_state)
+    assert _publish(batch_state, ("r1", 1, first, "CHANGES_REQUESTED"), ("r1-again", 1, second, "APPROVED"),
+                    ("r2", 2, only, "APPROVED")) == 3
+    landing = stats.Landing()
+    for number, task_ids in (("1", {"wrote-1", "fixed-1"}), ("2", {"wrote-2"}), ("3", {"idle"})):
+        landing.prs["machinery", number] = stats._MergedPR(number * 40, NOW - timedelta(hours=1), task_ids, set(), set())
+
+    cells = {(c["job_kind"], c["model"]): (c["dispatches"], c["first_review_passed"]["value"], c["first_review_passed"]["n"])
+             for c in _window(batch_state, landing)["job_kinds"]}
+
+    assert cells == {("everyday_code", "gpt-6.2-sol"): (3, 0.5, 2), ("hard_code", "claude-opus-5-5"): (1, None, 0)}
 
 
 def test_aliases_map_to_the_model_they_ran_only_when_unambiguous(tmp_path):

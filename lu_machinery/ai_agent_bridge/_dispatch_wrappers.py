@@ -204,6 +204,8 @@ def build_review_deep_command(target: str, prompt_file: Path, effort: str, *, pr
         "read-only",
         "--model",
         "claude-opus-5-5",
+        "--model-reason",
+        "bridge review default",
         "--effort",
         effort,
         "--task-id",
@@ -263,7 +265,7 @@ def handle_review_deep(args: Any) -> int:
     if not _is_pr_number(args.target):
         print(
             f"review-deep local-path review is retired. Use {DISPATCH_ENTRY} dispatch "
-            "--agent <agent> --model <model> --mode read-only --cwd <dispatch-worktree> "
+            "--agent <agent> --model <model> --model-reason <why> --mode read-only --cwd <dispatch-worktree> "
             f"--prompt-file <brief> for a live checkout, then {DISPATCH_ENTRY} wait <task-id>. "
             f"Publish formal verdicts with {MACHINERY_PACKAGE}.review.record_cf_verdict.",
             file=sys.stderr,
@@ -359,7 +361,7 @@ def build_ask_review_dispatch_command(
     for family in subject_families or ():
         cmd.extend(["--subject-family", family])
     if model:
-        cmd += ["--model", model]
+        cmd += ["--model", model, "--model-reason", "review seat pinned or defaulted by the bridge"]
     if effort:
         cmd += ["--effort", effort]
     return cmd

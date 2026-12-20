@@ -2254,6 +2254,8 @@ def resume_pause(
                 str(use_agent),
                 "--model",
                 str(use_model),
+                "--model-reason",
+                "release pause takeover keeps the paused task's route",
                 "--effort",
                 str(use_effort),
                 *account_argv,

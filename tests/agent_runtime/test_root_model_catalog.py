@@ -55,6 +55,7 @@ def test_catalog_invocations_pin_supported_launchers_and_flags(seat, route, laun
     expected = [".venv/bin/python", "-m", launcher, "dispatch", "--agent", agent, "--model", model]
     if effort:
         expected += ["--effort", effort]
+    expected += ["--model-reason", "reviewer-resolver"]
     assert argv == expected
     from lu_machinery.dispatcher.cli import build_parser
 
@@ -250,7 +251,7 @@ def test_runtime_registry_defaults_resolve_to_catalog_model_or_alias():
 def test_fable_holds_no_review_or_advisory_role():
     """#9583 roles still bar review/advice while OO-58 parks the active model.
 
-    C-4965 adds Fable 5.2 under the same roles as an explicit pin only.
+    Fable 5.2 has the same roles; its trial (#3103) runs only through the job-kind table, never an ask or consult.
     """
     catalog = load_model_catalog()
     for model_id in ("claude-fable-5-1", "claude-fable-5-2"):

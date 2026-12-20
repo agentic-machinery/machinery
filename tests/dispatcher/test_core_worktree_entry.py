@@ -82,7 +82,7 @@ def test_linked_worktree_entry_requires_explicit_state_and_stays_in_place(sandbo
     state = sandbox.repo.parent / "state"
     state.mkdir(mode=0o700)
     env = {**sandbox.env, "LU_STATE_ROOT": str(state)}
-    ran = linked_entry(env, tree, *entry, "dispatch", "--agent", "sol", "--model", "echo",
+    ran = linked_entry(env, tree, *entry, "dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test",
                        "--prompt-file", "linked-brief.md", "--dry-run")
     assert ran.returncode == 0, ran.stderr
     assert "primary checkout entry ran" not in ran.stdout
@@ -94,7 +94,7 @@ def test_linked_worktree_entry_requires_explicit_state_and_stays_in_place(sandbo
         key: value for key, value in env.items()
         if key not in {"LU_STATE_ROOT", "LEARN_UKRAINIAN_STATE_ROOT", "LU_HOST_CONTEXT"}
     }
-    refused = linked_entry(unanchored, tree, *entry, "dispatch", "--agent", "sol", "--model", "echo",
+    refused = linked_entry(unanchored, tree, *entry, "dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test",
                            "--prompt-file", "linked-brief.md", "--dry-run")
     assert refused.returncode == 2, refused.stdout + refused.stderr
     assert refused.stderr.startswith("dispatcher: no durable state root configured")

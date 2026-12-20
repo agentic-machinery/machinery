@@ -562,6 +562,8 @@ def build_dispatch_command(args: argparse.Namespace, prompt_file: Path) -> list[
     ]
     if args.model:
         command.extend(["--model", args.model])
+    if args.model_reason:
+        command.extend(["--model-reason", args.model_reason])
     if args.effort:
         command.extend(["--effort", args.effort])
     if args.cwd:
@@ -805,7 +807,7 @@ def build_parser() -> argparse.ArgumentParser:
         "dispatch",
         help="Dispatch a v2 worker and record it in a run ledger.",
         description=(
-            f"Launch via python -m {_MACHINERY}.dispatch. GAP: v2 requires --model and lacks danger mode, "
+            f"Launch via python -m {_MACHINERY}.dispatch. GAP: v2 requires --model and --model-reason and lacks danger mode, "
             "budget ceilings, lifecycle-file propagation, "
             "and authoring-review-risk. Unset authoring-review-risk is unchecked, unlike legacy critical admission. "
             "Seats grok-build, qwen, kimi are refused. "
@@ -835,6 +837,7 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument("--note", default="")
     dispatch.add_argument("--mode", default="read-only", choices=["read-only", "workspace-write", "danger"])
     dispatch.add_argument("--model", help="Exact model required by dispatch v2; omission is refused by v2.")
+    dispatch.add_argument("--model-reason", help="Why this model and not the job-kind choice; dispatch v2 requires it.")
     dispatch.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
     dispatch.add_argument("--cwd")
     dispatch.add_argument("--worktree", nargs="?", const="auto")

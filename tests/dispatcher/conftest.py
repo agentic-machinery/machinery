@@ -159,6 +159,20 @@ STUB_MODELS = (
 )
 
 
+@pytest.fixture
+def no_never_list(monkeypatch):
+    """Empty the routing table's never list, so a never-listed model reaches the check under test."""
+    from lu_machinery.review import model_catalog
+
+    load = model_catalog.load_model_catalog
+
+    def without_never(path=None):
+        catalog = load(path)
+        return {**catalog, "job_routing": {**catalog["job_routing"], "never": []}}
+
+    monkeypatch.setattr(model_catalog, "load_model_catalog", without_never)
+
+
 @pytest.fixture(autouse=True)
 def admit_stub_models(monkeypatch):
     """Fixture model strings are not catalog ids. Waive only the unknown-pin guard."""
@@ -345,7 +359,7 @@ def sandbox(tmp_path, hermetic_monitor, configured_roots, sources_product_root, 
         return result
 
     def dispatch(model="echo", *args):
-        result = cli("dispatch", "--agent", "sol", "--model", model, "--prompt", "literal final response", *args)
+        result = cli("dispatch", "--agent", "sol", "--model", model, "--model-reason", "test", "--prompt", "literal final response", *args)
         task_id, nonce = result.stdout.splitlines()
         return task_id, nonce
 
@@ -375,6 +389,12 @@ def sandbox(tmp_path, hermetic_monitor, configured_roots, sources_product_root, 
         catalog["models"][CURRENT_SOL].setdefault("runtime_model_ids", []).extend(models)
         (config / "model_catalog.yaml").write_text(yaml.safe_dump(catalog, sort_keys=False))
 
+    def routable(model):
+        """Take ``model`` off the never list in the sandbox catalog copy only, to launch its provider."""
+        catalog = yaml.safe_load((config / "model_catalog.yaml").read_text())
+        catalog["job_routing"]["never"].remove(model)
+        (config / "model_catalog.yaml").write_text(yaml.safe_dump(catalog, sort_keys=False))
+
     def review_target(*models):
         """Arguments for a read-only review of one Anthropic-authored commit by the stub ``models``.
 
@@ -386,7 +406,7 @@ def sandbox(tmp_path, hermetic_monitor, configured_roots, sources_product_root, 
         return "--base", "main", "--pinned-head", head
 
     box = SimpleNamespace(repo=repo, tasks=tasks, remote=remote, env=env, python=python, cli=cli, dispatch=dispatch,
-                          settle=settle, sweep=sweep, review_models=review_models, review_target=review_target,
+                          settle=settle, sweep=sweep, review_models=review_models, review_target=review_target, routable=routable,
                           scratch_base=scratch_base)
     try:
         yield box
