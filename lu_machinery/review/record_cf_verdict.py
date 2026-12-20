@@ -266,11 +266,6 @@ def _normalize_verdict(reply: str, *, for_publication: bool) -> str:
     if reason := invalid_findings_block(reply, stated=stated):
         beside = " beside a verdict line" if verdict_line else ""
         raise RecordError(f"reply carries an invalid findings block{beside}: {reason}")
-    blocks = list(_top_level_json_values(reply))
-    if for_publication and len(blocks) == 1:
-        _require_publishable_attempt(blocks[0])
-    if declares_incomplete_review(reply, findings_payloads=blocks):
-        raise RecordError("inconclusive: reviewer declares an incomplete review")
     if verdict_line:
         findings = {NORMALIZED[token] for token in _findings_json_verdicts(reply, stated=stated)}
         offset = 0
@@ -296,6 +291,15 @@ def _normalize_verdict(reply: str, *, for_publication: bool) -> str:
         raise RecordError(
             f"reply carries {MISSING_CAPABILITIES_FIELD} with verdict {verdict}; only a BLOCKED reply may"
         )
+    # Only a consistent reply can be retried. Evidence JSON is not a second review.
+    blocks = [
+        value for value in _top_level_json_values(reply)
+        if isinstance(value, dict) and value.get("schema_version") == REVIEW_SCHEMA_VERSION
+    ]
+    if for_publication and len(blocks) == 1:
+        _require_publishable_attempt(blocks[0])
+    if declares_incomplete_review(reply, findings_payloads=blocks):
+        raise RecordError("inconclusive: reviewer declares an incomplete review")
     return verdict
 
 
