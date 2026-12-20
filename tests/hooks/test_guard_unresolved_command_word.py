@@ -253,6 +253,13 @@ def test_command_word_with_a_known_value_is_read_as_that_command(places, command
         assert REFUSAL not in result.stderr
 
 
+def test_known_empty_command_word_after_time_keeps_the_wrapper_refusal(places):
+    """Defect class: dropping a known empty word hides that ``time`` and ``"time"`` read it differently."""
+    result = _run(places, "primary", "X=; time $X tee AGENTS.md")
+    assert result.returncode == 2
+    assert "undecidable_wrapper_option" in result.stderr
+
+
 @pytest.mark.parametrize(
     ("where", "command"),
     [

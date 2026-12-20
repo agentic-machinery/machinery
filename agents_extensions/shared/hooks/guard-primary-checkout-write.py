@@ -1234,6 +1234,8 @@ class _Expander:
         external = cmd_index < len(words) and words[cmd_index].unresolved_at is None and words[cmd_index][:1] == "/"
         reference = _VAR_REF_RE.fullmatch(body[cmd_index]) if cmd_index < len(body) else None
         value = self._lookup(reference.group(1) or reference.group(2)) if reference else None
+        if self.timed:
+            self.refusal = _timed_refusal(words)  # judged on the words as expanded, before the split
         if value is not None and (not value or _WHITESPACE_RE.search(value)):
             # ``C="tee f"; $C`` and ``E=; $E tee f`` (#2506): the value is known, and unquoted
             # the shell splits it into the command and its first operands, or drops it.
@@ -1241,8 +1243,6 @@ class _Expander:
             words[cmd_index : cmd_index + 1] = [
                 ShellWord(part, raw=words[cmd_index].raw) for part in _WHITESPACE_RE.split(value) if part
             ]
-        if self.timed:
-            self.refusal = _timed_refusal(words)
         if header:
             self._forget_leading_names(body)
         for tok in body[:lead]:  # ``S=x cmd``: cmd's environment, never a binding
