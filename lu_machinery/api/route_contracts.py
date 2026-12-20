@@ -263,6 +263,24 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         response_schema_version="ops-journal-incidents.v1",
     ),
     RouteContract(
+        "/api/ops/v1/tool-readiness",
+        "exact",
+        "http",
+        "Whether each agent role has the tools its job needs on each server (#3073): one row per server, seat and tool "
+        "with pass, fail or not_run, the error text, the change since that cell was last measured and since when its "
+        "case is open. not_run measured nothing and is never a pass. status is unknown when no run is stored or the "
+        "store is unreadable, and stale once two daily runs are missing.",
+        f"The append-only runs and case events {_rel('ops', 'tool_readiness.py')} writes in batch_state "
+        "(tool-readiness/), from one short real task per seat and server each day.",
+        "Read per request; no cache. Observation age is exposed in snapshot headers.",
+        ("index.html", "operators", "agents", "weekly retro"),
+        "Complements the launch-time tool checks: those refuse one task, this shows every role each day. Error text is "
+        "redacted, stripped of host paths and withheld when the privacy scan flags it.",
+        "low; read-only and allow-listed",
+        "keep",
+        response_schema_version="ops-tool-readiness.v1",
+    ),
+    RouteContract(
         "/artifacts",
         "prefix",
         "http",
@@ -1066,10 +1084,11 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "index.html",
         "/machinery",
         "Daily Monitor brief: needs your answer, blocked work, limits running out, 24h delivered work, and one-line "
-        "machinery trouble above folded Alerts, Coordinators, Disk and Repository main CI / live workers detail tables.",
+        "machinery trouble above folded Alerts, Coordinators, Disk, Tools and Repository main CI / live workers detail "
+        "tables.",
         "GET /api/monitor/brief/v1 and GET /api/journal?since=24h&limit=100&view=monitor after first paint, plus "
-        "on-demand folded detail reads from GET /api/ops/v1/alerts, /api/session-streams/v1/coordinators, and "
-        "/api/ops/v1/disk when opened or reporting a problem.",
+        "on-demand folded detail reads from GET /api/ops/v1/alerts, /api/session-streams/v1/coordinators, "
+        "/api/ops/v1/disk and /api/ops/v1/tool-readiness when opened or reporting a problem.",
         "HTTP reads every 30 seconds; a local one-second monotonic clock advances every reading's age and turns expired "
         "readings stale without reload while preserving focus, selection, scroll and opened disclosures.",
         ("humans", "operators"),

@@ -1,0 +1,11 @@
+[Unit]
+Description=Learn Ukrainian daily tool readiness timer
+
+[Timer]
+OnCalendar=*-*-* 04:20:00 UTC
+Persistent=true
+RandomizedDelaySec=10min
+Unit=learn-ukrainian-tool-readiness.service
+
+[Install]
+WantedBy=timers.target

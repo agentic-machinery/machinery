@@ -44,6 +44,7 @@ _PAGE_READ_URLS: tuple[str, ...] = (
     "/api/journal",
     "/api/ops/v1/alerts",
     "/api/ops/v1/disk",
+    "/api/ops/v1/tool-readiness",
     "/api/session-streams/v1/coordinators",
     "/api/session-streams/v1/coordinators/cto",
     "/api/state/owner-waits/v1?view=monitor",

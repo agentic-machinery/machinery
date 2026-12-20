@@ -1,0 +1,669 @@
+"""Daily measured check that every agent role has the tools its job needs, on every server (#3073).
+
+One short real task per seat (``config/tool_readiness.yaml``) goes through the ordinary dispatcher to each server and
+uses each needed tool once. This is black-box monitoring: the same check runs from every location, and a pass means
+the right content came back, not only that a command ended. A tool's result is read from the task's recorded tool
+output. What the agent writes in its reply is never evidence.
+
+- ``pass``: the tool ran and returned the expected content.
+- ``fail``: it ran and did not, or the task finished without ever calling it (how a missing connection looks).
+- ``not_run``: nothing was measured, because the launch was refused or the task was cut short. Never a pass or a fail.
+
+Runs are appended to ``batch_state/tool-readiness/runs.jsonl`` and case events to ``cases.jsonl`` beside it. A failing
+cell opens one case, and so does a cell two runs in a row could not measure. A case closes only when its cell passes
+again: ``not_run`` leaves it open. Case keys and event
+names are those of ``docs/research/signal-handling-design-2026-12-20.md``, so the cases can move to its shared ledger.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from lu_machinery.api.opsec_scan import scan_text
+from lu_machinery.common import json_depth
+from lu_machinery.common.jsonl import jsonl_lines
+from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.common.safe_open import safe_open_below
+from lu_machinery.secret_redactor import redact_text
+
+CONFIG_SCHEMA = "tool-readiness-config.v1"
+RUN_SCHEMA = "tool-readiness-run.v1"
+CASE_SCHEMA = "tool-readiness-case.v1"
+SIGNAL_ID = "tool-readiness"
+STATE_DIR = "tool-readiness"
+RUNS_FILE, CASES_FILE = "runs.jsonl", "cases.jsonl"
+PASS, FAIL, NOT_RUN = "pass", "fail", "not_run"
+# A daily check is overdue once two full runs are missing (Prometheus alerting practices, batch jobs).
+STALE_AFTER = timedelta(hours=49)
+MAX_ERROR_CHARS = 300
+# Why a configured seat is listed but never run. Such a cell is a known gap, shown as one, and opens no case.
+DECLARED_REASONS = frozenset({"cto_seat_only"})
+_MAX_STORE_BYTES = 64 * 1024 * 1024
+_JSON_MAX_DEPTH = 512
+_TOKEN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+_HOST_PATH = re.compile(r"(?<![\w.:/-])/(?:[\w.@+-]+/)*[\w.@+-]+")
+# A finished task had its chance to call every tool. Any other end leaves an uncalled tool unmeasured.
+_FINISHED = frozenset({"done", "no_deliverable"})
+
+
+class ReadinessError(ValueError):
+    """The configuration or a stored row is invalid. The message names the field, never its value."""
+
+
+@dataclass(frozen=True)
+class Check:
+    """One tool's step: the text its command must contain, the command, and what its output must show."""
+
+    command_has: str
+    command: str
+    expect: re.Pattern[str]
+
+
+# ``{pr}``, ``{slug}`` and ``{branch}`` are filled per run. Each command runs on its own line with an exit marker.
+CHECKS: dict[str, Check] = {
+    "github": Check("gh pr view", "gh pr view {pr} --repo {slug} --json number,state", re.compile(r'"number"\s*:\s*\d+')),
+    "tests": Check("-m pytest", ".venv/bin/python -m pytest -q -p no:cacheprovider "
+                   "tests/agent_runtime/test_npm_shim_umask.py", re.compile(r"\b[1-9]\d* passed\b")),
+    "browser": Check("playwright", "(cd site && node -e \"const {{chromium}}=require('playwright');(async()=>{{"
+                     "const b=await chromium.launch({{channel:'chrome'}});const p=await b.newPage();"
+                     "await p.setContent('<title>canary-'+(6*7)+'</title>');console.log(await p.title());await b.close()"
+                     "}})().catch(e=>{{console.error(String(e).slice(0,300));process.exit(1)}})\")",
+                     re.compile(r"\bcanary-42\b")),
+    "push": Check("git push --dry-run", "git push --dry-run origin HEAD:refs/heads/{branch}", re.compile(r"")),
+    "fleet": Check("lu_machinery.fleet_comms", "\"$LU_PYTHON\" -I -m lu_machinery.fleet_comms deliveries receive "
+                   "--recipient {task_id} --worker-id {task_id}", re.compile(r'"delivery"\s*:')),
+}
+SOURCES = "sources"
+SOURCES_TOOL, SOURCES_WORD = "verify_word", "книга"
+TOOLS = (SOURCES, *CHECKS)
+
+
+@dataclass(frozen=True)
+class Seat:
+    id: str
+    role: str
+    family: str
+    mode: str
+    tools: tuple[str, ...]
+    agent: str = ""
+    model: str = ""
+    effort: str | None = None
+    pr: bool = False
+    reason: str | None = None  # set for a seat the check cannot run
+
+
+@dataclass(frozen=True)
+class Config:
+    repo: str
+    owner: str
+    hard_timeout_s: int
+    seats: tuple[Seat, ...]
+    unmeasured: tuple[Seat, ...]
+
+
+def _seat(raw: object, *, measured: bool) -> Seat:
+    required = {"id", "role", "family", "mode", "tools", *(("agent", "model") if measured else ("reason",))}
+    optional = {"effort", "pr"} if measured else set()
+    if not isinstance(raw, dict) or not required <= set(raw) <= required | optional:
+        raise ReadinessError("seat keys")
+    if not isinstance(raw["id"], str) or not _TOKEN.fullmatch(raw["id"]):
+        raise ReadinessError("seat id")
+    tools = raw["tools"]
+    if not isinstance(tools, list) or not tools or len(set(tools)) != len(tools) or not set(tools) <= set(TOOLS):
+        raise ReadinessError(f"{raw['id']}: tools")
+    if not all(isinstance(raw[key], str) and raw[key] for key in required - {"tools"}):
+        raise ReadinessError(f"{raw['id']}: text fields")
+    if not measured and raw["reason"] not in DECLARED_REASONS:
+        raise ReadinessError(f"{raw['id']}: reason")
+    return Seat(**{**raw, "tools": tuple(tools)})
+
+
+def load_config(path: Path | None = None) -> Config:
+    raw = yaml.safe_load((path or machinery_path("config/tool_readiness.yaml")).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or raw.get("schema") != CONFIG_SCHEMA:
+        raise ReadinessError("schema")
+    seats = tuple(_seat(item, measured=True) for item in raw.get("seats") or ())
+    unmeasured = tuple(_seat(item, measured=False) for item in raw.get("unmeasured") or ())
+    ids = [seat.id for seat in (*seats, *unmeasured)]
+    if not seats or len(set(ids)) != len(ids):
+        raise ReadinessError("seat ids")
+    timeout = raw.get("hard_timeout_s")
+    if type(timeout) is not int or not 60 <= timeout <= 3600:
+        raise ReadinessError("hard_timeout_s")
+    if not all(isinstance(raw.get(key), str) and raw[key] for key in ("repo", "owner")):
+        raise ReadinessError("repo or owner")
+    return Config(raw["repo"], raw["owner"], timeout, seats, unmeasured)
+
+
+# --- the canary's brief and its evidence -----------------------------------------------------------------------------
+
+
+def brief(tools: Sequence[str], nonce: str, values: Mapping[str, str]) -> str:
+    """The canary's brief. A marker prints the exit status, so its digit appears only in real command output."""
+    steps = []
+    for tool in tools:
+        if tool == SOURCES:
+            steps.append(f'Call the Sources MCP tool {SOURCES_TOOL} with the word "{SOURCES_WORD}".')
+        else:
+            steps.append(f'Run: {CHECKS[tool].command.format(**values)}; echo "TR:{nonce}:{tool}:$?"')
+    numbered = "\n".join(f"{number}. {step}" for number, step in enumerate(steps, 1))
+    return ("Tool readiness canary. Change nothing. Do each step once, exactly as written, as its own separate tool "
+            "call. If a step fails, do not repair or retry it: go to the next one. Do not explain.\n\n"
+            f"{numbered}\n\nThen reply with the single word DONE.\n")
+
+
+def _text(value: object) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "\n".join(_text(item) for item in value)
+    if isinstance(value, Mapping):
+        return "\n".join(_text(value[key]) for key in ("text", "content", "output", "stdout", "aggregated_output")
+                         if key in value)
+    return ""
+
+
+@dataclass(frozen=True)
+class Call:
+    name: str
+    command: str
+    output: str
+    error: bool
+
+
+def _command(arguments: object) -> str:
+    if not isinstance(arguments, Mapping):
+        return ""
+    value = next((arguments[key] for key in ("command", "cmd", "CommandLine") if key in arguments), "")
+    return " ".join(value) if isinstance(value, list) and all(isinstance(item, str) for item in value) else _text(value)
+
+
+def tool_calls(lines: Iterable[str]) -> Iterator[Call]:
+    """Each finished tool call in a Claude, Codex or AGY log, with the output the harness recorded for it."""
+    pending: dict[str, tuple[str, str]] = {}
+    for line in lines:
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            event = json_depth.loads(line, max_depth=_JSON_MAX_DEPTH)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        message, item, step = event.get("message"), event.get("item"), event.get("step_update")
+        if isinstance(message, dict) and isinstance(message.get("content"), list):
+            for part in message["content"]:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "tool_use":
+                    pending[str(part.get("id"))] = (str(part.get("name")), _command(part.get("input")))
+                elif part.get("type") == "tool_result" and str(part.get("tool_use_id")) in pending:
+                    name, command = pending.pop(str(part["tool_use_id"]))
+                    yield Call(name, command, _text(part.get("content")), part.get("is_error") is True)
+        elif event.get("type") == "item.completed" and isinstance(item, dict):
+            if item.get("type") == "command_execution":
+                yield Call("shell", _text(item.get("command")), _text(item.get("aggregated_output")), False)
+            elif item.get("type") == "mcp_tool_call":
+                yield Call(f"mcp__{item.get('server')}__{item.get('tool')}", "",
+                           _text(item.get("result")) or _text(item.get("error")), bool(item.get("error")))
+        elif isinstance(step, dict) and step.get("step_type") == "tool" and step.get("state") in {"DONE", "ERROR"}:
+            raw_info = step.get("tool_info")
+            info: Mapping[str, Any] = raw_info if isinstance(raw_info, dict) else {}
+            raw_parameters = info.get("parameters")
+            parameters: Mapping[str, Any] = raw_parameters if isinstance(raw_parameters, dict) else {}
+            name = str(step.get("tool_name"))
+            if name == "call_mcp_tool":
+                name = f"mcp__{parameters.get('ServerName')}__{parameters.get('ToolName')}"
+            yield Call(name, _command(parameters), _text(info.get("output")), step["state"] == "ERROR")
+
+
+def public_error(text: str) -> str:
+    """The last lines of a tool's error, short and fit for the public panel: no secret, host path or OPSEC finding."""
+    lines = [line.strip() for line in text.splitlines() if line.strip() and not line.startswith("TR:")]
+    cleaned = _HOST_PATH.sub("<path>", redact_text(" | ".join(lines[-3:])) or "")[-MAX_ERROR_CHARS:]
+    return "[withheld: the error text did not pass the privacy scan]" if scan_text(cleaned) else cleaned
+
+
+def _cell(status: str, reason: str | None = None, error: str = "") -> dict[str, Any]:
+    return {"status": status, "reason": reason, "error": public_error(error) or None}
+
+
+def judge(tools: Sequence[str], calls: Sequence[Call], nonce: str, task_status: str) -> dict[str, dict[str, Any]]:
+    """Each needed tool's result from the recorded calls. A finished task that never called a tool fails it."""
+    results = {}
+    for tool in tools:
+        if tool == SOURCES:
+            found = [call for call in calls if call.name == f"mcp__sources__{SOURCES_TOOL}"]
+            good = any(not call.error and SOURCES_WORD in call.output for call in found)
+        else:
+            check, marker = CHECKS[tool], re.compile(rf"^TR:{re.escape(nonce)}:{tool}:(\d+)\s*$", re.M)
+            found = [call for call in calls if check.command_has in call.command and marker.search(call.output)]
+            good = any(marker.findall(call.output)[-1] == "0" and check.expect.search(call.output) for call in found)
+            # A call the harness itself refused prints no marker. It is still the tool's own answer.
+            found = found or [call for call in calls if check.command_has in call.command]
+        if good:
+            results[tool] = _cell(PASS)
+        elif found:
+            results[tool] = _cell(FAIL, "tool_failed", found[-1].output)
+        elif task_status in _FINISHED:
+            results[tool] = _cell(FAIL, "tool_never_called")
+        else:
+            results[tool] = _cell(NOT_RUN, f"task_{task_status}" if _TOKEN.fullmatch(task_status) else "task_ended_early")
+    return results
+
+
+# --- stored history --------------------------------------------------------------------------------------------------
+
+
+def _utc(moment: datetime) -> str:
+    return moment.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def parse_time(value: object) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+    return parsed if parsed is not None and parsed.tzinfo is not None else None
+
+
+@contextmanager
+def _locked(batch_state: Path) -> Iterator[int]:
+    """The store directory's descriptor, held under its one writer lock."""
+    directory = batch_state / STATE_DIR
+    directory.mkdir(mode=0o700, exist_ok=True)
+    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        with os.fdopen(safe_open_below(dir_fd, "store.lock", os.O_RDWR | os.O_CREAT), "r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield dir_fd
+    finally:
+        os.close(dir_fd)
+
+
+def _append(dir_fd: int, name: str, rows: Sequence[Mapping[str, Any]]) -> None:
+    if not rows:
+        return
+    data = "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows).encode()
+    with os.fdopen(safe_open_below(dir_fd, name, os.O_RDWR | os.O_CREAT | os.O_APPEND), "r+b") as handle:
+        size = os.fstat(handle.fileno()).st_size
+        if size:
+            handle.seek(size - 1)
+            if handle.read(1) != b"\n":
+                data = b"\n" + data  # end a line a crash cut short, so it cannot swallow this one
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _rows(batch_state: Path, name: str, schema: str) -> tuple[list[dict[str, Any]], int]:
+    """The stored rows and how many lines could not be read. A missing file is an empty history."""
+    try:
+        with (batch_state / STATE_DIR / name).open("rb") as handle:
+            raw = handle.read(_MAX_STORE_BYTES + 1)
+    except FileNotFoundError:
+        return [], 0
+    if len(raw) > _MAX_STORE_BYTES:
+        raise ReadinessError("store too large")
+    rows, bad = [], 0
+    for line in jsonl_lines(raw.decode("utf-8", errors="replace")):
+        if not line.strip():
+            continue
+        try:
+            row = json_depth.loads(line, max_depth=16)
+        except (ValueError, RecursionError):
+            row = None
+        if isinstance(row, dict) and row.get("schema") == schema:
+            rows.append(row)
+        else:
+            bad += 1
+    return rows, bad
+
+
+def read_runs(batch_state: Path) -> tuple[list[dict[str, Any]], int]:
+    """Finished runs, oldest first, and the number of unreadable lines."""
+    rows, bad = _rows(batch_state, RUNS_FILE, RUN_SCHEMA)
+    good = [row for row in rows if parse_time(row.get("finished_at")) and isinstance(row.get("cells"), list)]
+    return sorted(good, key=lambda row: parse_time(row["finished_at"]) or datetime.min), bad + len(rows) - len(good)
+
+
+def results(run: Mapping[str, Any]) -> dict[tuple[str, str, str], dict[str, Any]]:
+    """``(server, seat, tool)`` to that tool's result in one run."""
+    return {(cell["server"], cell["seat"], tool): result
+            for cell in run["cells"] for tool, result in cell["tools"].items()}
+
+
+def changes(runs: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str, str], str]:
+    """How each cell of the newest run compares with the last run that measured it.
+
+    ``not_run`` measured nothing, so it is skipped when looking back and never reads as a recovery or a new failure.
+    """
+    if not runs:
+        return {}
+    earlier = [results(run) for run in reversed(runs[:-1])]
+    labels = {(FAIL, PASS): "broke", (PASS, FAIL): "recovered"}
+    found = {}
+    for key, result in results(runs[-1]).items():
+        before = next((old[key]["status"] for old in earlier if key in old and old[key]["status"] != NOT_RUN), None)
+        now = result["status"]
+        found[key] = ("not_measured" if now == NOT_RUN else "first_result" if before is None
+                      else labels.get((now, before), "unchanged"))
+    return found
+
+
+# --- cases -----------------------------------------------------------------------------------------------------------
+
+
+def case_id(key: tuple[str, str, str]) -> str:
+    return ":".join((SIGNAL_ID, *key))
+
+
+def open_cases(batch_state: Path) -> dict[str, dict[str, Any]]:
+    """Open cases by ID, folded from the append-only events."""
+    events, bad = _rows(batch_state, CASES_FILE, CASE_SCHEMA)
+    if bad:
+        raise ReadinessError("unreadable case event")  # a lost event could hide an open case
+    cases: dict[str, dict[str, Any]] = {}
+    for event in events:
+        if event["event"] == "resolved":
+            cases.pop(event["case_id"], None)
+        elif event["event"] in {"observed", "reopened"}:
+            cases[event["case_id"]] = {**event, "opened_at": event["occurred_at"], "notified": False}
+        elif event["event"] == "notified" and event["case_id"] in cases:
+            cases[event["case_id"]]["notified"] = True
+    return cases
+
+
+Notify = Callable[[str, str, str], bool]
+
+
+def record_run(batch_state: Path, run: Mapping[str, Any], *, owner: str, notify: Notify) -> dict[str, list[str]]:
+    """Append one run, open and resolve its cases, and tell the owner once for each change.
+
+    A message the owner did not get leaves its case unnotified, so the next run sends it again.
+    """
+    now, run_results = run["finished_at"], results(run)
+
+    def event(name: str, case: str, key: Sequence[str], result: Mapping[str, Any]) -> dict[str, Any]:
+        return {"schema": CASE_SCHEMA, "event": name, "case_id": case, "signal_id": SIGNAL_ID, "owner": owner,
+                "server": key[0], "seat": key[1], "tool": key[2], "reason": result.get("reason"),
+                "error": result.get("error"), "run_id": run["run_id"], "occurred_at": now}
+
+    with _locked(batch_state) as dir_fd:
+        before = open_cases(batch_state)
+        stored, _unreadable = read_runs(batch_state)
+        last = results(stored[-1]) if stored else {}
+        _append(dir_fd, RUNS_FILE, [run])
+        opened, resolved = [], []
+        for key, result in run_results.items():
+            case = case_id(key)
+            unseen = (result["status"] == NOT_RUN and result["reason"] not in DECLARED_REASONS
+                      and last.get(key, {}).get("status") == NOT_RUN)
+            if (result["status"] == FAIL or unseen) and case not in before:
+                opened.append(event("observed", case, key, result))
+            elif result["status"] == PASS and case in before:
+                resolved.append(event("resolved", case, key, result))
+        _append(dir_fd, CASES_FILE, [*opened, *resolved])
+        gone = {row["case_id"] for row in resolved}
+        waiting = [*opened, *(row for case, row in before.items() if case not in gone and not row["notified"])]
+        if waiting or resolved:
+            lines = [f"OPEN {row['seat']} on {row['server']}: {row['tool']} ({row['reason']})" for row in waiting]
+            lines += [f"CLEARED {row['seat']} on {row['server']}: {row['tool']}" for row in resolved]
+            body = ("Tool readiness: a role's tool changed state in the daily check.\n" + "\n".join(lines)
+                    + "\nDetails: GET /api/ops/v1/tool-readiness. A case closes when its tool passes again.")
+            if notify(owner, body, f"tool-readiness-{run['run_id']}"):
+                _append(dir_fd, CASES_FILE, [{**row, "event": "notified", "occurred_at": now} for row in waiting])
+    return {"opened": [row["case_id"] for row in opened], "resolved": [row["case_id"] for row in resolved]}
+
+
+# --- readers ---------------------------------------------------------------------------------------------------------
+
+
+def panel_rows(runs: Sequence[Mapping[str, Any]], cases: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The newest run as role by server by tool, with each cell's change and since when its case is open."""
+    if not runs:
+        return []
+    change, rows = changes(runs), []
+    for cell in runs[-1]["cells"]:
+        for tool, result in cell["tools"].items():
+            key = (cell["server"], cell["seat"], tool)
+            rows.append({**{name: cell[name] for name in ("server", "seat", "role", "family", "mode")}, "tool": tool,
+                         "status": result["status"], "reason": result["reason"], "error": result["error"],
+                         "change": change[key], "case_open_since": cases.get(case_id(key), {}).get("opened_at")})
+    return rows
+
+
+def weekly(runs: Sequence[Mapping[str, Any]], cases: Mapping[str, Mapping[str, Any]], *, until: datetime) -> list[dict[str, Any]]:
+    """The last seven days per server, role and tool: results counted over every run, and the newest one."""
+    window = [run for run in runs if until - timedelta(days=7) < (parse_time(run["finished_at"]) or until) <= until]
+    counts: dict[tuple[str, str, str], Counter[str]] = {}
+    newest: dict[tuple[str, str, str], Counter[str]] = {}
+    opened: Counter[tuple[str, str, str]] = Counter()
+    for run in window:
+        latest: dict[tuple[str, str, str], Counter[str]] = {}
+        for cell in run["cells"]:
+            for tool, result in cell["tools"].items():
+                key = (cell["server"], cell["role"], tool)
+                counts.setdefault(key, Counter())[result["status"]] += 1
+                latest.setdefault(key, Counter())[result["status"]] += 1
+                if run is window[-1] and case_id((cell["server"], cell["seat"], tool)) in cases:
+                    opened[key] += 1
+        newest = latest
+    return [{"server": key[0], "role": key[1], "tool": key[2], **{name: count[name] for name in (PASS, FAIL, NOT_RUN)},
+             "last": next((name for name in (FAIL, NOT_RUN, PASS) if newest.get(key, Counter())[name]), None),
+             "open_cases": opened[key]} for key, count in sorted(counts.items())]
+
+
+def weekly_markdown(rows: Sequence[Mapping[str, Any]], runs: int, until: datetime) -> str:
+    """The retro's table. An empty week says so instead of showing an empty table."""
+    title = f"## Tool readiness, 7 days to {_utc(until)}\n\n"
+    if not rows:
+        return title + "No run is stored for this week, so nothing is known.\n"
+    lines = ["| Server | Role | Tool | Pass | Fail | Not run | Last | Open cases |",
+             "| --- | --- | --- | ---: | ---: | ---: | --- | ---: |"]
+    for row in rows:
+        values = (row["server"], row["role"], row["tool"], row[PASS], row[FAIL], row[NOT_RUN],
+                  str(row["last"] or "-").replace("_", " "), row["open_cases"])
+        lines.append(f"| {' | '.join(map(str, values))} |")
+    table = "\n".join(lines)
+    return f"{title}{runs} run(s). \"Not run\" measured nothing and is not a pass.\n\n{table}\n"
+
+
+# --- the runner ------------------------------------------------------------------------------------------------------
+
+# The dispatcher's exit status for an admission refusal that a later try may pass.
+_DEFERRED = 3
+Command = Callable[[Sequence[str], float], "subprocess.CompletedProcess[str]"]
+
+
+@dataclass(frozen=True)
+class RunSettings:
+    """Bounds of one daily run. Production uses the defaults; tests pass their own."""
+
+    launch_window_s: float = 2 * 3600.0  # how long a deferred launch is retried before its cell is ``not_run``
+    retry_s: float = 120.0
+    settle_margin_s: float = 600.0
+    sleep: Callable[[float], None] = time.sleep
+    clock: Callable[[], float] = time.monotonic
+
+
+def _command_run(argv: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            list(argv), capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(list(argv), 124, "", "timed out")
+
+
+def servers() -> dict[str, str]:
+    """Public label to dispatcher server name: this server first, then every configured peer."""
+    from lu_machinery.dispatcher import placement
+
+    names = [placement.MAIN, *sorted(placement.PlacementConfiguration.load().servers)]
+    return {f"server-{number}": name for number, name in enumerate(names, 1)}
+
+
+def _launch_args(config: Config, seat: Seat, server: str, task_id: str, prompt: Path, pr: int) -> list[str]:
+    argv = [sys.executable, "-I", "-m", "lu_machinery.dispatch", "dispatch", "--agent", seat.agent, "--model", seat.model,
+            "--mode", seat.mode, "--repo", config.repo, "--server", server, "--worktree", "--task-id", task_id,
+            "--prompt-file", str(prompt), "--initiator", config.owner, "--hard-timeout", str(config.hard_timeout_s)]
+    if seat.effort:
+        argv += ["--effort", seat.effort]
+    if seat.pr:
+        argv += ["--pr", str(pr)]
+    if seat.mode == "workspace-write":
+        argv += ["--owned-path", "LICENSE"]  # the canary changes nothing; a write task must name some path
+    return argv
+
+
+def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *, slug: str, pr: int | None,
+             command: Command, read_record: Callable[[str], Mapping[str, Any]], settings: RunSettings) -> dict[str, Any]:
+    """Dispatch one canary, wait for it and judge every tool its role needs."""
+    task_id, nonce = f"{run_id}-{label}-{seat.id}", secrets.token_hex(4)
+    cell = {"server": label, "seat": seat.id, "role": seat.role, "family": seat.family, "mode": seat.mode,
+            "model": seat.model, "task_id": task_id}
+
+    def unmeasured(reason: str, error: str = "") -> dict[str, Any]:
+        return {**cell, "tools": {tool: _cell(NOT_RUN, reason, error) for tool in seat.tools}}
+
+    if pr is None:
+        return unmeasured("no_pull_request")
+    values = {"pr": str(pr), "slug": slug, "branch": task_id, "task_id": task_id}
+    with tempfile.TemporaryDirectory(prefix="tool-readiness-") as folder:
+        prompt = Path(folder) / "canary.md"
+        prompt.write_text(brief(seat.tools, nonce, values), encoding="utf-8")
+        argv, deadline = _launch_args(config, seat, server, task_id, prompt, pr), settings.clock() + settings.launch_window_s
+        while (launched := command(argv, 300.0)).returncode == _DEFERRED and settings.clock() < deadline:
+            settings.sleep(settings.retry_s)
+    if launched.returncode:
+        return unmeasured("launch_deferred" if launched.returncode == _DEFERRED else "launch_refused", launched.stderr)
+    limit = config.hard_timeout_s + settings.settle_margin_s
+    command([sys.executable, "-I", "-m", "lu_machinery.dispatch", "wait", task_id, "--timeout", str(int(limit))], limit + 60)
+    try:
+        record = read_record(task_id)
+        with Path(str(record["log_paths"]["stdout"])).open(encoding="utf-8", errors="replace") as lines:
+            calls = list(tool_calls(lines))
+    except (OSError, ValueError, KeyError, TypeError):
+        return unmeasured("task_log_unreadable")
+    return {**cell, "tools": judge(seat.tools, calls, nonce, str(record.get("status")))}
+
+
+def run_check(config: Config, places: Mapping[str, str], *, slug: str, pr: int | None, command: Command = _command_run,
+              read_record: Callable[[str], Mapping[str, Any]], settings: RunSettings | None = None) -> dict[str, Any]:
+    """Every seat on every server: the servers side by side, and one canary at a time on each."""
+    run_id = f"toolcheck-{datetime.now(UTC):%Y%m%d}-{secrets.token_hex(3)}"
+
+    def on_server(place: tuple[str, str]) -> list[dict[str, Any]]:
+        label, server = place
+        cells = [run_seat(config, seat, label, server, run_id, slug=slug, pr=pr, command=command,
+                          read_record=read_record, settings=settings or RunSettings()) for seat in config.seats]
+        return cells + [{"server": label, "seat": seat.id, "role": seat.role, "family": seat.family, "mode": seat.mode,
+                         "model": None, "task_id": None,
+                         "tools": {tool: _cell(NOT_RUN, seat.reason) for tool in seat.tools}} for seat in config.unmeasured]
+
+    started = datetime.now(UTC)
+    with ThreadPoolExecutor(max_workers=max(1, len(places))) as pool:
+        cells = [cell for group in pool.map(on_server, places.items()) for cell in group]
+    return {"schema": RUN_SCHEMA, "run_id": run_id, "started_at": _utc(started), "finished_at": _utc(datetime.now(UTC)),
+            "cells": cells}
+
+
+def _publish(recipient: str, body: str, key: str) -> bool:
+    from lu_machinery.fleet_comms.authority import open_authority_service
+
+    try:
+        with open_authority_service() as service:
+            service.publish_message(sender="dispatcher", body=body, recipients=[recipient], idempotency_key=key,
+                                    provenance={"Source": "tool-readiness", "Agent": "dispatcher", "Via": "fleet-comms"})
+    except Exception as exc:  # whatever stopped the message, its case stays unnotified and is sent again
+        print(f"tool readiness: the owner was not told ({type(exc).__name__}); the next run tries again", file=sys.stderr)
+        return False
+    return True
+
+
+def _newest_pull_request(slug: str) -> int | None:
+    """The newest open, same-repository PR that is ready for review, or None."""
+    found = _command_run(["gh", "pr", "list", "--repo", slug, "--state", "open", "--limit", "30", "--json",
+                          "number,isDraft,isCrossRepository"], 60.0)
+    try:
+        rows = json_depth.loads(found.stdout, max_depth=8) if found.returncode == 0 else []
+        return max((row["number"] for row in rows if not row["isDraft"] and not row["isCrossRepository"]), default=None)
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    from lu_machinery.state_paths import batch_state_dir
+
+    parser = argparse.ArgumentParser(
+        prog="python -m lu_machinery.ops.tool_readiness", description=(__doc__ or "").split("\n\n")[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Examples:\n  python -I -m lu_machinery.ops.tool_readiness run\n"
+        "  python -I -m lu_machinery.ops.tool_readiness run --seat recon-claude --server server-2 --no-store\n"
+        "  python -I -m lu_machinery.ops.tool_readiness weekly\n"
+        "Outputs: run dispatches one short task per seat and server, stores the results and tells the owner about "
+        "changed cases; weekly prints a Markdown table.\n"
+        "Exit codes: 0 = done, whatever the tools' results; 2 = invalid usage or configuration; 4 = store unreadable.\n"
+        "Related: GET /api/ops/v1/tool-readiness, docs/runbooks/tool-readiness.md, issue #3073.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run", help="Run the check on every server and store it")
+    run.add_argument("--seat", action="append", default=[], help="Only this seat id (repeatable; default: all)")
+    run.add_argument("--server", action="append", default=[], help="Only this server label, e.g. server-2 (repeatable; default: all)")
+    run.add_argument("--no-store", action="store_true", help="Print the run as JSON; store nothing and tell nobody (default: off)")
+    commands.add_parser("weekly", help="Print the last seven days as a table for the retro")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "weekly":
+            runs, _unreadable = read_runs(batch_state_dir())
+            now = datetime.now(UTC)
+            count = sum(now - timedelta(days=7) < (parse_time(item["finished_at"]) or now) <= now for item in runs)
+            print(weekly_markdown(weekly(runs, open_cases(batch_state_dir()), until=now), count, now), end="")
+            return 0
+    except (OSError, ReadinessError) as exc:
+        print(f"tool readiness: {exc if isinstance(exc, ReadinessError) else type(exc).__name__}", file=sys.stderr)
+        return 4
+    from lu_machinery.dispatcher import store
+    from lu_machinery.orchestration.fleet_repos import resolve_active_fleet_repo
+
+    config, places = load_config(), servers()
+    if not set(args.seat) <= {seat.id for seat in config.seats} or not set(args.server) <= set(places):
+        parser.error("unknown --seat or --server")
+    if (args.seat or args.server) and not args.no_store:
+        parser.error("a partial run needs --no-store: stored runs always cover every seat and server")
+    if args.seat:
+        config = Config(config.repo, config.owner, config.hard_timeout_s,
+                        tuple(seat for seat in config.seats if seat.id in args.seat), ())
+    places = {label: name for label, name in places.items() if not args.server or label in args.server}
+    slug = resolve_active_fleet_repo(config.repo).active_github
+    finished = run_check(config, places, slug=slug, pr=_newest_pull_request(slug),
+                         read_record=lambda task_id: store.read(task_id) or {})
+    if args.no_store:
+        print(json.dumps(finished, ensure_ascii=False, indent=2))
+        return 0
+    print(json.dumps(record_run(batch_state_dir(), finished, owner=config.owner, notify=_publish)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
