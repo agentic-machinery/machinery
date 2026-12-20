@@ -129,6 +129,31 @@ Each `release_cut advance` invocation acquires a non-blocking exclusive lock, sk
      after canary + main rollout verification succeeds, or `ready to install` when rollout is
      unconfigured). No intermediate chatter is sent for PR merges, canary pass, or doc-only skips.
 
+## When a whole-wheel guard stops the cut
+
+The "Whole-wheel consumer invariants" in `.github/workflows/product-consumer.pin` are product guards
+that walk the installed `lu_machinery` package. A new or changed module can fail one without any
+product test importing it. The cut runs them as product key tests before the tag. A failing node
+stops the cut by node ID. Nothing is published and no version is consumed. The next window retries.
+
+If the candidate is right and the guard needs to learn the change (for example, a handling row for a
+new module), clear it in this order:
+
+1. **Land a product change that accepts both wheels.** Product `main` still installs the previous
+   release, so the guard must hold with that installed wheel and with the candidate. Run the guard
+   files with the candidate wheel from the failing cut's `dist/` as well, and record both runs in the
+   product PR (learn-ukrainian #13695 shows the pattern).
+2. **Then advance the pin.** Open a machinery PR that moves `commit` in
+   `.github/workflows/product-consumer.pin` to the green product `main` commit holding that change.
+   Its `Installed wheel` CI job runs the pinned files with the wheel built from the PR head. That
+   proves the guard passes with the candidate.
+
+Do not advance the pin first. Until the product change lands, the pinned guard fails every machinery
+wheel that carries the change, and machinery CI turns red. Do not remove the guard from the pin or
+skip it to let a cut through. A pinned node that skips is not proven. The cut names every skipped
+key-test node in `cut.log` and in the release's Acceptance notes ("Product key tests (… skipped: …)"),
+so a both-wheel guard that skips on one wheel stays visible.
+
 ## Configuration and kill switch
 
 Configure `release_advance` in `~/.config/machinery/release_advance.json` (or the file named by
