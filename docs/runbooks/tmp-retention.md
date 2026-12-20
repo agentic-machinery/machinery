@@ -38,7 +38,13 @@ with up to 10 minutes of random delay. Missed runs catch up. It starts
 5. `lu_machinery.maintenance.task_log_retention --apply --summary`: expires
    settled task families (records, sidecars and their stdout and stderr logs)
    past their age floors, unless something still needs them (see Dispatch
-   stdout and stderr log expiry below).
+   stdout and stderr log expiry below). It never removes a task's
+   `<task-id>.artifacts/` folder, with or without its record: that folder
+   holds the task's deliverables (a design, a report, a mockup), and nothing
+   in the job proves a copy exists in a repository or on an issue. The
+   summary counts those folders under `held_by_reason` as `task_deliverable`
+   (#3080). Removing one is a decision for whoever owns the task, after its
+   content is published.
 6. `lu_machinery.hygiene.tmp_sweep --batch-state --apply --summary`: explicit
    batch_state scratch expiry (see below).
 

@@ -50,6 +50,11 @@ DEFAULT_INPUTS_AGE_DAYS = 1
 DEFAULT_NIGHTLY_HOUR_UTC = 3
 _POLICY = "1"
 _SIDE_DIRS = frozenset({".inputs", ".artifacts", ".evidence", ".snapshots"})
+# The one folder a task writes what someone reads after it settles: a design, a report, a mockup.
+# Nothing here proves a copy exists in a repository or on an issue, so this job counts the folder
+# and never removes it, with or without its record (#3080).
+_DELIVERABLES = ".artifacts"
+_DELIVERABLE_HOLD = "task_deliverable"
 _RECORD = "record"
 _RESULT = ".result"
 _LOCK = ".json.lock"
@@ -861,6 +866,8 @@ def sweep(
                                     hold = "unsafe_family_entry" if unsafe else (None if old_anchors else "anchor_too_recent")
                             elif hold is None:
                                 hold = check_orphan(entry)
+                            if hold is None and entry.kind == _DELIVERABLES:
+                                hold = _DELIVERABLE_HOLD
                             entry.state, entry.reason = ("held", hold) if hold else ("eligible", "past_floor")
                     if apply and any(entry.state == "eligible" for entry in family):
                         # Keep the hot record last so interruption leaves the normal by-ID anchor.
@@ -960,7 +967,10 @@ def _journal(result: SweepResult, *, apply: bool, started: float) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Preview expiry of settled task state and old orphan sidecars. Use --apply to unlink eligible entries.",
+        description=(
+            "Preview expiry of settled task state and old orphan sidecars. Use --apply to unlink eligible entries. "
+            "A task's .artifacts folder holds its deliverables and is never removed: it is counted as held:task_deliverable."
+        ),
         epilog=(
             "Examples:\n"
             "  .venv/bin/python -m lu_machinery.maintenance.task_log_retention\n"

@@ -534,7 +534,6 @@ def test_orphan_expiry_uses_tree_age_and_keeps_stable_lock(
     old_artifacts = archive / "orphan.artifacts"
     old_artifacts.mkdir()
     os.utime(old_artifacts, (old.timestamp(), old.timestamp()))
-    expired.append(old_artifacts)
     recent_inputs = tasks / "recent.inputs"
     recent_inputs.mkdir()
     nested = recent_inputs / "nested"
@@ -555,8 +554,9 @@ def test_orphan_expiry_uses_tree_age_and_keeps_stable_lock(
     applied = _summary(capsys)
     assert applied["deleted_entries"] == preview["eligible_entries"]
     assert _held(applied)["stable_lock"] == 1
+    assert _held(applied)["task_deliverable"] == 1
     assert not any(path.exists() for path in expired)
-    assert all(path.exists() for path in (artifacts, recent_inputs, result, recent_log))
+    assert all(path.exists() for path in (artifacts, old_artifacts, recent_inputs, result, recent_log))
     assert lock.stat() == lock_before
 
 
@@ -783,8 +783,8 @@ def test_family_pass_keeps_held_out_cases(
             with monkeypatch.context() as interrupted:
                 interrupted.setattr(os, "unlink", interrupt_at_record)
                 first = task_log_retention.main(["--apply"])
-            assert paths[0].exists()
-            assert all(not path.exists() for path in paths[1:])
+            assert paths[0].exists() and paths[-1].exists()
+            assert all(not path.exists() for path in paths[1:-1])
             assert first == 1
             assert _held(_summary(capsys))["unlink_refused"] == 1
             assert task_log_retention.main(["--apply"]) == 0
@@ -836,7 +836,7 @@ def test_family_pass_deletes_eligible_bulk_after_floor(
     tasks, archive, logs, _, now, _ = _setup_store(tmp_path, monkeypatch)
     old = now - timedelta(days=40)
     kept_record, kept_result, mid_prompt, mid_artifact = _family(tasks, "midway", now - timedelta(days=12))
-    expired = list(_family(tasks, "expired", old))
+    *expired, expired_artifact = _family(tasks, "expired", old)
     for suffix in (".launch-prompt", ".rules-core", ".log", ".diag", ".diag.prev",
                    ".sandbox.json", ".write-boundary.json", ".tool-results.json"):
         sidecar = tasks / f"expired{suffix}"
@@ -870,24 +870,27 @@ def test_family_pass_deletes_eligible_bulk_after_floor(
     unmatched_snapshot = archive / f"another.snapshots.{stamp}.archived"
     unmatched_snapshot.mkdir()
     _seed_stats(tasks)
-    missing_stats = _family(tasks, "missing-stats", old)
+    *missing_stats, missing_stats_artifact = _family(tasks, "missing-stats", old)
     assert task_log_retention.main([]) == 0
     preview = _summary(capsys)
-    assert _held(preview)["model_stats_missing"] == len(missing_stats)
+    assert _held(preview)["model_stats_missing"] == len(missing_stats) + 1
     assert task_log_retention.main(["--apply"]) == 0
-    assert all(not path.exists() for path in (*expired, mid_prompt, mid_artifact))
+    assert all(not path.exists() for path in (*expired, mid_prompt))
     assert all(path.exists() for path in (
         kept_record, kept_result, lock, foreign, damaged_record, unmatched_snapshot, *missing_stats,
+        expired_artifact, mid_artifact, missing_stats_artifact,
     ))
     summary = _summary(capsys)
-    assert int(summary["deleted_entries"]) == len(expired) + 3
+    assert int(summary["deleted_entries"]) == len(expired) + 2
     assert summary["deleted_entries"] == preview["eligible_entries"]
-    assert _held(summary)["model_stats_missing"] == len(missing_stats)
+    assert _held(summary)["model_stats_missing"] == len(missing_stats) + 1
+    assert _held(summary)["task_deliverable"] == 2
     assert task_log_retention.main([]) == 0
     assert int(_summary(capsys)["eligible_entries"]) == len(missing_stats)
     assert task_log_retention.main(["--apply"]) == 0
     assert int(_summary(capsys)["deleted_entries"]) == len(missing_stats)
     assert all(not path.exists() for path in missing_stats)
+    assert all(path.exists() for path in (expired_artifact, mid_artifact, missing_stats_artifact))
     assert store.read("expired", missing_ok=True) is None
     assert cli.main(["status", "expired"]) != 0
     capsys.readouterr()
@@ -901,6 +904,51 @@ def test_family_pass_deletes_eligible_bulk_after_floor(
     assert {row["task_id"] for row in process_report.read_model_stats(tasks.parent).rows[0]} == {
         "expired", "midway", f"another.{stamp}.archived", "missing-stats",
     }
+
+
+def test_a_tasks_artifacts_folder_is_never_removed_with_or_without_its_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: retention deletes a task's deliverables because the task settled long enough ago.
+
+    A read-only task can write only into its ``.artifacts`` folder, so its design, issue list or
+    report exists nowhere else unless someone published it. The job removed the whole folder at
+    the payload floor (#3080). It must keep it at every age: beside a live record, after the
+    record itself expired, and in the archive.
+    """
+    tasks, archive, _, _, now, _ = _setup_store(tmp_path, monkeypatch)
+    old = now - timedelta(days=40)
+    record, reply, prompt, artifacts = _family(tasks, "designer", old)
+    (artifacts / "design.md").write_text("# Design\n")
+    mockups = artifacts / "mockups"
+    mockups.mkdir()
+    (mockups / "issues.md").write_text("- first\n")
+    archived = archive / "earlier.artifacts"
+    archived.mkdir()
+    (archived / "report.md").write_text("report\n")
+    for path in (mockups / "issues.md", mockups, artifacts / "design.md", artifacts / "data.bin", artifacts,
+                 archived / "report.md", archived):
+        os.utime(path, (old.timestamp(), old.timestamp()))
+    _seed_stats(tasks)
+
+    assert task_log_retention.main([]) == 0
+    preview = _summary(capsys)
+    assert _held(preview)["task_deliverable"] == 2
+    assert task_log_retention.main(["--apply"]) == 0
+    applied = _summary(capsys)
+
+    # The record, result and prompt are past their floors and go; the folders stay, now without a record.
+    assert applied["deleted_entries"] == preview["eligible_entries"] == "3"
+    assert not any(path.exists() for path in (record, reply, prompt))
+    assert _held(applied)["task_deliverable"] == 2
+
+    assert task_log_retention.main(["--apply"]) == 0
+    again = _summary(capsys)
+    assert again["deleted_entries"] == "0" and _held(again)["task_deliverable"] == 2
+    assert (artifacts / "design.md").read_text() == "# Design\n"
+    assert (mockups / "issues.md").read_text() == "- first\n"
+    assert (artifacts / "data.bin").read_bytes() == b"fixture"
+    assert (archived / "report.md").read_text() == "report\n"
 
 
 def test_report_only_mode_deletes_nothing(
@@ -919,7 +967,7 @@ def test_report_only_mode_deletes_nothing(
     # eligible entries and reports that it deleted none.
     assert "preview" not in out or out.startswith("{")
     if out.startswith("task-retention "):
-        assert "eligible_entries=5 " in out
+        assert "eligible_entries=4 " in out
         assert "deleted_entries=0 " in out
 
 
@@ -1016,5 +1064,7 @@ def test_keep_source_foreign_entry_skipped(
     summary = _summary(capsys)
     assert (summary["status"], summary["withheld_source"], summary["withheld_error"]) == ("complete", "none", "none")
     assert all(path.exists() for path in kept)
-    assert not any(path.exists() for path in (*unrelated, *reviewed))
+    # The last path of a family is its artifacts folder, which this job never removes.
+    assert not any(path.exists() for path in (*unrelated[:-1], *reviewed[:-1]))
+    assert all(family[-1].exists() for family in (unrelated, reviewed) if family)
     assert _held(summary)[expected] == len(kept)
