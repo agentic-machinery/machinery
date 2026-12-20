@@ -3749,6 +3749,15 @@ def test_ci_receipt_recorded_under_either_baked_slug_proves_the_active_repositor
         assert validate() is None
 
 
+_GREEN_GATE = {"name": "CI Gate", "status": "COMPLETED", "conclusion": "SUCCESS"}
+
+
+def _wheel_release(version):
+    return {"tagName": f"v{version}", "isDraft": False, "isPrerelease": False, "assets": [{
+        "name": f"lu_machinery-{version}-py3-none-any.whl", "state": "uploaded", "digest": "sha256:" + "d" * 64,
+    }]}
+
+
 def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, monkeypatch, capsys):
     """Defect class: a release PR (adopt, post-release, or rehearsal-pin) is created or readied without an automatic
     resolver-picked review dispatch and owner custody, or duplicates/misses reviews across unchanged and moved heads."""
@@ -3878,7 +3887,7 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
                 "state": "OPEN",
                 "isDraft": "--draft" in args,
                 "headRefName": args[args.index("--head") + 1],
-                "headRefOid": head_sha,
+                "headRefOid": head_sha, "statusCheckRollup": [_GREEN_GATE],
                 "baseRefName": "main",
                 "baseRefOid": repo_base,
                 "title": args[args.index("--title") + 1],
@@ -3898,6 +3907,8 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
             return subprocess.CompletedProcess(cmd, 0, "", "")
         if cmd[:3] == ["gh", "api", f"repos/{machinery_repo}/releases/latest"]:
             return subprocess.CompletedProcess(cmd, 0, "v0.1.98\n", "")
+        if cmd[:3] == ["gh", "release", "view"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(_wheel_release(cut.version)), "")
         if cmd[:3] == ["gh", "pr", "view"]:
             number = int(cmd[3])
             repo = cmd[cmd.index("--repo") + 1]
@@ -3984,10 +3995,23 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     assert adopt_handoff["decision_owner"] == "claude-cto"
     assert adopt_handoff["head"] == cut.adopt_head
 
-    # 2. promote() marks adopt PR ready and dispatches the resolver's pick at once.
+    # 2. A pending gate must leave the ready PR in custody without spending a review.
+    adopt_pr = pr_table[(public_repo, 13702)]
+    adopt_pr["statusCheckRollup"] = [{"name": "CI Gate", "status": "IN_PROGRESS"}]
     cut.promote("release notes\n")
+    assert dispatched_commands == []
+    assert cut.review_outcomes["adopt"].review_status == "waiting_ci"
+    adopt_pr["statusCheckRollup"] = [
+        {**_GREEN_GATE, "detailsUrl": f"https://github.com/{public_repo}/actions/runs/1208/job/42"},
+        {"context": "fleet/cross-family-review", "state": "PENDING"},
+    ]
+    cut._dispatch_cut_pr_review(repo_spec=public_repo, pr_number=13702, kind="adopt")
     assert len(dispatched_commands) == 1
     adopt_cmd = dispatched_commands[0]
+    brief = Path(adopt_cmd[adopt_cmd.index("--prompt-file") + 1]).read_text()
+    assert f"CI Gate: SUCCESS at `{cut.adopt_head}`" in brief
+    assert "sha256:" + "d" * 64 in brief and "lu_machinery-0.1.98-py3-none-any.whl" in brief
+    assert "1208" in brief and "may still be running" not in brief
     assert "--agent" in adopt_cmd and adopt_cmd[adopt_cmd.index("--agent") + 1] == "codex"
     assert "--codex-account" in adopt_cmd and adopt_cmd[adopt_cmd.index("--codex-account") + 1] == "b-sub"
     assert "resolver" in adopt_cmd[adopt_cmd.index("--account-reason") + 1]
@@ -4003,11 +4027,13 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     assert adopt_outcome.custody_status == "already_recorded"
     assert adopt_outcome.reviewer_model == "gpt-6.2-sol"
 
-    # 3. post_release() opens the machinery PR, records owner custody, and dispatches review immediately.
+    # 3. A green post-release PR can dispatch with the gate result inline.
     post_num = cut.post_release("### Changed\n\n- Speed up releases\n")
     assert post_num == 2145
     assert len(dispatched_commands) == 2
     post_cmd = dispatched_commands[1]
+    post_brief = Path(post_cmd[post_cmd.index("--prompt-file") + 1]).read_text()
+    assert f"CI Gate: SUCCESS at `{pr_table[(machinery_repo, 2145)]['headRefOid']}`" in post_brief
     assert post_cmd[post_cmd.index("--repo") + 1] == "machinery"
     assert post_cmd[post_cmd.index("--pr") + 1] == "2145"
     assert post_cmd[post_cmd.index("--risk") + 1] == "critical"
@@ -4026,7 +4052,7 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     #    - dispatches a fresh review when head moves to H2 and updates custody head
     pr_table[(infra_repo, 42)] = {
         "number": 42, "state": "OPEN", "isDraft": True,
-        "headRefName": "release/rehearsal-pin-0.1.98", "headRefOid": infra_head_1,
+        "headRefName": "release/rehearsal-pin-0.1.98", "headRefOid": infra_head_1, "statusCheckRollup": [_GREEN_GATE],
         "baseRefName": "main", "baseRefOid": infra_base_sha,
         "title": "chore(rehearsal): pin lu-machinery 0.1.98",
         "url": f"https://github.com/{infra_repo}/pull/42", "isCrossRepository": False,
@@ -4168,7 +4194,7 @@ def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypat
 
     pr_payload: dict[str, object] = {
         "number": 99, "state": "CLOSED", "isDraft": False, "headRefName": "release/start-0.1.99",
-        "headRefOid": head_sha, "baseRefName": "main", "baseRefOid": base_sha,
+        "headRefOid": head_sha, "baseRefName": "main", "baseRefOid": base_sha, "statusCheckRollup": [_GREEN_GATE],
         "title": "chore(release): record 0.1.98 and start 0.1.99", "isCrossRepository": False,
     }
     tiers_payload: dict[str, object] = {"tier": "high", "risk": "high", "review": "cf"}
@@ -4223,8 +4249,16 @@ def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypat
     with pytest.raises(CutError, match="RELEASE_REVIEW_TIER_REFUSED"):
         cut.start_release_pr_review(repo_spec="machinery", pr_number=99, ownership_path=ownership_path, task_root=tasks)
 
-    # Budget refusal blocks dispatch.
+    # A moved head or unsuccessful required check cannot start a review.
     tiers_payload = {"tier": "high", "risk": "high", "review": "cf"}
+    with pytest.raises(CutError, match="RELEASE_REVIEW_HEAD_MOVED"):
+        cut.start_release_pr_review(repo_spec="machinery", pr_number=99, expected_head=base_sha)
+    pr_payload["statusCheckRollup"] = [{**_GREEN_GATE, "conclusion": "CANCELLED"}]
+    with pytest.raises(CutError, match="RELEASE_REVIEW_CI_REFUSED"):
+        cut.start_release_pr_review(repo_spec="machinery", pr_number=99, ownership_path=ownership_path, task_root=tasks)
+    pr_payload["statusCheckRollup"] = [_GREEN_GATE]
+
+    # Budget refusal blocks dispatch.
     with pytest.raises(CutError, match=r"RELEASE_REVIEW_BUDGET_REFUSED.*REVIEW_BUDGET_EXHAUSTED"):
         cut.start_release_pr_review(repo_spec="machinery", pr_number=99, ownership_path=ownership_path, task_root=tasks)
 
@@ -4368,7 +4402,7 @@ def test_cut_records_adoption_after_opening_post_and_recovers_without_reposting(
     cut.alert_cto = lambda message, _key: alerts.append(message)
     cut.post_release = lambda *_a, **_kw: events.append("post") or 702
     original_run = cut.run
-    pr = {"number": 42, "state": "OPEN", "headRefName": support.BRANCH, "headRefOid": HEAD,
+    pr = {"number": 42, "state": "OPEN", "headRefName": support.BRANCH, "headRefOid": HEAD, "statusCheckRollup": [_GREEN_GATE],
           "baseRefName": "main", "baseRefOid": TAG_COMMIT, "isCrossRepository": False, "isDraft": False}
     sealed = _approved_structured_reply() if verdict == "APPROVED" else reply
 
@@ -4378,6 +4412,8 @@ def test_cut_records_adoption_after_opening_post_and_recovers_without_reposting(
             return subprocess.CompletedProcess(cmd, 0, f"v{cut.version}", "")
         if cmd[:3] == ["gh", "pr", "view"]:
             data = pr
+        elif cmd[:3] == ["gh", "release", "view"]:
+            data = _wheel_release(cut.version)
         elif "lu_machinery.review.tiers" in cmd:
             data = {"tier": "high", "risk": "high"}
         elif "target" in cmd:
@@ -4611,7 +4647,7 @@ def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_s
 
     pr_payload = {
         "number": pr_num, "state": "OPEN", "isDraft": False,
-        "headRefName": branch, "headRefOid": head_sha,
+        "headRefName": branch, "headRefOid": head_sha, "statusCheckRollup": [_GREEN_GATE],
         "baseRefName": "main", "baseRefOid": base_sha,
         "title": f"chore(release): {kind} fixture",
         "url": f"https://github.com/{slug}/pull/{pr_num}",
@@ -4692,6 +4728,8 @@ def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_s
 
     def fake_run(argv, **kwargs):
         cmd = [str(part) for part in argv]
+        if cmd[:3] == ["gh", "release", "view"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(_wheel_release("0.1.100")), "")
         if cmd[:3] == ["gh", "pr", "view"]:
             return subprocess.CompletedProcess(cmd, 0, json.dumps(pr_payload), "")
         if cmd[:2] == ["git", "-C"] and "fetch" in cmd:
@@ -5094,7 +5132,7 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
 
     pr_payload = {
         "number": pr_num, "state": "OPEN", "isDraft": False,
-        "headRefName": branch, "headRefOid": head_sha,
+        "headRefName": branch, "headRefOid": head_sha, "statusCheckRollup": [_GREEN_GATE],
         "baseRefName": "main", "baseRefOid": base_sha,
         "title": f"chore(release): {kind}",
         "url": f"https://github.com/{slug}/pull/{pr_num}",
@@ -5129,6 +5167,8 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
 
         def fake_run(argv, *, _dispatches=dispatched, **kwargs):
             cmd = [str(part) for part in argv]
+            if cmd[:3] == ["gh", "release", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(_wheel_release("0.1.100")), "")
             if cmd[:3] == ["gh", "pr", "view"]:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(pr_payload), "")
             if cmd[:2] == ["git", "-C"] and "fetch" in cmd:
@@ -5204,6 +5244,8 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
 
     def good_run(argv, **kwargs):
         cmd = [str(part) for part in argv]
+        if cmd[:3] == ["gh", "release", "view"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(_wheel_release("0.1.100")), "")
         if cmd[:3] == ["gh", "pr", "view"]:
             return subprocess.CompletedProcess(cmd, 0, json.dumps(pr_payload), "")
         if "-m" in cmd and cmd[cmd.index("-m") + 1] == "lu_machinery.review.tiers":
@@ -5384,6 +5426,8 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
 
         def gh_run(argv, *, _dispatches=gh_dispatches, _resolver_risks=gh_resolver_risks, **kwargs):
             cmd = [str(part) for part in argv]
+            if cmd[:3] == ["gh", "release", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(_wheel_release("0.1.100")), "")
             if cmd[:3] == ["gh", "pr", "view"]:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(pr_payload), "")
             if cmd[:2] == ["git", "-C"] and "fetch" in cmd:
@@ -5516,7 +5560,7 @@ def test_adopt_review_binds_committed_author_provenance_and_refuses_conflicts(tm
                 pr_state.update({
                     "number": pr_num, "state": "OPEN", "isDraft": "--draft" in args,
                     "headRefName": args[args.index("--head") + 1],
-                    "headRefOid": _git(product, "rev-parse", "HEAD"),
+                    "headRefOid": _git(product, "rev-parse", "HEAD"), "statusCheckRollup": [_GREEN_GATE],
                     "baseRefName": "main", "baseRefOid": base_sha,
                     "title": args[args.index("--title") + 1],
                     "url": f"https://github.com/{public_repo}/pull/{pr_num}",
@@ -5536,6 +5580,8 @@ def test_adopt_review_binds_committed_author_provenance_and_refuses_conflicts(tm
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             if cmd[:3] == ["gh", "api", f"repos/{machinery_repo}/releases/latest"]:
                 return subprocess.CompletedProcess(cmd, 0, f"v{version}\n", "")
+            if cmd[:3] == ["gh", "release", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(_wheel_release(version)), "")
             if cmd[:3] == ["gh", "pr", "view"]:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(pr_state), "")
             if "-m" in cmd:
@@ -6628,8 +6674,9 @@ def test_finish_cut_exits_tempfail_and_reports_deferred_holders(tmp_path: Path, 
     assert "deferred" in key
 
 
+@pytest.mark.parametrize("waiting_ci", [False, True])
 def test_execute_releases_lock_after_adopt_dispatch_without_blocking_or_premature_post_release(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waiting_ci: bool,
 ) -> None:
     """Defect class: lock starvation and premature version bump before adoption merges."""
     import fcntl
@@ -6650,6 +6697,10 @@ def test_execute_releases_lock_after_adopt_dispatch_without_blocking_or_prematur
         review_status="dispatched", task_id="relrev-public-pr14088-deadbeef", run_nonce="nonce-1",
         reviewer_agent="codex", reviewer_model="gpt-6.2-sol", reviewer_family="openai",
     )
+    if waiting_ci:
+        cut.review_outcomes["adopt"] = replace(
+            cut.review_outcomes["adopt"], review_status="waiting_ci", task_id=None, run_nonce=None,
+        )
     alerts: list[tuple[str, str]] = []
     monkeypatch.setattr(cut, "alert_cto", lambda body, key: alerts.append((body, key)))
     monkeypatch.setattr(
@@ -6993,3 +7044,35 @@ def test_complete_adoption_review_anchors_record_cf_verdict_to_git_checkout_when
     recorded = cut.complete_adoption_review(review)
     assert recorded.verdict == "APPROVED"
     assert observed_cwds == [git_checkout]
+
+
+def test_release_brief_rejects_unverified_artifacts_and_identifies_merged_pin(tmp_path, monkeypatch):
+    """Defect class: the sandbox has only the PR's own claim about a wheel or product commit."""
+    cut = Cut(work=tmp_path, dry_run=False, machinery_remote="", product_remote="", machinery_repo=REPO,
+              product_repo="example/product", host_python=Path(sys.executable), primary=tmp_path,
+              alert=False, x_agent="")
+    branch = "release/lu-machinery-0.1.141"
+    release = _wheel_release("0.1.141")
+    adoption = {"number": 123, "title": "chore(deps): adopt lu-machinery 0.1.141", "state": "MERGED",
+                "headRefName": branch, "baseRefName": "main", "isCrossRepository": False, "mergeCommit": {"oid": HEAD}}
+
+    def run(cmd, **kwargs):
+        data = [adoption] if cmd[:3] == ["gh", "pr", "list"] else release
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(data), "")
+
+    monkeypatch.setattr(cut, "run", run)
+    release["assets"][0]["digest"] = "sha256:invalid"
+    with pytest.raises(CutError, match="invalid digest"):
+        cut._release_review_evidence("adopt", branch, "", ["uv.lock"])
+    release["isDraft"] = True
+    with pytest.raises(CutError, match="unverified release"):
+        cut._release_review_evidence("adopt", branch, "", ["uv.lock"])
+    with pytest.raises(CutError, match="invalid adoption version"):
+        cut._release_review_evidence("adopt", "release/unknown", "", ["uv.lock"])
+    pin = [".github/workflows/product-consumer.pin"]
+    with pytest.raises(CutError, match="cannot identify release"):
+        cut._release_review_evidence("post-release", "release/start-0.1.142", "", pin)
+    evidence = cut._release_review_evidence(
+        "post-release", "release/start-0.1.142", "chore(release): record 0.1.141 and start 0.1.142", pin,
+    )
+    assert HEAD in evidence and "example/product#123" in evidence
