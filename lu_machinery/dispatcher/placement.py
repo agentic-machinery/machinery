@@ -150,6 +150,10 @@ class PlacementSettings:
     retry_interval_s: float = 1.0
     seal_max_bytes: int = 256 * 1024
     control_doc_bytes: int = 1024 * 1024  # each receipt, artifact manifest or deferred delivery before decode
+    # ssh asks a silent server for a sign of life after each interval and ends the call once this many stay unanswered:
+    # with these defaults about a minute after the server disappeared. A live server answers however long a call takes.
+    ssh_alive_interval_s: int = 15
+    ssh_alive_count_max: int = 3
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object] | None) -> PlacementSettings:
@@ -553,6 +557,7 @@ class PlacementConfiguration:
             server, address=entry.address, host_key_alias=entry.host_key_alias, identity_file=entry.identity_file,
             known_hosts_file=entry.known_hosts_file, bind_address=self.bind_address,
             private_network_subnet_cidr=self.private_network_subnet_cidr,
+            alive_interval_s=self.settings.ssh_alive_interval_s, alive_count_max=self.settings.ssh_alive_count_max,
         )
 
     def snapshot(self, hands: HelloHands) -> Snapshot:
