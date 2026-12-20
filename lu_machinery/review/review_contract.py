@@ -1587,24 +1587,33 @@ def _labelled_note(unit: str) -> bool:
     )
 
 
-def _cited_fact_clauses(text: str, *, sources: bool) -> list[str]:
+def _cited_fact_clauses(text: str, *, sources: bool) -> list[tuple[str, tuple[str, ...]]]:
     """Uncited pedagogy is free prose; cited facts must be extractive, never inferred.
 
-    A ``sources`` value is a list of semicolon-separated excerpts. Other prose first drops each labelled note
-    on code, CI or tests (#3003); then every paragraph, list item and sentence of a semicolon clause that
-    cites a source is a claim. A split never falls inside a citation or a word-gloss pairing.
+    Returns each cited clause with its claim parts. A ``sources`` value is a list of semicolon-separated
+    excerpts, each its own part. Other prose first drops each labelled note on code, CI or tests (#3003);
+    a semicolon clause that cites a source is then one claim whose parts are its paragraphs, list items
+    (without their markers) and sentences. A split never falls inside a citation or a word-gloss pairing.
     """
+    def kept_part(part: str) -> bool:
+        return part.strip().casefold() not in {"", "none", "n/a", "no sources"}
+
     if sources:
-        parts = text.split(";")
-    else:
-        kept = "".join(unit for unit in _split_outside_citations(text, _UNIT_BREAK) if not _labelled_note(unit))
-        parts = []
-        for clause in kept.split(";"):
-            if not _has_cited_fact(clause):
-                continue
-            for unit in _split_outside_citations(clause, _UNIT_BREAK):
-                parts.extend(_split_outside_citations(_unit_body(unit), _SENTENCE_END))
-    return [part.strip() for part in parts if part.strip().casefold() not in {"", "none", "n/a", "no sources"}]
+        return [(clause.strip(), (clause.strip(),)) for clause in text.split(";") if kept_part(clause)]
+    kept = "".join(unit for unit in _split_outside_citations(text, _UNIT_BREAK) if not _labelled_note(unit))
+    groups = []
+    for clause in kept.split(";"):
+        if not _has_cited_fact(clause):
+            continue
+        parts = tuple(
+            part.strip()
+            for unit in _split_outside_citations(clause, _UNIT_BREAK)
+            for part in _split_outside_citations(_unit_body(unit), _SENTENCE_END)
+            if kept_part(part)
+        )
+        if parts:
+            groups.append((clause.strip(), parts))
+    return groups
 
 
 # A raw line break with the spaces and tabs around it (a wrapped line, JSON indentation) counts as one space.
@@ -2139,33 +2148,37 @@ def validate_item_claims(
 
         for path, text in leaves(row):
             claim_field = ".".join(path)
-            for claim in _cited_fact_clauses(text, sources=path[-1] == "sources"):
-                claims_total += 1
+            sources = path[-1] == "sources"
+            for clause, claims in _cited_fact_clauses(text, sources=sources):
+                claims_total += len(claims)
+                # A cited clause is supported as one excerpt, as on the base, or else part by part through the
+                # result forms only (#3003). An excerpt is never matched in parts, so a fragment cannot borrow
+                # the output of another word than the one its clause names.
                 if any(
                     isinstance(event.get("tool"), str)
                     and isinstance(event.get("arguments"), Mapping)
                     and event.get("status", "ok") == "ok"
-                    and any(claim_matches(claim, text) for text in result_texts(event))
+                    and any(claim_matches(clause, text) for text in result_texts(event))
                     for event in candidates
                 ):
                     continue
-                # Prose may report a tool's result in its own words; a ``sources`` excerpt stays literal. The
-                # result is read from every captured call, never only the receipts a reply cites, so a cited
-                # clean call cannot hide a contradicting one.
-                if path[-1] != "sources" and _tool_result_claim_supported(claim, list(indexed.values())):
-                    continue
-                unsupported = True
-                claims_unsupported += 1
-                dropped.append({
-                    "item_id": row.get("id"),
-                    "claim": {claim_field: claim},
-                    "reason": "claim_not_in_captured_output",
-                    "captured_event_ids": [event.get("receipt_id") for event in candidates],
-                    "uncaptured_event_ids": [
-                        event.get("receipt_id") for event in indexed.values()
-                        if not result_texts(event)
-                    ],
-                })
+                for claim in claims:
+                    # A ``sources`` excerpt stays literal. A result form is read from every captured call, never
+                    # only the receipts a reply cites, so a cited clean call cannot hide a contradicting one.
+                    if not sources and _tool_result_claim_supported(claim, list(indexed.values())):
+                        continue
+                    unsupported = True
+                    claims_unsupported += 1
+                    dropped.append({
+                        "item_id": row.get("id"),
+                        "claim": {claim_field: claim},
+                        "reason": "claim_not_in_captured_output",
+                        "captured_event_ids": [event.get("receipt_id") for event in candidates],
+                        "uncaptured_event_ids": [
+                            event.get("receipt_id") for event in indexed.values()
+                            if not result_texts(event)
+                        ],
+                    })
         return unsupported
 
     def _validate_claim(

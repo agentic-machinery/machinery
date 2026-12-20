@@ -5909,6 +5909,29 @@ def test_unscoped_check_text_claim_reads_every_captured_call_not_only_cited_rece
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+def test_cited_clause_excerpt_is_not_stitched_from_another_words_output():
+    """Defect class (#3003 review round 3, F2): once a cited clause is split, a literal fragment is matched on
+    its own, so it can borrow a result that belongs to another word in the same call ("pos":"adj" of кращий
+    after a sentence about вода).
+    """
+    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
+
+    prose, structured = _verify_words_result(("вода", "кращий"), ("вода", "кращий"))
+    structured["result"]["matches"]["кращий"] = [{"lemma": "кращий", "pos": "adj", "tags": "adj:m:v_naz"}]
+    capture = _relay_line("verify_words", {"words": ["вода", "кращий"]}, prose, structured)
+    events = captured_sources_events(capture, trusted_relay=True)
+    assert '"pos":"adj"' in events[0]["result"][1]
+    for stitched in ('verify_words found вода.\n\n"pos":"adj"', 'verify_words found вода. "pos":"adj"'):
+        _, result = validate_ukrainian_reply_claims(_rev5e_reply(stitched), tool_events=events)
+        assert [claim["claim"]["overall.explanation"] for claim in result.dropped_claims] == ['"pos":"adj"']
+    # A whole cited clause that is one excerpt still matches as on the base.
+    _, result = validate_ukrainian_reply_claims(
+        _rev5e_reply('"lemma":"вода","pos":"noun","tags":"noun:inanim:f:v_naz"'), tool_events=events,
+    )
+    assert result.claims_unsupported == 0, result.dropped_claims
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
 @pytest.mark.parametrize("explanation", [
     "1. check_text returned no problems or suspicions.",
     "(2) verify_words found вода and книга.",
