@@ -1382,6 +1382,91 @@ def test_task_projection_preserves_privacy_admission_and_billing_evidence(tmp_pa
             assert actual["ticket"] is None
 
 
+def _coordinator_fixture(tasks: Path, day: datetime) -> None:
+    """One reporting day of coordinator shifts: a merged delivery, a conflicting duplicate, an unreadable file."""
+    from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME
+
+    def turn(task_id: str, nonce: str, tokens: int) -> dict[str, Any]:
+        return {"schema_version": 2, "task_id": task_id, "run_nonce": nonce * 32, "agent": "codex",
+                "model": "gpt-6.2-sol", "resolved_model": "gpt-6.2-sol", "resolved_model_known": True,
+                "mode": "workspace-write", "status": "done", "started_at": day.replace(hour=8).isoformat(),
+                "finished_at": day.replace(hour=10).isoformat(), "orchestrator": {"stream": "epic:1"},
+                "usage": {"input_tokens": tokens, "output_tokens": 50}}
+
+    records = {
+        "turn-done.json": turn("turn-done", "a", 2000),
+        "turn-conflict.json": turn("turn-conflict", "b", 100),
+        # An archived copy with other figures makes the shift ambiguous.
+        f"{ARCHIVE_DIR_NAME}/turn-conflict.20261217T070100Z.archived.json": turn("turn-conflict", "b", 999),
+        # A merged delivery reaches its shift through a parent that is itself a worker.
+        "lead.json": {"schema_version": 2, "task_id": "lead", "run_nonce": "1" * 32, "agent": "claude",
+                      "status": "done", "mode": "workspace-write", "parent_task_id": "turn-done",
+                      "parent_run_nonce": "a" * 32, "parent_stream": "epic:1"},
+        "worker.json": {"schema_version": 2, "task_id": "worker", "run_nonce": "2" * 32, "agent": "claude",
+                        "status": "done", "mode": "workspace-write", "parent_task_id": "lead",
+                        "parent_run_nonce": "1" * 32, "delivery_prs": ["org/open#7"], "delivery_pr": 7,
+                        "delivery_merge_sha": "c" * 40, "options": {"repository": "org/open", "command": "x"}},
+    }
+    for name, record in records.items():
+        path = tasks / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(record))
+    (tasks / "turn-corrupt.json").write_text("{truncated")
+
+
+def test_analytics_child_serves_task_reads_from_the_collectors_cycle_inventory(tmp_path, monkeypatch):
+    """Catch a fresh analytics interpreter parsing every unchanged task file again, or dating that read as its own."""
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex, read_monitor_task
+    from lu_machinery.orchestration import task_record_store
+
+    for name in ("one", "two"):
+        (tmp_path / f"{name}.json").write_text(json.dumps({"task_id": name, "status": "done", "prompt": "unused"}))
+    collector = CollectorTaskBatch(CollectorTaskIndex(tmp_path, snapshot_collector._project_task))
+    listing = collector.directories()
+    parsed: list[Path] = []
+    parse = task_record_store.parse_task_record
+    monkeypatch.setattr(task_record_store, "parse_task_record",
+                        lambda path, *args, **kwargs: parsed.append(path) or parse(path, *args, **kwargs))
+
+    class Link:
+        def __init__(self, reply: Any) -> None:
+            self.reply, self.requests = reply, 0
+
+        def task_inventory(self) -> Any:
+            self.requests += 1
+            return self.reply
+
+    def read(link: Link) -> tuple[list[str], float | None]:
+        child = snapshot_collector._CycleTaskBatch(CollectorTaskIndex(tmp_path, snapshot_collector._project_task), link)
+        with child.use():
+            paths = list(task_record_store.iter_task_records(tmp_path, include_archive=True))
+            names = [read_monitor_task(path, tasks_dir=tmp_path)["task_id"] for path in paths]
+            assert child.matching(frozenset({"done"}), archive=False)
+        assert link.requests == 1
+        return names, child.started_at
+
+    assert read(Link((collector.started_at, listing))) == (["one", "two"], collector.started_at)
+    assert parsed == []
+    # A collector with no inventory for this job still gets an answer, from the child's own scan.
+    names, scanned_at = read(Link(None))
+    assert names == ["one", "two"] and len(parsed) == 2
+    assert scanned_at is not None and scanned_at > collector.started_at
+
+
+def test_analytics_child_reports_its_own_peak_memory_not_its_parents(tmp_path):
+    """Catch a small child logged with the high-water mark it inherited from the collector that forked it."""
+    import resource
+
+    status = tmp_path / "status"
+    status.write_text("Name:\tpython\nVmPeak:\t 9000000 kB\nVmHWM:\t   17644 kB\nVmRSS:\t   15000 kB\n")
+    assert snapshot_collector._peak_rss_bytes(status) == 17644 * 1024
+    inherited = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1024 if sys.platform == "linux" else 1)
+    for unusable in (tmp_path / "missing", tmp_path):
+        assert snapshot_collector._peak_rss_bytes(unusable) >= inherited
+    status.write_text("VmHWM:\tunknown kB\n")
+    assert snapshot_collector._peak_rss_bytes(status) >= inherited
+
+
 def test_detached_cache_refresh_keeps_its_batch_without_leaking_into_regular_reads(tmp_path):
     """Catch dropped, cross-cycle or leaked context when a pool reuses a detached refresh worker."""
     from contextvars import ContextVar
@@ -2034,6 +2119,79 @@ def test_hung_analytics_child_is_reaped_without_erasing_last_good_report(
         assert not collector._in_flight
         assert reader.read_snapshot(spec.key).body == b'{"previous":true}'
         assert {s.key: s.state for s in reader.read_statuses()}[spec.key] == "timeout"
+    finally:
+        reader.close()
+        collector.close()
+
+
+def _child_that_cannot_scan_the_task_store(pipe: Any) -> None:
+    """The real analytics child, in which a task inventory of its own fails."""
+    from lu_machinery.common import task_store_paths
+
+    def refuse(index: Any) -> Any:
+        raise RuntimeError("the analytics child scanned the task store itself")
+
+    task_store_paths.CollectorTaskIndex.refresh = refuse
+    snapshot_collector._analytics_child(pipe)
+
+
+def test_process_report_child_uses_the_cycle_inventory_and_keeps_its_age(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catch a spawned report job scanning the task store again, losing a shift, or redating the shared scan."""
+    from lu_machinery import host_context
+    from lu_machinery.common import task_store_paths
+
+    ctx = fixture_context(tmp_path).with_roots(batch_state_dir=tmp_path / "custom-batch")
+    # A spawned interpreter has no pytest monkeypatches: bind it to scratch state.
+    isolated = tmp_path / "state"
+    isolated.mkdir(mode=0o700)
+    binding = tmp_path / "fixture.json"
+    binding.write_text(json.dumps({"schema": "machinery.sandbox-state.v1", "state_root": str(isolated)}))
+    monkeypatch.setenv("LU_HOST_CONTEXT", str(binding))
+    for name in host_context._state_assertions(isolated):
+        monkeypatch.delenv(name, raising=False)
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({
+        "schema": "lu-machinery.profile", "version": 1, "profile_id": "test", "github_slug": "org/open",
+        "config": {"fleet_repos": "repos.yaml"},
+    }))
+    (tmp_path / "repos.yaml").write_text(json.dumps({"repos": {
+        "open": {"github": "org/open", "local_name": "open", "role": "public-labs", "default": True},
+    }}))
+    monkeypatch.setenv("LU_PROFILE_PATH", str(profile))
+    # The report covers the last complete UTC day.
+    day = (datetime.now(UTC) - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    _coordinator_fixture(ctx.roots.batch_state_dir / "tasks", day)
+    scans: list[float] = []
+    refresh = task_store_paths.CollectorTaskIndex.refresh
+
+    def timed_refresh(index: Any) -> Any:
+        scans.append(time.time())
+        return refresh(index)
+
+    async def skip() -> None:
+        pass
+
+    monkeypatch.setattr(task_store_paths.CollectorTaskIndex, "refresh", timed_refresh)
+    monkeypatch.setattr(snapshot_collector, "_analytics_child", _child_that_cannot_scan_the_task_store)
+    # The first wave reads the inventory; the report job of a later wave must reuse that reading.
+    specs = [SNAPSHOT_SPECS_BY_KEY[key] for key in ("delegate:active", "telemetry:process-report:trusted")]
+    collector = SnapshotCollector(ctx, specs=specs, include_metrics=False)
+    monkeypatch.setattr(collector, "_run_repo_leftovers_refresh", skip)
+    monkeypatch.setattr(collector, "_run_host_load_sample", skip)
+    reader = SnapshotStoreReader(collector.db_path)
+    try:
+        assert asyncio.run(collector.run_once()) == {spec.key: True for spec in specs}
+        assert len(scans) == 1
+        stored = reader.read_snapshot("telemetry:process-report:trusted")
+        assert stored is not None and stored.collected_at <= scans[0]
+        section = json.loads(stored.body)["result"]["coordinator_shifts"]
+        assert section["denominator"]["unreadable_task_records"] == 1
+        shifts = {row["task_id"]: row for row in section["shifts"]}
+        assert shifts["turn-done"]["tokens"]["input_tokens"] == 2000
+        assert shifts["turn-done"]["output"]["prs_merged"] == 1
+        assert shifts["turn-conflict"]["ambiguity_reason"] == "conflicting_duplicate_receipts"
     finally:
         reader.close()
         collector.close()

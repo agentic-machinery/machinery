@@ -236,6 +236,21 @@ def _trim_heap() -> None:
             ctypes.CDLL("libc.so.6").malloc_trim(0)
 
 
+def _peak_rss_bytes(status: Path = Path("/proc/self/status")) -> int:
+    """This process's own peak resident set.
+
+    A spawned child inherits ``ru_maxrss`` from the process that forked it, so a child
+    smaller than its parent would report the parent's peak. ``VmHWM`` restarts at exec.
+    """
+    try:
+        for line in status.read_text(encoding="ascii", errors="replace").splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1024 if sys.platform == "linux" else 1)
+
+
 class VisibilityUnconfirmed(RuntimeError):
     """No complete, stable visibility decision for this build."""
 
@@ -436,7 +451,7 @@ class _AnalyticsBatch:
             raise VisibilityUnconfirmed
 
 
-async def _render_analytics(batch: _AnalyticsBatch, output: Connection) -> None:
+async def _render_analytics(batch: _AnalyticsBatch, output: _CollectorLink) -> None:
     """Fresh interpreter, no inherited heap, no writer. Stream one response at a time."""
     from lu_machinery.api.main import create_app  # noqa: PLC0415  # break main <-> collector cycle
 
@@ -508,22 +523,70 @@ async def _render_analytics(batch: _AnalyticsBatch, output: Connection) -> None:
         await ctx.runtime.close_resources()
 
 
+_INVENTORY_REQUEST = "inventory"
+# The collector answers within its own 15 s inventory bound plus the transfer.
+_INVENTORY_WAIT_SECONDS = 25.0
+
+
+class _CollectorLink:
+    """The child's end of the pipe: results from the event loop, one inventory request from a job thread."""
+
+    def __init__(self, connection: Connection) -> None:
+        self._connection = connection
+        self._send_lock = threading.Lock()
+
+    def send(self, item: Any) -> None:
+        with self._send_lock:
+            self._connection.send(item)
+
+    def task_inventory(self) -> tuple[float, dict[Path, Any]] | None:
+        """The collector's inventory of this cycle and when it was read, or None when it has none."""
+        self.send((_INVENTORY_REQUEST, None, None))
+        if not self._connection.poll(_INVENTORY_WAIT_SECONDS):
+            raise TimeoutError("collector task inventory busy")
+        reply: tuple[float, dict[Path, Any]] | None = self._connection.recv()
+        return reply
+
+
+class _CycleTaskBatch(CollectorTaskBatch):
+    """A child's jobs read the task store through the inventory its collector already holds.
+
+    A fresh interpreter has no previous inventory, so its own scan parses every task file
+    again. Only a collector without an inventory (a manual job outside a cycle) makes it scan.
+    """
+
+    def __init__(self, index: CollectorTaskIndex, link: _CollectorLink) -> None:
+        super().__init__(index)
+        self._link = link
+
+    def directories(self) -> dict[Path, Any]:
+        def load() -> dict[Path, Any]:
+            shared = self._link.task_inventory()
+            if shared is None:
+                self.started_at = time.time()
+                return self.index.refresh()
+            self.started_at, listing = shared
+            return listing
+
+        return self.once("tasks", load, timeout=_INVENTORY_WAIT_SECONDS + 5.0)
+
+
 def _analytics_child(output: Connection) -> None:
     with output:
         batch: _AnalyticsBatch = output.recv()
+        link = _CollectorLink(output)
         index = CollectorTaskIndex(batch.roots["batch_state_dir"] / "tasks", _project_task)
         try:
-            with CollectorTaskBatch(index).use():
-                asyncio.run(_render_analytics(batch, output))
+            with _CycleTaskBatch(index, link).use():
+                asyncio.run(_render_analytics(batch, link))
         except Exception as exc:
             last = traceback.extract_tb(exc.__traceback__)[-1]
-            output.send(("failed", last.name, type(exc).__name__))
+            link.send(("failed", last.name, type(exc).__name__))
             return
         usage = resource.getrusage(resource.RUSAGE_SELF)
         jobs = resource.getrusage(resource.RUSAGE_CHILDREN)
         cpu = usage.ru_utime + usage.ru_stime + jobs.ru_utime + jobs.ru_stime
-        rss = usage.ru_maxrss * (1024 if sys.platform == "linux" else 1)
-        output.send(("finished", os.getpid(), (cpu, rss)))
+        link.send(("finished", os.getpid(), (cpu, _peak_rss_bytes())))
 
 
 # Prep budgets (45 s and 90 s) plus time for startup, rendering and shutdown.
@@ -1365,11 +1428,24 @@ class SnapshotCollector:
             self._in_flight.difference_update(keys)
             _trim_heap()
 
+    async def _cycle_task_inventory(self) -> tuple[float, dict[Path, Any]] | None:
+        """This cycle's inventory for an analytics child, read at most once like for every other job."""
+        batch = collector_task_batch(self._task_index.root)
+        if batch is None:
+            return None
+        try:
+            listing = await asyncio.to_thread(batch.directories)
+        except (OSError, TimeoutError) as exc:
+            logger.warning("analytics child reads the task store itself: %s", type(exc).__name__)
+            return None
+        return (batch.started_at if batch.started_at is not None else time.time()), listing
+
     async def _run_analytics(self, specs: list[SnapshotSpec]) -> dict[str, bool]:
         started = time.time()
         pending = {spec.key: spec for spec in specs}
         results: dict[str, bool] = {}
         failure = "analytics_incomplete"
+        inventory_at: float | None = None
         public = specs[0].visibility_gated
         try:
             proof = self._visibility() if public else None
@@ -1398,6 +1474,12 @@ class SnapshotCollector:
                     if proof is not None and (not proof.matches(self._visibility())
                                               or not visibility_epoch_is_current(proof.observed_at, time.time())):
                         raise VisibilityUnconfirmed
+                    if key == _INVENTORY_REQUEST:
+                        inventory = await self._cycle_task_inventory()
+                        if inventory is not None:
+                            inventory_at = inventory[0]
+                        await asyncio.to_thread(incoming.send, inventory)
+                        continue
                     failed = isinstance(value, str)
                     if key.startswith("prep:") or failed:
                         self._record_status_safe(
@@ -1414,8 +1496,10 @@ class SnapshotCollector:
                             with telemetry_reader.public_visibility(proof.confirmed) if proof else nullcontext():
                                 model_stats_router.store_collector_summary(self.ctx, public, value, observed)
                     else:
+                        # A view built on the shared inventory is as old as that scan.
                         results[key] = await self._collect_response(
-                            pending.pop(key), rendered=value, rendered_proof=proof, loaded_at=observed,
+                            pending.pop(key), rendered=value, rendered_proof=proof,
+                            loaded_at=observed if inventory_at is None else min(observed, inventory_at),
                         )
         except Exception as exc:
             failure = type(exc).__name__
