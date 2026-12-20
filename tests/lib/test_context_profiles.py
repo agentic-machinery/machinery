@@ -390,7 +390,7 @@ def test_invalid_compact_count_cannot_trigger_handover(tmp_path, bad_limit):
 
 
 def test_native_warning_captures_decisions_without_triggering_restart(hook_case):
-    """The final tier used to demand handoff and every prompt repeated that instruction."""
+    """The final warning must not revive mandatory handoff or Claude recall minting."""
     _, env, payload = hook_case
     env.update(SESSION_EPIC="devops", SESSION_STREAM_HARNESS="claude-code")
     event = json.loads(payload)
@@ -402,7 +402,8 @@ def test_native_warning_captures_decisions_without_triggering_restart(hook_case)
         {"type": "assistant", "message": {"usage": {"input_tokens": 350000}}}
     ) + "\n")
     message = json.loads(run_hook(hook_case))["hookSpecificOutput"]["additionalContext"]
-    assert "Save current decisions" in message and "mint" in message
+    assert "Save current decisions" in message and "Keep working in small steps." in message
+    assert "mint" not in message.lower() and "recall" not in message.lower()
     assert "HANDOFF-DONE" not in message and "restart" not in message
     assert run_hook(hook_case, "context-rollover-guard.sh") == ""
 
