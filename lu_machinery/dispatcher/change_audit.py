@@ -113,10 +113,15 @@ def settle(record: dict, tree: Path, *, placed: bool, drafts: list[str] | None =
         files.update(drafts or [])
         files.update(record.pop("audit_hidden", []))
         boundary = record.get("write_boundary") or record.get("read_only_boundary") or {}
-        outside = _paths(boundary, "outside_writes", gaps, outside=True)
-        outside.update(_paths(observed, "outside", gaps, outside=True))
-        outside.update(record.pop("audit_tool_writes", []))
-        if not boundary.get("canary_passed"):
+        receipt_writes = _paths(boundary, "outside_writes", gaps, outside=True)
+        tool_writes = _paths(observed, "outside", gaps, outside=True)
+        tool_writes.update(record.pop("audit_tool_writes", []))
+        outside = receipt_writes | tool_writes
+        contained = boundary.get("canary_passed") is True and boundary.get("status") == "ran"
+        audit["write_boundary"] = {
+            "contained": contained, "receipt_writes": sorted(receipt_writes), "tool_writes": sorted(tool_writes),
+        }
+        if not contained:
             gaps.add("outside_coverage_partial")
         fingerprints = {}
         for key, pair in observed.get("fingerprints", {}).items():

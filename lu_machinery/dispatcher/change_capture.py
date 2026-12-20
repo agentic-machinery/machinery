@@ -8,7 +8,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from lu_machinery.common import repo_root
+from lu_machinery.common import json_depth, repo_root
 from lu_machinery.dispatcher import change_report, git
 
 _ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
@@ -174,7 +174,7 @@ def tool_writes(agent: str, stream: str, tree: Path) -> set[str]:
 
     for line in stream.splitlines():
         try:
-            event = json.loads(line)
+            event = json_depth.loads(line, max_depth=512)
             if not isinstance(event, dict):
                 continue
             if agent == "codex" and event.get("type") == "item.completed":

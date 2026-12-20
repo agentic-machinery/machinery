@@ -3305,9 +3305,6 @@ class _Boundary:
             with contextlib.suppress(Exception):
                 self.broker.cleanup()
             self.receipt["broker"] = list(self.broker.records)
-            # This boundary denies direct host mutation. Its broker's own durable
-            # messages and task artifacts are dispatcher bookkeeping.
-            self.receipt["outside_writes"] = []
         if self.egress is not None:
             with contextlib.suppress(Exception):
                 self.egress.cleanup()

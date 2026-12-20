@@ -133,6 +133,9 @@ def test_boundary_and_completed_outside_edit_survive_peer_projection(checkout):
     change_audit.settle(row, root, placed=True)
     actual = row["change_audit"]["actual"]
     assert actual["files"] == ["left-behind"]
+    assert row["change_audit"]["write_boundary"] == {
+        "contained": False, "receipt_writes": ["service"], "tool_writes": [change_capture.outside_id(str(host_file))],
+    }
     assert actual["outside"] == [change_capture.outside_id(str(host_file)), "service"]
     assert len(alerts) == 1
     assert str(host_file) not in json.dumps([alerts, row])
@@ -195,3 +198,12 @@ def test_absent_probe_cannot_hide_observed_changes_or_claim_complete_coverage(ch
     assert record["change_audit"]["unreported"] == ["old"]
     assert "protected_resources" in record["change_audit"]["gaps"]
     assert len(alerts) == 1
+
+
+def test_deep_tool_events_do_not_hide_a_later_completed_edit(tmp_path):
+    path = tmp_path / "host-file"
+    event = {"type": "item.completed", "item": {"type": "file_change", "status": "completed",
+                                               "changes": [{"path": str(path)}]}}
+    deep = json.dumps(event).replace("host-file", "untrusted")[:-1] + ',"nested":' + "[" * 513 + "]" * 513 + "}"
+    stream = deep + "\n" + json.dumps(event)
+    assert change_capture.tool_writes("codex", stream, tmp_path / "task") == {change_capture.outside_id(str(path))}

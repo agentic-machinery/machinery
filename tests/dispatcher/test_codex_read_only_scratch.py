@@ -497,7 +497,11 @@ def test_read_only_codex_policy_refusal_is_the_recorded_terminal_cause(dispatch,
     stream = [{"type": "thread.started", "thread_id": _THREAD}, {"type": "turn.started"},
               {"type": "turn.failed", "error": {"message": "provider text"}}]
 
+    launch = worker.subprocess.Popen
+
     def popen(*a, **kw):
+        if a and a[0][0] == git.EXECUTION_SAFE_GIT:
+            return launch(*a, **kw)
         kw["stdout"].write("".join(json.dumps(event) + "\n" for event in stream).encode())
         return SimpleNamespace(pid=None, returncode=1, wait=lambda *a, **kw: 1)
 

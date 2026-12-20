@@ -87,7 +87,7 @@ def extract(record: dict, text: str | None, *, structured: bool = False) -> str 
             if not sep or not line.startswith("changes:") or re.search(r"(?m)^changes:", body):
                 return text
             text = body.removesuffix("\r")
-            value = json.loads(line[len("changes:"):], object_pairs_hook=_unique)
+            value = json_depth.loads(line[len("changes:"):], max_depth=4, object_pairs_hook=_unique)
         report = normalize(value)
         if len(json.dumps(report)) <= 256 * 1024:
             record["changes_report"] = report
