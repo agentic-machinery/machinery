@@ -989,12 +989,18 @@ function renderTools(check) {
   const cells = Array.isArray(check.cells) ? check.cells : [];
   const counts = check.counts || {};
   const order = {fail: 0, not_run: 1, pass: 2};
-  const rows = [...cells].sort((a, b) => (order[a.status] ?? 0) - (order[b.status] ?? 0)).map(cell => {
-    const [cls, label] = TOOL_STATUS[cell.status] || ["warn", "unknown"];
+  const groups = new Map();  // one row for the tools of a seat that share result, change, case time and reason
+  for (const cell of cells) {
     const why = [cell.reason ? String(cell.reason).replaceAll("_", " ") : "", cell.error || ""].filter(Boolean).join(": ");
-    return `<tr><td>${escapeHtml(cell.role)}<br><span class="muted">${escapeHtml(cell.seat)}</span></td><td>${escapeHtml(cell.server)}</td><td>${escapeHtml(cell.tool)}</td>`
+    const key = JSON.stringify([cell.server, cell.seat, cell.status, cell.change, cell.case_open_since, why]);
+    if (groups.has(key)) groups.get(key).tools.push(cell.tool);
+    else groups.set(key, {...cell, why, tools: [cell.tool]});
+  }
+  const rows = [...groups.values()].sort((a, b) => (order[a.status] ?? 0) - (order[b.status] ?? 0)).map(cell => {
+    const [cls, label] = TOOL_STATUS[cell.status] || ["warn", "unknown"];
+    return `<tr><td>${escapeHtml(cell.role)}<br><span class="muted">${escapeHtml(cell.seat)}</span></td><td>${escapeHtml(cell.server)}</td><td>${escapeHtml(cell.tools.join(", "))}</td>`
       + `<td class="${cls}">${label}</td><td>${escapeHtml(TOOL_CHANGE[cell.change] || "unknown")}</td>`
-      + `<td>${cell.case_open_since ? escapeHtml(utc(cell.case_open_since)) : "—"}</td><td>${escapeHtml(why || "—")}</td></tr>`;
+      + `<td>${cell.case_open_since ? escapeHtml(utc(cell.case_open_since)) : "—"}</td><td>${escapeHtml(cell.why || "—")}</td></tr>`;
   }).join("");
   return (check.status === "stale" ? '<p class="bad">Stale: two daily checks are missing, so the results below are old.</p>' : "")
     + `<p>${escapeHtml(counts.fail ?? "?")} fail, ${escapeHtml(counts.not_run ?? "?")} not measured, ${escapeHtml(counts.pass ?? "?")} work.</p>`

@@ -354,12 +354,12 @@ def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
         assert '<main id="main" tabindex="-1">' in page, name
         assert 'aria-label="Sites"' in page, name
     index_page = (dashboards / "index.html").read_text()
-    assert index_page.count('aria-live="polite"') == 7
+    assert index_page.count('aria-live="polite"') == 8
     live = {}
     for tag in re.findall(r"<p\b[^>]*>", index_page):
         attributes = dict(re.findall(r'([\w-]+)="([^"]*)"', tag))
         live[attributes.get("id")] = attributes.get("aria-live")
-    for panel in ("brief-blocked", "brief-limits", "brief-pace", "brief-delivered", "alerts", "coordinators", "disk"):
+    for panel in ("brief-blocked", "brief-limits", "brief-pace", "brief-delivered", "alerts", "coordinators", "disk", "tools"):
         assert live.get(f"{panel}-status") == "polite", panel
     assert (dashboards / "projects.html").read_text().count('aria-live="polite"') == 1
     subs_page = (dashboards / "subscriptions.html").read_text()
