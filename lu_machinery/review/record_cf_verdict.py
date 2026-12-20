@@ -1311,7 +1311,7 @@ def _placed_author_task(task_id: str) -> dict | None:
 
     Only the worker's own task (``LEARN_UKRAINIAN_DISPATCH_TASK_ID``, with ``LU_PLACED_WORKTREE`` set) resolves
     this way. Any other missing record stays unresolved, so a placed worker continuing a pull request with other
-    tasks' commits fails closed; dispatch such a continuation on main.
+    tasks' commits fails closed locally. Placed PR reviews resolve those authors on the authority.
     """
     from lu_machinery.dispatcher.ownership import PLACED_WORKTREE_ENV, TASK_ID_ENV
 
@@ -2062,6 +2062,7 @@ def pr_review_facts(
     subject_families: Iterable[str] = (),
     unknown_history: Iterable[str] = (),
     fetch: bool = True,
+    fetch_missing_head: bool = False,
     current_head: bool = True,
     github_repository: str | None = None,
 ) -> BranchReviewFacts:
@@ -2089,6 +2090,22 @@ def pr_review_facts(
     github_shas = [entry.get("sha") for entry in listed]
     if not all(isinstance(sha, str) and SHA.fullmatch(sha) for sha in github_shas):
         raise RecordError("PR commit set malformed")
+    if fetch_missing_head:
+        # A peer's push need not be in this checkout yet. Import only the forge-confirmed commit,
+        # leaving tracking refs and FETCH_HEAD untouched even if the configured remote has a refmap.
+        if not current_head or not SHA.fullmatch(head_sha) or head_sha not in github_shas:
+            raise RecordError("PR head missing from the verified commit listing")
+        deadline = time.monotonic() + BRANCH_FACTS_TIMEOUT_S
+        try:
+            _facts_git(repo_root, ["cat-file", "-e", f"{head_sha}^{{commit}}"], deadline=deadline, code=FACTS_TARGET_UNKNOWN)
+        except BranchFactsError as exc:
+            if exc.timed_out:
+                raise
+            _facts_git(
+                repo_root, ["fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+                            "--no-prune", "--refmap=", "origin", head_sha],
+                deadline=deadline, code=FACTS_TARGET_UNKNOWN,
+            )
     exclude, base = default_branch_review_base(repo_root, head_sha, fetch=fetch)
     facts = collect_branch_review_facts(
         repository=repository,
@@ -5808,6 +5825,7 @@ def budget_check(
     )
     # Verify the head and default-branch ref before reading the budget.
     facts = pr_review_facts(repository, number, head_sha=sha, task_root=task_root, repo_root=review_root, fetch=False,
+                            fetch_missing_head=head is not None,
                             github_repository=github.active, unknown_history=history)
     budget = _pr_review_rounds(repository, sha, facts, review_profile)
     login = adapter.identity()

@@ -1,0 +1,213 @@
+"""Placed writers use the authority's task store and PR ledger across separate checkouts."""
+
+import hashlib
+import io
+import json
+import subprocess
+from contextlib import redirect_stderr, redirect_stdout
+from types import SimpleNamespace
+
+import pytest
+
+from lu_machinery.dispatcher import cli, git, ownership, placement, store
+from lu_machinery.fleet_comms import peer_relay
+from lu_machinery.orchestration import fleet_repos, pr_ownership
+from lu_machinery.review import record_cf_verdict as recorder
+from tests.dispatcher.conftest import run_git
+
+TASK = "placed-successor"
+NONCE = "a" * 32
+REPO = "agentic-machinery/machinery"
+BRANCH = "topic"
+
+
+@pytest.fixture
+def placed(tmp_path, monkeypatch):
+    """Run both ends of the wire with distinct task directories, replacing only transport and forge."""
+    tasks = tmp_path / "authority" / "tasks"
+    tasks.mkdir(parents=True)
+    root = tmp_path / "checkout"
+    root.mkdir()
+    run_git(root, "init", "--template=", "-b", "main")
+    path = tasks / f"{TASK}.json"
+    path.write_text(json.dumps({
+        "schema_version": 2, "task_id": TASK, "run_nonce": NONCE, "status": "running",
+        "placement": {"server": "peer"}, "mode": "workspace-write", "repo": "machinery", "repository": REPO,
+        "worktree_path": str(root), "publish_branch": BRANCH, "worktree_branch": "codex/successor",
+        "agent": "codex", "model": "gpt-6.3-astra", "owned_paths": ["original.py"],
+    }))
+    pr = {"number": 17, "headRefOid": "b" * 40, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False}
+    monkeypatch.setattr(pr_ownership, "_gh_pr", lambda *a, **kw: dict(pr))
+    monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda key: SimpleNamespace(active_github=REPO))
+    monkeypatch.setattr(git, "resolve_repo", lambda key: (root, {}))
+    monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, str(tmp_path))
+    monkeypatch.setenv(ownership.TASK_ID_ENV, TASK)
+    monkeypatch.setenv("LU_PLACED_LAUNCH", f"{TASK}:{placement.run_hash(TASK, NONCE)}:1")
+    monkeypatch.setenv(peer_relay.RELAY_ENV, "test-authority")
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "peer" / "tasks"))
+    monkeypatch.setattr(peer_relay, "placed_head", lambda: "b" * 40)
+
+    def ssh(alias, request, body):
+        assert alias == "test-authority"
+        with monkeypatch.context() as host, redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            host.delenv(ownership.PLACED_WORKTREE_ENV)
+            host.delenv(ownership.TASK_ID_ENV)
+            host.delenv(peer_relay.RELAY_ENV)
+            host.setenv("LU_TASKS_DIR", str(tasks))
+            code = peer_relay.serve("peer", json.dumps(request), io.BytesIO((body or "").encode()))
+        return subprocess.CompletedProcess([], code, out.getvalue().encode(), err.getvalue().encode())
+
+    monkeypatch.setattr(peer_relay, "_ssh", ssh)
+    return SimpleNamespace(tasks=tasks, path=path, root=root, pr=pr)
+
+
+def test_placed_status_sees_grant_after_launch_and_rejects_stale_run(placed, monkeypatch, capsys):
+    """A launch snapshot cannot show a later grant, and a different run's grant cannot authorize a path."""
+    args = ["status", TASK, "--run-nonce", NONCE]
+    assert cli.main(args) == 0
+    before = json.loads(capsys.readouterr().out)
+    assert before["status"] == "running" and before["owned_path_grants"] == []
+    with monkeypatch.context() as coordinator:
+        coordinator.delenv(ownership.TASK_ID_ENV)
+        coordinator.setenv("LU_TASKS_DIR", str(placed.tasks))
+        grant = store.grant_paths(TASK, NONCE, ["extra.py"], "test reason", "test approval")
+    assert cli.main(args) == 0
+    after = json.loads(capsys.readouterr().out)
+    assert after["owned_path_grants"][0]["grant_id"] == grant["grant_id"]
+    assert ownership.effective_scope(after) == ["original.py", "extra.py"]
+    assert "worktree_path" not in after
+    assert cli.main([*args[:-1], "d" * 32]) != 0
+    assert grant["grant_id"] not in capsys.readouterr().out
+    assert cli.main(["status", "other-task"]) != 0
+    capsys.readouterr()
+    with monkeypatch.context() as stale:
+        stale.setenv("LU_PLACED_LAUNCH", f"{TASK}:{placement.run_hash(TASK, 'd' * 32)}:1")
+        assert cli.main(["status", TASK]) != 0
+        assert grant["grant_id"] not in capsys.readouterr().out
+    placed.path.write_text(json.dumps({**json.loads(placed.path.read_text()), "settling_at": "now"}))
+    assert cli.main(["status", TASK]) != 0
+    assert grant["grant_id"] not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("defect", [None, "moved", "wrong-branch", "no-binding", "dead", "other-owner", "fork"])
+def test_takeover_checks_the_live_successor_and_persists_only_on_authority(placed, monkeypatch, capsys, defect):
+    """Peer-local liveness loses a valid successor, while trusting the peer could displace a live owner."""
+    monkeypatch.setattr(pr_ownership, "_rerun_allowance", lambda *args: "unspent")
+    monkeypatch.setattr(pr_ownership, "liveness", lambda row: bool(row) and defect != "dead")
+    if defect == "moved":
+        placed.pr["headRefOid"] = "c" * 40
+    if defect == "wrong-branch":
+        placed.pr["headRefName"] = "another"
+    if defect == "fork":
+        placed.pr["isCrossRepository"] = True
+    if defect == "no-binding":
+        record = json.loads(placed.path.read_text())
+        record["worktree_branch"] = record.pop("publish_branch")
+        placed.path.write_text(json.dumps(record))
+    if defect == "other-owner":
+        owner = {**json.loads(placed.path.read_text()), "task_id": "owner", "worktree_branch": BRANCH}
+        (placed.tasks / "owner.json").write_text(json.dumps(owner))
+    code = pr_ownership.main(["accept", "--repo", REPO, "--pr", "17"])
+    result = json.loads(capsys.readouterr().out)
+    handoffs = pr_ownership.load(placed.tasks.parent / "pr_ownership" / "state.json")["handoffs"]
+    assert not pr_ownership.state_path().exists()
+    if defect:
+        assert code != 0 and not handoffs
+        assert result["error"] == {
+            "moved": "relay_review_head_moved", "wrong-branch": "relay_review_branch_mismatch",
+            "no-binding": "publish_branch_required", "fork": "relay_review_cross_repository",
+            "dead": "relay_pr_ownership_refused", "other-owner": "relay_pr_ownership_refused",
+        }[defect]
+    else:
+        assert code == 0 and result["accepted"]
+        receipt = handoffs[pr_ownership.pr_key(REPO, 17)]
+        assert receipt["successor"] == TASK and receipt["head"] == placed.pr["headRefOid"]
+
+
+def test_placed_accept_never_drops_an_explicit_empty_predecessor(placed, monkeypatch):
+    """An empty queue-custody argument must not silently become an ordinary ownership transfer."""
+    monkeypatch.setattr(pr_ownership, "liveness", bool)
+    monkeypatch.setattr(pr_ownership, "_rerun_allowance", lambda *args: "unspent")
+    assert pr_ownership.main(["accept", "--repo", REPO, "--pr", "17", "--from", ""]) == 2
+    assert not (placed.tasks.parent / "pr_ownership" / "state.json").exists()
+
+
+def test_budget_before_resolution_fetches_only_pinned_head_without_moving_refs(placed, tmp_path, monkeypatch, capsys):
+    """The peer pushed a new commit whose object is absent from the authority's otherwise related history."""
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    run_git(origin, "init", "--template=", "-b", "main")
+    identity = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid")
+    run_git(origin, *identity, "commit", "--allow-empty", "-m", "Base")
+    base = run_git(origin, "rev-parse", "HEAD")
+    run_git(placed.root, "remote", "add", "origin", str(origin))
+    run_git(placed.root, "fetch", "--no-write-fetch-head", "origin")
+    run_git(origin, "switch", "-c", BRANCH)
+    (origin / "original.py").write_text("value = 1\n")
+    run_git(origin, "add", "original.py")
+    run_git(origin, *identity, "commit", "-m", f"Change\n\nX-Agent: codex/{TASK}")
+    head = run_git(origin, "rev-parse", "HEAD")
+    run_git(origin, "switch", "main")
+    placed.pr["headRefOid"] = head
+    monkeypatch.setattr(peer_relay, "placed_head", lambda: head)
+    monkeypatch.setattr(recorder, "_review_github", lambda _: SimpleNamespace(stored=REPO, active=REPO))
+    monkeypatch.setattr(recorder, "_review_repository_root", lambda *_: placed.root)
+    monkeypatch.setattr(recorder, "_run_json", lambda *_: dict(placed.pr))
+    monkeypatch.setattr(recorder, "_pages", lambda *_: [{"sha": head}])
+    monkeypatch.setattr(recorder.GitHubAdapter, "identity", lambda _: "fleet")
+    monkeypatch.setattr(recorder.GitHubAdapter, "comments", lambda *_: [])
+    monkeypatch.setattr(recorder, "_repair_round", lambda **_: None)
+    refs = run_git(placed.root, "show-ref")
+    assert run_git(origin, "merge-base", "main", head) == base
+    with pytest.raises(subprocess.CalledProcessError):
+        run_git(placed.root, "cat-file", "-e", head)
+    code = recorder.budget_check_main(["--repository", REPO, "--pr", "17", "--review-profile", "ukrainian"])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 0 and result["admitted"] and result["head"] == head, result
+    assert run_git(placed.root, "merge-base", "origin/main", head) == base
+    assert run_git(placed.root, "show-ref") == refs
+    assert not (placed.root / ".git" / "FETCH_HEAD").exists()
+
+
+@pytest.mark.parametrize("profile", ["code", "infra", "ukrainian"])
+def test_profile_survives_placed_dispatch_wait_and_verdict_recording(placed, monkeypatch, capsys, profile):
+    """A placed review must reach the recorder with the admitted child's profile, parent and exact head."""
+    task, nonce = "review-child", "e" * 32
+    head = placed.pr["headRefOid"]
+
+    def admit(args):
+        assert args.review_profile == profile and args.pinned_head == head
+        assert args.require_review_verdict and args.review_mode == "cross_family"
+        reply = b"VERDICT: APPROVE\n"
+        (placed.tasks / f"{task}.json").write_text(json.dumps({
+            "schema_version": 2, "task_id": task, "run_nonce": nonce, "mode": args.mode, "status": "done",
+            "require_review_verdict": True, "review_profile": args.review_profile, "review_branch": args.branch,
+            "pr": args.pr, "pinned_head": args.pinned_head, "repository": REPO, "parent_task_id": TASK,
+            "parent_run_nonce": NONCE, "result_sha256": hashlib.sha256(reply).hexdigest(),
+        }))
+        (placed.tasks / f"{task}.result").write_bytes(reply)
+        print(task, nonce, sep="\n")
+        return 0
+
+    def record(task_id, *, pr_number, review_mode, **kwargs):
+        assert (task_id, pr_number, review_mode) == (task, 17, "cross_family")
+        child, _ = recorder._task(task_id, store.tasks_dir())
+        assert child["review_profile"] == profile and child["pinned_head"] == head
+        return {"status": "posted"}
+
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    monkeypatch.setattr(cli, "_dispatch", admit)
+    monkeypatch.setattr(recorder, "record", record)
+    code = cli.main([
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--effort", "high", "--worktree",
+        "--mode", "read-only", "--require-review-verdict", "--review-profile", profile, "--risk", "high",
+        "--repo", "machinery", "--pr", "17", "--pinned-head", head, "--branch", BRANCH, "--prompt", "Review PR",
+    ])
+    assert code == 0 and capsys.readouterr().out.splitlines() == [task, nonce]
+    assert cli.main(["wait", task, "--run-nonce", nonce, "--timeout", "1"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["status"] == "done" and "result" not in status
+    assert cli.main(["wait", task, "--run-nonce", nonce, "--reply"]) == 0
+    assert json.loads(capsys.readouterr().out)["result"] == "VERDICT: APPROVE\n"
+    assert recorder.main(["--task-id", task, "--pr", "17"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "posted"
