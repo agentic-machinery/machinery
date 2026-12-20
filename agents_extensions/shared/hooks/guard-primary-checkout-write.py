@@ -135,11 +135,14 @@ A command word whose value is known is read through it: ``"$LU_PYTHON" -m x`` is
 interpreter, ``T=tee; $T f`` is ``tee``, ``C="tee f"; $C`` splits into ``tee f`` and an
 empty value drops out (``E=; $E tee f`` is ``tee f``). A command word that resolves to an
 absolute path names a program file, never a builtin, so it does not make other variables
-unknown (a function of that name has its body read where it is defined). Words that are data are not command words: a ``case`` selector, an array
+unknown (a function of that name has its body read where it is defined). A value the
+session itself provides (the interpreter variables) is read as one word even when it holds
+spaces, since its documented use quotes it. Words that are data are not command words: a ``case`` selector, an array
 literal ``NAME=( ... )``, arithmetic ``(( ... ))`` / ``$(( ... ))`` and the inside of
-``[[ ... ]]``; a command substitution inside them is read as commands again. The words
+``[[ ... ]]``; a command substitution inside them is read as commands again. Data runs
+nothing, so it makes no variable unknown, except arithmetic, which can assign. The words
 after a substitution stay operands of the command before it (``$T $(x) f``,
-``echo $(x) f``). These keywords are read as Bash reads them when written literally, in
+``echo $(x) f``), keywords among them included (``$T $(x) case f``). These keywords are read as Bash reads them when written literally, in
 nested command strings too, as everywhere in this parser.
 
 Not covered: an unknown value can hold a whole command, so an unresolved command with no
@@ -1067,7 +1070,8 @@ class _Expander:
         self.timed = False  # the segment being built started with a ``time`` the expander removed
         self.refusal: Optional[str] = None  # noqa: UP045 - why that segment is undecidable
         self.selector = False  # the segment being built is a ``case WORD in`` header
-        self.data_parens: set[str] = set()  # open paren frames that hold words, not commands
+        # Open paren frames that hold data, not commands, and which kind (`_inert`).
+        self.data_parens: dict[str, str] = {}
         self.conditionals: list[int] = []  # frame depth of each open ``[[``
         # Frame depth -> the command a substitution interrupted, whose operands go on after
         # its ``)``: the unresolved command word as written, or "" for a resolved one.
@@ -1203,14 +1207,27 @@ class _Expander:
 
     # -- segments ------------------------------------------------------------
 
-    def _segment(self, tokens: list[str], prev_op: str, next_op: str) -> list[ShellWord]:
-        body, header = self._strip_reserved(tokens)
+    def _segment(self, tokens: list[str], prev_op: str, next_op: str, role: str = "") -> list[ShellWord]:
+        """Expand one segment. ``role`` is "" for a command, else what the words are (#2506).
+
+        ``operands``: they go on after a substitution in an unresolved command (``$T $(x) case f``),
+        where no word is reserved or assigns; that command may be a builtin that binds from them.
+        ``words``: data in which nothing binds or runs (`_inert`).
+        """
+        if role == "operands":
+            body, header = tokens, ""
+            self.timed = self.selector = False
+            self._opaque()
+        else:
+            body, header = self._strip_reserved(tokens)
         self.uv_dir_bound = self._bound("UV_WORKING_DIR")
         # ``UV_ENV_FILE`` names a dotenv file a nested uv reads ``UV_WORKING_DIR`` from.
         self.uv_env_file_bound = self._bound("UV_ENV_FILE")
         self.refusal = None
         if not body:
             return []
+        if role == "operands":
+            return [self._expand(tok) for tok in body]
         unconditional = (
             not self.frames and not self.poisoned and prev_op in _STATEMENT_START and next_op in _STATEMENT_END
         )
@@ -1231,25 +1248,30 @@ class _Expander:
         # Expansion sees the state from before this command's own effects.
         cmd, cmd_index = _command_word(body)
         words = [self._expand(tok, eval_arg=cmd == "eval" and i > cmd_index) for i, tok in enumerate(body)]
-        external = cmd_index < len(words) and words[cmd_index].unresolved_at is None and words[cmd_index][:1] == "/"
         reference = _VAR_REF_RE.fullmatch(body[cmd_index]) if cmd_index < len(body) else None
-        value = self._lookup(reference.group(1) or reference.group(2)) if reference else None
+        name = (reference.group(1) or reference.group(2)) if reference else ""
+        value = self._lookup(name) if reference else None
         if self.timed:
             self.refusal = _timed_refusal(words)  # judged on the words as expanded, before the split
-        if value is not None and (not value or _WHITESPACE_RE.search(value)):
-            # ``C="tee f"; $C`` and ``E=; $E tee f`` (#2506): the value is known, and unquoted
-            # the shell splits it into the command and its first operands, or drops it.
-            # Quoted, it names no program, so reading it split refuses no working command.
+        if value and name not in self.bindings and _WHITESPACE_RE.search(value):
+            # The session's own value, never assigned here: an interpreter under a directory
+            # with a space in its name. Its documented use quotes it, so it is one word.
+            words[cmd_index] = ShellWord(value, raw=words[cmd_index].raw)
+        elif value is not None and (not value or _WHITESPACE_RE.search(value)):
+            # ``C="tee f"; $C`` and ``E=; $E tee f`` (#2506): the command assigned the value, and
+            # unquoted the shell splits it into the command and its first operands, or drops it.
             words[cmd_index : cmd_index + 1] = [
                 ShellWord(part, raw=words[cmd_index].raw) for part in _WHITESPACE_RE.split(value) if part
             ]
+        external = cmd_index < len(words) and words[cmd_index].unresolved_at is None and words[cmd_index][:1] == "/"
         if header:
             self._forget_leading_names(body)
         for tok in body[:lead]:  # ``S=x cmd``: cmd's environment, never a binding
             self._forget(_ASSIGN_RE.match(tok).group(1))
         if any(frame.startswith("paren:") for frame in self.frames):
             self._forget_leading_names(body[lead:])
-        self._command_effects(body, unconditional=unconditional, external=external)
+        if role != "words" and not self.selector:  # data runs nothing, so it has no command's effects
+            self._command_effects(body, unconditional=unconditional, external=external)
         return words
 
     def _command_effects(self, body: list[str], *, unconditional: bool, external: bool) -> None:
@@ -1290,17 +1312,19 @@ class _Expander:
 
     # -- words that are not commands (#2506) -----------------------------------
 
-    def _inert(self) -> bool:
-        """Whether words here are data: inside ``[[ ]]``, an array literal or arithmetic.
+    def _inert(self) -> str:
+        """"" where words are commands, else the kind of data they are.
 
-        The innermost parenthesis opened since the enclosing ``[[`` decides; a command
-        substitution inside any of them runs commands again.
+        ``words`` inside ``[[ ]]`` or an array literal, where nothing binds or runs;
+        ``arithmetic`` inside ``(( ))``, which can assign. The innermost parenthesis opened
+        since the enclosing ``[[`` decides; a command substitution inside any of them runs
+        commands again.
         """
         start = self.conditionals[-1] if self.conditionals else 0
         for frame in reversed(self.frames[start:]):
             if frame.startswith("paren:"):
-                return frame in self.data_parens
-        return bool(self.conditionals)
+                return self.data_parens.get(frame, "")
+        return "words" if self.conditionals else ""
 
     def _closes_glued(self, index: int) -> bool:
         """Whether the ``((`` ending at ``tokens[index]`` closes with ``))``.
@@ -1321,14 +1345,16 @@ class _Expander:
     def _open_paren(self, tok: str, index: int, opener: str) -> None:
         """Open a parenthesis and record whether it holds data; ``opener`` is the word before it."""
         if opener.endswith("$") or opener in ("<", ">"):
-            data = False  # a command or process substitution runs its commands
-        elif _ASSIGN_RE.fullmatch(opener) or (isinstance(tok, _GluedParen) and self._closes_glued(index)):
-            data = True  # ``NAME=( words )`` and ``(( expression ))``
+            data = ""  # a command or process substitution runs its commands
+        elif _ASSIGN_RE.fullmatch(opener):
+            data = "words"  # ``NAME=( words )``
+        elif isinstance(tok, _GluedParen) and self._closes_glued(index):
+            data = "arithmetic"  # ``(( expression ))``
         else:
             data = self._inert()  # a subshell, or grouping inside ``[[ ]]`` or arithmetic
         self._operator(tok)
         if data:
-            self.data_parens.add(self.frames[-1])
+            self.data_parens[self.frames[-1]] = data
 
     def run(self) -> list[ShellSegment]:
         segments: list[ShellSegment] = []
@@ -1343,7 +1369,11 @@ class _Expander:
                 # Reserved words and compound frames can defer or repeat this command.
                 simple_command = not self.frames and not self.poisoned
                 inert = self._inert()
-                words = self._segment(current, prev_op, tok)
+                # ``$T $(x) f`` and ``echo $(x) $(y) f``: the words after a substitution are
+                # still operands of the command before it, not a new command.
+                continues = self.substituted.get(len(self.frames)) if prev_op == ")" and not inert else None
+                role = "operands" if continues else "words" if inert == "words" else ""
+                words = self._segment(current, prev_op, tok, role)
                 if words:
                     scope = tuple(int(frame.split(":", 1)[1]) for frame in self.frames if frame.startswith("paren:"))
                     segment = ShellSegment(
@@ -1357,11 +1387,9 @@ class _Expander:
                         simple_command=simple_command and not self.frames and len(words) == len(current),
                     )
                     depth = len(self.frames)
-                    segment.inert = inert or self.selector
+                    segment.inert = bool(inert) or self.selector
                     if not segment.inert:
-                        # ``$T $(x) f`` and ``echo $(x) $(y) f``: the words after a substitution
-                        # are still operands of the command before it, not a new command.
-                        segment.continues = self.substituted.get(depth) if prev_op == ")" else None
+                        segment.continues = continues
                         attached = tok == "(" and (opener.endswith("$") or opener in ("<", ">"))
                         if attached and segment.continues is not None:
                             pass  # the same command goes on
@@ -1370,7 +1398,7 @@ class _Expander:
                         else:
                             self.substituted.pop(depth, None)
                     # The keyword as written: ``[[`` from an expansion is an ordinary word.
-                    if not inert and words[0].raw == "[[" and words[-1].raw != "]]":
+                    if not inert and continues is None and words[0].raw == "[[" and words[-1].raw != "]]":
                         self.conditionals.append(depth)
                     elif self.conditionals and self.conditionals[-1] == depth and words[-1].raw == "]]":
                         self.conditionals.pop()

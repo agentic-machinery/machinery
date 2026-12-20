@@ -144,6 +144,10 @@ def _run(places: dict[str, Path], where: str, command: str, *, env: dict[str, st
         ("primary", "$T $(echo -a) AGENTS.md", "$T"),
         ("primary", "$T <(echo x) AGENTS.md", "$T"),
         ("primary", "LOG=$(date +%s) $T AGENTS.md", "$T"),
+        # After a substitution the words are operands, a keyword's spelling included.
+        ("primary", "$(command -v stat) case tracked.md", "$(...)"),
+        ("primary", "$(command -v stat) time", "$(...)"),
+        ("primary", "echo $(date) [[ && $T AGENTS.md", "$T"),
         # An argument of unknown value and a relative one after an unknown cd may name the primary.
         ("primary", '"$TOOL" "$ARG"', "$TOOL"),
         ("primary", 'cd "$SOMEWHERE" && $UNSET AGENTS.md', "$UNSET"),
@@ -195,6 +199,10 @@ def test_unresolved_command_word_denial_reaches_agy_with_the_variable_name(place
         'timeout 60 "$LU_PYTHON" -m a status; "$LU_PYTHON" -m b status',
         'PY="$LU_PYTHON"; "$PY" -m lu_machinery.publish read queue-status --number 5',
         'for task in a b; do "$LU_PYTHON" -m lu_machinery.dispatch status "$task"; done',
+        # Shell data before it runs nothing, so the session's value still holds.
+        '[[ "$MODE" == read && "$MODE" != dry ]] && "$LU_PYTHON" -I -m lu_machinery.dispatch list',
+        'case "$MODE" in read) "$LU_PYTHON" -I -m lu_machinery.dispatch list ;; esac',
+        'NAMES=( $FIRST second ); "$LU_PYTHON" -I -m lu_machinery.dispatch list',
         # The interpreter guard the delivery skill documents, then the bound interpreter.
         'if [[ "${LU_PYTHON:-}" != /* || ! -f "$LU_PYTHON" || ! -x "$LU_PYTHON" ]]; then\n'
         "  printf '%s\\n' 'Error: missing_interpreter_binding' >&2\n  exit 1\nfi\n"
@@ -218,6 +226,8 @@ def test_documented_interpreter_variable_keeps_working_from_the_primary_checkout
         ('read -r LU_PYTHON; "$LU_PYTHON" AGENTS.md', None),
         # A nested shell may run under another value.
         ("LU_PYTHON=/usr/bin/tee sh -c '\"$LU_PYTHON\" AGENTS.md'", None),
+        # Arithmetic can assign through a name held in a variable.
+        ('(( $NAME = 1 )); "$LU_PYTHON" AGENTS.md', None),
     ],
 )
 def test_interpreter_variable_without_a_known_value_is_an_unresolved_command_word(places, command: str, env):
@@ -225,6 +235,19 @@ def test_interpreter_variable_without_a_known_value_is_an_unresolved_command_wor
     result = _run(places, "primary", command, env=env)
     assert result.returncode == 2, command
     assert REFUSAL in result.stderr and "$LU_PYTHON" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        '"$LU_PYTHON" -I -m lu_machinery.dispatch list',
+        '"$LU_PYTHON" -m a status && "${LU_PYTHON}" -m b status',
+    ],
+)
+def test_interpreter_path_holding_a_space_is_one_command_word(places, command: str):
+    """Defect class: a quoted interpreter path is split at a space and read as another command."""
+    result = _run(places, "primary", command, env={"LU_PYTHON": "/opt/install tools/bin/python"})
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize(
