@@ -4,7 +4,8 @@
 **Input:** the signal inventory of 2026-12-20, [PR #3064](https://github.com/agentic-machinery/machinery/pull/3064) at
 head `13d2b04b32b3`. That PR is open and its last head is unreviewed, so this document re-checked the facts it relies on.
 
-This repository is public. Host names, addresses, alert routing and rule thresholds are left out on purpose.
+This repository is public. Host names, addresses, alert routing, rule thresholds and live
+readings of alerts, load or worker placement are left out on purpose; the CTO holds them.
 
 ## 1. Recommendation
 
@@ -32,7 +33,7 @@ Signals exist, but nothing is bound to act on them. Three measurements from toda
 
 | Measurement | Result | Source |
 | --- | --- | --- |
-| Alerts firing at 12:12Z | 12 instances. Seven have fired for more than a day, three of them since 13 December | `GET /api/ops/v1/alerts` |
+| Firing alerts | Several have been firing for days with no recorded decision (#2897 found the same on 17 December) | `GET /api/ops/v1/alerts` |
 | Alert rules that name an owner and an action | 132 of the 133 rules that could be parsed have an `action` text; 132 have a specific owner | private rule files, parsed today; 4 of 22 files did not parse |
 | Finished formal reviews, 18 December 21:20Z to 20 December 12:17Z | 136 finished. 126 have a row in the publication ledger: median delay 1.9 minutes, 90th percentile 2.5, maximum 111.6, four above 30. **Ten have no row** | Monitor task API joined to `batch_state/model-stats/publications.jsonl` |
 
@@ -128,7 +129,7 @@ passes.
 
 ## 5. The handler loop
 
-`python -m lu_machinery.signals tick`, started by one timer every five minutes, single instance, on the main server.
+`python -m lu_machinery.signals tick`, started by one timer every five minutes, single instance, on one host.
 
 ```text
 read signals ──> unknown? ──> keep the case open, raise "source unreadable"
@@ -235,8 +236,8 @@ unreliable; the sender is one small adapter.
 ### Two requirements on the sender
 
 1. **Email must not depend on what it reports.** It may not need a model call, an agent session or a subscription
-   sign-in. A sign-in expired overnight and stopped the CTO seat for about five hours (#2942); an alert that needed that
-   sign-in would have failed with it.
+   sign-in. An expired sign-in has already stopped a seat (#2942); an alert that needed that sign-in would have
+   failed with it.
 2. **Something outside must notice silence.** After each successful tick, the loop pings an outside dead-man service,
    which alerts when the ping [does not arrive on time](https://healthchecks.io/docs/). Healthchecks.io offers
    [20 jobs free](https://healthchecks.io/pricing/). The ping is a random address with no content.
@@ -250,10 +251,10 @@ were meant. "Cause fix" comes first in every row; the handler is the backstop.
 | --- | --- | --- | --- | --- | --- |
 | 1 | Finished reviews recorded late | Records live in `batch_state/model-stats/publications.jsonl`, which answers the inventory's open question. Recording is a separate command someone must run | Later: record at settlement, in the dispatcher | Formal review `done` for 10 minutes without a ledger row (four times the 90th percentile) | **act:** run `record_cf_verdict`, which checks the head and reports `already recorded` on a repeat. A `BLOCKED` reply goes to the author lane, because policy forbids recording one that only waits for CI. A refusal goes there too |
 | 2 | Unspent allowance | Account Watch already forecasts, starts queued read-only work and notifies once per window. If its queue is empty, nothing follows the notice | Coordinators keep the queue filled | Existing forecast; queue empty with allowance expiring | **act** (existing): start queued work. New: escalate an empty queue after two hours and verify that the forecast falls |
-| 3 | Main server overloaded | A CPU-pressure rule exists. Admission already refuses work on memory pressure; CPU pressure is only observed (`docs/runbooks/admission-psi-shadow.md`) | Decide on CPU admission under #2960, with data | Existing rule, plus `GET /api/ops/v1/load-samples` | **propose:** name the largest consumers and their owners. Never kill a task |
-| 4 | Second server idle, unnoticed | **Proven defect: the reading cannot tell idle from busy.** `_atlas_load_is_active` (`lu_machinery/api/occupancy.py:383`) counts any load average of 1.0 or more as work, and `occupancy.py` does not count workers placed on that server. At 12:20Z it showed no occupants and no named job there and read `active` on load alone, while `GET /api/fleet/workers/v1` listed six live workers | Count placed workers and named jobs, then stop using load. In that order: dropping load first would mark a busy server idle | Existing empty-host item, once corrected | **propose:** tell the coordinators there is room. Placement already prefers the second server |
+| 3 | Host overloaded | A CPU-pressure rule exists. Admission already refuses work on memory pressure; CPU pressure is only observed (`docs/runbooks/admission-psi-shadow.md`) | Decide on CPU admission under #2960, with data | Existing rule, plus `GET /api/ops/v1/load-samples` | **propose:** name the largest consumers and their owners. Never kill a task |
+| 4 | Idle host not noticed | **Proven defect: the reading cannot tell idle from busy.** `_atlas_load_is_active` (`lu_machinery/api/occupancy.py:383`) counts any load average of 1.0 or more as work, and `occupancy.py` never counts workers placed on a peer host. Example with made-up values: a host with load 1.2 and nothing to do reads `active`, and so does a host with three placed workers, shown with no occupants | Count placed workers and named jobs, then stop using load. In that order: dropping load first would mark a busy host idle | Existing empty-host item, once corrected | **propose:** tell the coordinators there is room. Placement already prefers a peer with headroom |
 | 5 | Errors in the service journal | A burst rule exists. Slow, steady errors may stay below it; the rate was not measured | Per error, in its own lane | Daily count by unit and error fingerprint; new or doubled | **propose:** one case per fingerprint to the owning lane, reusing `lu_machinery/ops/error_digest.py` |
-| 6 | Daily news intake not scheduled | The timer was added today. At 12:16Z `GET /api/news?since=7d` still returned 0 | Finish #3019 | `scheduled-job-overdue`: no success in 26 hours. A run that stores nothing is not a success | **act:** start the job once, then escalate |
+| 6 | Daily news intake not scheduled | Scheduling landed today; `GET /api/news` had no items yet when read | Finish #3019 | `scheduled-job-overdue`: no success in 26 hours. A run that stores nothing is not a success | **act:** start the job once, then escalate |
 | 7 | Research started read-only | `--mode read-only` without a review or coordinator role becomes `research` (`lu_machinery/dispatcher/cli.py:921`). It cannot write the file its brief asks for | Refuse at dispatch when a read-only brief names a file or pull request to deliver | A read-only research task that ends `no_deliverable` | **propose:** send the dispatcher the corrected command. Never restart with write access automatically |
 | 8 | Retro follow-ups not done | `retro_ledger validate --as-of <date>` already exits 1 when rows are due. In this repository only a CTO recipe mentions it. Four of the five decisions of 13 December are open and unchanged since that day | None: the check exists and needs a scheduled reader | That command, daily | **propose:** one case per due decision to its owner, then the CTO seat |
 
@@ -304,7 +305,8 @@ changed).
 
 Each step is one pull request and is useful without the next.
 
-1. **Fix the proven defect** in `occupancy.py`, with two tests: a server with a placed worker is busy, and a server with load but no worker and no named job is idle.
+1. **Fix the proven defect** in `occupancy.py`, with two tests: a host with a placed worker is busy, and a host with load but no worker
+   and no named job is idle.
 2. **Registry and CI tests.** Unhandled signals enter as `manual` with a review date. This gives the first true count.
 3. **Ledger**: table, writer, chain check and the two routes. The schema change goes through the infrastructure lane.
 4. **Loop in observe mode** for one week. It writes cases and takes no action; compare them with what people did.
@@ -362,5 +364,5 @@ sign-in expires, and is hard to audit. Agents belong behind the loop, for cases 
 - Whether the seven or the eight problems are the owner's list; all eight are covered.
 - Why each of the ten unrecorded reviews has no row. At least three belong to a pull request whose head moved before
   recording, so for those the handler escalates instead of recording.
-- The past load on the main server, and the journal error rate. Observe mode measures both before any threshold is set.
+- The past host load and the journal error rate. Observe mode measures both before any threshold is set.
 - Which phone system the owner uses. It matters only if ntfy replaces Discord.
