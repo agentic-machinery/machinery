@@ -371,6 +371,32 @@ def test_a_reviewer_canary_reads_another_familys_pr_and_spends_no_round() -> Non
     assert tr.targets_for(config, seat, pulls[:1]) == []
 
 
+def test_real_use_counts_each_role_and_a_missing_tool_answer(tmp_path: Path) -> None:
+    """Defect class: real tasks are told a tool is missing and no number shows it, or an unread log counts as no use."""
+    def record(name: str, lines: list[str] | None, **fields: object) -> dict:
+        path = tmp_path / name
+        if lines is not None:
+            path.write_text("\n".join(lines), encoding="utf-8")
+        return {"task_id": name, "schema_version": 2, "mode": "read-only", "log_paths": {"stdout": str(path)}, **fields}
+
+    quoted = "command not found\n" + "real work\n" * 400 + "3 passed in 1.0s"
+    rows = {row["role"]: row for row in tr.usage_by_role([
+        record("w1", _codex("git push origin HEAD", "ok") + _codex(PYTEST, quoted), mode="workspace-write"),
+        record("w2", None, mode="workspace-write"),
+        record("r1", _claude("Bash", {"command": PYTEST}, "No module named pytest", error=True),
+               review_author_model="gpt-6.2-sol"),
+        record("c1", _agy("gh pr list", "[]"), orchestrator={}),
+    ])}
+    assert (rows["writer"]["tasks"], rows["writer"]["unread"]) == (2, 1)
+    assert rows["writer"]["tools"]["push"] == {"used": 1, "calls": 1, "missing": 0}
+    assert rows["writer"]["tools"]["tests"] == {"used": 1, "calls": 1, "missing": 0}
+    assert rows["reviewer"]["tools"]["tests"] == {"used": 1, "calls": 1, "missing": 1}
+    assert rows["coordinator"]["tools"]["github"]["calls"] == 1
+    run = {**_run(12), "usage": {"since": "x", "until": "y", "roles": list(rows.values())}}
+    table = tr.usage_markdown(tr.weekly_usage([run, run], until=datetime(2026, 12, 13, tzinfo=UTC)))
+    assert "| reviewer | tests | 2 | 0 | 2 | 2 | 2 |" in table
+
+
 def test_a_reviewer_tries_the_next_pr_and_keeps_the_refusal_text(tmp_path: Path) -> None:
     """Defect class: the newest PR has red checks, so reviewers go unmeasured for days with no readable reason."""
     config = tr.load_config()

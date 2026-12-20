@@ -31,6 +31,12 @@ the PR, so it uses no review round, and it posts no verdict. When a PR is refuse
 cannot be set up, for example for failed checks or an old Node version, it tries one more. A PR with
 conflicts is never chosen. With no such PR its tools are not run.
 
+## Real use
+
+Each stored run also counts the real tasks that ended since the previous one, per role and tool: how many used it, how
+often, and how many were told it is missing or forbidden. The counts come from the task logs, the same source as the
+trace's tool counts (`lu_machinery/telemetry/tool_usage.py`). A log that cannot be read is counted as unread.
+
 ## Commands
 
 ```bash
@@ -45,7 +51,7 @@ reason `admission` if it never gets in. Nothing is launched later than four hour
 or after a canary whose end is not proven.
 
 A partial run needs `--no-store`, because stored runs always cover every seat and server. `weekly` prints the retro's
-table for the last seven days.
+tables for the last seven days: the daily check and real use.
 
 ## Schedule
 

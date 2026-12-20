@@ -36,7 +36,8 @@ _TOOL_MARKERS = (b"tool", b"command_execution", b"web_search", b"file_change", b
 _CMD_START = r"(?:^|[;&|(\n]|\$\()\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:(?:timeout|nice|env|time|uv\s+run|xvfb-run)(?:\s+-\S+)*(?:\s+\d+\S*)?\s+)*"
 _TEST_RUNNER = re.compile(
     _CMD_START + r"(?:\S*/)?(?P<runner>"
-    r"python3?(?:\.\d+)?(?:\s+-[A-Za-z]+)*\s+-m\s+pytest|pytest|py\.test|vitest|jest"
+    # ``"$LU_PYTHON" -m pytest``: an interpreter named by a variable, its quotes blanked by ``_shell_words``.
+    r"(?:python3?(?:\.\d+)?|''|\$\w+|\$\{[^}\s]+\})(?:\s+-[A-Za-z]+)*\s+-m\s+pytest|pytest|py\.test|vitest|jest"
     r"|npx(?:\s+-\S+)*\s+(?:vitest|jest|playwright\s+test)|playwright\s+test"
     r"|(?:npm|pnpm|yarn)\s+(?:run\s+)?test(?::\S+)?|go\s+test|cargo\s+test|node\s+--test)(?![\w.-])"
 )
@@ -269,6 +270,8 @@ class _Collector:
             return
         usage.test_runs += 1
         name = " ".join(runner.group("runner").split())
+        if name.startswith(("''", "$")):
+            name = "python" + name[name.index(" "):]
         segment = _SEGMENT_END.split(words[runner.end():], maxsplit=1)[0]
         shown = (redact_text(" ".join([name, *_shown_arguments(segment)])) or "")[:MAX_COMMAND_CHARS]
         if shown and shown not in usage.test_commands and len(usage.test_commands) < MAX_TEST_COMMANDS:

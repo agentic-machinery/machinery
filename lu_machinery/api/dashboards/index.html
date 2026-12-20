@@ -1004,7 +1004,17 @@ function renderTools(check) {
   }).join("");
   return (check.status === "stale" ? '<p class="bad">Stale: two daily checks are missing, so the results below are old.</p>' : "")
     + `<p>${escapeHtml(counts.fail ?? "?")} fail, ${escapeHtml(counts.not_run ?? "?")} not measured, ${escapeHtml(counts.pass ?? "?")} work.</p>`
-    + `<div class="table-wrap"><table><thead><tr><th>Role</th><th>Server</th><th>Tool</th><th>Result</th><th>Change</th><th>Open since</th><th>Detail</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+    + `<div class="table-wrap"><table><thead><tr><th>Role</th><th>Server</th><th>Tool</th><th>Result</th><th>Change</th><th>Open since</th><th>Detail</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    + renderToolUse(check.usage);
+}
+
+function renderToolUse(usage) {
+  if (!usage || !Array.isArray(usage.roles)) return '<p class="warn">Use by real tasks was not counted: unknown.</p>';
+  const rows = usage.roles.flatMap(role => Object.entries(role.tools || {}).map(([tool, cell]) =>
+    `<tr><td>${escapeHtml(role.role)}</td><td>${escapeHtml(tool)}</td><td>${escapeHtml(cell.used)} of ${escapeHtml(role.tasks)}${role.unread ? ` (${escapeHtml(role.unread)} unread)` : ""}</td>`
+    + `<td>${escapeHtml(cell.calls)}</td><td class="${cell.missing ? "bad" : ""}">${escapeHtml(cell.missing)}</td></tr>`)).join("");
+  return `<p>Real tasks since ${escapeHtml(utc(usage.since))}:</p>`
+    + `<div class="table-wrap"><table><thead><tr><th>Role</th><th>Tool</th><th>Tasks that used it</th><th>Calls</th><th>Tasks told it is missing</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
 function renderChips(brief, reading = null, now = Date.now(), journalState = null) {

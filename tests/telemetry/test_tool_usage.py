@@ -63,6 +63,17 @@ def test_quoted_or_heredoc_test_names_are_not_test_runs(tmp_path: Path) -> None:
     assert usage.test_runs == 0
 
 
+def test_an_interpreter_named_by_a_variable_is_a_test_run(tmp_path: Path) -> None:
+    """Defect class: workers run tests as "$LU_PYTHON" -m pytest, and the count says that they never test."""
+    commands = ['"$LU_PYTHON" -m pytest -q tests/a.py', "$LU_PYTHON -I -m pytest -q tests/a.py",
+                '"${LU_PYTHON:-python}" -m pytest -q tests/a.py']
+    usage = tool_usage.summarize_log(_log(tmp_path, [_claude_call(str(i), "Bash", {"command": command}) for i, command in enumerate(commands)]
+                          + [_claude_call("x", "Bash", {"command": 'grep -rn "-m pytest" docs'})]))
+    assert usage is not None
+    assert usage.test_runs == len(commands)
+    assert all(command.startswith("python ") and "LU_PYTHON" not in command for command in usage.test_commands)
+
+
 def test_test_run_without_a_result_or_count_is_reported_unparsed(tmp_path: Path) -> None:
     """Defect class: a test run whose outcome is unknown is reported as passing with zero failures."""
     usage = tool_usage.summarize_log(_log(tmp_path, [
