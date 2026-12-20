@@ -46,7 +46,7 @@ curl -s 'http://localhost:8765/api/knowledge/cold-start?role=quality'  # role-sc
 # Generic or genuinely role-unknown session: skip the role-scoped request; remain pointer-free.
 curl -s "http://localhost:8765/api/comms/inbox?agent=$SESSION_HANDOFF_AGENT"  # queued deliveries for your seat
 # Fleet-comms durable authority: query live mode + parity (see fleet-comms-coordination.md)
-.venv/bin/python -m lu_machinery.fleet_comms plane-status
+curl -s "http://localhost:8765/api/comms/v1/plane-status"
 ```
 
 ### Public GitHub publishing
@@ -91,8 +91,9 @@ Example scoped dispatch fragment:
 Dispatch v2 records research metadata but does not inject registry pointers.
 Put relevant locators in the brief. A worker that relies on a record fetches it
 while active with `GET /api/knowledge/record/{id}?task=<task-id>`. A surfaced
-pointer is not proof of consumption; verify attributed fetch evidence before
-final disposition. Do not fetch irrelevant records to manufacture adoption.
+pointer is not proof of consumption; verify attributed fetch evidence
+(`/api/knowledge/monitor` has the totals) before final disposition. Do not
+fetch irrelevant records to manufacture adoption.
 
 Classification remains mandatory. Missing registry data is unknown, and does
 not justify fabricating pointers or claiming their delivery.
@@ -355,7 +356,7 @@ HEAD is on the canonical remote, a pull-request head or `main`) and no live
 process uses it, with the guarded
 `lu_machinery.orchestration.worktree_claims remove`; never by direct Git removal, and
 if the content is not published, publish it or record the owner and reason it
-stays. Before a branch sweep, inspect
+stays. Before a branch sweep, read `/api/git/cleanup?repo=<fleet repository key>` and inspect
 `lu_machinery.hygiene.branch_sweep --json` receipts; then apply only safe dispositions
 and prove no residue. Close linked issues only with all acceptance criteria
 verified on the delivered artifact; name any residual, owner and dependency.
@@ -526,7 +527,6 @@ agent-side reasoning.
 | Classify every file tied to this module (source/generated/published/stale) | `GET /api/artifacts/{track}/{slug}/files` |
 | Latest main + style reviews + "reviewer gaming" flag | `GET /api/artifacts/{track}/{slug}/review-snapshot` |
 | Does state.json agree with audit / reviews / published MDX? | `GET /api/artifacts/{track}/{slug}/drift` |
-| Is the public site actually reachable? | `GET /api/site/health` |
 | Recent GH Pages deployments | `GET /api/site/deployments` |
 | Which worktrees exist and which branches are they on? | `GET /api/worktrees` |
 | Open issues grouped by category, with supersede hints | `GET /api/issues/map` |
@@ -551,7 +551,7 @@ Claude Code 2.1.139 (`claude agents --format json` is rejected with
 `unknown option`; only the plaintext lister exists).
 
 To check ACTIVE DISPATCHES, use `/api/delegate/active` (Monitor API).
-To check OPEN PRs, use `gh pr list`. To check IN-FLIGHT WORKTREES,
+To check OPEN PRs, use `/api/git/pull-requests`. To check IN-FLIGHT WORKTREES,
 use `/api/worktrees`. `claude agents` does not replace any of these.
 
 (Encoded 2026-05-12 after queue item #2 in `2026-05-12-cold-start-followups-brief.md` was filed under the wrong assumption.)
@@ -562,7 +562,8 @@ use `/api/worktrees`. `claude agents` does not replace any of these.
 
 Every OPEN issue belongs to **exactly one stream epic**. The registry is
 `lu_machinery/config/issue_streams.yaml` (streams → epic numbers; mirrored in
-`docs/WORKSTREAMS.md` § Streams). This is how orchestrators stay on track and schedule:
+`docs/WORKSTREAMS.md` § Streams); read it with each epic's open issues at
+`/api/epics/graph/v1`. This is how orchestrators stay on track and schedule:
 
 **Only the CTO and eggbot open GitHub issues.** Epic and lane drivers report findings to the CTO
 through Fleet Comms; the CTO opens, folds or drops them.
@@ -570,7 +571,8 @@ through Fleet Comms; the CTO opens, folds or drops them.
 - **Cold start**: your queue = YOUR stream's epic checklist/sub-issues, not the global
   issue list. Check `/api/issues/streams` (from `lu_machinery.orchestration.issue_stream_audit`) for drift.
 - **Before the CTO or eggbot files (#10665)**: search open issues for duplicates by symptom AND by
-  affected file. When an open parent issue has the same outcome, add the finding there as
+  affected file, starting from `/api/issues/upkeep` (check `generated_at`) and
+  `/api/issues/map`. When an open parent issue has the same outcome, add the finding there as
   a checklist item. Open a new linked issue only when the work needs its own PR or has a
   different outcome, and give it an owner and acceptance criteria. Security work and
   evidence-backed preventive reliability work may keep their own issue.
