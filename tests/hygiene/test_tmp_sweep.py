@@ -899,6 +899,61 @@ def test_unreadable_listener_table_keeps_a_socket_tree_held(inventory, monkeypat
         assert path.exists() and report["rows"][0]["reason"] == "special_file"
 
 
+def _bind(path: Path, kind: int) -> socket.socket:
+    """A Unix socket bound at ``path``, reached by a short name (``sun_path`` is limited)."""
+    endpoint = socket.socket(socket.AF_UNIX, kind)
+    here = os.open(".", os.O_RDONLY)
+    try:
+        os.chdir(path.parent)
+        endpoint.bind(path.name)
+    finally:
+        os.fchdir(here)
+        os.close(here)
+    return endpoint
+
+
+def test_settled_task_scratch_is_not_pinned_by_dead_endpoints(inventory, monkeypatch):
+    """Defect class (#3080): a closed socket or an idle FIFO kept a settled task's scratch forever."""
+
+    def scratch(task_id: str) -> Path:
+        path = inventory.root / task_id
+        path.mkdir()
+        info = path.lstat()
+        (inventory.tasks / f"{task_id}.json").write_text(json.dumps({
+            "task_id": task_id, "status": "done", "finished_at": "2020-01-01T00:00:00Z",
+            "task_scratch": {"path": str(path), "dev": info.st_dev, "ino": info.st_ino},
+        }))
+        return path
+
+    dead = scratch("task-dead")
+    os.mkfifo(dead / "pipe")
+    _bind(dead / "closed", socket.SOCK_STREAM).close()
+    # Bound but not listening: the listener table alone would call this one dead.
+    bound = scratch("task-bound")
+    stream = scratch("task-stream")
+    with _bind(bound / "datagram", socket.SOCK_DGRAM), _bind(stream / "stream", socket.SOCK_STREAM):
+        old = time.time() - 86400
+        for node in inventory.root.rglob("*"):
+            os.utime(node, (old, old), follow_symlinks=False)
+
+        def decisions(**kwargs):
+            report = inventory.run(settled_task_only=True, **kwargs)
+            return {row["name"]: (row["decision"], row["reason"]) for row in report["rows"]}
+
+        kept = ("preserve", "special_file")
+        with monkeypatch.context() as unknown:
+            unknown.setattr(sweep, "socket_unbound", lambda _node: False)
+            assert decisions(apply=True) == {"task-dead": kept, "task-bound": kept, "task-stream": kept}
+        assert decisions(apply=True) == {
+            "task-dead": ("quarantined", "dead_attributed_task"), "task-bound": kept, "task-stream": kept,
+        }
+        assert bound.is_dir() and not dead.exists()
+
+        real_time = time.time
+        monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: real_time() + 8 * 86400))
+        assert inventory.run(settled_task_only=True, apply=True)["purged_entries"] == 1
+
+
 def test_recorded_task_scratch_reclaims_fixture_git_and_hardlinks_while_preserving_guards(
     inventory, monkeypatch, tmp_path
 ):
@@ -958,13 +1013,13 @@ def test_recorded_task_scratch_reclaims_fixture_git_and_hardlinks_while_preservi
         age_tree(registered)
         monkeypatch.setattr(sweep, "registered_worktrees", lambda _: {(registered / "linked").resolve()})
 
-        # Control 4: recorded task_scratch holding a FIFO must preserve as special_file.
-        with_fifo = make_task_dir("task-fifo")
+        # Control 4: an unrecorded task dir holding a FIFO must preserve as special_file.
+        with_fifo = make_task_dir("task-fifo", record_scratch=False)
         os.mkfifo(with_fifo / "pipe")
         age_tree(with_fifo)
 
-        # Control 5: recorded task_scratch holding a closed Unix socket must preserve as special_file.
-        with_socket = make_task_dir("task-socket")
+        # Control 5: an unrecorded task dir holding a closed Unix socket must preserve as special_file.
+        with_socket = make_task_dir("task-socket", record_scratch=False)
         socket_created = False
         try:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

@@ -27,11 +27,17 @@ with up to 10 minutes of random delay. Missed runs catch up. It starts
    names.
 3. `lu_machinery.hygiene.tmp_sweep --temp-root /var/tmp --settled-task-only --apply --summary`:
    quarantines and purges only settled-task scratch in `/var/tmp` and skips
-   the pytest pass (see Dispatched task scratch below).
+   the pytest pass (see Dispatched task scratch below). A second run with
+   `--unattributed-scratch --scratch-age-hours 168 --scratch-quiet-hours 168`
+   and no `--apply` only counts what no task owns and was quiet for seven days.
+   Nothing proves that such output was published, so a person removes it.
 4. `lu_machinery.maintenance.task_log_retention --apply --summary`: expires
    settled task families (records, sidecars and their stdout and stderr logs)
    past their age floors, unless something still needs them (see Dispatch
-   stdout and stderr log expiry below).
+   stdout and stderr log expiry below). A `<task-id>.artifacts/` folder that
+   holds anything stays at any age (`task_deliverable`), with or without its
+   task record: the job cannot tell whether its files were published. Receipts
+   list each one with its size, so a person can publish or remove it.
 5. `lu_machinery.hygiene.tmp_sweep --batch-state --apply --summary`: explicit
    batch_state scratch expiry (see below).
 
@@ -75,15 +81,15 @@ rules use filesystem ages and their own exclusions.
 
 | Entry class | Cleanup owner |
 | --- | --- |
-| Dispatch task scratch | The dispatch supervisor owns settlement cleanup. The settled-task pass quarantines attributed residue once its checks pass and purges it after the quarantine window. When a settled directory matches its task record's recorded `task_scratch` path, device and inode, fixture `.git` metadata and hard-linked files inside it do not block quarantine or purge; registered worktrees, mounts, foreign owners, live processes, task references and sockets/FIFOs still preserve it. |
+| Dispatch task scratch | The dispatch supervisor owns settlement cleanup. The settled-task pass quarantines attributed residue once its checks pass and purges it after the quarantine window. When a settled directory matches its task record's recorded `task_scratch` path, device and inode, fixture `.git` metadata and hard-linked files inside it do not block quarantine or purge; a FIFO or a socket no process has bound does not either. Registered worktrees, mounts, foreign owners, live processes, task references and bound sockets still preserve it. |
 | Registered Git worktree | Worktree closeout and scheduled worktree cleanup. |
 | Unregistered Git tree or tree with hard-linked content (outside a recorded `task_scratch`) | The producer owns cleanup. Check Git registrations before assigning a `git_metadata` entry. If the producer is unknown, the entry has no task-aware cleanup job. |
-| Tree containing sockets or FIFOs | The producer owns the endpoints and their cleanup. The settled-task sweep keeps these trees and can report `live_socket` or `special_file`. |
+| Tree containing sockets or FIFOs (outside a recorded `task_scratch`) | The producer owns the endpoints and their cleanup. The settled-task sweep keeps these trees and can report `live_socket` or `special_file`. |
 | `.lu-tmp-sweep-quarantine-*` | The sweep's ledger owns reconciliation, restore and scheduled purge. |
 | Other quarantine or recovery staging | The recovery job or staging owner. An entry with unknown provenance has no task-aware cleanup job. |
 | `systemd-private-*` | systemd owns service-private temp directories. Its tmpfiles rules cover orphaned private paths. |
 | Reserved harness and session names, including `claude-*`, `codex-*`, `tmux-*` and `ssh-*` | The runtime or session owner handles its own files. The settled-task pass keeps reserved names. |
-| Unattributed directories, loose files, symlinks and other unclassified entries | The producer owns cleanup. Only general host aging applies where configured when the producer is unknown. |
+| Unattributed directories, loose files, symlinks and other unclassified entries | The producer owns cleanup. The hourly unit counts directories and loose files that were quiet for seven days and never removes them. Only general host aging applies where configured when the producer is unknown. |
 | `lu/pytest-runs/runs` and `lu/pytest-runs/task-scratch` | Pytest removes each managed invocation when it exits. The hourly pytest retention pass handles inactive managed directories. Legacy folders outside the two namespaces have no dedicated reaper. |
 | `lu/pre-push-gate-<uid>` | The former hook removed its own pytest base temp. The hook no longer runs pytest. No dedicated reaper owns these legacy directories. |
 | `lu/task-scratch` | Invocation owners remove their own scratch. Scheduled worktree cleanup runs task-scratch recovery for proven orphans. |
@@ -263,16 +269,17 @@ proven gone, so settlement never releases its scratch: it is kept for good
 `tmp_sweep --temp-root /var/tmp --settled-task-only`. This pass quarantines
 and purges only settled-task scratch. When a settled task's directory matches
 the exact canonical path, device and inode recorded in its `task_scratch`
-field, in-tree test-fixture `.git` metadata and hard-linked files do not block
-quarantine or purge, while registered worktrees, mounts, foreign owners,
-sockets/FIFOs (`live_socket` / `special_file`), live processes and task
-references still keep it. Unrecorded or inode-mismatched directories keep the
-full `.git` and hard-link guards. It leaves existing unattributed
-quarantine in place and skips pytest retention. The common sweep protects
-the managed `lu` scratch directory. The unattributed-scratch and pytest
-passes run with the default temp area, and pytest retention checks Git
-worktree registrations against the configured Git checkout root rather than
-a non-Git state root.
+field, in-tree test-fixture `.git` metadata, hard-linked files, FIFOs and dead
+sockets do not block quarantine or purge, while registered worktrees, mounts,
+foreign owners, bound sockets (`live_socket` / `special_file`), live processes
+and task references still keep it. A socket is dead when the kernel refuses a
+datagram `connect` to it, which it does only when no process in any network
+namespace has it bound; every other answer keeps the tree. Unrecorded or
+inode-mismatched directories keep the full `.git`, hard-link and special-file
+guards. The pass leaves existing unattributed quarantine in place and skips
+pytest retention. The common sweep protects the managed `lu` scratch
+directory. Pytest retention checks Git worktree registrations against the
+configured Git checkout root rather than a non-Git state root.
 A recorded disposition is never taken as proof. Once
 the provider is proven gone, when no task process is left to register another
 service, settlement stops and checks every service the record and the
@@ -552,8 +559,13 @@ A dry run changes nothing and lists such entries as `ledger_unreconciled`.
 retained entries older than `--quarantine-days` (default 7). Each one is
 re-checked under the same predicates as the boundary, against its quarantine
 location: a complete task inventory naming neither path, a complete process
-scan with no holder, the tree safety facts, no change time after its
-`quarantined` record, and a manifest equal to the recorded one. Only then is
+scan with no holder, the tree safety facts, and every node still there
+equal to its recorded manifest with no change time after the `quarantined`
+record. The system's own temp cleaner also ages files out of the quarantine:
+it deletes them and puts their directory's mtime back. So a missing node, and
+a later change time on an unchanged directory that lost a child, do not count
+as a write. The manifest records no extended attributes, so such a directory
+that has any is kept. Only then is
 a `purge` record written, the common reaper deletes it, and a `purged`
 record follows. Anything else keeps it with a typed reason
 (`purge_live_process`, `purge_liveness_unknown`, `purge_task_reference`,
