@@ -54,6 +54,8 @@
 #   `pr-affected` is required instead. A failed, cancelled, skipped or missing
 #   required job fails the gate on every event. A new job must be added to both
 #   `needs` and the gate's expected list; nothing else catches a job left out of both.
+#   On merge_group the gate then runs lu_machinery.ci.queue_review_gate: every PR
+#   in the candidate needs a current review of record on its head (ci-gate.md).
 # - Hosted runners only (ubuntu-26.04). Every tool is downloaded at a pinned
 #   version and checked against a pinned SHA-256 before it runs: release
 #   tarballs for actionlint, ShellCheck, zizmor, TruffleHog, Trivy and uv;
@@ -1519,9 +1521,13 @@ jobs:
     if: always()
     needs: [main-proof, ruff, compileall, mypy, test-waits, fleet-security, secret-scan, sast, dependency-audit, installed-wheel, verified-trailer, pytest, pr-affected]
     runs-on: ubuntu-26.04
-    timeout-minutes: 5
+    # The merge-group review gate checks out full history and installs the
+    # runtime closure after every other job has finished.
+    timeout-minutes: 15
     permissions:
-      contents: read
+      contents: read  # checkout, PR head and branch-tip fetches
+      pull-requests: read  # merge-queue entries and their pull requests
+      statuses: read  # fleet/cross-family-review on each member's head
     steps:
       # Publish the original candidate before a failed dependency fails the gate.
       - name: Record original queue candidate
@@ -1651,6 +1657,38 @@ jobs:
             exit 1
           fi
           echo "CI Gate green: ${#must_succeed[@]} required job(s) succeeded on ${EVENT_NAME}."
+
+      # No PR lands without a current review of record, whatever command or UI
+      # enqueued it. Every PR in the candidate (earlier entries included, not just
+      # the ref's PR) needs fleet/cross-family-review = success on its current
+      # head, or no status and a Trivial diff. It runs after every job, so a
+      # verdict posted while the queue run was testing still counts.
+      # See docs/runbooks/ci-gate.md, "Review of record".
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'merge_group'
+        with:
+          ref: ${{ github.event.merge_group.head_sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: ./.github/actions/uv-python # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
+        if: github.event_name == 'merge_group'
+        with:
+          uv-version: ${{ env.UV_VERSION }}
+          uv-sha256: ${{ env.UV_LINUX_X86_64_SHA256 }}
+
+      - name: Install the lu_machinery runtime closure (uv.lock)
+        if: github.event_name == 'merge_group'
+        run: |
+          set -euo pipefail
+          UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/review-gate" uv sync --locked --no-build --no-install-project
+
+      - name: Require a current review of record for every queued PR
+        if: github.event_name == 'merge_group'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PYTHONPATH: ${{ github.workspace }}
+        run: '"$RUNNER_TEMP/review-gate/bin/python" -m lu_machinery.ci.queue_review_gate'
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'push'

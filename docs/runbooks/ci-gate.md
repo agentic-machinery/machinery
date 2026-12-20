@@ -150,7 +150,7 @@ Direct regression tests cover arbitrary module names and resolved-path boundarie
 | Refresh pytest durations | Full tier only. Freezes one file-weight snapshot for every shard (below). |
 | pytest (1..N) | Full tier only. The full `not atlas_release and not slow and not site_toolchain` suite, split over N static shards. |
 | pytest report | Whole-run checks over every shard; records the tested tree, commit, PR and run, then the runner-normalized file durations. |
-| CI Gate | `if: always()`; fails on any job result other than the expected one. Also runs the large-file guard and attribution on a sparse, full-history checkout (below). |
+| CI Gate | `if: always()`; fails on any job result other than the expected one. Also runs the large-file guard and attribution on a sparse, full-history checkout (below), and on `merge_group` the review-of-record gate (below). |
 
 `ci-advisory.yml` (pull_request only, never required) carries the advisory
 checks: Atlas POC richness (#3930) and the diff-scoped
@@ -298,6 +298,46 @@ for defect ejections, red-main incidents, review rounds and queue-CI p90.
 If PR-caused ejections exceed 10% of enqueues or an attributable main break
 occurs, revert this change with one clean PR. Source transmission is not
 measurement proof; the driver owns the declaration dependency and observation.
+
+## Review of record on the merge group (#3054)
+
+No PR lands without a recorded exact-head review of record, whichever path
+enqueued it: the publisher's `pr-merge`, `gh`, the GitHub UI or auto-merge.
+`CI Gate` is the required context on `main` in both repositories, and the
+merge-queue ruleset waits for it on every candidate. On `merge_group`, the
+gate's last step runs `lu_machinery/ci/queue_review_gate.py`: in the product's
+`.github/workflows/ci.yml` and in machinery's `.github/workflows/ci-gate.yml`.
+Machinery's step checks out the candidate with full history, installs the
+`uv.lock` runtime closure and runs the module from that checkout.
+
+The step fails the candidate unless every PR in it, earlier queue entries
+included, has `fleet/cross-family-review` = `success` on its current head.
+GitHub keeps one current state per context, so a later failure overrides an
+earlier success and a moved head carries no approval. A head with no status
+passes only when its squash diff is Trivial (review policy section 2).
+Membership is the candidate's first-parent squash chain from its merge base
+with the live `main` tip. Each squash must be one paginated merge-queue entry,
+its tree must equal the PR's current head merged onto the queue parent, and
+GitHub must hold a check suite on that head created before the entry's
+`enqueuedAt`. API errors and membership disagreements get three fresh reads,
+then fail closed. The step runs after every other job, so a verdict recorded
+while the queue run was testing still counts. The job's token reads
+`contents`, `pull-requests` and `statuses`, nothing more.
+
+The review status itself is not a required check. GitHub evaluates required
+checks on the merge-group commit, which never carries the PR head's status, so
+a required `fleet/cross-family-review` would hold every candidate until the
+queue's check timeout. The gate reads each member head's status instead.
+
+This guards against an accidental landing without review. It is not a trust
+boundary: a status written with the shared credential, or a candidate that
+edits the workflow, is outside it. `tests/ci/test_queue_review_gate.py` binds
+the step to the required job and proves the entry point fails an unreviewed
+candidate and passes a reviewed one.
+
+A repository without a merge queue lands by direct merge, where GitHub checks
+required contexts on the PR head itself. It needs its own required check on
+the head and is tracked separately from this runbook.
 
 ## Frontend: one hydrate, one recorded build (#9718)
 

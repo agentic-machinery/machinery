@@ -9,11 +9,13 @@ shaped like the live ``mergeQueue`` and ``object(oid:)`` reads.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 from lu_machinery.ci import queue_review_gate as gate
 from tests.helpers import product_tree
@@ -368,3 +370,80 @@ def test_non_trivial_member_still_needs_status(candidate: Candidate, capsys: pyt
     out = capsys.readouterr().out
     assert "::error::queue review gate: #1 " in out
     assert "no fleet/cross-family-review status on the current head (tier medium)" in out
+
+
+WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/ci-gate.yml"
+GATE_COMMAND = '"$RUNNER_TEMP/review-gate/bin/python" -m lu_machinery.ci.queue_review_gate'
+
+
+def test_required_ci_gate_runs_the_review_gate_last_on_merge_group() -> None:
+    """Defect class: the review gate exists in code but no required check runs it (#3054).
+
+    Branch protection requires the ``CI Gate`` context and the merge queue waits for it, so
+    the gate must be a failing step of that job on ``merge_group``, run after every other job
+    (a verdict posted while the queue tested still counts), with the token scopes its reads need.
+    """
+    workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    assert "merge_group" in workflow["on"]
+    job = workflow["jobs"]["ci-gate"]
+    assert job["name"] == "CI Gate" and job["if"] == "always()"
+    assert job["permissions"] == {"contents": "read", "pull-requests": "read", "statuses": "read"}
+    steps = job["steps"]
+    names = [step.get("name") for step in steps]
+    gate_steps = [index for index, step in enumerate(steps) if "lu_machinery.ci.queue_review_gate" in step.get("run", "")]
+    assert len(gate_steps) == 1
+    index = gate_steps[0]
+    step = steps[index]
+    assert step["run"] == GATE_COMMAND
+    assert step["if"] == "github.event_name == 'merge_group'"
+    assert "continue-on-error" not in step
+    assert step["env"]["GITHUB_TOKEN"] == "${{ github.token }}"
+    assert index > names.index("Require every job to succeed")
+    setup = steps[names.index("Require every job to succeed") + 1 : index]
+    checkout = next(item for item in setup if item.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["if"] == "github.event_name == 'merge_group'"
+    assert checkout["with"]["ref"] == "${{ github.event.merge_group.head_sha }}"
+    assert checkout["with"]["fetch-depth"] == "0" and checkout["with"]["persist-credentials"] == "false"
+    install = next(item for item in setup if "review-gate" in item.get("run", ""))
+    assert "uv sync --locked" in install["run"] and install["if"] == "github.event_name == 'merge_group'"
+
+
+@pytest.mark.parametrize(("states", "expected"), [("unreviewed", 1), ("reviewed", 0)])
+def test_merge_group_entry_point_fails_unreviewed_and_passes_reviewed(
+    candidate: Candidate,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    states: str,
+    expected: int,
+) -> None:
+    """Defect class: the CI Gate step's entry point lets an unreviewed queued PR land (#3054).
+
+    Drives ``main()``, what the workflow step runs, from a real ``merge_group`` event payload.
+    """
+    payload = {
+        "action": "checks_requested",
+        "repository": {"full_name": REPOSITORY},
+        "merge_group": {
+            "base_sha": candidate.s1,
+            "head_sha": candidate.s2,
+            "base_ref": "refs/heads/main",
+            "head_ref": f"refs/heads/gh-readonly-queue/main/pr-2-{candidate.s1}",
+        },
+    }
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps(payload), encoding="utf-8")
+    approved = {candidate.heads[1]: "SUCCESS", candidate.heads[2]: "SUCCESS"}
+    if states == "unreviewed":
+        del approved[candidate.heads[2]]
+    github = FakeGitHub(candidate.tip, [[candidate.entry(1), candidate.entry(2)]], approved)
+    monkeypatch.setattr(gate, "graphql_post", lambda: github)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "merge_group")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_TOKEN", "unit-token")
+    assert gate.main(["--attempts", "1", "--retry-delay", "0"]) == expected
+    out = capsys.readouterr().out
+    if expected:
+        assert "::error::queue review gate: #2 " in out and "no fleet/cross-family-review status" in out
+    else:
+        assert f"every PR in candidate {candidate.s2} has an approved current head" in out
