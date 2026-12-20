@@ -13,6 +13,8 @@ from typing import Any
 
 from fastapi import FastAPI
 
+from . import opsec_scan
+
 SCHEMA_VERSION = "api-index.v1"
 PRODUCT_GROUP = "product"
 
@@ -52,11 +54,22 @@ def group_of(path: str) -> str:
     return next((name for name, _, segments in GROUPS if first in segments), PRODUCT_GROUP)
 
 
-def _summary(operation: dict[str, Any]) -> str:
-    """One line: the first sentence of the handler's docstring, else FastAPI's generated summary."""
-    text = " ".join(str(operation.get("description") or "").split()) or str(operation.get("summary") or "")
-    sentence = re.split(r"(?<=[.!?])\s", text, maxsplit=1)[0]
+def _first_sentence(text: str) -> str:
+    sentence = re.split(r"(?<=[.!?])\s", " ".join(text.split()), maxsplit=1)[0]
     return sentence if len(sentence) <= _SUMMARY_LIMIT else sentence[: _SUMMARY_LIMIT - 1].rstrip() + "…"
+
+
+def _summary(operation: dict[str, Any]) -> str:
+    """One line: the docstring's first sentence, else FastAPI's generated summary, else nothing.
+
+    Docstrings are developer notes. A line the OPSEC scanner flags (a host path, address or
+    transcript file name) is never published; the next candidate is used instead.
+    """
+    for candidate in (operation.get("description"), operation.get("summary")):
+        line = _first_sentence(str(candidate or ""))
+        if line and not opsec_scan.scan_text(line):
+            return line
+    return ""
 
 
 def build_index(openapi: dict[str, Any]) -> dict[str, Any]:

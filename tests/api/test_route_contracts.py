@@ -1392,3 +1392,23 @@ def test_product_routes_join_the_index_of_the_app_that_serves_them(tmp_path: Pat
     assert [route["path"] for route in groups[PRODUCT_GROUP]] == ["/api/site/deployments"]
     assert index["groups"][-1]["name"] == PRODUCT_GROUP
     assert group_of("/api/site/deployments") == PRODUCT_GROUP
+
+
+def test_index_never_publishes_a_docstring_line_the_opsec_scanner_flags(tmp_path: Path) -> None:
+    """Defect class: the index republishes a handler docstring that names a transcript file or host path."""
+    from lu_machinery.api import opsec_scan
+    from lu_machinery.api.product_contribution import ProductContribution, RouterMount
+
+    router = APIRouter()
+
+    @router.get("/build-stats")
+    def build_stats() -> dict[str, str]:
+        """Totals read from build-stats.jsonl in the build directory."""
+        return {}
+
+    index = _index_client(tmp_path, ProductContribution(routers=(RouterMount(router, prefix="/api/builds"),))).get(
+        "/api").json()
+
+    product_routes = next(group["routes"] for group in index["groups"] if group["name"] == PRODUCT_GROUP)
+    assert product_routes == [{"method": "GET", "path": "/api/builds/build-stats", "summary": "Build Stats"}]
+    assert opsec_scan.scan_body(index, operation="GET /api") == []

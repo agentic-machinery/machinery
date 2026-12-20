@@ -522,7 +522,7 @@ the parameters and `/docs` is the interactive explorer. The primary routes:
 | Question | Route |
 | --- | --- |
 | Which routes exist? | `GET /api` |
-| Rules, orientation, daily brief, my handoff | `GET /api/rules?scope=core&format=markdown`, `GET /api/orient?lean=true`, `GET /api/monitor/brief/v1`, `GET /api/session/current` |
+| Rules, orientation, daily brief, my handoff | `GET /api/rules?scope=core&format=markdown`, `GET /api/orient?lean=true`, `GET /api/monitor/brief/v1`, `GET /api/session/current?agent=<seat>` |
 | Is the Monitor up, and which release? | `GET /api/health` |
 | Which dispatches are running or just finished? One task? | `GET /api/delegate/active`, `GET /api/delegate/recent`, `GET /api/delegate/tasks/{task_id}` |
 | Coordinators and their teams | `GET /api/session-streams/v1/coordinators` |
@@ -537,8 +537,8 @@ the parameters and `/docs` is the interactive explorer. The primary routes:
 | Account sign-ins; per-agent auth mode | `GET /api/runtime/logins`, `GET /api/runtime/auth` |
 | Disk per server; server load and memory | `GET /api/ops/v1/disk`, `GET /api/telemetry/v1/servers` |
 | Test-slot queue; alerts firing now | `GET /api/ops/v1/test-slots`, `GET /api/ops/v1/alerts` |
-| One task's timeline; failing tests of a CI attempt | `GET /api/telemetry/v1/trace/{task_id}`, `GET /api/telemetry/v1/tests` |
-| Find a document, data store or research record | `GET /api/knowledge/find`, `GET /api/knowledge/manifest` |
+| One task's timeline; failing tests of a CI attempt | `GET /api/telemetry/v1/trace/{task_id}`, `GET /api/telemetry/v1/tests?repo=<repo>&run_id=<run_id>&run_attempt=<n>` |
+| Find a document, data store or research record | `GET /api/knowledge/find?q=<query>`, `GET /api/knowledge/manifest` |
 | Decisions waiting on the owner | `GET /api/state/owner-waits/v1` |
 
 The product adds curriculum routes, also listed by `GET /api` on a product Monitor:

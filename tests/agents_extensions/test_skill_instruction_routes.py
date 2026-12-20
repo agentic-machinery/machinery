@@ -270,20 +270,22 @@ def test_orientation_sources_do_not_direct_agents_to_a_retired_queue():
     assert not {p.name: m.group() for p in sources if (m := retired.search(" ".join(p.read_text().split())))}
 
 
+# The product adds these routes, and a machinery checkout has no product to ask.
+PRODUCT_ROUTES = {
+    "/api/artifacts/{}/{}/drift", "/api/artifacts/{}/{}/files", "/api/artifacts/{}/{}/force-preview",
+    "/api/artifacts/{}/{}/review-snapshot", "/api/site/deployments", "/api/state/module/{}/slug/{}",
+    "/api/state/range/{}",
+}
+
+
 def test_instructions_name_only_routes_the_monitor_serves(tmp_path: Path) -> None:
     """Defect class: an instruction sends agents to a Monitor route that does not exist."""
     from lu_machinery.api.main import create_app
     from lu_machinery.api.monitor_context import fixture_context
     from lu_machinery.api.product_contribution import EMPTY
 
-    # The product adds these routes, and a machinery checkout has no product to ask.
-    product_routes = {
-        "/api/artifacts/{}/{}/drift", "/api/artifacts/{}/{}/files", "/api/artifacts/{}/{}/force-preview",
-        "/api/artifacts/{}/{}/review-snapshot", "/api/site/deployments", "/api/state/module/{}/slug/{}",
-        "/api/state/range/{}",
-    }
     paths = create_app(fixture_context(tmp_path), product=EMPTY).openapi()["paths"]
-    served = {re.sub(r"\{[^}]+\}", "{}", path) for path in paths} | product_routes
+    served = {re.sub(r"\{[^}]+\}", "{}", path) for path in paths} | PRODUCT_ROUTES
     shared = SKILLS.parent
     sources = [*SKILLS.rglob("*.md"), *(shared / "prompts").rglob("*.md"), *(shared / "rules").glob("*.md")]
     named = {
@@ -303,8 +305,11 @@ def test_instructions_name_only_routes_the_monitor_serves(tmp_path: Path) -> Non
     assert not missing
 
 
-def test_url_map_points_at_the_index_and_covers_every_route_group(tmp_path: Path) -> None:
-    """Defect class: the rules URL map drops the /api index or a whole group of live machinery routes."""
+def test_url_map_names_served_operations_and_covers_every_route_group(tmp_path: Path) -> None:
+    """Defect class: the rules URL map names an operation the Monitor does not serve, omits a required
+    query parameter, drops the /api index, or leaves out a whole group of live machinery routes."""
+    from urllib.parse import parse_qs
+
     from fastapi.testclient import TestClient
 
     from lu_machinery.api.api_index import group_of
@@ -312,12 +317,27 @@ def test_url_map_points_at_the_index_and_covers_every_route_group(tmp_path: Path
     from lu_machinery.api.monitor_context import fixture_context
     from lu_machinery.api.product_contribution import EMPTY
 
+    client = TestClient(create_app(fixture_context(tmp_path), product=EMPTY))
+    operations = {
+        (method.upper(), re.sub(r"\{[^}]+\}", "{}", path)): operation
+        for path, methods in client.get("/openapi.json").json()["paths"].items()
+        for method, operation in methods.items()
+    }
     workflow = (SKILLS.parent / "rules/workflow.md").read_text(encoding="utf-8")
-    url_map = workflow.split("## Monitor API URL map", 1)[1].split("\n## ", 1)[0].split("\n### ", 1)[0]
-    mapped = set(re.findall(r"`GET (/api[^`?\s]*)", url_map))
-    assert "/api" in mapped
-    index = TestClient(create_app(fixture_context(tmp_path), product=EMPTY)).get("/api").json()
-    listed = {route["path"] for group in index["groups"] for route in group["routes"]}
-    machinery = mapped & listed
-    assert len(machinery) >= 30
-    assert {group["name"] for group in index["groups"]} <= {group_of(path) for path in machinery}
+    mapped = re.findall(r"`(GET|POST|PUT|PATCH|DELETE) (/api[^`?\s]*)(?:\?([^`\s]*))?`", workflow)
+    assert ("GET", "/api", "") in mapped
+    covered, wrong = set(), set()
+    for method, raw, query in mapped:
+        path = re.sub(r"<[^>]+>|\{[^}]+\}", "{}", raw)
+        operation = operations.get((method, path))
+        if operation is None:
+            if path not in PRODUCT_ROUTES or method != "GET":
+                wrong.add(f"{method} {raw}: not served")
+            continue
+        required = {p["name"] for p in operation.get("parameters", []) if p["in"] == "query" and p.get("required")}
+        if missing := required - set(parse_qs(query, keep_blank_values=True)):
+            wrong.add(f"{method} {raw}: missing {sorted(missing)}")
+        covered.add(group_of(raw))
+    assert not wrong
+    index = client.get("/api").json()
+    assert {group["name"] for group in index["groups"]} <= covered
