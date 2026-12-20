@@ -1663,11 +1663,22 @@ jobs:
       # the ref's PR) needs fleet/cross-family-review = success on its current
       # head, or no status and a Trivial diff. It runs after every job, so a
       # verdict posted while the queue run was testing still counts.
-      # See docs/runbooks/ci-gate.md, "Review of record".
+      # The verifier, its review-tier policy, the Python setup and the lock come
+      # from protected main at the workspace root, never from the candidate they
+      # judge: a PR that edits them must not decide its own admission. The
+      # candidate is only Git data under candidate/, and -P keeps its package
+      # off sys.path. See docs/runbooks/ci-gate.md, "Review of record".
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'merge_group'
+        with:
+          ref: ${{ github.event.merge_group.base_ref }}
+          persist-credentials: false
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'merge_group'
         with:
           ref: ${{ github.event.merge_group.head_sha }}
+          path: candidate
           persist-credentials: false
           fetch-depth: 0
 
@@ -1685,10 +1696,11 @@ jobs:
 
       - name: Require a current review of record for every queued PR
         if: github.event_name == 'merge_group'
+        working-directory: candidate
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PYTHONPATH: ${{ github.workspace }}
-        run: '"$RUNNER_TEMP/review-gate/bin/python" -m lu_machinery.ci.queue_review_gate'
+        run: '"$RUNNER_TEMP/review-gate/bin/python" -P -m lu_machinery.ci.queue_review_gate'
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'push'

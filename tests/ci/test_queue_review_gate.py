@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -373,7 +374,19 @@ def test_non_trivial_member_still_needs_status(candidate: Candidate, capsys: pyt
 
 
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/ci-gate.yml"
-GATE_COMMAND = '"$RUNNER_TEMP/review-gate/bin/python" -m lu_machinery.ci.queue_review_gate'
+GATE_COMMAND = '"$RUNNER_TEMP/review-gate/bin/python" -P -m lu_machinery.ci.queue_review_gate'
+MERGE_GROUP = "github.event_name == 'merge_group'"
+
+
+def _gate_job_steps() -> tuple[dict, list[dict], int]:
+    """The CI Gate job, its steps and the index of its one review-gate step."""
+    workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    assert "merge_group" in workflow["on"]
+    job = workflow["jobs"]["ci-gate"]
+    steps = job["steps"]
+    gate_steps = [index for index, step in enumerate(steps) if "lu_machinery.ci.queue_review_gate" in step.get("run", "")]
+    assert len(gate_steps) == 1
+    return job, steps, gate_steps[0]
 
 
 def test_required_ci_gate_runs_the_review_gate_last_on_merge_group() -> None:
@@ -383,29 +396,80 @@ def test_required_ci_gate_runs_the_review_gate_last_on_merge_group() -> None:
     the gate must be a failing step of that job on ``merge_group``, run after every other job
     (a verdict posted while the queue tested still counts), with the token scopes its reads need.
     """
-    workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-    assert "merge_group" in workflow["on"]
-    job = workflow["jobs"]["ci-gate"]
+    job, steps, index = _gate_job_steps()
     assert job["name"] == "CI Gate" and job["if"] == "always()"
     assert job["permissions"] == {"contents": "read", "pull-requests": "read", "statuses": "read"}
-    steps = job["steps"]
-    names = [step.get("name") for step in steps]
-    gate_steps = [index for index, step in enumerate(steps) if "lu_machinery.ci.queue_review_gate" in step.get("run", "")]
-    assert len(gate_steps) == 1
-    index = gate_steps[0]
     step = steps[index]
     assert step["run"] == GATE_COMMAND
-    assert step["if"] == "github.event_name == 'merge_group'"
+    assert step["if"] == MERGE_GROUP
     assert "continue-on-error" not in step
     assert step["env"]["GITHUB_TOKEN"] == "${{ github.token }}"
+    names = [item.get("name") for item in steps]
     assert index > names.index("Require every job to succeed")
+
+
+def test_review_gate_code_and_policy_come_from_main_not_the_candidate() -> None:
+    """Defect class: the candidate supplies the verifier or tier policy that admits it (#3059 F1).
+
+    Protected main is checked out at the workspace root (code, policy, Python setup, lock); the
+    candidate is checked out under ``candidate/`` as Git data only, where the gate runs.
+    """
+    _job, steps, index = _gate_job_steps()
+    step = steps[index]
+    names = [item.get("name") for item in steps]
     setup = steps[names.index("Require every job to succeed") + 1 : index]
-    checkout = next(item for item in setup if item.get("uses", "").startswith("actions/checkout@"))
-    assert checkout["if"] == "github.event_name == 'merge_group'"
-    assert checkout["with"]["ref"] == "${{ github.event.merge_group.head_sha }}"
-    assert checkout["with"]["fetch-depth"] == "0" and checkout["with"]["persist-credentials"] == "false"
+    checkouts = [item for item in setup if item.get("uses", "").startswith("actions/checkout@")]
+    assert [item["if"] for item in checkouts] == [MERGE_GROUP, MERGE_GROUP]
+    trusted, candidate = checkouts
+    assert trusted["with"] == {"ref": "${{ github.event.merge_group.base_ref }}", "persist-credentials": "false"}
+    assert candidate["with"] == {
+        "ref": "${{ github.event.merge_group.head_sha }}",
+        "path": "candidate",
+        "persist-credentials": "false",
+        "fetch-depth": "0",
+    }
+    assert setup.index(candidate) < next(i for i, item in enumerate(setup) if item.get("uses", "").startswith("./"))
     install = next(item for item in setup if "review-gate" in item.get("run", ""))
-    assert "uv sync --locked" in install["run"] and install["if"] == "github.event_name == 'merge_group'"
+    assert "uv sync --locked" in install["run"] and install["if"] == MERGE_GROUP
+    assert "working-directory" not in install
+    assert step["working-directory"] == "candidate"
+    assert step["env"]["PYTHONPATH"] == "${{ github.workspace }}"
+
+
+def test_gate_command_imports_the_trusted_verifier_from_the_candidate_directory(tmp_path: Path) -> None:
+    """Defect class: ``python -m`` from the candidate checkout imports the candidate's own verifier.
+
+    Runs the workflow step's literal command, with stub ``lu_machinery`` packages in the
+    workspace root (main) and in ``candidate/``; only the root one may run.
+    """
+    _job, steps, index = _gate_job_steps()
+    step = steps[index]
+    workspace = tmp_path / "workspace"
+    for root, label in ((workspace, "trusted"), (workspace / step["working-directory"], "candidate")):
+        package = root / "lu_machinery" / "ci"
+        package.mkdir(parents=True)
+        (root / "lu_machinery" / "__init__.py").write_text("", encoding="utf-8")
+        (package / "__init__.py").write_text("", encoding="utf-8")
+        (package / "queue_review_gate.py").write_text(f"print({label!r})\n", encoding="utf-8")
+    runner_temp = tmp_path / "runner"
+    (runner_temp / "review-gate" / "bin").mkdir(parents=True)
+    (runner_temp / "review-gate" / "bin" / "python").symlink_to(sys.executable)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "RUNNER_TEMP": str(runner_temp),
+        "PYTHONPATH": step["env"]["PYTHONPATH"].replace("${{ github.workspace }}", str(workspace)),
+    }
+    result = subprocess.run(
+        ["bash", "-c", step["run"]],
+        cwd=workspace / step["working-directory"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "trusted"
 
 
 @pytest.mark.parametrize(("states", "expected"), [("unreviewed", 1), ("reviewed", 0)])

@@ -307,8 +307,13 @@ enqueued it: the publisher's `pr-merge`, `gh`, the GitHub UI or auto-merge.
 merge-queue ruleset waits for it on every candidate. On `merge_group`, the
 gate's last step runs `lu_machinery/ci/queue_review_gate.py`: in the product's
 `.github/workflows/ci.yml` and in machinery's `.github/workflows/ci-gate.yml`.
-Machinery's step checks out the candidate with full history, installs the
-`uv.lock` runtime closure and runs the module from that checkout.
+The verifier never comes from the candidate it judges. The product runs it from
+its locked `lu-machinery` wheel. Machinery checks out protected `main` at the
+workspace root for the module, its review-tier policy, the Python setup and
+`uv.lock`, and the candidate with full history under `candidate/` as Git data
+only. The step runs from `candidate/` with `python -P`, so the candidate's own
+`lu_machinery` is never imported. A PR that changes the verifier or the tier
+policy is judged by the version on `main` and takes effect once it lands.
 
 The step fails the candidate unless every PR in it, earlier queue entries
 included, has `fleet/cross-family-review` = `success` on its current head.
@@ -332,7 +337,8 @@ queue's check timeout. The gate reads each member head's status instead.
 This guards against an accidental landing without review. It is not a trust
 boundary: a status written with the shared credential, or a candidate that
 edits the workflow, is outside it. `tests/ci/test_queue_review_gate.py` binds
-the step to the required job and proves the entry point fails an unreviewed
+the step to the required job, runs its literal command to prove the trusted
+verifier is the one imported, and proves the entry point fails an unreviewed
 candidate and passes a reviewed one.
 
 A repository without a merge queue lands by direct merge, where GitHub checks
