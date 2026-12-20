@@ -89,10 +89,8 @@ ends a clause; splits into paragraphs, list items and sentences never fall insid
 a word-gloss pairing.
 
 A result-form sentence reports results in one of these forms only, joined by `, and`, with nothing
-before the first tool name. Sources repeats a query in its answer, so a clause that says about one of
-these three tools what a call's own query said is not an excerpt of that call, unless the clause is the
-call's whole JSON result. Each form is checked against every captured call of the review, not only the
-receipts a row cites:
+before the first tool name. Each form is checked against every captured call
+of the review, not only the receipts a row cites:
 
 - `verify_words found <word>, <word> and <word>`: some call found each word, and no call that
   checked it failed to find it.
