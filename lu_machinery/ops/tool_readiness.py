@@ -87,7 +87,7 @@ class Check:
 # ``{pr}``, ``{slug}`` and ``{branch}`` are filled per run. Each command runs on its own line with an exit marker.
 CHECKS: dict[str, Check] = {
     "github": Check("gh pr view", "gh pr view {pr} --repo {slug} --json number,state", re.compile(r'"number"\s*:\s*\d+')),
-    "tests": Check("-m pytest", "\"${{LEARN_UKRAINIAN_PYTHON:-.venv/bin/python}}\" -m pytest -q -p no:cacheprovider "
+    "tests": Check("-m pytest", "P=.venv/bin/python; [ -x $P ] || P=\"$LEARN_UKRAINIAN_PYTHON\"; \"$P\" -m pytest -q -p no:cacheprovider "
                    "tests/agent_runtime/test_npm_shim_umask.py", re.compile(r"\b[1-9]\d* passed\b")),
     "browser": Check("playwright", "(cd site && node -e \"const {{chromium}}=require('playwright');(async()=>{{"
                      "const b=await chromium.launch({{channel:'chrome'}});const p=await b.newPage();"

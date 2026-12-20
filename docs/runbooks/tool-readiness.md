@@ -12,7 +12,7 @@ needs. Steps live in `CHECKS` in `lu_machinery/ops/tool_readiness.py`.
 | --- | --- | --- |
 | `sources` | Sources MCP `verify_word` | the word it asked for |
 | `github` | `gh pr view` | exit 0 and a PR number |
-| `tests` | `pytest` on one small file, with the interpreter the worker was given | exit 0 and at least one passed test |
+| `tests` | `pytest` on one small file, with the checkout's `.venv`, else the interpreter the worker was given | exit 0 and at least one passed test |
 | `browser` | Playwright opens a page in Chrome | exit 0 and the title the page computed |
 | `push` | `git push --dry-run` | exit 0; nothing is published |
 | `fleet` | `fleet_comms deliveries receive` | exit 0 and a delivery answer |
