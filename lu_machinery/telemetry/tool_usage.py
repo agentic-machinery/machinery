@@ -62,7 +62,8 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 # an assertion message, captured test stdout, another runner's format) is no result. Group 1 holds the counts.
 # ``last`` reads the final summary line (pytest, Jest and Vitest print one, after any captured output); ``all`` adds
 # every one (Cargo prints one per test binary, Playwright one per outcome). Vitest's ``Test Files`` line counts
-# files and does not match. ``node --test`` is read from its TAP footer (``_node_counts``).
+# files and does not match. ``node --test`` has no entry: its default reporter passes a test's own output through
+# unmarked, so a run that was cut off can show any footer a test printed. Its runs are counted, their results are not.
 _SUMMARIES: dict[str, tuple[re.Pattern[str], str]] = {
     "pytest": (re.compile(r"=*\s*((?:\d+ [a-z]+, )*\d+ [a-z]+) in [\d.]+s(?: \([^)]*\))?\s*=*"), "last"),
     "cargo": (re.compile(r"test result: \w+\. (\d+ passed; \d+ failed)\b.*"), "all"),
@@ -70,10 +71,7 @@ _SUMMARIES: dict[str, tuple[re.Pattern[str], str]] = {
     "vitest": (re.compile(r"Tests\s+(.*?)\s+\(\d+\)"), "last"),
     "playwright": (re.compile(r"(\d+ (?:passed|failed))(?: \([^)]*\))?"), "all"),
 }
-# ``node --test`` TAP: the top-level plan (``1..N`` at column 0) and the ``# <name> <number>`` footer lines after it.
-_NODE_PLAN = re.compile(r"1\.\.\d+")
-_NODE_FOOTER = re.compile(r"# ([a-z_]+) (\d+(?:\.\d+)?)")
-_JS_RUNNERS = ("vitest", "jest", "playwright", "node")  # what ``npm test`` and its kin may run
+_JS_RUNNERS = ("vitest", "jest", "playwright")  # what ``npm test`` and its kin may run
 # What a test command shows: the runner, its flag names and the test paths it selects. A flag's value, and any word
 # right after a flag that may take one, is left out: a path-shaped value can be a credential, which the redactor
 # cannot always recognize. So are the command's other shell segments.
@@ -144,28 +142,22 @@ def runner_kinds(runner: str) -> tuple[str, ...]:
     """The summary formats a matched test runner command (``_TEST_RUNNER``'s ``runner`` group) can print."""
     words = " ".join(runner.split())
     for kind, marker in (("pytest", "pytest"), ("pytest", "py.test"), ("vitest", "vitest"), ("jest", "jest"),
-                         ("playwright", "playwright"), ("cargo", "cargo test"), ("node", "node --test")):
+                         ("playwright", "playwright"), ("cargo", "cargo test")):
         if marker in words:
             return (kind,)
     if words.split(" ", 1)[0] in {"npm", "pnpm", "yarn"}:
         return _JS_RUNNERS
-    return ()  # ``go test`` prints no counts
+    return ()  # ``go test`` prints no counts, ``node --test`` none that can be trusted
 
 
 def test_counts(output: str, runner: str) -> tuple[int, int] | None:
     """``(passed, failed)`` from ``runner``'s output, failures including errors; None when it shows no summary.
 
     Reads only that runner's own summary lines, with terminal colors removed: pytest (``3 failed, 10 passed in
-    1.2s``), Cargo (``test result: ...``), Playwright (``10 passed (5s)``), the Vitest/Jest ``Tests`` line and
-    ``node --test`` (``# pass 5``).
+    1.2s``), Cargo (``test result: ...``), Playwright (``10 passed (5s)``) and the Vitest/Jest ``Tests`` line.
     """
-    raw = [_ANSI.sub("", line).rstrip() for line in output.splitlines()]
-    lines = [line.strip() for line in raw]
+    lines = [_ANSI.sub("", line).strip() for line in output.splitlines()]
     for kind in runner_kinds(runner):
-        if kind == "node":
-            if (counts := _node_counts(raw)) is not None:
-                return counts
-            continue
         pattern, which = _SUMMARIES[kind]
         summaries = [match.group(1) for line in lines if (match := pattern.fullmatch(line))]
         if not summaries:
@@ -179,26 +171,6 @@ def test_counts(output: str, runner: str) -> tuple[int, int] | None:
                     failed += int(count)
         return passed, failed
     return None
-
-
-def _node_counts(lines: list[str]) -> tuple[int, int] | None:
-    """``(passed, failed)`` from node's TAP footer; None when the output has none.
-
-    The footer is the run of ``# <name> <number>`` lines right after the top-level plan (``1..N`` at column 0).
-    Test output reaches the TAP stream only as ``# ``-prefixed diagnostics with newlines escaped, so it can imitate
-    footer lines but never the unprefixed plan: a run cut off before node writes its plan stays unparsed.
-    """
-    plan = max((index for index, line in enumerate(lines) if _NODE_PLAN.fullmatch(line)), default=None)
-    if plan is None:
-        return None
-    found: dict[str, str] = {}
-    for line in lines[plan + 1:]:
-        if (match := _NODE_FOOTER.fullmatch(line)) is None:
-            break
-        found.setdefault(match.group(1), match.group(2))
-    if not {"tests", "pass", "fail"} <= found.keys() or not (found["pass"] + found["fail"]).isdigit():
-        return None
-    return int(found["pass"]), int(found["fail"])
 
 
 def _shown_arguments(segment: str) -> list[str]:
