@@ -11,7 +11,7 @@ adoption branch and consumes no version, so a paired dry run before every cut is
 (``--dry-run`` stays opt-in). Only then does it tag main's HEAD, publish a GitHub
 pre-release with downloaded-asset SHA-256 verification, open the product's draft adopt PR
 with lock verification against the downloaded wheel, promote the release to Latest, mark
-the adopt PR ready and dispatch its adoption review, then release ``release-cut.lock`` so
+the adopt PR ready and dispatch its review if CI is green, then release ``release-cut.lock`` so
 ``release_cut advance`` (``lu_machinery/release_advance.py``) finishes adoption and opens
 the post-release PR only after the adopt PR is merged. Any failure stops the run and
 alerts ``claude-cto`` through Fleet Comms. Published files are never replaced and a tag
@@ -113,6 +113,40 @@ VERSION_FILES = ("pyproject.toml", "package.json", "package-lock.json")
 ALERT_RECIPIENT = "claude-cto"
 _PROXY_VARIABLES = frozenset({"http_proxy", "https_proxy", "no_proxy", "all_proxy"})
 CI_WORKFLOW = "CI Gate"
+# Scheduled UTC release windows (#3012): 04:00 UTC and 17:00 UTC, replacing the single 06:00 UTC train.
+SCHEDULED_RELEASE_WINDOWS_UTC: tuple[tuple[int, int], ...] = ((4, 0), (17, 0))
+SCHEDULED_WINDOW_GRACE_MINUTES = 30
+# Automated adoption review seat (#3012): route to Neon on AGY account b instead of Sol (codex:b).
+ADOPTION_REVIEW_AGENT = "agy"
+ADOPTION_REVIEW_MODEL = "gemini-4-neon-high"
+ADOPTION_REVIEW_AGY_ACCOUNT = "b"
+ADOPTION_REVIEW_CANDIDATE_NAME = "gemini-4-neon-high-b"
+# Runtime-affecting paths for scheduled release-window gating (#3012).
+_NON_WHEEL_MACHINERY_PATHS = frozenset({
+    "lu_machinery/ci/history-tests.txt",
+    "lu_machinery/ci/large_files_allowlist.txt",
+    "lu_machinery/ci/pr-affected-guards.txt",
+    "lu_machinery/ci/pytest-file-durations.json",
+    "lu_machinery/config/package_boundary.yaml",
+    "lu_machinery/lint/boundary_baseline.json",
+    "lu_machinery/lint/mypy_baseline.json",
+    "lu_machinery/lint/test_waits_baseline.json",
+})
+_RUNTIME_EXACT_PATHS = frozenset({
+    "pyproject.toml",
+    "uv.lock",
+    "MANIFEST.in",
+    "package.json",
+    "package-lock.json",
+    ".nvmrc",
+    ".python-version",
+    ".github/workflows/pins.txt",
+})
+_RUNTIME_PATH_PREFIXES = (
+    "lu_machinery/",
+    "agents_extensions/shared/",
+    "packaging/",
+)
 # Node lazy require sites that docs/release.md names; each must resolve inside the prefix.
 _LAZY_CJS = (
     "require('debug')('release-cut')('lazy colours');"
@@ -1012,6 +1046,8 @@ def _render_release_review_brief(
     round_number: int,
     budget: int,
     final_round: bool,
+    release_evidence: str = "",
+    ci_run: str = "",
     security_signoff_required: bool = False,
     inherited_security_reviews: Sequence[str] = (),
 ) -> str:
@@ -1084,12 +1120,86 @@ def _render_release_review_brief(
         f"{base_sha}..{head_sha}` and the repository's judge policy "
         f"`git show {base_sha}:agents_extensions/shared/skills/review-loop/references/policy.md` "
         "(falling back to the installed release when absent from this repository).\n"
-        "- CI status: PR CI may still be running in parallel with this review; pending CI is not green CI, "
-        "and missing evidence needed for a material finding yields `uncertain` (`BLOCKED`).\n"
+        f"- CI Gate: SUCCESS at `{head_sha}`. {ci_run}No CI checks failed or remain pending.\n"
+        f"{release_evidence}"
+        "- Inspect the local diff against this evidence. No GitHub API calls, job logs or wheel download "
+        "are needed to repeat these checks. Report any material evidence gap.\n"
         f"{_RELEASE_REVIEW_REPLY_CONTRACT_SECTION}"
         f"{_RELEASE_REVIEW_REPLY_CONTRACT_BASE}"
         f"{security_line}\n"
     )
+
+
+def _is_adoption_neon_b(entry: Mapping[str, object]) -> bool:
+    """True when a resolver candidate targets Neon (``gemini-4-neon-high``) on AGY account ``b``."""
+    from lu_machinery.review.model_catalog import resolve_catalog_model_id
+
+    invocation = entry.get("invocation")
+    if not isinstance(invocation, str) or not invocation.strip():
+        return False
+    try:
+        flags = _parse_reviewer_invocation(invocation)
+    except CutError:
+        return False
+    options = dict(zip(flags[::2], flags[1::2], strict=True))
+    if options.get("--agent") != ADOPTION_REVIEW_AGENT:
+        return False
+    if options.get("--agy-account") != ADOPTION_REVIEW_AGY_ACCOUNT:
+        return False
+    expected_canonical = resolve_catalog_model_id(ADOPTION_REVIEW_MODEL)
+    model = resolve_catalog_model_id(options.get("--model", ""))
+    if expected_canonical is None or model != expected_canonical:
+        return False
+    return options.get("--effort") == "high" or options.get("--model") == ADOPTION_REVIEW_MODEL
+
+
+def _select_release_reviewer(
+    resolved: Mapping[str, object], *, kind: str,
+) -> tuple[Mapping[str, object], str | None]:
+    """Choose the reviewer candidate from a resolver payload; adoption PRs prefer Neon on AGY account ``b`` (#3012).
+
+    Preserves all resolver hard filters (cross-family independence, risk floor, subject seats,
+    account usability, and health) by selecting Neon on AGY ``b`` only when the resolver itself
+    marked that candidate ``eligible`` in its trace; otherwise falls back to ``resolved['selected']``.
+    """
+    selected = resolved["selected"]
+    assert isinstance(selected, Mapping)
+    if kind != "adopt":
+        return selected, None
+    if _is_adoption_neon_b(selected):
+        return selected, None
+    trace = resolved.get("trace")
+    if not isinstance(trace, list):
+        return selected, None
+    eligible_named: Mapping[str, object] | None = None
+    eligible_any: Mapping[str, object] | None = None
+    ineligible_reason: str | None = None
+    for entry in trace:
+        if not isinstance(entry, Mapping) or not _is_adoption_neon_b(entry):
+            continue
+        if entry.get("status") == "eligible":
+            if entry.get("name") == ADOPTION_REVIEW_CANDIDATE_NAME:
+                eligible_named = entry
+                break
+            if eligible_any is None:
+                eligible_any = entry
+        elif ineligible_reason is None:
+            ineligible_reason = _opt_str(entry.get("reason")) or str(entry.get("status") or "ineligible")
+    preferred = eligible_named or eligible_any
+    if preferred is not None:
+        return (
+            preferred,
+            f"adoption review routed to {ADOPTION_REVIEW_MODEL} "
+            f"({ADOPTION_REVIEW_AGENT}:{ADOPTION_REVIEW_AGY_ACCOUNT})",
+        )
+    if ineligible_reason is not None:
+        return (
+            selected,
+            f"preferred adoption reviewer {ADOPTION_REVIEW_MODEL} "
+            f"({ADOPTION_REVIEW_AGENT}:{ADOPTION_REVIEW_AGY_ACCOUNT}) ineligible "
+            f"({ineligible_reason}); using resolver fallback",
+        )
+    return selected, None
 
 
 def _parse_dispatch_output(stdout: str) -> tuple[str, str]:
@@ -1413,18 +1523,87 @@ def is_bump_title(title: str) -> bool:
     return _BUMP.fullmatch(title) is not None
 
 
-def ci_gate_state(runs: Iterable[Mapping[str, object]], sha: str) -> tuple[bool, str]:
-    """Whether the newest CI Gate push run on ``sha`` finished successfully."""
+def parse_utc_window_spec(value: str) -> tuple[int, int]:
+    """Parse one strict ``HH:MM`` 24-hour UTC window start specification."""
+    if not isinstance(value, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+        raise ValueError(f"UTC window must match HH:MM (00:00..23:59), got {value!r}")
+    hour_s, minute_s = value.split(":", 1)
+    return int(hour_s), int(minute_s)
+
+
+def format_utc_windows(windows: Sequence[tuple[int, int]] = SCHEDULED_RELEASE_WINDOWS_UTC) -> str:
+    """Format scheduled UTC window starts as ``04:00 UTC, 17:00 UTC``."""
+    return ", ".join(f"{hour:02d}:{minute:02d} UTC" for hour, minute in windows)
+
+
+def active_release_window(
+    now: dt.datetime,
+    *,
+    windows: Sequence[tuple[int, int]] = SCHEDULED_RELEASE_WINDOWS_UTC,
+    grace_minutes: int = SCHEDULED_WINDOW_GRACE_MINUTES,
+) -> str | None:
+    """Return the active UTC window slot (``YYYY-MM-DDTHH:MMZ``) if ``now`` is in a window, else ``None``.
+
+    Fails closed on naive timestamps or invalid window definitions.
+    """
+    if not isinstance(now, dt.datetime) or now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be a timezone-aware datetime")
+    if type(grace_minutes) is not int or grace_minutes < 1 or grace_minutes > 720:
+        raise ValueError(f"grace_minutes must be an integer between 1 and 720, got {grace_minutes!r}")
+    if not windows:
+        raise ValueError("windows must contain at least one UTC window")
+    utc_now = now.astimezone(dt.UTC)
+    grace = dt.timedelta(minutes=grace_minutes)
+    today = utc_now.date()
+    for hour, minute in windows:
+        if type(hour) is not int or type(minute) is not int or not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError(f"invalid UTC window ({hour!r}, {minute!r})")
+        for day in (today, today - dt.timedelta(days=1)):
+            start = dt.datetime(day.year, day.month, day.day, hour, minute, tzinfo=dt.UTC)
+            if start <= utc_now < start + grace:
+                return start.strftime("%Y-%m-%dT%H:%MZ")
+    return None
+
+
+def is_runtime_affecting_path(path: str) -> bool:
+    """Whether a repository-relative path ships in the wheel or affects host/consumer runtime."""
+    normalized = path.strip()
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    if not normalized:
+        return False
+    if normalized in _NON_WHEEL_MACHINERY_PATHS:
+        return False
+    if normalized in _RUNTIME_EXACT_PATHS:
+        return True
+    return normalized.startswith(_RUNTIME_PATH_PREFIXES)
+
+
+def runtime_affecting_paths(paths: Iterable[str]) -> tuple[str, ...]:
+    """Return sorted unique paths from ``paths`` that affect runtime or wheel contents."""
+    return tuple(sorted({p for p in paths if is_runtime_affecting_path(p)}))
+
+
+def ci_gate_status(
+    runs: Iterable[Mapping[str, object]], sha: str
+) -> tuple[Literal["green", "pending", "failed"], str]:
+    """Classify the newest CI Gate push run on ``sha`` as ``green``, ``pending`` or ``failed``."""
     pushes = [run for run in runs if run.get("headSha") == sha and run.get("event") == "push"]
     if not pushes:
-        return False, f"no {CI_WORKFLOW} push run on {sha}"
+        return "pending", f"no {CI_WORKFLOW} push run on {sha}"
     newest = max(pushes, key=lambda run: int(str(run.get("databaseId", 0))))
     run_id = newest.get("databaseId")
     if newest.get("status") != "completed":
-        return False, f"{CI_WORKFLOW} run {run_id} on {sha} is {newest.get('status')}"
+        return "pending", f"{CI_WORKFLOW} run {run_id} on {sha} is {newest.get('status')}"
     if newest.get("conclusion") != "success":
-        return False, f"{CI_WORKFLOW} run {run_id} on {sha} concluded {newest.get('conclusion')}"
-    return True, f"{CI_WORKFLOW} run {run_id} on {sha} succeeded"
+        return "failed", f"{CI_WORKFLOW} run {run_id} on {sha} concluded {newest.get('conclusion')}"
+    return "green", f"{CI_WORKFLOW} run {run_id} on {sha} succeeded"
+
+
+def ci_gate_state(runs: Iterable[Mapping[str, object]], sha: str) -> tuple[bool, str]:
+    """Whether the newest CI Gate push run on ``sha`` finished successfully."""
+    status, detail = ci_gate_status(runs, sha)
+    return status == "green", detail
 
 
 def validate_ci_receipt(
@@ -1483,23 +1662,37 @@ def preflight(
     tags: Iterable[str],
     runs: Iterable[Mapping[str, object]],
     changelog: str,
+    changed_paths: Sequence[str] | None = None,
+    require_runtime_changes: bool = False,
 ) -> Decision:
     """Decide whether main's HEAD may be tagged as the next version.
 
     ``baseline`` is the last full release and ``titles`` are the merges since it:
     a withdrawn pre-release shipped nothing, so its changes are still unreleased.
-    Unchanged (HEAD is the last tag, or only post-release PRs merged since the
-    baseline) skips. Otherwise every version file must hold the version after
-    the last tag, that version's tag must be absent, ``changelog`` (CHANGELOG.md
-    at HEAD) must have one Unreleased heading (any stray Unreleased lines are
-    folded into the release notes instead of refusing) and the CI Gate on HEAD
-    must have succeeded.
+    Unchanged (HEAD is the last tag, only post-release PRs merged since the
+    baseline, or—when ``require_runtime_changes`` is set—no runtime-affecting
+    paths changed in non-bump commits) skips. Otherwise every version file must
+    hold the version after the last tag, that version's tag must be absent,
+    ``changelog`` (CHANGELOG.md at HEAD) must have one Unreleased heading (any
+    stray Unreleased lines are folded into the release notes instead of refusing)
+    and the CI Gate on HEAD must have succeeded.
     """
     expected = next_version(last_tag.removeprefix("v"))
     if head == last_tag_commit:
         return Decision("skip", f"unchanged: HEAD is {last_tag}", expected)
     if all(is_bump_title(title) for title in titles):
         return Decision("skip", f"unchanged: nothing but the version bump merged since {baseline}", expected)
+    runtime_paths: tuple[str, ...] = ()
+    if require_runtime_changes:
+        if changed_paths is None:
+            return Decision("refuse", "changed paths unavailable to verify runtime-affecting changes", expected)
+        runtime_paths = runtime_affecting_paths(changed_paths)
+        if not runtime_paths:
+            return Decision(
+                "skip",
+                f"unchanged: no runtime-affecting changes since {baseline} ({len(changed_paths)} non-runtime path(s))",
+                expected,
+            )
     wrong = {name: value for name, value in sorted(versions.items()) if value != expected}
     if wrong:
         found = ", ".join(f"{name} {value}" for name, value in wrong.items())
@@ -1514,12 +1707,75 @@ def preflight(
     if not green:
         return Decision("refuse", detail, expected)
     reason = f"{detail}; {len(titles)} commit(s) since {baseline}"
+    if require_runtime_changes:
+        reason += f"; {len(runtime_paths)} runtime path(s)"
     carried = _yanked_changelog_entries(tail, baseline)
     if unreleased or carried:
         _, fold = fold_unreleased_notes(release_notes(titles, "owner/repo"), unreleased, carried=carried)
         if fold.changed:
             reason += f"; {_format_unreleased_fold(fold)}"
     return Decision("cut", reason, expected)
+
+
+def evaluate_scheduled_window_cut(
+    *,
+    now: dt.datetime,
+    head: str,
+    last_tag: str,
+    last_tag_commit: str,
+    baseline: str,
+    titles: Sequence[str],
+    changed_paths: Sequence[str] | None,
+    versions: Mapping[str, str],
+    tags: Iterable[str],
+    runs: Iterable[Mapping[str, object]],
+    changelog: str,
+    windows: Sequence[tuple[int, int]] = SCHEDULED_RELEASE_WINDOWS_UTC,
+    grace_minutes: int = SCHEDULED_WINDOW_GRACE_MINUTES,
+) -> Decision:
+    """Gate a scheduled UTC release window (04:00 / 17:00 UTC) on runtime changes and green main CI."""
+    expected = next_version(last_tag.removeprefix("v"))
+    window = active_release_window(now, windows=windows, grace_minutes=grace_minutes)
+    if window is None:
+        return Decision("skip", f"outside scheduled release window ({format_utc_windows(windows)})", expected)
+    return preflight(
+        head=head,
+        last_tag=last_tag,
+        last_tag_commit=last_tag_commit,
+        baseline=baseline,
+        titles=titles,
+        versions=versions,
+        tags=tags,
+        runs=runs,
+        changelog=changelog,
+        changed_paths=changed_paths,
+        require_runtime_changes=True,
+    )
+
+
+def non_bump_changed_paths(repo: Path, baseline: str, head: str) -> tuple[str, ...]:
+    """Return unique paths touched by non-bump first-parent commits in ``baseline..head``.
+
+    Post-release bump commits modify ``pyproject.toml``, ``package.json``,
+    ``package-lock.json``, and ``uv.lock``; excluding bump commits ensures a
+    doc-only change merged after a version bump never masquerades as a runtime
+    change.
+    """
+    log_raw = _selection_git(repo, "log", "--first-parent", "--format=%H%x1f%s", "-z", f"{baseline}..{head}")
+    changed: set[str] = set()
+    for entry in os.fsdecode(log_raw).split("\0"):
+        if not entry:
+            continue
+        sha, sep, subject = entry.partition("\x1f")
+        if not sep or not sha or is_bump_title(subject):
+            continue
+        diff_raw = _selection_git(
+            repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", "-z", sha,
+        )
+        for path in os.fsdecode(diff_raw).split("\0"):
+            if path:
+                changed.add(path)
+    return tuple(sorted(changed))
 
 
 def release_notes(titles: Sequence[str], repo: str) -> str:
@@ -2254,6 +2510,9 @@ class Cut:
     slot_wait_max_attempts: int = SLOT_WAIT_MAX_ATTEMPTS
     slot_wait_backoff_base_s: float = SLOT_WAIT_BACKOFF_BASE_S
     slot_wait_backoff_cap_s: float = SLOT_WAIT_BACKOFF_CAP_S
+    scheduled: bool = False
+    now: dt.datetime | None = None
+    windows: tuple[tuple[int, int], ...] = SCHEDULED_RELEASE_WINDOWS_UTC
     deferred_result: SlotDeferredResult | None = field(default=None, init=False)
     _consumer_lock: Path | None = field(default=None, init=False)
     _last_pr_verdict_context: tuple[str, int, str, Sequence[Mapping[str, object]]] | None = field(
@@ -2603,6 +2862,12 @@ class Cut:
 
     def preflight(self) -> tuple[Decision, list[str], str]:
         self.step = "preflight"
+        if self.scheduled:
+            now = self.now or dt.datetime.now(dt.UTC)
+            window = active_release_window(now, windows=self.windows)
+            if window is None:
+                reason = f"outside scheduled release window ({format_utc_windows(self.windows)})"
+                return Decision("skip", reason, ""), [], ""
         self.committer()  # tag and commits need it; refuse before the clone and the wheel build
         clone = self.work / "machinery"
         self.run(["git", "clone", "--quiet", "--no-checkout", self.machinery_remote, clone], timeout=900)
@@ -2613,6 +2878,7 @@ class Cut:
         baseline = self.last_full_release(clone, last_tag)
         self.baseline = baseline.removeprefix("v")
         titles = self.git(clone, "log", "--first-parent", "--format=%s", f"{baseline}..{self.head}").splitlines()
+        changed_paths = non_bump_changed_paths(clone, baseline, self.head) if self.scheduled else None
         manifests = {name: self.git(clone, "show", f"{self.head}:{name}") for name in VERSION_FILES}
         versions: dict[str, str] = {}
         for name, manifest in manifests.items():
@@ -2631,8 +2897,11 @@ class Cut:
         if runs.returncode:
             self.say(f"CI Gate unverified here: gh run list exited {runs.returncode}")
         self.ci = ci_gate_state(run_rows, self.head)[1]
-        decision = preflight(head=self.head, last_tag=last_tag, last_tag_commit=tag_commit, baseline=baseline,
-                             titles=titles, versions=versions, tags=tags, runs=run_rows, changelog=changelog)
+        decision = preflight(
+            head=self.head, last_tag=last_tag, last_tag_commit=tag_commit, baseline=baseline,
+            titles=titles, versions=versions, tags=tags, runs=run_rows, changelog=changelog,
+            changed_paths=changed_paths, require_runtime_changes=self.scheduled,
+        )
         try:
             _, self.unreleased_changelog, tail = _split_unreleased(changelog)
             self.carried_yanked_changelog = tuple(_yanked_changelog_entries(tail, baseline))
@@ -3695,6 +3964,42 @@ class Cut:
         )
         return verdict.state == "APPROVED"
 
+    def _release_review_evidence(
+        self, kind: str, branch: str, title: str, changed_paths: Sequence[str],
+    ) -> str:
+        """Read external pin evidence here, before the reviewer loses network access."""
+        from lu_machinery import release_advance
+
+        if kind == "adopt":
+            version = self.version or branch.removeprefix("release/lu-machinery-")
+            if not _VERSION.fullmatch(version):
+                raise CutError("RELEASE_REVIEW_EVIDENCE_REFUSED: invalid adoption version")
+            repo = self.machinery_repo or _resolve_release_review_repo("machinery")[1]
+            tag = f"v{version}"
+            result = self.run(
+                ["gh", "release", "view", tag, "--repo", repo, "--json", "tagName,isPrerelease,isDraft,assets"],
+                cwd=self.primary, timeout=60,
+            )
+            release = json_depth.loads(result.stdout, max_depth=128)
+            if (not isinstance(release, dict) or release.get("tagName") != tag or release.get("isDraft") is not False
+                    or release.get("isPrerelease") is not False or not isinstance(release.get("assets"), list)):
+                raise CutError(f"RELEASE_REVIEW_EVIDENCE_REFUSED: unverified release {tag}")
+            wheel = release_advance._wheel_name(version)
+            assets = [a for a in release["assets"] if isinstance(a, dict) and a.get("name") == wheel]
+            if (len(assets) != 1 or assets[0].get("state") != "uploaded"
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(assets[0].get("digest")))):
+                raise CutError(f"RELEASE_REVIEW_EVIDENCE_REFUSED: missing or invalid digest for {wheel}")
+            return (f"- Published wheel: `https://github.com/{repo}/releases/download/{tag}/{wheel}` "
+                    f"with GitHub asset digest `{assets[0]['digest']}`.\n")
+        if kind == "post-release" and ".github/workflows/product-consumer.pin" in changed_paths:
+            match = re.fullmatch(r"chore\(release\): record (\d+\.\d+\.\d+) and start \d+\.\d+\.\d+", title)
+            if not match:
+                raise CutError("RELEASE_REVIEW_EVIDENCE_REFUSED: cannot identify release for product pin")
+            product = self.product_repo or _resolve_release_review_repo("public")[1]
+            sha, number = self._merged_adoption(match[1], product)
+            return f"- Merged adoption PR `{product}#{number}` has merge commit `{sha}`.\n"
+        return ""
+
     def start_release_pr_review(
         self,
         *,
@@ -3707,6 +4012,7 @@ class Cut:
         ownership_path: Path | None = None,
         task_root: Path | None = None,
         resume: tuple[str, str] | None = None,
+        expected_head: str | None = None,
     ) -> ReleasePrReviewOutcome:
         """Record owner custody and start one resolver-picked review of record for a ready release PR.
 
@@ -3759,6 +4065,8 @@ class Cut:
             raise CutError(f"RELEASE_REVIEW_HEAD_UNREADABLE: PR {repository}#{pr_number} has invalid head SHA")
         if pr.get("number") != pr_number or type(pr.get("number")) is not int:
             raise CutError("RELEASE_REVIEW_PR_UNREADABLE: unexpected PR number")
+        if expected_head is not None and head_sha != expected_head:
+            raise CutError("RELEASE_REVIEW_HEAD_MOVED: PR no longer points at the requested head")
         if resolved_kind == "adopt" and self.adopt_head and head_sha != self.adopt_head:
             raise CutError("RELEASE_REVIEW_HEAD_MOVED: PR no longer points at the adoption commit")
         if not raw_branch or not raw_base_branch:
@@ -3942,6 +4250,25 @@ class Cut:
         if existing_outcome is not None:
             return existing_outcome
 
+        from lu_machinery import release_advance
+
+        try:
+            checks = release_advance.read_pr_checks_rollup(
+                partial(self.run, cwd=self.primary, check=False), repository, pr_number,
+            )
+            waiting = release_advance.release_ci_wait(
+                *checks, repository, pr_number, head_sha, resolved_kind.replace("-", "_"), self.version, before_review=True,
+            )
+        except release_advance.AdvanceError as exc:
+            raise CutError(f"RELEASE_REVIEW_CI_REFUSED: {exc}") from None
+        if waiting:
+            return ReleasePrReviewOutcome(
+                repository=repository, fleet_repo=fleet_repo, pr=pr_number, kind=resolved_kind,
+                branch=branch, head=head_sha, base=base_branch, tier=tier, risk=risk,
+                review_profile=review_profile, decision_owner=decision_owner,
+                custody_status=custody_status, review_status="waiting_ci",
+            )
+
         budget_argv, budget_env = self._module_invocation(
             "lu_machinery.review.record_cf_verdict",
             "budget-check", "--repository", repository, "--pr", str(pr_number),
@@ -4027,7 +4354,9 @@ class Cut:
             ) or (resolver_proc.stderr or resolver_proc.stdout).strip()[:200]
             code_prefix = f"{reason_code}: " if reason_code and reason_code not in str(reason_text) else ""
             raise CutError(f"RELEASE_REVIEW_RESOLVER_REFUSED: {code_prefix}{reason_text}")
-        selected = resolved["selected"]
+        selected, routing_note = _select_release_reviewer(resolved, kind=resolved_kind)
+        if routing_note:
+            self.say(routing_note)
         reviewer_flags = _parse_reviewer_invocation(str(selected.get("invocation") or ""))
         raw_resolved_risk = _opt_str(resolved.get("resolved_risk"))
         if raw_resolved_risk is not None:
@@ -4059,6 +4388,15 @@ class Cut:
             low_tier=False,
         )
 
+        # Include only numeric Actions IDs from a matching URL, never arbitrary check text.
+        gate_runs = {
+            match[1] for row in checks[0]["statusCheckRollup"]
+            if row.get("name") == CI_WORKFLOW and row.get("conclusion") == "SUCCESS"
+            and (match := re.fullmatch(
+                rf"https://github.com/{re.escape(repository)}/actions/runs/([0-9]+)(?:/job/[0-9]+)?",
+                str(row.get("detailsUrl")),
+            ))
+        }
         brief_path = review_dir / f"{task_id}.md"
         brief_path.write_text(
             _render_release_review_brief(
@@ -4078,6 +4416,8 @@ class Cut:
                 round_number=round_number,
                 budget=budget,
                 final_round=final_round,
+                ci_run=f"Successful Actions runs: {', '.join(sorted(gate_runs))}. " if gate_runs else "",
+                release_evidence=self._release_review_evidence(resolved_kind, branch, title, changed_paths),
                 security_signoff_required=(resolved_risk == "critical" or bool(inherited_security)),
                 inherited_security_reviews=inherited_security,
             ),
@@ -4395,11 +4735,43 @@ class Cut:
         except release_advance.AdvanceStopError as exc:
             raise CutError(f"post-release refused ({exc.step}): {exc.reason}") from None
 
-        adopt_branch = f"release/lu-machinery-{self.version}"
-        adopt_title = f"chore(deps): adopt lu-machinery {self.version}"
+        merge_commit, pr_number = self._merged_adoption(
+            self.version, self.product_repo, expected_commit=expected_commit, expected_adopt_pr=expected_adopt_pr,
+        )
+        lock_proc = self.run(
+            [
+                "gh", "api", "--method", "GET",
+                f"repos/{self.product_repo}/contents/uv.lock?ref={merge_commit}",
+                "-H", "Accept: application/vnd.github.raw",
+            ],
+            cwd=self.primary,
+            timeout=60,
+            check=False,
+        )
+        if lock_proc.returncode != 0:
+            raise CutError(
+                f"post-release refused: cannot read {self.product_repo} uv.lock at {merge_commit}: "
+                f"{(lock_proc.stderr or lock_proc.stdout).strip()[:200]}"
+            )
+        try:
+            release_advance.verify_product_pin(
+                lock_proc.stdout, digests, machinery_repo=self.machinery_repo,
+            )
+        except release_advance.AdvanceStopError as exc:
+            raise CutError(f"post-release refused ({exc.step}): {exc.reason}") from None
+        return merge_commit, pr_number
+
+    def _merged_adoption(
+        self, version: str, product_repo: str, *, expected_commit: str | None = None,
+        expected_adopt_pr: int | None = None,
+    ) -> tuple[str, int]:
+        from lu_machinery import release_advance
+
+        adopt_branch = f"release/lu-machinery-{version}"
+        adopt_title = f"chore(deps): adopt lu-machinery {version}"
         prs_proc = self.run(
             [
-                "gh", "pr", "list", "--repo", self.product_repo, "--head", adopt_branch, "--state", "all",
+                "gh", "pr", "list", "--repo", product_repo, "--head", adopt_branch, "--state", "all",
                 "--json", "number,title,state,isDraft,headRefName,headRefOid,baseRefName,isCrossRepository,mergeCommit",
             ],
             cwd=self.primary,
@@ -4408,7 +4780,7 @@ class Cut:
         )
         if prs_proc.returncode != 0:
             raise CutError(
-                f"post-release refused: cannot list adoption PRs on {self.product_repo}: "
+                f"post-release refused: cannot list adoption PRs on {product_repo}: "
                 f"{(prs_proc.stderr or prs_proc.stdout).strip()[:200]}"
             )
         try:
@@ -4448,50 +4820,29 @@ class Cut:
             raise CutError(f"post-release refused ({exc.step}): {exc.reason}") from None
         if adopt_pr is None:
             raise CutError(
-                f"post-release refused: no adoption PR found on {self.product_repo} ({adopt_branch})"
+                f"post-release refused: no adoption PR found on {product_repo} ({adopt_branch})"
             )
         if adopt_pr.state != "MERGED":
             raise CutError(
-                f"post-release refused: adoption PR {self.product_repo}#{adopt_pr.number} is "
+                f"post-release refused: adoption PR {product_repo}#{adopt_pr.number} is "
                 f"{adopt_pr.state} (must be MERGED before opening the post-release PR)"
             )
         if expected_adopt_pr is not None and expected_adopt_pr != adopt_pr.number:
             raise CutError(
                 f"post-release refused: --adopt-pr {expected_adopt_pr} does not match merged "
-                f"adoption PR {self.product_repo}#{adopt_pr.number}"
+                f"adoption PR {product_repo}#{adopt_pr.number}"
             )
         merge_commit = (adopt_pr.merge_commit_sha or "").strip().lower()
         if not _SHA40.fullmatch(merge_commit):
             raise CutError(
-                f"post-release refused: merged adoption PR {self.product_repo}#{adopt_pr.number} "
+                f"post-release refused: merged adoption PR {product_repo}#{adopt_pr.number} "
                 "lacks a verified merge commit SHA"
             )
         if expected_commit is not None and expected_commit != merge_commit:
             raise CutError(
                 f"post-release refused: --product-commit {expected_commit} does not match merged "
-                f"adoption PR {self.product_repo}#{adopt_pr.number} merge commit {merge_commit}"
+                f"adoption PR {product_repo}#{adopt_pr.number} merge commit {merge_commit}"
             )
-        lock_proc = self.run(
-            [
-                "gh", "api", "--method", "GET",
-                f"repos/{self.product_repo}/contents/uv.lock?ref={merge_commit}",
-                "-H", "Accept: application/vnd.github.raw",
-            ],
-            cwd=self.primary,
-            timeout=60,
-            check=False,
-        )
-        if lock_proc.returncode != 0:
-            raise CutError(
-                f"post-release refused: cannot read {self.product_repo} uv.lock at {merge_commit}: "
-                f"{(lock_proc.stderr or lock_proc.stdout).strip()[:200]}"
-            )
-        try:
-            release_advance.verify_product_pin(
-                lock_proc.stdout, digests, machinery_repo=self.machinery_repo,
-            )
-        except release_advance.AdvanceStopError as exc:
-            raise CutError(f"post-release refused ({exc.step}): {exc.reason}") from None
         return merge_commit, adopt_pr.number
 
     def post_release(
@@ -4833,14 +5184,15 @@ def execute(cut: Cut) -> int:
         return "review not dispatched"
 
     adoption = cut.review_outcomes.get("adopt")
-    dispatched = isinstance(adoption, ReleasePrReviewOutcome) and adoption.review_status in (
+    handed_off = isinstance(adoption, ReleasePrReviewOutcome) and adoption.review_status in (
+        "waiting_ci",
         "dispatched",
         "already_in_flight",
         "already_completed",
         "already_approved",
         "trivial_skipped",
     )
-    if not dispatched:
+    if not handed_off:
         cut.alert_cto(
             f"release-cut FAILED at adoption review dispatch after publication: lu-machinery {cut.version} "
             f"released from {cut.head}. Adopt PR {cut.product_repo}#{cut.adopt_pr} ({_review_summary('adopt')}). "
@@ -4898,6 +5250,23 @@ def _adopt_pr_value(value: str) -> int:
     return parsed
 
 
+def _utc_timestamp_value(value: str) -> dt.datetime:
+    try:
+        parsed = dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"must be an ISO-8601 UTC timestamp, got {value!r}") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise argparse.ArgumentTypeError(f"timestamp must include a timezone offset or Z, got {value!r}")
+    return parsed.astimezone(dt.UTC)
+
+
+def _utc_windows_value(value: str) -> tuple[tuple[int, int], ...]:
+    try:
+        return tuple(parse_utc_window_spec(item.strip()) for item in value.split(","))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m lu_machinery.release_cut",
@@ -4938,6 +5307,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if name == "cut":
             command.add_argument("--dry-run", action="store_true",
                                  help="Optional diagnostic: run pre-tag build, install, notes, Node, resources, canary plan and consumer checks; no tag, publish or PR")
+            command.add_argument("--scheduled", action="store_true",
+                                 help="Run as a scheduled 04:00/17:00 UTC release window: skip outside window or without runtime-affecting changes, and require green main CI Gate")
+            command.add_argument("--now", type=_utc_timestamp_value, default=None,
+                                 help="Optional ISO-8601 UTC timestamp override for scheduled window evaluation")
+            command.add_argument("--windows-utc", type=_utc_windows_value, default=SCHEDULED_RELEASE_WINDOWS_UTC,
+                                 help="Optional comma-separated HH:MM UTC window starts for --scheduled (default: 04:00,17:00)")
         elif name == "post-release":
             command.add_argument(
                 "--product-commit",
@@ -4999,12 +5374,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "  .venv/bin/python -I -m lu_machinery.release_cut dispatch-review --repo infra-private --pr 42\n"
         "  .venv/bin/python -I -m lu_machinery.release_cut dispatch-review --repo public --pr 42 --resume TASK NONCE\n"
         "Outputs: JSON custody and dispatch receipt. Resume also publishes the verdict and commit status.\n"
-        "Exit codes: 0 dispatched, reused, skipped or resumed approval, 1 refusal or resumed non-approval, 2 invalid input.\n"
+        "Exit codes: 0 dispatched, waiting for CI, reused, skipped or resumed approval, 1 refusal or resumed non-approval, 2 invalid input.\n"
         "Related: docs/release.md#cut-a-release.",
     )
     review_cmd.add_argument("--repo", required=True,
                             help="Fleet repo key (public, machinery, infra-private) or active GitHub owner/name")
     review_cmd.add_argument("--pr", type=int, required=True, help="Open, non-draft pull request number")
+    review_cmd.add_argument("--expected-head", help="Refuse dispatch if the PR moved since the caller checked CI")
     review_cmd.add_argument("--resume", nargs=2, metavar=("TASK", "NONCE"),
                             help="Wait for and record this exact adoption review, without dispatching a new one")
     review_cmd.add_argument("--kind", choices=RELEASE_PR_KINDS, default=None,
@@ -5205,6 +5581,7 @@ def _dispatch_review(args: argparse.Namespace) -> int:
                 review_profile=args.review_profile,
                 reason=args.reason,
                 resume=tuple(args.resume) if args.resume is not None else None,
+                expected_head=args.expected_head,
             )
             if args.resume is not None:
                 outcome = cut.complete_adoption_review(outcome)
@@ -5393,7 +5770,10 @@ def _run(args: argparse.Namespace) -> int:
                   adopt_pr=getattr(args, "adopt_pr", None),
                   product_commit=getattr(args, "product_commit", None),
                   machinery_milestone=machinery_milestone, product_milestone=product_milestone,
-                  machinery_release_issue=machinery_release_issue, product_release_issue=product_release_issue)
+                  machinery_release_issue=machinery_release_issue, product_release_issue=product_release_issue,
+                  scheduled=bool(getattr(args, "scheduled", False)),
+                  now=getattr(args, "now", None),
+                  windows=getattr(args, "windows_utc", SCHEDULED_RELEASE_WINDOWS_UTC))
         cut.say(f"work directory {work}")
         name, email = (cut.git(machinery_checkout, "config", "--get", key, check=False) for key in ("user.name", "user.email"))
         if name and email:

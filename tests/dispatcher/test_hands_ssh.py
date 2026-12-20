@@ -192,7 +192,7 @@ def peer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PeerHost:
     "write", "read-only", "missing", "stale", "symlink", "wrong_version", "bad_link", "linked_scope", "linked_bin",
 ])
 def test_placed_site_packages_at_provider_start(peer, monkeypatch, case, capsys):
-    """Placement-dependent environment drift: a write provider starts without its locked browser packages."""
+    """Mode-dependent environment drift: a read-only or write provider starts without locked browser packages."""
     for key in (*HOST_BINDING_ENV_VARS, "LEARN_UKRAINIAN_DEP_STORE"):
         monkeypatch.delenv(key, raising=False)
     for key in (write_boundary.PLACEMENT_HOST_CONTEXT_ENV, hs.MONITOR_HOST_ID_ENV, PRODUCT_ROOT_ENV):
@@ -253,12 +253,10 @@ def test_placed_site_packages_at_provider_start(peer, monkeypatch, case, capsys)
         (peer.primary / "node_modules/@scope/ui").unlink()
         (peer.primary / "node_modules/@scope/ui").symlink_to(peer.primary / "packages/ui")
 
-    def provider(*, worktree, **kwargs):
+    def provider(*, worktree, blobs, **kwargs):
         assert worktree == checkout
-        if case == "read-only":
-            assert not (checkout / "node_modules").exists()
-            return 0
-        assert case == "write"
+        assert case in {"write", "read-only"}
+        assert json.loads(blobs["spec"])["mode"] == mode
         for binary in ("node_modules/.bin/puppeteer", "site/node_modules/.bin/playwright"):
             installed = worktree / binary
             assert json.loads(installed.read_text()) == {"version": "1.0.0"}

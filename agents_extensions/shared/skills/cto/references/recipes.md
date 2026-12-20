@@ -14,6 +14,9 @@ the hook enabled.
 
 ### Scoped dispatch status
 
+For a quick look, read `/api/delegate/tasks/<task ID>?run_nonce=<run nonce>` (409 means another run).
+Use the command below for the receipt you act on.
+
 ```bash
 /absolute/bound/python -I -m lu_machinery.dispatch status '<task ID>' \
   --run-nonce '<run nonce>' > '<absolute private scratch path>/task-status.json'
@@ -43,10 +46,23 @@ diff or checks, an issue's comments). Every route is on the loopback Monitor
 | Question | Read |
 | --- | --- |
 | All of it, in one screen | `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.api.orient_steering --seat cto` (`--seat driver` for a lane) |
+| Today's brief: owner answers, blocked work, limits, deliveries, machinery trouble | `/api/monitor/brief/v1` |
 | Milestones and their progress | `/api/milestones` |
 | What blocks the most work, what is ready now, pool burn against reset | `/api/fleet/model-stats/planning` |
 | Open PRs, CI, review and queue state, live workers per project | `/api/git/pull-requests` |
 | Owner waits | `/api/state/owner-waits/v1` |
+| Burn, headroom and projected use at reset per account | `/api/state/pace/v1` |
+| Load, memory and root disk per server | `/api/telemetry/v1/servers` |
+| What fills each server's disk | `/api/ops/v1/disk` |
+| Active dispatches; workers per server; lane coordinators | `/api/delegate/active`; `/api/fleet/workers/v1`; `/api/session-streams/v1/coordinators` |
+| Test slots in use and queued | `/api/ops/v1/test-slots` |
+| Sign-in state per account | `/api/runtime/logins` |
+| Releases and their rollout | `/api/releases/v1`, `/api/releases/v1/<version>` |
+| Security advisories and project news (untrusted text) | `/api/news` |
+| Duplicate, already fixed and unlinked issues (check `generated_at`) | `/api/issues/upkeep` |
+| One PR's whole history | `/api/telemetry/v1/work-item?repo=<key>&pr=<N>` |
+| Queued or stuck Fleet jobs | `/api/fleet/authority/jobs?state=queued` |
+| Where a document, data store or resource lives | `/api/knowledge/find?q=<words>` |
 | Firing alerts | `/api/ops/v1/alerts` |
 | Failures by stage and code | `/api/telemetry/v1/errors?hours=6` |
 | Lane activity | `/api/journal?since=24h&limit=100` |
@@ -185,10 +201,11 @@ Check `/api/fleet/deliveries?state=dead_lettered`, then `state=failed` (Monitor 
 
 ## Cycle telemetry
 
-Use `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.query --scope all` with
-`errors --hours 6`, `capacity --hours 6` and `trace <task-id>` for stage timelines.
-`--host-id <opaque-id>` focuses the first two on an emitter and `--host-id unknown`
-shows events without server attribution. See `docs/runbooks/agent-telemetry.md`.
+Read `/api/telemetry/v1/errors?hours=6`, `/api/telemetry/v1/capacity?hours=6` and
+`/api/telemetry/v1/trace/<task-id>` for stage timelines. `host_id=<opaque-id>` focuses the
+first two on an emitter and `host_id=unknown` shows events without server attribution. Only
+when the Monitor is down, run the same queries with `"$LEARN_UKRAINIAN_PYTHON" -I -m
+lu_machinery.telemetry.query --scope all`. See `docs/runbooks/agent-telemetry.md`.
 When telemetry misses the task, stage, attempt or head, check task records, failed logs or
 JUnit. This includes failed commands, missing/unknown stages, incomplete logs, missing
 coverage or JUnit, unbound attempts, unknown or null fields and empty lists.

@@ -428,7 +428,11 @@ def require_infrastructure_failures(
     exactly its failed jobs, with a positive infrastructure diagnosis and no failing test
     node, read by :func:`evidence_from_comments`; every other trusted record for that run
     must agree. Each run must be a completed failed first attempt of a PR workflow at this
-    exact head and PR. The failed checks are the failing rollup rows the guard judged
+    exact head and PR. A failed job in a completed PR run that GitHub concluded passing is a
+    ``continue-on-error`` advisory job (#2985): its run need not be a failed first attempt
+    and is not recovered, but its failed jobs need the same record, because a passing run
+    conclusion cannot tell a checkout outage from a failed test node; at least one failed
+    run must remain to prove. The failed checks are the failing rollup rows the guard judged
     (``failing_rows``) and the latest failed attempt of each check in the head's complete
     check-run listing, collapsed by the guard's workflow-aware supersession rules. Each
     must be a GitHub Actions job of this repository; a third-party check, a status context,
@@ -514,12 +518,16 @@ def require_infrastructure_failures(
             and isinstance(associations[0], dict) else {}
         )
         association_head = association.get("head")
+        # GitHub concludes a run "success" over a failed continue-on-error job: that job is advisory.
+        advisory = run.get("status") == "completed" and run.get("conclusion") in PASSING_RUN_CONCLUSIONS
         if (
             run.get("event") not in PR_WORKFLOW_EVENTS
             or run.get("status") != "completed"
-            or run.get("conclusion") not in _FAILED_RUN_CONCLUSIONS
-            or run.get("run_attempt") != 1
-            or type(run.get("run_attempt")) is not int
+            or (not advisory and (
+                run.get("conclusion") not in _FAILED_RUN_CONCLUSIONS
+                or run.get("run_attempt") != 1
+                or type(run.get("run_attempt")) is not int
+            ))
         ):
             raise PublishBlocked("RECOVERY_RUN_INVALID: completed failed first attempt of a PR run required")
         if (
@@ -559,7 +567,10 @@ def require_infrastructure_failures(
             raise PublishBlocked("RECOVERY_EVIDENCE_MISMATCH: tested SHA does not match run")
         if not failed_ids or failed_ids != set(evidence["job_ids"]) or not check_jobs <= failed_ids:
             raise PublishBlocked("RECOVERY_EVIDENCE_MISMATCH: every failing job must be diagnosed")
-        proofs.append(evidence)
+        if not advisory:
+            proofs.append(evidence)
+    if not proofs:
+        raise PublishBlocked("RECOVERY_RUN_INVALID: only advisory jobs failed; no failed run to recover")
     return proofs
 
 

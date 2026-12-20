@@ -3,7 +3,7 @@
 Grok Bot / QA Engineer / Cursor-driver / Codex-UI heartbeats land here so
 occupancy can show the current task without a RAM lease.
 In-process TTL store; a Monitor restart drops rows (callers heartbeat). Never
-writes fleet-comms. A live ``/api/fleet/agents`` row is not occupancy evidence.
+writes fleet-comms.
 """
 
 from __future__ import annotations

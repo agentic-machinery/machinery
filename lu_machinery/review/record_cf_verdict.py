@@ -229,20 +229,34 @@ class RecordError(RuntimeError):
     """A review cannot be bound to a trustworthy exact-head verdict."""
 
 
+class IncompleteReview(RecordError):
+    """An explicitly unfinished attempt without findings has no verdict to publish."""
+
+
 NESTED_TOO_DEEPLY = "review reply is nested too deeply to read its verdict"
 # Deepest JSON this module reads (json_depth): reviewer replies.
 _JSON_MAX_DEPTH = 512
 
 
-def normalize_verdict(reply: str) -> str:
+def _require_publishable_attempt(payload: object) -> None:
+    """Historical lineage and capability classification still read the original verdict."""
+    if (isinstance(payload, dict) and payload.get("schema_version") == REVIEW_SCHEMA_VERSION
+            and payload.get("findings") == [] and isinstance(overall := payload.get("overall"), dict)
+            and overall.get("review_complete") is False):
+        raise IncompleteReview(
+            f"{COMPLETION_REFUSED}: review_completion_not_attested: incomplete review without findings"
+        )
+
+
+def normalize_verdict(reply: str, *, for_publication: bool = False) -> str:
     try:
-        return _normalize_verdict(reply)
+        return _normalize_verdict(reply, for_publication=for_publication)
     except RecursionError:
         # The JSON decoder's depth limit: the verdict cannot be read, so it is refused by name.
         raise RecordError(NESTED_TOO_DEEPLY) from None
 
 
-def _normalize_verdict(reply: str) -> str:
+def _normalize_verdict(reply: str, *, for_publication: bool) -> str:
     tokens = {NORMALIZED[token.upper()] for token in recognized_verdicts(reply)}
     visible = _without_code_fences(reply, keep_unclosed=False)
     verdict_line = any(_REVIEW_VERDICT_LINE_RE.match(line) for line in _commonmark_lines(visible))
@@ -252,8 +266,6 @@ def _normalize_verdict(reply: str) -> str:
     if reason := invalid_findings_block(reply, stated=stated):
         beside = " beside a verdict line" if verdict_line else ""
         raise RecordError(f"reply carries an invalid findings block{beside}: {reason}")
-    if declares_incomplete_review(reply):
-        raise RecordError("inconclusive: reviewer declares an incomplete review")
     if verdict_line:
         findings = {NORMALIZED[token] for token in _findings_json_verdicts(reply, stated=stated)}
         offset = 0
@@ -279,10 +291,21 @@ def _normalize_verdict(reply: str) -> str:
         raise RecordError(
             f"reply carries {MISSING_CAPABILITIES_FIELD} with verdict {verdict}; only a BLOCKED reply may"
         )
+    # Only a consistent reply can be retried. Evidence JSON is not a second review.
+    blocks = [
+        value for value in _top_level_json_values(reply)
+        if isinstance(value, dict) and value.get("schema_version") == REVIEW_SCHEMA_VERSION
+    ]
+    if for_publication and len(blocks) == 1:
+        _require_publishable_attempt(blocks[0])
+    if declares_incomplete_review(reply, findings_payloads=blocks):
+        raise RecordError("inconclusive: reviewer declares an incomplete review")
     return verdict
 
 
-def _review_verdict_and_count(reply: str) -> tuple[str, int | Literal["unknown"]]:
+def _review_verdict_and_count(
+    reply: str, *, for_publication: bool = False,
+) -> tuple[str, int | Literal["unknown"]]:
     """Use canonical validated findings; prose supplies no reliable count."""
     try:
         payload = json_depth.loads(reply, max_depth=_JSON_MAX_DEPTH)
@@ -298,11 +321,13 @@ def _review_verdict_and_count(reply: str) -> tuple[str, int | Literal["unknown"]
             raise RecordError(f"structured review verdict or findings invalid: {exc}") from None
         except ReviewPublicationError:
             raise RecordError("structured review verdict or findings invalid") from None
+        if for_publication:
+            _require_publishable_attempt(payload)
         # The decoded object is read, so leading whitespace that Markdown makes a code block hides nothing.
         if declares_incomplete_review(reply, findings_payloads=(payload,)):
             raise RecordError("inconclusive: reviewer declares an incomplete review")
         return verdict, len(evidence.findings) if evidence is not None else "unknown"
-    return normalize_verdict(reply), "unknown"
+    return normalize_verdict(reply, for_publication=for_publication), "unknown"
 
 
 _SECURITY_VERDICT = re.compile(r"(?i)\*{0,2}security(?:[_\- ]+)verdict\*{0,2}\s*[:\u2014\u2013\-=]?\s*")
@@ -1286,7 +1311,7 @@ def _placed_author_task(task_id: str) -> dict | None:
 
     Only the worker's own task (``LEARN_UKRAINIAN_DISPATCH_TASK_ID``, with ``LU_PLACED_WORKTREE`` set) resolves
     this way. Any other missing record stays unresolved, so a placed worker continuing a pull request with other
-    tasks' commits fails closed; dispatch such a continuation on main.
+    tasks' commits fails closed locally. Placed PR reviews resolve those authors on the authority.
     """
     from lu_machinery.dispatcher.ownership import PLACED_WORKTREE_ENV, TASK_ID_ENV
 
@@ -2037,6 +2062,7 @@ def pr_review_facts(
     subject_families: Iterable[str] = (),
     unknown_history: Iterable[str] = (),
     fetch: bool = True,
+    fetch_missing_head: bool = False,
     current_head: bool = True,
     github_repository: str | None = None,
 ) -> BranchReviewFacts:
@@ -2064,6 +2090,22 @@ def pr_review_facts(
     github_shas = [entry.get("sha") for entry in listed]
     if not all(isinstance(sha, str) and SHA.fullmatch(sha) for sha in github_shas):
         raise RecordError("PR commit set malformed")
+    if fetch_missing_head:
+        # A peer's push need not be in this checkout yet. Import only the forge-confirmed commit,
+        # leaving tracking refs and FETCH_HEAD untouched even if the configured remote has a refmap.
+        if not current_head or not SHA.fullmatch(head_sha) or head_sha not in github_shas:
+            raise RecordError("PR head missing from the verified commit listing")
+        deadline = time.monotonic() + BRANCH_FACTS_TIMEOUT_S
+        try:
+            _facts_git(repo_root, ["cat-file", "-e", f"{head_sha}^{{commit}}"], deadline=deadline, code=FACTS_TARGET_UNKNOWN)
+        except BranchFactsError as exc:
+            if exc.timed_out:
+                raise
+            _facts_git(
+                repo_root, ["fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+                            "--no-prune", "--refmap=", "origin", head_sha],
+                deadline=deadline, code=FACTS_TARGET_UNKNOWN,
+            )
     exclude, base = default_branch_review_base(repo_root, head_sha, fetch=fetch)
     facts = collect_branch_review_facts(
         repository=repository,
@@ -5156,11 +5198,11 @@ def _item_judgments_or_review_verdict(task: Mapping[str, Any], reply: str) -> tu
     with no verdict token takes the block's item rollup.
     """
     if not is_ukrainian_review(task) or recognized_verdicts(reply):
-        return _review_verdict_and_count(reply)
+        return _review_verdict_and_count(reply, for_publication=True)
     try:
         packet = load_frozen_item_packet(task)
         if packet is None:
-            return _review_verdict_and_count(reply)
+            return _review_verdict_and_count(reply, for_publication=True)
         verdict = item_judgments_verdict(packet, reply)
     except ContractError as exc:
         raise RecordError(str(exc)) from None
@@ -5778,6 +5820,7 @@ def budget_check(
     )
     # Verify the head and default-branch ref before reading the budget.
     facts = pr_review_facts(repository, number, head_sha=sha, task_root=task_root, repo_root=review_root, fetch=False,
+                            fetch_missing_head=head is not None,
                             github_repository=github.active, unknown_history=history)
     budget = _pr_review_rounds(repository, sha, facts, review_profile)
     login = adapter.identity()

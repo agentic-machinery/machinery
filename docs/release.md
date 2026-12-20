@@ -4,38 +4,78 @@ Consumers install a released `lu-machinery` wheel pinned by version and
 SHA-256. The product pins the wheel in `uv.lock`. Kube-dojo pins it in
 `requirements-machinery.lock`.
 
-## Release when ready
+## Batched release windows (04:00 and 17:00 UTC)
 
-Owner decision RELEASE-ASAP-1121 (2026-11-21). It replaces the fixed release
-train of C-5345 (ONE-REVIEW-FAST-RELEASE-1112) and
-RELEASE-8H-CANARY-AT-CUT-1115. See
-[the decision record](decisions/2026-11-21-release-when-ready.md).
+Approved 2026-12-19 (`agentic-machinery/machinery#3012`). It replaces the
+prior single daily 06:00 UTC release train and ad-hoc release-when-ready
+policy ([historical record](decisions/2026-11-21-release-when-ready.md)).
 
-A machinery release is cut as soon as a ready change is on a green `main`.
-There is no schedule and nobody waits for a window. A change is ready when it
-has merged (a post-release PR alone does not count), the previous release's
-post-release PR has also merged (so `main` carries the next version), and the
-newest `CI Gate` push run on `main`'s HEAD has passed with its CI evidence
-receipt. The complete list is the preflight in Cut a release (step 1), which
-the command checks itself. When nothing but a post-release
-PR has merged since the last full release, the command skips (exit 0,
-`unchanged`). Otherwise, when a condition is not met yet (for example the
-version files are behind or the `CI Gate` run has not passed), it refuses
-(exit 1) and publishes nothing.
+Automated `lu-machinery` releases run in two scheduled UTC windows each day:
+**04:00 UTC** and **17:00 UTC** (each with a 30-minute default trigger grace
+window). An automated window cuts a release **only when both gates pass**:
 
-`claude-cto` [reconciles carried findings](#changelog) before running the
-cut command. `claude-cto` runs every cut, on the host, as one command (Cut a release). A
-worker or driver does not run it: when its change has merged, it tells
-`claude-cto` in its report. One runner means two cuts never overlap. The cut
-tags `main`'s HEAD; there is no release PR. `main` already carries the next
-version, because once the product adoption PR merges, `release_cut advance`
-opens and lands the post-release PR that records the changelog, advances
-`.github/workflows/product-consumer.pin`, and moves the version files on.
+1. **Runtime-affecting changes since the last full release (`v<full>`):**
+   non-bump commits merged to `main` after `v<full>` must touch at least one
+   runtime-affecting path (`lu_machinery/` excluding the `MANIFEST.in`
+   CI-census/lint baselines, `agents_extensions/shared/`, `packaging/`,
+   `pyproject.toml`, `uv.lock`, `MANIFEST.in`, `package.json`,
+   `package-lock.json`, `.nvmrc`, `.python-version`, or
+   `.github/workflows/pins.txt`). Post-release version-bump commits are
+   excluded from this path scan so a doc-only, test-only, or workflow-only PR
+   merged after a bump never triggers an empty churn cut. When no
+   runtime-affecting change exists, the scheduled window skips silently
+   (exit 0, `unchanged`).
+2. **Green `main` `CI Gate`:** the newest `CI Gate` push run on `main`'s HEAD
+   must have completed with `success` and a valid attempt-specific CI evidence
+   receipt. Pending, cancelled, or failing `main` `CI Gate` runs never cut a
+   release.
 
-An urgent bug gets a hotfix release the same way: the same command, as soon
-as the fix is on a green `main`. Any other bug is fixed in a follow-up PR,
-and that PR is released as soon as it is ready too. Do not rebuild or
-replace a version that was already published, and do not move a tag.
+The complete precondition list is the preflight in Cut a release (step 1),
+which `release_cut cut --scheduled` and `release_cut advance` enforce using
+the same gate logic.
+
+**Manual blocker cuts** remain supported whenever a genuine blocker cannot
+wait for the next scheduled UTC window. `claude-cto` authorizes and runs a
+manual cut directly (`release_cut cut --x-agent <trailer>`, without
+`--scheduled`) once the fix is on a green `main` and carried findings are
+[reconciled](#changelog). `release-cut.lock` guarantees two cuts never
+overlap. Do not rebuild or replace a version that was already published, and
+do not move a tag.
+
+**Automated adoption review** routes product adoption PRs to Neon
+(`gemini-4-neon-high` via `--agent agy --agy-account b`) instead of Sol
+(`codex:b`) whenever the review resolver marks that seat eligible, falling
+back cleanly to the resolver's top eligible cross-family seat only if Neon
+on AGY account `b` is excluded (for example, same-family authorship or an
+account outage).
+
+**Canary-first rollout and automatic rollback** (when rollout targets are
+configured in `release_advance.json`): once both release PRs are `MERGED` and
+product `main`'s `uv.lock` pins the verified wheel, `release_cut advance`
+installs and verifies live health + exact runtime version on the **canary**
+target first before promoting to the **primary (main)** target, then verifies
+live health + runtime version on the primary target as well. On any failed
+install, health check, or version mismatch at either stage, automation
+automatically rolls back all modified targets to the previous verified release
+and halts progression (fail closed).
+
+**Notification discipline:**
+- On any failure (red `main` CI in a scheduled window, review/CI/queue stop,
+  or canary/main rollout failure), automation alerts `claude-cto` once via
+  Fleet Comms, explicitly naming the stopped step and (for rollout failures)
+  the rollback status.
+- When a release window completes cleanly, automation sends **exactly one**
+  concise summary success notice to `claude-cto` (no intermediate chatter).
+- No-op windows (outside 04:00/17:00 UTC or no runtime-affecting changes) emit
+  no notifications.
+
+**One infra pin PR per window.** A window ships at most one release, and that
+release gets exactly one `infra-private` pin PR, titled
+`chore(release): pin lu-machinery <version> for rehearsal, runtime and CI`,
+which moves the rehearsal, runtime and CI pins together. The Monitor
+Releases page finds the PR by this exact title. If an earlier release's pin
+PR is still open when the next one is cut (for example after a manual blocker
+cut), move that PR to the newer version instead of opening a second one.
 
 ## Rollout gate drill
 
@@ -305,12 +345,18 @@ CLI checks the trailer against each destination repository during argument
 parsing.
 
 ```bash
+"$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut cut --scheduled --x-agent claude/claude-opus-5-5
 "$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut cut --dry-run --x-agent claude/claude-opus-5-5
 "$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut post-release --x-agent claude/claude-opus-5-5 \
   [--product-commit <40-hex> --adopt-pr <number>]
 "$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut dispatch-review --repo infra-private --pr 42
 ```
 
+`cut --scheduled` enforces the 04:00 / 17:00 UTC batched window (or the
+windows named by `--windows-utc HH:MM[,HH:MM]`; `release_cut advance` passes
+the window it admitted) and the runtime-affecting change gate before cloning
+or tagging (use plain `cut`
+without `--scheduled` only for CTO-authorized manual blocker cuts).
 `cut --dry-run` runs the same pre-tag steps as a live cut up to publication,
 omitting the tag, the publish, the two PRs and the live canary (it prints the
 canary's plan and verifies/reports the configured release PR milestones). It is
@@ -318,8 +364,8 @@ an opt-in diagnostic for the build and acceptance steps, never a readiness check
 and never a step before every cut: every candidate check runs before the tag in
 one live cut, while `--dry-run` can still proceed to build after preflight would
 have refused the live cut on the release state (though never past the canary
-allowance check). Cut as soon as readiness is established
-(see Release when ready). Each repository's optional `release_milestone` key in
+allowance check). See
+[Batched release windows (04:00 and 17:00 UTC)](#batched-release-windows-0400-and-1700-utc). Each repository's optional `release_milestone` key in
 `lu_machinery/config/fleet_repos.yaml` sets the milestone attached to its
 release PRs (the adopt PR in the product repository and the post-release PR in
 machinery). An invalid, closed, or ambiguous milestone is refused before
@@ -652,39 +698,58 @@ does these steps in order:
 11. **Promote.** `release-edit --no-prerelease --latest` writes the final
     Acceptance notes and sets the full release as Latest. The cut marks the
     adopt PR ready for review only after GitHub's `releases/latest` returns
-    the new tag, and immediately starts its resolver-picked review of record
-    in parallel with CI using the host's persistent machinery runtime. For
-    each release PR, an explicit account pin carries a fixed reason identifying
-    the review resolver as the source of the selection.
+    the new tag. Review starts only after the required CI Gate succeeds on
+    that PR head and all other CI checks have settled without failures. If CI is
+    still pending, the cut leaves dispatch to `release_cut advance`. For
+    product adoption PRs, `start_release_pr_review` routes to Neon
+    (`gemini-4-neon-high` via `--agent agy --agy-account b`) instead of Sol
+    (`codex:b`) whenever the resolver marks that seat eligible, preserving
+    all cross-family, risk-floor, health, and recordability gates (falling
+    back to the resolver's top eligible cross-family seat only if Neon on
+    AGY account `b` is excluded). For each release PR, an explicit account
+    pin carries a fixed reason identifying the review resolver as the source
+    of the selection.
 12. **Hand off to `release_cut advance`.** Once the release is promoted, the
-    adopt PR is marked ready, and its adoption review is dispatched (or reused
-    / skipped when already approved or trivial), `release_cut cut` removes
+    adopt PR is marked ready, and its review is dispatched, waiting for CI,
+    reused or unnecessary (approved or trivial), `release_cut cut` removes
     rebuildable scratch, exits 0, and releases `release-cut.lock` immediately.
     It does not block on `complete_adoption_review()`, does not open a
     post-release PR before adoption merges, and sends no duplicate happy-path
     inbox notice to `claude-cto`. If adoption review dispatch itself fails
     after promotion, `cut` alerts `claude-cto` and exits 1 without withdrawing
     the promoted release.
-13. **Advance adoption and open the post-release PR.** `release_cut advance`
-    ([runbook](runbooks/release-advance.md)) owns Stage 1 -> Stage 2
-    progression: it records the settled adoption review, queues the adoption PR
-    once exact-head approval is recorded and CI Gate is green, and waits for it
-    to merge. Only after the adoption PR is `MERGED` does `release_cut advance`
-    verify the merged adoption commit's `uv.lock` against the release digests
-    and invoke `release_cut post-release --x-agent <trailer> --product-commit <sha> --adopt-pr <number> --no-alert`.
+13. **Advance adoption, post-release PR, and canary-first rollout.**
+    `release_cut advance` ([runbook](runbooks/release-advance.md)) owns Stage
+    1 -> Stage 2 -> Stage 3 progression: it records the settled adoption
+    review, queues the adoption PR once exact-head approval is recorded and
+    CI Gate is green, and waits for it to merge. Only after the adoption PR is
+    `MERGED` does `release_cut advance` verify the merged adoption commit's
+    `uv.lock` against the release digests and invoke
+    `release_cut post-release --x-agent <trailer> --product-commit <sha> --adopt-pr <number> --no-alert`.
     That machinery PR (`chore(release): record $V and start <next>`) records
     the changelog section, moves the version files to the next patch version,
     updates `.github/workflows/product-consumer.pin` to the verified merged
     adoption commit whose `uv.lock` pins the release wheel (unless machinery
     `main` moved the pin since the release tag), refreshes `uv.lock`, records
     `claude-cto` decision custody in `pr_ownership`, and starts its
-    resolver-picked review of record in parallel with CI. Once both PRs are
-    `MERGED`, `release_cut advance` sends one `ready to install` Fleet message
-    to `claude-cto`. Standalone `release_cut post-release` enforces the same
-    merged-adoption and `uv.lock` proof before opening a promoted release's
-    post-release PR (withdrawn pre-releases still use `clean_up`'s internal
-    yanked path). Landing still requires the applicable review gate and a
-    green CI Gate.
+    resolver-picked review of record once the same CI conditions hold.
+    The review brief supplies the exact head and CI result, the published
+    wheel URL and SHA-256 for adoption, and the merged adoption PR and
+    commit when the product pin changes. Once both PRs are
+    `MERGED` and product `main`'s `uv.lock` pins the verified wheel:
+    - When `rollout.enabled` is configured in `release_advance.json`,
+      `release_cut advance` installs and verifies live health + exact runtime
+      version on the **canary** target first, then promotes to and verifies
+      the **primary (main)** target, automatically rolling back modified
+      targets to the previous verified release on any failure (alerting
+      `claude-cto` with the stopped step and rollback status), and emits
+      **one** concise summary success notice on green completion.
+    - When rollout targets are not configured, `release_cut advance` sends one
+      `ready to install` Fleet message to `claude-cto`.
+    Standalone `release_cut post-release` enforces the same merged-adoption
+    and `uv.lock` proof before opening a promoted release's post-release PR
+    (withdrawn pre-releases still use `clean_up`'s internal yanked path).
+    Landing still requires the applicable review gate and a green CI Gate.
 
     For the first transition cut before this wheel is installed on the host,
     disable the older installed timer via `~/.config/machinery/release_advance.json`
@@ -692,7 +757,7 @@ does these steps in order:
     cut and advance from the candidate source checkout (`PYTHONPATH="$MACHINERY" ... -P`
     with `LU_RELEASE_ADVANCE_CONFIG` pointing to an enabled config), and
     re-enable the timer config once the new wheel is installed. `release_cut advance`
-    invokes `post-release` from the same trusted package that runs `advance`.
+    invokes `dispatch-review` and `post-release` from the same trusted package that runs `advance`.
 
 `dispatch-review` exposes the same owner-custody and review-dispatch path for
 rehearsal-pin PRs (`infra-private`), retries, and moved heads across all three
@@ -707,10 +772,12 @@ It fails closed on closed, draft, fork or unreadable PRs, budget refusals,
 resolver failures, and unexpected invocation flags; never passes
 `--force-admission` or modifies review tiers or landing gates; deduplicates
 per immutable head (re-invoking on an unchanged head with an active or
-completed review dispatches nothing); and starts a fresh review with updated
+recordable review dispatches nothing); and starts a fresh review with updated
 custody when the PR head moves. Without `--x-agent`, it derives the author
 model from the PR's committed branch facts. It prints one JSON receipt on
-stdout and exits 0 on success or 1 on refusal.
+stdout and exits 0 on success or 1 on refusal. A `waiting_ci` receipt
+means no reviewer started. For a manual dispatch, invoke the command
+again after CI succeeds. Use `--expected-head <sha>` to refuse a moved head.
 
 To finish an interrupted adoption review, use the task ID and run nonce
 from the original dispatch in `cut.log` or the dispatch receipt. Run the

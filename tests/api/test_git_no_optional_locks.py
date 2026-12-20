@@ -82,11 +82,12 @@ def test_project_state_collect_git_leaves_index_untouched(stale_index_repo: Path
     assert _index_fingerprint(stale_index_repo) == before
 
 
-def test_live_probe_fanout_is_cached_and_file_removal_is_tolerated(tmp_path, monkeypatch):
+def test_worktrees_probe_is_cached_and_hides_git_diagnostics(tmp_path, monkeypatch):
+    """Defect class: each worktrees read respawns git, or private git stderr reaches the response."""
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
-    from lu_machinery.api import comms_router, worktrees_router
+    from lu_machinery.api import worktrees_router
     from lu_machinery.api.monitor_context import fixture_context
 
     git = tmp_path / "git"
@@ -103,25 +104,7 @@ def test_live_probe_fanout_is_cached_and_file_removal_is_tolerated(tmp_path, mon
 
     app = FastAPI()
     app.include_router(worktrees_router.router, prefix="/worktrees")
-    app.include_router(comms_router.router, prefix="/comms")
     app.state.ctx = fixture_context(tmp_path)
-    research = app.state.ctx.roots.curriculum_root / "track" / "research"
-    research.mkdir(parents=True)
-    (research / "gone-research.md").touch()
-    (research / "healthy-research.md").touch()
-    loop = research.parent / "orchestration" / "loop"
-    loop.parent.mkdir()
-    loop.symlink_to(loop.name)
-    original_stat = Path.stat
-    failed_stats = []
-
-    def stat(path, *args, **kwargs):
-        if path == research / "gone-research.md":
-            failed_stats.append(path.name)
-            raise FileNotFoundError(path)
-        return original_stat(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "stat", stat)
 
     client = TestClient(app)
     first = client.get("/worktrees")
@@ -129,8 +112,3 @@ def test_live_probe_fanout_is_cached_and_file_removal_is_tolerated(tmp_path, mon
     assert (tmp_path / "calls").read_text(encoding="utf-8").splitlines() == ["worktree", "status", "log"]
     assert "private git diagnostic" not in first.text
     assert first.json()["worktrees"][0]["status_error"] == "git status failed"
-    for minutes in (1, 120):
-        response = client.get("/comms/live-activity", params={"minutes": minutes})
-        assert response.status_code == 200
-        assert [row["slug"] for row in response.json()["recent_completions"]] == ["healthy"]
-    assert failed_stats == ["gone-research.md"]

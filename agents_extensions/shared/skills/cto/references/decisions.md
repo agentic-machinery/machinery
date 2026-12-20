@@ -84,8 +84,9 @@ what it unblocks, who owns it and what evidence will prove the result.
   [Ukrainian seats](../../review-loop/references/ukrainian.md#seats)) and confirm that every
   required seat and path can satisfy the landing gate (`ML-608E-DUALSEAT`, C-9189).
 - When an external tool changed, read its changelog and run one canary first.
-- Audit drift: installed tooling against merged source; a gap is a deploy task or reviewed
-  PR, never a silent overwrite.
+- Audit drift: installed tooling against merged source (`/api/fleet/projects/v1` per server;
+  `/api/telemetry/v1/deploy-check?deployed_at=<ISO time>` after a release); a gap is a deploy
+  task or reviewed PR, never a silent overwrite.
 - Look ahead each cycle: disk trend, disabled timers, stale leases, paused reviewers,
   expiring approvals.
 

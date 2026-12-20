@@ -189,7 +189,8 @@ def test_placed_sources_handshake_order(tmp_path, protocol_server):
 
 
 @pytest.mark.parametrize("route", ["codex", "claude", "agy", "agy-link", "missing", "disabled", "mismatched",
-                                   "unrequested", "claude-denied", "codex-denied"])
+                                   "unrequested", "claude-denied", "codex-denied",
+                                   "agy-generic", "codex-generic", "claude-generic"])
 def test_placed_sources_cannot_bypass_projection_or_call_a_writer(
     primary, tmp_path, monkeypatch, capfd, route, configured_roots, protocol_server,
 ):
@@ -207,8 +208,9 @@ def test_placed_sources_cannot_bypass_projection_or_call_a_writer(
     checkout = run / "checkout"
     _git(repo, "worktree", "add", "-q", "-b", "peer", str(checkout), "HEAD")
     agent = {"codex": "codex", "agy": "agy"}.get(route.split("-")[0], "claude")
+    generic = route.endswith("-generic")
     record = dict(task_id="wb-test", agent=agent, mode="read-only", run_nonce="a" * 32,
-                  options={} if route == "unrequested" else {"research_track": "l2-uk-a1"})
+                  options={} if route == "unrequested" or generic else {"research_track": "l2-uk-a1"})
     extra = ["--placement-launch", "1", "--placement-state", str(peer), "--placement-github-network", _GITHUB_RANGE]
     if route != "missing":
         extra += ["--sources-mcp", "codex" if route == "mismatched" else agent]
@@ -232,12 +234,17 @@ def test_placed_sources_cannot_bypass_projection_or_call_a_writer(
         {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
     ]
     requests.extend({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": name}}
-                    for i, name in enumerate(("query_wikipedia", "unknown", "verify_word"), 2))
+                    for i, name in enumerate(("query_wikipedia", "unknown", "verify_word", "search_text"), 2))
     command = write_boundary.sources_command()
-    if route in ("claude", "codex", "claude-denied", "codex-denied"):
+    if generic:
+        from tests.host_context.conftest import build_host_layout
+
+        monkeypatch.setenv(write_boundary.PLACEMENT_HOST_CONTEXT_ENV, str(build_host_layout(tmp_path / "host").file))
+    if route in ("claude", "codex", "claude-denied", "codex-denied", "claude-generic", "codex-generic"):
         prompt = view / "prompt"
         prompt.write_text("Check a lesson.")
-        monkeypatch.setenv(write_boundary.PLACEMENT_HOST_CONTEXT_ENV, "fixture")
+        if not generic:
+            monkeypatch.setenv(write_boundary.PLACEMENT_HOST_CONTEXT_ENV, "fixture")
         spec = TaskSpec("wb-test", agent, CURRENT_SOL if agent == "codex" else "claude-opus-5-5", "high",
                         "read-only", checkout, prompt, view / "final", options=record["options"])
         argv = providers.load(agent).build(spec, {}).argv
@@ -284,13 +291,17 @@ def test_placed_sources_cannot_bypass_projection_or_call_a_writer(
         assert receipt["reason"].startswith(reason), receipt
         return
     assert code == 0, (receipt, output.err)
-    assert calls == [("/mcp", requests[i]) for i in (0, 1, 2, 5)]
+    assert calls == [("/mcp", requests[i]) for i in (0, 1, 2, 5, 6)]
     init, *replies = [json.loads(line) for line in output.out.splitlines()]
     assert init["id"] == 0 and receipt["sources"]["initialized"] == 1
-    assert replies[0]["result"]["tools"] == [{"name": "verify_word", "inputSchema": {"type": "object"}}]
+    assert replies[0]["result"]["tools"] == [{"name": name, "inputSchema": {"type": "object"}}
+                                            for name in ("verify_word", "search_text")]
     assert [reply["error"]["code"] for reply in replies[1:3]] == [-32601, -32601]
-    assert replies[3]["id"] == 4 and receipt["sources"]["completed"] == 1
-    assert receipt["sources"]["tools"] == {"verify_word": 1}
+    assert [reply["id"] for reply in replies[3:]] == [4, 5] and receipt["sources"]["completed"] == 2
+    assert receipt["sources"]["tools"] == {"verify_word": 1, "search_text": 1}
+    if generic:
+        assert "capture_sha256" not in receipt["sources"] and not list(view.glob("*.tool-results.json"))
+        return
     if agent == "claude":
         capture = write_boundary.sources_capture_path(view, "wb-test", record["run_nonce"]).read_bytes()
         assert hashlib.sha256(capture).hexdigest() == receipt["sources"]["capture_sha256"]

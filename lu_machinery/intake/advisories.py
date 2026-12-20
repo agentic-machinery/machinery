@@ -6,7 +6,13 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from lu_machinery.intake.http_safe import resolve_safe_executable, run_checked_command
+from lu_machinery.intake.http_safe import (
+    HARD_MAX_BYTES,
+    UnsafeFetchError,
+    fetch_https_bytes,
+    resolve_safe_executable,
+    run_checked_command,
+)
 from lu_machinery.intake.models import (
     CollectorResult,
     CollectorStatus,
@@ -16,6 +22,15 @@ from lu_machinery.intake.models import (
     sanitize_event_key,
 )
 from lu_machinery.security import advisory_match as am
+
+_KEV_MIRROR = "https://raw.githubusercontent.com/cisagov/kev-data/develop/known_exploited_vulnerabilities.json"
+
+
+def _read_kev(url: str, _body: bytes | None, timeout: float) -> bytes:
+    try:
+        return fetch_https_bytes(url, timeout=timeout, max_bytes=HARD_MAX_BYTES, max_redirects=0)
+    except UnsafeFetchError as exc:
+        raise am.FeedReadError(exc.reason) from None
 
 
 def collect_dpkg_packages(
@@ -131,9 +146,24 @@ def collect_advisories(
     if extra_packages:
         packages.extend(extra_packages)
 
+    # Keep the OSV fetcher unchanged so the matcher's bounded detail pool still runs.
+    kev_source = am.CISA_KEV_URL
+
+    def fetch_kev(url: str, _body: bytes | None, timeout: float) -> bytes:
+        nonlocal kev_source
+        read = fetcher or _read_kev
+        try:
+            return read(url, None, timeout)
+        except am.FeedReadError as exc:
+            if exc.category != "http_403":
+                raise
+            kev_source = _KEV_MIRROR
+            return read(kev_source, None, timeout)
+
     report = am.run_match(
         packages=packages,
         fetcher=fetcher,
+        kev_fetcher=fetch_kev,
         timeout=timeout,
         scanned_repos=scanned_repos,
         missing_repos=missing_repos,
@@ -187,6 +217,7 @@ def collect_advisories(
         errors=tuple(errors),
         metadata={
             "advisory_status": report.get("status"),
+            "kev_source": kev_source,
             "checked_packages": report.get("checked_packages", 0),
             "scanned_repos": scanned_repos,
             "missing_repos": missing_repos,
