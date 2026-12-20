@@ -1320,6 +1320,7 @@ def runtime_files(binary: Path) -> list[Path]:
 
 class AttemptBoundary:
     created_interpreter = False
+    review_venv: Path | None = None
 
     def __init__(
         self, *, agent: str, tool_config: dict[str, Any], consumer_workspace: Path | None = None,
@@ -1529,13 +1530,16 @@ class AttemptBoundary:
         shell_review = self.full and self.agent in {"claude", "codex"}
         hooked = shell_review and self.agent == "claude"
         if shell_review:
-            from lu_machinery.dispatcher.agy_sandbox import _link_interpreter, _venv, _venv_reads
+            from lu_machinery.dispatcher.agy_sandbox import _link_interpreter, _review_reads, _review_venv, _venv
 
             try:
                 venv = _venv()
                 # Directory links in the interpreter chain (such as a managed
                 # Python's minor-version link) are recreated as aliases.
-                runtime.extend(_venv_reads(aliases=aliases))
+                product = main_checkout_root(self.workspace)
+                if self.review_venv is None:
+                    self.review_venv = _review_venv(product, self.workspace, self.write_root.parent)
+                runtime.extend(_review_reads(self.review_venv, aliases=aliases))
                 if hooked:
                     # Hook commands spell this process's interpreter lexically.
                     lexical_venv = Path(sys.executable).parent.parent
@@ -1544,14 +1548,13 @@ class AttemptBoundary:
                     runtime.extend([machinery_root(), machinery_path("agents_extensions/shared/hooks")])
                     # The primary-write guard still validates both Git roots. Expose
                     # the branch identity without mounting a second object store.
-                    product = main_checkout_root(self.workspace)
                     runtime.append(product / ".git/HEAD")
                     primary = configured_primary_root(self.env)
                     if primary is not None and primary != product:
                         git_dir = primary / ".git"
                         runtime.append(git_dir / "HEAD")
                         shell_mounts.extend(["--dir", str(git_dir / "objects"), "--dir", str(git_dir / "refs")])
-                if _link_interpreter(self.workspace):
+                if _link_interpreter(self.workspace, self.review_venv):
                     self.created_interpreter = True
             except (OSError, RuntimeError, ValueError):
                 raise ReviewIsolationError("full_review_interpreter_unavailable") from None

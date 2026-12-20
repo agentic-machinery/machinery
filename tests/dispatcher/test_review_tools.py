@@ -215,3 +215,83 @@ def test_sandbox_reaches_public_hosts_and_github_while_filesystem_boundary_holds
         (["issue", "view"], "--repo/-R accepts only OWNER/REPO on github.com", False)]
     assert receipt["input"] == {"start": {"head": head, "clean": True}, "end": {"head": head, "clean": True}}
     assert not (primary / "sandbox-egress-probe").exists()
+
+
+@pytest.mark.skipif(not _bwrap_usable(), reason="needs a usable unprivileged bubblewrap")
+def test_agy_review_does_not_substitute_launcher_for_repository_test_dependencies(
+    tmp_path, monkeypatch, configured_roots, review_test_environment,  # noqa: F811
+):
+    """Catch missing pytest or repository-only imports inside the actual AGY boundary."""
+    _bind_agy_test_host(monkeypatch, build_host_layout(tmp_path / "host"), configured_roots.product)
+    worktree, _ = _linked_worktree(tmp_path)
+    command = review_test_environment(tmp_path / "repo", worktree)
+    subprocess.run(["git", "add", "test_review_environment.py"], cwd=worktree, check=True, timeout=30)
+    subprocess.run(["git", "-c", "user.email=s@example.invalid", "-c", "user.name=S", "commit", "-qm", "probe"],
+                   cwd=worktree, check=True, timeout=30)
+    argv, env = _launch(tmp_path, worktree, "review-env", ["/bin/sh", "-c", command])
+    run = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=90, cwd=worktree)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "1 passed" in run.stdout
+    assert not os.path.lexists(worktree / ".venv")
+
+
+def test_installed_review_uses_bound_test_environment_without_redirecting_hooks(
+    tmp_path, monkeypatch, configured_roots,  # noqa: F811
+):
+    """Catch the release-only launcher winning over the bound product test runner."""
+    from pathlib import Path
+
+    layout = build_host_layout(tmp_path / "host")
+    _bind_agy_test_host(monkeypatch, layout, configured_roots.product)
+    layout.data["products"]["public"]["python"] = str(layout.python)
+    layout.write()
+    product = Path(layout.data["repos"]["public"])
+    (product / ".venv").symlink_to(layout.python.parents[1])
+    root = agy_sandbox._review_venv(product, tmp_path, tmp_path)
+    assert root == layout.python.parents[1] != agy_sandbox._venv()
+    reads = agy_sandbox._review_reads(root)
+    assert root in reads and agy_sandbox._venv() in reads
+
+
+@pytest.mark.parametrize("escape", ["tracked", "directory-link", "python-link", "missing-config"])
+def test_review_environment_cannot_grant_arbitrary_host_reads(tmp_path, escape):
+    """A primary .venv must not turn tracked content or a stray interpreter link into a host mount."""
+    import venv
+
+    _linked_worktree(tmp_path)
+    primary = tmp_path / "repo"
+    root = primary / ".venv"
+    venv.EnvBuilder(symlinks=True).create(root)
+    if escape == "tracked":
+        subprocess.run(["git", "add", ".venv/pyvenv.cfg"], cwd=primary, check=True, timeout=30)
+    elif escape == "directory-link":
+        root.symlink_to(root.rename(tmp_path / "other"))
+    elif escape == "python-link":
+        python = root / "bin/python"
+        python.unlink()
+        unrelated = tmp_path / "other"
+        unrelated.mkdir()
+        (unrelated / "python").symlink_to(shutil.which("sh"))
+        python.symlink_to(unrelated / "python")
+    else:
+        (root / "pyvenv.cfg").unlink()
+    with pytest.raises(ValueError, match=r"tracked|bound environment|trusted Python|usable virtual"):
+        agy_sandbox._review_reads(agy_sandbox._review_venv(primary, tmp_path / "worktree", tmp_path))
+
+
+@pytest.mark.parametrize("change", ["different", "symlink", "missing"])
+def test_stale_machinery_dependencies_refused_before_install(tmp_path, change):
+    """A stale or redirected reviewed lock cannot authorize a host install or a launcher fallback."""
+    worktree, _ = _linked_worktree(tmp_path)
+    primary = tmp_path / "repo"
+    (primary / "uv.lock").write_text("trusted\n")
+    agy_sandbox._git(primary, "add", "uv.lock")
+    agy_sandbox._git(primary, "-c", "user.email=s@example.invalid", "-c", "user.name=S", "commit", "-qm", "lock")
+    agy_sandbox._git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+    if change == "different":
+        (worktree / "uv.lock").write_text("changed\n")
+    elif change == "symlink":
+        (worktree / "uv.lock").symlink_to(primary / "uv.lock")
+    with pytest.raises(agy_sandbox.Refused, match="review_test_environment_stale"):
+        agy_sandbox._machinery_test_venv(primary, worktree, tmp_path)
+    assert not (tmp_path / "review-test-project").exists()

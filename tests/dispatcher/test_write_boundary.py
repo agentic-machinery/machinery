@@ -2923,3 +2923,15 @@ def test_read_only_boundary_reads_the_monitor_only_through_the_relay(primary, fa
     assert result["monitor_reads"]["relayed"] is reads
     assert [row["status"] for row in result["monitor_reads"]["reads"]] == ([200, 200, 403, 403, 403] if reads
                                                                            else [403] * 5)
+
+
+def test_shared_review_does_not_substitute_launcher_for_repository_test_dependencies(
+    primary, review_test_environment, capfd,
+):
+    """Catch missing pytest or repository-only imports in the Codex and Claude boundary."""
+    repo, worktree, _ = primary
+    code, receipt = _run(primary, review_test_environment(repo, worktree))
+    output = capfd.readouterr()
+    assert code == 0, (receipt.get("reason"), output.out, output.err)
+    assert "1 passed" in output.out
+    assert not os.path.lexists(worktree / ".venv")

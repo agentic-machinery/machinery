@@ -933,7 +933,8 @@ def _pre_commit_store(home: Path, env: dict[str, str]) -> Path | None:
     return Path(store) if os.path.isabs(store) else None
 
 
-def _toolchain(home: Path, executable: str, env: dict[str, str], *, package: bool = True) -> list[Path]:
+def _toolchain(home: Path, executable: str, env: dict[str, str], *, package: bool = True,
+               review_venv: Path | None = None) -> list[Path]:
     """Read-only restores below HOME and the data roots: the provider's toolchain and this launcher's own
     interpreter and installation (decision A4). Nothing of a provider's configuration is one of them.
 
@@ -952,7 +953,8 @@ def _toolchain(home: Path, executable: str, env: dict[str, str], *, package: boo
     candidates += _package_roots(path_env, [executable, sources_command()[0]])
     candidates += [_interpreter_root(), Path(sys.prefix)]
     if package:
-        candidates += [machinery_path("dispatcher/write_boundary.py").parents[2], *agy_sandbox._venv_reads()]
+        candidates.append(machinery_path("dispatcher/write_boundary.py").parents[2])
+        candidates.extend(agy_sandbox._review_reads(review_venv) if review_venv else agy_sandbox._venv_reads())
     hidden_roots = [home, *_MASKED_ROOTS, *_DATA_ROOTS]
     # Never a whole emptied root or a parent of HOME (a PATH entry such as /opt or /home restores nothing).
     paths = sorted({path for candidate in candidates if (path := _resolved(candidate)) is not None
@@ -2202,14 +2204,20 @@ class _Boundary:
         # Read-only OpenAI API-key runs deny bash and never execute .venv/bin/python; omitting the alias prevents
         # projecting an escaping symlink into the worktree (F1).
         link_interpreter = not snapshot_only and not openai_api
+        review_venv = None
         if link_interpreter:
             try:
-                self.created_interpreter = agy_sandbox._link_interpreter(self.worktree)
+                if self.args.mode == "read-only":
+                    review_venv = agy_sandbox._review_venv(repository, self.worktree, boundary)
+                self.created_interpreter = agy_sandbox._link_interpreter(self.worktree, review_venv)
+            except Refused:
+                raise
             except (OSError, RuntimeError, ValueError) as exc:
                 raise Refused("the project interpreter cannot be exposed in the worktree") from exc
         checkouts = [] if snapshot_only else [repository, *([product] if product is not None and product != repository
                                                             else [])]
-        toolchain = _toolchain(home, command[0], self.args.provider_env, package=not snapshot_only)
+        toolchain = _toolchain(home, command[0], self.args.provider_env, package=not snapshot_only,
+                               review_venv=review_venv)
         data = list(dict.fromkeys(found for root in _DATA_ROOTS if (found := _resolved(root)) is not None
                                   and found.is_dir() and found != Path("/")))
         if state_dir is None:
@@ -2325,6 +2333,9 @@ class _Boundary:
             })
         if link_interpreter:
             probes.append({"op": "stat", "path": str(self.worktree / ".venv/bin/python"), "expect_any": ["OK"]})
+        if review_venv:
+            probes.append({"op": "create", "path": str(review_venv / f".write-boundary-canary-{nonce}"),
+                           "expect_any": ["EROFS"]})
         if state_context is not None:
             probes.extend([
                 {"op": "stat", "path": str(state_context.state_root), "expect_any": ["OK"]},

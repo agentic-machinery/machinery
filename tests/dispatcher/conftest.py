@@ -554,3 +554,36 @@ def merged_delivery_world(tmp_path, monkeypatch):
 
 MERGED = {"state": "MERGED", "baseRefName": "main", "mergedAt": "2026-10-29T09:00:00Z", "headRefOid": "d" * 40,
           "mergeCommit": {"oid": "c" * 40}, "isCrossRepository": False}
+
+
+@pytest.fixture
+def review_test_environment():
+    """A primary-only dependency distinguishes the test interpreter from the launcher."""
+
+    def install(primary, worktree):
+        root = primary / ".venv"
+        venv.EnvBuilder(symlinks=True).create(root)
+        site = next(root.glob("lib/python*/site-packages"))
+        (site / "review_dependency.py").write_text("value = 3045\n")
+        # Use the suite's real pytest and plugins without network access or package installs.
+        (site / "pytest.pth").write_text(sysconfig.get_path("purelib") + "\n")
+        (worktree / "test_review_environment.py").write_text("""
+import os
+import tempfile
+from pathlib import Path
+
+import pytest
+import review_dependency
+
+
+def test_review_environment():
+    assert pytest.__version__ and review_dependency.value == 3045
+    assert os.statvfs(".venv").f_flag & os.ST_RDONLY
+    assert os.statvfs(review_dependency.__file__).f_flag & os.ST_RDONLY
+    with tempfile.NamedTemporaryFile(dir=os.environ["TMPDIR"]) as scratch:
+        assert Path(scratch.name).parent == Path(os.environ["TMPDIR"])
+        scratch.write(b"ok")
+""")
+        return ".venv/bin/python -m pytest -q -p no:cacheprovider test_review_environment.py"
+
+    return install

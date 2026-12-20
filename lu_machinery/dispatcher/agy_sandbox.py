@@ -1584,14 +1584,14 @@ def _git(worktree: Path, *args: str) -> str:
     return result.stdout
 
 
-def _input_state(worktree: Path) -> dict:
+def _input_state(worktree: Path, target: Path | None = None) -> dict:
     """The reviewed head and clean state, allowing only the untracked project-interpreter link."""
     try:
         head = _git(worktree, "rev-parse", "--verify", "HEAD^{commit}").strip()
         status = _git(worktree, "status", "--porcelain=v1", "-z", "--ignore-submodules=none")
         if status == "?? .venv\0":
             local = worktree / ".venv"
-            if local.is_symlink() and local.resolve(strict=True) == _venv():
+            if local.is_symlink() and local.resolve(strict=True) == (target or _venv()):
                 status = ""
     except (Refused, OSError, RuntimeError, subprocess.SubprocessError):
         return {"head": None, "clean": False}
@@ -2161,17 +2161,123 @@ def _write_error(path: Path) -> str:
 
 
 def _venv() -> Path:
-    """The project virtual environment, mounted read-only so a review can run the interpreter and tests."""
+    """The launcher environment, always needed by the trusted hooks."""
     return Path(sys.executable).parent.parent.resolve(strict=True)
 
 
-def _venv_reads(*, aliases: dict[Path, Path] | None = None) -> list[Path]:
+def _machinery_test_venv(repository: Path, worktree: Path, scratch: Path) -> Path:
+    """Stage CI's wheel-only test closure in private scratch, never installing from a PR.
+
+    Only the fetched main commit supplies uv inputs. Compare the reviewed lock first:
+    a changed lock needs a new trusted baseline, never a silently stale environment.
+    """
+    import sysconfig
+
+    from lu_machinery.dispatcher.git import _verification_git
+
+    head = _verification_git(repository, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+    lock = _verification_git(repository, "cat-file", "blob", f"{head}:uv.lock", strip=False).encode()
+    candidate = worktree / "uv.lock"
+    if (candidate.is_symlink() or not candidate.is_file() or candidate.stat().st_size != len(lock)
+            or candidate.read_bytes() != lock):
+        raise Refused("review_test_environment_stale: uv.lock differs from origin/main")
+    project = scratch / "review-test-project"
+    project.mkdir(mode=0o700)
+    (project / "uv.lock").write_bytes(lock)
+    config = _verification_git(repository, "cat-file", "blob", f"{head}:pyproject.toml", strip=False)
+    (project / "pyproject.toml").write_text(config, encoding="utf-8")
+    binary = shutil.which("uv")
+    uv = Path(binary).resolve(strict=True) if binary else None
+    if not uv or any(uv.is_relative_to(path) for path in (repository, worktree)):
+        raise Refused("review_test_environment_unavailable: trusted uv required")
+    # Match tests.yml. Never execute a build backend, resolve unpinned versions, or
+    # inherit a project-environment override pointing at a shared installation.
+    result = subprocess.run(
+        [uv, "sync", "--locked", "--no-build", "--no-install-project", "--all-extras",
+         "--group", "test", "--group", "typecheck", "--no-python-downloads",
+         "--python", str(Path(sys.executable).resolve(strict=True))],
+        cwd=project, env={"HOME": str(Path.home()), "PATH": os.defpath, "UV_PROJECT_ENVIRONMENT": str(project / ".venv")},
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=180, check=False,
+    )
+    if result.returncode:
+        raise Refused("review_test_environment_unavailable: locked uv sync failed")
+    root = project / ".venv"
+    # Isolated Python children also need the installed machinery package and its
+    # metadata. Share only those from the already-mounted release, never its dependencies.
+    site = Path(sysconfig.get_path("purelib")).resolve(strict=True)
+    target = root / site.relative_to(_venv())
+    for source in (site / "lu_machinery", site / "agents_extensions", *site.glob("lu_machinery-*.dist-info")):
+        if source.is_dir():
+            (target / source.name).symlink_to(source, target_is_directory=True)
+    return root
+
+
+def _review_venv(repository: Path, worktree: Path, scratch: Path) -> Path:
+    """Select a trusted test runner independently of the launcher and its hooks."""
+    from lu_machinery.orchestration.fleet_repos import fleet_repo_for_checkout
+
+    try:
+        binding = host_context.load_host_context(role="state")
+    except host_context.HostContextError as exc:
+        if exc.code != "missing_context" or host_context.CONTEXT_ENV in os.environ:
+            raise
+        binding = None
+    if isinstance(binding, host_context.HostContext):
+        key = next((name for name, path in binding.repos.items() if path == repository), None)
+    else:
+        # A placed worker receives a state-only projection. Identify its registered primary by Git.
+        row = fleet_repo_for_checkout(repository)
+        key = row.key if row is not None else None
+    if key == "machinery":
+        return _machinery_test_venv(repository, worktree, scratch)
+
+    local = repository / ".venv"
+    if os.path.lexists(local) and _git(repository, "ls-files", "-z", "--", ".venv"):
+        raise ValueError("the primary .venv is tracked")
+    if local.is_dir() and not local.is_symlink():
+        root = local
+    else:
+        product = (next((p for p in binding.products.values() if p.repo == key), None)
+                   if isinstance(binding, host_context.HostContext) else None)
+        if key and product is None:
+            raise Refused("review_test_environment_unavailable: primary .venv required")
+        root = product.python.parent.parent.resolve(strict=True) if product else _venv()
+        if os.path.lexists(local) and (not local.is_symlink() or local.resolve(strict=True) != root):
+            raise ValueError("the primary .venv is not the bound environment")
+    python = root / "bin/python"
+    if (root in _FORBIDDEN_TOOLCHAIN_ROOTS or Path.home().resolve().is_relative_to(root)
+            or _under_credential(root, Path.home().resolve()) or root.resolve(strict=True) != root
+            or python.parent.is_symlink() or not (root / "pyvenv.cfg").is_file()
+            or not python.is_file() or not os.access(python, os.X_OK)):
+        raise ValueError("the review environment is not a usable virtual environment")
+    return root
+
+
+def _review_reads(root: Path, *, aliases: dict[Path, Path] | None = None) -> list[Path]:
+    """Add the test environment without letting its python link grant arbitrary host directories."""
+    reads = _venv_reads(aliases=aliases)
+    if root == reads[0]:
+        return reads
+    extra = _venv_reads(root, aliases=aliases)
+    for directory in extra[1:]:
+        if directory in reads or directory == Path("/usr/bin"):
+            continue
+        # A second managed Python needs its own standard library, too.
+        prefix = directory.parent
+        if (directory.name != "bin" or prefix.parent != Path.home() / ".local/share/uv/python"
+                or not (prefix / "lib").is_dir() or (prefix / "lib").is_symlink()):
+            raise ValueError("the review interpreter leaves the trusted Python installations")
+        reads.append(prefix / "lib")
+    return [*reads, *extra]
+
+
+def _venv_reads(root: Path | None = None, *, aliases: dict[Path, Path] | None = None) -> list[Path]:
     """The venv and canonical directories needed to resolve its interpreter.
 
     AGY also projects directory links in the installed runtime's executable
     path. The links expose no host reads beyond these canonical mounts.
     """
-    root = _venv()
+    root = root or _venv()
     reads, link = [root], root / "bin" / "python"
     for _ in range(40):
         if not link.is_symlink():
@@ -2236,14 +2342,14 @@ def _node_toolchain_reads(bin_dir: Path, *, home: Path, reject_root: Path, workt
     return reads
 
 
-def _link_interpreter(worktree: Path) -> bool:
+def _link_interpreter(worktree: Path, target: Path | None = None) -> bool:
     """Expose the project venv as the worktree's ``.venv``; return whether this call created the link.
 
     Shell and interpreter run only inside this boundary (decision REVIEW-BOUNDARY-1101, #12378). An
     existing ``.venv`` is kept only when it already links to the project venv, so the reviewed
     checkout cannot substitute its own interpreter.
     """
-    local, target = worktree / ".venv", _venv()
+    local, target = worktree / ".venv", target or _venv()
     if os.path.lexists(local):
         if not local.is_symlink() or local.resolve(strict=True) != target:
             raise ValueError("the worktree's .venv is not the project interpreter")
@@ -2251,7 +2357,7 @@ def _link_interpreter(worktree: Path) -> bool:
     try:
         local.symlink_to(target, target_is_directory=True)
     except FileExistsError:  # a concurrent shell command of the same run linked it first
-        return _link_interpreter(worktree)
+        return _link_interpreter(worktree, target)
     return True
 
 
@@ -2876,15 +2982,6 @@ class _Boundary:
         if not found:
             raise Refused("the agy executable was not found")
         agy = Path(found).resolve(strict=True)
-        start = _input_state(self.worktree)
-        self.receipt["input"] = {"start": start}
-        if not start["clean"]:
-            raise Refused("the worktree differs from its head before launch")
-        try:
-            created = _link_interpreter(self.worktree)
-        except (OSError, ValueError) as exc:
-            raise Refused("the project interpreter cannot be exposed in the worktree") from exc
-        self.created_interpreter = created
         git_dir = Path(_git(self.worktree, "rev-parse", "--absolute-git-dir").strip()).resolve(strict=True)
         common = Path(_git(self.worktree, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()).resolve(
             strict=True)
@@ -2892,6 +2989,18 @@ class _Boundary:
         if main_checkout_root(self.worktree).resolve(strict=True) != repository:
             raise Refused("store_primary_disagreement")
         self.common, self.repository = common, repository
+        self.base.mkdir(mode=0o700)  # exclusive: an existing scratch is never reused or removed
+        self.created = True
+        self.review_venv = _review_venv(repository, self.worktree, self.base)
+        start = _input_state(self.worktree, self.review_venv)
+        self.receipt["input"] = {"start": start}
+        if not start["clean"]:
+            raise Refused("the worktree differs from its head before launch")
+        try:
+            created = _link_interpreter(self.worktree, self.review_venv)
+        except (OSError, ValueError) as exc:
+            raise Refused("the project interpreter cannot be exposed in the worktree") from exc
+        self.created_interpreter = created
         from lu_machinery.dispatcher import site_deps
 
         node_bin: Path | None = None
@@ -2903,8 +3012,6 @@ class _Boundary:
         if node_bin is not None:
             node_reads = _node_toolchain_reads(node_bin, home=Path.home(), reject_root=repository, worktree=self.worktree)
 
-        self.base.mkdir(mode=0o700)  # exclusive: an existing scratch is never reused or removed
-        self.created = True
         self._stage_input_copies()
         boundary, runtime = self.base / "boundary", self.base / "runtime"
         boundary.mkdir(mode=0o700)
@@ -3005,6 +3112,8 @@ class _Boundary:
         if tracked is None:
             raise Refused("the worktree has no tracked regular file to probe")
         probes = self._probes(tracked, git_dir, overlays, databases, repository, tmp / f"canary-{nonce}", nonce)
+        probes += [{"op": "stat", "path": str(self.worktree / ".venv/bin/python"), "expect": "OK"},
+                   {"op": "create", "path": str(self.review_venv / f".agy-canary-{nonce}"), "expect": "EROFS"}]
         probes += [{"op": "stat", "path": str(path), "expect": "OK"} for path in own]
         probes.append({"op": "stat", "path": str(tasks / f"{self.args.task_id}.json"), "expect": "ENOENT"})
         probes.append({"op": "create", "path": str(tasks / f"canary-{nonce}"), "expect": "EROFS"})
@@ -3056,7 +3165,8 @@ class _Boundary:
         ]
         sandbox = prepare_host_sandbox(
             engine="agy", snapshot_root=self.worktree, write_root=runtime, reject_root=repository,
-            runtime_reads=[*runtime_files(agy), *_venv_reads(aliases=interpreter_aliases), *hook_reads, *node_reads, *reads,
+            runtime_reads=[*runtime_files(agy), *_review_reads(self.review_venv, aliases=interpreter_aliases),
+                           *hook_reads, *node_reads, *reads,
                            *(target for _, target in databases), *sidecars, shared, boundary],
             network_allowed=False,
         )
@@ -3274,7 +3384,7 @@ class _Boundary:
             with contextlib.suppress(OSError):
                 (self.worktree / ".venv").unlink()
         if "start" in self.receipt.get("input", {}):
-            self.receipt["input"]["end"] = _input_state(self.worktree)
+            self.receipt["input"]["end"] = _input_state(self.worktree, self.review_venv)
         exported = False
         if self.created:
             try:

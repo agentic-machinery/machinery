@@ -1514,6 +1514,8 @@ def _github_meta_path(tmp_path):
                       "    print(json.dumps(dict.fromkeys(('web', 'api', 'git', 'packages'), ['140.82.112.0/20'])))\n"
                       "    sys.exit(0)\n"
                       f"real = {real!r}\n"
+                      # An agent gh shim searches PATH again. Do not send it back into this fixture.
+                      f"os.environ['PATH'] = {os.environ.get('PATH', os.defpath)!r}\n"
                       "if real:\n    os.execv(real, [real, *sys.argv[1:]])\n"
                       "sys.exit(1)\n")
     binary.chmod(0o755)
