@@ -36,6 +36,8 @@ DEFAULT_ALLOWED_HOSTS: frozenset[str] = frozenset(
         "dl.k8s.io",
         "cdn.dl.k8s.io",
         "kubernetes.io",
+        "www.cncf.io",
+        "training.linuxfoundation.org",
         "docs.linuxfoundation.org",
     }
 )
@@ -230,7 +232,9 @@ def fetch_https_bytes(
                 if not location:
                     raise UnsafeFetchError("redirect_missing_location")
                 next_url = urljoin(current_url, location.strip())
-                validate_fetch_url(next_url, allowed_hosts=allowed_hosts, dns_resolver=dns_resolver)
+                _, next_host, *_ = validate_fetch_url(next_url, allowed_hosts=allowed_hosts, dns_resolver=dns_resolver)
+                if next_host != host:
+                    req_headers = {k: v for k, v in req_headers.items() if k.lower() != "authorization"}
                 current_url = next_url
                 continue
             if status != 200:

@@ -104,6 +104,21 @@ class _FakeConn:
         self.closed = True
 
 
+def test_redirect_to_announcement_host_cannot_forward_github_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: adding trusted public RSS hosts leaks GitHub authorization on redirect."""
+    first = _FakeConn(_FakeResp(302, headers={"Location": "https://www.cncf.io/announcements/feed/"}))
+    second = _FakeConn(_FakeResp(200, body=b"ok"))
+    connections = iter((first, second))
+    monkeypatch.setattr(http_safe, "_connect_pinned_https", lambda *_a, **_kw: next(connections))
+    assert http_safe.fetch_https_bytes(
+        "https://api.github.com/releases", headers={"authorization": "test"}, dns_resolver=_public_dns,
+    ) == b"ok"
+    assert "authorization" in first.headers
+    assert "authorization" not in second.headers
+    with pytest.raises(http_safe.UnsafeFetchError, match="non_public_ip_resolved"):
+        http_safe.validate_fetch_url("https://training.linuxfoundation.org/feed/", dns_resolver=lambda *_: ["127.0.0.1"])
+
+
 def test_fetch_https_bytes_rejects_unsafe_redirect_and_oversized_response(monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: SSRF via open redirect to private/off-allowlist target or memory exhaustion from oversized feeds."""
     # 1. Redirect to metadata IP must fail closed.
