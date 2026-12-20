@@ -44,6 +44,9 @@ def _loopback_client(target_app=app) -> TestClient:
 @pytest.mark.parametrize(
     ("method", "path", "headerless_status"),
     [
+        ("POST", "/api/comms/cleanup", 410),
+        ("POST", "/api/comms/acknowledge/1", 410),
+        ("POST", "/api/comms/channels/sample/post", 422),
         ("POST", "/api/epics/v1/sample/claim", 422),
         ("POST", "/api/epics/v1/sample/heartbeat", 422),
         ("POST", "/api/epics/v1/sample/handoff", 422),

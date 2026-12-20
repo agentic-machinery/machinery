@@ -11,6 +11,9 @@ Endpoints:
   GET /api/comms/inbox                 Queued Fleet Comms deliveries for one agent (body-free)
   GET /api/comms/v1/metrics            Authority failure metrics
   GET /api/comms/v1/dead-letters       Paginated body-free dead-letter events (delivery + job)
+
+Retired writes that answer 410 (#515): POST /cleanup, POST /acknowledge/{id} and
+POST /channels/{name}/post.
 """
 
 import asyncio
@@ -24,8 +27,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import MachineryConfigError
@@ -278,6 +282,51 @@ async def live_activity(
         "dispatch_limit": limit,
         "dispatch_next_cursor": None,
     }
+
+
+# ==================== ACTIONS ====================
+# Retired writes (#515). The product's OPSEC sweep still has a recipe for each, so they go after it drops them (#3016).
+
+
+@router.post("/cleanup")
+async def cleanup_zombies(max_age_hours: float = Query(24.0)):
+    """Retired legacy mutation endpoint."""
+    _ = max_age_hours
+    return JSONResponse(
+        status_code=410,
+        content={"error": "legacy comms writes retired; use fleet-comms authority tooling"},
+    )
+
+
+@router.post("/acknowledge/{message_id}")
+async def acknowledge_message(message_id: int):
+    """Retired legacy mutation endpoint."""
+    _ = message_id
+    return JSONResponse(
+        status_code=410,
+        content={"error": "legacy acknowledge retired; use fleet-comms delivery receipts"},
+    )
+
+
+class ChannelPostRequest(BaseModel):
+    """Pydantic body for POST /channels/{name}/post."""
+
+    body: str
+    to_agents: list[str] = []
+    parent_id: str | None = None
+    correlation_id: str | None = None
+    from_agent: str = "user"
+    auto_snapshot: bool = True
+
+
+@router.post("/channels/{name}/post")
+async def post_to_channel(name: str, req: ChannelPostRequest, request: Request):
+    """Retired browser channel mutation endpoint."""
+    _ = (name, req, request)
+    return JSONResponse(
+        status_code=410,
+        content={"error": "browser channel writes retired; the Monitor API is read-only"},
+    )
 
 
 # ==================== INBOX (#1309) ====================
