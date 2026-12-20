@@ -127,17 +127,19 @@ def test_missing_log_yields_no_usage(tmp_path: Path) -> None:
     assert tool_usage.record_tool_usage({}) is None
 
 
-@pytest.mark.parametrize(("output", "expected"), [
-    ("= 3 failed, 10 passed, 2 warnings in 1s =", (10, 3)),
-    ("test result: ok. 7 passed; 0 failed; 0 ignored", (7, 0)),
-    ("# tests 4\n# pass 3\n# fail 1\n", (3, 1)),
-    ("Tests:       1 failed, 5 passed, 6 total", (5, 1)),
-    ("  4 passed (3.1s)\n  1 failed", (4, 1)),
-    ("no counts here", None),
+@pytest.mark.parametrize(("runner", "output", "expected"), [
+    ("pytest", "= 3 failed, 10 passed, 2 warnings in 1s =", (10, 3)),
+    ("cargo test", "test result: ok. 7 passed; 0 failed; 0 ignored\ntest result: FAILED. 2 passed; 1 failed;", (9, 1)),
+    ("node --test", "# tests 4\n# pass 3\n# fail 1\n", (3, 1)),
+    ("jest", "Tests:       1 failed, 5 passed, 6 total", (5, 1)),
+    ("npx playwright test", "  4 passed (3.1s)\n  1 failed", (4, 1)),
+    ("npm test", " Test Files  1 passed (1)\n      Tests  9 passed (9)", (9, 0)),
+    ("pytest", "no counts here", None),
+    ("go test", "ok  \texample.org/pkg\t0.1s", None),
 ])
-def test_runner_summaries_parse_to_pass_fail_counts(output: str, expected: tuple[int, int] | None) -> None:
+def test_runner_summaries_parse_to_pass_fail_counts(runner: str, output: str, expected: tuple[int, int] | None) -> None:
     """Defect class: a test runner's summary line is misread, inverting or losing pass and fail counts."""
-    assert tool_usage.test_counts(output) == expected
+    assert tool_usage.test_counts(output, runner) == expected
 
 
 def test_editing_tools_record_each_file_once_across_providers(tmp_path: Path) -> None:
@@ -157,11 +159,14 @@ def test_editing_tools_record_each_file_once_across_providers(tmp_path: Path) ->
 
 
 def test_counts_come_from_the_runner_summary_not_case_ids_or_output() -> None:
-    """Defect class: a count-shaped case id or output line is read as a result, reporting tests that never passed."""
+    """Defect class: a count-shaped case id, captured output line or other runner's format is read as a result."""
     output = ("F.\nFAILED tests/t.py::test_x[2 passed] - assert 1 failed to match\n"
               "1 failed, 1 passed in 0.05s\n")
-    assert tool_usage.test_counts(output) == (1, 1)
-    assert tool_usage.test_counts("log: 3 passed checks, 0 failed\n") is None  # no runner summary: unparsed
+    assert tool_usage.test_counts(output, "pytest") == (1, 1)
+    assert tool_usage.test_counts("log: 3 passed checks, 0 failed\n", "pytest") is None  # no summary: unparsed
+    colored = ("F\n---- Captured stdout call ----\n2 passed\n3 passed in 0.1s\n"
+               "\x1b[31m=== \x1b[31m\x1b[1m1 failed\x1b[0m, \x1b[32m1 passed\x1b[0m\x1b[31m in 0.05s\x1b[0m\x1b[31m ===\x1b[0m\n")
+    assert tool_usage.test_counts(colored, "python -m pytest") == (1, 1)
 
 
 def test_test_command_shows_runner_flags_and_paths_but_no_argument_values(tmp_path: Path) -> None:
@@ -170,7 +175,15 @@ def test_test_command_shows_runner_flags_and_paths_but_no_argument_values(tmp_pa
         "command": "curl -u ci:Zq81secretvalue https://x.test/f && TOKEN=abc pytest -q --api-key Hk2plainsecret "
                    "tests/unit/test_a.py::test_b --base=Mm9othersecret; echo done"})]))
     assert usage is not None
-    assert usage.test_commands == ["pytest -q --api-key tests/unit/test_a.py::test_b"]
+    assert usage.test_commands == ["pytest -q --api-key tests/unit/test_a.py::test_b --base"]
+
+
+def test_test_command_drops_a_path_shaped_option_value(tmp_path: Path) -> None:
+    """Defect class: a credential passed as a separate, path-shaped option value reaches the task span."""
+    usage = tool_usage.summarize_log(_log(tmp_path, [_claude_call("a", "Bash", {
+        "command": "pytest --vault-token s3cr3t/Zq81/value -x tests/it/test_vault.py --auth=k3y/abc"})]))
+    assert usage is not None
+    assert usage.test_commands == ["pytest --vault-token -x tests/it/test_vault.py --auth"]
 
 
 def test_one_long_line_is_not_read_past_the_byte_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

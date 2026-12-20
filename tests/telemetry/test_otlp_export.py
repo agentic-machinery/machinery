@@ -1,6 +1,7 @@
 """OTLP span export of a task's trace (#3022): one trace per task, silent no-op when the receiver is unavailable."""
 from __future__ import annotations
 
+import contextlib
 import json
 import socket
 import threading
@@ -15,6 +16,7 @@ import pytest
 from lu_machinery.orchestration.fleet_repos import FleetRepo
 from lu_machinery.telemetry import emit as emit_mod
 from lu_machinery.telemetry import otlp
+from tests.wait_helpers import wait_until
 
 NOW = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
 REPOS = {"pub": FleetRepo(key="pub", github="example-org/pub", local_name="pub", role="public-labs")}
@@ -184,6 +186,45 @@ def test_slow_answering_receiver_cannot_hold_the_export_past_its_total_deadline(
         server.server_close()
     assert result == "failed"
     assert elapsed < 0.8  # the old per-read timeout let this run past 0.9 s
+
+
+def test_closing_response_with_a_slow_body_does_not_outlive_the_deadline(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a connection-closing response keeps the export's worker and socket alive past the deadline."""
+    monkeypatch.setattr(otlp, "TIMEOUT_S", 0.3)
+    released = threading.Event()  # set at teardown, ending the trickle
+
+    class ClosingSlowBody(BaseHTTPRequestHandler):  # HTTP/1.0: the response owns the connection's socket
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Length", "64")
+            self.end_headers()
+            with contextlib.suppress(OSError):
+                # One byte at a time, each well inside the per-read timeout, so only a total deadline ends the read.
+                for _ in range(64):
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+                    if released.wait(0.1):
+                        return
+
+        def log_message(self, *_args: object) -> None:
+            return None
+
+    def exporting() -> bool:
+        return any(thread.name == "otlp-export" and thread.is_alive() for thread in threading.enumerate())
+
+    server = HTTPServer(("127.0.0.1", 0), ClosingSlowBody)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        result = otlp.export_task(_record(tmp_path),
+                                  environ={otlp.ENDPOINT_ENV: f"http://127.0.0.1:{server.server_port}"})
+        assert result == "failed"
+        wait_until(lambda: not exporting(), timeout=1.5, message="the export worker exits after the deadline")
+    finally:
+        released.set()
+        server.shutdown()
+        server.server_close()
 
 
 def test_redirecting_receiver_is_a_failure_and_never_followed(tmp_path: Path) -> None:

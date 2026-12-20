@@ -55,21 +55,33 @@ _QUOTED = re.compile(r"'[^']*'" + r'|"(?:[^"\\]|\\.)*"')
 _FETCH_COMMAND = re.compile(
     _CMD_START + r"(?:\S*/)?(?:curl|wget)\b[^;&|\n]*?https?://(?!(?:127\.\d+\.\d+\.\d+|localhost|\[::1\])[:/\s'\"])"
 )
-_COUNT = re.compile(r"\b(\d+) (passed|failed|errors?)\b")
-_NODE_COUNT = re.compile(r"# (pass|fail) (\d+)")
-# Whole runner summary lines, the only lines whose counts are read: a count elsewhere (a parametrized case id, an
-# assertion message, test stdout) is no result. Group 1 holds the counts. Vitest's ``Test Files`` line counts files.
-_SUMMARIES = (
-    re.compile(r"=*\s*((?:\d+ [a-z]+, )*\d+ [a-z]+) in [\d.]+s(?: \([^)]*\))?\s*=*"),  # pytest
-    re.compile(r"test result: \w+\. (\d+ passed; \d+ failed)\b.*"),  # cargo
-    re.compile(r"Tests:\s+(.*), \d+ total"),  # jest
-    re.compile(r"Tests\s+(.*?)\s+\(\d+\)"),  # vitest
-    re.compile(r"(\d+ (?:passed|failed))(?: \([^)]*\))?"),  # playwright
-)
-# What a test command shows: the runner, its flags and the test paths it names. Argument values and the command's
-# other shell segments are left out, as they can carry credentials the redactor does not recognize.
+_COUNT = re.compile(r"\b(\d+) (passed|failed|errors?|pass|fail)\b")  # ``pass``/``fail``: node
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+# Each runner's own summary lines, the only lines whose counts are read: a count elsewhere (a parametrized case id,
+# an assertion message, captured test stdout, another runner's format) is no result. Group 1 holds the counts.
+# ``last`` reads the final summary line (pytest, Jest and Vitest print one, after any captured output); ``all`` adds
+# every one (Cargo prints one per test binary, Playwright one per outcome, node one per count). Vitest's
+# ``Test Files`` line counts files and does not match.
+_SUMMARIES: dict[str, tuple[re.Pattern[str], str]] = {
+    "pytest": (re.compile(r"=*\s*((?:\d+ [a-z]+, )*\d+ [a-z]+) in [\d.]+s(?: \([^)]*\))?\s*=*"), "last"),
+    "cargo": (re.compile(r"test result: \w+\. (\d+ passed; \d+ failed)\b.*"), "all"),
+    "jest": (re.compile(r"Tests:\s+(.*), \d+ total"), "last"),
+    "vitest": (re.compile(r"Tests\s+(.*?)\s+\(\d+\)"), "last"),
+    "playwright": (re.compile(r"(\d+ (?:passed|failed))(?: \([^)]*\))?"), "all"),
+    "node": (re.compile(r"# (pass|fail) (\d+)"), "all"),  # outcome before count: read as "<count> <outcome>"
+}
+_JS_RUNNERS = ("vitest", "jest", "playwright", "node")  # what ``npm test`` and its kin may run
+# What a test command shows: the runner, its flag names and the test paths it selects. A flag's value, and any word
+# right after a flag that may take one, is left out: a path-shaped value can be a credential, which the redactor
+# cannot always recognize. So are the command's other shell segments.
 _TEST_PATH = re.compile(r"[\w.-]+(?:/[\w.-]*)+(?:::[\w.:\[\]-]*)?|[\w.-]+\.(?:py|[cm]?[jt]sx?)(?:::[\w.:\[\]-]*)?")
 _FLAG = re.compile(r"--?[A-Za-z][\w-]*")
+_VALUELESS_FLAGS = frozenset({
+    "--", "-q", "-qq", "-v", "-vv", "-vvv", "-x", "-s", "-l", "--quiet", "--verbose", "--exitfirst", "--lf",
+    "--last-failed", "--ff", "--failed-first", "--sw", "--stepwise", "--co", "--collect-only", "--no-header",
+    "--no-summary", "--showlocals", "--runxfail", "--strict-markers", "--release", "--headed", "--ui", "--run",
+    "--watch", "--coverage", "--ci", "--silent", "--test",
+})
 _SEGMENT_END = re.compile(r"[;&|\n)]")
 _SOURCES_TOOL = re.compile(r"mcp__sources__([A-Za-z0-9_]+)\Z")
 _GITHUB_MCP_READ = re.compile(r"mcp__github__(?:get|list|search)_")
@@ -125,33 +137,58 @@ class ToolUsage:
         }
 
 
-def test_counts(output: str) -> tuple[int, int] | None:
-    """``(passed, failed)`` from a test runner's output, failures including errors; None when it reports no count.
+def runner_kinds(runner: str) -> tuple[str, ...]:
+    """The summary formats a matched test runner command (``_TEST_RUNNER``'s ``runner`` group) can print."""
+    words = " ".join(runner.split())
+    for kind, marker in (("pytest", "pytest"), ("pytest", "py.test"), ("vitest", "vitest"), ("jest", "jest"),
+                         ("playwright", "playwright"), ("cargo", "cargo test"), ("node", "node --test")):
+        if marker in words:
+            return (kind,)
+    if words.split(" ", 1)[0] in {"npm", "pnpm", "yarn"}:
+        return _JS_RUNNERS
+    return ()  # ``go test`` prints no counts
 
-    Reads only whole summary lines: pytest (``3 failed, 10 passed in 1.2s``), Cargo (``test result: ...``),
-    Playwright (``10 passed (5s)``), the Vitest/Jest ``Tests`` line and ``node --test`` (``# pass 5``).
+
+def test_counts(output: str, runner: str) -> tuple[int, int] | None:
+    """``(passed, failed)`` from ``runner``'s output, failures including errors; None when it shows no summary.
+
+    Reads only that runner's own summary lines, with terminal colors removed: pytest (``3 failed, 10 passed in
+    1.2s``), Cargo (``test result: ...``), Playwright (``10 passed (5s)``), the Vitest/Jest ``Tests`` line and
+    ``node --test`` (``# pass 5``).
     """
-    passed = failed = 0
-    seen = False
-    for line in output.splitlines():
-        stripped = line.strip()
-        if node := _NODE_COUNT.fullmatch(stripped):
-            seen = True
-            if node.group(1) == "pass":
-                passed += int(node.group(2))
-            else:
-                failed += int(node.group(2))
+    lines = [_ANSI.sub("", line).strip() for line in output.splitlines()]
+    for kind in runner_kinds(runner):
+        pattern, which = _SUMMARIES[kind]
+        summaries = [match.group(1) if pattern.groups == 1 else f"{match.group(2)} {match.group(1)}"
+                     for line in lines if (match := pattern.fullmatch(line))]
+        if not summaries:
             continue
-        summary = next((match.group(1) for pattern in _SUMMARIES if (match := pattern.fullmatch(stripped))), None)
-        if summary is None:
+        passed = failed = 0
+        for summary in summaries[-1:] if which == "last" else summaries:
+            for count, outcome in _COUNT.findall(summary):
+                if outcome.startswith("pass"):
+                    passed += int(count)
+                else:
+                    failed += int(count)
+        return passed, failed
+    return None
+
+
+def _shown_arguments(segment: str) -> list[str]:
+    """The flag names and positional test paths of a test runner's own arguments (``segment``), nothing else."""
+    kept: list[str] = []
+    after_option = False  # the previous word was a flag that may take this word as its value
+    for word in segment.split():
+        if word.startswith("-"):
+            name = word.split("=", 1)[0]
+            if _FLAG.fullmatch(name):
+                kept.append(name)
+            after_option = "=" not in word and name not in _VALUELESS_FLAGS
             continue
-        seen = True
-        for count, kind in _COUNT.findall(summary):
-            if kind == "passed":
-                passed += int(count)
-            else:
-                failed += int(count)
-    return (passed, failed) if seen else None
+        if not after_option and _TEST_PATH.fullmatch(word):
+            kept.append(word)
+        after_option = False
+    return kept
 
 
 def _shell_words(command: str) -> str:
@@ -190,7 +227,7 @@ def _text(output: object) -> str:
 class _Collector:
     def __init__(self) -> None:
         self.usage = ToolUsage()
-        self._pending_tests: set[str] = set()  # Claude tool_use ids of test runs awaiting their tool_result
+        self._pending_tests: dict[str, str] = {}  # Claude tool_use ids of test runs awaiting their tool_result
 
     def call(self, name: str, arguments: object, *, output: object = None, has_output: bool = False,
              call_id: str | None = None) -> None:
@@ -224,15 +261,15 @@ class _Collector:
         if not (runner := _TEST_RUNNER.search(words)):
             return
         usage.test_runs += 1
+        name = " ".join(runner.group("runner").split())
         segment = _SEGMENT_END.split(words[runner.end():], maxsplit=1)[0]
-        kept = [word for word in segment.split() if _FLAG.fullmatch(word) or _TEST_PATH.fullmatch(word)]
-        shown = (redact_text(" ".join([*runner.group("runner").split(), *kept])) or "")[:MAX_COMMAND_CHARS]
+        shown = (redact_text(" ".join([name, *_shown_arguments(segment)])) or "")[:MAX_COMMAND_CHARS]
         if shown and shown not in usage.test_commands and len(usage.test_commands) < MAX_TEST_COMMANDS:
             usage.test_commands.append(shown)
         if has_output:
-            self.result(output)
+            self.result(output, runner=name)
         elif call_id is not None:
-            self._pending_tests.add(call_id)
+            self._pending_tests[call_id] = name
         else:
             usage.test_runs_unparsed += 1
 
@@ -252,12 +289,12 @@ class _Collector:
                 continue
             self.usage.edited_paths.add(path)
 
-    def result(self, output: object, call_id: str | None = None) -> None:
+    def result(self, output: object, call_id: str | None = None, *, runner: str = "") -> None:
         if call_id is not None:
             if call_id not in self._pending_tests:
                 return
-            self._pending_tests.discard(call_id)
-        counts = test_counts(_text(output))
+            runner = self._pending_tests.pop(call_id)
+        counts = test_counts(_text(output), runner)
         if counts is None:
             self.usage.test_runs_unparsed += 1
             return

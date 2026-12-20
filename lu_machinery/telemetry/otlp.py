@@ -403,18 +403,22 @@ def _post(url: str, body: bytes) -> int:
     ``http.client`` connects directly (never through a proxy) and never follows a redirect, so a 3xx is a failed
     export, not a request to another host. A socket timeout bounds each read, not the whole exchange, so a receiver
     that keeps answering slowly could hold the settling caller past the cap: the exchange runs on a daemon thread and
-    the caller shuts its socket down at the deadline.
+    the caller shuts its socket down at the deadline, which ends any read still in progress. The socket is kept from
+    the moment it connects, because a connection-closing response takes it over from ``connection.sock``.
     """
     parts = urllib.parse.urlsplit(url)
     target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     connection = http.client.HTTPConnection(parts.hostname or "", parts.port or 80, timeout=TIMEOUT_S)
     abandoned = threading.Event()
+    live: list[socket.socket] = []
     outcome: list[int | BaseException] = []
 
     def exchange() -> None:
         try:
             connection.connect()
-            if abandoned.is_set():  # the caller gave up while this connected; its shutdown saw no socket
+            if connection.sock is not None:
+                live.append(connection.sock)
+            if abandoned.is_set():  # the caller gave up while this connected and saw no socket to shut down
                 connection.close()
                 return
             connection.request("POST", target, body=body, headers={"Content-Type": "application/json"})
@@ -432,7 +436,7 @@ def _post(url: str, body: bytes) -> int:
     worker.join(TIMEOUT_S)
     if not outcome:
         abandoned.set()
-        if (sock := connection.sock) is not None:
+        for sock in live:
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
         raise TimeoutError("otlp export exceeded its deadline")
