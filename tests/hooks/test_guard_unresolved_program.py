@@ -55,10 +55,12 @@ def primary(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
     def git(*args: str) -> None:
         identity = ("-c", "user.email=test@example.com", "-c", "user.name=Test")
-        subprocess.run(["git", "-C", str(root), *identity, *args], check=True, capture_output=True, env=_clean_env(), timeout=20)
+        subprocess.run(
+            ["git", "-C", str(root), *identity, *args], check=True, capture_output=True, env=_clean_env(), timeout=20
+        )
 
     git("init", "-q", "-b", "main", "--template=")
-    for name in ("AGENTS.md", "LICENSE", "docs/guide.md"):
+    for name in ("AGENTS.md", "LICENSE", "docs/guide.md", "-draft"):
         (root / name).parent.mkdir(exist_ok=True)
         (root / name).write_text("original\n", encoding="utf-8")
     git("add", ".")
@@ -116,6 +118,7 @@ REFUSED_IN_PRIMARY = [
     ("echo x | $UNSET AGENTS.md", "$UNSET"),
     ("if ! $UNSET AGENTS.md; then :; fi", "$UNSET"),
     ("case x in x) $UNSET AGENTS.md;; esac", "$UNSET"),
+    ("for case in a; do $UNSET AGENTS.md; done", "$UNSET"),
     ("[[ -n x ]] && $UNSET AGENTS.md", "$UNSET"),
     ("[[ a && $($UNSET AGENTS.md) ]]", "$UNSET"),
     ("echo $(( 1 + $($UNSET AGENTS.md) ))", "$UNSET"),
@@ -134,6 +137,10 @@ REFUSED_IN_PRIMARY = [
     ("$UNSET of=AGENTS.md", "$UNSET"),
     ("$UNSET -c 'echo x > AGENTS.md'", "$UNSET"),
     ('$UNSET "$FILE"', "$UNSET"),
+    # Words after ``--`` are operands; an option word may be an existing file.
+    ("$UNSET -- -x", "$UNSET"),
+    ("$UNSET -draft", "$UNSET"),
+    ("$UNSET -abdocs/new.md", "$UNSET"),
 ]
 
 
@@ -184,6 +191,9 @@ def test_unresolved_program_reaching_the_primary_from_a_worktree_is_refused(prim
         'n=$(($n+1)); "$PYVAR" -m tool docs',
         '[[ -n $a && $b == x ]] && "$PYVAR" -m tool docs',
         'case "$MODE" in "$FAST") "$PYVAR" -m tool docs;; esac',
+        'case "$MODE" in\n  "$FAST" | slow)\n    "$PYVAR" -m tool docs;;\nesac',
+        'case $m in (a|"$B") "$PYVAR" -m tool docs;; esac',
+        'case $m in a) :;& "$B"|c) :;;& "$C") "$PYVAR" -m tool docs;; esac',
         "find docs -name '*.py' -exec \"$PYVAR\" {} +",
         'ls docs | xargs "$PYVAR" -m tool',
     ],
@@ -232,6 +242,7 @@ def test_interpreter_variable_that_may_name_another_program_is_refused(primary: 
         '[[ -n "$a" && "$b" == docs/guide.md ]]',
         "[[ ( $a == docs ) || $b == docs ]]",
         'case "$f" in AGENTS.md) echo yes;; "$g") echo no;; esac',
+        'case "$f" in "$g" | AGENTS.md) echo no;; esac',
         'for f in "$a" docs/guide.md; do echo "$f"; done',
         "cat <<EOF\n$a docs/guide.md\n$(date) AGENTS.md\nEOF",
     ],
@@ -260,7 +271,12 @@ def test_unresolved_program_working_inside_its_worktree_is_allowed(primary: Path
 
 @pytest.mark.parametrize(
     "command",
-    ['CMD="tee -a"; $CMD AGENTS.md', 'CMD="tee AGENTS.md"; echo x | $CMD', 'G="git add"; $G AGENTS.md', 'T="/a b/tee"; "$T" AGENTS.md'],
+    [
+        'CMD="tee -a"; $CMD AGENTS.md',
+        'CMD="tee AGENTS.md"; echo x | $CMD',
+        'G="git add"; $G AGENTS.md',
+        'T="/a b/tee"; "$T" AGENTS.md',
+    ],
 )
 def test_known_command_line_in_a_variable_is_judged_as_that_command(primary: Path, command: str):
     """Defect class: a writer is missed because its variable holds a command line or a path with a space."""
@@ -284,6 +300,9 @@ def test_agy_denial_names_the_unresolved_program(primary: Path):
         "$EDITOR ../'dir*'/notes.md",
         'tee "../dir?1/archive.txt"',
         r"tee ../dir\?1/archive.txt",
+        "P='?'; $EDITOR \"../mai$P/AGENTS.md\"",
+        '"$EDITOR" "../dir{a,b}/archive report.txt"',
+        'tee "../dir{a,b}/x"',
     ],
 )
 def test_quoted_pattern_outside_the_primary_is_one_literal_path(primary: Path, command: str):
@@ -299,10 +318,76 @@ def test_quoted_pattern_outside_the_primary_is_one_literal_path(primary: Path, c
         '$EDITOR "../mai"?/AGENTS.md',
         'tee "../mai"?/AGENTS.md',
         "P='?'; tee ../mai$P/AGENTS.md",
-        "P='?'; $EDITOR \"../mai$P/AGENTS.md\"",
+        "P='?'; $EDITOR ../mai$P/AGENTS.md",
+        "$EDITOR ../{main,x}/AGENTS.md",
     ],
 )
 def test_unquoted_pattern_that_may_match_the_primary_stays_refused(primary: Path, command: str):
     """Defect class: a partly quoted or expanded pattern is taken as literal and reaches the primary."""
     code, output = _decide(primary, command, primary)
     assert code == 2, output
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "$UNSET -c 'rm {parent}/mai?/AGENTS.md'",
+        '"$UNSET" -c "rm {parent}/mai?/AGENTS.md"',
+        "$UNSET -c 'rm {parent}/[m]ain/AGENTS.md'",
+        "$UNSET -c 'rm {parent}/@(main)/AGENTS.md'",
+        "$UNSET -c 'rm {parent}/\"main\"/AGENTS.md'",
+        "$UNSET -c 'rm {parent}/ma\\in/AGENTS.md'",
+        "$UNSET -c 'rm {parent}/\"mai\"?/AGENTS.md$X'",
+    ],
+)
+def test_script_operand_reaching_the_primary_from_a_worktree_is_refused(primary: Path, command: str):
+    """Defect class: a script's own pattern, quoting or escape is read as literal text and reaches the primary."""
+    code, output = _decide(primary, command.replace("{parent}", str(primary.parent)), primary / DISPATCH)
+    assert code == 2, output
+    assert "[unresolved_executable_word]" in output
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "$UNSET -c 'echo x > {parent}/dir?1/new.txt'",
+        "$UNSET -c 'rm \"{parent}/mai?/AGENTS.md\"'",
+        "$UNSET -c 'open(\"{parent}/mai?/AGENTS.md\")'",
+    ],
+)
+def test_script_operand_that_cannot_reach_the_primary_is_allowed(primary: Path, command: str):
+    """Defect class: a script path that matches nothing, or that the script quotes, is refused as a pattern."""
+    code, output = _decide(primary, command.replace("{parent}", str(primary.parent)), primary / DISPATCH)
+    assert code == 0, output
+
+
+@pytest.mark.parametrize(
+    ("command", "allowed"),
+    [
+        # A double-quoted known value is one word, even with spaces.
+        ('F="{parent}/archive AGENTS.md"; "$EDITOR" "$F"', True),
+        ('D="{parent}/archive"; "$EDITOR" "$D AGENTS.md"', True),
+        ('ARGS="{parent}/archive AGENTS.md"; "$EDITOR" $ARGS', False),
+        ('F="{primary}/dir x/AGENTS.md"; "$EDITOR" "$F"', False),
+        ('D="{parent}/archive"; "$EDITOR" "$D $UNSET"', False),
+        # Quoted braces and patterns in option values, after bundled short flags.
+        ('"$EDITOR" -o"{parent}/dir{a,b}/archive AGENTS.md"', True),
+        ('"$EDITOR" -ab"{parent}/dir?1/archive AGENTS.md"', True),
+        ('"$EDITOR" -o="{parent}/dir?1/archive AGENTS.md"', True),
+        ('"$EDITOR" -ab"{primary}/AGENTS.md"', False),
+        ('"$EDITOR" -o{parent}/mai?/archive', False),
+        ('"$EDITOR" -o"{parent}/dir?1/archive {primary}/AGENTS.md"', False),
+    ],
+)
+def test_quoted_operand_of_an_unresolved_program_is_one_word(primary: Path, command: str, allowed: bool):
+    """Defect class: a quoted operand is split or globbed into a fabricated primary path, or a real one is missed."""
+    text = command.replace("{parent}", str(primary.parent)).replace("{primary}", str(primary))
+    code, output = _decide(primary, text, primary)
+    assert code == (0 if allowed else 2), output
+
+
+@pytest.mark.parametrize(("command", "allowed"), [('"$LU_PYTHON" -m tool docs', True), ("$LU_PYTHON AGENTS.md", False)])
+def test_interpreter_path_with_pattern_characters(primary: Path, command: str, allowed: bool):
+    """Defect class: a quoted interpreter path with brackets is read as a pattern, or an unquoted one as literal."""
+    code, output = _decide(primary, command, primary, env={"LU_PYTHON": "/opt/run[1]/bin/python3"})
+    assert code == (0 if allowed else 2), output

@@ -111,12 +111,20 @@ pattern, an empty expansion) may run any writer. It is refused when one of its o
 name a primary-checkout path, the rule ``xargs`` writers follow: an operand, an option value or
 a path inside a quoted script that lands in the primary, a relative operand after an unknown
 ``cd``, or a path built on an unknown value (``$T "$ROOT/f"``). An operand that is only an
-unknown value (``$T "$f"``) names no path and is placed by the working directory.
+unknown value (``$T "$f"``) names no path and is placed by the working directory. Every word
+after ``--`` is an operand, and a short option's value may follow a bundle of flags
+(``-ab/tmp/x``). A quoted script operand is read twice: as written, as a program that is no
+shell would, and as a shell would, with its own quoting, escapes and patterns; a script pattern
+that matches no existing path stays as written, as Bash leaves it. Words in a ``case`` pattern
+list, up to the arm's ``)``, are patterns, not programs.
+
+A double-quoted ``$NAME`` or ``${NAME}`` is one word: its value is neither split nor matched
+as a pattern, so a known value with spaces or brackets stays known there.
 
 ``$LU_PYTHON`` and ``$LEARN_UKRAINIAN_PYTHON`` (`_INTERPRETER_VARIABLES`), the interpreters the
 launchers export, resolve from the hook's environment like ``$TMPDIR``: they are judged as the
 interpreter they name, and are unknown once the command may have rebound them, when unset or
-relative, and inside a nested shell string. A variable that holds a command line
+relative, and inside a nested shell string. An unquoted variable that holds a command line
 (``CMD="git status"; $CMD``) is read both as one program name and split into words.
 
 ANSI-C quoting is refused, not decoded (#10633). This guard does not model how
@@ -186,6 +194,7 @@ from __future__ import annotations
 
 import copy
 import fnmatch
+import glob
 import json
 import os
 import re
@@ -590,13 +599,17 @@ def _refuse_nested_ansi_c_quoting(command: str, depth: int) -> None:
 # which otherwise strips quotes before redirect tokens can be distinguished from
 # argv words. Restore each sentinel in the expanded word (#8500, #8887).
 _LITERAL_SENTINELS = {"$": "", "`": "", "~": "", "=": "", "<": "", ">": "", "&": ""}
-# Quoted or escaped pathname-pattern characters are literal (#2506): ``"dir?1"`` names one path.
-_GLOB_SENTINELS = {"*": "\ue008", "?": "\ue009", "[": "\ue00a"}
+# Quoted or escaped pathname-pattern and brace characters are literal (#2506): ``"dir?1"`` and
+# ``"dir{a,b}"`` each name one path.
+_GLOB_SENTINELS = {"*": "\ue008", "?": "\ue009", "[": "\ue00a", "{": "\ue00b"}
 _LITERAL_SENTINELS.update(_GLOB_SENTINELS)
+# Marks a double-quoted ``$NAME`` or ``${NAME}`` (#2506): its value is one word, never split or
+# matched as a pattern. Expansion drops the marker.
+_QUOTED_EXPANSION = "\ue00c"
 # The ``$`` of an unquoted ANSI-C ``$'`` opener (#10633): the span stays
 # undecoded literal text, and ``_expand_word`` marks its value unknown there.
 _ANSI_C_OPENER = "\ue007"
-_UNMASK = str.maketrans({**{v: k for k, v in _LITERAL_SENTINELS.items()}, _ANSI_C_OPENER: "$"})
+_UNMASK = str.maketrans({**{v: k for k, v in _LITERAL_SENTINELS.items()}, _ANSI_C_OPENER: "$", _QUOTED_EXPANSION: None})
 
 # Shared shell_shlex.split_operator_run separates punctuation runs before
 # this guard tracks scopes and redirections.
@@ -668,7 +681,9 @@ def _mask_quoted_literals(command: str) -> str:
 
     Inside single quotes expansion characters are literal; inside double quotes
     ``~`` and ``=`` are literal (``$`` and backtick still expand). Redirect and
-    pathname-pattern characters are literal inside either quote style or after a backslash.
+    pathname-pattern and brace characters are literal inside either quote style or after a
+    backslash; the ``{`` of a double-quoted ``${`` still opens the expansion. A double-quoted
+    ``$NAME`` or ``${NAME}`` gets ``_QUOTED_EXPANSION`` before its ``$``.
     An unquoted ``$'`` opener keeps its ``$`` as ``_ANSI_C_OPENER``, so the span
     is never read as a ``$NAME`` reference to its first characters (#10633).
     """
@@ -680,7 +695,7 @@ def _mask_quoted_literals(command: str) -> str:
         char = command[i]
         if char == "\\" and not in_single and i + 1 < len(command):
             following = command[i + 1]
-            if following in "$`<>&*?[" or (not in_double and following in "~="):
+            if following in "$`<>&*?[{" or (not in_double and following in "~="):
                 out.append(_LITERAL_SENTINELS[following])
             else:
                 out.extend((char, following))
@@ -692,7 +707,11 @@ def _mask_quoted_literals(command: str) -> str:
             in_double = not in_double
         elif char == "$" and not in_single and not in_double and command.startswith("'", i + 1):
             char = _ANSI_C_OPENER
-        elif char in _LITERAL_SENTINELS and (in_single or (in_double and char in "~=<>&*?[")):
+        elif char == "$" and in_double and _VAR_REF_RE.match(command, i):
+            out.append(_QUOTED_EXPANSION)
+        elif char == "{" and in_double and command[i - 1] == "$":
+            pass  # ``"${NAME}"`` and other parameter expansions
+        elif char in _LITERAL_SENTINELS and (in_single or (in_double and char in "~=<>&*?[{")):
             char = _LITERAL_SENTINELS[char]
         out.append(char)
         i += 1
@@ -983,18 +1002,19 @@ Bindings = dict[str, Optional[str]]  # noqa: UP045 - Python 3.9 parser
 Lookup = Callable[[str], Optional[str]]  # noqa: UP045 - Python 3.9 parser
 
 
-def _expand_word(token: str, lookup: Lookup) -> ShellWord:
+def _expand_word(token: str, lookup: Lookup, quoted_lookup: Optional[Lookup] = None) -> ShellWord:  # noqa: UP045
     """Expand ``~``, ``$NAME`` and ``${NAME}`` in one masked token.
 
-    ``lookup`` returns a variable's known value or ``None``. Anything else that
+    ``lookup`` returns a variable's known value or ``None``; ``quoted_lookup``, when given, does
+    so for a double-quoted reference. Anything else that
     expands — ``$(...)``, backticks, ``${NAME:-x}``, positional/special
     parameters, a name without a known value, an undecoded ANSI-C ``$'...'``
     span — stops the expansion there and marks the word unresolved at that
-    offset.
+    offset. Pathname patterns in an unquoted value stay active; brace expansion runs before
+    parameter expansion, so no value's braces are.
     """
     raw = token.translate(_UNMASK)
     shell_redirect = token in _REDIRECT_OPS
-    quoted_pattern = any(sentinel in token for sentinel in _GLOB_SENTINELS.values())
     active_pattern = _PATTERN_RE.search(token) is not None  # unquoted, or a value expanded below
     out: list[str] = []
     i = 0
@@ -1018,18 +1038,20 @@ def _expand_word(token: str, lookup: Lookup) -> ShellWord:
         char = token[i]
         if char in "$`" or char == _ANSI_C_OPENER:
             match = _VAR_REF_RE.match(token, i) if char == "$" else None
-            value = lookup(match.group(1) or match.group(2)) if match else None
+            quoted = i > 0 and token[i - 1] == _QUOTED_EXPANSION
+            read = quoted_lookup if quoted and quoted_lookup is not None else lookup
+            value = read(match.group(1) or match.group(2)) if match else None
             if match is None or value is None:
                 prefix = "".join(out).translate(_UNMASK)
                 return ShellWord(prefix + token[i:].translate(_UNMASK), len(prefix), raw, shell_redirect=shell_redirect)
             out.append(value)
-            active_pattern = active_pattern or _PATTERN_RE.search(value) is not None
+            active_pattern = active_pattern or (not quoted and _GLOB_RE.search(value) is not None)
             i = match.end()
             continue
         out.append(char)
         i += 1
     word = ShellWord("".join(out).translate(_UNMASK), None, raw, shell_redirect=shell_redirect)
-    word.literal_pattern = quoted_pattern and not active_pattern
+    word.literal_pattern = not active_pattern
     return word
 
 
@@ -1057,7 +1079,9 @@ class _Expander:
         self.bindings: Bindings = {}
         self.values: dict[str, set[str]] = {}
         self.tainted: set[str] = set()
-        self.frames: list[str] = []  # "paren" | "compound" | "case"
+        # "paren:N" | "compound" | "case" (reading arm patterns) | "case:body" (reading an arm's commands)
+        self.frames: list[str] = []
+        self.last_op = ""
         self.paren_serial = 0
         self.poisoned = False  # unbalanced scope: nothing after is unconditional
         self.ifs_changed = False  # unquoted values may split anywhere: none is known
@@ -1143,8 +1167,8 @@ class _Expander:
     def _expand(self, token: str, *, eval_arg: bool = False) -> ShellWord:
         for match in _ASSIGNING_EXPANSION_RE.finditer(token):
             self._forget(match.group(1))
-        # A quoted command string may contain spaces. Other uses of such a
-        # binding are undecidable because unquoted expansion may word-split.
+        # A quoted command string or a double-quoted reference may hold spaces. Other uses of
+        # such a binding are undecidable because unquoted expansion may word-split.
         lookup = (
             self._lookup
             if eval_arg
@@ -1152,7 +1176,7 @@ class _Expander:
                 value if (value := self._lookup(name)) is not None and not _WHITESPACE_RE.search(value) else None
             )
         )
-        return _expand_word(token, lookup)
+        return _expand_word(token, lookup, self._lookup)
 
     # -- scope tracking ------------------------------------------------------
 
@@ -1163,9 +1187,13 @@ class _Expander:
     def _operator(self, op: str, before: str, program: Optional[ShellWord]) -> None:  # noqa: UP045
         """Track scopes; ``before`` is the token this operator follows, ``program`` its command's."""
         self.continued_program = None
+        last_op, self.last_op = self.last_op, op
+        reading_patterns = self.frames[-1:] == ["case"]
         if op == "(":
             substitution = before.endswith("$") or before in {"<", ">"}
             array = (match := _ASSIGN_RE.match(before)) is not None and match.end() == len(before)
+            if reading_patterns and not substitution:
+                return  # ``case x in (a|b)``: the optional paren before a pattern list
             if substitution:
                 context = "command"
             elif array or isinstance(op, _ArithmeticParen) or self.contexts[self._paren()] != "command":
@@ -1181,8 +1209,12 @@ class _Expander:
             if self.frames and self.frames[-1].startswith("paren:"):
                 self.continued_program = self.suspended.get(self._paren())
                 self.frames.pop()
-            elif not self.frames or self.frames[-1] != "case":  # ``pattern)`` is fine
+            elif reading_patterns:  # ``pattern)`` ends the arm's patterns
+                self.frames[-1] = "case:body"
+            else:
                 self.poisoned = True
+        elif self.frames[-1:] == ["case:body"] and (op == ";;" or (op == "&" and last_op == ";" and not before)):
+            self.frames[-1] = "case"  # ``;;``, ``;&`` and ``;;&`` end an arm; patterns follow
 
     def _strip_reserved(self, tokens: list[str]) -> tuple[list[str], str]:
         """Drop leading reserved words (tracking scope); return rest + ``for``/``select``/``case``."""
@@ -1195,8 +1227,10 @@ class _Expander:
                 self.frames.append("case" if tok == "case" else "compound")
                 if tok in ("for", "select", "case"):
                     header = tok
+                    i += 1
+                    break  # its next word is a name or the case word, never a reserved word
             elif tok in _COMPOUND_CLOSERS:
-                if self.frames and self.frames[-1] in ("compound", "case"):
+                if self.frames and self.frames[-1] in ("compound", "case", "case:body"):
                     self.frames.pop()
                 else:
                     self.poisoned = True
@@ -1233,7 +1267,7 @@ class _Expander:
         if not body:
             return []
         context = self.contexts[self._paren()]
-        arm_pattern = self.frames[-1:] == ["case"] and next_op == ")"
+        arm_pattern = self.frames[-1:] == ["case"]  # every ``|`` alternative up to the arm's ``)``
         self.names_program = context == "command" and not header and not arm_pattern
         if context != "data":  # ``[[ a && b ]]`` spans segments; no ``;`` or ``&`` can be inside
             open_test = (context == "test" or body[0] == "[[") and "]]" not in body and next_op not in {";", "&"}
@@ -1513,6 +1547,8 @@ _PATH_WRAPPERS = frozenset({"env", "nice", "nohup", "stdbuf", "sudo", "time", "t
 
 # A pathname pattern (``*``, ``?``, ``[...]``) or a brace expansion (``{a,b}``, ``{1..3}``).
 _PATTERN_RE = re.compile(r"[*?]|\[[^\]]*\]|\{[^}]*(?:,|\.\.)[^}]*\}")
+# A pathname pattern; an expanded value can hold one, never a brace expression.
+_GLOB_RE = re.compile(r"[*?]|\[[^\]]*\]")
 # A raw (unexpanded) command word whose name the expansion decides.
 _DYNAMIC_NAME_RE = re.compile(r"[$`*?]|\[[^\]]*\]|\{[^}]*(?:,|\.\.)[^}]*\}")
 
@@ -1522,14 +1558,14 @@ def _unclassifiable(word: str) -> bool:
 
     That is an unknown expansion (unquoted, it may split into options, bindings or the
     command), an empty word (an unquoted empty expansion is removed, shifting the next word
-    into its place), a pathname or brace pattern (it may become several words), or a lone
+    into its place), an active pathname or brace pattern (it may become several words), or a lone
     ``-`` (``env -`` clears the environment).
     """
     return (
         getattr(word, "unresolved_at", None) is not None
         or not word
         or word == "-"
-        or _PATTERN_RE.search(word) is not None
+        or (_PATTERN_RE.search(word) is not None and not getattr(word, "literal_pattern", False))
     )
 
 
@@ -2642,39 +2678,127 @@ class _UnresolvedProgramOperand(ShellWord):
     program: str
 
     @classmethod
-    def of(cls, program: ShellWord, text: str, operand: str = "", unresolved_at: int | None = None):
+    def of(cls, program: ShellWord, text: str, operand: str = "", unresolved_at: int | None = None, *, direct=True):
+        """``direct``: the operand or its option value is ``text``, so its quoting applies."""
         word = cls(text, unresolved_at, getattr(operand, "raw", operand) or text)
         # A substitution's token ends at its ``$``; its body is another segment.
         word.program = f"{program.raw}(...)" if program.raw.endswith("$") else program.raw
-        word.literal_pattern = getattr(operand, "literal_pattern", False)  # its text is part of the operand
+        # A path inside a script is read again by the shell that runs it: its patterns stay active.
+        word.literal_pattern = direct and getattr(operand, "literal_pattern", False)
         return word
+
+
+def _option_values(text: str, cwd: str | None) -> list[str]:
+    """Values an option word may carry that name paths.
+
+    ``--name=value`` and ``-o=value`` carry ``value``. A short option may carry the rest of the
+    word, after any bundle of flags (``-ab/tmp/x`` is ``-a -b /tmp/x`` or ``-a b/tmp/x``). A value
+    counts when it looks like a path or exists. An attached value with a ``/`` counts when it is
+    absolute or its first directory exists (or the working directory is unknown), since a program
+    writes ``b/x`` only into an existing ``b``.
+    """
+
+    def exists(name: str) -> bool:
+        return bool(cwd) and os.path.lexists(os.path.join(cwd, name))
+
+    option, eq, value = text.partition("=")
+    values = [value] if eq and (re.search(r"[./]", value) or exists(value)) else []
+    if option.startswith("--") or len(text) < 3:
+        return values
+    for k in range(2, len(text)):
+        if k > 2 and not text[k - 1].isalnum():
+            break
+        rest = text[k:]
+        first, slash, _ = rest.partition("/")
+        directory = first in {"", ".", ".."} or cwd is None or exists(first)
+        if (directory if slash else k == 2 and ("." in rest or exists(rest))):
+            values.append(rest)
+    return values
+
+
+_EXTGLOB_RE = re.compile(r"[?*+@!]\([^)]*\)?")
+
+
+def _inner_path(program: ShellWord, path: str, operand: str, cwd: str | None, *, quoted: bool = False) -> ShellWord:
+    """A path inside a longer operand; if a shell reads it, its patterns are active there.
+
+    ``quoted``: the shell reading quotes every pattern character in ``path``.
+
+    Bash leaves a pathname pattern that matches nothing as written, so one that matches no
+    existing path names that one path; one that matches stays a pattern for containment. The
+    probe reads every bracket expression and escaped character as ``?`` and so matches at
+    least what Bash would. Brace, ``**`` and extended patterns expand without matching files;
+    an extended group (``@(main)``) is read as ``*``, which matches whatever it can.
+    """
+    word = _UnresolvedProgramOperand.of(program, _EXTGLOB_RE.sub("*", path), operand, direct=False)
+    if quoted:
+        word.literal_pattern = True
+    elif _GLOB_RE.search(path) and "**" not in path and not _PATTERN_RE.search(_GLOB_RE.sub("", path)):
+        probe = re.sub(r"\\.|\[!?\]?[^\]]*\]", "?", path)
+        if os.path.isabs(probe):
+            word.literal_pattern = not glob.glob(probe)
+        elif cwd is not None:
+            word.literal_pattern = not glob.glob(os.path.join(glob.escape(cwd), probe))
+    return word
+
+
+_INNER_SPLIT_RE = re.compile(r"[\s'\"`=:,;<>|&]+")
+
+
+def _inner_paths(text: str) -> list[str]:
+    """Paths inside a longer operand: ``of=/path``, ``-c 'echo x > /path'``, ``x=(/path)``."""
+    pieces = [piece.lstrip("(").rstrip(")") for piece in _INNER_SPLIT_RE.split(text)]
+    return list(dict.fromkeys(piece for piece in pieces if piece.startswith(("/", "../")) or piece == ".."))
+
+
+def _shell_read_words(text: str) -> list[ShellWord] | None:
+    """``text``'s words as a shell reads them, quotes and backslashes removed; ``None`` when it
+    has neither, so the plain reading is the shell's. A word's value is unknown from its first
+    expansion on, as everywhere in a nested shell string."""
+    if not re.search(r"['\"\\]", text):
+        return None
+    return [
+        _expand_word(token, lambda _name: None)
+        for token in _tokenize(text)
+        if token not in _CONTROL_OPS and token not in _REDIRECT_OPS
+    ]
 
 
 def _unresolved_program_targets(program: ShellWord, operands: list[str], cwd: str | None) -> list[str]:
     """Every path the operands of an unresolved program name; containment decides each one.
 
-    A plain operand always counts, since the program may create it. An option value counts when
-    it looks like a path or exists, so ``-la`` and ``--format=json`` do not.
+    A plain operand always counts, since the program may create it, and so does every word after
+    ``--``. An option counts its path values (`_option_values`), so ``-la`` and
+    ``--format=json`` name nothing, and counts itself when it exists.
     """
     targets: list[str] = []
+    options_end = False
     for operand in operands:
         text = str(operand)
         if getattr(operand, "unresolved_at", None) is not None and "/" in text:
             targets.append(_UnresolvedProgramOperand.of(program, text, operand, operand.unresolved_at))
             continue
         paths: list[str] = []
-        if text.startswith("-"):
-            option, _, value = text.partition("=")
-            if not value and not option.startswith("--"):
-                value = text[2:]
-            if value and (re.search(r"[./]", value) or (cwd and os.path.lexists(os.path.join(cwd, value)))):
-                paths.append(value)
+        if text == "--" and not options_end:
+            options_end = True
+            continue
+        if text.startswith("-") and not options_end:
+            paths.extend(_option_values(text, cwd))
+            if cwd and os.path.lexists(os.path.join(cwd, text)):
+                paths.append(text)
         elif text and "://" not in text:
             paths.append(text)
-        # Paths inside a longer operand: ``of=/path``, ``-c 'echo x > /path'``.
-        pieces = re.split(r"[\s'\"`=:,;()<>|&]+", text)
-        paths.extend(piece for piece in pieces if piece.startswith(("/", "../")) or piece == "..")
         targets.extend(_UnresolvedProgramOperand.of(program, path, operand) for path in dict.fromkeys(paths))
+        words = _shell_read_words(text)
+        # A program that is no shell reads the text as written; a shell reads its own quoting.
+        plain = words is not None
+        targets.extend(_inner_path(program, path, operand, cwd, quoted=plain) for path in _inner_paths(text) if path not in paths)
+        for word in words or ():
+            known = str(word)[: word.unresolved_at]
+            if word.unresolved_at is not None and "/" in known:
+                targets.append(_UnresolvedProgramOperand.of(program, str(word), operand, word.unresolved_at))
+            elif word.unresolved_at is None:
+                targets.extend(_inner_path(program, path, operand, cwd, quoted=word.literal_pattern) for path in _inner_paths(word))
     return targets
 
 
