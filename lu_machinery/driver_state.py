@@ -56,7 +56,9 @@ waiting on the ``claude-cto`` inbox: queued mail starts no turn by itself
 (#3091). Unknown wait state refuses like a missing wait. Only a handover, a
 final message starting ``CTO-HANDOVER:``, ends a turn without one. This one
 check also holds when the launcher's best-effort pointer seed left no state
-file. Both act only in the launcher's driver session:
+file, and when the retry counter cannot be stored: the harness's own
+``stop_hook_active`` flag then bounds it to one refusal per turn. Both act only
+in the launcher's driver session:
 the Claude project directory must be the checkout that owns the state file.
 Uses the shared project interpreter and its installed CommonMark parser.
 """
@@ -912,6 +914,7 @@ def cmd_claude_stop_hook(stdin_text: str) -> dict:
         allow_question_or_plan=claude_turn_started_by_human(payload.get("transcript_path")),
         wake_reason=None if _starts_with_marker(text, HANDOVER_MARKER) else _claude_cto_wake_reason(payload),
         wake_only=wake_only,
+        first_stop=payload.get("stop_hook_active") is False,
     )
     if verdict is None:
         return {}
@@ -968,10 +971,12 @@ def _stop_policy(
     allow_question_or_plan: bool = False,
     wake_reason: str | None = None,
     wake_only: bool = False,
+    first_stop: bool = False,
 ) -> str | dict | None:
     """Shared Stop policy: None allows, a string is the continuation reason, a dict is a gate failure.
 
     ``wake_only`` judges nothing but ``wake_reason``, as an escalation does: a session whose pointer file is missing.
+    ``first_stop`` is the harness's word that no Stop refusal started this continuation.
     """
     wake_only = wake_only or _starts_with_marker(text, ESCALATION_MARKER)
     if wake_only and wake_reason is None:
@@ -1011,6 +1016,10 @@ def _stop_policy(
                 hook=hook,
             )
     except COUNTER_STORAGE_ERRORS:
+        if wake_reason and first_stop:
+            # The fault that lost the pointer may deny the counter too. The harness flag needs no
+            # storage and still bounds the refusals to one per turn (#2191).
+            return _continuation_reason(reasons, is_cto=is_cto)
         return _gate_failure(
             path,
             conversation,

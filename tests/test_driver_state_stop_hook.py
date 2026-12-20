@@ -265,6 +265,30 @@ def test_claude_cto_wake_gate_survives_a_failed_driver_state_seed(claude_cto, mo
     assert _stop() == {}
 
 
+@pytest.mark.parametrize("pointer", ["seeded", "missing"])
+def test_claude_cto_wake_gate_refuses_once_per_turn_when_the_retry_counter_cannot_be_stored(claude_cto, pointer):
+    """Defect class: the write fault that lost the pointer also denies the retry counter, and the
+    counter failure lets the first Stop end the turn with no wake armed; or, with nothing to count
+    refusals, the gate re-enters Stop forever (#2191)."""
+    state = Path(os.environ[driver_state.STATE_ENV])
+    if pointer == "missing":
+        state.unlink()
+    (state.parent / "stop-counters").write_text("not a directory", encoding="utf-8")
+    first = _stop()
+    assert first["decision"] == "block"
+    assert "no inbox wake is armed for this session" in first["reason"] and _WAKE_COMMAND in first["reason"]
+    # Claude Code reports the continuation a Stop refusal started; that one may end, visibly.
+    again = _stop(stop_hook_active=True)
+    assert "decision" not in again and again["systemMessage"].startswith("DRIVER-GATE-FAILED")
+    assert "no inbox wake is armed for this session" in again["systemMessage"]
+    # A payload without the flag cannot be bounded, so it is not refused either.
+    payload = {"session_id": "s1", "hook_event_name": "Stop", "last_assistant_message": "Done."}
+    assert "decision" not in driver_state.cmd_claude_stop_hook(json.dumps(payload))
+    assert _stop()["decision"] == "block"  # the next turn is gated again
+    with seat_wait._armed_wait(claude_cto, "claude-cto", "claude-cto-s1"):
+        assert _stop() == {}
+
+
 @pytest.mark.parametrize("seat", ["claude-lane", "codex-cto-environment"])
 @pytest.mark.parametrize("pointer", ["seeded", "missing"])
 def test_inbox_wake_gate_is_only_for_the_claude_cto_seat(claude_cto, monkeypatch, seat, pointer):
