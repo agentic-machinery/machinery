@@ -103,7 +103,7 @@ def _account(kind: str, model: str, table: dict, budget: Mapping | None, now: da
 
     def exclude(label: str) -> str | None:
         row = rows.get(label, {})
-        if (row.get("status") == "near_cap" or row.get("spend_allowed") is False
+        if (row.get("status") in ("near_cap", "unknown") or row.get("stale") is True or row.get("spend_allowed") is False
                 or (row.get("spend_down") is True and not pool_pace.funded(row))):
             return "no_capacity"
         if limited and label != funded:
@@ -125,17 +125,25 @@ def _account(kind: str, model: str, table: dict, budget: Mapping | None, now: da
     chosen = _pool(agent, model, paced.get("chosen", default))
     if chosen not in eligible:
         chosen = next(iter(eligible), None)
-    known = [accounts[pool]["deficit_pct_per_hour"] for pool in eligible]
+    # Preserve final-day account ordering, but an unmeasured default cannot borrow a sibling's score.
+    selected = accounts[chosen] if chosen is not None else {}
+    score = None
+    if selected.get("excluded") is None and selected.get("deficit_pct_per_hour") is not None:
+        known = (accounts[pool]["deficit_pct_per_hour"] for pool in eligible)
+        score = max((value for value in known if value is not None), default=None)
     reason = "funded_preference" if funded else paced.get("reason", "review_keeps_default")
     return {"pool": chosen, "pools": accounts, "excluded": None if chosen else "no_eligible_account",
             "account_reason": reason.partition(":")[0],
-            "deficit_pct_per_hour": max((value for value in known if value is not None), default=None)}
+            "deficit_pct_per_hour": score}
 
 
 def choose(kind: str, table: dict, catalog: dict, budget: Mapping | None, *, author_model: str | None = None,
            named_model: str | None = None, now: datetime | None = None) -> dict:
     """A missing reading ranks last and cannot lift a pool limit. Row order breaks ties."""
     now = now or datetime.now(UTC)
+    # Only subscription accounts compete here. API credits can even share an account label.
+    if budget is not None and "credit_pools" in budget:
+        budget = {"generated_at": budget.get("generated_at"), "pools": budget.get("pools")}
     job = table["jobs"][kind]
     result: dict[str, Any] = {"model": None, "pool": None, "candidates": {},
                               "budget_current": pool_pace.is_current(budget, now)}

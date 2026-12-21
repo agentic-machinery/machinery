@@ -1151,6 +1151,21 @@ def test_coordinator_turn_dispatch_enforces_configured_max_children_per_turn(tas
     assert _dir_snapshot(tasks_root) == before
 
 
+def test_direct_turn_dispatch_cannot_drop_the_shadow_label_or_override_the_pin(monkeypatch):
+    calls = []
+
+    def forward(verb, fields, body, **kwargs):
+        calls.append((verb, fields))
+        return EXIT_OK
+
+    monkeypatch.setattr(peer_relay, "coordinator_forward", forward)
+    assert main(["coordinator-relay", "turn-dispatch", "--idempotency-key", "job",
+                 "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "read-only",
+                 "--prompt", "fixture", "--job-kind", "advice"]) == EXIT_OK
+    assert calls == [("turn-dispatch", {"agent": "codex", "model": "gpt-6.2-sol", "mode": "read-only",
+                                        "idempotency_key": "job", "job_kind": "advice"})]
+
+
 def test_coordinator_turn_wait_rejects_timeouts_above_15_seconds(tasks, ssh, tmp_path, monkeypatch, capsys):
     """Defect class: turn-wait accepts timeouts above 15 seconds, risking SSH timeouts or parent lock holds."""
     from lu_machinery.dispatcher import worker

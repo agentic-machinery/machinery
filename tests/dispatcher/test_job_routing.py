@@ -57,6 +57,33 @@ def test_spend_down_pool_is_compared_by_its_measured_burn():
     assert record["model"] != "gpt-6.2-sol"
 
 
+@pytest.mark.parametrize(("winner", "account"), [("claude:b", "kk"), ("codex:a", "api"), ("codex:b", "sub")])
+def test_api_credit_cannot_displace_the_best_subscription_account(winner, account):
+    snapshot = budget(**{winner.replace(":", "_"): pool(winner, 0.8)})
+    agent = ROUTES[winner][0]
+    snapshot["credit_pools"] = {f"{agent}:a:api_credit": {
+        "route": {"agent": agent, "account": account}, "use": "dispatch", "status": "cool",
+        "pace_deficit_pct_per_hour": 1.2,
+    }}
+    assert choose("everyday_code", snapshot)["pool"] == winner
+
+
+def test_unknown_balance_and_stale_review_seat_cannot_become_eligible_by_losing_their_rows():
+    unknown = pool("codex:a", 0.9, status="unknown", spend_down=True, credit_balance=None, spend_allowed=False)
+    stale = pool("claude:a", 0.9, status="unknown", stale=True, spend_allowed=False)
+    snapshot = budget(codex_a=unknown, codex_b=pool("codex:b", 0.5), claude_a=stale)
+    assert choose("everyday_code", snapshot)["pool"] == "codex:b"
+    assert choose("ukrainian_review", snapshot, author_model=NEON)["reason"] == "no_eligible_model"
+
+
+def test_unmeasured_default_cannot_borrow_its_siblings_deficit_to_win():
+    early = pool("claude:a", 0, burn_pct_per_hour=None, pace_deficit_pct_per_hour=None)
+    record = choose("everyday_code", budget(claude_a=early, claude_b=pool("claude:b", 0.5),
+                                            codex_b=pool("codex:b", 0.3)))
+    assert record["pool"] == "codex:b"
+    assert record["candidates"][OPUS]["deficit_pct_per_hour"] is None
+
+
 def test_pool_limited_model_stays_in_its_job_kinds_until_the_pool_is_back_on_pace():
     """Defect class: a pool-limited model is chosen outside its allowed job kinds, or never returns."""
     # Every other pool is further over pace, so only the limit keeps Astra out of hard code.

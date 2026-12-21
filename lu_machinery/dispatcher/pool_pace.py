@@ -96,11 +96,11 @@ def is_current(budget: Mapping[str, Any] | None, now: datetime) -> bool:
 
 
 def subscription_rows(agent: str, budget: Mapping[str, Any] | None, now: datetime) -> dict[str, Mapping[str, Any]]:
-    """Account label -> its fresh subscription pool row. Empty when the snapshot is missing, stale or malformed."""
+    """Keep negative and unknown verdicts for exclusion. Only trust rows from a current snapshot."""
     if budget is None or not is_current(budget, now):
         return {}
     return {label: row for label, pools in (_routes(agent, budget) or {}).items()
-            for kind, _pool, row in pools if kind == "subscription" and row.get("status") in ("cool", "near_cap")}
+            for kind, _pool, row in pools if kind == "subscription"}
 
 
 def funded(row: Mapping[str, Any]) -> bool:
@@ -114,7 +114,7 @@ def measured_deficit(row: Mapping[str, Any] | None) -> float | None:
 
     Unlike ``pace_deficit_pct_per_hour`` it also exists for a ``spend_down`` pool, whose published deficit is null.
     """
-    if not row or row.get("stale") is True:
+    if not row or row.get("status") != "cool" or row.get("stale") is True:
         return None
     required, burn = (_number(row.get(f"{name}_pct_per_hour")) for name in ("required_burn", "burn"))
     if required is None or burn is None:
