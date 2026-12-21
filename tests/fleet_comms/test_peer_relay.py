@@ -1151,6 +1151,7 @@ def test_coordinator_turn_dispatch_enforces_configured_max_children_per_turn(tas
     assert _dir_snapshot(tasks_root) == before
 
 
+@pytest.mark.usefixtures("plane")
 def test_direct_turn_dispatch_cannot_drop_the_shadow_label_or_override_the_pin(monkeypatch):
     calls = []
 

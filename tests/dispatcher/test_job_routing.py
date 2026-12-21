@@ -42,6 +42,17 @@ def choose(kind, snapshot, **kwargs):
     return job_routing.choose(kind, job_routing.load_table(), load_model_catalog(), snapshot, now=NOW, **kwargs)
 
 
+def test_config_layer_refuses_a_job_tier_without_a_route(tmp_path):
+    from lu_machinery.config_layer import ConfigOverrideError, load_config
+
+    table = job_routing.load_table()
+    table["jobs"]["everyday_code"]["tiers"] = [["unregistered"]]
+    path = tmp_path / "job_routing.yaml"
+    path.write_text(json.dumps(table))
+    with pytest.raises(ConfigOverrideError, match="each model needs a route"):
+        load_config(path.name, base_path=path)
+
+
 def test_model_on_the_pool_behind_pace_beats_an_equal_model_on_an_over_pace_pool():
     """Defect class: a red (unspent) pool's eligible model loses to an over-pace pool's model in the same row."""
     record = choose("everyday_code", budget(claude_b=pool("claude:b", 0.27)))

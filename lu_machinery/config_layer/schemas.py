@@ -1692,6 +1692,39 @@ def _validate_tool_readiness(data: Any, file_path: Path) -> None:
         _fail(file_path, str(exc), "invalid tool readiness configuration")
 
 
+def _validate_job_routing(data: Any, file_path: Path) -> None:
+    table = _require_dict(data, file_path, "<root>")
+    if table.get("schema_version") != "job-routing.v1":
+        _fail(file_path, "schema_version", "expected job-routing.v1")
+    routes = _require_dict(table.get("routes"), file_path, "routes")
+    for model, route in routes.items():
+        agent = _require_dict(route, file_path, f"routes.{model}").get("agent")
+        _require_str(agent, file_path, f"routes.{model}.agent")
+    _require_str_list(table.get("never"), file_path, "never")
+    credit = _require_dict(table.get("credit_preference"), file_path, "credit_preference")
+    _require_str_list(credit.get("models"), file_path, "credit_preference.models")
+    _require_str(credit.get("pool"), file_path, "credit_preference.pool")
+    for index, value in enumerate(_require_list(table.get("pool_limits"), file_path, "pool_limits")):
+        key = f"pool_limits[{index}]"
+        limit = _require_dict(value, file_path, key)
+        _require_str(limit.get("model"), file_path, f"{key}.model")
+        _require_str_list(limit.get("only"), file_path, f"{key}.only")
+    jobs = _require_dict(table.get("jobs"), file_path, "jobs")
+    for kind, value in jobs.items():
+        key = f"jobs.{kind}"
+        job = _require_dict(value, file_path, key)
+        if kind == "code_review" and job == {"via": "reviewer_resolver"}:
+            continue
+        _require_str_list(job.get("modes"), file_path, f"{key}.modes")
+        tiers = _require_list(job.get("tiers"), file_path, f"{key}.tiers")
+        if not tiers:
+            _fail(file_path, f"{key}.tiers", "expected at least one tier")
+        for index, tier in enumerate(tiers):
+            models = _require_str_list(tier, file_path, f"{key}.tiers[{index}]")
+            if not all(model in routes for model in models):
+                _fail(file_path, f"{key}.tiers[{index}]", "each model needs a route")
+
+
 _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "admission_limits.json": _validate_admission_limits,
     "agent_budgets.yaml": _validate_agent_budgets,
@@ -1712,6 +1745,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "fleet_repos.yaml": _validate_fleet_repos,
     "fleet_taxonomy.yaml": _validate_fleet_taxonomy,
     "issue_streams.yaml": _validate_issue_streams,
+    "job_routing.yaml": _validate_job_routing,
     "launcher_stream_aliases.tsv": _validate_launcher_stream_aliases,
     "model_catalog.yaml": _validate_model_catalog,
     "npm-audit-ignore.yaml": _validate_audit_ignore,

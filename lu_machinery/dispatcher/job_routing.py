@@ -12,9 +12,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-import yaml
-
-from lu_machinery.config_layer.loader import packaged_config_path
+from lu_machinery.config_layer import load_config
 from lu_machinery.dispatcher import pool_pace
 from lu_machinery.orchestration.dispatch_admission import is_read_only_review, meter_pool, subscription_meter
 from lu_machinery.review.language_lane import is_ukrainian_review
@@ -25,9 +23,9 @@ SCHEMA = "job-shadow.v1"
 
 def load_table() -> dict:
     """Keep the trial data out of the live model catalog and its admission checks."""
-    table = yaml.safe_load(packaged_config_path("job_routing.yaml").read_text(encoding="utf-8"))
-    if not isinstance(table, dict) or table.get("schema_version") != "job-routing.v1":
-        raise ValueError("unknown job routing table")
+    table = load_config("job_routing.yaml").data
+    if not isinstance(table, dict):
+        raise ValueError("expected a job routing mapping")
     return table
 
 
