@@ -80,6 +80,7 @@ from lu_machinery.orchestration.fleet_repos import (
     FleetRepoError,
     load_fleet_repos,
     repository_identity,
+    repository_review_risk,
     repository_slugs,
     resolve_fleet_repo_by_slug,
     resolve_payload_fleet_repo,
@@ -2297,7 +2298,8 @@ def _critical_review(task: Mapping[str, Any], facts: BranchReviewFacts) -> bool:
     """A review whose approval is a security sign-off: the security profile, critical risk or a security path."""
     profile = str(task.get("review_profile") or "code").strip().casefold()
     risk = str(task.get("review_risk") or "").strip().casefold()
-    return profile == "security" or risk == "critical" or is_security_sensitive_change(facts.changed_paths)
+    return (profile == "security" or risk == "critical" or is_security_sensitive_change(facts.changed_paths)
+            or repository_review_risk(facts.repository) == "critical")
 
 
 def _requires_code_profile(facts: BranchReviewFacts) -> bool:
@@ -4003,6 +4005,7 @@ class _ReviewGitHub:
     active: str
     stored: str
     selector: dict[str, str] | None
+    comment_only: bool = False
 
 
 def _review_github(repository: str) -> _ReviewGitHub:
@@ -4022,7 +4025,10 @@ def _review_github(repository: str) -> _ReviewGitHub:
         active = resolve_payload_fleet_repo(repository, repos=repos)
     except FleetRepoError as exc:
         raise RecordError(f"review repository unresolved: {exc}") from None
-    return _ReviewGitHub(active.active_github, active.repo.github, active.selector_receipt())
+    return _ReviewGitHub(
+        active.active_github, active.repo.github, active.selector_receipt(),
+        comment_only=active.repo.external and not active.repo.verdict_recorder,
+    )
 
 
 def _review_repository_root(repository: str, root: Path) -> Path:
@@ -4411,6 +4417,7 @@ def _published_cursor_grok_model(
 
 def record_finding_outcome(
     task_id: str, *, pr_number: int, finding_id: str | None, label: str, evidence: str | None,
+    finding_class: str | None = None,
     task_root: Path | None = None, now: datetime | None = None,
 ) -> dict[str, Any]:
     """Label one blocking finding, or label the blocking verdict if it has no blocking finding IDs."""
@@ -4421,6 +4428,13 @@ def record_finding_outcome(
     task_root = task_root or tasks_dir()
     if label not in FINDING_OUTCOME_LABELS:
         raise RecordError(f"unknown outcome label {label!r}; use one of: {', '.join(FINDING_OUTCOME_LABELS)}")
+    if finding_class is not None:
+        if finding_id is None:
+            raise RecordError("--finding-class requires --finding (verdict-level labels take no finding class)")
+        if not model_stats_rows.valid_finding_class(finding_class):
+            raise RecordError(
+                f"invalid finding class {finding_class!r}; must match ^[a-z0-9][a-z0-9_-]{{1,63}}$"
+            )
     evidence = evidence.strip() if evidence is not None else None
     if (finding_id is None or label in EVIDENCED_OUTCOME_LABELS) and not evidence:
         raise RecordError(f"label {label} needs --evidence: one line that shows it")
@@ -4498,11 +4512,13 @@ def record_finding_outcome(
                 raise RecordError("reviewer model unknown")
             entry = model_stats_rows.finding_outcome(
                 kind="label", **fields, finding_id=finding_id, reviewer_model=reviewer_model, label=label,
-                evidence=evidence or None, recorded_by=recorded_by,
+                evidence=evidence or None, recorded_by=recorded_by, finding_class=finding_class,
             )
         added = model_stats_rows.record_finding_outcomes(task_root.parent, [entry])
     except model_stats_rows.OutcomeConflict as exc:
         subject = "a verdict" if finding_id is None else "a finding"
+        if "finding_class" in str(exc):
+            raise RecordError(f"{exc}: a finding keeps its first recorded finding_class") from None
         raise RecordError(f"{exc}: {subject} takes one label") from None
     except (FleetRepoError, TimeoutError, OSError) as exc:
         raise RecordError(f"finding-outcome ledger unavailable: {type(exc).__name__}") from None
@@ -4512,6 +4528,8 @@ def record_finding_outcome(
     }
     if finding_id is not None:
         result.update(finding=finding_id, reviewer_model=reviewer_model)
+    if finding_class is not None:
+        result["finding_class"] = finding_class
     return result
 
 
@@ -5031,6 +5049,16 @@ def show_verdict_main(argv: list[str]) -> int:
     return 0
 
 
+def _finding_class_arg(value: str) -> str:
+    from lu_machinery.api import model_stats_rows
+
+    if not model_stats_rows.valid_finding_class(value):
+        raise argparse.ArgumentTypeError(
+            f"invalid finding class {value!r}; must match ^[a-z0-9][a-z0-9_-]{{1,63}}$"
+        )
+    return value
+
+
 def finding_outcome_main(argv: list[str]) -> int:
     from lu_machinery.review.findings import FINDING_OUTCOME_LABELS
 
@@ -5042,27 +5070,46 @@ def finding_outcome_main(argv: list[str]) -> int:
         + "".join(f"  {name}: {meaning}\n" for name, meaning in FINDING_OUTCOME_LABELS.items())
         + "The ledger keeps the label and the evidence's SHA-256, never the evidence text.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"{RECORDER_EXAMPLES}  {RECORDER_COMMAND} finding-outcome --task-id review-unit --pr 1 --finding F1 --label fixed\n"
+        epilog=f"{RECORDER_EXAMPLES}  {RECORDER_COMMAND} finding-outcome --task-id review-unit --pr 1 --finding F1 --label fixed"
+        " --finding-class naive-datetime\n"
         f"  {RECORDER_COMMAND} finding-outcome --task-id review-unit --pr 1 --finding F2 --label wrong "
         "--evidence 'tests/x.py::test_y covers the None case'\n"
         "Outputs: JSON receipt on stdout, status 'recorded' or 'already recorded'.\n"
-        "Exit codes: 0: recorded or already recorded; 1: refused; 2: primary bootstrap refused.",
+        "Exit codes: 0: recorded or already recorded; 1: refused; 2: invalid CLI argument or primary bootstrap refused.",
     )
     parser.add_argument("--task-id", required=True, help="Review task whose blocking verdict is published")
     parser.add_argument("--pr", type=int, required=True, help="PR number the verdict is published on")
     parser.add_argument("--finding", help="Existing blocking finding ID. Omit only when the verdict has no blocking IDs")
     parser.add_argument("--label", required=True, choices=tuple(FINDING_OUTCOME_LABELS), help="The outcome label")
     parser.add_argument("--evidence", help="One line backing the label. Required for verdict labels and non-fixed labels")
+    parser.add_argument(
+        "--finding-class",
+        type=_finding_class_arg,
+        help=(
+            "Optional canonical defect-class slug for review-to-lint tracking "
+            "(lowercase kebab/snake matching ^[a-z0-9][a-z0-9_-]{1,63}$); "
+            "omitted from the ledger row when not supplied"
+        ),
+    )
     args = parser.parse_args(argv)
     from lu_machinery.fleet_comms import peer_relay
 
     try:
+        if peer_relay.placed_coordinator():
+            if args.finding_class is not None:
+                raise RecordError("--finding-class is not yet supported through placed peer relay")
+            return peer_relay.coordinator_forward("turn-review-finding", {
+                "review_task": args.task_id, "pr": args.pr, "finding": args.finding, "label": args.label,
+            }, args.evidence or "")
         if peer_relay.placed_review():
+            if args.finding_class is not None:
+                raise RecordError("--finding-class is not yet supported through placed peer relay")
             return peer_relay.print_review_call("review-finding", {
                 "review_task": args.task_id, "pr": args.pr, "finding": args.finding, "label": args.label,
             }, args.evidence or "")
+        finding_class_kwarg = {"finding_class": args.finding_class} if args.finding_class is not None else {}
         result = record_finding_outcome(args.task_id, pr_number=args.pr, finding_id=args.finding, label=args.label,
-                                        evidence=args.evidence)
+                                        evidence=args.evidence, **finding_class_kwarg)
     except (RecordError, ValueError) as exc:
         print(f"finding outcome refused: {exc}")
         return 1
@@ -5706,7 +5753,12 @@ def record(
                     and marker.get("verdict") not in REJECTED
                     and is_ukrainian_review(marker)
                 ]
-                _, missing = ukrainian_quorum(attested_author_families(profiled), current.ukrainian_seats)
+                # Before any Ukrainian approval, count from the verified branch authors that this recorder
+                # writes on every marker for the head, not the unattested pair (#3003).
+                branch_authors = [{"author_models": sorted({model for model in facts.author_models if model})}]
+                _, missing = ukrainian_quorum(
+                    attested_author_families(profiled or branch_authors), current.ukrainian_seats,
+                )
                 pending_reason = f"; awaiting {missing} independent Ukrainian approval(s)"
             elif state == "pending":
                 pending_reason = f"; head reads {current.state}"
@@ -5721,17 +5773,21 @@ def record(
         )
         # The task id can be long; the pending reason must survive the 140-character limit.
         description = description[: 140 - len(pending_reason)] + pending_reason
-        try:
-            post_commit_status(
-                repository=github.active,
-                head_sha=sha,
-                state=state,
-                context=DEFAULT_STATUS_CONTEXT,
-                description=description,
-            )
-            status = "posted"
-        except Exception as exc:
-            status = f"failed: {exc}"
+        if github.comment_only:
+            # The verified PR comment is the record. Only upstream owns its status checks.
+            status = "external-comment-only"
+        else:
+            try:
+                post_commit_status(
+                    repository=github.active,
+                    head_sha=sha,
+                    state=state,
+                    context=DEFAULT_STATUS_CONTEXT,
+                    description=description,
+                )
+                status = "posted"
+            except Exception as exc:
+                status = f"failed: {exc}"
         # After the status, so a marker problem never stands between the verdict and its status.
         publication_marker = _store_publication(
             task_root, repository=github.stored, number=number, comment=posted_comment if posted else existing or {},
@@ -5978,6 +6034,10 @@ def budget_check_main(argv: list[str], *, head: str | None = None) -> int:
     if profile not in ("code", "infra", "ukrainian"):
         profile = None
     try:
+        if peer_relay.placed_coordinator():
+            return peer_relay.coordinator_forward("turn-review-budget", {
+                "repo": args.repository, "pr": args.pr, "profile": profile,
+            })
         if peer_relay.placed_review():
             return peer_relay.print_review_call("review-budget", {
                 "repo": args.repository, "pr": args.pr, "head": peer_relay.placed_head(), "profile": profile,
@@ -6223,7 +6283,7 @@ def main(argv: list[str] | None = None) -> int:
         "    (label one blocking finding of a published review; see finding-outcome --help)\n"
         f"  {RECORDER_COMMAND} show-verdict --task-id review-unit --pr 1\n"
         "    (read back a recorded verdict's reviewer effort and per-finding outcomes; see show-verdict --help)\n"
-        "Outputs: GitHub review comment and commit status; JSON publication receipt on stdout.\n"
+        "Outputs: GitHub review comment and commit status (comment only by default on external repositories), JSON receipt on stdout.\n"
         "Exit codes: 0: recorded; 1: refused or status publication failed; 2: primary bootstrap refused.\nRelated: #9297, #9951",
     )
     parser.add_argument("--task-id", required=True, help="Completed branch-pinned review task id")
@@ -6242,6 +6302,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         from lu_machinery.fleet_comms import peer_relay
 
+        if peer_relay.placed_coordinator():
+            if args.review_mode not in (None, "cross_family") or args.red_team_prompt or args.pr is None:
+                raise RecordError(
+                    "relay_review_options_unsupported: placed coordinator recording requires --pr and cross_family"
+                )
+            return peer_relay.coordinator_forward("turn-review-record", {"review_task": args.task_id, "pr": args.pr})
         if peer_relay.placed_review():
             if args.review_mode not in (None, "cross_family") or args.red_team_prompt:
                 raise RecordError("relay_review_options_unsupported: an own-branch cross-family PR review is required")
@@ -6253,7 +6319,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"CF verdict refused: {exc}")
         return 1
     print(json.dumps(result, sort_keys=True))
-    return 0 if result["status"] == "posted" else 1
+    return 0 if result["status"] in {"posted", "external-comment-only"} else 1
 
 
 if __name__ == "__main__":

@@ -154,7 +154,7 @@ def build_parser() -> argparse.ArgumentParser:
          "requires a regular brief directly in the calling task's artifacts directory."),
         ("prompt", None, "Literal prompt; '-' reads stdin (one source required)"),
         ("effort", None, "Provider effort, e.g. high (default: high for Savant, otherwise provider default)"),
-        ("repo", None, "fleet_repos.yaml key, e.g. machinery (required for read-only --pr; otherwise defaults to public primary)"),
+        ("repo", None, "Fleet registry key, e.g. machinery. Required for read-only --pr, otherwise defaults to public primary. External writes require --owned-path."),
         ("base", "origin/main", "Starting Git ref (default: origin/main)"),
         ("branch", None, "Review source or publish branch; unpinned writes require a remote tip, e.g. codex/fix (default: base)"),
         ("pinned-head", None, "Exact review commit (default: branch or base)"),
@@ -202,6 +202,11 @@ def build_parser() -> argparse.ArgumentParser:
             dispatch.add_argument(f"--{flag}", default=default, help=help_text, type=_no_non_finite)
         else:
             dispatch.add_argument(f"--{flag}", default=default, required=flag in {"agent", "model"}, help=help_text)
+    # Absent unless given (SUPPRESS), so every other dispatch's advisory binding stays unchanged.
+    dispatch.add_argument(
+        "--model-reason", default=argparse.SUPPRESS, metavar="TEXT",
+        help="Why --model pins a model, recorded on the task (optional; default: none)",
+    )
     dispatch.add_argument(
         "--contributor-mode",
         choices=("on", "off"),
@@ -1092,6 +1097,8 @@ def _dispatch(args) -> int:
         raise ValueError("--print-advisory-binding requires --task-id and a non-stdin prompt")
     repo, info = target or git.resolve_repo(args.repo)
     raw_owned_paths = list(args.owned_path or ())
+    if info.get("external") and args.mode == "workspace-write" and not raw_owned_paths:
+        raise ValueError("external repository writes require --owned-path")
     # The same repository-scoped paths feed advisory binding, bounded admission, the sparse checkout
     # and the task record. Hooks and settlement read them from the record.
     args.owned_path, generated = scope.with_generated_outputs(args.owned_path, info.get("key"))
@@ -1313,6 +1320,8 @@ def _dispatch(args) -> int:
     if args.allow_open_dependency and not args.task_card:
         raise ValueError("--allow-open-dependency requires --task-card")
     gate_fields: dict[str, object] = {"ticket": _dispatch_ticket(args.task_card, brief, github)}
+    if (model_reason := selectors.get("model_reason")) is not None:
+        gate_fields["model_reason"] = model_reason
     if selectors.get("provider") != SAVANT_PROVIDER:
         gate_fields["rules_seat"] = seat
         if short:
@@ -1681,6 +1690,10 @@ def _dispatch(args) -> int:
 
             argv = runtime_context.build(spec, _spec_env()).argv
         plan = dict(worktree=str(worktree), start_sha=sha, argv=argv, record_path=str(path), **gate_fields)
+        preview_hold = dict(linkage, run_nonce="preview")
+        if orchestrator is not None:
+            preview_hold["orchestrator"] = orchestrator
+        plan["pacing"] = host_admission.pace_decision(spec, preview_hold, review=read_only_review, preview=True)
         plan["brief_gate"] = {"refusals": [], "appended_clauses": report.appended}
         if spec.claude_account is not None:
             plan["claude_account"] = spec.claude_account

@@ -1081,6 +1081,24 @@ def _summarize(counts: Mapping[tuple[str, str], int]) -> str:
 _TREES_HELP = ", ".join(f"{tree}/" for tree in _trees())
 
 
+def _default_root() -> Path:
+    """Checkout to check when ``--root`` is omitted.
+
+    A checkout working directory (``pyproject.toml`` or ``.git`` beside
+    ``lu_machinery/`` or ``scripts/``) wins over an inherited ``LU_PRODUCT_ROOT``
+    pointing at another repository or primary checkout. Outside a checkout (for
+    example an installed wheel invoked from a neutral directory), fall back to
+    :func:`product_root`.
+    """
+
+    cwd = Path.cwd().resolve()
+    if ((cwd / "pyproject.toml").is_file() or (cwd / ".git").exists()) and (
+        (cwd / "lu_machinery").is_dir() or (cwd / "scripts").is_dir()
+    ):
+        return cwd
+    return product_root().resolve()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
@@ -1099,7 +1117,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--root",
         type=Path,
         default=None,
-        help="Repository root (default: the selected product checkout).",
+        help=(
+            "Repository root (default: current checkout when cwd has pyproject.toml or .git "
+            "beside lu_machinery/ or scripts/, otherwise the selected product checkout)."
+        ),
     )
     parser.add_argument(
         "--write-baseline",
@@ -1108,7 +1129,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
-        root = product_root(args.root.absolute() if args.root is not None else None).resolve()
+        root = product_root(args.root.absolute()).resolve() if args.root is not None else _default_root()
         baseline = product_tree_path(*BASELINE_PATH.parts, root=root) if args.baseline is None else (
             args.baseline if args.baseline.is_absolute() else root / args.baseline
         )

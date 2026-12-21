@@ -108,3 +108,9 @@ streams:
       - claude-bio   # slot
       - codex-bio    # slot
       - gemini-bio   # slot
+  # kube-dojo: generic selector -> issue_streams 13636.
+  "epic:13636":
+    initiators:
+      - claude-kube-dojo   # slot
+      - codex-kube-dojo    # slot
+      - gemini-kube-dojo   # slot

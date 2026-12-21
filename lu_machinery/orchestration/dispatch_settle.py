@@ -27,7 +27,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from lu_machinery import state_paths
 from lu_machinery.common import github_client, json_depth
-from lu_machinery.common.git_credentials import verification_credentials
+from lu_machinery.common.git_credentials import canonical_origins, verification_credentials
 from lu_machinery.common.repo_root import primary_root, state_root
 from lu_machinery.dispatcher import write_boundary
 from lu_machinery.fleet import idle_settle as idle_settle
@@ -36,7 +36,7 @@ from lu_machinery.guardrails.delegate_ownership import (
     OwnershipLedger,
     default_ledger_path,
 )
-from lu_machinery.opsec.prepublish import PublishBlocked, publication_boundary, publication_cli
+from lu_machinery.opsec.prepublish import PublishBlocked, external_repositories, publication_boundary, publication_cli
 from lu_machinery.orchestration.dead_worker_state import mark_dead_worker_terminal, mark_missing_worktree_failed
 from lu_machinery.publish.github import (
     Request,
@@ -425,6 +425,7 @@ def push_and_maybe_open_pr(
     body: str | None,
     milestone: str | None = None,
     linked_issues: Sequence[int] | None = None,
+    expected_external: str | None = None,
 ) -> list[str]:
     actions: list[str] = []
     try:
@@ -438,7 +439,25 @@ def push_and_maybe_open_pr(
         if len(urls) != 1:
             raise ValueError("settlement requires one origin push URL")
         push_url = urls[0]
+        from lu_machinery.opsec.git_push import destination
+
+        target = destination(push_url)
+        external = external_repositories().get(target)
+        if expected_external is not None and (not external or target != expected_external):
+            raise ValueError("external push does not match the selected repository")
+        if external:
+            from lu_machinery.dispatcher.git import verification_origin
+
+            if ("push-branch" not in external["publisher_verbs"] or push_url not in canonical_origins(external)
+                    or verification_origin(worktree) != push_url):
+                raise ValueError("external push requires an allowed branch and canonical origin")
         credentials = [arg for setting in verification_credentials(push_url) for arg in ("-c", setting)]
+        if external:
+            advertised = git(worktree, *credentials, "ls-remote", "--symref", push_url, "HEAD", network=True)
+            defaults = [line.split("\t")[0] for line in advertised.splitlines() if line.endswith("\tHEAD")
+                        and line.startswith("ref: refs/heads/")]
+            if len(defaults) != 1 or defaults[0] == f"ref: {ref}":
+                raise ValueError("external push requires a verified non-default branch")
         listing = git(worktree, *credentials, "ls-remote", push_url, ref, network=True)
         exact = [line.split("\t")[0] for line in listing.splitlines() if line.partition("\t")[2] == ref]
         if len(exact) > 1:
@@ -446,6 +465,19 @@ def push_and_maybe_open_pr(
         remote = exact[0] if exact else ""
         if remote:
             git(worktree, "merge-base", "--is-ancestor", remote, head)
+        if expected_external is not None:
+            from lu_machinery.dispatcher import ownership
+
+            if os.environ.get(ownership.TASK_ID_ENV):
+                record = ownership._task_record(worktree)
+                if (not record or record.get("mode") != "workspace-write"
+                        or record.get("worktree_branch") != branch or record.get("worktree_remote_url") != push_url):
+                    raise ValueError("external push does not match the assigned worktree")
+                paths = ownership._pushed_paths(
+                    ownership._local_git(worktree, push=True), record, f"{ref} {head} {ref} {remote or '0' * len(head)}",
+                )
+                if ownership.outside_owned(paths, ownership.effective_scope(record)):
+                    raise ValueError("external push contains changes outside the assigned paths")
         git(worktree, *credentials, "push", "--quiet", "--no-verify", "--porcelain",
             f"--force-with-lease={ref}:{remote}", push_url, f"{head}:{ref}", network=True)
         git(worktree, "update-ref", f"refs/remotes/origin/{branch}", head)
@@ -477,13 +509,15 @@ def push_and_maybe_open_pr(
             actions.append("pr_create_failed:MILESTONE_REFUSED: milestone must be a non-blank single-line value.")
             return actions
         resolved_milestone = milestone
-    elif linked_issues:
+    elif linked_issues and not external:
         try:
             resolved_milestone = _resolve_milestone_from_issues(worktree, linked_issues)
         except ValueError as exc:
             actions.append(f"pr_create_failed:{str(exc)[:300]}")
             return actions
     request_fields: dict[str, Any] = {"head": branch, "base": base, "title": pr_title, "body": pr_body}
+    if external:
+        request_fields.update(repo=external["github"], draft=external["draft_until_approval"])
     if resolved_milestone is not None:
         request_fields["milestone"] = resolved_milestone
     create = _run(

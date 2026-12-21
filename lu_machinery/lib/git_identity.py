@@ -38,15 +38,16 @@ _GIT_FAMILY_NAMES = {
 def git_identity_env(provider: str, model: str | None = None) -> dict[str, str]:
     """Return author and committer identity; unresolved lanes always use Unknown.
 
-    Cursor inherits its effective concrete model's family using the canonical
-    runtime normalizer. Auto (even under a family-named parent) uses the Cursor family.
+    Multi-family harnesses use their effective model's family. Cursor Auto
+    (even under a family-named parent) uses the Cursor family.
     """
     provider = normalize_seat(provider.strip().lower().removesuffix("-tools")) or ""
-    family = (
-        normalize_family(canonical_cursor_model(model))
-        if provider == "cursor"
-        else _PROVIDER_FAMILIES.get(provider, Family.UNKNOWN)
-    )
+    if provider == "cursor":
+        family = normalize_family(canonical_cursor_model(model))
+    elif provider in {"agy", "gemini", "opencode"} and model:
+        family = normalize_family(model)
+    else:
+        family = _PROVIDER_FAMILIES.get(provider, Family.UNKNOWN)
     name = _GIT_FAMILY_NAMES.get(family, "LU Unknown")
     slug = name.lower() if name != "LU Unknown" else "unknown"
     return {

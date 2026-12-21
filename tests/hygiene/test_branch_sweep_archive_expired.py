@@ -1277,6 +1277,36 @@ def test_rescue_upstream_and_recent_tasks_are_not_archived(repo: Path) -> None:
     assert old not in {ref_sha(repo, "codex/long-failed")}
 
 
+def test_branch_whose_upstream_was_deleted_is_archived_not_stuck(repo: Path) -> None:
+    """Defect class (#3080): a deleted remote branch read as an "ambiguous" failure and kept its local branch forever."""
+    sha = commit_unique(repo, "codex/gone-upstream", days=8)
+    git(repo, "push", "-u", "origin", "codex/gone-upstream")
+    git(repo, "push", "origin", "--delete", "codex/gone-upstream")
+    git(repo, "fetch", "--prune", "origin")
+    assert git(repo, "for-each-ref", "--format=%(upstream:track)", "refs/heads/codex/gone-upstream").strip() == "[gone]"
+
+    item = by_name(run(repo, apply=True))["codex/gone-upstream"]
+    assert item.classification == "archive-expired"
+    assert item.local_deleted is True
+    assert ref_sha(repo, "codex/gone-upstream") is None
+    # The commits leave the ref only for a receipted bundle.
+    row = next(entry for entry in receipt_rows(repo) if entry["branch"] == "codex/gone-upstream")
+    assert row["sha"] == sha
+    assert sha in git(repo, "bundle", "list-heads", str(repo / str(row["bundle"])))
+
+
+def test_unreadable_upstream_still_keeps_the_branch(repo: Path) -> None:
+    """Defect class (#3080): only a gone upstream is released; any other upstream failure stays report-only."""
+    sha = commit_unique(repo, "codex/odd-upstream", days=8)
+    git(repo, "config", "branch.codex/odd-upstream.remote", "elsewhere")
+    git(repo, "config", "branch.codex/odd-upstream.merge", "refs/heads/codex/odd-upstream")
+
+    item = by_name(run(repo, apply=True))["codex/odd-upstream"]
+    assert item.classification == "report-only"
+    assert "upstream check failed" in item.reason
+    assert ref_sha(repo, "codex/odd-upstream") == sha
+
+
 def test_archive_bundle_is_thin_and_restores_into_a_clone(repo: Path) -> None:
     """Finding 7: the bundle excludes origin/main and restores only after a clone."""
     (repo / "weight.bin").write_bytes(os.urandom(256 * 1024))

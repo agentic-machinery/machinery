@@ -284,6 +284,22 @@ def validate_allowlist_entry(entry: str, repo_root: Path) -> None:
         raise ValueError(f"allowlist entry refers to non-existent file: {path}")
 
 
+def _default_root() -> Path:
+    """Checkout to check when ``--root`` / ``repo_root`` is omitted.
+
+    A checkout working directory (``pyproject.toml`` or ``.git`` beside
+    ``lu_machinery/`` or ``scripts/``) wins over an inherited ``LU_PRODUCT_ROOT``
+    pointing at another repository or primary checkout.
+    """
+
+    cwd = Path.cwd().resolve()
+    if ((cwd / "pyproject.toml").is_file() or (cwd / ".git").exists()) and (
+        (cwd / "lu_machinery").is_dir() or (cwd / "scripts").is_dir()
+    ):
+        return cwd
+    return product_root().resolve()
+
+
 def check_paths(
     paths: Sequence[Path] | None = None,
     repo_root: Path | None = None,
@@ -294,7 +310,7 @@ def check_paths(
     Returns:
         tuple of (test_offenders, unallowlisted_script_lines, syntax_errors)
     """
-    root = (repo_root or product_root()).resolve()
+    root = (repo_root or _default_root()).resolve()
     allowlist = (allowlist_path or (root / _ALLOWLIST_REL)).resolve()
 
     test_offenders: list[str] = []
@@ -435,7 +451,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    root = (args.root or product_root()).resolve()
+    root = (args.root or _default_root()).resolve()
     allowlist_path = (args.allowlist or (root / _ALLOWLIST_REL)).resolve()
 
     test_offenders, unallowlisted, syntax_errors = check_paths(

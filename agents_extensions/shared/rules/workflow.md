@@ -57,6 +57,7 @@ Raw `gh` is reserved for the strict read allowlist and verified private
 repository writes. API reads use the module's named read helpers; arbitrary
 API or GraphQL passthrough is unavailable. See `docs/dev/agent-public-text.md`.
 Run Python with the task's prescribed project interpreter.
+For external contributions, see [push-branch, draft review and maintainer handoff](../../../docs/runbooks/external-repositories.md).
 
 ### Project Research Registry — orchestrator dispatch duty
 

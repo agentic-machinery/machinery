@@ -1,5 +1,5 @@
-"""Read-only ops surfaces: retention plans, test slots, high-load samples, firing alerts, the disk census and
-open journal incidents."""
+"""Read-only ops surfaces: retention plans, test slots, high-load samples, firing alerts, the disk census,
+open journal incidents and the daily tool readiness check."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 
 from lu_machinery.common import json_depth, test_slots
 from lu_machinery.hygiene import disk_census
+from lu_machinery.ops import tool_readiness
 
 from . import load_samples, panel_values
 from .monitor_context import MonitorContext, get_ctx
@@ -1125,6 +1126,53 @@ def journal_incidents(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
                "stale_after_s": INCIDENTS_STALE_AFTER_S}
     return JSONResponse(content=payload, headers=panel_values.snapshot_headers(
         panel_values.observation_age_s(payload.get("observed_at")), INCIDENTS_STALE_AFTER_S,
+        unavailable=payload.get("status") == "unknown",
+    ))
+
+
+TOOL_READINESS_SCHEMA = "ops-tool-readiness.v1"
+
+
+def _tool_readiness_reading(batch_state: Path, *, now: datetime) -> dict:
+    """Role by server by tool from the newest stored run, with each cell's change since it was last measured.
+
+    No stored run is ``unknown``, never "all tools work". A newest run older than two daily runs is ``stale``.
+    """
+    base: dict[str, object] = {"schema": TOOL_READINESS_SCHEMA, "observed_at": None, "run_id": None, "counts": None,
+                               "cells": [], "open_cases": None, "unreadable_rows": None}
+    try:
+        runs, unreadable, newest_lost = tool_readiness.read_runs(batch_state)
+        cases, _events = tool_readiness.replay(runs)
+        rows = tool_readiness.panel_rows(runs, cases)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        logger.warning("tool readiness store refused: %s", type(exc).__name__)
+        return {**base, "status": "unknown", "reason_code": "store_unreadable"}
+    if newest_lost or not runs:
+        reason = "newest_run_unreadable" if newest_lost else "no_run_recorded"
+        return {**base, "status": "unknown", "reason_code": reason, "unreadable_rows": unreadable}
+    newest = tool_readiness.by_time(runs)[-1]
+    finished = _instant(newest["finished_at"])
+    stale = now - finished > tool_readiness.STALE_AFTER
+    counts = {name: sum(row["status"] == name for row in rows)
+              for name in (tool_readiness.PASS, tool_readiness.FAIL, tool_readiness.NOT_RUN)}
+    return {**base, "status": "stale" if stale else "ok", "reason_code": "run_overdue" if stale else None,
+            "observed_at": panel_values.isoformat_z(finished), "run_id": panel_values.task_reference(newest["run_id"]),
+            "counts": counts, "cells": rows, "open_cases": len(cases), "unreadable_rows": unreadable}
+
+
+@router.get("/v1/tool-readiness")
+def tool_readiness_route(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """Whether each agent role has the tools it needs on each server, measured daily by short real tasks (#3073).
+
+    ``status`` is ``unknown`` with a ``reason_code`` when no run is stored, or the store or its
+    newest run is unreadable, and ``stale``
+    once two daily runs are missing. A cell is ``pass``, ``fail`` or ``not_run``; ``not_run`` measured nothing.
+    """
+    stale_after_s = tool_readiness.STALE_AFTER.total_seconds()
+    payload = {**_tool_readiness_reading(ctx.roots.batch_state_dir, now=datetime.now(UTC)),
+               "stale_after_s": stale_after_s}
+    return JSONResponse(content=payload, headers=panel_values.snapshot_headers(
+        panel_values.observation_age_s(payload.get("observed_at")), stale_after_s,
         unavailable=payload.get("status") == "unknown",
     ))
 

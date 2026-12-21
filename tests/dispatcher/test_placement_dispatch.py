@@ -2300,3 +2300,84 @@ def test_main_refuses_bundle_even_with_valid_turn_response(tmp_path):
     worker._settle_placed_provider(run, spec, {"orchestrator": {"stream": "epic:9"}},
                                    SimpleNamespace(n=1, returncode=0), tmp_path / "stdout", tmp_path / "stderr", None)
     assert failure == ["orchestrator_product_write"]
+
+
+def test_placed_no_deliverable_settlements_always_record_settle_cause(tmp_path, monkeypatch):
+    """Defect class: placed no_deliverable settlements (missing commits bundle, empty provider response, or crash
+    recovery projection) omit no_deliverable_reason, causing settlement_cause_not_recorded unknowns in telemetry."""
+    from lu_machinery.api import telemetry_router
+    from lu_machinery.telemetry import emit as telemetry_emit
+    from lu_machinery.telemetry import query as telemetry_query
+    from tests.telemetry import heldout_fixtures as telemetry_fixtures
+
+    # 1. Placed workspace-write run with no commits bundle abandons with placement_commits_missing.
+    abandoned: list[tuple[str, str | None]] = []
+    output = (b'{"event":"init","model":"gemini-4-neon-high"}\n'
+              b'{"event":"result","result":{"status":"SUCCESS","response":"Done.\\nchanges: \\"none\\""}}\n')
+    run_missing_commits = SimpleNamespace(
+        imported_output=lambda n, name: output if name == "stdout" else None,
+        abandon=lambda status, error: abandoned.append((status, error)),
+        fail=lambda error: abandoned.append(("failed", error)),
+        read=lambda: {"launches": {"1": {}}},
+    )
+    spec = TaskSpec("placed-no-commits", "agy", "gemini-4-neon-high", "high", "workspace-write", tmp_path,
+                    tmp_path / "prompt", tmp_path / "final", agy_account="b")
+    monkeypatch.setattr(store, "replace", lambda *_a, **_kw: None)
+    rec_commits = {"task_id": "placed-no-commits", "run_nonce": "a" * 32, "repo": "pub", "mode": "workspace-write",
+                   "placement": {"server": PEER}}
+    worker._settle_placed_provider(run_missing_commits, spec, rec_commits,
+                                   SimpleNamespace(n=1, returncode=0), tmp_path / "s1.out", tmp_path / "s1.err", None)
+    assert abandoned == [("no_deliverable", "placement_commits_missing")]
+    worker._project_placement(rec_commits, {"status": abandoned[0][0], "error": abandoned[0][1]})
+    assert rec_commits["no_deliverable_reason"] == "placement_commits_missing"
+    ev_commits = telemetry_emit.settlement_event(rec_commits, repos=telemetry_fixtures.REPOS)
+    assert ev_commits["settle_cause"] == "placement_commits_missing"
+    assert telemetry_query._outcome(ev_commits) == "failed"
+    assert telemetry_query._unknown_reason(ev_commits) is None
+
+    # 2. Placed run whose stripped final response is empty records missing_final_message.
+    abandoned.clear()
+    empty_output = (b'{"event":"init","model":"gemini-4-neon-high"}\n'
+                    b'{"event":"result","result":{"status":"SUCCESS","response":" \\nchanges: \\"none\\""}}\n')
+    run_empty = SimpleNamespace(
+        imported_output=lambda n, name: empty_output if name == "stdout" else None,
+        abandon=lambda status, error: abandoned.append((status, error)),
+        fail=lambda error: abandoned.append(("failed", error)),
+        read=lambda: {"launches": {"1": {}}},
+    )
+    rec_empty = {"task_id": "placed-empty", "run_nonce": "b" * 32, "repo": "pub", "mode": "workspace-write",
+                 "placement": {"server": PEER}}
+    worker._settle_placed_provider(run_empty, spec, rec_empty,
+                                   SimpleNamespace(n=1, returncode=0), tmp_path / "s2.out", tmp_path / "s2.err", None)
+    assert len(abandoned) == 1
+    assert abandoned[0][0] == "no_deliverable"
+    assert (abandoned[0][1] or "").partition(":")[0] == "missing_final_message"
+    worker._project_placement(rec_empty, {"status": abandoned[0][0], "error": abandoned[0][1]})
+    ev_empty = telemetry_emit.settlement_event(rec_empty, repos=telemetry_fixtures.REPOS)
+    assert ev_empty["settle_cause"] == "missing_final_message"
+    assert telemetry_query._outcome(ev_empty) == "failed"
+    assert telemetry_query._unknown_reason(ev_empty) is None
+
+    # 3. Crash-recovery projection handles legacy prose errors and missing errors without leaving cause null.
+    for raw_error, expected_cause in (
+        ("provider returned no successful final response", "missing_final_message"),
+        ("Unstructured Legacy Error!", "placement_no_deliverable"),
+        (None, "placement_no_deliverable"),
+    ):
+        rec = {"task_id": "placed-recover", "run_nonce": "c" * 32, "repo": "pub", "mode": "workspace-write",
+               "placement": {"server": PEER}}
+        worker._project_placement(rec, {"status": "no_deliverable", "error": raw_error})
+        ev = telemetry_emit.settlement_event(rec, repos=telemetry_fixtures.REPOS)
+        assert ev["settle_cause"] == expected_cause
+        assert telemetry_query._outcome(ev) == "failed"
+        assert telemetry_query._unknown_reason(ev) is None
+        _symptom, _cause, known, _next = telemetry_router._describe_item(
+            {"stage": "run", "status": "no_deliverable", "settle_cause": expected_cause},
+            is_refused=False, is_cancelled=False, is_unknown=False,
+        )
+        assert known is True
+
+    # 4. Non-no_deliverable projection clears any stale no_deliverable_reason.
+    stale = {"placement": {"server": PEER}, "no_deliverable_reason": "placement_commits_missing"}
+    worker._project_placement(stale, {"status": "done", "error": None})
+    assert "no_deliverable_reason" not in stale

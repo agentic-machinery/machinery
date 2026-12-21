@@ -32,6 +32,7 @@ tests/ci/test_queue_review_gate.py
 # #501: dependency-closed ports from the deferred census.
 tests/api/test_preload_closed_fitz_stream.py
 tests/dispatcher/test_admission_ports.py
+tests/dispatcher/test_allowance_pacing.py
 tests/orchestration/test_install_worktree_cleanup_launchd.py
 tests/orchestration/test_issue_quality_report.py
 tests/orchestration/test_unit_installers_refuse_symlinks.py
@@ -288,6 +289,8 @@ tests/api/test_orient_ctx_isolation.py
 tests/api/test_orient_idle_prs.py
 tests/api/test_orient_runtime_cards.py
 tests/api/test_ops_incidents_route.py
+tests/api/test_tool_readiness_route.py
+tests/ops/test_tool_readiness.py
 tests/api/test_orient_runtime_corrupt_usage.py
 tests/api/test_orient_steering.py
 tests/api/test_pace_endpoint.py
@@ -341,6 +344,7 @@ tests/ci/test_flake_ledger.py
 tests/ci/test_gate.py
 tests/ci/test_gh_merge_queue_status.py
 tests/ci/test_junit_results.py
+tests/ci/test_lint_ci_wiring.py
 tests/ci/test_opsec_fixtures.py
 tests/ci/test_pr_affected_tests.py
 tests/ci/test_pr_issue_link.py
@@ -691,6 +695,7 @@ tests/review/test_review_findings_ledger.py
 tests/review/test_review_lineage_supersession.py
 tests/review/test_review_scope_baseline.py
 tests/review/test_review_target_resolution.py
+tests/review/test_review_to_lint_class.py
 tests/dispatcher/test_agy_accounts.py
 tests/dispatcher/test_agy_canary.py
 tests/dispatcher/test_agy_readonly_inputs.py
@@ -714,12 +719,14 @@ tests/dispatcher/test_core_scope_verification.py
 tests/dispatcher/test_core_worktree_entry.py
 tests/dispatcher/test_drive_epic_review_docs.py
 tests/dispatcher/test_environment.py
+tests/dispatcher/test_external_repositories.py
 tests/dispatcher/test_git_settlement_reads.py
 tests/dispatcher/test_hands_ssh.py
 tests/dispatcher/test_installed_dispatch_linked_worktree.py
 tests/dispatcher/test_lineage.py
 tests/dispatcher/test_opencode_provider.py
 tests/dispatcher/test_orchestrator_mode.py
+tests/dispatcher/test_placed_coordinator_relay.py
 tests/dispatcher/test_placed_github_read.py
 tests/dispatcher/test_placed_relay.py
 tests/dispatcher/test_placed_sources.py
@@ -754,9 +761,11 @@ tests/lint/test_boundary_ratchet.py
 tests/lint/test_lint_fleet_roster.py
 tests/lint/test_lint_prompts.py
 tests/lint/test_lint_test_assertions.py
+tests/lint/test_lint_test_dates.py
 tests/lint/test_lint_test_waits.py
 tests/lint/test_mypy_ratchet.py
 tests/lint/test_orchestrator_track_sparse_worktree.py
+tests/lint/test_ruff_ratchet.py
 tests/lint/test_state_path_literals.py
 tests/opsec/test_gh_snapshot.py
 tests/opsec/test_git_push_scan.py
@@ -803,6 +812,11 @@ tests/security/test_alerts.py
 tests/test_retro_ledger.py
 # Track-agnostic curriculum-lifecycle pilot validator (machinery#2781).
 tests/orchestration/test_curriculum_lifecycle_pilot.py
+# Signal handling slice 1: registry, coverage, Postgres ledger, loop, detectors (machinery#3112).
+tests/signals/test_detectors_and_notify.py
+tests/signals/test_ledger_postgres.py
+tests/signals/test_loop_integration.py
+tests/signals/test_registry_and_coverage.py
 # [support]
 tests/host_context/__init__.py
 tests/host_context/conftest.py
@@ -966,6 +980,7 @@ tests/review/fixtures/routing-11327.json
 tests/review/fixtures/word-card-tool-11084.json
 tests/review/test_model_catalog.py
 tests/rules_core_view.py
+tests/signals/__init__.py
 tests/sparse_trees.py
 tests/storage/__init__.py
 tests/test_sibling_git.py

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -40,14 +42,20 @@ EXPECTED_UNKNOWN_NOTICE = (
 
 @pytest.fixture
 def inbox_hook_binding(host_layout, configured_roots, stores, monkeypatch):
-    """Bind the native hook to fixture checkouts with the installed runtime."""
+    """Bind the native hook to fixture checkouts with the installed runtime.
+
+    Defect class: configure_native_hook_roots() mutates os.environ directly,
+    leaking keys such as LU_PRIMARY_REPO_ROOT into later tests on the same worker.
+    """
     state = Path(host_layout.data["state_root"])
     fleet = state / "batch_state/fleet-comms/v1"
     fleet.mkdir(parents=True)
     authority = stores[0].rename(fleet / stores[0].name)
     for name, value in installed_hook_env(host_layout).items():
         monkeypatch.setenv(name, value)
-    return (authority,)
+    # The hook supplies canonical variables which may be absent on entry.
+    with patch.dict(os.environ):
+        yield (authority,)
 
 
 def add_authority(path, **kwargs):

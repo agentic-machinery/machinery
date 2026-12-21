@@ -1452,6 +1452,26 @@ def cleanup_stale_origin_branches(
     return results
 
 
+_BUSY_CHECKOUT = "a worktree is not at rest"
+
+
+def _local_deletion_row(branch: str, head_sha: str, reason: str, error: str | None) -> dict[str, Any]:
+    """A paused Git operation is normal: the branch waits for a later run and the run does not fail."""
+    if error and error.startswith(_BUSY_CHECKOUT):
+        return {"action": "skipped", "branch": branch, "head_sha": head_sha, "reason": error}
+    return {"action": "error" if error else "deleted", "branch": branch, "head_sha": head_sha,
+            "reason": reason, "error": error}
+
+
+def _in_use(repo_root: Path, branch: str) -> str | None:
+    """Why a worktree may own ``branch``; `update-ref` skips the check `git branch -D` makes for rebases and bisects."""
+    try:
+        trees = branch_sweep._occupied_worktrees(repo_root)
+    except (OSError, RuntimeError) as exc:
+        return f"{_BUSY_CHECKOUT}: {exc}"
+    return "branch became checked out during cleanup" if any(tree.branch == branch for tree in trees) else None
+
+
 def _delete_local_branch(
     repo_root: Path,
     *,
@@ -1466,14 +1486,20 @@ def _delete_local_branch(
     )
     if current.returncode != 0 or (current.stdout or "").strip() != expected_head:
         return "branch HEAD changed during cleanup"
-    if branch in _checked_out_branches(repo_root):
-        return "branch became checked out during cleanup"
-    return worktree_git._prune_branch(
-        repo_root,
-        branch,
-        force=True,
-        expected_head=expected_head,
-    )
+    if reason := _in_use(repo_root, branch):
+        return reason
+    # Git compares and deletes in one step, so a commit made after the checks above keeps its branch.
+    deleted = _run_git(repo_root, "update-ref", "--no-deref", "-d", f"refs/heads/{branch}", expected_head)
+    if deleted.returncode != 0:
+        return (deleted.stderr or deleted.stdout or "").strip() or f"git update-ref exited {deleted.returncode}"
+    # No new checkout can start now. Whoever finished one since the check above gets the branch back, unchanged.
+    # Known limit: a `git switch` that is still writing files shows in neither check; the runbook has the repair.
+    if reason := _in_use(repo_root, branch):
+        restored = _run_git(repo_root, "update-ref", f"refs/heads/{branch}", expected_head, "0" * len(expected_head))
+        return reason if restored.returncode == 0 else f"branch in use but not restored at {expected_head}: {reason}"
+    # `git branch -D` would drop these settings too; a branch without any makes this fail harmlessly.
+    _run_git(repo_root, "config", "--local", "--remove-section", f"branch.{branch}")
+    return None
 
 
 def cleanup_gone_local_branches(
@@ -1550,19 +1576,16 @@ def cleanup_gone_local_branches(
             branch=branch,
             expected_head=head_sha,
         )
-        results.append(
-            {
-                "action": "error" if error else "deleted",
-                "branch": branch,
-                "head_sha": head_sha,
-                "reason": reason,
-                "error": error,
-            }
-        )
+        results.append(_local_deletion_row(branch, head_sha, reason, error))
     return results
 
 
 def _untracked_local_branches(repo_root: Path) -> list[tuple[str, str]]:
+    """Local branches with no remote branch of their own: no upstream, or ``origin/main`` as upstream.
+
+    ``git checkout -b <name> origin/main`` records main as the upstream. That upstream is never
+    gone, so without this such a branch would be in neither local pass and stay for good (#3080).
+    """
     proc = _run_git(
         repo_root,
         "for-each-ref",
@@ -1579,7 +1602,7 @@ def _untracked_local_branches(repo_root: Path) -> list[tuple[str, str]]:
         branch, head_sha, upstream = parts
         if _is_protected_local_branch(branch):
             continue
-        if upstream:
+        if upstream not in {"", "refs/remotes/origin/main"}:
             continue
         untracked.append((branch, head_sha))
     return untracked
@@ -1636,7 +1659,10 @@ def cleanup_untracked_local_branches(
     fetch_ok: bool = True,
     github: GitHubReads | None = None,
 ) -> list[dict[str, Any]]:
-    """Delete never-tracked local branches only with containment proof."""
+    """Delete local branches without a remote branch of their own only with containment proof.
+
+    A branch a running task names is kept, and so is every one when that check is unavailable.
+    """
     github = github or GitHubReads()
     checked_out = _checked_out_branches(repo_root)
     results: list[dict[str, Any]] = []
@@ -1704,6 +1730,17 @@ def cleanup_untracked_local_branches(
             )
             continue
         assert reason is not None
+        running, running_error = github.running_task_branches(repo_root)
+        if running is None or branch in running:
+            results.append(
+                {
+                    "action": "skipped",
+                    "branch": branch,
+                    "head_sha": head_sha,
+                    "reason": f"untracked local but {running_error or 'a running task names this branch'}",
+                }
+            )
+            continue
         if not apply:
             results.append(
                 {
@@ -1719,15 +1756,7 @@ def cleanup_untracked_local_branches(
             branch=branch,
             expected_head=head_sha,
         )
-        results.append(
-            {
-                "action": "error" if error else "deleted",
-                "branch": branch,
-                "head_sha": head_sha,
-                "reason": reason,
-                "error": error,
-            }
-        )
+        results.append(_local_deletion_row(branch, head_sha, reason, error))
     return results
 
 

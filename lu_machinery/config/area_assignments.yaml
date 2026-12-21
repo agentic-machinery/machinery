@@ -120,11 +120,14 @@ assignments:
       - codex-hramatka
       - gemini-hramatka
   kube-dojo:
-    # Register the Codex slot so the CTO can dispatch Sol turns on the KubeDojo stream.
+    # The Codex and Gemini slots let the CTO dispatch a Sol or Neon coordinator turn on the
+    # KubeDojo stream (#3110). The stream's one lease still admits a single live coordinator,
+    # whichever provider holds it.
     driver_agent_type: infra-orchestrator
     slots:
       - claude-kube-dojo
       - codex-kube-dojo
+      - gemini-kube-dojo
 
 # External drain recipients: agents outside the launcher fleet whose Fleet Comms
 # inbox an external bridge drains (the UI QA bot and other external agents).

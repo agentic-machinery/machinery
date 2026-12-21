@@ -351,6 +351,41 @@ def test_placed_sources_cannot_bypass_projection_or_call_a_writer(
         assert not agy_sandbox.tool_results_file(view / "final").exists()
 
 
+def test_stop_for_sources_waits_for_sandbox_init_exit_before_returning(primary, tmp_path):
+    """Defect class: _Boundary._stop_for_sources returns while the sandbox's PID-namespace init is still
+    alive (sending SIGKILL only to bubblewrap without signaling/waiting on the init pidfd), letting
+    SourcesRelay._serve_placed close the socket and send EOF before the sandbox terminates so a client
+    can run a fallback command."""
+    from lu_machinery.review.isolation import _resolve_fixed_system_executable
+
+    _repo, worktree, receipt = primary
+    bwrap = _resolve_fixed_system_executable("bwrap", reject_roots=())
+    args = SimpleNamespace(worktree=str(worktree), scratch=str(tmp_path / "scratch"), mode="read-only")
+    boundary = write_boundary._Boundary(args, {"receipt": str(receipt)})
+    status_read, status_write = os.pipe()
+    boundary.status_read = status_read
+    process = subprocess.Popen(
+        [str(bwrap), "--unshare-all", "--die-with-parent", "--new-session",
+         "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+         "--json-status-fd", str(status_write),
+         "--", "/bin/sh", "-c", "sleep 30"],
+        pass_fds=(status_write,),
+    )
+    os.close(status_write)
+    boundary.process = process
+    try:
+        init = boundary._sandbox_init(status_read, process.pid)
+        with boundary.init_lock:
+            boundary.init = init
+        assert not write_boundary._readable(init, 0)
+        boundary._stop_for_sources()
+        assert write_boundary._readable(init, 0), "sandbox init was still alive when _stop_for_sources returned"
+        assert process.poll() is not None, "bubblewrap was still alive when _stop_for_sources returned"
+    finally:
+        boundary.cleanup()
+    assert boundary.init is None
+
+
 def test_review_runs_named_pytest_with_a_real_shared_slot_and_task_local_interpreter(
     primary, tmp_path, monkeypatch, capfd, host_layout,
 ):

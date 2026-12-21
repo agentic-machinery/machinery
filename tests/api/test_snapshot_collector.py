@@ -557,9 +557,12 @@ def test_collector_runs_host_load_sampling_and_repo_leftovers_refresh(
 
 
 def test_filtered_fallthrough_queries_succeed_in_snapshot_mode(tmp_path: Path) -> None:
-    """Defect class: filtered fall-through queries returning 503 or staying frozen after the first refresh."""
+    """Defect class: filtered fall-through queries returning 503 or staying frozen after the first refresh,
+    or failing with 422 from a hardcoded absolute timestamp inside a sliding validation window."""
     ctx = fixture_context(tmp_path)
     counts = {"workers": 0, "active": 0, "process": 0}
+    # process-report validates until within [now - 7d, now]; keep 1h margin inside the window.
+    process_until = (datetime.now(UTC) - timedelta(hours=1)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
     def _wrap_compute(snap: Any, key: str) -> None:
         orig = snap.compute
@@ -581,7 +584,7 @@ def test_filtered_fallthrough_queries_succeed_in_snapshot_mode(tmp_path: Path) -
     with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
         # Round 1: cold on-demand refresh succeeds.
         assert client.get("/api/fleet/workers/v1?host_id=host-teacher").status_code == 200
-        assert client.get("/api/telemetry/v1/process-report?until=2026-12-14T00:00:00Z").status_code == 200
+        assert client.get(f"/api/telemetry/v1/process-report?until={process_until}").status_code == 200
         assert client.get("/api/delegate/active?view=other").status_code == 200
         assert counts == {"workers": 1, "active": 1, "process": 1}
 
@@ -602,7 +605,7 @@ def test_filtered_fallthrough_queries_succeed_in_snapshot_mode(tmp_path: Path) -
         assert all(r.status_code == 200 for r in worker_resps)
         assert all(float(r.headers["X-Snapshot-Age-S"]) < 30.0 for r in worker_resps)
 
-        r_proc2 = client.get("/api/telemetry/v1/process-report?until=2026-12-14T00:00:00Z")
+        r_proc2 = client.get(f"/api/telemetry/v1/process-report?until={process_until}")
         assert r_proc2.status_code == 200
         r_active2 = client.get("/api/delegate/active?view=other")
         assert r_active2.status_code == 200
@@ -1295,6 +1298,29 @@ def test_inventory_refuses_link_escape_and_mid_read_replacement(tmp_path, monkey
                     read_monitor_task(victim, tasks_dir=root)
             else:
                 assert read_monitor_task(victim, tasks_dir=root)["status"] == "done"
+
+
+def test_warm_inventory_does_not_rebuild_paths_of_unchanged_tasks(tmp_path):
+    """Catch per-file path rebuilding, which made each warm scan of a large archive cost seconds of processor time."""
+    from lu_machinery.common.task_store_paths import CollectorTaskIndex
+    from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME
+
+    archive = tmp_path / ARCHIVE_DIR_NAME
+    archive.mkdir()
+    for path in (tmp_path / "hot.json", tmp_path / "gone.json", archive / "old.json"):
+        path.write_text(json.dumps({"task_id": path.stem, "status": "done"}))
+    index = CollectorTaskIndex(tmp_path, snapshot_collector._project_task)
+    first = index.refresh()
+    (tmp_path / "gone.json").unlink()
+    (tmp_path / "hot.json").write_text('{"task_id":"hot","status":"running"}')
+    second = index.refresh()
+
+    for directory, names in ((tmp_path, ["hot.json"]), (archive, ["old.json"])):
+        assert [path.name for path in second[directory].files] == names
+        before = {path.name: path for path in first[directory].files}
+        assert all(path is before[path.name] for path in second[directory].files)
+    assert second[tmp_path].files[tmp_path / "hot.json"].data["status"] == "running"
+    assert second[archive].files[archive / "old.json"] is first[archive].files[archive / "old.json"]
 
 
 def test_inventory_stalled_or_failed_leader_does_not_poison_next_cycle(tmp_path):

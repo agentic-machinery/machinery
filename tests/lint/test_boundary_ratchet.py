@@ -362,3 +362,104 @@ def test_remove_then_restore_matches_origin_main_and_growth_still_fails(tmp_path
     assert violation.returncode == 1
     assert violation.stderr.splitlines() == [f"scripts/lint/boundary_baseline.json: {_GROWTH}"]
     assert "differs from HEAD" not in violation.stderr
+
+
+def test_worktree_commit_reads_worktree_boundary_config_not_primary(tmp_path: Path) -> None:
+    """Defect class (#3148): boundary-ratchet in a dispatch worktree reads primary's config."""
+
+    import os
+
+    primary = tmp_path / "primary"
+    (primary / "scripts" / "config").mkdir(parents=True)
+    (primary / "scripts" / "lint").mkdir(parents=True)
+    (primary / "scripts" / "existing").mkdir(parents=True)
+    (primary / "scripts" / "existing" / "__init__.py").write_text("", encoding="utf-8")
+    (primary / "pyproject.toml").write_text("[project]\nname = 'fixture'\n", encoding="utf-8")
+    base_boundary = {
+        "schema": _SCHEMA,
+        "packages": {"existing": {"role": "product"}},
+        "modules": {},
+    }
+    (primary / "scripts" / "config" / "package_boundary.yaml").write_text(
+        yaml.safe_dump(base_boundary), encoding="utf-8"
+    )
+    write_baseline(primary / "scripts" / "lint" / "boundary_baseline.json", {})
+    _git(primary, "init", "-q", "-b", "main")
+    _commit(primary, "base")
+    _git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    # Create a linked dispatch worktree matching host_context's layout.
+    worktree = primary / ".worktrees" / "dispatch" / "fixture" / "task"
+    worktree.parent.mkdir(parents=True)
+    _git(primary, "worktree", "add", "-q", "-b", "fixture/new-pkg", str(worktree), "main")
+
+    # Stage a new package in the primary checkout without classifying it,
+    # proving reading primary fails with "scripts/research: unclassified package".
+    (primary / "scripts" / "research").mkdir()
+    (primary / "scripts" / "research" / "__init__.py").write_text("", encoding="utf-8")
+    _git(primary, "add", "scripts/research/__init__.py")
+
+    # Add the same new package PLUS its boundary entry in the worktree.
+    (worktree / "scripts" / "research").mkdir()
+    (worktree / "scripts" / "research" / "__init__.py").write_text("", encoding="utf-8")
+    worktree_boundary = {
+        "schema": _SCHEMA,
+        "packages": {"existing": {"role": "product"}, "research": {"role": "product"}},
+        "modules": {},
+    }
+    (worktree / "scripts" / "config" / "package_boundary.yaml").write_text(
+        yaml.safe_dump(worktree_boundary), encoding="utf-8"
+    )
+
+    # Install a pre-commit hook modeling host_context shell --require-checkout
+    # (LU_PRODUCT_ROOT points at primary) calling boundary_ratchet without --root.
+    hooks_dir = primary / ".git" / "hooks"
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    hook = hooks_dir / "pre-commit"
+    hook.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        f'LU_PRODUCT_ROOT="{primary}" exec "{sys.executable}" -m lu_machinery.lint.boundary_ratchet '
+        "scripts/research/__init__.py scripts/config/package_boundary.yaml\n",
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+
+    # Sanity: reading primary (neutral cwd fallback) fails on the unclassified package.
+    # Bind PYTHONPATH to this checkout so subprocesses test the candidate tree.
+    env = {**os.environ, "LU_PRODUCT_ROOT": str(primary), "PYTHONPATH": str(_REPO)}
+    from_primary = subprocess.run(
+        [sys.executable, "-m", "lu_machinery.lint.boundary_ratchet"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert from_primary.returncode == 1
+    assert "scripts/research: unclassified package" in from_primary.stderr
+
+    # Committing both files from the worktree succeeds using the worktree's boundary config.
+    _git(worktree, "add", "scripts/research/__init__.py", "scripts/config/package_boundary.yaml")
+    commit = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(worktree),
+            "-c",
+            "user.name=Boundary Fixture",
+            "-c",
+            "user.email=boundary@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "add research package and boundary entry",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert commit.returncode == 0, f"stdout={commit.stdout!r}\nstderr={commit.stderr!r}"

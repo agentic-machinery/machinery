@@ -594,6 +594,10 @@ def _write_atomic(path: Path, record: dict, exclusive: bool, *, emit_settlement:
     finally:
         Path(name).unlink(missing_ok=True)
     if record.get("status") not in ACTIVE:
+        if record.get("status") in TERMINAL and isinstance(record.get("admission"), dict) and "pacing" in record["admission"]:
+            from lu_machinery.dispatcher import pace_ledger
+
+            pace_ledger.settle(path.parent, record)
         _record_summary_row(path, record, version)
         if emit_settlement:
             _record_settlement_event(path, record, export_otlp=export_otlp)
@@ -1023,8 +1027,9 @@ def read_for_wait(task_id: str, nonce: str | None) -> dict | None:
         raise
 
 
-def _wait_history(task_id: str, nonce: str) -> dict | None:
-    root = record_path(task_id).parent
+def _wait_history(task_id: str, nonce: str, *, root: Path | None = None) -> dict | None:
+    """Read an exact terminal run for a waiter or deferred settlement, without modifying history."""
+    root = root if root is not None else record_path(task_id).parent
     try:
         with task_archive_lock(root):
             for directory in (root, root / ARCHIVE_DIR_NAME):

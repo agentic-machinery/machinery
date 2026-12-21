@@ -1699,6 +1699,18 @@ def evaluate_candidate(
     return _evaluate_candidate(candidate, _account_view(inputs), author_family=author_family, review_mode=review_mode)
 
 
+def _target_risk(inputs: ResolverInputs) -> str:
+    """Apply the same repository and security floors to the ladder and direct pins."""
+    from lu_machinery.orchestration.fleet_repos import repository_review_risk
+
+    risk = effective_review_risk(inputs.risk, inputs.changed_paths, inputs.owned_paths, profile=inputs.review_profile)
+    if inputs.repository and risk.strip().casefold() in VALID_RISKS:
+        floor = repository_review_risk(inputs.repository)
+        if floor:
+            return max(floor, risk.strip().casefold(), key=("low", "medium", "high", "critical").index)
+    return risk
+
+
 def _evaluate_candidate(
     candidate: ReviewerCandidate,
     inputs: ResolverInputs,
@@ -1711,12 +1723,7 @@ def _evaluate_candidate(
         raise ValueError("unsupported review mode")
     # Direct dispatch admission calls this without walking a ladder. The floor
     # must bind here too, before suitability or explicit-pin evaluation.
-    inputs = replace(
-        inputs,
-        risk=effective_review_risk(
-            inputs.risk, inputs.changed_paths, inputs.owned_paths, profile=inputs.review_profile
-        ),
-    )
+    inputs = replace(inputs, risk=_target_risk(inputs))
     family = (
         author_family if author_family is not None else resolve_author_family(inputs.author_model, inputs.author_family)
     )
@@ -2247,12 +2254,7 @@ def resolve_reviewer(
         # The state owner injects a transaction-consistent snapshot. This
         # module never reads a database or service to fill it in.
         inputs = replace(inputs, routing_snapshot=runtime_state)
-    inputs = replace(
-        inputs,
-        risk=effective_review_risk(
-            inputs.risk, inputs.changed_paths, inputs.owned_paths, profile=inputs.review_profile
-        ),
-    )
+    inputs = replace(inputs, risk=_target_risk(inputs))
     risk = (inputs.risk or "").strip().lower()
     review_profile = (inputs.review_profile or "").strip().casefold()
     ukrainian_red_team = review_profile == "ukrainian" and review_mode == "red_team"
