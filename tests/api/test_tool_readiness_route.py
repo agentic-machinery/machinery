@@ -80,3 +80,28 @@ def test_out_of_order_older_pass_does_not_hide_newer_failure(env) -> None:
     assert (payload["status"], payload["open_cases"]) == ("ok", 1)
     assert payload["counts"] == {"pass": 0, "fail": 1, "not_run": 0}
     assert payload["run_id"] == "toolcheck-2"
+
+
+def test_missing_test_runner_cannot_publish_its_bracketed_mount_name(env) -> None:
+    """Defect class: the interpreter diagnostic exposes its first directory in history and on Monitor."""
+    client, batch_state = env
+    call = tr.Call("shell", "python -m pytest", "'/[private]/bin/python': No module named pytest", False)
+    tools = tr.judge(["tests"], [call], "probe", "done")
+    tr.record_run(batch_state, {
+        "schema": tr.RUN_SCHEMA, "run_id": "toolcheck-1", "finished_at": datetime.now(UTC).isoformat(),
+        "cells": [{"server": "main", "seat": "writer", "role": "writer", "family": "openai",
+                   "mode": "workspace-write", "tools": tools}], "owner": "claude-cto",
+    }, notify=lambda *_: True)
+    assert "private" not in (batch_state / tr.STATE_DIR / tr.RUNS_FILE).read_text()
+    (cell,) = client.get(ROUTE).json()["cells"]
+    assert (cell["status"], cell["error"]) == (tr.FAIL, "<path>")
+
+
+def test_reverse_order_missing_runs_open_a_case_on_the_latest_reading(env) -> None:
+    """Defect class: Monitor misses a two-run gap because the earlier run was stored last."""
+    client, batch_state = env
+    _store(batch_state, 2, tr.NOT_RUN, timedelta(minutes=10))
+    _store(batch_state, 1, tr.NOT_RUN, timedelta(minutes=20))
+    payload = client.get(ROUTE).json()
+    assert (payload["run_id"], payload["open_cases"]) == ("toolcheck-2", 1)
+    assert payload["cells"][0]["case_open_since"] == tr.read_runs(batch_state).runs[0]["finished_at"]

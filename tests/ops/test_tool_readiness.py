@@ -97,6 +97,21 @@ def test_error_text_carries_no_host_path() -> None:
     assert "withheld" in tr.public_error("Error: " + "x" * tr.MAX_ERROR_CHARS + " 10.0.0.5")
 
 
+@pytest.mark.parametrize("path", [
+    "/[mount]/bin/python", "'/[mount]/a' b'", '"/[mount]/a b"', "`/[mount]/a`", "file:///[mount]/a",
+    "/!mount", "/ spaced/root", "/", "//mount/share",
+])
+def test_first_slash_redacts_unusual_roots_and_their_opening_quote(path: str) -> None:
+    """Defect class: rejecting the first component leaks it before a later slash can match."""
+    assert tr.public_error(f"Error: {path} missing\nError: next diagnostic") == "Error: <path> | Error: next diagnostic"
+
+
+def test_secret_redaction_cannot_consume_the_root_and_leave_a_path_suffix() -> None:
+    """Defect class: the opaque token detector removes a path's slash before the path filter sees it."""
+    root = "/" + "abcdefghijklmnopqrstuvwxyz0123456789"
+    assert tr.public_error(f"Error: {root} directory name") == "<path>"
+
+
 def test_error_text_names_the_error_not_the_stack_trace() -> None:
     """Defect class: the panel shows the tail of a stack trace, so a missing browser package cannot be recognised."""
     trace = "Command output:\nthrow err;\nError: Cannot find module 'playwright'\n" + "    at Module._load\n" * 9 + "}\nNode.js v26"
@@ -192,6 +207,61 @@ def test_overlapping_runs_appended_out_of_timestamp_order_keep_published_transit
     assert tr.panel_rows(runs, cases)[0]["status"] == tr.FAIL
     rows = tr.weekly(runs, cases, until=datetime(2026, 12, 3, tzinfo=UTC))
     assert rows[0]["last"] == tr.FAIL and rows[0]["open_cases"] == 1
+
+
+def test_late_unmeasured_run_completes_the_streak_without_rewriting_a_notice(tmp_path: Path) -> None:
+    """Defect class: a delayed first miss is ignored or changes the already sent message for the second run."""
+    sent: list[tuple[str, str]] = []
+
+    def notify(_owner: str, message: str, key: str) -> bool:
+        sent.append((key, message))
+        return True
+
+    newest = _run(2, github=tr.NOT_RUN, tests=tr.FAIL)
+    tr.record_run(tmp_path, newest, notify=notify)
+    assert len(sent) == 1 and sent[0][0] == "tool-readiness-r2" and "github" not in sent[0][1]
+    assert tr.record_run(tmp_path, _run(1, github=tr.NOT_RUN, tests=tr.PASS), notify=notify)["opened"] == [CASE]
+    cases, events = tr.replay(tr.read_runs(tmp_path).runs)
+    assert cases[CASE]["occurred_at"] == newest["finished_at"]
+    assert [row["case_id"] for row in events["r2"]] == [CASE.replace("github", "tests")]
+    assert len(sent) == 2 and sent[1][0] == "tool-readiness-r1"
+    assert "OPEN" in sent[1][1] and "github" in sent[1][1] and "tests" not in sent[1][1]
+
+
+@pytest.mark.parametrize("late_failure", [False, True])
+def test_removal_breaks_the_miss_streak_and_blocks_late_failures(tmp_path: Path, late_failure: bool) -> None:
+    """Defect class: a removed cell reopens on stale evidence or on its first miss after rejoining."""
+    sent: list[str] = []
+
+    def record(number: int, **tools: str) -> list[str]:
+        return tr.record_run(tmp_path, _run(number, **tools),
+                             notify=lambda _to, _body, key: sent.append(key) is None)["opened"]
+
+    record(1, github=tr.NOT_RUN)
+    record(3, tests=tr.PASS)
+    if late_failure:
+        assert record(2, github=tr.FAIL) == []
+    assert record(4, github=tr.NOT_RUN) == []
+    assert record(5, github=tr.NOT_RUN) == [CASE]
+    assert sent == ["tool-readiness-r5"]
+
+
+def test_delayed_failure_still_opens_a_case_across_a_single_miss() -> None:
+    """Defect class: a later unmeasured run hides the failure that preceded it."""
+    failed = _run(1, github=tr.FAIL)
+    failed["cells"][0]["tools"]["github"]["reason"] = "tool_failed"
+    cases, events = tr.replay([_run(2, github=tr.NOT_RUN), failed])
+    assert events["r2"] == [] and events["r1"] == [cases[CASE]]
+    assert (cases[CASE]["occurred_at"], cases[CASE]["reason"]) == (failed["finished_at"], "tool_failed")
+
+
+def test_late_intervening_snapshot_corrects_a_false_streak_without_changing_past_events() -> None:
+    """Defect class: a late removal between misses leaves a phantom case or erases a sent notice."""
+    runs = [_run(1, github=tr.NOT_RUN), _run(3, github=tr.NOT_RUN), _run(2, tests=tr.PASS)]
+    cases, events = tr.replay(runs)
+    assert not cases
+    assert [(run_id, row["event"]) for run_id, rows in events.items() for row in rows] == [
+        ("r3", "observed"), ("r2", "resolved")]
 
 
 def test_a_failure_stored_just_before_a_crash_still_reaches_its_owner(tmp_path: Path) -> None:

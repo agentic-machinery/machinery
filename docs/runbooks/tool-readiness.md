@@ -65,7 +65,9 @@ job covers every server, because it launches each canary through the dispatcher'
 - A failing cell opens one case, owned by `owner` in the configuration. So does a cell that two runs in a row could not
   measure. The owner gets one Fleet message when cases open or clear. A message that could not be sent goes out with
   the next run.
-- A case closes when the same cell passes again, or when its seat or server is taken out of the check.
+- A case closes when the same cell passes again or leaves the check. A returning cell starts a fresh count.
+  The two latest complete runs by finish time determine whether a case is open. Ties follow storage order.
+  A late run that changes the decision gets its own notice. Earlier notices stay unchanged.
 
 ## When a cell fails
 

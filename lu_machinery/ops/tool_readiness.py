@@ -65,8 +65,8 @@ _TOKEN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 # A harness's own frame around a tool's output.
 _FRAME = re.compile(r"TR:|Command exited with code \d+\.$|Command output:$")
 _ERROR_LINE = re.compile(r"error|denied|forbidden|refused|not found|no module|no such|cannot|unavailable|timed out", re.I)
-# Any absolute path strips to end of line so no quoted or punctuated path fragment can survive.
-_HOST_PATH = re.compile(r"(?:file://|(?<![\w./-])['\"`]?)/(?=[\w.@+~-]).*")
+# Treat every slash as a possible root. Never guess which characters a path can contain or where it ends.
+_HOST_PATH = re.compile(r"""['"`]?(?:file:)?/.*""")
 # A finished task had its chance to call every tool. Any other end leaves an uncalled tool unmeasured.
 _FINISHED = frozenset({"done", "no_deliverable"})
 
@@ -253,7 +253,15 @@ def public_error(text: str) -> str:
     """
     lines = [line.strip() for line in text.splitlines() if line.strip() and not _FRAME.match(line.strip())]
     shown = [line for line in lines if _ERROR_LINE.search(line)][:2] or lines[-3:]
-    cleaned = " | ".join(_HOST_PATH.sub("<path>", redact_text(line) or "") for line in shown)
+
+    def clean(line: str) -> str:
+        redacted = redact_text(line) or ""
+        if "/" in line and redacted != line:
+            # A secret can span the first slash. Neither cutting it short nor losing the root is safe.
+            return "<path>"
+        return _HOST_PATH.sub("<path>", redacted)
+
+    cleaned = " | ".join(map(clean, shown))
     return "[withheld: the error text did not pass the privacy scan]" if scan_text(cleaned) else cleaned[:MAX_ERROR_CHARS]
 
 
@@ -330,7 +338,7 @@ def _append(dir_fd: int, name: str, rows: Sequence[Mapping[str, Any]]) -> None:
 
 
 class History(NamedTuple):
-    runs: list[dict[str, Any]]  # oldest first
+    runs: list[dict[str, Any]]  # durable append order
     unreadable: int
     newest_lost: bool  # the last line is damaged, so what the newest run found is unknown until the next one
 
@@ -405,38 +413,45 @@ def case_id(key: tuple[str, str, str]) -> str:
 def replay(runs: Sequence[Mapping[str, Any]]) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     """The cases open after the newest run, and each run's case events (``observed``, ``resolved``) by run ID.
 
-    Replays in durable append order so published run notices stay immutable, while ignoring measurements whose
-    ``finished_at`` is older than a measurement already applied to that cell.
+    Each append owns the transitions it reveals, so a delayed run cannot rewrite a published notice.
+    Each stored run is a complete snapshot. Only the two latest by finish time determine current cases:
+    a failure opens one, and a single miss can continue a failure or complete a pair of misses.
+    Absence from either snapshot breaks the streak.
     """
     cases: dict[str, dict[str, Any]] = {}
     events: dict[str, list[dict[str, Any]]] = {}
-    last: dict[tuple[str, str, str], dict[str, Any]] = {}
-    latest_at: dict[tuple[str, str, str], datetime] = {}
-    for run in runs:
-        found, changed = results(run), events.setdefault(run["run_id"], [])
-        when = parse_time(run["finished_at"])
+    window: list[Mapping[str, Any]] = []
 
-        def event(name: str, key: tuple[str, str, str], reason: object, run: Mapping[str, Any] = run) -> dict[str, Any]:
-            return {"event": name, "case_id": case_id(key), "signal_id": SIGNAL_ID, "owner": run.get("owner"), "key": key,
-                    "reason": reason, "occurred_at": run["finished_at"]}
+    def missed(result: Mapping[str, Any]) -> bool:
+        return result.get("status") == NOT_RUN and result["reason"] not in DECLARED_REASONS
+
+    def event(name: str, key: tuple[str, str, str], reason: object, snapshot: Mapping[str, Any]) -> dict[str, Any]:
+        return {"event": name, "case_id": case_id(key), "signal_id": SIGNAL_ID, "owner": snapshot.get("owner"),
+                "key": key, "reason": reason, "occurred_at": snapshot["finished_at"]}
+
+    for run in runs:
+        changed = events.setdefault(run["run_id"], [])
+        window = by_time([*window, run])[-2:]
+        newest = window[-1]
+        found = results(newest)
+        previous = results(window[0]) if len(window) == 2 else {}
 
         for key, result in found.items():
-            if when is not None and key in latest_at and when < latest_at[key]:
-                continue
-            if when is not None:
-                latest_at[key] = when
-            unseen = (result["status"] == NOT_RUN and result["reason"] not in DECLARED_REASONS
-                      and last.get(key, {}).get("status") == NOT_RUN)
-            if (result["status"] == FAIL or unseen) and case_id(key) not in cases:
-                changed.append(event("observed", key, result["reason"]))
-                cases[case_id(key)] = changed[-1]
-            elif result["status"] == PASS and cases.pop(case_id(key), None):
-                changed.append(event("resolved", key, None))
-            last[key] = result
-        # A stored run covers every configured cell, so a case without one left the check (unless this run is older).
-        for case in [case for case, row in cases.items()
-                     if row["key"] not in found and (when is None or (opened := parse_time(row["occurred_at"])) is None or when >= opened)]:
-            changed.append(event("resolved", cases.pop(case)["key"], "no_longer_checked"))
+            before = previous.get(key, {})
+            case = case_id(key)
+            after_failure = missed(result) and before.get("status") == FAIL
+            if result["status"] == FAIL or after_failure or (missed(result) and missed(before)):
+                if case not in cases:
+                    # Preserve a delayed failure's reason and start time across a single miss.
+                    snapshot, cause = (window[0], before) if after_failure else (newest, result)
+                    cases[case] = event("observed", key, cause["reason"], snapshot)
+                    changed.append(cases[case])
+            elif cases.pop(case, None):
+                changed.append(event("resolved", key, None, newest))
+        for case, row in list(cases.items()):
+            if row["key"] not in found:
+                del cases[case]
+                changed.append(event("resolved", row["key"], "no_longer_checked", newest))
     return cases, events
 
 
