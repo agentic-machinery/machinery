@@ -854,7 +854,13 @@ def _format_refusal_error(reason: StartRefusal, detail: str | None) -> str:
 
 def observe_job(record: dict, observation: dict, *, refused: dict | None = None) -> None:
     """Isolate telemetry failures from both the launch and the original refusal."""
-    try:
+    # Keep a usable receipt even if the optional observer or its data cannot be loaded.
+    fallback = {"schema": "job-shadow.v1", "shadow_only": True, "reason": "shadow_unavailable",
+                "actual_model": record.get("model") if refused is None else None,
+                "actual_pool": record.get("credit_pool") if refused is None else None,
+                "model": None, "pool": None, "match": None}
+    record["job_shadow"] = fallback
+    with suppress(Exception):
         from lu_machinery.dispatcher import job_routing
 
         # No mutable launch options or scope cross the observation boundary.
@@ -869,14 +875,11 @@ def observe_job(record: dict, observation: dict, *, refused: dict | None = None)
         if source.get("review_attempt"):
             task["require_review_verdict"] = True
         task["credit_pool"] = source.get("credit_pool") or (record.get("admission") or {}).get("pacing", {}).get("pool")
+        if refused is None:
+            fallback["actual_pool"] = task["credit_pool"]
         receipt = job_routing.shadow(task, observation["kind"], observation.get("budget"), refused=refused is not None)
         record_json(receipt)  # malformed or non-finite readings must never break publication
         record["job_shadow"] = receipt
-    except Exception:
-        record["job_shadow"] = {"schema": "job-shadow.v1", "shadow_only": True, "reason": "shadow_unavailable",
-                                "actual_model": record.get("model") if refused is None else None,
-                                "actual_pool": record.get("credit_pool") if refused is None else None,
-                                "model": None, "pool": None, "match": None}
 
 
 def record_admission_refusal(

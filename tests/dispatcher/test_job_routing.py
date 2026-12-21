@@ -199,10 +199,13 @@ def test_unknown_label_and_broken_observer_cannot_leak_exception_text_or_change_
         raise ValueError("private diagnostic")
 
     monkeypatch.setattr(job_routing, "load_table", broken)
+    task["admission"] = {"pacing": {"pool": "codex:a"}}
     saved = task.copy()
     store.observe_job(task, {"kind": "hard_code"})
     assert "private" not in json.dumps(task)
-    assert task.pop("job_shadow")["reason"] == "shadow_unavailable"
+    fallback = task.pop("job_shadow")
+    assert fallback["reason"] == "shadow_unavailable"
+    assert (fallback["actual_model"], fallback["actual_pool"]) == (SOL, "codex:a")
     assert task == saved
 
 

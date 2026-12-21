@@ -400,7 +400,7 @@ def test_shadow_cannot_change_launch_bytes_admission_or_write_scope(admission_di
 
     # Freeze run identity, keep the same git start and capture the exact supervisor inputs twice.
     trace = emit.mint_trace()
-    monkeypatch.setattr(emit, "mint_trace", lambda: trace.copy())
+    monkeypatch.setattr(emit, "mint_trace", trace.copy)
     reading = {"generated_at": datetime.now(UTC).isoformat(), "pools": {
         "agy:gemini:b": {"route": {"agent": "agy", "account": "b"}, "target_model": "rolling",
                          "status": "cool", "required_burn_pct_per_hour": 1.0, "burn_pct_per_hour": 0.3,
