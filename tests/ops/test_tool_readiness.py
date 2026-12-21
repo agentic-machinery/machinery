@@ -112,6 +112,20 @@ def test_secret_redaction_cannot_consume_the_root_and_leave_a_path_suffix() -> N
     assert tr.public_error(f"Error: {root} directory name") == "<path>"
 
 
+def test_non_lf_separators_cannot_expose_an_error_path_tail(tmp_path: Path) -> None:
+    """Defect class: splitting at a Unicode separator or control character exposes text after the path root."""
+    for separator in "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029":
+        line = f"Error: /root{separator}private error"
+        assert tr.public_error(line) == "Error: <path>"
+        assert tr.public_error(tr._refusal(CommandResult(2, "", f"launch\n{line}\n"))) == "Error: <path>"
+    # A literal separator is valid inside a JSON string. Dropping that record loses the entire tool result.
+    log = tmp_path / "log"
+    record = json.loads(_codex("python -m pytest", "Error: /root\u2028private error")[0])
+    log.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+    calls = tr._log_calls({"log_paths": {"stdout": str(log)}})
+    assert tr.judge(["tests"], calls, NONCE, "done")["tests"]["error"] == "Error: <path>"
+
+
 def test_error_text_names_the_error_not_the_stack_trace() -> None:
     """Defect class: the panel shows the tail of a stack trace, so a missing browser package cannot be recognised."""
     trace = "Command output:\nthrow err;\nError: Cannot find module 'playwright'\n" + "    at Module._load\n" * 9 + "}\nNode.js v26"
@@ -355,8 +369,12 @@ def test_a_full_peer_is_waited_for_like_a_full_server(tmp_path: Path) -> None:
     full = "dispatcher: placement_server_ineligible: elsewhere: worker_limit"
     tools, slept, asked = _check(tmp_path, {"dry": [2]}, [], full)
     assert slept == [10] and asked == ["dry", "dry", "launch", "wait"]
+    # A peer's placement name must not undo the public label on an unmeasured cell.
+    tools, _, _ = _check(tmp_path, {"dry": [2] * 5}, [], full)
+    assert {row["error"] for row in tools.values()} == {"dispatcher: placement_server_ineligible: <server>: worker_limit"}
     tools, slept, _ = _check(tmp_path, {"dry": [2]}, [], "dispatcher: placement_server_ineligible: elsewhere: hello_mismatch")
     assert slept == [] and {row["reason"] for row in tools.values()} == {"launch_refused"}
+    assert all("elsewhere" not in row["error"] for row in tools.values())
 
 
 @pytest.mark.parametrize("codes", [{"wait": [124]}, {"launch": [124]}, {"launch": [1]}, {"wait": [2]}])

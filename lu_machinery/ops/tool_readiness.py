@@ -67,6 +67,7 @@ _FRAME = re.compile(r"TR:|Command exited with code \d+\.$|Command output:$")
 _ERROR_LINE = re.compile(r"error|denied|forbidden|refused|not found|no module|no such|cannot|unavailable|timed out", re.I)
 # Treat every slash as a possible root. Never guess which characters a path can contain or where it ends.
 _HOST_PATH = re.compile(r"""['"`]?(?:file:)?/.*""")
+_PLACEMENT_NAME = re.compile(r"placement_server_ineligible: [^:]+")
 # A finished task had its chance to call every tool. Any other end leaves an uncalled tool unmeasured.
 _FINISHED = frozenset({"done", "no_deliverable"})
 
@@ -251,7 +252,8 @@ def public_error(text: str) -> str:
 
     It carries no secret, host path or OPSEC finding.
     """
-    lines = [line.strip() for line in text.splitlines() if line.strip() and not _FRAME.match(line.strip())]
+    # Only LF ends a diagnostic. Other separators can be part of a filename.
+    lines = [line.strip() for line in text.split("\n") if line.strip() and not _FRAME.match(line.strip())]
     shown = [line for line in lines if _ERROR_LINE.search(line)][:2] or lines[-3:]
 
     def clean(line: str) -> str:
@@ -259,7 +261,8 @@ def public_error(text: str) -> str:
         if "/" in line and redacted != line:
             # A secret can span the first slash. Neither cutting it short nor losing the root is safe.
             return "<path>"
-        return _HOST_PATH.sub("<path>", redacted)
+        masked = _HOST_PATH.sub("<path>", redacted)
+        return _PLACEMENT_NAME.sub("placement_server_ineligible: <server>", masked)
 
     cleaned = " | ".join(map(clean, shown))
     return "[withheld: the error text did not pass the privacy scan]" if scan_text(cleaned) else cleaned[:MAX_ERROR_CHARS]
@@ -618,12 +621,12 @@ def _launch_args(config: Config, seat: Seat, server: str, task_id: str, prompt: 
 
 def _log_calls(record: Mapping[str, Any]) -> list[Call]:
     with Path(str(record["log_paths"]["stdout"])).open("rb") as handle:
-        return list(tool_calls(handle.read(_MAX_LOG_BYTES).decode("utf-8", errors="replace").splitlines()))
+        return list(tool_calls(jsonl_lines(handle.read(_MAX_LOG_BYTES).decode("utf-8", errors="replace"))))
 
 
 def _refusal(launched: CommandResult) -> str:
     """The refusal line; what comes before it is admission chatter."""
-    return (launched.stderr.strip().splitlines() or [""])[-1]
+    return launched.stderr.strip().rsplit("\n", 1)[-1]
 
 
 def _no_room(launched: CommandResult) -> bool:
