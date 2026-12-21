@@ -12,8 +12,8 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-21 by M#3097 (#2643) to green product main at learn-ukrainian/learn-ukrainian.github.io#14137 (Claude defaults and product tests that pass without a Sonnet seat).
-commit 059cfb9fe55e58be44d7ebc796df7ac2137cfaf5
+# Pinned 2026-12-21 by M#3115 (#3103) to green product main at learn-ukrainian/learn-ukrainian.github.io#14196 (the advisory fixture uses Neon).
+commit 44f456883dffb1aea04a297586f26a16a08e1653
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py
