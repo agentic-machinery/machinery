@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+import shlex
 import subprocess
 import sys
 from collections.abc import Callable
@@ -78,6 +79,8 @@ class ShellTmux(FakeTmux):
     respawned_over_live_agent: list[bool] = field(default_factory=list)
     # Extra panes for list-panes: (session_name, pane_id, pane_dead_int, is_service_int)
     extra_panes: list[tuple[str, str, int, int]] = field(default_factory=list)
+    # Atomic if-shell sends that actually executed: (target, "literal"|"enter", payload)
+    delivered_if_shell_sends: list[tuple[str, str, str]] = field(default_factory=list)
 
     def _session_for_pane_id(self, pane_id: str) -> str | None:
         for name, pane in self.sessions.items():
@@ -87,7 +90,7 @@ class ShellTmux(FakeTmux):
 
     def typed(self, session: str | None = None) -> list[str]:
         if session is None:
-            return super().typed()
+            return super().typed() + [payload for _t, kind, payload in self.delivered_if_shell_sends if kind == "literal"]
         pane_id = getattr(self.sessions.get(session), "pane_id", None)
         out = []
         for call in self.calls:
@@ -95,6 +98,22 @@ class ShellTmux(FakeTmux):
                 target = call[call.index("-t") + 1]
                 if target == f"={session}:" or (pane_id is not None and target == pane_id):
                     out.append(call[call.index("-l") + 1])
+        for target, kind, payload in self.delivered_if_shell_sends:
+            if kind == "literal" and (target == f"={session}:" or (pane_id is not None and target == pane_id)):
+                out.append(payload)
+        return out
+
+    def delivered_enters(self, session: str) -> list[str]:
+        pane_id = getattr(self.sessions.get(session), "pane_id", None)
+        out: list[str] = []
+        for call in self.calls:
+            if call[:2] == ["tmux", "send-keys"] and "Enter" in call:
+                target = call[call.index("-t") + 1]
+                if target == f"={session}:" or (pane_id is not None and target == pane_id):
+                    out.append(target)
+        for target, kind, _payload in self.delivered_if_shell_sends:
+            if kind == "enter" and (target == f"={session}:" or (pane_id is not None and target == pane_id)):
+                out.append(target)
         return out
 
     def _ps_rows(self, *, with_start: bool) -> list[str]:
@@ -161,6 +180,47 @@ class ShellTmux(FakeTmux):
                     continue
                 rows.append(f"{pid_id}\t{dead}\t{is_svc}")
             return self._ok("\n".join(rows) + ("\n" if rows else ""))
+        if argv[:2] == ["tmux", "if-shell"]:
+            self.calls.append(list(argv))
+            for key in ("if-shell", "send-keys"):
+                if key in self.override:
+                    injected = self.override[key]
+                    if isinstance(injected, Exception):
+                        raise injected
+                    return injected
+            assert argv[2:4] == ["-F", "-t"] and len(argv) == 8, argv
+            target, cond, true_cmd, false_cmd = argv[4], argv[5], argv[6], argv[7]
+            assert cond == cg.PANE_SAFE_SEND_FORMAT, cond
+            assert false_cmd == "display-message -p -l withheld", false_cmd
+            session_name = (
+                self._session_for_pane_id(target)
+                if target.startswith("%")
+                else target.strip("=").split(":")[0]
+            )
+            if session_name is None or session_name not in self.sessions:
+                return self._fail(f"can't find pane: {target}")
+            pane = self.sessions[session_name]
+            safe = (
+                getattr(pane, "in_mode", 0) == 0
+                and not getattr(pane, "synchronized", False)
+                and not getattr(pane, "input_off", False)
+            )
+            if not safe:
+                return self._ok("withheld\n")
+            suffix = " ; display-message -p -l sent"
+            assert true_cmd.endswith(suffix), true_cmd
+            tokens = shlex.split(true_cmd[: -len(suffix)])
+            assert tokens[:2] == ["send-keys", "-t"] and tokens[2] == target, tokens
+            if len(tokens) >= 6 and tokens[3:5] == ["-l", "--"]:
+                payload = tokens[5]
+                self.delivered_if_shell_sends.append((target, "literal", payload))
+                self._apply_send_keys_echo(pane, ["tmux", "send-keys", "-t", target, "-l", payload])
+            elif tokens[3:] == ["Enter"]:
+                self.delivered_if_shell_sends.append((target, "enter", "Enter"))
+                self._apply_send_keys_echo(pane, ["tmux", "send-keys", "-t", target, "Enter"])
+            else:
+                raise AssertionError(f"unexpected guarded send-keys command: {tokens}")
+            return self._ok("sent\n")
         if argv[:2] == ["tmux", "display-message"] and "#{pane_in_mode}" in argv[-1]:
             self.calls.append(list(argv))
             if "display-message" in self.override:
@@ -2033,8 +2093,8 @@ def test_lead_claude_inbox_wake_types_after_two_idle_ticks_and_rate_limits_to_15
     assert typed[0].startswith("INBOX WAKE (2026-10-16T12:05:00Z):")
     assert "3 unread" in typed[0] and "seat-wait" in typed[0]
     assert cg.done_lines(typed[0]) == 0 and "HANDOFF NOW" not in typed[0]
-    send_targets = [c[c.index("-t") + 1] for c in h.fake.calls if c[:2] == ["tmux", "send-keys"]]
-    assert send_targets == ["%0", "%0"]  # explicit service pane ID, independent of active focus
+    send_targets = [target for target, _kind, _payload in h.fake.delivered_if_shell_sends]
+    assert send_targets == ["%0", "%0"]  # explicit service pane ID, independent of active focus via atomic if-shell
     assert h.sent == []
     wake = h.state["cto"]["inbox_wake"]
     assert wake["idle_with_unread_since"] == "2026-10-16T12:00:00Z"
@@ -2152,7 +2212,7 @@ def test_lead_claude_inbox_wake_ignores_busy_non_claude_non_lead_and_agent_resta
         h.tick("cto")
         assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 1
     assert h.fake.typed("cto") == []
-    assert not any(call[:2] == ["tmux", "send-keys"] for call in h.fake.calls)
+    assert not any(call[:2] in (["tmux", "send-keys"], ["tmux", "if-shell"]) for call in h.fake.calls)
 
     # Missing or ambiguous service pane defers and resets the streak without typing.
     h.pane("cto").service_pane = False
@@ -2270,11 +2330,8 @@ def test_lead_claude_inbox_wake_fails_closed_on_unknown_human_race_and_send_fail
     del h.fake.override["send-keys"]
 
     def fail_enter_only(argv: list[str]) -> subprocess.CompletedProcess:
-        if argv[:2] == ["tmux", "send-keys"] and "Enter" in argv:
+        if argv[:2] == ["tmux", "if-shell"] and " Enter " in argv[6]:
             return subprocess.CompletedProcess(argv, 1, "", "enter timeout")
-        if argv[:2] == ["tmux", "send-keys"] and "-l" in argv:
-            # Simulate literal text remaining in the prompt buffer.
-            h.pane("cto").text = f"> {argv[argv.index('-l') + 1]}\n  ctx: 200K/1000K (20%)"
         return real_run(argv)
 
     h.guard.tmux.run = fail_enter_only
@@ -2293,12 +2350,13 @@ def test_lead_claude_inbox_wake_fails_closed_on_unknown_human_race_and_send_fail
 
     # Cooldown is measured from post-submission time (not tick start) so read/send latency never shortens 15 minutes.
     h.pane("cto").text = claude_text(20)
+    h.pane("cto")._pre_typed_text = None
     h.advance(5)
     h.tick("cto")  # tick 1
 
     def slow_send(argv: list[str]) -> subprocess.CompletedProcess:
         result = real_run(argv)
-        if argv[:2] == ["tmux", "send-keys"] and "Enter" in argv:
+        if argv[:2] == ["tmux", "if-shell"] and " Enter " in argv[6]:
             h.moment += dt.timedelta(seconds=4)
         return result
 
@@ -2411,7 +2469,7 @@ def test_lead_claude_inbox_wake_defers_synchronized_panes_and_copy_mode(tmp_path
     h.advance(5)
     h.tick("cto")
     assert h.fake.typed("cto") == []
-    assert not any(c[:2] == ["tmux", "send-keys"] for c in h.fake.calls)
+    assert not any(c[:2] in (["tmux", "send-keys"], ["tmux", "if-shell"]) for c in h.fake.calls)
     assert h.state["cto"]["inbox_wake"]["idle_with_unread_since"] == since
     assert h.state["cto"]["inbox_wake"]["wake_count"] == 0
 
@@ -2475,9 +2533,8 @@ def test_lead_claude_inbox_wake_withholds_enter_on_mid_pause_race_and_accepts_wr
     h.guard.tmux.sleep = human_types_during_pause
     h.advance(5)
     h.tick("cto")
-    enter_calls = [c for c in h.fake.calls if c[:2] == ["tmux", "send-keys"] and "Enter" in c]
     assert len(h.fake.typed("cto")) == 1
-    assert enter_calls == []
+    assert h.fake.delivered_enters("cto") == []
     assert h.state["cto"]["inbox_wake"]["wake_count"] == 0
     assert h.state["cto"]["inbox_wake"]["last_wake_at"] is None
     assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 0
@@ -2498,7 +2555,7 @@ def test_lead_claude_inbox_wake_withholds_enter_on_mid_pause_race_and_accepts_wr
     h2.guard.tmux.sleep = mutate_draft_during_pause
     h2.advance(5)
     h2.tick("cto")
-    assert [c for c in h2.fake.calls if c[:2] == ["tmux", "send-keys"] and "Enter" in c] == []
+    assert h2.fake.delivered_enters("cto") == []
     assert h2.state["cto"]["inbox_wake"]["wake_count"] == 0
     assert any("prompt draft does not match" in line for line in h2.logs)
 
@@ -2518,7 +2575,7 @@ def test_lead_claude_inbox_wake_withholds_enter_on_mid_pause_race_and_accepts_wr
         h3.guard.tmux.sleep = flip_flag_during_pause
         h3.advance(5)
         h3.tick("cto")
-        assert [c for c in h3.fake.calls if c[:2] == ["tmux", "send-keys"] and "Enter" in c] == []
+        assert h3.fake.delivered_enters("cto") == []
         assert h3.state["cto"]["inbox_wake"]["wake_count"] == 0
 
     # 4. Agent process restart during the 1s pause withholds Enter.
@@ -2535,7 +2592,7 @@ def test_lead_claude_inbox_wake_withholds_enter_on_mid_pause_race_and_accepts_wr
     h4.guard.tmux.sleep = restart_agent_during_pause
     h4.advance(5)
     h4.tick("cto")
-    assert [c for c in h4.fake.calls if c[:2] == ["tmux", "send-keys"] and "Enter" in c] == []
+    assert h4.fake.delivered_enters("cto") == []
     assert h4.state["cto"]["inbox_wake"]["wake_count"] == 0
     assert h4.state["cto"]["inbox_wake"]["idle"] is None
 
@@ -2560,8 +2617,99 @@ def test_lead_claude_inbox_wake_withholds_enter_on_mid_pause_race_and_accepts_wr
     leading_space_extra = (
         f"{rule}\n❯  {expected}\n{rule}\n  ctx: 200K/1000K (20%)"
     )
-    assert cg.Guard._claude_wake_draft_matches(wrapped_space, expected) is True
-    assert cg.Guard._claude_wake_draft_matches(wrapped_midword, expected) is True
-    assert cg.Guard._claude_wake_draft_matches(extra_text, expected) is False
-    assert cg.Guard._claude_wake_draft_matches(blank_continuation, expected) is False
-    assert cg.Guard._claude_wake_draft_matches(leading_space_extra, expected) is False
+    assert cg.Guard._claude_wake_draft_matches(wrapped_space, expected, layout="bordered") is True
+    assert cg.Guard._claude_wake_draft_matches(wrapped_midword, expected, layout="bordered") is True
+    assert cg.Guard._claude_wake_draft_matches(extra_text, expected, layout="bordered") is False
+    assert cg.Guard._claude_wake_draft_matches(blank_continuation, expected, layout="bordered") is False
+    assert cg.Guard._claude_wake_draft_matches(leading_space_extra, expected, layout="bordered") is False
+    # Layout change fails closed in both directions.
+    assert cg.Guard._claude_wake_draft_matches(wrapped_space, expected, layout="unbordered") is False
+    assert cg.Guard._claude_wake_draft_matches(f"> {expected}\n  ctx: 200K/1000K (20%)", expected, layout="bordered") is False
+
+
+def test_lead_claude_inbox_wake_atomic_if_shell_blocks_post_check_sync_and_preserves_unbordered_transcript_divider(
+    tmp_path: Path,
+) -> None:
+    """Defect class: synchronize-panes flipped after the last flag read broadcasts a wake keystroke, or an older transcript divider strands an unbordered wake."""
+    # 1. synchronize-panes flips ON after the final before-Enter flag read and right before Enter hits the tmux server.
+    (tmp_path / "sync-enter-toctou").mkdir()
+    h_enter = Harness(tmp_path / "sync-enter-toctou", cto=claude_pane(20))
+    h_enter.guard.registry = load_registry()
+    h_enter.unread = 2
+    h_enter.tick("cto")
+    real_enter_run = h_enter.fake.run
+
+    def flip_sync_right_before_enter_send(argv: list[str]) -> subprocess.CompletedProcess:
+        if argv[:2] == ["tmux", "if-shell"] and " Enter " in argv[6]:
+            h_enter.pane("cto").synchronized = True
+        return real_enter_run(argv)
+
+    h_enter.guard.tmux.run = flip_sync_right_before_enter_send
+    h_enter.advance(5)
+    h_enter.tick("cto")
+    assert len(h_enter.fake.typed("cto")) == 1
+    assert h_enter.fake.delivered_enters("cto") == []
+    assert h_enter.state["cto"]["inbox_wake"]["wake_count"] == 0
+    assert h_enter.state["cto"]["inbox_wake"]["last_wake_at"] is None
+    assert h_enter.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 0
+    assert any("tmux pane guard withheld Enter" in line for line in h_enter.logs)
+
+    # 2. synchronize-panes flips ON after the preflight flag read and right before the literal write hits the tmux server.
+    (tmp_path / "sync-write-toctou").mkdir()
+    h_write = Harness(tmp_path / "sync-write-toctou", cto=claude_pane(20))
+    h_write.guard.registry = load_registry()
+    h_write.unread = 2
+    h_write.tick("cto")
+    since = h_write.state["cto"]["inbox_wake"]["idle_with_unread_since"]
+    real_write_run = h_write.fake.run
+
+    def flip_sync_right_before_literal_send(argv: list[str]) -> subprocess.CompletedProcess:
+        if argv[:2] == ["tmux", "if-shell"] and " -l -- " in argv[6]:
+            h_write.pane("cto").synchronized = True
+        return real_write_run(argv)
+
+    h_write.guard.tmux.run = flip_sync_right_before_literal_send
+    h_write.advance(5)
+    h_write.tick("cto")
+    assert h_write.fake.typed("cto") == []
+    assert h_write.fake.delivered_enters("cto") == []
+    assert h_write.state["cto"]["inbox_wake"]["wake_count"] == 0
+    assert h_write.state["cto"]["inbox_wake"]["idle_with_unread_since"] == since
+    assert any("literal write withheld (pane synchronization enabled)" in line for line in h_write.logs)
+
+    # 3. Unexpected stdout from if-shell fails closed (neither sent nor withheld).
+    h_write.pane("cto").synchronized = False
+    h_write.guard.tmux.run = real_write_run
+    h_write.fake.override["if-shell"] = subprocess.CompletedProcess([], 0, "unexpected\n", "")
+    h_write.advance(5)
+    h_write.tick("cto")
+    assert h_write.fake.typed("cto") == []
+    assert h_write.state["cto"]["inbox_wake"]["wake_count"] == 0
+    del h_write.fake.override["if-shell"]
+
+    # 4. Transcript Markdown divider 14 rows above an unbordered prompt (inside the 16-row draft window, outside 12-row idle window) wakes cleanly on tick 2.
+    (tmp_path / "unbordered-divider").mkdir()
+    transcript_with_old_divider = "\n".join(
+        [
+            "Earlier summary",
+            "─" * 20,
+            *(f"reply line {i}" for i in range(1, 13)),
+            ">",
+            "  ctx: 200K/1000K (20%)",
+        ]
+    )
+    h_div = Harness(tmp_path / "unbordered-divider", cto=Pane(text=transcript_with_old_divider, agent="claude"))
+    h_div.guard.registry = load_registry()
+    h_div.unread = 2
+    h_div.tick("cto")
+    assert h_div.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 1
+    assert h_div.fake.typed("cto") == []
+    h_div.advance(5)
+    h_div.tick("cto")
+    assert len(h_div.fake.typed("cto")) == 1
+    assert len(h_div.fake.delivered_enters("cto")) == 1
+    assert h_div.state["cto"]["inbox_wake"]["wake_count"] == 1
+    assert h_div.state["cto"]["inbox_wake"]["last_wake_at"] is not None
+
+    # 5. _tmux_quote safely quotes embedded single quotes and semicolons for tmux if-shell.
+    assert cg.Tmux._tmux_quote("a; b 'c'") == "'a; b '\"'\"'c'\"'\"''"
