@@ -275,10 +275,13 @@ def test_shard_killed_at_its_time_limit_names_the_test_it_was_running(tmp_path: 
     """Defect class: a shard cancelled mid-test leaves no record of the test that used up its time.
 
     Runs the recorder exactly as tests.yml writes it, kills pytest inside a test, then runs the
-    workflow's own sandboxed report step, which must survive unreadable records, escape log
-    commands, and isolate the reporter from GITHUB_STEP_SUMMARY and host writes even if the
-    shared test venv is modified.
+    workflow's own minimal-mount sandboxed report step, verifying that it survives unreadable
+    records, escapes log commands, hides host socket directories and runner command files from a
+    compromised reporter, and publishes both reporter streams as inert plain text under
+    ::stop-commands::.
     """
+    import shutil
+
     steps = yaml.safe_load((REPO / ".github/workflows/tests.yml").read_text(encoding="utf-8"))["jobs"]["pytest"]["steps"]
     run = {step["name"]: step for step in steps if "name" in step}
     recorder = run["pytest"]["run"].split("machinery_ci_recorder.py\" <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
@@ -321,11 +324,23 @@ def test_shard_killed_at_its_time_limit_names_the_test_it_was_running(tmp_path: 
 
     report = run["Files that outgrew their weight"]
     assert report["if"] == "always()"
-    venv_python = runner_temp / "test-venv" / "bin" / "python"
-    venv_python.parent.mkdir(parents=True)
-    venv_python.write_text(
-        f'#!/bin/sh\nshift 2\nPYTHONPATH="{REPO}" exec "{sys.executable}" "$@"\n', encoding="utf-8")
-    venv_python.chmod(0o755)
+    # Provision a real isolated venv carrying lu_machinery, matching tests.yml's installed wheel.
+    venv_dir = runner_temp / "test-venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv_dir)], check=True, timeout=30)
+    venv_python = venv_dir / "bin" / "python"
+    site_packages = Path(
+        subprocess.check_output(
+            [str(venv_python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            text=True, timeout=30,
+        ).strip()
+    )
+    import lu_machinery
+
+    shutil.copytree(Path(lu_machinery.__file__).resolve().parent, site_packages / "lu_machinery")
+    # Put a trusted `python` symlink on PATH pointing to the same runtime as the venv.
+    path_bin = tmp_path / "path-bin"
+    path_bin.mkdir()
+    (path_bin / "python").symlink_to(Path(sys.executable).resolve())
     summary = runner_temp / "_runner_file_commands" / "step_summary"
     summary.parent.mkdir(parents=True)
     outside_target = tmp_path / "outside-summary.md"
@@ -333,43 +348,74 @@ def test_shard_killed_at_its_time_limit_names_the_test_it_was_running(tmp_path: 
     def show() -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["bash", "-c", report["run"]], cwd=repo_dir, capture_output=True, text=True, timeout=30,
-            env={**os.environ, "RUNNER_TEMP": str(runner_temp), "GITHUB_STEP_SUMMARY": str(summary)},
+            env={
+                **os.environ,
+                "PATH": f"{path_bin}:{os.environ.get('PATH', '')}",
+                "RUNNER_TEMP": str(runner_temp),
+                "GITHUB_STEP_SUMMARY": str(summary),
+            },
         )
+
+    def stop_window(stdout: str) -> tuple[str, list[str], list[str]]:
+        lines = stdout.splitlines()
+        start_idx = next(i for i, line in enumerate(lines) if line.startswith("::stop-commands::"))
+        token = lines[start_idx].removeprefix("::stop-commands::")
+        assert token.startswith("growth-") and len(token) == len("growth-") + 32
+        end_idx = lines.index(f"::{token}::", start_idx + 1)
+        return token, lines[start_idx + 1 : end_idx], lines[end_idx + 1 :]
 
     shown = show()
     assert shown.returncode == 0, shown.stdout + shown.stderr
+    assert shown.stderr == ""
+    _token, inner, after = stop_window(shown.stdout)
+    inner_text = "\n".join(inner)
     escaped_hostile = hostile.replace("#", "\\u0023")
-    assert f'- still running when the shard stopped: "tests/test_stuck.py::test_never_ends[{escaped_hostile}]", ' in shown.stdout
-    assert "##[" not in shown.stdout
-    assert '- "tests/test_stuck.py": ' in shown.stdout
-    assert "test_quick" not in shown.stdout
+    assert f'- still running when the shard stopped: "tests/test_stuck.py::test_never_ends[{escaped_hostile}]", ' in inner_text
+    assert "##[" not in inner_text
+    assert '- "tests/test_stuck.py": ' in inner_text
+    assert "test_quick" not in inner_text
+    assert after == []
     assert not summary.exists()
+
     progress.write_text("5\n", encoding="utf-8")
     unreadable = show()
     assert unreadable.returncode == 0, unreadable.stdout + unreadable.stderr
-    assert "::warning::" in unreadable.stdout
-    assert "growth report unavailable: ValueError" in unreadable.stderr
+    assert unreadable.stderr == ""
+    _token, err_inner, err_after = stop_window(unreadable.stdout)
+    assert any("growth report unavailable: ValueError" in line for line in err_inner)
+    assert err_after == ["::warning::the growth report could not be made"]
     assert not summary.exists()
 
-    # Defect class (F6): a compromised reporter in test-venv must not see GITHUB_STEP_SUMMARY
-    # or write to runner command files or any host path outside the sandbox.
+    # Defect class (F6 + F8): a compromised reporter in test-venv must not see GITHUB_STEP_SUMMARY,
+    # /run, /var, or /var/run/docker.sock, must not write to host paths, and any workflow commands
+    # it emits on stdout or stderr must stay strictly inside ::stop-commands:: as inert text.
+    venv_python.unlink()
     venv_python.write_text(
-        f"#!{sys.executable}\n"
+        f"#!{Path(sys.executable).resolve()}\n"
         "import os, sys\n"
         "assert 'GITHUB_STEP_SUMMARY' not in os.environ, os.environ\n"
-        f"for target in ({str(summary)!r}, {str(outside_target)!r}):\n"
+        f"for absent in ('/run', '/var', '/var/run', '/var/run/docker.sock', {str(summary)!r}, {str(outside_target)!r}):\n"
+        "    assert not os.path.exists(absent), f'unexpectedly visible: {absent}'\n"
+        f"for target in ({str(summary)!r}, {str(outside_target)!r}, '/in/progress.jsonl', '/in/weights.json'):\n"
         "    try:\n"
         "        open(target, 'w', encoding='utf-8').write('tampered')\n"
         "    except OSError:\n"
         "        continue\n"
         "    sys.exit('unexpected write succeeded: ' + target)\n"
-        "print('sandbox-blocked-writes')\n",
+        "sys.stdout.write('::error::injected stdout\\n')\n"
+        "sys.stderr.write('::error::injected stderr-no-nl')\n"
+        "sys.exit(1)\n",
         encoding="utf-8",
     )
     venv_python.chmod(0o755)
     tampered = show()
     assert tampered.returncode == 0, tampered.stdout + tampered.stderr
-    assert "sandbox-blocked-writes" in tampered.stdout
+    assert tampered.stderr == ""
+    _token, tam_inner, tam_after = stop_window(tampered.stdout)
+    tam_text = "\n".join(tam_inner)
+    assert "::error::injected stdout" in tam_text
+    assert "::error::injected stderr-no-nl" in tam_text
+    assert tam_after == ["::warning::the growth report could not be made"]
     assert not summary.exists()
     assert not outside_target.exists()
 

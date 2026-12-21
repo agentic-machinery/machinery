@@ -1000,10 +1000,10 @@ jobs:
           "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests durations "$report"
 
       # always(): a shard cancelled at its time limit still says which files grew.
-      # Diagnostic only: runs under env -i in a read-only, networkless bubblewrap
-      # sandbox with RUNNER_TEMP hidden so neither the environment nor the
-      # filesystem exposes GitHub workflow command files; prints to the job log
-      # only and never changes the shard's result when the report cannot be made.
+      # Diagnostic only: runs under env -i in a minimal-mount, read-only,
+      # networkless bubblewrap sandbox (no host-root bind, no /run or /var host
+      # sockets, no RUNNER_TEMP/command files) with workflow commands stopped
+      # around both reporter streams; never changes the shard's result on failure.
       - name: Files that outgrew their weight
         if: always()
         run: |
@@ -1019,15 +1019,57 @@ jobs:
             echo "::warning::the growth report could not be made"
             exit 0
           fi
-          if ! env -i "$bwrap_bin" --unshare-all --die-with-parent \
-            --ro-bind / / --dev /dev --proc /proc \
-            --tmpfs /tmp --tmpfs "$RUNNER_TEMP" \
-            --ro-bind "$RUNNER_TEMP/test-venv" "$RUNNER_TEMP/test-venv" \
-            --ro-bind "$work/progress.jsonl" "$work/progress.jsonl" \
-            --ro-bind "$PWD/tests/pytest_shard_weights.json" "$PWD/tests/pytest_shard_weights.json" \
-            --chdir "$PWD" -- \
-            "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests growth \
-            --progress "$work/progress.jsonl" --durations tests/pytest_shard_weights.json; then
+          weights_file="$PWD/tests/pytest_shard_weights.json"
+          if [ ! -d "$RUNNER_TEMP/test-venv" ] || [ -L "$RUNNER_TEMP/test-venv" ] \
+            || [ ! -f "$weights_file" ] || [ -L "$weights_file" ]; then
+            echo "::warning::the growth report could not be made"
+            exit 0
+          fi
+          py_bin="$(command -v python || command -v python3 || true)"
+          if [ -z "$py_bin" ] || ! py_real="$(readlink -f "$py_bin")" || [ ! -f "$py_real" ]; then
+            echo "::warning::the growth report could not be made"
+            exit 0
+          fi
+          py_root="$(dirname "$(dirname "$py_real")")"
+          bwrap_args=(--unshare-all --die-with-parent --ro-bind /usr /usr --dev /dev --proc /proc --tmpfs /tmp)
+          for sys_path in /bin /lib /lib64 /sbin; do
+            if [ -L "$sys_path" ]; then
+              bwrap_args+=(--symlink "$(readlink "$sys_path")" "$sys_path")
+            elif [ -d "$sys_path" ]; then
+              bwrap_args+=(--ro-bind "$sys_path" "$sys_path")
+            fi
+          done
+          if [ -f /etc/ld.so.cache ]; then
+            bwrap_args+=(--ro-bind /etc/ld.so.cache /etc/ld.so.cache)
+          fi
+          case "$py_root" in
+            /usr|/usr/*) ;;
+            /opt/hostedtoolcache/*|/home/*/.local/share/uv/python/*)
+              if [ ! -d "$py_root" ] || [ -L "$py_root" ]; then
+                echo "::warning::the growth report could not be made"
+                exit 0
+              fi
+              bwrap_args+=(--ro-bind "$py_root" "$py_root")
+              ;;
+            *)
+              echo "::warning::the growth report could not be made"
+              exit 0
+              ;;
+          esac
+          bwrap_args+=(
+            --ro-bind "$RUNNER_TEMP/test-venv" /venv
+            --ro-bind "$work/progress.jsonl" /in/progress.jsonl
+            --ro-bind "$weights_file" /in/weights.json
+            --chdir /tmp
+          )
+          stop_token="growth-$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
+          printf '::stop-commands::%s\n' "$stop_token"
+          rc=0
+          env -i "$bwrap_bin" "${bwrap_args[@]}" -- \
+            /venv/bin/python -I -B -m lu_machinery.ci.split_tests growth \
+            --progress /in/progress.jsonl --durations /in/weights.json 2>&1 || rc=$?
+          printf '\n::%s::\n' "$stop_token"
+          if [ "$rc" -ne 0 ]; then
             echo "::warning::the growth report could not be made"
           fi
 
