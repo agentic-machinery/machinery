@@ -143,13 +143,17 @@ def _meter_budget(spec, *, placed=False):
     return meter, budget, budget_error
 
 
-def pace_decision(spec, hold, *, budget=None, budget_error=None, review=False, preview=False, retry=False):
+def pace_decision(spec, hold, *, budget=None, budget_error=None, review=False, preview=False, retry=False,
+                  observation=None):
     """Reuse the locked evaluation's snapshot, fetching only for otherwise unmetered modes."""
     from lu_machinery.dispatcher import allowance_pacing, pool_selector
 
     if budget is None and budget_error is None:
         budget, _ = _monitor_json(pool_selector.read_budget)
-    return allowance_pacing.decide(store.tasks_dir(), spec, hold, budget, review=review, preview=preview, retry=retry)
+    decision = allowance_pacing.decide(store.tasks_dir(), spec, hold, budget, review=review, preview=preview, retry=retry)
+    if observation is not None:
+        observation["budget"] = budget  # receipt only, no second Monitor read
+    return decision
 
 
 def evaluate(
@@ -1142,7 +1146,7 @@ def refresh_after_settlement(task_id: str, run_nonce: str, *, unused: bool = Fal
 @contextlib.contextmanager
 def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, spec=None, orchestrator=None,
             linkage=None, launch=None, run_nonce=None, turn_ttl_s=None,
-            placement_decision=None, peer_limit=0, review: bool = False):
+            placement_decision=None, peer_limit=0, review: bool = False, observation=None):
     """Publish a creation hold for either mode; release unused setup only when its tree is absent.
 
     An orchestrator turn (``orchestrator`` is its ``{"stream": ...}`` record field) first claims its stream's
@@ -1253,7 +1257,8 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
             report(locked, force_reason=force_reason)
         # The host slot is published. Never wait for Monitor or the ledger under the capacity lock.
         if spec is not None and hold is not None:
-            pace = pace_decision(spec, hold, budget=budget, budget_error=budget_error, review=review)
+            pace = pace_decision(spec, hold, budget=budget, budget_error=budget_error, review=review,
+                                 observation=observation)
             hold["admission"]["pacing"] = pace
             if pace["mode"] == "enforce" and not pace["admit"]:
                 raise Refused(f"allowance pacing: {pace['reason']}; retry when the pool has room", 3,
