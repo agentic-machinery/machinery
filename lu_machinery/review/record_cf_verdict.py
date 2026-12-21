@@ -80,6 +80,7 @@ from lu_machinery.orchestration.fleet_repos import (
     FleetRepoError,
     load_fleet_repos,
     repository_identity,
+    repository_review_risk,
     repository_slugs,
     resolve_fleet_repo_by_slug,
     resolve_payload_fleet_repo,
@@ -2297,7 +2298,8 @@ def _critical_review(task: Mapping[str, Any], facts: BranchReviewFacts) -> bool:
     """A review whose approval is a security sign-off: the security profile, critical risk or a security path."""
     profile = str(task.get("review_profile") or "code").strip().casefold()
     risk = str(task.get("review_risk") or "").strip().casefold()
-    return profile == "security" or risk == "critical" or is_security_sensitive_change(facts.changed_paths)
+    return (profile == "security" or risk == "critical" or is_security_sensitive_change(facts.changed_paths)
+            or repository_review_risk(facts.repository) == "critical")
 
 
 def _requires_code_profile(facts: BranchReviewFacts) -> bool:

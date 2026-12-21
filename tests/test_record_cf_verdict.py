@@ -986,9 +986,19 @@ def test_external_verdict_only_writes_upstream_status_when_enabled(monkeypatch, 
     """A trusted external verdict must be usable without control of the upstream's status checks."""
     from dataclasses import replace
 
+    from lu_machinery.orchestration import fleet_repos
+
     tasks, comments, calls = setup_record(monkeypatch, tmp_path)
     catalog = recorder.load_fleet_repos()
-    catalog["unit"] = replace(catalog["unit"], external=True, verdict_recorder=with_status)
+    catalog["unit"] = replace(catalog["unit"], external=True, verdict_recorder=with_status, review_risk="critical")
+    monkeypatch.setattr(fleet_repos, "_bundled_catalog", lambda: catalog)
+    # Neither a missing request nor an explicit low risk can waive the row's critical sign-off.
+    if with_status:
+        write_task(tasks, review_risk="low")
+    with pytest.raises(recorder.RecordError, match="SECURITY_APPROVAL_REFUSED: critical review"):
+        recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert not comments and calls == {"posts": 0, "statuses": 0}
+    write_task(tasks, reply=attested_approval())
     result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert result["status"] == ("posted" if with_status else "external-comment-only")
     assert calls == {"posts": 1, "statuses": int(with_status)}

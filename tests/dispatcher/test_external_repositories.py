@@ -202,6 +202,8 @@ def _publisher_transport(comments, writes, heads, *, head_repo=REPOSITORY):
             path = urlsplit(argv[4]).path
             if path == "user":
                 data = {"login": "fleet"}
+            elif path.endswith("/issues/42"):
+                data = {"number": 42, "state": "open"}
             elif path.endswith("/pulls/4"):
                 repo = {"full_name": REPOSITORY}
                 data = {"number": 4, "state": "open", "draft": True,
@@ -213,7 +215,7 @@ def _publisher_transport(comments, writes, heads, *, head_repo=REPOSITORY):
                 data = [[{"filename": "CHANGELOG.md", "status": "modified"}]]
             elif "/compare/" in path:
                 data = {"files": [{"filename": "CHANGELOG.md", "status": "modified"}]}
-            elif path.endswith("/pulls"):
+            elif path.endswith(("/pulls", "/issues/42/timeline")):
                 data = [[]] if "--slurp" in argv else []
             else:
                 pytest.fail(f"unexpected read {path}")
@@ -227,7 +229,10 @@ def _publisher_transport(comments, writes, heads, *, head_repo=REPOSITORY):
 def test_external_draft_edit_comment_keep_scans_and_destination(registry, synthetic_opsec):
     writes = []
     runner = _publisher_transport([], writes, iter(()))
-    github.publish("pr-create", repo=REPOSITORY, title="Example", body="Text", base="main",
+    with pytest.raises(gate.PublishBlocked, match="PR_ISSUE_LINK_REQUIRED"):
+        github.publish("pr-create", repo=REPOSITORY, title="Example", body="Text", base="main",
+                       head="codex/change", draft=True, runner=runner)
+    github.publish("pr-create", repo=REPOSITORY, title="Example", body="Refs #42", base="main",
                    head="codex/change", draft=True, runner=runner)
     github.publish("pr-edit", repo=REPOSITORY, number=4, title="Edited", runner=runner)
     github.publish("pr-comment", repo=REPOSITORY, number=4, body="Text", runner=runner)
@@ -238,7 +243,7 @@ def test_external_draft_edit_comment_keep_scans_and_destination(registry, synthe
     assert all(argv[argv.index("--repo") + 1] == REPOSITORY for argv in writes)
 
 
-@pytest.mark.parametrize("case", ["missing", "rejected", "other-head", "moved", "edited", "forged", "fork", "approved"])
+@pytest.mark.parametrize("case", ["missing", "rejected", "other-head", "moved", "edited", "forged", "fork", "same-family", "approved"])
 def test_external_ready_checks_even_trivial_drafts_and_rereads_head(registry, synthetic_opsec, case):
     comments = [] if case == "missing" else [
         {"id": 1, **recorded_verdict("b" * 40 if case == "other-head" else SHA,
@@ -246,6 +251,14 @@ def test_external_ready_checks_even_trivial_drafts_and_rereads_head(registry, sy
     ]
     if case == "forged":
         comments[0]["user"] = {"login": "other"}
+    if case == "same-family":
+        from lu_machinery.review.record_cf_verdict import build_comment
+
+        comments[0]["body"] = build_comment(
+            sha=SHA, task_id="other-reviewer", started="2026-09-23T11:00:00.000001+00:00",
+            verdict="APPROVED", model=current_sol(), family="openai", author_models=("gpt-6.3-astra",),
+            reply="VERDICT: APPROVED",
+        )
     writes = []
     runner = _publisher_transport(comments, writes, iter((SHA, "c" * 40 if case == "moved" else SHA)),
                                   head_repo="other/repo" if case == "fork" else REPOSITORY)
@@ -276,7 +289,7 @@ def test_external_overrides_change_only_the_declaring_target(registry, synthetic
     assert projects.public_key("example", REPOSITORY, "pull_requests") == "ex"
     writes = []
     runner = _publisher_transport([], writes, iter(()))
-    github.publish("pr-create", repo=REPOSITORY, title="Example", body="Text", base="main",
+    github.publish("pr-create", repo=REPOSITORY, title="Example", body="Refs #42", base="main",
                    head="codex/change", runner=runner)
     assert "--draft" not in writes[0]
     github.publish("pr-ready", repo=REPOSITORY, number=4, runner=runner)
@@ -304,6 +317,24 @@ def test_external_typed_verdict_cannot_be_substituted_by_an_ordinary_comment(reg
     with pytest.raises(gate.PublishBlocked):
         github.publish("pr-comment", repo=REPOSITORY, number=4, body=body, runner=runner)
     assert len(writes) == 1
+
+
+@pytest.mark.parametrize(("floor", "expected"), [(None, "high"), ("medium", "medium"), ("low", "low")])
+def test_external_docs_and_deletions_cannot_waive_the_review_floor(registry, floor, expected, monkeypatch, capsys):
+    from lu_machinery.review import record_cf_verdict, tiers
+
+    if floor:
+        _write_rows(registry, {**ROW, "review_risk": floor})
+    adapter = record_cf_verdict.GitHubAdapter(registry.parent)
+    rows = []
+    monkeypatch.setattr(adapter, "pr_file_rows", lambda *_: rows)
+    for path, status in (("CHANGELOG.md", "modified"), ("docs/guide.md", "modified"), ("src/item.py", "removed")):
+        rows[:] = [{"filename": path, "status": status}]
+        assert record_cf_verdict._pr_files_and_tier(adapter, REPOSITORY, 4)[1] == expected
+    files = registry.with_suffix(".json")
+    files.write_text(json.dumps(rows))
+    assert tiers.main(["--rows-file", str(files), "--repository", REPOSITORY]) == 0
+    assert json.loads(capsys.readouterr().out)["risk"] == (floor or "critical")
 
 
 @pytest.mark.parametrize(("floor", "requested", "path", "expected"), [
