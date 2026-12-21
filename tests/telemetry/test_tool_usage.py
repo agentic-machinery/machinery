@@ -229,10 +229,26 @@ def test_test_command_keeps_an_escaped_option_value_whole(tmp_path: Path) -> Non
     """Defect class: an escaped space splits one credential value, leaking a path-shaped fragment to the span."""
     usage = tool_usage.summarize_log(_log(tmp_path, [
         _claude_call("a", "Bash", {"command": "pytest --vault-token s3cr3t\\ Zq81/value tests/it/test_vault.py"}),
-        _claude_call("b", "Bash", {"command": "pytest -q tests/a.py --flag \\"}),  # dangling escape: no boundaries
+        _claude_call("b", "Bash", {"command": "pytest -q tests/a.py --flag \\"}),  # dangling escape: omit details
     ]))
     assert usage is not None
-    assert usage.test_commands == ["pytest --vault-token tests/it/test_vault.py", "pytest"]
+    assert usage.test_commands == ["pytest --vault-token tests/it/test_vault.py"]
+
+
+def test_escaped_whitespace_in_wrapper_option_value_is_never_split_into_a_runner(tmp_path: Path) -> None:
+    """Defect class: an escaped space in a wrapper option value splits into a fake runner basename and exports
+    unrelated command arguments into ``lu.tools.tests.commands``."""
+    usage = tool_usage.summarize_log(_log(tmp_path, [
+        _claude_call("1", "Bash", {"command": "npx --prefix /private/a\\ b/vitest mytool private/secret/path.ts"}),
+        _claude_call("2", "Bash", {"command": "npx --prefix=/private/a\\ b/jest mytool private/secret/path.js"}),
+        _claude_call("3", "Bash", {"command": "env -C /private/a\\ b/pytest mytool private/secret/path.py"}),
+        _claude_call("4", "Bash", {"command": "npx --prefix '/private/a b/vitest private/secret/unclosed.ts"}),
+        _claude_call("5", "Bash", {"command": "npx --prefix /private/a\\ b/playwright mytool private/secret/a.ts"}),
+    ]))
+    assert usage is not None
+    assert usage.test_runs == 0
+    assert usage.browser_runs == 0
+    assert usage.test_commands == []
 
 
 def test_a_node_run_is_counted_but_its_footer_is_never_a_result(tmp_path: Path) -> None:
@@ -272,25 +288,55 @@ def test_wrapper_option_values_are_stripped_from_exported_test_commands(tmp_path
 
 
 def test_compound_and_oversized_commands_stay_bounded_and_preserve_task_span(tmp_path: Path) -> None:
-    """Defect class: a long compound shell command causes quadratic scanning or delays locked settlement export."""
-    import time
+    """Defect class: a long compound shell command or whitespace-padded script causes quadratic parsing work on the
+    locked settlement path, or an oversized command drops the task span."""
+    import sys
+    from types import FrameType
+    from typing import Any
 
     from lu_machinery.telemetry import otlp
 
-    compound = ";a" * 3900 + "/x"
-    unclosed_heredocs = "<<EOF\n" * 1000
+    def trace_steps(command: str) -> int:
+        steps = 0
+        target_file = tool_usage.__file__
+
+        def tracer(frame: FrameType, event: str, _arg: Any) -> Any:
+            nonlocal steps
+            if event == "line" and frame.f_code.co_filename == target_file:
+                steps += 1
+            return tracer
+
+        collector = tool_usage._Collector()
+        previous = sys.gettrace()
+        sys.settrace(tracer)
+        try:
+            collector.call("Bash", {"command": command})
+        finally:
+            sys.settrace(previous)
+        return steps
+
+    # Deterministic scaling check (4x input must remain well below quadratic 16x work).
+    small_compound = trace_steps(";a" * 200 + "/x")
+    large_compound = trace_steps(";a" * 800 + "/x")
+    assert large_compound < small_compound * 6
+
+    small_browser = trace_steps("import" + " " * 200 + "x # playwright")
+    large_browser = trace_steps("import" + " " * 800 + "x # playwright")
+    assert large_browser < small_browser * 6
+
+    # Browser script detection still catches valid Playwright imports and rejects whitespace non-matches.
+    assert tool_usage._has_browser_script("node -e \"const p = require ( '@playwright/test' );\"")
+    assert tool_usage._has_browser_script("python -c 'from playwright.sync_api import sync_playwright'")
+    assert not tool_usage._has_browser_script("import" + " " * 800 + "x # playwright")
+
+    unclosed_heredocs = "<<EOF\n" * 500
     oversized = "pytest -q tests/a.py; " + "x" * tool_usage.MAX_COMMAND_INPUT_CHARS
-    events = [
-        _claude_call("1", "Bash", {"command": compound}),
+    usage = tool_usage.summarize_log(_log(tmp_path, [
+        _claude_call("1", "Bash", {"command": ";a" * 800 + "/x"}),
         _claude_call("2", "Bash", {"command": unclosed_heredocs}),
         _claude_call("3", "Bash", {"command": oversized}),
-    ]
-    started = time.monotonic()
-    usage = tool_usage.summarize_log(_log(tmp_path, events))
-    elapsed = time.monotonic() - started
-
+    ]))
     assert usage is not None
-    assert elapsed < 0.5
     assert usage.calls == 3
     assert usage.github_reads == 0
     assert usage.test_runs == 0  # oversized command skipped for command-derived details

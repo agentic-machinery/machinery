@@ -12,7 +12,7 @@ import logging
 import re
 import shlex
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -35,13 +35,13 @@ _logger = logging.getLogger(__name__)
 # and the normalized ``{name, arguments, ...}`` records a bound review attempt's trace writes in place of its stream).
 _TOOL_MARKERS = (b"tool", b"command_execution", b"web_search", b"file_change", b'"arguments"')
 
-# Single-pass, per-segment command recognizers: each segment is isolated once before inspecting its executable,
-# avoiding cross-separator backtracking.
-_TOKEN = re.compile(r"\S+")
+# Single-pass, per-segment command recognizers: each segment is isolated once and parsed through a single
+# shell-aware token stream (``shlex.split``), avoiding cross-separator backtracking and tokenizer mismatches.
 _ENV_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _DURATION = re.compile(r"\d+(?:\.\d+)?[smhd]?\Z")
 _PYTHON_EXE = re.compile(r"python3?(?:\.\d+)?\Z")
 _HEREDOC_OP = re.compile(r"""<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1""")
+_BROWSER_KEYWORD = re.compile(r"\b(?:require|import|from)\b")
 _WRAPPER_VALUE_FLAGS = frozenset({
     "-s", "--signal", "-k", "--kill-after", "-n", "--adjustment", "-u", "--unset", "-C", "--chdir",
     "-f", "--format", "-o", "--output", "--with", "--python", "--directory", "--project",
@@ -54,8 +54,6 @@ _PYTHON_VALUE_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
 _GH_READ_GROUPS = frozenset({"pr", "issue", "run", "repo", "release", "workflow", "label", "search", "cache"})
 _GH_READ_VERBS = frozenset({"view", "list", "diff", "checks", "status", "search", "download", "watch"})
 _GH_WRITE_METHODS = frozenset({"POST", "PATCH", "PUT", "DELETE"})
-# A script handed to an interpreter (a heredoc, ``node -e``) that drives Playwright, read from the bounded command.
-_BROWSER_SCRIPT = re.compile(r"""(?:require|import)\s*\(?\s*['"](?:playwright|@playwright/test)['"]|from\s+playwright\b""")
 _EXTERNAL_URL = re.compile(r"https?://(?!(?:127\.\d+\.\d+\.\d+|localhost|\[::1\])(?:[:/\s'\"]|\Z))")
 _COUNT = re.compile(r"\b(\d+) (passed|failed|errors?)\b")
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -183,16 +181,8 @@ def test_counts(output: str, runner: str) -> tuple[int, int] | None:
     return None
 
 
-def _shown_arguments(segment: str) -> list[str]:
-    """The flag names and positional test paths of a test runner's own arguments (``segment``), nothing else.
-
-    Words are split as the shell splits them, so an escaped space never splits one value into a path-shaped
-    fragment; a segment the shell syntax cannot split shows no argument at all.
-    """
-    try:
-        words = shlex.split(segment)
-    except ValueError:
-        return []
+def _shown_arguments(words: Sequence[str]) -> list[str]:
+    """The flag names and positional test paths of a test runner's shell-split arguments, nothing else."""
     kept: list[str] = []
     after_option = False  # the previous word was a flag that may take this word as its value
     for word in words:
@@ -206,6 +196,37 @@ def _shown_arguments(segment: str) -> list[str]:
             kept.append(word)
         after_option = False
     return kept
+
+
+def _has_browser_script(command: str) -> bool:
+    """Detect a Playwright import/require in ``command`` with strictly linear forward scanning."""
+    if "playwright" not in command:
+        return False
+    n = len(command)
+    for match in _BROWSER_KEYWORD.finditer(command):
+        keyword = match.group(0)
+        pos = match.end()
+        if keyword == "from":
+            if pos < n and command[pos].isspace():
+                while pos < n and command[pos].isspace():
+                    pos += 1
+                if command.startswith("playwright", pos):
+                    end = pos + len("playwright")
+                    if end == n or not (command[end].isalnum() or command[end] == "_"):
+                        return True
+            continue
+        while pos < n and command[pos].isspace():
+            pos += 1
+        if pos < n and command[pos] == "(":
+            pos += 1
+            while pos < n and command[pos].isspace():
+                pos += 1
+        if pos < n and command[pos] in {"'", '"'}:
+            for pkg in ("playwright", "@playwright/test"):
+                end = pos + 1 + len(pkg)
+                if command.startswith(pkg, pos + 1) and end < n and command[end] in {"'", '"'}:
+                    return True
+    return False
 
 
 def _unwrap_shell(command: str) -> str:
@@ -334,7 +355,8 @@ def _split_segments(command: str) -> list[tuple[str, str]]:
             if ch == '"':
                 quote = None
             i += 1
-    flush()
+    if quote is None:
+        flush()
     return segments
 
 
@@ -418,13 +440,6 @@ def _is_gh_api_write(tokens: list[str], start: int) -> bool:
             return True
         idx += 1
     return False
-
-
-def _token_end(text: str, token_index: int) -> int:
-    for idx, match in enumerate(_TOKEN.finditer(text)):
-        if idx == token_index:
-            return match.end()
-    return len(text)
 
 
 def _match_test_runner(tokens: list[str], idx: int) -> tuple[str, int] | None:
@@ -545,10 +560,13 @@ class _Collector:
             self._command_chars = MAX_TOTAL_COMMAND_CHARS
             return
         self._command_chars += len(command)
-        saw_browser = bool(_BROWSER_SCRIPT.search(command))
-        matched_test: tuple[str, str] | None = None
+        saw_browser = _has_browser_script(command)
+        matched_test: tuple[str, list[str]] | None = None
         for raw_seg, blank_seg in _split_segments(command):
-            tokens = blank_seg.split()
+            try:
+                tokens = shlex.split(blank_seg)
+            except ValueError:
+                continue  # unestablished shell word boundaries: omit command details for this segment
             if not tokens:
                 continue
             idx = _skip_wrappers(tokens)
@@ -576,14 +594,14 @@ class _Collector:
                 usage.web_fetches += 1
             if matched_test is None and (found := _match_test_runner(tokens, idx)) is not None:
                 runner_name, end_tok = found
-                matched_test = (runner_name, blank_seg[_token_end(blank_seg, end_tok):])
+                matched_test = (runner_name, tokens[end_tok + 1:])
         if saw_browser:
             usage.browser_runs += 1
         if matched_test is None:
             return
         usage.test_runs += 1
-        name, segment = matched_test
-        shown = (redact_text(" ".join([name, *_shown_arguments(segment)])) or "")[:MAX_COMMAND_CHARS]
+        name, arg_tokens = matched_test
+        shown = (redact_text(" ".join([name, *_shown_arguments(arg_tokens)])) or "")[:MAX_COMMAND_CHARS]
         if shown and shown not in usage.test_commands and len(usage.test_commands) < MAX_TEST_COMMANDS:
             usage.test_commands.append(shown)
         if has_output:

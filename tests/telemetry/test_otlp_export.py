@@ -387,6 +387,56 @@ def test_escaped_symlink_and_ambiguous_edit_targets_are_counted_without_names(tm
     assert missing_attrs["lu.changes.tool_edited_outside_checkout"] == len(escaped | inside_spellings)
 
 
+def test_worker_publish_reap_republish_exports_task_span_once_and_keeps_settlement_updates(
+        batch_state: Path, tmp_path: Path, receiver: _Receiver, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: republishing a terminal task record after worktree removal re-exports the same span with
+    contradictory checkout facts and a false outside-edit count."""
+    import shutil
+
+    from lu_machinery.dispatcher import store
+
+    for name, value in receiver.env.items():
+        monkeypatch.setenv(name, value)
+    checkout = tmp_path / "checkout"
+    (checkout / "lu_machinery").mkdir(parents=True)
+    record_path = batch_state / "tasks" / "task-a.json"
+    running = {
+        "schema_version": 2, "task_id": "task-a", "run_nonce": "a" * 32, "status": "running", "repo": "pub",
+        "agent": "claude", "model": "claude-opus-5-5", "effort": "high", "mode": "workspace-write",
+        "trace_id": TRACE, "span_id": SPAN, "parent_span_id": PARENT, "worktree_path": str(checkout),
+    }
+    record_path.write_text(json.dumps(running), encoding="utf-8")
+
+    terminal = _record(tmp_path, schema_version=2, worktree_path=str(checkout), commits_ahead=1,
+                       worktree_dirty_on_exit=False, push_state="pushed")
+    log = Path(terminal["log_paths"]["stdout"])
+    with log.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "e1", "name": "Edit",
+             "input": {"file_path": str(checkout / "lu_machinery" / "x.py")}},
+        ]}}) + "\n")
+
+    # Write 1: worker publishes terminal record while checkout is still on disk.
+    store.replace(dict(terminal), record_path, require_existing=True)
+    # Reap: checkout directory is removed and disposition updated.
+    shutil.rmtree(checkout)
+    reaped = {**terminal, "worktree_disposition": "removed", "worktree_disposition_reason": "clean"}
+    # Write 2: worker republishes terminal record after worktree removal.
+    store.replace(reaped, record_path, require_existing=True)
+
+    assert len(receiver.requests) == 1
+    (task, *_) = [span for span in receiver.spans if span["name"] == "task"]
+    attrs = _attrs(task)
+    assert attrs["lu.changes.tool_edited_paths"] == ["lu_machinery/x.py"]
+    assert attrs["lu.changes.tool_edited_outside_checkout"] == 0
+
+    # Both settlement events were still written to telemetry-event.v2.
+    public_events = list((batch_state / "telemetry" / "events" / "public").glob("*.jsonl"))
+    assert len(public_events) == 1
+    rows = [json.loads(line) for line in public_events[0].read_text(encoding="utf-8").splitlines()]
+    assert [row["event_type"] for row in rows] == ["task.settled", "task.settled"]
+
+
 def test_change_audit_reaches_the_task_span_as_counts_without_paths(tmp_path: Path) -> None:
     """Defect class: an unreported or out-of-scope change found by the change audit is missing from the trace,
     or its file paths leak into span attributes."""

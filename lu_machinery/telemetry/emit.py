@@ -1175,7 +1175,7 @@ def _public_children(record: Mapping[str, Any], batch_state: Path) -> frozenset[
     return frozenset(public)
 
 
-def emit_settlement(record: Mapping[str, Any], batch_state: Path) -> str:
+def emit_settlement(record: Mapping[str, Any], batch_state: Path, *, export_otlp: bool = True) -> str:
     """Write the settlement event of a terminal task record into ``batch_state``'s event log. Never raises."""
     try:
         event = settlement_event(record, public_children=_public_children(record, batch_state))
@@ -1183,7 +1183,8 @@ def emit_settlement(record: Mapping[str, Any], batch_state: Path) -> str:
         _logger.warning("telemetry settlement event not built: %s", type(exc).__name__)
         return "error"
     result = emit_v2(event, batch_state)
-    _export_task_spans(record)
+    if export_otlp:
+        _export_task_spans(record)
     return result
 
 
