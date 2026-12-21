@@ -363,7 +363,8 @@ def validated_repository_rows(raw: object) -> dict[str, dict[str, Any]]:
     repos: dict[str, dict[str, Any]] = dict(raw)
     seen_slugs: set[str] = set()
     seen_ids: set[int] = set()
-    for key, entry in repos.items():
+    for key in repos:
+        entry = repos[key]
         if (
             not isinstance(key, str)
             or not key.isascii()

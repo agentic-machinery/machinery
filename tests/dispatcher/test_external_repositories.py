@@ -64,10 +64,12 @@ def _write_rows(path, example):
 ])
 def test_malformed_contribution_cannot_grant_a_checkout_or_publication(registry, change):
     data = _write_rows(registry, {**ROW, **change})
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="repos") as schema_error:
         validate_config("fleet_repos.yaml", data, registry)
-    with pytest.raises(ValueError):
+    rejection = r"invalid .*repository|invalid_monitor_|external must|ambiguous external"
+    with pytest.raises(ValueError, match=rejection) as dispatch_error:
         git.resolve_repo("example")
+    assert str(dispatch_error.value) in str(schema_error.value)
     with pytest.raises(gate.PublishBlocked):
         gate.external_repositories()
 
