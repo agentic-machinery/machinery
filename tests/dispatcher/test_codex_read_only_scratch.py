@@ -228,6 +228,74 @@ def test_schema_loss_record_and_real_codex_argv(dispatch, absolute, agent):
         provider.build(spec, {})
 
 
+def _assert_root_references(wire):
+    """Codex refuses nested definitions and references outside the root definition map."""
+    def check(node):
+        if isinstance(node, list):
+            for item in node:
+                check(item)
+        if isinstance(node, dict):
+            assert node is wire or "$defs" not in node
+            if "$ref" in node:
+                assert node["$ref"] in {f"#/$defs/{name}" for name in wire["$defs"]}
+            for item in node.values():
+                check(item)
+
+    check(wire)
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+@pytest.mark.parametrize("path", sorted((Path(codex.__file__).parents[2] / "schemas").glob("*.schema.json")),
+                         ids=lambda path: path.name)
+def test_providers_never_send_nested_or_dangling_schema_references(dispatch, path):
+    """Check the Codex file and both inline provider arguments for every packaged schema."""
+    from lu_machinery.dispatcher.output_schema import provider_options
+    from lu_machinery.dispatcher.providers import claude
+
+    dispatch.schema.write_bytes(path.read_bytes())
+    spec, _ = dispatch.invoke()
+    options = provider_options(spec.options)
+    if path.name == "rollover-registry.v1.schema.json":
+        # Only the rollover registry has a second resource bound for task-identity.v1.
+        with pytest.raises(ValueError, match="unresolved"):
+            codex.build(spec, {})
+        for provider in (agy, claude):
+            with pytest.raises(ValueError, match="unresolved"):
+                provider.schema_argument(options)
+        return
+    argv = codex.build(spec, {}).argv
+    _assert_root_references(json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text()))
+    for provider in (agy, claude):
+        _assert_root_references(json.loads(provider.schema_argument(options)))
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+@pytest.mark.parametrize("strict", [False, True])
+def test_codex_wrapping_does_not_redirect_recursive_or_colliding_definitions(dispatch, strict):
+    from jsonschema import Draft202012Validator
+
+    dispatch.schema.write_text(json.dumps({
+        **({"$schema": "https://json-schema.org/draft/2020-12/schema"} if strict else {}),
+        "type": "object", "$defs": {"value": {"type": "integer"}},
+        "properties": {
+            "number": {"$ref": "#/$defs/value"},
+            "text": {"$defs": {"value": {"type": "string"}}, "$ref": "#/properties/text/$defs/value"},
+            "copy": {"$ref": "#/properties/number"},
+            "child": {"anyOf": [{"$ref": "#"}, {"type": "null"}]},
+        },
+    }))
+    spec, _ = dispatch.invoke()
+    argv = codex.build(spec, {}).argv
+    wire = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text())
+    _assert_root_references(wire)
+    validator = Draft202012Validator(wire)
+    leaf = {"number": 1, "text": "a", "copy": 2, "child": None}
+    good = {**leaf, "child": leaf}
+    validator.validate({"payload": good, "changes": "none"})
+    for bad in ({"number": "a"}, {"text": 1}, {"copy": "a"}, {"child": {**leaf, "text": 1}}):
+        assert not validator.is_valid({"payload": {**good, **bad}, "changes": "none"})
+
+
 @pytest.mark.usefixtures('configured_roots')
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_explicit_external_absolute_schema_allowed(dispatch):
@@ -314,6 +382,7 @@ def test_claude_review_binds_findings_schema(dispatch):
     assert bound_path.parent.parent == codex_spec.final_file.parent
     assert codex_spec.options.get("provider_output_schema_sha256") is not None
     bound = json.loads(bound_path.read_text())
+    _assert_root_references(bound)
     assert bound["required"] == ["payload", "changes"]
     bound = bound["properties"]["payload"]
     assert "if" not in bound and "oneOf" not in json.dumps(bound) and "not" not in bound

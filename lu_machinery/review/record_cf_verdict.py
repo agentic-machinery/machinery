@@ -5057,6 +5057,10 @@ def finding_outcome_main(argv: list[str]) -> int:
     from lu_machinery.fleet_comms import peer_relay
 
     try:
+        if peer_relay.placed_coordinator():
+            return peer_relay.coordinator_forward("turn-review-finding", {
+                "review_task": args.task_id, "pr": args.pr, "finding": args.finding, "label": args.label,
+            }, args.evidence or "")
         if peer_relay.placed_review():
             return peer_relay.print_review_call("review-finding", {
                 "review_task": args.task_id, "pr": args.pr, "finding": args.finding, "label": args.label,
@@ -5978,6 +5982,10 @@ def budget_check_main(argv: list[str], *, head: str | None = None) -> int:
     if profile not in ("code", "infra", "ukrainian"):
         profile = None
     try:
+        if peer_relay.placed_coordinator():
+            return peer_relay.coordinator_forward("turn-review-budget", {
+                "repo": args.repository, "pr": args.pr, "profile": profile,
+            })
         if peer_relay.placed_review():
             return peer_relay.print_review_call("review-budget", {
                 "repo": args.repository, "pr": args.pr, "head": peer_relay.placed_head(), "profile": profile,
@@ -6242,6 +6250,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         from lu_machinery.fleet_comms import peer_relay
 
+        if peer_relay.placed_coordinator():
+            if args.review_mode not in (None, "cross_family") or args.red_team_prompt or args.pr is None:
+                raise RecordError(
+                    "relay_review_options_unsupported: placed coordinator recording requires --pr and cross_family"
+                )
+            return peer_relay.coordinator_forward("turn-review-record", {"review_task": args.task_id, "pr": args.pr})
         if peer_relay.placed_review():
             if args.review_mode not in (None, "cross_family") or args.red_team_prompt:
                 raise RecordError("relay_review_options_unsupported: an own-branch cross-family PR review is required")

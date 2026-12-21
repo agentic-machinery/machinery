@@ -202,6 +202,11 @@ def build_parser() -> argparse.ArgumentParser:
             dispatch.add_argument(f"--{flag}", default=default, help=help_text, type=_no_non_finite)
         else:
             dispatch.add_argument(f"--{flag}", default=default, required=flag in {"agent", "model"}, help=help_text)
+    # Absent unless given (SUPPRESS), so every other dispatch's advisory binding stays unchanged.
+    dispatch.add_argument(
+        "--model-reason", default=argparse.SUPPRESS, metavar="TEXT",
+        help="Why --model pins a model, recorded on the task (optional; default: none)",
+    )
     dispatch.add_argument(
         "--contributor-mode",
         choices=("on", "off"),
@@ -1313,6 +1318,8 @@ def _dispatch(args) -> int:
     if args.allow_open_dependency and not args.task_card:
         raise ValueError("--allow-open-dependency requires --task-card")
     gate_fields: dict[str, object] = {"ticket": _dispatch_ticket(args.task_card, brief, github)}
+    if (model_reason := selectors.get("model_reason")) is not None:
+        gate_fields["model_reason"] = model_reason
     if selectors.get("provider") != SAVANT_PROVIDER:
         gate_fields["rules_seat"] = seat
         if short:

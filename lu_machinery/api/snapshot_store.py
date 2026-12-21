@@ -1252,8 +1252,9 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
             aging_kind="milestones", wave=3, visibility_gated=True,
         ),
         SnapshotSpec(
+            # Renders stored collections only; the live worker count in it is good for 60 s.
             "milestones:monitor", "/api/milestones", query="view=monitor",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0,
+            interval_s=30.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0,
             aging_kind="milestones", wave=3, visibility_gated=True,
         ),
         SnapshotSpec(
@@ -1991,15 +1992,26 @@ def _apply_dynamic_aging(
         return record.body, record.etag, True
 
     if spec.aging_kind == "milestones":
-        if age_s <= spec.stale_after_s:
+        stale = age_s > spec.stale_after_s
+        has_status = b'"project_status"' in record.body
+        data = _load_json_dict(record.body) if stale or has_status else None
+        if data is None:
+            return record.body, record.etag, stale
+        expired = False
+        if has_status:
+            # Lazy: project_status imports this module for the snapshot bound.
+            from lu_machinery.api import project_status  # noqa: PLC0415
+
+            # Its readings keep their own clocks, so one can expire inside a current snapshot.
+            data["project_status"], expired = project_status.expire(
+                data.get("project_status"), datetime.fromtimestamp(now, UTC))
+        if not stale and not expired:
             return record.body, record.etag, False
-        data = _load_json_dict(record.body)
-        if data is not None:
+        if stale:
             data["age_seconds"] = round(age_s, 1)
             data["stale"] = True
-            body = json.dumps(data, separators=(",", ":")).encode("utf-8")
-            return body, compute_etag(body), True
-        return record.body, record.etag, True
+        body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        return body, compute_etag(body), stale
 
     if spec.aging_kind == "model_stats":
         if age_s <= spec.stale_after_s:

@@ -279,6 +279,61 @@ def test_chain_commit_without_a_queue_entry_fails(candidate: Candidate) -> None:
     assert _run(candidate, github) == 1
 
 
+def test_rebuilt_queue_after_predecessor_ejection_does_not_fail_obsolete_run(
+    candidate: Candidate, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Run 50644906888: GitHub rebuilt the last PR without the failed entry ahead of it."""
+    rebuilt = candidate.squash(candidate.tip, candidate.heads[2], 2)
+    github = FakeGitHub(candidate.tip, [[candidate.entry(2, commit=rebuilt, position=1)]], {})
+    assert _run(candidate, github) == 0
+    out = capsys.readouterr().out
+    assert "superseded" in out and candidate.s2 in out and rebuilt in out
+    assert "approved" not in out and "status" not in github.calls
+
+    # The replacement has its own check. It still needs a current review.
+    replacement = gate.Event(REPOSITORY, "main", candidate.tip, rebuilt, 2)
+    assert gate.run(replacement, github, attempts=1, delay=0) == 1
+    assert "no fleet/cross-family-review status" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "case", ["missing", "unbuilt", "wrong-base", "closed", "duplicate", "other-member", "short", "event-in-use"]
+)
+def test_ambiguous_queue_is_not_proof_of_supersession(candidate: Candidate, case: str) -> None:
+    """Defect: losing the event SHA on a bad queue read bypasses the review requirement."""
+    rebuilt = candidate.squash(candidate.tip, candidate.heads[2], 2)
+    entry = candidate.entry(2, commit=rebuilt, position=1)
+    entries = [entry]
+    if case == "missing":
+        entries.clear()
+    elif case == "unbuilt":
+        entry["headCommit"] = None
+    elif case == "wrong-base":
+        entry["pullRequest"]["baseRefName"] = "elsewhere"
+    elif case == "closed":
+        entry["pullRequest"]["state"] = "CLOSED"
+    elif case == "duplicate":
+        entries.append(candidate.entry(2))
+    elif case == "other-member":
+        entry["headCommit"]["oid"] = candidate.s1
+    elif case == "event-in-use":
+        entries.append(candidate.entry(1, commit=candidate.s2))
+    github = FakeGitHub(candidate.tip, [entries], {}, total=2 if case == "short" else None)
+    assert _run(candidate, github) == 1
+    assert "status" not in github.calls
+
+
+def test_already_landed_candidate_does_not_require_a_queue_entry(
+    candidate: Candidate, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Defect: a late check reports a missing review after the entire candidate has landed."""
+    tip = candidate.commit(candidate.s2, {}, "later landing")
+    github = FakeGitHub(tip, [[]], {})
+    assert _run(candidate, github) == 0
+    out = capsys.readouterr().out
+    assert "already landed" in out and "approved" not in out and "status" not in github.calls
+
+
 def test_landed_earlier_member_is_not_required_in_the_queue(candidate: Candidate) -> None:
     """Defect: ejecting a candidate because the entry ahead merged while it was testing."""
     github = FakeGitHub(candidate.s1, [[candidate.entry(2, position=1)]], {candidate.heads[2]: "SUCCESS"})

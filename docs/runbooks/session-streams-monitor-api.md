@@ -74,6 +74,32 @@ The JSON `rest_reads` field reports collection read attempts per repository;
 the shared reader may also initialize its authenticated identity once.
 The 20-page safety ceiling is explicit partial data, never complete progress.
 
+### Current goal status
+
+`GET /api/milestones?view=monitor` adds `project_status` (`project-status.v1`), which the
+KubeDojo card on `/projects` shows first. The default response does not carry it. It reads
+stored collections only, so it adds no GitHub request.
+
+The current goal is the one open milestone whose description's first line starts with
+`Goal:` (exact case, leading spaces allowed) followed by text. No marker reads
+`goal_not_marked`, two read `goal_ambiguous` and a marker without text reads `goal_text_empty`.
+
+| Reading | What it counts | Source |
+| --- | --- | --- |
+| `goal` | The marked milestone | Milestone list |
+| `done` | Closed and total issues in the goal, never pull requests | Fleet GraphQL read |
+| `in_progress` | Open pull requests and live workers of the whole project | Fleet GraphQL read, dispatcher tasks |
+| `blocked` | The goal's open issues that planning reports as blocked | Planning dependencies |
+| `pace` | Issues closed in the goal on the last 14 completed UTC days, in two 7-day halves | Closed-issue history |
+
+Every reading has `value`, `state` (`ok`, `partial`, `stale`, `withheld` or `unknown`), `reason`,
+`observed_at`, `expires_at` and `source`. Only `ok` has a value. A reading expires with its own source
+(live workers after 60 seconds) or 210 seconds after the snapshot was built, whichever is first; `done`,
+`blocked` and `pace` also expire with the goal. The server and an open page then withdraw the value.
+An incomplete milestone or issue list withholds the goal. `blocked` is unknown, never 0, when a goal issue has no settled dependency answer
+(`goal_dependencies_unresolved`) or when the sources saw different open issues (`source_snapshots_differ`).
+To settle an issue, give it a `## Dependencies` section with one reference per line, or `none`.
+
 GitHub's milestone counts include pull requests, matching GitHub's progress.
 The progress list includes issues only. Percent is closed / (open + closed) × 100,
 rounded to one decimal; an empty milestone is 0%.

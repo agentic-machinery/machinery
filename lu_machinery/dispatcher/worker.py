@@ -3325,6 +3325,21 @@ def _verified_sources_count(boundary: dict) -> int | None:
 
 def _project_placement(record: dict, outcome: dict) -> None:
     record.update(status=outcome["status"], error=outcome["error"])
+    if outcome["status"] == "no_deliverable":
+        from lu_machinery.telemetry import emit as telemetry_emit  # lazy-ok: keeps worker import-light
+
+        raw_reason = outcome.get("no_deliverable_reason")
+        raw_error = outcome.get("error")
+        if isinstance(raw_reason, str) and telemetry_emit._SETTLE_CAUSE.fullmatch(raw_reason.partition(":")[0]):
+            record["no_deliverable_reason"] = raw_reason
+        elif isinstance(raw_error, str) and raw_error == "provider returned no successful final response":
+            record["no_deliverable_reason"] = "missing_final_message"
+        elif isinstance(raw_error, str) and telemetry_emit._SETTLE_CAUSE.fullmatch(raw_error.partition(":")[0]):
+            record["no_deliverable_reason"] = raw_error
+        else:
+            record["no_deliverable_reason"] = "placement_no_deliverable"
+    else:
+        record.pop("no_deliverable_reason", None)
     record["placement"]["final_delivery"] = outcome.get("final_delivery")
     if artifacts := outcome.get("artifacts"):
         record["placement"]["artifacts"] = artifacts
@@ -3498,15 +3513,16 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
         run.abandon("crashed" if code < 0 else "failed", failure(parsed.error or "provider exited unsuccessfully"))
         return
     if not text or not text.strip():
+        cause = "missing_final_message: provider returned no successful final response"
         if placed_oom_kill > 0:
             oom_status, oom_error = _apply_oom_attribution(
-                record, "no_deliverable", "provider returned no successful final response",
+                record, "no_deliverable", cause,
                 oom_kill_delta=placed_oom_kill, cap_bytes=placed_cap_bytes, peak_bytes=placed_peak_bytes,
                 provider_failed=True,
             )
             run.abandon(oom_status, oom_error)
             return
-        run.abandon("no_deliverable", "provider returned no successful final response")
+        run.abandon("no_deliverable", cause)
         return
     if placed_oom_kill > 0:
         # The provider exited 0 with non-empty text; any subsequent refusal is a gate refusal, not a provider OOM.

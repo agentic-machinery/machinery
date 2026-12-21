@@ -43,6 +43,7 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
 import stat
 import struct
 import subprocess
@@ -963,6 +964,27 @@ def registered_worktrees(repo_root: Path) -> set[Path] | None:
         return None
 
 
+def socket_unbound(node: Path) -> bool:
+    """Whether the kernel says no process has the socket file ``node`` bound; any other answer is ``False``.
+
+    ``connect`` finds a path's socket by inode, in every network namespace, and
+    refuses when there is none. A datagram probe only looks: a bound stream
+    socket answers ``EPROTOTYPE`` and its listener never sees a connection.
+    """
+    try:
+        parent = os.open(node.parent, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
+                probe.connect(f"/proc/self/fd/{parent}/{node.name}")  # short: sun_path holds 107 bytes
+        finally:
+            os.close(parent)
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def tree_facts(
     path: Path, *, run_contents: bool = False, task_scratch: bool = False
 ) -> tuple[int, float, float, str | None]:
@@ -979,8 +1001,10 @@ def tree_facts(
     fixture that dates a file into the future would keep its run young forever.
     ``task_scratch`` marks a directory whose canonical path, device and inode
     match a task record's dispatcher-created ``task_scratch``: pytest/fixture
-    Git metadata and hard links inside it keep nothing, while foreign owners,
-    mounts and special files (sockets/FIFOs) still preserve.
+    Git metadata and hard links inside it keep nothing, nor do a FIFO (an open
+    one shows in the process scan) or a socket that no process has bound
+    (``socket_unbound``; unknown keeps it). Foreign owners, mounts, live
+    sockets and device nodes still preserve.
     """
     allocated = 0
     newest = 0.0
@@ -1015,11 +1039,15 @@ def tree_facts(
                 # special file keeps the tree, but a socket bound by a live
                 # listener (read from /proc/net/unix) says so; an unreadable
                 # listener table keeps the plain reason, never a clear answer.
+                dead = task_scratch and stat.S_ISFIFO(info.st_mode)
                 if stat.S_ISSOCK(info.st_mode):
                     listeners = listening_socket_paths() if listeners is None else listeners
                     if listeners and socket_node_listening(node, listeners):
                         reason = reason or "live_socket"
-                reason = reason or "special_file"
+                    elif task_scratch:
+                        dead = socket_unbound(node)
+                if not dead:
+                    reason = reason or "special_file"
             if info.st_uid != os.geteuid():
                 reason = reason or "foreign_tree_owner"
             if not allow_scratch_artifacts and node.name == ".git":
@@ -1418,6 +1446,7 @@ def verify_restored(entry: Entry, path: Path) -> dict[str, Any]:
             path,
             digest_limit=entry.intent["digest_limit_bytes"],
             allow_unreadable_owner_files=_is_recorded_task_scratch_entry(entry),
+            allow_endpoints=_is_recorded_task_scratch_entry(entry),
         )
     except OSError as error:
         return {"verified": False, "verification": "unreadable", "verify_error": _errno_name(error)}
@@ -1616,7 +1645,12 @@ def quarantine_entry(
         and row.get("kind") == "directory"
     )
     try:
-        facts = build_manifest(path, digest_limit=digest_limit, allow_unreadable_owner_files=recorded_scratch)
+        facts = build_manifest(
+            path,
+            digest_limit=digest_limit,
+            allow_unreadable_owner_files=recorded_scratch,
+            allow_endpoints=recorded_scratch,
+        )
     except OSError:
         return row | {"decision": "preserve", "reason": "manifest_unknown"}
     entry_id = new_id()
@@ -1673,8 +1707,13 @@ def purge_problem(entry: Entry, task_root: Path) -> str | None:
     The same predicates as the quarantine boundary, against the quarantined
     location: a complete task inventory naming neither path, a complete
     process scan with no holder, the tree's safety facts, then the write
-    check: no change after the entry was confirmed and a manifest equal to
-    the recorded one. An interrupted purge (``purging``) is retried only
+    check: every node still there equals its record, and none changed after
+    the entry was confirmed. The system's own temp cleaner also ages files
+    out of the quarantine: it deletes them and puts their directory's mtime
+    back, which moves only that directory's ctime. So a missing node is not a
+    write, and neither is a later ctime on a directory that lost a child and
+    still equals its record; reading them as one kept such entries forever
+    (#3080). An interrupted purge (``purging``) is retried only
     when ``purge_retry_problem`` proves its tree untouched.
     """
     location = entry.location
@@ -1697,9 +1736,7 @@ def purge_problem(entry: Entry, task_root: Path) -> str | None:
     if not complete:
         return "purge_liveness_unknown"
     recorded_scratch = _is_recorded_task_scratch_entry(entry)
-    _allocated, _newest, changed, tree_reason = (
-        tree_facts(location, task_scratch=True) if recorded_scratch else tree_facts(location)
-    )
+    tree_reason = (tree_facts(location, task_scratch=True) if recorded_scratch else tree_facts(location))[3]
     if entry.state == "purging" and tree_reason == "tree_unknown":
         # An interrupted purge's tree that cannot be read cannot be proven untouched.
         return "purge_kept_ambiguous"
@@ -1710,24 +1747,36 @@ def purge_problem(entry: Entry, task_root: Path) -> str | None:
         return "purge_recent_write"
     if entry.state == "purging":
         return purge_retry_problem(entry, confirmed)
-    if changed > confirmed:
-        return "purge_recent_write"
-    # Verify manifest and ctime in one pass so unhashed files cannot change between tree_facts and manifest build.
+    # Verify manifest and ctime in one pass, so unhashed files cannot change between two reads.
     try:
         current = build_manifest(
             location,
             digest_limit=entry.intent["digest_limit_bytes"],
             ctime=True,
             allow_unreadable_owner_files=recorded_scratch,
+            allow_endpoints=recorded_scratch,
         )
     except OSError:
         return "purge_manifest_changed"
-    stripped = [{key: value for key, value in item.items() if key != "ctime_ns"} for item in current["manifest"]]
-    if manifest_mismatches(entry.intent["manifest"], stripped):
-        return "purge_manifest_changed"
-    if any(item["ctime_ns"] / 1e9 > confirmed for item in current["manifest"]):
-        return "purge_recent_write"
-    return None
+    recorded = {item["path"]: item for item in entry.intent["manifest"]}
+    gone = recorded.keys() - {item["path"] for item in current["manifest"]}
+    thinned = {path.rpartition("/")[0] or "." for path in gone}
+    altered = False
+    for item in current["manifest"]:
+        late = item["ctime_ns"] / 1e9 > confirmed
+        as_recorded = recorded.get(item["path"]) == {key: value for key, value in item.items() if key != "ctime_ns"}
+        if late and not (as_recorded and item["path"] in thinned and not _has_xattrs(location / item["path"])):
+            return "purge_recent_write"
+        altered = altered or not as_recorded
+    return "purge_manifest_changed" if altered else None
+
+
+def _has_xattrs(node: Path) -> bool:
+    """Whether ``node`` holds extended attributes, which no manifest records; unreadable counts as yes."""
+    try:
+        return bool(top_level_contents(node, node.lstat())[1])
+    except OSError:
+        return True
 
 
 def purge_retry_problem(entry: Entry, confirmed: float) -> str | None:
@@ -1746,6 +1795,7 @@ def purge_retry_problem(entry: Entry, confirmed: float) -> str | None:
             digest_limit=entry.intent["digest_limit_bytes"],
             ctime=True,
             allow_unreadable_owner_files=_is_recorded_task_scratch_entry(entry),
+            allow_endpoints=_is_recorded_task_scratch_entry(entry),
         )
     except OSError:
         return "purge_kept_ambiguous"

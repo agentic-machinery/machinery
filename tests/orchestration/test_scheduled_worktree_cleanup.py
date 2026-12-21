@@ -1366,6 +1366,103 @@ def test_untracked_ancestor_local_branch_is_deleted(tmp_path: Path, monkeypatch)
     assert _git(repo, "branch", "--list", branch) == ""
 
 
+def test_merged_branch_tracking_origin_main_is_deleted(tmp_path: Path, monkeypatch) -> None:
+    """Defect class (#3080): a merged branch whose upstream is origin/main was in neither local pass and stayed."""
+    repo = _repo(tmp_path)
+    _git(repo, "branch", "--track", "claude/merged", "origin/main")
+    _git(repo, "checkout", "-b", "claude/unmerged", "--track", "origin/main")
+    (repo / "unique.txt").write_text("keep me\n", encoding="utf-8")
+    _git(repo, "add", "unique.txt")
+    _git(repo, "commit", "-m", "unpublished")
+    _git(repo, "checkout", "main")
+    monkeypatch.setattr(cleanup.worktree_git, "_query_pr_states", lambda _repo, _branch: ([], None))
+
+    rows = {row["branch"]: row for row in cleanup.cleanup_untracked_local_branches(repo, apply=True)}
+
+    assert rows["claude/merged"]["action"] == "deleted"
+    assert rows["claude/unmerged"]["action"] == "skipped"
+    assert _git(repo, "branch", "--list", "claude/merged") == ""
+    assert "claude/merged" not in (repo / ".git" / "config").read_text()  # its settings went too
+    assert _git(repo, "branch", "--list", "claude/unmerged") != ""
+
+
+@pytest.mark.parametrize("running", [(frozenset({"claude/live"}), None), (None, "running-task check unavailable (OSError)")])
+def test_local_branch_of_a_running_task_is_kept(tmp_path: Path, monkeypatch, running) -> None:
+    """Defect class (#3080): deleting a branch a live task still names, or guessing when that is unknown."""
+    repo = _repo(tmp_path)
+    _git(repo, "branch", "claude/live", "main")
+    monkeypatch.setattr(cleanup.worktree_git, "_query_pr_states", lambda _repo, _branch: ([], None))
+    monkeypatch.setattr(cleanup, "_running_task_branches", lambda _repo: running)
+
+    row = cleanup.cleanup_untracked_local_branches(repo, apply=True)[0]
+
+    assert row["action"] == "skipped" and "running" in row["reason"]
+    assert _git(repo, "branch", "--list", "claude/live") != ""
+
+
+def test_branch_that_moves_at_the_moment_of_deletion_is_kept(tmp_path: Path, monkeypatch) -> None:
+    """Defect class (#3080): the SHA check and the deletion were two steps, so a commit in between lost its only ref."""
+    repo = _repo(tmp_path)
+    _git(repo, "branch", "--track", "claude/merged", "origin/main")
+    new_tip = _git(repo, "commit-tree", "-p", "main", "-m", "unpublished", "main^{tree}")
+    monkeypatch.setattr(cleanup.worktree_git, "_query_pr_states", lambda _repo, _branch: ([], None))
+
+    def move_first(run, is_delete):
+        def wrapped(*args, **kwargs):
+            if is_delete(args):
+                _git(repo, "update-ref", "refs/heads/claude/merged", new_tip)
+            return run(*args, **kwargs)
+        return wrapped
+
+    monkeypatch.setattr(cleanup, "_run_git", move_first(cleanup._run_git, lambda args: args[1] == "update-ref"))
+    monkeypatch.setattr(cleanup.worktree_git, "_run",
+                        move_first(cleanup.worktree_git._run, lambda args: args[0][:3] == ["git", "branch", "-D"]))
+
+    row = cleanup.cleanup_untracked_local_branches(repo, apply=True)[0]
+
+    assert row["action"] == "error" and row["error"]
+    assert _git(repo, "rev-parse", "claude/merged") == new_tip
+
+
+def test_branch_checked_out_at_the_moment_of_deletion_is_put_back(tmp_path: Path, monkeypatch) -> None:
+    """Defect class (#3080): a checkout after the in-use check was left on a branch that no longer existed."""
+    repo, tree = _repo(tmp_path), tmp_path / "tree"
+    _git(repo, "branch", "--track", "claude/merged", "origin/main")
+    tip = _git(repo, "rev-parse", "claude/merged")
+    monkeypatch.setattr(cleanup.worktree_git, "_query_pr_states", lambda _repo, _branch: ([], None))
+    run = cleanup._run_git
+
+    def check_out_first(repo_root, *args):
+        if args[:1] == ("update-ref",) and "-d" in args:
+            _git(repo, "worktree", "add", str(tree), "claude/merged")
+        return run(repo_root, *args)
+
+    monkeypatch.setattr(cleanup, "_run_git", check_out_first)
+    row = cleanup.cleanup_untracked_local_branches(repo, apply=True)[0]
+
+    assert row["action"] != "deleted"
+    assert _git(tree, "rev-parse", "claude/merged", "HEAD").split() == [tip, tip]
+    assert _git(repo, "config", "branch.claude/merged.merge") == "refs/heads/main"
+
+
+def test_branch_of_a_paused_rebase_is_kept(tmp_path: Path, monkeypatch) -> None:
+    """Defect class (#3080): a paused rebase detaches HEAD, so the branch it still owns looked free and was deleted."""
+    repo, tree = _repo(tmp_path), tmp_path / "tree"
+    _git(repo, "worktree", "add", "--track", "-b", "claude/paused", str(tree), "origin/main")
+    paused = subprocess.run(["git", "rebase", "--root", "--exec", "false"], cwd=tree, check=False,
+                            capture_output=True, timeout=30)
+    assert paused.returncode != 0 and _git(tree, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+    monkeypatch.setattr(cleanup.worktree_git, "_query_pr_states", lambda _repo, _branch: ([], None))
+
+    row = next(row for row in cleanup.cleanup_untracked_local_branches(repo, apply=True) if row["branch"] == "claude/paused")
+
+    assert row["action"] == "skipped" and "in-progress operation (rebase-merge)" in row["reason"]
+    assert _git(repo, "branch", "--list", "claude/paused") != ""
+    _git(tree, "rebase", "--abort")
+    _git(repo, "worktree", "remove", str(tree))
+    assert cleanup.cleanup_untracked_local_branches(repo, apply=True)[0]["action"] == "deleted"
+
+
 def test_rescue_ref_with_unique_commit_and_no_pr_is_skipped(tmp_path: Path, monkeypatch) -> None:
     repo = _repo(tmp_path)
     _git(repo, "checkout", "-b", "rescue/x")
