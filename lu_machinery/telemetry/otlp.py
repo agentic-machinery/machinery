@@ -68,6 +68,8 @@ _RECORD_ATTRIBUTES = (
     ("returncode", "lu.returncode"), ("settle_cause", "lu.settle_cause"), ("never_started_reason",
                                                                          "lu.never_started_reason"),
 )
+# What a malformed record, an unreadable log or a failing receiver can raise: export turns each into ``failed``.
+_EXPORT_ERRORS = (OSError, ValueError, TypeError, LookupError, AttributeError, RuntimeError, http.client.HTTPException)
 _logger = logging.getLogger(__name__)
 
 
@@ -182,6 +184,7 @@ def tool_usage_attributes(usage: tool_usage.ToolUsage | None) -> dict[str, objec
     return {
         "lu.tools.available": True,
         "lu.tools.calls": data["calls"],
+        "lu.tools.commands_skipped": data["commands_skipped"],
         "lu.tools.sources_mcp.calls": data["sources_mcp_calls"],
         "lu.tools.sources_mcp.tools": [f"{name}={count}" for name, count in data["sources_mcp_tools"].items()],
         "lu.tools.tests.runs": data["test_runs"],
@@ -422,7 +425,7 @@ def export(spans: Sequence[Mapping[str, Any]], *, host_id: str | None = None,
             return "empty"
         body = json.dumps(payload(spans, host_id=host_id), separators=(",", ":")).encode()
         return "sent" if 200 <= _post(url, body) < 300 else "failed"
-    except Exception as exc:
+    except _EXPORT_ERRORS as exc:
         _logger.debug("otlp export failed: %s", type(exc).__name__)
         return "failed"
 
@@ -441,7 +444,7 @@ def _post(url: str, body: bytes) -> int:
     connection = http.client.HTTPConnection(parts.hostname or "", parts.port or 80, timeout=TIMEOUT_S)
     abandoned = threading.Event()
     live: list[socket.socket] = []
-    outcome: list[int | BaseException] = []
+    outcome: list[int | Exception] = []
 
     def exchange() -> None:
         try:
@@ -455,7 +458,7 @@ def _post(url: str, body: bytes) -> int:
             response = connection.getresponse()
             response.read(4096)
             outcome.append(response.status)
-        except BaseException as exc:  # handed to the caller, never raised on this thread
+        except _EXPORT_ERRORS as exc:  # handed to the caller, never raised on this thread
             outcome.append(exc)
         finally:
             if outcome:
@@ -470,7 +473,7 @@ def _post(url: str, body: bytes) -> int:
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
         raise TimeoutError("otlp export exceeded its deadline")
-    if isinstance(result := outcome[0], BaseException):
+    if isinstance(result := outcome[0], Exception):
         raise result
     return result
 
@@ -482,7 +485,7 @@ def export_task(record: Mapping[str, Any], *, host_id: str | None = None,
         if endpoint(environ) is None:
             return "off"
         return export(task_spans(record, tool_usage.record_tool_usage(record)), host_id=host_id, environ=environ)
-    except Exception as exc:
+    except _EXPORT_ERRORS as exc:
         _logger.debug("otlp task export failed: %s", type(exc).__name__)
         return "failed"
 
@@ -494,6 +497,6 @@ def export_event(event: Mapping[str, Any], *, environ: Mapping[str, str] | None 
             return "off"
         host = event.get("host_id")
         return export(event_spans(event), host_id=host if isinstance(host, str) else None, environ=environ)
-    except Exception as exc:
+    except _EXPORT_ERRORS as exc:
         _logger.debug("otlp event export failed: %s", type(exc).__name__)
         return "failed"

@@ -1176,6 +1176,8 @@ def _public_children(record: Mapping[str, Any], batch_state: Path) -> frozenset[
     return frozenset(public)
 
 
+# What building an export from a record can raise; ``otlp`` turns its own send failures into a result.
+_EXPORT_ERRORS = (ImportError, OSError, ValueError, TypeError, LookupError, AttributeError, RuntimeError)
 _suppress_otlp_export: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_suppress_otlp_export", default=False,
 )
@@ -1210,7 +1212,7 @@ def _export_task_spans(record: Mapping[str, Any]) -> None:
         from lu_machinery.telemetry import otlp  # lazy-ok: urllib and the log reader load only when export runs
 
         otlp.export_task(record, host_id=run_host_id(record) or _emitter_host_id())
-    except Exception as exc:
+    except _EXPORT_ERRORS as exc:
         _logger.debug("otlp task export failed: %s", type(exc).__name__)
 
 
@@ -1751,7 +1753,7 @@ def _export_event_spans(event: Mapping[str, Any], batch_state: Path) -> None:
             if trace is not None:
                 event = {**event, **trace}
         otlp.export_event(event)
-    except Exception as exc:
+    except _EXPORT_ERRORS as exc:
         _logger.debug("otlp event export failed: %s", type(exc).__name__)
 
 

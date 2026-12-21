@@ -340,6 +340,7 @@ def test_compound_and_oversized_commands_stay_bounded_and_preserve_task_span(tmp
     assert usage.calls == 3
     assert usage.github_reads == 0
     assert usage.test_runs == 0  # oversized command skipped for command-derived details
+    assert usage.commands_skipped == 1
     spans = otlp.task_spans({
         "task_id": "t", "run_nonce": "a" * 32, "status": "done",
         "trace_id": "5b0c8070a514a1f9f27e8d20186490e2", "span_id": "e1c539c3088b6d3e",
@@ -356,3 +357,49 @@ def test_compound_and_oversized_commands_stay_bounded_and_preserve_task_span(tmp
     assert budget_usage is not None
     assert budget_usage.calls == count + 1
     assert budget_usage.test_runs == 0
+    assert budget_usage.commands_skipped >= 1
+
+
+@pytest.mark.parametrize("command", [
+    "pytest tests/a.py; pytest tests/b.py",
+    "for t in a b; do pytest tests/$t.py; done",
+])
+def test_several_runs_in_one_command_never_read_as_the_last_ones_pass(tmp_path: Path, command: str) -> None:
+    """Defect class: a failing run followed by a passing one in the same command is reported as zero failures."""
+    usage = tool_usage.summarize_log(_log(tmp_path, [
+        _claude_call("a", "Bash", {"command": command}),
+        _claude_result("a", "1 failed, 2 passed in 1.0s\n5 passed in 1.0s"),
+    ]))
+    assert usage is not None
+    assert usage.test_runs == usage.test_runs_unparsed > 0
+    assert (usage.tests_passed, usage.tests_failed) == (0, 0)
+
+
+def test_shell_wrapped_command_is_read_however_it_is_quoted(tmp_path: Path) -> None:
+    """Defect class: a Codex command whose script holds a single quote is double-quoted and its test run is lost."""
+    usage = tool_usage.summarize_log(_log(tmp_path, [{"type": "item.completed", "item": {
+        "type": "command_execution", "command": "/bin/bash -lc \"pytest -k 'a or b' tests/x.py\"",
+        "aggregated_output": "5 passed in 1.0s\n", "exit_code": 0}}]))
+    assert usage is not None
+    assert (usage.test_runs, usage.tests_passed) == (1, 5)
+    assert usage.test_commands == ["pytest -k tests/x.py"]
+
+
+def test_test_command_shows_no_redirect_comment_or_attached_option_value(tmp_path: Path) -> None:
+    """Defect class: a redirect target, comment or value attached to a short option reaches the task span."""
+    usage = tool_usage.summarize_log(_log(tmp_path, [_claude_call("a", "Bash", {
+        "command": "pytest -q tests/x.py -pZq81secret > private/out.log 2>&1 # see private/notes.py"})]))
+    assert usage is not None
+    assert usage.test_commands == ["pytest -q tests/x.py -p"]
+
+
+def test_gh_api_call_with_fields_is_a_write_unless_its_method_reads(tmp_path: Path) -> None:
+    """Defect class: a ``gh api`` POST implied by its fields is counted as a GitHub read."""
+    def reads(command: str) -> int:
+        usage = tool_usage.summarize_log(_log(tmp_path, [_claude_call("a", "Bash", {"command": command})]))
+        assert usage is not None
+        return usage.github_reads
+    assert reads("gh api repos/o/r/issues/7/comments -f body=x") == 0
+    assert reads("gh api --method=PATCH repos/o/r/issues/7") == 0
+    assert reads("gh api -X GET search/issues -f q=x") == 1
+    assert reads("gh api graphql -f query=x") == 1

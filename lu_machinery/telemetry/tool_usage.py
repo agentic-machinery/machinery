@@ -3,8 +3,9 @@
 One bounded pass over the log the dispatcher kept (``record["log_paths"]["stdout"]``) counts what a seat did with its
 tools: Sources MCP calls by tool name, test runs with their pass and fail counts, GitHub reads, browser runs, web
 fetches and web searches, and the files the agent's own editing tools changed. Only counts, tool names, edited file
-paths and test commands reduced to their runner, flags and test paths leave this module, never tool output. Known shapes: Claude ``stream-json`` (``tool_use`` paired with its ``tool_result``), Codex ``exec --json``
-items, AGY ``step_update`` tool steps; any other provider's lines go through the runtime's generic tool-call parser.
+paths and test commands reduced to their runner, flags and test paths leave this module, never tool output. Known
+shapes: Claude ``stream-json`` (``tool_use`` paired with its ``tool_result``), Codex ``exec --json`` items, AGY
+``step_update`` tool steps; any other provider's lines go through the runtime's generic tool-call parser.
 """
 from __future__ import annotations
 
@@ -76,6 +77,9 @@ _JS_RUNNERS = ("vitest", "jest", "playwright")  # what ``npm test`` and its kin 
 # private location, which the redactor cannot always recognize. So are the command's other shell segments.
 _TEST_PATH = re.compile(r"[\w.-]+(?:/[\w.-]*)+(?:::[\w.:\[\]-]*)?|[\w.-]+\.(?:py|[cm]?[jt]sx?)(?:::[\w.:\[\]-]*)?")
 _FLAG = re.compile(r"--?[A-Za-z][\w-]*")
+_REDIRECT = re.compile(r"(?:\d*|&)[<>]+[&|]?")  # a redirect operator whose target is the next word
+_LOOP_KEYWORDS = frozenset({"do"})
+_SHELL_KEYWORDS = _LOOP_KEYWORDS | {"if", "then", "elif", "else", "while", "until", "!", "{"}
 _VALUELESS_FLAGS = frozenset({
     "--", "-q", "-qq", "-v", "-vv", "-vvv", "-x", "-s", "-l", "--quiet", "--verbose", "--exitfirst", "--lf",
     "--last-failed", "--ff", "--failed-first", "--sw", "--stepwise", "--co", "--collect-only", "--no-header",
@@ -97,9 +101,13 @@ MAX_EDITED_PATHS = 500
 
 @dataclass
 class ToolUsage:
-    """What one task's tools did; ``truncated`` when the log was longer than the bytes read."""
+    """What one task's tools did; ``truncated`` when the log was longer than the bytes read.
+
+    ``commands_skipped`` counts the shell commands left unparsed by the size caps, whose tests and reads are not here.
+    """
 
     calls: int = 0
+    commands_skipped: int = 0
     sources_mcp: Counter[str] = field(default_factory=Counter)
     test_runs: int = 0
     tests_passed: int = 0
@@ -118,6 +126,7 @@ class ToolUsage:
     def as_dict(self) -> dict[str, Any]:
         return {
             "calls": self.calls,
+            "commands_skipped": self.commands_skipped,
             "sources_mcp_calls": sum(self.sources_mcp.values()),
             "sources_mcp_tools": dict(self.sources_mcp.most_common(MAX_SOURCES_TOOLS)),
             "test_runs": self.test_runs,
@@ -186,8 +195,15 @@ def _shown_arguments(words: Sequence[str]) -> list[str]:
     kept: list[str] = []
     after_option = False  # the previous word was a flag that may take this word as its value
     for word in words:
+        if word.startswith("#"):
+            break  # a shell comment
+        if _REDIRECT.fullmatch(word):
+            after_option = True
+            continue
         if word.startswith("-"):
             name = word.split("=", 1)[0]
+            if not name.startswith("--") and name not in _VALUELESS_FLAGS:
+                name = name[:2]  # ``-kVALUE``: a short option may carry its value
             if _FLAG.fullmatch(name):
                 kept.append(name)
             after_option = "=" not in word and name not in _VALUELESS_FLAGS
@@ -230,21 +246,17 @@ def _has_browser_script(command: str) -> bool:
 
 
 def _unwrap_shell(command: str) -> str:
-    """Unwrap ``bash|sh|zsh -<flags>c '<script>'`` in linear time, restoring ``'"'"'`` single quotes."""
-    stripped = command.strip()
-    parts = stripped.split(None, 2)
-    if len(parts) != 3:
+    """The script of a ``bash|sh|zsh -<flags>c <script>`` command, however it is quoted; else ``command``."""
+    first = command.split(None, 1)[:1]
+    if not first or first[0].rsplit("/", 1)[-1] not in {"bash", "sh", "zsh"}:
         return command
-    exe = parts[0].rsplit("/", 1)[-1]
-    flag, rest = parts[1], parts[2]
-    if (exe not in {"bash", "sh", "zsh"} or len(flag) < 2 or not flag.startswith("-")
-            or not flag.endswith("c") or not flag[1:].isalpha()
-            or len(rest) < 2 or rest[0] != "'" or rest[-1] != "'"):
+    try:
+        words = shlex.split(command)
+    except ValueError:
         return command
-    inner = rest[1:-1]
-    if "'" in inner.replace("'\"'\"'", ""):
-        return command
-    return inner.replace("'\"'\"'", "'")
+    if len(words) == 3 and re.fullmatch(r"-[a-z]*c", words[1]):
+        return words[2]
+    return command
 
 
 def _heredoc_opener(line: str) -> re.Match[str] | None:
@@ -288,8 +300,9 @@ def _strip_heredocs(script: str) -> str:
             continue
         if match := _heredoc_opener(line):
             terminator = match.group(2)
-            line = line[:match.start()] + "<<''" + line[match.end():]
-        out.append(line)
+            out.append(line[:match.start()] + "<<''" + line[match.end():])
+        else:
+            out.append(line)
     return "\n".join(out)
 
 
@@ -299,7 +312,7 @@ def _split_segments(command: str) -> list[tuple[str, str]]:
     Quoted text is replaced with ``''`` in ``blanked_segment`` so quoted strings (grep patterns, arguments) are never
     treated as shell operators or executables, while ``raw_segment`` retains URLs for loopback/external checks.
     """
-    script = _strip_heredocs(_unwrap_shell(command))
+    script = _strip_heredocs(command)
     segments: list[tuple[str, str]] = []
     raw_buf: list[str] = []
     blank_buf: list[str] = []
@@ -366,7 +379,7 @@ def _skip_wrappers(tokens: list[str]) -> int:
     n = len(tokens)
     while idx < n:
         token = tokens[idx]
-        if _ENV_ASSIGN.match(token):
+        if _ENV_ASSIGN.match(token) or token in _SHELL_KEYWORDS:
             idx += 1
             continue
         exe = token.rsplit("/", 1)[-1]
@@ -425,21 +438,22 @@ def _wrapper_target(tokens: list[str], start: int) -> int:
 
 
 def _is_gh_api_write(tokens: list[str], start: int) -> bool:
-    idx = start
-    n = len(tokens)
-    while idx < n:
+    """Whether a ``gh api`` call writes: its method, else a field or body (which makes it a POST) off ``graphql``."""
+    method: str | None = None
+    has_body = False
+    for idx in range(start, len(tokens)):
         arg = tokens[idx]
-        if arg in {"-X", "--method"} and idx + 1 < n:
-            if tokens[idx + 1].upper() in _GH_WRITE_METHODS:
-                return True
-            idx += 2
-            continue
-        if arg.startswith("-X") and arg[2:].upper() in _GH_WRITE_METHODS:
-            return True
-        if arg.startswith("--method=") and arg.partition("=")[2].upper() in _GH_WRITE_METHODS:
-            return True
-        idx += 1
-    return False
+        if arg in {"-X", "--method"} and idx + 1 < len(tokens):
+            method = tokens[idx + 1]
+        elif arg.startswith("--method="):
+            method = arg.partition("=")[2]
+        elif arg.startswith("-X"):
+            method = arg[2:].removeprefix("=")
+        elif arg.startswith(("-f", "-F", "--field", "--raw-field", "--input")):
+            has_body = True
+    if method is not None:
+        return method.upper() in _GH_WRITE_METHODS
+    return has_body and "graphql" not in tokens[start:]
 
 
 def _match_test_runner(tokens: list[str], idx: int) -> tuple[str, int] | None:
@@ -507,7 +521,7 @@ def _command(arguments: object) -> str | None:
         if isinstance(value, str) and value:
             return value
         if isinstance(value, list) and value and all(isinstance(item, str) for item in value):
-            return " ".join(value)
+            return shlex.join(value)
     return None
 
 
@@ -554,14 +568,20 @@ class _Collector:
             self.edited(arguments)
             return
         command = _command(arguments)
-        if command is None or len(command) > MAX_COMMAND_INPUT_CHARS:
+        if command is None:
+            return
+        if len(command) > MAX_COMMAND_INPUT_CHARS:
+            usage.commands_skipped += 1
             return
         if self._command_chars + len(command) > MAX_TOTAL_COMMAND_CHARS:
             self._command_chars = MAX_TOTAL_COMMAND_CHARS
+            usage.commands_skipped += 1
             return
         self._command_chars += len(command)
+        command = _unwrap_shell(command)
         saw_browser = _has_browser_script(command)
-        matched_test: tuple[str, list[str]] | None = None
+        tests: list[tuple[str, list[str]]] = []
+        looped = False
         for raw_seg, blank_seg in _split_segments(command):
             try:
                 tokens = shlex.split(blank_seg)
@@ -569,6 +589,7 @@ class _Collector:
                 continue  # unestablished shell word boundaries: omit command details for this segment
             if not tokens:
                 continue
+            looped = looped or tokens[0] in _LOOP_KEYWORDS
             idx = _skip_wrappers(tokens)
             if idx >= len(tokens):
                 continue
@@ -592,22 +613,25 @@ class _Collector:
                         saw_browser = True
             if exe in {"curl", "wget"} and _EXTERNAL_URL.search(raw_seg):
                 usage.web_fetches += 1
-            if matched_test is None and (found := _match_test_runner(tokens, idx)) is not None:
+            if (found := _match_test_runner(tokens, idx)) is not None:
                 runner_name, end_tok = found
-                matched_test = (runner_name, tokens[end_tok + 1:])
+                tests.append((runner_name, tokens[end_tok + 1:]))
         if saw_browser:
             usage.browser_runs += 1
-        if matched_test is None:
+        if not tests:
             return
-        usage.test_runs += 1
-        name, arg_tokens = matched_test
-        shown = (redact_text(" ".join([name, *_shown_arguments(arg_tokens)])) or "")[:MAX_COMMAND_CHARS]
-        if shown and shown not in usage.test_commands and len(usage.test_commands) < MAX_TEST_COMMANDS:
-            usage.test_commands.append(shown)
-        if has_output:
-            self.result(output, runner=name)
+        usage.test_runs += len(tests)
+        for name, arg_tokens in tests:
+            shown = (redact_text(" ".join([name, *_shown_arguments(arg_tokens)])) or "")[:MAX_COMMAND_CHARS]
+            if shown and shown not in usage.test_commands and len(usage.test_commands) < MAX_TEST_COMMANDS:
+                usage.test_commands.append(shown)
+        if len(tests) > 1 or looped:
+            # One output holds several runs' summaries: the last one would hide an earlier failure.
+            usage.test_runs_unparsed += len(tests)
+        elif has_output:
+            self.result(output, runner=tests[0][0])
         elif call_id is not None:
-            self._pending_tests[call_id] = name
+            self._pending_tests[call_id] = tests[0][0]
         else:
             usage.test_runs_unparsed += 1
 
