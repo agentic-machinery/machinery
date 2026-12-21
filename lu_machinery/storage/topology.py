@@ -460,10 +460,13 @@ def _path_looks_like_network(path: Path) -> bool:
 # dictionary lookup (#3072). Linux marks /proc/self/mounts with POLLPRI after any
 # mount or unmount in this mount namespace; each poll resets the mark. Any change
 # clears the cache, and a scan that overlapped a change is not kept. Where the
-# table cannot be watched nothing is cached. Cleared when full.
+# table cannot be watched, or psutil reads another source, nothing is cached.
+# Cleared when full.
 _FILE_FS_TYPES: dict[tuple[str, int], str] = {}
 _FILE_FS_TYPES_MAX = 64
 _MOUNTS_LOCK = threading.Lock()
+_MTAB_PATH = "/etc/mtab"
+_PROC_MOUNTS_PATH = "/proc/self/mounts"
 _mounts_watch: int | None = None  # descriptor of /proc/self/mounts
 _mounts_generation = 0
 
@@ -476,14 +479,41 @@ def _close_mounts_watch() -> None:
     _mounts_watch = None
 
 
+def _psutil_mount_source_matches_watch(watch_fd: int) -> bool:
+    """True when ``psutil`` reads the same live procfs mount table as *watch_fd*."""
+    if platform.system() != "Linux":
+        return False
+    try:
+        import psutil  # type: ignore
+    except ImportError:
+        return False
+    procfs_path = getattr(psutil, "PROCFS_PATH", None)
+    if not isinstance(procfs_path, str) or not procfs_path:
+        return False
+    try:
+        if procfs_path == "/proc" and os.path.isfile(_MTAB_PATH):
+            mounts_path = os.path.realpath(_MTAB_PATH)
+        else:
+            mounts_path = os.path.realpath(f"{procfs_path}/self/mounts")
+        return os.path.samestat(os.stat(mounts_path), os.fstat(watch_fd))
+    except (OSError, ValueError):
+        return False
+
+
 def _mount_table_changed() -> bool | None:
     """Whether the mount table changed since the previous call; ``None`` if it cannot be watched."""
     global _mounts_watch
+    opened = False
     if _mounts_watch is None:
         try:
-            _mounts_watch = os.open("/proc/self/mounts", os.O_RDONLY | os.O_CLOEXEC)
+            _mounts_watch = os.open(_PROC_MOUNTS_PATH, os.O_RDONLY | os.O_CLOEXEC)
         except (OSError, AttributeError):
             return None
+        opened = True
+    if not _psutil_mount_source_matches_watch(_mounts_watch):
+        _close_mounts_watch()
+        return None
+    if opened:
         return True  # a new watch has seen nothing before now
     try:
         poller = select.poll()

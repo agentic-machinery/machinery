@@ -379,6 +379,64 @@ def test_unwatchable_mount_table_is_never_cached(checkouts, mount_table):
 
 
 @pytest.mark.skipif(not os.path.exists('/proc/self/mounts'), reason='needs a Linux mount table')
+def test_unwatched_psutil_mount_source_clears_and_bypasses_cache(checkouts, monkeypatch, tmp_path):
+    """Defect class: caching when psutil reads a different mount table than the watch serves stale locality."""
+    psutil = pytest.importorskip('psutil')
+    primary, worker = checkouts
+    db = make_db(primary / 'data' / 'vesum.db')
+    mount_root = str(primary.resolve())
+
+    monkeypatch.setattr(storage, '_fs_type_for_path', _REAL_FS_TYPE)
+    monkeypatch.setattr(storage, '_FILE_FS_TYPES', {})
+    storage._close_mounts_watch()
+
+    # Case 1: /etc/mtab resolves to a separate regular file rather than /proc/self/mounts.
+    mtab = tmp_path / 'mtab'
+    mtab.write_text(f'/dev/sda1 {mount_root} ext4 rw 0 0\n', encoding='utf-8')
+    orig_realpath = os.path.realpath
+    orig_isfile = os.path.isfile
+    monkeypatch.setattr(
+        os.path, 'isfile', lambda p: True if p == storage._MTAB_PATH else orig_isfile(p),
+    )
+    monkeypatch.setattr(
+        os.path, 'realpath',
+        lambda p, *args, **kwargs: str(mtab) if p == storage._MTAB_PATH else orig_realpath(p, *args, **kwargs),
+    )
+    try:
+        # Seed a stale cached entry to prove switching to an unwatched source clears it too.
+        key = (str(db.resolve()), os.stat(db.resolve()).st_mtime_ns)
+        storage._FILE_FS_TYPES[key] = 'ext4'
+        assert storage.resolve_store('vesum', worker, env={}).path == db
+        assert not storage._FILE_FS_TYPES
+        mtab.write_text(f'server:/share {mount_root} nfs4 rw 0 0\n', encoding='utf-8')
+        refusal(storage.resolve_store('vesum', worker, env={}), 'locality_network')
+        assert not storage._FILE_FS_TYPES
+    finally:
+        storage._close_mounts_watch()
+
+    # Case 2: custom psutil.PROCFS_PATH pointing to a non-live mounts file.
+    fake_proc = tmp_path / 'fakeproc'
+    (fake_proc / 'self').mkdir(parents=True)
+    proc_mounts = fake_proc / 'self' / 'mounts'
+    proc_mounts.write_text(f'/dev/sda1 {mount_root} ext4 rw 0 0\n', encoding='utf-8')
+    monkeypatch.setattr(os.path, 'isfile', orig_isfile)
+    monkeypatch.setattr(os.path, 'realpath', orig_realpath)
+    monkeypatch.setattr(psutil, 'PROCFS_PATH', str(fake_proc))
+    try:
+        assert storage.resolve_store('vesum', worker, env={}).path == db
+        assert not storage._FILE_FS_TYPES
+        proc_mounts.write_text(f'server:/share {mount_root} nfs4 rw 0 0\n', encoding='utf-8')
+        refusal(storage.resolve_store('vesum', worker, env={}), 'locality_network')
+        assert not storage._FILE_FS_TYPES
+    finally:
+        storage._close_mounts_watch()
+
+
+@pytest.mark.skipif(
+    not os.path.exists('/proc/self/mounts')
+    or (os.path.isfile('/etc/mtab') and not os.path.samefile('/etc/mtab', '/proc/self/mounts')),
+    reason='needs a live Linux /proc/self/mounts watch matching /etc/mtab',
+)
 @pytest.mark.filterwarnings('ignore:This process .* is multi-threaded:DeprecationWarning')
 def test_mount_watch_starts_changed_and_restarts_after_fork(monkeypatch):
     """Defect class: a forked child trusts its parent's mount watch, whose resets the parent consumes."""
