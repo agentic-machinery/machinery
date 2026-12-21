@@ -444,26 +444,22 @@ def resolve_bulk_root(
 
 def _path_looks_like_network(path: Path) -> bool:
     """Best-effort network/SMB detection without mounting or reading content."""
-    resolved = str(path.expanduser())
+    expanded = path.expanduser()
+    resolved = str(expanded)
     if resolved.startswith("//") or resolved.startswith("\\\\"):
         return True
     lower = resolved.lower()
     if "/volumes/ukrainiandata" in lower or "\\ukrainiandata\\" in lower:
         return True
     # UNC-style /Volumes/server/share is network when share is UkrainianData.
-    parts = Path(resolved).parts
+    parts = expanded.parts
     return len(parts) >= 3 and parts[1] == "Volumes" and parts[2] == SMB_SHARE_NAME
 
 
-# Filesystem types of regular files, keyed by resolved path and mtime_ns, valid
-# while the mount table is unchanged. Scanning the mount table cost most of a
-# dictionary lookup (#3072). On Linux, /proc/self/mounts reports POLLPRI after
-# any mount or unmount in this mount namespace, and each poll resets the mark.
-# Mount entries are read directly from that same watched descriptor so the
-# watch and the read cannot disagree. Any change clears the cache, and a scan
-# that overlapped a change is not kept. Where the table cannot be watched,
-# nothing is cached and lookups fall back to psutil.disk_partitions().
-# Cleared when full.
+# Only cache regular files. The key is (resolved path, mtime_ns), the value
+# (mount ID, filesystem type). A mount event invalidates even a reused ID.
+# A quiet rename can change which mount a path reaches, so check the ID on
+# every hit. Only the watch, generation and cache are shared between callers.
 _FILE_FS_TYPES: dict[tuple[str, int], tuple[int, str]] = {}
 _FILE_FS_TYPES_MAX = 64
 _MOUNTS_SCAN_MAX_ATTEMPTS = 3
@@ -472,15 +468,8 @@ _LOCAL_FS_TYPES = frozenset({
     "ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "apfs", "hfs", "hfs+",
     "overlay", "tmpfs", "ramfs", "ntfs", "vfat", "exfat", "ufs",
 })
-# Distinct sentinel returned when mount-table locality cannot be verified (retry
-# exhaustion under continuous churn, or conflicting stacked mounts without mount
-# identity): _store_locality reports "unknown" while is_network_filesystem_path
-# fails closed as True.
-_UNVERIFIED_MOUNTS_FS_TYPE = "__unverified_mounts__"
-_PROC_MOUNTS_PATH = "/proc/self/mounts"
-_PROC_MOUNTS_ESCAPE_RE = re.compile(rb"\\([0-3][0-7]{2})")
-_PROC_MOUNTS_WS_RE = re.compile(rb"[ \t]+")
-_mounts_watch: int | None = None  # descriptor of /proc/self/mounts
+_PROC_MOUNTS_PATH = "/proc/self/mountinfo"
+_mounts_watch: int | None = None  # descriptor of /proc/self/mountinfo
 _mounts_generation = 0
 
 
@@ -543,40 +532,79 @@ def _mounts_generation_now() -> int | None:
 
 def _read_mounts_fd(watch_fd: int) -> bytes:
     """Read the full mount table from the already-open watched descriptor."""
-    os.lseek(watch_fd, 0, os.SEEK_SET)
+    # Concurrent scans share the open file description. Positional reads
+    # keep their cursors independent, including for multi-page tables.
+    offset = 0
     chunks: list[bytes] = []
     while True:
-        chunk = os.read(watch_fd, 65536)
+        chunk = os.pread(watch_fd, 65536, offset)
         if not chunk:
             break
         chunks.append(chunk)
+        offset += len(chunk)
     return b"".join(chunks)
 
 
-def _unescape_proc_mount_field(raw: bytes) -> str:
-    """Decode Linux procfs mount-table octal escapes (single pass) into a filesystem string."""
-    unescaped = _PROC_MOUNTS_ESCAPE_RE.sub(
-        lambda match: bytes([int(match.group(1), 8)]),
-        raw,
-    )
-    return os.fsdecode(unescaped)
-
-
-def _parse_proc_mounts(raw: bytes) -> list[tuple[str, str]]:
-    """Parse ``(mountpoint, fstype)`` pairs from Linux ``/proc/self/mounts`` bytes."""
-    entries: list[tuple[str, str]] = []
+def _parse_proc_mounts(raw: bytes) -> Mapping[int, str]:
+    """Freeze a mountinfo snapshot by ID. Mountpoint text and row order are irrelevant."""
+    entries: dict[int, str] = {}
     for line in raw.split(b"\n"):
-        stripped = line.strip(b" \t")
-        if not stripped or stripped.startswith(b"#"):
+        fields, separator, details = line.partition(b" - ")
+        mount_id, _, _ = fields.partition(b" ")
+        fs_type, _, _ = details.partition(b" ")
+        if not separator or not mount_id.isdigit() or not fs_type:
             continue
-        fields = _PROC_MOUNTS_WS_RE.split(stripped, maxsplit=3)
-        if len(fields) < 3:
-            continue
-        entries.append((
-            _unescape_proc_mount_field(fields[1]),
-            _unescape_proc_mount_field(fields[2]),
-        ))
-    return entries
+        ident = int(mount_id)
+        # Never choose between duplicate IDs, even if a partial read looks plausible.
+        if ident in entries:
+            return MappingProxyType({})
+        entries[ident] = os.fsdecode(fs_type).lower()
+    return MappingProxyType(entries)
+
+
+@dataclass(frozen=True)
+class _MountTarget:
+    mount_id: int
+    key: tuple[str, int] | None = None
+
+
+def _fd_mount_id(fd: int) -> int | None:
+    """Read the O_PATH mount ID without constructing a text stream per word."""
+    with open(f"/proc/self/fdinfo/{fd}", "rb", buffering=0) as info:
+        for line in info.read().splitlines():
+            if line.startswith(b"mnt_id:"):
+                return int(line[7:])
+    return None
+
+
+def _mount_target(path: Path) -> _MountTarget | None:
+    """Identify the visible mount and file through one descriptor, without reading the file."""
+    try:
+        try:
+            fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+        except FileNotFoundError:
+            # Writer probes may name a not-yet-created database. Resolve any
+            # symlinks before walking up to its nearest existing directory.
+            for parent in path.resolve().parents:
+                try:
+                    fd = os.open(parent, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+                    break
+                except FileNotFoundError:
+                    continue
+            else:
+                return None
+        try:
+            mount_id = _fd_mount_id(fd)
+            if mount_id is None:
+                return None
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                return _MountTarget(mount_id)
+            return _MountTarget(mount_id, (os.readlink(f"/proc/self/fd/{fd}"), info.st_mtime_ns))
+        finally:
+            os.close(fd)
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def _read_psutil_mounts() -> list[tuple[str, str]] | None:
@@ -592,18 +620,6 @@ def _read_psutil_mounts() -> list[tuple[str, str]] | None:
     return [(part.mountpoint, part.fstype or "") for part in parts]
 
 
-def _stat_regular_file(path: Path) -> tuple[tuple[str, int], int] | None:
-    """Return ``((resolved_path, mtime_ns), st_dev)`` for a regular file, else ``None``."""
-    try:
-        path_s = str(path.resolve()) if path.exists() else str(path)
-        info = os.stat(path_s)
-        if stat.S_ISREG(info.st_mode):
-            return (path_s, info.st_mtime_ns), info.st_dev
-    except (OSError, RuntimeError, ValueError):
-        pass
-    return None
-
-
 def _is_network_fs_type(fs_type: str) -> bool:
     return (
         fs_type in _NETWORK_FS_TYPES
@@ -611,106 +627,88 @@ def _is_network_fs_type(fs_type: str) -> bool:
     )
 
 
-def _match_mount_fs_type(path: Path, entries: Iterable[tuple[str, str]]) -> tuple[str, str | None]:
-    """Return ``(resolved_path, fstype)`` for the mount covering *path* in *entries*.
-
-    Linux ``/proc/self/mounts`` enumerates rows in mount-ID order rather than stack
-    order, so row order cannot identify which mount is visible when multiple rows
-    share the longest matching pathname. Fail closed when stacked rows disagree on
-    locality unless all rows are positively local or all rows are network mounts.
-    """
-    best_types: list[str] = []
-    best_len = -1
+def _uncached_fs_type(path: Path) -> str | None:
+    """Without a watch, use psutil and refuse ambiguous longest-prefix matches."""
+    entries = _read_psutil_mounts()
+    if entries is None:
+        return None
     path_s = str(path.resolve()) if path.exists() else str(path)
+    best_types: set[str] = set()
+    best_len = -1
     for mountpoint, fstype in entries:
         mount = mountpoint.rstrip("/") or mountpoint
-        if not mount:
+        if not mount or len(mount) < best_len:
             continue
         if path_s == mount or path_s.startswith(mount.rstrip("/") + "/"):
-            fs = fstype.lower()
             if len(mount) > best_len:
-                best_types = [fs]
+                best_types.clear()
                 best_len = len(mount)
-            elif len(mount) == best_len:
-                best_types.append(fs)
+            best_types.add(fstype.lower())
     if not best_types:
-        return path_s, None
-    unique = set(best_types)
-    if len(unique) == 1:
-        return path_s, best_types[0]
-    if all(fs in _LOCAL_FS_TYPES for fs in unique):
-        return path_s, best_types[-1]
-    if all(_is_network_fs_type(fs) for fs in unique):
-        return path_s, best_types[-1]
-    return path_s, _UNVERIFIED_MOUNTS_FS_TYPE
+        return None
+    if len(best_types) == 1 or best_types <= _LOCAL_FS_TYPES or all(map(_is_network_fs_type, best_types)):
+        return min(best_types)
+    return None
 
 
 def _fs_type_for_path(path: Path) -> str | None:
-    """Return filesystem type for *path* from ``/proc/self/mounts`` or ``psutil``."""
+    """Fence each lookup with the watched generation, including hits and directory probes."""
     for _ in range(_MOUNTS_SCAN_MAX_ATTEMPTS):
-        generation: int | None = None
-        raw_mounts: bytes | None = None
-        key: tuple[str, int] | None = None
-        file_dev: int | None = None
         with _MOUNTS_LOCK:
             generation = _mounts_generation_now()
-            file_meta = _stat_regular_file(path)
-            if file_meta is not None:
-                key, file_dev = file_meta
-            if key is not None and file_dev is not None and generation is not None:
-                cached = _FILE_FS_TYPES.get(key)
-                if cached is not None and cached[0] == file_dev:
-                    return cached[1]
-            if generation is not None:
-                if _mounts_watch is None:
-                    _FILE_FS_TYPES.clear()
-                    generation = None
-                else:
-                    try:
-                        raw_mounts = _read_mounts_fd(_mounts_watch)
-                    except OSError:
-                        _close_mounts_watch()
-                        _FILE_FS_TYPES.clear()
-                        generation = None
+        if generation is None:
+            return _uncached_fs_type(path)
 
-        if raw_mounts is None:
-            psutil_entries = _read_psutil_mounts()
-            if psutil_entries is None:
-                return None
-            _, best = _match_mount_fs_type(path, psutil_entries)
-            return best
-
-        entries = _parse_proc_mounts(raw_mounts)
-        path_s, best = _match_mount_fs_type(path, entries)
+        # Path I/O can stall indefinitely on a hard network mount. Never do
+        # it under the process-wide lock, even on a cache hit or recheck.
+        target = _mount_target(path)
+        if target is None:
+            return None
         with _MOUNTS_LOCK:
             if _mounts_generation_now() != generation:
-                continue  # Mount table changed during scan; discard and retry.
-            post_meta = _stat_regular_file(path) if key is not None else None
-            if key is not None and (post_meta != (key, file_dev) or key[0] != path_s):
-                continue  # File or mount identity changed during scan; discard and retry.
-            if (
-                key is not None
-                and file_dev is not None
-                and best
-                and best != _UNVERIFIED_MOUNTS_FS_TYPE
-            ):
+                continue
+            cached = _FILE_FS_TYPES.get(target.key) if target.key is not None else None
+            if cached is not None and cached[0] == target.mount_id:
+                return cached[1]
+            if _mounts_watch is None:
+                continue
+            # Pin this exact watch across a concurrent close/reopen. No
+            # mount-table read or path probe can stall a warm cache hit.
+            try:
+                scan_fd = os.dup(_mounts_watch)
+            except OSError:
+                return None
+
+        try:
+            raw = _read_mounts_fd(scan_fd)
+        except OSError:
+            with _MOUNTS_LOCK:
+                if generation != _mounts_generation:
+                    continue
+                _close_mounts_watch()
+                _FILE_FS_TYPES.clear()
+            return _uncached_fs_type(path)
+        finally:
+            os.close(scan_fd)
+
+        snapshot = _parse_proc_mounts(raw)
+        best = snapshot.get(target.mount_id)
+        if _mount_target(path) != target:
+            continue
+        with _MOUNTS_LOCK:
+            if _mounts_generation_now() != generation:
+                continue
+            if target.key is not None and best is not None:
                 if len(_FILE_FS_TYPES) >= _FILE_FS_TYPES_MAX:
                     _FILE_FS_TYPES.clear()
-                _FILE_FS_TYPES[key] = (file_dev, best)
-        return best
-    return _UNVERIFIED_MOUNTS_FS_TYPE
+                _FILE_FS_TYPES[target.key] = (target.mount_id, best)
+            return best
+    return None
 
 
 def is_network_filesystem_path(path: Path) -> bool:
-    """True when *path* is on SMB/network storage or a conventional share path."""
-    if _path_looks_like_network(path):
-        return True
-    fs_type = _fs_type_for_path(path)
-    if fs_type is None:
-        return False
-    if fs_type == _UNVERIFIED_MOUNTS_FS_TYPE:
-        return True
-    return _is_network_fs_type(fs_type)
+    """Refuse network storage and paths whose locality cannot be verified."""
+    return _store_locality(path) != "local"
 
 
 StoreId = Literal["sources", "vesum", "lexdata"]
@@ -783,7 +781,7 @@ def _store_locality(path: Path) -> Literal["local", "network", "unknown"]:
     if _path_looks_like_network(path):
         return "network"
     fs_type = _fs_type_for_path(path)
-    if not fs_type or fs_type == _UNVERIFIED_MOUNTS_FS_TYPE:
+    if not fs_type:
         return "unknown"
     if _is_network_fs_type(fs_type):
         return "network"

@@ -4,6 +4,7 @@ import os
 import platform
 import select
 import sqlite3
+from collections.abc import Mapping
 from contextlib import closing
 from pathlib import Path
 
@@ -252,17 +253,17 @@ def test_selector_keeps_locality_and_worktree_refusals(checkouts, monkeypatch):
 
 
 def _format_proc_mounts(mounts: dict[str, str] | list[tuple[str, str]]) -> bytes:
-    """Format a synthetic Linux /proc/self/mounts table with procfs octal escapes."""
+    """Format a synthetic Linux /proc/self/mountinfo table with procfs octal escapes."""
     items = mounts.items() if isinstance(mounts, dict) else mounts
     lines: list[bytes] = []
-    for mountpoint, fstype in items:
+    for ident, (mountpoint, fstype) in enumerate(items, 1):
         escaped = (
             mountpoint.replace('\\', '\\134')
             .replace(' ', '\\040')
             .replace('\t', '\\011')
             .replace('\n', '\\012')
         )
-        lines.append(os.fsencode(f'dev {escaped} {fstype} rw 0 0\n'))
+        lines.append(os.fsencode(f'{ident} 0 8:1 / {escaped} rw shared:3 - {fstype} dev rw\n'))
     return b''.join(lines)
 
 
@@ -280,12 +281,13 @@ class _Partitions:
 
 
 class _WatchedMounts:
-    """Synthetic watched Linux /proc/self/mounts descriptor plus fallback ``psutil``."""
+    """Synthetic watched Linux /proc/self/mountinfo descriptor plus fallback ``psutil``."""
 
     def __init__(self, mounts_path: Path, mounts: dict[str, str], psutil_fallback: _Partitions):
         self.mounts_path = mounts_path
         self.mounts = mounts
         self.psutil = psutil_fallback
+        self.visible_id: int | None = None
         self.watched_reads = 0
         self.pending = True  # a new watch has seen nothing yet
         self.watchable = True
@@ -293,6 +295,15 @@ class _WatchedMounts:
         self.during_parse = None
         self.read_error: OSError | None = None
         self.sync()
+
+    def mount_id(self, fd: int) -> int:
+        if self.visible_id is not None:
+            return self.visible_id
+        path = Path(os.readlink(f'/proc/self/fd/{fd}'))
+        # Ordinary fixtures have one row per mount. Stacks independently
+        # specify which ID the file descriptor actually sees.
+        root = max((m for m in self.mounts if path.is_relative_to(m)), key=len)
+        return list(self.mounts).index(root) + 1
 
     def sync(self) -> None:
         self.mounts_path.write_bytes(_format_proc_mounts(self.mounts))
@@ -326,7 +337,7 @@ class _WatchedMounts:
             self.during_read()
         return raw
 
-    def parse(self, raw: bytes) -> list[tuple[str, str]]:
+    def parse(self, raw: bytes) -> Mapping[int, str]:
         entries = _REAL_PARSE_PROC_MOUNTS(raw)
         if self.during_parse is not None:
             self.during_parse()
@@ -341,6 +352,7 @@ def mount_table(checkouts, monkeypatch, tmp_path):
     fallback = _Partitions({root: 'ext4'})
     table = _WatchedMounts(mounts_file, {root: 'ext4'}, fallback)
     storage._close_mounts_watch()
+    monkeypatch.setattr(storage, '_fd_mount_id', table.mount_id)
     monkeypatch.setitem(sys.modules, 'psutil', fallback)
     monkeypatch.setattr(storage, '_fs_type_for_path', _REAL_FS_TYPE)
     monkeypatch.setattr(storage, '_FILE_FS_TYPES', {})
@@ -461,40 +473,29 @@ def test_ancestor_rename_with_unchanged_mtime_and_quiet_watch_revalidates_cache(
     """Defect class: renaming a mount ancestor preserves path and mtime with a quiet watch, serving a stale cache hit."""
     primary, worker = checkouts
     db = make_db(primary / 'data' / 'vesum.db')
-    db_path = str(db.resolve())
-    real_stat = os.stat
-    real_info = real_stat(db_path)
-    active_dev = real_info.st_dev
-
-    def fake_stat(target, *args, **kwargs):
-        info = real_stat(target, *args, **kwargs)
-        if str(target) == db_path:
-            values = list(info)
-            values[2] = active_dev
-            return os.stat_result(values)
-        return info
-
-    monkeypatch.setattr(os, 'stat', fake_stat)
-    mount_table.set_mount(str(primary.resolve()), 'ext4')
+    # A quiet ancestor cutover can expose another bind mount even on
+    # the same device, with the same path and file timestamps.
+    mount_table.visible_id = 1
+    mount_table.mounts_path.write_bytes(_format_proc_mounts([
+        (str(primary.resolve()), 'ext4'), ('/other', 'nfs4'),
+    ]))
     assert storage.resolve_store('vesum', worker, env={}).path == db
-    # Constant file st_dev still hits cache (e.g. mixed-device overlayfs).
+    # A stable descriptor identity hits even on a mixed-device filesystem.
     assert storage.resolve_store('vesum', worker, env={}).path == db
     assert mount_table.watched_reads == 1
 
     # Quiet ancestor directory cutover occurs right as _MOUNTS_LOCK is acquired and
     # _mounts_generation_now() runs (same path, preserved mtime_ns, notify=False).
-    # Sampling file identity after acquiring the lock and checking generation must
-    # see the new st_dev, miss the cache, rescan, and refuse the network store.
+    # Both IDs were present before the rename. Only the reachable one changes.
     orig_poll = mount_table.poll_changed
     cutover_done = False
 
     def poll_with_quiet_cutover():
-        nonlocal active_dev, cutover_done
+        nonlocal cutover_done
         result = orig_poll()
         if not cutover_done:
             cutover_done = True
-            active_dev = real_info.st_dev + 999
-            mount_table.set_mount(str(primary.resolve()), 'nfs4', notify=False)
+            mount_table.visible_id = 2
         return result
 
     monkeypatch.setattr(storage, '_mount_table_changed', poll_with_quiet_cutover)
@@ -510,8 +511,8 @@ def test_stacked_mounts_at_same_pathname_fail_closed_on_conflicting_locality(che
     db = make_db(primary / 'data' / 'vesum.db')
     mount_root = str(primary.resolve())
 
-    # Conflicting rows at the same pathname must fail closed in BOTH orders (ext4->nfs4 and
-    # nfs4->ext4, as Linux enumerates by mount ID rather than stack order), and for unknown FUSE.
+    # No matching descriptor ID. Never guess based on the rows or their order.
+    mount_table.visible_id = 99
     for rows in (
         [('/', 'ext4'), (mount_root, 'ext4'), (mount_root, 'nfs4')],
         [('/', 'ext4'), (mount_root, 'nfs4'), (mount_root, 'ext4')],
@@ -524,6 +525,7 @@ def test_stacked_mounts_at_same_pathname_fail_closed_on_conflicting_locality(che
         assert storage.is_network_filesystem_path(db) is True
 
     # Stacked rows that are all network mounts refuse as network.
+    mount_table.visible_id = 2
     mount_table.mounts_path.write_bytes(_format_proc_mounts([
         ('/', 'ext4'),
         (mount_root, 'nfs'),
@@ -590,7 +592,7 @@ def test_mtab_swap_and_restore_cannot_poison_watched_linux_cache(checkouts, monk
     db = make_db(primary / 'data' / 'vesum.db')
     mount_root = str(primary.resolve())
 
-    # Part A: synthetic watched /proc/self/mounts reports nfs4 while /etc/mtab (psutil) is
+    # Part A: synthetic watched /proc/self/mountinfo reports nfs4 while /etc/mtab (psutil) is
     # swapped to a local ext4 table and restored mid-read; the watched fd is also unlinked
     # at its path to prove reads use the already-open descriptor rather than reopening a path.
     watched_file = tmp_path / 'watched_mounts'
@@ -615,6 +617,7 @@ def test_mtab_swap_and_restore_cannot_poison_watched_linux_cache(checkouts, monk
             mtab_file.write_bytes(_format_proc_mounts({mount_root: 'nfs4'}))
 
     storage._close_mounts_watch()
+    monkeypatch.setattr(storage, '_fd_mount_id', lambda fd: 1)
     monkeypatch.setitem(sys.modules, 'psutil', poisoned_psutil)
     monkeypatch.setattr(storage, '_fs_type_for_path', _REAL_FS_TYPE)
     monkeypatch.setattr(storage, '_FILE_FS_TYPES', {})
@@ -627,17 +630,17 @@ def test_mtab_swap_and_restore_cannot_poison_watched_linux_cache(checkouts, monk
         assert watched_reads == 1
         assert poisoned_psutil.calls == 0
         info = os.stat(db.resolve())
-        assert storage._FILE_FS_TYPES.get((str(db.resolve()), info.st_mtime_ns)) == (info.st_dev, 'nfs4')
+        assert storage._FILE_FS_TYPES.get((str(db.resolve()), info.st_mtime_ns)) == (1, 'nfs4')
     finally:
         storage._close_mounts_watch()
 
 
 @pytest.mark.skipif(
-    platform.system() != 'Linux' or not os.path.exists('/proc/self/mounts'),
-    reason='needs a live Linux /proc/self/mounts watch',
+    platform.system() != 'Linux' or not os.path.exists('/proc/self/mountinfo'),
+    reason='needs a live Linux /proc/self/mountinfo watch',
 )
 def test_live_linux_watch_reads_proc_mounts_and_ignores_psutil_procfs(checkouts, monkeypatch, tmp_path):
-    """Defect class: live Linux lookups consult psutil/mtab instead of the watched /proc/self/mounts fd."""
+    """Defect class: live Linux lookups consult psutil/mtab instead of the watched /proc/self/mountinfo fd."""
     psutil = pytest.importorskip('psutil')
     primary, worker = checkouts
     db = make_db(primary / 'data' / 'vesum.db')
@@ -655,7 +658,7 @@ def test_live_linux_watch_reads_proc_mounts_and_ignores_psutil_procfs(checkouts,
         return _REAL_READ_MOUNTS_FD(watch_fd)
 
     def forbid_psutil(*args, **kwargs):
-        raise AssertionError('psutil.disk_partitions must not be called when /proc/self/mounts is watchable')
+        raise AssertionError('psutil.disk_partitions must not be called when /proc/self/mountinfo is watchable')
 
     storage._close_mounts_watch()
     monkeypatch.setattr(storage, '_fs_type_for_path', _REAL_FS_TYPE)
@@ -672,26 +675,19 @@ def test_live_linux_watch_reads_proc_mounts_and_ignores_psutil_procfs(checkouts,
         storage._close_mounts_watch()
 
 
-def test_proc_mounts_parser_unescapes_spaces_backslashes_and_special_chars(checkouts, mount_table, tmp_path):
-    """Defect class: unescaped /proc/self/mounts fields misclassify mounts whose paths contain spaces or backslashes."""
+def test_escaped_mountpoints_cannot_shift_mountinfo_selection(checkouts, mount_table, tmp_path):
+    """Escaped, non-UTF-8 and whitespace-containing mount names must not distort ID matching."""
     raw = (
-        b'# comment line\n'
-        b'malformed_only_two_fields /ignored\n'
-        b'/dev/sda1 / ext4 rw 0 0\n'
-        rb'server:/share /mnt/my\040drive nfs4 rw 0 0' + b'\n'
-        rb'server:/lit /mnt/lit\134040dir cifs rw 0 0' + b'\n'
-        rb'server:/tab /mnt/tab\011nl\012dir nfs rw 0 0' + b'\n'
-        b'server:/raw /mnt/bad\xffbyte nfs rw 0 0\n'
+        b'# comment line\nmalformed_only_two_fields /ignored\n'
+        b'1 0 8:1 / / rw - ext4 /dev/root rw\n'
+        rb'2 1 8:2 / /mnt/my\040drive rw shared:1 - nfs4 server:/share rw' + b'\n'
+        rb'3 1 8:3 / /mnt/lit\134040dir rw - cifs server:/lit rw' + b'\n'
+        rb'4 1 8:4 / /mnt/tab\011nl\012dir rw - nfs server:/tab rw' + b'\n'
+        b'5 1 8:5 / /mnt/bad\xffbyte rw - nfs server:/raw rw\n'
     )
-    assert storage._parse_proc_mounts(raw) == [
-        ('/', 'ext4'),
-        ('/mnt/my drive', 'nfs4'),
-        ('/mnt/lit\\040dir', 'cifs'),
-        ('/mnt/tab\tnl\ndir', 'nfs'),
-        ('/mnt/bad\udcffbyte', 'nfs'),
-    ]
+    assert storage._parse_proc_mounts(raw) == {1: 'ext4', 2: 'nfs4', 3: 'cifs', 4: 'nfs', 5: 'nfs'}
 
-    # End-to-end: a store under a mountpoint with spaces is decoded and refused as network storage.
+    # End-to-end: a store under a mountpoint with spaces is refused as network storage.
     _, worker = checkouts
     spaced = tmp_path / 'my share'
     spaced.mkdir()
@@ -702,8 +698,8 @@ def test_proc_mounts_parser_unescapes_spaces_backslashes_and_special_chars(check
 
 
 @pytest.mark.skipif(
-    platform.system() != 'Linux' or not os.path.exists('/proc/self/mounts'),
-    reason='needs a live Linux /proc/self/mounts watch',
+    platform.system() != 'Linux' or not os.path.exists('/proc/self/mountinfo'),
+    reason='needs a live Linux /proc/self/mountinfo watch',
 )
 @pytest.mark.filterwarnings('ignore:This process .* is multi-threaded:DeprecationWarning')
 def test_mount_watch_starts_changed_and_restarts_after_fork():
@@ -726,3 +722,120 @@ def test_mount_watch_starts_changed_and_restarts_after_fork():
         os.close(read)
         os.waitpid(pid, 0)
         storage._close_mounts_watch()
+
+
+@pytest.mark.parametrize('stall_at', ['initial', 'read', 'recheck'])
+def test_stalled_sources_probe_does_not_block_warm_vesum(checkouts, mount_table, monkeypatch, stall_at):
+    """A stalled hard-NFS probe must not serialize unrelated local dictionary reads."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    primary, worker = checkouts
+    sources = make_db(primary / 'override.db')
+    vesum = make_db(primary / 'data' / 'vesum.db')
+    assert storage.resolve_store('vesum', worker, env={}).path == vesum
+    entered, release = Event(), Event()
+    probe = storage._mount_target
+
+    samples = 0
+
+    def stall():
+        entered.set()
+        assert release.wait(10)
+
+    def stall_metadata(path):
+        nonlocal samples
+        if path == sources:
+            samples += 1
+            if (samples, stall_at) in {(1, 'initial'), (2, 'recheck')}:
+                stall()
+        return probe(path)
+
+    if stall_at == 'read':
+        mount_table.during_read = stall
+    monkeypatch.setattr(storage, '_mount_target', stall_metadata)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        slow = pool.submit(storage.resolve_store, 'sources', worker, env={'LU_SOURCES_DB': str(sources)})
+        try:
+            assert entered.wait(5)
+            fast = pool.submit(storage.resolve_store, 'vesum', worker, env={})
+            assert fast.result(timeout=2).path == vesum
+        finally:
+            release.set()
+        assert slow.result(timeout=5).path == sources
+
+
+@pytest.mark.parametrize('local_id', [1, 2])
+def test_visible_local_automount_is_not_refused_by_hidden_autofs(checkouts, mount_table, local_id):
+    primary, worker = checkouts
+    db = make_db(primary / 'data' / 'vesum.db')
+    root = str(primary.resolve())
+    mount_table.visible_id = local_id
+    rows = [(root, 'autofs'), (root, 'autofs')]
+    rows[local_id - 1] = (root, 'ext4')
+    mount_table.mounts_path.write_bytes(_format_proc_mounts(rows))
+    assert storage.resolve_store('vesum', worker, env={}) == storage.StoreBinding(
+        'vesum', db, provenance='primary_checkout',
+    )
+    assert not storage.is_network_filesystem_path(db)
+
+
+@pytest.mark.parametrize('network_id', [1, 2])
+def test_visible_network_mount_never_hidden_by_local_row(checkouts, mount_table, network_id):
+    primary, worker = checkouts
+    db = make_db(primary / 'data' / 'vesum.db')
+    root = str(primary.resolve())
+    rows = [(root, 'ext4'), (root, 'ext4'), (str(db.parent.resolve()), 'ext4')]
+    rows[network_id - 1] = (root, 'nfs4')
+    mount_table.mounts_path.write_bytes(_format_proc_mounts(rows))
+    # Even a more specific mountpoint can be hidden underneath the network mount.
+    mount_table.visible_id = network_id
+    refusal(storage.resolve_store('vesum', worker, env={}), 'locality_network')
+    assert storage.is_network_filesystem_path(db)
+
+
+def test_missing_descriptor_identity_cannot_admit_local_store(checkouts, mount_table, monkeypatch):
+    primary, worker = checkouts
+    db = make_db(primary / 'data' / 'vesum.db')
+    assert storage.resolve_store('vesum', worker, env={}).path == db
+    monkeypatch.setattr(storage, '_fd_mount_id', lambda fd: None)
+    refusal(storage.resolve_store('vesum', worker, env={}), 'locality_unknown')
+    assert storage.is_network_filesystem_path(db)
+    assert mount_table.psutil.calls == 0
+
+
+def test_mount_change_during_warm_file_probe_invalidates_hit(checkouts, mount_table, monkeypatch):
+    primary, worker = checkouts
+    db = make_db(primary / 'data' / 'vesum.db')
+    assert storage.resolve_store('vesum', worker, env={}).path == db
+    probe = storage._mount_target
+
+    def cutover(path):
+        old = probe(path)
+        monkeypatch.setattr(storage, '_mount_target', probe)
+        mount_table.set_mount(str(primary.resolve()), 'nfs', notify=True)
+        return old
+
+    monkeypatch.setattr(storage, '_mount_target', cutover)
+    refusal(storage.resolve_store('vesum', worker, env={}), 'locality_network')
+    assert mount_table.watched_reads == 2
+
+
+def test_duplicate_mount_ids_cannot_admit_hidden_local_filesystem(checkouts, mount_table):
+    primary, worker = checkouts
+    make_db(primary / 'data' / 'vesum.db')
+    mount_table.mounts_path.write_bytes(
+        b'1 0 8:1 / / rw - ext4 dev rw\n1 0 0:7 / / rw - nfs4 server:/db rw\n'
+    )
+    refusal(storage.resolve_store('vesum', worker, env={}), 'locality_unknown')
+    assert not storage._FILE_FS_TYPES
+
+
+def test_missing_store_under_symlink_uses_network_parent_not_lexical_path(mount_table, tmp_path):
+    share = tmp_path / 'share'
+    share.mkdir()
+    link = tmp_path / 'link'
+    link.symlink_to(share, target_is_directory=True)
+    mount_table.set_mount(str(share.resolve()), 'nfs4')
+    assert storage.store_locality(link / 'missing' / 'new.db') == 'network'
+    assert not storage._FILE_FS_TYPES
