@@ -1177,7 +1177,7 @@ def _public_children(record: Mapping[str, Any], batch_state: Path) -> frozenset[
 
 
 # What building an export from a record can raise; ``otlp`` turns its own send failures into a result.
-_EXPORT_ERRORS = (ImportError, OSError, ValueError, TypeError, LookupError, AttributeError, RuntimeError)
+_EXPORT_ERRORS = (ImportError, OSError, ValueError, TypeError, LookupError, AttributeError, ArithmeticError, RuntimeError)
 _suppress_otlp_export: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_suppress_otlp_export", default=False,
 )

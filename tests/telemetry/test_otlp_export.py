@@ -279,6 +279,36 @@ def test_receiver_error_status_is_a_silent_failure(tmp_path: Path) -> None:
         failing.close()
 
 
+def test_malformed_chunk_size_is_a_silent_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a receiver's broken chunk framing raises on the export thread and prints a traceback."""
+    class BadChunk(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"-" + b"f" * 20 + b"\r\n{}\r\n")
+            self.close_connection = True
+
+        def log_message(self, *_args: object) -> None:
+            return None
+
+    unhandled: list[object] = []
+    monkeypatch.setattr(threading, "excepthook", unhandled.append)
+    server = HTTPServer(("127.0.0.1", 0), BadChunk)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        result = otlp.export_task(_record(tmp_path),
+                                  environ={otlp.ENDPOINT_ENV: f"http://127.0.0.1:{server.server_port}"})
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result == "failed"
+    assert unhandled == []
+
+
 def test_export_is_off_unless_a_loopback_http_endpoint_is_configured() -> None:
     """Defect class: task telemetry leaves the host (a non-loopback or TLS-less remote OTLP endpoint is used)."""
     assert otlp.endpoint({}) is None
@@ -321,7 +351,7 @@ def test_settlement_exports_one_task_trace_with_stage_spans_and_tool_usage(
     assert attrs["lu.tools.sources_mcp.calls"] == 1
     assert attrs["lu.tools.sources_mcp.tools"] == ["verify_words=1"]
     assert (attrs["lu.tools.tests.runs"], attrs["lu.tools.tests.passed"], attrs["lu.tools.tests.failed"]) == (1, 41, 1)
-    assert attrs["lu.tools.tests.commands"] == ["python -m pytest -q"]  # runner and flags; a bare word is no path
+    assert attrs["lu.tools.tests.runners"] == ["python -m pytest=1"]
     assert _attrs(spans["dispatch.placement"])["lu.placement.server"] == "main"
 
 

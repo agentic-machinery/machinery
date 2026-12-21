@@ -47,7 +47,7 @@ def test_claude_log_counts_sources_tests_github_browser_and_web(tmp_path: Path) 
     assert data["sources_mcp_calls"] == 3
     assert data["sources_mcp_tools"] == {"verify_words": 2, "query_ulif_records": 1}
     assert (data["test_runs"], data["tests_passed"], data["tests_failed"], data["test_runs_unparsed"]) == (1, 12, 2, 0)
-    assert data["test_commands"] == ["python -m pytest -q tests/a.py"]
+    assert data["test_runners"] == {"python -m pytest": 1}
     assert data["github_reads"] == 2  # the POST is a write
     assert (data["browser_runs"], data["web_fetches"], data["web_searches"]) == (1, 2, 1)  # loopback curl is local
 
@@ -168,23 +168,6 @@ def test_counts_come_from_the_runner_summary_not_case_ids_or_output() -> None:
     assert tool_usage.test_counts(colored, "python -m pytest") == (1, 1)
 
 
-def test_test_command_shows_runner_flags_and_paths_but_no_argument_values(tmp_path: Path) -> None:
-    """Defect class: a credential in a test command's arguments or other shell segments reaches the task span."""
-    usage = tool_usage.summarize_log(_log(tmp_path, [_claude_call("a", "Bash", {
-        "command": "curl -u ci:Zq81secretvalue https://x.test/f && TOKEN=abc pytest -q --api-key Hk2plainsecret "
-                   "tests/unit/test_a.py::test_b --base=Mm9othersecret; echo done"})]))
-    assert usage is not None
-    assert usage.test_commands == ["pytest -q --api-key tests/unit/test_a.py::test_b --base"]
-
-
-def test_test_command_drops_a_path_shaped_option_value(tmp_path: Path) -> None:
-    """Defect class: a credential passed as a separate, path-shaped option value reaches the task span."""
-    usage = tool_usage.summarize_log(_log(tmp_path, [_claude_call("a", "Bash", {
-        "command": "pytest --vault-token s3cr3t/Zq81/value -x tests/it/test_vault.py --auth=k3y/abc"})]))
-    assert usage is not None
-    assert usage.test_commands == ["pytest --vault-token -x tests/it/test_vault.py --auth"]
-
-
 def test_one_long_line_is_not_read_past_the_byte_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: a single provider record larger than the cap is read and held whole before the cap applies."""
     path = tmp_path / "stdout.log"
@@ -225,19 +208,9 @@ def test_normalized_review_trace_records_are_counted(tmp_path: Path) -> None:
     assert usage.as_dict()["sources_mcp_tools"] == {"verify_words": 1}
 
 
-def test_test_command_keeps_an_escaped_option_value_whole(tmp_path: Path) -> None:
-    """Defect class: an escaped space splits one credential value, leaking a path-shaped fragment to the span."""
-    usage = tool_usage.summarize_log(_log(tmp_path, [
-        _claude_call("a", "Bash", {"command": "pytest --vault-token s3cr3t\\ Zq81/value tests/it/test_vault.py"}),
-        _claude_call("b", "Bash", {"command": "pytest -q tests/a.py --flag \\"}),  # dangling escape: omit details
-    ]))
-    assert usage is not None
-    assert usage.test_commands == ["pytest --vault-token tests/it/test_vault.py"]
-
-
 def test_escaped_whitespace_in_wrapper_option_value_is_never_split_into_a_runner(tmp_path: Path) -> None:
     """Defect class: an escaped space in a wrapper option value splits into a fake runner basename and exports
-    unrelated command arguments into ``lu.tools.tests.commands``."""
+    counts a test run that never happened."""
     usage = tool_usage.summarize_log(_log(tmp_path, [
         _claude_call("1", "Bash", {"command": "npx --prefix /private/a\\ b/vitest mytool private/secret/path.ts"}),
         _claude_call("2", "Bash", {"command": "npx --prefix=/private/a\\ b/jest mytool private/secret/path.js"}),
@@ -248,7 +221,7 @@ def test_escaped_whitespace_in_wrapper_option_value_is_never_split_into_a_runner
     assert usage is not None
     assert usage.test_runs == 0
     assert usage.browser_runs == 0
-    assert usage.test_commands == []
+    assert not usage.test_runners
 
 
 def test_a_node_run_is_counted_but_its_footer_is_never_a_result(tmp_path: Path) -> None:
@@ -261,8 +234,8 @@ def test_a_node_run_is_counted_but_its_footer_is_never_a_result(tmp_path: Path) 
     assert tool_usage.test_counts(forged, "npm test") is None
 
 
-def test_wrapper_option_values_are_stripped_from_exported_test_commands(tmp_path: Path) -> None:
-    """Defect class: wrapper option values (such as ``npx --prefix=...``) bypass argument stripping and reach spans."""
+def test_a_runner_behind_wrapper_options_is_counted_by_its_fixed_name(tmp_path: Path) -> None:
+    """Defect class: a wrapper option value (such as ``npx --prefix /dir``) is taken for the command, losing the run."""
     usage = tool_usage.summarize_log(_log(tmp_path, [
         _claude_call("1", "Bash", {"command": "npx --prefix=/private/dir -- vitest run tests/a.test.ts"}),
         _claude_call("2", "Bash", {"command": "npx --prefix /private/dir jest tests/b.test.js"}),
@@ -275,16 +248,10 @@ def test_wrapper_option_values_are_stripped_from_exported_test_commands(tmp_path
     assert usage is not None
     assert usage.test_runs == 7
     assert usage.browser_runs == 1
-    assert usage.test_commands == [
-        "npx vitest tests/a.test.ts",
-        "npx jest tests/b.test.js",
-        "npx playwright test tests/c.spec.ts",
-        "npm test tests/d.test.js",
-        "pnpm test",
-        "yarn test",
-        "python -m pytest -q tests/e.py",
-    ]
-    assert all("/private/dir" not in cmd and "secret/path" not in cmd for cmd in usage.test_commands)
+    assert usage.test_runners == {
+        "npx vitest": 1, "npx jest": 1, "npx playwright test": 1, "npm test": 1, "pnpm test": 1, "yarn test": 1,
+        "python -m pytest": 1,
+    }
 
 
 def test_compound_and_oversized_commands_stay_bounded_and_preserve_task_span(tmp_path: Path) -> None:
@@ -363,6 +330,7 @@ def test_compound_and_oversized_commands_stay_bounded_and_preserve_task_span(tmp
 @pytest.mark.parametrize("command", [
     "pytest tests/a.py; pytest tests/b.py",
     "for t in a b; do pytest tests/$t.py; done",
+    "pytest tests/a.py && pytest tests/b.py",
 ])
 def test_several_runs_in_one_command_never_read_as_the_last_ones_pass(tmp_path: Path, command: str) -> None:
     """Defect class: a failing run followed by a passing one in the same command is reported as zero failures."""
@@ -371,7 +339,7 @@ def test_several_runs_in_one_command_never_read_as_the_last_ones_pass(tmp_path: 
         _claude_result("a", "1 failed, 2 passed in 1.0s\n5 passed in 1.0s"),
     ]))
     assert usage is not None
-    assert usage.test_runs == usage.test_runs_unparsed > 0
+    assert usage.test_runs == usage.test_runs_unparsed == 1  # one command, however many of its calls ran
     assert (usage.tests_passed, usage.tests_failed) == (0, 0)
 
 
@@ -382,15 +350,6 @@ def test_shell_wrapped_command_is_read_however_it_is_quoted(tmp_path: Path) -> N
         "aggregated_output": "5 passed in 1.0s\n", "exit_code": 0}}]))
     assert usage is not None
     assert (usage.test_runs, usage.tests_passed) == (1, 5)
-    assert usage.test_commands == ["pytest -k tests/x.py"]
-
-
-def test_test_command_shows_no_redirect_comment_or_attached_option_value(tmp_path: Path) -> None:
-    """Defect class: a redirect target, comment or value attached to a short option reaches the task span."""
-    usage = tool_usage.summarize_log(_log(tmp_path, [_claude_call("a", "Bash", {
-        "command": "pytest -q tests/x.py -pZq81secret > private/out.log 2>&1 # see private/notes.py"})]))
-    assert usage is not None
-    assert usage.test_commands == ["pytest -q tests/x.py -p"]
 
 
 def test_gh_api_call_with_fields_is_a_write_unless_its_method_reads(tmp_path: Path) -> None:
@@ -403,3 +362,34 @@ def test_gh_api_call_with_fields_is_a_write_unless_its_method_reads(tmp_path: Pa
     assert reads("gh api --method=PATCH repos/o/r/issues/7") == 0
     assert reads("gh api -X GET search/issues -f q=x") == 1
     assert reads("gh api graphql -f query=x") == 1
+
+
+@pytest.mark.parametrize("command", [
+    "TOKEN=s3cret/v pytest -q --api-key s3cret/v tests/a.py --base=s3cret/v -ps3cret",
+    "pytest tests/a.py>s3cret/out.log",
+    "pytest --vault-token > out.log s3cret/v tests/a.py",
+    "pytest --vault-token s3cret\\ x/v tests/a.py",
+    "pytest tests/a.py # see s3cret/n.py; pytest s3cret/b.py",
+    "/bin/bash -lc \"pytest -k 's3cret/v' tests/a.py 2> s3cret/err\"",
+])
+def test_no_word_of_a_test_command_reaches_the_span_but_its_runner(tmp_path: Path, command: str) -> None:
+    """Defect class: a credential or private path in a test command (an option value, a redirect target, a comment)
+    is exported with the task span."""
+    from lu_machinery.telemetry import otlp
+
+    usage = tool_usage.summarize_log(_log(tmp_path, [
+        _claude_call("a", "Bash", {"command": command}), _claude_result("a", "5 passed in 1.0s")]))
+    assert usage is not None
+    assert (usage.test_runs, usage.tests_passed, dict(usage.test_runners)) == (1, 5, {"pytest": 1})
+    exported = json.dumps(otlp.tool_usage_attributes(usage))
+    assert "s3cret" not in exported and "tests/a.py" not in exported
+
+
+def test_a_comment_is_neither_a_command_nor_a_heredoc(tmp_path: Path) -> None:
+    """Defect class: a shell comment holding a separator, quote or ``<<`` adds a test run or hides the next line."""
+    usage = tool_usage.summarize_log(_log(tmp_path, [
+        _claude_call("a", "Bash", {"command": "ls # then; pytest -q"}),
+        _claude_call("b", "Bash", {"command": "# don't use <<EOF here\npytest -q"}),
+    ]))
+    assert usage is not None
+    assert usage.test_runs == 1

@@ -20,7 +20,7 @@ Export is opt-in and local: it runs only when ``OTEL_EXPORTER_OTLP_TRACES_ENDPOI
 receiver is a silent no-op: nothing here raises, a POST takes at most ``TIMEOUT_S`` in total, and a redirect is a
 failure, never followed. Span ids are derived
 from the trace, so a re-exported settlement sends the same span ids again instead of new spans. Attributes are record
-identifiers, counts and tool names; test commands carry only the runner, flags and test paths (``tool_usage``).
+identifiers, counts, tool names and test runner names, never a command's arguments (``tool_usage``).
 """
 from __future__ import annotations
 
@@ -69,7 +69,8 @@ _RECORD_ATTRIBUTES = (
                                                                          "lu.never_started_reason"),
 )
 # What a malformed record, an unreadable log or a failing receiver can raise: export turns each into ``failed``.
-_EXPORT_ERRORS = (OSError, ValueError, TypeError, LookupError, AttributeError, RuntimeError, http.client.HTTPException)
+_EXPORT_ERRORS = (OSError, ValueError, TypeError, LookupError, AttributeError, ArithmeticError, RuntimeError,
+                  http.client.HTTPException)
 _logger = logging.getLogger(__name__)
 
 
@@ -191,7 +192,7 @@ def tool_usage_attributes(usage: tool_usage.ToolUsage | None) -> dict[str, objec
         "lu.tools.tests.passed": data["tests_passed"],
         "lu.tools.tests.failed": data["tests_failed"],
         "lu.tools.tests.unparsed_runs": data["test_runs_unparsed"],
-        "lu.tools.tests.commands": data["test_commands"],
+        "lu.tools.tests.runners": [f"{name}={count}" for name, count in sorted(data["test_runners"].items())],
         "lu.tools.github_reads": data["github_reads"],
         "lu.tools.browser_runs": data["browser_runs"],
         "lu.tools.web_fetches": data["web_fetches"],
