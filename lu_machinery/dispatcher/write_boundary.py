@@ -2014,6 +2014,8 @@ class _Boundary:
         self.created_outputs: list[Path] = []
         self.config_proj_fds: list[int] = []
         self.status_read: int | None = None
+        self.init_lock = threading.Lock()
+        self.init: int | None = None
         # A write run's baseline: each path of its writable view and that file's Git mode, object id and SHA-256.
         self.manifest: dict[str, tuple[str, str, bytes]] | None = {} if args.mode == "workspace-write" else None
         # And the start commit's paths below the read paths that the view left out, sorted.
@@ -2533,9 +2535,10 @@ class _Boundary:
         argv += [interpreter, "-I", str(boundary / "canary.py"), str(boundary / "plan.json"), "--",
                  interpreter, "-I", str(boundary / "forwarder.py"), str(boundary / "egress.sock"), *command]
         status_read = status_write = None
-        if self.manifest is not None:
-            # A write run's draft waits for the sandbox's PID-namespace init, whose exit ends every process inside
-            # (``_sandbox_init``); bubblewrap names it on this descriptor.
+        if self.manifest is not None or state_dir is not None:
+            # A write run's draft and a placed run's Sources stop path wait for the sandbox's PID-namespace
+            # init, whose exit ends every process inside (``_sandbox_init``); bubblewrap names it on this
+            # descriptor.
             status_read, status_write = os.pipe()
             self.status_read = status_read  # open until bubblewrap exits: it writes its exit status there too
             argv[1:1] = ["--json-status-fd", str(status_write)]
@@ -2599,6 +2602,8 @@ class _Boundary:
                 self.receipt["test_slots"] = {"bound": True, "pool_size": int(slot_env[test_slots.COUNT_ENV])}
             if status_read is not None:
                 init = self._sandbox_init(status_read, process.pid)
+                with self.init_lock:
+                    self.init = init
             os.write(go_write, b"1")
         finally:
             os.close(go_write)
@@ -2655,15 +2660,24 @@ class _Boundary:
                 raise  # a cancelled launch is the run's own end, never a draft refusal
             except Refused as exc:
                 self.receipt["import"].update(status="refused", reason=str(exc))
-            finally:
-                os.close(init)
         return returncode
 
     def _stop_for_sources(self) -> None:
-        # A client can treat a failed server as optional. Stop this sandbox before
-        # returning EOF to it, even if the earlier stateless probe succeeded.
-        if self.process is not None:
-            self.process.kill()
+        # A client can treat a failed server as optional. Terminate the sandbox's PID-namespace
+        # init and wait for it and bubblewrap to exit before returning EOF to the client, even if
+        # the earlier stateless probe succeeded. Killing bubblewrap alone is asynchronous and
+        # leaves init alive long enough for the client to exit on EOF and run a fallback.
+        with self.init_lock:
+            init = self.init
+            if init is not None:
+                with contextlib.suppress(OSError):
+                    signal.pidfd_send_signal(init, signal.SIGKILL)
+                _readable(init, _CANARY_TIMEOUT)
+            if self.process is not None:
+                with contextlib.suppress(OSError):
+                    self.process.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self.process.wait(timeout=_CANARY_TIMEOUT)
 
     def _sandbox_init(self, descriptor: int, launcher: int) -> int:
         """A pidfd of the sandbox's PID-namespace init, from bubblewrap's first ``--json-status-fd`` document.
@@ -3291,6 +3305,14 @@ class _Boundary:
 
     def cleanup(self) -> None:
         self._close_config_proj_fds()
+        with self.init_lock:
+            init = self.init
+            self.init = None
+            if init is not None:
+                with contextlib.suppress(OSError):
+                    signal.pidfd_send_signal(init, signal.SIGKILL)
+                _readable(init, _CANARY_TIMEOUT)
+                os.close(init)
         if self.process is not None and self.process.poll() is None:
             # bwrap is the PID namespace's parent: every process of the sandbox ends with it.
             with contextlib.suppress(OSError):
