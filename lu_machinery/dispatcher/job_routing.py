@@ -31,6 +31,15 @@ class JobRoutingRefused(RefusalError):
     """The table allows no model for this request, or not the one it names."""
 
 
+class NoEligibleModel(JobRoutingRefused):
+    """All tiers were exhausted. Keep the candidate inputs without naming a winner."""
+
+    def __init__(self, record: dict[str, Any]):
+        super().__init__(RefusalReason.JOB_NO_ELIGIBLE_MODEL,
+                         f"job_no_eligible_model: {record['job_kind']}: {_exclusions(record['candidates'])}")
+        self.job_choice = record
+
+
 def _invalid(detail: str) -> JobRoutingRefused:
     return JobRoutingRefused(RefusalReason.JOB_KIND_INVALID, f"job_kind_invalid: {detail}")
 
@@ -207,8 +216,7 @@ def choose(
                           effort=route["effort"], tier=number, account=account["chosen"], account_choice=account,
                           reason=reason)
             return record
-    raise JobRoutingRefused(
-        RefusalReason.JOB_NO_ELIGIBLE_MODEL, f"job_no_eligible_model: {kind}: {_exclusions(record['candidates'])}")
+    raise NoEligibleModel(record)
 
 
 def _exclusions(candidates: Mapping[str, Mapping[str, Any]]) -> str:
@@ -258,7 +266,7 @@ def route(args, aliases: Mapping[str, str], prompt: Callable[[], bytes],
         raise _invalid(f"--job-kind picks the model and account; {', '.join(pins)} needs an explicit --model")
     from lu_machinery.dispatcher.admission import default_account, review_typed
 
-    record = choose(kind, catalog, budget(), refusal=_gates(args, prompt()), author_model=args.review_author_model,
+    record = choose(kind, catalog, budget(), refusal=_gates(args, prompt(), catalog), author_model=args.review_author_model,
                     fixed_account=review_typed(vars(args)) or bool(args.risk),
                     default_account=lambda agent: default_account(agent)[0])
     args.agent, args.model, args.effort = record["agent"], record["wire_model"], args.effort or record["effort"]
@@ -266,7 +274,7 @@ def route(args, aliases: Mapping[str, str], prompt: Callable[[], bytes],
     return record
 
 
-def _gates(args, prompt: bytes) -> Callable[[str, str, str], str | None]:
+def _gates(args, prompt: bytes, catalog: Mapping[str, Any]) -> Callable[[str, str, str], str | None]:
     """The admission gates a pinned model and account meet, as a refusal of one candidate.
 
     Admission checks the chosen candidate again; here they keep the table from picking one it would refuse.
@@ -293,6 +301,11 @@ def _gates(args, prompt: bytes) -> Callable[[str, str, str], str | None]:
             if orchestrator:
                 orchestrator_identity(getattr(args, "stream", None) or "", agent=agent, model=model)
             checks.check_model_admission(agent, model, mode, vars(trial), prompt)
+            # A job kind cannot grant a helper its task family (#2643). The full helper
+            # check still inspects the actual start tree once dispatch has resolved it.
+            roles = catalog["models"][identity(agent, model, catalog)]["roles"]
+            if "mechanical_only" in roles and trial.research_task_family not in set(roles) - {"mechanical_only"}:
+                return "MECHANICAL_TASK_REFUSED: declare a catalog-eligible --research-task-family"
             checks.check_bounded_advisory(trial, model, repo, prompt)
         except (OSError, ValueError) as exc:
             return f"{type(exc).__name__}: {str(exc)[:200]}"

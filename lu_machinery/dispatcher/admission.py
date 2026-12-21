@@ -18,6 +18,7 @@ from typing import Any
 from lu_machinery import config_layer, host_context
 from lu_machinery.common import json_depth
 from lu_machinery.dispatcher import providers, store
+from lu_machinery.dispatcher.job_routing import NoEligibleModel
 from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.orchestration import dispatch_isolation
 from lu_machinery.orchestration.task_record_store import REVIEW_TASK_FLAG_FIELDS
@@ -35,7 +36,7 @@ _GIB = 1024**3
 
 
 @contextlib.contextmanager
-def record_refusal(args, agent: str, reason: StartRefusal, *, task_id: str | None = None, hold: dict | None = None,
+def record_refusal(args, agent: str | None, reason: StartRefusal, *, task_id: str | None = None, hold: dict | None = None,
                    trace: dict | None = None, refusal_reason: store.RefusalReason | None = None):
     """Keep an operational admission refusal while preserving the CLI error and its exit code.
 
@@ -44,7 +45,8 @@ def record_refusal(args, agent: str, reason: StartRefusal, *, task_id: str | Non
     try:
         yield
     except (OSError, ValueError, subprocess.SubprocessError) as refusal_exc:
-        if agent in providers.PROVIDERS and not (args.dry_run or args.print_advisory_binding):
+        job_choice = refusal_exc.job_choice if isinstance(refusal_exc, NoEligibleModel) else None
+        if (agent in providers.PROVIDERS or job_choice is not None) and not (args.dry_run or args.print_advisory_binding):
             admission_record = getattr(refusal_exc, "admission_record", None)
             diagnostic = getattr(refusal_exc, "refusal_reason", None)
             try:
@@ -57,6 +59,7 @@ def record_refusal(args, agent: str, reason: StartRefusal, *, task_id: str | Non
                     detail=str(refusal_exc),
                     refusal_reason=diagnostic if isinstance(diagnostic, store.RefusalReason) else refusal_reason,
                     admission=admission_record if isinstance(admission_record, dict) else None,
+                    job_choice=job_choice,
                     trace=trace,
                 )
             except (OSError, store.TaskRecordError) as exc:

@@ -848,7 +848,7 @@ def _format_refusal_error(reason: StartRefusal, detail: str | None) -> str:
 
 def record_admission_refusal(
     requested_task_id: str | None,
-    agent: str,
+    agent: str | None,
     metadata: dict,
     reason: StartRefusal,
     *,
@@ -856,6 +856,7 @@ def record_admission_refusal(
     detail: str | None = None,
     refusal_reason: RefusalReason | None = None,
     admission: dict | None = None,
+    job_choice: dict | None = None,
     trace: dict | None = None,
 ) -> None:
     """Record the refusal without consuming the requested id or losing an attributed worktree.
@@ -880,6 +881,8 @@ def record_admission_refusal(
     )
     if refusal_reason is not None and refusal_reason.bucket == reason:
         record["refusal_reason"] = str(refusal_reason)
+    if job_choice is not None:
+        record.update(job_kind=job_choice["job_kind"], job_choice=job_choice)
     record.update(_refusal_trace(trace, hold))
     for name in ("requested_at", "review_author_span"):
         if trace is not None and name in trace:

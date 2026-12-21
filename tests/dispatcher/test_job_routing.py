@@ -229,6 +229,79 @@ def test_fixed_review_receipt_keeps_measured_and_capacity_excluded_pool_inputs()
     assert excluded["excluded"] == "no_capacity"
 
 
+@pytest.mark.parametrize("family", [None, "code", "routine_mechanical"])
+def test_helper_only_candidate_cannot_displace_an_eligible_model_on_untyped_work(monkeypatch, tmp_path, family):
+    """Defect class: ranking a helper before checking its task family makes final admission reject a routable job."""
+    from lu_machinery.dispatcher import admission, git, providers
+
+    monkeypatch.setattr(git, "resolve_repo", lambda _: (tmp_path, {}))
+    monkeypatch.setattr(providers, "read_only_refusal", lambda _: None)
+    monkeypatch.setattr(admission, "account_refusal", lambda *_: None)
+    monkeypatch.setattr(admission, "default_account", lambda _: ("a", "builtin"))
+    args = cli.build_parser().parse_args(["dispatch", "--job-kind", "mechanical", "--mode", "read-only",
+                                         "--research-owned-path", "uv.lock"])
+    args.research_task_family = family
+    snapshot = current(claude_a=pool("claude:a", 0.9))
+    choice = job_routing.route(args, {}, lambda: b"Inspect lockfile", lambda: snapshot)
+    if family == "routine_mechanical":
+        assert choice["model"] == "claude-haiku-5-5"
+    else:
+        assert choice["model"] == "gemini-helium"
+        assert choice["candidates"]["claude-haiku-5-5"]["excluded"] == "no_eligible_account"
+
+
+def test_exhausted_tiers_keep_every_exclusion_without_a_winner():
+    """Defect class: the final refusal discards the first tier or invents a fallback."""
+    with pytest.raises(job_routing.JobRoutingRefused, match="job_no_eligible_model") as refused:
+        choose("advice", budget(), refusal=lambda *_: "paused")
+    receipt = refused.value.job_choice
+    assert {model: item["tier"] for model, item in receipt["candidates"].items()} == {
+        "gpt-6.3-astra": 1, "claude-opus-5-5": 2, "gemini-4-neon": 2,
+    }
+    assert not {"agent", "model", "account", "account_choice"} & receipt.keys()
+
+
+@pytest.mark.parametrize("flag", [None, "--dry-run", "--print-advisory-binding"])
+def test_all_excluded_fixed_review_records_readings_only_on_a_real_attempt(monkeypatch, tmp_path, capsys, flag):
+    """Defect class: no selected provider silently drops the refusal, or a preview writes a task."""
+    from lu_machinery.dispatcher import admission, store, worker
+
+    snapshot = current(agy_gemini=pool("agy:gemini", 0.5, status="near_cap", unrelated="omit"))
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
+    monkeypatch.setattr(cli, "_read_budget", lambda: snapshot)
+    monkeypatch.setattr(admission, "default_account", lambda agent: ("a", "builtin"))
+    monkeypatch.setattr(job_routing, "_gates", lambda *_: lambda *_: pytest.fail("ineligible account checked"))
+    monkeypatch.setattr(worker, "start", lambda *a, **kw: pytest.fail("provider started"))
+    task = "no-review-route"
+    args = ["dispatch", "--job-kind", "ukrainian_review", "--review-profile", "ukrainian",
+            "--review-author-model", "claude-opus-5-5", "--mode", "read-only", "--task-id", task, "--prompt", "test"]
+    assert cli.main(args + ([flag] if flag else [])) == 2
+    error = capsys.readouterr().err
+    assert store.read(task, missing_ok=True) is None
+    if flag:
+        assert ("needs an explicit --model" if flag == "--print-advisory-binding" else "job_no_eligible_model") in error
+        assert not list(store.list_tasks())
+        return
+    assert "job_no_eligible_model" in error and "no_capacity" in error and "author_family" in error
+    [record] = store.list_tasks()
+    assert (record["requested_task_id"], record["status"], record["never_started_reason"]) == (
+        task, "failed", "route_eligibility")
+    assert record["refusal_reason"] == "job_no_eligible_model"
+    assert record["agent"] is record["model"] is record["pid"] is None
+    choice = record["job_choice"]
+    assert choice["job_kind"] == record["job_kind"] == "ukrainian_review"
+    assert choice["budget_generated_at"] == snapshot["generated_at"]
+    assert choice["candidates"]["claude-opus-5-5"]["excluded"] == "author_family"
+    neon = choice["candidates"]["gemini-4-neon"]
+    assert neon["excluded"] == "no_eligible_account"
+    assert list(neon["accounts"]) == ["a"]
+    account = neon["accounts"]["a"]
+    assert account["excluded"] == "no_capacity"
+    reading = account["pools"]["agy:gemini"]
+    assert (reading["status"], reading["burn_pct_per_hour"]) == ("near_cap", 0.5)
+    assert "unrelated" not in reading
+
+
 @pytest.mark.parametrize(("agent", "model"), [
     ("claude", "sonnet"), ("claude", "claude-sonnet-5-5"), ("grok", "grok-4.7"), ("cursor", "grok-4.7-high"),
     ("agy", "gemini-4-hydrogen-medium"),
