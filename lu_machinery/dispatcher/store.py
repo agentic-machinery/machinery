@@ -1176,11 +1176,10 @@ def _grant_paths_validated(record: dict, paths: list[str]) -> tuple[Path, list[s
     expanded, _ = scope.with_generated_outputs(paths, record.get("repo"))
     paths = list(dict.fromkeys(validate(path) for path in expanded))
     if kind := record.get("job_kind"):
-        from lu_machinery.dispatcher.job_routing import check_scope, row
+        from lu_machinery.dispatcher.job_routing import check_write_scope
         from lu_machinery.review.model_catalog import load_model_catalog
 
-        if row(kind, load_model_catalog()).get("security_paths") == "refuse":
-            check_scope(kind, paths)
+        check_write_scope(kind, paths, record["repo"], load_model_catalog())
     run = ownership._local_git(root)
     sparse = subprocess.run(["git", "-C", str(root), "config", "--bool", "core.sparseCheckout"],
                             capture_output=True, text=True, check=False, timeout=30)

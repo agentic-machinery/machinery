@@ -274,8 +274,10 @@ def grant(record, *paths, nonce=None):
 
 
 @pytest.mark.usefixtures("configured_roots")
-def test_grant_cannot_widen_general_job_to_security_paths(grant_task):
-    grant_task["job_kind"] = "everyday_code"
+@pytest.mark.parametrize("kind,repo", [("everyday_code", "public"), ("security_code", "machinery"),
+                                      ("kubedojo_writing", "machinery")])
+def test_grant_cannot_widen_general_job_to_security_paths(grant_task, kind, repo):
+    grant_task.update(job_kind=kind, repo=repo)
     store.replace(grant_task)
     with pytest.raises(ValueError, match="security-sensitive"):
         grant(grant_task, "docs/ok", "lu_machinery/dispatcher")

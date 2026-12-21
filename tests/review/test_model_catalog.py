@@ -1227,8 +1227,6 @@ def approved_dispatcher_spelling(value):
     if isinstance(value, list):
         return [approved_dispatcher_spelling(item) for item in value]
     if isinstance(value, str):
-        # #3103: the resolver's invocations end with this reason; the frozen receipts predate it.
-        value = value.removesuffix(" --model-reason reviewer-resolver")
         if value == f"{package}/dispatch.py":
             return "scripts/dispatch.py"
         for moved in (

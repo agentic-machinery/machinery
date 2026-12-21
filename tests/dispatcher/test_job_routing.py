@@ -204,7 +204,29 @@ def current(**overrides):
 def selected(snapshot, agent, model, account, *flags):
     """Run only the last check: the resolved model and account of an explicit pin."""
     args = cli.build_parser().parse_args(["dispatch", "--agent", agent, "--model", model, *flags])
-    job_routing.check_selected(args, agent, account, lambda: snapshot)
+    job_routing.check_selected(args, agent, account, lambda: snapshot, repo_key="public")
+
+
+@pytest.mark.parametrize("kind", ["security_code", "kubedojo_writing", "kubedojo_hard_writing"])
+def test_machinery_security_scope_cannot_be_relabelled_for_an_opus_write(kind):
+    args = cli.build_parser().parse_args(["dispatch", "--agent", "claude", "--model", "claude-opus-5-5",
+                                         "--job-kind", kind, "--mode", "workspace-write",
+                                         "--owned-path", "lu_machinery/dispatcher"])
+    with pytest.raises(job_routing.JobRoutingRefused, match="security-sensitive"):
+        job_routing.check_selected(args, "claude", "a", lambda: None, repo_key="machinery")
+    if kind == "security_code":
+        job_routing.check_selected(args, "claude", "a", lambda: None, repo_key="public")
+
+
+def test_fixed_review_receipt_keeps_measured_and_capacity_excluded_pool_inputs():
+    snapshot = budget(claude_a=pool("claude:a", 0.25), agy_gemini=pool("agy:gemini", 0.5, status="near_cap"))
+    record = choose("ukrainian_review", snapshot, author_model="gpt-6.2-sol")
+    chosen = record["candidates"]["claude-opus-5-5"]["accounts"]["a"]
+    assert chosen["pools"]["claude:a"]["burn_pct_per_hour"] == 0.75
+    assert chosen["deficit_pct_per_hour"] == 0.25
+    excluded = record["candidates"]["gemini-4-neon"]["accounts"]["a"]
+    assert excluded["pools"]["agy:gemini"]["status"] == "near_cap"
+    assert excluded["excluded"] == "no_capacity"
 
 
 @pytest.mark.parametrize(("agent", "model"), [
@@ -275,14 +297,14 @@ def test_execution_cannot_switch_to_an_excluded_default(flags, monkeypatch):
     choice = job_routing.route(args, {}, lambda: b"test", lambda: snapshot)
     account = cli.choose_account(args, args.agent, routed=choice["account_choice"])
     assert account["chosen"] == choice["account"]
-    job_routing.check_selected(args, args.agent, account["chosen"], lambda: snapshot, choice=choice)
+    job_routing.check_selected(args, args.agent, account["chosen"], lambda: snapshot, repo_key="public", choice=choice)
     if flags:
         assert choice["candidates"]["gpt-6.2-sol"]["excluded"] == "no_eligible_account"
         assert args.agent != "codex"
     else:
         assert (args.agent, args.codex_account) == ("codex", "b-sub")
         with pytest.raises(job_routing.JobRoutingRefused, match="eligible job choice"):
-            job_routing.check_selected(args, args.agent, "sub", lambda: snapshot, choice=choice)
+            job_routing.check_selected(args, args.agent, "sub", lambda: snapshot, repo_key="public", choice=choice)
 
 
 def test_missing_job_and_incomplete_pin_are_usage_errors(capsys):

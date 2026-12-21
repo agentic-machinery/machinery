@@ -1417,7 +1417,7 @@ def _dispatch(args) -> int:
         # The final model and account, whichever path chose them: a default or a pin must not skip a table limit.
         job_routing.check_selected(
             args, agent, account_fields.get(f"{agent}_account") or (account_choice or {}).get("chosen"), read_budget,
-            choice=job_choice)
+            repo_key=info["key"], choice=job_choice)
         advisory_fields = checks.check_bounded_advisory(args, args.model, repo, prompt)
         advisory_fields.update(checks.check_advisory_role(args, agent, args.model))
     force_reason = args.force_admission

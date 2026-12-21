@@ -116,6 +116,14 @@ def _pool_inputs(row: Mapping[str, Any]) -> dict[str, Any]:
     return {field: row.get(field) for field in _POOL_FIELDS if field in row}
 
 
+def fixed_pool_inputs(agent: str, account: str, budget: Mapping[str, Any] | None, now: datetime) -> dict[str, Any]:
+    """Keep the same receipt fields for a fixed route without evaluating any other account."""
+    if budget is None or not is_current(budget, now):
+        return {}
+    pools = (_routes(agent, budget) or {}).get(account, ())
+    return {pool: {"kind": kind, **_pool_inputs(row)} for kind, pool, row in pools}
+
+
 def _pool_reset(row: Mapping[str, Any], now: datetime) -> datetime | None:
     for field in ("weekly_resets_at", "resets_at", "target_at"):
         moment = _moment(row.get(field))

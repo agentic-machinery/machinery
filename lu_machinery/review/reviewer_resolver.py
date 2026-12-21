@@ -713,7 +713,8 @@ def _catalog_candidate(name: str, catalog: Mapping[str, Any] | None = None) -> R
         concrete_model=model_id,
         route=raw["route"],
         transport=raw["transport"],
-        invocation=raw["invocation"],
+        # A seat can also launch a generic worker. Only the reviewer resolver chose this pin.
+        invocation=raw["invocation"] + " --model-reason reviewer-resolver",
         quality_tier=model["tier"],
         last_resort=raw.get("last_resort", False),
         seat_priority=seat_priority,

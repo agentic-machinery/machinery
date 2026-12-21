@@ -64,6 +64,13 @@ def check_scope(kind: str, paths: list[str]) -> None:
             raise _invalid(f"{kind} refuses security-sensitive or unclassifiable paths; use a security job kind")
 
 
+def check_write_scope(kind: str, paths: list[str], repo_key: str, catalog: Mapping[str, Any]) -> None:
+    """Use the registered repository at admission and again when extending ownership."""
+    job = row(kind, catalog)
+    if job.get("security_paths") == "refuse" or (repo_key == "machinery" and kind != "machinery_security_code"):
+        check_scope(kind, paths)
+
+
 def check_request(kind: str, catalog: Mapping[str, Any], request: Mapping[str, Any]) -> None:
     """Apply the row's own limits, which hold for a chosen and for an explicit model.
 
@@ -129,7 +136,8 @@ def _account(agent: str, default: str, budget: Mapping[str, Any] | None, refusal
     candidates = record["candidates"]
     if not candidates:  # one fixed account, or no usable snapshot: only the default account can be judged
         why = "no_capacity" if rows.get(default, {}).get("status") == "near_cap" else refusal(default)
-        candidates[default] = {"pools": {}, "deficit_pct_per_hour": None, "excluded": why}
+        candidates[default] = {"pools": pool_pace.fixed_pool_inputs(agent, default, budget, now),
+                               "deficit_pct_per_hour": pool_pace.measured_deficit(rows.get(default)), "excluded": why}
     eligible = [label for label, item in candidates.items() if item["excluded"] in (None, "pace_unknown")]
     if not eligible:
         record["chosen"] = None
@@ -312,7 +320,7 @@ def account_limits(args, agent: str, budget: Callable[[], Mapping[str, Any] | No
 
 
 def check_selected(args, agent: str, account: str | None, budget: Callable[[], Mapping[str, Any] | None],
-                   *, choice: Mapping[str, Any] | None = None) -> None:
+                   *, repo_key: str, choice: Mapping[str, Any] | None = None) -> None:
     """Refuse a finally selected model and account the table does not allow, whichever path selected them.
 
     A read-only review on a catalogued review candidate is exempt from the never list only: the reviewer resolver
@@ -344,8 +352,8 @@ def check_selected(args, agent: str, account: str | None, budget: Callable[[], M
             raise _invalid(f"{kind} needs {route['agent']} at {route['effort']} effort")
         if job.get("review") and _family(args.review_author_model, catalog) == catalog["models"][model]["family"]:
             raise _invalid(f"{kind} refuses the author's family")
-        if job.get("security_paths") == "refuse" and args.mode == "workspace-write":
-            check_scope(kind, args.owned_path)
+        if args.mode == "workspace-write" and "workspace-write" in job["modes"]:
+            check_write_scope(kind, args.owned_path, repo_key, catalog)
     if choice is not None:
         candidate = choice["candidates"][choice["model"]]
         resolved = candidate["accounts"].get(account)

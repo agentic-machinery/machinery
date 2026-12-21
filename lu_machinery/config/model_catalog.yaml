@@ -1628,7 +1628,7 @@ seats:
         suitability_roles: [standard_review, critical_review]
         route: grok
         transport: native_grok
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent grok --model {wire_id} --effort high --model-reason reviewer-resolver
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent grok --model {wire_id} --effort high
         review_profiles: [code, infra]
         capabilities: [code_review]
   openai_advisor:
@@ -1643,12 +1643,12 @@ seats:
         effort: high
         route: codex
         transport: native_codex
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account b-sub --model {wire_id} --effort high --model-reason reviewer-resolver
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account b-sub --model {wire_id} --effort high
       native:
         effort: high
         route: codex
         transport: native_codex
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account sub --model {wire_id} --effort high --model-reason reviewer-resolver
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account sub --model {wire_id} --effort high
   openai_frontier:
     model_id: gpt-6.2-sol
     bindings:
@@ -1661,7 +1661,7 @@ seats:
         effort: high
         route: codex
         transport: native_codex
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account b-sub --model {wire_id} --effort high --model-reason reviewer-resolver
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account b-sub --model {wire_id} --effort high
         review_profiles:
         - code
         - infra
@@ -1681,7 +1681,7 @@ seats:
         effort: high
         route: codex
         transport: native_codex
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model {wire_id} --effort high --model-reason reviewer-resolver
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model {wire_id} --effort high
         review_profiles:
         - code
         - infra
@@ -1707,7 +1707,7 @@ seats:
         effort: high
         route: claude
         transport: native_claude
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent claude --model {wire_id} --effort high --model-reason reviewer-resolver
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent claude --model {wire_id} --effort high
         review_profiles:
         - code
         - infra
@@ -1723,7 +1723,7 @@ seats:
         route: agy
         transport: agy
         transport_fallback_for: claude-opus-5-5
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model {wire_id} --effort high --model-reason reviewer-resolver
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model {wire_id} --effort high
         review_profiles:
         - code
         - infra
@@ -1739,7 +1739,7 @@ seats:
         route: claude
         transport: native_claude
         effort: high
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent claude --model {wire_id} --effort high --model-reason reviewer-resolver
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent claude --model {wire_id} --effort high
   bounded_worker:
     model_id: gpt-6-luna
     bindings:
@@ -1751,7 +1751,7 @@ seats:
         route: codex
         transport: native_codex
         effort: high
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model {wire_id} --effort high --model-reason reviewer-resolver
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model {wire_id} --effort high
   google_bounded:
     model_id: gemini-4-neon
     bindings:
@@ -1768,7 +1768,7 @@ seats:
         route: agy
         transport: agy
         effort: high
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model {wire_id} --effort high --model-reason reviewer-resolver
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model {wire_id} --effort high
       native_b:
         legacy_name: gemini-4-neon-high-b
         # The pinned route uses its own capacity and health. Do not inherit the
@@ -1778,7 +1778,7 @@ seats:
         route: agy
         transport: agy
         effort: high
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --agy-account b --model {wire_id} --effort high --model-reason reviewer-resolver
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --agy-account b --model {wire_id} --effort high
 roles:
   routine_mechanical:
     seat: mechanical_worker

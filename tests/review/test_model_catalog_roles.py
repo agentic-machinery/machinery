@@ -932,6 +932,11 @@ def test_frozen_complete_reviewer_receipts(index, tmp_path, monkeypatch):
         assert res["value"]["selected"]["name"] == "gemini-4-neon-high"
     expected = deepcopy(APPROVED_BASELINE["reviewer"][index])
     expected["value"]["catalog_reviewed_on"] = CURRENT_CATALOG_REVIEW_DATE
+    # #3103 adds provenance to reviewer commands only. Keep the generic seat templates frozen.
+    receipt = expected["value"]
+    for row in [receipt["selected"], *receipt["trace"], *receipt["advisory"]]:
+        if row is not None:
+            row["invocation"] += " --model-reason reviewer-resolver"
     assert res == expected
 
 
