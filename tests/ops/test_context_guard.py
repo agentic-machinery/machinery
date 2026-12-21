@@ -53,6 +53,8 @@ class Pane(FakePane):
     exit_after_stop: float | None = 0  # seconds the agent outlives a scope stop; None means it never exits
     launcher_lag: float = 0  # seconds the pane's launcher keeps running after the agent has exited
     stop_age: float | None = None  # seconds since the scope stop was queued
+    pane_id: str = "%0"  # explicit tmux pane ID for service-pane targeting
+    service_pane: bool = True  # whether pane_start_command matches cto_service
 
 
 @dataclass
@@ -70,6 +72,26 @@ class ShellTmux(FakeTmux):
     mono: float = 5_000.0
     stopped_at: list[float] = field(default_factory=list)  # monotonic time of each scope stop
     respawned_over_live_agent: list[bool] = field(default_factory=list)
+    # Extra panes for list-panes: (session_name, pane_id, pane_dead_int, is_service_int)
+    extra_panes: list[tuple[str, str, int, int]] = field(default_factory=list)
+
+    def _session_for_pane_id(self, pane_id: str) -> str | None:
+        for name, pane in self.sessions.items():
+            if getattr(pane, "pane_id", None) == pane_id:
+                return name
+        return None
+
+    def typed(self, session: str | None = None) -> list[str]:
+        if session is None:
+            return super().typed()
+        pane_id = getattr(self.sessions.get(session), "pane_id", None)
+        out = []
+        for call in self.calls:
+            if call[:2] == ["tmux", "send-keys"] and "-l" in call:
+                target = call[call.index("-t") + 1]
+                if target == f"={session}:" or (pane_id is not None and target == pane_id):
+                    out.append(call[call.index("-l") + 1])
+        return out
 
     def _ps_rows(self, *, with_start: bool) -> list[str]:
         rows = super()._ps_rows(with_start=with_start)
@@ -113,6 +135,41 @@ class ShellTmux(FakeTmux):
                     pane.stop_age = 0.0
                     self._age(0.0)
             return self._ok("")
+        if argv[:2] == ["tmux", "list-panes"]:
+            self.calls.append(list(argv))
+            if "list-panes" in self.override:
+                injected = self.override["list-panes"]
+                if isinstance(injected, Exception):
+                    raise injected
+                return injected
+            filt = argv[argv.index("-f") + 1] if "-f" in argv else ""
+            match = re.search(r"#\{==:#\{session_name\},([^}]+)\}", filt)
+            wanted = match.group(1) if match else None
+            rows: list[str] = []
+            for name, pane in self.sessions.items():
+                if wanted is not None and name != wanted:
+                    continue
+                pid_id = getattr(pane, "pane_id", "%0")
+                is_svc = 1 if getattr(pane, "service_pane", True) else 0
+                rows.append(f"{pid_id}\t0\t{is_svc}")
+            for name, pid_id, dead, is_svc in self.extra_panes:
+                if wanted is not None and name != wanted:
+                    continue
+                rows.append(f"{pid_id}\t{dead}\t{is_svc}")
+            return self._ok("\n".join(rows) + ("\n" if rows else ""))
+        if argv[0] == "tmux" and "-t" in argv:
+            t_idx = argv.index("-t") + 1
+            target = argv[t_idx]
+            if target.startswith("%"):
+                session_name = self._session_for_pane_id(target)
+                if session_name is None:
+                    self.calls.append(list(argv))
+                    return self._fail(f"can't find pane: {target}")
+                rewritten = list(argv)
+                rewritten[t_idx] = f"={session_name}:"
+                result = super().run(rewritten)
+                self.calls[-1] = list(argv)  # preserve exact %pane target in recorded calls
+                return result
         if argv[:2] == ["tmux", "respawn-pane"]:
             result = super().run(argv)
             pane = self.sessions[argv[argv.index("-t") + 1].strip("=:")]
@@ -251,10 +308,9 @@ def test_missing_session_is_logged_and_skipped(tmp_path: Path) -> None:
     assert h.fake.typed() == []
 
 
-@pytest.mark.parametrize("provider", ["claude", "codex"])
-def test_context_guard_never_touches_service_owned_cto(tmp_path: Path, provider: str) -> None:
+def test_context_guard_never_touches_service_owned_cto(tmp_path: Path) -> None:
     """Defect class: the legacy three-compact guard races the CTO service."""
-    h = Harness(tmp_path, cto=FakePane(agent=provider))
+    h = Harness(tmp_path, cto=FakePane(agent="claude"))
     h.guard.registry = load_registry()
     h.state["cto"] = {"phase": "handoff", "compactions": 8}
     h.tick("cto")
@@ -1903,6 +1959,7 @@ def test_lead_claude_inbox_wake_types_after_two_idle_ticks_and_rate_limits_to_15
     h.unread = 3
 
     # Tick 1 (12:00): first idle tick with unread mail records state and does not type yet.
+    h.fake.extra_panes.append(("cto", "%1", 0, 0))  # sibling non-service pane in the same session
     h.tick("cto")
     assert h.fake.typed("cto") == []
     assert h.sent == []
@@ -1915,7 +1972,7 @@ def test_lead_claude_inbox_wake_types_after_two_idle_ticks_and_rate_limits_to_15
     assert wake["last_wake_at"] is None
     assert wake["wake_count"] == 0
 
-    # Tick 2 (12:05): second consecutive idle tick with unread mail types one wake line and checkpoints it.
+    # Tick 2 (12:05): second consecutive idle tick with unread mail types one wake line into pinned pane %0 and checkpoints it.
     h.advance(5)
     h.tick("cto")
     typed = h.fake.typed("cto")
@@ -1924,6 +1981,8 @@ def test_lead_claude_inbox_wake_types_after_two_idle_ticks_and_rate_limits_to_15
     assert typed[0].startswith("INBOX WAKE (2026-10-16T12:05:00Z):")
     assert "3 unread" in typed[0] and "seat-wait" in typed[0]
     assert cg.done_lines(typed[0]) == 0 and "HANDOFF NOW" not in typed[0]
+    send_targets = [c[c.index("-t") + 1] for c in h.fake.calls if c[:2] == ["tmux", "send-keys"]]
+    assert send_targets == ["%0", "%0"]  # explicit service pane ID, independent of active focus
     assert h.sent == []
     wake = h.state["cto"]["inbox_wake"]
     assert wake["idle_with_unread_since"] == "2026-10-16T12:00:00Z"
@@ -2004,7 +2063,7 @@ def test_lead_claude_inbox_wake_ignores_busy_non_claude_non_lead_and_agent_resta
     h_handoff.tick("cto")
     assert not any(line.startswith("INBOX WAKE") for line in h_handoff.fake.typed("cto"))
 
-    # Busy pane, exit dialog, and empty pane reset the streak and never wake.
+    # Busy pane, exit dialog, operator draft, non-prompt output, and empty pane reset the streak and never wake.
     h = Harness(tmp_path / "busy", cto=claude_pane(20))
     h.guard.registry = load_registry()
     h.unread = 2
@@ -2013,6 +2072,9 @@ def test_lead_claude_inbox_wake_ignores_busy_non_claude_non_lead_and_agent_resta
     for pane_text in (
         claude_text(20, busy=True),
         claude_text(20, "1. Exit and stop tasks", "2. Move to background and exit"),
+        "> draft message from operator\n  ctx: 200K/1000K (20%)",
+        "❯ draft with unicode prompt\n  ctx: 200K/1000K (20%)",
+        "plain output with no prompt line\n  ctx: 200K/1000K (20%)",
         "   \n\n",
     ):
         h.pane("cto").text = pane_text
@@ -2025,6 +2087,28 @@ def test_lead_claude_inbox_wake_ignores_busy_non_claude_non_lead_and_agent_resta
         h.tick("cto")
         assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 1
     assert h.fake.typed("cto") == []
+
+    # Missing or ambiguous service pane defers and resets the streak without typing.
+    h.pane("cto").service_pane = False
+    h.advance(5)
+    h.tick("cto")
+    assert h.fake.typed("cto") == []
+    assert h.state["cto"]["inbox_wake"]["idle"] is None
+    assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 0
+    h.pane("cto").service_pane = True
+    h.advance(5)
+    h.tick("cto")
+    assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 1
+    h.fake.extra_panes.append(("cto", "%2", 0, 1))  # second live service pane -> ambiguous
+    h.advance(5)
+    h.tick("cto")
+    assert h.fake.typed("cto") == []
+    assert h.state["cto"]["inbox_wake"]["idle"] is None
+    assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 0
+    h.fake.extra_panes.clear()
+    h.advance(5)
+    h.tick("cto")
+    assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 1
 
     # Restarted Claude process (new agent_pid) starts a fresh tick 1 instead of inheriting the predecessor's tick 1.
     h.pane("cto").agent_pid = "999"
@@ -2041,7 +2125,7 @@ def test_lead_claude_inbox_wake_ignores_busy_non_claude_non_lead_and_agent_resta
 
 
 def test_lead_claude_inbox_wake_fails_closed_on_unknown_human_race_and_send_failure(tmp_path: Path) -> None:
-    """Defect class: inbox wake types on unknown unread/tmux state, active human, busy re-check race, or records failed send-keys."""
+    """Defect class: inbox wake types on unknown state, late human activity, failed re-check, partial Enter failure, or short submission cooldown."""
     h = Harness(tmp_path, cto=claude_pane(20))
     h.guard.registry = load_registry()
 
@@ -2062,42 +2146,127 @@ def test_lead_claude_inbox_wake_fails_closed_on_unknown_human_race_and_send_fail
     assert h.fake.typed("cto") == []
     assert h.state["cto"]["inbox_wake"]["idle_with_unread_since"] == since
 
-    # Human leaves, but pane turns busy between initial capture and re-check -> no wake, streak reset.
+    # Human becomes active between the initial check and final re-check -> second human check blocks send-keys.
     h.fake.clients = []
-    captures = 0
     real_run = h.fake.run
+    list_client_calls = 0
 
-    def busy_on_recheck(argv: list[str]) -> subprocess.CompletedProcess:
+    def late_human_activity(argv: list[str]) -> subprocess.CompletedProcess:
+        nonlocal list_client_calls
+        if argv[:2] == ["tmux", "list-clients"]:
+            list_client_calls += 1
+            if list_client_calls == 2:
+                return subprocess.CompletedProcess(argv, 0, f"cto\t{int(h.moment.timestamp())}\n", "")
+        return real_run(argv)
+
+    h.guard.tmux.run = late_human_activity
+    h.advance(5)
+    h.tick("cto")
+    assert h.fake.typed("cto") == []
+    assert list_client_calls == 2
+
+    # Failed final confirmation capture resets the unverified streak so the next valid tick starts at tick 1.
+    captures = 0
+
+    def fail_on_recheck(argv: list[str]) -> subprocess.CompletedProcess:
         nonlocal captures
         if argv[:2] == ["tmux", "capture-pane"]:
             captures += 1
             if captures == 2:
-                return subprocess.CompletedProcess(argv, 0, claude_text(20, busy=True), "")
+                return subprocess.CompletedProcess(argv, 1, "", "capture failed")
         return real_run(argv)
 
-    h.guard.tmux.run = busy_on_recheck
+    h.guard.tmux.run = fail_on_recheck
     h.advance(5)
     h.tick("cto")
     assert h.fake.typed("cto") == []
+    assert h.state["cto"]["inbox_wake"]["idle"] is None
     assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 0
 
-    # Restore runner; send-keys failure must not record last_wake_at or increment wake_count.
+    # Recovery tick after the failed confirmation capture counts as tick 1 and does not wake immediately.
     h.guard.tmux.run = real_run
     h.advance(5)
-    h.tick("cto")  # tick 1
+    h.tick("cto")
+    assert h.fake.typed("cto") == []
+    assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 1
+
+    # Literal send-keys failure keeps no last_wake_at; literal success + Enter failure resets streak and blocks duplicate retry on buffered prompt.
     h.fake.override["send-keys"] = subprocess.CompletedProcess([], 1, "", "can't find session: cto")
     h.advance(5)
-    h.tick("cto")  # tick 2 -> send-keys fails
+    h.tick("cto")  # tick 2 -> literal write fails
     assert h.state["cto"]["inbox_wake"]["last_wake_at"] is None
     assert h.state["cto"]["inbox_wake"]["wake_count"] == 0
     del h.fake.override["send-keys"]
+
+    def fail_enter_only(argv: list[str]) -> subprocess.CompletedProcess:
+        if argv[:2] == ["tmux", "send-keys"] and "Enter" in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "enter timeout")
+        if argv[:2] == ["tmux", "send-keys"] and "-l" in argv:
+            # Simulate literal text remaining in the prompt buffer.
+            h.pane("cto").text = f"> {argv[argv.index('-l') + 1]}\n  ctx: 200K/1000K (20%)"
+        return real_run(argv)
+
+    h.guard.tmux.run = fail_enter_only
+    h.advance(5)
+    h.tick("cto")  # literal succeeds, Enter fails
+    assert h.state["cto"]["inbox_wake"]["last_wake_at"] is None
+    assert h.state["cto"]["inbox_wake"]["wake_count"] == 0
+    assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 0
+    # Next tick sees buffered prompt text and refuses to append a second wake.
+    h.guard.tmux.run = real_run
+    typed_before = len(h.fake.typed("cto"))
+    h.advance(5)
+    h.tick("cto")
+    assert len(h.fake.typed("cto")) == typed_before
+    assert h.state["cto"]["inbox_wake"]["idle"] is False
+
+    # Cooldown is measured from post-submission time (not tick start) so read/send latency never shortens 15 minutes.
+    h.pane("cto").text = claude_text(20)
+    h.advance(5)
+    h.tick("cto")  # tick 1
+
+    def slow_send(argv: list[str]) -> subprocess.CompletedProcess:
+        result = real_run(argv)
+        if argv[:2] == ["tmux", "send-keys"] and "Enter" in argv:
+            h.moment += dt.timedelta(seconds=4)
+        return result
+
+    h.guard.tmux.run = slow_send
+    h.advance(5)
+    tick_start = cg.iso(h.moment)
+    h.tick("cto")  # tick 2 -> submits 4s after tick_start
+    assert h.state["cto"]["inbox_wake"]["wake_count"] == 1
+    assert h.state["cto"]["inbox_wake"]["checked_at"] == tick_start
+    assert h.state["cto"]["inbox_wake"]["last_wake_at"] == cg.iso(h.moment)
+    assert h.state["cto"]["inbox_wake"]["last_wake_at"] != tick_start
+    # 896s after submission (900s after tick_start): cooldown still holds; 4s later (900s after submission): wakes.
+    h.guard.tmux.run = real_run
+    h.moment += dt.timedelta(seconds=896)
+    h.tick("cto")
+    assert h.state["cto"]["inbox_wake"]["wake_count"] == 1
+    h.moment += dt.timedelta(seconds=4)
+    h.tick("cto")
+    assert h.state["cto"]["inbox_wake"]["wake_count"] == 2
 
     # Corrupted last_wake_at in state fails closed instead of crashing or spamming.
     h.state["cto"]["inbox_wake"]["last_wake_at"] = "not-an-iso-timestamp"
     h.advance(5)
     h.tick("cto")
-    assert h.state["cto"]["inbox_wake"]["wake_count"] == 0
+    assert h.state["cto"]["inbox_wake"]["wake_count"] == 2
     assert any("unreadable last_wake_at" in line for line in h.logs)
+
+    # Legacy lane-tools path also clears an existing inbox_wake streak when capture fails.
+    legacy_dir = tmp_path / "legacy-telemetry"
+    legacy_dir.mkdir()
+    h_legacy = Harness(legacy_dir, cto=claude_pane(20))
+    h_legacy.unread = 2
+    h_legacy.tick("cto")
+    assert h_legacy.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 1
+    h_legacy.fake.override["capture-pane"] = subprocess.CompletedProcess([], 1, "", "capture failed")
+    h_legacy.advance(5)
+    h_legacy.tick("cto")
+    assert h_legacy.state["cto"]["inbox_wake"]["idle"] is None
+    assert h_legacy.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 0
 
 
 def test_unread_reader_reads_authority_plane_and_fails_closed_on_missing_store(

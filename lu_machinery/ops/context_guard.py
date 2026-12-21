@@ -144,6 +144,8 @@ AGENT_COMMANDS = {"claude": "claude", "codex": "codex"}
 CLAUDE_PCT_RE = re.compile(r"ctx: ([0-9.]+)K/([0-9.]+)K \((\d+)%\)")
 CODEX_PCT_RE = re.compile(r"Context (\d+)% used")
 CLAUDE_BUSY_RE = re.compile(r"esc to interrupt|ing… \(")
+# An idle Claude Code input prompt line (`>` or `❯`). Alternation avoids a non-ASCII class for Semgrep.
+CLAUDE_PROMPT_LINE_RE = re.compile(r"^\s*(?:>|❯)(.*)$")
 # A response line, optionally behind the CLI's response bullet. The guard's own
 # prompt quotes the token mid-sentence, so its echo never starts a line with it.
 # Alternation, not a class of these marks: a class makes Semgrep's redos analyzer
@@ -356,6 +358,40 @@ class Tmux:
         return self._query(
             ["tmux", "capture-pane", "-p", "-J", "-S", f"-{CAPTURE_LINES}", "-t", target], "capture-pane"
         )
+
+    def service_pane(self, session: str) -> str | None:
+        """Return the unique live CTO service pane ID inside ``session``, independent of focus.
+
+        Matches the ``cto_service`` pane start command. Returns None when no live service pane
+        exists, and raises ``TelemetryUnavailable`` when tmux is unreadable or ambiguous.
+        """
+        rows = self._query(
+            [
+                "tmux",
+                "list-panes",
+                "-a",
+                "-f",
+                f"#{{==:#{{session_name}},{session}}}",
+                "-F",
+                "#{pane_id}\t#{pane_dead}\t#{m:env -i *LU_CTO_INVOCATION=* bash --noprofile --norc -c * cto * * *,#{pane_start_command}}",
+            ],
+            "service pane",
+        ).splitlines()
+        matches: list[str] = []
+        for row in rows:
+            parts = row.split("\t")
+            if (
+                len(parts) != 3
+                or not (parts[0].startswith("%") and parts[0][1:].isdigit())
+                or parts[1] not in {"0", "1"}
+                or parts[2] not in {"0", "1"}
+            ):
+                raise TelemetryUnavailable(f"service pane: unparseable row {row[:80]!r}")
+            if parts[1] == "0" and parts[2] == "1":
+                matches.append(parts[0])
+        if len(matches) > 1:
+            raise TelemetryUnavailable(f"service pane: ambiguous ({len(matches)} live service panes)")
+        return matches[0] if matches else None
 
     def pane_pid(self, target: str) -> str:
         pid = self._query(["tmux", "display-message", "-p", "-t", target, "#{pane_pid}"], "pane pid").strip()
@@ -638,12 +674,21 @@ class Tmux:
         return None
 
     def type_into(self, target: str, text: str) -> bool:
+        return self.type_line(target, text) == "sent"
+
+    def type_line(self, target: str, text: str) -> str:
+        """Type ``text`` literally into ``target`` and press Enter.
+
+        Returns ``"sent"`` when both calls succeed, ``"write_failed"`` when the literal write
+        failed before any input was accepted, or ``"enter_failed"`` when literal input succeeded
+        but the separate Enter failed (so the prompt buffer may hold text).
+        """
         typed = self.tmux("send-keys", "-t", target, "-l", text)
         if typed.returncode != 0:
-            return False
+            return "write_failed"
         self.sleep(1)
         entered = self.tmux("send-keys", "-t", target, "Enter")
-        return entered.returncode == 0
+        return "sent" if entered.returncode == 0 else "enter_failed"
 
 
 def _unknown_unread(_recipient: str) -> int | None:
@@ -751,14 +796,22 @@ class Guard:
             anchor_check_failed=False,
         )
 
-    def _unchanged(self, lane: Lane, snap: PaneSnapshot, action: str, pct: int | None) -> bool:
+    def _unchanged(
+        self,
+        lane: Lane,
+        snap: PaneSnapshot,
+        action: str,
+        pct: int | None,
+        *,
+        target: str | None = None,
+    ) -> bool:
         """Re-read pane and process table right before ``action``; True only if they still match ``snap``.
 
         An unreadable re-check raises ``TelemetryUnavailable``, so nothing is done.
         tmux has no compare-and-swap, so a change after this read and before the
         tmux call itself (about one second while text is typed) stays possible.
         """
-        now = self.tmux.snapshot(lane.target, AGENT_COMMANDS[lane.kind])
+        now = self.tmux.snapshot(target or lane.target, AGENT_COMMANDS[lane.kind])
         if now == snap:
             return True
         self.log(
@@ -925,6 +978,8 @@ class Guard:
                     self._reset_inbox_wake_streak(s["inbox_wake"], stamp=iso(self.now()), unread=None, idle=None)
                 self._handoff(lane, st, s, text, pct, snap)
         except TelemetryUnavailable as exc:
+            if lane.lead and lane.kind == "claude" and isinstance(s.get("inbox_wake"), dict):
+                self._reset_inbox_wake_streak(s["inbox_wake"], stamp=iso(self.now()), unread=None, idle=None)
             self.log(f"{lane.name} {s['phase']}: telemetry unavailable ({exc}); no input or respawn, retry next tick")
 
     def _safe_seconds_since(self, value: object) -> float | None:
@@ -936,13 +991,16 @@ class Guard:
             return None
 
     def _claude_wake_idle(self, text: str) -> bool:
-        """True when a Claude pane shows content and is neither busy nor displaying an exit dialog."""
-        tail = "\n".join(text.splitlines()[-8:])
-        return (
-            bool(tail.strip())
-            and CLAUDE_BUSY_RE.search(tail) is None
-            and not any(marker in tail for marker in EXIT_DIALOG)
-        )
+        """True when a Claude pane shows an empty ready prompt and is neither busy nor in an exit dialog."""
+        tail_lines = text.splitlines()[-8:]
+        tail = "\n".join(tail_lines)
+        if not tail.strip() or CLAUDE_BUSY_RE.search(tail) is not None or any(marker in tail for marker in EXIT_DIALOG):
+            return False
+        for line in reversed(tail_lines):
+            match = CLAUDE_PROMPT_LINE_RE.match(line)
+            if match is not None:
+                return match.group(1).strip() == ""
+        return False
 
     @staticmethod
     def _inbox_wake_line(unread: int, stamp: str) -> str:
@@ -1011,6 +1069,7 @@ class Guard:
             self._reset_inbox_wake_streak(wake, stamp=stamp, unread=0, idle=None)
             return
 
+        target = lane.target
         if text is None or snap is None:
             try:
                 present, _error = self.tmux.has_session(lane.session)
@@ -1018,8 +1077,18 @@ class Guard:
                     self.log(f"{lane.name} inbox-wake: tmux session {lane.session} missing (unread={unread})")
                     self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
                     return
-                text = self.tmux.capture(lane.target)
-                snap = self.tmux.snapshot(lane.target, AGENT_COMMANDS[lane.kind])
+                if lane.restart_owner == "keeper":
+                    resolved = self.tmux.service_pane(lane.session)
+                    if resolved is None:
+                        self.log(
+                            f"{lane.name} inbox-wake: no unique live service pane in session {lane.session} "
+                            f"(unread={unread}); no input"
+                        )
+                        self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
+                        return
+                    target = resolved
+                text = self.tmux.capture(target)
+                snap = self.tmux.snapshot(target, AGENT_COMMANDS[lane.kind])
             except (TelemetryUnavailable, subprocess.SubprocessError, OSError) as exc:
                 self.log(f"{lane.name} inbox-wake: telemetry unavailable ({exc}); no input")
                 self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
@@ -1094,31 +1163,45 @@ class Guard:
             return
 
         try:
-            if not self._unchanged(lane, snap, "inbox-wake", None):
+            if not self._unchanged(lane, snap, "inbox-wake", None, target=target):
                 self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
                 return
-            fresh_text = self.tmux.capture(lane.target)
+            fresh_text = self.tmux.capture(target)
         except (TelemetryUnavailable, subprocess.SubprocessError, OSError) as exc:
+            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
             self.log(f"{lane.name} inbox-wake: re-check unavailable ({exc}); no input")
             return
         if not self._claude_wake_idle(fresh_text):
             self._reset_inbox_wake_streak(
                 wake, stamp=stamp, unread=unread, idle=False, pane_id=snap.pane, agent_id=snap.agent
             )
-            self.log(f"{lane.name} inbox-wake: pane became busy before wake; streak reset")
+            self.log(f"{lane.name} inbox-wake: pane busy or prompt non-empty before wake; streak reset")
+            return
+        if self._human(lane):
             return
 
         line = self._inbox_wake_line(unread, stamp)
         try:
-            sent = self.tmux.type_into(lane.target, line)
+            outcome = self.tmux.type_line(target, line)
         except (subprocess.SubprocessError, OSError) as exc:
-            self.log(f"{lane.name} inbox-wake: send-keys failed ({type(exc).__name__}); will retry next tick")
+            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
+            self.log(f"{lane.name} inbox-wake: send-keys failed ({type(exc).__name__}); will re-check next tick")
             return
-        if not sent:
-            self.log(f"{lane.name} inbox-wake: send-keys returned non-zero; will retry next tick")
+        if outcome == "write_failed":
+            self.log(f"{lane.name} inbox-wake: send-keys literal write returned non-zero; will retry next tick")
+            return
+        if outcome != "sent":
+            self._reset_inbox_wake_streak(
+                wake, stamp=stamp, unread=unread, idle=False, pane_id=snap.pane, agent_id=snap.agent
+            )
+            self.log(
+                f"{lane.name} inbox-wake: send-keys Enter failed after literal write; "
+                "input buffer may hold wake text, waiting for an empty prompt before retrying"
+            )
             return
 
-        wake["last_wake_at"] = stamp
+        submitted_at = iso(self.now())
+        wake["last_wake_at"] = submitted_at
         wake["wake_count"] = wake_count + 1
         wake["last_wake_unread"] = unread
         self.checkpoint(st)
